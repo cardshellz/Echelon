@@ -21,12 +21,13 @@ function migration(name: string): string {
  * This does not claim a full production migration replay or cost-posting UAT. */
 export async function installConnectedNavigationFixture(pool: Pool): Promise<void> {
   const tables = [schema.vendorProducts, schema.vendorInvoicePoLinks, schema.vendorInvoiceAttachments,
-    schema.apPayments, schema.apPaymentAllocations, schema.poExceptions, schema.poApprovalTiers, schema.poEvents, schema.poRevisions,
+    schema.apPayments, schema.apPaymentAllocations, schema.poLandedCosts, schema.poExceptions, schema.poApprovalTiers, schema.poEvents, schema.poRevisions,
     schema.landedCostSnapshots, schema.landedCostAdjustments, schema.inboundShipmentStatusHistory,
     schema.purchasingRecommendationPoHandoffs, schema.requestForQuotes, schema.requestForQuoteLines,
     ...supplierReturnReadFixtureTables.filter(table => table !== schema.supplierReturnLines)];
   for (const table of tables) await pool.query(fixtureTable(table));
   for (const statement of fixtureForeignKeys(tables)) await pool.query(statement);
+  await pool.query(migration("900000074000021690001_po_deposits.sql"));
   for (const table of ["inventory.lot_cost_follow_up_attempts", "inventory.lot_cost_follow_ups", "inventory.cost_applications",
     "inventory.cost_application_lots", "inventory.cost_reporting_events"]) {
     const existing = await pool.query(`SELECT count(*)::int AS count FROM ${table}`);
