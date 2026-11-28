@@ -1292,6 +1292,9 @@
   "procurement.po_approval_tiers": [
     "modules/procurement"
   ],
+  "procurement.po_deposits": [
+    "modules/procurement"
+  ],
   "procurement.po_email_outbox": [
     "modules/procurement"
   ],

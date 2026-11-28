@@ -2123,6 +2123,29 @@ export const insertApPaymentAllocationSchema = createInsertSchema(apPaymentAlloc
 export type InsertApPaymentAllocation = z.infer<typeof insertApPaymentAllocationSchema>;
 export type ApPaymentAllocation = typeof apPaymentAllocations.$inferSelect;
 
+// ===== PO DEPOSITS (links unapplied/applied AP advance payments to a Purchase Order) =====
+
+export const poDeposits = procurementSchema.table("po_deposits", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  purchaseOrderId: integer("purchase_order_id").notNull().references(() => purchaseOrders.id, { onDelete: "cascade" }),
+  apPaymentId: integer("ap_payment_id").notNull().unique().references(() => apPayments.id, { onDelete: "cascade" }),
+  depositPercent: integer("deposit_percent"),
+  notes: text("notes"),
+  createdBy: text("created_by"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+  index("po_deposits_po_idx").on(table.purchaseOrderId),
+  check("po_deposits_percent_chk", sql`${table.depositPercent} IS NULL OR (${table.depositPercent} >= 1 AND ${table.depositPercent} <= 100)`),
+]);
+
+export const insertPoDepositSchema = createInsertSchema(poDeposits).omit({
+  id: true,
+  createdAt: true,
+});
+
+export type InsertPoDeposit = z.infer<typeof insertPoDepositSchema>;
+export type PoDeposit = typeof poDeposits.$inferSelect;
+
 // ============================================================================
 // 22. REORDER EXCLUSION RULES
 // ============================================================================

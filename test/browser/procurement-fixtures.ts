@@ -36,6 +36,10 @@ export async function installFixtures(page: Page, options: { permissions?: reado
       invoicedAmountCents: 0, paidAmountCents: 0, creditedAmountCents: 0, settledAmountCents: 0, outstandingAmountCents: 0,
       invoiceCount: 0, reviewReasons: [],
     };
+    else if (/^\/api\/purchase-orders\/\d+\/deposits$/.test(path)) json = {
+      purchaseOrderId: Number(path.split("/")[3]), currency: "USD", poTotalCents: 10000,
+      totalDepositCents: 0, appliedDepositCents: 0, unappliedDepositCents: 0, deposits: [],
+    };
     else if (/^\/api\/purchase-orders\/\d+\/cost-reporting$/.test(path)) json = {
       purchaseOrderId: Number(path.split("/")[3]), configuration: "not_configured", deliveries: [], unqueuedEventCount: 0, truncated: false,
     };

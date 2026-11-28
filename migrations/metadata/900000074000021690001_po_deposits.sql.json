@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "migration": "900000074000021690001_po_deposits.sql",
+  "generation": 74,
+  "pr": 2169,
+  "ordinal": 1,
+  "after": [
+    "900000073000021680001_po_landed_cost_charges.sql"
+  ]
+}

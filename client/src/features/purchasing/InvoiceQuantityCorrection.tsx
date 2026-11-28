@@ -188,8 +188,22 @@ function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClos
       <p className="text-xs text-muted-foreground">{context.suggestionReason} Check the complete billed line amount against the supplier invoice.</p>
       {context.poUnitCostMills !== undefined && <p className="text-xs text-muted-foreground">PO unit price: {exactMoneyAsInput(context.poUnitCostMills, 4)} {context.currency}{context.poLineAmountCents !== undefined && ` · PO line amount: ${exactMoneyAsInput(context.poLineAmountCents, 2)} ${context.currency}`}</p>}
       <InvoiceCorrectionSupplierAmounts id={context.invoiceLineId} currency={context.currency} enabled={includeCosts} form={costForm}
+        lineTotalCents={draft.valid ? draft.lineTotalCents : null}
         onEnable={enabled => { setIncludeCosts(enabled); setReview(null); setConfirmed(false); setError(null); }}
-        onField={(name: keyof InvoiceCostReviewForm, value: string) => { setCostForm(current => ({ ...current, [name]: value })); setReview(null); setConfirmed(false); setError(null); }} />
+        onField={(name: keyof InvoiceCostReviewForm, value: string) => { setCostForm(current => ({ ...current, [name]: value })); setReview(null); setConfirmed(false); setError(null); }}
+        onFillFullProductFromLineTotal={draft.valid ? () => {
+          setIncludeCosts(true);
+          setCostForm(current => ({
+            ...current,
+            packagingTreatment: "included_in_product",
+            product: exactMoneyAsInput(draft.lineTotalCents, 2),
+            packaging: "0",
+            adjustment: "0",
+          }));
+          setReview(null);
+          setConfirmed(false);
+          setError(null);
+        } : undefined} />
     </fieldset>}
     {impact ? <InvoiceQuantityImpact preview={impact} currency={context.currency} approved={saved !== null} />
       : <p className="rounded bg-muted p-2 text-sm">PO ordered: <strong>{context.current.orderedQuantity.toLocaleString("en-US")}</strong> pieces · Received: <strong>{context.current.receivedQuantity.toLocaleString("en-US")}</strong> pieces</p>}
