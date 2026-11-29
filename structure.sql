@@ -16555,12 +16555,18 @@ CREATE TABLE catalog.product_variants (
     sales_eligibility character varying(20) DEFAULT 'sellable'::character varying NOT NULL,
     inventory_tracking_override boolean,
     shipping_package_type character varying(30),
+    standard_cost_mills bigint,
+    last_cost_mills bigint,
+    avg_cost_mills bigint,
+    CONSTRAINT product_variants_avg_cost_mills_chk CHECK (((avg_cost_mills IS NULL) OR (avg_cost_mills >= 0))),
     CONSTRAINT product_variants_digital_untracked_chk CHECK (((requires_shipping = true) OR (track_inventory IS FALSE))),
     CONSTRAINT product_variants_internal_only_identity_chk CHECK ((((sales_eligibility)::text = 'sellable'::text) OR ((shopify_variant_id IS NULL) AND (shopify_inventory_item_id IS NULL) AND (COALESCE(dropship_eligible, false) = false)))),
+    CONSTRAINT product_variants_last_cost_mills_chk CHECK (((last_cost_mills IS NULL) OR (last_cost_mills >= 0))),
     CONSTRAINT product_variants_max_units_per_package_chk CHECK (((max_units_per_package IS NULL) OR (max_units_per_package > 0))),
     CONSTRAINT product_variants_sales_eligibility_chk CHECK (((sales_eligibility)::text = ANY ((ARRAY['sellable'::character varying, 'internal_only'::character varying])::text[]))),
     CONSTRAINT product_variants_shipping_package_type_check CHECK (((shipping_package_type IS NULL) OR ((shipping_package_type)::text = ANY ((ARRAY['parcel'::character varying, 'letter'::character varying, 'large_envelope'::character varying])::text[])))),
     CONSTRAINT product_variants_single_unit_uom_invariants_chk CHECK ((((uom_type)::text <> ALL ((ARRAY['piece'::character varying, 'each'::character varying])::text[])) OR ((units_per_variant = 1) AND (hierarchy_level = 1) AND (parent_variant_id IS NULL) AND (is_base_unit = true)))),
+    CONSTRAINT product_variants_standard_cost_mills_chk CHECK (((standard_cost_mills IS NULL) OR (standard_cost_mills >= 0))),
     CONSTRAINT product_variants_uom_type_chk CHECK (((uom_type)::text = ANY ((ARRAY['piece'::character varying, 'each'::character varying, 'pack'::character varying, 'inner_pack'::character varying, 'case'::character varying, 'skid'::character varying])::text[])))
 );
 
@@ -34324,12 +34330,12 @@ CREATE TABLE procurement.cost_source_revisions (
     source_evidence jsonb,
     recorded_by text NOT NULL,
     recorded_at timestamp with time zone NOT NULL,
-    CONSTRAINT cost_source_revisions_check CHECK ((((component)::text = 'landed'::text) = (inbound_shipment_line_id IS NOT NULL))),
     CONSTRAINT cost_source_revisions_component_check CHECK (((component)::text = ANY ((ARRAY['product'::character varying, 'packaging'::character varying, 'landed'::character varying])::text[]))),
     CONSTRAINT cost_source_revisions_contract_check CHECK ((jsonb_typeof(contract) = 'object'::text)),
     CONSTRAINT cost_source_revisions_fingerprint_check CHECK (((fingerprint)::text ~ '^[0-9a-f]{64}$'::text)),
     CONSTRAINT cost_source_revisions_recorded_by_check CHECK ((btrim(recorded_by) <> ''::text)),
-    CONSTRAINT cost_source_revisions_revision_check CHECK ((revision > 0))
+    CONSTRAINT cost_source_revisions_revision_check CHECK ((revision > 0)),
+    CONSTRAINT cost_source_revisions_scope_component_check CHECK (((inbound_shipment_line_id IS NULL) OR ((component)::text = 'landed'::text)))
 );
 
 
@@ -34853,6 +34859,36 @@ ALTER TABLE procurement.po_approval_tiers ALTER COLUMN id ADD GENERATED ALWAYS A
 
 
 --
+-- Name: po_deposits; Type: TABLE; Schema: procurement; Owner: -
+--
+
+CREATE TABLE procurement.po_deposits (
+    id integer NOT NULL,
+    purchase_order_id integer NOT NULL,
+    ap_payment_id integer NOT NULL,
+    deposit_percent integer,
+    notes text,
+    created_by text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT po_deposits_deposit_percent_check CHECK (((deposit_percent IS NULL) OR ((deposit_percent >= 1) AND (deposit_percent <= 100))))
+);
+
+
+--
+-- Name: po_deposits_id_seq; Type: SEQUENCE; Schema: procurement; Owner: -
+--
+
+ALTER TABLE procurement.po_deposits ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME procurement.po_deposits_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: po_email_outbox; Type: TABLE; Schema: procurement; Owner: -
 --
 
@@ -35018,6 +35054,47 @@ CREATE SEQUENCE procurement.po_exceptions_id_seq
 --
 
 ALTER SEQUENCE procurement.po_exceptions_id_seq OWNED BY procurement.po_exceptions.id;
+
+
+--
+-- Name: po_landed_costs; Type: TABLE; Schema: procurement; Owner: -
+--
+
+CREATE TABLE procurement.po_landed_costs (
+    id integer NOT NULL,
+    purchase_order_id integer NOT NULL,
+    cost_type character varying(30) NOT NULL,
+    description text,
+    amount_cents bigint NOT NULL,
+    currency character varying(3) DEFAULT 'USD'::character varying NOT NULL,
+    allocation_method character varying(30) DEFAULT 'by_value'::character varying NOT NULL,
+    vendor_id integer,
+    vendor_invoice_id integer,
+    invoice_number character varying(100),
+    cost_date timestamp with time zone,
+    notes text,
+    created_by text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT po_landed_costs_allocation_method_check CHECK (((allocation_method)::text = ANY ((ARRAY['by_value'::character varying, 'by_quantity'::character varying, 'by_line_count'::character varying])::text[]))),
+    CONSTRAINT po_landed_costs_amount_cents_check CHECK ((amount_cents >= 0)),
+    CONSTRAINT po_landed_costs_cost_type_check CHECK (((cost_type)::text = ANY ((ARRAY['freight'::character varying, 'duty'::character varying, 'tariff'::character varying, 'tax'::character varying, 'insurance'::character varying, 'brokerage'::character varying, 'platform_fee'::character varying, 'port_handling'::character varying, 'drayage'::character varying, 'warehousing'::character varying, 'inspection'::character varying, 'other'::character varying])::text[]))),
+    CONSTRAINT po_landed_costs_currency_check CHECK (((currency)::text = 'USD'::text))
+);
+
+
+--
+-- Name: po_landed_costs_id_seq; Type: SEQUENCE; Schema: procurement; Owner: -
+--
+
+ALTER TABLE procurement.po_landed_costs ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME procurement.po_landed_costs_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
 
 
 --
@@ -52719,6 +52796,22 @@ ALTER TABLE ONLY procurement.po_approval_tiers
 
 
 --
+-- Name: po_deposits po_deposits_ap_payment_id_key; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_deposits
+    ADD CONSTRAINT po_deposits_ap_payment_id_key UNIQUE (ap_payment_id);
+
+
+--
+-- Name: po_deposits po_deposits_pkey; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_deposits
+    ADD CONSTRAINT po_deposits_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: po_email_outbox po_email_outbox_pkey; Type: CONSTRAINT; Schema: procurement; Owner: -
 --
 
@@ -52740,6 +52833,14 @@ ALTER TABLE ONLY procurement.po_events
 
 ALTER TABLE ONLY procurement.po_exceptions
     ADD CONSTRAINT po_exceptions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: po_landed_costs po_landed_costs_pkey; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_landed_costs
+    ADD CONSTRAINT po_landed_costs_pkey PRIMARY KEY (id);
 
 
 --
@@ -61579,6 +61680,13 @@ CREATE UNIQUE INDEX landed_cost_snapshots_shipment_line_uidx ON procurement.land
 
 
 --
+-- Name: po_deposits_po_idx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE INDEX po_deposits_po_idx ON procurement.po_deposits USING btree (purchase_order_id);
+
+
+--
 -- Name: po_email_outbox_due_idx; Type: INDEX; Schema: procurement; Owner: -
 --
 
@@ -61646,6 +61754,20 @@ CREATE INDEX po_exceptions_po_open_idx ON procurement.po_exceptions USING btree 
 --
 
 CREATE INDEX po_exceptions_status_severity_idx ON procurement.po_exceptions USING btree (status, severity);
+
+
+--
+-- Name: po_landed_costs_po_idx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE INDEX po_landed_costs_po_idx ON procurement.po_landed_costs USING btree (purchase_order_id);
+
+
+--
+-- Name: po_landed_costs_vendor_idx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE INDEX po_landed_costs_vendor_idx ON procurement.po_landed_costs USING btree (vendor_id);
 
 
 --
@@ -79888,6 +80010,22 @@ ALTER TABLE ONLY procurement.landed_cost_snapshots
 
 
 --
+-- Name: po_deposits po_deposits_ap_payment_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_deposits
+    ADD CONSTRAINT po_deposits_ap_payment_id_fkey FOREIGN KEY (ap_payment_id) REFERENCES procurement.ap_payments(id) ON DELETE CASCADE;
+
+
+--
+-- Name: po_deposits po_deposits_purchase_order_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_deposits
+    ADD CONSTRAINT po_deposits_purchase_order_id_fkey FOREIGN KEY (purchase_order_id) REFERENCES procurement.purchase_orders(id) ON DELETE CASCADE;
+
+
+--
 -- Name: po_email_outbox po_email_outbox_created_by_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
 --
 
@@ -79925,6 +80063,30 @@ ALTER TABLE ONLY procurement.po_events
 
 ALTER TABLE ONLY procurement.po_exceptions
     ADD CONSTRAINT po_exceptions_po_id_fkey FOREIGN KEY (po_id) REFERENCES procurement.purchase_orders(id) ON DELETE CASCADE;
+
+
+--
+-- Name: po_landed_costs po_landed_costs_purchase_order_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_landed_costs
+    ADD CONSTRAINT po_landed_costs_purchase_order_id_fkey FOREIGN KEY (purchase_order_id) REFERENCES procurement.purchase_orders(id) ON DELETE CASCADE;
+
+
+--
+-- Name: po_landed_costs po_landed_costs_vendor_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_landed_costs
+    ADD CONSTRAINT po_landed_costs_vendor_id_fkey FOREIGN KEY (vendor_id) REFERENCES procurement.vendors(id) ON DELETE SET NULL;
+
+
+--
+-- Name: po_landed_costs po_landed_costs_vendor_invoice_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_landed_costs
+    ADD CONSTRAINT po_landed_costs_vendor_invoice_id_fkey FOREIGN KEY (vendor_invoice_id) REFERENCES procurement.vendor_invoices(id) ON DELETE SET NULL;
 
 
 --
