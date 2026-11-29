@@ -1,6 +1,8 @@
 import { readIntegerCents, centsToMills, dollarsToMills, millsToCents } from "@shared/utils/money";
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useEffect } from "react";
+import { Link, useSearch } from "wouter";
 import { HistoricalCostAdjustments } from "@/features/purchasing/HistoricalCostAdjustments";
+import { UnitEconomicsSection } from "@/features/inventory/UnitEconomicsSection";
 import { useInventoryQuantityCapabilities } from "@/hooks/use-inventory-quantity-capabilities";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -49,6 +51,8 @@ import {
   Layers,
   ArrowUpDown,
   RefreshCw,
+  Percent,
+  ArrowRight,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
@@ -109,8 +113,33 @@ function parseManualCostInput(raw: string, fieldLabel: string): { cents: number;
 // ─── Main Component ─────────────────────────────────────────────────
 
 export default function CostDashboard() {
-  const [activeTab, setActiveTab] = useState("valuation");
+  const searchStr = useSearch();
+  const [activeTab, setActiveTab] = useState(() => {
+    const requested = new URLSearchParams(searchStr).get("tab");
+    return requested || "valuation";
+  });
+  const [focusedProductId, setFocusedProductId] = useState<number | null>(() => {
+    const raw = new URLSearchParams(searchStr).get("productId");
+    const parsed = raw ? Number(raw) : NaN;
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  });
+  const [explorerSeedSearch, setExplorerSeedSearch] = useState<string>("");
   const { toast } = useToast();
+
+  useEffect(() => {
+    const params = new URLSearchParams(searchStr);
+    const tabParam = params.get("tab");
+    if (tabParam) {
+      setActiveTab(tabParam);
+    }
+    const prodParam = params.get("productId");
+    if (prodParam) {
+      const parsed = Number(prodParam);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        setFocusedProductId(parsed);
+      }
+    }
+  }, [searchStr]);
 
   return (
     <div className="space-y-6">
@@ -118,15 +147,19 @@ export default function CostDashboard() {
       <div>
         <h1 className="text-2xl font-bold tracking-tight">Inventory Cost Dashboard</h1>
         <p className="text-muted-foreground mt-1">
-          FIFO cost tracking, valuation, and COGS analysis
+          FIFO cost tracking, unit &amp; membership tier margins, valuation, and COGS drill-down
         </p>
       </div>
 
       <Tabs value={activeTab} onValueChange={setActiveTab}>
-        <TabsList className="grid w-full grid-cols-6 lg:w-auto lg:inline-grid">
+        <TabsList className="grid h-auto w-full grid-cols-2 gap-1 sm:grid-cols-4 lg:w-auto lg:inline-grid lg:grid-cols-7">
           <TabsTrigger value="valuation" className="text-xs sm:text-sm">
             <DollarSign className="h-4 w-4 mr-1.5 hidden sm:block" />
             Valuation
+          </TabsTrigger>
+          <TabsTrigger value="unit-margins" className="text-xs sm:text-sm">
+            <Percent className="h-4 w-4 mr-1.5 hidden sm:block" />
+            Unit &amp; Tier Margins
           </TabsTrigger>
           <TabsTrigger value="explorer" className="text-xs sm:text-sm">
             <Layers className="h-4 w-4 mr-1.5 hidden sm:block" />
@@ -151,11 +184,27 @@ export default function CostDashboard() {
         </TabsList>
 
         <TabsContent value="valuation" className="mt-4">
-          <ValuationSection />
+          <ValuationSection
+            onInspectTierMargins={(productId) => {
+              setFocusedProductId(productId ?? null);
+              setActiveTab("unit-margins");
+            }}
+          />
+        </TabsContent>
+
+        <TabsContent value="unit-margins" className="mt-4">
+          <UnitEconomicsSection
+            focusedProductId={focusedProductId}
+            onClearFocus={() => setFocusedProductId(null)}
+            onJumpToExplorer={(skuOrProduct) => {
+              setExplorerSeedSearch(skuOrProduct);
+              setActiveTab("explorer");
+            }}
+          />
         </TabsContent>
 
         <TabsContent value="explorer" className="mt-4">
-          <CostExplorer />
+          <CostExplorer initialSearch={explorerSeedSearch} />
         </TabsContent>
 
         <TabsContent value="order-cogs" className="mt-4">
@@ -333,7 +382,11 @@ function CostReportError({ title, error, retrying, onRetry }: {
   );
 }
 
-function ValuationSection() {
+function ValuationSection({
+  onInspectTierMargins,
+}: {
+  onInspectTierMargins?: (productId?: number) => void;
+}) {
   const { data, isLoading, isError, error, isFetching, refetch } = useQuery({
     queryKey: ["/api/cogs/valuation"],
     queryFn: ({ signal }) => readCostReport("/api/cogs/valuation", parseInventoryValuationReport, signal),
@@ -424,9 +477,22 @@ function ValuationSection() {
 
       {/* Product Breakdown Table */}
       <Card>
-        <CardHeader>
-          <CardTitle className="text-lg">Product Valuation</CardTitle>
-          <CardDescription>Value by product, sorted by total value</CardDescription>
+        <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <CardTitle className="text-lg">Product Valuation</CardTitle>
+            <CardDescription>Value by product, sorted by total value</CardDescription>
+          </div>
+          {onInspectTierMargins && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => onInspectTierMargins()}
+            >
+              Compare Unit &amp; Tier Margins
+              <ArrowRight className="ml-1.5 h-4 w-4" />
+            </Button>
+          )}
         </CardHeader>
         <CardContent>
           <div className="overflow-x-auto -mx-6 px-6">
@@ -475,7 +541,20 @@ function ValuationSection() {
                       {formatDashboardCents(p.totalValueCents)}
                     </TableCell>
                     <TableCell className="text-right text-sm">{p.activeLots}</TableCell>
-                    <TableCell></TableCell>
+                    <TableCell className="text-right">
+                      {onInspectTierMargins && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 px-2 text-xs"
+                          onClick={() => onInspectTierMargins(p.productId)}
+                        >
+                          Tier Margins
+                          <ArrowRight className="ml-1 h-3 w-3" />
+                        </Button>
+                      )}
+                    </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
@@ -491,13 +570,20 @@ function ValuationSection() {
 // SECTION 2: COST EXPLORER
 // ═══════════════════════════════════════════════════════════════════════
 
-function CostExplorer() {
-  const [search, setSearch] = useState("");
+function CostExplorer({ initialSearch = "" }: { initialSearch?: string }) {
+  const [search, setSearch] = useState(initialSearch);
   const [onlyPending, setOnlyPending] = useState(false);
   const [expandedLots, setExpandedLots] = useState<Set<number>>(new Set());
   const [page, setPage] = useState(0);
   const [recostLot, setRecostLot] = useState<any>(null);
   const pageSize = 50;
+
+  useEffect(() => {
+    if (initialSearch) {
+      setSearch(initialSearch);
+      setPage(0);
+    }
+  }, [initialSearch]);
 
   const debouncedSearch = useDebounce(search, 300);
 
@@ -754,6 +840,7 @@ function RecostLotDialog({ lot, onClose }: { lot: any; onClose: () => void }) {
       toast({ title: "Lot recosted", description: `${lot.sku} ${lot.lot_number}: cost correction saved.` });
       qc.invalidateQueries({ queryKey: ["/api/cogs/lots"] });
       qc.invalidateQueries({ queryKey: ["/api/cogs/valuation"] });
+      qc.invalidateQueries({ queryKey: ["/api/cogs/unit-margins"] });
       onClose();
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : "Recost failed";
@@ -810,10 +897,24 @@ function RecostLotDialog({ lot, onClose }: { lot: any; onClose: () => void }) {
 function SourceBadge({ lot }: { lot: any }) {
   const source = lot.cost_source || "manual";
   if (source === "po" && lot.po_number) {
-    return <Badge variant="outline" className="text-xs">PO {lot.po_number}</Badge>;
+    const badge = <Badge variant="outline" className="text-xs hover:bg-muted">PO {lot.po_number}</Badge>;
+    return lot.purchase_order_id ? (
+      <Link href={`/purchase-orders/${lot.purchase_order_id}`}>{badge}</Link>
+    ) : (
+      badge
+    );
   }
   if (source === "po_landed" && lot.shipment_number) {
-    return <Badge variant="outline" className="text-xs text-green-600 border-green-300">✓ {lot.shipment_number}</Badge>;
+    const badge = (
+      <Badge variant="outline" className="text-xs text-green-600 border-green-300 hover:bg-green-50 dark:hover:bg-green-950/30">
+        ✓ {lot.shipment_number}
+      </Badge>
+    );
+    return lot.inbound_shipment_id ? (
+      <Link href={`/shipments/${lot.inbound_shipment_id}`}>{badge}</Link>
+    ) : (
+      badge
+    );
   }
   if (source === "manual") {
     return <Badge variant="secondary" className="text-xs">Manual</Badge>;

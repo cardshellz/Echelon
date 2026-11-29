@@ -21,7 +21,12 @@ export async function readCostReport<T>(
     value = await response.json();
   } catch {
     // Do not echo an upstream HTML page or raw server error into the UI.
-    throw new CostReportResponseError(url.includes("valuation") ? "valuation" : "lots", ["response"]);
+    const kind = url.includes("valuation")
+      ? "valuation"
+      : url.includes("unit-margins")
+        ? "unit-margins"
+        : "lots";
+    throw new CostReportResponseError(kind, ["response"]);
   }
   return parse(value);
 }

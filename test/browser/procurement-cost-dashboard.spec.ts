@@ -447,3 +447,108 @@ test("CSV preview distinguishes integer mills from cent totals without a write",
   expect(previews).toBe(1);
   expect(failures).toEqual([]);
 });
+
+test("unit & tier margins tab switches UOM lenses, highlights low-margin tiers, and links to source POs and shipments", async ({ page }) => {
+  const failures = await setup(page);
+  await page.route("**/api/cogs/unit-margins", (route) => route.fulfill({
+    json: {
+      plans: [
+        { planId: "core", name: ".core", defaultDiscountBps: 1000, primaryColor: "#2563eb", includesDropship: false },
+        { planId: "hobby", name: ".hobby", defaultDiscountBps: 1500, primaryColor: "#7c3aed", includesDropship: false },
+        { planId: "club", name: ".club", defaultDiscountBps: 2000, primaryColor: "#059669", includesDropship: true },
+      ],
+      summary: {
+        totalProducts: 1, costedProducts: 1, uncostedProducts: 0,
+        totalOnHandValueCents: 19000, totalOnHandBasePieces: 50000,
+        landedPendingLots: 1, landedPendingValueCents: 19000,
+      },
+      products: [
+        {
+          productId: 1,
+          baseSku: "COST-A",
+          productName: "Synthetic A",
+          category: "Supplies",
+          costBasisSource: "active_fifo_lots",
+          hasLandedPending: true,
+          onHandBasePieces: 50000,
+          onHandValueCents: 19000,
+          activeLotCount: 1,
+          basePieceQuoteMills: 29,
+          basePieceLandedAddMills: 9,
+          basePieceTotalMills: 38,
+          sold30dBasePieces: 20000,
+          sold30dNetRevenueCents: 51000,
+          sold30dCogsCents: 7600,
+          variants: [
+            {
+              variantId: 101, sku: "COST-A-P100", name: "100ct Pack", uomType: "pack", uomBucket: "pack",
+              hierarchyLevel: 1, unitsPerVariant: 100, onHandVariantUnits: 0,
+              quoteCostMills: 2900, landedAddCostMills: 900, totalLandedCostMills: 3800,
+              retail: { priceCents: 299, profitMills: 26100, marginBps: 8729, perPiecePriceMills: 299, discountBps: 0, source: "catalog" },
+              tierPrices: {
+                core: { priceCents: 269, profitMills: 23100, marginBps: 8587, perPiecePriceMills: 269, discountBps: 1000, source: "plan_percent" },
+                hobby: { priceCents: 254, profitMills: 21600, marginBps: 8504, perPiecePriceMills: 254, discountBps: 1500, source: "plan_percent" },
+                club: { priceCents: 239, profitMills: 20100, marginBps: 8410, perPiecePriceMills: 239, discountBps: 2000, source: "plan_percent" },
+              },
+              blended30d: {
+                unitsSold: 200, netRevenueCents: 51000, avgRealizedUnitPriceCents: 255,
+                recordedCogsCents: 7600, realizedProfitCents: 43400, realizedMarginBps: 8510,
+              },
+            },
+            {
+              variantId: 102, sku: "COST-A-C10000", name: "Master Case", uomType: "case", uomBucket: "case",
+              hierarchyLevel: 2, unitsPerVariant: 10000, onHandVariantUnits: 5,
+              quoteCostMills: 290000, landedAddCostMills: 90000, totalLandedCostMills: 380000,
+              retail: { priceCents: 5999, profitMills: 219900, marginBps: 3666, perPiecePriceMills: 60, discountBps: 0, source: "shopify" },
+              tierPrices: {
+                core: { priceCents: 5399, profitMills: 159900, marginBps: 2962, perPiecePriceMills: 54, discountBps: 1000, source: "plan_percent" },
+                hobby: { priceCents: 5099, profitMills: 129900, marginBps: 2548, perPiecePriceMills: 51, discountBps: 1500, source: "plan_percent" },
+                club: { priceCents: 4200, profitMills: 40000, marginBps: 952, perPiecePriceMills: 42, discountBps: 3000, source: "variant_fixed_price" },
+              },
+              blended30d: null,
+            },
+          ],
+          lots: [
+            {
+              lotId: 501, lotNumber: "LOT-SYNTH-501", variantId: 102, variantSku: "COST-A-C10000",
+              unitsPerVariant: 10000, qtyOnHand: 5, qtyReceived: 10, receivedAt: "2026-11-15T12:00:00.000Z",
+              quotePerPieceMills: 29, landedAddPerPieceMills: 9, totalPerPieceMills: 38, totalPerLotUnitMills: 380000,
+              costProvisional: true, costSource: "po_landed",
+              purchaseOrderId: 17, poNumber: "TEST-PO-17",
+              inboundShipmentId: 42, shipmentNumber: "TEST-SHIP-42",
+            },
+          ],
+        },
+      ],
+    },
+  }));
+
+  // Jump from Valuation row "Tier Margins" button straight into expanded Unit & Tier Margins
+  const valuationRow = page.getByRole("row").filter({ hasText: "Synthetic A" });
+  await valuationRow.getByRole("button", { name: /Tier Margins/ }).click();
+
+  await expect(page.getByText("Unit Landed COGS vs. Customer Membership Tier Pricing")).toBeVisible();
+  // Default UOM Lens = Selling Pack ($0.38 COGS vs $2.99 Retail / $2.69 .core / $2.54 .hobby / $2.39 .club)
+  await expect(page.getByText("$2.99").first()).toBeVisible();
+  await expect(page.getByText("$2.39").first()).toBeVisible();
+
+  // Switch UOM Lens to Master Case ($38.00 COGS vs $42.00 .club FIXED override at 9.5%)
+  await page.getByRole("button", { name: "Master Case", exact: true }).click();
+  await expect(page.getByText("$42.00").first()).toBeVisible();
+  await expect(page.getByText("9.5%").first()).toBeVisible();
+
+  // Switch UOM Lens to Base Piece ($0.0038 COGS)
+  await page.getByRole("button", { name: "Base Piece ($0.0001)", exact: true }).click();
+  await expect(page.getByText("$0.0038").first()).toBeVisible();
+
+  // Inspect FIFO Cost Layers & Source PO / Shipment links inside expanded drawer
+  await page.getByRole("button", { name: /FIFO Cost Layers & POs/ }).click();
+  await expect(page.getByText("LOT-SYNTH-501", { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: /TEST-PO-17/ })).toHaveAttribute("href", "/purchase-orders/17");
+  await expect(page.getByRole("link", { name: /TEST-SHIP-42/ })).toHaveAttribute("href", "/shipments/42");
+
+  // Inspect 30d Realized Sales Detail secondary sub-tab
+  await page.getByRole("button", { name: "30d Realized Sales Detail", exact: true }).click();
+  await expect(page.getByText("$510.00").first()).toBeVisible();
+  expect(failures).toEqual([]);
+});
