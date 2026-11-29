@@ -1,4 +1,5 @@
 import { readIntegerCents, readIntegerMills } from "@shared/money-read";
+import { invoiceCostComponentEvidenceSchema, type InvoiceCostComponentEvidence } from "@shared/procurement/invoice-cost-evidence";
 import { insertAuditEventDrizzle } from "../../../infrastructure/transactional-audit";
 import { hasInvoiceCreditHistory, SupplierCreditEvidenceError, assertInvoiceHasNoCreditHistory, assertInvoiceSettlementEvidence, readInvoiceCreditAmount, readVerifiedInvoiceSettlementProjections } from "../infrastructure/supplier-credit-settlement.repository";
 import { paymentApplicationInputSchema, paymentCalendarDateSchema, type PaymentApplicationInput } from "@shared/procurement/ap-payment-contract";
@@ -2885,6 +2886,47 @@ export async function addInvoiceLine(invoiceId: number, data: {
   return result.line;
 }
 
+/**
+ * When a PO-linked product invoice line has unambiguous pure-product cost
+ * evidence ($0 packaging and $0 adjustments, e.g. from PO import or prior
+ * operator review), updating its unit price or line total preserves 100%
+ * product attribution (`productMills = nextLineTotalCents * 100`) so approving
+ * the invoice immediately revalues FIFO lots and order COGS without requiring
+ * a separate manual cost-split dialog. Ambiguous lines (non-zero packaging or
+ * adjustments, unlinked lines, or missing evidence) fall back to `null` for
+ * explicit operator review.
+ */
+export function recomputeUnambiguousInvoiceLineCostEvidence(
+  existing: { purchaseOrderLineId?: number | null; costComponentEvidence?: unknown },
+  nextLineTotalCents: number,
+): InvoiceCostComponentEvidence | null {
+  if (existing.purchaseOrderLineId == null || existing.costComponentEvidence == null) {
+    return null;
+  }
+  if (!Number.isSafeInteger(nextLineTotalCents) || nextLineTotalCents < 0) {
+    return null;
+  }
+  const parsed = invoiceCostComponentEvidenceSchema.safeParse(existing.costComponentEvidence);
+  if (!parsed.success) {
+    return null;
+  }
+  if (parsed.data.packagingMills !== 0 || parsed.data.adjustmentMills !== 0) {
+    return null;
+  }
+  const productMillsBig = BigInt(nextLineTotalCents) * BigInt(100);
+  if (productMillsBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+    return null;
+  }
+  return {
+    contractVersion: 1,
+    packagingTreatment: parsed.data.packagingTreatment,
+    source: "operator_review",
+    productMills: readIntegerMills(productMillsBig, "invoice.productMills", true),
+    packagingMills: 0,
+    adjustmentMills: 0,
+  };
+}
+
 export async function updateInvoiceLine(lineId: number, data: {
   qtyInvoiced?: number;
   unitCostCents?: number;
@@ -2991,12 +3033,14 @@ export async function updateInvoiceLine(lineId: number, data: {
         throw new ApLedgerError("This invoice line contains an extended amount that its unit price does not explain. Supply the reviewed line total with an economic edit.", 422,
           { code: "AP_INVOICE_EXTENDED_TOTAL_REQUIRED", existingLineTotalCents: existing.lineTotalCents });
       }
+      const nextLineTotalCents =
+        data.lineTotalCents ?? computeLineTotalCentsFromMills(normalizedCost.unitCostMills, qtyInvoiced);
       Object.assign(updates, {
         qtyInvoiced,
         unitCostCents: normalizedCost.unitCostCents,
         unitCostMills: normalizedCost.unitCostMills,
-        lineTotalCents: data.lineTotalCents ?? computeLineTotalCentsFromMills(normalizedCost.unitCostMills, qtyInvoiced),
-        costComponentEvidence: null,
+        lineTotalCents: nextLineTotalCents,
+        costComponentEvidence: recomputeUnambiguousInvoiceLineCostEvidence(existing, nextLineTotalCents),
         matchStatus: "pending",
       });
     }

@@ -22,6 +22,10 @@ import {
   PoSeamlessFreightDutyDialog,
   usePoDirectLandedCosts,
 } from "@/features/purchasing/PoSeamlessFreightDutyDialog";
+import {
+  PoDepositDialog,
+  usePoDeposits,
+} from "@/features/purchasing/PoDepositDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -74,6 +78,7 @@ export interface PoLinearLifecycleStagesProps {
   // Permissions & capability gates
   canEditHeader: boolean;
   canCreatePurchasing: boolean;
+  canApprovePurchasing?: boolean;
   hasPurchasingEdit: boolean;
   isSoloMode: boolean;
   useNewPoEditor: boolean;
@@ -138,6 +143,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
     setActiveTab,
     canEditHeader,
     canCreatePurchasing,
+    canApprovePurchasing = false,
     hasPurchasingEdit,
     isSoloMode,
     useNewPoEditor,
@@ -170,6 +176,75 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
   const [linesExpanded, setLinesExpanded] = useState(() => lines.length <= 8);
   const [fastForwardingShipmentId, setFastForwardingShipmentId] = useState<number | null>(null);
   const [showSeamlessFreightDialog, setShowSeamlessFreightDialog] = useState(false);
+  const [showDepositDialog, setShowDepositDialog] = useState(false);
+
+  const poDepositsQuery = usePoDeposits(poId, (po.currency ?? "USD") === "USD");
+  const poDeposits = poDepositsQuery.data?.deposits ?? [];
+  const unappliedDepositCents = poDepositsQuery.data?.unappliedDepositCents ?? 0;
+  const firstAvailableDeposit = poDeposits.find(
+    (dep) =>
+      dep.balanceState === "available" &&
+      dep.unappliedAmountCents != null &&
+      dep.unappliedAmountCents > 0,
+  );
+
+  const applyDepositMutation = useMutation({
+    mutationFn: async (params: {
+      apPaymentId: number;
+      expectedVersion: string;
+      vendorInvoiceId: number;
+      appliedAmountCents: number;
+      invoiceNumber: string;
+    }) => {
+      const idempotencyKey =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `po-dep-apply-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      return financialCommandFetchJson<any>(
+        `/api/purchase-orders/${poId}/deposits/${params.apPaymentId}/apply`,
+        {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": idempotencyKey,
+          },
+          body: JSON.stringify({
+            expectedVersion: params.expectedVersion,
+            allocations: [
+              {
+                vendorInvoiceId: params.vendorInvoiceId,
+                appliedAmountCents: params.appliedAmountCents,
+              },
+            ],
+            reason: `Apply PO deposit to vendor bill ${params.invoiceNumber}`,
+          }),
+        },
+      );
+    },
+    onSuccess: async (_res, vars) => {
+      await queryClient.invalidateQueries({
+        predicate: (q) => {
+          const key = q.queryKey[0];
+          return (
+            typeof key === "string" &&
+            (key.startsWith(`/api/purchase-orders/${poId}`) ||
+              key === "/api/purchase-orders" ||
+              key.startsWith("/api/vendor-invoices") ||
+              key.startsWith("/api/ap-payments") ||
+              key === "/api/ap/summary")
+          );
+        },
+      });
+      toast({
+        title: "Deposit applied to bill",
+        description: `Applied ${formatIntegerCents(vars.appliedAmountCents, "USD")} to ${vars.invoiceNumber}.`,
+      });
+    },
+    onError: (err: Error) => {
+      toast({ title: "Could not apply deposit", description: err.message, variant: "destructive" });
+    },
+  });
 
   const totalOrderedPieces = lines.reduce(
     (sum: number, l: any) => sum + (Number(shippingByLine.get(l.id)?.line.orderedPieces ?? l.orderQty) || 0),
@@ -466,6 +541,18 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                 </Badge>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {canApprovePurchasing &&
+                  po.status !== "cancelled" &&
+                  (po.currency ?? "USD") === "USD" && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setShowDepositDialog(true)}
+                    >
+                      <DollarSign className="h-3.5 w-3.5 mr-1" />
+                      Record Deposit / Wire
+                    </Button>
+                  )}
                 {canCreatePurchasing &&
                   ["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status) && (
                     <Button size="sm" variant="outline" onClick={() => void onOpenCreateInvoiceDialog()}>
@@ -496,6 +583,11 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                       ? formatIntegerCents(financialEvidence.data.settledAmountCents, financialEvidence.data.currency)
                       : "Unknown"}
                   </div>
+                  {unappliedDepositCents > 0 && (
+                    <div className="text-[11px] font-mono text-blue-700 dark:text-blue-400 mt-0.5">
+                      +{formatIntegerCents(unappliedDepositCents, "USD")} unapplied deposit
+                    </div>
+                  )}
                 </div>
                 <div>
                   <div className="text-muted-foreground">Remaining</div>
@@ -508,42 +600,122 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
               </div>
             )}
 
-            {activeInvoices.length === 0 ? (
-              <p className="text-xs text-muted-foreground">
-                No vendor bills recorded yet. Record a deposit or supplier invoice whenever ready—before or after receiving.
-              </p>
-            ) : (
+            {poDeposits.length > 0 && (
               <div className="space-y-1.5">
-                {activeInvoices.slice(0, 4).map((inv: any) => (
+                <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                  PO Deposits &amp; Split Wires ({poDeposits.length})
+                </div>
+                {poDeposits.map((dep) => (
                   <div
-                    key={inv.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs"
+                    key={dep.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2 text-xs"
                   >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <FileText className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                      <span className="font-mono font-medium truncate">{inv.invoiceNumber}</span>
-                      <Badge variant="outline" className="text-[11px] capitalize">
-                        {(inv.status || "").replace(/_/g, " ")}
-                      </Badge>
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <span className="font-mono">
-                        {formatCents(inv.invoicedAmountCents)}
-                        {Number(inv.balanceCents) > 0 && (
-                          <span className="text-muted-foreground ml-1">
-                            (due {formatCents(inv.balanceCents)})
-                          </span>
-                        )}
-                      </span>
-                      <Link
-                        href={procurementNavigation.childHref(`/ap-invoices/${inv.id}`)}
-                        className="font-medium text-primary hover:underline"
+                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                      <DollarSign className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+                      <span className="font-mono font-medium">{dep.paymentNumber}</span>
+                      {dep.depositPercent != null && (
+                        <Badge variant="outline" className="text-[11px]">
+                          {dep.depositPercent}%
+                        </Badge>
+                      )}
+                      <Badge
+                        variant="outline"
+                        className={`text-[11px] capitalize ${
+                          dep.balanceState === "fully_applied"
+                            ? "border-emerald-300 text-emerald-700 dark:text-emerald-400"
+                            : dep.balanceState === "available"
+                              ? "border-blue-300 text-blue-700 dark:text-blue-400"
+                              : ""
+                        }`}
                       >
-                        {Number(inv.balanceCents) > 0 ? "Open / Pay Bill →" : "Open Bill →"}
-                      </Link>
+                        {dep.balanceState === "available" && dep.unappliedAmountCents != null
+                          ? `Available ${formatIntegerCents(dep.unappliedAmountCents, "USD")}`
+                          : dep.balanceState.replace(/_/g, " ")}
+                      </Badge>
+                      {dep.referenceNumber && (
+                        <span className="text-muted-foreground font-mono truncate">
+                          Ref: {dep.referenceNumber}
+                        </span>
+                      )}
+                    </div>
+                    <div className="font-mono font-semibold">
+                      {formatIntegerCents(dep.totalAmountCents, "USD")}
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {activeInvoices.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                {poDeposits.length > 0
+                  ? "No vendor bills recorded yet. Your recorded PO deposit is ready to apply in 1 click when the supplier bill arrives."
+                  : "No vendor bills recorded yet. Record a deposit or supplier invoice whenever ready—before or after receiving."}
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {activeInvoices.slice(0, 4).map((inv: any) => {
+                  const invBalance = Number(inv.balanceCents || 0);
+                  const canApplyDeposit =
+                    canApprovePurchasing &&
+                    firstAvailableDeposit != null &&
+                    firstAvailableDeposit.unappliedAmountCents != null &&
+                    firstAvailableDeposit.unappliedAmountCents > 0 &&
+                    ["approved", "partially_paid"].includes(inv.status) &&
+                    invBalance > 0;
+                  const applyCents = canApplyDeposit
+                    ? Math.min(firstAvailableDeposit.unappliedAmountCents!, invBalance)
+                    : 0;
+                  return (
+                    <div
+                      key={inv.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <FileText className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                        <span className="font-mono font-medium truncate">{inv.invoiceNumber}</span>
+                        <Badge variant="outline" className="text-[11px] capitalize">
+                          {(inv.status || "").replace(/_/g, " ")}
+                        </Badge>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span className="font-mono">
+                          {formatCents(inv.invoicedAmountCents)}
+                          {invBalance > 0 && (
+                            <span className="text-muted-foreground ml-1">
+                              (due {formatCents(invBalance)})
+                            </span>
+                          )}
+                        </span>
+                        {canApplyDeposit && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            className="h-7 px-2 text-xs"
+                            disabled={applyDepositMutation.isPending}
+                            onClick={() =>
+                              applyDepositMutation.mutate({
+                                apPaymentId: firstAvailableDeposit!.apPaymentId,
+                                expectedVersion: firstAvailableDeposit!.balanceVersion,
+                                vendorInvoiceId: Number(inv.id),
+                                appliedAmountCents: applyCents,
+                                invoiceNumber: String(inv.invoiceNumber || `Bill #${inv.id}`),
+                              })
+                            }
+                          >
+                            Apply Deposit ({formatIntegerCents(applyCents, "USD")})
+                          </Button>
+                        )}
+                        <Link
+                          href={procurementNavigation.childHref(`/ap-invoices/${inv.id}`)}
+                          className="font-medium text-primary hover:underline"
+                        >
+                          {invBalance > 0 ? "Open / Pay Bill →" : "Open Bill →"}
+                        </Link>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </CardContent>
@@ -867,6 +1039,18 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
         poId={poId}
         poNumber={po.poNumber || `PO #${poId}`}
         activeShipments={activeShipments}
+      />
+      <PoDepositDialog
+        open={showDepositDialog}
+        onOpenChange={setShowDepositDialog}
+        poId={poId}
+        poNumber={po.poNumber || `PO #${poId}`}
+        poTotalCents={Math.max(0, Number(po.totalCents || 0))}
+        alreadyCommittedCashCents={
+          (financialEvidence.isSuccess && financialEvidence.data.state === "complete"
+            ? Number(financialEvidence.data.paidAmountCents ?? 0)
+            : 0) + unappliedDepositCents
+        }
       />
     </div>
   );

@@ -100,14 +100,14 @@ export default function Settings() {
   // ── Approval Tiers ──────────────────────────────────────────────────
   const [showTierDialog, setShowTierDialog] = useState(false);
   const [editingTier, setEditingTier] = useState<any>(null);
-  const [tierForm, setTierForm] = useState({ tierName: "", thresholdDollars: "", approverRole: "lead", sortOrder: "0", active: true });
+  const [tierForm, setTierForm] = useState({ tierName: "", thresholdDollars: "", approverRole: "admin", sortOrder: "0", active: true });
 
   const { data: tiersData } = useQuery<{ tiers: any[] }>({ queryKey: ["/api/purchasing/approval-tiers"] });
   const tiers = tiersData?.tiers ?? [];
 
   function openAddTier() {
     setEditingTier(null);
-    setTierForm({ tierName: "", thresholdDollars: "", approverRole: "lead", sortOrder: "0", active: true });
+    setTierForm({ tierName: "", thresholdDollars: "", approverRole: "admin", sortOrder: "0", active: true });
     setShowTierDialog(true);
   }
 
@@ -651,11 +651,12 @@ export default function Settings() {
               </div>
             </div>
             <div className="space-y-2">
-              <Label>Required Approver Role *</Label>
+              <Label>Required Approver Role (Exact Role) *</Label>
               <select className="w-full border rounded-md h-10 px-3 text-sm bg-background" value={tierForm.approverRole} onChange={(e) => setTierForm(f => ({ ...f, approverRole: e.target.value }))}>
-                <option value="lead">Lead</option>
                 <option value="admin">Admin</option>
+                <option value="lead">Lead</option>
               </select>
+              <p className="text-xs text-muted-foreground">Approvers must hold this exact role (choose Admin when Owners/Admins approve POs).</p>
             </div>
             <div className="flex items-center gap-3">
               <Switch checked={tierForm.active} onCheckedChange={(v) => setTierForm(f => ({ ...f, active: v }))} />

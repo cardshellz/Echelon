@@ -1,5 +1,7 @@
 import React from "react";
 import type { InvoiceCostReviewForm } from "@/lib/invoice-cost-review-form";
+import { exactMoneyAsInput } from "@/lib/exact-money-input";
+import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -7,14 +9,26 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 
 /** Optional existing supplier evidence, entered in the same edit and approved
  * with the document and its measured cost effects. Blank amounts stay unknown. */
-export function InvoiceCorrectionSupplierAmounts({ id, currency, enabled, form, onEnable, onField }: {
+export function InvoiceCorrectionSupplierAmounts({ id, currency, enabled, form, lineTotalCents, onEnable, onField, onFillFullProductFromLineTotal }: {
   id: number; currency: string; enabled: boolean; form: InvoiceCostReviewForm;
+  lineTotalCents?: number | null;
   onEnable: (enabled: boolean) => void; onField: (name: keyof InvoiceCostReviewForm, value: string) => void;
+  onFillFullProductFromLineTotal?: () => void;
 }) {
   const prefix = `invoice-correction-cost-${id}`;
+  const formattedLineTotal = lineTotalCents != null && lineTotalCents >= 0
+    ? (currency === "USD" ? `$${exactMoneyAsInput(lineTotalCents, 2)}` : `${exactMoneyAsInput(lineTotalCents, 2)} ${currency}`)
+    : null;
   return <div className="space-y-3 rounded border p-3 text-sm">
-    <div className="flex items-start gap-2"><Checkbox id={`${prefix}-enabled`} checked={enabled} onCheckedChange={value => onEnable(value === true)} />
-      <Label htmlFor={`${prefix}-enabled`}>Include product and packaging amounts in this correction</Label></div>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex items-start gap-2"><Checkbox id={`${prefix}-enabled`} checked={enabled} onCheckedChange={value => onEnable(value === true)} />
+        <Label htmlFor={`${prefix}-enabled`}>Include product and packaging amounts in this correction</Label></div>
+      {onFillFullProductFromLineTotal && formattedLineTotal && (
+        <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={onFillFullProductFromLineTotal}>
+          Use 100% product ({formattedLineTotal})
+        </Button>
+      )}
+    </div>
     {enabled ? <div className="grid gap-3 sm:grid-cols-2">
       <div className="sm:col-span-2"><Label htmlFor={`${prefix}-packaging`}>Is packaging included in the product amount?</Label>
         <Select value={form.packagingTreatment} onValueChange={value => { onField("packagingTreatment", value); if (value === "combined") onField("packaging", "0"); }}>

@@ -1147,6 +1147,7 @@ export default function PurchaseOrderDetail() {
                     setActiveTab={setActiveTab}
                     canEditHeader={canEditHeader}
                     canCreatePurchasing={canCreatePurchasing}
+                    canApprovePurchasing={hasPermission("purchasing", "approve")}
                     hasPurchasingEdit={hasPermission("purchasing", "edit")}
                     isSoloMode={isSoloMode}
                     useNewPoEditor={procurementSettings?.useNewPoEditor !== false}
