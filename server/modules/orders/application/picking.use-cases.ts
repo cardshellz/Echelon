@@ -223,6 +223,7 @@ type ReplenishmentService = {
     warehouseLocationId: number,
     pickedQty: number,
     orderContext?: { orderId?: number | null; orderItemId?: number | null },
+    readScope?: object,
   ) => Promise<{
     systemQty: number;
     postPickQty: number;
@@ -5799,6 +5800,12 @@ export class PickingUseCases {
   private async _buildReplenPredictions(items: Array<OrderItem & { sourcePlan: PickingSourcePlan }>): Promise<Map<number, any>> {
     const results = new Map<number, any>();
     const predictions = new Map<string, Awaited<ReturnType<ReplenishmentService["predictReplenAfterPick"]>>>();
+    // Lines with an order are predicted one by one with their own order
+    // context, so they share this read's scope: lines on the same bin and
+    // quantity reuse one bin level and replen evaluation. Without it every line
+    // on the queue re-ran the evaluation. (Lines without an order already
+    // de-duplicate through their key.)
+    const readScope = {};
     for (const item of items) {
       if (item.status !== "pending" || item.requiresShipping !== 1 || item.sourcePlan.status !== "ready") continue;
       const { productVariantId, warehouseLocationId } = item.sourcePlan;
@@ -5812,7 +5819,7 @@ export class PickingUseCases {
               ? await this.replenishment.predictReplenAfterPick(productVariantId, warehouseLocationId, remainingQuantity, {
                   orderId: item.orderId,
                   orderItemId: item.id,
-                })
+                }, readScope)
               : await this.replenishment.predictReplenAfterPick(productVariantId, warehouseLocationId, remainingQuantity),
           );
         }
