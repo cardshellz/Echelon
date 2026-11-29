@@ -708,6 +708,40 @@ export interface ClearedPickExceptionTotals {
   failed: number;
 }
 
+/**
+ * Lookups shared by every line planned in ONE pick-queue read (or one
+ * replen-bin hint request).
+ *
+ * Planning a line resolves its variant, that variant's stock levels and the
+ * warehouse's locations. On a busy queue the same SKUs repeat across hundreds
+ * of lines, and the whole location table was reloaded for every line, so the
+ * read's cost grew with lines rather than with distinct SKUs.
+ *
+ * Create one per read and drop it afterwards; never keep it across reads.
+ * Pick and claim commands do not use it and always read fresh.
+ */
+type PickPlanReadCache = {
+  locations: Map<"all", Promise<WarehouseLocation[]>>;
+  variants: Map<string, Promise<ProductVariant | undefined>>;
+  levels: Map<number, Promise<InventoryLevel[]>>;
+};
+
+function createPickPlanReadCache(): PickPlanReadCache {
+  return { locations: new Map(), variants: new Map(), levels: new Map() };
+}
+
+function shareWithinRead<K, T>(entries: Map<K, Promise<T>>, key: K, load: () => Promise<T>): Promise<T> {
+  const shared = entries.get(key);
+  if (shared) return shared;
+  // A failed load is not kept, so the next line in the read tries again.
+  const pending = load().catch((error) => {
+    entries.delete(key);
+    throw error;
+  });
+  entries.set(key, pending);
+  return pending;
+}
+
 export class PickingUseCases {
   constructor(
     private readonly db: DrizzleDb,
@@ -1776,14 +1810,19 @@ export class PickingUseCases {
   private async resolvePickTarget(
     item: OrderItem,
     pickedQty: number,
-    options: { warehouseLocationId?: number; warehouseId?: number | null },
+    options: { warehouseLocationId?: number; warehouseId?: number | null; readCache?: PickPlanReadCache },
   ): Promise<{ target: null; nonInventory: true } | { target: CanonicalPickTarget; nonInventory: false; variant: ProductVariant; locations: WarehouseLocation[]; levels: InventoryLevel[] }> {
     if (item.inventoryTracking === false && item.catalogProductId != null) return { target: null, nonInventory: true };
     // A line with no catalog identity has no stock to move: confirm it, never block on it.
     if (isUnmappedOrderLine(item)) return { target: null, nonInventory: true };
-    const productVariant = item.catalogProductId != null && item.productId != null
-      ? await this.storage.getProductVariantById(item.productId)
-      : await this.storage.getProductVariantBySku(item.sku);
+    const readCache = options.readCache;
+    const catalogVariantId = item.catalogProductId != null && item.productId != null ? item.productId : null;
+    const loadVariant = () => catalogVariantId != null
+      ? this.storage.getProductVariantById(catalogVariantId)
+      : this.storage.getProductVariantBySku(item.sku);
+    const productVariant = await (readCache
+      ? shareWithinRead(readCache.variants, catalogVariantId != null ? `id:${catalogVariantId}` : `sku:${item.sku}`, loadVariant)
+      : loadVariant());
     this.assertTrackedSnapshotMatchesVariant(item, productVariant);
     if (!productVariant?.id) {
       if (item.requiresShipping === 1) {
@@ -1801,8 +1840,10 @@ export class PickingUseCases {
       return { target: null, nonInventory: true };
     }
 
-    const levels = await this.storage.getInventoryLevelsByProductVariantId(productVariant.id);
-    const allLocations = await this.storage.getAllWarehouseLocations();
+    const loadLevels = () => this.storage.getInventoryLevelsByProductVariantId(productVariant.id);
+    const levels = await (readCache ? shareWithinRead(readCache.levels, productVariant.id, loadLevels) : loadLevels());
+    const loadLocations = () => this.storage.getAllWarehouseLocations();
+    const allLocations = await (readCache ? shareWithinRead(readCache.locations, "all", loadLocations) : loadLocations());
     let location;
     try {
       location = selectPickingSource({ assignedCode: item.location, warehouseId: options.warehouseId ?? null,
@@ -5572,13 +5613,15 @@ export class PickingUseCases {
 
   async getDedicatedReplenBins(itemIds: readonly number[]) {
     const replenBins: Record<string, { locationCode: string }> = {};
+    // The gun asks for these right after claiming; share the per-line lookups.
+    const planCache = createPickPlanReadCache();
     for (const id of z.array(z.number().int().positive()).max(100).parse(itemIds)) {
       const item = await this.storage.getOrderItemById(id);
       if (!item || item.requiresShipping !== 1) continue;
       const order = await this.storage.getOrderById(item.orderId);
       if (!order) continue;
       try {
-        const { target } = await this.resolvePickTarget(item, Math.max(1, item.quantity - item.pickedQuantity), { warehouseId: order.warehouseId });
+        const { target } = await this.resolvePickTarget(item, Math.max(1, item.quantity - item.pickedQuantity), { warehouseId: order.warehouseId, readCache: planCache });
         if (!target) continue;
         const bin = await this.replenishment.resolveDedicatedReplenBin?.(target.productVariantId, target.locationId);
         if (bin && bin.locationId !== target.locationId) replenBins[String(id)] = { locationCode: bin.locationCode };
@@ -5604,7 +5647,9 @@ export class PickingUseCases {
   }
 
   private async loadPickQueue(warehouseId?: number): Promise<PickQueueOrder[]> {
+    const startedAt = Date.now();
     const allOrders = await this.storage.getPickQueueOrders();
+    const ordersLoadedAt = Date.now();
     const delegated = this.assemblyWorkload ? await this.assemblyWorkload.handedOffOrderIds(
       allOrders.filter((order: Order) => order.onHold !== 1 && order.orderEditOperationId == null && order.warehouseStatus === "in_progress"),
     ) : new Set<number>();
@@ -5632,13 +5677,20 @@ export class PickingUseCases {
     }
 
     const scanDisplay = await this.loadScanDisplay(filteredOrders.flatMap((order: any) => order.items));
+    const planStartedAt = Date.now();
+    // One cache for the whole read: every line of every order shares the
+    // location table, product variants and stock levels instead of reloading
+    // them per line.
+    const planCache = createPickPlanReadCache();
     const plannedOrders = await Promise.all(filteredOrders.map(async order => ({ ...order,
-      items: (await this.planPickingItems(order.items, order.warehouseId ?? null))
+      items: (await this.planPickingItems(order.items, order.warehouseId ?? null, planCache))
         .map(item => withScanDisplay(item, scanDisplay)) })));
+    const plannedAt = Date.now();
     const replenPredictionMap = await this._buildReplenPredictions(plannedOrders.flatMap(order => order.items));
+    const predictedAt = Date.now();
 
     // Assemble response with metadata
-    return plannedOrders.map((order: any) => {
+    const queue = plannedOrders.map((order: any) => {
       let c2pMs: number | null = null;
       if (order.completedAt && order.shopifyCreatedAt) {
         c2pMs = new Date(order.completedAt).getTime() - new Date(order.shopifyCreatedAt).getTime();
@@ -5691,6 +5743,37 @@ export class PickingUseCases {
         channelProvider: channelInfo?.provider || order.source || null,
       });
     });
+
+    // One line per read, so the queue's size and where its time goes show up
+    // in the logs instead of having to be inferred from router latency.
+    const ordersByStatus: Record<string, number> = {};
+    let lines = 0;
+    let pendingLines = 0;
+    for (const order of plannedOrders as any[]) {
+      const status = String(order.warehouseStatus ?? "unknown");
+      ordersByStatus[status] = (ordersByStatus[status] ?? 0) + 1;
+      lines += order.items.length;
+      pendingLines += order.items.filter((item: any) => item.status === "pending").length;
+    }
+    const finishedAt = Date.now();
+    platformLogger.info("orders.pick_queue_read", {
+      outcome: "loaded",
+      warehouseId: warehouseId ?? null,
+      orders: plannedOrders.length,
+      ordersByStatus,
+      lines,
+      pendingLines,
+      distinctVariants: planCache.variants.size,
+      ms: {
+        loadOrders: ordersLoadedAt - startedAt,
+        metadata: planStartedAt - ordersLoadedAt,
+        plan: plannedAt - planStartedAt,
+        replenPredictions: predictedAt - plannedAt,
+        assemble: finishedAt - predictedAt,
+        total: finishedAt - startedAt,
+      },
+    });
+    return queue;
   }
 
   /**
@@ -5754,11 +5837,12 @@ export class PickingUseCases {
   private async planPickingItems<T extends OrderItem>(
     items: readonly T[],
     warehouseId: number | null,
+    readCache?: PickPlanReadCache,
   ): Promise<Array<T & { sourcePlan: PickingSourcePlan }>> {
     const planned: Array<T & { sourcePlan: PickingSourcePlan }> = [];
     for (const item of items) {
       try {
-        const result = await this.resolvePickTarget(item, Math.max(1, item.quantity - item.pickedQuantity), { warehouseId });
+        const result = await this.resolvePickTarget(item, Math.max(1, item.quantity - item.pickedQuantity), { warehouseId, readCache });
         const target = result.target;
         planned.push({ ...item, ...(target ? { location: target.locationCode } : {}), sourcePlan: target
           ? { status: "ready", productVariantId: target.productVariantId, warehouseLocationId: target.locationId,
