@@ -115,6 +115,48 @@ export type ReplenPickPrediction = {
   existingTaskBlocksShipment: boolean;
 };
 
+/**
+ * Cache for the order-independent half of predictReplenAfterPick, shared by
+ * every prediction in ONE pick-queue read.
+ *
+ * The queue predicts each pending line on its own, because some results are
+ * order-aware (this order's claim-owned source, the sources eligible for this
+ * order). But lines that share a bin and quantity need the same bin level and
+ * the same replen evaluation. Without sharing them, one read re-ran the full
+ * evaluation for every line on the queue.
+ *
+ * Callers pass a fresh `{}` per read as the scope and drop it afterwards. The
+ * cache lives in a WeakMap keyed on that object, so it cannot outlive the
+ * read. Order-aware work is never cached here.
+ */
+type ReplenPredictionReadCache = {
+  levels: Map<string, Promise<InventoryLevel | undefined>>;
+  guidance: Map<string, Promise<ReplenGuidance>>;
+};
+
+const replenPredictionReadCaches = new WeakMap<object, ReplenPredictionReadCache>();
+
+function replenPredictionReadCache(scope: object): ReplenPredictionReadCache {
+  let cache = replenPredictionReadCaches.get(scope);
+  if (!cache) {
+    cache = { levels: new Map(), guidance: new Map() };
+    replenPredictionReadCaches.set(scope, cache);
+  }
+  return cache;
+}
+
+function shareWithinRead<T>(entries: Map<string, Promise<T>>, key: string, load: () => Promise<T>): Promise<T> {
+  const shared = entries.get(key);
+  if (shared) return shared;
+  // A failed load is not kept, so the next line in the read tries again.
+  const pending = load().catch((error) => {
+    entries.delete(key);
+    throw error;
+  });
+  entries.set(key, pending);
+  return pending;
+}
+
 export type ReplenOrderContext = {
   operationKey?: string;
   orderId?: number | null;
@@ -3593,22 +3635,43 @@ export class ReplenishmentUseCases {
     warehouseLocationId: number,
     pickedQty: number,
     orderContext?: { orderId?: number | null; orderItemId?: number | null },
+    readScope?: object,
   ): Promise<ReplenPickPrediction | null> {
-    const [level] = await this.db
-      .select()
-      .from(inventoryLevels)
-      .where(and(
-        eq(inventoryLevels.productVariantId, productVariantId),
-        eq(inventoryLevels.warehouseLocationId, warehouseLocationId),
-      ))
-      .limit(1);
+    // Within one pick-queue read, lines that share a bin and quantity reuse the
+    // bin level and the replen evaluation (see ReplenPredictionReadCache).
+    // Without a scope every call reads fresh.
+    const readCache = readScope ? replenPredictionReadCache(readScope) : null;
+    const loadLevel = (variantId: number, locationId: number): Promise<InventoryLevel | undefined> => {
+      const load = async () => {
+        const [row] = await this.db
+          .select()
+          .from(inventoryLevels)
+          .where(and(
+            eq(inventoryLevels.productVariantId, variantId),
+            eq(inventoryLevels.warehouseLocationId, locationId),
+          ))
+          .limit(1);
+        return row as InventoryLevel | undefined;
+      };
+      return readCache ? shareWithinRead(readCache.levels, `${variantId}:${locationId}`, load) : load();
+    };
+
+    const level = await loadLevel(productVariantId, warehouseLocationId);
 
     const systemQty = level?.variantQty ?? 0;
     const postPickQty = Math.max(0, systemQty - Math.max(0, pickedQty));
-    const guidance = await this.checkReplenNeeded(productVariantId, warehouseLocationId, {
+    const forceWhenAtOrBelowZero = systemQty < Math.max(1, pickedQty);
+    const evaluate = () => this.checkReplenNeeded(productVariantId, warehouseLocationId, {
       currentQtyOverride: postPickQty,
-      ...(systemQty < Math.max(1, pickedQty) ? { forceWhenAtOrBelowZero: true } : {}),
+      ...(forceWhenAtOrBelowZero ? { forceWhenAtOrBelowZero: true } : {}),
     });
+    const guidance = readCache
+      ? await shareWithinRead(
+          readCache.guidance,
+          JSON.stringify([productVariantId, warehouseLocationId, postPickQty, forceWhenAtOrBelowZero]),
+          evaluate,
+        )
+      : await evaluate();
 
     // Include cases already reserved by THIS order's own active Canonical Claim so
     // the last case in Reserve never displays a false "No source stock" banner.
@@ -3682,14 +3745,7 @@ export class ReplenishmentUseCases {
     let sourceQty = 0;
     let availableSources: ReplenSourceCandidateOption[] | undefined;
     if (guidance.sourceLocationId) {
-      const [sourceLevel] = await this.db
-        .select()
-        .from(inventoryLevels)
-        .where(and(
-          eq(inventoryLevels.productVariantId, guidance.sourceVariantId ?? productVariantId),
-          eq(inventoryLevels.warehouseLocationId, guidance.sourceLocationId),
-        ))
-        .limit(1);
+      const sourceLevel = await loadLevel(guidance.sourceVariantId ?? productVariantId, guidance.sourceLocationId);
       sourceQty = Math.max(0, Number(sourceLevel?.variantQty ?? 0) - Number(sourceLevel?.reservedQty ?? 0));
       if (guidance.needed && !guidance.stockout) {
         availableSources = await this.listEligibleReplenSources(
