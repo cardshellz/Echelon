@@ -2876,6 +2876,21 @@ export function registerInventoryRoutes(app: Express) {
     }
   });
 
+  app.get("/api/cogs/unit-margins", requirePermission("inventory", "view"), async (_req, res) => {
+    try {
+      const { getUnitEconomicsReport } = await import("../../application/unit-economics.service");
+      const report = await getUnitEconomicsReport();
+      res.json(report);
+    } catch (error: any) {
+      logger.error("inventory.unit_margins.failed", {
+        event: "inventory.unit_margins.failed",
+        errorType: error instanceof Error ? error.name : typeof error,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      res.status(500).json({ error: "Failed to load unit COGS and membership tier margins" });
+    }
+  });
+
   // Product cost explorer — all lots with cost details
   app.get("/api/cogs/lots", requirePermission("inventory", "view"), async (req, res) => {
     try {
