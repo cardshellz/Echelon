@@ -11,6 +11,7 @@ import {
   PendingPickingCommandConflictError,
 } from "@/lib/picking-command";
 import { derivePickerLineProgress } from "@/lib/picking-progress";
+import { createPickScanQueue, type PickScanQueue } from "@/lib/pick-scan-queue";
 import {
   playSound as playSoundLib,
   triggerHaptic as triggerHapticLib,
@@ -193,6 +194,12 @@ function PickingWorkspace() {
   const orderCompletedPendingRef = useRef(false);
   const focusedScanTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const scanPickInFlightRef = useRef<Set<number>>(new Set());
+  // Counts repeat list-view scans of a line while its previous save is still
+  // in flight, and saves them in one follow-up (see pick-scan-queue).
+  const pickScanQueueRef = useRef<PickScanQueue | null>(null);
+  if (!pickScanQueueRef.current) pickScanQueueRef.current = createPickScanQueue(scanPickInFlightRef.current);
+  const pickScanQueue = pickScanQueueRef.current;
+  const resendPickRef = useRef<(variables: { itemId: number; status: ItemStatus; pickedQuantity: number; pickMethod: "scan" }) => void>(() => {});
 
   const [view, setView] = useState<PickingViewState>(() => {
     const value = new URLSearchParams(window.location.search).get("view");
@@ -416,26 +423,38 @@ function PickingWorkspace() {
     },
     onSuccess: (data: PickResponse) => {
       const { item: updatedItem, inventory } = data;
-      queryClient.setQueryData<OrderWithItems[]>(["picking-queue"], (oldData) => {
-        if (!oldData) return oldData;
-        return oldData.map(order => ({
-          ...order,
-          items: order.items.map(item =>
-            item.id === updatedItem.id ? { ...item, ...updatedItem } : item
-          )
-        }));
-      });
-      applyServerItemToLocalQueues(updatedItem);
-      queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
+      const notRecorded = Boolean(inventory?.resolution?.reviewRequired && !inventory.resolution.autoResolved);
+      // When this save did not go through cleanly the server's count wins:
+      // drop any scans counted on top of it.
+      if (data.followupPending || notRecorded) pickScanQueue.failed(updatedItem.id);
+      // A newer count for this line is about to be saved; don't step the
+      // screen back to this response's older count.
+      if (!pickScanQueue.hasQueued(updatedItem.id)) {
+        queryClient.setQueryData<OrderWithItems[]>(["picking-queue"], (oldData) => {
+          if (!oldData) return oldData;
+          return oldData.map(order => ({
+            ...order,
+            items: order.items.map(item =>
+              item.id === updatedItem.id ? { ...item, ...updatedItem } : item
+            )
+          }));
+        });
+        applyServerItemToLocalQueues(updatedItem);
+      }
+      // No full-queue refetch after an ordinary scan: the server's copy of the
+      // line is applied above and the queue still refreshes every 15s. Each
+      // refetch re-downloads and redraws the whole queue on the gun.
 
       if (data.followupPending) {
         orderCompletedPendingRef.current = false;
+        queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
         toast({ title: "Pick recorded; follow-up pending", description: data.message, duration: 8000 });
         return;
       }
 
       if (inventory?.resolution?.reviewRequired && !inventory.resolution.autoResolved) {
         orderCompletedPendingRef.current = false;
+        queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
         toast({ title: "Pick not saved", description: inventory.resolution.message, variant: "destructive" });
         return;
       }
@@ -469,9 +488,13 @@ function PickingWorkspace() {
         }
       }
 
-      // If the last item's pick deferred order completion, resolve it now
-      if (orderCompletedPendingRef.current && !binCountPendingRef.current) {
+      // If the last item's pick deferred order completion, resolve it now,
+      // unless a counted scan is still waiting to be saved: that save
+      // finishes the order instead.
+      if (orderCompletedPendingRef.current && !binCountPendingRef.current && !pickScanQueue.hasAnyQueued()) {
         orderCompletedPendingRef.current = false;
+        // Going back to the queue: refresh it now that this order is done.
+        queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
         setTimeout(() => {
           if (pickingMode === "batch") {
             setActiveBatchId(null);
@@ -487,6 +510,7 @@ function PickingWorkspace() {
     },
     onError: (error: Error, variables) => {
       // Critical: Reset all state so scanner can work again
+      pickScanQueue.failed(variables.itemId);
       binCountPendingRef.current = false;
       orderCompletedPendingRef.current = false;
       setBinCountOpen(false);
@@ -573,10 +597,24 @@ function PickingWorkspace() {
       // Refetch to ensure UI is in sync with backend
       queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
     },
-    onSettled: (_data, _error, variables) => {
-      scanPickInFlightRef.current.delete(variables.itemId);
+    onSettled: (_data, error, variables) => {
+      if (error) {
+        scanPickInFlightRef.current.delete(variables.itemId);
+        return;
+      }
+      // Scans counted while this save was in flight go out as one follow-up.
+      const followUp = pickScanQueue.saved(variables.itemId);
+      if (followUp) {
+        resendPickRef.current({
+          itemId: variables.itemId,
+          status: followUp.complete ? "completed" : "in_progress",
+          pickedQuantity: followUp.pickedQuantity,
+          pickMethod: "scan",
+        });
+      }
     },
   });
+  resendPickRef.current = (variables) => updateItemMutation.mutate(variables);
 
   const unpickItemMutation = useMutation({
     mutationFn: ({ itemId, qty, reason }: { itemId: number; qty: number; reason?: string }) =>
@@ -1034,23 +1072,24 @@ function PickingWorkspace() {
   };
 
   // Handle picking ONE unit of an item (for scanning - increments by 1)
-  const handleListItemPickOne = (idx: number) => {
-    if (!activeWork) return;
+  const handleListItemPickOne = (idx: number): boolean => {
+    if (!activeWork) return false;
     
     const item = activeWork.items[idx];
-    if (!item) return;
+    if (!item) return false;
     if (item.status === "completed" || item.status === "short" || item.picked >= item.qty) {
       rejectScan(500);
-      return;
+      return false;
     }
-    if (scanPickInFlightRef.current.has(item.id)) {
-      rejectScan(500);
-      return;
+    // Repeat scans of a line are counted even while its previous save is in
+    // flight; they go out together in one follow-up save (pick-scan-queue).
+    const decision = pickScanQueue.scan({ id: item.id, picked: item.picked, qty: item.qty }, Date.now());
+    if (decision.kind === "rejected") {
+      if (decision.reason === "line_complete") rejectScan(500);
+      return false;
     }
-    scanPickInFlightRef.current.add(item.id);
-    
-    const newPicked = item.picked + 1;
-    const isItemComplete = newPicked >= item.qty;
+    const newPicked = decision.save.pickedQuantity;
+    const isItemComplete = decision.save.complete;
     
     console.log("[PICK] Picking 1 unit of:", item.sku, `(${newPicked}/${item.qty})`);
     
@@ -1058,12 +1097,14 @@ function PickingWorkspace() {
     setLastScannedItemId(item.id);
     setTimeout(() => setLastScannedItemId(null), 2000);
     
-    updateItemMutation.mutate({
-      itemId: item.id,
-      status: isItemComplete ? "completed" as ItemStatus : "in_progress" as ItemStatus, 
-      pickedQuantity: newPicked,
-      pickMethod: "scan",
-    });
+    if (decision.kind === "save") {
+      updateItemMutation.mutate({
+        itemId: item.id,
+        status: isItemComplete ? "completed" as ItemStatus : "in_progress" as ItemStatus,
+        pickedQuantity: newPicked,
+        pickMethod: "scan",
+      });
+    }
     
     const checkAndHandleCompletion = (items: typeof activeWork.items) => {
       const allDone = items.every(it => it.status === "completed" || it.status === "short");
@@ -1113,6 +1154,7 @@ function PickingWorkspace() {
         });
       });
     }
+    return true;
   };
 
   // Handle picking an item directly from list view by index (picks full qty - for button clicks)

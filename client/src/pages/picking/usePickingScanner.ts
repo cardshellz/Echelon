@@ -274,7 +274,7 @@ export function usePickingScanHandlers({
   clearFocusedScanTimeout: () => void;
   rejectScan: (resetDelayMs?: number) => void;
   confirmPick: (qty: number) => void;
-  handleListItemPickOne: (idx: number) => void;
+  handleListItemPickOne: (idx: number) => boolean;
   playSound: (type: SoundType) => void;
   triggerHaptic: (type: "light" | "medium" | "heavy") => void;
   maintainFocus: () => void;
@@ -440,18 +440,17 @@ export function usePickingScanHandlers({
 
       if (matchingIndex !== -1) {
         const item = activeWork.items[matchingIndex];
-        const newPicked = item.picked + 1;
-        if (scanPickInFlightRef.current.has(item.id)) {
-          addDebug(`DUPLICATE IGNORED: ${item.sku} is already updating`);
-          rejectScan(500);
+        // Counted even while the line's previous save is in flight; only a
+        // finished line or a double read is refused (see pick-scan-queue).
+        if (!handleListItemPickOne(matchingIndex)) {
+          addDebug(`NOT COUNTED: ${item.sku} (line finished or double read)`);
+          setScanInput("");
           return;
         }
-        addDebug(`MATCH! ${item.sku} (${newPicked}/${item.qty})`);
+        addDebug(`MATCH! ${item.sku}`);
         setScanStatus("success");
         playSound("success");
         triggerHaptic("medium");
-
-        handleListItemPickOne(matchingIndex);
 
         setTimeout(() => {
           setScanStatus("idle");
@@ -489,18 +488,17 @@ export function usePickingScanHandlers({
 
       if (matchingIndex !== -1) {
         const item = activeWork.items[matchingIndex];
-        const newPicked = item.picked + 1;
-        if (scanPickInFlightRef.current.has(item.id)) {
-          addDebug(`GLOBAL DUPLICATE IGNORED: ${item.sku} is already updating`);
-          rejectScan(500);
+        // Counted even while the line's previous save is in flight; only a
+        // finished line or a double read is refused (see pick-scan-queue).
+        if (!handleListItemPickOne(matchingIndex)) {
+          addDebug(`GLOBAL NOT COUNTED: ${item.sku} (line finished or double read)`);
+          setScanInput("");
           return;
         }
-        addDebug(`GLOBAL MATCH! ${item.sku} (${newPicked}/${item.qty})`);
+        addDebug(`GLOBAL MATCH! ${item.sku}`);
         setScanStatus("success");
         playSound("success");
         triggerHaptic("medium");
-
-        handleListItemPickOne(matchingIndex);
 
         setTimeout(() => {
           setScanStatus("idle");
