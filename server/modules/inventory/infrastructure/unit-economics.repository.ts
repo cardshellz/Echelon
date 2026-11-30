@@ -46,6 +46,7 @@ export interface RawActiveLotSnapshot {
 export interface RawMembershipPlanSnapshot {
   planId: string;
   name: string;
+  internalName?: string | null;
   defaultDiscountBps: number;
   primaryColor: string | null;
   includesDropship: boolean;
@@ -273,6 +274,7 @@ export async function readUnitEconomicsSnapshot(dbClient: any): Promise<UnitEcon
         SELECT
           p.id::text AS plan_id,
           COALESCE(NULLIF(to_jsonb(p)->>'storefront_name', ''), NULLIF(p.name, ''), p.id::text) AS display_name,
+          NULLIF(p.name, '') AS internal_name,
           COALESCE(p.priority_modifier, 0) AS priority_modifier,
           COALESCE(p.includes_dropship, false) AS includes_dropship,
           to_jsonb(p)->>'primary_color' AS primary_color,
@@ -324,9 +326,12 @@ export async function readUnitEconomicsSnapshot(dbClient: any): Promise<UnitEcon
         defaultDiscountBps = parsePercentToBps(p.flat_discount_percent) ?? 0;
       }
 
+      const displayName = String(p.display_name || planId);
+      const rawInternal = p.internal_name ? String(p.internal_name).trim() : null;
       return {
         planId,
-        name: String(p.display_name || planId),
+        name: displayName,
+        internalName: rawInternal && rawInternal !== displayName ? rawInternal : null,
         defaultDiscountBps,
         primaryColor: p.primary_color ? String(p.primary_color) : null,
         includesDropship: Boolean(p.includes_dropship),

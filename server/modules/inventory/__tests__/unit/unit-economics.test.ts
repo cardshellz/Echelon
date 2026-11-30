@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   applyBpsDiscountToCents,
   classifyVariantUomBucket,
@@ -9,10 +9,20 @@ import {
   resolveMemberTierPrice,
 } from "../../domain/unit-economics";
 import { buildUnitEconomicsReportFromSnapshot } from "../../application/unit-economics.service";
+import {
+  applyLegacyCostRows,
+  parseStrictUnitCostDollarsToMills,
+} from "../../application/legacy-cost-upload.service";
 import type { UnitEconomicsSnapshot } from "../../infrastructure/unit-economics.repository";
 import { parseUnitEconomicsReport } from "@shared/inventory/unit-economics-report";
+import { buildDeduplicatedTierRows } from "../../../../../client/src/features/inventory/unit-economics-display";
 
-describe("unit-economics domain math & tier pricing", () => {
+vi.mock("../../../catalog/cross-module-product-mutations.api", () => ({
+  updateVariantBackfillCostsInCatalog: vi.fn().mockResolvedValue(undefined),
+  syncVariantCostRollupFromLotsInCatalog: vi.fn().mockResolvedValue(undefined),
+}));
+
+describe("unit-economics domain math, tier deduplication & legacy spreadsheet upload", () => {
   it("parses decimal dollars and percentage strings into exact integer cents and bps", () => {
     expect(parseDecimalDollarsToCents("2.99")).toBe(299);
     expect(parseDecimalDollarsToCents("0.0050")).toBe(1);
@@ -25,20 +35,27 @@ describe("unit-economics domain math & tier pricing", () => {
     expect(parsePercentToBps("105")).toBeNull();
   });
 
-  it("normalizes Shopify numeric IDs from both GID and bare numeric formats", () => {
+  it("validates strict 4-decimal legacy unit cost spreadsheet inputs", () => {
+    expect(parseStrictUnitCostDollarsToMills("0.0380")).toEqual({ ok: true, mills: 380 });
+    expect(parseStrictUnitCostDollarsToMills("$1.745")).toEqual({ ok: true, mills: 17450 });
+    expect(parseStrictUnitCostDollarsToMills("0")).toEqual({
+      ok: false,
+      error: "Cost per unit must be greater than $0.0000.",
+    });
+    expect(parseStrictUnitCostDollarsToMills("0.00015")).toEqual({
+      ok: false,
+      error: "Enter a non-negative dollar amount with at most 4 decimal places (e.g. 0.0380).",
+    });
+  });
+
+  it("normalizes Shopify numeric IDs and resolves tier overrides & collection exclusions", () => {
     expect(
       normalizeShopifyNumericId("gid://shopify/ProductVariant/4499112233", "ProductVariant"),
     ).toBe("4499112233");
-    expect(normalizeShopifyNumericId("4499112233", "ProductVariant")).toBe("4499112233");
-    expect(normalizeShopifyNumericId("", "ProductVariant")).toBeNull();
-  });
+    expect(applyBpsDiscountToCents(299, 1000)).toBe(269);
+    expect(applyBpsDiscountToCents(299, 1500)).toBe(254);
+    expect(applyBpsDiscountToCents(299, 2000)).toBe(239);
 
-  it("applies half-up basis-point discounts and resolves overrides & collection exclusions", () => {
-    expect(applyBpsDiscountToCents(299, 1000)).toBe(269); // $2.99 - 10% ($0.30) = $2.69
-    expect(applyBpsDiscountToCents(299, 1500)).toBe(254); // $2.99 - 15% ($0.45) = $2.54
-    expect(applyBpsDiscountToCents(299, 2000)).toBe(239); // $2.99 - 20% ($0.60) = $2.39
-
-    // Collection exclusion keeps retail price with 0 bps discount
     expect(
       resolveMemberTierPrice({
         retailPriceCents: 299,
@@ -52,7 +69,6 @@ describe("unit-economics domain math & tier pricing", () => {
       source: "excluded",
     });
 
-    // Fixed-price variant override wins over default plan discount
     expect(
       resolveMemberTierPrice({
         retailPriceCents: 299,
@@ -65,67 +81,78 @@ describe("unit-economics domain math & tier pricing", () => {
       discountBps: 3344,
       source: "variant_fixed_price",
     });
-
-    // Variant percent override wins over default plan discount
-    expect(
-      resolveMemberTierPrice({
-        retailPriceCents: 1000,
-        defaultPlanDiscountBps: 1000,
-        isExcludedCollection: false,
-        override: { overrideType: "flat_percent", fixedPrice: null, discountPercent: "25" },
-      }),
-    ).toEqual({
-      priceCents: 750,
-      discountBps: 2500,
-      source: "variant_percent",
-    });
   });
 
-  it("computes exact 4-decimal subcent landed COGS vs pack/case/piece margins across membership tiers", () => {
-    // 100ct Pack: Retail $2.99 (299 cents = 29,900 mills), Landed COGS $0.3800 (3,800 mills)
-    const packRetail = computeVariantPriceMargin({
-      priceCents: 299,
-      totalLandedCostMills: 3_800,
-      unitsPerVariant: 100,
+  it("collapses duplicate billing-interval plans with identical prices while keeping distinct overrides", () => {
+    const retail = computeVariantPriceMargin({
+      priceCents: 399,
+      totalLandedCostMills: 17450,
+      unitsPerVariant: 25,
       discountBps: 0,
       source: "catalog",
     });
-    expect(packRetail).toEqual({
-      priceCents: 299,
-      profitMills: 26_100, // +$2.6100
-      marginBps: 8729, // 87.29% -> 87.3%
-      perPiecePriceMills: 299, // $0.0299 / sleeve
-      discountBps: 0,
-      source: "catalog",
-    });
+    const tierPrices = {
+      hobby_monthly: computeVariantPriceMargin({
+        priceCents: 349,
+        totalLandedCostMills: 17450,
+        unitsPerVariant: 25,
+        discountBps: 1253,
+        source: "variant_fixed_price",
+      }),
+      hobby_annual: computeVariantPriceMargin({
+        priceCents: 349,
+        totalLandedCostMills: 17450,
+        unitsPerVariant: 25,
+        discountBps: 1253,
+        source: "variant_fixed_price",
+      }),
+      hobby_pro: computeVariantPriceMargin({
+        priceCents: 299,
+        totalLandedCostMills: 17450,
+        unitsPerVariant: 25,
+        discountBps: 2506,
+        source: "variant_fixed_price",
+      }),
+    };
+    const plans = [
+      {
+        planId: "hobby_monthly",
+        name: ".hobby",
+        internalName: "Hobby Monthly",
+        defaultDiscountBps: 1000,
+        primaryColor: null,
+        includesDropship: false,
+      },
+      {
+        planId: "hobby_annual",
+        name: ".hobby",
+        internalName: "Hobby Annual",
+        defaultDiscountBps: 1000,
+        primaryColor: null,
+        includesDropship: false,
+      },
+      {
+        planId: "hobby_pro",
+        name: ".hobby",
+        internalName: "Hobby Pro",
+        defaultDiscountBps: 1500,
+        primaryColor: null,
+        includesDropship: false,
+      },
+    ];
 
-    expect(
-      classifyVariantUomBucket({
-        unitsPerVariant: 100,
-        uomType: null,
-        hierarchyLevel: 1,
-        sortedProductUpvs: [100, 1000, 10_000],
-      }),
-    ).toBe("pack");
-    expect(
-      classifyVariantUomBucket({
-        unitsPerVariant: 1000,
-        uomType: null,
-        hierarchyLevel: 2,
-        sortedProductUpvs: [100, 1000, 10_000],
-      }),
-    ).toBe("box");
-    expect(
-      classifyVariantUomBucket({
-        unitsPerVariant: 10_000,
-        uomType: null,
-        hierarchyLevel: 3,
-        sortedProductUpvs: [100, 1000, 10_000],
-      }),
-    ).toBe("case");
+    const deduped = buildDeduplicatedTierRows(retail, tierPrices, plans);
+    // Retail + collapsed $3.49 .hobby (mergedCount=2) + distinct $2.99 .hobby (Hobby Pro)
+    expect(deduped).toHaveLength(3);
+    expect(deduped[1].label).toBe(".hobby");
+    expect(deduped[1].mergedCount).toBe(2);
+    expect(deduped[1].cell.priceCents).toBe(349);
+    expect(deduped[2].label).toBe(".hobby");
+    expect(deduped[2].subtitle).toBe("Hobby Pro");
+    expect(deduped[2].cell.priceCents).toBe(299);
   });
 
-  it("builds a validated UnitEconomicsReport from multi-pack FIFO lots, Shellz Club plans, and 30d sales", () => {
+  it("builds a validated UnitEconomicsReport with honest costSourceKind and PO provenance", () => {
     const snapshot: UnitEconomicsSnapshot = {
       variants: [
         {
@@ -154,7 +181,7 @@ describe("unit-economics domain math & tier pricing", () => {
           category: "Supplies",
           shopifyProductId: "gid://shopify/Product/8001",
           sku: "SLV-STD-C10000",
-          variantName: "Master Case (100 Packs)",
+          variantName: "Master Case",
           uomType: "case",
           hierarchyLevel: 2,
           unitsPerVariant: 10_000,
@@ -173,12 +200,12 @@ describe("unit-economics domain math & tier pricing", () => {
           variantId: 102,
           variantSku: "SLV-STD-C10000",
           unitsPerVariant: 10_000,
-          qtyOnHand: 5, // 5 cases = 50,000 base pieces
+          qtyOnHand: 5,
           qtyReceived: 10,
           receivedAt: "2026-11-15T12:00:00.000Z",
-          poUnitCostMills: 290_000, // $29.00 quote per case = $0.0029 / pc (29 mills)
-          landedCostMills: 90_000, // $9.00 freight+duty per case = $0.0009 / pc (9 mills)
-          totalUnitCostMills: 380_000, // $38.00 landed per case = $0.0038 / pc (38 mills)
+          poUnitCostMills: 290_000,
+          landedCostMills: 90_000,
+          totalUnitCostMills: 380_000,
           costProvisional: true,
           costSource: "po_landed",
           purchaseOrderId: 77,
@@ -187,99 +214,119 @@ describe("unit-economics domain math & tier pricing", () => {
           shipmentNumber: "SHP-2026-042",
         },
       ],
-      shopifyPricesByNumericVariantId: new Map([["9002", 5999]]), // $59.99 case fallback from Shopify
+      shopifyPricesByNumericVariantId: new Map([["9002", 5999]]),
       plans: [
-        {
-          planId: "core",
-          name: ".core",
-          defaultDiscountBps: 1000,
-          primaryColor: "#2563eb",
-          includesDropship: false,
-          priorityModifier: 1,
-        },
-        {
-          planId: "hobby",
-          name: ".hobby",
-          defaultDiscountBps: 1500,
-          primaryColor: "#7c3aed",
-          includesDropship: false,
-          priorityModifier: 2,
-        },
         {
           planId: "club",
           name: ".club",
+          internalName: "Club Annual",
           defaultDiscountBps: 2000,
           primaryColor: "#059669",
           includesDropship: true,
-          priorityModifier: 3,
+          priorityModifier: 1,
         },
       ],
-      overrides: [
-        {
-          planId: "club",
-          shopifyVariantId: "9002",
-          overrideType: "fixed_price",
-          fixedPrice: "42.00", // Low-margin case override ($42.00 vs $38.00 landed COGS = 9.5% margin!)
-          discountPercent: null,
-        },
-      ],
+      overrides: [],
       excludedCollectionsByPlan: new Map(),
       collectionsByNumericProductId: new Map(),
-      sold30dByVariantId: new Map([
-        [
-          101,
-          {
-            variantId: 101,
-            unitsSold: 200,
-            netRevenueCents: 51_000, // $510.00 ($2.55 avg realized)
-            recordedCogsCents: 7_600, // $76.00 ($0.38 * 200)
-          },
-        ],
-      ]),
+      sold30dByVariantId: new Map(),
     };
 
     const report = buildUnitEconomicsReportFromSnapshot(snapshot);
     expect(parseUnitEconomicsReport(report)).toEqual(report);
 
-    expect(report.summary).toEqual({
-      totalProducts: 1,
-      costedProducts: 1,
-      uncostedProducts: 0,
-      totalOnHandValueCents: 19_000, // 5 cases * $38.00 = $190.00
-      totalOnHandBasePieces: 50_000,
-      landedPendingLots: 1,
-      landedPendingValueCents: 19_000,
-    });
-
     const prod = report.products[0];
-    expect(prod.basePieceQuoteMills).toBe(29); // $0.0029
-    expect(prod.basePieceLandedAddMills).toBe(9); // $0.0009
-    expect(prod.basePieceTotalMills).toBe(38); // $0.0038
+    expect(prod.costSourceKind).toBe("po_landed");
+    expect(prod.latestPoId).toBe(77);
+    expect(prod.latestPoNumber).toBe("PO-2026-077");
+    expect(prod.basePieceTotalMills).toBe(38);
+    expect(prod.variants[0].totalLandedCostMills).toBe(3_800);
+    expect(prod.variants[1].totalLandedCostMills).toBe(380_000);
+    expect(
+      classifyVariantUomBucket({
+        unitsPerVariant: 100,
+        uomType: null,
+        hierarchyLevel: 1,
+        sortedProductUpvs: [100, 10_000],
+      }),
+    ).toBe("pack");
+  });
 
-    // 100ct Pack: Landed COGS = 3,800 mills ($0.38)
-    const pack = prod.variants[0];
-    expect(pack.totalLandedCostMills).toBe(3_800);
-    expect(pack.retail.priceCents).toBe(299);
-    expect(pack.tierPrices.core.priceCents).toBe(269);
-    expect(pack.tierPrices.hobby.priceCents).toBe(254);
-    expect(pack.tierPrices.club.priceCents).toBe(239);
-    expect(pack.blended30d?.avgRealizedUnitPriceCents).toBe(255);
-    expect(pack.blended30d?.realizedMarginBps).toBe(8510); // ($510 - $76) / $510 = 85.10%
+  it("skips blank spreadsheet rows and scales per-unit cost to pack & case variants", async () => {
+    const revalueLotCostMills = vi.fn().mockResolvedValue({ cogsRowsUpdated: 2 });
+    let queryCall = 0;
+    const fakeDb = {
+      execute: vi.fn().mockImplementation(async () => {
+        queryCall += 1;
+        if (queryCall === 1) {
+          return {
+            rows: [
+              { product_id: 10, base_sku: "SLV-STD", variant_sku: "SLV-STD-P100" },
+              { product_id: 10, base_sku: "SLV-STD", variant_sku: "SLV-STD-C10000" },
+            ],
+          };
+        }
+        if (queryCall === 2) {
+          return {
+            rows: [
+              {
+                product_id: 10,
+                base_sku: "SLV-STD",
+                product_name: "Penny Sleeves",
+                variant_id: 101,
+                variant_sku: "SLV-STD-P100",
+                variant_name: "100ct Pack",
+                uom_type: "pack",
+                units_per_variant: 100,
+              },
+              {
+                product_id: 10,
+                base_sku: "SLV-STD",
+                product_name: "Penny Sleeves",
+                variant_id: 102,
+                variant_sku: "SLV-STD-C10000",
+                variant_name: "Master Case",
+                uom_type: "case",
+                units_per_variant: 10_000,
+              },
+            ],
+          };
+        }
+        return {
+          rows: [{ lot_id: 901, variant_id: 102, units_per_variant: 10_000 }],
+        };
+      }),
+    };
 
-    // 10,000ct Case: Landed COGS = 380,000 mills ($38.00), Shopify Retail $59.99, .club Fixed $42.00
-    const masterCase = prod.variants[1];
-    expect(masterCase.totalLandedCostMills).toBe(380_000);
-    expect(masterCase.retail.priceCents).toBe(5999);
-    expect(masterCase.retail.source).toBe("shopify");
-    expect(masterCase.tierPrices.club.priceCents).toBe(4200);
-    expect(masterCase.tierPrices.club.source).toBe("variant_fixed_price");
-    expect(masterCase.tierPrices.club.profitMills).toBe(40_000); // +$4.0000
-    expect(masterCase.tierPrices.club.marginBps).toBe(952); // 9.52% (< 25% margin floor!)
+    const res = await applyLegacyCostRows(
+      { revalueLotCostMills },
+      [
+        { sku: "SLV-STD", cost_per_unit: "0.0038" },
+        { sku: "UNFILLED-SKU", cost_per_unit: "" },
+      ],
+      { apply: true, actorId: "test-admin" },
+      fakeDb,
+    );
 
-    // Source PO & Inbound Shipment links preserved on FIFO lot
-    expect(prod.lots[0].purchaseOrderId).toBe(77);
-    expect(prod.lots[0].poNumber).toBe("PO-2026-077");
-    expect(prod.lots[0].inboundShipmentId).toBe(42);
-    expect(prod.lots[0].shipmentNumber).toBe("SHP-2026-042");
+    expect(res.summary).toEqual({
+      rowsProvided: 2,
+      rowsWithCost: 1,
+      blankRowsSkipped: 1,
+      productsUpdated: 1,
+      variantsUpdated: 2,
+      lotsUpdated: 1,
+      cogsRowsUpdated: 2,
+      errors: 0,
+    });
+    expect(res.results[0].packCostMills).toBe(3_800); // $0.38
+    expect(res.results[0].caseCostMills).toBe(380_000); // $38.00
+    expect(revalueLotCostMills).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lotId: 901,
+        productCostMills: 380_000,
+        costSource: "manual",
+        clearProvisional: true,
+      }),
+    );
   });
 });

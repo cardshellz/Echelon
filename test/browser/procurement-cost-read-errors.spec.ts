@@ -1,33 +1,86 @@
 import { expect, test, type Page } from "@playwright/test";
 import { installFixtures } from "./procurement-fixtures";
 
-const product = {
-  productId: 1, productName: "Cost test product", baseSku: "COST-READ",
-  totalQty: 100, avgCostPerPiece: 4, totalValueCents: 375, activeLots: 1,
-  zeroCostQty: 0, hasLandedPending: false,
+const validReport = {
+  plans: [],
+  summary: {
+    totalProducts: 1,
+    costedProducts: 1,
+    uncostedProducts: 0,
+    totalOnHandValueCents: 375,
+    totalOnHandBasePieces: 100,
+    landedPendingLots: 0,
+    landedPendingValueCents: 0,
+  },
+  products: [
+    {
+      productId: 1,
+      baseSku: "COST-READ",
+      productName: "Cost test product",
+      category: null,
+      costBasisSource: "active_fifo_lots",
+      costSourceKind: "legacy_manual",
+      latestPoId: null,
+      latestPoNumber: null,
+      latestShipmentId: null,
+      latestShipmentNumber: null,
+      hasLandedPending: false,
+      onHandBasePieces: 100,
+      onHandValueCents: 375,
+      activeLotCount: 1,
+      basePieceQuoteMills: 350,
+      basePieceLandedAddMills: 25,
+      basePieceTotalMills: 375,
+      sold30dBasePieces: 0,
+      sold30dNetRevenueCents: 0,
+      sold30dCogsCents: 0,
+      variants: [
+        {
+          variantId: 10,
+          sku: "COST-READ-PACK",
+          name: "Pack of 100",
+          uomType: "pack",
+          uomBucket: "pack",
+          hierarchyLevel: 1,
+          unitsPerVariant: 100,
+          onHandVariantUnits: 1,
+          quoteCostMills: 35000,
+          landedAddCostMills: 2500,
+          totalLandedCostMills: 37500,
+          retail: {
+            priceCents: 999,
+            profitMills: 62400,
+            marginBps: 6246,
+            perPiecePriceMills: 999,
+            discountBps: 0,
+            source: "catalog",
+          },
+          tierPrices: {},
+          blended30d: null,
+        },
+      ],
+      lots: [],
+    },
+  ],
 };
-const valuation = {
-  totalValueCents: 375, totalQty: 100, zeroCostQty: 0, provisionalQty: 0,
-  landedPendingLots: 0, landedPendingValueCents: 0, byProduct: [product],
-};
-const emptyValuation = { ...valuation, totalValueCents: 0, totalQty: 0, byProduct: [] };
-const lot = {
-  id: 1, lot_number: "COST-READ-LOT", product_id: 1, product_name: product.productName,
-  base_sku: product.baseSku, sku: "COST-READ-PACK", qty_on_hand: 100, qty_received: 100, units_per_variant: 100,
-  po_unit_cost_mills: "350", landed_cost_mills: "25", total_unit_cost_mills: "375", unit_cost_mills: "375",
-  po_unit_cost_cents: "4", landed_cost_cents: "0", total_unit_cost_cents: "4", unit_cost_cents: "4",
-  cost_provisional: 0, cost_source: "manual", received_at: "2026-09-01T12:00:00.000Z",
+
+const emptyReport = {
+  plans: [],
+  summary: {
+    totalProducts: 0,
+    costedProducts: 0,
+    uncostedProducts: 0,
+    totalOnHandValueCents: 0,
+    totalOnHandBasePieces: 0,
+    landedPendingLots: 0,
+    landedPendingValueCents: 0,
+  },
+  products: [],
 };
 
 type Reply = { status: number; body: unknown; raw?: boolean };
-const surfaces = [
-  { name: "valuation", tab: "Valuation", title: "Inventory valuation", endpoint: "/api/cogs/valuation", valid: valuation, empty: emptyValuation,
-    malformed: { ...valuation, totalValueCents: null }, emptyMessage: "No active cost lots with remaining inventory were found." },
-  { name: "explorer", tab: "Explorer", title: "Cost explorer", endpoint: "/api/cogs/lots", valid: { lots: [lot], total: 1 }, empty: { lots: [], total: 0 },
-    malformed: { lots: [{ ...lot, qty_on_hand: "100" }], total: 1 }, emptyMessage: "No lots found." },
-] as const;
 
-async function setup(page: Page, surface: typeof surfaces[number], reply: () => Reply) {
+async function setup(page: Page, reply: () => Reply) {
   const failures = await installFixtures(page);
   await page.route("**/api/cogs/**", async (route) => {
     if (route.request().method() !== "GET") {
@@ -35,82 +88,58 @@ async function setup(page: Page, surface: typeof surfaces[number], reply: () => 
       return route.abort();
     }
     const endpoint = new URL(route.request().url()).pathname;
-    if (!["/api/cogs/valuation", "/api/cogs/lots"].includes(endpoint)) {
+    if (endpoint !== "/api/cogs/unit-margins") {
       failures.push(`Unexpected cost read: ${endpoint}`);
       return route.abort();
     }
-    const response: Reply = endpoint === surface.endpoint ? reply() : {
-      status: 200, body: endpoint === "/api/cogs/lots" ? { lots: [lot], total: 1 } : valuation,
-    };
-    return route.fulfill({ status: response.status, contentType: "application/json", body: response.raw ? String(response.body) : JSON.stringify(response.body) });
+    const response = reply();
+    return route.fulfill({
+      status: response.status,
+      contentType: "application/json",
+      body: response.raw ? String(response.body) : JSON.stringify(response.body),
+    });
   });
   await page.goto("/inventory/costs");
-  await page.getByRole("tab", { name: surface.tab, exact: true }).click();
   return failures;
 }
 
-for (const surface of surfaces) {
-  test(`${surface.name}: HTTP failure is visible and retry loads the recorded report`, async ({ page }) => {
-    let reply: Reply = { status: 500, body: { error: "private database details" } };
-    const failures = await setup(page, surface, () => reply);
-    const panel = page.getByRole("tabpanel");
-    await expect(panel.getByRole("alert")).toContainText(`${surface.title} could not be loaded`);
-    await expect(page.getByRole("alert")).toHaveCount(1);
-    await expect(panel.getByRole("alert")).toContainText("HTTP 500");
-    await expect(panel).not.toContainText("private database details");
-    await expect(panel.getByText(surface.emptyMessage, { exact: true })).toHaveCount(0);
-    await expect(panel.getByText("$0.00", { exact: true })).toHaveCount(0);
-    reply = { status: 200, body: surface.valid };
-    await panel.getByRole("button", { name: `Retry ${surface.title.toLowerCase()}`, exact: true }).click();
-    await expect(panel.getByText(product.productName, { exact: true })).toBeVisible();
-    await expect(panel.getByRole("alert")).toHaveCount(0);
-    await expect(page.getByRole("alert")).toHaveCount(0);
-    expect(failures).toEqual([]);
-  });
+test("inventory costs: HTTP failure is visible without leaking server error text and retry recovers", async ({ page }) => {
+  let reply: Reply = { status: 500, body: { error: "private database details" } };
+  const failures = await setup(page, () => reply);
 
-  test(`${surface.name}: malformed success cannot impersonate an empty report`, async ({ page }) => {
-    let reply: Reply = { status: 200, body: surface.malformed };
-    const failures = await setup(page, surface, () => reply);
-    const panel = page.getByRole("tabpanel");
-    await expect(panel.getByRole("alert")).toContainText("response is incomplete or invalid");
-    await expect(page.getByRole("alert")).toHaveCount(1);
-    await expect(panel.getByText(surface.emptyMessage, { exact: true })).toHaveCount(0);
-    reply = { status: 200, body: "not valid JSON", raw: true };
-    await panel.getByRole("button", { name: `Retry ${surface.title.toLowerCase()}`, exact: true }).click();
-    await expect(panel.getByRole("alert")).toContainText("response is incomplete or invalid");
-    await expect(page.getByRole("alert")).toHaveCount(1);
-    reply = { status: 200, body: surface.valid };
-    await panel.getByRole("button", { name: `Retry ${surface.title.toLowerCase()}`, exact: true }).click();
-    await expect(panel.getByText(product.productName, { exact: true })).toBeVisible();
-    expect(failures).toEqual([]);
-  });
+  await expect(page.getByRole("alert")).toContainText("Inventory costs could not be loaded");
+  await expect(page.getByRole("alert")).toContainText("HTTP 500");
+  await expect(page.locator("body")).not.toContainText("private database details");
+  await expect(page.getByText("No products match the current filter.")).toHaveCount(0);
 
-  test(`${surface.name}: explicit successful empty state is distinct from failure`, async ({ page }) => {
-    const failures = await setup(page, surface, () => ({ status: 200, body: surface.empty }));
-    const panel = page.getByRole("tabpanel");
-    await expect(panel.getByText(surface.emptyMessage, { exact: true })).toBeVisible();
-    await expect(panel.getByRole("alert")).toHaveCount(0);
-    if (surface.name === "valuation") {
-      await expect(panel.getByText("$0.00", { exact: true })).toBeVisible();
-      await expect(panel.getByText("Not recorded", { exact: true })).toHaveCount(0);
-    }
-    expect(failures).toEqual([]);
-  });
+  reply = { status: 200, body: validReport };
+  await page.getByRole("button", { name: "Retry inventory costs", exact: true }).click();
+  await expect(page.getByText("Cost test product", { exact: true })).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(failures).toEqual([]);
+});
 
-  test(`${surface.name}: failed remount hides cached report values until retry succeeds`, async ({ page }) => {
-    let reply: Reply = { status: 200, body: surface.valid };
-    const failures = await setup(page, surface, () => reply);
-    const panel = page.getByRole("tabpanel");
-    await expect(panel.getByText(product.productName, { exact: true })).toBeVisible();
-    await page.getByRole("tab", { name: surface.tab === "Valuation" ? "Explorer" : "Valuation", exact: true }).click();
-    reply = { status: 500, body: { error: "offline" } };
-    await page.getByRole("tab", { name: surface.tab, exact: true }).click();
-    await expect(panel.getByRole("alert")).toContainText("HTTP 500");
-    await expect(page.getByRole("alert")).toHaveCount(1);
-    await expect(panel.getByText(product.productName, { exact: true })).toHaveCount(0);
-    reply = { status: 200, body: surface.valid };
-    await panel.getByRole("button", { name: `Retry ${surface.title.toLowerCase()}`, exact: true }).click();
-    await expect(panel.getByText(product.productName, { exact: true })).toBeVisible();
-    expect(failures).toEqual([]);
-  });
-}
+test("inventory costs: malformed success cannot impersonate an empty catalog", async ({ page }) => {
+  let reply: Reply = { status: 200, body: { ...validReport, summary: null } };
+  const failures = await setup(page, () => reply);
+
+  await expect(page.getByRole("alert")).toContainText("response is incomplete or invalid");
+  await expect(page.getByText("No products match the current filter.")).toHaveCount(0);
+
+  reply = { status: 200, body: "not valid JSON", raw: true };
+  await page.getByRole("button", { name: "Retry inventory costs", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("response is incomplete or invalid");
+
+  reply = { status: 200, body: validReport };
+  await page.getByRole("button", { name: "Retry inventory costs", exact: true }).click();
+  await expect(page.getByText("Cost test product", { exact: true })).toBeVisible();
+  expect(failures).toEqual([]);
+});
+
+test("inventory costs: explicit successful empty catalog is distinct from failure", async ({ page }) => {
+  const failures = await setup(page, () => ({ status: 200, body: emptyReport }));
+  await expect(page.getByText("No products match the current filter.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByText("$0.00", { exact: true })).toBeVisible();
+  expect(failures).toEqual([]);
+});
