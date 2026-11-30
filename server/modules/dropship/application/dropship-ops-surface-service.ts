@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { DropshipError } from "../domain/errors";
+import { isDropshipShopifyLaunchEnabled } from "../domain/store-connection";
 import type { DropshipClock, DropshipLogger } from "./dropship-ports";
 import { createDropshipPlatformLogger } from "./dropship-platform-logger";
 import type { DropshipVendorProvisioningService } from "./dropship-vendor-provisioning-service";
@@ -927,6 +928,7 @@ export function buildDropshipSystemReadinessChecks(
     buildEmailNotificationCheck(env),
     buildShipStationCredentialsCheck(env),
     buildShipStationWebhookSecurityCheck(env),
+    buildWhiteLabelPackagingPolicyCheck(env),
     buildSplitShipmentHandoffCheck(env),
     buildDogfoodSmokeFreshnessCheck(env),
     buildStripeFundingCheck(env, stripeRails),
@@ -1121,6 +1123,15 @@ function buildShopifyOAuthCheck(env: NodeJS.ProcessEnv): DropshipSystemReadiness
     ["DROPSHIP_SHOPIFY_API_SECRET", "SHOPIFY_API_SECRET"],
     ["DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI", "SHOPIFY_OAUTH_REDIRECT_URI"],
   ];
+  if (!isDropshipShopifyLaunchEnabled(env)) {
+    return {
+      key: "shopify_oauth",
+      label: "Shopify OAuth",
+      status: "not_applicable",
+      message: "Shopify store connections are gated off for the eBay-first launch (DROPSHIP_SHOPIFY_ENABLED is not true).",
+      requiredEnv: formatEnvGroups(requiredEnv),
+    };
+  }
   const missing = missingEnvGroups(env, requiredEnv);
   if (missing.length > 0) {
     return {
@@ -1153,6 +1164,15 @@ function buildShopifyWebhookSubscriptionCheck(env: NodeJS.ProcessEnv): DropshipS
     "DROPSHIP_SHOPIFY_WEBHOOK_BASE_URL or DROPSHIP_PUBLIC_BASE_URL or DROPSHIP_API_BASE_URL or APP_BASE_URL or PUBLIC_APP_URL",
     "DROPSHIP_SHOPIFY_WEBHOOK_SECRET or SHOPIFY_WEBHOOK_SECRET or DROPSHIP_SHOPIFY_API_SECRET or SHOPIFY_API_SECRET",
   ];
+  if (!isDropshipShopifyLaunchEnabled(env)) {
+    return {
+      key: "shopify_webhook_subscriptions",
+      label: "Shopify webhook subscriptions",
+      status: "not_applicable",
+      message: "Shopify order intake webhooks are gated off while DROPSHIP_SHOPIFY_ENABLED is not true.",
+      requiredEnv,
+    };
+  }
   if (!baseUrlConfigured) {
     return {
       key: "shopify_webhook_subscriptions",
@@ -1269,6 +1289,26 @@ function buildShipStationWebhookSecurityCheck(env: NodeJS.ProcessEnv): DropshipS
     status: "ready",
     message: "ShipStation webhook verification secret is configured.",
     requiredEnv: ["SHIPSTATION_WEBHOOK_SECRET"],
+  };
+}
+
+function buildWhiteLabelPackagingPolicyCheck(env: NodeJS.ProcessEnv): DropshipSystemReadinessCheck {
+  if (env.SHIPPING_PACKAGING_POLICY_REQUIRED?.trim().toLowerCase() === "true") {
+    return {
+      key: "white_label_packaging_policy",
+      label: "Dropship packaging policy",
+      status: "ready",
+      message: "SHIPPING_PACKAGING_POLICY_REQUIRED=true enforces explicit channel-scoped box suites.",
+      requiredEnv: [],
+    };
+  }
+
+  return {
+    key: "white_label_packaging_policy",
+    label: "Dropship packaging policy",
+    status: "ready",
+    message: "Using standard Echelon box selection by default; custom box suites can be configured in Dropship Shipping setup.",
+    requiredEnv: [],
   };
 }
 

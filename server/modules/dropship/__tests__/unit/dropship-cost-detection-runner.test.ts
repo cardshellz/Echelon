@@ -47,8 +47,12 @@ describe("runDropshipCostDetectionTick", () => {
 });
 
 describe("isDropshipCostDetectionWorkerEnabled", () => {
-  it("is opt-in, and every off switch wins", () => {
+  it("is default-enabled in production unless explicitly disabled, and opt-in elsewhere", () => {
     expect(isDropshipCostDetectionWorkerEnabled({})).toBe(false);
+    expect(isDropshipCostDetectionWorkerEnabled({ NODE_ENV: "production" })).toBe(true);
+    expect(isDropshipCostDetectionWorkerEnabled({ NODE_ENV: "production", DROPSHIP_COST_DETECTION_WORKER_ENABLED: "false" })).toBe(false);
+    expect(isDropshipCostDetectionWorkerEnabled({ NODE_ENV: "production", DISABLE_SCHEDULERS: "true" })).toBe(false);
+    expect(isDropshipCostDetectionWorkerEnabled({ NODE_ENV: "production", DROPSHIP_COST_DETECTION_WORKER_DISABLED: "true" })).toBe(false);
     expect(isDropshipCostDetectionWorkerEnabled({ DROPSHIP_COST_DETECTION_WORKER_ENABLED: "true" })).toBe(true);
     expect(isDropshipCostDetectionWorkerEnabled({ DROPSHIP_COST_DETECTION_WORKER_ENABLED: "TRUE" })).toBe(false);
     expect(isDropshipCostDetectionWorkerEnabled({ DROPSHIP_COST_DETECTION_WORKER_ENABLED: "true", DISABLE_SCHEDULERS: "true" })).toBe(false);

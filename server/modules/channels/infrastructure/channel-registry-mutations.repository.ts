@@ -90,44 +90,136 @@ export async function markChannelAsDropshipOmsInTx<TRow extends Record<string, a
     channelId: number;
     configuredAtIso: string;
     configuredBy: string;
+    shipstationStoreId?: number | null;
     now: Date;
   },
 ): Promise<TRow | undefined> {
+  const applyShipstationOverride = input.shipstationStoreId !== undefined;
   const result = await client.query<TRow>(
     `UPDATE channels.channels
-     SET shipping_config = jsonb_set(
-           jsonb_set(
+     SET shipping_config = CASE
+           WHEN $5::boolean IS NOT TRUE THEN
              jsonb_set(
                jsonb_set(
                  jsonb_set(
-                   COALESCE(shipping_config, '{}'::jsonb),
-                   '{dropship}',
-                   COALESCE(
-                     CASE
-                       WHEN jsonb_typeof(shipping_config -> 'dropship') = 'object'
-                         THEN shipping_config -> 'dropship'
-                       ELSE NULL
-                     END,
-                     '{}'::jsonb
+                   jsonb_set(
+                     jsonb_set(
+                       COALESCE(shipping_config, '{}'::jsonb),
+                       '{dropship}',
+                       COALESCE(
+                         CASE
+                           WHEN jsonb_typeof(shipping_config -> 'dropship') = 'object'
+                             THEN shipping_config -> 'dropship'
+                           ELSE NULL
+                         END,
+                         '{}'::jsonb
+                       ),
+                       true
+                     ),
+                     '{dropship,role}',
+                     to_jsonb('oms'::text),
+                     true
                    ),
+                   '{dropship,omsChannel}',
+                   'true'::jsonb,
                    true
                  ),
-                 '{dropship,role}',
-                 to_jsonb('oms'::text),
+                 '{dropship,configuredAt}',
+                 to_jsonb($2::text),
                  true
                ),
-               '{dropship,omsChannel}',
-               'true'::jsonb,
+               '{dropship,configuredBy}',
+               to_jsonb($3::text),
                true
-             ),
-             '{dropship,configuredAt}',
-             to_jsonb($2::text),
-             true
-           ),
-           '{dropship,configuredBy}',
-           to_jsonb($3::text),
-           true
-         ),
+             )
+           WHEN $6::integer IS NULL THEN
+             (
+               jsonb_set(
+                 jsonb_set(
+                   jsonb_set(
+                     jsonb_set(
+                       jsonb_set(
+                         COALESCE(shipping_config, '{}'::jsonb),
+                         '{dropship}',
+                         COALESCE(
+                           CASE
+                             WHEN jsonb_typeof(shipping_config -> 'dropship') = 'object'
+                               THEN shipping_config -> 'dropship'
+                             ELSE NULL
+                           END,
+                           '{}'::jsonb
+                         ),
+                         true
+                       ),
+                       '{dropship,role}',
+                       to_jsonb('oms'::text),
+                       true
+                     ),
+                     '{dropship,omsChannel}',
+                     'true'::jsonb,
+                     true
+                   ),
+                   '{dropship,configuredAt}',
+                   to_jsonb($2::text),
+                   true
+                 ),
+                 '{dropship,configuredBy}',
+                 to_jsonb($3::text),
+                 true
+               ) #- '{shipstation,storeId}'
+             )
+           ELSE
+             jsonb_set(
+               jsonb_set(
+                 jsonb_set(
+                   jsonb_set(
+                     jsonb_set(
+                       jsonb_set(
+                         jsonb_set(
+                           COALESCE(shipping_config, '{}'::jsonb),
+                           '{dropship}',
+                           COALESCE(
+                             CASE
+                               WHEN jsonb_typeof(shipping_config -> 'dropship') = 'object'
+                                 THEN shipping_config -> 'dropship'
+                               ELSE NULL
+                             END,
+                             '{}'::jsonb
+                           ),
+                           true
+                         ),
+                         '{dropship,role}',
+                         to_jsonb('oms'::text),
+                         true
+                       ),
+                       '{dropship,omsChannel}',
+                       'true'::jsonb,
+                       true
+                     ),
+                     '{dropship,configuredAt}',
+                     to_jsonb($2::text),
+                     true
+                   ),
+                   '{dropship,configuredBy}',
+                   to_jsonb($3::text),
+                   true
+                 ),
+                 '{shipstation}',
+                 COALESCE(
+                   CASE
+                     WHEN jsonb_typeof(shipping_config -> 'shipstation') = 'object'
+                       THEN shipping_config -> 'shipstation'
+                     ELSE NULL
+                   END,
+                   '{}'::jsonb
+                 ),
+                 true
+               ),
+               '{shipstation,storeId}',
+               to_jsonb($6::integer),
+               true
+             )
+         END,
          updated_at = $4
      WHERE id = $1
      RETURNING
@@ -137,12 +229,20 @@ export async function markChannelAsDropshipOmsInTx<TRow extends Record<string, a
        provider,
        status,
        updated_at,
+       (shipping_config #>> '{shipstation,storeId}') AS shipstation_store_id_text,
        true AS internal_dropship_channel,
        LOWER(COALESCE(shipping_config #>> '{dropship,role}', '')) = 'oms' AS channel_role_marked,
        COALESCE(shipping_config #>> '{dropship,omsChannel}', 'false') = 'true' AS channel_flag_marked,
        false AS connection_role_marked,
        false AS connection_feature_marked`,
-    [input.channelId, input.configuredAtIso, input.configuredBy, input.now],
+    [
+      input.channelId,
+      input.configuredAtIso,
+      input.configuredBy,
+      input.now,
+      applyShipstationOverride,
+      input.shipstationStoreId ?? null,
+    ],
   );
   return result.rows[0];
 }
@@ -178,6 +278,7 @@ export async function listDropshipOmsChannelOptionsInTx<
        c.provider,
        c.status,
        c.updated_at,
+       (c.shipping_config #>> '{shipstation,storeId}') AS shipstation_store_id_text,
        LOWER(c.name) = LOWER($1)
          AND c.type = $2
          AND c.provider = $3 AS internal_dropship_channel,

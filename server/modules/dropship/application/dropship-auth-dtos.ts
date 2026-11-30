@@ -158,3 +158,11 @@ export const verifyDropshipSensitiveActionPasskeyInputSchema = z.object({
 export type VerifyDropshipSensitiveActionPasskeyInput = z.infer<
   typeof verifyDropshipSensitiveActionPasskeyInputSchema
 >;
+
+export const exchangeDropshipSsoHandoffInputSchema = z.object({
+  token: z.string().trim().min(32).max(2048),
+}).strict();
+
+export type ExchangeDropshipSsoHandoffInput = z.infer<
+  typeof exchangeDropshipSsoHandoffInputSchema
+>;

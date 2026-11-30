@@ -132,7 +132,7 @@ describe("catalog action bar", () => {
 describe("catalog page steps", () => {
   const source = readFileSync(join(process.cwd(), "client/src/pages/dropship/DropshipPortalCatalog.tsx"), "utf8");
   const choose = readFileSync(join(process.cwd(), "client/src/pages/dropship/catalog/ChooseStep.tsx"), "utf8");
-  const app = readFileSync(join(process.cwd(), "client/src/App.tsx"), "utf8");
+  const app = readFileSync(join(process.cwd(), "client/src/pages/dropship/DropshipPortalRouter.tsx"), "utf8");
 
   function stepBlock(step: string, nextMarker: string): string {
     const start = source.indexOf(`{activeStep === "${step}" && (`);

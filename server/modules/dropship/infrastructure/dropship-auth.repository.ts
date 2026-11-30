@@ -178,6 +178,39 @@ export class PgDropshipAuthIdentityRepository implements DropshipAuthIdentityRep
     }
   }
 
+  async consumeSsoHandoffNonce(input: {
+    jti: string;
+    memberId: string;
+    issuedAt: Date;
+    expiresAt: Date;
+    consumedAt: Date;
+  }): Promise<boolean> {
+    const client = await this.dbPool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `DELETE FROM dropship.dropship_sso_handoff_nonces
+         WHERE expires_at <= $1`,
+        [input.consumedAt],
+      );
+      const inserted = await client.query<{ jti: string }>(
+        `INSERT INTO dropship.dropship_sso_handoff_nonces
+           (jti, member_id, issued_at, expires_at, consumed_at)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (jti) DO NOTHING
+         RETURNING jti`,
+        [input.jti, input.memberId, input.issuedAt, input.expiresAt, input.consumedAt],
+      );
+      await client.query("COMMIT");
+      return (inserted.rowCount ?? inserted.rows.length) > 0;
+    } catch (error) {
+      await rollbackQuietly(client);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async createEmailChallenge(input: {
     memberId: string;
     action: DropshipSensitiveAction;

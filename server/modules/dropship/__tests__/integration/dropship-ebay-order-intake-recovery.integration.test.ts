@@ -103,7 +103,21 @@ describeDatabase.sequential("eBay dropship order intake store selection and reco
         external_order_number varchar(255), source_order_id varchar(255),
         status varchar(30) NOT NULL, rejection_reason text, cancellation_status varchar(60),
         raw_payload jsonb, normalized_payload jsonb, oms_order_id bigint,
+        cancellation_attempt_count integer NOT NULL DEFAULT 0,
+        next_cancellation_attempt_at timestamptz,
         updated_at timestamptz NOT NULL
+      );
+      CREATE TABLE dropship.dropship_order_acceptance_stages (
+        intake_id integer PRIMARY KEY,
+        oms_order_id bigint NOT NULL,
+        state varchar(30) NOT NULL
+      );
+      CREATE TABLE dropship.dropship_wallet_ledger (
+        id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        reference_type varchar(80),
+        reference_id varchar(255),
+        type varchar(40) NOT NULL,
+        status varchar(30) NOT NULL
       );
     `));
     const scopedPool = makeScopedPool(pool, qualify);
@@ -116,7 +130,8 @@ describeDatabase.sequential("eBay dropship order intake store selection and reco
     await pool!.query(qualify(`TRUNCATE dropship.dropship_listing_previous_marketplace_ids, catalog.product_variants, catalog.products,
       dropship.dropship_store_connections, dropship.dropship_vendor_listings,
       dropship.dropship_store_setup_checks, dropship.dropship_store_order_intake_health,
-      dropship.dropship_audit_events, dropship.dropship_order_intake RESTART IDENTITY`));
+      dropship.dropship_audit_events, dropship.dropship_order_acceptance_stages,
+      dropship.dropship_wallet_ledger, dropship.dropship_order_intake RESTART IDENTITY`));
   });
 
   afterAll(async () => {

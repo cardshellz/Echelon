@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation } from "wouter";
 import {
   AlertCircle,
@@ -27,6 +27,7 @@ import { vendorErrorMessage } from "@/lib/dropship-vendor-labels";
 type AuthStep = "email" | "returning" | "code" | "password" | "reset-password" | "ineligible";
 type PendingAction =
   | "lookup"
+  | "sso-handoff"
   | "code-start"
   | "code-complete"
   | "password"
@@ -40,6 +41,7 @@ export default function DropshipPortalAuth() {
   const {
     completeBootstrap,
     completePasswordReset,
+    exchangeSsoHandoff,
     isAuthenticated,
     loginWithPasskey,
     loginWithPassword,
@@ -60,12 +62,43 @@ export default function DropshipPortalAuth() {
   const [pendingAction, setPendingAction] = useState<PendingAction>(null);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const ssoHandledRef = useRef(false);
 
   useEffect(() => {
     if (isAuthenticated) {
       setLocation(dropshipPortalPath("/home"));
     }
   }, [isAuthenticated, setLocation]);
+
+  useEffect(() => {
+    if (ssoHandledRef.current || typeof window === "undefined") {
+      return;
+    }
+    const url = new URL(window.location.href);
+    const handoffToken = url.searchParams.get("handoff")?.trim();
+    if (!handoffToken) {
+      return;
+    }
+    ssoHandledRef.current = true;
+    url.searchParams.delete("handoff");
+    window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+
+    setPendingAction("sso-handoff");
+    setError("");
+    setMessage("Signing you in from your Card Shellz account...");
+    exchangeSsoHandoff(handoffToken)
+      .then(() => {
+        setMessage("");
+        setLocation(dropshipPortalPath("/home"));
+      })
+      .catch((caught) => {
+        setMessage("");
+        setError(vendorErrorMessage(caught));
+      })
+      .finally(() => {
+        setPendingAction(null);
+      });
+  }, [exchangeSsoHandoff, setLocation]);
 
   const canUsePasskey = passkeysSupported && emailStatus?.hasPasskey;
   const passkeyLabel = useMemo(

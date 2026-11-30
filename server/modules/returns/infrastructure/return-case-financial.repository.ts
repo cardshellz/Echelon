@@ -516,11 +516,18 @@ async function assertNoLegacyDropshipSettlementOvercredit(
   const omsOrderId = source.omsOrderId;
   if (omsOrderId === null) return;
 
-  if (omsOrderId > 0 && omsOrderId <= POSTGRES_INTEGER_MAX) {
-    await client.query(
-      `SELECT pg_advisory_xact_lock($1, $2)`,
-      [RETURN_QUANTITY_LOCK_NAMESPACE, omsOrderId],
-    );
+  if (omsOrderId > 0) {
+    if (omsOrderId <= POSTGRES_INTEGER_MAX) {
+      await client.query(
+        `SELECT pg_advisory_xact_lock($1, $2)`,
+        [RETURN_QUANTITY_LOCK_NAMESPACE, omsOrderId],
+      );
+    } else {
+      await client.query(
+        `SELECT pg_advisory_xact_lock($1, hashtext($2::text))`,
+        [RETURN_QUANTITY_LOCK_NAMESPACE, String(omsOrderId)],
+      );
+    }
   }
 
   const legacyCredited = await client.query<{ credited_qty: unknown }>(
@@ -531,7 +538,7 @@ async function assertNoLegacyDropshipSettlementOvercredit(
      WHERE (r.oms_order_id = $1 OR doi.oms_order_id = $1)
        AND r.credited_at IS NOT NULL
        AND ri.status <> 'rejected'
-       AND ri.source = 'order'
+       AND ri.source IN ('order', 'legacy')
        AND NOT EXISTS (
          SELECT 1
          FROM returns.return_cases rc

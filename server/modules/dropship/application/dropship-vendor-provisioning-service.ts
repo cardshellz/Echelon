@@ -1,6 +1,10 @@
 import type { DropshipVendorStandingReason } from "../../../../shared/schema/dropship.schema";
 import { DropshipError } from "../domain/errors";
 import {
+  enabledDropshipStorePlatforms,
+  type DropshipSupportedStorePlatform,
+} from "../domain/store-connection";
+import {
   resolveDropshipVendorProvisioningStatus,
   type DropshipProvisionedVendorStatus,
 } from "../domain/vendor-provisioning";
@@ -109,6 +113,7 @@ export interface DropshipOnboardingState {
   storeConnections: DropshipStoreConnectionSummary & {
     includedLimit: number;
     canConnectStore: boolean;
+    enabledPlatforms: readonly DropshipSupportedStorePlatform[];
   };
   catalog: DropshipCatalogSetupSummary & {
     adminCatalogAvailable: boolean;
@@ -253,7 +258,8 @@ export class DropshipVendorProvisioningService {
     if (!result.changedFields.some((field) => field === "status" || field === "entitlementStatus")) {
       return;
     }
-    if (!isBlockedEntitlementStatus(entitlement.status) && !isBlockedVendorStatus(result.vendor.status)) {
+    if (!isBlockedEntitlementStatus(entitlement.status)
+      && !isBlockedVendorStatus(result.vendor.status, result.vendor.standingReason)) {
       return;
     }
 
@@ -264,8 +270,12 @@ export class DropshipVendorProvisioningService {
       channels: ["email", "in_app"],
       title: entitlement.status === "suspended"
         ? "Your .ops membership is suspended"
-        : "Your .ops membership has lapsed",
-      message: "Your .ops membership needs attention. Until it's renewed, you may not be able to accept new orders or change your store.",
+        : entitlement.status === "grace"
+          ? "Your .ops membership payment is past due"
+          : "Your .ops membership has lapsed",
+      message: entitlement.status === "grace"
+        ? "Your .ops membership payment is past due. New orders are held and listings are paused during your 72-hour grace window until your membership is renewed."
+        : "Your .ops membership needs attention. Until it's renewed, you may not be able to accept new orders or change your store.",
       payload: {
         vendorId: result.vendor.vendorId,
         memberId: entitlement.memberId,
@@ -326,6 +336,7 @@ export function buildOnboardingState(input: {
       ...input.storeConnections,
       includedLimit: input.vendor.includedStoreConnections,
       canConnectStore: !entitlementBlocked && activeStoreCount < input.vendor.includedStoreConnections,
+      enabledPlatforms: enabledDropshipStorePlatforms(),
     },
     catalog: {
       ...input.catalog,
@@ -430,8 +441,8 @@ function isBlockedEntitlementStatus(status: string): boolean {
   return status === "lapsed" || status === "not_entitled" || status === "suspended";
 }
 
-function isBlockedVendorStatus(status: string): boolean {
-  return status === "lapsed" || status === "suspended";
+function isBlockedVendorStatus(status: string, standingReason?: string | null): boolean {
+  return status === "lapsed" || status === "suspended" || (status === "paused" && standingReason === "membership_grace");
 }
 
 export function makeDropshipVendorProvisioningLogger(): DropshipLogger {

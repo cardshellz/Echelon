@@ -31,7 +31,7 @@ export interface DropshipSessionPrincipal {
   memberId: string;
   cardShellzEmail: string;
   hasPasskey: boolean;
-  authMethod: "passkey" | "password" | "email_mfa";
+  authMethod: "passkey" | "password" | "email_mfa" | "sso_handoff";
   entitlementStatus: "active" | "grace";
   authenticatedAt: string;
 }
@@ -98,6 +98,7 @@ interface DropshipAuthContextValue {
     email: string;
     password: string;
   }) => Promise<DropshipSessionPrincipal>;
+  exchangeSsoHandoff: (token: string) => Promise<DropshipSessionPrincipal>;
   startPasswordReset: (email: string) => Promise<void>;
   completePasswordReset: (input: {
     email: string;
@@ -198,6 +199,18 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
         {
           method: "POST",
           body: input,
+        },
+      );
+      setPrincipal(data.principal);
+      setSensitiveProofs({});
+      return data.principal;
+    },
+    exchangeSsoHandoff: async (token: string) => {
+      const data = await dropshipJson<{ principal: DropshipSessionPrincipal }>(
+        "/api/dropship/auth/sso/exchange",
+        {
+          method: "POST",
+          body: { token },
         },
       );
       setPrincipal(data.principal);

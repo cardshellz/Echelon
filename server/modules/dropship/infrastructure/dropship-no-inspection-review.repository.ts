@@ -6,7 +6,11 @@ import type {
   DropshipNoInspectionReviewRepository,
 } from "../application/dropship-no-inspection-review-service";
 import { DropshipError } from "../domain/errors";
-import { assertNoCanonicalSettlementOvercreditForRma } from "./dropship-return.repository";
+import {
+  assertNoCanonicalSettlementOvercreditForRma,
+  assertNoOrderDebitOvercreditForRma,
+} from "./dropship-return.repository";
+import { insertNoInspectionPoolCreditLedgerWithClient } from "./dropship-wallet-ledger.writer";
 
 interface RmaReviewRow {
   id: number;
@@ -186,6 +190,13 @@ export class PgDropshipNoInspectionReviewRepository implements DropshipNoInspect
         intakeId: rma.intake_id,
         omsOrderId: rma.oms_order_id === null ? null : Number(rma.oms_order_id),
       });
+      await assertNoOrderDebitOvercreditForRma(client, {
+        rmaId: input.rmaId,
+        intakeId: rma.intake_id,
+        omsOrderId: rma.oms_order_id === null ? null : Number(rma.oms_order_id),
+        requestedCreditCents: input.creditCents,
+        requestedShippingCreditCents: 0,
+      });
 
       // 1. Vendor wallet credit from the pool (insurance_pool_credit).
       const account = await getOrCreateWalletAccountForUpdate(client, {
@@ -200,35 +211,26 @@ export class PgDropshipNoInspectionReviewRepository implements DropshipNoInspect
          WHERE id = $1`,
         [account.walletAccountId, nextAvailable, input.now],
       );
-      const walletLedger = await client.query<{ id: number }>(
-        `INSERT INTO dropship.dropship_wallet_ledger
-          (wallet_account_id, vendor_id, type, status, amount_cents, currency,
-           available_balance_after_cents, pending_balance_after_cents,
-           reference_type, reference_id, idempotency_key, metadata, created_at, settled_at)
-         VALUES ($1, $2, 'insurance_pool_credit', 'settled', $3, $4, $5, $6,
-                 'dropship_rma_no_inspection', $7, $8, $9::jsonb, $10, $10)
-         RETURNING id`,
-        [
-          account.walletAccountId,
-          input.vendorId,
-          input.creditCents,
-          input.currency,
-          nextAvailable,
-          account.pendingBalanceCents,
-          `${input.rmaId}:no-inspection-credit`,
-          creditIdempotencyKey,
-          JSON.stringify({
-            rmaId: input.rmaId,
-            source: "insurance_pool",
-            noInspection: true,
-            policyVersionId: input.policyVersionId,
-            approvedBy: input.actor.actorId,
-          }),
-          input.now,
-        ],
-      );
+      const walletLedgerRow = await insertNoInspectionPoolCreditLedgerWithClient(client, {
+        walletAccountId: account.walletAccountId,
+        vendorId: input.vendorId,
+        creditCents: input.creditCents,
+        currency: input.currency,
+        availableBalanceAfterCents: nextAvailable,
+        pendingBalanceAfterCents: account.pendingBalanceCents,
+        referenceId: `${input.rmaId}:no-inspection-credit`,
+        idempotencyKey: creditIdempotencyKey,
+        metadata: {
+          rmaId: input.rmaId,
+          source: "insurance_pool",
+          noInspection: true,
+          policyVersionId: input.policyVersionId,
+          approvedBy: input.actor.actorId,
+        },
+        occurredAt: input.now,
+      });
       const walletLedgerEntryId = requiredRow(
-        walletLedger.rows[0],
+        walletLedgerRow,
         "No-inspection wallet credit insert returned no row.",
       ).id;
 

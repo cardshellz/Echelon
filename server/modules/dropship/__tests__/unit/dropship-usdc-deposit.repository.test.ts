@@ -137,7 +137,8 @@ describe("PgDropshipUsdcDepositRepository (funding design phase 6)", () => {
     expect((await repository.findDepositAddress({ vendorId: 10, chainId: 8453 }))?.depositAddressId).toBe(7);
     expect((await repository.findDepositAddressByAddress({ chainId: 8453, address: CHECKSUM }))?.vendorId).toBe(10);
     expect((await repository.listDepositAddresses({ chainId: 8453 })).map((row) => row.vendorId)).toEqual([10, 11]);
-    expect(captured).toEqual([[10, 8453], [8453, ADDRESS], [8453]]);
+    expect((await repository.listDepositAddresses({ chainId: 8453, limit: 50, afterDepositAddressId: 12 })).map((row) => row.vendorId)).toEqual([10, 11]);
+    expect(captured).toEqual([[10, 8453], [8453, ADDRESS], [8453, 0, 2000], [8453, 12, 50]]);
   });
 
   it("moves the watcher cursor forward only, keyed by chain and lowercase token", async () => {
@@ -164,9 +165,10 @@ describe("PgDropshipUsdcDepositRepository (funding design phase 6)", () => {
 
   it("reads the custody expectations per address as exact atomic units and whole cents", async () => {
     const query = vi.fn(async (sql: string, params?: unknown[]) => {
-      expect(params).toEqual([8453]);
+      expect(params).toEqual([8453, 0, 500]);
       expect(sql).toContain("e.status IN ('pending', 'settled', 'dust')");
       expect(sql).toContain("FLOOR(e.amount_atomic_units / 10000)");
+      expect(sql).toContain("LIMIT $3");
       return { rows: [
         { id: 1, vendor_id: 10, address: ADDRESS, checksum_address: CHECKSUM, expected_atomic_units: "123456789012345678901234", credited_cents: "12345678901234567", observation_count: "3" },
         { id: 2, vendor_id: 11, address: "0x" + "b".repeat(40), checksum_address: "0x" + "B".repeat(40), expected_atomic_units: "0", credited_cents: "0", observation_count: 0 },

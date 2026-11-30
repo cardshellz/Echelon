@@ -29,7 +29,7 @@ const STANDING_COLUMNS = `id, status, standing_reason, paused_at, standing_revis
 
 const VENDOR_STATUSES: ReadonlySet<string> = new Set(["onboarding", "active", "paused", "lapsed", "suspended", "closed"]);
 const ENTITLEMENT_STATUSES: ReadonlySet<string> = new Set(["active", "grace", "lapsed", "suspended", "not_entitled"]);
-const STANDING_REASONS: ReadonlySet<string> = new Set(["card_declined", "funding_returned", "operator"]);
+const STANDING_REASONS: ReadonlySet<string> = new Set(["card_declined", "funding_returned", "operator", "membership_grace"]);
 const LISTING_HOLD_STATES: ReadonlySet<string> = new Set(["released", "held"]);
 
 export class PgDropshipVendorStandingRepository implements DropshipVendorStandingRepository {
@@ -158,8 +158,8 @@ export class PgDropshipVendorStandingRepository implements DropshipVendorStandin
     const result = await this.dbPool.query<StandingRow>(
       `SELECT ${STANDING_COLUMNS}
        FROM dropship.dropship_vendors
-       WHERE (status = 'paused' AND listing_hold_state = 'released')
-          OR (status <> 'paused' AND listing_hold_state = 'held')
+       WHERE (status IN ('paused', 'lapsed', 'suspended', 'closed') AND listing_hold_state = 'released')
+          OR (status NOT IN ('paused', 'lapsed', 'suspended', 'closed') AND listing_hold_state = 'held')
        ORDER BY id ASC
        LIMIT $1`,
       [input.limit],

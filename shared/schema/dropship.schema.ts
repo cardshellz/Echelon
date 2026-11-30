@@ -58,6 +58,7 @@ export const dropshipVendorStandingReasonEnum = [
   "card_declined",
   "funding_returned",
   "operator",
+  "membership_grace",
 ] as const;
 export type DropshipVendorStandingReason = (typeof dropshipVendorStandingReasonEnum)[number];
 
@@ -325,7 +326,7 @@ export const dropshipVendors = dropshipSchema.table(
     ),
     check(
       "dropship_vendors_standing_reason_chk",
-      sql`${table.standingReason} IS NULL OR ${table.standingReason} IN ('card_declined', 'funding_returned', 'operator')`,
+      sql`${table.standingReason} IS NULL OR ${table.standingReason} IN ('card_declined', 'funding_returned', 'operator', 'membership_grace')`,
     ),
     check(
       "dropship_vendors_standing_revision_chk",
@@ -2339,7 +2340,7 @@ export const dropshipWalletAccounts = dropshipSchema.table(
     id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
     vendorId: integer("vendor_id")
       .notNull()
-      .references(() => dropshipVendors.id, { onDelete: "cascade" }),
+      .references(() => dropshipVendors.id, { onDelete: "restrict" }),
     availableBalanceCents: bigint("available_balance_cents", { mode: "number" })
       .notNull()
       .default(0),
@@ -2483,11 +2484,11 @@ export const dropshipWalletLedger = dropshipSchema.table(
     id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
     walletAccountId: integer("wallet_account_id").references(
       () => dropshipWalletAccounts.id,
-      { onDelete: "cascade" },
+      { onDelete: "restrict" },
     ),
     vendorId: integer("vendor_id")
       .notNull()
-      .references(() => dropshipVendors.id, { onDelete: "cascade" }),
+      .references(() => dropshipVendors.id, { onDelete: "restrict" }),
     type: varchar("type", { length: 40 }).notNull(),
     status: varchar("status", { length: 30 }).notNull().default("pending"),
     amountCents: bigint("amount_cents", { mode: "number" }).notNull(),
@@ -2552,6 +2553,110 @@ export const dropshipWalletLedger = dropshipSchema.table(
     check(
       "dropship_wallet_ledger_rewards_after_chk",
       sql`${table.rewardsBalanceAfterCents} IS NULL OR ${table.rewardsBalanceAfterCents} >= 0`,
+    ),
+    check(
+      "dropship_wallet_ledger_replay_anchor_chk",
+      sql`(${table.idempotencyKey} IS NOT NULL AND btrim(${table.idempotencyKey}) <> '') OR (${table.referenceType} IS NOT NULL AND btrim(${table.referenceType}) <> '' AND ${table.referenceId} IS NOT NULL AND btrim(${table.referenceId}) <> '')`,
+    ),
+  ],
+);
+
+export const dropshipAutoReloadAttempts = dropshipSchema.table(
+  "dropship_auto_reload_attempts",
+  {
+    id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+    vendorId: integer("vendor_id")
+      .notNull()
+      .references(() => dropshipVendors.id, { onDelete: "restrict" }),
+    fundingMethodId: integer("funding_method_id")
+      .notNull()
+      .references(() => dropshipFundingMethods.id, { onDelete: "restrict" }),
+    rail: varchar("rail", { length: 30 }).notNull(),
+    reason: varchar("reason", { length: 40 }).notNull(),
+    creditAmountCents: bigint("credit_amount_cents", { mode: "number" }).notNull(),
+    cardFeeCents: bigint("card_fee_cents", { mode: "number" }).notNull().default(0),
+    chargedAmountCents: bigint("charged_amount_cents", { mode: "number" }).notNull(),
+    currency: varchar("currency", { length: 3 }).notNull().default("USD"),
+    status: varchar("status", { length: 24 }).notNull(),
+    stripeIdempotencyKey: varchar("stripe_idempotency_key", { length: 160 }).notNull(),
+    providerPaymentIntentId: varchar("provider_payment_intent_id", { length: 120 }),
+    walletLedgerId: integer("wallet_ledger_id").references(
+      () => dropshipWalletLedger.id,
+      { onDelete: "restrict" },
+    ),
+    failureCode: varchar("failure_code", { length: 120 }),
+    failureMessage: text("failure_message"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("dropship_auto_reload_attempt_key_uidx").on(table.stripeIdempotencyKey),
+    uniqueIndex("dropship_auto_reload_one_inflight_uidx")
+      .on(table.vendorId)
+      .where(sql`${table.status} = 'in_flight'`),
+    index("dropship_auto_reload_attempt_vendor_created_idx").on(
+      table.vendorId,
+      table.createdAt,
+    ),
+    check(
+      "dropship_auto_reload_attempt_rail_chk",
+      sql`${table.rail} IN ('stripe_card', 'stripe_ach')`,
+    ),
+    check(
+      "dropship_auto_reload_attempt_status_chk",
+      sql`${table.status} IN ('in_flight', 'processing', 'succeeded', 'failed')`,
+    ),
+    check(
+      "dropship_auto_reload_attempt_amounts_chk",
+      sql`${table.creditAmountCents} > 0 AND ${table.cardFeeCents} >= 0 AND ${table.chargedAmountCents} = ${table.creditAmountCents} + ${table.cardFeeCents}`,
+    ),
+    check(
+      "dropship_auto_reload_attempt_key_chk",
+      sql`btrim(${table.stripeIdempotencyKey}) <> ''`,
+    ),
+  ],
+);
+
+export const dropshipStripeWebhookInbox = dropshipSchema.table(
+  "dropship_stripe_webhook_inbox",
+  {
+    id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+    providerEventId: varchar("provider_event_id", { length: 120 }).notNull(),
+    eventType: varchar("event_type", { length: 120 }).notNull(),
+    actionKind: varchar("action_kind", { length: 80 }).notNull(),
+    payload: jsonb("payload").notNull(),
+    status: varchar("status", { length: 24 }).notNull().default("received"),
+    attempts: integer("attempts").notNull().default(0),
+    lastErrorCode: varchar("last_error_code", { length: 120 }),
+    lastErrorMessage: text("last_error_message"),
+    receivedAt: timestamp("received_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    processedAt: timestamp("processed_at", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("dropship_stripe_webhook_inbox_event_uidx").on(table.providerEventId),
+    index("dropship_stripe_webhook_inbox_pending_idx")
+      .on(table.status, table.receivedAt)
+      .where(sql`${table.status} IN ('received', 'failed', 'requires_review')`),
+    check(
+      "dropship_stripe_webhook_inbox_event_id_chk",
+      sql`btrim(${table.providerEventId}) <> ''`,
+    ),
+    check(
+      "dropship_stripe_webhook_inbox_status_chk",
+      sql`${table.status} IN ('received', 'processing', 'processed', 'failed', 'requires_review')`,
+    ),
+    check(
+      "dropship_stripe_webhook_inbox_attempts_chk",
+      sql`${table.attempts} >= 0`,
     ),
   ],
 );
@@ -3057,6 +3162,8 @@ export const dropshipOrderIntake = dropshipSchema.table(
     // Bounded processing retries and eBay cancellations (migration *_dropship_ebay_sync_back.sql).
     processingAttemptCount: integer("processing_attempt_count").notNull().default(0),
     nextProcessingAttemptAt: timestamp("next_processing_attempt_at", { withTimezone: true }),
+    cancellationAttemptCount: integer("cancellation_attempt_count").notNull().default(0),
+    nextCancellationAttemptAt: timestamp("next_cancellation_attempt_at", { withTimezone: true }),
     marketplaceCancelledAt: timestamp("marketplace_cancelled_at", { withTimezone: true }),
     marketplaceStatusCheckedAt: timestamp("marketplace_status_checked_at", { withTimezone: true }),
     updatedAt: timestamp("updated_at", { withTimezone: true })
@@ -3076,12 +3183,21 @@ export const dropshipOrderIntake = dropshipSchema.table(
     index("dropship_order_intake_retry_due_idx")
       .on(table.nextProcessingAttemptAt, table.id)
       .where(sql`status = 'retrying'`),
+    index("dropship_order_intake_cancellation_retry_due_idx")
+      .on(table.nextCancellationAttemptAt, table.id)
+      .where(
+        sql`status IN ('cancelled', 'rejected') AND cancellation_status IN ('payment_hold_expired', 'order_intake_rejected', 'marketplace_cancellation_retrying')`,
+      ),
     index("dropship_order_intake_accepted_check_idx")
       .on(table.storeConnectionId, table.marketplaceStatusCheckedAt.asc().nullsFirst(), table.id)
       .where(sql`status = 'accepted'`),
     check(
       "dropship_order_intake_attempt_count_chk",
       sql`${table.processingAttemptCount} >= 0`,
+    ),
+    check(
+      "dropship_order_intake_cancellation_attempt_count_chk",
+      sql`${table.cancellationAttemptCount} >= 0`,
     ),
     check(
       "dropship_order_intake_platform_chk",
@@ -3401,7 +3517,7 @@ export const dropshipRmas = dropshipSchema.table(
       .notNull(),
     vendorId: integer("vendor_id")
       .notNull()
-      .references(() => dropshipVendors.id, { onDelete: "cascade" }),
+      .references(() => dropshipVendors.id, { onDelete: "restrict" }),
     storeConnectionId: integer("store_connection_id").references(
       () => dropshipStoreConnections.id,
       { onDelete: "set null" },
@@ -3582,7 +3698,7 @@ export const dropshipRmaInspections = dropshipSchema.table(
     id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
     rmaId: integer("rma_id")
       .notNull()
-      .references(() => dropshipRmas.id, { onDelete: "cascade" }),
+      .references(() => dropshipRmas.id, { onDelete: "restrict" }),
     outcome: varchar("outcome", { length: 40 }).notNull(),
     faultCategory: varchar("fault_category", { length: 40 }),
     notes: text("notes"),
@@ -4328,7 +4444,7 @@ export const dropshipAuditEvents = dropshipSchema.table(
   {
     id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
     vendorId: integer("vendor_id").references(() => dropshipVendors.id, {
-      onDelete: "set null",
+      onDelete: "restrict",
     }),
     storeConnectionId: integer("store_connection_id").references(
       () => dropshipStoreConnections.id,
@@ -4543,7 +4659,7 @@ export const dropshipUsdcLedgerEntries = dropshipSchema.table(
     id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
     vendorId: integer("vendor_id")
       .notNull()
-      .references(() => dropshipVendors.id, { onDelete: "cascade" }),
+      .references(() => dropshipVendors.id, { onDelete: "restrict" }),
     walletLedgerId: integer("wallet_ledger_id").references(
       () => dropshipWalletLedger.id,
       { onDelete: "set null" },
@@ -5010,3 +5126,34 @@ export type InsertDropshipUsdcLedgerEntry = z.infer<
 >;
 export type DropshipUsdcLedgerEntry =
   typeof dropshipUsdcLedgerEntries.$inferSelect;
+
+export const dropshipSsoHandoffNonces = dropshipSchema.table(
+  "dropship_sso_handoff_nonces",
+  {
+    jti: varchar("jti", { length: 128 }).primaryKey(),
+    memberId: varchar("member_id", { length: 255 }).notNull(),
+    issuedAt: timestamp("issued_at", { withTimezone: true }).notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index("dropship_sso_handoff_nonces_expires_at_idx").on(table.expiresAt),
+    check(
+      "dropship_sso_handoff_nonces_window_chk",
+      sql`${table.expiresAt} > ${table.issuedAt}`,
+    ),
+  ],
+);
+
+export const insertDropshipSsoHandoffNonceSchema = createInsertSchema(
+  dropshipSsoHandoffNonces,
+).omit({
+  consumedAt: true,
+} as const);
+export type InsertDropshipSsoHandoffNonce = z.infer<
+  typeof insertDropshipSsoHandoffNonceSchema
+>;
+export type DropshipSsoHandoffNonce =
+  typeof dropshipSsoHandoffNonces.$inferSelect;

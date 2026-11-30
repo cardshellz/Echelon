@@ -5,6 +5,7 @@ import type {
   DropshipWalletTransaction,
   PostDropshipReturnSettlementInput,
 } from "../application/return-wallet-settlement.port";
+import { insertReturnCaseSettlementLedgerWithClient } from "./dropship-wallet-ledger.writer";
 
 interface WalletAccountRow extends Record<string, unknown> {
   id: unknown;
@@ -157,39 +158,30 @@ async function insertLedger(
 ): Promise<number> {
   const referenceId = `${args.input.vendorSettlementId}:${args.role}`;
   const idempotencyKey = `${args.input.idempotencyKey}:${args.role}`;
-  const result = await tx.query<WalletLedgerRow>(
-    `INSERT INTO dropship.dropship_wallet_ledger
-      (wallet_account_id, vendor_id, type, status, amount_cents, currency,
-       available_balance_after_cents, pending_balance_after_cents,
-       reference_type, reference_id, idempotency_key, metadata, created_at, settled_at)
-     VALUES ($1, $2, $3, 'settled', $4, $5, $6, $7,
-             'return_case_vendor_settlement', $8, $9, $10::jsonb, $11, $11)
-     RETURNING id`,
-    [
-      args.account.walletAccountId,
-      args.input.vendorId,
-      args.type,
-      args.amountCents,
-      args.input.currency,
-      args.account.availableBalanceCents,
-      args.account.pendingBalanceCents,
-      referenceId,
-      idempotencyKey,
-      JSON.stringify({
-        returnCaseId: args.input.returnCaseId,
-        vendorSettlementId: args.input.vendorSettlementId,
-        role: args.role,
-        faultCategory: args.input.faultCategory,
-        requestHash: args.input.requestHash,
-        settlementBreakdown: args.input.breakdown,
-      }),
-      args.input.now,
-    ],
-  );
-  if (result.rows.length !== 1) {
+  const rows = await insertReturnCaseSettlementLedgerWithClient(tx, {
+    walletAccountId: args.account.walletAccountId,
+    vendorId: args.input.vendorId,
+    type: args.type,
+    amountCents: args.amountCents,
+    currency: args.input.currency,
+    availableBalanceAfterCents: args.account.availableBalanceCents,
+    pendingBalanceAfterCents: args.account.pendingBalanceCents,
+    referenceId,
+    idempotencyKey,
+    metadata: {
+      returnCaseId: args.input.returnCaseId,
+      vendorSettlementId: args.input.vendorSettlementId,
+      role: args.role,
+      faultCategory: args.input.faultCategory,
+      requestHash: args.input.requestHash,
+      settlementBreakdown: args.input.breakdown,
+    },
+    occurredAt: args.input.now,
+  });
+  if (rows.length !== 1) {
     throw new DropshipError("DROPSHIP_WALLET_LEDGER_INSERT_FAILED", "Dropship wallet settlement entry was not recorded.");
   }
-  return positiveInteger(result.rows[0].id, "wallet ledger id");
+  return positiveInteger(rows[0].id, "wallet ledger id");
 }
 
 function validateInput(input: PostDropshipReturnSettlementInput): void {

@@ -2,6 +2,21 @@ import { DropshipError } from "./errors";
 
 export const dropshipSupportedStorePlatforms = ["ebay", "shopify"] as const;
 export type DropshipSupportedStorePlatform = typeof dropshipSupportedStorePlatforms[number];
+export const DROPSHIP_SHOPIFY_ENABLED_ENV = "DROPSHIP_SHOPIFY_ENABLED";
+
+export function isDropshipShopifyLaunchEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return env[DROPSHIP_SHOPIFY_ENABLED_ENV]?.trim().toLowerCase() === "true";
+}
+
+export function enabledDropshipStorePlatforms(
+  env: NodeJS.ProcessEnv = process.env,
+): readonly DropshipSupportedStorePlatform[] {
+  return isDropshipShopifyLaunchEnabled(env)
+    ? dropshipSupportedStorePlatforms
+    : ["ebay"];
+}
 
 export const dropshipActiveStoreConnectionStatuses = [
   "connected",

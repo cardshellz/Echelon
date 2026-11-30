@@ -87,16 +87,35 @@ describe("dropship marketplace order cancellation providers", () => {
     });
   });
 
-  it("requires explicit eBay cancellation reason configuration", async () => {
+  it("defaults eBay cancelReason to OUT_OF_STOCK_OR_CANNOT_FULFILL when unset and rejects explicit blank values", async () => {
     const credentials = new FakeCredentialRepository(ebayCredential());
-    const fetcher = new FakeFetch([]);
+    const fetcher = new FakeFetch([jsonResponse({ cancelId: "cancel-default-1" })]);
     const provider = new EbayDropshipOrderCancellationProvider(credentials, fetcher.fetch);
 
-    await expect(provider.cancelOrder(makeRequest({
+    const cancelled = await provider.cancelOrder(makeRequest({
+      platform: "ebay",
+      externalOrderId: "EBAY-ORDER-1",
+    }));
+    expect(cancelled).toMatchObject({
+      status: "cancelled",
+      externalCancellationId: "cancel-default-1",
+    });
+    expect(JSON.parse(String(fetcher.calls[0]?.init.body))).toMatchObject({
+      legacyOrderId: "EBAY-ORDER-1",
+      cancelReason: "OUT_OF_STOCK_OR_CANNOT_FULFILL",
+    });
+    expect(fetcher.calls[0]?.init.signal).toBeDefined();
+
+    const blankCredentials = new FakeCredentialRepository(ebayCredential({
+      config: { cancellation: { cancelReason: "   " } },
+    }));
+    const blankFetcher = new FakeFetch([]);
+    const blankProvider = new EbayDropshipOrderCancellationProvider(blankCredentials, blankFetcher.fetch);
+    await expect(blankProvider.cancelOrder(makeRequest({
       platform: "ebay",
       externalOrderId: "EBAY-ORDER-1",
     }))).rejects.toMatchObject({ code: "DROPSHIP_EBAY_ORDER_CANCELLATION_CONFIG_REQUIRED" });
-    expect(fetcher.calls).toHaveLength(0);
+    expect(blankFetcher.calls).toHaveLength(0);
   });
 
   it("does not invalidate store credentials for an ordinary eBay cancellation API 400", async () => {

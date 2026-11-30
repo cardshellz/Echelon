@@ -847,10 +847,14 @@ export class DropshipReturnService {
       now,
       returnWindowDays,
     );
-    assertMemberRmaItemsMatchOrder(parsed, orderReference);
+    const normalizedItems = normalizeMemberRmaItemsAgainstOrder(
+      parsed,
+      orderReference,
+    );
     return this.createRmaWithNow(
       {
         ...parsed,
+        items: normalizedItems,
         storeConnectionId: orderReference.storeConnectionId,
         omsOrderId: orderReference.omsOrderId,
         returnWindowDays,
@@ -1203,10 +1207,23 @@ export class DropshipReturnService {
         at: now,
       }));
     const acceptedLines = buildAcceptedLines(input.items, rma, snapshot);
+    const acceptedProductCents = acceptedLines.reduce(
+      (sum, line) => sum + line.wholesaleUnitCostCents * line.acceptedQuantity,
+      0,
+    );
+    const proRatedShippingCents =
+      acceptedProductCents > 0 &&
+      snapshot.wholesaleSubtotalCents > 0 &&
+      acceptedProductCents < snapshot.wholesaleSubtotalCents
+        ? Number(
+            (BigInt(snapshot.shippingCents) * BigInt(acceptedProductCents)) /
+              BigInt(snapshot.wholesaleSubtotalCents),
+          )
+        : snapshot.shippingCents;
     const computed = computeDropshipReturnSettlement({
       faultCategory: input.faultCategory,
       acceptedLines,
-      originalShippingCents: snapshot.shippingCents,
+      originalShippingCents: proRatedShippingCents,
       returnShippingActualCents: input.returnShippingActualCents ?? null,
       fees: {
         restockingFee: fees.restockingFee
@@ -1546,6 +1563,112 @@ function assertMemberRmaWithinReturnWindow(
       now: now.toISOString(),
     },
   );
+}
+
+function normalizeMemberRmaItemsAgainstOrder(
+  input: CreateDropshipMemberRmaInput,
+  orderReference: DropshipRmaOrderReference,
+): CreateDropshipRmaInput["items"] {
+  if (input.items.length === 0) {
+    throw new DropshipError(
+      "DROPSHIP_RETURN_CREATE_INVALID_INPUT",
+      "Member-submitted RMAs require at least one order-linked return item.",
+      { intakeId: input.intakeId },
+    );
+  }
+  assertMemberRmaItemsMatchOrder(input, orderReference);
+
+  // Track allocated quantities per line so multi-line orders with the same
+  // variant map deterministically onto concrete orderLineIndex rows, ensuring
+  // every member RMA item enters persistence with source = 'order' (DRP-R07).
+  const remainingByLineIndex = new Map<number, number>(
+    orderReference.lines.map((line) => [line.lineIndex, line.quantity]),
+  );
+
+  return input.items.map((item) => {
+    if (item.source === "manual_exception") {
+      throw new DropshipError(
+        "DROPSHIP_RETURN_CREATE_INVALID_INPUT",
+        "Manual RMA items can only be created by an administrator.",
+        { intakeId: input.intakeId },
+      );
+    }
+
+    let matchedLine =
+      item.orderLineIndex != null
+        ? orderReference.lines.find((line) => line.lineIndex === item.orderLineIndex)
+        : undefined;
+
+    if (!matchedLine && item.externalLineItemId) {
+      matchedLine = orderReference.lines.find(
+        (line) => line.externalLineItemId === item.externalLineItemId,
+      );
+    }
+
+    if (!matchedLine && item.productVariantId != null) {
+      matchedLine =
+        orderReference.lines.find(
+          (line) =>
+            line.productVariantId === item.productVariantId &&
+            (remainingByLineIndex.get(line.lineIndex) ?? 0) >= item.quantity,
+        ) ??
+        orderReference.lines.find(
+          (line) => line.productVariantId === item.productVariantId,
+        );
+    }
+
+    if (!matchedLine) {
+      throw new DropshipError(
+        "DROPSHIP_RETURN_CREATE_INVALID_INPUT",
+        "Member RMA item must match an order line on the linked dropship order.",
+        {
+          intakeId: input.intakeId,
+          productVariantId: item.productVariantId ?? null,
+          orderLineIndex: item.orderLineIndex ?? null,
+        },
+      );
+    }
+
+    if (
+      item.productVariantId != null &&
+      matchedLine.productVariantId !== null &&
+      item.productVariantId !== matchedLine.productVariantId
+    ) {
+      throw new DropshipError(
+        "DROPSHIP_RETURN_CREATE_INVALID_INPUT",
+        "RMA item product variant does not match the selected order line.",
+        {
+          intakeId: input.intakeId,
+          orderLineIndex: matchedLine.lineIndex,
+          productVariantId: item.productVariantId,
+          expectedProductVariantId: matchedLine.productVariantId,
+        },
+      );
+    }
+
+    const currentRemaining = remainingByLineIndex.get(matchedLine.lineIndex) ?? 0;
+    if (item.quantity > currentRemaining) {
+      throw new DropshipError(
+        "DROPSHIP_RETURN_CREATE_INVALID_INPUT",
+        "RMA item quantity exceeds the linked dropship order line quantity.",
+        {
+          intakeId: input.intakeId,
+          orderLineIndex: matchedLine.lineIndex,
+          requestedQuantity: item.quantity,
+          remainingQuantity: currentRemaining,
+        },
+      );
+    }
+    remainingByLineIndex.set(matchedLine.lineIndex, currentRemaining - item.quantity);
+
+    return {
+      ...item,
+      source: "order" as const,
+      orderLineIndex: matchedLine.lineIndex,
+      externalLineItemId: item.externalLineItemId ?? matchedLine.externalLineItemId,
+      productVariantId: item.productVariantId ?? matchedLine.productVariantId,
+    };
+  });
 }
 
 function assertMemberRmaItemsMatchOrder(
@@ -1987,7 +2110,7 @@ function allocateInspectionItemAmounts(
   }));
 }
 
-/** Largest-remainder pro-rata allocation; sums exactly to totalCents. */
+/** Largest-remainder pro-rata allocation using exact BigInt arithmetic; sums exactly to totalCents. */
 function allocateProRata(
   basis: readonly number[],
   totalCents: number,
@@ -1995,17 +2118,26 @@ function allocateProRata(
   const basisTotal = basis.reduce((sum, value) => sum + value, 0);
   if (basis.length === 0) return [];
   if (basisTotal <= 0 || totalCents <= 0) return basis.map(() => 0);
-  const exact = basis.map((value) => (value * totalCents) / basisTotal);
-  const floors = exact.map((value) => Math.floor(value));
+  const bigBasisTotal = BigInt(basisTotal);
+  const bigTotal = BigInt(totalCents);
+  const floors = basis.map((value) => {
+    const q = (BigInt(value) * bigTotal) / bigBasisTotal;
+    return Number(q);
+  });
   let remainder = totalCents - floors.reduce((sum, value) => sum + value, 0);
-  const byFraction = floors
-    .map((value, index) => ({ index, fraction: exact[index] - value }))
-    .sort(
-      (left, right) =>
-        right.fraction - left.fraction || left.index - right.index,
-    );
+  const byRemainder = basis
+    .map((value, index) => ({
+      index,
+      rem: (BigInt(value) * bigTotal) % bigBasisTotal,
+    }))
+    .sort((left, right) => {
+      if (right.rem !== left.rem) {
+        return right.rem > left.rem ? 1 : -1;
+      }
+      return left.index - right.index;
+    });
   const allocated = [...floors];
-  for (const entry of byFraction) {
+  for (const entry of byRemainder) {
     if (remainder <= 0) break;
     allocated[entry.index] += 1;
     remainder -= 1;

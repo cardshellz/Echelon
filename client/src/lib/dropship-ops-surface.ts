@@ -287,6 +287,7 @@ export interface DropshipOnboardingState {
     totalCount: number;
     includedLimit: number;
     canConnectStore: boolean;
+    enabledPlatforms?: ReadonlyArray<"ebay" | "shopify">;
   };
   catalog: {
     adminExposureRuleCount: number;
@@ -737,6 +738,7 @@ export interface DropshipOmsChannelOption {
   type: string;
   provider: string;
   status: string;
+  shipstationStoreId?: number | null;
   isInternalDropshipChannel: boolean;
   isDropshipOmsChannel: boolean;
   markerSources: string[];
@@ -756,6 +758,7 @@ export interface DropshipAdminOmsChannelConfigResponse {
 
 export interface DropshipAdminOmsChannelConfigureInput {
   channelId: number;
+  shipstationStoreId?: number | null;
   idempotencyKey: string;
 }
 
@@ -3312,6 +3315,7 @@ export function buildAdminOmsChannelDefaultSourceInput(input: {
 
 export function buildAdminOmsChannelConfigureInput(input: {
   channelId: string | number;
+  shipstationStoreId?: string | number | null;
   idempotencyKey: string;
 }): DropshipAdminOmsChannelConfigureInput {
   const idempotencyKey = input.idempotencyKey.trim();
@@ -3319,8 +3323,20 @@ export function buildAdminOmsChannelConfigureInput(input: {
     throw new Error("idempotencyKey must be between 8 and 200 characters.");
   }
 
+  let parsedStoreId: number | null | undefined;
+  if (input.shipstationStoreId !== undefined) {
+    if (input.shipstationStoreId === null) {
+      parsedStoreId = null;
+    } else if (typeof input.shipstationStoreId === "string" && input.shipstationStoreId.trim() === "") {
+      parsedStoreId = null;
+    } else {
+      parsedStoreId = parsePositiveIntegerInput(input.shipstationStoreId, "shipstationStoreId");
+    }
+  }
+
   return {
     channelId: parsePositiveIntegerInput(input.channelId, "channelId"),
+    ...(parsedStoreId !== undefined ? { shipstationStoreId: parsedStoreId } : {}),
     idempotencyKey,
   };
 }

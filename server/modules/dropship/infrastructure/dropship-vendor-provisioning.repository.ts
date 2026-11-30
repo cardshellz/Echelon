@@ -17,6 +17,7 @@ import type {
 } from "../application/dropship-vendor-provisioning-service";
 import { ensureDropshipWalletScaffoldingForVendor } from "./dropship-wallet.repository";
 import { DropshipError } from "../domain/errors";
+import { resolveDropshipMembershipStandingSync } from "../domain/vendor-provisioning";
 
 interface VendorProfileRow {
   id: number;
@@ -80,9 +81,16 @@ export class PgDropshipVendorProvisioningRepository implements DropshipVendorPro
       ]);
 
       const existing = await findVendorByMemberIdWithClient(client, input.entitlement.memberId, true);
-      const status = input.resolveStatus(existing?.status ?? null);
+      const standing = resolveDropshipMembershipStandingSync({
+        currentStatus: existing?.status ?? null,
+        currentStandingReason: existing?.standingReason ?? null,
+        currentPausedAt: existing?.pausedAt ?? null,
+        currentMembershipGraceEndsAt: existing?.membershipGraceEndsAt ?? null,
+        entitlementStatus: input.entitlement.status,
+        checkedAt: input.checkedAt,
+      });
       if (!existing) {
-        const vendor = await insertVendorProfile(client, input, status);
+        const vendor = await insertVendorProfile(client, input, standing);
         await ensureDropshipWalletScaffoldingForVendor(client, {
           vendorId: vendor.vendorId,
           now: input.checkedAt,
@@ -117,8 +125,8 @@ export class PgDropshipVendorProvisioningRepository implements DropshipVendorPro
         };
       }
 
-      const changedFields = changedVendorProfileFields(existing, input, status);
-      const vendor = await updateVendorProfile(client, existing.vendorId, input, status);
+      const changedFields = changedVendorProfileFields(existing, input, standing.status);
+      const vendor = await updateVendorProfile(client, existing.vendorId, input, standing);
       await ensureDropshipWalletScaffoldingForVendor(client, {
         vendorId: vendor.vendorId,
         now: input.checkedAt,
@@ -370,6 +378,19 @@ export class PgDropshipVendorProvisioningRepository implements DropshipVendorPro
       client.release();
     }
   }
+
+  async listMemberIdsForEntitlementReconciliation(input: { limit: number }): Promise<string[]> {
+    const result = await this.dbPool.query<{ member_id: string }>(
+      `SELECT member_id::text AS member_id
+       FROM dropship.dropship_vendors
+       WHERE status IN ('active', 'onboarding', 'lapsed', 'suspended')
+          OR (status = 'paused' AND standing_reason = 'membership_grace')
+       ORDER BY entitlement_checked_at ASC NULLS FIRST, id ASC
+       LIMIT $1`,
+      [input.limit],
+    );
+    return result.rows.map((row) => row.member_id);
+  }
 }
 
 async function findVendorByMemberIdWithClient(
@@ -413,14 +434,15 @@ async function findVendorByIdWithClient(
 async function insertVendorProfile(
   client: PoolClient,
   input: DropshipProvisionVendorRepositoryInput,
-  status: string,
+  standing: ReturnType<typeof resolveDropshipMembershipStandingSync>,
 ): Promise<DropshipProvisionedVendorProfile> {
   const result = await client.query<VendorProfileRow>(
     `INSERT INTO dropship.dropship_vendors
       (member_id, current_subscription_id, current_plan_id, email, status,
        entitlement_status, entitlement_checked_at, membership_grace_ends_at,
+       standing_reason, paused_at,
        included_store_connections, metadata, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 1, '{}'::jsonb, $7, $7)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, '{}'::jsonb, $7, $7)
      RETURNING id, member_id, current_subscription_id, current_plan_id, business_name,
                contact_name, email, phone, status, entitlement_status, entitlement_checked_at,
                membership_grace_ends_at, included_store_connections, standing_reason, paused_at,
@@ -430,9 +452,12 @@ async function insertVendorProfile(
       input.entitlement.subscriptionId,
       input.entitlement.planId,
       input.entitlement.cardShellzEmail,
-      status,
+      standing.status,
       input.entitlement.status,
       input.checkedAt,
+      standing.membershipGraceEndsAt,
+      standing.standingReason,
+      standing.pausedAt,
     ],
   );
   const vendor = mapVendorProfileRow(result.rows[0]);
@@ -446,7 +471,7 @@ async function updateVendorProfile(
   client: PoolClient,
   vendorId: number,
   input: DropshipProvisionVendorRepositoryInput,
-  status: string,
+  standing: ReturnType<typeof resolveDropshipMembershipStandingSync>,
 ): Promise<DropshipProvisionedVendorProfile> {
   const result = await client.query<VendorProfileRow>(
     `UPDATE dropship.dropship_vendors
@@ -456,7 +481,10 @@ async function updateVendorProfile(
          status = $5,
          entitlement_status = $6,
          entitlement_checked_at = $7,
-         membership_grace_ends_at = NULL,
+         membership_grace_ends_at = $8,
+         standing_reason = $9,
+         paused_at = $10,
+         standing_revision = CASE WHEN $11::boolean THEN standing_revision + 1 ELSE standing_revision END,
          updated_at = $7
      WHERE id = $1
      RETURNING id, member_id, current_subscription_id, current_plan_id, business_name,
@@ -468,9 +496,13 @@ async function updateVendorProfile(
       input.entitlement.subscriptionId,
       input.entitlement.planId,
       input.entitlement.cardShellzEmail,
-      status,
+      standing.status,
       input.entitlement.status,
       input.checkedAt,
+      standing.membershipGraceEndsAt,
+      standing.standingReason,
+      standing.pausedAt,
+      standing.bumpStandingRevision,
     ],
   );
   const vendor = mapVendorProfileRow(result.rows[0]);

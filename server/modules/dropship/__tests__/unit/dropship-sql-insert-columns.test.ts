@@ -79,7 +79,7 @@ describe("dropship INSERT statements", () => {
 
   it("finds the inserts it guards, including the wallet ledger's", () => {
     expect(statements.length).toBeGreaterThan(50);
-    expect(statements.some((statement) => statement.file === "dropship-wallet.repository.ts" && statement.table === "dropship.dropship_wallet_ledger")).toBe(true);
+    expect(statements.some((statement) => statement.file === "dropship-wallet-ledger.writer.ts" && statement.table === "dropship.dropship_wallet_ledger")).toBe(true);
   });
 
   it("names each column once", () => {

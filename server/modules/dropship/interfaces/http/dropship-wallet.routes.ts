@@ -14,6 +14,7 @@ import {
   type StripeDropshipFundingProvider,
 } from "../../infrastructure/dropship-stripe-funding.provider";
 import { requireDropshipAuth, requireDropshipSensitiveActionProof } from "./dropship-auth.routes";
+import { dropshipVendorWalletResponseSchema } from "../../../../../shared/dropship/vendor-portal-redaction";
 import { createDropshipUsdcDepositServiceFromEnv } from "../../infrastructure/dropship-usdc-deposit.factory";
 import type {
   DropshipUsdcCustodyReport,
@@ -96,6 +97,7 @@ export function registerDropshipWalletRoutes(
           transactionHash: req.body?.transactionHash,
           fromAddress: req.body?.fromAddress ?? null,
           toAddress: req.body?.toAddress,
+          ...(req.body?.logIndex !== undefined ? { logIndex: req.body.logIndex } : {}),
           confirmations: req.body?.confirmations,
           observedAt: req.body?.observedAt,
           idempotencyKey: resolveIdempotencyKey(req),
@@ -139,28 +141,50 @@ export function registerDropshipWalletRoutes(
           rawBody,
           signature,
         });
-        if (event.kind === "funding_method_setup_completed") {
-          const registered = await service.registerFundingMethod(event.fundingMethod);
-          await verifyBankBalanceSafely(service, registered, event.providerEventId);
-        } else if (event.kind === "wallet_funding_recorded") {
-          const fundingMethod = await service.registerFundingMethod(event.fundingMethod);
-          await service.creditFunding({
-            ...event.fundingCredit,
-            fundingMethodId: fundingMethod.fundingMethod.fundingMethodId,
+        const inbox = await service.recordStripeWebhookInbox?.({
+          providerEventId: event.providerEventId,
+          eventType: event.eventType,
+          actionKind: event.kind,
+          payload: event as unknown as Record<string, unknown>,
+        });
+        if (inbox?.alreadyProcessed) {
+          return res.json({
+            received: true,
+            eventType: event.eventType,
+            action: event.kind,
           });
-          await verifyBankBalanceSafely(service, fundingMethod, event.providerEventId);
-        } else if (event.kind === "wallet_funding_failed") {
-          await service.recordWalletFundingFailure(event.failure);
-        } else if (event.kind === "wallet_funding_disputed") {
-          await service.recordWalletFundingReversal(event.reversal);
-        } else if (event.kind === "wallet_funding_dispute_closed") {
-          await service.recordWalletFundingDisputeOutcome(event.outcome);
-        } else if (event.kind === "bank_balance_refreshed") {
-          await service.recordBankBalanceRefresh({
-            providerAccountId: event.providerAccountId,
-            snapshot: event.snapshot,
+        }
+        try {
+          if (event.kind === "funding_method_setup_completed") {
+            const registered = await service.registerFundingMethod(event.fundingMethod);
+            await verifyBankBalanceSafely(service, registered, event.providerEventId);
+          } else if (event.kind === "wallet_funding_recorded") {
+            const fundingMethod = await service.registerFundingMethod(event.fundingMethod);
+            await service.creditFunding({
+              ...event.fundingCredit,
+              fundingMethodId: fundingMethod.fundingMethod.fundingMethodId,
+            });
+            await verifyBankBalanceSafely(service, fundingMethod, event.providerEventId);
+          } else if (event.kind === "wallet_funding_failed") {
+            await service.recordWalletFundingFailure(event.failure);
+          } else if (event.kind === "wallet_funding_disputed") {
+            await service.recordWalletFundingReversal(event.reversal);
+          } else if (event.kind === "wallet_funding_dispute_closed") {
+            await service.recordWalletFundingDisputeOutcome(event.outcome);
+          } else if (event.kind === "bank_balance_refreshed") {
+            await service.recordBankBalanceRefresh({
+              providerAccountId: event.providerAccountId,
+              snapshot: event.snapshot,
+              providerEventId: event.providerEventId,
+            });
+          }
+          await service.markStripeWebhookProcessed?.({ providerEventId: event.providerEventId });
+        } catch (processingError) {
+          await service.markStripeWebhookFailed?.({
             providerEventId: event.providerEventId,
+            error: processingError,
           });
+          throw processingError;
         }
         return res.json({
           received: true,
@@ -184,9 +208,31 @@ export function registerDropshipWalletRoutes(
       // The vendor's own USDC deposit address, if they asked for one. A read
       // never assigns; the POST below does.
       const usdcDepositAddress = await usdcDepositService.getDepositAddress(wallet.account.vendorId);
-      return res.json({
-        wallet: serializeVendorWalletView(wallet, listingTiers, serializeUsdcDeposit(usdcDepositService.offering(), usdcDepositAddress)),
-      });
+      const serialized = {
+        wallet: serializeVendorWalletView(
+          wallet,
+          listingTiers,
+          serializeUsdcDeposit(usdcDepositService.offering(), usdcDepositAddress),
+        ),
+      };
+      const response = dropshipVendorWalletResponseSchema.safeParse(serialized);
+      if (!response.success) {
+        walletRouteLogger.error({
+          code: "DROPSHIP_VENDOR_WALLET_CONTRACT_INVALID",
+          message: "Wallet response did not fit the vendor contract; nothing was sent.",
+          context: {
+            vendorId: wallet.account.vendorId,
+            issues: response.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })),
+          },
+        });
+        return res.status(500).json({
+          error: {
+            code: "DROPSHIP_WALLET_INTERNAL_ERROR",
+            message: "Dropship wallet request failed.",
+          },
+        });
+      }
+      return res.json(response.data);
     } catch (error) {
       return sendDropshipWalletError(res, error);
     }
@@ -211,9 +257,17 @@ export function registerDropshipWalletRoutes(
   app.get(
     "/api/dropship/admin/wallet/usdc/custody",
     requirePermission("dropship", "manage_operations"),
-    async (_req, res) => {
+    async (req, res) => {
       try {
-        const report = await usdcDepositService.runCustodyCheck();
+        const rawLimit = typeof req.query.limit === "string" ? Number(req.query.limit) : undefined;
+        const rawAfterId = typeof req.query.afterId === "string" ? Number(req.query.afterId) : undefined;
+        const hasPagination = rawLimit !== undefined || rawAfterId !== undefined;
+        const report = hasPagination
+          ? await usdcDepositService.runCustodyCheck({
+              limit: Number.isInteger(rawLimit) && rawLimit! > 0 ? Math.min(rawLimit!, 2000) : undefined,
+              afterDepositAddressId: Number.isInteger(rawAfterId) && rawAfterId! >= 0 ? rawAfterId : undefined,
+            })
+          : await usdcDepositService.runCustodyCheck();
         return res.json({
           custody: serializeUsdcCustodyReport(report, usdcDepositService.offering(), usdcDepositService.verificationAddress()),
         });

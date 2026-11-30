@@ -347,4 +347,34 @@ describe("dropship return fee engine (D2 matrix + D5 netting)", () => {
     }[];
     expect(lines.map((line) => line.lineCreditCents)).toEqual([2_000, 500]);
   });
+
+  it("computes fractional percent fees via exact BigInt basis points without IEEE-754 drift (DRP-R04)", () => {
+    // In IEEE-754 float math, (10000 * 1.13) / 100 === 112.99999999999999 -> floor = 112 (wrong).
+    // Exact BigInt scaled math yields 113 cents.
+    const settlement = computeDropshipReturnSettlement(
+      makeInput({
+        faultCategory: "vendor",
+        acceptedLines: [
+          {
+            productVariantId: 20,
+            acceptedQuantity: 1,
+            wholesaleUnitCostCents: 10_000,
+          },
+        ],
+        originalShippingCents: 0,
+        returnShippingActualCents: null,
+        fees: {
+          restockingFee: {
+            feeType: "restocking_fee",
+            amountType: "percent",
+            amount: 1.13,
+            responsibility: "vendor",
+          },
+          processingFee: null,
+          returnShippingFee: null,
+        },
+      }),
+    );
+    expect(settlement.restockingFeeCents).toBe(113);
+  });
 });

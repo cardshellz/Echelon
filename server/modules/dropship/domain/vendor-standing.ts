@@ -59,8 +59,14 @@ export type DropshipVendorOrderAdmission = "accept" | "hold" | "reject";
 
 export function vendorOrderAdmissionFor(vendor: { status: string; standingReason: string | null }): DropshipVendorOrderAdmission {
   if (vendor.status === "active") return "accept";
-  if (vendor.status === "paused" && vendor.standingReason !== null
-    && DROPSHIP_FUNDING_STANDING_REASONS.has(vendor.standingReason as DropshipVendorStandingReason)) {
+  if (
+    vendor.status === "paused"
+    && vendor.standingReason !== null
+    && (
+      DROPSHIP_FUNDING_STANDING_REASONS.has(vendor.standingReason as DropshipVendorStandingReason)
+      || vendor.standingReason === "membership_grace"
+    )
+  ) {
     return "hold";
   }
   return "reject";
@@ -68,7 +74,9 @@ export function vendorOrderAdmissionFor(vendor: { status: string; standingReason
 
 /** What inventory planning should hold for a vendor in this standing. */
 export function listingHoldStateFor(status: DropshipVendorStatus): DropshipListingHoldState {
-  return status === "paused" ? "held" : "released";
+  return status === "paused" || status === "lapsed" || status === "suspended" || status === "closed"
+    ? "held"
+    : "released";
 }
 
 /**

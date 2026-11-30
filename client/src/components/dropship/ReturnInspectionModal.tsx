@@ -120,9 +120,10 @@ function parseDollarInput(value: string): number | null {
   const normalized = value.trim().replace(/^\$/, "").replace(/,/g, "");
   if (!normalized) return 0;
   if (!/^\d+(\.\d{1,2})?$/.test(normalized)) return null;
-  const [dollars, cents = ""] = normalized.split(".");
-  const result = Number(dollars) * 100 + Number(cents.padEnd(2, "0"));
-  return Number.isSafeInteger(result) ? result : null;
+  const [dollars = "0", cents = ""] = normalized.split(".");
+  const totalBigInt = BigInt(dollars) * BigInt(100) + BigInt(cents.padEnd(2, "0"));
+  if (totalBigInt > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  return Number(totalBigInt);
 }
 
 function buildFormState(rma: DropshipReturnDetail): InspectionFormState {
@@ -196,12 +197,21 @@ function feeRecordForType(
   return fees.returnShippingFee;
 }
 
+function computePercentFeeCents(creditCents: number, percentAmount: number): number {
+  if (!Number.isFinite(percentAmount) || percentAmount <= 0 || creditCents <= 0) {
+    return 0;
+  }
+  const [wholePart = "0", fracPart = "000000"] = percentAmount.toFixed(6).split(".");
+  const scaledMicros = BigInt(wholePart) * BigInt(1_000_000) + BigInt(fracPart.padEnd(6, "0").slice(0, 6));
+  return Number((BigInt(Math.trunc(creditCents)) * scaledMicros) / BigInt(100_000_000));
+}
+
 function policyAmountCents(
   record: DropshipReturnFeeScheduleRecord,
   creditCents: number,
 ): number {
   if (record.amountType === "flat_cents") return record.amount;
-  return Math.floor((creditCents * record.amount) / 100);
+  return computePercentFeeCents(creditCents, record.amount);
 }
 
 function buildFeeLines(
@@ -383,8 +393,9 @@ export function ReturnInspectionModal({
     setFeeLines((current) =>
       current.map((line) => {
         if (line.amountType !== "percent") return line;
-        const nextProposal = Math.floor(
-          (currentCreditCents * line.policyAmount) / 100,
+        const nextProposal = computePercentFeeCents(
+          currentCreditCents,
+          line.policyAmount,
         );
         const enteredAmountCents = parseDollarInput(line.amount);
         return {

@@ -31,11 +31,11 @@ export interface SchedulerLockPoolSnapshot extends PostgresPoolSnapshot {
 
 /**
  * Session-level advisory locks retain one connection for the full job run.
- * Production currently has multiple long-running lock domains plus frequent
- * short sweeps, so two connections cannot keep the independent domains live.
+ * Production runs ~23 independent scheduler lock domains plus short sweeps,
+ * so the pool ceiling stays above peak concurrent locks with headroom.
  * The pool remains bounded and environment-overridable for future dyno scaling.
  */
-export const DEFAULT_SCHEDULER_LOCK_POOL_MAX = 8;
+export const DEFAULT_SCHEDULER_LOCK_POOL_MAX = 28;
 
 let lockPool: AdvisoryLockPool | null = null;
 let defaultRunner: ReturnType<typeof createAdvisoryLockRunner> | null = null;

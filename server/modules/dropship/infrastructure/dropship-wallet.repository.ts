@@ -15,6 +15,11 @@ import { decideRewardsAccrual, decideRewardsClawback, type DropshipRewardsRail }
 import { isRewardsLotDue, orderRewardsLotsForUse, rewardsLotExpiresAt } from "../domain/wallet-rewards-expiry";
 import { loadRewardsPolicyInForceWithClient } from "./dropship-wallet-rewards.reader";
 import {
+  failPendingFundingWalletLedgerWithClient,
+  insertWalletLedgerFullRowWithClient,
+  settlePendingFundingWalletLedgerWithClient,
+} from "./dropship-wallet-ledger.writer";
+import {
   addEarnedRewardsLotWithClient,
   countRewardsLotExpiriesWithClient,
   loadRewardsNextExpiryWithClient,
@@ -58,6 +63,12 @@ import type {
   ReinstateDropshipReversedFundingRepositoryInput,
   ReverseDropshipSettledFundingRepositoryInput,
   UpsertDropshipFundingMethodRepositoryInput,
+  ClaimDropshipAutoReloadAttemptRepositoryInput,
+  ClaimDropshipAutoReloadAttemptRepositoryResult,
+  CompleteDropshipAutoReloadAttemptRepositoryInput,
+  FailDropshipAutoReloadAttemptRepositoryInput,
+  RecordDropshipStripeWebhookInboxRepositoryInput,
+  DropshipStripeWebhookInboxClaimResult,
   DropshipUsdcDepositLedgerRepository,
   DropshipUsdcDepositLedgerResult,
   ObserveDropshipUsdcDepositRepositoryInput,
@@ -208,11 +219,12 @@ export class PgDropshipWalletRepository
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
-      const account = await getOrCreateWalletAccountWithClient(client, {
-        vendorId: input.vendorId,
-        currency: "USD",
-        now: input.now,
-      });
+      const account = (await readWalletAccountLockFreeWithClient(client, input.vendorId))
+        ?? await getOrCreateWalletAccountWithClient(client, {
+          vendorId: input.vendorId,
+          currency: "USD",
+          now: input.now,
+        });
       const fundingMethods = await listFundingMethodsWithClient(client, input.vendorId);
       const autoReload = await getAutoReloadSettingWithClient(client, input.vendorId);
       const recentLedger = await listLedgerWithClient(client, input.vendorId, input.ledgerLimit);
@@ -412,16 +424,36 @@ export class PgDropshipWalletRepository
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
+      const normalizedTxHash = input.transactionHash.toLowerCase();
+      const normalizedToAddress = input.toAddress.toLowerCase();
+      const normalizedFromAddress = input.fromAddress ? input.fromAddress.toLowerCase() : null;
+      const resolvedDustAtomicUnits = input.dustAtomicUnits ?? (BigInt(input.amountAtomicUnits) % BigInt(10_000)).toString();
+
       const existingUsdc = await findUsdcLedgerByTransactionWithClient(client, {
         chainId: input.chainId,
-        transactionHash: input.transactionHash,
+        transactionHash: normalizedTxHash,
         logIndex: input.logIndex,
       });
       if (existingUsdc) {
-        const replay = await replayConfirmedUsdcFundingWithClient(client, input, existingUsdc);
+        const replay = await replayConfirmedUsdcFundingWithClient(client, {
+          ...input,
+          transactionHash: normalizedTxHash,
+          toAddress: normalizedToAddress,
+          fromAddress: normalizedFromAddress,
+        }, existingUsdc);
         await client.query("COMMIT");
         return replay;
       }
+
+      const depositAddressRow = await client.query<{ id: number }>(
+        `SELECT id
+         FROM dropship.dropship_usdc_deposit_addresses
+         WHERE chain_id = $1
+           AND address = $2
+         LIMIT 1`,
+        [input.chainId, normalizedToAddress],
+      );
+      const depositAddressId = depositAddressRow.rows[0]?.id ?? null;
 
       const account = await loadWalletAccountForMutation(client, {
         vendorId: input.vendorId,
@@ -447,7 +479,11 @@ export class PgDropshipWalletRepository
       }
 
       const referenceType = "usdc_base_transaction";
-      const referenceId = usdcTransactionReferenceId(input);
+      const referenceId = usdcTransactionReferenceId({
+        chainId: input.chainId,
+        transactionHash: normalizedTxHash,
+        logIndex: input.logIndex,
+      });
       const replay = await findReplayLedgerWithClient(client, {
         vendorId: input.vendorId,
         idempotencyKey: input.idempotencyKey,
@@ -468,10 +504,15 @@ export class PgDropshipWalletRepository
           vendorId: input.vendorId,
           walletLedgerId: replay.ledgerEntryId,
           chainId: input.chainId,
-          transactionHash: input.transactionHash,
-          fromAddress: input.fromAddress ?? null,
-          toAddress: input.toAddress,
+          transactionHash: normalizedTxHash,
+          fromAddress: normalizedFromAddress,
+          toAddress: normalizedToAddress,
           logIndex: input.logIndex,
+          blockNumber: input.blockNumber ?? null,
+          blockHash: input.blockHash ?? null,
+          tokenAddress: input.tokenAddress ?? null,
+          depositAddressId,
+          dustAtomicUnits: resolvedDustAtomicUnits,
           amountAtomicUnits: input.amountAtomicUnits,
           confirmations: input.confirmations,
           status: "settled",
@@ -517,13 +558,16 @@ export class PgDropshipWalletRepository
         referenceId,
         idempotencyKey: input.idempotencyKey,
         fundingMethodId: input.fundingMethodId,
-        externalTransactionId: input.transactionHash,
+        externalTransactionId: normalizedTxHash,
         metadata: {
           amountAtomicUnits: input.amountAtomicUnits,
+          dustAtomicUnits: resolvedDustAtomicUnits,
           chainId: input.chainId,
-          transactionHash: input.transactionHash,
-          fromAddress: input.fromAddress ?? null,
-          toAddress: input.toAddress,
+          transactionHash: normalizedTxHash,
+          logIndex: input.logIndex,
+          fromAddress: normalizedFromAddress,
+          toAddress: normalizedToAddress,
+          depositAddressId,
           confirmations: input.confirmations,
           actorType: input.actor.actorType,
           actorId: input.actor.actorId ?? null,
@@ -537,10 +581,15 @@ export class PgDropshipWalletRepository
         vendorId: input.vendorId,
         walletLedgerId: ledgerEntry.ledgerEntryId,
         chainId: input.chainId,
-        transactionHash: input.transactionHash,
-        fromAddress: input.fromAddress ?? null,
-        toAddress: input.toAddress,
+        transactionHash: normalizedTxHash,
+        fromAddress: normalizedFromAddress,
+        toAddress: normalizedToAddress,
         logIndex: input.logIndex,
+        blockNumber: input.blockNumber ?? null,
+        blockHash: input.blockHash ?? null,
+        tokenAddress: input.tokenAddress ?? null,
+        depositAddressId,
+        dustAtomicUnits: resolvedDustAtomicUnits,
         amountAtomicUnits: input.amountAtomicUnits,
         confirmations: input.confirmations,
         status: "settled",
@@ -1190,18 +1239,20 @@ export class PgDropshipWalletRepository
     }
   }
 
-  /** Read-only: what a racing tick already wrote for this transfer. */
+  /** Read-only: what a racing tick (or a prior log_index IS NULL manual confirmation) already wrote for this transfer. */
   private async findUsdcDepositReplay(input: ObserveDropshipUsdcDepositRepositoryInput): Promise<DropshipUsdcDepositLedgerResult | null> {
     const client = await this.dbPool.connect();
     try {
+      const normalizedHash = input.transfer.transactionHash.toLowerCase();
       const result = await client.query<UsdcLedgerRow>(
         `SELECT ${USDC_LEDGER_COLUMNS}
          FROM dropship.dropship_usdc_ledger_entries
          WHERE chain_id = $1
            AND transaction_hash = $2
-           AND log_index = $3
+           AND (log_index = $3 OR log_index IS NULL)
+         ORDER BY (log_index = $3) DESC NULLS LAST, id ASC
          LIMIT 1`,
-        [input.transfer.chainId, input.transfer.transactionHash, input.transfer.logIndex],
+        [input.transfer.chainId, normalizedHash, input.transfer.logIndex],
       );
       if (!result.rows[0]) return null;
       const usdcLedgerEntry = mapUsdcLedgerRow(result.rows[0]);
@@ -1235,8 +1286,22 @@ export class PgDropshipWalletRepository
           { vendorId: input.vendorId, ledgerEntryId: ledgerEntry.ledgerEntryId, retryable: false },
         );
       }
+      if (ledgerEntry.status === "settled") {
+        const reversed = await reverseFailedSettledFundingWithClient(client, {
+          vendorId: input.vendorId,
+          credit: ledgerEntry,
+          failureCode: input.failureCode,
+          failureMessage: input.failureMessage,
+          providerStatus: input.providerStatus,
+          providerEventId: input.providerEventId,
+          occurredAt: input.occurredAt,
+          pauseVendor: input.pauseVendor,
+        });
+        await client.query("COMMIT");
+        return reversed;
+      }
       if (ledgerEntry.status !== "pending") {
-        // Already settled, failed or voided: a replayed webhook. Report the
+        // Already failed or voided: a replayed webhook. Report the
         // entry as it stands and move no money.
         const account = await loadWalletAccountByIdWithClient(client, {
           vendorId: input.vendorId,
@@ -1879,6 +1944,223 @@ export class PgDropshipWalletRepository
     }
   }
 
+  async claimAutoReloadAttempt(
+    input: ClaimDropshipAutoReloadAttemptRepositoryInput,
+  ): Promise<ClaimDropshipAutoReloadAttemptRepositoryResult> {
+    const client = await this.dbPool.connect();
+    try {
+      await client.query("BEGIN");
+      const lockedAccount = await loadWalletAccountForMutation(client, {
+        vendorId: input.vendorId,
+        walletAccountId: null,
+        currency: input.currency,
+        occurredAt: input.now,
+      });
+
+      const staleCutoff = new Date(input.now.getTime() - 15 * 60 * 1000);
+      await client.query(
+        `UPDATE dropship.dropship_auto_reload_attempts
+         SET status = 'failed',
+             failure_code = 'STALE_IN_FLIGHT_EXPIRED',
+             failure_message = 'Auto-reload attempt expired without a recorded PaymentIntent.',
+             updated_at = $2
+         WHERE vendor_id = $1
+           AND status = 'in_flight'
+           AND provider_payment_intent_id IS NULL
+           AND created_at <= $3`,
+        [input.vendorId, input.now, staleCutoff],
+      );
+
+      const activeInFlight = await client.query<{ id: string | number }>(
+        `SELECT id
+         FROM dropship.dropship_auto_reload_attempts
+         WHERE vendor_id = $1
+           AND status = 'in_flight'
+         LIMIT 1`,
+        [input.vendorId],
+      );
+      if (activeInFlight.rows[0]) {
+        await client.query("COMMIT");
+        return { outcome: "skipped", skipReason: "auto_reload_already_in_flight" };
+      }
+
+      let effectiveKey = input.stripeIdempotencyKey;
+      const existingKey = await client.query<{ id: string | number; status: string }>(
+        `SELECT id, status
+         FROM dropship.dropship_auto_reload_attempts
+         WHERE stripe_idempotency_key = $1
+         LIMIT 1`,
+        [effectiveKey],
+      );
+      if (existingKey.rows[0]) {
+        if (existingKey.rows[0].status !== "failed") {
+          await client.query("COMMIT");
+          return { outcome: "skipped", skipReason: "auto_reload_already_in_flight" };
+        }
+        effectiveKey = `${effectiveKey}:retry:${Number(existingKey.rows[0].id)}:${input.now.getTime()}`;
+      }
+
+      const decision = input.decideReload(lockedAccount);
+      if (decision.outcome === "skipped") {
+        await client.query("COMMIT");
+        return decision;
+      }
+
+      const inserted = await client.query<{ id: string | number }>(
+        `INSERT INTO dropship.dropship_auto_reload_attempts
+          (vendor_id, funding_method_id, rail, reason, credit_amount_cents, card_fee_cents,
+           charged_amount_cents, currency, status, stripe_idempotency_key, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'in_flight', $9, $10, $10)
+         RETURNING id`,
+        [
+          input.vendorId,
+          input.fundingMethodId,
+          input.rail,
+          input.reason,
+          decision.creditAmountCents,
+          decision.cardFeeCents,
+          decision.chargedAmountCents,
+          input.currency,
+          effectiveKey,
+          input.now,
+        ],
+      );
+      await client.query("COMMIT");
+      return {
+        outcome: "claimed",
+        attemptId: Number(requiredRow(inserted.rows[0], "Auto-reload attempt insert did not return id.").id),
+        stripeIdempotencyKey: effectiveKey,
+        creditAmountCents: decision.creditAmountCents,
+        cardFeeCents: decision.cardFeeCents,
+        chargedAmountCents: decision.chargedAmountCents,
+        refill: decision.refill,
+      };
+    } catch (error) {
+      await rollbackQuietly(client);
+      if (isUniqueViolation(error)) {
+        return { outcome: "skipped", skipReason: "auto_reload_already_in_flight" };
+      }
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async completeAutoReloadAttempt(
+    input: CompleteDropshipAutoReloadAttemptRepositoryInput,
+  ): Promise<void> {
+    await this.dbPool.query(
+      `UPDATE dropship.dropship_auto_reload_attempts
+       SET status = $2,
+           provider_payment_intent_id = $3,
+           wallet_ledger_id = $4,
+           updated_at = $5
+       WHERE id = $1`,
+      [
+        input.attemptId,
+        input.status,
+        input.providerPaymentIntentId,
+        input.walletLedgerId,
+        input.now,
+      ],
+    );
+  }
+
+  async failAutoReloadAttempt(
+    input: FailDropshipAutoReloadAttemptRepositoryInput,
+  ): Promise<void> {
+    await this.dbPool.query(
+      `UPDATE dropship.dropship_auto_reload_attempts
+       SET status = 'failed',
+           provider_payment_intent_id = COALESCE($2, provider_payment_intent_id),
+           failure_code = $3,
+           failure_message = $4,
+           updated_at = $5
+       WHERE id = $1`,
+      [
+        input.attemptId,
+        input.providerPaymentIntentId ?? null,
+        input.failureCode,
+        input.failureMessage,
+        input.now,
+      ],
+    );
+  }
+
+  async recordStripeWebhookInbox(
+    input: RecordDropshipStripeWebhookInboxRepositoryInput,
+  ): Promise<DropshipStripeWebhookInboxClaimResult> {
+    const result = await this.dbPool.query<{
+      id: string | number;
+      status: string;
+      attempts: number;
+    }>(
+      `INSERT INTO dropship.dropship_stripe_webhook_inbox
+        (provider_event_id, event_type, action_kind, payload, status, attempts, received_at, updated_at)
+       VALUES ($1, $2, $3, $4::jsonb, 'processing', 1, $5, $5)
+       ON CONFLICT (provider_event_id) DO UPDATE
+       SET status = CASE
+             WHEN dropship.dropship_stripe_webhook_inbox.status = 'processed' THEN 'processed'
+             ELSE 'processing'
+           END,
+           attempts = CASE
+             WHEN dropship.dropship_stripe_webhook_inbox.status = 'processed' THEN dropship.dropship_stripe_webhook_inbox.attempts
+             ELSE dropship.dropship_stripe_webhook_inbox.attempts + 1
+           END,
+           updated_at = $5
+       RETURNING id, status, attempts`,
+      [
+        input.providerEventId,
+        input.eventType,
+        input.actionKind,
+        JSON.stringify(input.payload),
+        input.receivedAt,
+      ],
+    );
+    const row = requiredRow(result.rows[0], "Stripe webhook inbox upsert did not return a row.");
+    return {
+      inboxId: Number(row.id),
+      alreadyProcessed: row.status === "processed",
+      attempts: Number(row.attempts),
+    };
+  }
+
+  async markStripeWebhookProcessed(input: { providerEventId: string; processedAt: Date }): Promise<void> {
+    await this.dbPool.query(
+      `UPDATE dropship.dropship_stripe_webhook_inbox
+       SET status = 'processed',
+           processed_at = $2,
+           updated_at = $2
+       WHERE provider_event_id = $1`,
+      [input.providerEventId, input.processedAt],
+    );
+  }
+
+  async markStripeWebhookFailed(input: {
+    providerEventId: string;
+    status: "failed" | "requires_review";
+    errorCode: string;
+    errorMessage: string;
+    updatedAt: Date;
+  }): Promise<void> {
+    await this.dbPool.query(
+      `UPDATE dropship.dropship_stripe_webhook_inbox
+       SET status = $2,
+           last_error_code = $3,
+           last_error_message = $4,
+           updated_at = $5
+       WHERE provider_event_id = $1
+         AND status <> 'processed'`,
+      [
+        input.providerEventId,
+        input.status,
+        input.errorCode,
+        input.errorMessage,
+        input.updatedAt,
+      ],
+    );
+  }
+
   /** The read-only counterpart of findFundingReversalReplay for a reinstatement that lost a race. */
   private async findFundingReinstatementReplay(
     input: Pick<ReinstateDropshipReversedFundingRepositoryInput, "providerDisputeId">,
@@ -2370,10 +2652,11 @@ export class PgDropshipWalletRepository
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
-      const account = await getOrCreateWalletAccountWithClient(client, {
+      const account = await loadWalletAccountForMutation(client, {
         vendorId: input.vendorId,
+        walletAccountId: null,
         currency: input.currency,
-        now: input.occurredAt,
+        occurredAt: input.occurredAt,
       });
       const ledgerEntry = await findReplayLedgerWithClient(client, input);
       if (!ledgerEntry) {
@@ -2428,8 +2711,24 @@ export class PgDropshipWalletRepository
           payload: serializeLedgerForAudit(settled.ledgerEntry),
           createdAt: input.occurredAt,
         });
+        const effectiveRail = input.rail
+          ?? (typeof ledgerEntry.metadata?.rail === "string"
+            ? ledgerEntry.metadata.rail as CreateDropshipWalletFundingLedgerInput["rail"]
+            : undefined);
+        const accrued = effectiveRail
+          ? await accrueRewardsForSettledCreditWithClient(client, {
+              account: settled.account,
+              credit: settled.ledgerEntry,
+              rail: effectiveRail,
+              occurredAt: input.occurredAt,
+            })
+          : null;
         await client.query("COMMIT");
-        return settled;
+        return {
+          account: accrued?.account ?? settled.account,
+          ledgerEntry: settled.ledgerEntry,
+          idempotentReplay: false,
+        };
       }
       assertLedgerReplayMatches(ledgerEntry, {
         type: input.type ?? "funding",
@@ -2460,15 +2759,62 @@ export class PgDropshipWalletRepository
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
+      const normalizedTxHash = input.transactionHash.toLowerCase();
+      const normalizedToAddress = input.toAddress.toLowerCase();
+      const normalizedFromAddress = input.fromAddress ? input.fromAddress.toLowerCase() : null;
+      const normalizedInput = {
+        ...input,
+        transactionHash: normalizedTxHash,
+        toAddress: normalizedToAddress,
+        fromAddress: normalizedFromAddress,
+      };
       const usdcLedgerEntry = await findUsdcLedgerByTransactionWithClient(client, {
         chainId: input.chainId,
-        transactionHash: input.transactionHash,
+        transactionHash: normalizedTxHash,
         logIndex: input.logIndex,
       });
       if (usdcLedgerEntry) {
-        const replay = await replayConfirmedUsdcFundingWithClient(client, input, usdcLedgerEntry);
+        const replay = await replayConfirmedUsdcFundingWithClient(client, normalizedInput, usdcLedgerEntry);
         await client.query("COMMIT");
         return replay;
+      }
+
+      // Cross-null log_index collision (trg_dropship_usdc_tx_log_collision):
+      // e.g. chain watcher already recorded log_index=0 and operator sent logIndex=null.
+      const anyTxEntries = await client.query<UsdcLedgerRow>(
+        `SELECT ${USDC_LEDGER_COLUMNS}
+         FROM dropship.dropship_usdc_ledger_entries
+         WHERE chain_id = $1
+           AND transaction_hash = $2
+         ORDER BY id ASC`,
+        [input.chainId, normalizedTxHash],
+      );
+      if (anyTxEntries.rows.length > 0) {
+        if (anyTxEntries.rows.length === 1) {
+          const single = mapUsdcLedgerRow(anyTxEntries.rows[0]!);
+          if (
+            single.vendorId === normalizedInput.vendorId
+            && single.amountAtomicUnits === normalizedInput.amountAtomicUnits
+            && single.toAddress === normalizedInput.toAddress
+            && single.status === "settled"
+            && single.walletLedgerId !== null
+          ) {
+            const replay = await replayConfirmedUsdcFundingWithClient(client, normalizedInput, single);
+            await client.query("COMMIT");
+            return replay;
+          }
+        }
+        throw new DropshipError(
+          "DROPSHIP_USDC_TRANSACTION_CONFLICT",
+          "USDC transaction is already recorded on chain; duplicate or conflicting manual confirmation blocked.",
+          {
+            vendorId: input.vendorId,
+            chainId: input.chainId,
+            transactionHash: normalizedTxHash,
+            recordedCount: anyTxEntries.rows.length,
+            retryable: false,
+          },
+        );
       }
 
       const ledgerEntry = await findReplayLedgerWithClient(client, {
@@ -2585,6 +2931,52 @@ async function replayConfirmedUsdcFundingWithClient(
     vendorId: input.vendorId,
     ledgerEntryId: usdcLedgerEntry.walletLedgerId,
   });
+  if (ledgerEntry.metadata.source === "chain_watcher") {
+    if (usdcLedgerEntry.status !== "settled" || ledgerEntry.status !== "settled") {
+      throw new DropshipError(
+        "DROPSHIP_USDC_TRANSACTION_CONFLICT",
+        "USDC transfer is already observed as pending by the chain watcher; wait for safe-head settlement.",
+        {
+          vendorId: input.vendorId,
+          usdcLedgerEntryId: usdcLedgerEntry.usdcLedgerEntryId,
+          chainId: input.chainId,
+          transactionHash: input.transactionHash,
+          status: usdcLedgerEntry.status,
+          retryable: false,
+        },
+      );
+    }
+    if (
+      usdcLedgerEntry.amountAtomicUnits !== input.amountAtomicUnits
+      || (input.fromAddress !== null && input.fromAddress !== undefined && usdcLedgerEntry.fromAddress !== input.fromAddress)
+      || usdcLedgerEntry.toAddress !== input.toAddress
+      || ledgerEntry.amountCents !== input.amountCents
+      || ledgerEntry.currency !== input.currency
+    ) {
+      throw new DropshipError(
+        "DROPSHIP_USDC_TRANSACTION_CONFLICT",
+        "USDC transaction hash was reused with different transfer details.",
+        {
+          vendorId: input.vendorId,
+          usdcLedgerEntryId: usdcLedgerEntry.usdcLedgerEntryId,
+          chainId: input.chainId,
+          transactionHash: input.transactionHash,
+          retryable: false,
+        },
+      );
+    }
+    const account = await getOrCreateWalletAccountWithClient(client, {
+      vendorId: input.vendorId,
+      currency: input.currency,
+      now: input.occurredAt,
+    });
+    return {
+      account,
+      ledgerEntry,
+      usdcLedgerEntry,
+      idempotentReplay: true,
+    };
+  }
   assertLedgerReplayMatches(ledgerEntry, {
     type: "funding",
     amountCents: input.amountCents,
@@ -2901,40 +3293,15 @@ async function updateLedgerSettlementWithClient(
     settledAt: Date;
   },
 ): Promise<DropshipWalletLedgerRecord> {
-  const result = await client.query<WalletLedgerRow>(
-    `UPDATE dropship.dropship_wallet_ledger
-     SET status = 'settled',
-         available_balance_after_cents = $3,
-         pending_balance_after_cents = $4,
-         funding_method_id = $5,
-         external_transaction_id = $6,
-         metadata = $7::jsonb,
-         settled_at = $8
-     WHERE id = $1
-       AND vendor_id = $2
-       AND type = 'funding'
-       AND status = 'pending'
-     RETURNING id, wallet_account_id, vendor_id, type, status, amount_cents, currency,
-               available_balance_after_cents, pending_balance_after_cents, rewards_balance_after_cents,
-               reference_type, reference_id, idempotency_key, funding_method_id,
-               external_transaction_id, metadata, created_at, settled_at`,
-    [
-      input.ledgerEntryId,
-      input.vendorId,
-      input.availableBalanceAfterCents,
-      input.pendingBalanceAfterCents,
-      input.fundingMethodId,
-      input.externalTransactionId,
-      JSON.stringify(input.metadata),
-      input.settledAt,
-    ],
-  );
-  return mapLedgerRow(requiredRow(result.rows[0], "Dropship wallet pending funding settlement did not return a row."));
+  const row = await settlePendingFundingWalletLedgerWithClient(client, input);
+  return mapLedgerRow(requiredRow(row as WalletLedgerRow | undefined, "Dropship wallet pending funding settlement did not return a row."));
 }
 
 /** Reference types of the two rows a dispute can add to the ledger (funding design phase 4). */
 const DISPUTE_REVERSAL_REFERENCE_TYPE = "stripe_dispute";
 const DISPUTE_REINSTATEMENT_REFERENCE_TYPE = "stripe_dispute_reinstated";
+const PAYMENT_FAILED_REVERSAL_REFERENCE_TYPE = "stripe_payment_failed";
+const PAYMENT_FAILED_REWARDS_REVERSAL_REFERENCE_TYPE = "stripe_payment_failed_rewards";
 /**
  * Reference types of the rewards rows (funding design phase 7). Each names a
  * distinct row for one funding credit or one dispute, under the ledger's
@@ -2945,6 +3312,211 @@ const DISPUTE_REWARDS_REVERSAL_REFERENCE_TYPE = "stripe_dispute_rewards";
 const DISPUTE_REWARDS_REINSTATEMENT_REFERENCE_TYPE = "stripe_dispute_rewards_reinstated";
 /** One `rewards_expired` row per lot and expiry, referenced `${lotId}:${sequence}` (migration 0705). */
 const REWARDS_EXPIRY_REFERENCE_TYPE = "wallet_rewards_lot_expiry";
+
+async function reverseFailedSettledFundingWithClient(
+  client: PoolClient,
+  input: {
+    vendorId: number;
+    credit: DropshipWalletLedgerRecord;
+    failureCode: string | null;
+    failureMessage: string | null;
+    providerStatus: string | null;
+    providerEventId: string;
+    occurredAt: Date;
+    pauseVendor: FailDropshipPendingFundingRepositoryInput["pauseVendor"];
+  },
+): Promise<DropshipWalletFundingFailureRepositoryResult> {
+  const { credit } = input;
+  if (credit.walletAccountId === null) {
+    throw new DropshipError(
+      "DROPSHIP_WALLET_LEDGER_ACCOUNT_MISSING",
+      "Dropship wallet funding ledger entry is not attached to a wallet account.",
+      { vendorId: input.vendorId, ledgerEntryId: credit.ledgerEntryId, retryable: false },
+    );
+  }
+  const existingReversal = await findLedgerByReferenceWithClient(client, {
+    referenceType: PAYMENT_FAILED_REVERSAL_REFERENCE_TYPE,
+    referenceId: String(credit.ledgerEntryId),
+    type: "funding_reversal",
+    forUpdate: false,
+  });
+  if (existingReversal) {
+    const account = await loadWalletAccountByIdWithClient(client, {
+      vendorId: input.vendorId,
+      walletAccountId: credit.walletAccountId,
+    });
+    return {
+      account: requiredRow(account ?? undefined, "Dropship wallet account for a reversed failed credit was not found."),
+      ledgerEntry: existingReversal,
+      idempotentReplay: true,
+      vendorPaused: null,
+    };
+  }
+
+  const account = await loadWalletAccountByIdWithClient(client, {
+    vendorId: input.vendorId,
+    walletAccountId: credit.walletAccountId,
+    forUpdate: true,
+  });
+  if (!account) {
+    throw new DropshipError(
+      "DROPSHIP_WALLET_ACCOUNT_NOT_FOUND",
+      "Dropship wallet account was not found.",
+      { vendorId: input.vendorId, walletAccountId: credit.walletAccountId, retryable: false },
+    );
+  }
+
+  const earned = await findLedgerByReferenceWithClient(client, {
+    referenceType: REWARDS_EARNED_REFERENCE_TYPE,
+    referenceId: String(credit.ledgerEntryId),
+    type: "rewards_earned",
+    forUpdate: false,
+  });
+  const clawback = decideRewardsClawback({
+    earnedCents: earned?.amountCents ?? 0,
+    creditAmountCents: credit.amountCents,
+    reversalCents: credit.amountCents,
+    rewardsBalanceCents: account.rewardsBalanceCents,
+  });
+  const cashReversalCents = credit.amountCents + clawback.fromCashCents;
+  const nextAvailable = account.availableBalanceCents - cashReversalCents;
+  const nextRewards = account.rewardsBalanceCents - clawback.fromRewardsCents;
+
+  const updatedAccount = await updateWalletBalancesWithClient(client, {
+    walletAccountId: account.walletAccountId,
+    vendorId: input.vendorId,
+    availableBalanceCents: nextAvailable,
+    pendingBalanceCents: account.pendingBalanceCents,
+    rewardsBalanceCents: nextRewards,
+    updatedAt: input.occurredAt,
+  });
+
+  const reversal = await insertLedgerEntryWithClient(client, {
+    walletAccountId: account.walletAccountId,
+    vendorId: input.vendorId,
+    type: "funding_reversal",
+    status: "settled",
+    amountCents: -cashReversalCents,
+    currency: credit.currency,
+    availableBalanceAfterCents: nextAvailable,
+    pendingBalanceAfterCents: account.pendingBalanceCents,
+    rewardsBalanceAfterCents: nextRewards,
+    referenceType: PAYMENT_FAILED_REVERSAL_REFERENCE_TYPE,
+    referenceId: String(credit.ledgerEntryId),
+    idempotencyKey: `stripe-payment-failed:${credit.ledgerEntryId}`,
+    fundingMethodId: credit.fundingMethodId,
+    externalTransactionId: null,
+    metadata: {
+      provider: "stripe",
+      providerEventId: input.providerEventId,
+      providerPaymentIntentId: credit.referenceId,
+      fundingLedgerEntryId: credit.ledgerEntryId,
+      creditAmountCents: credit.amountCents,
+      failureCode: input.failureCode,
+      failureMessage: input.failureMessage,
+      providerStatus: input.providerStatus,
+      rail: credit.metadata.rail ?? null,
+      lateSettlementFailure: true,
+      rewardsClawback: {
+        rewardsLedgerEntryId: earned?.ledgerEntryId ?? null,
+        earnedCents: earned?.amountCents ?? 0,
+        clawbackCents: clawback.clawbackCents,
+        fromRewardsCents: clawback.fromRewardsCents,
+        fromCashCents: clawback.fromCashCents,
+      },
+    },
+    createdAt: input.occurredAt,
+    settledAt: input.occurredAt,
+  });
+
+  await recordWalletAuditEvent(client, {
+    vendorId: input.vendorId,
+    entityType: "dropship_wallet_ledger",
+    entityId: String(reversal.ledgerEntryId),
+    eventType: "wallet_funding_reversed",
+    payload: {
+      ...serializeLedgerForAudit(reversal),
+      before: { availableBalanceCents: account.availableBalanceCents, rewardsBalanceCents: account.rewardsBalanceCents },
+      after: { availableBalanceCents: nextAvailable, rewardsBalanceCents: nextRewards },
+    },
+    createdAt: input.occurredAt,
+  });
+
+  if (clawback.fromRewardsCents > 0) {
+    const lots = await reconcileRewardsLotsWithClient(client, {
+      account,
+      cause: "rewards_reversed",
+      now: input.occurredAt,
+    });
+    const earnedLot = earned
+      ? lots.find((lot) => lot.source === "earned" && lot.originLedgerEntryId === earned.ledgerEntryId) ?? null
+      : null;
+    const rewardsReversal = await insertLedgerEntryWithClient(client, {
+      walletAccountId: account.walletAccountId,
+      vendorId: input.vendorId,
+      type: "rewards_reversed",
+      status: "settled",
+      amountCents: -clawback.fromRewardsCents,
+      currency: credit.currency,
+      availableBalanceAfterCents: nextAvailable,
+      pendingBalanceAfterCents: account.pendingBalanceCents,
+      rewardsBalanceAfterCents: nextRewards,
+      referenceType: PAYMENT_FAILED_REWARDS_REVERSAL_REFERENCE_TYPE,
+      referenceId: String(credit.ledgerEntryId),
+      idempotencyKey: `stripe-payment-failed-rewards:${credit.ledgerEntryId}`,
+      fundingMethodId: credit.fundingMethodId,
+      externalTransactionId: null,
+      metadata: {
+        provider: "stripe",
+        providerEventId: input.providerEventId,
+        reversalLedgerEntryId: reversal.ledgerEntryId,
+        fundingLedgerEntryId: credit.ledgerEntryId,
+        rewardsLedgerEntryId: earned?.ledgerEntryId ?? null,
+        clawbackCents: clawback.clawbackCents,
+        fromCashCents: clawback.fromCashCents,
+      },
+      createdAt: input.occurredAt,
+      settledAt: input.occurredAt,
+    });
+    const lotTakes = await takeRewardsFromLotsWithClient(client, {
+      walletAccountId: account.walletAccountId,
+      lots,
+      amountCents: clawback.fromRewardsCents,
+      ledgerEntryId: rewardsReversal.ledgerEntryId,
+      preferredLotId: earnedLot?.lotId ?? null,
+      now: input.occurredAt,
+    });
+    await recordWalletAuditEvent(client, {
+      vendorId: input.vendorId,
+      entityType: "dropship_wallet_ledger",
+      entityId: String(rewardsReversal.ledgerEntryId),
+      eventType: "wallet_rewards_reversed",
+      payload: {
+        ...serializeLedgerForAudit(rewardsReversal),
+        rewardsLotTakes: lotTakes,
+        before: { rewardsBalanceCents: account.rewardsBalanceCents },
+        after: { rewardsBalanceCents: nextRewards },
+      },
+      createdAt: input.occurredAt,
+    });
+  }
+
+  const pause = input.pauseVendor
+    ? await pauseDropshipVendorWithClient(client, {
+        vendorId: input.vendorId,
+        reason: input.pauseVendor.reason,
+        evidence: { ...input.pauseVendor.evidence, ledgerEntryId: reversal.ledgerEntryId },
+        now: input.occurredAt,
+      })
+    : null;
+
+  return {
+    account: updatedAccount,
+    ledgerEntry: reversal,
+    idempotentReplay: false,
+    vendorPaused: pause?.changed ? pause.standing : null,
+  };
+}
 
 /**
  * A ledger row by its provider reference, across vendors: a dispute names
@@ -3013,29 +3585,8 @@ async function updateLedgerFailureWithClient(
     metadata: Record<string, unknown>;
   },
 ): Promise<DropshipWalletLedgerRecord> {
-  const result = await client.query<WalletLedgerRow>(
-    `UPDATE dropship.dropship_wallet_ledger
-     SET status = 'failed',
-         available_balance_after_cents = $3,
-         pending_balance_after_cents = $4,
-         metadata = $5::jsonb
-     WHERE id = $1
-       AND vendor_id = $2
-       AND type = 'funding'
-       AND status = 'pending'
-     RETURNING id, wallet_account_id, vendor_id, type, status, amount_cents, currency,
-               available_balance_after_cents, pending_balance_after_cents, rewards_balance_after_cents,
-               reference_type, reference_id, idempotency_key, funding_method_id,
-               external_transaction_id, metadata, created_at, settled_at`,
-    [
-      input.ledgerEntryId,
-      input.vendorId,
-      input.availableBalanceAfterCents,
-      input.pendingBalanceAfterCents,
-      JSON.stringify(input.metadata),
-    ],
-  );
-  return mapLedgerRow(requiredRow(result.rows[0], "Dropship wallet pending funding failure did not return a row."));
+  const row = await failPendingFundingWalletLedgerWithClient(client, input);
+  return mapLedgerRow(requiredRow(row as WalletLedgerRow | undefined, "Dropship wallet pending funding failure did not return a row."));
 }
 
 async function loadWalletAccountForMutation(
@@ -3085,6 +3636,21 @@ async function loadWalletAccountForMutation(
     );
   }
   return account;
+}
+
+async function readWalletAccountLockFreeWithClient(
+  client: PoolClient,
+  vendorId: number,
+): Promise<DropshipWalletAccountRecord | null> {
+  const result = await client.query<WalletAccountRow>(
+    `SELECT id, vendor_id, available_balance_cents, pending_balance_cents, rewards_balance_cents,
+            currency, status, created_at, updated_at
+     FROM dropship.dropship_wallet_accounts
+     WHERE vendor_id = $1
+     LIMIT 1`,
+    [vendorId],
+  );
+  return result.rows[0] ? mapWalletAccountRow(result.rows[0]) : null;
 }
 
 async function getOrCreateWalletAccountWithClient(
@@ -3323,41 +3889,9 @@ async function insertLedgerEntryWithClient(
     rewardsBalanceAfterCents: number;
   },
 ): Promise<DropshipWalletLedgerRecord> {
-  const result = await client.query<WalletLedgerRow>(
-    `INSERT INTO dropship.dropship_wallet_ledger
-      (wallet_account_id, vendor_id, type, status, amount_cents, currency,
-       available_balance_after_cents, pending_balance_after_cents,
-       reference_type, reference_id, idempotency_key, funding_method_id,
-       external_transaction_id, metadata, created_at, settled_at,
-       rewards_balance_after_cents)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
-             $9, $10, $11, $12, $13, $14::jsonb, $15, $16, $17)
-     RETURNING id, wallet_account_id, vendor_id, type, status, amount_cents, currency,
-               available_balance_after_cents, pending_balance_after_cents, rewards_balance_after_cents,
-               reference_type, reference_id, idempotency_key, funding_method_id,
-               external_transaction_id, metadata, created_at, settled_at`,
-    [
-      input.walletAccountId,
-      input.vendorId,
-      input.type,
-      input.status,
-      input.amountCents,
-      input.currency,
-      input.availableBalanceAfterCents,
-      input.pendingBalanceAfterCents,
-      input.referenceType,
-      input.referenceId,
-      input.idempotencyKey,
-      input.fundingMethodId,
-      input.externalTransactionId,
-      JSON.stringify(input.metadata),
-      input.createdAt,
-      input.settledAt,
-      input.rewardsBalanceAfterCents,
-    ],
-  );
+  const row = await insertWalletLedgerFullRowWithClient(client, input);
   return mapLedgerRow(requiredRow(
-    result.rows[0],
+    row as WalletLedgerRow | undefined,
     "Dropship wallet ledger insert did not return a row.",
   ));
 }

@@ -56,7 +56,7 @@ export const BROWSER_SUITES = {
       "dropship-shipping-estimate", "dropship-wallet", "dropship-orders", "dropship-finance", "dropship-onboarding",
       "shared-shipping-configuration", "bounded-page-loading", "catalog-conversion",
     ].map((harness) => `test/browser/fixtures/${harness}-harness.tsx`),
-    ownedPrefixes: ["client/src/pages/dropship/", "client/src/components/shipping/", "server/modules/dropship/"],
+    ownedPrefixes: ["client/src/pages/dropship/", "client/src/components/shipping/", "server/modules/dropship/", "client/ops.html", "client/src/ops-main.tsx", "client/src/OpsApp.tsx"],
   },
 };
 
@@ -76,7 +76,7 @@ const ISOLATED_GLOBAL_FILES = new Set([
   "package.json", "package-lock.json", ".npmrc", ".nvmrc", "tsconfig.json", "vitest.config.ts",
 ]);
 const ISOLATED_GLOBAL_PREFIXES = ["client/public/", "attached_assets/", "scripts/ci/browser-", "scripts/ci/dropship-browser-", "scripts/ci/app-route-roots", "scripts/ci/test-impact", "scripts/ci/require-"];
-const KNOWN_NON_BROWSER_PREFIXES = ["server/", "migrations/", "docs/", "scripts/", ".github/"];
+const KNOWN_NON_BROWSER_PREFIXES = ["server/", "migrations/", "docs/", "scripts/", ".github/", "client/ops.html", "client/src/ops-main.tsx", "client/src/OpsApp.tsx"];
 const KNOWN_FEATURE_PREFIXES = ["client/src/pages/", "client/src/features/", "client/src/components/"];
 
 function sharedShellRoots(files, readSource) {

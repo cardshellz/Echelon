@@ -113,6 +113,7 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
         code: input.code,
         redirect_uri: this.config.ruName,
       }).toString(),
+      signal: AbortSignal.timeout(15_000),
     });
 
     const tokenData = await parseProviderJson(response, "DROPSHIP_EBAY_TOKEN_EXCHANGE_FAILED");
@@ -157,6 +158,7 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
         Authorization: `Bearer ${accessToken}`,
         Accept: "application/json",
       },
+      signal: AbortSignal.timeout(15_000),
     });
     if (!response.ok) {
       throw new DropshipError(
@@ -193,6 +195,7 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
         Authorization: `Bearer ${accessToken}`,
         Accept: "application/json",
       },
+      signal: AbortSignal.timeout(15_000),
     });
     if (!response.ok) {
       return { storeName: null, storeUrl: null, storeUrlPath: null };
@@ -281,6 +284,7 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
         client_secret: this.config.apiSecret,
         code: input.code,
       }),
+      signal: AbortSignal.timeout(15_000),
     });
 
     const tokenData = await parseProviderJson(response, "DROPSHIP_SHOPIFY_TOKEN_EXCHANGE_FAILED");

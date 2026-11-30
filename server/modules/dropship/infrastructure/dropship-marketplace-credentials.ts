@@ -337,7 +337,7 @@ export class PgDropshipMarketplaceCredentialRepository implements DropshipMarket
       await client.query("BEGIN");
       const connection = await loadConnectionForHealthUpdate(client, input);
       assertExpectedCredential(connection, input.expectedCredential);
-      assertRefreshAllowed(connection);
+      assertCredentialUseAllowed(connection);
       const accessRecord = this.tokenCipher.seal({
         tokenKind: "access",
         token: input.accessToken,
@@ -369,33 +369,53 @@ export class PgDropshipMarketplaceCredentialRepository implements DropshipMarket
         await insertTokenRecord(client, input.storeConnectionId, refreshRecord);
       }
 
-      await resolveStoreAuthHealthCheck(client, input.storeConnectionId, input.now);
-      const hasOpenBlockers = await hasOpenStoreSetupBlockers(client, input.storeConnectionId);
-      await client.query(
-        `UPDATE dropship.dropship_store_connections
-         SET access_token_ref = $2,
-             refresh_token_ref = COALESCE($3, refresh_token_ref),
-             token_expires_at = $4,
-             status = 'connected',
-             setup_status = $5,
-             updated_at = $6
-         WHERE id = $1`,
-        [
-          input.storeConnectionId,
-          accessRecord.tokenRef,
-          refreshRecord?.tokenRef ?? null,
-          input.accessTokenExpiresAt,
-          hasOpenBlockers ? "attention_required" : "ready",
-          input.now,
-        ],
-      );
+      const nextStatus = connection.status === "grace_period" ? "grace_period" : "connected";
+      if (connection.status === "grace_period") {
+        await client.query(
+          `UPDATE dropship.dropship_store_connections
+           SET access_token_ref = $2,
+               refresh_token_ref = COALESCE($3, refresh_token_ref),
+               token_expires_at = $4,
+               updated_at = $5
+           WHERE id = $1
+             AND status = 'grace_period'`,
+          [
+            input.storeConnectionId,
+            accessRecord.tokenRef,
+            refreshRecord?.tokenRef ?? null,
+            input.accessTokenExpiresAt,
+            input.now,
+          ],
+        );
+      } else {
+        await resolveStoreAuthHealthCheck(client, input.storeConnectionId, input.now);
+        const hasOpenBlockers = await hasOpenStoreSetupBlockers(client, input.storeConnectionId);
+        await client.query(
+          `UPDATE dropship.dropship_store_connections
+           SET access_token_ref = $2,
+               refresh_token_ref = COALESCE($3, refresh_token_ref),
+               token_expires_at = $4,
+               status = 'connected',
+               setup_status = $5,
+               updated_at = $6
+           WHERE id = $1`,
+          [
+            input.storeConnectionId,
+            accessRecord.tokenRef,
+            refreshRecord?.tokenRef ?? null,
+            input.accessTokenExpiresAt,
+            hasOpenBlockers ? "attention_required" : "ready",
+            input.now,
+          ],
+        );
+      }
 
       const updatedConnection = {
         ...connection,
         access_token_ref: accessRecord.tokenRef,
         refresh_token_ref: refreshRecord?.tokenRef ?? connection.refresh_token_ref,
         token_expires_at: input.accessTokenExpiresAt,
-        status: "connected",
+        status: nextStatus,
       };
       const tokens = await loadTokenRows(client, input.storeConnectionId);
       const credentials = mapCredentials({
@@ -598,6 +618,18 @@ function assertRefreshAllowed(connection: StoreConnectionCredentialRow): void {
   }
 }
 
+function assertCredentialUseAllowed(connection: StoreConnectionCredentialRow): void {
+  if (
+    connection.status !== "connected"
+    && connection.status !== "refresh_failed"
+    && connection.status !== "grace_period"
+  ) {
+    throw new DropshipError("DROPSHIP_STORE_CONNECTION_NOT_CONNECTED", "Dropship store connection is not connected.", {
+      vendorId: connection.vendor_id, storeConnectionId: connection.id, status: connection.status, retryable: false,
+    });
+  }
+}
+
 async function loadConnection(
   client: PoolClient,
   input: {
@@ -628,7 +660,7 @@ async function loadConnection(
       retryable: false,
     });
   }
-  assertRefreshAllowed(connection);
+  assertCredentialUseAllowed(connection);
   return connection;
 }
 

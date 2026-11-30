@@ -55,7 +55,7 @@ describe("PgDropshipOrderAcceptanceRepository", () => {
     const candidateValidation = sourceBlock(
       ACCEPTANCE_REPOSITORY_SRC,
       "function assertListingCandidateCanAccept",
-      "function summarizeInventoryAvailability",
+      "function buildWalletLedgerIdempotencyKey",
     );
 
     expect(candidateQuery).toContain("pv.sales_eligibility");
@@ -65,5 +65,6 @@ describe("PgDropshipOrderAcceptanceRepository", () => {
     expect(candidateValidation).toContain("customerSellable: candidate.customerSellable");
     expect(candidateValidation).toContain("DROPSHIP_ORDER_CATALOG_VARIANT_NOT_ELIGIBLE");
     expect(ACCEPTANCE_REPOSITORY_SRC).not.toContain("dropship_eligible");
+    expect(ACCEPTANCE_REPOSITORY_SRC).not.toContain("inventory.inventory_levels");
   });
 });

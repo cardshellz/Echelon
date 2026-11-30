@@ -294,4 +294,10 @@ export const POSTGRES_TEST_FILES: readonly string[] = Object.freeze([
   "server/modules/shipping-engine/__tests__/integration/channel-packaging.integration.test.ts",
   "server/modules/shipping-engine/__tests__/integration/warehouse-packaging.integration.test.ts",
   "server/modules/returns/__tests__/integration/return-coexistence-entitlement-fence.integration.test.ts",
+  "server/modules/dropship/__tests__/integration/dropship-schema.integration.test.ts",
+  "server/modules/dropship/__tests__/integration/dropship-ebay-order-intake-recovery.integration.test.ts",
+  "server/modules/dropship/__tests__/integration/dropship-batch1-financial-fences.integration.test.ts",
+  "server/modules/dropship/__tests__/integration/dropship-batch2-order-fulfillment-fences.integration.test.ts",
+  "server/modules/dropship/__tests__/integration/dropship-batch3-sso-and-entitlement.integration.test.ts",
+  "server/modules/dropship/__tests__/integration/dropship-batch4-immutability-and-ledger.integration.test.ts",
 ]);

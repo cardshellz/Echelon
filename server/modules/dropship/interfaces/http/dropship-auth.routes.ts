@@ -7,6 +7,7 @@ import { PgDropshipAuthIdentityRepository } from "../../infrastructure/dropship-
 import { BcryptDropshipPasswordHasher } from "../../infrastructure/dropship-password-hasher";
 import { SmtpDropshipAuthEmailSender } from "../../infrastructure/dropship-auth-email.sender";
 import { SimpleWebAuthnPasskeyProvider } from "../../infrastructure/simple-webauthn-passkey.provider";
+import { HmacDropshipSsoHandoffVerifier } from "../../infrastructure/dropship-sso-handoff";
 import { createDropshipVendorProvisioningServiceFromEnv } from "../../infrastructure/dropship-vendor-provisioning.factory";
 import { DropshipAuthService, type DropshipAuthCodeGenerator } from "../../application/dropship-auth-service";
 import type {
@@ -24,6 +25,7 @@ import {
   completeDropshipPasskeyRegistrationInputSchema,
   completeDropshipAccountBootstrapInputSchema,
   dropshipPasswordLoginInputSchema,
+  exchangeDropshipSsoHandoffInputSchema,
   lookupDropshipAuthEmailInputSchema,
   startDropshipPasskeyLoginInputSchema,
   startDropshipAccountBootstrapInputSchema,
@@ -119,6 +121,7 @@ export function registerDropshipAuthRoutes(
       const input = parseBody(completeDropshipAccountBootstrapInputSchema, req.body);
       const principal = await service.completeAccountBootstrap(input);
       const vendor = await provisionDropshipVendorProfile(vendorProvisioningService, principal);
+      await regenerateSessionIfSupported(req);
       req.session.dropship = principal;
       req.session.dropshipSensitiveProofs = {};
       await saveSession(req);
@@ -133,6 +136,26 @@ export function registerDropshipAuthRoutes(
       const input = parseBody(dropshipPasswordLoginInputSchema, req.body);
       const principal = await service.loginWithPassword(input);
       const vendor = await provisionDropshipVendorProfile(vendorProvisioningService, principal);
+      await regenerateSessionIfSupported(req);
+      req.session.dropship = principal;
+      req.session.dropshipSensitiveProofs = {};
+      await saveSession(req);
+      return res.json({
+        principal,
+        vendor,
+        sensitiveActionStepUp: principal.hasPasskey ? "passkey" : "email_mfa",
+      });
+    } catch (error) {
+      return sendDropshipAuthError(res, error);
+    }
+  });
+
+  app.post("/api/dropship/auth/sso/exchange", authRateLimiter, async (req, res) => {
+    try {
+      const input = parseBody(exchangeDropshipSsoHandoffInputSchema, req.body);
+      const principal = await service.exchangeSsoHandoff(input);
+      const vendor = await provisionDropshipVendorProfile(vendorProvisioningService, principal);
+      await regenerateSessionIfSupported(req);
       req.session.dropship = principal;
       req.session.dropshipSensitiveProofs = {};
       await saveSession(req);
@@ -161,6 +184,7 @@ export function registerDropshipAuthRoutes(
       const input = parseBody(completeDropshipPasswordResetInputSchema, req.body);
       const principal = await service.completePasswordReset(input);
       const vendor = await provisionDropshipVendorProfile(vendorProvisioningService, principal);
+      await regenerateSessionIfSupported(req);
       req.session.dropship = principal;
       req.session.dropshipSensitiveProofs = {};
       await saveSession(req);
@@ -191,6 +215,7 @@ export function registerDropshipAuthRoutes(
       }
       const principal = await passkeyService.completeLogin(challenge, input);
       const vendor = await provisionDropshipVendorProfile(vendorProvisioningService, principal);
+      await regenerateSessionIfSupported(req);
       req.session.dropship = principal;
       req.session.dropshipSensitiveProofs = {};
       delete req.session.dropshipPasskeyLogin;
@@ -482,6 +507,7 @@ export function requireDropshipSensitiveActionProof(
 
 export function createDropshipAuthServiceFromEnv(): DropshipAuthService {
   const entitlementAdapter = new ShellzClubEntitlementAdapter();
+  const ssoSecret = (process.env.DROPSHIP_SSO_HANDOFF_SECRET ?? "").trim();
   return new DropshipAuthService({
     identity: entitlementAdapter,
     entitlement: entitlementAdapter,
@@ -492,6 +518,7 @@ export function createDropshipAuthServiceFromEnv(): DropshipAuthService {
     clock: new SystemClock(),
     logger: new ConsoleDropshipLogger(),
     challengeSecret: process.env.DROPSHIP_AUTH_CHALLENGE_SECRET ?? process.env.SESSION_SECRET ?? "",
+    ssoHandoffVerifier: ssoSecret.length >= 32 ? new HmacDropshipSsoHandoffVerifier(ssoSecret) : undefined,
   });
 }
 
@@ -563,6 +590,9 @@ function statusForDropshipError(code: string): number {
     case "DROPSHIP_MEMBER_NOT_FOUND":
     case "DROPSHIP_PASSKEY_AUTHENTICATION_FAILED":
     case "DROPSHIP_PASSKEY_NOT_FOUND":
+    case "DROPSHIP_SSO_TOKEN_INVALID":
+    case "DROPSHIP_SSO_TOKEN_EXPIRED":
+    case "DROPSHIP_SSO_TOKEN_REPLAYED":
       return 401;
     case "DROPSHIP_ENTITLEMENT_REQUIRED":
     case "DROPSHIP_PASSKEY_STEP_UP_REQUIRED":
@@ -572,12 +602,15 @@ function statusForDropshipError(code: string): number {
     case "DROPSHIP_PASSKEY_MEMBER_MISMATCH":
     case "DROPSHIP_AUTH_IDENTITY_REQUIRED":
     case "DROPSHIP_AUTH_IDENTITY_MEMBER_MISMATCH":
+    case "DROPSHIP_AUTH_IDENTITY_INACTIVE":
+    case "DROPSHIP_SSO_IDENTITY_MISMATCH":
       return 403;
     case "DROPSHIP_PASSKEY_ALREADY_REGISTERED":
       return 409;
     case "DROPSHIP_PASSKEY_CHALLENGE_EXPIRED":
       return 410;
     case "DROPSHIP_AUTH_EMAIL_DELIVERY_FAILED":
+    case "DROPSHIP_SSO_NOT_CONFIGURED":
       return 503;
     default:
       return 500;
@@ -635,7 +668,20 @@ function publicErrorContext(context: Record<string, unknown> | undefined): Recor
   delete redacted.passwordHash;
   delete redacted.challengeHash;
   delete redacted.verificationCode;
+  delete redacted.token;
   return redacted;
+}
+
+function regenerateSessionIfSupported(req: Request): Promise<void> {
+  if (typeof req.session.regenerate !== "function") {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    req.session.regenerate((error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
 }
 
 function saveSession(req: Request): Promise<void> {

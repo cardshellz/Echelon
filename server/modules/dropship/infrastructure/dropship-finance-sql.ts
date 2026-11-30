@@ -1482,20 +1482,27 @@ credits AS (
 )
 SELECT 'return_settlement'::text AS item_kind, s.id::text AS item_id, s.vendor_id, NULL::integer AS intake_id,
        'settlement_matches_wallet'::text AS detail_key,
-       s.gross AS expected_cents, lc.amount_cents::bigint AS found_cents,
-       (COALESCE(lc.amount_cents::bigint, 0) - s.gross) AS difference_cents,
-       COALESCE((s.gross > 0 AND lc.amount_cents::bigint IS DISTINCT FROM s.gross) OR (s.gross = 0 AND lc.id IS NOT NULL)
+       s.gross AS expected_cents,
+       CASE WHEN lc.id IS NULL AND lr.id IS NULL THEN NULL ELSE (COALESCE(lc.amount_cents::bigint, 0) + COALESCE(lr.amount_cents::bigint, 0)) END AS found_cents,
+       ((COALESCE(lc.amount_cents::bigint, 0) + COALESCE(lr.amount_cents::bigint, 0)) - s.gross) AS difference_cents,
+       COALESCE((s.gross > 0 AND (COALESCE(lc.amount_cents::bigint, 0) + COALESCE(lr.amount_cents::bigint, 0)) IS DISTINCT FROM s.gross)
+             OR (s.gross = 0 AND (lc.id IS NOT NULL OR lr.id IS NOT NULL))
              OR (s.fee > 0 AND lf.amount_cents::bigint IS DISTINCT FROM -s.fee) OR (s.fee = 0 AND lf.id IS NOT NULL), true) AS is_exception
 FROM s
 LEFT JOIN ${LEDGER} lc ON lc.reference_type = 'return_case_vendor_settlement' AND lc.reference_id = s.id::text || ':credit'
+LEFT JOIN ${LEDGER} lr ON lr.reference_type = 'return_case_vendor_settlement' AND lr.reference_id = s.id::text || ':rewards'
 LEFT JOIN ${LEDGER} lf ON lf.reference_type = 'return_case_vendor_settlement' AND lf.reference_id = s.id::text || ':fee'
 UNION ALL
 SELECT 'rma_inspection', ins.id::text, ins.vendor_id, ins.intake_id, 'inspection_matches_wallet',
-       ins.credit, lc.amount_cents::bigint, (COALESCE(lc.amount_cents::bigint, 0) - ins.credit),
-       COALESCE((ins.credit > 0 AND lc.amount_cents::bigint IS DISTINCT FROM ins.credit) OR (ins.credit = 0 AND lc.id IS NOT NULL)
+       ins.credit,
+       CASE WHEN lc.id IS NULL AND lr.id IS NULL THEN NULL ELSE (COALESCE(lc.amount_cents::bigint, 0) + COALESCE(lr.amount_cents::bigint, 0)) END,
+       ((COALESCE(lc.amount_cents::bigint, 0) + COALESCE(lr.amount_cents::bigint, 0)) - ins.credit),
+       COALESCE((ins.credit > 0 AND (COALESCE(lc.amount_cents::bigint, 0) + COALESCE(lr.amount_cents::bigint, 0)) IS DISTINCT FROM ins.credit)
+             OR (ins.credit = 0 AND (lc.id IS NOT NULL OR lr.id IS NOT NULL))
              OR (ins.fee > 0 AND lf.amount_cents::bigint IS DISTINCT FROM -ins.fee) OR (ins.fee = 0 AND lf.id IS NOT NULL), true)
 FROM ins
 LEFT JOIN ${LEDGER} lc ON lc.reference_type = 'dropship_rma' AND lc.reference_id = ins.rma_id::text || ':credit'
+LEFT JOIN ${LEDGER} lr ON lr.reference_type = 'dropship_rma' AND lr.reference_id = ins.rma_id::text || ':rewards'
 LEFT JOIN ${LEDGER} lf ON lf.reference_type = 'dropship_rma' AND lf.reference_id = ins.rma_id::text || ':fee'
 UNION ALL
 SELECT 'order', c.intake_id::text, c.vendor_id, c.intake_id, 'credited_once_within_billed',

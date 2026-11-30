@@ -37,6 +37,8 @@ const EBAY_BASE_URLS: Record<EbayEnvironment, string> = {
   sandbox: "https://api.sandbox.ebay.com",
   production: "https://api.ebay.com",
 };
+export const DEFAULT_EBAY_ORDER_CANCEL_REASON = "OUT_OF_STOCK_OR_CANNOT_FULFILL";
+export const EBAY_ORDER_CANCELLATION_TIMEOUT_MS = 15_000;
 
 export class EbayDropshipOrderCancellationProvider implements DropshipMarketplaceOrderCancellationProvider {
   private readonly tokenOwner: DropshipEbayTokenOwner;
@@ -93,16 +95,26 @@ export class EbayDropshipOrderCancellationProvider implements DropshipMarketplac
     path: string;
     body: unknown;
   }): Promise<T> {
-    const response = await this.fetchImpl(`${EBAY_BASE_URLS[input.config.environment]}${input.path}`, {
-      method: input.method,
-      headers: {
-        Authorization: buildEbayPostOrderAuthorization(input.credential.accessToken),
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "Content-Language": "en-US",
-      },
-      body: JSON.stringify(input.body),
-    });
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${EBAY_BASE_URLS[input.config.environment]}${input.path}`, {
+        method: input.method,
+        headers: {
+          Authorization: buildEbayPostOrderAuthorization(input.credential.accessToken),
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "Content-Language": "en-US",
+        },
+        body: JSON.stringify(input.body),
+        signal: AbortSignal.timeout(EBAY_ORDER_CANCELLATION_TIMEOUT_MS),
+      });
+    } catch (error) {
+      throw new DropshipError(
+        "DROPSHIP_EBAY_ORDER_CANCELLATION_NETWORK_ERROR",
+        error instanceof Error ? error.message : "eBay order cancellation request failed.",
+        { retryable: true },
+      );
+    }
     const text = await response.text();
     if (!response.ok) {
       const accessTokenRejected = isEbayResourceAuthFailureStatus(response.status);
@@ -138,7 +150,7 @@ export class EbayDropshipOrderCancellationProvider implements DropshipMarketplac
 function parseEbayCancellationConfig(config: Record<string, unknown>): Omit<EbayCancellationConfig, "environment"> {
   const cancellation = recordFromConfig(config, "cancellation");
   return {
-    cancelReason: requiredConfigString(cancellation, "cancelReason"),
+    cancelReason: resolveCancelReason(cancellation),
     buyerPaid: optionalConfigBoolean(cancellation, "buyerPaid"),
   };
 }
@@ -167,13 +179,17 @@ function buildEbayCancellationPayload(
   return payload;
 }
 
-function requiredConfigString(config: Record<string, unknown>, key: string): string {
-  const value = config[key];
+function resolveCancelReason(config: Record<string, unknown>): string {
+  const value = config.cancelReason;
+  if (value === undefined || value === null) {
+    const envDefault = process.env.DROPSHIP_EBAY_DEFAULT_CANCEL_REASON?.trim();
+    return envDefault && envDefault.length > 0 ? envDefault : DEFAULT_EBAY_ORDER_CANCEL_REASON;
+  }
   if (typeof value !== "string" || !value.trim()) {
     throw new DropshipError(
       "DROPSHIP_EBAY_ORDER_CANCELLATION_CONFIG_REQUIRED",
       "eBay order cancellation configuration is incomplete.",
-      { missingKey: `cancellation.${key}`, retryable: false },
+      { missingKey: "cancellation.cancelReason", retryable: false },
     );
   }
   return value.trim();

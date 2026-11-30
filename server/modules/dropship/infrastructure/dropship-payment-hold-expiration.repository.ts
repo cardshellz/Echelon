@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
+import { cancelStagedDropshipOrderInTransaction } from "../../oms/dropship-order-authority.api";
 import type {
   DropshipExpiringPaymentHoldRecord,
   DropshipExpiredPaymentHoldRecord,
@@ -16,6 +17,14 @@ interface ExpiredPaymentHoldRow {
   external_order_id: string;
   payment_hold_expires_at: Date;
   cancellation_status: string | null;
+  oms_order_id?: string | number | null;
+}
+
+interface UnfinalizedStageRow {
+  oms_order_id: string | number;
+  state: string;
+  claim_attempt_number: number | null;
+  inventory_released_at: Date | null;
 }
 
 export class PgDropshipPaymentHoldExpirationRepository implements DropshipPaymentHoldExpirationRepository {
@@ -74,11 +83,18 @@ export class PgDropshipPaymentHoldExpirationRepository implements DropshipPaymen
          FROM candidates
          WHERE oi.id = candidates.id
          RETURNING oi.id, oi.vendor_id, oi.store_connection_id, oi.external_order_id,
-                   oi.payment_hold_expires_at, oi.cancellation_status`,
+                   oi.payment_hold_expires_at, oi.cancellation_status, oi.oms_order_id`,
         [input.now, input.limit, PAYMENT_HOLD_EXPIRED_STATUS, PAYMENT_HOLD_EXPIRED_REASON],
       );
 
       for (const row of result.rows) {
+        if (row.oms_order_id != null) {
+          await expireUnfinalizedCanonicalStageWithClient(client, {
+            intakeId: row.id,
+            occurredAt: input.now,
+            reason: PAYMENT_HOLD_EXPIRED_STATUS,
+          });
+        }
         await recordPaymentHoldExpirationAuditEvent(client, {
           row,
           workerId: input.workerId,
@@ -93,6 +109,63 @@ export class PgDropshipPaymentHoldExpirationRepository implements DropshipPaymen
       throw error;
     } finally {
       client.release();
+    }
+  }
+}
+
+async function expireUnfinalizedCanonicalStageWithClient(
+  client: PoolClient,
+  input: {
+    intakeId: number;
+    occurredAt: Date;
+    reason: string;
+  },
+): Promise<void> {
+  const stageResult = await client.query<UnfinalizedStageRow>(
+    `SELECT oms_order_id, state, claim_attempt_number, inventory_released_at
+     FROM dropship.dropship_order_acceptance_stages
+     WHERE intake_id = $1
+     LIMIT 1
+     FOR UPDATE`,
+    [input.intakeId],
+  );
+  const stage = stageResult.rows[0];
+  if (!stage) return;
+
+  if (stage.state === "inventory_released" && stage.claim_attempt_number != null) {
+    const expiredAt = stage.inventory_released_at && stage.inventory_released_at > input.occurredAt
+      ? stage.inventory_released_at
+      : input.occurredAt;
+    await client.query(
+      `UPDATE dropship.dropship_order_acceptance_claim_attempts
+       SET state = 'expired',
+           expired_at = $3,
+           updated_at = $3
+       WHERE intake_id = $1
+         AND attempt_number = $2
+         AND state = 'released'`,
+      [input.intakeId, stage.claim_attempt_number, expiredAt],
+    );
+    await client.query(
+      `UPDATE dropship.dropship_order_acceptance_stages
+       SET state = 'expired',
+           expired_at = $2,
+           updated_at = $2
+       WHERE intake_id = $1
+         AND state = 'inventory_released'`,
+      [input.intakeId, expiredAt],
+    );
+  }
+
+  if (stage.state === "prepared" || stage.state === "inventory_released" || stage.state === "expired") {
+    const omsOrderId = Number(stage.oms_order_id);
+    if (Number.isSafeInteger(omsOrderId) && omsOrderId > 0) {
+      await cancelStagedDropshipOrderInTransaction(client, {
+        omsOrderId,
+        intakeId: input.intakeId,
+        cancelledAt: input.occurredAt,
+        reason: input.reason,
+      });
     }
   }
 }

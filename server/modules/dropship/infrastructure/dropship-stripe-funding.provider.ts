@@ -161,6 +161,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     existingProviderCustomerId: string | null;
     successUrl: string;
     cancelUrl: string;
+    idempotencyKey?: string;
     now: Date;
   }) {
     const stripe = this.getStripe();
@@ -178,7 +179,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
       requested_rail: input.rail,
       requested_at: input.now.toISOString(),
     };
-    const session = await this.callStripe("createStripeSetupSession", () => stripe.checkout.sessions.create({
+    const sessionParams: Stripe.Checkout.SessionCreateParams = {
       mode: "setup",
       customer: customerId,
       payment_method_types: paymentMethodTypesForRail(input.rail),
@@ -189,7 +190,12 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
       setup_intent_data: {
         metadata,
       },
-    }));
+    };
+    const session = await this.callStripe("createStripeSetupSession", () => (
+      input.idempotencyKey
+        ? stripe.checkout.sessions.create(sessionParams, { idempotencyKey: input.idempotencyKey })
+        : stripe.checkout.sessions.create(sessionParams)
+    ));
 
     if (!session.url) {
       throw new DropshipError(
@@ -221,6 +227,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     providerPaymentMethodId: string | null;
     successUrl: string;
     cancelUrl: string;
+    idempotencyKey?: string;
     now: Date;
   }): Promise<DropshipStripeWalletFundingSession> {
     const stripe = this.getStripe();
@@ -268,7 +275,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
         quantity: 1,
       });
     }
-    const session = await this.callStripe("createStripeWalletFundingSession", () => stripe.checkout.sessions.create({
+    const sessionParams: Stripe.Checkout.SessionCreateParams = {
       mode: "payment",
       customer: customerId,
       payment_method_types: paymentMethodTypesForRail(input.rail),
@@ -281,7 +288,12 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
         setup_future_usage: "off_session",
         metadata,
       },
-    }));
+    };
+    const session = await this.callStripe("createStripeWalletFundingSession", () => (
+      input.idempotencyKey
+        ? stripe.checkout.sessions.create(sessionParams, { idempotencyKey: input.idempotencyKey })
+        : stripe.checkout.sessions.create(sessionParams)
+    ));
 
     if (!session.url) {
       throw new DropshipError(
@@ -791,6 +803,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     this.stripeClient = new Stripe(secretKey, {
       apiVersion: STRIPE_API_VERSION as Stripe.LatestApiVersion,
       typescript: true,
+      timeout: 15_000,
     });
     return this.stripeClient;
   }
@@ -808,11 +821,13 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
   }
 
   private getWebhookSecret(): string {
-    const secret =
+    const dedicatedSecret =
       this.config.webhookSecret
       ?? process.env.DROPSHIP_STRIPE_WEBHOOK_SECRET
-      ?? process.env.STRIPE_DROPSHIP_WEBHOOK_SECRET
-      ?? process.env.STRIPE_WEBHOOK_SECRET;
+      ?? process.env.STRIPE_DROPSHIP_WEBHOOK_SECRET;
+    const secret =
+      dedicatedSecret
+      ?? (process.env.NODE_ENV === "production" ? undefined : process.env.STRIPE_WEBHOOK_SECRET);
     if (!secret) {
       throw new DropshipError(
         "DROPSHIP_STRIPE_WEBHOOK_SECRET_NOT_CONFIGURED",

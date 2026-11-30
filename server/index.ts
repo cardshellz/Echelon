@@ -46,6 +46,7 @@ import cookieParser from "cookie-parser";
 import { randomUUID, timingSafeEqual } from "crypto";
 import { registerRoutes } from "./routes";
 import { serveStatic } from "./static";
+import { createOpsPortalHostBoundaryMiddleware } from "./ops-portal-host-boundary";
 import { createServer } from "http";
 import { setupWebSocket } from "./websocket";
 // REMOVED: order-sync-listener deleted (Phase 3 - duplicate path eliminated)
@@ -208,7 +209,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 });
 
 // Trust proxy for Heroku (needed for secure cookies behind load balancer)
-if (process.env.NODE_ENV === "production") {
+if (process.env.NODE_ENV === "production" || process.env.TRUST_PROXY === "true") {
   app.set("trust proxy", 1);
 }
 
@@ -240,13 +241,14 @@ const sessionMiddleware = session({
   resave: false,
   saveUninitialized: false,
   cookie: {
-    secure: process.env.TRUST_PROXY === "true",
+    secure: process.env.TRUST_PROXY === "true" || process.env.NODE_ENV === "production",
     httpOnly: true,
     maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
     sameSite: "lax", // Required for PWA compatibility
   },
 });
 
+app.use(createOpsPortalHostBoundaryMiddleware());
 app.use(sessionMiddleware);
 app.use(createStaffSessionGate());
 

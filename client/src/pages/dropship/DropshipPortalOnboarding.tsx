@@ -370,8 +370,12 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
     : "";
   const shopifyDomainRequired = platform === "shopify" && !selectedShopifyDomain;
   const connectDisabled = !canStartStoreOAuth || shopifyDomainRequired || pendingAction !== null || (!principal?.hasPasskey && emailCodeSent && verificationCode.length !== 6);
+  const shopifyLaunchEnabled = onboarding.storeConnections.enabledPlatforms
+    ? onboarding.storeConnections.enabledPlatforms.includes("shopify")
+    : false;
   const ebaySelectable = canConnectStore || reconnectableConnections.some((connection) => connection.platform === "ebay");
-  const shopifySelectable = canConnectStore || reconnectableConnections.some((connection) => connection.platform === "shopify");
+  const shopifySelectable = (canConnectStore && shopifyLaunchEnabled)
+    || reconnectableConnections.some((connection) => connection.platform === "shopify");
   useEffect(() => {
     if (!canConnectStore && occupiedPlatform && platform !== occupiedPlatform) {
       setPlatform(occupiedPlatform);
@@ -542,6 +546,11 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
         >
           <Store className="h-4 w-4" />
           Shopify
+          {!shopifyLaunchEnabled && (
+            <Badge variant="secondary" className="ml-1 text-[10px]">
+              Coming soon
+            </Badge>
+          )}
           {platform === "shopify" && <CheckCircle2 className="h-4 w-4" />}
         </Button>
       </div>

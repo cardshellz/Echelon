@@ -52,7 +52,17 @@ export function registerDropshipStoreConnectionRoutes(
     try {
       const input = parseDropshipOAuthCallbackQuery(req.query);
       returnTo = service.resolveOAuthCallbackReturnTo(input.state);
-      const result = await service.completeOAuthCallback(input);
+      const sessionMemberId = req.session?.dropship?.memberId;
+      if (!sessionMemberId) {
+        throw new DropshipError(
+          "DROPSHIP_AUTH_REQUIRED",
+          "Active .ops session is required to complete store authorization.",
+        );
+      }
+      const result = await service.completeOAuthCallback({
+        ...input,
+        expectedMemberId: sessionMemberId,
+      });
       return res.redirect(buildDropshipPortalOAuthRedirect({
         portalUrl: DROPSHIP_PORTAL_URL,
         status: "connected",
@@ -68,6 +78,23 @@ export function registerDropshipStoreConnectionRoutes(
       }));
     }
   });
+
+  app.post(
+    "/api/dropship/store-connections/oauth/complete",
+    requireDropshipAuth,
+    async (req, res) => {
+      try {
+        const input = parseBody(completeDropshipStoreConnectionOAuthInputSchema, req.body);
+        const result = await service.completeOAuthCallback({
+          ...input,
+          expectedMemberId: req.session.dropship!.memberId,
+        });
+        return res.json(result);
+      } catch (error) {
+        return sendDropshipStoreConnectionError(res, error);
+      }
+    },
+  );
 
   app.post(
     "/api/dropship/store-connections/:storeConnectionId/disconnect",
@@ -167,6 +194,7 @@ function statusForDropshipStoreConnectionError(code: string): number {
       return 401;
     case "DROPSHIP_ENTITLEMENT_REQUIRED":
     case "DROPSHIP_VENDOR_NOT_CONNECTABLE":
+    case "DROPSHIP_STORE_OAUTH_SESSION_MISMATCH":
       return 403;
     case "DROPSHIP_STORE_CONNECTION_NOT_FOUND":
       return 404;
@@ -174,6 +202,7 @@ function statusForDropshipStoreConnectionError(code: string): number {
     case "DROPSHIP_STORE_OAUTH_TARGET_MISMATCH":
     case "DROPSHIP_STORE_OAUTH_TARGET_CHANGED":
     case "DROPSHIP_STORE_CONNECTION_LIMIT_REACHED":
+    case "DROPSHIP_PLATFORM_NOT_ENABLED_FOR_LAUNCH":
       return 409;
     case "DROPSHIP_OAUTH_STATE_EXPIRED":
       return 410;

@@ -6,6 +6,10 @@ import type { DropshipNoInspectionReviewService } from "../../application/dropsh
 import { createDropshipReturnServiceFromEnv } from "../../infrastructure/dropship-return.factory";
 import { createDropshipNoInspectionReviewServiceFromEnv } from "../../infrastructure/dropship-no-inspection-review.factory";
 import { requireDropshipAuth } from "./dropship-auth.routes";
+import {
+  dropshipVendorReturnDetailResponseSchema,
+  dropshipVendorReturnListResponseSchema,
+} from "../../../../../shared/dropship/vendor-portal-redaction";
 import { logger } from "../../../../platform/observability/logger";
 
 type SessionUser = {
@@ -25,7 +29,24 @@ export function registerDropshipReturnRoutes(
         page: parsePositiveIntegerQuery(req.query.page, 1),
         limit: parsePositiveIntegerQuery(req.query.limit, 50),
       });
-      return res.json(result);
+      const response = dropshipVendorReturnListResponseSchema.safeParse(result);
+      if (!response.success) {
+        logger.error("DROPSHIP_VENDOR_RETURN_LIST_CONTRACT_INVALID", {
+          code: "DROPSHIP_VENDOR_RETURN_LIST_CONTRACT_INVALID",
+          message: "Return list did not fit the vendor contract; nothing was sent.",
+          context: {
+            memberId: req.session.dropship!.memberId,
+            issues: response.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })),
+          },
+        });
+        return res.status(500).json({
+          error: {
+            code: "DROPSHIP_RETURN_INTERNAL_ERROR",
+            message: "Dropship return request failed.",
+          },
+        });
+      }
+      return res.json(response.data);
     } catch (error) {
       return sendDropshipReturnError(res, error);
     }
@@ -45,11 +66,30 @@ export function registerDropshipReturnRoutes(
 
   app.get("/api/dropship/returns/:rmaId", requireDropshipAuth, async (req, res) => {
     try {
+      const rmaId = parsePositiveInteger(req.params.rmaId, "rmaId");
       const rma = await service.getForMember(
         req.session.dropship!.memberId,
-        parsePositiveInteger(req.params.rmaId, "rmaId"),
+        rmaId,
       );
-      return res.json({ rma });
+      const response = dropshipVendorReturnDetailResponseSchema.safeParse({ rma });
+      if (!response.success) {
+        logger.error("DROPSHIP_VENDOR_RETURN_DETAIL_CONTRACT_INVALID", {
+          code: "DROPSHIP_VENDOR_RETURN_DETAIL_CONTRACT_INVALID",
+          message: "Return detail did not fit the vendor contract; nothing was sent.",
+          context: {
+            rmaId,
+            memberId: req.session.dropship!.memberId,
+            issues: response.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })),
+          },
+        });
+        return res.status(500).json({
+          error: {
+            code: "DROPSHIP_RETURN_INTERNAL_ERROR",
+            message: "Dropship return request failed.",
+          },
+        });
+      }
+      return res.json(response.data);
     } catch (error) {
       return sendDropshipReturnError(res, error);
     }
@@ -287,6 +327,7 @@ function statusForDropshipReturnError(code: string): number {
     case "DROPSHIP_RETURN_WINDOW_EXPIRED":
     case "DROPSHIP_RETURN_QUANTITY_EXCEEDED":
     case "DROPSHIP_RETURN_CANONICAL_SETTLEMENT_CONFLICT":
+    case "DROPSHIP_RETURN_CREDIT_EXCEEDS_ORDER_DEBIT":
     case "DROPSHIP_RETURN_POLICY_REQUIRED":
     case "DROPSHIP_RETURN_POLICY_IDEMPOTENCY_CONFLICT":
     case "DROPSHIP_RETURN_POLICY_COMMAND_INCOMPLETE":
