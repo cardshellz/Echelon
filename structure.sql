@@ -1472,6 +1472,45 @@ $$;
 
 
 --
+-- Name: dropship_audit_events_immutability_guard(); Type: FUNCTION; Schema: dropship; Owner: -
+--
+
+CREATE FUNCTION dropship.dropship_audit_events_immutability_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    RAISE EXCEPTION 'dropship_audit_events is append-only; DELETE is forbidden (id=%).', OLD.id
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF TG_OP = 'UPDATE' THEN
+    IF OLD.store_connection_id IS NOT NULL
+       AND NEW.store_connection_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM dropship.dropship_store_connections WHERE id = OLD.store_connection_id)
+       AND NEW.id IS NOT DISTINCT FROM OLD.id
+       AND NEW.vendor_id IS NOT DISTINCT FROM OLD.vendor_id
+       AND NEW.entity_type IS NOT DISTINCT FROM OLD.entity_type
+       AND NEW.entity_id IS NOT DISTINCT FROM OLD.entity_id
+       AND NEW.event_type IS NOT DISTINCT FROM OLD.event_type
+       AND NEW.actor_type IS NOT DISTINCT FROM OLD.actor_type
+       AND NEW.actor_id IS NOT DISTINCT FROM OLD.actor_id
+       AND NEW.severity IS NOT DISTINCT FROM OLD.severity
+       AND NEW.payload IS NOT DISTINCT FROM OLD.payload
+       AND NEW.created_at IS NOT DISTINCT FROM OLD.created_at THEN
+      RETURN NEW;
+    END IF;
+
+    RAISE EXCEPTION 'dropship_audit_events is append-only; UPDATE is forbidden (id=%).', OLD.id
+      USING ERRCODE = '55000';
+  END IF;
+
+  RETURN NULL;
+END;
+$$;
+
+
+--
 -- Name: dropship_cost_change_entry_actions_guard(); Type: FUNCTION; Schema: dropship; Owner: -
 --
 
@@ -1693,6 +1732,113 @@ BEGIN
     NEW.revision := OLD.revision;
   END IF;
   RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: dropship_strict_append_only_guard(); Type: FUNCTION; Schema: dropship; Owner: -
+--
+
+CREATE FUNCTION dropship.dropship_strict_append_only_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  RAISE EXCEPTION '%.% is append-only; % is forbidden (id=%).', TG_TABLE_SCHEMA, TG_TABLE_NAME, TG_OP, OLD.id
+    USING ERRCODE = '55000';
+END;
+$$;
+
+
+--
+-- Name: dropship_usdc_ledger_immutability_guard(); Type: FUNCTION; Schema: dropship; Owner: -
+--
+
+CREATE FUNCTION dropship.dropship_usdc_ledger_immutability_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    RAISE EXCEPTION 'dropship_usdc_ledger_entries is append-only; DELETE is forbidden (id=%).', OLD.id
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF TG_OP = 'UPDATE' THEN
+    IF OLD.status = 'pending'
+       AND NEW.status IN ('pending', 'settled', 'voided')
+       AND NEW.id IS NOT DISTINCT FROM OLD.id
+       AND NEW.vendor_id IS NOT DISTINCT FROM OLD.vendor_id
+       AND NEW.chain_id IS NOT DISTINCT FROM OLD.chain_id
+       AND NEW.transaction_hash IS NOT DISTINCT FROM OLD.transaction_hash
+       AND NEW.log_index IS NOT DISTINCT FROM OLD.log_index
+       AND NEW.amount_atomic_units IS NOT DISTINCT FROM OLD.amount_atomic_units
+       AND NEW.observed_at IS NOT DISTINCT FROM OLD.observed_at THEN
+      RETURN NEW;
+    END IF;
+
+    RAISE EXCEPTION 'dropship_usdc_ledger_entries row (id=%, status=%) is immutable.', OLD.id, OLD.status
+      USING ERRCODE = '55000';
+  END IF;
+
+  RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: dropship_wallet_ledger_immutability_guard(); Type: FUNCTION; Schema: dropship; Owner: -
+--
+
+CREATE FUNCTION dropship.dropship_wallet_ledger_immutability_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    RAISE EXCEPTION 'dropship_wallet_ledger is append-only; DELETE is forbidden (id=%).', OLD.id
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF TG_OP = 'UPDATE' THEN
+    -- Allow FK SET NULL on funding_method_id only if the funding method row itself no longer exists.
+    IF OLD.funding_method_id IS NOT NULL
+       AND NEW.funding_method_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM dropship.dropship_funding_methods WHERE id = OLD.funding_method_id)
+       AND NEW.id IS NOT DISTINCT FROM OLD.id
+       AND NEW.wallet_account_id IS NOT DISTINCT FROM OLD.wallet_account_id
+       AND NEW.vendor_id IS NOT DISTINCT FROM OLD.vendor_id
+       AND NEW.type IS NOT DISTINCT FROM OLD.type
+       AND NEW.status IS NOT DISTINCT FROM OLD.status
+       AND NEW.amount_cents IS NOT DISTINCT FROM OLD.amount_cents
+       AND NEW.currency IS NOT DISTINCT FROM OLD.currency
+       AND NEW.reference_type IS NOT DISTINCT FROM OLD.reference_type
+       AND NEW.reference_id IS NOT DISTINCT FROM OLD.reference_id
+       AND NEW.idempotency_key IS NOT DISTINCT FROM OLD.idempotency_key
+       AND NEW.created_at IS NOT DISTINCT FROM OLD.created_at THEN
+      RETURN NEW;
+    END IF;
+
+    -- Only pending funding rows may transition once to settled or failed, without altering identity/amount.
+    IF OLD.type = 'funding'
+       AND OLD.status = 'pending'
+       AND NEW.status IN ('settled', 'failed')
+       AND NEW.id IS NOT DISTINCT FROM OLD.id
+       AND NEW.wallet_account_id IS NOT DISTINCT FROM OLD.wallet_account_id
+       AND NEW.vendor_id IS NOT DISTINCT FROM OLD.vendor_id
+       AND NEW.type IS NOT DISTINCT FROM OLD.type
+       AND NEW.amount_cents IS NOT DISTINCT FROM OLD.amount_cents
+       AND NEW.currency IS NOT DISTINCT FROM OLD.currency
+       AND NEW.reference_type IS NOT DISTINCT FROM OLD.reference_type
+       AND NEW.reference_id IS NOT DISTINCT FROM OLD.reference_id
+       AND NEW.idempotency_key IS NOT DISTINCT FROM OLD.idempotency_key
+       AND NEW.created_at IS NOT DISTINCT FROM OLD.created_at THEN
+      RETURN NEW;
+    END IF;
+
+    RAISE EXCEPTION 'dropship_wallet_ledger row (id=%, status=%) is immutable.', OLD.id, OLD.status
+      USING ERRCODE = '55000';
+  END IF;
+
+  RETURN NULL;
 END;
 $$;
 
@@ -2458,6 +2604,53 @@ CREATE FUNCTION dropship.next_rma_number() RETURNS character varying
     FROM (
       SELECT nextval('dropship.dropship_rma_number_seq') AS value
     ) generated;
+$$;
+
+
+--
+-- Name: prevent_usdc_tx_log_index_collision(); Type: FUNCTION; Schema: dropship; Owner: -
+--
+
+CREATE FUNCTION dropship.prevent_usdc_tx_log_index_collision() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  NEW.transaction_hash := lower(btrim(NEW.transaction_hash));
+  PERFORM pg_advisory_xact_lock(
+    1146312001,
+    hashtext(NEW.chain_id::text || ':' || NEW.transaction_hash)
+  );
+
+  IF NEW.log_index IS NULL THEN
+    IF EXISTS (
+      SELECT 1
+      FROM dropship.dropship_usdc_ledger_entries e
+      WHERE e.chain_id = NEW.chain_id
+        AND e.transaction_hash = NEW.transaction_hash
+        AND e.log_index IS NOT NULL
+        AND (TG_OP = 'INSERT' OR e.id <> NEW.id)
+    ) THEN
+      RAISE EXCEPTION 'USDC transfer (% on chain %) already has log-indexed observations; log_index is required',
+        NEW.transaction_hash, NEW.chain_id
+        USING ERRCODE = '23505';
+    END IF;
+  ELSE
+    IF EXISTS (
+      SELECT 1
+      FROM dropship.dropship_usdc_ledger_entries e
+      WHERE e.chain_id = NEW.chain_id
+        AND e.transaction_hash = NEW.transaction_hash
+        AND e.log_index IS NULL
+        AND (TG_OP = 'INSERT' OR e.id <> NEW.id)
+    ) THEN
+      RAISE EXCEPTION 'USDC transfer (% on chain %) was already credited without a log_index; duplicate observation blocked',
+        NEW.transaction_hash, NEW.chain_id
+        USING ERRCODE = '23505';
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
 $$;
 
 
@@ -18263,6 +18456,49 @@ ALTER TABLE dropship.dropship_auth_identities ALTER COLUMN id ADD GENERATED ALWA
 
 
 --
+-- Name: dropship_auto_reload_attempts; Type: TABLE; Schema: dropship; Owner: -
+--
+
+CREATE TABLE dropship.dropship_auto_reload_attempts (
+    id bigint NOT NULL,
+    vendor_id integer NOT NULL,
+    funding_method_id integer NOT NULL,
+    rail character varying(30) NOT NULL,
+    reason character varying(40) NOT NULL,
+    credit_amount_cents bigint NOT NULL,
+    card_fee_cents bigint DEFAULT 0 NOT NULL,
+    charged_amount_cents bigint NOT NULL,
+    currency character varying(3) DEFAULT 'USD'::character varying NOT NULL,
+    status character varying(24) NOT NULL,
+    stripe_idempotency_key character varying(160) NOT NULL,
+    provider_payment_intent_id character varying(120),
+    wallet_ledger_id integer,
+    failure_code character varying(120),
+    failure_message text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT dropship_auto_reload_attempt_amounts_chk CHECK (((credit_amount_cents > 0) AND (card_fee_cents >= 0) AND (charged_amount_cents = (credit_amount_cents + card_fee_cents)))),
+    CONSTRAINT dropship_auto_reload_attempt_key_chk CHECK ((btrim((stripe_idempotency_key)::text) <> ''::text)),
+    CONSTRAINT dropship_auto_reload_attempt_rail_chk CHECK (((rail)::text = ANY ((ARRAY['stripe_card'::character varying, 'stripe_ach'::character varying])::text[]))),
+    CONSTRAINT dropship_auto_reload_attempt_status_chk CHECK (((status)::text = ANY ((ARRAY['in_flight'::character varying, 'processing'::character varying, 'succeeded'::character varying, 'failed'::character varying])::text[])))
+);
+
+
+--
+-- Name: dropship_auto_reload_attempts_id_seq; Type: SEQUENCE; Schema: dropship; Owner: -
+--
+
+ALTER TABLE dropship.dropship_auto_reload_attempts ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME dropship.dropship_auto_reload_attempts_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: dropship_auto_reload_settings; Type: TABLE; Schema: dropship; Owner: -
 --
 
@@ -20425,6 +20661,9 @@ CREATE TABLE dropship.dropship_order_intake (
     next_processing_attempt_at timestamp with time zone,
     marketplace_cancelled_at timestamp with time zone,
     marketplace_status_checked_at timestamp with time zone,
+    cancellation_attempt_count integer DEFAULT 0 NOT NULL,
+    next_cancellation_attempt_at timestamp with time zone,
+    CONSTRAINT dropship_order_intake_cancellation_attempt_count_chk CHECK ((cancellation_attempt_count >= 0)),
     CONSTRAINT dropship_order_intake_platform_chk CHECK (((platform)::text = ANY ((ARRAY['ebay'::character varying, 'shopify'::character varying, 'tiktok'::character varying, 'instagram'::character varying, 'bigcommerce'::character varying])::text[]))),
     CONSTRAINT dropship_order_intake_status_chk CHECK (((status)::text = ANY ((ARRAY['received'::character varying, 'processing'::character varying, 'accepted'::character varying, 'rejected'::character varying, 'retrying'::character varying, 'failed'::character varying, 'payment_hold'::character varying, 'cancelled'::character varying, 'exception'::character varying])::text[])))
 );
@@ -21486,6 +21725,20 @@ ALTER TABLE dropship.dropship_shipping_quote_snapshots ALTER COLUMN id ADD GENER
 
 
 --
+-- Name: dropship_sso_handoff_nonces; Type: TABLE; Schema: dropship; Owner: -
+--
+
+CREATE TABLE dropship.dropship_sso_handoff_nonces (
+    jti character varying(128) NOT NULL,
+    member_id character varying(255) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    consumed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT dropship_sso_handoff_nonces_window_chk CHECK ((expires_at > issued_at))
+);
+
+
+--
 -- Name: dropship_store_connection_tokens; Type: TABLE; Schema: dropship; Owner: -
 --
 
@@ -21705,6 +21958,43 @@ ALTER TABLE dropship.dropship_store_setup_checks ALTER COLUMN id ADD GENERATED A
 
 
 --
+-- Name: dropship_stripe_webhook_inbox; Type: TABLE; Schema: dropship; Owner: -
+--
+
+CREATE TABLE dropship.dropship_stripe_webhook_inbox (
+    id bigint NOT NULL,
+    provider_event_id character varying(120) NOT NULL,
+    event_type character varying(120) NOT NULL,
+    action_kind character varying(80) NOT NULL,
+    payload jsonb NOT NULL,
+    status character varying(24) DEFAULT 'received'::character varying NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    last_error_code character varying(120),
+    last_error_message text,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    processed_at timestamp with time zone,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT dropship_stripe_webhook_inbox_attempts_chk CHECK ((attempts >= 0)),
+    CONSTRAINT dropship_stripe_webhook_inbox_event_id_chk CHECK ((btrim((provider_event_id)::text) <> ''::text)),
+    CONSTRAINT dropship_stripe_webhook_inbox_status_chk CHECK (((status)::text = ANY ((ARRAY['received'::character varying, 'processing'::character varying, 'processed'::character varying, 'failed'::character varying, 'requires_review'::character varying])::text[])))
+);
+
+
+--
+-- Name: dropship_stripe_webhook_inbox_id_seq; Type: SEQUENCE; Schema: dropship; Owner: -
+--
+
+ALTER TABLE dropship.dropship_stripe_webhook_inbox ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME dropship.dropship_stripe_webhook_inbox_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: dropship_unmatched_marketplace_orders; Type: TABLE; Schema: dropship; Owner: -
 --
 
@@ -21811,7 +22101,8 @@ CREATE TABLE dropship.dropship_usdc_ledger_entries (
     CONSTRAINT dropship_usdc_confirmations_chk CHECK ((confirmations >= 0)),
     CONSTRAINT dropship_usdc_dust_chk CHECK (((dust_atomic_units >= (0)::numeric) AND (dust_atomic_units < (10000)::numeric))),
     CONSTRAINT dropship_usdc_log_index_chk CHECK (((log_index IS NULL) OR (log_index >= 0))),
-    CONSTRAINT dropship_usdc_status_chk CHECK (((status)::text = ANY ((ARRAY['pending'::character varying, 'settled'::character varying, 'voided'::character varying, 'dust'::character varying])::text[])))
+    CONSTRAINT dropship_usdc_status_chk CHECK (((status)::text = ANY ((ARRAY['pending'::character varying, 'settled'::character varying, 'voided'::character varying, 'dust'::character varying])::text[]))),
+    CONSTRAINT dropship_usdc_tx_hash_lowercase_chk CHECK ((((transaction_hash)::text = lower((transaction_hash)::text)) AND (btrim((transaction_hash)::text) <> ''::text)))
 );
 
 
@@ -22214,7 +22505,7 @@ CREATE TABLE dropship.dropship_vendors (
     listing_hold_detail text,
     CONSTRAINT dropship_vendors_listing_hold_state_chk CHECK (((listing_hold_state)::text = ANY ((ARRAY['released'::character varying, 'held'::character varying])::text[]))),
     CONSTRAINT dropship_vendors_standing_chk CHECK (((((status)::text <> 'paused'::text) AND (standing_reason IS NULL) AND (paused_at IS NULL)) OR (((status)::text = 'paused'::text) AND (standing_reason IS NOT NULL) AND (paused_at IS NOT NULL)))),
-    CONSTRAINT dropship_vendors_standing_reason_chk CHECK (((standing_reason IS NULL) OR ((standing_reason)::text = ANY ((ARRAY['card_declined'::character varying, 'funding_returned'::character varying, 'operator'::character varying])::text[])))),
+    CONSTRAINT dropship_vendors_standing_reason_chk CHECK (((standing_reason IS NULL) OR ((standing_reason)::text = ANY ((ARRAY['card_declined'::character varying, 'funding_returned'::character varying, 'operator'::character varying, 'membership_grace'::character varying])::text[])))),
     CONSTRAINT dropship_vendors_standing_revision_chk CHECK ((standing_revision >= 0)),
     CONSTRAINT dropship_vendors_status_chk CHECK (((status)::text = ANY ((ARRAY['onboarding'::character varying, 'active'::character varying, 'paused'::character varying, 'lapsed'::character varying, 'suspended'::character varying, 'closed'::character varying])::text[]))),
     CONSTRAINT dropship_vendors_store_count_chk CHECK ((included_store_connections >= 1))
@@ -22356,6 +22647,7 @@ CREATE TABLE dropship.dropship_wallet_ledger (
     rewards_balance_after_cents bigint,
     CONSTRAINT dropship_wallet_ledger_amount_chk CHECK ((amount_cents <> 0)),
     CONSTRAINT dropship_wallet_ledger_reference_chk CHECK ((((reference_type IS NULL) AND (reference_id IS NULL)) OR ((reference_type IS NOT NULL) AND (reference_id IS NOT NULL)))),
+    CONSTRAINT dropship_wallet_ledger_replay_anchor_chk CHECK ((((idempotency_key IS NOT NULL) AND (btrim((idempotency_key)::text) <> ''::text)) OR ((reference_type IS NOT NULL) AND (btrim((reference_type)::text) <> ''::text) AND (reference_id IS NOT NULL) AND (btrim((reference_id)::text) <> ''::text)))),
     CONSTRAINT dropship_wallet_ledger_rewards_after_chk CHECK (((rewards_balance_after_cents IS NULL) OR (rewards_balance_after_cents >= 0))),
     CONSTRAINT dropship_wallet_ledger_status_chk CHECK (((status)::text = ANY ((ARRAY['pending'::character varying, 'settled'::character varying, 'failed'::character varying, 'voided'::character varying])::text[]))),
     CONSTRAINT dropship_wallet_ledger_type_chk CHECK (((type)::text = ANY ((ARRAY['funding'::character varying, 'order_debit'::character varying, 'refund_credit'::character varying, 'return_credit'::character varying, 'return_fee'::character varying, 'insurance_pool_credit'::character varying, 'manual_adjustment'::character varying, 'advance_fee'::character varying, 'funding_reversal'::character varying, 'funding_reinstated'::character varying, 'rewards_earned'::character varying, 'rewards_spent'::character varying, 'rewards_reversed'::character varying, 'rewards_reinstated'::character varying, 'rewards_expired'::character varying])::text[])))
@@ -46741,6 +47033,14 @@ ALTER TABLE ONLY dropship.dropship_auth_identities
 
 
 --
+-- Name: dropship_auto_reload_attempts dropship_auto_reload_attempts_pkey; Type: CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_auto_reload_attempts
+    ADD CONSTRAINT dropship_auto_reload_attempts_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: dropship_auto_reload_settings dropship_auto_reload_settings_pkey; Type: CONSTRAINT; Schema: dropship; Owner: -
 --
 
@@ -47781,6 +48081,14 @@ ALTER TABLE ONLY dropship.dropship_shipping_quote_snapshots
 
 
 --
+-- Name: dropship_sso_handoff_nonces dropship_sso_handoff_nonces_pkey; Type: CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_sso_handoff_nonces
+    ADD CONSTRAINT dropship_sso_handoff_nonces_pkey PRIMARY KEY (jti);
+
+
+--
 -- Name: dropship_store_connection_tokens dropship_store_connection_tokens_pkey; Type: CONSTRAINT; Schema: dropship; Owner: -
 --
 
@@ -47818,6 +48126,14 @@ ALTER TABLE ONLY dropship.dropship_store_order_intake_health
 
 ALTER TABLE ONLY dropship.dropship_store_setup_checks
     ADD CONSTRAINT dropship_store_setup_checks_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: dropship_stripe_webhook_inbox dropship_stripe_webhook_inbox_pkey; Type: CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_stripe_webhook_inbox
+    ADD CONSTRAINT dropship_stripe_webhook_inbox_pkey PRIMARY KEY (id);
 
 
 --
@@ -57039,6 +57355,27 @@ CREATE UNIQUE INDEX dropship_auth_identity_member_idx ON dropship.dropship_auth_
 
 
 --
+-- Name: dropship_auto_reload_attempt_key_uidx; Type: INDEX; Schema: dropship; Owner: -
+--
+
+CREATE UNIQUE INDEX dropship_auto_reload_attempt_key_uidx ON dropship.dropship_auto_reload_attempts USING btree (stripe_idempotency_key);
+
+
+--
+-- Name: dropship_auto_reload_attempt_vendor_created_idx; Type: INDEX; Schema: dropship; Owner: -
+--
+
+CREATE INDEX dropship_auto_reload_attempt_vendor_created_idx ON dropship.dropship_auto_reload_attempts USING btree (vendor_id, created_at DESC);
+
+
+--
+-- Name: dropship_auto_reload_one_inflight_uidx; Type: INDEX; Schema: dropship; Owner: -
+--
+
+CREATE UNIQUE INDEX dropship_auto_reload_one_inflight_uidx ON dropship.dropship_auto_reload_attempts USING btree (vendor_id) WHERE ((status)::text = 'in_flight'::text);
+
+
+--
 -- Name: dropship_auto_reload_vendor_idx; Type: INDEX; Schema: dropship; Owner: -
 --
 
@@ -57592,6 +57929,13 @@ CREATE INDEX dropship_order_intake_accepted_check_idx ON dropship.dropship_order
 
 
 --
+-- Name: dropship_order_intake_cancellation_retry_due_idx; Type: INDEX; Schema: dropship; Owner: -
+--
+
+CREATE INDEX dropship_order_intake_cancellation_retry_due_idx ON dropship.dropship_order_intake USING btree (next_cancellation_attempt_at, id) WHERE (((status)::text = ANY ((ARRAY['cancelled'::character varying, 'rejected'::character varying])::text[])) AND ((cancellation_status)::text = ANY ((ARRAY['payment_hold_expired'::character varying, 'order_intake_rejected'::character varying, 'marketplace_cancellation_retrying'::character varying])::text[])));
+
+
+--
 -- Name: dropship_order_intake_health_attempt_idx; Type: INDEX; Schema: dropship; Owner: -
 --
 
@@ -58012,6 +58356,13 @@ CREATE INDEX dropship_shipping_quote_vendor_idx ON dropship.dropship_shipping_qu
 
 
 --
+-- Name: dropship_sso_handoff_nonces_expires_at_idx; Type: INDEX; Schema: dropship; Owner: -
+--
+
+CREATE INDEX dropship_sso_handoff_nonces_expires_at_idx ON dropship.dropship_sso_handoff_nonces USING btree (expires_at);
+
+
+--
 -- Name: dropship_store_conn_active_vendor_idx; Type: INDEX; Schema: dropship; Owner: -
 --
 
@@ -58072,6 +58423,20 @@ CREATE UNIQUE INDEX dropship_store_token_connection_kind_idx ON dropship.dropshi
 --
 
 CREATE UNIQUE INDEX dropship_store_token_ref_idx ON dropship.dropship_store_connection_tokens USING btree (token_ref);
+
+
+--
+-- Name: dropship_stripe_webhook_inbox_event_uidx; Type: INDEX; Schema: dropship; Owner: -
+--
+
+CREATE UNIQUE INDEX dropship_stripe_webhook_inbox_event_uidx ON dropship.dropship_stripe_webhook_inbox USING btree (provider_event_id);
+
+
+--
+-- Name: dropship_stripe_webhook_inbox_pending_idx; Type: INDEX; Schema: dropship; Owner: -
+--
+
+CREATE INDEX dropship_stripe_webhook_inbox_pending_idx ON dropship.dropship_stripe_webhook_inbox USING btree (status, received_at) WHERE ((status)::text = ANY ((ARRAY['received'::character varying, 'failed'::character varying, 'requires_review'::character varying])::text[]));
 
 
 --
@@ -65549,6 +65914,13 @@ CREATE TRIGGER content_profile_revision_immutable BEFORE DELETE OR UPDATE ON dro
 
 
 --
+-- Name: dropship_audit_events dropship_audit_events_immutability_trg; Type: TRIGGER; Schema: dropship; Owner: -
+--
+
+CREATE TRIGGER dropship_audit_events_immutability_trg AFTER DELETE OR UPDATE ON dropship.dropship_audit_events FOR EACH ROW EXECUTE FUNCTION dropship.dropship_audit_events_immutability_guard();
+
+
+--
 -- Name: dropship_carrier_claims dropship_carrier_claim_policy_snapshot_guard; Type: TRIGGER; Schema: dropship; Owner: -
 --
 
@@ -65633,6 +66005,13 @@ CREATE TRIGGER dropship_funding_method_balance_verifications_guard_trg BEFORE DE
 
 
 --
+-- Name: dropship_insurance_pool_ledger dropship_insurance_pool_ledger_immutability_trg; Type: TRIGGER; Schema: dropship; Owner: -
+--
+
+CREATE TRIGGER dropship_insurance_pool_ledger_immutability_trg AFTER DELETE OR UPDATE ON dropship.dropship_insurance_pool_ledger FOR EACH ROW EXECUTE FUNCTION dropship.dropship_strict_append_only_guard();
+
+
+--
 -- Name: dropship_listing_config_requests dropship_listing_config_requests_guard_trg; Type: TRIGGER; Schema: dropship; Owner: -
 --
 
@@ -65668,6 +66047,13 @@ CREATE TRIGGER dropship_order_economics_snapshot_immutable BEFORE DELETE OR UPDA
 
 
 --
+-- Name: dropship_rma_inspections dropship_rma_inspections_immutability_trg; Type: TRIGGER; Schema: dropship; Owner: -
+--
+
+CREATE TRIGGER dropship_rma_inspections_immutability_trg AFTER DELETE OR UPDATE ON dropship.dropship_rma_inspections FOR EACH ROW EXECUTE FUNCTION dropship.dropship_strict_append_only_guard();
+
+
+--
 -- Name: dropship_shipment_shipping_allocations dropship_shipment_shipping_allocation_update_guard; Type: TRIGGER; Schema: dropship; Owner: -
 --
 
@@ -65689,6 +66075,13 @@ CREATE TRIGGER dropship_store_listing_config_revision_trg BEFORE INSERT OR UPDAT
 
 
 --
+-- Name: dropship_usdc_ledger_entries dropship_usdc_ledger_immutability_trg; Type: TRIGGER; Schema: dropship; Owner: -
+--
+
+CREATE TRIGGER dropship_usdc_ledger_immutability_trg AFTER DELETE OR UPDATE ON dropship.dropship_usdc_ledger_entries FOR EACH ROW EXECUTE FUNCTION dropship.dropship_usdc_ledger_immutability_guard();
+
+
+--
 -- Name: dropship_vendor_variant_overrides dropship_variant_overrides_require_sellable_variant; Type: TRIGGER; Schema: dropship; Owner: -
 --
 
@@ -65700,6 +66093,13 @@ CREATE TRIGGER dropship_variant_overrides_require_sellable_variant BEFORE INSERT
 --
 
 CREATE TRIGGER dropship_vendor_listings_require_sellable_variant BEFORE INSERT OR UPDATE OF product_variant_id ON dropship.dropship_vendor_listings FOR EACH ROW EXECUTE FUNCTION catalog.assert_customer_sellable_variant();
+
+
+--
+-- Name: dropship_wallet_ledger dropship_wallet_ledger_immutability_trg; Type: TRIGGER; Schema: dropship; Owner: -
+--
+
+CREATE TRIGGER dropship_wallet_ledger_immutability_trg AFTER DELETE OR UPDATE ON dropship.dropship_wallet_ledger FOR EACH ROW EXECUTE FUNCTION dropship.dropship_wallet_ledger_immutability_guard();
 
 
 --
@@ -65966,6 +66366,13 @@ CREATE TRIGGER publication_selection_invalidation_added AFTER INSERT ON dropship
 --
 
 CREATE TRIGGER publication_selection_invalidation_removed AFTER DELETE ON dropship.dropship_vendor_selected_variants REFERENCING OLD TABLE AS changed_picks FOR EACH STATEMENT EXECUTE FUNCTION dropship.invalidate_picked_products();
+
+
+--
+-- Name: dropship_usdc_ledger_entries trg_dropship_usdc_tx_log_collision; Type: TRIGGER; Schema: dropship; Owner: -
+--
+
+CREATE TRIGGER trg_dropship_usdc_tx_log_collision BEFORE INSERT OR UPDATE ON dropship.dropship_usdc_ledger_entries FOR EACH ROW EXECUTE FUNCTION dropship.prevent_usdc_tx_log_index_collision();
 
 
 --
@@ -72694,7 +73101,7 @@ ALTER TABLE ONLY dropship.dropship_audit_events
 --
 
 ALTER TABLE ONLY dropship.dropship_audit_events
-    ADD CONSTRAINT dropship_audit_events_vendor_id_fkey FOREIGN KEY (vendor_id) REFERENCES dropship.dropship_vendors(id) ON DELETE SET NULL;
+    ADD CONSTRAINT dropship_audit_events_vendor_id_fkey FOREIGN KEY (vendor_id) REFERENCES dropship.dropship_vendors(id) ON DELETE RESTRICT;
 
 
 --
@@ -72703,6 +73110,30 @@ ALTER TABLE ONLY dropship.dropship_audit_events
 
 ALTER TABLE ONLY dropship.dropship_auth_identities
     ADD CONSTRAINT dropship_auth_identities_member_id_fkey FOREIGN KEY (member_id) REFERENCES membership.members(id) ON DELETE CASCADE;
+
+
+--
+-- Name: dropship_auto_reload_attempts dropship_auto_reload_attempts_funding_method_id_fkey; Type: FK CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_auto_reload_attempts
+    ADD CONSTRAINT dropship_auto_reload_attempts_funding_method_id_fkey FOREIGN KEY (funding_method_id) REFERENCES dropship.dropship_funding_methods(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: dropship_auto_reload_attempts dropship_auto_reload_attempts_vendor_id_fkey; Type: FK CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_auto_reload_attempts
+    ADD CONSTRAINT dropship_auto_reload_attempts_vendor_id_fkey FOREIGN KEY (vendor_id) REFERENCES dropship.dropship_vendors(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: dropship_auto_reload_attempts dropship_auto_reload_attempts_wallet_ledger_id_fkey; Type: FK CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_auto_reload_attempts
+    ADD CONSTRAINT dropship_auto_reload_attempts_wallet_ledger_id_fkey FOREIGN KEY (wallet_ledger_id) REFERENCES dropship.dropship_wallet_ledger(id) ON DELETE RESTRICT;
 
 
 --
@@ -74222,7 +74653,7 @@ ALTER TABLE ONLY dropship.dropship_return_policies
 --
 
 ALTER TABLE ONLY dropship.dropship_rma_inspections
-    ADD CONSTRAINT dropship_rma_inspections_rma_id_fkey FOREIGN KEY (rma_id) REFERENCES dropship.dropship_rmas(id) ON DELETE CASCADE;
+    ADD CONSTRAINT dropship_rma_inspections_rma_id_fkey FOREIGN KEY (rma_id) REFERENCES dropship.dropship_rmas(id) ON DELETE RESTRICT;
 
 
 --
@@ -74302,7 +74733,7 @@ ALTER TABLE ONLY dropship.dropship_rmas
 --
 
 ALTER TABLE ONLY dropship.dropship_rmas
-    ADD CONSTRAINT dropship_rmas_vendor_id_fkey FOREIGN KEY (vendor_id) REFERENCES dropship.dropship_vendors(id) ON DELETE CASCADE;
+    ADD CONSTRAINT dropship_rmas_vendor_id_fkey FOREIGN KEY (vendor_id) REFERENCES dropship.dropship_vendors(id) ON DELETE RESTRICT;
 
 
 --
@@ -74510,7 +74941,7 @@ ALTER TABLE ONLY dropship.dropship_usdc_ledger_entries
 --
 
 ALTER TABLE ONLY dropship.dropship_usdc_ledger_entries
-    ADD CONSTRAINT dropship_usdc_ledger_entries_vendor_id_fkey FOREIGN KEY (vendor_id) REFERENCES dropship.dropship_vendors(id) ON DELETE CASCADE;
+    ADD CONSTRAINT dropship_usdc_ledger_entries_vendor_id_fkey FOREIGN KEY (vendor_id) REFERENCES dropship.dropship_vendors(id) ON DELETE RESTRICT;
 
 
 --
@@ -74702,7 +75133,7 @@ ALTER TABLE ONLY dropship.dropship_vendors
 --
 
 ALTER TABLE ONLY dropship.dropship_wallet_accounts
-    ADD CONSTRAINT dropship_wallet_accounts_vendor_id_fkey FOREIGN KEY (vendor_id) REFERENCES dropship.dropship_vendors(id) ON DELETE CASCADE;
+    ADD CONSTRAINT dropship_wallet_accounts_vendor_id_fkey FOREIGN KEY (vendor_id) REFERENCES dropship.dropship_vendors(id) ON DELETE RESTRICT;
 
 
 --
@@ -74711,6 +75142,14 @@ ALTER TABLE ONLY dropship.dropship_wallet_accounts
 
 ALTER TABLE ONLY dropship.dropship_wallet_ledger
     ADD CONSTRAINT dropship_wallet_ledger_funding_method_id_fkey FOREIGN KEY (funding_method_id) REFERENCES dropship.dropship_funding_methods(id) ON DELETE SET NULL;
+
+
+--
+-- Name: dropship_wallet_ledger dropship_wallet_ledger_vendor_id_fkey; Type: FK CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_wallet_ledger
+    ADD CONSTRAINT dropship_wallet_ledger_vendor_id_fkey FOREIGN KEY (vendor_id) REFERENCES dropship.dropship_vendors(id) ON DELETE RESTRICT;
 
 
 --
@@ -74734,7 +75173,7 @@ ALTER TABLE ONLY dropship.dropship_wallet_ledger
 --
 
 ALTER TABLE ONLY dropship.dropship_wallet_ledger
-    ADD CONSTRAINT dropship_wallet_ledger_wallet_account_id_fkey FOREIGN KEY (wallet_account_id) REFERENCES dropship.dropship_wallet_accounts(id) ON DELETE CASCADE;
+    ADD CONSTRAINT dropship_wallet_ledger_wallet_account_id_fkey FOREIGN KEY (wallet_account_id) REFERENCES dropship.dropship_wallet_accounts(id) ON DELETE RESTRICT;
 
 
 --
