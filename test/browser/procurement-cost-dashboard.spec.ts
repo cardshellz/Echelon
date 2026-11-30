@@ -78,6 +78,8 @@ const unitMarginsFixture = {
           qtyOnHand: 5,
           qtyReceived: 10,
           receivedAt: "2026-11-15T12:00:00.000Z",
+          locationCode: "BULK-A-02-C-1",
+          locationType: "reserve",
           quotePerPieceMills: 29,
           landedAddPerPieceMills: 9,
           totalPerPieceMills: 38,
@@ -201,7 +203,8 @@ test("clicking a product expands inline FIFO cost layers with quote + freight br
   await expect(page.getByText("$0.0009").first()).toBeVisible();
   await expect(page.getByText("LOT-SYNTH-9", { exact: true })).toBeVisible();
 
-  const lotRow = page.getByRole("row").filter({ hasText: "LOT-SYNTH-9" });
+  const lotRow = page.getByRole("row", { name: /^LOT-SYNTH-9\b/ });
+  await expect(lotRow).toContainText("BULK-A-02-C-1");
   await expect(lotRow.getByRole("link", { name: /TEST-PO-17/ })).toHaveAttribute("href", "/purchase-orders/17");
   await expect(lotRow.getByRole("link", { name: /TEST-SHIP-42/ })).toHaveAttribute("href", "/shipments/42");
   expect(failures).toEqual([]);

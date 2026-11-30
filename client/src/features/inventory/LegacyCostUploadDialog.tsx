@@ -135,10 +135,10 @@ export function LegacyCostUploadDialog({
           </DialogTitle>
           <DialogDescription>
             Download the pre-filled spreadsheet, enter each item&apos;s{" "}
-            <strong>cost_per_unit</strong> (base single piece, up to 4 decimals like{" "}
-            <code>0.0380</code>), and upload. Echelon automatically calculates every Pack and Case
-            cost, updates pre-PO warehouse lots, and leaves blank rows untouched so you can upload
-            in batches.
+            <strong>cost_per_unit</strong> (base single piece, e.g. <code>0.0380</code> — Excel
+            decimals are rounded to 4 places automatically), and upload. Echelon calculates every
+            Pack and Case cost, updates pre-PO / $0 warehouse lots without overwriting PO lots, and
+            leaves blank rows untouched so you can upload in batches.
           </DialogDescription>
         </DialogHeader>
 
