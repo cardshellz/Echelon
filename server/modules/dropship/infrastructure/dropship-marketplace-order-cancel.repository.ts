@@ -25,6 +25,7 @@ import { marketplaceSyncNotice, type MarketplaceSyncNoticeIntent } from "../doma
 import type { OrderProcessingFailureDecision } from "../domain/order-processing-retry";
 import { markMarketplaceSaleOrderCancelledWithClient } from "./dropship-listing-marketplace-sales.repository";
 import { enqueueMarketplaceSyncNoticesWithClient } from "./dropship-marketplace-sync-notices.repository";
+import { insertMarketplaceCancelRefundLedgerWithClient } from "./dropship-wallet-ledger.writer";
 import { reconcileRewardsLotsWithClient, restoreRewardsToLotsWithClient } from "./dropship-wallet-rewards-lots";
 
 /**
@@ -394,13 +395,8 @@ async function insertLedger(client: PoolClient, input: {
   availableAfter: number; pendingAfter: number; rewardsAfter: number; referenceType: string; referenceId: string; idempotencyKey: string;
   metadata: Record<string, unknown>; at: Date;
 }): Promise<number> {
-  const result = await client.query<{ id: number }>(`INSERT INTO dropship.dropship_wallet_ledger
-      (wallet_account_id, vendor_id, type, status, amount_cents, currency, available_balance_after_cents, pending_balance_after_cents,
-       rewards_balance_after_cents, reference_type, reference_id, idempotency_key, metadata, created_at, settled_at)
-    VALUES ($1, $2, $3, 'settled', $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $13) RETURNING id`,
-  [input.walletAccountId, input.vendorId, input.type, input.amountCents, input.currency, input.availableAfter, input.pendingAfter, input.rewardsAfter,
-    input.referenceType, input.referenceId, input.idempotencyKey, JSON.stringify(input.metadata), input.at]);
-  const id = result.rows[0]?.id;
+  const row = await insertMarketplaceCancelRefundLedgerWithClient(client, input);
+  const id = row?.id;
   if (id === undefined) throw refundInvalid("A refund ledger row was not recorded.", { type: input.type });
   return id;
 }

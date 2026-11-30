@@ -39,8 +39,8 @@ describe("P0.1a — single reservation writer", () => {
     expect(OMS_SERVICE_SRC).not.toContain("reservationService.reserveForOrder(");
   });
 
-  it("dropship acceptance validates availability but writes no reservation", () => {
-    expect(DROPSHIP_ACCEPT_SRC).toContain("validateInventoryAvailability(");
+  it("dropship acceptance stages canonical claims via OMS/WMS and writes no direct reservation", () => {
+    expect(DROPSHIP_ACCEPT_SRC).toContain("prepareCanonicalOrderWithClient(");
     expect(DROPSHIP_ACCEPT_SRC).not.toContain("reserved_qty = reserved_qty +");
     expect(DROPSHIP_ACCEPT_SRC).not.toMatch(/transaction_type[^\n]*'reserve'/);
   });

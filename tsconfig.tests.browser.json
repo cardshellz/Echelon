@@ -1,0 +1,13 @@
+// Dropship browser spec, stub & harness typecheck contract (zero exclusions).
+{
+  "extends": "./tsconfig.tests.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "types": ["node", "vite/client"]
+  },
+  "include": [
+    "test/browser/dropship-*.ts",
+    "test/browser/fixtures/dropship-*.tsx",
+    "shared/**/*"
+  ]
+}

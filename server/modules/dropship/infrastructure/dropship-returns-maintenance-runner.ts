@@ -6,6 +6,11 @@ import { createDropshipNoInspectionWatcherServiceFromEnv } from "./dropship-no-i
 import { createDropshipVendorStandingServiceFromEnv } from "./dropship-vendor-standing.factory";
 import { createDropshipListingTierServiceFromEnv } from "./dropship-listing-tier.factory";
 import { createDropshipRewardsExpiryServiceFromEnv } from "./dropship-wallet-rewards-expiry.factory";
+import { createDropshipLifecycleReconciliationServiceFromEnv } from "./dropship-lifecycle-reconciliation.factory";
+import type {
+  DropshipLifecycleReconciliationResult,
+  ReconcileDropshipLifecycleInput,
+} from "../application/dropship-lifecycle-reconciliation-service";
 import type {
   DropshipListingTierReconcileResult,
   ReconcileDropshipListingTiersInput,
@@ -71,11 +76,16 @@ interface RewardsExpiryRunnerService {
   runExpiry(input: RunDropshipRewardsExpiryInput): Promise<DropshipRewardsExpiryResult>;
 }
 
+interface LifecycleReconciliationRunnerService {
+  reconcileLifecycle(input: ReconcileDropshipLifecycleInput): Promise<DropshipLifecycleReconciliationResult>;
+}
+
 const DROPSHIP_RETURNS_MAINTENANCE_LOCK_ID = 736211;
 const DEFAULT_INTERVAL_MS = 60 * 60 * 1000; // hourly tick; wallet maintenance is once-per-day per vendor, retries ride the tick
 const DEFAULT_BATCH_SIZE = 100;
 
 export async function runDropshipReturnsMaintenanceSweep(input: {
+  lifecycleReconciliationService?: LifecycleReconciliationRunnerService;
   walletMaintenanceService?: WalletMaintenanceRunnerService;
   vendorStandingService?: VendorStandingRunnerService;
   listingTierService?: ListingTierRunnerService;
@@ -84,6 +94,7 @@ export async function runDropshipReturnsMaintenanceSweep(input: {
   batchSize?: number;
   workerId?: string;
 } = {}): Promise<{
+  lifecycleReconciliation?: DropshipLifecycleReconciliationResult;
   walletMaintenance: DropshipWalletMaintenanceResult;
   vendorStanding: DropshipVendorStandingReconcileResult;
   listingTiers: DropshipListingTierReconcileResult;
@@ -93,6 +104,14 @@ export async function runDropshipReturnsMaintenanceSweep(input: {
   const workerId = input.workerId ?? defaultWorkerId();
   const batchSize = input.batchSize
     ?? envPositiveInteger("DROPSHIP_RETURNS_MAINTENANCE_BATCH_SIZE", DEFAULT_BATCH_SIZE);
+  const usesEnvDefaults =
+    !input.walletMaintenanceService
+    && !input.vendorStandingService
+    && !input.listingTierService
+    && !input.noInspectionWatcherService
+    && !input.rewardsExpiryService;
+  const lifecycleReconciliationService = input.lifecycleReconciliationService
+    ?? (usesEnvDefaults ? createDropshipLifecycleReconciliationServiceFromEnv() : undefined);
   const walletMaintenanceService = input.walletMaintenanceService
     ?? createDropshipWalletMaintenanceServiceFromEnv();
   const vendorStandingService = input.vendorStandingService
@@ -103,6 +122,13 @@ export async function runDropshipReturnsMaintenanceSweep(input: {
     ?? createDropshipNoInspectionWatcherServiceFromEnv();
   const rewardsExpiryService = input.rewardsExpiryService
     ?? createDropshipRewardsExpiryServiceFromEnv();
+
+  const lifecycleReconciliation = lifecycleReconciliationService
+    ? await lifecycleReconciliationService.reconcileLifecycle({
+        workerId,
+        limit: batchSize,
+      })
+    : undefined;
 
   const walletMaintenance = await walletMaintenanceService.runMaintenance({
     workerId,
@@ -126,15 +152,29 @@ export async function runDropshipReturnsMaintenanceSweep(input: {
     workerId,
     limit: batchSize,
   });
-  return { walletMaintenance, vendorStanding, listingTiers, noInspection, rewardsExpiry };
+  return {
+    ...(lifecycleReconciliation ? { lifecycleReconciliation } : {}),
+    walletMaintenance,
+    vendorStanding,
+    listingTiers,
+    noInspection,
+    rewardsExpiry,
+  };
+}
+
+export function isDropshipReturnsMaintenanceWorkerEnabled(
+  environment: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (environment.DISABLE_SCHEDULERS === "true") return false;
+  if (environment.DROPSHIP_RETURNS_MAINTENANCE_WORKER_DISABLED === "true") return false;
+  const configured = environment.DROPSHIP_RETURNS_MAINTENANCE_WORKER_ENABLED;
+  if (configured === "false") return false;
+  if (configured === "true") return true;
+  return environment.NODE_ENV === "production" && configured === undefined;
 }
 
 export function startDropshipReturnsMaintenanceWorker(): void {
-  if (
-    process.env.DISABLE_SCHEDULERS === "true"
-    || process.env.DROPSHIP_RETURNS_MAINTENANCE_WORKER_DISABLED === "true"
-    || process.env.DROPSHIP_RETURNS_MAINTENANCE_WORKER_ENABLED !== "true"
-  ) {
+  if (!isDropshipReturnsMaintenanceWorkerEnabled(process.env)) {
     return;
   }
 

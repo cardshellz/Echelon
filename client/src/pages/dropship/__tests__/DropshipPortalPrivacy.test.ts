@@ -12,10 +12,11 @@ import { describe, expect, it } from "vitest";
  */
 const root = join(__dirname, "..");
 const page = readFileSync(join(root, "DropshipPortalPrivacy.tsx"), "utf8");
-const app = readFileSync(join(root, "..", "..", "App.tsx"), "utf8");
+const app = readFileSync(join(root, "DropshipPortalRouter.tsx"), "utf8");
 const auth = readFileSync(join(root, "DropshipPortalAuth.tsx"), "utf8");
 const shell = readFileSync(join(root, "DropshipPortalShell.tsx"), "utf8");
 const indexHtml = readFileSync(join(root, "..", "..", "..", "index.html"), "utf8");
+const opsHtml = readFileSync(join(root, "..", "..", "..", "ops.html"), "utf8");
 
 describe("Dropship Portal privacy policy", () => {
   it("is served without signing in, and is reachable from the sign-in page and every portal page", () => {
@@ -54,6 +55,7 @@ describe("Dropship Portal privacy policy", () => {
     // The claim of no trackers is only honest while the client loads none.
     expect(page).toContain("The portal runs no advertising or analytics trackers.");
     expect(indexHtml).not.toMatch(/gtag|googletagmanager|hotjar|segment\.com|posthog|fbq\(/i);
+    expect(opsHtml).not.toMatch(/gtag|googletagmanager|hotjar|segment\.com|posthog|fbq\(/i);
   });
 
   it("carries an effective date and a contact, and both are single named values", () => {

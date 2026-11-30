@@ -329,14 +329,17 @@ export interface DropshipStoreConnectionServiceDependencies {
   clock: DropshipClock;
   logger: DropshipLogger;
   disconnectGraceHours?: number;
+  enabledPlatforms?: ReadonlySet<DropshipSupportedStorePlatform>;
 }
 
 export class DropshipStoreConnectionService {
   private readonly disconnectGraceHours: number;
+  private readonly enabledPlatforms: ReadonlySet<DropshipSupportedStorePlatform>;
   private readonly consumedOAuthNonces = new Map<string, number>();
 
   constructor(private readonly deps: DropshipStoreConnectionServiceDependencies) {
     this.disconnectGraceHours = deps.disconnectGraceHours ?? DROPSHIP_STORE_DISCONNECT_GRACE_HOURS;
+    this.enabledPlatforms = deps.enabledPlatforms ?? new Set<DropshipSupportedStorePlatform>(["ebay", "shopify"]);
   }
 
   private async consumeOAuthStateNonceOrThrow(input: {
@@ -472,6 +475,13 @@ export class DropshipStoreConnectionService {
     returnTo?: string;
   }): Promise<DropshipStoreConnectionOAuthStart> {
     const platform = assertDropshipStorePlatform(input.platform);
+    if (!this.enabledPlatforms.has(platform)) {
+      throw new DropshipError(
+        "DROPSHIP_PLATFORM_NOT_ENABLED_FOR_LAUNCH",
+        `${platform === "shopify" ? "Shopify" : platform} store connections are coming soon and are not enabled for this launch.`,
+        { platform, retryable: false },
+      );
+    }
     const intent = normalizeStoreOAuthIntent(input.intent);
     const vendor = (await this.deps.vendorProvisioning.provisionForMember(memberId)).vendor;
     const shopDomain = platform === "shopify"
@@ -518,7 +528,7 @@ export class DropshipStoreConnectionService {
     });
   }
 
-  async completeOAuthCallback(input: CompleteOAuthQuery): Promise<{
+  async completeOAuthCallback(input: CompleteOAuthQuery & { expectedMemberId?: string }): Promise<{
     connection: DropshipStoreConnectionProfile;
     returnTo: string | null;
   }> {
@@ -533,7 +543,20 @@ export class DropshipStoreConnectionService {
 
     const now = this.deps.clock.now();
     const state = this.deps.stateSigner.verify(input.state, now);
+    if (input.expectedMemberId !== undefined && input.expectedMemberId !== state.memberId) {
+      throw new DropshipError(
+        "DROPSHIP_STORE_OAUTH_SESSION_MISMATCH",
+        "Active .ops session does not match the member who initiated store authorization.",
+      );
+    }
     const platform = assertDropshipStorePlatform(input.platform ?? state.platform);
+    if (!this.enabledPlatforms.has(platform)) {
+      throw new DropshipError(
+        "DROPSHIP_PLATFORM_NOT_ENABLED_FOR_LAUNCH",
+        `${platform === "shopify" ? "Shopify" : platform} store connections are coming soon and are not enabled for this launch.`,
+        { platform, retryable: false },
+      );
+    }
     const intent = normalizeStoreOAuthIntent(state.intent);
     if (platform !== state.platform) {
       throw new DropshipError("DROPSHIP_STORE_OAUTH_STATE_MISMATCH", "Store authorization state does not match platform.", {

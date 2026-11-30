@@ -317,9 +317,11 @@ export type ShipmentPushOmsBlocker = {
 // shipping_config is a jsonb column keyed by engine name ("shipstation",
 // "easypost", etc.) so future engine migrations don't require re-migration.
 
+export const RETAIL_SHIPSTATION_STORE_ID = 319989;
+
 function getDefaultStoreId(): number {
   return parseInt(
-    process.env.SHIPSTATION_DEFAULT_STORE_ID ?? "319989",
+    process.env.SHIPSTATION_DEFAULT_STORE_ID ?? String(RETAIL_SHIPSTATION_STORE_ID),
     10,
   );
 }
@@ -365,7 +367,7 @@ export async function resolveShipStationIds(
       const rawConfig = channelResult?.rows?.[0]?.shipping_config;
       if (rawConfig) {
         const config = typeof rawConfig === "string" ? JSON.parse(rawConfig) : rawConfig;
-        const ssStoreId = config?.shipstation?.storeId;
+        const ssStoreId = (config as { shipstation?: { storeId?: unknown } })?.shipstation?.storeId;
         if (typeof ssStoreId === "number" && Number.isInteger(ssStoreId) && ssStoreId > 0) {
           storeId = ssStoreId;
         }

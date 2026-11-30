@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 
 const shell = readFileSync(join(__dirname, "..", "DropshipPortalShell.tsx"), "utf8");
 const home = readFileSync(join(__dirname, "..", "DropshipPortalHome.tsx"), "utf8");
-const app = readFileSync(join(__dirname, "..", "..", "..", "App.tsx"), "utf8");
+const app = readFileSync(join(__dirname, "..", "DropshipPortalRouter.tsx"), "utf8");
 const auth = readFileSync(join(__dirname, "..", "DropshipPortalAuth.tsx"), "utf8");
 
 describe("DropshipPortalShell contract", () => {

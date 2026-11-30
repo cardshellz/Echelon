@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "migration": "900000078000021750004_dropship_batch4_immutability_and_ledger_fences.sql",
+  "generation": 78,
+  "pr": 2175,
+  "ordinal": 4,
+  "after": [
+    "900000077000021750003_dropship_batch3_sso_and_entitlement.sql"
+  ]
+}

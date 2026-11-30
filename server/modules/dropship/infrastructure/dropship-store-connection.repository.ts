@@ -567,9 +567,6 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
         `UPDATE dropship.dropship_store_connections
          SET status = 'grace_period',
              setup_status = 'attention_required',
-             access_token_ref = NULL,
-             refresh_token_ref = NULL,
-             token_expires_at = NULL,
              disconnect_reason = $3,
              disconnected_at = $4,
              grace_ends_at = $5,
@@ -588,10 +585,6 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
           input.disconnectedAt,
           input.graceEndsAt,
         ],
-      );
-      await client.query(
-        `DELETE FROM dropship.dropship_store_connection_tokens WHERE store_connection_id = $1`,
-        [input.storeConnectionId],
       );
       await recordAuditEvent(client, {
         vendorId: input.vendorId,
@@ -654,9 +647,6 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
         `UPDATE dropship.dropship_store_connections
          SET status = 'grace_period',
              setup_status = 'attention_required',
-             access_token_ref = NULL,
-             refresh_token_ref = NULL,
-             token_expires_at = NULL,
              disconnect_reason = $2,
              disconnected_at = $3,
              grace_ends_at = $4,
@@ -674,10 +664,6 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
           input.disconnectedAt,
           input.graceEndsAt,
         ],
-      );
-      await client.query(
-        `DELETE FROM dropship.dropship_store_connection_tokens WHERE store_connection_id = $1`,
-        [input.storeConnectionId],
       );
 
       const updated = requiredRow(result.rows[0], "Admin dropship store disconnect did not return a row.");
@@ -698,6 +684,70 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
 
       await client.query("COMMIT");
       return mapStoreConnectionRow(updated);
+    } catch (error) {
+      await rollbackQuietly(client);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async expireGracePeriodConnections(input: {
+    now: Date;
+    limit: number;
+  }): Promise<number> {
+    const client = await this.dbPool.connect();
+    try {
+      await client.query("BEGIN");
+      const due = await client.query<{ id: number; vendor_id: number; grace_ends_at: Date | null }>(
+        `SELECT id, vendor_id, grace_ends_at
+         FROM dropship.dropship_store_connections
+         WHERE status = 'grace_period'
+           AND grace_ends_at IS NOT NULL
+           AND grace_ends_at <= $1
+         ORDER BY grace_ends_at ASC, id ASC
+         LIMIT $2
+         FOR UPDATE SKIP LOCKED`,
+        [input.now, input.limit],
+      );
+      if (due.rows.length === 0) {
+        await client.query("COMMIT");
+        return 0;
+      }
+
+      const ids = due.rows.map((row) => row.id);
+      await client.query(
+        `UPDATE dropship.dropship_store_connections
+         SET status = 'disconnected',
+             access_token_ref = NULL,
+             refresh_token_ref = NULL,
+             token_expires_at = NULL,
+             updated_at = $2
+         WHERE id = ANY($1::int[])`,
+        [ids, input.now],
+      );
+      await client.query(
+        `DELETE FROM dropship.dropship_store_connection_tokens
+         WHERE store_connection_id = ANY($1::int[])`,
+        [ids],
+      );
+
+      for (const row of due.rows) {
+        await recordAuditEvent(client, {
+          vendorId: row.vendor_id,
+          storeConnectionId: row.id,
+          eventType: "store_connection_disconnect_completed",
+          actor: { actorType: "system" },
+          payload: {
+            graceEndsAt: row.grace_ends_at?.toISOString() ?? null,
+            expiredAt: input.now.toISOString(),
+          },
+          occurredAt: input.now,
+        });
+      }
+
+      await client.query("COMMIT");
+      return due.rows.length;
     } catch (error) {
       await rollbackQuietly(client);
       throw error;

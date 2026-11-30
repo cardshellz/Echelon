@@ -26,6 +26,10 @@ describe("App.tsx route-level code splitting", () => {
   });
 
   it("uses literal import() specifiers inside React.lazy so browser-suite-impact AST resolution stays exact", () => {
+    const opsRouterPath = resolve(process.cwd(), "client/src/pages/dropship/DropshipPortalRouter.tsx");
+    const opsRouterSource = readFileSync(opsRouterPath, "utf8");
+    const opsAst = ts.createSourceFile(opsRouterPath, opsRouterSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
     const dynamicPageImports: string[] = [];
     function visit(node: ts.Node) {
       if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
@@ -38,7 +42,9 @@ describe("App.tsx route-level code splitting", () => {
       ts.forEachChild(node, visit);
     }
     visit(ast);
+    visit(opsAst);
     expect(dynamicPageImports.length).toBeGreaterThanOrEqual(95);
     expect(appSource).toContain("<React.Suspense");
+    expect(opsRouterSource).toContain("<React.Suspense");
   });
 });

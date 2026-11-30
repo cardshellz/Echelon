@@ -16,6 +16,17 @@ const CLAIMABLE_CANCELLATION_STATUSES = [
   CANCELLATION_RETRYING_STATUS,
 ] as const;
 const STALE_CANCELLATION_PROCESSING_MINUTES = 15;
+export const MAX_MARKETPLACE_CANCELLATION_ATTEMPTS = 12;
+const BASE_CANCELLATION_RETRY_DELAY_SECONDS = 60;
+const MAX_CANCELLATION_RETRY_DELAY_SECONDS = 3_600;
+
+export function computeMarketplaceCancellationBackoffSeconds(attemptNumber: number): number {
+  const normalizedAttempt = Math.max(1, Math.trunc(attemptNumber));
+  return Math.min(
+    BASE_CANCELLATION_RETRY_DELAY_SECONDS * Math.pow(2, normalizedAttempt - 1),
+    MAX_CANCELLATION_RETRY_DELAY_SECONDS,
+  );
+}
 
 interface CancellationCandidateRow {
   id: number;
@@ -32,6 +43,7 @@ interface CancellationCandidateRow {
 
 interface CancellationActionRow extends CancellationCandidateRow {
   status: string;
+  cancellation_attempt_count?: number;
 }
 
 interface ClaimedCancellationCandidateRow extends CancellationCandidateRow {
@@ -77,7 +89,24 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
            FROM dropship.dropship_order_intake oi
            INNER JOIN dropship.dropship_store_connections sc ON sc.id = oi.store_connection_id
              AND sc.vendor_id = oi.vendor_id
-           WHERE oi.oms_order_id IS NULL
+           WHERE (
+               oi.oms_order_id IS NULL
+               OR EXISTS (
+                 SELECT 1
+                 FROM dropship.dropship_order_acceptance_stages st
+                 WHERE st.intake_id = oi.id
+                   AND st.oms_order_id = oi.oms_order_id
+                   AND st.state IN ('prepared', 'inventory_released', 'expired')
+               )
+             )
+             AND NOT EXISTS (
+               SELECT 1
+               FROM dropship.dropship_wallet_ledger wl
+               WHERE wl.reference_type IN ('order_intake', 'order_intake_rewards')
+                 AND wl.reference_id = oi.id::text
+                 AND wl.type IN ('order_debit', 'rewards_spent')
+                 AND wl.status = 'settled'
+             )
              AND sc.status = 'connected'
              AND sc.setup_status = 'ready'
              AND sc.access_token_ref IS NOT NULL
@@ -86,6 +115,7 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
                 (
                   oi.status IN ('cancelled', 'rejected')
                   AND oi.cancellation_status = ANY($2::varchar[])
+                  AND (oi.next_cancellation_attempt_at IS NULL OR oi.next_cancellation_attempt_at <= $1)
                 )
                 OR (
                   oi.status IN ('cancelled', 'rejected')
@@ -99,6 +129,8 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
           )
          UPDATE dropship.dropship_order_intake AS oi
          SET cancellation_status = $3,
+             cancellation_attempt_count = oi.cancellation_attempt_count + 1,
+             next_cancellation_attempt_at = NULL,
              updated_at = $1
          FROM candidates
          WHERE oi.id = candidates.id
@@ -166,33 +198,52 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
     input: Parameters<DropshipOrderCancellationRepository["recordMarketplaceCancellationFailure"]>[0],
   ): Promise<void> {
     const client = await this.dbPool.connect();
-    const cancellationStatus = input.retryable ? CANCELLATION_RETRYING_STATUS : CANCELLATION_FAILED_STATUS;
-    const status = input.retryable ? "cancelled" : "exception";
-    const rejectionReason = input.retryable
-      ? input.candidate.rejectionReason
-      : buildCancellationFailureReason(input.errorCode, input.errorMessage);
     try {
       await client.query("BEGIN");
+      const currentAttemptResult = await client.query<{ cancellation_attempt_count: number | null }>(
+        `SELECT cancellation_attempt_count
+         FROM dropship.dropship_order_intake
+         WHERE id = $1
+           AND cancellation_status = $2
+         FOR UPDATE`,
+        [input.candidate.intakeId, CANCELLATION_PROCESSING_STATUS],
+      );
+      const attemptCount = Math.max(1, Number(currentAttemptResult.rows[0]?.cancellation_attempt_count ?? 1));
+      const exhaustedRetries = input.retryable && attemptCount >= MAX_MARKETPLACE_CANCELLATION_ATTEMPTS;
+      const shouldRetry = input.retryable && !exhaustedRetries;
+      const cancellationStatus = shouldRetry ? CANCELLATION_RETRYING_STATUS : CANCELLATION_FAILED_STATUS;
+      const status = shouldRetry ? "cancelled" : "exception";
+      const nextCancellationAttemptAt = shouldRetry
+        ? new Date(input.now.getTime() + computeMarketplaceCancellationBackoffSeconds(attemptCount) * 1_000)
+        : null;
+      const rejectionReason = shouldRetry
+        ? input.candidate.rejectionReason
+        : buildCancellationFailureReason(input.errorCode, input.errorMessage);
+
       const row = await updateCancellationOutcome(client, {
         intakeId: input.candidate.intakeId,
         cancellationStatus,
         status,
         rejectionReason,
+        nextCancellationAttemptAt,
         now: input.now,
       });
       await recordCancellationAuditEvent(client, {
         row,
         workerId: input.workerId,
-        eventType: input.retryable
+        eventType: shouldRetry
           ? "order_marketplace_cancellation_retry_scheduled"
           : "order_marketplace_cancellation_failed",
-        severity: input.retryable ? "warning" : "error",
+        severity: shouldRetry ? "warning" : "error",
         payload: {
           previousCancellationStatus: input.candidate.cancellationStatus,
           cancellationStatus,
           errorCode: input.errorCode,
           errorMessage: input.errorMessage,
           retryable: input.retryable,
+          exhaustedRetries,
+          attemptCount,
+          nextCancellationAttemptAt: nextCancellationAttemptAt?.toISOString() ?? null,
         },
         occurredAt: input.now,
       });
@@ -213,6 +264,7 @@ async function updateCancellationOutcome(
     status: "cancelled" | "exception";
     cancellationStatus: string;
     rejectionReason: string | null;
+    nextCancellationAttemptAt?: Date | null;
     now: Date;
   },
 ): Promise<CancellationActionRow> {
@@ -221,19 +273,21 @@ async function updateCancellationOutcome(
      SET status = $2,
          cancellation_status = $3,
          rejection_reason = $4,
-         updated_at = $5
+         next_cancellation_attempt_at = $5,
+         updated_at = $6
      WHERE oi.id = $1
-       AND oi.cancellation_status = $6
+       AND oi.cancellation_status = $7
      RETURNING oi.id, oi.vendor_id, oi.store_connection_id, oi.platform,
                oi.external_order_id, oi.external_order_number, oi.source_order_id,
                oi.normalized_payload->>'orderedAt' AS ordered_at,
                oi.rejection_reason,
-               oi.status, oi.cancellation_status`,
+               oi.status, oi.cancellation_status, oi.cancellation_attempt_count`,
     [
       input.intakeId,
       input.status,
       input.cancellationStatus,
       input.rejectionReason,
+      input.nextCancellationAttemptAt ?? null,
       input.now,
       CANCELLATION_PROCESSING_STATUS,
     ],

@@ -12,4 +12,8 @@ export const CI_GUARD_TEST_FILES = Object.freeze([
   "server/__tests__/unit/ci-fast-feedback.test.ts",
   "server/__tests__/unit/returns-workflow-ci.test.ts",
   "server/__tests__/unit/test-impact.test.ts",
+  "server/__tests__/unit/dropship-ci-discovery-ratchet.test.ts",
+  "server/__tests__/unit/dropship-fulfillment-fences-guard.test.ts",
+  "server/__tests__/unit/dropship-sso-and-entitlement-guard.test.ts",
+  "server/__tests__/unit/dropship-batch4-isolation-and-ledger-guard.test.ts",
 ]);

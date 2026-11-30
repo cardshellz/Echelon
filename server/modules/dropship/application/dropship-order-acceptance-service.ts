@@ -120,7 +120,6 @@ export interface DropshipBelowCostSaleNotices {
 }
 
 export interface DropshipOrderAcceptanceRepository {
-  acceptOrder(input: DropshipOrderAcceptanceInput): Promise<DropshipOrderAcceptanceResult>;
   prepareCanonicalOrder(
     input: DropshipOrderAcceptanceInput,
   ): Promise<DropshipCanonicalOrderAcceptancePreparation>;
@@ -347,11 +346,22 @@ export class DropshipOrderAcceptanceService {
       acceptedAt,
       requestHash,
     };
-    const result = await this.deps.inventoryAuthority.execute((authority) =>
-      authority === "legacy"
-        ? this.deps.repository.acceptOrder(acceptanceInput)
-        : this.acceptCanonicalOrder(acceptanceInput),
-    );
+    const result = await this.deps.inventoryAuthority.execute((authority) => {
+      if (authority !== "canonical") {
+        throw new DropshipError(
+          "DROPSHIP_CANONICAL_INVENTORY_AUTHORITY_REQUIRED",
+          "Dropship order acceptance requires canonical whole-order inventory authority before wallet debit.",
+          {
+            intakeId: acceptanceInput.intakeId,
+            vendorId: acceptanceInput.vendorId,
+            storeConnectionId: acceptanceInput.storeConnectionId,
+            authority,
+            retryable: true,
+          },
+        );
+      }
+      return this.acceptCanonicalOrder(acceptanceInput);
+    });
 
     this.deps.logger.info({
       code: result.outcome === "accepted"

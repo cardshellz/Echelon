@@ -107,11 +107,11 @@ export interface AssignDropshipUsdcDepositAddressRepositoryInput {
 export interface DropshipUsdcDepositRepository {
   findDepositAddress(input: { vendorId: number; chainId: number }): Promise<DropshipUsdcDepositAddressRecord | null>;
   findDepositAddressByAddress(input: { chainId: number; address: string }): Promise<DropshipUsdcDepositAddressRecord | null>;
-  listDepositAddresses(input: { chainId: number }): Promise<DropshipUsdcDepositAddressRecord[]>;
+  listDepositAddresses(input: { chainId: number; limit?: number; afterDepositAddressId?: number }): Promise<DropshipUsdcDepositAddressRecord[]>;
   assignDepositAddress(input: AssignDropshipUsdcDepositAddressRepositoryInput): Promise<{ address: DropshipUsdcDepositAddressRecord; created: boolean }>;
   readWatcherCursor(input: { chainId: number; tokenAddress: string }): Promise<DropshipUsdcWatcherCursorRecord | null>;
   advanceWatcherCursor(input: { chainId: number; tokenAddress: string; lastScannedBlock: number; updatedAt: Date }): Promise<DropshipUsdcWatcherCursorRecord>;
-  listCustodyExpectations(input: { chainId: number }): Promise<DropshipUsdcCustodyExpectation[]>;
+  listCustodyExpectations(input: { chainId: number; limit?: number; afterDepositAddressId?: number }): Promise<DropshipUsdcCustodyExpectation[]>;
 }
 
 export interface DropshipUsdcDepositAddressDeriver {
@@ -749,8 +749,11 @@ export class DropshipUsdcDepositService {
     return result;
   }
 
-  /** The on-chain balance of every deposit address against what the ledger expects there. */
-  async runCustodyCheck(): Promise<DropshipUsdcCustodyReport> {
+  /** The on-chain balance of every deposit address against what the ledger expects there (bounded page + bounded RPC concurrency). */
+  async runCustodyCheck(options?: {
+    limit?: number;
+    afterDepositAddressId?: number;
+  }): Promise<DropshipUsdcCustodyReport> {
     const { chainId, tokenAddress } = this.deps.config;
     const checkedAt = this.deps.clock.now();
     const empty: DropshipUsdcCustodyReport = {
@@ -769,40 +772,60 @@ export class DropshipUsdcDepositService {
     if (!verification.ok) {
       return { ...empty, outcome: "chain_unverified" };
     }
-    const expectations = await this.deps.depositRepository.listCustodyExpectations({ chainId });
+    const boundedLimit = options?.limit !== undefined && Number.isInteger(options.limit) && options.limit > 0
+      ? Math.min(options.limit, 2_000)
+      : 500;
+    const expectations = await this.deps.depositRepository.listCustodyExpectations({
+      chainId,
+      ...(options?.limit !== undefined ? { limit: boundedLimit } : {}),
+      ...(options?.afterDepositAddressId !== undefined ? { afterDepositAddressId: options.afterDepositAddressId } : {}),
+    });
     const addresses: DropshipUsdcCustodyAddressReport[] = [];
     let expectedTotal = BigInt(0);
     let onChainTotal = BigInt(0);
     let unrecordedTotal = BigInt(0);
     let reviewCount = 0;
     let unreadCount = 0;
-    for (const expectation of expectations) {
-      expectedTotal += BigInt(expectation.expectedAtomicUnits);
-      let onChainAtomicUnits: string | null = null;
-      try {
-        onChainAtomicUnits = decodeUint256Word(await chain.call({ to: tokenAddress, data: encodeBalanceOfCall(expectation.address) }), "balanceOf").toString();
-      } catch (error) {
-        unreadCount += 1;
-        this.deps.logger.warn({
-          code: "DROPSHIP_USDC_CUSTODY_BALANCE_UNREAD",
-          message: "The on-chain balance of a deposit address could not be read.",
-          context: { depositAddressId: expectation.depositAddressId, address: expectation.address, error: error instanceof Error ? error.message : String(error) },
-        });
-        addresses.push({ ...expectation, onChainAtomicUnits: null, status: "unread", unrecordedAtomicUnits: "0" });
-        continue;
+    const CUSTODY_RPC_CONCURRENCY = 8;
+    for (let offset = 0; offset < expectations.length; offset += CUSTODY_RPC_CONCURRENCY) {
+      const batch = expectations.slice(offset, offset + CUSTODY_RPC_CONCURRENCY);
+      const readings = await Promise.all(batch.map(async (expectation) => {
+        try {
+          const onChainAtomicUnits = decodeUint256Word(
+            await chain.call({ to: tokenAddress, data: encodeBalanceOfCall(expectation.address) }),
+            "balanceOf",
+          ).toString();
+          return { expectation, onChainAtomicUnits, error: null as unknown };
+        } catch (error) {
+          return { expectation, onChainAtomicUnits: null as string | null, error };
+        }
+      }));
+
+      for (const { expectation, onChainAtomicUnits, error } of readings) {
+        expectedTotal += BigInt(expectation.expectedAtomicUnits);
+        if (onChainAtomicUnits === null) {
+          unreadCount += 1;
+          this.deps.logger.warn({
+            code: "DROPSHIP_USDC_CUSTODY_BALANCE_UNREAD",
+            message: "The on-chain balance of a deposit address could not be read.",
+            context: { depositAddressId: expectation.depositAddressId, address: expectation.address, error: error instanceof Error ? error.message : String(error) },
+          });
+          addresses.push({ ...expectation, onChainAtomicUnits: null, status: "unread", unrecordedAtomicUnits: "0" });
+          continue;
+        }
+        const comparison = compareUsdcCustody({ expectedAtomicUnits: expectation.expectedAtomicUnits, onChainAtomicUnits });
+        onChainTotal += BigInt(onChainAtomicUnits);
+        unrecordedTotal += BigInt(comparison.unrecordedAtomicUnits);
+        if (comparison.status === "unrecorded_funds") {
+          reviewCount += 1;
+          this.deps.logger.error({
+            code: "DROPSHIP_USDC_CUSTODY_UNRECORDED_FUNDS",
+            message: "A deposit address holds USDC the ledger never credited.",
+            context: { vendorId: expectation.vendorId, depositAddressId: expectation.depositAddressId, address: expectation.address, expectedAtomicUnits: expectation.expectedAtomicUnits, onChainAtomicUnits, unrecordedAtomicUnits: comparison.unrecordedAtomicUnits, requiresReview: true },
+          });
+        }
+        addresses.push({ ...expectation, onChainAtomicUnits, status: comparison.status, unrecordedAtomicUnits: comparison.unrecordedAtomicUnits });
       }
-      const comparison = compareUsdcCustody({ expectedAtomicUnits: expectation.expectedAtomicUnits, onChainAtomicUnits });
-      onChainTotal += BigInt(onChainAtomicUnits);
-      unrecordedTotal += BigInt(comparison.unrecordedAtomicUnits);
-      if (comparison.status === "unrecorded_funds") {
-        reviewCount += 1;
-        this.deps.logger.error({
-          code: "DROPSHIP_USDC_CUSTODY_UNRECORDED_FUNDS",
-          message: "A deposit address holds USDC the ledger never credited.",
-          context: { vendorId: expectation.vendorId, depositAddressId: expectation.depositAddressId, address: expectation.address, expectedAtomicUnits: expectation.expectedAtomicUnits, onChainAtomicUnits, unrecordedAtomicUnits: comparison.unrecordedAtomicUnits, requiresReview: true },
-        });
-      }
-      addresses.push({ ...expectation, onChainAtomicUnits, status: comparison.status, unrecordedAtomicUnits: comparison.unrecordedAtomicUnits });
     }
     return {
       ...empty,

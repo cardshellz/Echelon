@@ -193,7 +193,7 @@ describe("createAdvisoryLockRunner", () => {
 describe("resolveSchedulerLockPoolMax", () => {
   it("defaults to bounded capacity for concurrent scheduler lock domains", () => {
     expect(resolveSchedulerLockPoolMax({})).toBe(DEFAULT_SCHEDULER_LOCK_POOL_MAX);
-    expect(DEFAULT_SCHEDULER_LOCK_POOL_MAX).toBe(8);
+    expect(DEFAULT_SCHEDULER_LOCK_POOL_MAX).toBe(28);
   });
 
   it("uses a positive safe integer override", () => {

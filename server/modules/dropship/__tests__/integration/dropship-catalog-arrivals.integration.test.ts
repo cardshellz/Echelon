@@ -335,11 +335,15 @@ describeDatabase.sequential("the new-items notice and the conversion follow-up (
     const expectedDeletes = sqlMatches.filter((size) => !tsMatches.includes(size));
     const provider = (await pool.query<{ provider: string; collate: string }>(
       "SELECT datlocprovider AS provider, datcollate AS collate FROM pg_database WHERE datname = current_database()")).rows[0]!;
-    if (provider.provider === "c") {
-      // A libc cluster (this one, C.UTF-8; CI's postgres:16) lowers character by character: the Greek final sigma and the
+    if (provider.provider === "c" && /UTF-8/i.test(provider.collate)) {
+      // A glibc C.UTF-8 cluster (CI's postgres:17) lowers character by character: the Greek final sigma and the
       // dotted capital I disagree with JavaScript, so the follow-up's repair runs here on the real file (FIDELITY-1).
       expect(expectedInserts).toEqual([3101]);
       expect(expectedDeletes).toEqual([3201, 3301]);
+    } else if (provider.provider === "c") {
+      // Windows CRT locales still disagree on Greek final sigma, proving the repair path runs on Windows PostgreSQL too.
+      expect(expectedInserts).toContain(3101);
+      expect(expectedDeletes).toContain(3201);
     }
 
     // After the release and before the first B tick, Card Shellz adds a size to an included category and moves a product out.
@@ -819,11 +823,12 @@ describeDatabase.sequential("the B3 review cases on the real B file: release-win
   });
 
   it("repairs only sizes the conversion read as they stand: a size created, or a product moved, in the window is never repaired (FUP-1)", async () => {
-    const provider = (await pool.query<{ provider: string }>(
-      "SELECT datlocprovider AS provider FROM pg_database WHERE datname = current_database()")).rows[0]!.provider;
+    const locale = (await pool.query<{ provider: string; collate: string }>(
+      "SELECT datlocprovider AS provider, datcollate AS collate FROM pg_database WHERE datname = current_database()")).rows[0]!;
+    const cUtf8 = locale.provider === "c" && /UTF-8/i.test(locale.collate);
     const lowered = async (values: readonly string[]) => (await pool.query<{ value: string }>(
       "SELECT lower(x) AS value FROM unnest($1::text[]) WITH ORDINALITY u(x, n) ORDER BY n", [[...values]])).rows.map((row) => row.value);
-    if (provider === "c") {
+    if (cUtf8) {
       // This cluster's lower() disagrees with JavaScript on the pairs used below (A10), so the window edits would be repaired.
       expect(await lowered(["ΚΑΡΤΕΣ", "İSTANBUL"])).toEqual(["καρτεσ", "istanbul"]);
       expect(["ΚΑΡΤΕΣ".toLowerCase(), "İSTANBUL".toLowerCase()]).toEqual(["καρτες", "i\u0307stanbul"]);
@@ -840,13 +845,15 @@ describeDatabase.sequential("the B3 review cases on the real B file: release-win
     expect(result.outcome).toBe("completed");
     expect(result.followUp).toMatchObject({ conversionsRead: 6, followUpsDone: 6, vendorsFailed: 0, requiresReview: 0 });
 
-    // V3: only the conversion's own disagreements are repaired (3101 in; 3201, 3301 out on this cluster); the window's
+    // V3: only the conversion's own disagreements are repaired (3101 in; 3201, 3301 out on C.UTF-8); the window's
     // edits keep the picks the conversion wrote, and nothing is added to sizes it never decided.
     const v3 = await picksOf(V3);
     expect(v3.filter((pick) => [3102, 1101, 1102].includes(pick.id))).toEqual([]);
     expect(v3.find((pick) => pick.id === 3401)).toEqual({ id: 3401, source: "legacy_broad_rule" });
-    if (provider === "c") {
+    if (cUtf8) {
       expect(v3).toEqual([{ id: 3101, source: "conversion_repair" }, { id: 3401, source: "legacy_broad_rule" }]);
+    } else if (locale.provider === "c") {
+      expect(v3).toContainEqual({ id: 3101, source: "conversion_repair" });
     }
     const audit = (await pool.query<{ payload: { repairedInsertedVariantIds: number[]; repairedDeletedVariantIds: number[] } }>(
       `SELECT payload FROM dropship.dropship_audit_events WHERE event_type = 'vendor_selection_conversion_followed_up' AND vendor_id = ${V3}`)).rows;

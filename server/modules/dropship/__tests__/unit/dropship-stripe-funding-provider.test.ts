@@ -1274,4 +1274,30 @@ describe("StripeDropshipFundingProvider.detachPaymentMethod (funding method remo
       context: { classification: "permanent", stripeRequestId: "req_unattached" },
     });
   });
+
+  it("refuses fallback to shared STRIPE_WEBHOOK_SECRET when NODE_ENV is production", async () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevDedicated = process.env.DROPSHIP_STRIPE_WEBHOOK_SECRET;
+    const prevAltDedicated = process.env.STRIPE_DROPSHIP_WEBHOOK_SECRET;
+    const prevShared = process.env.STRIPE_WEBHOOK_SECRET;
+    try {
+      process.env.NODE_ENV = "production";
+      delete process.env.DROPSHIP_STRIPE_WEBHOOK_SECRET;
+      delete process.env.STRIPE_DROPSHIP_WEBHOOK_SECRET;
+      process.env.STRIPE_WEBHOOK_SECRET = "whsec_shared_non_dropship";
+      const stripe = makeStripeDouble();
+      const provider = new StripeDropshipFundingProvider({ stripeClient: stripe });
+      await expect(
+        provider.parseWebhookEvent({ rawBody: Buffer.from("{}"), signature: "t=1,v1=abc" }),
+      ).rejects.toMatchObject({ code: "DROPSHIP_STRIPE_WEBHOOK_SECRET_NOT_CONFIGURED" });
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+      if (prevDedicated === undefined) delete process.env.DROPSHIP_STRIPE_WEBHOOK_SECRET;
+      else process.env.DROPSHIP_STRIPE_WEBHOOK_SECRET = prevDedicated;
+      if (prevAltDedicated === undefined) delete process.env.STRIPE_DROPSHIP_WEBHOOK_SECRET;
+      else process.env.STRIPE_DROPSHIP_WEBHOOK_SECRET = prevAltDedicated;
+      if (prevShared === undefined) delete process.env.STRIPE_WEBHOOK_SECRET;
+      else process.env.STRIPE_WEBHOOK_SECRET = prevShared;
+    }
+  });
 });

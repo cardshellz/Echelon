@@ -13,6 +13,7 @@ const commandActorSchema = z.object({
 
 const configureDropshipOmsChannelInputSchema = z.object({
   channelId: positiveIdSchema,
+  shipstationStoreId: positiveIdSchema.nullable().optional(),
   idempotencyKey: idempotencyKeySchema,
   actor: commandActorSchema,
 }).strict();
@@ -34,6 +35,7 @@ export interface DropshipOmsChannelOption {
   type: string;
   provider: string;
   status: string;
+  shipstationStoreId?: number | null;
   isInternalDropshipChannel: boolean;
   isDropshipOmsChannel: boolean;
   markerSources: string[];
@@ -117,6 +119,9 @@ export class DropshipOmsChannelConfigService {
     const parsed = configureDropshipOmsChannelInputSchema.parse(input);
     const normalized: NormalizedConfigureDropshipOmsChannelInput = {
       channelId: parsed.channelId,
+      ...(parsed.shipstationStoreId !== undefined
+        ? { shipstationStoreId: parsed.shipstationStoreId }
+        : {}),
     };
     const result = await this.deps.repository.configure({
       ...normalized,

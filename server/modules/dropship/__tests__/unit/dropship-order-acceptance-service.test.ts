@@ -25,7 +25,7 @@ describe("DropshipOrderAcceptanceService", () => {
     const logs: DropshipLogEvent[] = [];
     const service = new DropshipOrderAcceptanceService({
       repository,
-      inventoryAuthority: new FakeInventoryAuthority("legacy"),
+      inventoryAuthority: new FakeInventoryAuthority("canonical"),
       canonicalFulfillment: new FakeCanonicalFulfillment(),
       notificationSender,
       clock: { now: () => now },
@@ -77,7 +77,7 @@ describe("DropshipOrderAcceptanceService", () => {
       error: (event: DropshipLogEvent) => logs.push(event) };
     const make = (overrides: Partial<DropshipOrderAcceptanceResult>, fail = false) => new DropshipOrderAcceptanceService({
       repository: new FakeAcceptanceRepository({ belowCostSaleLines: lines, ...overrides }),
-      inventoryAuthority: new FakeInventoryAuthority("legacy"),
+      inventoryAuthority: new FakeInventoryAuthority("canonical"),
       canonicalFulfillment: new FakeCanonicalFulfillment(),
       belowCostSaleNotices: { async enqueue(input) { if (fail) throw new Error("outbox down"); warnings.push(input); return 1; } },
       clock: { now: () => now },
@@ -111,7 +111,7 @@ describe("DropshipOrderAcceptanceService", () => {
     const repository = new FakeAcceptanceRepository();
     const service = new DropshipOrderAcceptanceService({
       repository,
-      inventoryAuthority: new FakeInventoryAuthority("legacy"),
+      inventoryAuthority: new FakeInventoryAuthority("canonical"),
       canonicalFulfillment: new FakeCanonicalFulfillment(),
       clock: { now: () => now },
       logger: noopLogger,
@@ -139,7 +139,7 @@ describe("DropshipOrderAcceptanceService", () => {
     const notificationSender = new FakeNotificationSender();
     const service = new DropshipOrderAcceptanceService({
       repository,
-      inventoryAuthority: new FakeInventoryAuthority("legacy"),
+      inventoryAuthority: new FakeInventoryAuthority("canonical"),
       canonicalFulfillment: new FakeCanonicalFulfillment(),
       notificationSender,
       clock: { now: () => now },
@@ -176,7 +176,7 @@ describe("DropshipOrderAcceptanceService", () => {
     const notificationSender = new FakeNotificationSender();
     const service = new DropshipOrderAcceptanceService({
       repository,
-      inventoryAuthority: new FakeInventoryAuthority("legacy"),
+      inventoryAuthority: new FakeInventoryAuthority("canonical"),
       canonicalFulfillment: new FakeCanonicalFulfillment(),
       notificationSender,
       clock: { now: () => now },
@@ -216,7 +216,7 @@ describe("DropshipOrderAcceptanceService", () => {
     const notificationSender = new FakeNotificationSender();
     const service = new DropshipOrderAcceptanceService({
       repository,
-      inventoryAuthority: new FakeInventoryAuthority("legacy"),
+      inventoryAuthority: new FakeInventoryAuthority("canonical"),
       canonicalFulfillment: new FakeCanonicalFulfillment(),
       notificationSender,
       clock: { now: () => now },
@@ -263,7 +263,23 @@ describe("DropshipOrderAcceptanceService", () => {
     expect(notificationSender.sent).toEqual([]);
 
     // The default still tells the vendor right away (manual acceptance from the Orders page).
-    await service.acceptOrder(input);
+    const freshService = new DropshipOrderAcceptanceService({
+      repository: new FakeAcceptanceRepository({
+        outcome: "payment_hold",
+        omsOrderId: null,
+        walletLedgerEntryId: null,
+        economicsSnapshotId: null,
+        totalDebitCents: 7500,
+        paymentHoldExpiresAt: new Date("2026-05-03T12:00:00.000Z"),
+        paymentHoldReason: "insufficient_balance",
+      }),
+      inventoryAuthority: new FakeInventoryAuthority("canonical"),
+      canonicalFulfillment: new FakeCanonicalFulfillment(),
+      notificationSender,
+      clock: { now: () => now },
+      logger: noopLogger,
+    });
+    await freshService.acceptOrder(input);
     expect(notificationSender.sent.map((sent) => sent.eventType)).toEqual(["dropship_order_payment_hold"]);
   });
 
@@ -272,7 +288,7 @@ describe("DropshipOrderAcceptanceService", () => {
     const notificationSender = new FakeNotificationSender();
     const service = new DropshipOrderAcceptanceService({
       repository,
-      inventoryAuthority: new FakeInventoryAuthority("legacy"),
+      inventoryAuthority: new FakeInventoryAuthority("canonical"),
       canonicalFulfillment: new FakeCanonicalFulfillment(),
       notificationSender,
       clock: { now: () => now },
@@ -322,6 +338,26 @@ describe("DropshipOrderAcceptanceService", () => {
       "finalize",
     ]);
     expect(fulfillment.events).toEqual(["claim:1001:3"]);
+    expect(repository.legacyCalls).toBe(0);
+  });
+
+  it("fails closed when inventory runtime authority is legacy instead of debiting the wallet unreserved", async () => {
+    const repository = new FakeAcceptanceRepository();
+    const fulfillment = new FakeCanonicalFulfillment();
+    const service = makeAcceptanceService(repository, fulfillment, "legacy");
+
+    await expect(service.acceptOrder(validAcceptanceInput())).rejects.toMatchObject({
+      code: "DROPSHIP_CANONICAL_INVENTORY_AUTHORITY_REQUIRED",
+      context: expect.objectContaining({
+        intakeId: 1,
+        vendorId: 10,
+        storeConnectionId: 22,
+        authority: "legacy",
+        retryable: true,
+      }),
+    });
+    expect(repository.events).toEqual([]);
+    expect(fulfillment.events).toEqual([]);
     expect(repository.legacyCalls).toBe(0);
   });
 
@@ -863,7 +899,9 @@ class FakeAcceptanceRepository implements DropshipOrderAcceptanceRepository {
       warehouseId: 3,
       omsOrderId: 1001,
       idempotentReplay: this.preparationReplay,
-      ...(this.preparedBelowCostSaleLines ? { belowCostSaleLines: this.preparedBelowCostSaleLines } : {}),
+      ...((this.preparedBelowCostSaleLines ?? this.resultOverrides.belowCostSaleLines)
+        ? { belowCostSaleLines: this.preparedBelowCostSaleLines ?? this.resultOverrides.belowCostSaleLines }
+        : {}),
     };
   }
 

@@ -81,13 +81,21 @@ export class PgDropshipUsdcDepositRepository implements DropshipUsdcDepositRepos
     return result.rows[0] ? mapDepositAddressRow(result.rows[0]) : null;
   }
 
-  async listDepositAddresses(input: { chainId: number }): Promise<DropshipUsdcDepositAddressRecord[]> {
+  async listDepositAddresses(input: {
+    chainId: number;
+    limit?: number;
+    afterDepositAddressId?: number;
+  }): Promise<DropshipUsdcDepositAddressRecord[]> {
+    const boundedLimit = clampRepositoryPageLimit(input.limit, 2_000, 2_000);
+    const afterId = input.afterDepositAddressId ?? 0;
     const result = await this.dbPool.query<DepositAddressRow>(
       `SELECT ${DEPOSIT_ADDRESS_COLUMNS}
        FROM dropship.dropship_usdc_deposit_addresses
        WHERE chain_id = $1
-       ORDER BY id ASC`,
-      [input.chainId],
+         AND id > $2
+       ORDER BY id ASC
+       LIMIT $3`,
+      [input.chainId, afterId, boundedLimit],
     );
     return result.rows.map(mapDepositAddressRow);
   }
@@ -235,7 +243,13 @@ export class PgDropshipUsdcDepositRepository implements DropshipUsdcDepositRepos
    * What the ledger expects to sit at each address before any sweep: every
    * observation that was not voided, in atomic units, and the cents credited.
    */
-  async listCustodyExpectations(input: { chainId: number }): Promise<DropshipUsdcCustodyExpectation[]> {
+  async listCustodyExpectations(input: {
+    chainId: number;
+    limit?: number;
+    afterDepositAddressId?: number;
+  }): Promise<DropshipUsdcCustodyExpectation[]> {
+    const boundedLimit = clampRepositoryPageLimit(input.limit, 500, 2_000);
+    const afterId = input.afterDepositAddressId ?? 0;
     const result = await this.dbPool.query<CustodyExpectationRow>(
       `SELECT a.id, a.vendor_id, a.address, a.checksum_address,
               COALESCE(SUM(e.amount_atomic_units) FILTER (WHERE e.status IN ('pending', 'settled', 'dust')), 0)::text AS expected_atomic_units,
@@ -244,9 +258,11 @@ export class PgDropshipUsdcDepositRepository implements DropshipUsdcDepositRepos
        FROM dropship.dropship_usdc_deposit_addresses a
        LEFT JOIN dropship.dropship_usdc_ledger_entries e ON e.deposit_address_id = a.id
        WHERE a.chain_id = $1
+         AND a.id > $2
        GROUP BY a.id, a.vendor_id, a.address, a.checksum_address
-       ORDER BY a.id ASC`,
-      [input.chainId],
+       ORDER BY a.id ASC
+       LIMIT $3`,
+      [input.chainId, afterId, boundedLimit],
     );
     return result.rows.map((row) => ({
       depositAddressId: row.id,
@@ -258,6 +274,13 @@ export class PgDropshipUsdcDepositRepository implements DropshipUsdcDepositRepos
       observationCount: toSafeInteger(row.observation_count, "observation_count"),
     }));
   }
+}
+
+function clampRepositoryPageLimit(raw: number | undefined, fallback: number, max: number): number {
+  if (raw === undefined || !Number.isInteger(raw) || raw <= 0) {
+    return fallback;
+  }
+  return Math.min(raw, max);
 }
 
 async function findDepositAddressWithClient(

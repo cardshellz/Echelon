@@ -26,6 +26,7 @@ interface OmsChannelRow {
   provider: string;
   status: string;
   updated_at: Date;
+  shipstation_store_id_text?: string | null;
   internal_dropship_channel: boolean;
   channel_role_marked: boolean;
   channel_flag_marked: boolean;
@@ -254,6 +255,7 @@ async function markDropshipOmsChannel(
     channelId: input.channelId,
     configuredAtIso: input.now.toISOString(),
     configuredBy: input.actor.actorId ?? input.actor.actorType,
+    shipstationStoreId: input.shipstationStoreId,
     now: input.now,
   });
   return mapOmsChannelRow(requiredRow(row, "Dropship OMS channel update did not return a row."));
@@ -355,6 +357,7 @@ async function recordAdminOmsChannelAuditEvent(
         channelId: selectedChannel.channelId,
         name: selectedChannel.name,
         provider: selectedChannel.provider,
+        shipstationStoreId: selectedChannel.shipstationStoreId ?? null,
         idempotencyKey: input.idempotencyKey,
         requestHash: input.requestHash,
       }),
@@ -371,12 +374,17 @@ function mapOmsChannelRow(row: OmsChannelRow): DropshipOmsChannelOption {
     row.connection_role_marked ? "channel_connection.metadata.dropship.role" : null,
     row.connection_feature_marked ? "channel_connection.metadata.features.dropshipOms" : null,
   ].filter((source): source is string => source !== null);
+  const rawStoreId = typeof row.shipstation_store_id_text === "string"
+    ? row.shipstation_store_id_text.trim()
+    : "";
+  const parsedStoreId = /^[1-9][0-9]*$/.test(rawStoreId) ? Number(rawStoreId) : null;
   return {
     channelId: row.id,
     name: row.name,
     type: row.type,
     provider: row.provider,
     status: row.status,
+    shipstationStoreId: Number.isSafeInteger(parsedStoreId) ? parsedStoreId : null,
     isInternalDropshipChannel: row.internal_dropship_channel,
     isDropshipOmsChannel: markerSources.length > 0,
     markerSources,

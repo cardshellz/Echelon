@@ -194,8 +194,8 @@ describe("PgDropshipVendorStandingRepository", () => {
         return { rows: [standingRow({ status: "paused", standing_reason: "card_declined", paused_at: now, standing_revision: 1 })] };
       }
       if (sqlText.includes("listing_hold_state = 'released'")) {
-        expect(sqlText).toContain("(status = 'paused' AND listing_hold_state = 'released')");
-        expect(sqlText).toContain("(status <> 'paused' AND listing_hold_state = 'held')");
+        expect(sqlText).toContain("(status IN ('paused', 'lapsed', 'suspended', 'closed') AND listing_hold_state = 'released')");
+        expect(sqlText).toContain("(status NOT IN ('paused', 'lapsed', 'suspended', 'closed') AND listing_hold_state = 'held')");
         expect(params).toEqual([25]);
         return { rows: [standingRow({ status: "active", listing_hold_state: "held", standing_revision: 4 })] };
       }

@@ -320,12 +320,57 @@ jobs:
           client/src/lib/__tests__/dropship-listing-end-ops.test.ts
           client/src/pages/__tests__/dropship-listing-end-ops.test.ts
           client/src/lib/__tests__/dropship-wallet-flow.test.ts
+      - name: Dropship auth, wallet, onboarding, and schema contracts
+        run: >-
+          npx vitest run
+          client/src/components/dropship/__tests__/ebay-oauth-branding-admin-ui.test.ts
+          client/src/lib/__tests__/dropship-auth.test.ts
+          client/src/lib/__tests__/dropship-listing-access.test.ts
+          client/src/lib/__tests__/dropship-listing-shipping-estimate.test.ts
+          client/src/lib/__tests__/dropship-ops-surface.test.ts
+          client/src/lib/__tests__/dropship-order-payment.test.ts
+          client/src/lib/__tests__/dropship-payment-holds.test.ts
+          client/src/lib/__tests__/dropship-return-policy-scope.test.ts
+          client/src/lib/__tests__/dropship-vendor-labels.test.ts
+          client/src/lib/__tests__/dropship-vendor-standing.test.ts
+          client/src/lib/__tests__/dropship-wallet-errors.test.ts
+          client/src/lib/__tests__/dropship-wallet-guidance.test.ts
+          client/src/lib/__tests__/dropship-wallet-view-adapter.test.ts
+          client/src/pages/__tests__/dropship-cost-change-activity-model.test.ts
+          client/src/pages/__tests__/dropship-cost-change-activity-page.test.ts
+          client/src/pages/__tests__/dropship-cost-change-policy-model.test.ts
+          client/src/pages/__tests__/dropship-cost-change-policy-page.test.ts
+          client/src/pages/__tests__/dropship-wallet-policy-model.test.ts
+          client/src/pages/__tests__/dropship-wallet-policy-page.test.ts
+          client/src/pages/dropship/__tests__/DropshipListingShippingEstimate.test.ts
+          client/src/pages/dropship/__tests__/DropshipPortalNotificationsLinks.test.ts
+          client/src/pages/dropship/__tests__/DropshipPortalOnboarding.test.ts
+          client/src/pages/dropship/__tests__/DropshipPortalOrders.test.ts
+          client/src/pages/dropship/__tests__/DropshipPortalPrivacy.test.ts
+          client/src/pages/dropship/__tests__/DropshipPortalSettings.test.ts
+          client/src/pages/dropship/__tests__/DropshipPortalShell.test.ts
+          client/src/pages/dropship/__tests__/DropshipPortalWallet.test.ts
+          client/src/pages/dropship/__tests__/StoreOAuthTargetConfirmationDialog.test.ts
+          client/src/pages/dropship/__tests__/VendorPortalWording.test.ts
+          client/src/pages/dropship/__tests__/store-oauth-callback-status.test.ts
+          client/src/pages/dropship/__tests__/store-oauth-verification-copy.test.ts
+          scripts/__tests__/dropship-carrier-protection-migration.test.ts
+          scripts/__tests__/dropship-dogfood-status.test.ts
+          shared/__tests__/dropship-auth-schema.test.ts
+          shared/__tests__/dropship-v2-schema.test.ts
+          shared/dropship/__tests__/cost-change-policy.test.ts
+          shared/dropship/__tests__/ebay-category-rules.test.ts
+          shared/dropship/__tests__/listing-access.test.ts
+          shared/dropship/__tests__/vendor-order-detail.test.ts
+          shared/dropship/__tests__/wallet-funding-fee.test.ts
       # test/browser is in no tsconfig, so nothing else type-checks the Catalog page's browser stubs and specs. The publish
       # run answers are typed against the shared contracts (contractAnswer), so a field a run contract adds or renames
       # fails here; other answers are parsed with the server's schemas when a journey runs (step 1 plan S2-5, TESTS17;
       # review round 2 CT11).
       - name: Dropship catalog browser stub types
         run: npx tsc --noEmit --incremental false --target ES2022 --module ESNext --moduleResolution Bundler --esModuleInterop --skipLibCheck --strict --types node --allowImportingTsExtensions --jsx preserve --lib esnext,dom test/browser/dropship-policy-catalog-stubs.ts test/browser/dropship-policy-listing-settings-*.ts test/browser/dropship-policy-catalog-steps.spec.ts test/browser/dropship-policy-catalog-choose.spec.ts test/browser/dropship-policy-catalog-choose-scale.spec.ts test/browser/dropship-policy-catalog-end.spec.ts test/browser/dropship-policy-catalog-publish-runs.spec.ts test/browser/dropship-policy-listing-access.spec.ts test/browser/dropship-policy-cost-changes-portal.spec.ts
+      - name: All Dropship browser spec, stub, and harness types
+        run: npx tsc -p tsconfig.tests.browser.json
 
   database-from-repository:
     # Builds an empty database from migrations/baseline plus every migration the

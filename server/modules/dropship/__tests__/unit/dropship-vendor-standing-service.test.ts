@@ -283,7 +283,7 @@ describe("DropshipVendorStandingService", () => {
 
       const result = await service.restoreIfFunded({ vendorId: 10 });
 
-      expect(result).toMatchObject({ outcome: "resumed", standing: { status: "lapsed", standingReason: null }, listingHold: { outcome: "applied", state: "released" } });
+      expect(result).toMatchObject({ outcome: "resumed", standing: { status: "lapsed", standingReason: null }, listingHold: { outcome: "in_sync", state: "held" } });
       expect(notificationSender.sent).toEqual([]);
       expect(logs.find((entry) => entry.code === "DROPSHIP_VENDOR_RESUMED")).toMatchObject({ context: expect.objectContaining({ status: "lapsed" }) });
     });
@@ -441,7 +441,12 @@ class FakeStandingRepository implements DropshipVendorStandingRepository {
   async listListingHoldMismatches(input: { limit: number }): Promise<DropshipVendorStandingRecord[]> {
     this.limits.push(input.limit);
     return [...this.records.values()]
-      .filter((record) => (record.status === "paused") !== (record.listingHoldState === "held"))
+      .filter((record) => (
+        record.status === "paused"
+        || record.status === "lapsed"
+        || record.status === "suspended"
+        || record.status === "closed"
+      ) !== (record.listingHoldState === "held"))
       .slice(0, input.limit);
   }
 

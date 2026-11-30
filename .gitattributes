@@ -1,0 +1,16 @@
+# Normalize all text files to LF across Linux CI and Windows worktrees so
+# byte-exact SQL/golden/AST contract tests behave identically everywhere.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.eot binary
+*.pdf binary
+*.zip binary

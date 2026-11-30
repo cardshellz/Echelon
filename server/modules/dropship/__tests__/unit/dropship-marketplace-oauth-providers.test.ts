@@ -120,6 +120,7 @@ describe("EbayDropshipOAuthProvider", () => {
           Authorization: "Bearer ebay-access-token",
           Accept: "application/json",
         },
+        signal: expect.any(AbortSignal),
       },
     );
     expect(fetchMock).toHaveBeenCalledWith(
@@ -170,6 +171,7 @@ describe("EbayDropshipOAuthProvider", () => {
           Authorization: "Bearer ebay-access-token",
           Accept: "application/json",
         },
+        signal: expect.any(AbortSignal),
       },
     );
   });

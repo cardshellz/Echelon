@@ -367,13 +367,45 @@ describe("credential generation and refresh coordination guards", () => {
     });
   }
 
-  it.each(["paused", "disconnected", "grace_period", "needs_reauth"])("never resurrects or changes health of %s", async (status) => {
+  it.each(["paused", "disconnected", "needs_reauth"])("never resurrects or changes health of %s", async (status) => {
     const { repository, query, seal, send } = makeRepository(makeConnectionRow({ status }));
     await expect(repository.replaceTokens(replacement)).rejects.toMatchObject({ code: "DROPSHIP_STORE_CONNECTION_NOT_CONNECTED" });
     await expect(repository.recordAuthFailure(failure)).rejects.toMatchObject({ code: "DROPSHIP_STORE_CONNECTION_NOT_CONNECTED" });
     expect(query.mock.calls.some(([sql]) => /^(UPDATE|DELETE|INSERT)/.test(sql.trim()))).toBe(false);
     expect(seal).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it("refreshes grace_period access tokens for wind-down fulfillment without resurrecting connected status", async () => {
+    const accessTokenRow = makeSealedTokenRow("access", "grace-access-ref", "replacement-secret");
+    const queries: Array<{ sql: string; params: unknown[] }> = [];
+    const query = vi.fn(async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params });
+      if (sql.includes("FOR UPDATE")) {
+        return { rows: [makeConnectionRow({ status: "grace_period", refresh_token_ref: null })] };
+      }
+      if (sql.includes("FROM dropship.dropship_store_connection_tokens")) {
+        return { rows: [accessTokenRow] };
+      }
+      return { rows: [] };
+    });
+    const client = { query, release: vi.fn() };
+    const repository = new PgDropshipMarketplaceCredentialRepository(
+      { connect: async () => client } as unknown as Pool,
+      {
+        tokenCipher: {
+          seal: vi.fn(() => accessTokenRow),
+          open: vi.fn(() => "replacement-secret"),
+        },
+        notificationSender: { send: vi.fn() },
+      },
+    );
+    const refreshed = await repository.replaceTokens(replacement);
+    expect(refreshed.status).toBe("grace_period");
+    expect(queries.some((entry) => entry.sql.includes("status = 'connected'"))).toBe(false);
+    await expect(repository.recordAuthFailure(failure)).rejects.toMatchObject({
+      code: "DROPSHIP_STORE_CONNECTION_NOT_CONNECTED",
+    });
   });
 
   it("expires an access token rejected while the status is already refresh_failed", async () => {

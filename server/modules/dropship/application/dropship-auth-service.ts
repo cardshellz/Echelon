@@ -23,6 +23,7 @@ import type {
   CompleteDropshipAccountBootstrapInput,
   CompleteDropshipPasswordResetInput,
   DropshipPasswordLoginInput,
+  ExchangeDropshipSsoHandoffInput,
   LookupDropshipAuthEmailInput,
   StartDropshipAccountBootstrapInput,
   StartDropshipPasswordResetInput,
@@ -75,6 +76,13 @@ export interface DropshipAuthIdentityRepository {
     verifiedAt: Date;
   }): Promise<DropshipAuthIdentityRecord>;
   touchLastLogin(authIdentityId: number, loggedInAt: Date): Promise<void>;
+  consumeSsoHandoffNonce?(input: {
+    jti: string;
+    memberId: string;
+    issuedAt: Date;
+    expiresAt: Date;
+    consumedAt: Date;
+  }): Promise<boolean>;
   createEmailChallenge(input: {
     memberId: string;
     action: DropshipSensitiveAction;
@@ -91,6 +99,18 @@ export interface DropshipAuthIdentityRepository {
     now: Date;
     maxAttempts: number;
   }): Promise<DropshipAuthChallengeConsumeResult>;
+}
+
+export interface DropshipSsoHandoffClaims {
+  jti: string;
+  memberId: string;
+  email: string;
+  issuedAt: Date;
+  expiresAt: Date;
+}
+
+export interface DropshipSsoHandoffVerifier {
+  verify(input: { token: string; now: Date }): DropshipSsoHandoffClaims;
 }
 
 export interface DropshipPasswordHasher {
@@ -122,6 +142,7 @@ export interface DropshipAuthServiceDependencies {
   clock: DropshipClock;
   logger: DropshipLogger;
   challengeSecret: string;
+  ssoHandoffVerifier?: DropshipSsoHandoffVerifier;
 }
 
 export class DropshipAuthService {
@@ -286,6 +307,70 @@ export class DropshipAuthService {
     const entitlementStatus = await this.requireLoginEntitlement(identity.memberId);
     await this.deps.authIdentities.touchLastLogin(identity.authIdentityId, this.deps.clock.now());
     return this.buildSessionPrincipal(identity, entitlementStatus, "password");
+  }
+
+  async exchangeSsoHandoff(input: ExchangeDropshipSsoHandoffInput): Promise<DropshipSessionPrincipal> {
+    if (!this.deps.ssoHandoffVerifier || !this.deps.authIdentities.consumeSsoHandoffNonce) {
+      throw new DropshipError(
+        "DROPSHIP_SSO_NOT_CONFIGURED",
+        "Card Shellz SSO handoff is not configured.",
+      );
+    }
+
+    const now = this.deps.clock.now();
+    const claims = this.deps.ssoHandoffVerifier.verify({ token: input.token, now });
+    const consumed = await this.deps.authIdentities.consumeSsoHandoffNonce({
+      jti: claims.jti,
+      memberId: claims.memberId,
+      issuedAt: claims.issuedAt,
+      expiresAt: claims.expiresAt,
+      consumedAt: now,
+    });
+    if (!consumed) {
+      throw new DropshipError(
+        "DROPSHIP_SSO_TOKEN_REPLAYED",
+        "This Card Shellz sign-in link has already been used. Please launch .ops again from your Card Shellz account.",
+      );
+    }
+
+    const entitlement = await this.requireLoginEntitlementSnapshot(claims.memberId);
+    if (!entitlement.cardShellzEmail || normalizeCardShellzEmail(entitlement.cardShellzEmail) !== claims.email) {
+      throw new DropshipError(
+        "DROPSHIP_SSO_IDENTITY_MISMATCH",
+        "Card Shellz account email no longer matches the sign-in request.",
+        { memberId: claims.memberId },
+      );
+    }
+
+    const existingIdentity = await this.deps.authIdentities.findAuthIdentityByMemberId(claims.memberId);
+    if (existingIdentity && existingIdentity.status !== "active") {
+      throw new DropshipError(
+        "DROPSHIP_AUTH_IDENTITY_INACTIVE",
+        "Dropship auth identity is not active.",
+        { memberId: claims.memberId, status: existingIdentity.status },
+      );
+    }
+
+    const identity = await this.deps.authIdentities.upsertEmailVerifiedIdentity({
+      memberId: claims.memberId,
+      cardShellzEmail: claims.email,
+      verifiedAt: now,
+    });
+    if (identity.status !== "active") {
+      throw new DropshipError(
+        "DROPSHIP_AUTH_IDENTITY_INACTIVE",
+        "Dropship auth identity is not active.",
+        { memberId: claims.memberId, status: identity.status },
+      );
+    }
+
+    await this.deps.authIdentities.touchLastLogin(identity.authIdentityId, now);
+    this.deps.logger.info({
+      code: "DROPSHIP_SSO_HANDOFF_EXCHANGED",
+      message: "Card Shellz single-use SSO handoff token exchanged for a .ops session.",
+      context: { memberId: claims.memberId, authIdentityId: identity.authIdentityId },
+    });
+    return this.buildSessionPrincipal(identity, entitlement.status, "sso_handoff", now.toISOString());
   }
 
   async startPasswordReset(input: StartDropshipPasswordResetInput): Promise<{ accepted: true }> {

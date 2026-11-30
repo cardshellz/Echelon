@@ -457,6 +457,27 @@ class FakeAuthIdentityRepository implements DropshipAuthIdentityRepository {
     this.deps.lastLoginTouchedAt = loggedInAt;
   }
 
+  private readonly consumedNonces = new Set<string>();
+
+  async consumeSsoHandoffNonce(input: {
+    jti: string;
+    memberId: string;
+    issuedAt: Date;
+    expiresAt: Date;
+    consumedAt: Date;
+  }): Promise<boolean> {
+    void input.memberId;
+    void input.issuedAt;
+    if (input.expiresAt.getTime() <= input.consumedAt.getTime()) {
+      return false;
+    }
+    if (this.consumedNonces.has(input.jti)) {
+      return false;
+    }
+    this.consumedNonces.add(input.jti);
+    return true;
+  }
+
   async createEmailChallenge(input: {
     memberId: string;
     action: DropshipSensitiveAction;

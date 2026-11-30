@@ -40,18 +40,20 @@ function groupBy<T, Key>(rows: readonly T[], key: (row: T) => Key): Map<Key, T[]
 export class PgShellzClubProductCostAdapter implements DropshipProductCostReader {
   /** The caller owns the transaction/snapshot and commit. No nested BEGIN/COMMIT. */
   static forTransaction(client: Pick<PoolClient, "query">,
-    reportReadFailure?: ConstructorParameters<typeof PgShellzClubProductCostAdapter>[1]): PgShellzClubProductCostAdapter {
+    reportReadFailure?: ConstructorParameters<typeof PgShellzClubProductCostAdapter>[1],
+    clock?: { now(): Date }): PgShellzClubProductCostAdapter {
     return new PgShellzClubProductCostAdapter({ connect: async () => ({ query: client.query.bind(client), release: () => undefined }) },
-      reportReadFailure, false);
+      reportReadFailure, false, clock);
   }
   constructor(
     private readonly dbPool: CostPool = defaultPool,
     private readonly reportReadFailure: (input: { vendorId: number; variantCount: number; code: "source_read_failed"; sqlState: string | null; stage: string }) => void =
       (input) => logger.warn("dropship.shellz_club_product_cost_adapter", { message: "[dropship-product-cost] source read unavailable", detail: input }),
     private readonly ownsTransaction = true,
+    private readonly clock: { now(): Date } = { now: () => new Date() },
   ) {}
 
-  async loadProductCosts(input: { vendorId: number; productVariantIds: readonly number[] }): Promise<ReadonlyMap<number, DropshipProductCost>> {
+  async loadProductCosts(input: { vendorId: number; productVariantIds: readonly number[]; now?: Date }): Promise<ReadonlyMap<number, DropshipProductCost>> {
     if (!Number.isSafeInteger(input.vendorId) || input.vendorId <= 0
       || !Array.isArray(input.productVariantIds) || input.productVariantIds.length > MAX_COST_BATCH_SIZE
       || input.productVariantIds.some((id) => !Number.isSafeInteger(id) || id <= 0 || id > 2_147_483_647)) {
@@ -59,6 +61,7 @@ export class PgShellzClubProductCostAdapter implements DropshipProductCostReader
     }
     const ids = [...new Set(input.productVariantIds)];
     if (ids.length === 0) return new Map();
+    const evaluatedAt = input.now ?? this.clock.now();
     const unavailable = (issue: DropshipProductCostIssue, planId: string | null = null) =>
       new Map(ids.map((id) => [id, unavailableDropshipProductCost(issue, planId)]));
     let client: CostClient | undefined;
@@ -78,10 +81,13 @@ export class PgShellzClubProductCostAdapter implements DropshipProductCostReader
            EXISTS (SELECT 1 FROM membership.member_subscriptions ms
              WHERE ms.id::text = v.current_subscription_id::text
                AND ms.member_id::text = v.member_id::text
-               AND ms.plan_id::text = v.current_plan_id::text) AS subscription_is_coherent
+               AND ms.plan_id::text = v.current_plan_id::text
+               AND COALESCE(LOWER(to_jsonb(ms)->>'status'), 'active') IN ('active', 'pending_cancellation', 'pending_downgrade')
+               AND COALESCE(LOWER(to_jsonb(ms)->>'billing_status'), 'current') NOT IN ('past_due', 'unpaid', 'cancelled', 'paused')
+               AND (NULLIF(to_jsonb(ms)->>'cycle_ends_at', '') IS NULL OR (to_jsonb(ms)->>'cycle_ends_at')::timestamptz > $2)) AS subscription_is_coherent
          FROM dropship.dropship_vendors v
          LEFT JOIN membership.plans p ON p.id::text = v.current_plan_id::text
-         WHERE v.id = $1`, [input.vendorId],
+         WHERE v.id = $1`, [input.vendorId, evaluatedAt],
       );
       const vendor = result.rows[0];
       planId = vendor?.plan_id ?? null;

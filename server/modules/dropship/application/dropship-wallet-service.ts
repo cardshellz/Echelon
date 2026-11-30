@@ -887,6 +887,7 @@ export interface DropshipWalletFundingProvider {
     existingProviderCustomerId: string | null;
     successUrl: string;
     cancelUrl: string;
+    idempotencyKey?: string;
     now: Date;
   }): Promise<DropshipStripeFundingSetupSession>;
   createStripeWalletFundingSession(input: {
@@ -905,6 +906,7 @@ export interface DropshipWalletFundingProvider {
     providerPaymentMethodId: string | null;
     successUrl: string;
     cancelUrl: string;
+    idempotencyKey?: string;
     now: Date;
   }): Promise<DropshipStripeWalletFundingSession>;
   createStripeAutoReloadPaymentIntent(input: {
@@ -1034,6 +1036,97 @@ export interface DropshipWalletRepository {
   reinstateReversedFunding(
     input: ReinstateDropshipReversedFundingRepositoryInput,
   ): Promise<DropshipFundingReinstatementRepositoryResult | null>;
+  /**
+   * Single-flight per-vendor off-session auto-reload fence (DRP-R06).
+   * Locks the vendor's wallet account row, expires abandoned >15m attempts,
+   * re-reads live available/pending balances, and inserts an `in_flight` row
+   * guarded by `dropship_auto_reload_one_inflight_uidx`.
+   */
+  claimAutoReloadAttempt?(
+    input: ClaimDropshipAutoReloadAttemptRepositoryInput,
+  ): Promise<ClaimDropshipAutoReloadAttemptRepositoryResult>;
+  completeAutoReloadAttempt?(
+    input: CompleteDropshipAutoReloadAttemptRepositoryInput,
+  ): Promise<void>;
+  failAutoReloadAttempt?(
+    input: FailDropshipAutoReloadAttemptRepositoryInput,
+  ): Promise<void>;
+  /** Durable Stripe webhook inbox (DRP-R08): persist verified event before 2xx ACK. */
+  recordStripeWebhookInbox?(
+    input: RecordDropshipStripeWebhookInboxRepositoryInput,
+  ): Promise<DropshipStripeWebhookInboxClaimResult>;
+  markStripeWebhookProcessed?(input: { providerEventId: string; processedAt: Date }): Promise<void>;
+  markStripeWebhookFailed?(input: {
+    providerEventId: string;
+    status: "failed" | "requires_review";
+    errorCode: string;
+    errorMessage: string;
+    updatedAt: Date;
+  }): Promise<void>;
+}
+
+export interface ClaimDropshipAutoReloadAttemptRepositoryInput {
+  vendorId: number;
+  fundingMethodId: number;
+  rail: "stripe_card" | "stripe_ach";
+  reason: HandleDropshipAutoReloadInput["reason"];
+  currency: string;
+  stripeIdempotencyKey: string;
+  now: Date;
+  decideReload: (account: DropshipWalletAccountRecord) =>
+    | {
+        outcome: "reload";
+        creditAmountCents: number;
+        cardFeeCents: number;
+        chargedAmountCents: number;
+        refill: { shortfallCents: number; partial: boolean } | null;
+      }
+    | { outcome: "skipped"; skipReason: string };
+}
+
+export type ClaimDropshipAutoReloadAttemptRepositoryResult =
+  | {
+      outcome: "claimed";
+      attemptId: number;
+      stripeIdempotencyKey: string;
+      creditAmountCents: number;
+      cardFeeCents: number;
+      chargedAmountCents: number;
+      refill: { shortfallCents: number; partial: boolean } | null;
+    }
+  | {
+      outcome: "skipped";
+      skipReason: string;
+    };
+
+export interface CompleteDropshipAutoReloadAttemptRepositoryInput {
+  attemptId: number;
+  status: "processing" | "succeeded";
+  providerPaymentIntentId: string;
+  walletLedgerId: number;
+  now: Date;
+}
+
+export interface FailDropshipAutoReloadAttemptRepositoryInput {
+  attemptId: number;
+  providerPaymentIntentId?: string | null;
+  failureCode: string;
+  failureMessage: string;
+  now: Date;
+}
+
+export interface RecordDropshipStripeWebhookInboxRepositoryInput {
+  providerEventId: string;
+  eventType: string;
+  actionKind: string;
+  payload: Record<string, unknown>;
+  receivedAt: Date;
+}
+
+export interface DropshipStripeWebhookInboxClaimResult {
+  inboxId: number;
+  alreadyProcessed: boolean;
+  attempts: number;
 }
 
 export type CreateDropshipWalletFundingLedgerInput = Omit<CreditDropshipWalletFundingInput, "walletAccountId"> & {
@@ -1078,9 +1171,22 @@ export type CreateDropshipConfirmedUsdcFundingRepositoryInput =
     fundingMethodId: number | null;
     observedAt: Date;
     logIndex: number | null;
+    blockNumber?: number | null;
+    blockHash?: string | null;
+    tokenAddress?: string | null;
+    dustAtomicUnits?: string;
     requestHash: string;
     occurredAt: Date;
   };
+
+export interface VerifiedDropshipUsdcReceiptTransfer {
+  logIndex: number;
+  confirmations: number;
+  blockNumber: number;
+  blockHash: string;
+  tokenAddress: string;
+  fromAddress: string;
+}
 
 export class DropshipWalletService {
   constructor(
@@ -1113,6 +1219,19 @@ export class DropshipWalletService {
        * shared address: a transfer to anywhere else cannot be attributed.
        */
       usdcDepositAddressLookup?: (vendorId: number) => Promise<string | null>;
+      /**
+       * Optional Base RPC receipt verifier (wired in production whenever
+       * DROPSHIP_USDC_BASE_RPC_URL is configured). Confirms the on-chain USDC
+       * Transfer receipt, block safety, and canonical logIndex before crediting.
+       */
+      usdcReceiptVerifier?: (input: {
+        chainId: number;
+        transactionHash: string;
+        logIndex: number | null;
+        toAddress: string;
+        fromAddress: string | null;
+        amountAtomicUnits: string;
+      }) => Promise<VerifiedDropshipUsdcReceiptTransfer>;
     },
   ) {}
 
@@ -1458,13 +1577,35 @@ export class DropshipWalletService {
       );
     }
     await this.assertUsdcDepositAddressIsOurs(parsed.vendorId, parsed.toAddress);
+    const verifiedReceipt = this.deps.usdcReceiptVerifier
+      ? await this.deps.usdcReceiptVerifier({
+          chainId: parsed.chainId,
+          transactionHash: parsed.transactionHash,
+          logIndex: parsed.logIndex ?? null,
+          toAddress: parsed.toAddress,
+          fromAddress: parsed.fromAddress ?? null,
+          amountAtomicUnits: parsed.amountAtomicUnits,
+        })
+      : null;
+    const effectiveParsed: CreditDropshipWalletConfirmedUsdcFundingInput = verifiedReceipt
+      ? {
+          ...parsed,
+          logIndex: verifiedReceipt.logIndex,
+          confirmations: Math.max(parsed.confirmations, verifiedReceipt.confirmations),
+          fromAddress: parsed.fromAddress ?? verifiedReceipt.fromAddress,
+        }
+      : parsed;
     const occurredAt = this.deps.clock.now();
-    const requestHash = hashWalletConfirmedUsdcFundingRequest(parsed);
+    const requestHash = hashWalletConfirmedUsdcFundingRequest(effectiveParsed);
     const result = await this.deps.repository.creditConfirmedUsdcFunding({
-      ...parsed,
-      fundingMethodId: parsed.fundingMethodId ?? null,
-      observedAt: parsed.observedAt ?? occurredAt,
-      logIndex: parsed.logIndex ?? null,
+      ...effectiveParsed,
+      fundingMethodId: effectiveParsed.fundingMethodId ?? null,
+      observedAt: effectiveParsed.observedAt ?? occurredAt,
+      logIndex: effectiveParsed.logIndex ?? null,
+      blockNumber: verifiedReceipt?.blockNumber ?? null,
+      blockHash: verifiedReceipt?.blockHash ?? null,
+      tokenAddress: verifiedReceipt?.tokenAddress ?? null,
+      dustAtomicUnits: expected.dustAtomicUnits,
       requestHash,
       occurredAt,
     });
@@ -1723,115 +1864,199 @@ export class DropshipWalletService {
     // the ceiling on any single payment. A held order's card charge covers its
     // whole gap (funding design phase 7); routine reloads keep the vendor's own
     // bound.
+    const chargeRail: "stripe_card" | "stripe_ach" = chargeMethod.rail;
     const limits = await this.walletLimits();
     const chargeCeilingCents = parsed.reason === "payment_hold" ? limits.manualFundingMaxCents : null;
-    const amount = calculateAutoReloadAmount({
-      availableBalanceCents: wallet.account.availableBalanceCents,
-      pendingBalanceCents: wallet.account.pendingBalanceCents,
-      minimumBalanceCents: setting.minimumBalanceCents,
-      topUpAmountCents: setting.topUpAmountCents,
-      maxSingleReloadCents: setting.maxSingleReloadCents,
-      chargeCeilingCents,
-      requiredBalanceCents: parsed.requiredBalanceCents ?? null,
-      reason: parsed.reason,
-    });
-    if (amount.outcome === "skipped") {
-      return this.skipAutoReload(parsed, amount.skipReason, wallet.account.currency, chargeMethod.fundingMethodId);
+    const feeBps = this.unattendedFeeBps(limits, setting);
+    const decideForBalances = (availableBalanceCents: number, pendingBalanceCents: number) => {
+      const amount = calculateAutoReloadAmount({
+        availableBalanceCents,
+        pendingBalanceCents,
+        minimumBalanceCents: setting.minimumBalanceCents,
+        topUpAmountCents: setting.topUpAmountCents,
+        maxSingleReloadCents: setting.maxSingleReloadCents,
+        chargeCeilingCents,
+        requiredBalanceCents: parsed.requiredBalanceCents ?? null,
+        reason: parsed.reason,
+      });
+      if (amount.outcome === "skipped") {
+        return { outcome: "skipped" as const, skipReason: amount.skipReason };
+      }
+      const quote = this.quoteFunding(chargeRail, amount.amountCents, feeBps);
+      return {
+        outcome: "reload" as const,
+        quote,
+        refill: amount.refill ?? null,
+      };
+    };
+
+    const initialDecision = decideForBalances(
+      wallet.account.availableBalanceCents,
+      wallet.account.pendingBalanceCents,
+    );
+    if (initialDecision.outcome === "skipped") {
+      return this.skipAutoReload(parsed, initialDecision.skipReason, wallet.account.currency, chargeMethod.fundingMethodId);
+    }
+
+    let stripeIdempotencyKey = `dropship-auto-reload:${parsed.idempotencyKey}`;
+    let quote = initialDecision.quote;
+    let refill = initialDecision.refill;
+    let attemptId: number | null = null;
+
+    if (this.deps.repository.claimAutoReloadAttempt) {
+      const claimed = await this.deps.repository.claimAutoReloadAttempt({
+        vendorId: parsed.vendorId,
+        fundingMethodId: chargeMethod.fundingMethodId,
+        rail: chargeMethod.rail,
+        reason: parsed.reason,
+        currency: wallet.account.currency,
+        stripeIdempotencyKey,
+        now,
+        decideReload: (lockedAccount) => {
+          const lockedDecision = decideForBalances(
+            lockedAccount.availableBalanceCents,
+            lockedAccount.pendingBalanceCents,
+          );
+          if (lockedDecision.outcome === "skipped") {
+            return lockedDecision;
+          }
+          return {
+            outcome: "reload",
+            creditAmountCents: lockedDecision.quote.creditCents,
+            cardFeeCents: lockedDecision.quote.feeCents,
+            chargedAmountCents: lockedDecision.quote.chargedCents,
+            refill: lockedDecision.refill,
+          };
+        },
+      });
+      if (claimed.outcome === "skipped") {
+        return this.skipAutoReload(parsed, claimed.skipReason, wallet.account.currency, chargeMethod.fundingMethodId);
+      }
+      attemptId = claimed.attemptId;
+      stripeIdempotencyKey = claimed.stripeIdempotencyKey;
+      quote = this.quoteFunding(chargeMethod.rail, claimed.creditAmountCents, feeBps);
+      refill = claimed.refill;
     }
 
     // The reload amount is what the wallet receives; a card is charged that
     // plus the fee. The wallet is credited from the quote, never from what
     // Stripe echoes back, and the two are cross-checked so a charge that does
     // not match the quote is refused rather than booked.
-    const quote = this.quoteFunding(chargeMethod.rail, amount.amountCents, this.unattendedFeeBps(limits, setting));
-    const paymentIntent = await provider.createStripeAutoReloadPaymentIntent({
-      vendorId: parsed.vendorId,
-      fundingMethodId: chargeMethod.fundingMethodId,
-      rail: chargeMethod.rail,
-      amountCents: quote.creditCents,
-      cardFee: cardFeeForProvider(quote),
-      currency: wallet.account.currency,
-      providerCustomerId: chargeMethod.providerCustomerId,
-      providerPaymentMethodId: chargeMethod.providerPaymentMethodId,
-      reason: parsed.reason,
-      intakeId: parsed.intakeId ?? null,
-      requiredBalanceCents: parsed.requiredBalanceCents ?? null,
-      idempotencyKey: `dropship-auto-reload:${parsed.idempotencyKey}`,
-      now,
-    });
-    if (paymentIntent.amountCents !== quote.chargedCents) {
-      throw new DropshipError(
-        "DROPSHIP_STRIPE_AUTO_RELOAD_AMOUNT_MISMATCH",
-        "Stripe charged an amount that does not match the auto-reload quote.",
-        {
-          vendorId: parsed.vendorId,
-          fundingMethodId: chargeMethod.fundingMethodId,
-          providerPaymentIntentId: paymentIntent.providerPaymentIntentId,
-          chargedCents: paymentIntent.amountCents,
-          expectedChargedCents: quote.chargedCents,
-          creditCents: quote.creditCents,
-          cardFeeCents: quote.feeCents,
-        },
-      );
-    }
-    const funding = await this.creditFunding({
-      vendorId: parsed.vendorId,
-      fundingMethodId: chargeMethod.fundingMethodId,
-      rail: chargeMethod.rail,
-      status: paymentIntent.status,
-      amountCents: quote.creditCents,
-      cardFee: cardFeeForCredit(quote),
-      currency: paymentIntent.currency,
-      referenceType: "stripe_payment_intent",
-      referenceId: paymentIntent.providerPaymentIntentId,
-      externalTransactionId: paymentIntent.externalTransactionId ?? undefined,
-      metadata: {
-        provider: "stripe",
-        autoReload: true,
-        autoReloadReason: parsed.reason,
+    let recordedPaymentIntentId: string | null = null;
+    try {
+      const paymentIntent = await provider.createStripeAutoReloadPaymentIntent({
+        vendorId: parsed.vendorId,
+        fundingMethodId: chargeMethod.fundingMethodId,
+        rail: chargeMethod.rail,
+        amountCents: quote.creditCents,
+        cardFee: cardFeeForProvider(quote),
+        currency: wallet.account.currency,
+        providerCustomerId: chargeMethod.providerCustomerId,
+        providerPaymentMethodId: chargeMethod.providerPaymentMethodId,
+        reason: parsed.reason,
         intakeId: parsed.intakeId ?? null,
         requiredBalanceCents: parsed.requiredBalanceCents ?? null,
-      },
-      idempotencyKey: `stripe-funding:${paymentIntent.providerPaymentIntentId}`,
-    });
+        idempotencyKey: stripeIdempotencyKey,
+        now,
+      });
+      recordedPaymentIntentId = paymentIntent.providerPaymentIntentId;
+      if (paymentIntent.amountCents !== quote.chargedCents) {
+        throw new DropshipError(
+          "DROPSHIP_STRIPE_AUTO_RELOAD_AMOUNT_MISMATCH",
+          "Stripe charged an amount that does not match the auto-reload quote.",
+          {
+            vendorId: parsed.vendorId,
+            fundingMethodId: chargeMethod.fundingMethodId,
+            providerPaymentIntentId: paymentIntent.providerPaymentIntentId,
+            chargedCents: paymentIntent.amountCents,
+            expectedChargedCents: quote.chargedCents,
+            creditCents: quote.creditCents,
+            cardFeeCents: quote.feeCents,
+          },
+        );
+      }
+      const funding = await this.creditFunding({
+        vendorId: parsed.vendorId,
+        fundingMethodId: chargeMethod.fundingMethodId,
+        rail: chargeMethod.rail,
+        status: paymentIntent.status,
+        amountCents: quote.creditCents,
+        cardFee: cardFeeForCredit(quote),
+        currency: paymentIntent.currency,
+        referenceType: "stripe_payment_intent",
+        referenceId: paymentIntent.providerPaymentIntentId,
+        externalTransactionId: paymentIntent.externalTransactionId ?? undefined,
+        metadata: {
+          provider: "stripe",
+          autoReload: true,
+          autoReloadReason: parsed.reason,
+          intakeId: parsed.intakeId ?? null,
+          requiredBalanceCents: parsed.requiredBalanceCents ?? null,
+        },
+        idempotencyKey: `stripe-funding:${paymentIntent.providerPaymentIntentId}`,
+      });
 
-    this.deps.logger.info({
-      code: "DROPSHIP_AUTO_RELOAD_FUNDING_CREATED",
-      message: "Dropship wallet auto-reload funding was created.",
-      context: {
+      if (attemptId !== null && this.deps.repository.completeAutoReloadAttempt) {
+        await this.deps.repository.completeAutoReloadAttempt({
+          attemptId,
+          status: paymentIntent.status === "settled" ? "succeeded" : "processing",
+          providerPaymentIntentId: paymentIntent.providerPaymentIntentId,
+          walletLedgerId: funding.ledgerEntry.ledgerEntryId,
+          now: this.deps.clock.now(),
+        });
+      }
+
+      this.deps.logger.info({
+        code: "DROPSHIP_AUTO_RELOAD_FUNDING_CREATED",
+        message: "Dropship wallet auto-reload funding was created.",
+        context: {
+          vendorId: parsed.vendorId,
+          fundingMethodId: chargeMethod.fundingMethodId,
+          amountCents: quote.creditCents,
+          // A routine refill: how far under the minimum the wallet sat, and
+          // whether the per-charge bound left some of that for the next run.
+          refillShortfallCents: refill?.shortfallCents ?? null,
+          refillPartial: refill?.partial ?? false,
+          cardFeeCents: quote.feeCents,
+          cardFeeBps: quote.feeBps,
+          chargedCents: quote.chargedCents,
+          status: paymentIntent.status,
+          reason: parsed.reason,
+          intakeId: parsed.intakeId ?? null,
+          providerPaymentIntentId: paymentIntent.providerPaymentIntentId,
+          ledgerEntryId: funding.ledgerEntry.ledgerEntryId,
+          idempotentReplay: funding.idempotentReplay,
+        },
+      });
+
+      return {
+        outcome: "funding_created",
         vendorId: parsed.vendorId,
         fundingMethodId: chargeMethod.fundingMethodId,
         amountCents: quote.creditCents,
-        // A routine refill: how far under the minimum the wallet sat, and
-        // whether the per-charge bound left some of that for the next run.
-        refillShortfallCents: amount.refill?.shortfallCents ?? null,
-        refillPartial: amount.refill?.partial ?? false,
         cardFeeCents: quote.feeCents,
-        cardFeeBps: quote.feeBps,
         chargedCents: quote.chargedCents,
-        status: paymentIntent.status,
-        reason: parsed.reason,
-        intakeId: parsed.intakeId ?? null,
+        currency: paymentIntent.currency,
         providerPaymentIntentId: paymentIntent.providerPaymentIntentId,
-        ledgerEntryId: funding.ledgerEntry.ledgerEntryId,
+        fundingLedgerEntryId: funding.ledgerEntry.ledgerEntryId,
+        fundingStatus: paymentIntent.status,
+        skipReason: null,
         idempotentReplay: funding.idempotentReplay,
-      },
-    });
-
-    return {
-      outcome: "funding_created",
-      vendorId: parsed.vendorId,
-      fundingMethodId: chargeMethod.fundingMethodId,
-      amountCents: quote.creditCents,
-      cardFeeCents: quote.feeCents,
-      chargedCents: quote.chargedCents,
-      currency: paymentIntent.currency,
-      providerPaymentIntentId: paymentIntent.providerPaymentIntentId,
-      fundingLedgerEntryId: funding.ledgerEntry.ledgerEntryId,
-      fundingStatus: paymentIntent.status,
-      skipReason: null,
-      idempotentReplay: funding.idempotentReplay,
-    };
+      };
+    } catch (error) {
+      if (attemptId !== null && this.deps.repository.failAutoReloadAttempt) {
+        const failureCode = error instanceof DropshipError ? error.code : "AUTO_RELOAD_UNEXPECTED_ERROR";
+        const failureMessage = error instanceof Error ? error.message : String(error);
+        await this.deps.repository.failAutoReloadAttempt({
+          attemptId,
+          providerPaymentIntentId: recordedPaymentIntentId,
+          failureCode,
+          failureMessage,
+          now: this.deps.clock.now(),
+        }).catch(() => undefined);
+      }
+      throw error;
+    }
   }
 
   /**
@@ -2173,6 +2398,64 @@ export class DropshipWalletService {
       context: { ...context, vendorId: result.vendorId, reinstatementLedgerEntryId: result.reinstatement.ledgerEntryId },
     });
     return summary;
+  }
+
+  async recordStripeWebhookInbox(input: {
+    providerEventId: string;
+    eventType: string;
+    actionKind: string;
+    payload: Record<string, unknown>;
+  }): Promise<DropshipStripeWebhookInboxClaimResult | null> {
+    if (!this.deps.repository.recordStripeWebhookInbox) {
+      return null;
+    }
+    return this.deps.repository.recordStripeWebhookInbox({
+      ...input,
+      receivedAt: this.deps.clock.now(),
+    });
+  }
+
+  async markStripeWebhookProcessed(input: { providerEventId: string }): Promise<void> {
+    if (!this.deps.repository.markStripeWebhookProcessed) {
+      return;
+    }
+    await this.deps.repository.markStripeWebhookProcessed({
+      providerEventId: input.providerEventId,
+      processedAt: this.deps.clock.now(),
+    });
+  }
+
+  async markStripeWebhookFailed(input: { providerEventId: string; error: unknown }): Promise<void> {
+    if (!this.deps.repository.markStripeWebhookFailed) {
+      return;
+    }
+    const isPermanent =
+      input.error instanceof DropshipError
+      && (
+        input.error.context?.retryable === false
+        || input.error.context?.classification === "permanent"
+        || input.error.code === "DROPSHIP_WALLET_INVALID_INPUT"
+        || input.error.code === "DROPSHIP_WALLET_IDEMPOTENCY_CONFLICT"
+        || input.error.code === "DROPSHIP_FUNDING_METHOD_RAIL_MISMATCH"
+      );
+    const errorCode = input.error instanceof DropshipError ? input.error.code : "DROPSHIP_STRIPE_WEBHOOK_PROCESSING_FAILED";
+    const errorMessage = input.error instanceof Error ? input.error.message : String(input.error);
+    await this.deps.repository.markStripeWebhookFailed({
+      providerEventId: input.providerEventId,
+      status: isPermanent ? "requires_review" : "failed",
+      errorCode,
+      errorMessage: errorMessage.slice(0, 1000),
+      updatedAt: this.deps.clock.now(),
+    }).catch((inboxError: unknown) => {
+      this.deps.logger.error({
+        code: "DROPSHIP_STRIPE_WEBHOOK_INBOX_UPDATE_FAILED",
+        message: "Dropship Stripe webhook inbox failure state could not be updated.",
+        context: {
+          providerEventId: input.providerEventId,
+          error: inboxError instanceof Error ? inboxError.message : String(inboxError),
+        },
+      });
+    });
   }
 
   /**

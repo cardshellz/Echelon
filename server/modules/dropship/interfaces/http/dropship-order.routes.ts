@@ -19,6 +19,7 @@ import {
   dropshipVendorOrderDetailResponseSchema,
   type DropshipVendorOrderDetailResponseInput,
 } from "../../../../../shared/dropship/vendor-order-detail";
+import { dropshipVendorOrderListResponseSchema } from "../../../../../shared/dropship/vendor-portal-redaction";
 import { logger } from "../../../../platform/observability/logger";
 
 export function registerDropshipOrderRoutes(
@@ -46,7 +47,24 @@ export function registerDropshipOrderRoutes(
         page: parsePositiveIntegerQuery(req.query.page, "page", 1),
         limit: parsePositiveIntegerQuery(req.query.limit, "limit", 50),
       });
-      return res.json(result);
+      const response = dropshipVendorOrderListResponseSchema.safeParse(result);
+      if (!response.success) {
+        logger.error("DROPSHIP_VENDOR_ORDER_LIST_CONTRACT_INVALID", {
+          code: "DROPSHIP_VENDOR_ORDER_LIST_CONTRACT_INVALID",
+          message: "Order list did not fit the vendor contract; nothing was sent.",
+          context: {
+            vendorId: provisioned.vendor.vendorId,
+            issues: response.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })),
+          },
+        });
+        return res.status(500).json({
+          error: {
+            code: "DROPSHIP_ORDER_INTERNAL_ERROR",
+            message: "Dropship order request failed.",
+          },
+        });
+      }
+      return res.json(response.data);
     } catch (error) {
       return sendDropshipOrderError(res, error);
     }

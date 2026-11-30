@@ -168,12 +168,25 @@ describeDatabase.sequential("eBay credential PostgreSQL concurrency guarantees",
     } finally { await transaction.query("ROLLBACK"); transaction.release(); }
   });
 
-  it.each(["paused", "disconnected", "grace_period", "needs_reauth"])("does not mutate %s even if credential refs did not change", async (status) => {
+  it.each(["paused", "disconnected", "needs_reauth"])("does not mutate %s even if credential refs did not change", async (status) => {
     await pool!.query(qualify("UPDATE dropship.dropship_store_connections SET status=$1 WHERE id=22"), [status]);
     const before = await state();
     await expect(replace()).rejects.toMatchObject({ code: "DROPSHIP_STORE_CONNECTION_NOT_CONNECTED" });
     await expect(reject()).rejects.toMatchObject({ code: "DROPSHIP_STORE_CONNECTION_NOT_CONNECTED" });
     expect(await state()).toEqual(before);
+    expect(notifications).not.toHaveBeenCalled();
+  });
+
+  it("retains grace_period status during OAuth token refresh without promoting store back to connected", async () => {
+    await pool!.query(qualify("UPDATE dropship.dropship_store_connections SET status='grace_period' WHERE id=22"));
+    const refreshed = await replace();
+    expect(refreshed).toMatchObject({
+      accessToken: "refreshed-access",
+      refreshToken: "original-refresh",
+      status: "grace_period",
+    });
+    const current = await state();
+    expect(current.connection[0]?.status).toBe("grace_period");
     expect(notifications).not.toHaveBeenCalled();
   });
 

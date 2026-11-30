@@ -10,7 +10,7 @@ import type { StaffSystemRole } from "@/lib/staff-authority";
 import { StaffAccessNotice } from "@/components/staff-access-notice";
 import { PURCHASING_DASHBOARD_READ_PERMISSIONS, PURCHASING_READ_PERMISSION, RECEIVING_READ_PERMISSIONS } from "@/lib/procurement-access";
 import { VendorAuthProvider, useVendorAuth } from "@/lib/vendor-auth";
-import { DropshipAuthProvider, dropshipPortalPath, isDropshipPortalHost, useDropshipAuth } from "@/lib/dropship-auth";
+import { isDropshipPortalHost } from "@/lib/dropship-auth";
 import { PWAUpdatePrompt } from "@/components/PWAUpdatePrompt";
 import { loadChunkWithRetry } from "@/lib/chunk-loading";
 import NotFound from "@/pages/not-found";
@@ -65,18 +65,6 @@ const VendorProducts = lazyPage(() => import("@/pages/vendor/VendorProducts"));
 const VendorOrders = lazyPage(() => import("@/pages/vendor/VendorOrders"));
 const VendorWallet = lazyPage(() => import("@/pages/vendor/VendorWallet"));
 const VendorSettings = lazyPage(() => import("@/pages/vendor/VendorSettings"));
-const DropshipPortalAuth = lazyPage(() => import("@/pages/dropship/DropshipPortalAuth"));
-const DropshipPortalPrivacy = lazyPage(() => import("@/pages/dropship/DropshipPortalPrivacy"));
-const DropshipPortalDashboard = lazyPage(() => import("@/pages/dropship/DropshipPortalDashboard"));
-const DropshipPortalHome = lazyPage(() => import("@/pages/dropship/DropshipPortalHome"));
-const DropshipPortalCatalog = lazyPage(() => import("@/pages/dropship/DropshipPortalCatalog"));
-const DropshipPortalNotifications = lazyPage(() => import("@/pages/dropship/DropshipPortalNotifications"));
-const DropshipPortalCostChanges = lazyPage(() => import("@/pages/dropship/DropshipPortalCostChanges"));
-const DropshipPortalOnboarding = lazyPage(() => import("@/pages/dropship/DropshipPortalOnboarding"));
-const DropshipPortalOrders = lazyPage(() => import("@/pages/dropship/DropshipPortalOrders"));
-const DropshipPortalReturns = lazyPage(() => import("@/pages/dropship/DropshipPortalReturns"));
-const DropshipPortalSettings = lazyPage(() => import("@/pages/dropship/DropshipPortalSettings"));
-const DropshipPortalWallet = lazyPage(() => import("@/pages/dropship/DropshipPortalWallet"));
 const Dashboard = lazyPage(() => import("@/pages/Dashboard"));
 const Inventory = lazyPage(() => import("@/pages/Inventory"));
 const Builds = lazyPage(() => import("@/pages/Builds"));
@@ -313,74 +301,7 @@ function VendorRouter() {
   );
 }
 
-function DropshipPortalProtectedRoute({ component: Component }: { component: React.ComponentType }) {
-  const { isAuthenticated, isLoading } = useDropshipAuth();
-
-  if (isLoading) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-zinc-50">
-        <div className="h-8 w-8 animate-spin rounded-full border-b-2 border-emerald-600"></div>
-      </div>
-    );
-  }
-
-  if (!isAuthenticated) {
-    return <Redirect to={dropshipPortalPath("/login")} />;
-  }
-
-  return <Component />;
-}
-
-function DropshipPortalRouter() {
-  const portalRoot = isDropshipPortalHost() ? "" : "/dropship-portal";
-
-  return (
-    <DropshipAuthProvider>
-      <Switch>
-        <Route path={`${portalRoot}/login`} component={DropshipPortalAuth} />
-        <Route path={`${portalRoot}/setup`} component={DropshipPortalAuth} />
-        {/* Public on purpose: vendors read it before signing in, and payment
-            providers reviewing our data use open it without an account. */}
-        <Route path={`${portalRoot}/privacy`} component={DropshipPortalPrivacy} />
-        <Route path={`${portalRoot}/home`}>
-          <DropshipPortalProtectedRoute component={DropshipPortalHome} />
-        </Route>
-        <Route path={`${portalRoot}/onboarding`}>
-          <DropshipPortalProtectedRoute component={DropshipPortalOnboarding} />
-        </Route>
-        <Route path={`${portalRoot}/dashboard`}>
-          <DropshipPortalProtectedRoute component={DropshipPortalDashboard} />
-        </Route>
-        {/* One page for every step, so the vendor's work survives moving between them. */}
-        <Route path={`${portalRoot}/catalog/:step?`}>
-          <DropshipPortalProtectedRoute component={DropshipPortalCatalog} />
-        </Route>
-        <Route path={`${portalRoot}/orders`}>
-          <DropshipPortalProtectedRoute component={DropshipPortalOrders} />
-        </Route>
-        <Route path={`${portalRoot}/wallet`}>
-          <DropshipPortalProtectedRoute component={DropshipPortalWallet} />
-        </Route>
-        <Route path={`${portalRoot}/returns`}>
-          <DropshipPortalProtectedRoute component={DropshipPortalReturns} />
-        </Route>
-        <Route path={`${portalRoot}/settings`}>
-          <DropshipPortalProtectedRoute component={DropshipPortalSettings} />
-        </Route>
-        <Route path={`${portalRoot}/notifications`}>
-          <DropshipPortalProtectedRoute component={DropshipPortalNotifications} />
-        </Route>
-        <Route path={`${portalRoot}/cost-changes`}>
-          <DropshipPortalProtectedRoute component={DropshipPortalCostChanges} />
-        </Route>
-        <Route path={portalRoot || "/"}>
-          <Redirect to={dropshipPortalPath("/home")} />
-        </Route>
-        <Route component={DropshipPortalAuth} />
-      </Switch>
-    </DropshipAuthProvider>
-  );
-}
+const DropshipPortalRouter = lazyPage(() => import("@/pages/dropship/DropshipPortalRouter"));
 
 function Router() {
   const [location] = useLocation();

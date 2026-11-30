@@ -39,6 +39,7 @@ import {
   buildAdminDogfoodLaunchStatusUrl,
   buildAdminDogfoodReadinessUrl,
   buildAdminOmsChannelConfigUrl,
+  buildAdminOmsChannelConfigureInput,
   buildAdminOmsChannelDefaultSourceInput,
   buildAdminOmsChannelDefaultSourceUrl,
   buildAdminWorkerSweepInput,
@@ -49,6 +50,7 @@ import {
   formatDateTime,
   formatStatus,
   postJson,
+  putJson,
   queryErrorMessage,
   type DropshipAdminOmsChannelConfigResponse,
   type DropshipAdminOmsChannelConfigureResponse,
@@ -197,6 +199,48 @@ function DogfoodReadinessTab({
     }
   }
 
+  async function saveOmsShipstationStoreId(shipstationStoreId: string) {
+    if (!omsConfig?.currentChannelId) return;
+    setIsSavingOmsChannel(true);
+    setOmsError("");
+    setOmsMessage("");
+    try {
+      const input = buildAdminOmsChannelConfigureInput({
+        channelId: omsConfig.currentChannelId,
+        shipstationStoreId,
+        idempotencyKey: createDropshipIdempotencyKey("admin-oms-shipstation-store"),
+      });
+      const response = await putJson<DropshipAdminOmsChannelConfigureResponse>(
+        buildAdminOmsChannelConfigUrl(),
+        input,
+      );
+      setOmsMessage(
+        response.selectedChannel.shipstationStoreId != null
+          ? `Dropship ShipStation Store ID set to ${response.selectedChannel.shipstationStoreId}.`
+          : "Dropship ShipStation Store ID reset to default Echelon store.",
+      );
+      await Promise.all([
+        omsChannelConfigQuery.refetch(),
+        readinessQuery.refetch(),
+        launchStatusQuery.refetch(),
+        queryClient.invalidateQueries({
+          queryKey: ["/api/dropship/admin/ops/overview"],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["/api/dropship/admin/audit-events"],
+        }),
+      ]);
+    } catch (caught) {
+      setOmsError(
+        caught instanceof Error
+          ? caught.message
+          : "Saving Dropship ShipStation Store ID failed.",
+      );
+    } finally {
+      setIsSavingOmsChannel(false);
+    }
+  }
+
   async function runWorkerSweep(worker: DropshipAdminWorkerSweepName) {
     setPendingWorkerSweep(worker);
     setWorkerSweepError("");
@@ -276,6 +320,7 @@ function DogfoodReadinessTab({
         }
         isSaving={isSavingOmsChannel}
         onEnsureDefaultSource={ensureOmsSource}
+        onSaveShipstationStoreId={saveOmsShipstationStoreId}
       />
 
       <SystemReadinessPanel

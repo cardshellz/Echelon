@@ -81,7 +81,8 @@ export interface DropshipReturnSettlement {
 
 /**
  * Compute the fee amount for one schedule row against a credit basis.
- * flat_cents: the amount as-is. percent: floor(basis * amount / 100).
+ * flat_cents: the amount as-is. percent: exact BigInt floor(basis * amount / 100)
+ * with zero IEEE-754 floating-point multiplication (DRP-R04).
  */
 export function computeReturnFeeCents(
   row: DropshipReturnFeeScheduleRow,
@@ -90,8 +91,18 @@ export function computeReturnFeeCents(
   if (row.amountType === "flat_cents") {
     return Math.trunc(row.amount);
   }
-  // percent: integer math only — multiply first, then floor-divide.
-  return Math.floor((creditBasisCents * row.amount) / 100);
+  const scaledPercentMicros = parsePercentToMicros(row.amount);
+  const feeBigInt = (BigInt(Math.trunc(creditBasisCents)) * scaledPercentMicros) / BigInt(100_000_000);
+  return Number(feeBigInt);
+}
+
+function parsePercentToMicros(amount: number): bigint {
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return BigInt(0);
+  }
+  const normalized = amount.toFixed(6);
+  const [wholePart = "0", fracPart = "000000"] = normalized.split(".");
+  return BigInt(wholePart) * BigInt(1_000_000) + BigInt(fracPart.padEnd(6, "0").slice(0, 6));
 }
 
 export function computeDropshipReturnSettlement(

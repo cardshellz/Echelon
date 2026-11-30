@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "migration": "900000075000021750001_dropship_batch1_financial_fences.sql",
+  "generation": 75,
+  "pr": 2175,
+  "ordinal": 1,
+  "after": [
+    "900000074000021690001_po_deposits.sql"
+  ]
+}

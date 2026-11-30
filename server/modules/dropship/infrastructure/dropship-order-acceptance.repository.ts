@@ -16,6 +16,7 @@ import {
   type DropshipAdvanceRefusal,
 } from "../domain/acceptance-funding";
 import { loadAdvancePolicyWithClient, loadAdvanceSourcesWithClient } from "./dropship-advance.reader";
+import { insertOrderAcceptanceLedgerEntryWithClient } from "./dropship-wallet-ledger.writer";
 import { reconcileRewardsLotsWithClient, takeRewardsFromLotsWithClient } from "./dropship-wallet-rewards-lots";
 import { decideChargedUnitCost, resolveAcceptanceUnitCost } from "../domain/order-acceptance-cost";
 import type { DropshipCostChangePolicyReader, CostScheduleVendorTransaction } from "../application/dropship-cost-detection-service";
@@ -150,16 +151,6 @@ interface PricingPolicyRow {
   mode: DropshipAcceptancePricingPolicy["mode"];
   floor_price_cents: string | number | null;
   ceiling_price_cents: string | number | null;
-}
-
-interface InventoryLevelRow {
-  id: number;
-  warehouse_location_id: number;
-  product_variant_id: number;
-  variant_qty: number;
-  reserved_qty: number;
-  picked_qty: number;
-  packed_qty: number;
 }
 
 interface WalletAccountRow {
@@ -433,12 +424,11 @@ async function acceptOrderWithClient(
     return replayAcceptedOrderWithClient(client, input, intake);
   }
 
-  const { plan, vendor, wallet, inventoryLevels } = await planAcceptanceWithClient(
+  const { plan, vendor, wallet } = await planAcceptanceWithClient(
     client,
     input,
     intake,
     costReaders,
-    "legacy_exact_sku",
   );
 
   if (plan.outcome === "payment_hold") {
@@ -453,18 +443,6 @@ async function acceptOrderWithClient(
   }
 
   const omsOrderId = await createDropshipOmsOrderAndLinesWithClient(client, plan, intake, vendor);
-  // P0.1a — SINGLE-WRITER RESERVATION: acceptance no longer writes
-  // reserved_qty. The old raw-SQL reserve here double-reserved every order
-  // (WMS sync reserves again with WMS ids and cannot see these rows) and had
-  // no release path — reserved stock leaked permanently on cancel. Acceptance
-  // now only VALIDATES availability; the one reservation happens at WMS sync
-  // (dispatched right after acceptance). P3.2 upgrades acceptance to await
-  // that reservation synchronously before confirming to the partner.
-  validateInventoryAvailability({
-    plan,
-    inventoryLevels,
-    omsOrderId,
-  });
   const debit = await debitWalletWithClient(client, {
     plan,
     wallet,
@@ -662,7 +640,6 @@ async function prepareCanonicalOrderWithClient(
     input,
     intake,
     costReaders,
-    "canonical_claim",
   );
   if (plan.outcome === "payment_hold") {
     await markIntakePaymentHoldWithClient(client, {
@@ -1505,12 +1482,10 @@ async function planAcceptanceWithClient(
   input: DropshipOrderAcceptanceInput,
   intake: DropshipAcceptanceIntakeRecord,
   costReaders: AcceptanceCostReaders,
-  inventoryValidation: "legacy_exact_sku" | "canonical_claim",
 ): Promise<{
   plan: DropshipOrderAcceptancePlan;
   vendor: DropshipAcceptanceVendorContext;
   wallet: DropshipAcceptanceWalletState;
-  inventoryLevels: InventoryLevelRow[];
 }> {
   // Validate before cost-schedule, wallet, or inventory work, including callers
   // that bypass the member acceptance workflow.
@@ -1530,8 +1505,7 @@ async function planAcceptanceWithClient(
   assertDropshipQuoteDestinationMatchesShipTo(quote, shipTo);
   // The quote's warehouse is the store's default warehouse. It must remain an
   // enabled source for the exact Dropship OMS channel through the acceptance
-  // transaction. This applies to both legacy exact-SKU validation and the
-  // canonical whole-order claim preparation path.
+  // transaction.
   const warehouseAllocated = await isWarehouseEnabledForChannelWithClient(client, {
     channelId: intake.channelId,
     warehouseId: quote.warehouseId,
@@ -1558,12 +1532,8 @@ async function planAcceptanceWithClient(
     costReaders,
     observedAt: input.acceptedAt,
   });
-  const productVariantIds = uniquePositiveIntegers(lines.map((line) => line.productVariantId));
-  const [pricingPolicies, inventoryLevels, wallet, paymentHoldTimeoutMinutes] = await Promise.all([
+  const [pricingPolicies, wallet, paymentHoldTimeoutMinutes] = await Promise.all([
     loadPricingPoliciesWithClient(client),
-    inventoryValidation === "legacy_exact_sku"
-      ? lockInventoryLevelsWithClient(client, { productVariantIds, warehouseId: quote.warehouseId })
-      : Promise.resolve([] as InventoryLevelRow[]),
     getOrCreateWalletForUpdate(client, {
       vendorId: input.vendorId,
       currency: quote.currency,
@@ -1577,15 +1547,15 @@ async function planAcceptanceWithClient(
     quote,
     lines,
     pricingPolicies,
-    inventory: summarizeInventoryAvailability(inventoryLevels),
+    inventory: [] as DropshipAcceptanceInventoryAvailability[],
     wallet,
     paymentHoldTimeoutMinutes,
     requestHash: input.requestHash,
     idempotencyKey: input.idempotencyKey,
     acceptedAt: input.acceptedAt,
-    inventoryValidation,
+    inventoryValidation: "canonical_claim",
   });
-  return { plan, vendor, wallet, inventoryLevels };
+  return { plan, vendor, wallet };
 }
 
 async function loadIntakeForUpdate(
@@ -1674,14 +1644,13 @@ async function loadVendorContextForUpdate(
 ): Promise<DropshipAcceptanceVendorContext | null> {
   // No partner-profile discount here: the wholesale basis is the `.ops` product
   // cost read inside this transaction (see resolveAcceptanceLinesWithClient).
-  // membership.plans belongs to the membership system and has no tier column;
-  // only its id is read here.
+  // Plan and subscription coherence are verified through the canonical product-cost reader.
   const result = await client.query<VendorContextRow>(
     `SELECT
        v.id AS vendor_id,
        v.member_id,
        v.current_plan_id,
-       p.id AS membership_plan_id,
+       v.current_plan_id AS membership_plan_id,
        v.status AS vendor_status,
         v.standing_reason AS vendor_standing_reason,
         v.entitlement_status,
@@ -1693,7 +1662,6 @@ async function loadVendorContextForUpdate(
         sc.refresh_token_ref
      FROM dropship.dropship_vendors v
      INNER JOIN dropship.dropship_store_connections sc ON sc.vendor_id = v.id
-     LEFT JOIN membership.plans p ON p.id = v.current_plan_id
      WHERE v.id = $1
        AND sc.id = $2
      LIMIT 1
@@ -2019,31 +1987,6 @@ async function loadPricingPoliciesWithClient(
   }));
 }
 
-async function lockInventoryLevelsWithClient(
-  client: PoolClient,
-  input: {
-    productVariantIds: readonly number[];
-    warehouseId: number;
-  },
-): Promise<InventoryLevelRow[]> {
-  if (input.productVariantIds.length === 0) return [];
-  const result = await client.query<InventoryLevelRow>(
-    `SELECT il.id, il.warehouse_location_id, il.product_variant_id, il.variant_qty,
-            il.reserved_qty, il.picked_qty, il.packed_qty
-     FROM inventory.inventory_levels il
-     INNER JOIN warehouse.warehouse_locations wl
-       ON wl.id = il.warehouse_location_id
-     WHERE il.product_variant_id = ANY($1::int[])
-       AND wl.warehouse_id = $2
-     ORDER BY il.product_variant_id ASC,
-              (il.variant_qty - il.reserved_qty) DESC,
-              il.id ASC
-     FOR UPDATE`,
-    [input.productVariantIds, input.warehouseId],
-  );
-  return result.rows;
-}
-
 async function getOrCreateWalletForUpdate(
   client: PoolClient,
   input: {
@@ -2272,48 +2215,6 @@ async function createDropshipOmsOrderAndLinesWithClient(
   }
 }
 
-/**
- * P0.1a — availability VALIDATION only (read-only, no writes).
- *
- * The predecessor (`reserveInventoryWithClient`) raw-SQL-incremented
- * `inventory.inventory_levels.reserved_qty` and hand-wrote ledger rows here,
- * bypassing `reserveForOrder()` (BOUNDARIES.md violation). WMS sync then
- * reserved the same demand again with WMS ids — its per-item dedup cannot see
- * these rows — so every accepted order was DOUBLE-reserved, and because no
- * release path existed for the acceptance-time rows, the reserved stock
- * leaked permanently (prod-confirmed 2026-07-02).
- *
- * Reservation now happens exactly once, at WMS sync (dispatched immediately
- * after acceptance). This check keeps the same rejection semantics at
- * acceptance time — same error code — using the same availability math.
- */
-function validateInventoryAvailability(
-  input: {
-    plan: DropshipOrderAcceptancePlan;
-    inventoryLevels: InventoryLevelRow[];
-    omsOrderId: number;
-  },
-): void {
-  const requiredByVariant = aggregatePlanQuantityByVariant(input.plan.lines);
-  for (const [productVariantId, requiredQty] of requiredByVariant) {
-    let remaining = requiredQty;
-    const levels = input.inventoryLevels.filter((level) => level.product_variant_id === productVariantId);
-    for (const level of levels) {
-      if (remaining <= 0) break;
-      const available = inventoryLevelAvailableQty(level);
-      if (available <= 0) continue;
-      remaining -= Math.min(available, remaining);
-    }
-    if (remaining > 0) {
-      throw new DropshipError(
-        "DROPSHIP_ORDER_INVENTORY_RESERVATION_FAILED",
-        "Dropship order inventory availability validation failed.",
-        { productVariantId, requiredQty, remaining },
-      );
-    }
-  }
-}
-
 interface WalletDebitOutcome {
   /** The `order_debit` row when cash paid any part of the order; else the `rewards_spent` row. */
   ledgerEntryId: number;
@@ -2447,32 +2348,22 @@ async function debitWalletWithClient(
   };
   let orderDebitLedgerEntryId: number | null = null;
   if (cashDebitCents > 0) {
-    const result = await client.query<WalletLedgerIdRow>(
-      `INSERT INTO dropship.dropship_wallet_ledger
-        (wallet_account_id, vendor_id, type, status, amount_cents, currency,
-         available_balance_after_cents, pending_balance_after_cents,
-         reference_type, reference_id, idempotency_key, metadata, created_at, settled_at,
-         rewards_balance_after_cents)
-       VALUES ($1, $2, 'order_debit', 'settled', $3, $4,
-         $5, $6,
-         'order_intake', $7, $8, $9::jsonb, $10, $10,
-         $11)
-       RETURNING id`,
-      [
-        input.wallet.walletAccountId,
-        input.plan.vendorId,
-        -cashDebitCents,
-        input.plan.currency,
-        availableAfterDebitCents,
-        input.wallet.pendingBalanceCents,
-        String(input.plan.intakeId),
-        orderDebitKey,
-        JSON.stringify(debitMetadata),
-        input.input.acceptedAt,
-        rewardsAfterCents,
-      ],
-    );
-    orderDebitLedgerEntryId = requiredRow(result.rows[0], "Dropship wallet ledger insert did not return a row.").id;
+    const row = await insertOrderAcceptanceLedgerEntryWithClient(client, {
+      walletAccountId: input.wallet.walletAccountId,
+      vendorId: input.plan.vendorId,
+      type: "order_debit",
+      referenceType: "order_intake",
+      amountCents: -cashDebitCents,
+      currency: input.plan.currency,
+      availableBalanceAfterCents: availableAfterDebitCents,
+      pendingBalanceAfterCents: input.wallet.pendingBalanceCents,
+      referenceId: String(input.plan.intakeId),
+      idempotencyKey: orderDebitKey,
+      metadata: debitMetadata,
+      occurredAt: input.input.acceptedAt,
+      rewardsBalanceAfterCents: rewardsAfterCents,
+    });
+    orderDebitLedgerEntryId = requiredRow(row, "Dropship wallet ledger insert did not return a row.").id;
     await client.query(
       `INSERT INTO dropship.dropship_audit_events
         (vendor_id, entity_type, entity_id, event_type,
@@ -2509,39 +2400,29 @@ async function debitWalletWithClient(
       cause: "rewards_spent",
       now: input.input.acceptedAt,
     });
-    const result = await client.query<WalletLedgerIdRow>(
-      `INSERT INTO dropship.dropship_wallet_ledger
-        (wallet_account_id, vendor_id, type, status, amount_cents, currency,
-         available_balance_after_cents, pending_balance_after_cents,
-         reference_type, reference_id, idempotency_key, metadata, created_at, settled_at,
-         rewards_balance_after_cents)
-       VALUES ($1, $2, 'rewards_spent', 'settled', $3, $4,
-         $5, $6,
-         'order_intake_rewards', $7, $8, $9::jsonb, $10, $10,
-         $11)
-       RETURNING id`,
-      [
-        input.wallet.walletAccountId,
-        input.plan.vendorId,
-        -rewardsCents,
-        input.plan.currency,
-        availableAfterDebitCents,
-        input.wallet.pendingBalanceCents,
-        String(input.plan.intakeId),
-        `${orderDebitKey}:rewards`,
-        JSON.stringify({
-          intakeId: input.plan.intakeId,
-          orderDebitLedgerEntryId,
-          requestHash: input.input.requestHash,
-          totalDebitCents: input.plan.totalDebitCents,
-          cashDebitCents,
-          rewardsBalanceBeforeCents: input.wallet.rewardsBalanceCents,
-        }),
-        input.input.acceptedAt,
-        rewardsAfterCents,
-      ],
-    );
-    rewardsLedgerEntryId = requiredRow(result.rows[0], "Dropship wallet rewards spend insert did not return a row.").id;
+    const row = await insertOrderAcceptanceLedgerEntryWithClient(client, {
+      walletAccountId: input.wallet.walletAccountId,
+      vendorId: input.plan.vendorId,
+      type: "rewards_spent",
+      referenceType: "order_intake_rewards",
+      amountCents: -rewardsCents,
+      currency: input.plan.currency,
+      availableBalanceAfterCents: availableAfterDebitCents,
+      pendingBalanceAfterCents: input.wallet.pendingBalanceCents,
+      referenceId: String(input.plan.intakeId),
+      idempotencyKey: `${orderDebitKey}:rewards`,
+      metadata: {
+        intakeId: input.plan.intakeId,
+        orderDebitLedgerEntryId,
+        requestHash: input.input.requestHash,
+        totalDebitCents: input.plan.totalDebitCents,
+        cashDebitCents,
+        rewardsBalanceBeforeCents: input.wallet.rewardsBalanceCents,
+      },
+      occurredAt: input.input.acceptedAt,
+      rewardsBalanceAfterCents: rewardsAfterCents,
+    });
+    rewardsLedgerEntryId = requiredRow(row, "Dropship wallet rewards spend insert did not return a row.").id;
     const rewardsLotTakes = await takeRewardsFromLotsWithClient(client, {
       walletAccountId: input.wallet.walletAccountId,
       lots: rewardsLots,
@@ -2587,41 +2468,31 @@ async function debitWalletWithClient(
   // amount, and the order debit's metadata already records the advance.
   let feeLedgerEntryId: number | null = null;
   if (feeCents > 0) {
-    const fee = await client.query<WalletLedgerIdRow>(
-      `INSERT INTO dropship.dropship_wallet_ledger
-        (wallet_account_id, vendor_id, type, status, amount_cents, currency,
-         available_balance_after_cents, pending_balance_after_cents,
-         reference_type, reference_id, idempotency_key, metadata, created_at, settled_at,
-         rewards_balance_after_cents)
-       VALUES ($1, $2, 'advance_fee', 'settled', $3, $4,
-         $5, $6,
-         'order_intake_advance_fee', $7, $8, $9::jsonb, $10, $10,
-         $11)
-       RETURNING id`,
-      [
-        input.wallet.walletAccountId,
-        input.plan.vendorId,
-        -feeCents,
-        input.plan.currency,
-        availableAfterFeeCents,
-        input.wallet.pendingBalanceCents,
-        String(input.plan.intakeId),
-        `${orderDebitKey}:advance-fee`,
-        JSON.stringify({
-          intakeId: input.plan.intakeId,
-          orderDebitLedgerEntryId: ledgerEntryId,
-          advanceCents: advance.advanceCents,
-          feeBps: advance.feeBps,
-          feeCents: advance.feeCents,
-          capCents: advance.capCents,
-          capSource: advance.capSource,
-          fundingMethodIds: advance.fundingMethodIds,
-        }),
-        input.input.acceptedAt,
-        rewardsAfterCents,
-      ],
-    );
-    feeLedgerEntryId = requiredRow(fee.rows[0], "Dropship wallet advance fee insert did not return a row.").id;
+    const fee = await insertOrderAcceptanceLedgerEntryWithClient(client, {
+      walletAccountId: input.wallet.walletAccountId,
+      vendorId: input.plan.vendorId,
+      type: "advance_fee",
+      referenceType: "order_intake_advance_fee",
+      amountCents: -feeCents,
+      currency: input.plan.currency,
+      availableBalanceAfterCents: availableAfterFeeCents,
+      pendingBalanceAfterCents: input.wallet.pendingBalanceCents,
+      referenceId: String(input.plan.intakeId),
+      idempotencyKey: `${orderDebitKey}:advance-fee`,
+      metadata: {
+        intakeId: input.plan.intakeId,
+        orderDebitLedgerEntryId: ledgerEntryId,
+        advanceCents: advance.advanceCents,
+        feeBps: advance.feeBps,
+        feeCents: advance.feeCents,
+        capCents: advance.capCents,
+        capSource: advance.capSource,
+        fundingMethodIds: advance.fundingMethodIds,
+      },
+      occurredAt: input.input.acceptedAt,
+      rewardsBalanceAfterCents: rewardsAfterCents,
+    });
+    feeLedgerEntryId = requiredRow(fee, "Dropship wallet advance fee insert did not return a row.").id;
     await client.query(
       `INSERT INTO dropship.dropship_audit_events
         (vendor_id, entity_type, entity_id, event_type,
@@ -3479,38 +3350,6 @@ function normalizePositiveMinutes(value: number): number {
   return Number.isInteger(value) && value > 0
     ? value
     : DROPSHIP_DEFAULT_PAYMENT_HOLD_TIMEOUT_MINUTES;
-}
-
-function summarizeInventoryAvailability(
-  levels: readonly InventoryLevelRow[],
-): DropshipAcceptanceInventoryAvailability[] {
-  const byVariant = new Map<number, number>();
-  for (const level of levels) {
-    byVariant.set(
-      level.product_variant_id,
-      (byVariant.get(level.product_variant_id) ?? 0) + inventoryLevelAvailableQty(level),
-    );
-  }
-  return [...byVariant.entries()].map(([productVariantId, availableQty]) => ({
-    productVariantId,
-    availableQty,
-  }));
-}
-
-function inventoryLevelAvailableQty(level: InventoryLevelRow): number {
-  // Picking already removes units from variant_qty; picked/packed are workflow
-  // counters and must not consume the same physical units a second time.
-  return Math.max(0, level.variant_qty - level.reserved_qty);
-}
-
-function aggregatePlanQuantityByVariant(
-  lines: readonly DropshipOrderAcceptancePlan["lines"][number][],
-): Map<number, number> {
-  const result = new Map<number, number>();
-  for (const line of lines) {
-    result.set(line.productVariantId, (result.get(line.productVariantId) ?? 0) + line.quantity);
-  }
-  return result;
 }
 
 function buildWalletLedgerIdempotencyKey(intakeId: number, submittedIdempotencyKey: string): string {

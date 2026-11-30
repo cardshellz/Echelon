@@ -1,4 +1,5 @@
 export {
+  cancelStagedDropshipOrderInTransaction,
   confirmStagedDropshipOrderPaidInTransaction,
   createDropshipOrderInTransaction,
   DropshipOmsOrderCommandError,

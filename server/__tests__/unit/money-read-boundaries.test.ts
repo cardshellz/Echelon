@@ -5,7 +5,9 @@ describe("money read boundaries", () => {
   it("rejects native decimal and database integer coercions, including unnamed scaled values", () => {
     expect(unsafeMoneyReads("Number(row.total_cents); parseFloat(item.price); Math.round(parseFloat(value) * 100);", "fixture.ts"))
       .toHaveLength(3);
-    expect(unsafeMoneyReads("readIntegerCents(row.total_cents); parseDecimalCents(item.price); Number(item.quantity); parseFloat(discountPercent);", "fixture.ts"))
+    expect(unsafeMoneyReads("Math.floor((creditBasisCents * row.amount) / 100); Number(props.walletBalance);", "Widget.tsx"))
+      .toHaveLength(2);
+    expect(unsafeMoneyReads("readIntegerCents(row.total_cents); parseDecimalCents(item.price); Number(item.quantity); parseFloat(discountPercent); Number((BigInt(creditBasisCents) * 113n) / 10000n);", "fixture.ts"))
       .toEqual([]);
     expect(unsafeMoneyReads("Number . parseFloat(item.price); Number\n(row.total_cents);", "fixture.ts")).toHaveLength(2);
   });

@@ -7,7 +7,10 @@ import {
   makeDropshipStoreConnectionLogger,
   systemDropshipStoreConnectionClock,
 } from "../application/dropship-store-connection-service";
-import type { DropshipSupportedStorePlatform } from "../domain/store-connection";
+import {
+  enabledDropshipStorePlatforms,
+  type DropshipSupportedStorePlatform,
+} from "../domain/store-connection";
 import { DropshipError } from "../domain/errors";
 import { createDropshipVendorProvisioningServiceFromEnv } from "./dropship-vendor-provisioning.factory";
 import { PgDropshipStoreConnectionRepository } from "./dropship-store-connection.repository";
@@ -47,6 +50,7 @@ export function createDropshipStoreConnectionServiceFromEnv(): DropshipStoreConn
     clock: systemDropshipStoreConnectionClock,
     logger: makeDropshipStoreConnectionLogger(),
     disconnectGraceHours: Number(process.env.DROPSHIP_STORE_DISCONNECT_GRACE_HOURS || 72),
+    enabledPlatforms: new Set(enabledDropshipStorePlatforms(process.env)),
   });
 }
 

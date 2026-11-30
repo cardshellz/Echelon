@@ -161,6 +161,9 @@
   "dropship.dropship_auth_identities": [
     "modules/dropship"
   ],
+  "dropship.dropship_auto_reload_attempts": [
+    "modules/dropship"
+  ],
   "dropship.dropship_auto_reload_settings": [
     "modules/dropship"
   ],
@@ -407,6 +410,9 @@
   "dropship.dropship_shipping_quote_snapshots": [
     "modules/dropship"
   ],
+  "dropship.dropship_sso_handoff_nonces": [
+    "modules/dropship"
+  ],
   "dropship.dropship_store_connection_tokens": [
     "modules/dropship"
   ],
@@ -420,6 +426,9 @@
     "modules/dropship"
   ],
   "dropship.dropship_store_setup_checks": [
+    "modules/dropship"
+  ],
+  "dropship.dropship_stripe_webhook_inbox": [
     "modules/dropship"
   ],
   "dropship.dropship_unmatched_marketplace_orders": [

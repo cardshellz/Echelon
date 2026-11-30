@@ -680,12 +680,15 @@ export function OmsChannelConfigPanel({
   isLoading,
   isSaving,
   onEnsureDefaultSource,
+  onSaveShipstationStoreId,
 }: {
   config: DropshipOmsChannelConfigOverview | null;
   isLoading: boolean;
   isSaving: boolean;
   onEnsureDefaultSource: () => void;
+  onSaveShipstationStoreId?: (shipstationStoreId: string) => void;
 }) {
+  const [storeIdDraft, setStoreIdDraft] = useState<string | null>(null);
   if (isLoading && !config) {
     return (
       <section className="rounded-md border bg-card p-4">
@@ -708,9 +711,14 @@ export function OmsChannelConfigPanel({
       (channel) => channel.channelId === config.currentChannelId,
     ) ?? null;
   const hasAmbiguousConfig = (config?.currentChannelCount ?? 0) > 1;
+  const persistedStoreId =
+    currentChannel?.shipstationStoreId != null
+      ? String(currentChannel.shipstationStoreId)
+      : "";
+  const effectiveStoreId = storeIdDraft ?? persistedStoreId;
 
   return (
-    <section className="rounded-md border bg-card p-4">
+    <section className="rounded-md border bg-card p-4 space-y-4">
       <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -767,6 +775,41 @@ export function OmsChannelConfigPanel({
           </div>
         )}
       </div>
+      {currentChannel && !hasAmbiguousConfig && onSaveShipstationStoreId && (
+        <div className="rounded border bg-muted/20 p-3">
+          <div className="text-sm font-medium">
+            ShipStation Store ID override (optional)
+          </div>
+          <div className="mt-1 text-xs text-muted-foreground">
+            Leave blank to ship dropship orders through the same default
+            ShipStation store as all other Echelon orders. Set a ShipStation
+            Store ID here anytime in the future to route dropship orders to a
+            separate ShipStation store. Box suites can be changed anytime under
+            the Shipping tab.
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <Input
+              aria-label="Dropship ShipStation Store ID override"
+              className="h-9 w-full max-w-xs bg-background"
+              placeholder="Default (same as standard Echelon orders)"
+              value={effectiveStoreId}
+              disabled={isSaving}
+              onChange={(event) => setStoreIdDraft(event.target.value)}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isSaving || effectiveStoreId.trim() === persistedStoreId}
+              onClick={() => {
+                onSaveShipstationStoreId(effectiveStoreId);
+                setStoreIdDraft(null);
+              }}
+            >
+              {isSaving ? "Saving…" : "Save ShipStation store"}
+            </Button>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

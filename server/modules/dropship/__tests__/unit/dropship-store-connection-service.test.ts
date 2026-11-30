@@ -1180,7 +1180,7 @@ describe("DropshipStoreConnectionService", () => {
     ]));
   });
 
-  it("disconnects into grace and clears token presence", async () => {
+  it("disconnects into grace while retaining wind-down tokens and disabling launch readiness", async () => {
     repository.connections = [makeConnection({ storeConnectionId: 21, status: "connected" })];
 
     const result = await service.disconnect("member-1", 21, {
@@ -1189,7 +1189,8 @@ describe("DropshipStoreConnectionService", () => {
     });
 
     expect(result.status).toBe("grace_period");
-    expect(result.hasAccessToken).toBe(false);
+    expect(result.hasAccessToken).toBe(true);
+    expect(result.launchReady).toBe(false);
     expect(result.graceEndsAt?.toISOString()).toBe("2026-05-04T15:00:00.000Z");
     expect(logs[0]).toMatchObject({ code: "DROPSHIP_STORE_DISCONNECT_STARTED" });
     expect(notificationSender.sent[0]).toMatchObject({
@@ -1246,7 +1247,8 @@ describe("DropshipStoreConnectionService", () => {
     });
 
     expect(result.status).toBe("grace_period");
-    expect(result.hasAccessToken).toBe(false);
+    expect(result.hasAccessToken).toBe(true);
+    expect(result.launchReady).toBe(false);
     expect(result.disconnectReason).toBe("Fraud risk review");
     expect(repository.lastAdminDisconnectInput).toMatchObject({
       storeConnectionId: 21,
@@ -1657,8 +1659,6 @@ class FakeStoreConnectionRepository implements DropshipStoreConnectionRepository
     const updated = {
       ...connection,
       status: "grace_period" as const,
-      hasAccessToken: false,
-      hasRefreshToken: false,
       launchReady: false,
       disconnectReason: input.reason,
       disconnectedAt: input.disconnectedAt,
@@ -1678,8 +1678,6 @@ class FakeStoreConnectionRepository implements DropshipStoreConnectionRepository
       ...connection,
       status: "grace_period" as const,
       setupStatus: "attention_required",
-      hasAccessToken: false,
-      hasRefreshToken: false,
       launchReady: false,
       disconnectReason: input.reason,
       disconnectedAt: input.disconnectedAt,

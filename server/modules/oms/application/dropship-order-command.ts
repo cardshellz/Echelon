@@ -268,3 +268,42 @@ export async function confirmStagedDropshipOrderPaidInTransaction(
     );
   }
 }
+
+export async function cancelStagedDropshipOrderInTransaction(
+  client: DropshipOmsOrderCommandClient,
+  input: {
+    omsOrderId: number;
+    intakeId: number;
+    cancelledAt: Date;
+    reason: string;
+  },
+): Promise<{ cancelled: boolean }> {
+  const result = await client.query<{ id: string | number }>(
+    `UPDATE oms.oms_orders
+     SET status = 'cancelled',
+         financial_status = 'voided',
+         updated_at = $2
+     WHERE id = $1
+       AND status = 'pending'
+       AND financial_status = 'pending'
+     RETURNING id`,
+    [input.omsOrderId, input.cancelledAt],
+  );
+  if (result.rows.length === 0) {
+    return { cancelled: false };
+  }
+  await client.query(
+    `INSERT INTO oms.oms_order_events (order_id, event_type, details, created_at)
+     VALUES ($1, 'cancelled', $2::jsonb, $3)`,
+    [
+      input.omsOrderId,
+      JSON.stringify({
+        source: "dropship_staged_order_cancelled",
+        intakeId: input.intakeId,
+        reason: input.reason,
+      }),
+      input.cancelledAt,
+    ],
+  );
+  return { cancelled: true };
+}

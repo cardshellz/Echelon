@@ -17,6 +17,7 @@ describe("vendor standing rules", () => {
     expect(vendorOrderAdmissionFor({ status: "active", standingReason: null })).toBe("accept");
     expect(vendorOrderAdmissionFor({ status: "paused", standingReason: "card_declined" })).toBe("hold");
     expect(vendorOrderAdmissionFor({ status: "paused", standingReason: "funding_returned" })).toBe("hold");
+    expect(vendorOrderAdmissionFor({ status: "paused", standingReason: "membership_grace" })).toBe("hold");
     expect(vendorOrderAdmissionFor({ status: "paused", standingReason: "operator" })).toBe("reject");
     expect(vendorOrderAdmissionFor({ status: "paused", standingReason: null })).toBe("reject");
     for (const status of ["onboarding", "lapsed", "suspended", "closed", "mystery"]) {
@@ -52,7 +53,10 @@ describe("vendor standing rules", () => {
   it("keys holds, releases and notices by the standing revision", () => {
     expect(listingHoldStateFor("paused")).toBe("held");
     expect(listingHoldStateFor("active")).toBe("released");
-    expect(listingHoldStateFor("lapsed")).toBe("released");
+    expect(listingHoldStateFor("onboarding")).toBe("released");
+    expect(listingHoldStateFor("lapsed")).toBe("held");
+    expect(listingHoldStateFor("suspended")).toBe("held");
+    expect(listingHoldStateFor("closed")).toBe("held");
     expect(listingHoldIdempotencyKeyFor({ vendorId: 10, standingRevision: 3, state: "held", storeConnectionId: 77 }))
       .toBe("dropship-vendor-standing:10:3:held:77");
     expect(vendorStandingNotificationKeyFor({ vendorId: 10, standingRevision: 3, event: "resumed" }))

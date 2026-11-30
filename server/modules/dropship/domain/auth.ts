@@ -23,13 +23,59 @@ export const dropshipSensitiveActionEnum = [
 
 export type DropshipSensitiveAction = typeof dropshipSensitiveActionEnum[number];
 export type DropshipStepUpMethod = "passkey" | "email_mfa";
-export type DropshipAuthMethod = "passkey" | "password" | "email_mfa";
+export type DropshipAuthMethod = "passkey" | "password" | "email_mfa" | "sso_handoff";
 export type DropshipEntitlementStatus =
   | "active"
   | "grace"
   | "lapsed"
   | "suspended"
   | "not_entitled";
+
+export type DropshipPlanAccessSource =
+  | "canonical_channel"
+  | "canonical_override"
+  | "legacy_fallback"
+  | "unconfigured";
+
+export interface ResolveDropshipPlanAccessInput {
+  canonicalChannelEnabled: boolean | null;
+  legacyIncludesDropship: boolean;
+  legacyGateConfigured: boolean;
+  canonicalOverrideDisabled?: boolean;
+}
+
+export interface DropshipPlanAccessDecision {
+  includesDropship: boolean;
+  source: DropshipPlanAccessSource;
+}
+
+/**
+ * Mirrors `shellz-club-app/server/domain/dropship-plan-access.ts` 1-to-1 so
+ * membership eligibility never drifts between `cardshellz.com` and `.ops`.
+ */
+export function resolveDropshipPlanAccess(
+  input: ResolveDropshipPlanAccessInput,
+): DropshipPlanAccessDecision {
+  if (input.canonicalOverrideDisabled === true) {
+    return { includesDropship: false, source: "canonical_override" };
+  }
+  if (input.canonicalChannelEnabled !== null) {
+    return {
+      includesDropship: input.canonicalChannelEnabled === true,
+      source: "canonical_channel",
+    };
+  }
+  if (!input.legacyGateConfigured) {
+    return {
+      includesDropship: input.legacyIncludesDropship === true,
+      source: "legacy_fallback",
+    };
+  }
+  return {
+    includesDropship: false,
+    source: "unconfigured",
+  };
+}
 
 export interface DropshipAuthenticatedPrincipal {
   memberId: string;
@@ -76,10 +122,12 @@ export interface DropshipMembershipEntitlementInput {
   subscriptionId: string | null;
   subscriptionStatus: string | null;
   billingStatus: string | null;
+  cycleEndsAt?: Date | string | null;
   planId: string | null;
   planName: string | null;
   planIncludesDropship: boolean | null;
   planIsActive: boolean | null;
+  now?: Date;
 }
 
 export interface DropshipMembershipEntitlementResult {
@@ -192,16 +240,47 @@ export function evaluateDropshipMembershipEntitlement(
     return buildEntitlementResult(input, includesDropship, "lapsed", "NO_ACTIVE_SUBSCRIPTION");
   }
 
-  if (subscriptionStatus === "active" && (billingStatus === "current" || billingStatus === "")) {
+  if (subscriptionStatus === "paused" || billingStatus === "paused") {
+    return buildEntitlementResult(input, includesDropship, "suspended", "SUBSCRIPTION_PAUSED");
+  }
+
+  if (billingStatus === "unpaid" || billingStatus === "cancelled") {
+    return buildEntitlementResult(
+      input,
+      includesDropship,
+      "lapsed",
+      subscriptionStatus === "active" || subscriptionStatus === "pending_cancellation" || subscriptionStatus === "pending_downgrade"
+        ? "BILLING_UNPAID"
+        : "SUBSCRIPTION_NOT_ACTIVE",
+    );
+  }
+
+  const isInActiveCycleStatus =
+    subscriptionStatus === "active"
+    || subscriptionStatus === "pending_cancellation"
+    || subscriptionStatus === "pending_downgrade";
+
+  if (isInActiveCycleStatus && input.cycleEndsAt !== undefined && input.cycleEndsAt !== null) {
+    if (!input.now) {
+      throw new DropshipError(
+        "DROPSHIP_ENTITLEMENT_CLOCK_REQUIRED",
+        "Deterministic reference timestamp is required when evaluating subscription cycle expiry.",
+      );
+    }
+    const cycleEnd = input.cycleEndsAt instanceof Date
+      ? input.cycleEndsAt
+      : new Date(input.cycleEndsAt);
+    if (!Number.isFinite(cycleEnd.getTime()) || cycleEnd.getTime() <= input.now.getTime()) {
+      return buildEntitlementResult(input, includesDropship, "lapsed", "SUBSCRIPTION_CYCLE_EXPIRED");
+    }
+  }
+
+  if (isInActiveCycleStatus && (billingStatus === "current" || billingStatus === "")) {
     return buildEntitlementResult(input, includesDropship, "active", "ENTITLED");
   }
 
-  if (subscriptionStatus === "active" && billingStatus === "past_due") {
+  if (isInActiveCycleStatus && billingStatus === "past_due") {
     return buildEntitlementResult(input, includesDropship, "grace", "BILLING_PAST_DUE_GRACE");
-  }
-
-  if (subscriptionStatus === "paused" || billingStatus === "paused") {
-    return buildEntitlementResult(input, includesDropship, "suspended", "SUBSCRIPTION_PAUSED");
   }
 
   return buildEntitlementResult(input, includesDropship, "lapsed", "SUBSCRIPTION_NOT_ACTIVE");

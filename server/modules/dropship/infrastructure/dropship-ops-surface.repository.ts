@@ -99,6 +99,8 @@ interface DogfoodReadinessRow {
   updated_at: Date | null;
   dropship_oms_channel_id_text: string | null;
   dropship_oms_channel_count: string | number;
+  dropship_oms_shipstation_store_id_text?: string | null;
+  dropship_oms_packaging_requirement?: string | null;
   default_warehouse_id_text: string | null;
   listing_config_id: number | null;
   listing_config_platform: string | null;
@@ -549,6 +551,8 @@ function dogfoodReadinessSql(): string {
       sc.updated_at,
       dropship_oms.channel_id::text AS dropship_oms_channel_id_text,
       COALESCE(dropship_oms.channel_count, 0) AS dropship_oms_channel_count,
+      dropship_oms.shipstation_store_id_text AS dropship_oms_shipstation_store_id_text,
+      dropship_oms.packaging_requirement AS dropship_oms_packaging_requirement,
       store_defaults.default_warehouse_id::text AS default_warehouse_id_text,
       slc.id AS listing_config_id,
       slc.platform AS listing_config_platform,
@@ -583,9 +587,18 @@ function dogfoodReadinessSql(): string {
     LEFT JOIN dropship.dropship_auto_reload_settings ars ON ars.vendor_id = v.id
     LEFT JOIN LATERAL (
       SELECT MIN(internal_channels.id) AS channel_id,
-             COUNT(*) AS channel_count
+             COUNT(*) AS channel_count,
+             MAX(internal_channels.shipstation_store_id_text) AS shipstation_store_id_text,
+             MAX(internal_channels.packaging_requirement) AS packaging_requirement
       FROM (
-        SELECT c.id
+        SELECT c.id,
+               (c.shipping_config #>> '{shipstation,storeId}') AS shipstation_store_id_text,
+               (
+                 SELECT cpp.requirement
+                 FROM shipping.channel_packaging_policies cpp
+                 WHERE cpp.channel_id = c.id
+                 LIMIT 1
+               ) AS packaging_requirement
         FROM channels.channels c
         WHERE LOWER(c.name) = LOWER('Dropship OMS')
           AND c.status = 'active'
@@ -1490,6 +1503,22 @@ function formatStoreCount(count: number): string {
   return `${count} store${count === 1 ? "" : "s"}`;
 }
 
+function buildWhiteLabelFulfillmentCheck(row: DogfoodReadinessRow): DropshipDogfoodReadinessCheck {
+  const storeId = parsePositiveIntegerOrNull(row.dropship_oms_shipstation_store_id_text ?? null);
+  const storeSummary = storeId !== null
+    ? `ShipStation store override ${storeId}`
+    : "default Echelon ShipStation store";
+  const boxSummary = row.dropship_oms_packaging_requirement
+    ? `custom packaging policy (${row.dropship_oms_packaging_requirement})`
+    : "default Echelon box selection";
+  return {
+    key: "white_label_fulfillment",
+    label: "ShipStation & box routing",
+    status: "ready",
+    message: `Dropship fulfillment uses ${storeSummary} and ${boxSummary}.`,
+  };
+}
+
 /** The vendor selection check's words (PLAN-B v4.1 §13 `opsSelectionCount`, V17): the vendor's picked items. */
 function vendorSelectedItemsMessage(count: number): string {
   // PROPOSED (Stage 3/5, step 1 plan S2-5)
@@ -1532,6 +1561,10 @@ function buildDogfoodChecks(input: {
           ? "Internal dropship channel is missing."
           : `${input.dropshipOmsChannelCount} active internal dropship channels exist; exactly one is required.`,
     },
+    ...(input.row.dropship_oms_shipstation_store_id_text !== undefined
+      || input.row.dropship_oms_packaging_requirement !== undefined
+      ? [buildWhiteLabelFulfillmentCheck(input.row)]
+      : []),
     {
       key: "vendor_entitlement",
       label: "Vendor entitlement",

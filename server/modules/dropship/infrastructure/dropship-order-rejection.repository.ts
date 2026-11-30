@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
+import { cancelStagedDropshipOrderInTransaction } from "../../oms/dropship-order-authority.api";
 import type { DropshipOrderIntakeStatus } from "../application/dropship-order-intake-service";
 import type {
   DropshipOrderRejectionRepository,
@@ -35,6 +36,9 @@ interface RejectionIntakeContextRow extends RejectionIntakeRow {
   setup_status: string;
   access_token_ref: string | null;
   refresh_token_ref: string | null;
+  stage_state?: string | null;
+  stage_claim_attempt_number?: number | null;
+  stage_inventory_released_at?: Date | null;
 }
 
 export class PgDropshipOrderRejectionRepository implements DropshipOrderRejectionRepository {
@@ -86,6 +90,34 @@ export class PgDropshipOrderRejectionRepository implements DropshipOrderRejectio
         ],
       );
       const row = requiredRow(updated.rows[0], "Dropship order rejection update did not return a row.");
+      if (existing.oms_order_id !== null && (existing.stage_state === "prepared" || existing.stage_state === "inventory_released")) {
+        if (existing.stage_state === "inventory_released" && existing.stage_claim_attempt_number != null) {
+          const expiredAt = existing.stage_inventory_released_at && existing.stage_inventory_released_at > input.rejectedAt
+            ? existing.stage_inventory_released_at
+            : input.rejectedAt;
+          await client.query(
+            `UPDATE dropship.dropship_order_acceptance_claim_attempts
+             SET state = 'expired', expired_at = $3, updated_at = $3
+             WHERE intake_id = $1 AND attempt_number = $2 AND state = 'released'`,
+            [row.id, existing.stage_claim_attempt_number, expiredAt],
+          );
+          await client.query(
+            `UPDATE dropship.dropship_order_acceptance_stages
+             SET state = 'expired', expired_at = $2, updated_at = $2
+             WHERE intake_id = $1 AND state = 'inventory_released'`,
+            [row.id, expiredAt],
+          );
+        }
+        const stagedOmsOrderId = Number(existing.oms_order_id);
+        if (Number.isSafeInteger(stagedOmsOrderId) && stagedOmsOrderId > 0) {
+          await cancelStagedDropshipOrderInTransaction(client, {
+            omsOrderId: stagedOmsOrderId,
+            intakeId: row.id,
+            cancelledAt: input.rejectedAt,
+            reason: ORDER_INTAKE_REJECTED_CANCELLATION_STATUS,
+          });
+        }
+      }
       await recordRejectionAuditEvent(client, {
         row,
         previousStatus: existing.status,
@@ -119,10 +151,14 @@ async function loadIntakeForVendorUpdate(
             sc.status AS store_status,
             sc.setup_status,
             sc.access_token_ref,
-            sc.refresh_token_ref
+            sc.refresh_token_ref,
+            st.state AS stage_state,
+            st.claim_attempt_number AS stage_claim_attempt_number,
+            st.inventory_released_at AS stage_inventory_released_at
      FROM dropship.dropship_order_intake oi
      INNER JOIN dropship.dropship_store_connections sc ON sc.id = oi.store_connection_id
        AND sc.vendor_id = oi.vendor_id
+     LEFT JOIN dropship.dropship_order_acceptance_stages st ON st.intake_id = oi.id
      WHERE oi.id = $1
        AND oi.vendor_id = $2
      LIMIT 1
@@ -133,7 +169,8 @@ async function loadIntakeForVendorUpdate(
 }
 
 function assertCanRejectIntake(row: RejectionIntakeContextRow): void {
-  if (row.oms_order_id !== null) {
+  const hasUnfinalizedStageOnly = row.stage_state === "prepared" || row.stage_state === "inventory_released";
+  if (row.oms_order_id !== null && !hasUnfinalizedStageOnly) {
     throw new DropshipError(
       "DROPSHIP_ORDER_REJECTION_NOT_ALLOWED",
       "Dropship order intake cannot be rejected after an OMS order has been created.",
