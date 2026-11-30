@@ -89,13 +89,14 @@ export function pickPackAndCaseVariants(product: UnitEconomicsProductRow): {
   const sorted = [...product.variants].sort((a, b) => a.unitsPerVariant - b.unitsPerVariant);
   const nonPiece = sorted.filter((v) => v.unitsPerVariant > 1);
 
+  const explicitCases = sorted.filter((v) => v.uomBucket === "case" && v.unitsPerVariant > 1);
+
   const packVariant =
-    sorted.find((v) => v.uomBucket === "pack") ??
-    sorted.find((v) => v.uomBucket === "box") ??
-    nonPiece[0] ??
+    sorted.find((v) => v.uomBucket === "pack" && v.unitsPerVariant > 1) ??
+    sorted.find((v) => v.uomBucket === "box" && v.unitsPerVariant > 1) ??
+    nonPiece.find((v) => v.uomBucket !== "case") ??
     null;
 
-  const explicitCases = sorted.filter((v) => v.uomBucket === "case");
   const candidateCase =
     explicitCases.length > 0
       ? explicitCases[explicitCases.length - 1]
@@ -106,7 +107,7 @@ export function pickPackAndCaseVariants(product: UnitEconomicsProductRow): {
   const caseVariant =
     candidateCase && candidateCase.variantId !== packVariant?.variantId ? candidateCase : null;
 
-  const primaryVariant = packVariant ?? candidateCase ?? sorted[0];
+  const primaryVariant = packVariant ?? caseVariant ?? sorted[0];
 
   return { primaryVariant, packVariant, caseVariant };
 }
