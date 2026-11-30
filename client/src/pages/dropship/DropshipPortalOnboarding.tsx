@@ -111,7 +111,26 @@ export default function DropshipPortalOnboarding() {
   const onboarding = onboardingQuery.data;
   const showChecklist = onboarding ? isOnboardingVendor(onboarding.vendor.status) || activatedHere : true;
   const progress = onboarding ? describeOnboardingProgress(onboarding.steps) : null;
-  const connectionStatus = readStoreOAuthCallbackStatus(window.location.search);
+  const [connectionStatus] = useState(() => readStoreOAuthCallbackStatus(window.location.search));
+  const callbackConnectionsQuery = useQuery<DropshipStoreConnectionListResponse>({
+    queryKey: ["/api/dropship/store-connections"],
+    queryFn: () => fetchJson<DropshipStoreConnectionListResponse>("/api/dropship/store-connections"),
+    enabled: !!principal && connectionStatus !== null,
+  });
+  const callbackEbayConnections = (callbackConnectionsQuery.data?.connections ?? []).filter((connection) => connection.platform === "ebay");
+  const callbackStoreName = callbackEbayConnections.length === 1
+    ? connectionDisplayName(callbackEbayConnections[0])
+    : null;
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (!params.has("storeConnection") && !params.has("error")) return;
+    params.delete("storeConnection");
+    params.delete("error");
+    const nextSearch = params.toString();
+    const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+    window.history.replaceState(window.history.state, "", nextUrl);
+  }, []);
 
   function navigate(path: string) {
     setLocation(dropshipPortalPath(path));
@@ -146,7 +165,7 @@ export default function DropshipPortalOnboarding() {
         {connectionStatus && (
           <Alert className={connectionStatus.kind === "connected" ? "mt-5 border-emerald-200 bg-emerald-50 text-emerald-900" : "mt-5 border-rose-200 bg-rose-50 text-rose-900"}>
             {connectionStatus.kind === "connected" ? <CheckCircle2 className="h-4 w-4" /> : <AlertCircle className="h-4 w-4" />}
-            <AlertDescription>{storeOAuthCallbackMessage(connectionStatus)}</AlertDescription>
+            <AlertDescription>{storeOAuthCallbackMessage(connectionStatus, callbackStoreName)}</AlertDescription>
           </Alert>
         )}
 
@@ -235,6 +254,8 @@ function LaunchChecklist({
         onboarding={onboarding}
         onActivated={onActivated}
         onOpenDashboard={() => onNavigate("/dashboard")}
+        onOpenPublish={() => onNavigate("/catalog/publish")}
+        onOpenSettings={() => onNavigate("/settings")}
       />
     </section>
   );
@@ -578,7 +599,9 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
         <ConnectedStoreSummary connection={selectedPlatformConnection} />
       ) : canConnectStore ? (
         <p className="mt-4 text-sm text-zinc-500">
-          Continue sends you to {platformName} to sign in and authorize the store.
+          {connectProofActive || principal?.hasPasskey
+            ? `Connecting sends you to ${platformName} to sign in and authorize your store.`
+            : `Verify with a 6-digit email code below, then you'll go to ${platformName} to sign in and authorize your store.`}
         </p>
       ) : null}
 
@@ -603,8 +626,11 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
 
       <Button
         type="button"
+        variant={activeOAuthIntent === "change_store" && !emailCodeSent ? "outline" : "default"}
         disabled={connectDisabled}
-        className="mt-5 h-11 w-full gap-2 bg-[#C060E0] hover:bg-[#a94bc9]"
+        className={activeOAuthIntent === "change_store" && !emailCodeSent
+          ? "mt-5 h-10 w-full gap-2 sm:w-auto"
+          : "mt-5 h-11 w-full gap-2 bg-[#C060E0] hover:bg-[#a94bc9]"}
         onClick={() => {
           if (emailCodeSent) {
             void startOAuth(activeOAuthIntent, activeOAuthTargetStoreConnectionId);
@@ -766,6 +792,7 @@ function connectButtonLabel(input: {
 }
 
 function activateButtonLabel(input: {
+  activateProofActive: boolean;
   hasPasskey: boolean;
   emailCodeSent: boolean;
   pendingAction: PendingActivationAction;
@@ -774,7 +801,7 @@ function activateButtonLabel(input: {
   if (input.pendingAction === "verify-email-code") return "Verifying code";
   if (input.pendingAction === "passkey-proof") return "Waiting for passkey";
   if (input.pendingAction === "activate-account") return "Activating";
-  if (!input.hasPasskey && !input.emailCodeSent) return "Send verification code";
+  if (!input.activateProofActive && !input.hasPasskey && !input.emailCodeSent) return "Send verification code";
   return "Activate .ops";
 }
 
@@ -849,7 +876,8 @@ function connectedStoreSummaryDetail(connection: DropshipStoreConnectionProfileR
   return `Change store opens ${storePlatformName(connection.platform)} sign-in so you can replace the connected account.`;
 }
 
-function activateButtonIcon(hasPasskey: boolean, emailCodeSent: boolean): ReactNode {
+function activateButtonIcon(activateProofActive: boolean, hasPasskey: boolean, emailCodeSent: boolean): ReactNode {
+  if (activateProofActive) return <Rocket className="h-4 w-4" />;
   if (hasPasskey) return <Fingerprint className="h-4 w-4" />;
   if (!emailCodeSent) return <Mail className="h-4 w-4" />;
   return <Rocket className="h-4 w-4" />;
@@ -865,10 +893,14 @@ function ActivationFooter({
   onboarding,
   onActivated,
   onOpenDashboard,
+  onOpenPublish,
+  onOpenSettings,
 }: {
   onboarding: DropshipOnboardingState;
   onActivated: (state: DropshipOnboardingState) => void;
   onOpenDashboard: () => void;
+  onOpenPublish: () => void;
+  onOpenSettings: () => void;
 }) {
   const {
     principal,
@@ -998,14 +1030,26 @@ function ActivationFooter({
       )}
 
       {activation.alreadyActive ? (
-        <Button
-          type="button"
-          className="mt-4 h-11 w-full gap-2 bg-[#C060E0] hover:bg-[#a94bc9] sm:w-auto"
-          onClick={onOpenDashboard}
-        >
-          Open dashboard
-          <ArrowRight className="h-4 w-4" />
-        </Button>
+        <div className="mt-4 flex flex-wrap gap-2">
+          <Button
+            type="button"
+            className="h-11 w-full gap-2 bg-[#C060E0] hover:bg-[#a94bc9] sm:w-auto"
+            onClick={onOpenPublish}
+            data-testid="onboarding-publish-listings"
+          >
+            Publish listings
+            <ArrowRight className="h-4 w-4" />
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            className="h-11 w-full gap-2 sm:w-auto"
+            onClick={onOpenDashboard}
+          >
+            Open dashboard
+            <ArrowRight className="h-4 w-4" />
+          </Button>
+        </div>
       ) : (
         <Button
           type="button"
@@ -1013,13 +1057,27 @@ function ActivationFooter({
           className="mt-4 h-11 w-full gap-2 bg-[#C060E0] hover:bg-[#a94bc9] sm:w-auto"
           onClick={activateAccount}
         >
-          {activateButtonIcon(principal?.hasPasskey ?? false, emailCodeSent)}
+          {activateButtonIcon(activateProofActive, principal?.hasPasskey ?? false, emailCodeSent)}
           {activateButtonLabel({
+            activateProofActive,
             hasPasskey: principal?.hasPasskey ?? false,
             emailCodeSent,
             pendingAction,
           })}
         </Button>
+      )}
+      {principal && !principal.hasPasskey && !activation.alreadyActive && (
+        <p className="mt-3 flex flex-wrap items-center gap-1.5 text-xs text-zinc-500" data-testid="onboarding-passkey-tip">
+          <Fingerprint className="h-3.5 w-3.5 text-zinc-400" />
+          <span>Want to skip 6-digit email codes?</span>
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="font-medium text-zinc-800 underline underline-offset-2 hover:text-zinc-950"
+          >
+            Add a passkey in Settings
+          </button>
+        </p>
       )}
     </div>
   );

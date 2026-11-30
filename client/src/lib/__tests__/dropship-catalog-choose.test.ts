@@ -246,7 +246,7 @@ describe("row model (from picked, V24)", () => {
   it("V1 a picked selected size is checked, picked by you, with its quantity", () => {
     expect(chooseRowView(row(101, "selected", true), none)).toEqual({
       checked: true, savedChecked: true, changed: null, changeable: true, how: "picked", quantity: 1_433, outOfStock: false,
-      listsWhenBackInStock: false, tierOff: false, pickTurnedOff: false,
+      listsWhenBackInStock: false, tierOff: false, pickTurnedOff: false, unitCostCents: null, retailPriceCents: null,
     });
   });
 

@@ -165,6 +165,9 @@ export const chooseCatalogRowSchema = z.object({
    * Optional: an older dyno does not send it (chooseRowOutOfStock falls back to what the row can tell).
    */
   outOfStock: z.boolean().optional(),
+  availableQuantity: countSchema.optional(),
+  unitCostCents: countSchema.nullable().optional(),
+  retailPriceCents: countSchema.nullable().optional(),
 });
 export type ChooseCatalogRow = z.infer<typeof chooseCatalogRowSchema>;
 
@@ -419,6 +422,10 @@ export interface ChooseRowView {
   tierOff: boolean;
   /** Turned off for the vendor while their pick is saved: the box can only remove the pick (verify V6). */
   pickTurnedOff: boolean;
+  /** Vendor unit cost in cents when supplied by the catalog read. */
+  unitCostCents: number | null;
+  /** Card Shellz retail price in cents when supplied by the catalog read. */
+  retailPriceCents: number | null;
 }
 
 /**
@@ -464,6 +471,10 @@ export function chooseRowView(row: ChooseCatalogRow, changes: Pick<ChooseChanges
   // Only a size that would list but for stock: a turned-off pick or an off tier would not list when stock is back.
   const sellableOnceChecked = reason === "selected" || reason === "missing_vendor_include_rule" || reason === "excluded_by_vendor_rule";
   const tierEligible = row.listingTier === undefined || row.listingTier.eligible;
+  const availableWhenUnselected =
+    row.availableQuantity !== undefined && sellableOnceChecked && !tierOff && !outOfStock
+      ? row.availableQuantity
+      : null;
   return {
     checked,
     savedChecked: saved.savedChecked,
@@ -471,11 +482,13 @@ export function chooseRowView(row: ChooseCatalogRow, changes: Pick<ChooseChanges
     changeable: saved.changeable,
     how: changed === "add" ? "willAdd" : changed === "remove" ? "willRemove" : savedHow(reason),
     // A size whose tier is off cannot list, so it shows no number (review: owner report).
-    quantity: reason === "selected" && !tierOff ? marketplaceQuantity : null,
+    quantity: reason === "selected" && !tierOff ? marketplaceQuantity : availableWhenUnselected,
     outOfStock,
     listsWhenBackInStock: checked && outOfStock && sellableOnceChecked && tierEligible,
     tierOff,
     pickTurnedOff,
+    unitCostCents: row.unitCostCents ?? null,
+    retailPriceCents: row.retailPriceCents ?? null,
   };
 }
 

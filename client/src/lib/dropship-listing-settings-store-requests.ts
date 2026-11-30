@@ -45,7 +45,7 @@ import {
 // ---------------------------------------------------------------------------
 
 /** Where a vendor makes or edits eBay business policies (as `client/src/pages/EbaySettings.tsx`); one constant in shared/. */
-export { EBAY_SELLER_HUB_POLICIES_URL } from "@shared/ebay-business-policies";
+export { EBAY_BUSINESS_POLICIES_OPT_IN_URL, EBAY_SELLER_HUB_POLICIES_URL } from "@shared/ebay-business-policies";
 
 const POLICY_KIND_WORDS: Readonly<Record<ListingSettingsPolicyKind, string>> = {
   shipping: "shipping",
@@ -56,6 +56,8 @@ const POLICY_KIND_WORDS: Readonly<Record<ListingSettingsPolicyKind, string>> = {
 export const STORE_DEFAULT_EDITOR_WORDS = Object.freeze({
   sellerHubPrompt: "Don't see the one you want? Make it in eBay Seller Hub, then check again.",
   openSellerHub: "Open eBay Seller Hub ↗",
+  businessPoliciesOptInNote: "New to eBay Business Policies? Turn them on first so eBay lets you create shipping, return, and payment policies.",
+  optInBusinessPolicies: "Turn on eBay Business Policies ↗",
   checkEbayAgain: "Check eBay again",
   checkingEbay: CHECKING_EBAY,
   suggested: "Suggested · not saved",

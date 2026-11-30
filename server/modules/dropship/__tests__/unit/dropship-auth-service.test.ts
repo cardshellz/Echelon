@@ -3,6 +3,7 @@ import { DropshipAuthService, type DropshipAuthChallengeCreateResult, type Drops
 import type { DropshipEntitlementSnapshot, DropshipLogEvent } from "../../application/dropship-ports";
 import type { DropshipSensitiveAction } from "../../domain/auth";
 import { DropshipError } from "../../domain/errors";
+import { buildBootstrapEmailSensitiveProofs } from "../../interfaces/http/dropship-auth.routes";
 
 const now = new Date("2026-04-30T12:00:00.000Z");
 
@@ -537,3 +538,27 @@ class FakeAuthIdentityRepository implements DropshipAuthIdentityRepository {
     return { consumed: true };
   }
 }
+
+describe("buildBootstrapEmailSensitiveProofs", () => {
+  it("grants 10-minute email_mfa onboarding proofs after email bootstrap when no passkey is enrolled", () => {
+    const proofs = buildBootstrapEmailSensitiveProofs({ hasPasskey: false }, now);
+    expect(proofs).toEqual({
+      register_passkey: {
+        method: "email_mfa",
+        verifiedAt: "2026-04-30T12:00:00.000Z",
+        expiresAt: "2026-04-30T12:10:00.000Z",
+      },
+      connect_store: {
+        method: "email_mfa",
+        verifiedAt: "2026-04-30T12:00:00.000Z",
+        expiresAt: "2026-04-30T12:10:00.000Z",
+      },
+      add_funding_method: {
+        method: "email_mfa",
+        verifiedAt: "2026-04-30T12:00:00.000Z",
+        expiresAt: "2026-04-30T12:10:00.000Z",
+      },
+    });
+    expect(buildBootstrapEmailSensitiveProofs({ hasPasskey: true }, now)).toEqual({});
+  });
+});

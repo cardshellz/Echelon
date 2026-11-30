@@ -22,7 +22,7 @@ import type { ChooseBarOutcome } from "@/lib/dropship-catalog-choose-requests";
 import { CHOOSE_WORDS, describeCatalogListingTier, formatChooseCount } from "@/lib/dropship-catalog-choose-words";
 import type { NewItemsNoticeLine, NewItemsNoticeModel } from "@/lib/dropship-catalog-new-items";
 import { NEW_ITEMS_WORDS } from "@/lib/dropship-catalog-new-items-words";
-import { formatStatus } from "@/lib/dropship-ops-surface";
+import { formatCents, formatStatus } from "@/lib/dropship-ops-surface";
 import { cn } from "@/lib/utils";
 import { reloadPageWithoutLeavePrompt } from "./UnsavedChangesGuard";
 
@@ -101,6 +101,8 @@ export function ChooseTable({ rows, changes, locked, dimmed, onToggle, onToggleS
             </TableHead>
             <TableHead>{CHOOSE_WORDS.columns.item}</TableHead>
             <TableHead className="hidden sm:table-cell">{CHOOSE_WORDS.columns.category}</TableHead>
+            <TableHead className="hidden md:table-cell text-right">{CHOOSE_WORDS.columns.cost}</TableHead>
+            <TableHead className="hidden md:table-cell text-right">{CHOOSE_WORDS.columns.retail}</TableHead>
             <TableHead className="hidden sm:table-cell">{CHOOSE_WORDS.columns.available}</TableHead>
           </TableRow>
         </TableHeader>
@@ -171,10 +173,23 @@ function ChooseTableRow({ row, view, locked, onToggle }: {
             {howShown && <span aria-hidden="true"> · </span>}
             <span>{CHOOSE_WORDS.columns.available} <ChooseQuantity view={view} /></span>
           </span>
+          {(view.unitCostCents !== null || view.retailPriceCents !== null) && (
+            <span className="block md:hidden">
+              {view.unitCostCents !== null && <span>{CHOOSE_WORDS.columns.cost} {formatCents(view.unitCostCents)}</span>}
+              {view.unitCostCents !== null && view.retailPriceCents !== null && <span aria-hidden="true"> · </span>}
+              {view.retailPriceCents !== null && <span>{CHOOSE_WORDS.columns.retail} {formatCents(view.retailPriceCents)}</span>}
+            </span>
+          )}
           {hint && <span id={hintId} className="block text-zinc-500">{hint}</span>}
         </div>
       </TableCell>
       <TableCell className="hidden sm:table-cell">{row.category ? formatStatus(row.category) : CHOOSE_WORDS.uncategorized}</TableCell>
+      <TableCell className={cn("hidden md:table-cell text-right", view.unitCostCents !== null ? "tabular-nums text-zinc-900" : "text-zinc-400")}>
+        {view.unitCostCents !== null ? formatCents(view.unitCostCents) : <span aria-hidden="true">—</span>}
+      </TableCell>
+      <TableCell className={cn("hidden md:table-cell text-right", view.retailPriceCents !== null ? "tabular-nums text-zinc-700" : "text-zinc-400")}>
+        {view.retailPriceCents !== null ? formatCents(view.retailPriceCents) : <span aria-hidden="true">—</span>}
+      </TableCell>
       <TableCell className={cn("hidden sm:table-cell", !view.outOfStock && "font-mono")}>
         <ChooseQuantity view={view} />
       </TableCell>
@@ -205,11 +220,12 @@ export type { ChooseBarOutcome };
  * the step's "N selected · [Next]" row. One polite status region carries the
  * counts and the saved line; refusals are alerts.
  */
-export function ChooseChangesBar({ add, remove, hasChanges, saving, saveOff, saveOffReason, outcome, progress = null, onSave, onUndo, statusRef }: {
+export function ChooseChangesBar({ add, remove, hasChanges, saving, savingContinue = false, saveOff, saveOffReason, outcome, progress = null, onSave, onSaveAndContinue, onUndo, statusRef }: {
   add: number;
   remove: number;
   hasChanges: boolean;
   saving: boolean;
+  savingContinue?: boolean;
   /** Save can't be pressed (the count is not read yet, or the change grows past the cap). */
   saveOff: boolean;
   /** Why, in words, when the vendor can do something about it. */
@@ -218,6 +234,7 @@ export function ChooseChangesBar({ add, remove, hasChanges, saving, saveOff, sav
   /** While a save is sent again: paused or still saving (PLAN-B v4.1 §12.4), in words. */
   progress?: string | null;
   onSave: () => void;
+  onSaveAndContinue?: (() => void) | null;
   onUndo: () => void;
   /** The status line, which takes focus after a save removes the focused Save button (review DUX8). */
   statusRef?: Ref<HTMLParagraphElement>;
@@ -238,9 +255,17 @@ export function ChooseChangesBar({ add, remove, hasChanges, saving, saveOff, sav
         </p>
         {hasChanges && (
           <>
-            <Button type="button" size="sm" className="min-h-11 bg-[#C060E0] hover:bg-[#a94bc9] sm:min-h-9"
+            {onSaveAndContinue && (
+              <Button type="button" size="sm" className="min-h-11 bg-[#C060E0] hover:bg-[#a94bc9] sm:min-h-9"
+                data-testid="catalog-choose-save-continue"
+                disabled={saving || saveOff} aria-describedby={saveOffReason ? reasonId : undefined} onClick={onSaveAndContinue}>
+                {saving && savingContinue ? CHOOSE_WORDS.saving : CHOOSE_WORDS.saveAndContinue}
+              </Button>
+            )}
+            <Button type="button" size="sm" variant={onSaveAndContinue ? "outline" : "default"}
+              className={cn("min-h-11 sm:min-h-9", !onSaveAndContinue && "bg-[#C060E0] hover:bg-[#a94bc9]")}
               disabled={saving || saveOff} aria-describedby={saveOffReason ? reasonId : undefined} onClick={onSave}>
-              {saving ? CHOOSE_WORDS.saving : CHOOSE_WORDS.save}
+              {saving && !savingContinue ? CHOOSE_WORDS.saving : CHOOSE_WORDS.save}
             </Button>
             <Button type="button" variant="outline" size="sm" className="min-h-11 sm:min-h-9" disabled={saving} onClick={onUndo}>
               {CHOOSE_WORDS.undo}

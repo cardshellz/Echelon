@@ -33,6 +33,7 @@ import { resolveDropshipOmsChannelIdWithClient } from "../../infrastructure/drop
 import { PgDropshipSelectionAtpRepository } from "../../infrastructure/dropship-selection-atp.repository";
 import { PgDropshipSelectionChangeRepository } from "../../infrastructure/dropship-selection-change.repository";
 import { platformDropshipLogger } from "../../infrastructure/dropship-listing-push-run.factory";
+import { PgShellzClubProductCostAdapter } from "../../infrastructure/shellz-club-product-cost.adapter";
 import { DropshipError } from "../../domain/errors";
 import { publicationSelectionBusyIssue } from "../../../inventory-planning/publication-selection-work.api";
 import { requireDropshipAuth } from "./dropship-auth.routes";
@@ -415,10 +416,12 @@ function parseOptionalIdQuery(value: unknown, parameter: string): number | undef
 }
 
 function createDropshipSelectionAtpServiceFromEnv(): DropshipSelectionAtpService {
+  const logger = platformDropshipLogger("dropship.vendor_selection");
+  const productCosts = new PgShellzClubProductCostAdapter(pool, undefined, true, systemDropshipSelectionAtpClock);
   return new DropshipSelectionAtpService({
     clock: systemDropshipSelectionAtpClock,
     // The platform JSON logger (CLAUDE.md §10), not console: the selection save's replaced/replayed events.
-    logger: platformDropshipLogger("dropship.vendor_selection"),
+    logger,
     repository: new PgDropshipSelectionAtpRepository(),
     // Dropship quantity is the Dropship OMS channel's Channel Allocation result
     // (handoff Option B), computed over the authority-aware ATP reader.
@@ -430,6 +433,59 @@ function createDropshipSelectionAtpServiceFromEnv(): DropshipSelectionAtpService
     listingTiers: createDropshipListingTierServiceFromEnv(),
     // `selection=new` reads the new-items notice's own rule (PLAN-B v4.1 §11.4).
     newItems: createDropshipCatalogArrivalsServiceFromEnv(),
+    pricing: {
+      async loadPagePricing({ vendorId, productVariantIds }) {
+        const result = new Map<number, { unitCostCents: number | null; retailPriceCents: number | null }>();
+        if (productVariantIds.length === 0) return result;
+        try {
+          const [costs, retailRows] = await Promise.all([
+            productCosts.loadProductCosts({ vendorId, productVariantIds }).catch(() => new Map()),
+            pool.query<{ id: number; retail_cents: number | null }>(
+              `SELECT pv.id,
+                 CASE
+                   WHEN COALESCE((ROUND(rc.price::numeric * 100))::bigint, pv.price_cents::bigint) BETWEEN 0 AND 2147483647
+                     THEN COALESCE((ROUND(rc.price::numeric * 100))::int, pv.price_cents)
+                   ELSE NULL
+                 END AS retail_cents
+               FROM catalog.product_variants pv
+               LEFT JOIN LATERAL (
+                 SELECT sv.price FROM public.shopify_variants sv
+                 WHERE (pv.shopify_variant_id IS NOT NULL AND sv.id::text = pv.shopify_variant_id::text)
+                    OR (NULLIF(BTRIM(pv.sku), '') IS NOT NULL AND UPPER(sv.sku) = UPPER(pv.sku))
+                 ORDER BY CASE WHEN sv.id::text = pv.shopify_variant_id::text THEN 0 ELSE 1 END
+                 LIMIT 1
+               ) rc ON true
+               WHERE pv.id = ANY($1::int[])`,
+              [productVariantIds],
+            ).then((res) => res.rows).catch(() => []),
+          ]);
+          const retailById = new Map<number, number | null>();
+          for (const row of retailRows) {
+            retailById.set(
+              row.id,
+              typeof row.retail_cents === "number" && Number.isSafeInteger(row.retail_cents) && row.retail_cents >= 0
+                ? row.retail_cents
+                : null,
+            );
+          }
+          for (const variantId of productVariantIds) {
+            const cost = costs.get(variantId);
+            const fallbackRetail = retailById.get(variantId) ?? null;
+            result.set(variantId, {
+              unitCostCents: cost?.status === "available" ? (cost.unitCostCents ?? null) : null,
+              retailPriceCents: cost?.retailPriceCents ?? fallbackRetail,
+            });
+          }
+        } catch (err) {
+          logger.warn({
+            code: "DROPSHIP_CATALOG_PAGE_PRICING_UNAVAILABLE",
+            message: "Catalog page cost/retail preview could not be loaded; rendering rows without pricing columns.",
+            context: { vendorId, error: err instanceof Error ? err.message : String(err) },
+          });
+        }
+        return result;
+      },
+    },
   });
 }
 
