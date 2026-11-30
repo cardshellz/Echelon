@@ -35,6 +35,7 @@ test.beforeAll(async () => {
     import React, {useState,useRef} from 'react';
     import {createRoot} from 'react-dom/client';
     ${readFileSync(resolve("client/src/lib/picking-progress.ts"), "utf8")}
+    ${readFileSync(resolve("client/src/lib/pick-scan-queue.ts"), "utf8")}
     const diagnostics = {sounds:[],toasts:[],requests:[],settled:false};
     function Harness({items,responseKind,pickingMode}) {
       const [localSingleQueue,setLocalSingleQueue]=useState([{id:'order',status:'in_progress',items}]);
@@ -46,7 +47,9 @@ test.beforeAll(async () => {
       const [currentItemIndex,setCurrentItemIndex]=useState(0);
       const [,setLastScannedItemId]=useState(null);
       const activeWork=(pickingMode==='batch'?queue:singleQueue)[0];
-      const binCountPendingRef=useRef(false),orderCompletedPendingRef=useRef(false),scanPickInFlightRef=useRef(new Set());
+      const binCountPendingRef=useRef(false),orderCompletedPendingRef=useRef(false),scanPickInFlightRef=useRef(new Set()),pickScanQueueRef=useRef(null),resendPickRef=useRef(()=>{});
+      if(!pickScanQueueRef.current) pickScanQueueRef.current=createPickScanQueue(scanPickInFlightRef.current);
+      const pickScanQueue=pickScanQueueRef.current;
       const setBinCountOpen=()=>{},setBinCountContext=()=>{},setMultiQtyOpen=()=>{};
       const playSound=value=>diagnostics.sounds.push(value),triggerHaptic=()=>{},rejectScan=()=>{};
       const toast=value=>diagnostics.toasts.push(value);
@@ -55,19 +58,28 @@ test.beforeAll(async () => {
       const updateItemMutation={mutate(request){
         diagnostics.requests.push(request);
         setTimeout(()=>{
-          if(responseKind==='http_error') handleError(new Error('No pickable location has stock'),request);
-          else if(responseKind==='success' || responseKind==='untracked_success') handleSuccess({
-            item:{...confirmed.find(item=>item.id===request.itemId),pickedQuantity:request.pickedQuantity,status:request.status},
-            inventory:{deducted:responseKind==='success',resolution:{autoResolved:false,reviewRequired:false},replen:{triggered:false}}
-          });
-          else handleSuccess({item:confirmed.find(item=>item.id===request.itemId),inventory:{deducted:false,
-            resolution:{autoResolved:false,reviewRequired:true,message:'No pickable location has stock'},replen:{triggered:false}}});
+          let data=undefined,error=null;
+          if(responseKind==='http_error') { error=new Error('No pickable location has stock'); handleError(error,request); }
+          else if(responseKind==='success' || responseKind==='untracked_success') {
+            data={
+              item:{...confirmed.find(item=>item.id===request.itemId),pickedQuantity:request.pickedQuantity,status:request.status},
+              inventory:{deducted:responseKind==='success',resolution:{autoResolved:false,reviewRequired:false},replen:{triggered:false}}
+            };
+            handleSuccess(data);
+          } else {
+            data={item:confirmed.find(item=>item.id===request.itemId),inventory:{deducted:false,
+              resolution:{autoResolved:false,reviewRequired:true,message:'No pickable location has stock'},replen:{triggered:false}}};
+            handleSuccess(data);
+          }
+          handleSettled(data,error,request);
           diagnostics.settled=true;
         },30);
       }};
+      resendPickRef.current=variables=>updateItemMutation.mutate(variables);
       ${functions}
       const handleSuccess=${callback("onSuccess")};
       const handleError=${callback("onError")};
+      const handleSettled=${callback("onSettled")};
       window.readState=()=>({view,orders:pickingMode==='batch'?queue:localSingleQueue,...diagnostics});
       return <main>
         <button onClick={()=>handleListItemManualPickOne(0)}>manual</button>
