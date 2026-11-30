@@ -549,7 +549,9 @@ function PickingWorkspace() {
           replenMethod: String(cb.replenMethod || "case_break"),
           availableSources: Array.isArray(cb.availableSources) ? cb.availableSources : undefined,
         });
-        playSound("error");
+        // "Did you break a case?" is a question, not a failure: use the soft scan
+        // beep to draw the picker's eye, not the error buzz.
+        playSound("scan");
         return;
       }
 
