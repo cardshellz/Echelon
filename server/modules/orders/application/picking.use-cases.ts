@@ -113,6 +113,9 @@ type InventoryCore = {
     qtyDelta: number;
     reason: string;
     userId?: string;
+    // Required at runtime by the quantity ledger for standalone adjustments
+    // (see pickerAdjustmentKey); optional here only to match the real type.
+    commandKey?: string;
   }) => Promise<unknown>;
   logTransaction: (txn: any) => Promise<unknown>;
   pickItem: (params: {
@@ -592,6 +595,30 @@ function canonicalPickerCommandKey(
     .update(canonicalJson({ operation, evidence }), "utf8")
     .digest("hex");
   return `inventory-picker-runtime:${operation}:${digest}`;
+}
+
+const INVENTORY_COMMAND_KEY_MAX = 200;
+
+/**
+ * Inventory command key for a stock adjustment made while handling a picker
+ * request. The quantity ledger refuses any standalone adjustment without one
+ * (QUANTITY_COMMAND_KEY_REQUIRED), and it must be stable so a retried request
+ * replays the adjustment instead of applying it twice. Uses the picker
+ * command's own key when the request has one, suffixed per operation so it
+ * never collides with the pick's key; otherwise derives one from the
+ * operation's evidence.
+ */
+export function pickerAdjustmentKey(
+  operation: string,
+  commandKey: string | undefined,
+  evidence: Readonly<Record<string, unknown>>,
+): string {
+  const ownKey = commandKey?.trim();
+  if (ownKey) {
+    const key = `${ownKey}:${operation}`;
+    if (key.length <= INVENTORY_COMMAND_KEY_MAX) return key;
+  }
+  return canonicalPickerCommandKey(operation, { commandKey: ownKey || null, ...evidence });
 }
 
 /**
@@ -1651,6 +1678,7 @@ export class PickingUseCases {
       replenSourceLocationId: input.replenSourceLocationId,
       confirmFoundOnShelf: input.confirmFoundOnShelf,
       confirmCaseBreak: input.confirmCaseBreak,
+      commandKey: input.commandKey,
     });
 
     if (shipmentPlan.kind === "restore_picked_balance" && deductResult.success && deductResult.noVariant) {
@@ -2204,6 +2232,14 @@ export class PickingUseCases {
             qtyDelta: adjustment,
             reason: message,
             userId: input.userId,
+            commandKey: pickerAdjustmentKey("case-break-skipped-adjustment", input.commandKey, {
+              orderItemId: input.itemId,
+              productVariantId: target.productVariantId,
+              warehouseLocationId: target.locationId,
+              qtyDelta: adjustment,
+              systemQtyBefore: currentBinQty,
+              pickedQuantity: input.effectivePickedQuantity,
+            }),
           });
           foundOnShelfResolved = {
             code: resolutionCode,
@@ -2286,6 +2322,14 @@ export class PickingUseCases {
             qtyDelta: adjustment,
             reason: message,
             userId: input.userId,
+            commandKey: pickerAdjustmentKey("found-on-shelf-adjustment", input.commandKey, {
+              orderItemId: input.itemId,
+              productVariantId: target.productVariantId,
+              warehouseLocationId: target.locationId,
+              qtyDelta: adjustment,
+              systemQtyBefore: currentBinQty,
+              pickedQuantity: input.effectivePickedQuantity,
+            }),
           });
           foundOnShelfResolved = {
             code: resolutionCode,
@@ -3643,6 +3687,7 @@ export class PickingUseCases {
       replenSourceLocationId?: number;
       confirmFoundOnShelf?: boolean;
       confirmCaseBreak?: boolean;
+      commandKey?: string;
     },
   ): Promise<DeductInventoryResult> {
     const pickedQty = opts.quantity ?? (item.pickedQuantity || item.quantity);
@@ -3770,6 +3815,14 @@ export class PickingUseCases {
               qtyDelta: adjustment,
               reason: message,
               userId: opts.userId,
+              commandKey: pickerAdjustmentKey("case-break-skipped-adjustment", opts.commandKey, {
+                orderItemId: item.id,
+                productVariantId: productVariant.id,
+                warehouseLocationId: pickLocationId,
+                qtyDelta: adjustment,
+                systemQtyBefore: systemQtyAvailableForPick,
+                pickedQuantity: item.pickedQuantity,
+              }),
             });
             autoResolvedInventory = {
               code: resolutionCode,
@@ -3836,6 +3889,14 @@ export class PickingUseCases {
             qtyDelta: adjustment,
             reason: message,
             userId: opts.userId,
+            commandKey: pickerAdjustmentKey("found-on-shelf-adjustment", opts.commandKey, {
+              orderItemId: item.id,
+              productVariantId: productVariant.id,
+              warehouseLocationId: pickLocationId,
+              qtyDelta: adjustment,
+              systemQtyBefore: systemQtyAvailableForPick,
+              pickedQuantity: item.pickedQuantity,
+            }),
           });
 
           autoResolvedInventory = {
@@ -4853,6 +4914,14 @@ export class PickingUseCases {
         qtyDelta: adjustment,
         reason,
         userId: userId || undefined,
+        commandKey: pickerAdjustmentKey("bin-count-adjustment", undefined, {
+          productVariantId: variant.id,
+          warehouseLocationId: locationId,
+          binCount,
+          systemQtyBefore: postSystemQty,
+          levelUpdatedAt: postLevel.updatedAt ? new Date(postLevel.updatedAt).toISOString() : null,
+          userId: userId ?? null,
+        }),
       });
 
       // If positive adjustment (more stock than expected), an unrecorded case
@@ -5099,6 +5168,13 @@ export class PickingUseCases {
                   qtyDelta: -safeUnreservedPhantom,
                   reason: reasonMsg,
                   userId,
+                  commandKey: pickerAdjustmentKey("short-pick-phantom-adjustment", commandKey, {
+                    orderItemId: item.id,
+                    productVariantId: variant.id,
+                    warehouseLocationId: pickLocation.id,
+                    qtyDelta: -safeUnreservedPhantom,
+                    systemQtyBefore,
+                  }),
                 });
               }
             }
