@@ -97,6 +97,12 @@ export interface DropshipVendorCatalogPreviewRow extends Omit<DropshipVendorCata
    * not selected, so it cannot say this): nothing would list it now.
    */
   outOfStock: boolean;
+  /** Sellable quantity in stock before selection filtering, so unselected rows can display stock too. */
+  availableQuantity?: number;
+  /** Vendor unit cost in cents when resolved for the returned page. */
+  unitCostCents?: number | null;
+  /** Card Shellz retail price in cents when resolved for the returned page. */
+  retailPriceCents?: number | null;
 }
 
 export interface DropshipVendorCatalogCategoryFacet {
@@ -173,6 +179,13 @@ export interface DropshipCatalogNewItemsReader {
   listNewVariantIds(input: { vendorId: number; categoryId: number | null; now: Date }): Promise<number[]>;
 }
 
+export interface DropshipCatalogPagePricingReader {
+  loadPagePricing(input: {
+    vendorId: number;
+    productVariantIds: readonly number[];
+  }): Promise<ReadonlyMap<number, { unitCostCents: number | null; retailPriceCents: number | null }>>;
+}
+
 export interface DropshipSelectionAtpServiceDependencies {
   clock: DropshipClock;
   logger: DropshipLogger;
@@ -182,6 +195,8 @@ export interface DropshipSelectionAtpServiceDependencies {
   listingTiers: { resolveForVendor(vendorId: number): Promise<{ eligibility: DropshipListingTierEligibility }> };
   /** Read only for `selection=new`. */
   newItems: DropshipCatalogNewItemsReader;
+  /** Optional page-scoped cost & retail lookup for Choose Step 1 display. */
+  pricing?: DropshipCatalogPagePricingReader;
 }
 
 export class DropshipSelectionAtpService {
@@ -246,16 +261,22 @@ export class DropshipSelectionAtpService {
     // are decided first, and stock is read for the returned page alone. Reading
     // it for every candidate ran one Channel Allocation preview per product on
     // each request, past Heroku's 30-second router limit on a full catalog.
-    const [atp, listingTiers] = await Promise.all([
+    const pageVariantIds = pageRows.map(({ candidate }) => candidate.productVariantId);
+    const [atp, listingTiers, pagePricing] = await Promise.all([
       this.deps.atp.getVariantAtp(pageRows.map(({ candidate }) => ({
         productId: candidate.productId,
         productVariantId: candidate.productVariantId,
       }))),
       this.deps.listingTiers.resolveForVendor(parsed.vendorId),
+      this.deps.pricing && pageVariantIds.length > 0
+        ? this.deps.pricing.loadPagePricing({ vendorId: parsed.vendorId, productVariantIds: pageVariantIds })
+        : Promise.resolve(null),
     ]);
     const rows = pageRows.map(({ candidate: { picked, ...candidate }, adminExposureDecision, override }) => {
       const rawAtpUnits = atp.quantities.get(candidate.productVariantId) ?? 0;
       const applyMarketplaceQuantityCap = atp.authority === "legacy";
+      const availableQuantity = computeDropshipMarketplaceQuantity(rawAtpUnits, applyMarketplaceQuantityCap ? override : null);
+      const pricingRow = pagePricing?.get(candidate.productVariantId);
       return {
         ...candidate,
         adminExposureDecision,
@@ -269,7 +290,14 @@ export class DropshipSelectionAtpService {
         }),
         listingTier: listingTiers.eligibility[listingTierForVariantUomType(candidate.variantUomType)],
         // The evaluator's own quantity rule, before selection zeroes it: the legacy cap applies only under legacy authority.
-        outOfStock: computeDropshipMarketplaceQuantity(rawAtpUnits, applyMarketplaceQuantityCap ? override : null) === 0,
+        outOfStock: availableQuantity === 0,
+        availableQuantity,
+        ...(pagePricing !== null
+          ? {
+              unitCostCents: pricingRow?.unitCostCents ?? null,
+              retailPriceCents: pricingRow?.retailPriceCents ?? null,
+            }
+          : {}),
       };
     });
 

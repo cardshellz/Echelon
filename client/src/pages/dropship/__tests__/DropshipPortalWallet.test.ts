@@ -356,6 +356,7 @@ describe("USDC deposits on the wallet page (funding design phase 6)", () => {
   it("shows the vendor's own address or offers to get one, with the model's words, and asks for it without a step-up", () => {
     const panel = between("function UsdcFundingPanel", "function DepositStep");
     expect(panel).toContain("deposit.address.checksumAddress");
+    expect(panel).toContain("data-testid=\"wallet-usdc-copy-address\"");
     expect(panel).toContain("data-testid=\"wallet-usdc-request-address\"");
     expect(panel).toContain("Get my deposit address");
     expect(panel).toContain("describeUsdcDeposit(deposit)");
@@ -364,10 +365,10 @@ describe("USDC deposits on the wallet page (funding design phase 6)", () => {
     // The shared-address panel stays for a deployment without a key.
     expect(panel).toContain("wallet.usdcBaseDepositAddress");
     const request = between("async function requestUsdcAddress", "function checkAgain");
-    expect(request).toContain("run(\"money\", \"usdc\"");
+    expect(request).toContain("run(scope, \"usdc\"");
     expect(request).not.toContain("withVerification");
     expect(request).toContain("\"/api/dropship/wallet/usdc/deposit-address\"");
-    expect(source.match(/usdcOfferedFor\(wallet\)/g)).toHaveLength(3);
+    expect(source.match(/usdcOfferedFor\(wallet\)/g)).toHaveLength(4);
     expect(source).toContain("describeUsdcSourceNote(wallet.usdcDeposit)");
     expect(source).not.toContain("wallet.usdcBaseDepositAddress !== null");
   });

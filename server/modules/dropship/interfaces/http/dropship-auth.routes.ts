@@ -39,6 +39,7 @@ import type { DropshipClock, DropshipLogger } from "../../application/dropship-p
 import { createDropshipPlatformLogger } from "../../application/dropship-platform-logger";
 import { DropshipError } from "../../domain/errors";
 import {
+  DROPSHIP_SENSITIVE_ACTION_PROOF_TTL_MINUTES,
   evaluateSensitiveActionProof,
   type DropshipSensitiveAction,
   type DropshipSessionPrincipal,
@@ -121,11 +122,12 @@ export function registerDropshipAuthRoutes(
       const input = parseBody(completeDropshipAccountBootstrapInputSchema, req.body);
       const principal = await service.completeAccountBootstrap(input);
       const vendor = await provisionDropshipVendorProfile(vendorProvisioningService, principal);
+      const sensitiveProofs = buildBootstrapEmailSensitiveProofs(principal);
       await regenerateSessionIfSupported(req);
       req.session.dropship = principal;
-      req.session.dropshipSensitiveProofs = {};
+      req.session.dropshipSensitiveProofs = sensitiveProofs;
       await saveSession(req);
-      return res.status(201).json({ principal, vendor });
+      return res.status(201).json({ principal, vendor, sensitiveProofs });
     } catch (error) {
       return sendDropshipAuthError(res, error);
     }
@@ -409,6 +411,27 @@ export function registerDropshipAuthRoutes(
       }
     },
   );
+}
+
+export function buildBootstrapEmailSensitiveProofs(
+  principal: Pick<DropshipSessionPrincipal, "hasPasskey">,
+  now: Date = new Date(),
+): Partial<Record<DropshipSensitiveAction, DropshipSensitiveProof>> {
+  if (principal.hasPasskey) {
+    return {};
+  }
+  const verifiedAt = now.toISOString();
+  const expiresAt = new Date(now.getTime() + DROPSHIP_SENSITIVE_ACTION_PROOF_TTL_MINUTES * 60 * 1000).toISOString();
+  const proof: DropshipSensitiveProof = {
+    method: "email_mfa",
+    verifiedAt,
+    expiresAt,
+  };
+  return {
+    register_passkey: proof,
+    connect_store: proof,
+    add_funding_method: proof,
+  };
 }
 
 async function provisionDropshipVendorProfile(

@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type Dispatch, type Ref } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useLocation } from "wouter";
 import { AlertCircle, Boxes, Search } from "lucide-react";
 import type { SelectionChangePreviewAnswer } from "@shared/dropship/vendor-selection-changes";
 import type { DropshipCatalogCategoriesAnswer, DropshipCatalogIdsAnswer } from "@shared/dropship/vendor-catalog-reads";
@@ -173,6 +174,7 @@ function focusIsLost(): boolean {
 
 export function ChooseStep({ selection, changes, onChanges, next, summary, onSaved, onSavingChange }: ChooseStepProps) {
   const queryClient = useQueryClient();
+  const [, setLocation] = useLocation();
   const [searchText, setSearchText] = useState("");
   const search = useDebounce(searchText.trim().slice(0, CHOOSE_SEARCH_MAX_LENGTH), CHOOSE_SEARCH_PAUSE_MS);
   const [show, setShow] = useState<ChooseShow>("all");
@@ -210,6 +212,7 @@ export function ChooseStep({ selection, changes, onChanges, next, summary, onSav
   const [behind, setBehind] = useState<{ filtersKey: string; dataUpdatedAt: number } | null>(null);
   const rowsBehind = behind !== null && behind.filtersKey === filtersKey && behind.dataUpdatedAt === catalog.dataUpdatedAt;
   const [saving, setSaving] = useState(false);
+  const [savingContinue, setSavingContinue] = useState(false);
   // Blocks a second press while a save runs; the state above only redraws.
   const savingRef = useRef(false);
   // An id read of "Check all", a category's box or "Select everything" is running: every box and bulk button waits.
@@ -562,29 +565,39 @@ export function ChooseStep({ selection, changes, onChanges, next, summary, onSav
     void queryClient.invalidateQueries({ queryKey: chooseCatalogQueryOptions(shownFilters).queryKey, exact: true, refetchType: "none" });
   }
 
-  async function save() {
+  async function save(advanceAfterSave = false) {
     if (savingRef.current || idsBusyRef.current || !hasChanges || room === null || room.overCapAdd) return;
+    setSavingContinue(advanceAfterSave);
     setSavingState(true);
     setOutcome(null);
     setUndoneCheck(null);
     setProgress(null);
     setCategoryNote(null);
     setMatchError(null);
+    const confirmFn: ChooseSaveDeps["confirm"] = (preview, context) => {
+      if (
+        advanceAfterSave
+        && !context.effectsChanged
+        && preview.ends.listingIds.length === 0
+        && preview.ends.hiddenRemovedIds.length === 0
+        && preview.effects.length === 0
+      ) {
+        return Promise.resolve(true);
+      }
+      return ask(preview, context);
+    };
+    let savedToAdvance = false;
     try {
-      const result = await runChooseSave(chooseSaveDeps(ask, setProgress), { changes: changesRef.current, pending: pendingRef.current });
+      const result = await runChooseSave(chooseSaveDeps(confirmFn, setProgress), { changes: changesRef.current, pending: pendingRef.current });
       pendingRef.current = choosePendingAfter(result, pendingRef.current);
       if (result.kind === "saved" || result.kind === "stale") {
         // The saved selection moved either way: the rows, the count, the categories and the new-items notice (a picked
         // item is no longer new) are read again (§12.4 step 4, §11.4).
         await Promise.allSettled([readRowsAfterMove(), onSaved(), categories.refetch(), newItems.refetch()]);
-        // The changes clear once the rows were read again, so an added row doesn't flash unchecked, and count from the
-        // save's own revision: the count is read again without waiting (P's afterSelectionSaved), so a change made
-        // before it lands is on the revision the server just named, never a false `stale` (review round 1 CLI-4). A
-        // newer head is adopted when the count brings one (the effect above, forward only). A stale press keeps the
-        // changes, counted from the head the server named (§12.4: reload, keep, new key).
         if (result.kind === "saved") {
           onChanges({ type: "saved" });
           onChanges({ type: "rebase", revisionId: result.answer.revisionId });
+          savedToAdvance = advanceAfterSave;
         } else if (result.headRevisionId !== undefined) onChanges({ type: "rebase", revisionId: result.headRevisionId });
         // The "Check all" line followed a header press made on the old rows: it goes with them.
         setHeaderPress(null);
@@ -593,17 +606,19 @@ export function ChooseStep({ selection, changes, onChanges, next, summary, onSav
       }
       setOutcome(describeChooseSaveOutcome(result));
     } catch {
-      // Deliberate: runChooseSave throws only on a programming error (no changes, or a body its schema refuses),
-      // before anything is sent, so a kept save stays as it was. The vendor is told, and the changes stay on screen.
       setOutcome({ kind: "error", message: CHOOSE_WORDS.rejected });
     } finally {
       answerRef.current = null;
       setQuestion(null);
       setProgress(null);
+      setSavingContinue(false);
       setSavingState(false);
-      // Save went off while saving (and is gone with the changes after a save), so keyboard focus can fall to the
-      // page: once the bar is drawn again it goes to the line that says what happened (review DUX8).
-      setFocusAfterSave(true);
+      if (!savedToAdvance) {
+        setFocusAfterSave(true);
+      }
+    }
+    if (savedToAdvance && next && !next.disabled) {
+      setLocation(next.href);
     }
   }
 
@@ -788,12 +803,14 @@ export function ChooseStep({ selection, changes, onChanges, next, summary, onSav
           remove={counts.remove}
           hasChanges={hasChanges}
           saving={saving}
+          savingContinue={savingContinue}
           // Off while a bulk press reads its ids: the change it brings is not in the set yet.
           saveOff={room === null || room.overCapAdd || idsBusy}
           saveOffReason={saveOffReason}
           outcome={outcome}
           progress={describeChooseSaveStatus(progress)}
-          onSave={() => { void save(); }}
+          onSave={() => { void save(false); }}
+          onSaveAndContinue={next && !next.disabled ? () => { void save(true); } : null}
           onUndo={undo}
           statusRef={statusRef}
         />

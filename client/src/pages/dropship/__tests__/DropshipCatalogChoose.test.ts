@@ -139,6 +139,23 @@ describe("ChooseTable", () => {
     }
   });
 
+  it("renders Your cost, Retail, and unselected availableQuantity when supplied by the catalog read", () => {
+    const markup = table({
+      rows: [
+        serverRow(102, "missing_vendor_include_rule", false, {
+          availableQuantity: 48,
+          unitCostCents: 650,
+          retailPriceCents: 999,
+        }),
+      ],
+      changes: EMPTY_CHOOSE_CHANGES,
+    });
+    const row = rowOf(markup, 102);
+    expect(row).toContain("$6.50");
+    expect(row).toContain("$9.99");
+    expect(row).toContain(">48</td>");
+  });
+
   it("turns off the boxes no pick can change, and says why in the words the box points to", () => {
     const markup = table();
     for (const [id, words] of [[103, "Not offered by Card Shellz"], [104, "Turned off for you"]] as const) {
@@ -168,8 +185,8 @@ describe("ChooseTable", () => {
     expect(markup).not.toContain(">How</th>");
     for (const column of ["Category", "Available"]) expect(markup).toContain(`<th class="h-10 px-2 text-left align-middle font-medium text-muted-foreground [&amp;:has([role=checkbox])]:pr-0 [&amp;&gt;[role=checkbox]]:translate-y-[2px] hidden sm:table-cell">${column}</th>`);
     const cells = rowOf(markup, 101).match(/<td class="[^"]*"/g) ?? [];
-    expect(cells).toHaveLength(4);
-    expect(cells.slice(2).every((cell) => cell.includes("hidden sm:table-cell"))).toBe(true);
+    expect(cells).toHaveLength(6);
+    expect(cells.slice(2).every((cell) => cell.includes("hidden sm:table-cell") || cell.includes("hidden md:table-cell"))).toBe(true);
     expect(rowOf(markup, 101)).toContain('data-testid="catalog-choose-how-line-101"');
     expect(rowOf(table({ rows: [serverRow(101, "selected", true)], changes: pending([]) }), 101))
       .toMatch(/class="mt-1 text-xs text-zinc-600 sm:mt-0"[^>]*><span id="catalog-choose-how-101" class="sr-only">Picked by you<\/span><span class="sm:hidden"><span>Available 1,433<\/span><\/span>/);
@@ -573,7 +590,7 @@ describe("step 1 sources", () => {
       expect(source).not.toMatch(/(^|[^\w.])fetch\(/m);
     }
     // The one write goes through the runner: the preview, the question, then the save (PLAN-B v4.1 §12.4).
-    expect(choose).toContain("await runChooseSave(chooseSaveDeps(ask, setProgress), {");
+    expect(choose).toContain("await runChooseSave(chooseSaveDeps(confirmFn, setProgress), {");
     expect(choose).toContain("preview: (body) => postChoosePreview(body),");
     expect(choose).toContain("post: (body) => postChooseChange(body),");
     expect(choose).not.toMatch(/selection-rules|putChooseSelectionRules|selectionRulesQueryOptions/);

@@ -16,6 +16,7 @@ import {
   type SavePhase,
 } from "@/lib/dropship-listing-settings-drafts";
 import {
+  EBAY_BUSINESS_POLICIES_OPT_IN_URL,
   EBAY_SELLER_HUB_POLICIES_URL,
   STORE_DEFAULT_EDITOR_WORDS,
   noPolicyOnEbayWords,
@@ -514,6 +515,23 @@ function PolicyEditorBody({
     return (
       <div className="space-y-3">
         <p className="text-sm text-zinc-700">{noPolicyOnEbayWords(kind)}</p>
+        {needs && (
+          <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3" data-testid="shipping-policy-empty-needs">
+            <p className="mb-1.5 text-sm font-medium text-zinc-900">{needs.title}</p>
+            <ShippingNeeds needs={needs} />
+          </div>
+        )}
+        <p className="text-xs text-zinc-600" data-testid="ebay-business-policies-opt-in">
+          {STORE_DEFAULT_EDITOR_WORDS.businessPoliciesOptInNote}{" "}
+          <a
+            href={EBAY_BUSINESS_POLICIES_OPT_IN_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="font-medium text-zinc-900 underline underline-offset-2"
+          >
+            {STORE_DEFAULT_EDITOR_WORDS.optInBusinessPolicies}
+          </a>
+        </p>
         <EbayChoiceButtons checking={checking} onCheckAgain={onCheckEbayAgain} />
       </div>
     );
@@ -541,7 +559,7 @@ function PolicyEditorBody({
         onPick={onPick}
       />
       {needs && !noneFits && (
-        <details className="text-sm text-zinc-700">
+        <details open={base === null} className="text-sm text-zinc-700">
           <summary className="cursor-pointer font-medium text-zinc-900">{needs.title} ›</summary>
           <div className="mt-2"><ShippingNeeds needs={needs} /></div>
         </details>

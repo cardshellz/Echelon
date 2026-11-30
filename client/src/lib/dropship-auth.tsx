@@ -182,7 +182,10 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
       });
     },
     completeBootstrap: async (input) => {
-      const data = await dropshipJson<{ principal: DropshipSessionPrincipal }>(
+      const data = await dropshipJson<{
+        principal: DropshipSessionPrincipal;
+        sensitiveProofs?: Partial<Record<DropshipSensitiveAction, DropshipSensitiveProof>>;
+      }>(
         "/api/dropship/auth/bootstrap/complete",
         {
           method: "POST",
@@ -190,7 +193,7 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
         },
       );
       setPrincipal(data.principal);
-      setSensitiveProofs({});
+      setSensitiveProofs(data.sensitiveProofs ?? {});
       return data.principal;
     },
     loginWithPassword: async (input) => {

@@ -336,17 +336,28 @@ describe("PolicyDefaultRow, editing", () => {
     const open = policyRow({ setup: read(lone), savedPolicyId: null });
     expect(open).toContain("Suggested · not saved");
     expect(open).toContain("Not saved");
+    expect(open).toMatch(/<details open=""[^>]*><summary[^>]*>What your shipping policy needs ›<\/summary>/);
     expect(open).not.toMatch(/<button[^>]*disabled=""[^>]*>Save<\/button>/);
   });
 
-  it("says when eBay has no policy of a kind", () => {
+  it("says when eBay has no policy of a kind, and shows shipping rules plus Business Policies opt-in when empty", () => {
     drafts(draft({ editor: "return", place: "Return policy", base: { policyId: null }, value: { policyId: null } }));
     const none = setup({ selection: NOTHING_SAVED, options: { ...setup().options, returnPolicies: [] } });
     const markup = policyRow({ kind: "return", setup: read(none), savedPolicyId: null });
     expect(markup).toContain("You don&#x27;t have a return policy on eBay yet. Make one in eBay Seller Hub, then check again.");
+    expect(markup).toContain("Turn on eBay Business Policies ↗");
     expect(markup).toContain("Open eBay Seller Hub ↗");
     expect(markup).toContain(">Check eBay again</button>");
     expect(markup).not.toContain('type="radio"');
+    expect(markup).not.toContain('data-testid="shipping-policy-empty-needs"');
+
+    drafts(draft({ editor: "shipping", place: "Shipping policy", base: { policyId: null }, value: { policyId: null } }));
+    const noShip = setup({ selection: NOTHING_SAVED, options: { ...setup().options, fulfillmentPolicies: [] } });
+    const shipMarkup = policyRow({ kind: "shipping", setup: read(noShip), savedPolicyId: null });
+    expect(shipMarkup).toContain('data-testid="shipping-policy-empty-needs"');
+    expect(shipMarkup).toContain("have a handling time of 2 business days or more");
+    expect(shipMarkup).toContain("use only these services: USPS Ground Advantage");
+    expect(shipMarkup).toContain('href="https://www.bizpolicy.ebay.com/businesspolicy/policyoptin"');
   });
 
   it("says when none of the shipping policies fits, with what a policy needs", () => {

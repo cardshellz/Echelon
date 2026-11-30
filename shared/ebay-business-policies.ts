@@ -9,6 +9,7 @@ export const EBAY_BUSINESS_POLICY_CHANNEL_ID = 67;
  * link the same page.
  */
 export const EBAY_SELLER_HUB_POLICIES_URL = "https://www.ebay.com/sh/sell-preferences/business-policies";
+export const EBAY_BUSINESS_POLICIES_OPT_IN_URL = "https://www.bizpolicy.ebay.com/businesspolicy/policyoptin";
 
 export const EBAY_POLICY_KINDS = ["fulfillment", "return", "payment"] as const;
 export type EbayPolicyKind = (typeof EBAY_POLICY_KINDS)[number];

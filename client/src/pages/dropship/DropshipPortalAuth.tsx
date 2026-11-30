@@ -483,15 +483,34 @@ export default function DropshipPortalAuth() {
             )}
 
             {step === "ineligible" && (
-              <div className="mt-6 space-y-4">
+              <div className="mt-6 space-y-3">
                 <div className="rounded-md border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
-                  This email is not currently authorized for `.ops` dropship access.
+                  This email is not currently authorized for `.ops` dropship access. If you just subscribed, wait a few seconds and check again.
                 </div>
                 <Button asChild className="h-11 w-full gap-2 bg-[#C060E0] text-white hover:bg-[#a94bc9]">
                   <a href={OPS_MEMBERSHIP_URL} target="_blank" rel="noreferrer">
                     Sign up for .ops
                     <ExternalLink className="h-4 w-4" />
                   </a>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={!normalizedEmail || pendingAction === "lookup"}
+                  data-testid="auth-recheck-access"
+                  onClick={() => run("lookup", async () => {
+                    const status = await lookupAuthEmail(normalizedEmail);
+                    setEmailStatus(status);
+                    if (!status.eligible) return;
+                    if (status.status === "eligible_returning") {
+                      setStep("returning");
+                      return;
+                    }
+                    await sendVerificationCode();
+                  })}
+                  className="h-11 w-full gap-2"
+                >
+                  {pendingAction === "lookup" ? "Checking access" : "Just subscribed? Check again"}
                 </Button>
               </div>
             )}

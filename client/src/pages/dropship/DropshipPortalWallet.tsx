@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import {
-  AlertCircle, ArrowRight, CheckCircle2, ChevronDown, Coins, CreditCard, History, Info, Landmark, Loader2, RefreshCw, Wallet,
+  AlertCircle, ArrowRight, Check, CheckCircle2, ChevronDown, Coins, Copy, CreditCard, History, Info, Landmark, Loader2, RefreshCw, Wallet,
 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
@@ -595,20 +595,20 @@ export default function DropshipPortalWallet() {
     });
   }
 
-  function saveUsdcMethod(input: { walletAddress: string; displayLabel: string }) {
-    return withVerification("money", "add_funding_method", "usdc", async () => {
+  function saveUsdcMethod(input: { walletAddress: string; displayLabel: string }, scope: WalletScope = "money") {
+    return withVerification(scope, "add_funding_method", "usdc", async () => {
       await postJson<unknown>("/api/dropship/wallet/funding-methods/usdc-base", buildUsdcBaseFundingMethodInput({ ...input, isDefault: false }));
       await refreshAfterWalletChange();
-      setNotice({ scope: "money", tone: "success", text: "USDC address saved." });
+      setNotice({ scope, tone: "success", text: "USDC address saved." });
     });
   }
 
   /** Asks for the vendor's own deposit address (funding design phase 6): receiving money needs no step-up. */
-  async function requestUsdcAddress() {
-    await run("money", "usdc", async () => {
+  async function requestUsdcAddress(scope: WalletScope = "money") {
+    await run(scope, "usdc", async () => {
       await postJson<unknown>("/api/dropship/wallet/usdc/deposit-address", {});
       await refreshAfterWalletChange();
-      setNotice({ scope: "money", tone: "success", text: "Your USDC deposit address is ready." });
+      setNotice({ scope, tone: "success", text: "Your USDC deposit address is ready." });
     });
   }
 
@@ -786,6 +786,8 @@ export default function DropshipPortalWallet() {
                 onCheckAgain={checkAgain}
                 onContinue={(rail, amountCents) => addFunds("deposit", rail, amountCents)}
                 onAddMethod={(rail) => startStripeSetup("deposit", rail, "manage_add")}
+                onSaveUsdc={(input) => saveUsdcMethod(input, "deposit")}
+                onRequestUsdcAddress={() => requestUsdcAddress("deposit")}
                 onSkip={() => setDraft((current) => ({ ...current, deposit: "skipped" }))}
               />
             )}
@@ -1766,7 +1768,7 @@ function FundingControls({
       <div role="radiogroup" aria-label="Pay with" className="flex flex-wrap gap-2">
         <RadioChip label="Bank account (no fee)" selected={rail === "stripe_ach"} disabled={busy} onSelect={() => setRail("stripe_ach")} />
         <RadioChip label={`Card (${describeCardFee(wallet.cardFundingFeeBps)})`} selected={rail === "stripe_card"} disabled={busy} onSelect={() => setRail("stripe_card")} />
-        {usdcOffered && <RadioChip label="USDC on Base" hint="No fee · manual" selected={rail === "usdc"} disabled={busy} onSelect={() => setRail("usdc")} />}
+        {usdcOffered && <RadioChip label="USDC on Base" hint={wallet.usdcDeposit?.offered ? "No fee · Base" : "No fee · manual"} selected={rail === "usdc"} disabled={busy} onSelect={() => setRail("usdc")} />}
       </div>
       {rail === "usdc" && usdcOffered && onSaveUsdc ? (
         <UsdcFundingPanel wallet={wallet} busy={busy} onSave={onSaveUsdc} onRequestAddress={onRequestUsdcAddress} />
@@ -1828,10 +1830,22 @@ function UsdcFundingPanel({ wallet, busy, onSave, onRequestAddress }: {
 }) {
   const [walletAddress, setWalletAddress] = useState("");
   const [displayLabel, setDisplayLabel] = useState("USDC on Base");
+  const [copied, setCopied] = useState(false);
   const registered = wallet.fundingMethods.filter((method) => method.rail === "usdc_base" && method.status === "active");
   const deposit = wallet.usdcDeposit;
   // What a USDC transfer earns (funding design phase 7), in the same words as the rules page; null while the program is off.
   const usdcRewards = describeRewardsEarning("usdc_base", wallet.limits);
+
+  async function copyAddress(value: string) {
+    try {
+      await navigator.clipboard?.writeText(value);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard unavailable in restricted contexts; address text remains selectable.
+    }
+  }
+
   if (deposit?.offered) {
     // The vendor's own address (funding design phase 6): nothing to register,
     // nothing for staff to match. The words are the model's.
@@ -1840,7 +1854,20 @@ function UsdcFundingPanel({ wallet, busy, onSave, onRequestAddress }: {
       <div className="space-y-3" data-testid="wallet-usdc-funding">
         {deposit.address ? (
           <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3 text-sm">
-            <div className="text-xs uppercase text-zinc-500">Your deposit address (Base)</div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs uppercase text-zinc-500">Your deposit address (Base)</div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1.5 bg-white px-2.5 text-xs"
+                onClick={() => void copyAddress(deposit.address!.checksumAddress)}
+                data-testid="wallet-usdc-copy-address"
+              >
+                {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                {copied ? "Copied" : "Copy"}
+              </Button>
+            </div>
             <code className="mt-1 block break-all font-mono text-zinc-900" data-testid="wallet-usdc-deposit-address">{deposit.address.checksumAddress}</code>
           </div>
         ) : (
@@ -1857,7 +1884,22 @@ function UsdcFundingPanel({ wallet, busy, onSave, onRequestAddress }: {
   return (
     <div className="space-y-3" data-testid="wallet-usdc-funding">
       <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3 text-sm">
-        <div className="text-xs uppercase text-zinc-500">Deposit address (Base)</div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs uppercase text-zinc-500">Deposit address (Base)</div>
+          {wallet.usdcBaseDepositAddress && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 gap-1.5 bg-white px-2.5 text-xs"
+              onClick={() => void copyAddress(wallet.usdcBaseDepositAddress!)}
+              data-testid="wallet-usdc-copy-address"
+            >
+              {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+              {copied ? "Copied" : "Copy"}
+            </Button>
+          )}
+        </div>
         <code className="mt-1 block break-all font-mono text-zinc-900" data-testid="wallet-usdc-deposit-address">{wallet.usdcBaseDepositAddress}</code>
       </div>
       <p className="text-sm text-zinc-600">No fee. A member of the Card Shellz team credits your wallet after confirming the transfer — this is not instant.</p>
@@ -1886,7 +1928,7 @@ function UsdcFundingPanel({ wallet, busy, onSave, onRequestAddress }: {
 }
 
 function DepositStep({
-  wallet, flow, feedback, pendingNotice, onCheckAgain, onContinue, onAddMethod, onSkip,
+  wallet, flow, feedback, pendingNotice, onCheckAgain, onContinue, onAddMethod, onSaveUsdc, onRequestUsdcAddress, onSkip,
 }: {
   wallet: DropshipWalletView;
   flow: WalletFlowState;
@@ -1895,6 +1937,8 @@ function DepositStep({
   onCheckAgain: () => void;
   onContinue: (rail: WalletSourceRail, amountCents: number) => void;
   onAddMethod: (rail: WalletSourceRail) => void;
+  onSaveUsdc: (input: { walletAddress: string; displayLabel: string }) => void;
+  onRequestUsdcAddress: () => void;
   onSkip: () => void;
 }) {
   const terms = termsFor(wallet, flow);
@@ -1918,7 +1962,7 @@ function DepositStep({
         topUpCents={terms.topUpCents}
         busy={feedback.busy}
         quoteTestId="wallet-deposit-quote"
-        usdcOffered={false}
+        usdcOffered={usdcOfferedFor(wallet)}
         railNotes={(rail, method) => describeDepositRail({
           rail,
           cardFundingFeeBps: wallet.cardFundingFeeBps,
@@ -1930,6 +1974,8 @@ function DepositStep({
         })}
         onContinue={onContinue}
         onAddMethod={onAddMethod}
+        onSaveUsdc={onSaveUsdc}
+        onRequestUsdcAddress={onRequestUsdcAddress}
         extraBelowButton={<p className="text-xs text-zinc-500">Adding money is a separate payment, so we may ask you to confirm it is you again.</p>}
       />
       {pendingNotice && <PendingStripeNotice purpose={pendingNotice.purpose} onCheckAgain={onCheckAgain} />}
@@ -1990,6 +2036,7 @@ function ManageView({
   const topUpShown = plan?.topUpCents ?? flow.topUpCents;
   const boundShown = plan?.limitCents ?? flow.limitCents;
   const belowFloor = stillOnboarding && wallet.account.availableBalanceCents + wallet.account.pendingBalanceCents < floorCents;
+  const manageUsdcOffered = usdcOfferedFor(wallet);
   // The reserve can be changed from the balance card, above the plan where its
   // editor opens; bring the editor into view whichever button opened it.
   const floorEditorRef = useRef<HTMLDivElement>(null);
@@ -2094,9 +2141,28 @@ function ManageView({
           </Button>
         </div>
         {belowFloor && (
-          <p className="mt-3 text-sm text-zinc-600" data-testid="wallet-deposit-callout">
-            Add money by card before you activate, or start a bank transfer early enough to land, so your first orders do not run on the backup card.
-          </p>
+          <div className="mt-4 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950" data-testid="wallet-deposit-callout">
+            <p className="font-medium">
+              Your wallet balance is below your {formatWholeDollars(floorCents)} reserve, so your listing tier shows as Not active until funded.
+            </p>
+            <p className="mt-1 text-amber-900">
+              {source?.rail === "stripe_card"
+                ? `Autopay charges your card automatically once you activate, or you can add money now by card (${describeCardFee(wallet.cardFundingFeeBps)}, available at once)${manageUsdcOffered ? " or USDC on Base (no fee)" : ""} to make your tier Active right away.`
+                : `Add money now to make your tier Active before you list: a bank transfer (no fee, ${BANK_SETTLEMENT_PHRASE} to land) counts toward your reserve as soon as it shows as on the way, while any order before it lands uses your backup card${cardFeeOnTop(wallet.cardFundingFeeBps)}. Card (${describeCardFee(wallet.cardFundingFeeBps)})${manageUsdcOffered ? " and USDC on Base (no fee)" : ""} are available for orders once confirmed.`}
+            </p>
+            {!addMoneyOpen && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="mt-2.5 h-8 border-amber-300 bg-white text-amber-950 hover:bg-amber-100"
+                onClick={() => setAddMoneyOpen(true)}
+                data-testid="wallet-fund-reserve-now"
+              >
+                Fund reserve now
+              </Button>
+            )}
+          </div>
         )}
         <RewardsBalance wallet={wallet} feedback={feedback("rewards")} onSave={onSaveRewardsPreference} />
         {addMoneyOpen && (
@@ -2107,7 +2173,7 @@ function ManageView({
               topUpCents={topUpCents}
               busy={feedback("money").busy}
               quoteTestId="wallet-funding-quote"
-              usdcOffered={usdcOfferedFor(wallet)}
+              usdcOffered={manageUsdcOffered}
               onContinue={(rail, amount) => void onAddFunds(rail, amount)}
               onAddMethod={(rail) => void onAddMethod("money", rail)}
               onSaveUsdc={(input) => void onSaveUsdc(input)}

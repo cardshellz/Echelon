@@ -104,7 +104,7 @@ export function StoreOAuthTargetConfirmationDialog({
               )}
               {reconnecting && (
                 <p className="text-xs">
-                  Echelon will reject a different seller account and will not save its credentials.
+                  Card Shellz will reject a different seller account and will not save its credentials.
                 </p>
               )}
             </div>

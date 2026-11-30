@@ -83,7 +83,7 @@ export const CHOOSE_WORDS = Object.freeze({
   // Interim (step 1 PROPOSAL): the table's caption, read out only.
   tableCaption: "Items Card Shellz offers you. Check the ones you want to sell.",
   // Interim (step 1 PROPOSAL): Product and Variant merge into Item; "Quantity" becomes "Available"; "Status" becomes "How".
-  columns: Object.freeze({ item: "Item", category: "Category", available: "Available" }),
+  columns: Object.freeze({ item: "Item", category: "Category", cost: "Your cost", retail: "Retail", available: "Available" }),
   // Interim (step 1 PROPOSAL): the size line under a product's name.
   itemSizeLine: (variantName: string, variantSku: string | null, productVariantId: number) =>
     `${variantName} · ${variantSku || `Size ${productVariantId}`}`,
@@ -144,6 +144,8 @@ export const CHOOSE_WORDS = Object.freeze({
   pendingLine: (add: number, remove: number) => `Not saved: ${formatChooseCount(add)} to add · ${formatChooseCount(remove)} to remove`,
   // Interim (step 1 PROPOSAL).
   save: "Save changes",
+  // Interim (step 1 PROPOSAL).
+  saveAndContinue: "Save & continue",
   // Interim (step 1 PROPOSAL).
   saving: "Saving…",
   // Interim (step 1 PROPOSAL).
