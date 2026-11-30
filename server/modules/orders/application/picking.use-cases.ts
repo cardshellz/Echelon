@@ -621,6 +621,29 @@ export function pickerAdjustmentKey(
   return canonicalPickerCommandKey(operation, { commandKey: ownKey || null, ...evidence });
 }
 
+/** The replen hint the gun renders for a pending line, built from its prediction. */
+function pickerReplenPrediction(prediction: any) {
+  return {
+    systemQty: prediction.systemQty,
+    postPickQty: prediction.postPickQty,
+    triggerValue: prediction.triggerValue,
+    replenNeeded: prediction.replenNeeded,
+    replenMethod: prediction.replenMethod,
+    autoReplen: prediction.autoReplen,
+    sourceLocationId: prediction.replenNeeded ? prediction.sourceLocationId ?? null : null,
+    sourceLocationCode: prediction.replenNeeded ? prediction.sourceLocationCode : null,
+    sourceQty: prediction.replenNeeded ? prediction.sourceQty : 0,
+    sourceVariantName: prediction.replenNeeded ? prediction.sourceVariantName : null,
+    qtySourceUnits: prediction.replenNeeded ? prediction.qtySourceUnits ?? 0 : 0,
+    qtyTargetUnits: prediction.replenNeeded ? prediction.qtyTargetUnits ?? 0 : 0,
+    availableSources: prediction.replenNeeded ? prediction.availableSources ?? [] : [],
+    existingTaskId: prediction.existingTaskId ?? null,
+    existingTaskStatus: prediction.existingTaskStatus ?? null,
+    existingTaskExecutionMode: prediction.existingTaskExecutionMode ?? null,
+    existingTaskBlocksShipment: prediction.existingTaskBlocksShipment === true,
+  };
+}
+
 /**
  * A missed-pick "Yes" records units ShipStation already shipped. Holds stop
  * future picking and shipping; they cannot un-ship units, so they must not stop
@@ -4630,8 +4653,15 @@ export class PickingUseCases {
     const scanDisplay = await this.loadScanDisplay(items);
     const plannedItems = (await this.planPickingItems(items, order.warehouseId ?? null))
       .map(item => withScanDisplay(item, scanDisplay));
-    validatePickerOrder({ ...order, items: plannedItems });
-    return { order, items: plannedItems };
+    // The gun shows this order's lines from this response, so include their
+    // replen hints here instead of waiting for a queue read to supply them.
+    const predictions = await this._buildReplenPredictions(plannedItems);
+    const itemsWithHints = plannedItems.map(item => {
+      const prediction = item.status === "pending" ? predictions.get(item.id) : undefined;
+      return prediction ? { ...item, replenPrediction: pickerReplenPrediction(prediction) } : item;
+    });
+    validatePickerOrder({ ...order, items: itemsWithHints });
+    return { order, items: itemsWithHints };
   }
 
   // -------------------------------------------------------------------------
@@ -5762,7 +5792,15 @@ export class PickingUseCases {
       items: (await this.planPickingItems(order.items, order.warehouseId ?? null, planCache))
         .map(item => withScanDisplay(item, scanDisplay)) })));
     const plannedAt = Date.now();
-    const replenPredictionMap = await this._buildReplenPredictions(plannedOrders.flatMap(order => order.items));
+    // Replen hints are only shown on the pick screen of an order being picked
+    // (warehouse_status in_progress), so only those orders' lines are
+    // predicted. On 11/30 predicting every queue line took 18-46s per read:
+    // ~770 lines, with 241 of 243 orders idle. A newly claimed order gets its
+    // hints in the claim response.
+    const predictedItems = plannedOrders
+      .filter((order: any) => order.warehouseStatus === "in_progress")
+      .flatMap(order => order.items);
+    const replenPredictionMap = await this._buildReplenPredictions(predictedItems);
     const predictedAt = Date.now();
 
     // Assemble response with metadata
@@ -5785,25 +5823,7 @@ export class PickingUseCases {
         if (item.status === "pending" && item.sku) {
           const prediction = replenPredictionMap.get(item.id);
           if (prediction) {
-            updatedItem.replenPrediction = {
-              systemQty: prediction.systemQty,
-              postPickQty: prediction.postPickQty,
-              triggerValue: prediction.triggerValue,
-              replenNeeded: prediction.replenNeeded,
-              replenMethod: prediction.replenMethod,
-              autoReplen: prediction.autoReplen,
-              sourceLocationId: prediction.replenNeeded ? prediction.sourceLocationId ?? null : null,
-              sourceLocationCode: prediction.replenNeeded ? prediction.sourceLocationCode : null,
-              sourceQty: prediction.replenNeeded ? prediction.sourceQty : 0,
-              sourceVariantName: prediction.replenNeeded ? prediction.sourceVariantName : null,
-              qtySourceUnits: prediction.replenNeeded ? prediction.qtySourceUnits ?? 0 : 0,
-              qtyTargetUnits: prediction.replenNeeded ? prediction.qtyTargetUnits ?? 0 : 0,
-              availableSources: prediction.replenNeeded ? prediction.availableSources ?? [] : [],
-              existingTaskId: prediction.existingTaskId ?? null,
-              existingTaskStatus: prediction.existingTaskStatus ?? null,
-              existingTaskExecutionMode: prediction.existingTaskExecutionMode ?? null,
-              existingTaskBlocksShipment: prediction.existingTaskBlocksShipment === true,
-            };
+            updatedItem.replenPrediction = pickerReplenPrediction(prediction);
           }
         }
 
@@ -5839,6 +5859,7 @@ export class PickingUseCases {
       ordersByStatus,
       lines,
       pendingLines,
+      predictedLines: predictedItems.length,
       distinctVariants: planCache.variants.size,
       ms: {
         loadOrders: ordersLoadedAt - startedAt,
