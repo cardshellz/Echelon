@@ -70,6 +70,30 @@ function formatShortDate(iso: string | null | undefined): string {
   }
 }
 
+function getZeroCostLotStats(product: UnitEconomicsProductRow): {
+  zeroCostLotCount: number;
+  zeroCostBasePieces: number;
+} {
+  if (
+    typeof product.zeroCostLotCount === "number" &&
+    typeof product.zeroCostBasePieces === "number"
+  ) {
+    return {
+      zeroCostLotCount: product.zeroCostLotCount,
+      zeroCostBasePieces: product.zeroCostBasePieces,
+    };
+  }
+  let zeroCostLotCount = 0;
+  let zeroCostBasePieces = 0;
+  for (const l of product.lots) {
+    if (l.totalPerPieceMills === 0) {
+      zeroCostLotCount += 1;
+      zeroCostBasePieces += l.qtyOnHand * l.unitsPerVariant;
+    }
+  }
+  return { zeroCostLotCount, zeroCostBasePieces };
+}
+
 export default function CostDashboard() {
   const searchStr = useSearch();
 
@@ -108,8 +132,13 @@ export default function CostDashboard() {
     let poLanded = 0;
     let poQuote = 0;
     let legacyManual = 0;
+    let needsCostTotal = 0;
     for (const p of products) {
       const kind = resolveCostSourceKind(p);
+      const { zeroCostLotCount } = getZeroCostLotStats(p);
+      if (kind === "unrecorded" || zeroCostLotCount > 0) {
+        needsCostTotal += 1;
+      }
       if (kind === "po_landed") poLanded += 1;
       else if (kind === "po_quote") poQuote += 1;
       else if (kind === "legacy_manual") legacyManual += 1;
@@ -119,6 +148,7 @@ export default function CostDashboard() {
       poQuote,
       poTotal: poLanded + poQuote,
       legacyManual,
+      needsCostTotal,
     };
   }, [products]);
 
@@ -127,8 +157,10 @@ export default function CostDashboard() {
     return products.filter((p) => {
       const kind = resolveCostSourceKind(p);
       const isCosted = kind !== "unrecorded";
+      const { zeroCostLotCount } = getZeroCostLotStats(p);
+      const needsCost = !isCosted || zeroCostLotCount > 0;
       if (filter === "costed" && !isCosted) return false;
-      if (filter === "uncosted" && isCosted) return false;
+      if (filter === "uncosted" && !needsCost) return false;
       if (filter === "po" && kind !== "po_landed" && kind !== "po_quote") return false;
       if (filter === "legacy" && kind !== "legacy_manual") return false;
 
@@ -147,6 +179,7 @@ export default function CostDashboard() {
         p.lots.some(
           (l) =>
             l.lotNumber.toLowerCase().includes(q) ||
+            (l.locationCode ?? "").toLowerCase().includes(q) ||
             (l.poNumber ?? "").toLowerCase().includes(q) ||
             (l.shipmentNumber ?? "").toLowerCase().includes(q),
         )
@@ -324,7 +357,7 @@ export default function CostDashboard() {
                   setPage(0);
                 }}
               >
-                Needs Cost ({data.summary.uncostedProducts})
+                Needs Cost ({counts.needsCostTotal})
               </Button>
               <Button
                 type="button"
@@ -392,6 +425,7 @@ export default function CostDashboard() {
                     const isOpen = expandedProductId === product.productId;
                     const sourceKind = resolveCostSourceKind(product);
                     const isCosted = sourceKind !== "unrecorded";
+                    const { zeroCostLotCount } = getZeroCostLotStats(product);
                     const { packVariant, caseVariant } = pickPackAndCaseVariants(product);
 
                     return (
@@ -436,6 +470,11 @@ export default function CostDashboard() {
                                   {sourceKind === "unrecorded" && (
                                     <span className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0 text-[10px] font-semibold text-rose-700 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300">
                                       Needs Cost
+                                    </span>
+                                  )}
+                                  {isCosted && zeroCostLotCount > 0 && (
+                                    <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0 text-[10px] font-semibold text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
+                                      {zeroCostLotCount} $0 lot{zeroCostLotCount === 1 ? "" : "s"}
                                     </span>
                                   )}
                                 </div>
@@ -596,7 +635,7 @@ export default function CostDashboard() {
       <LegacyCostUploadDialog
         open={showUploadDialog}
         onOpenChange={setShowUploadDialog}
-        uncostedCount={data?.summary.uncostedProducts ?? 0}
+        uncostedCount={counts.needsCostTotal}
       />
 
       {/* Single Lot Recost Dialog */}
@@ -621,6 +660,7 @@ function InlineProductCostDetail({
 
   const sourceKind = resolveCostSourceKind(product);
   const isUncosted = sourceKind === "unrecorded";
+  const { zeroCostLotCount, zeroCostBasePieces } = getZeroCostLotStats(product);
 
   const [editingLegacy, setEditingLegacy] = useState(isUncosted || autoFocusEditor);
   const [unitCostInput, setUnitCostInput] = useState("");
@@ -678,13 +718,25 @@ function InlineProductCostDetail({
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <p className="text-xs font-semibold text-foreground">
-                Set Pre-PO / Legacy Cost per Base Unit ($)
+                {product.latestPoId && zeroCostLotCount > 0
+                  ? `Set Cost per Base Unit ($) for ${zeroCostLotCount} Pre-PO $0 Lot${zeroCostLotCount === 1 ? "" : "s"}`
+                  : "Set Pre-PO / Legacy Cost per Base Unit ($)"}
               </p>
               <p className="text-xs text-muted-foreground mt-0.5">
-                Automatically calculates Pack
-                {packVariant ? ` (×${packVariant.unitsPerVariant})` : ""} &amp; Case
-                {caseVariant ? ` (×${caseVariant.unitsPerVariant.toLocaleString()})` : ""} costs
-                and values all {product.onHandBasePieces.toLocaleString()} on-hand units.
+                {product.latestPoId && zeroCostLotCount > 0 ? (
+                  <>
+                    Applies to {zeroCostLotCount} pre-PO $0 lot
+                    {zeroCostLotCount === 1 ? "" : "s"} ({zeroCostBasePieces.toLocaleString()}{" "}
+                    units) and leaves PO-costed lots untouched.
+                  </>
+                ) : (
+                  <>
+                    Automatically calculates Pack
+                    {packVariant ? ` (×${packVariant.unitsPerVariant})` : ""} &amp; Case
+                    {caseVariant ? ` (×${caseVariant.unitsPerVariant.toLocaleString()})` : ""} costs
+                    and values all {product.onHandBasePieces.toLocaleString()} on-hand units.
+                  </>
+                )}
               </p>
             </div>
 
@@ -786,7 +838,7 @@ function InlineProductCostDetail({
             </span>
           </div>
 
-          {!product.latestPoId && (
+          {(!product.latestPoId || zeroCostLotCount > 0) && (
             <Button
               type="button"
               variant="ghost"
@@ -795,7 +847,9 @@ function InlineProductCostDetail({
               onClick={() => setEditingLegacy(true)}
             >
               <Pencil className="mr-1 h-3 w-3" />
-              Edit Legacy Cost
+              {product.latestPoId && zeroCostLotCount > 0
+                ? `Set Cost for ${zeroCostLotCount} $0 Lot${zeroCostLotCount === 1 ? "" : "s"}`
+                : "Edit Legacy Cost"}
             </Button>
           )}
         </div>
@@ -808,6 +862,7 @@ function InlineProductCostDetail({
             <TableHeader>
               <TableRow className="bg-muted/30">
                 <TableHead className="text-xs">FIFO Lot #</TableHead>
+                <TableHead className="text-xs">Bin Location</TableHead>
                 <TableHead className="text-xs">Stored UOM</TableHead>
                 <TableHead className="text-xs">Received</TableHead>
                 <TableHead className="text-xs text-right">Quote / Unit</TableHead>
@@ -824,6 +879,22 @@ function InlineProductCostDetail({
                 <TableRow key={lot.lotId}>
                   <TableCell className="py-2.5 font-mono text-xs font-medium">
                     {lot.lotNumber}
+                  </TableCell>
+                  <TableCell className="py-2.5 text-xs">
+                    {lot.locationCode ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="font-mono font-medium text-foreground">
+                          {lot.locationCode}
+                        </span>
+                        {lot.locationType && (
+                          <span className="rounded bg-muted px-1 py-0 text-[10px] text-muted-foreground">
+                            {lot.locationType}
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground">—</span>
+                    )}
                   </TableCell>
                   <TableCell className="py-2.5 text-xs">
                     <span className="font-mono">{lot.variantSku}</span>{" "}

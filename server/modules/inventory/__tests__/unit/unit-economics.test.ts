@@ -1,3 +1,4 @@
+import Papa from "papaparse";
 import { describe, expect, it, vi } from "vitest";
 import {
   applyBpsDiscountToCents,
@@ -8,9 +9,11 @@ import {
   parsePercentToBps,
   resolveMemberTierPrice,
 } from "../../domain/unit-economics";
+import * as unitEconomicsService from "../../application/unit-economics.service";
 import { buildUnitEconomicsReportFromSnapshot } from "../../application/unit-economics.service";
 import {
   applyLegacyCostRows,
+  buildLegacyCostTemplateCsv,
   parseStrictUnitCostDollarsToMills,
 } from "../../application/legacy-cost-upload.service";
 import type { UnitEconomicsSnapshot } from "../../infrastructure/unit-economics.repository";
@@ -35,16 +38,20 @@ describe("unit-economics domain math, tier deduplication & legacy spreadsheet up
     expect(parsePercentToBps("105")).toBeNull();
   });
 
-  it("validates strict 4-decimal legacy unit cost spreadsheet inputs", () => {
+  it("parses legacy unit cost spreadsheet inputs including Excel 5+ decimal formatting", () => {
     expect(parseStrictUnitCostDollarsToMills("0.0380")).toEqual({ ok: true, mills: 380 });
+    expect(parseStrictUnitCostDollarsToMills("0.01210")).toEqual({ ok: true, mills: 121 });
+    expect(parseStrictUnitCostDollarsToMills("8.83410")).toEqual({ ok: true, mills: 88341 });
+    expect(parseStrictUnitCostDollarsToMills("0.01215")).toEqual({ ok: true, mills: 122 });
+    expect(parseStrictUnitCostDollarsToMills(".08400")).toEqual({ ok: true, mills: 840 });
     expect(parseStrictUnitCostDollarsToMills("$1.745")).toEqual({ ok: true, mills: 17450 });
     expect(parseStrictUnitCostDollarsToMills("0")).toEqual({
       ok: false,
       error: "Cost per unit must be greater than $0.0000.",
     });
-    expect(parseStrictUnitCostDollarsToMills("0.00015")).toEqual({
+    expect(parseStrictUnitCostDollarsToMills("-0.0380")).toEqual({
       ok: false,
-      error: "Enter a non-negative dollar amount with at most 4 decimal places (e.g. 0.0380).",
+      error: "Enter a non-negative dollar amount (e.g. 0.0380).",
     });
   });
 
@@ -298,12 +305,20 @@ describe("unit-economics domain math, tier deduplication & legacy spreadsheet up
       }),
     };
 
+    const excelCsv = [
+      "sku,product_name,selling_uoms,on_hand_units,current_cost_per_unit,cost_per_unit,,",
+      "SLV-STD,Penny Sleeves,100ct Pack (x100) | Master Case (x10000),50000,,0.00380,,",
+      "UNFILLED-SKU,Unfilled,,, , ,,",
+    ].join("\r\n");
+    const parsedCsv = Papa.parse<Record<string, unknown>>(excelCsv, {
+      header: true,
+      skipEmptyLines: true,
+    });
+    expect(parsedCsv.errors).toEqual([]);
+
     const res = await applyLegacyCostRows(
       { revalueLotCostMills },
-      [
-        { sku: "SLV-STD", cost_per_unit: "0.0038" },
-        { sku: "UNFILLED-SKU", cost_per_unit: "" },
-      ],
+      parsedCsv.data,
       { apply: true, actorId: "test-admin" },
       fakeDb,
     );
@@ -328,5 +343,88 @@ describe("unit-economics domain math, tier deduplication & legacy spreadsheet up
         clearProvisional: true,
       }),
     );
+  });
+
+  it("emits 5-column template without current_cost_per_unit and includes mixed $0-lot products in uncosted scope", async () => {
+    const spy = vi.spyOn(unitEconomicsService, "getUnitEconomicsReport").mockResolvedValue({
+      plans: [],
+      summary: {
+        totalProducts: 2,
+        costedProducts: 2,
+        uncostedProducts: 0,
+        totalOnHandValueCents: 40000,
+        totalOnHandBasePieces: 110000,
+        landedPendingLots: 0,
+        landedPendingValueCents: 0,
+      },
+      products: [
+        {
+          productId: 1,
+          baseSku: "FULLY-COSTED",
+          productName: "Fully Costed Item",
+          category: null,
+          costBasisSource: "active_fifo_lots",
+          costSourceKind: "po_landed",
+          latestPoId: 10,
+          latestPoNumber: "PO-10",
+          latestShipmentId: null,
+          latestShipmentNumber: null,
+          hasLandedPending: false,
+          onHandBasePieces: 50000,
+          onHandValueCents: 20000,
+          activeLotCount: 1,
+          zeroCostLotCount: 0,
+          zeroCostBasePieces: 0,
+          basePieceQuoteMills: 40,
+          basePieceLandedAddMills: 0,
+          basePieceTotalMills: 40,
+          sold30dBasePieces: 0,
+          sold30dNetRevenueCents: 0,
+          sold30dCogsCents: 0,
+          variants: [],
+          lots: [],
+        },
+        {
+          productId: 2,
+          baseSku: "SHLZ-TOP-35PT-BLU",
+          productName: "35PT Blue Hint",
+          category: null,
+          costBasisSource: "active_fifo_lots",
+          costSourceKind: "po_landed",
+          latestPoId: 11,
+          latestPoNumber: "PO-11",
+          latestShipmentId: null,
+          latestShipmentNumber: null,
+          hasLandedPending: false,
+          onHandBasePieces: 60000,
+          onHandValueCents: 20000,
+          activeLotCount: 2,
+          zeroCostLotCount: 1,
+          zeroCostBasePieces: 10000,
+          basePieceQuoteMills: 700,
+          basePieceLandedAddMills: 0,
+          basePieceTotalMills: 700,
+          sold30dBasePieces: 0,
+          sold30dNetRevenueCents: 0,
+          sold30dCogsCents: 0,
+          variants: [],
+          lots: [],
+        },
+      ],
+    });
+
+    const uncostedCsv = await buildLegacyCostTemplateCsv("uncosted", {});
+    const lines = uncostedCsv.split("\n");
+    expect(lines[0]).toBe("sku,product_name,selling_uoms,on_hand_units,cost_per_unit");
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toBe("SHLZ-TOP-35PT-BLU,35PT Blue Hint,,60000,");
+
+    const allCsv = await buildLegacyCostTemplateCsv("all", {});
+    const allLines = allCsv.split("\n");
+    expect(allLines[0]).toBe("sku,product_name,selling_uoms,on_hand_units,cost_per_unit");
+    expect(allLines).toHaveLength(3);
+    expect(allLines[1]).toContain("0.0700");
+
+    spy.mockRestore();
   });
 });
