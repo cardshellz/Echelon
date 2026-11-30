@@ -8,6 +8,7 @@ export const unitEconomicsPlanSchema = z
   .object({
     planId: z.string().min(1),
     name: z.string().min(1),
+    internalName: z.string().nullable().optional(),
     defaultDiscountBps: z.number().int().min(0).max(10_000),
     primaryColor: z.string().nullable(),
     includesDropship: z.boolean(),
@@ -92,6 +93,14 @@ export const unitEconomicsLotRowSchema = z
   .strict();
 export type UnitEconomicsLotRow = z.infer<typeof unitEconomicsLotRowSchema>;
 
+export const productCostSourceKindSchema = z.enum([
+  "po_landed",
+  "po_quote",
+  "legacy_manual",
+  "unrecorded",
+]);
+export type ProductCostSourceKind = z.infer<typeof productCostSourceKindSchema>;
+
 export const unitEconomicsProductRowSchema = z
   .object({
     productId: z.number().int().positive(),
@@ -99,6 +108,11 @@ export const unitEconomicsProductRowSchema = z
     productName: z.string(),
     category: z.string().nullable(),
     costBasisSource: z.enum(["active_fifo_lots", "historical_variant_cost", "unrecorded"]),
+    costSourceKind: productCostSourceKindSchema.optional(),
+    latestPoId: z.number().int().positive().nullable().optional(),
+    latestPoNumber: z.string().nullable().optional(),
+    latestShipmentId: z.number().int().positive().nullable().optional(),
+    latestShipmentNumber: z.string().nullable().optional(),
     hasLandedPending: z.boolean(),
     onHandBasePieces: z.number().int().nonnegative(),
     onHandValueCents: z.number().int().nonnegative(),

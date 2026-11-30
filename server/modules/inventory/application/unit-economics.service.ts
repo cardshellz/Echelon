@@ -2,6 +2,7 @@ import { db } from "../../../db";
 import { readIntegerCents, readIntegerMills } from "@shared/money-read";
 import {
   unitEconomicsReportSchema,
+  type ProductCostSourceKind,
   type UnitEconomicsLotRow,
   type UnitEconomicsProductRow,
   type UnitEconomicsReport,
@@ -345,12 +346,49 @@ export function buildUnitEconomicsReportFromSnapshot(
       true,
     );
 
+    let latestPoId: number | null = null;
+    let latestPoNumber: string | null = null;
+    let latestShipmentId: number | null = null;
+    let latestShipmentNumber: string | null = null;
+    for (let idx = formattedLots.length - 1; idx >= 0; idx -= 1) {
+      const lot = formattedLots[idx];
+      if (latestPoId === null && lot.purchaseOrderId !== null) {
+        latestPoId = lot.purchaseOrderId;
+        latestPoNumber = lot.poNumber;
+      }
+      if (latestShipmentId === null && lot.inboundShipmentId !== null) {
+        latestShipmentId = lot.inboundShipmentId;
+        latestShipmentNumber = lot.shipmentNumber;
+      }
+    }
+
+    let costSourceKind: ProductCostSourceKind = "unrecorded";
+    if (basePieceTotalMills !== null && basePieceTotalMills > 0) {
+      if (costBasisSource === "active_fifo_lots" && latestPoId !== null) {
+        const hasLanded =
+          (basePieceLandedAddMills ?? 0) > 0 ||
+          formattedLots.some(
+            (l) =>
+              l.purchaseOrderId !== null &&
+              (l.landedAddPerPieceMills > 0 || l.costSource === "po_landed" || !l.costProvisional),
+          );
+        costSourceKind = hasLanded ? "po_landed" : "po_quote";
+      } else {
+        costSourceKind = "legacy_manual";
+      }
+    }
+
     productRows.push({
       productId,
       baseSku: firstVar.baseSku,
       productName: firstVar.productName,
       category: firstVar.category,
       costBasisSource,
+      costSourceKind,
+      latestPoId,
+      latestPoNumber,
+      latestShipmentId,
+      latestShipmentNumber,
       hasLandedPending,
       onHandBasePieces: Number(prodPiecesBig),
       onHandValueCents,
@@ -378,6 +416,7 @@ export function buildUnitEconomicsReportFromSnapshot(
     plans: orderedPlans.map((p) => ({
       planId: p.planId,
       name: p.name,
+      internalName: p.internalName ?? null,
       defaultDiscountBps: p.defaultDiscountBps,
       primaryColor: p.primaryColor,
       includesDropship: p.includesDropship,

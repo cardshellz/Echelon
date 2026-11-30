@@ -46,6 +46,7 @@ export interface RawActiveLotSnapshot {
 export interface RawMembershipPlanSnapshot {
   planId: string;
   name: string;
+  internalName?: string | null;
   defaultDiscountBps: number;
   primaryColor: string | null;
   includesDropship: boolean;
@@ -273,6 +274,7 @@ export async function readUnitEconomicsSnapshot(dbClient: any): Promise<UnitEcon
         SELECT
           p.id::text AS plan_id,
           COALESCE(NULLIF(to_jsonb(p)->>'storefront_name', ''), NULLIF(p.name, ''), p.id::text) AS display_name,
+          NULLIF(p.name, '') AS internal_name,
           COALESCE(p.priority_modifier, 0) AS priority_modifier,
           COALESCE(p.includes_dropship, false) AS includes_dropship,
           to_jsonb(p)->>'primary_color' AS primary_color,
@@ -309,7 +311,22 @@ export async function readUnitEconomicsSnapshot(dbClient: any): Promise<UnitEcon
       });
     }
 
-    const plans: RawMembershipPlanSnapshot[] = rawPlanRows.map((p: any) => {
+    const rawPlanCountsByStorefront = new Map<string, number>();
+    for (const p of rawPlanRows) {
+      const sf = String(p.display_name || p.plan_id).trim().toLowerCase();
+      rawPlanCountsByStorefront.set(sf, (rawPlanCountsByStorefront.get(sf) ?? 0) + 1);
+    }
+
+    const stripBillingTerm = (label: string): string =>
+      label
+        .replace(/\s*\b(monthly|annual|yearly|membership)\b\s*/gi, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+    const seenUnifiedOps = new Set<string>();
+    const plans: RawMembershipPlanSnapshot[] = [];
+
+    for (const p of rawPlanRows) {
       const planId = String(p.plan_id);
       const assignment = benefitByPlanId.get(planId);
       let defaultDiscountBps = 0;
@@ -324,15 +341,45 @@ export async function readUnitEconomicsSnapshot(dbClient: any): Promise<UnitEcon
         defaultDiscountBps = parsePercentToBps(p.flat_discount_percent) ?? 0;
       }
 
-      return {
+      const storefrontLabel = String(p.display_name || planId).trim();
+      const rawInternal = p.internal_name ? String(p.internal_name).trim() : null;
+      const cleanedInternal = rawInternal ? stripBillingTerm(rawInternal) : null;
+
+      // Collapse Monthly vs Annual term variants for .ops into a single .ops tier
+      const isOpsFamily =
+        storefrontLabel.toLowerCase() === ".ops" ||
+        storefrontLabel.toLowerCase() === "ops" ||
+        (cleanedInternal ?? "").toLowerCase() === ".ops" ||
+        (cleanedInternal ?? "").toLowerCase() === "ops";
+      if (isOpsFamily) {
+        if (seenUnifiedOps.has(".ops")) {
+          continue;
+        }
+        seenUnifiedOps.add(".ops");
+      }
+
+      // When multiple distinct plans share a storefront badge (e.g. .hobby, Hobby Lite, Hobby Intl),
+      // use each plan's cleaned internal name so they remain split out clearly.
+      const sharedStorefrontCount =
+        rawPlanCountsByStorefront.get(storefrontLabel.toLowerCase()) ?? 1;
+      const resolvedDisplayName = isOpsFamily
+        ? ".ops"
+        : sharedStorefrontCount > 1 &&
+            cleanedInternal &&
+            cleanedInternal.toLowerCase() !== storefrontLabel.replace(/^\./, "").toLowerCase()
+          ? cleanedInternal
+          : storefrontLabel;
+
+      plans.push({
         planId,
-        name: String(p.display_name || planId),
+        name: resolvedDisplayName,
+        internalName: rawInternal && rawInternal !== resolvedDisplayName ? rawInternal : null,
         defaultDiscountBps,
         primaryColor: p.primary_color ? String(p.primary_color) : null,
         includesDropship: Boolean(p.includes_dropship),
         priorityModifier: Number(p.priority_modifier ?? 0),
-      };
-    });
+      });
+    }
 
     const overrideRows = await safeOptionalQuery<any>(
       tx,

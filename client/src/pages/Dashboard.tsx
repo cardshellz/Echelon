@@ -1028,7 +1028,7 @@ export default function Dashboard() {
                     waterfall={finance.waterfall}
                     onRowClick={(key) => {
                       if (key === "refunds") openOrderDrill(undefined, "Refunded Orders");
-                      else if (key === "cogs" || key === "grossMargin") navigate("/inventory/costs?tab=unit-margins");
+                      else if (key === "cogs" || key === "grossMargin") navigate("/inventory/costs");
                       else openOrderDrill(undefined, "All Orders");
                     }}
                   />

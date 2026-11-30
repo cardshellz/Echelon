@@ -2891,6 +2891,96 @@ export function registerInventoryRoutes(app: Express) {
     }
   });
 
+  app.get("/api/cogs/legacy-cost-template", requirePermission("inventory", "view"), async (req, res) => {
+    try {
+      const { buildLegacyCostTemplateCsv } = await import("../../application/legacy-cost-upload.service");
+      const scope = req.query.scope === "all" ? "all" : "uncosted";
+      const csv = await buildLegacyCostTemplateCsv(scope);
+      const filename =
+        scope === "all" ? "echelon_all_product_costs.csv" : "echelon_uncosted_products_template.csv";
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      res.send(csv);
+    } catch (error: any) {
+      logger.error("inventory.legacy_cost_template.failed", {
+        event: "inventory.legacy_cost_template.failed",
+        errorType: error instanceof Error ? error.name : typeof error,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      res.status(500).json({ error: "Failed to build legacy cost template" });
+    }
+  });
+
+  app.post(
+    "/api/cogs/legacy-cost-upload",
+    requirePermission("inventory", "adjust"),
+    upload.single("file"),
+    async (req, res) => {
+      try {
+        if (!req.file) {
+          return res.status(400).json({ error: "No CSV file uploaded" });
+        }
+        const csvContent = req.file.buffer.toString("utf-8").replace(/^\uFEFF/, "");
+        const { data, errors } = Papa.parse<Record<string, unknown>>(csvContent, {
+          header: true,
+          skipEmptyLines: true,
+        });
+        if (errors.length > 0) {
+          return res.status(400).json({ error: "CSV parse error", details: errors.slice(0, 5) });
+        }
+        const apply = req.query.apply === "true";
+        const actorId = (req as any).user?.id ? String((req as any).user.id) : undefined;
+        const { cogs } = req.app.locals.services;
+        const { applyLegacyCostRows } = await import("../../application/legacy-cost-upload.service");
+        const result = await applyLegacyCostRows(cogs, data, { apply, actorId });
+        res.json(result);
+      } catch (error: any) {
+        logger.error("inventory.legacy_cost_upload.failed", {
+          event: "inventory.legacy_cost_upload.failed",
+          errorType: error instanceof Error ? error.name : typeof error,
+          message: error instanceof Error ? error.message : String(error),
+        });
+        res.status(500).json({ error: "Failed to process legacy cost spreadsheet" });
+      }
+    },
+  );
+
+  app.post(
+    "/api/cogs/products/:productId/legacy-cost",
+    requirePermission("inventory", "adjust"),
+    async (req, res) => {
+      try {
+        const productId = Number(req.params.productId);
+        if (!/^[1-9]\d*$/.test(req.params.productId) || !Number.isSafeInteger(productId)) {
+          return res.status(400).json({ error: "Invalid productId" });
+        }
+        const actorId = (req as any).user?.id ? String((req as any).user.id) : undefined;
+        const { cogs } = req.app.locals.services;
+        const { setProductLegacyUnitCost } = await import(
+          "../../application/legacy-cost-upload.service"
+        );
+        const result = await setProductLegacyUnitCost({
+          cogsService: cogs,
+          productId,
+          rawCostPerUnit: req.body?.costPerUnit,
+          reason: typeof req.body?.reason === "string" ? req.body.reason : undefined,
+          actorId,
+        });
+        res.json(result);
+      } catch (error: any) {
+        if (error instanceof RangeError) {
+          return res.status(400).json({ error: error.message });
+        }
+        logger.error("inventory.product_legacy_cost.failed", {
+          event: "inventory.product_legacy_cost.failed",
+          errorType: error instanceof Error ? error.name : typeof error,
+          message: error instanceof Error ? error.message : String(error),
+        });
+        res.status(500).json({ error: "Failed to save legacy unit cost" });
+      }
+    },
+  );
+
   // Product cost explorer — all lots with cost details
   app.get("/api/cogs/lots", requirePermission("inventory", "view"), async (req, res) => {
     try {
