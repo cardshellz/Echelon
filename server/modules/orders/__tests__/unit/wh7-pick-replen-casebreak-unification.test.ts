@@ -329,7 +329,12 @@ describe("WH-7: Unified Pick, Replenishment & Single-Owner Inline Case-Break", (
       };
       const inventoryCore = {
         getLevel: vi.fn(async () => ({ productVariantId: 101, warehouseLocationId: 1, ...binState })),
-        adjustInventory: vi.fn(async ({ qtyDelta }: { qtyDelta: number }) => {
+        // Like the real quantity ledger: a standalone adjustment without a
+        // stable command key is refused (QUANTITY_COMMAND_KEY_REQUIRED).
+        adjustInventory: vi.fn(async ({ qtyDelta, commandKey }: { qtyDelta: number; commandKey?: string }) => {
+          if (!commandKey?.trim() || commandKey !== commandKey.trim() || commandKey.length > 200) {
+            throw new Error("This inventory operation requires a stable command key supplied by its owner");
+          }
           binState.variantQty += qtyDelta;
         }),
       };
@@ -473,6 +478,7 @@ describe("WH-7: Unified Pick, Replenishment & Single-Owner Inline Case-Break", (
           warehouseLocationId: 1,
           qtyDelta: 2,
           reason: expect.stringContaining("case_break_skipped_found_in_pick_bin:"),
+          commandKey: expect.stringContaining("case-break-skipped-adjustment"),
         }),
       );
       expect(pickClaimLine).toHaveBeenLastCalledWith(
