@@ -502,10 +502,10 @@ export class EbayApiClient {
       ...(verified.quantityEvidenceSource ? { quantityEvidenceSource: verified.quantityEvidenceSource } : {}) };
   }
 
-  /** Amend proven tracking rather than POSTing duplicate fulfilled quantities.
-   * Multi-package commands carry the complete immutable replacement batch and
-   * use the line-scoped Trading contract. Every retry starts with readback.
-   * https://developer.ebay.com/devzone/xml/docs/Reference/ebay/types/CompleteSaleRequestType.html */
+  /** Amend proven tracking via the Modernized REST Sell Fulfillment API
+   * (`POST /sell/fulfillment/v1/order/{orderId}/shipping_fulfillment`) rather than
+   * deprecated Trading XML `GetOrders`/`CompleteSale`. Every retry starts with readback
+   * and requires exact full-collection quantity conservation before returning success. */
   async replaceShippingFulfillmentTracking(
     orderId: string,
     fulfillment: EbayShippingFulfillmentRequest,
@@ -520,35 +520,49 @@ export class EbayApiClient {
     }
     if (this.isDryRun) return { fulfillmentId: "DRY_RUN_FULFILLMENT_ID" };
     const token = await this.authService.getAccessToken(this.channelId);
+    const path = buildEbayShippingFulfillmentPath(orderId);
+    const postReplacementFulfillment = async (pkg: {
+      lineItems: Array<{ lineItemId: string; quantity: number }>;
+      trackingNumber: string;
+      shippingCarrierCode: string;
+      shippedDate?: string;
+    }): Promise<void> => {
+      const normalizedPkgLines = normalizeFulfillmentLines(pkg.lineItems);
+      if (!normalizedPkgLines || !pkg.trackingNumber.trim() || !pkg.shippingCarrierCode?.trim()) {
+        throw new ChannelFulfillmentProviderError("EBAY_TRACKING_REPLACEMENT_INVALID", "Tracking replacement package requires exact lines, carrier and tracking", "permanent");
+      }
+      const payload = {
+        lineItems: normalizedPkgLines.map(line => ({ lineItemId: line.lineItemId, quantity: line.quantity })),
+        trackingNumber: pkg.trackingNumber.trim(),
+        shippingCarrierCode: pkg.shippingCarrierCode.trim(),
+        ...(pkg.shippedDate ? { shippedDate: pkg.shippedDate } : {}),
+      };
+      const response = await (this.options.request ?? fetch)(`${this.baseUrl}${path}`, {
+        method: "POST", signal: AbortSignal.timeout(20_000),
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "Accept-Language": EBAY_US_LOCALE,
+          "X-EBAY-C-MARKETPLACE-ID": EBAY_US_MARKETPLACE_ID,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new ChannelFulfillmentProviderError("EBAY_TRACKING_AMENDMENT_FAILED",
+          `eBay shipping_fulfillment returned HTTP ${response.status}`,
+          response.status === 408 || response.status === 429 || response.status >= 500 ? "transient" : "permanent");
+      }
+      await response.body?.cancel().catch(() => {});
+    };
     const replacePackages = async () => {
       if (!replacementBatch) throw new ChannelFulfillmentProviderError("EBAY_TRACKING_REPLACEMENT_AMBIGUOUS", "Package-scoped tracking amendment requires an exact replacement batch", "permanent");
       return replaceEbayPackageTracking({ orderId, current: fulfillment, previousTrackingNumbers: authorizedPreviousTrackingNumbers,
-        batch: replacementBatch, read: path => this.readFulfillmentQuantityEvidence(path, token),
+        batch: replacementBatch, read: readPath => this.readFulfillmentQuantityEvidence(readPath, token),
         create: () => this.createShippingFulfillment(orderId, fulfillment),
-        trading: async (call, body) => {
-          const response = await (this.options.request ?? fetch)(`${this.baseUrl}/ws/api.dll`, {
-            method: "POST", signal: AbortSignal.timeout(20_000),
-            headers: { "Content-Type": "text/xml", "X-EBAY-API-CALL-NAME": call,
-              "X-EBAY-API-COMPATIBILITY-LEVEL": "1477", "X-EBAY-API-SITEID": "0", "X-EBAY-API-IAF-TOKEN": token },
-            body: `<?xml version="1.0" encoding="utf-8"?><${call}Request xmlns="urn:ebay:apis:eBLBaseComponents">${body}</${call}Request>`,
-          });
-          if (!response.ok) throw new ChannelFulfillmentProviderError("EBAY_TRACKING_AMENDMENT_FAILED", `eBay ${call} returned HTTP ${response.status}`,
-            response.status === 408 || response.status === 429 || response.status >= 500 ? "transient" : "permanent");
-          const reader = response.body?.getReader();
-          if (!reader) throw new ChannelFulfillmentProviderError("EBAY_TRACKING_RESPONSE_INVALID", "eBay returned no tracking response", "transient");
-          const decoder = new TextDecoder(); let value = ""; let bytes = 0;
-          try {
-            for (;;) {
-              const part = await reader.read(); if (part.done) break;
-              bytes += part.value.byteLength;
-              if (bytes > 2_000_000) throw new ChannelFulfillmentProviderError("EBAY_TRACKING_RESPONSE_TOO_LARGE", "eBay tracking response exceeded its bound", "permanent");
-              value += decoder.decode(part.value, { stream: true });
-            }
-            return value + decoder.decode();
-          } finally { await reader.cancel(); reader.releaseLock(); }
-        } });
+        submitFulfillment: pkg => postReplacementFulfillment(pkg) });
     };
-    const path = buildEbayShippingFulfillmentPath(orderId);
     const readCollection = async (): Promise<{ fulfillments: Record<string, unknown>[] }> => {
       const value = await this.readFulfillmentQuantityEvidence(path, token) as Record<string, unknown> | null;
       if (!value || !Array.isArray(value.fulfillments)
@@ -598,19 +612,14 @@ export class EbayApiClient {
     if (JSON.stringify(await readCollection()) !== JSON.stringify(before)) {
       throw new ChannelFulfillmentProviderError("EBAY_TRACKING_READBACK_CHANGED", "Provider package changed during amendment admission", "transient");
     }
-    const xml = (value: string): string => value.replace(/[<>&"']/g, character => ({
-      "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;",
-    })[character]!);
-    const response = await (this.options.request ?? fetch)(`${this.baseUrl}/ws/api.dll`, {
-      method: "POST", signal: AbortSignal.timeout(20_000),
-      headers: { "Content-Type": "text/xml", "X-EBAY-API-CALL-NAME": "CompleteSale",
-        "X-EBAY-API-COMPATIBILITY-LEVEL": "1477", "X-EBAY-API-SITEID": "0", "X-EBAY-API-IAF-TOKEN": token },
-      body: `<?xml version="1.0" encoding="utf-8"?><CompleteSaleRequest xmlns="urn:ebay:apis:eBLBaseComponents"><OrderID>${xml(orderId)}</OrderID><Shipment><ShipmentTrackingDetails><ShipmentTrackingNumber>${xml(fulfillment.trackingNumber)}</ShipmentTrackingNumber><ShippingCarrierUsed>${xml(fulfillment.shippingCarrierCode)}</ShippingCarrierUsed></ShipmentTrackingDetails></Shipment></CompleteSaleRequest>`,
+    await postReplacementFulfillment({
+      lineItems: expectedLines.map(line => ({ lineItemId: line.lineItemId, quantity: line.quantity })),
+      trackingNumber: fulfillment.trackingNumber,
+      shippingCarrierCode: fulfillment.shippingCarrierCode,
+      ...(fulfillment.shippedDate ? { shippedDate: fulfillment.shippedDate } : {}),
     });
-    // HTTP 200 / XML Ack alone cannot prove replacement. REST readback must
+    // HTTP 200/201 alone cannot prove replacement. REST readback must
     // show one package with the desired identity and exact quantities.
-    if (!response.ok) throw new ChannelFulfillmentProviderError("EBAY_TRACKING_AMENDMENT_FAILED",
-      `eBay CompleteSale returned HTTP ${response.status}`, response.status === 429 || response.status >= 500 ? "transient" : "permanent");
     const after = await readCollection();
     if (after.fulfillments.length !== 1 || after.fulfillments[0].shipmentTrackingNumber !== fulfillment.trackingNumber) {
       throw new ChannelFulfillmentProviderError("EBAY_TRACKING_AMENDMENT_UNVERIFIED", "eBay has not confirmed replacement tracking; retry will reread before writing", "transient");

@@ -19,7 +19,7 @@ function listingRuleView(rule: Record<string, unknown>): Record<string, unknown>
  * PUT    /api/ebay/listing-rules/:id       — Update rule
  * DELETE /api/ebay/listing-rules/:id       — Delete rule
  * GET    /api/ebay/listing-rules/resolve/:sku — Resolve effective config for a SKU
- * GET    /api/ebay/store-categories        — Fetch eBay store categories via Trading API
+ * GET    /api/ebay/store-categories        — Fetch eBay store categories via Sell Stores REST API
  * GET    /api/ebay/browse-categories       — Search eBay browse categories via taxonomy API
  * GET    /api/product-types                — List all product types
  * GET    /api/products/with-types          — List all products with type info (for assignment UI)
@@ -48,6 +48,8 @@ import {
 } from "../modules/catalog/ebay-product-metadata.api";
 import {
   deleteEbayListingRuleRecord,
+  EbayStoreCategoriesApiError,
+  fetchEbayChannelStoreCategories,
   insertEbayListingRuleRecord,
   updateEbayListingRuleRecord,
 } from "../modules/channels/ebay-route-admin.api";
@@ -453,7 +455,7 @@ export function registerEbayListingRulesRoutes(app: Express): void {
   });
 
   // -----------------------------------------------------------------------
-  // GET /api/ebay/store-categories — Fetch eBay store categories via Trading API
+  // GET /api/ebay/store-categories — Fetch eBay store categories via Sell Stores REST API
   // -----------------------------------------------------------------------
   app.get("/api/ebay/store-categories", requireAuth, async (_req: Request, res: Response) => {
     try {
@@ -464,47 +466,19 @@ export function registerEbayListingRulesRoutes(app: Express): void {
       }
 
       const accessToken = await authService.getAccessToken(EBAY_CHANNEL_ID);
-
-      // Use Trading API GetStore
-      const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
-<GetStoreRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-  <RequesterCredentials><eBayAuthToken>${accessToken}</eBayAuthToken></RequesterCredentials>
-  <CategoryStructureOnly>true</CategoryStructureOnly>
-</GetStoreRequest>`;
-
-      const resp = await fetch("https://api.ebay.com/ws/api.dll", {
-        method: "POST",
-        headers: {
-          "X-EBAY-API-COMPATIBILITY-LEVEL": "967",
-          "X-EBAY-API-CALL-NAME": "GetStore",
-          "X-EBAY-API-SITEID": "0",
-          "Content-Type": "text/xml",
-        },
-        body: xmlBody,
+      const categories = await fetchEbayChannelStoreCategories({
+        accessToken,
+        environment: authService.getEnvironment(),
       });
-
-      const xmlText = await resp.text();
-
-      // Parse categories from XML
-      const categories: Array<{ id: string; name: string; parentId?: string }> = [];
-      const categoryRegex = /<CustomCategory>([\s\S]*?)<\/CustomCategory>/g;
-      let match;
-      while ((match = categoryRegex.exec(xmlText)) !== null) {
-        const block = match[1];
-        const idMatch = block.match(/<CategoryID>(\d+)<\/CategoryID>/);
-        const nameMatch = block.match(/<Name>([^<]+)<\/Name>/);
-        if (idMatch && nameMatch) {
-          categories.push({
-            id: idMatch[1],
-            name: nameMatch[1],
-          });
-        }
-      }
 
       res.json({ categories });
     } catch (err: any) {
-      logger.error("routes.ebay_listing_rules_routes", { message: "[eBay Store Categories] Error:", error: err.message });
-      res.status(500).json({ error: err.message });
+      logger.error("routes.ebay_listing_rules_routes", {
+        message: "[eBay Store Categories] Error:",
+        error: err?.message ?? String(err),
+      });
+      const status = err instanceof EbayStoreCategoriesApiError ? err.httpStatus : 500;
+      res.status(status).json({ error: err?.message || "Failed to load eBay store categories" });
     }
   });
 
