@@ -930,10 +930,13 @@ export class PostgresCanonicalClaimInventoryRepository implements CanonicalClaim
     ])];
     const lockedLevels = rows(await input.client.query(
       `SELECT level.id, level.warehouse_location_id, level.product_variant_id,
-              level.variant_qty, level.reserved_qty, location.warehouse_id
+              level.variant_qty, level.reserved_qty, location.warehouse_id,
+              to_jsonb(wh)->>'hub_warehouse_id' AS hub_warehouse_id
        FROM inventory.inventory_levels AS level
        JOIN warehouse.warehouse_locations AS location
          ON location.id = level.warehouse_location_id
+       LEFT JOIN warehouse.warehouses AS wh
+         ON wh.id = location.warehouse_id
        WHERE level.id = ANY($1::integer[])
        ORDER BY level.warehouse_location_id, level.product_variant_id, level.id
        FOR UPDATE OF level`,
@@ -1064,8 +1067,10 @@ export class PostgresCanonicalClaimInventoryRepository implements CanonicalClaim
     for (const relocation of relocations) {
       const level = levelsById.get(relocation.resource.inventoryLevelId);
       const lot = lotsById.get(relocation.inventoryLotId);
+      const sourceWarehouseId = level ? positiveInteger(level.warehouse_id, "sourceLevel.warehouseId") : 0;
+      const sourceHubWarehouseId = level?.hub_warehouse_id != null ? Number(level.hub_warehouse_id) : null;
       if (!level || !lot
-        || positiveInteger(level.warehouse_id, "sourceLevel.warehouseId") !== targetWarehouseId
+        || (sourceWarehouseId !== targetWarehouseId && sourceHubWarehouseId !== targetWarehouseId)
         || Number(level.warehouse_location_id) !== relocation.resource.warehouseLocationId
         || Number(level.product_variant_id) !== relocation.resource.sourceVariantId
         || Number(lot.warehouse_location_id) !== relocation.resource.warehouseLocationId

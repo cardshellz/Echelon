@@ -216,7 +216,7 @@ function selectReconciliationReleases(
   line: FulfillmentClaimLine,
   selectedLocationId: number,
   quantity: bigint,
-  sourceWarehouseId?: number,
+  sourceWarehouseScope?: number | { primaryWarehouseId: number; allowedWarehouseIds: ReadonlySet<number> },
 ): Array<{
   inventory: CanonicalClaimInventoryReleaseResource;
   allocations: readonly {
@@ -242,9 +242,22 @@ function selectReconciliationReleases(
       landedUnitCostMills: bigint;
     }[];
   }> = [];
-  for (const resource of line.resources.filter((entry) =>
-    entry.warehouseLocationId !== selectedLocationId
-    && (sourceWarehouseId == null || entry.warehouseId === sourceWarehouseId))) {
+  const candidateResources = line.resources
+    .filter((entry) => {
+      if (entry.warehouseLocationId === selectedLocationId) return false;
+      if (sourceWarehouseScope == null) return true;
+      if (typeof sourceWarehouseScope === "number") return entry.warehouseId === sourceWarehouseScope;
+      return sourceWarehouseScope.allowedWarehouseIds.has(entry.warehouseId);
+    })
+    .sort((left, right) => {
+      if (sourceWarehouseScope != null && typeof sourceWarehouseScope === "object") {
+        const leftLocal = left.warehouseId === sourceWarehouseScope.primaryWarehouseId ? 0 : 1;
+        const rightLocal = right.warehouseId === sourceWarehouseScope.primaryWarehouseId ? 0 : 1;
+        if (leftLocal !== rightLocal) return leftLocal - rightLocal;
+      }
+      return 0;
+    });
+  for (const resource of candidateResources) {
     if (remaining === BigInt(0)) break;
     const take = openResourceQty(resource) < remaining ? openResourceQty(resource) : remaining;
     if (take <= BigInt(0)) continue;
@@ -1057,6 +1070,25 @@ export async function reconcileObservedPickLocation(
     input.command.warehouseLocationId,
     input.orderWarehouseId,
   );
+  const hasRemoteWarehouseClaimResource = input.line.resources.some(
+    (resource) =>
+      resource.warehouseLocationId !== input.command.warehouseLocationId
+      && resource.warehouseId !== targetWarehouseId
+      && openResourceQty(resource) > BigInt(0),
+  );
+  const allowedWarehouseIds = new Set<number>([targetWarehouseId]);
+  if (hasRemoteWarehouseClaimResource) {
+    const scopeRows = rows(await client.query(
+      `SELECT id
+       FROM warehouse.warehouses
+       WHERE is_active = 1
+         AND (id = $1 OR to_jsonb(warehouses)->>'hub_warehouse_id' = $1::text)`,
+      [targetWarehouseId],
+    ));
+    for (const row of scopeRows) {
+      allowedWarehouseIds.add(positiveInteger(row.id, "warehouse.id"));
+    }
+  }
   const targetInventoryLevelId = await inventoryWriter.ensureInventoryLevel({
     client,
     productVariantId: input.line.targetVariantId,
@@ -1067,7 +1099,7 @@ export async function reconcileObservedPickLocation(
     input.line,
     input.command.warehouseLocationId,
     input.quantity,
-    targetWarehouseId,
+    { primaryWarehouseId: targetWarehouseId, allowedWarehouseIds },
   );
   const targetResourceRow = rows(await client.query(
     `INSERT INTO inventory.availability_claim_resources (

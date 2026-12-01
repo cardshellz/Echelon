@@ -15,6 +15,7 @@ export const transferLocationSchema = z.object({
   zone: z.string().nullable(),
   warehouseId: z.number().int().positive().nullable(),
   isActive: z.number().int(),
+  isPickable: z.number().int().optional(),
 });
 export const transferWarehouseSchema = z.object({
   id: z.number().int().positive(),

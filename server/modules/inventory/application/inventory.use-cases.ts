@@ -2214,7 +2214,11 @@ export class InventoryUseCases {
       }
       await lockInventoryCostGraph(tx);
       let reservedPlan: ReservedTransferPlan | null = null;
-      if (quantityPosting && params.moveReserved) {
+      const mayMoveReserved = Boolean(params.moveReserved)
+        || (params.interwarehouseTransfer != null
+          && params.interwarehouseTransfer.stage !== "dispatch"
+          && Boolean(this.reservedTransferOwner));
+      if (quantityPosting && mayMoveReserved) {
         if (!this.reservedTransferOwner) throw new AppError("The canonical reserved-transfer owner is unavailable", "TRANSFER_OWNER_UNAVAILABLE", 503);
         await this.reservedTransferOwner.lockSource(quantityTransactionFromDrizzle(tx), params);
       }
@@ -2263,6 +2267,7 @@ export class InventoryUseCases {
       if (toLoc.isActive !== 1) throw new Error(`Destination location ${toLoc.code} is inactive`);
       if (fromLoc.warehouseId == null) throw new Error(`Source location ${fromLoc.code} is not assigned to a warehouse`);
       if (toLoc.warehouseId == null) throw new Error(`Destination location ${toLoc.code} is not assigned to a warehouse`);
+      let interwarehouseDestinationLocationId: number | null = null;
       if (fromLoc.warehouseId !== toLoc.warehouseId) {
         if (!params.interwarehouseTransfer || params.referenceType !== "interwarehouse_transfer") throw new InventoryQuantityError(
           "INTERWAREHOUSE_TRANSFER_WORKFLOW_REQUIRED",
@@ -2315,6 +2320,7 @@ export class InventoryUseCases {
           "The inventory movement does not match the locked transfer order and SKU.",
           { transferId: params.interwarehouseTransfer.transferId, stage: params.interwarehouseTransfer.stage },
         );
+        interwarehouseDestinationLocationId = Number(workflow.destination_location_id);
       }
 
       if (quantityPosting) await tx.execute(sql`SELECT id FROM inventory.inventory_levels
@@ -2338,10 +2344,14 @@ export class InventoryUseCases {
       // to moving the reservation with the stock.
       const reserved = sourceLevel.reservedQty || 0;
       const available = sourceLevel.variantQty - reserved;
+      const effectiveMoveReserved = Boolean(params.moveReserved)
+        || (params.interwarehouseTransfer != null
+          && params.interwarehouseTransfer.stage !== "dispatch"
+          && reserved > 0);
 
       let reservedToMove = 0;
       if (available < params.qty) {
-        if (!params.moveReserved) {
+        if (!effectiveMoveReserved) {
           const err = new AppError(
             `Insufficient available at source: need ${params.qty}, have ${available} available (${reserved} reserved)`,
             "TRANSFER_BLOCKED_BY_RESERVATION", 409,
@@ -2366,18 +2376,68 @@ export class InventoryUseCases {
       // already picked at the source bin, refuse and ask the user to finish or
       // cancel that pick first.
       if (reservedToMove > 0) {
-        if (fromLoc.warehouseId !== toLoc.warehouseId) {
-          throw new AppError("Reserved order stock must remain in its order's warehouse.", "TRANSFER_RESERVED_WAREHOUSE_MISMATCH", 409);
-        }
-        if (quantityPosting ? toLoc.isPickable !== 1 : (toLoc.isPickable === 0 || (toLoc.locationType && toLoc.locationType !== "pick"))) {
-          throw new AppError("Reserved order stock must move to a pickable destination bin.", "TRANSFER_RESERVED_DESTINATION_UNAVAILABLE", 409);
-        }
-        if (quantityPosting) {
+        if (params.interwarehouseTransfer) {
+          if (!this.reservedTransferOwner) {
+            throw new AppError("The canonical reserved-transfer owner is unavailable", "TRANSFER_OWNER_UNAVAILABLE", 503);
+          }
+          let targetWarehouseId = toLoc.warehouseId;
+          let allowTransitCustody = false;
+          if (params.interwarehouseTransfer.stage === "dispatch") {
+            await tx.execute(sql`SELECT id FROM warehouse.warehouse_locations WHERE id = ${interwarehouseDestinationLocationId} FOR SHARE`);
+            const [finalDestLoc] = await tx
+              .select()
+              .from(warehouseLocations)
+              .where(eq(warehouseLocations.id, interwarehouseDestinationLocationId!))
+              .limit(1);
+            if (!finalDestLoc || finalDestLoc.isActive !== 1 || finalDestLoc.warehouseId == null
+              || !(finalDestLoc.isPickable === 1 || (fromLoc.isPickable === 0 && finalDestLoc.locationType === "reserve"))) {
+              throw new AppError("Reserved order stock must move to a pickable destination bin.", "TRANSFER_RESERVED_DESTINATION_UNAVAILABLE", 409);
+            }
+            targetWarehouseId = finalDestLoc.warehouseId;
+          } else if (params.interwarehouseTransfer.stage === "receive") {
+            if (!(toLoc.isPickable === 1 || toLoc.locationType === "reserve")) {
+              throw new AppError("Reserved order stock must move to a pickable destination bin.", "TRANSFER_RESERVED_DESTINATION_UNAVAILABLE", 409);
+            }
+          } else {
+            allowTransitCustody = true;
+          }
           reservedPlan = await this.reservedTransferOwner!.plan(quantityTransactionFromDrizzle(tx), {
-            productVariantId: params.productVariantId, fromLocationId: params.fromLocationId, toLocationId: params.toLocationId, sourceLevelId: sourceLevel.id, warehouseId: fromLoc.warehouseId,
-            quantity: params.qty, onHand: sourceLevel.variantQty, reserved,
+            productVariantId: params.productVariantId,
+            fromLocationId: params.fromLocationId,
+            toLocationId: params.toLocationId,
+            sourceLevelId: sourceLevel.id,
+            warehouseId: fromLoc.warehouseId,
+            targetWarehouseId,
+            allowTransitCustody,
+            quantity: params.qty,
+            onHand: sourceLevel.variantQty,
+            reserved,
           });
           reservedToMove = reservedPlan.reservedQuantity;
+        } else {
+          if (fromLoc.warehouseId !== toLoc.warehouseId) {
+            throw new AppError("Reserved order stock must remain in its order's warehouse.", "TRANSFER_RESERVED_WAREHOUSE_MISMATCH", 409);
+          }
+          const destinationAllowsReserved = quantityPosting
+            ? (toLoc.isPickable === 1 || (fromLoc.isPickable === 0 && toLoc.locationType === "reserve"))
+            : !(toLoc.isPickable === 0 || (toLoc.locationType && toLoc.locationType !== "pick"));
+          if (!destinationAllowsReserved) {
+            throw new AppError("Reserved order stock must move to a pickable destination bin.", "TRANSFER_RESERVED_DESTINATION_UNAVAILABLE", 409);
+          }
+          if (quantityPosting) {
+            reservedPlan = await this.reservedTransferOwner!.plan(quantityTransactionFromDrizzle(tx), {
+              productVariantId: params.productVariantId,
+              fromLocationId: params.fromLocationId,
+              toLocationId: params.toLocationId,
+              sourceLevelId: sourceLevel.id,
+              warehouseId: fromLoc.warehouseId,
+              targetWarehouseId: toLoc.warehouseId,
+              quantity: params.qty,
+              onHand: sourceLevel.variantQty,
+              reserved,
+            });
+            reservedToMove = reservedPlan.reservedQuantity;
+          }
         }
       }
       if (reservedToMove > 0 && !quantityPosting) {
@@ -2471,9 +2531,11 @@ export class InventoryUseCases {
             plan: reservedPlan, lots: lotMovements, destinationLevelId: targetLevel.id, warehouseId: toLoc.warehouseId,
             commandKey: quantityKey!, actor: params.userId || "system:inventory_transfer", occurredAt,
           });
-          orderItemsRepointed = await repointCanonicalTransferPickLines(tx, {
-            orderItemIds: reservedPlan.orderItemIds, destinationCode: toLoc.code, destinationZone: toLoc.zone ?? "U",
-          });
+          if (toLoc.isPickable === 1 && reservedPlan.orderItemIds.length > 0) {
+            orderItemsRepointed = await repointCanonicalTransferPickLines(tx, {
+              orderItemIds: reservedPlan.orderItemIds, destinationCode: toLoc.code, destinationZone: toLoc.zone ?? "U",
+            });
+          }
         }
       }
 

@@ -25,6 +25,7 @@ export const createInterwarehouseTransferSchema = z.object({
   variantId: positivePgInteger,
   quantity: positivePgInteger,
   notes: z.string().trim().max(5000).optional(),
+  moveReserved: z.boolean().optional(),
 }).strict().refine((input) => input.fromLocationId !== input.toLocationId, {
   message: "Source and destination must be different",
   path: ["toLocationId"],

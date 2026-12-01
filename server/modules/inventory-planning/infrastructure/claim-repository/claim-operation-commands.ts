@@ -33,6 +33,7 @@ import {
   requireCanonicalAuthority,
   requirePickableLocation,
 } from "./claim-order-and-locks";
+import { replanPooledFollowerClaims } from "./claim-pooled-conversions";
 import {
   hash,
   InventoryAvailabilityClaimRepositoryError,
@@ -643,16 +644,17 @@ async function rebindPackageOperationInputSourceIfRequested(
   return true;
 }
 
-async function executeLockedPackageOperation(
+export async function executeLockedPackageOperation(
   deps: ClaimRepositoryDependencies,
   client: PoolClient,
   claim: PersistedClaim,
   command: CanonicalAvailabilityClaimOperationExecutionCommand,
   occurredAt: Date,
   preferredSourceLocationId?: number,
+  relocatedTarget?: { warehouseId: number; outputLocationId: number },
 ): Promise<CanonicalAvailabilityClaimOperationExecutionResult> {
-  const operation = await lockPackageOperation(client, claim.id, command.operationKey);
-  const plannedOperation = assertOperationMatchesPlan(claim, operation);
+  const operation = await lockPackageOperation(client, claim.id, command.operationKey, relocatedTarget);
+  const plannedOperation = assertOperationMatchesPlan(claim, operation, relocatedTarget != null);
   let resources = await loadOperationExecutionResources(client, claim.id, operation, plannedOperation);
   if (await rebindPackageOperationInputSourceIfRequested(
     deps,
@@ -676,13 +678,25 @@ async function executeLockedPackageOperation(
     orderId: claim.orderId, orderItemId: operation.orderItemId,
     actor: command.actor, reason: command.reason, occurredAt,
   });
-  return recordOperationExecution(client, {
+  const result = await recordOperationExecution(client, {
     claim, operation, resources, command, requestHash: hash(command),
     outputInventoryLevelId: execution.outputInventoryLevelId,
     committedLotAllocations: execution.committedLotAllocations,
     totalInputCostMills: execution.totalInputCostMills, occurredAt,
     commandType: "execute", eventType: "claim_operation_executed",
   });
+  if (operation.outputQty > operation.committedOutputQty) {
+    const authority = await requireCanonicalAuthority(client);
+    await replanPooledFollowerClaims(deps, client, {
+      donorClaim: claim,
+      authority,
+      actor: command.actor,
+      reason: command.reason,
+      idempotencyPrefix: `exec:${command.idempotencyKey}`,
+      occurredAt,
+    });
+  }
+  return result;
 }
 
 /**
@@ -711,16 +725,57 @@ export async function materializePickPackageConversions(
      WHERE claim_id = $1 AND claim_line_id = $2 ORDER BY operation_key FOR UPDATE`,
     [claim.id.toString(), line.id.toString()],
   );
-  const operations = selectClaimPickPackageConversions({
+  const statesMap = new Map(stateRows.rows.map((row) => [row.operation_key, row.status]));
+  const operations = [...selectClaimPickPackageConversions({
     operations: claim.plan.operations,
-    states: new Map(stateRows.rows.map((row) => [row.operation_key, row.status])),
+    states: statesMap,
     orderItemId: line.orderItemId,
     targetVariantId: line.targetVariantId,
     warehouseId,
     locationId: command.warehouseLocationId,
     readyQty,
     pickQty: quantity,
-  });
+  })];
+  // Also select untouched package conversions whose planned outputLocationId was null
+  // (e.g. planned in a satellite reserve warehouse or unslotted at claim time) once all
+  // of their open input resources physically reside in the pick warehouse.
+  const selectedKeys = new Set(operations.map((op) => op.operationKey));
+  let plannedCoveredQty = readyQty + operations
+    .filter((op) => op.parentOperationKey === null && op.destinationVariantId === line.targetVariantId)
+    .reduce((sum, op) => sum + BigInt(op.committedOutputQty), BigInt(0));
+  const relocatedCandidates = claim.plan.operations
+    .filter((op) =>
+      op.lineKey === `order-item:${line.orderItemId}`
+      && !selectedKeys.has(op.operationKey)
+      && op.parentOperationKey === null
+      && op.operationType !== "component_build"
+      && op.destinationVariantId === line.targetVariantId
+      && (op.outputLocationId === null || op.warehouseId !== warehouseId)
+      && ["pending", "ready"].includes(statesMap.get(op.operationKey) ?? ""))
+    .sort((left, right) => left.operationKey.localeCompare(right.operationKey, "en"));
+  const relocatedOperationKeys = new Set<string>();
+  if (plannedCoveredQty < quantity && relocatedCandidates.length > 0) {
+    const candidateResourceRows = rows(await client.query(
+      `SELECT consumer_operation_key, warehouse_id,
+              (claimed_qty - released_qty - consumed_qty - picked_qty) AS open_qty
+       FROM inventory.availability_claim_resources
+       WHERE claim_id = $1 AND claim_line_id = $2
+         AND consumer_operation_key = ANY($3::varchar[])
+         AND (claimed_qty - released_qty - consumed_qty - picked_qty) > 0`,
+      [claim.id.toString(), line.id.toString(), relocatedCandidates.map((op) => op.operationKey)],
+    ));
+    for (const candidate of relocatedCandidates) {
+      if (plannedCoveredQty >= quantity) break;
+      const openInputs = candidateResourceRows.filter(
+        (row) => String(row.consumer_operation_key) === candidate.operationKey,
+      );
+      if (openInputs.length > 0 && openInputs.every((row) => Number(row.warehouse_id) === warehouseId)) {
+        operations.push(candidate);
+        relocatedOperationKeys.add(candidate.operationKey);
+        plannedCoveredQty += BigInt(candidate.committedOutputQty);
+      }
+    }
+  }
   // Owner decision (2026-10-18, #64366): an assembled SKU assembles at pick.
   // A graph that contains a component build has no stocked intermediate to
   // queue replenishment against, so its package conversions run inline too.
@@ -751,7 +806,7 @@ export async function materializePickPackageConversions(
     }
     if (!assemblesAtPick && !await deps.isPackageConversionInline(client, {
       destinationVariantId: operation.destinationVariantId,
-      warehouseId: operation.warehouseId,
+      warehouseId,
       outputQty: BigInt(operation.outputQty),
       method: operation.operationType === "break_pack" ? "case_break" : "package_conversion",
     })) {
@@ -761,7 +816,8 @@ export async function materializePickPackageConversions(
         { claimId: claim.id.toString(), operationKey: operation.operationKey },
       );
     }
-    await requirePickableLocation(client, operation.outputLocationId!, warehouseId);
+    const effectiveOutputLocationId = operation.outputLocationId ?? command.warehouseLocationId;
+    await requirePickableLocation(client, effectiveOutputLocationId, warehouseId);
     const executionCommand = canonicalAvailabilityClaimOperationExecutionCommandSchema.parse({
       claimId: claim.id.toString(),
       operationKey: operation.operationKey,
@@ -777,6 +833,9 @@ export async function materializePickPackageConversions(
       executionCommand,
       occurredAt,
       command.preferredConversionSourceLocationId,
+      relocatedOperationKeys.has(operation.operationKey)
+        ? { warehouseId, outputLocationId: effectiveOutputLocationId }
+        : undefined,
     );
   }
   return operations.length > 0;
@@ -838,12 +897,29 @@ export async function executePackageClaimOperation(
       }
       await lockGraphProducts(client, graphProductIds);
       const order = await loadOrder(client, preliminaryClaim.orderId, true);
-      if (["cancelled", "shipped"].includes(order.warehouseStatus)) {
+      if (order.warehouseStatus === "cancelled") {
         throw new InventoryAvailabilityClaimRepositoryError(
           "CLAIM_ORDER_NOT_EXECUTABLE",
           "A cancelled or shipped order cannot execute a claim transformation.",
           { claimId: claimId.toString(), orderId: order.orderId, warehouseStatus: order.warehouseStatus },
         );
+      }
+      if (order.warehouseStatus === "shipped") {
+        const openCorrection = rows(await client.query(
+          `SELECT c.id
+           FROM wms.pick_corrections AS c
+           JOIN wms.order_items AS i ON i.id = c.order_item_id
+           WHERE i.order_id = $1 AND c.state <> 'resolved'
+           LIMIT 1`,
+          [order.orderId],
+        ));
+        if (openCorrection.length === 0) {
+          throw new InventoryAvailabilityClaimRepositoryError(
+            "CLAIM_ORDER_NOT_EXECUTABLE",
+            "A cancelled or shipped order cannot execute a claim transformation.",
+            { claimId: claimId.toString(), orderId: order.orderId, warehouseStatus: order.warehouseStatus },
+          );
+        }
       }
       const claim = await loadActiveClaimById(client, claimId, true);
       if (!claim || claim.id !== preliminaryClaim.id || claim.orderId !== preliminaryClaim.orderId) {

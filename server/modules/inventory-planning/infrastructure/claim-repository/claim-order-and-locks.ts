@@ -315,6 +315,18 @@ export async function lockSnapshotResources(
       [variantIds],
     );
   }
+  const donorClaimIds = [...new Set((snapshot.pooledConversionSurpluses ?? []).map((entry) => entry.donorClaimId))]
+    .sort((left, right) => (BigInt(left) < BigInt(right) ? -1 : BigInt(left) > BigInt(right) ? 1 : 0));
+  if (donorClaimIds.length > 0) {
+    await client.query(
+      `SELECT id
+       FROM inventory.availability_claim_operations
+       WHERE claim_id = ANY($1::bigint[])
+       ORDER BY claim_id, operation_key, id
+       FOR UPDATE`,
+      [donorClaimIds],
+    );
+  }
 }
 
 export async function loadActiveClaim(

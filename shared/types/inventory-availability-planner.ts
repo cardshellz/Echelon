@@ -184,6 +184,18 @@ export const plannerOutputLocationSchema = z.object({
   warehouseLocationId: positiveInteger,
 }).strict();
 
+export const plannerPooledConversionSurplusSchema = z.object({
+  donorClaimId: plannerPositiveQuantitySchema,
+  donorOperationKey: nonblank(300),
+  warehouseId: positiveInteger,
+  operationType: z.enum(["break_pack", "assemble_pack", "directed_conversion"]),
+  authorityId: positiveInteger,
+  sourceVariantId: positiveInteger,
+  destinationVariantId: positiveInteger,
+  availableOutputQty: plannerPositiveQuantitySchema,
+  outputLocationId: positiveInteger.nullable(),
+}).strict();
+
 const supplySnapshotEvidenceShape = {
   variants: z.array(plannerVariantSchema),
   warehouses: z.array(plannerWarehouseSchema),
@@ -194,6 +206,7 @@ const supplySnapshotEvidenceShape = {
   transformationModels: z.array(plannerTransformationModelSchema),
   legacyRecipes: z.array(plannerLegacyRecipeSchema),
   outputLocations: z.array(plannerOutputLocationSchema),
+  pooledConversionSurpluses: z.array(plannerPooledConversionSurplusSchema).optional(),
   claimProjectionSource: z.literal("inventory_levels.reserved_qty"),
 } as const;
 
@@ -344,6 +357,19 @@ export const plannerOperationSchema = z.object({
   }
 });
 
+export const plannerPooledOperationSchema = z.object({
+  lineKey: nonblank(200),
+  donorClaimId: plannerPositiveQuantitySchema,
+  donorOperationKey: nonblank(300),
+  warehouseId: positiveInteger,
+  operationType: z.enum(["break_pack", "assemble_pack", "directed_conversion"]),
+  authorityId: positiveInteger,
+  sourceVariantId: positiveInteger,
+  destinationVariantId: positiveInteger,
+  committedOutputQty: plannerPositiveQuantitySchema,
+  outputLocationId: positiveInteger.nullable(),
+}).strict();
+
 export const claimPlanSchema = z.object({
   requestKey: nonblank(200),
   scope: fulfillmentScopeSchema,
@@ -357,6 +383,7 @@ export const claimPlanSchema = z.object({
   }).strict()),
   resourceClaims: z.array(resourceClaimSegmentSchema),
   operations: z.array(plannerOperationSchema),
+  pooledOperations: z.array(plannerPooledOperationSchema).optional(),
   fulfillmentGroups: z.array(z.object({
     groupKey: nonblank(300),
     warehouseId: positiveInteger,

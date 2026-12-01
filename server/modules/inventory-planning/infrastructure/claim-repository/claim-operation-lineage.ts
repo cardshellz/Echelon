@@ -58,6 +58,7 @@ export async function lockPackageOperation(
   client: PoolClient,
   claimId: bigint,
   operationKey: string,
+  fallbackOutputLocation?: { warehouseId: number; outputLocationId: number },
 ): Promise<LockedClaimPackageOperation> {
   const row = rows(await client.query(
     `SELECT operation.id, operation.claim_line_id, line.order_item_id,
@@ -101,7 +102,10 @@ export async function lockPackageOperation(
       { claimId: claimId.toString(), operationKey },
     );
   }
-  if (row.output_location_id == null) {
+  const resolvedOutputLocationId = row.output_location_id != null
+    ? positiveInteger(row.output_location_id, "claimOperation.outputLocationId")
+    : fallbackOutputLocation?.outputLocationId ?? null;
+  if (resolvedOutputLocationId == null) {
     throw new InventoryAvailabilityClaimRepositoryError(
       "CLAIM_OPERATION_OUTPUT_LOCATION_MISSING",
       "A package transformation cannot execute without its planned output location.",
@@ -129,14 +133,14 @@ export async function lockPackageOperation(
     orderItemId: positiveInteger(row.order_item_id, "claimLine.orderItemId"),
     operationKey: String(row.operation_key),
     parentOperationKey: row.parent_operation_key == null ? null : String(row.parent_operation_key),
-    warehouseId: positiveInteger(row.warehouse_id, "claimOperation.warehouseId"),
+    warehouseId: fallbackOutputLocation?.warehouseId ?? positiveInteger(row.warehouse_id, "claimOperation.warehouseId"),
     operationType: row.operation_type,
     authorityId: positiveInteger(row.authority_id, "claimOperation.authorityId"),
     destinationVariantId: positiveInteger(row.destination_variant_id, "claimOperation.destinationVariantId"),
     plannedExecutions: positiveBigInt(row.planned_executions, "claimOperation.plannedExecutions"),
     outputQty: positiveBigInt(row.output_qty, "claimOperation.outputQty"),
     committedOutputQty: positiveBigInt(row.committed_output_qty, "claimOperation.committedOutputQty"),
-    outputLocationId: positiveInteger(row.output_location_id, "claimOperation.outputLocationId"),
+    outputLocationId: resolvedOutputLocationId,
     status: String(row.status),
   } as LockedClaimPackageOperation;
 }
@@ -292,6 +296,7 @@ export async function lockHandedOffBuildOperation(
 export function assertOperationMatchesPlan(
   claim: PersistedClaim,
   operation: LockedClaimOperation,
+  relocatedExecution?: boolean,
 ): ClaimPlanDto["operations"][number] {
   const planned = claim.plan.operations.find((candidate) => candidate.operationKey === operation.operationKey);
   if (!planned) {
@@ -303,7 +308,7 @@ export function assertOperationMatchesPlan(
   }
   const persistedEvidence = {
     lineKey: `order-item:${operation.orderItemId}`,
-    warehouseId: operation.warehouseId,
+    warehouseId: relocatedExecution ? planned.warehouseId : operation.warehouseId,
     operationKey: operation.operationKey,
     parentOperationKey: operation.parentOperationKey,
     operationType: operation.operationType,
@@ -312,7 +317,9 @@ export function assertOperationMatchesPlan(
     plannedExecutions: operation.plannedExecutions.toString(),
     outputQty: operation.outputQty.toString(),
     committedOutputQty: operation.committedOutputQty.toString(),
-    outputLocationId: operation.outputLocationId,
+    outputLocationId: relocatedExecution && planned.outputLocationId === null
+      ? null
+      : operation.outputLocationId,
   };
   const plannedEvidence = {
     lineKey: planned.lineKey,
@@ -436,6 +443,17 @@ export async function loadOperationExecutionResources(
   const executionResources: CanonicalClaimInventoryExecutionResource[] = [];
   for (const row of resourceRows) {
     const claimResourceId = positiveBigInt(row.id, "claimResource.id");
+    const claimed = positiveBigInt(row.claimed_qty, "claimResource.claimedQty");
+    const released = BigInt(String(row.released_qty));
+    const consumed = BigInt(String(row.consumed_qty));
+    const picked = BigInt(String(row.picked_qty ?? 0));
+    const open = claimed - released - consumed - picked;
+    // A prior source-bin transfer or rebind releases the old resource row (released = claimed)
+    // and records a replacement open resource row. Skip fully-released unconsumed predecessors.
+    if (open === BigInt(0) && released === claimed && consumed === BigInt(0) && picked === BigInt(0)
+      && resourceRows.length > 1) {
+      continue;
+    }
     if (positiveBigInt(row.claim_line_id, "claimResource.claimLineId") !== operation.claimLineId
       || positiveInteger(row.warehouse_id, "claimResource.warehouseId") !== operation.warehouseId) {
       throw new InventoryAvailabilityClaimRepositoryError(
@@ -444,11 +462,6 @@ export async function loadOperationExecutionResources(
         { claimId: claimId.toString(), operationKey: operation.operationKey, claimResourceId: claimResourceId.toString() },
       );
     }
-    const claimed = positiveBigInt(row.claimed_qty, "claimResource.claimedQty");
-    const released = BigInt(String(row.released_qty));
-    const consumed = BigInt(String(row.consumed_qty));
-    const picked = BigInt(String(row.picked_qty ?? 0));
-    const open = claimed - released - consumed - picked;
     if (open <= BigInt(0)) {
       throw new InventoryAvailabilityClaimRepositoryError(
         "CLAIM_OPERATION_RESOURCE_NOT_OPEN",

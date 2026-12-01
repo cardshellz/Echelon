@@ -81,7 +81,7 @@ async function loadDisplacementNeed(
   order: LockedOrder,
   orderItemId: number,
   quantity: bigint,
-): Promise<{ targetVariantId: number; warehouseId: number; shortQty: bigint }> {
+): Promise<{ targetVariantId: number; warehouseId: number; shortQty: bigint; replacesRemoteConversion: boolean }> {
   if (order.warehouseId == null) {
     throw new InventoryAvailabilityClaimRepositoryError(
       "CLAIM_DISPLACEMENT_SCOPE_UNSUPPORTED",
@@ -90,7 +90,7 @@ async function loadDisplacementNeed(
     );
   }
   const line = rows(await client.query(
-    `SELECT target_variant_id, planned_qty, released_target_qty, consumed_target_qty, picked_target_qty
+    `SELECT id, target_variant_id, planned_qty, released_target_qty, consumed_target_qty, picked_target_qty
      FROM inventory.availability_claim_lines
      WHERE claim_id = $1 AND order_item_id = $2`,
     [claim.id.toString(), orderItemId],
@@ -102,23 +102,64 @@ async function loadDisplacementNeed(
       { claimId: claim.id.toString(), orderItemId },
     );
   }
+  const targetVariantId = positiveInteger(line.target_variant_id, "claimLine.targetVariantId");
   const open = nonnegativeBigInt(line.planned_qty, "claimLine.plannedQty")
     - nonnegativeBigInt(line.released_target_qty, "claimLine.releasedTargetQty")
     - nonnegativeBigInt(line.consumed_target_qty, "claimLine.consumedTargetQty")
     - nonnegativeBigInt(line.picked_target_qty, "claimLine.pickedTargetQty");
   const shortQty = quantity - open;
-  if (shortQty <= BigInt(0)) {
-    throw new InventoryAvailabilityClaimRepositoryError(
-      "CLAIM_DISPLACEMENT_NOT_REQUIRED",
-      "The confirmed line already owns enough reserved stock.",
-      { claimId: claim.id.toString(), orderItemId },
-    );
+  if (shortQty > BigInt(0)) {
+    return {
+      targetVariantId,
+      warehouseId: order.warehouseId,
+      shortQty,
+      replacesRemoteConversion: false,
+    };
   }
-  return {
-    targetVariantId: positiveInteger(line.target_variant_id, "claimLine.targetVariantId"),
-    warehouseId: order.warehouseId,
-    shortQty,
-  };
+  // A confirmed shipment whose remaining supply is an untouched remote conversion
+  // in another warehouse needs direct stock in the order's own warehouse when
+  // newer unstarted orders hold all local finished units.
+  const directLocalRow = rows(await client.query(
+    `SELECT COALESCE(SUM(claimed_qty - released_qty - consumed_qty - picked_qty), 0) AS direct_open_qty
+     FROM inventory.availability_claim_resources
+     WHERE claim_id = $1 AND claim_line_id = $2
+       AND warehouse_id = $3 AND source_variant_id = $4
+       AND consumer_operation_key IS NULL`,
+    [claim.id.toString(), String(line.id), order.warehouseId, targetVariantId],
+  ))[0];
+  const directLocalOpen = nonnegativeBigInt(directLocalRow?.direct_open_qty ?? 0, "claimLine.directOpenQty");
+  const localShortQty = quantity - directLocalOpen;
+  if (localShortQty > BigInt(0)) {
+    const remoteConversionRow = rows(await client.query(
+      `SELECT COALESCE(SUM(committed_output_qty), 0) AS remote_committed_qty
+       FROM inventory.availability_claim_operations
+       WHERE claim_id = $1 AND claim_line_id = $2
+         AND warehouse_id <> $3
+         AND destination_variant_id = $4
+         AND parent_operation_key IS NULL
+         AND operation_type IN ('break_pack', 'assemble_pack', 'directed_conversion')
+         AND status IN ('pending', 'ready')
+         AND executed_executions = 0 AND released_executions = 0`,
+      [claim.id.toString(), String(line.id), order.warehouseId, targetVariantId],
+    ))[0];
+    const remoteCommittedQty = nonnegativeBigInt(
+      remoteConversionRow?.remote_committed_qty ?? 0,
+      "claimLine.remoteCommittedQty",
+    );
+    if (remoteCommittedQty >= localShortQty) {
+      return {
+        targetVariantId,
+        warehouseId: order.warehouseId,
+        shortQty: localShortQty,
+        replacesRemoteConversion: true,
+      };
+    }
+  }
+  throw new InventoryAvailabilityClaimRepositoryError(
+    "CLAIM_DISPLACEMENT_NOT_REQUIRED",
+    "The confirmed line already owns enough reserved stock.",
+    { claimId: claim.id.toString(), orderItemId },
+  );
 }
 
 /**
@@ -312,7 +353,9 @@ export async function executeDisplaceForConfirmedShipment(
       }
       const baseline = await loadClaimLineBalances(client, claim);
       const beforeRejection = rejectSupplyRefreshBeforePlanning(baseline);
-      if (beforeRejection) throw supplyRefreshError(beforeRejection, command.orderId, claim);
+      if (beforeRejection && !(lockedNeed.replacesRemoteConversion && beforeRejection.code === "CLAIM_SUPPLY_REFRESH_NOT_SHORT")) {
+        throw supplyRefreshError(beforeRejection, command.orderId, claim);
+      }
       await lockSnapshotResources(client, preliminarySnapshot);
 
       const recipientCommand = canonicalAvailabilityClaimReplacementCommandSchema.parse({
@@ -407,12 +450,28 @@ export async function executeDisplaceForConfirmedShipment(
           "The planner blocked the confirmed order's replacement claim.", { blockers: recipientPlan.plan.blockers });
       }
       const planRejection = rejectSupplyRefreshPlan(baseline, recipientPlan.plan.lines);
-      if (planRejection) throw supplyRefreshError(planRejection, command.orderId, claim);
+      if (planRejection && !(lockedNeed.replacesRemoteConversion && planRejection.code === "CLAIM_SUPPLY_REFRESH_NO_IMPROVEMENT")) {
+        throw supplyRefreshError(planRejection, command.orderId, claim);
+      }
       const confirmedLine = recipientPlan.plan.lines.find((line) => line.lineKey === `order-item:${command.orderItemId}`);
       if (!confirmedLine || BigInt(confirmedLine.shortfallQty) !== BigInt(0)) {
         throw displacementError("CLAIM_DISPLACEMENT_INSUFFICIENT",
           "Displacement would not fully reserve the confirmed line; nothing was changed.",
           { orderItemId: command.orderItemId, shortfallQty: confirmedLine?.shortfallQty ?? null });
+      }
+      if (lockedNeed.replacesRemoteConversion) {
+        const directLocalPlanned = recipientPlan.plan.resourceClaims
+          .filter((resource) =>
+            resource.lineKey === `order-item:${command.orderItemId}`
+            && resource.consumerOperationKey === null
+            && resource.warehouseId === lockedNeed.warehouseId
+            && resource.sourceVariantId === lockedNeed.targetVariantId)
+          .reduce((sum, resource) => sum + BigInt(resource.claimedQty), BigInt(0));
+        if (directLocalPlanned < quantity) {
+          throw displacementError("CLAIM_DISPLACEMENT_INSUFFICIENT",
+            "Displacement did not secure enough direct stock in the order's warehouse; nothing was changed.",
+            { orderItemId: command.orderItemId, directLocalPlanned: directLocalPlanned.toString(), requiredQty: quantity.toString() });
+        }
       }
       const recipientResult = await persistReplacement(recipientOrder, claim, recipientPlan, recipientCommand,
         recipientReleased, requestHash);
