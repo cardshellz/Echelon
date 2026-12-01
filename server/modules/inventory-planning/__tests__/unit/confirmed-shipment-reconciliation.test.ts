@@ -44,8 +44,8 @@ describe("confirmed-shipment zombie claim reconciliation safeguards", () => {
     expect(pickReconciliationSource).toContain("to_jsonb(warehouses)->>'hub_warehouse_id' = $1::text");
     expect(pickReconciliationSource).toContain("{ primaryWarehouseId: targetWarehouseId, allowedWarehouseIds }");
 
-    expect(canonicalInventoryRepoSource).toContain("level?.hub_warehouse_id != null ? Number(level.hub_warehouse_id) : null");
-    expect(canonicalInventoryRepoSource).toContain("sourceHubWarehouseId !== targetWarehouseId");
+    expect(canonicalInventoryRepoSource).toContain("to_jsonb(warehouses)->>'hub_warehouse_id' = $2::text");
+    expect(canonicalInventoryRepoSource).toContain("!satelliteWarehouseIds.has(sourceWarehouseId)");
   });
 
   it("allows confirmed shipments (13-15489-64408) with untouched remote conversions to displace unstarted local pick-face claims on target stock shortfall", () => {
