@@ -253,7 +253,7 @@ export function DropshipCostChangePolicyPanel({
           <DropshipCostChangeActivityPanel />
 
           <details
-            open={needsConfirmation || dirty}
+            open
             className="rounded-md border bg-card"
           >
             <summary className="cursor-pointer p-4 font-semibold">
