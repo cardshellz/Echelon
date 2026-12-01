@@ -11,7 +11,7 @@ import {
   PendingPickingCommandConflictError,
 } from "@/lib/picking-command";
 import { derivePickerLineProgress } from "@/lib/picking-progress";
-import { createPickScanQueue, type PickScanQueue } from "@/lib/pick-scan-queue";
+import { answerToSave, createPickScanQueue, type PickScanQueue } from "@/lib/pick-scan-queue";
 import {
   playSound as playSoundLib,
   triggerHaptic as triggerHapticLib,
@@ -509,17 +509,27 @@ function PickingWorkspace() {
       }
     },
     onError: (error: Error, variables) => {
+      const errCode = (error as any)?.code;
+      const errDetails = (error as any)?.details ?? {};
+      // "Did you break a case?" and "Found it on the shelf?" are questions about
+      // this pick, not a failed pick: keep what was scanned on screen and let
+      // the answer save the line's full scanned count in one request.
+      const asksPicker =
+        variables.status !== "short" &&
+        ((errCode === "case_break_confirmation_required" && typeof setCaseBreakPrompt === "function") ||
+          (errCode === "found_on_shelf_confirmation_required" && typeof setFoundOnShelfPrompt === "function"));
+      const scannedTotal = asksPicker
+        ? pickScanQueue.awaitingAnswer(variables.itemId, Number(variables.pickedQuantity ?? 0))
+        : null;
       // Critical: Reset all state so scanner can work again
-      pickScanQueue.failed(variables.itemId);
+      if (!asksPicker) pickScanQueue.failed(variables.itemId);
       binCountPendingRef.current = false;
       orderCompletedPendingRef.current = false;
       setBinCountOpen(false);
       setBinCountContext(null);
       setMultiQtyOpen(false);
-      discardOptimisticLocalOrderForItem(variables.itemId);
+      if (!asksPicker) discardOptimisticLocalOrderForItem(variables.itemId);
 
-      const errCode = (error as any)?.code;
-      const errDetails = (error as any)?.details ?? {};
       if (
         errCode === "case_break_confirmation_required" &&
         variables.status !== "short" &&
@@ -534,8 +544,7 @@ function PickingWorkspace() {
           sku: matchedItem?.sku || "SKU",
           locationCode: String(errDetails.locationCode || matchedItem?.location || "Bin"),
           systemQty: Number(errDetails.systemQty ?? 0),
-          status: variables.status === "in_progress" ? "in_progress" : "completed",
-          pickedQuantity: Number(variables.pickedQuantity ?? matchedItem?.qty ?? 1),
+          ...answerToSave(scannedTotal, variables, matchedItem),
           pickMethod:
             variables.pickMethod && variables.pickMethod !== "short"
               ? variables.pickMethod
@@ -568,8 +577,7 @@ function PickingWorkspace() {
           sku: matchedItem?.sku || "SKU",
           locationCode: String(errDetails.locationCode || matchedItem?.location || "Bin"),
           systemQty: Number(errDetails.systemQty ?? 0),
-          status: variables.status === "in_progress" ? "in_progress" : "completed",
-          pickedQuantity: Number(variables.pickedQuantity ?? matchedItem?.qty ?? 1),
+          ...answerToSave(scannedTotal, variables, matchedItem),
           pickMethod:
             variables.pickMethod && variables.pickMethod !== "short"
               ? variables.pickMethod
@@ -1637,11 +1645,19 @@ function PickingWorkspace() {
         currentItem={currentItem}
         confirmPick={confirmPick}
         foundOnShelfPrompt={foundOnShelfPrompt}
-        setFoundOnShelfPrompt={setFoundOnShelfPrompt}
+        setFoundOnShelfPrompt={(next) => {
+          // Closed without an answer: nothing was saved, so show the server's count again.
+          if (next === null && foundOnShelfPrompt) {
+            pickScanQueue.failed(foundOnShelfPrompt.itemId);
+            discardOptimisticLocalOrderForItem(foundOnShelfPrompt.itemId);
+          }
+          setFoundOnShelfPrompt(next);
+        }}
         onConfirmFoundOnShelf={() => {
           if (!foundOnShelfPrompt) return;
           const prompt = foundOnShelfPrompt;
           setFoundOnShelfPrompt(null);
+          scanPickInFlightRef.current.add(prompt.itemId);
           updateItemMutation.mutate({
             itemId: prompt.itemId,
             status: prompt.status,
@@ -1662,7 +1678,14 @@ function PickingWorkspace() {
           setShortPickOpen(true);
         }}
         caseBreakPrompt={caseBreakPrompt}
-        setCaseBreakPrompt={setCaseBreakPrompt}
+        setCaseBreakPrompt={(next) => {
+          // Closed without an answer: nothing was saved, so show the server's count again.
+          if (next === null && caseBreakPrompt) {
+            pickScanQueue.failed(caseBreakPrompt.itemId);
+            discardOptimisticLocalOrderForItem(caseBreakPrompt.itemId);
+          }
+          setCaseBreakPrompt(next);
+        }}
         onSelectCaseBreakSource={(locationId) => {
           setCaseBreakPrompt((prev) => {
             if (!prev) return prev;
@@ -1687,6 +1710,7 @@ function PickingWorkspace() {
           if (!caseBreakPrompt) return;
           const prompt = caseBreakPrompt;
           setCaseBreakPrompt(null);
+          scanPickInFlightRef.current.add(prompt.itemId);
           updateItemMutation.mutate({
             itemId: prompt.itemId,
             status: prompt.status,
@@ -1701,6 +1725,7 @@ function PickingWorkspace() {
           if (!caseBreakPrompt) return;
           const prompt = caseBreakPrompt;
           setCaseBreakPrompt(null);
+          scanPickInFlightRef.current.add(prompt.itemId);
           updateItemMutation.mutate({
             itemId: prompt.itemId,
             status: prompt.status,

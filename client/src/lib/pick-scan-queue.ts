@@ -37,6 +37,13 @@ export type PickScanQueue = {
   saved(lineId: number): PickSave | null;
   /** The line's save failed or was not recorded: drop what was counted on top of it and release the lock. */
   failed(lineId: number): void;
+  /**
+   * The line's save came back with a question for the picker ("Did you break
+   * a case?", "Found it on the shelf?"). Nothing scanned is lost: returns the
+   * line's full counted total, which the answer saves in one request, and
+   * releases the lock while the question is open (scanning pauses then).
+   */
+  awaitingAnswer(lineId: number, savedQuantity: number): number;
   hasQueued(lineId: number): boolean;
   hasAnyQueued(): boolean;
 };
@@ -90,6 +97,14 @@ export function createPickScanQueue(
       inFlight.delete(lineId);
     },
 
+    awaitingAnswer(lineId, savedQuantity) {
+      const total = Math.max(savedQuantity, counted.get(lineId) ?? 0, queued.get(lineId)?.pickedQuantity ?? 0);
+      queued.delete(lineId);
+      inFlight.delete(lineId);
+      counted.set(lineId, total);
+      return total;
+    },
+
     hasQueued(lineId) {
       return queued.has(lineId);
     },
@@ -98,4 +113,19 @@ export function createPickScanQueue(
       return queued.size > 0;
     },
   };
+}
+
+/**
+ * What the answer to a picker question ("Did you break a case?", "Found it on
+ * the shelf?") saves: everything scanned on the line, completing it when that
+ * reaches the line's quantity.
+ */
+export function answerToSave(
+  scannedTotal: number | null,
+  request: { status: string; pickedQuantity?: number },
+  line: { qty: number } | undefined,
+): { status: "in_progress" | "completed"; pickedQuantity: number } {
+  const pickedQuantity = scannedTotal ?? Number(request.pickedQuantity ?? line?.qty ?? 1);
+  const complete = line ? pickedQuantity >= line.qty : request.status !== "in_progress";
+  return { status: complete ? "completed" : "in_progress", pickedQuantity };
 }
