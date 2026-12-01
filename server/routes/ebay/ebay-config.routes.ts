@@ -20,14 +20,18 @@ import {
   productTypes,
   inventoryLevels,
 } from "@shared/schema";
-import { getAuthService, getChannelConnection, escapeXml, getCached, setCache, ebayApiRequest, ebayApiRequestWithRateNotify, EBAY_CHANNEL_ID, atpService } from "./ebay-utils";
+import { getAuthService, getChannelConnection, getCached, setCache, ebayApiRequest, ebayApiRequestWithRateNotify, EBAY_CHANNEL_ID, atpService } from "./ebay-utils";
 import {
   markEbayVariantListingPendingForRelist,
   setEbayVariantListingIntent,
   zeroEbayVariantListing,
 } from "./ebay-listing-state";
 import { updateCatalogProductEbayBrowseCategory } from "../../modules/catalog/ebay-product-metadata.api";
-import { upsertEbayCategoryTypeListingEnabled } from "../../modules/channels/ebay-route-admin.api";
+import {
+  EbayStoreCategoriesApiError,
+  syncEbayChannelStoreCategories,
+  upsertEbayCategoryTypeListingEnabled,
+} from "../../modules/channels/ebay-route-admin.api";
 import { logger } from "../../platform/observability/logger";
 
 export const router = express.Router();
@@ -203,8 +207,7 @@ export const router = express.Router();
 
       const accessToken = await authService.getAccessToken(EBAY_CHANNEL_ID);
 
-      // Build XML for SetStoreCategories
-      // Validate store category names — eBay limit is 30 characters
+      // Validate store category names — keep 30-char UI budget (within eBay's 35-char Stores API limit)
       const tooLong = productTypeNames.filter((name) => name.length > 30);
       if (tooLong.length > 0) {
         res.status(400).json({
@@ -214,60 +217,23 @@ export const router = express.Router();
         return;
       }
 
-      const categoriesXml = productTypeNames
-        .map((name) => `      <CustomCategory><Name>${escapeXml(name)}</Name></CustomCategory>`)
-        .join("\n");
-
-      const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
-<SetStoreCategoriesRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-  <RequesterCredentials><eBayAuthToken>${accessToken}</eBayAuthToken></RequesterCredentials>
-  <Action>Add</Action>
-  <StoreCategories>
-${categoriesXml}
-  </StoreCategories>
-</SetStoreCategoriesRequest>`;
-
-      const resp = await fetch("https://api.ebay.com/ws/api.dll", {
-        method: "POST",
-        headers: {
-          "X-EBAY-API-COMPATIBILITY-LEVEL": "967",
-          "X-EBAY-API-CALL-NAME": "SetStoreCategories",
-          "X-EBAY-API-SITEID": "0",
-          "Content-Type": "text/xml",
-        },
-        body: xmlBody,
+      const outcome = await syncEbayChannelStoreCategories({
+        accessToken,
+        environment: authService.getEnvironment(),
+        productTypeNames,
       });
 
-      const xmlText = await resp.text();
-
-      // Check for success
-      const ackMatch = xmlText.match(/<Ack>(\w+)<\/Ack>/);
-      const ack = ackMatch?.[1] || "Unknown";
-
-      if (ack === "Failure") {
-        const errorMsg = xmlText.match(/<LongMessage>([^<]+)<\/LongMessage>/)?.[1] || "Unknown error";
-        res.status(400).json({
-          success: false,
-          error: errorMsg,
-          ack,
-          rawResponse: xmlText.substring(0, 2000),
-        });
-        return;
-      }
-
-      // Parse the task ID if async
-      const taskIdMatch = xmlText.match(/<TaskID>(\d+)<\/TaskID>/);
-
-      res.json({
-        success: true,
-        ack,
-        taskId: taskIdMatch?.[1] || null,
-        message: `Requested creation of ${productTypeNames.length} store categories`,
-        categoriesRequested: productTypeNames,
-      });
+      res.json(outcome);
     } catch (err: any) {
-      logger.error("routes.ebay_config_routes", { message: "[eBay Sync Store Categories] Error:", error: err.message });
-      res.status(500).json({ error: err.message });
+      logger.error("routes.ebay_config_routes", {
+        message: "[eBay Sync Store Categories] Error:",
+        error: err?.message ?? String(err),
+      });
+      const status = err instanceof EbayStoreCategoriesApiError ? err.httpStatus : 500;
+      res.status(status).json({
+        success: false,
+        error: err?.message || "Failed to sync eBay store categories",
+      });
     }
   });
 

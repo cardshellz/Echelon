@@ -19,3 +19,11 @@ export {
   upsertEbayCategoryTypeListingEnabled,
   type EbayCategoryAspectSeedItem,
 } from "./infrastructure/ebay-route-admin.repository";
+export {
+  EbayStoreCategoriesApiError,
+  fetchEbayChannelStoreCategories,
+  flattenEbayStoreCategoriesPayload,
+  syncEbayChannelStoreCategories,
+  type EbayChannelStoreCategoryItem,
+  type SyncEbayChannelStoreCategoriesResult,
+} from "./adapters/ebay/ebay-store-categories.client";

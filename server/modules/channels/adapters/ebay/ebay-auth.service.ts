@@ -45,6 +45,7 @@ interface TokenRecord {
   accessTokenExpiresAt: Date;
   refreshToken: string;
   refreshTokenExpiresAt: Date | null;
+  scopes?: string | null;
   externalAccountId: string | null;
   externalAccountDisplayName: string | null;
   externalAccountIdentityScheme: string | null;
@@ -174,6 +175,7 @@ const DEFAULT_SCOPES = [
   "https://api.ebay.com/oauth/api_scope/sell.inventory",
   "https://api.ebay.com/oauth/api_scope/sell.fulfillment",
   "https://api.ebay.com/oauth/api_scope/sell.account",
+  "https://api.ebay.com/oauth/api_scope/sell.stores",
   "https://api.ebay.com/oauth/api_scope/commerce.notification.subscription",
   "https://api.ebay.com/oauth/api_scope/commerce.identity.readonly",
   "https://api.ebay.com/oauth/api_scope/sell.inventory.readonly",
@@ -316,8 +318,10 @@ export class EbayAuthService {
     channelId: number,
     refreshToken: string,
   ): Promise<string> {
+    // Omit `scope` on refresh_token grant: eBay defaults to the scopes originally
+    // granted at consent, preventing `invalid_scope` when DEFAULT_SCOPES expands.
     const tokenData = await this.requestToken(new URLSearchParams({
-      grant_type: "refresh_token", refresh_token: refreshToken, scope: DEFAULT_SCOPES,
+      grant_type: "refresh_token", refresh_token: refreshToken,
     }));
     await this.persistTokens(channelId, tokenData, refreshToken);
 
@@ -393,7 +397,7 @@ export class EbayAuthService {
       accessTokenExpiresAt,
       refreshToken: newRefreshToken,
       refreshTokenExpiresAt,
-      scopes: DEFAULT_SCOPES,
+      scopes: observedAccount ? DEFAULT_SCOPES : existing?.scopes ?? DEFAULT_SCOPES,
       lastRefreshedAt: now,
       updatedAt: now,
       ...identityValues,

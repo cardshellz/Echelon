@@ -1002,21 +1002,20 @@ describeWithDisposableDb("Package allocation ledger PostgreSQL guarantees", () =
     }] : []));
     const request = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const path = String(url);
-      if (path.endsWith("/ws/api.dll")) {
-        const orderId = /<OrderID>([^<]+)<\/OrderID>/.exec(String(init?.body))?.[1];
-        const existing = orderId ? providerPackages.get(orderId) : undefined;
-        if (!existing?.[0]) throw new Error("Unexpected amendment order scope");
-        existing[0] = { ...existing[0], shipmentTrackingNumber: "TRACK44011" };
-        return new Response("<CompleteSaleResponse><Ack>Success</Ack></CompleteSaleResponse>");
-      }
+      expect(path).not.toContain("/ws/api.dll");
       const order = providerOrders.find(order => path.includes(`/order/${order.external_order_id}`));
       if (!order) throw new Error("Unexpected provider account/order request");
       const packages = providerPackages.get(order.external_order_id)!;
       if (init?.method === "POST") {
         const body = JSON.parse(String(init.body));
-        expect(packages).toHaveLength(0);
-        packages.push({ fulfillmentId: `provider-${order.id}`, shipmentTrackingNumber: body.trackingNumber,
-          shippedDate: body.shippedDate, lineItems: body.lineItems });
+        if (packages.length === 1) {
+          packages[0] = { ...packages[0], shipmentTrackingNumber: body.trackingNumber,
+            ...(body.shippedDate ? { shippedDate: body.shippedDate } : {}), lineItems: body.lineItems };
+        } else {
+          expect(packages).toHaveLength(0);
+          packages.push({ fulfillmentId: `provider-${order.id}`, shipmentTrackingNumber: body.trackingNumber,
+            shippedDate: body.shippedDate, lineItems: body.lineItems });
+        }
         return new Response(null, { status: 201, headers: { Location: `${path}/provider-${order.id}` } });
       }
       if (path.endsWith("/shipping_fulfillment")) return Response.json({ fulfillments: packages });
