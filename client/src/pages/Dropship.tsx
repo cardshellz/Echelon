@@ -120,6 +120,83 @@ function buildDropshipTabHref(tab: DropshipOpsTabValue): string {
   return `/dropship?tab=${encodeURIComponent(tab)}`;
 }
 
+const AUDIT_PAGE_LIMIT = 25;
+
+interface DropshipSectionConfig {
+  title: string;
+  subtitle: string;
+  subTabs: ReadonlyArray<{
+    value: DropshipOpsTabValue;
+    label: string;
+    riskKeys?: readonly string[];
+  }>;
+}
+
+function sectionForDropshipTab(tab: DropshipOpsTabValue): DropshipSectionConfig {
+  switch (tab) {
+    case "overview":
+      return {
+        title: "Dropship Overview",
+        subtitle: "Daily health pulse across partners, order queues, listing syncs, and notifications.",
+        subTabs: [],
+      };
+    case "stores":
+    case "wallet-ops":
+      return {
+        title: "Partners & Stores",
+        subtitle: "Manage connected partner stores, fulfillment warehouses, listing modes, and partner wallet balances.",
+        subTabs: [
+          { value: "stores", label: "Connected Stores", riskKeys: ["store_connections_attention"] },
+          { value: "wallet-ops", label: "Wallet Balances & Credits" },
+        ],
+      };
+    case "order-intake":
+    case "listing-pushes":
+    case "tracking-pushes":
+    case "notifications":
+    case "audit":
+      return {
+        title: "Operations & Queues",
+        subtitle: "Review and resolve held orders, marketplace listing pushes, tracking updates, alerts, and audit history.",
+        subTabs: [
+          { value: "order-intake", label: "Orders", riskKeys: ["payment_holds", "marketplace_cancellation_failures"] },
+          { value: "listing-pushes", label: "Listings" },
+          { value: "tracking-pushes", label: "Tracking", riskKeys: ["tracking_push_failures"] },
+          { value: "notifications", label: "Notifications", riskKeys: ["notification_delivery_failures"] },
+          { value: "audit", label: "Audit Log" },
+        ],
+      };
+    case "catalog":
+    case "cost-changes":
+      return {
+        title: "Catalog & Pricing",
+        subtitle: "Control which Card Shellz products partners can list and how wholesale cost changes roll out.",
+        subTabs: [
+          { value: "catalog", label: "Catalog Exposure" },
+          { value: "cost-changes", label: "Cost Changes" },
+        ],
+      };
+    case "finance":
+      return {
+        title: "Program Finance",
+        subtitle: "Program revenue, product and shipping costs, net margin, and partner wallet liability.",
+        subTabs: [],
+      };
+    case "shipping":
+    case "wallet-policy":
+    case "dogfood":
+      return {
+        title: "Settings & Setup",
+        subtitle: "Configure shared dropship shipping, OMS routing, wallet reserve rules, and system readiness.",
+        subTabs: [
+          { value: "shipping", label: "Shipping & OMS" },
+          { value: "wallet-policy", label: "Wallet Policy" },
+          { value: "dogfood", label: "System Health & Readiness" },
+        ],
+      };
+  }
+}
+
 export default function Dropship() {
   const [, navigate] = useLocation();
   const queryClient = useQueryClient();
@@ -134,19 +211,23 @@ export default function Dropship() {
   const [auditSearch, setAuditSearch] = useState("");
   const [auditSeverity, setAuditSeverity] =
     useState<AuditSeverityFilter>("all");
+  const [auditPage, setAuditPage] = useState(1);
   const [appliedAuditFilters, setAppliedAuditFilters] = useState({
     search: "",
     severity: "all" as AuditSeverityFilter,
   });
 
   const auditUrl = useMemo(() => {
-    const params = new URLSearchParams({ page: "1", limit: "25" });
+    const params = new URLSearchParams({
+      page: String(auditPage),
+      limit: String(AUDIT_PAGE_LIMIT),
+    });
     if (appliedAuditFilters.search.trim())
       params.set("search", appliedAuditFilters.search.trim());
     if (appliedAuditFilters.severity !== "all")
       params.set("severity", appliedAuditFilters.severity);
     return `/api/dropship/admin/audit-events?${params.toString()}`;
-  }, [appliedAuditFilters]);
+  }, [appliedAuditFilters, auditPage]);
 
   const overviewQuery = useQuery<DropshipAdminOpsOverviewResponse>({
     queryKey: ["/api/dropship/admin/ops/overview"],
@@ -158,9 +239,11 @@ export default function Dropship() {
   const auditQuery = useQuery<DropshipAuditEventSearchResponse>({
     queryKey: [auditUrl],
     queryFn: () => fetchJson<DropshipAuditEventSearchResponse>(auditUrl),
+    enabled: activeTab === "audit",
   });
 
   const overview = overviewQuery.data?.overview;
+  const section = sectionForDropshipTab(activeTab);
 
   useEffect(() => {
     setActiveTab(locationTab);
@@ -172,6 +255,7 @@ export default function Dropship() {
   }, [navigate, searchString]);
 
   function applyAuditFilters() {
+    setAuditPage(1);
     setAppliedAuditFilters({
       search: auditSearch,
       severity: auditSeverity,
@@ -180,13 +264,26 @@ export default function Dropship() {
 
   function refreshAll() {
     void overviewQuery.refetch();
-    void auditQuery.refetch();
+    if (activeTab === "audit") {
+      void auditQuery.refetch();
+    }
     // The finance tab has no Refresh of its own: the header button refetches
     // the summary on screen, keeping its numbers up while it runs, and marks
     // the other cached periods stale.
     if (activeTab === "finance") {
       void refreshFinanceQueries(queryClient);
+      return;
     }
+    void queryClient.invalidateQueries({
+      predicate: (query) => {
+        const first = query.queryKey[0];
+        return (
+          typeof first === "string" &&
+          first.startsWith("/api/dropship/admin/") &&
+          first !== "/api/dropship/admin/ops/overview"
+        );
+      },
+    });
   }
 
   function openSmokeOpsSearch(input: Omit<DropshipOpsSearchSignal, "nonce">) {
@@ -211,16 +308,14 @@ export default function Dropship() {
               data-testid="text-page-title"
             >
               <ShieldAlert className="h-6 w-6 text-[#C060E0]" />
-              Dropship Ops
+              {section.title}
             </h1>
             <p className="mt-1 max-w-3xl text-sm text-muted-foreground">
-              Monitor .ops setup blockers, store health, order intake
-              exceptions, listing pushes, tracking pushes, notifications, and
-              audit history.
+              {section.subtitle}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {overview && (
+            {activeTab === "overview" && overview && (
               <Badge variant="outline" className="h-9 px-3">
                 Updated {formatDateTime(overview.generatedAt)}
               </Badge>
@@ -243,7 +338,49 @@ export default function Dropship() {
           </div>
         </div>
 
-        {(overviewQuery.error || auditQuery.error) && (
+        {section.subTabs.length > 0 && (
+          <nav
+            aria-label={`${section.title} views`}
+            className="mt-4 flex flex-wrap gap-1.5 border-t pt-3"
+          >
+            {section.subTabs.map((subTab) => {
+              const isSelected = activeTab === subTab.value;
+              const openCount =
+                subTab.riskKeys && overview
+                  ? overview.riskBuckets
+                      .filter((bucket) => subTab.riskKeys?.includes(bucket.key))
+                      .reduce((sum, bucket) => sum + bucket.count, 0)
+                  : 0;
+              return (
+                <button
+                  key={subTab.value}
+                  type="button"
+                  onClick={() => selectTab(subTab.value)}
+                  className={`inline-flex h-9 items-center gap-2 rounded-md px-3 text-sm font-medium transition-colors ${
+                    isSelected
+                      ? "bg-[#C060E0] text-white shadow-xs"
+                      : "bg-muted/60 text-muted-foreground hover:bg-muted hover:text-foreground"
+                  }`}
+                >
+                  <span>{subTab.label}</span>
+                  {openCount > 0 && (
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 text-xs font-semibold ${
+                        isSelected
+                          ? "bg-white/20 text-white"
+                          : "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200"
+                      }`}
+                    >
+                      {openCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        )}
+
+        {(overviewQuery.error || (activeTab === "audit" && auditQuery.error)) && (
           <Alert variant="destructive" className="mt-4">
             <AlertCircle className="h-4 w-4" />
             <AlertDescription>
@@ -264,7 +401,11 @@ export default function Dropship() {
               {overviewQuery.isLoading ? (
                 <OverviewSkeleton />
               ) : overview ? (
-                <OverviewTab overview={overview} />
+                <OverviewTab
+                  overview={overview}
+                  onSelectTab={selectTab}
+                  onNavigatePath={navigate}
+                />
               ) : (
                 <EmptyState
                   title="No ops data"
@@ -348,6 +489,9 @@ export default function Dropship() {
                 onApply={applyAuditFilters}
                 onSearchChange={setAuditSearch}
                 onSeverityChange={setAuditSeverity}
+                page={auditPage}
+                pageLimit={AUDIT_PAGE_LIMIT}
+                onPageChange={setAuditPage}
                 total={auditQuery.data?.total ?? 0}
               />
             </TabsContent>

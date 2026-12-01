@@ -174,8 +174,9 @@ describe("dropship wallet policy tab", () => {
     expect(page).toContain('  "wallet-policy",');
     expect(page).toContain('<TabsContent value="wallet-policy" className="m-0">');
     expect(page).toContain("<WalletPolicyTab />");
+    expect(page).toContain('{ value: "wallet-policy", label: "Wallet Policy" }');
     expect(shell).toContain(
-      '{ label: "Wallet Policy", icon: DollarSign, href: "/dropship?tab=wallet-policy" },',
+      '{ label: "Settings & Setup", icon: Shield, href: "/dropship?tab=shipping" },',
     );
   });
 

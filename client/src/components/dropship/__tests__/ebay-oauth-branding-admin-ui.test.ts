@@ -42,7 +42,7 @@ describe("eBay .ops OAuth branding admin UI", () => {
       "utf8",
     );
 
-    expect(shell).toContain("Store Connections");
+    expect(shell).toContain("Partners & Stores");
     expect(shell).not.toContain("/dropship?tab=oauth-branding");
     expect(page).not.toContain('<TabsContent value="oauth-branding"');
     expect(page).toContain('import("./dropship-admin/StoreConnectionOpsTab")');

@@ -7,6 +7,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -16,6 +17,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import {
   buildAdminDogfoodReadinessUrl,
@@ -24,6 +33,7 @@ import {
   createDropshipIdempotencyKey,
   fetchJson,
   formatCents,
+  formatDateTime,
   formatStatus,
   postJson,
   queryErrorMessage,
@@ -79,7 +89,16 @@ function WalletOpsTab() {
     queryFn: () =>
       fetchJson<DropshipDogfoodReadinessResponse>(walletVendorOptionsUrl),
   });
-  const selectedUsdcVendorId = usdcVendorId.trim();
+  const selectedVendorId = vendorId.trim();
+  const vendorWalletQuery = useQuery<DropshipWalletResponse>({
+    queryKey: ["/api/dropship/admin/wallet/vendors", selectedVendorId],
+    queryFn: () =>
+      fetchJson<DropshipWalletResponse>(
+        `/api/dropship/admin/wallet/vendors/${selectedVendorId}`,
+      ),
+    enabled: /^[1-9]\d*$/.test(selectedVendorId),
+  });
+  const selectedUsdcVendorId = usdcVendorId.trim() || selectedVendorId;
   const usdcWalletQuery = useQuery<DropshipWalletResponse>({
     queryKey: ["/api/dropship/admin/wallet/vendors", selectedUsdcVendorId],
     queryFn: () =>
@@ -157,6 +176,9 @@ function WalletOpsTab() {
       resetManualCreditIdempotencyKey();
       await Promise.all([
         queryClient.invalidateQueries({
+          queryKey: ["/api/dropship/admin/wallet/vendors", selectedVendorId],
+        }),
+        queryClient.invalidateQueries({
           queryKey: ["/api/dropship/admin/ops/overview"],
         }),
         queryClient.invalidateQueries({
@@ -183,7 +205,7 @@ function WalletOpsTab() {
     setMessage("");
     try {
       const input = buildAdminWalletConfirmedUsdcCreditInput({
-        vendorId: usdcVendorId,
+        vendorId: usdcVendorId || vendorId,
         fundingMethodId: usdcFundingMethodId,
         amount: usdcDollarAmount,
         usdcAmount,
@@ -211,6 +233,9 @@ function WalletOpsTab() {
       setUsdcConfirmations("12");
       resetUsdcCreditIdempotencyKey();
       await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: ["/api/dropship/admin/wallet/vendors", selectedVendorId],
+        }),
         queryClient.invalidateQueries({
           queryKey: ["/api/dropship/admin/ops/overview"],
         }),
@@ -252,12 +277,124 @@ function WalletOpsTab() {
       )}
 
       <section className="rounded-md border bg-card p-4">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+          <div>
+            <h2 className="text-lg font-semibold">Partner wallet balance & ledger</h2>
+            <p className="text-sm text-muted-foreground">
+              Select a partner to inspect their available balance, pending transfers, autopay reserve, and recent ledger activity, or issue an adjustment below.
+            </p>
+          </div>
+          <div className="w-full lg:w-96">
+            <SearchableOptionPicker
+              label="Partner"
+              value={vendorId}
+              onChange={(value) => {
+                setVendorId(value);
+                setUsdcVendorId(value);
+                setUsdcFundingMethodId("");
+                resetManualCreditIdempotencyKey();
+                resetUsdcCreditIdempotencyKey();
+              }}
+              options={vendorSelectOptions}
+              isLoading={
+                walletVendorOptionsQuery.isLoading ||
+                walletVendorOptionsQuery.isFetching
+              }
+              placeholder="Select a partner to inspect"
+              searchPlaceholder="Search business, email, or member..."
+              emptyText="No dropship partners found."
+            />
+          </div>
+        </div>
+
+        {selectedVendorId && vendorWalletQuery.data?.wallet ? (
+          <div className="mt-5 space-y-4">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="rounded-md border p-3">
+                <div className="text-xs uppercase text-muted-foreground">Available balance</div>
+                <div className="mt-1 font-mono text-2xl font-bold">
+                  {formatCents(vendorWalletQuery.data.wallet.account.availableBalanceCents)}
+                </div>
+              </div>
+              <div className="rounded-md border p-3">
+                <div className="text-xs uppercase text-muted-foreground">Pending (on the way)</div>
+                <div className="mt-1 font-mono text-2xl font-bold">
+                  {formatCents(vendorWalletQuery.data.wallet.account.pendingBalanceCents)}
+                </div>
+              </div>
+              <div className="rounded-md border p-3">
+                <div className="text-xs uppercase text-muted-foreground">Autopay reserve</div>
+                <div className="mt-1 text-lg font-semibold">
+                  {vendorWalletQuery.data.wallet.autoReload?.enabled
+                    ? `${formatCents(vendorWalletQuery.data.wallet.autoReload.minimumBalanceCents)} (On)`
+                    : "Off"}
+                </div>
+              </div>
+              <div className="rounded-md border p-3">
+                <div className="text-xs uppercase text-muted-foreground">Saved payment methods</div>
+                <div className="mt-1 text-lg font-semibold">
+                  {vendorWalletQuery.data.wallet.fundingMethods.filter((m) => m.status === "active").length} active
+                </div>
+              </div>
+            </div>
+
+            {vendorWalletQuery.data.wallet.recentLedger.length > 0 && (
+              <div className="rounded-md border">
+                <div className="border-b px-3 py-2 text-xs font-medium uppercase text-muted-foreground">
+                  Recent ledger entries ({vendorWalletQuery.data.wallet.recentLedger.length})
+                </div>
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Date</TableHead>
+                      <TableHead>Type</TableHead>
+                      <TableHead>Status</TableHead>
+                      <TableHead>Reference</TableHead>
+                      <TableHead className="text-right">Amount</TableHead>
+                      <TableHead className="text-right">Available after</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {vendorWalletQuery.data.wallet.recentLedger.slice(0, 10).map((entry) => (
+                      <TableRow key={entry.ledgerEntryId}>
+                        <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                          {formatDateTime(entry.createdAt)}
+                        </TableCell>
+                        <TableCell className="font-medium">{formatStatus(entry.type)}</TableCell>
+                        <TableCell>
+                          <Badge variant="outline">{formatStatus(entry.status)}</Badge>
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          {entry.referenceType
+                            ? `${formatStatus(entry.referenceType)}${entry.referenceId ? ` · ${entry.referenceId}` : ""}`
+                            : "—"}
+                        </TableCell>
+                        <TableCell className="text-right font-mono font-medium">
+                          {formatCents(entry.amountCents)}
+                        </TableCell>
+                        <TableCell className="text-right font-mono text-muted-foreground">
+                          {entry.availableBalanceAfterCents !== null
+                            ? formatCents(entry.availableBalanceAfterCents)
+                            : "—"}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            )}
+          </div>
+        ) : selectedVendorId && vendorWalletQuery.isLoading ? (
+          <p className="mt-4 text-sm text-muted-foreground">Loading partner wallet…</p>
+        ) : null}
+      </section>
+
+      <section className="rounded-md border bg-card p-4">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold">Manual wallet credit</h2>
             <p className="text-sm text-muted-foreground">
-              Admin-only settled funding credit for dogfood and operational
-              correction.
+              Credit settled funds to a partner's wallet for an operational adjustment or approved credit.
             </p>
           </div>
           <Wallet className="h-5 w-5 text-muted-foreground" />
@@ -265,7 +402,7 @@ function WalletOpsTab() {
 
         <div className="mt-4 grid gap-4 lg:grid-cols-[0.45fr_0.45fr_1.1fr_auto] lg:items-end">
           <SearchableOptionPicker
-            label="Vendor"
+            label="Partner"
             value={vendorId}
             onChange={(value) => {
               setVendorId(value);
@@ -276,16 +413,16 @@ function WalletOpsTab() {
               walletVendorOptionsQuery.isLoading ||
               walletVendorOptionsQuery.isFetching
             }
-            placeholder="Select vendor"
-            searchPlaceholder="Search vendor, email, or member..."
-            emptyText="No dropship vendors found."
+            placeholder="Select partner"
+            searchPlaceholder="Search partner, email, or member..."
+            emptyText="No dropship partners found."
           />
           <div>
             <label
               className="text-sm font-medium"
               htmlFor="dropship-wallet-credit-amount"
             >
-              Amount
+              Amount ($)
             </label>
             <Input
               id="dropship-wallet-credit-amount"
@@ -296,7 +433,7 @@ function WalletOpsTab() {
                 resetManualCreditIdempotencyKey();
               }}
               inputMode="decimal"
-              placeholder="250.00"
+              placeholder="100.00"
             />
           </div>
           <div>
@@ -315,7 +452,7 @@ function WalletOpsTab() {
                 resetManualCreditIdempotencyKey();
               }}
               maxLength={1000}
-              placeholder="Dogfood wallet seed"
+              placeholder="Order #1042 shipping credit"
             />
           </div>
           <Button
@@ -333,23 +470,22 @@ function WalletOpsTab() {
         </div>
       </section>
 
-      <section className="rounded-md border bg-card p-4">
-        <div className="flex items-start justify-between gap-3">
+      <details className="rounded-md border bg-card">
+        <summary className="flex cursor-pointer items-center justify-between gap-3 p-4 font-semibold">
           <div>
-            <h2 className="text-lg font-semibold">Confirmed USDC transfer</h2>
-            <p className="text-sm text-muted-foreground">
-              Optional admin-assisted rail. Independently verify the Base
-              transfer before recording it; this flow does not query Base.
-              Wallet and USDC ledgers are recorded atomically.
+            <div>Record manual USDC transfer</div>
+            <p className="mt-0.5 text-sm font-normal text-muted-foreground">
+              Optional fallback rail when manually crediting a verified Base USDC transfer.
             </p>
           </div>
-          <CircleDollarSign className="h-5 w-5 text-muted-foreground" />
-        </div>
+          <CircleDollarSign className="h-5 w-5 shrink-0 text-muted-foreground" />
+        </summary>
+        <div className="border-t p-4">
 
         <div className="mt-4 grid gap-4 lg:grid-cols-4">
           <SearchableOptionPicker
-            label="Vendor"
-            value={usdcVendorId}
+            label="Partner"
+            value={usdcVendorId || vendorId}
             onChange={(value) => {
               setUsdcVendorId(value);
               setUsdcFundingMethodId("");
@@ -360,9 +496,9 @@ function WalletOpsTab() {
               walletVendorOptionsQuery.isLoading ||
               walletVendorOptionsQuery.isFetching
             }
-            placeholder="Select vendor"
-            searchPlaceholder="Search vendor, email, or member..."
-            emptyText="No dropship vendors found."
+            placeholder="Select partner"
+            searchPlaceholder="Search partner, email, or member..."
+            emptyText="No dropship partners found."
           />
           <div>
             <label className="text-sm font-medium">Funding method</label>
@@ -525,7 +661,8 @@ function WalletOpsTab() {
           />
           Record verified transfer
         </Button>
-      </section>
+        </div>
+      </details>
     </div>
   );
 }

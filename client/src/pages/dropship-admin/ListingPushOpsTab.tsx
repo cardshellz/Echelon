@@ -245,8 +245,11 @@ function ListingPushOpsTab({
               <Input
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") applyListingPushFilters();
+                }}
                 className="pl-9"
-                placeholder="Job, vendor, store, error, or hash"
+                placeholder="Job, partner, store, or error"
               />
             </div>
             <Select
@@ -290,22 +293,20 @@ function ListingPushOpsTab({
             </Button>
           </div>
         </div>
-        <div className="mt-4 max-w-3xl">
-          <label
-            className="text-sm font-medium"
-            htmlFor="dropship-listing-job-retry-reason"
-          >
-            Retry reason
-          </label>
-          <Input
-            id="dropship-listing-job-retry-reason"
-            value={retryReason}
-            onChange={(event) => setRetryReason(event.target.value)}
-            placeholder="Optional retry audit note"
-            className="mt-2"
-            maxLength={1000}
-          />
-        </div>
+        <details className="mt-3 text-sm">
+          <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
+            Optional audit note for retries
+          </summary>
+          <div className="mt-2 max-w-xl">
+            <Input
+              id="dropship-listing-job-retry-reason"
+              value={retryReason}
+              onChange={(event) => setRetryReason(event.target.value)}
+              placeholder="Optional retry audit note"
+              maxLength={1000}
+            />
+          </div>
+        </details>
       </section>
 
       <section className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
@@ -316,19 +317,19 @@ function ListingPushOpsTab({
         />
         <CatalogMetric
           icon={<AlertCircle className="h-4 w-4" />}
-          label="Visible recoverable"
+          label="Can retry now"
           value={String(recoverableJobCount)}
         />
         <CatalogMetric
           icon={<Boxes className="h-4 w-4" />}
-          label="Visible blocked items"
+          label="Blocked items (shown)"
           value={String(
             jobs.reduce((sum, job) => sum + job.itemSummary.blocked, 0),
           )}
         />
         <CatalogMetric
           icon={<CheckCircle2 className="h-4 w-4" />}
-          label="Visible completed items"
+          label="Completed items (shown)"
           value={String(
             jobs.reduce((sum, job) => sum + job.itemSummary.completed, 0),
           )}

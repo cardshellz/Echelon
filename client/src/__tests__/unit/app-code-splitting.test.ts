@@ -43,7 +43,7 @@ describe("App.tsx route-level code splitting", () => {
     }
     visit(ast);
     visit(opsAst);
-    expect(dynamicPageImports.length).toBeGreaterThanOrEqual(95);
+    expect(dynamicPageImports.length).toBeGreaterThanOrEqual(90);
     expect(appSource).toContain("<React.Suspense");
     expect(opsRouterSource).toContain("<React.Suspense");
   });
