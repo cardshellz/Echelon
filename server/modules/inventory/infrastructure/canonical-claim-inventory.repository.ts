@@ -1070,16 +1070,21 @@ export class PostgresCanonicalClaimInventoryRepository implements CanonicalClaim
     )];
     const satelliteWarehouseIds = new Set<number>();
     if (remoteSourceWarehouseIds.length > 0) {
-      const satelliteRows = rows(await input.client.query(
-        `SELECT id
-         FROM warehouse.warehouses
-         WHERE id = ANY($1::integer[])
-           AND is_active = 1
-           AND to_jsonb(warehouses)->>'hub_warehouse_id' = $2::text`,
-        [remoteSourceWarehouseIds, targetWarehouseId],
-      ));
-      for (const row of satelliteRows) {
-        satelliteWarehouseIds.add(positiveInteger(row.id, "warehouse.id"));
+      const hasWarehousesTable = rows(await input.client.query(
+        "SELECT to_regclass('warehouse.warehouses') AS rel",
+      ))[0]?.rel != null;
+      if (hasWarehousesTable) {
+        const satelliteRows = rows(await input.client.query(
+          `SELECT id
+           FROM warehouse.warehouses
+           WHERE id = ANY($1::integer[])
+             AND is_active = 1
+             AND to_jsonb(warehouses)->>'hub_warehouse_id' = $2::text`,
+          [remoteSourceWarehouseIds, targetWarehouseId],
+        ));
+        for (const row of satelliteRows) {
+          satelliteWarehouseIds.add(positiveInteger(row.id, "warehouse.id"));
+        }
       }
     }
     const relocationByLevel = new Map<number, bigint>();

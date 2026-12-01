@@ -2394,6 +2394,28 @@ export class InventoryUseCases {
               throw new AppError("Reserved order stock must move to a pickable destination bin.", "TRANSFER_RESERVED_DESTINATION_UNAVAILABLE", 409);
             }
             targetWarehouseId = finalDestLoc.warehouseId;
+            const warehouseScopeRows = await tx.execute(sql`
+              SELECT id, to_jsonb(warehouses)->>'hub_warehouse_id' AS hub_warehouse_id
+              FROM warehouse.warehouses
+              WHERE id IN (${fromLoc.warehouseId}, ${targetWarehouseId})
+            `);
+            const hubByWarehouseId = new Map<number, number | null>(
+              warehouseScopeRows.rows.map((row: any) => [
+                Number(row.id),
+                row.hub_warehouse_id != null ? Number(row.hub_warehouse_id) : null,
+              ]),
+            );
+            const fromHubWarehouseId = hubByWarehouseId.get(fromLoc.warehouseId) ?? null;
+            const destHubWarehouseId = hubByWarehouseId.get(targetWarehouseId) ?? null;
+            if (fromLoc.warehouseId !== targetWarehouseId
+              && fromHubWarehouseId !== targetWarehouseId
+              && destHubWarehouseId !== fromLoc.warehouseId) {
+              throw new AppError(
+                "Reserved order stock must remain in its order's warehouse.",
+                "TRANSFER_RESERVED_WAREHOUSE_MISMATCH",
+                409,
+              );
+            }
           } else if (params.interwarehouseTransfer.stage === "receive") {
             if (!(toLoc.isPickable === 1 || toLoc.locationType === "reserve")) {
               throw new AppError("Reserved order stock must move to a pickable destination bin.", "TRANSFER_RESERVED_DESTINATION_UNAVAILABLE", 409);
