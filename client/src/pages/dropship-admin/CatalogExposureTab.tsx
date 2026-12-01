@@ -554,13 +554,13 @@ function CatalogExposureTab() {
       <div className="grid gap-3 md:grid-cols-2">
         <CatalogMetric
           icon={<Boxes className="h-4 w-4" />}
-          label="Active rules"
+          label="Published rules"
           value={String(activeRuleInputs.length)}
         />
         <CatalogMetric
           icon={<FileSearch className="h-4 w-4" />}
-          label="Unsaved changes"
-          value={String(unsavedExposureRuleCount)}
+          label="Rule set status"
+          value={hasUnsavedExposureChanges ? "Unpublished draft" : "Published"}
         />
       </div>
 
@@ -650,6 +650,9 @@ function CatalogExposureTab() {
               <Input
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") applyCatalogFilters();
+                }}
                 className="pl-9"
                 placeholder="Search SKU, product, or variant"
               />
@@ -1008,7 +1011,7 @@ function CatalogDraftRulesTable({
         </div>
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
           <Badge variant="outline">
-            {hasUnsavedChanges ? `${rules.length} unsaved` : "Published"}
+            {hasUnsavedChanges ? "Unpublished draft" : "Published"}
           </Badge>
           <Button
             type="button"

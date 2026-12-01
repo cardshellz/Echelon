@@ -31,6 +31,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -176,11 +183,21 @@ function OrderIntakeOpsTab({
     setError("");
     setMessage("");
     try {
+      let resolvedReason = actionReason.trim();
+      if (action === "exception" && !resolvedReason && typeof window !== "undefined") {
+        const prompted = window.prompt(
+          `Enter a reason for marking order ${intake.externalOrderNumber || intake.externalOrderId} as an exception:`,
+        );
+        if (prompted === null) {
+          return;
+        }
+        resolvedReason = prompted.trim();
+      }
       const input = buildAdminOrderOpsActionInput({
         idempotencyKey: createDropshipIdempotencyKey(
           `admin-order-${action}-${intake.intakeId}`,
         ),
-        reason: actionReason,
+        reason: resolvedReason,
         requireReason: action === "exception",
       });
       const response = await postJson<
@@ -250,8 +267,11 @@ function OrderIntakeOpsTab({
               <Input
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") applyOrderFilters();
+                }}
                 className="pl-9"
-                placeholder="Order, vendor, store, or customer"
+                placeholder="Order, partner, store, or customer"
               />
             </div>
             <Select
@@ -298,29 +318,20 @@ function OrderIntakeOpsTab({
           </div>
         </div>
 
-        <div className="mt-4 grid gap-3 lg:grid-cols-[1fr_0.45fr]">
-          <div>
-            <label
-              className="text-sm font-medium"
-              htmlFor="dropship-order-ops-reason"
-            >
-              Action reason
-            </label>
+        <details className="mt-3 text-sm">
+          <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
+            Optional audit note for retry / exception actions
+          </summary>
+          <div className="mt-2 max-w-xl">
             <Input
               id="dropship-order-ops-reason"
-              className="mt-2"
               value={actionReason}
               onChange={(event) => setActionReason(event.target.value)}
-              placeholder="Required for exception; optional for retry"
+              placeholder="Optional note (Exception prompts automatically if left blank)"
               maxLength={1000}
             />
           </div>
-          <div className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">
-            Actions are idempotent and audited. Process runs quote, wallet,
-            reservation, and OMS creation now; retry queues failed rows;
-            exception marks manual resolution.
-          </div>
-        </div>
+        </details>
       </section>
 
       <OrderIntakeSummary
@@ -339,13 +350,28 @@ function OrderIntakeOpsTab({
         onSelectDetail={(intake) => setSelectedIntakeId(intake.intakeId)}
         onRunAction={runOrderAction}
       />
-      <OrderIntakeDetailPanel
-        error={orderDetailQuery.error}
-        isLoading={orderDetailQuery.isLoading || orderDetailQuery.isFetching}
-        onClose={() => setSelectedIntakeId(null)}
-        order={orderDetailQuery.data?.order ?? null}
-        selectedIntakeId={selectedIntakeId}
-      />
+      <Sheet
+        open={selectedIntakeId !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedIntakeId(null);
+        }}
+      >
+        <SheetContent className="w-full overflow-y-auto sm:max-w-3xl">
+          <SheetHeader className="mb-4">
+            <SheetTitle>Order intake detail</SheetTitle>
+            <SheetDescription>
+              Line items, wallet quote, state timestamps, tracking pushes, and audit trail.
+            </SheetDescription>
+          </SheetHeader>
+          <OrderIntakeDetailPanel
+            error={orderDetailQuery.error}
+            isLoading={orderDetailQuery.isLoading || orderDetailQuery.isFetching}
+            onClose={() => setSelectedIntakeId(null)}
+            order={orderDetailQuery.data?.order ?? null}
+            selectedIntakeId={selectedIntakeId}
+          />
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

@@ -147,14 +147,14 @@ describe("wiring", () => {
     expect(DROPSHIP_FINANCE_QUERY_KEY_ROOT).toBe("dropship-finance");
   });
 
-  it("links Program finance from the sidebar after Wallet Policy, for manage-operations only", () => {
-    const walletPolicy = shell.indexOf('{ label: "Wallet Policy", icon: DollarSign, href: "/dropship?tab=wallet-policy" },');
-    const finance = shell.indexOf('label: "Program finance"');
-    const costChanges = shell.indexOf('{ label: "Cost Changes", icon: TrendingUp, href: "/dropship?tab=cost-changes" },');
-    expect(walletPolicy).toBeGreaterThanOrEqual(0);
-    expect(finance).toBeGreaterThan(walletPolicy);
-    expect(costChanges).toBeGreaterThan(finance);
-    const entry = shell.slice(finance, costChanges);
+  it("links Program Finance from the consolidated Dropship sidebar, for manage-operations only", () => {
+    const catalogPricing = shell.indexOf('{ label: "Catalog & Pricing", icon: Package, href: "/dropship?tab=catalog" },');
+    const finance = shell.indexOf('label: "Program Finance"');
+    const settingsSetup = shell.indexOf('{ label: "Settings & Setup", icon: Shield, href: "/dropship?tab=shipping" },');
+    expect(catalogPricing).toBeGreaterThanOrEqual(0);
+    expect(finance).toBeGreaterThan(catalogPricing);
+    expect(settingsSetup).toBeGreaterThan(finance);
+    const entry = shell.slice(finance, settingsSetup);
     expect(entry).toContain("icon: Receipt,");
     expect(entry).toContain('href: "/dropship?tab=finance",');
     expect(entry).toContain('requiredPermission: { resource: "dropship", action: "manage_operations" }');

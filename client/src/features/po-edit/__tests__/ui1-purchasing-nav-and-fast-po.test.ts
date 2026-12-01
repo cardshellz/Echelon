@@ -49,7 +49,8 @@ describe("UI-1 — Unified Purchasing Navigation & Fast Spreadsheet PO Composer"
     expect(appShell).toContain('label: "Bills & Payments", icon: Receipt, href: "/purchasing/bills"');
     expect(appShell).toContain('label: "Inventory Costs", icon: DollarSign, href: "/inventory/costs"');
     expect(appShell).toContain('label: "Outbound Shipments"');
-    expect(appShell).toContain('label: "Dropship Partners"');
+    expect(appShell).toContain('label: "Partners & Stores"');
+    expect(appShell).not.toContain('label: "Dropship Partners"');
     expect(appShell).not.toContain('label: "Accounts Payable"');
     expect(appShell).not.toContain('label: "All Vendors"');
     expect(shipmentsSection).not.toContain('href="/vendors"');
