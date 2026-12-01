@@ -139,6 +139,13 @@ function navHrefBelongsToLocation(pathname: string, href: string): boolean {
 /** Sidebar links to a tab of the one-route Dropship admin page. */
 const DROPSHIP_TAB_HREF_PREFIX = "/dropship?tab=";
 
+const DROPSHIP_SECTION_TABS: Readonly<Record<string, readonly string[]>> = {
+  stores: ["stores", "wallet-ops"],
+  "order-intake": ["order-intake", "listing-pushes", "tracking-pushes", "notifications", "audit"],
+  catalog: ["catalog", "cost-changes"],
+  shipping: ["shipping", "wallet-policy", "dogfood"],
+};
+
 /** One query parameter of an href or of the current location, or null when absent. */
 function navHrefQueryParam(href: string, name: string): string | null {
   const queryStart = href.indexOf("?");
@@ -155,9 +162,13 @@ function isNavHrefActive(pathname: string, currentHref: string, href: string): b
 
   // A Dropship tab writes its own query string (Program finance keeps its
   // period, vendor and open rows in the URL), so its link matches on the
-  // path and the `tab` param only, not on the whole href.
+  // path and the `tab` param (or its consolidated section group), not on the whole href.
   if (href.startsWith(DROPSHIP_TAB_HREF_PREFIX)) {
-    return pathname === "/dropship" && navHrefQueryParam(currentHref, "tab") === navHrefQueryParam(href, "tab");
+    const exactMatch = pathname === "/dropship" && navHrefQueryParam(currentHref, "tab") === navHrefQueryParam(href, "tab");
+    if (exactMatch) return true;
+    const navTab = navHrefQueryParam(href, "tab");
+    const activeTab = navHrefQueryParam(currentHref, "tab");
+    return pathname === "/dropship" && navTab !== null && activeTab !== null && (DROPSHIP_SECTION_TABS[navTab]?.includes(activeTab) ?? false);
   }
 
   if (navHrefHasQueryOrHash(href)) {
@@ -293,32 +304,16 @@ const navStructure: NavEntry[] = [
     requiredPermission: { resource: "dropship", action: "view" },
     children: [
       { label: "Overview", icon: LayoutDashboard, href: "/dropship?tab=overview" },
-      { label: "Launch Readiness", icon: Shield, href: "/dropship?tab=dogfood" },
-      { label: "Catalog Exposure", icon: Package, href: "/dropship?tab=catalog" },
-      { label: "Shipping Config", icon: Truck, href: "/dropship?tab=shipping" },
-      { label: "Store Connections", icon: Store, href: "/dropship?tab=stores" },
-      { label: "Order Intake", icon: ClipboardList, href: "/dropship?tab=order-intake" },
-      { label: "Listing Pushes", icon: Tag, href: "/dropship?tab=listing-pushes" },
-      { label: "Tracking Pushes", icon: Truck, href: "/dropship?tab=tracking-pushes" },
-      { label: "Wallet Ops", icon: CreditCard, href: "/dropship?tab=wallet-ops" },
-      { label: "Wallet Policy", icon: DollarSign, href: "/dropship?tab=wallet-policy" },
+      { label: "Partners & Stores", icon: Store, href: "/dropship?tab=stores" },
+      { label: "Operations & Queues", icon: ClipboardList, href: "/dropship?tab=order-intake" },
+      { label: "Catalog & Pricing", icon: Package, href: "/dropship?tab=catalog" },
       {
-        label: "Program finance",
+        label: "Program Finance",
         icon: Receipt,
         href: "/dropship?tab=finance",
         requiredPermission: { resource: "dropship", action: "manage_operations" },
       },
-      { label: "Cost Changes", icon: TrendingUp, href: "/dropship?tab=cost-changes" },
-      { label: "Notifications", icon: Bell, href: "/dropship?tab=notifications" },
-      { label: "Audit", icon: History, href: "/dropship?tab=audit" },
-    ],
-  },
-  {
-    label: "Dropship Partners",
-    icon: Users,
-
-    children: [
-      { label: "All Partners", icon: Users, href: "/vendors", requiredPermission: { resource: "dropship", action: "view" } },
+      { label: "Settings & Setup", icon: Shield, href: "/dropship?tab=shipping" },
     ],
   },
 ];

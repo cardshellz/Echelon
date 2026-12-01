@@ -256,14 +256,22 @@ export function DropshipWalletPolicyPanel({
 
       {overview && (
         <>
-          <LimitSourceTable overview={overview} />
+          <details
+            open={overview.limitsSource === "environment"}
+            className="rounded-md border bg-card"
+          >
+            <summary className="cursor-pointer p-4 font-semibold">
+              Current limits in force & environment fallbacks
+            </summary>
+            <div className="border-t p-4">
+              <LimitSourceTable overview={overview} />
+            </div>
+          </details>
 
           <section className="rounded-md border bg-card p-4" data-testid="wallet-policy-form">
             <h3 className="font-semibold">New policy version</h3>
             <p className="text-sm text-muted-foreground">
-              Amounts are dollars and are stored as whole cents. The advance fee is a percentage
-              stored as whole basis points. Timings are whole minutes or whole days; the points
-              expiry is whole days, or blank for never.
+              Enter dollar amounts (for example, 100.00), percentages (for example, 3), and whole minutes or days. Leave points expiry blank for points that never expire.
               {canEdit
                 ? " Publishing retires the current version in the same transaction."
                 : " The dropship manage-operations permission is required to change these values."}

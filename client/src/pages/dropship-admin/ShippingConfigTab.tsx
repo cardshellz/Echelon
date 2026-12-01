@@ -6,7 +6,8 @@ import {
 } from "react";
 import { DropshipSharedShippingPanel } from "@/components/shipping/DropshipSharedShippingPanel";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Save } from "lucide-react";
+import { AlertCircle, CheckCircle2, Save } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -23,20 +24,29 @@ import {
   TabsTrigger,
 } from "@/components/ui/tabs";
 import {
+  buildAdminOmsChannelConfigureInput,
+  buildAdminOmsChannelConfigUrl,
+  buildAdminOmsChannelDefaultSourceInput,
+  buildAdminOmsChannelDefaultSourceUrl,
   createDropshipIdempotencyKey,
   fetchJson,
   formatCents,
   formatDateTime,
   formatStatus,
   postJson,
+  putJson,
   type CarrierProtectionAssignmentConfig,
   type CarrierProtectionConfigResponse,
   type CarrierProtectionPolicyConfig,
+  type DropshipAdminOmsChannelConfigResponse,
+  type DropshipAdminOmsChannelConfigureResponse,
   type DropshipShippingConfigOverview,
 } from "@/lib/dropship-ops-surface";
 import {
+  dropshipOmsSourceLabel,
   FieldGroup,
   LabeledSelect,
+  OmsChannelConfigPanel,
   PanelHeader,
   ShippingInput,
   ShippingSimpleTable,
@@ -135,6 +145,16 @@ function ShippingConfigTab() {
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [omsMessage, setOmsMessage] = useState("");
+  const [omsError, setOmsError] = useState("");
+  const [isSavingOmsChannel, setIsSavingOmsChannel] = useState(false);
+  const omsChannelConfigUrl = buildAdminOmsChannelConfigUrl();
+  const omsChannelConfigQuery = useQuery<DropshipAdminOmsChannelConfigResponse>({
+    queryKey: [omsChannelConfigUrl],
+    queryFn: () =>
+      fetchJson<DropshipAdminOmsChannelConfigResponse>(omsChannelConfigUrl),
+  });
+  const omsConfig = omsChannelConfigQuery.data?.config ?? null;
   const [protectionPolicyForm, setProtectionPolicyForm] =
     useState<CarrierProtectionPolicyFormState>(
       emptyCarrierProtectionPolicyForm,
@@ -360,15 +380,121 @@ function ShippingConfigTab() {
     );
   }
 
+  async function ensureOmsSource() {
+    setIsSavingOmsChannel(true);
+    setOmsError("");
+    setOmsMessage("");
+    try {
+      const input = buildAdminOmsChannelDefaultSourceInput({
+        idempotencyKey: createDropshipIdempotencyKey("admin-oms-source"),
+      });
+      const response = await postJson<DropshipAdminOmsChannelConfigureResponse>(
+        buildAdminOmsChannelDefaultSourceUrl(),
+        input,
+      );
+      setOmsMessage(
+        `Internal dropship channel initialized as ${dropshipOmsSourceLabel(response.selectedChannel)}.`,
+      );
+      await Promise.all([
+        omsChannelConfigQuery.refetch(),
+        queryClient.invalidateQueries({
+          queryKey: ["/api/dropship/admin/dogfood-readiness"],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["/api/dropship/admin/ops/overview"],
+        }),
+      ]);
+    } catch (caught) {
+      setOmsError(
+        caught instanceof Error
+          ? caught.message
+          : "Internal dropship channel setup failed.",
+      );
+    } finally {
+      setIsSavingOmsChannel(false);
+    }
+  }
+
+  async function saveOmsShipstationStoreId(shipstationStoreId: string) {
+    if (!omsConfig?.currentChannelId) return;
+    setIsSavingOmsChannel(true);
+    setOmsError("");
+    setOmsMessage("");
+    try {
+      const input = buildAdminOmsChannelConfigureInput({
+        channelId: omsConfig.currentChannelId,
+        shipstationStoreId,
+        idempotencyKey: createDropshipIdempotencyKey("admin-oms-shipstation-store"),
+      });
+      const response = await putJson<DropshipAdminOmsChannelConfigureResponse>(
+        buildAdminOmsChannelConfigUrl(),
+        input,
+      );
+      setOmsMessage(
+        response.selectedChannel.shipstationStoreId != null
+          ? `Dropship ShipStation Store ID set to ${response.selectedChannel.shipstationStoreId}.`
+          : "Dropship ShipStation Store ID reset to default Echelon store.",
+      );
+      await Promise.all([
+        omsChannelConfigQuery.refetch(),
+        queryClient.invalidateQueries({
+          queryKey: ["/api/dropship/admin/dogfood-readiness"],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["/api/dropship/admin/ops/overview"],
+        }),
+      ]);
+    } catch (caught) {
+      setOmsError(
+        caught instanceof Error
+          ? caught.message
+          : "Saving Dropship ShipStation Store ID failed.",
+      );
+    } finally {
+      setIsSavingOmsChannel(false);
+    }
+  }
+
   return (
     <div className="space-y-5">
+      {omsError && (
+        <Alert variant="destructive">
+          <AlertCircle className="h-4 w-4" />
+          <AlertDescription>{omsError}</AlertDescription>
+        </Alert>
+      )}
+      {omsMessage && (
+        <Alert className="border-emerald-200 bg-emerald-50 text-emerald-900">
+          <CheckCircle2 className="h-4 w-4" />
+          <AlertDescription>{omsMessage}</AlertDescription>
+        </Alert>
+      )}
+      <OmsChannelConfigPanel
+        config={omsConfig}
+        isLoading={
+          omsChannelConfigQuery.isLoading || omsChannelConfigQuery.isFetching
+        }
+        isSaving={isSavingOmsChannel}
+        onEnsureDefaultSource={ensureOmsSource}
+        onSaveShipstationStoreId={saveOmsShipstationStoreId}
+      />
       <DropshipSharedShippingPanel />
-      <details className="rounded-lg border p-4">
+      <details className="rounded-lg border bg-card p-4">
         <summary className="cursor-pointer font-medium">
-          Carrier protection coverage and claims
+          Carrier protection policies and assignment rules
         </summary>
-        {error && <p role="alert">{error}</p>}
-        {message && <p role="status">{message}</p>}{" "}
+        {error && (
+          <Alert variant="destructive" className="mt-3">
+            <AlertCircle className="h-4 w-4" />
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+        {message && (
+          <Alert className="mt-3 border-emerald-200 bg-emerald-50 text-emerald-900">
+            <CheckCircle2 className="h-4 w-4" />
+            <AlertDescription>{message}</AlertDescription>
+          </Alert>
+        )}
         <CarrierProtectionAdmin
           assignments={protectionQuery.data?.config.assignments ?? []}
           assignmentForm={protectionAssignmentForm}

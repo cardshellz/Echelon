@@ -100,7 +100,7 @@ function DogfoodReadinessTab({
   const [omsError, setOmsError] = useState("");
   const [isSavingOmsChannel, setIsSavingOmsChannel] = useState(false);
   const [workerBatchSize, setWorkerBatchSize] = useState("10");
-  const [workerReason, setWorkerReason] = useState("Dogfood manual sweep");
+  const [workerReason, setWorkerReason] = useState("Admin manual sweep");
   const [pendingWorkerSweep, setPendingWorkerSweep] =
     useState<DropshipAdminWorkerSweepName | null>(null);
   const [workerSweepMessage, setWorkerSweepMessage] = useState("");
@@ -295,7 +295,7 @@ function DogfoodReadinessTab({
                 readinessQuery.error ??
                   launchStatusQuery.error ??
                   omsChannelConfigQuery.error,
-                "Unable to load dropship dogfood readiness.",
+                "Unable to load dropship system readiness.",
               )}
           </AlertDescription>
         </Alert>
@@ -313,30 +313,6 @@ function DogfoodReadinessTab({
         </Alert>
       )}
 
-      <OmsChannelConfigPanel
-        config={omsConfig}
-        isLoading={
-          omsChannelConfigQuery.isLoading || omsChannelConfigQuery.isFetching
-        }
-        isSaving={isSavingOmsChannel}
-        onEnsureDefaultSource={ensureOmsSource}
-        onSaveShipstationStoreId={saveOmsShipstationStoreId}
-      />
-
-      <SystemReadinessPanel
-        checks={systemChecks}
-        isLoading={readinessQuery.isLoading || readinessQuery.isFetching}
-      />
-
-      <WorkerSweepPanel
-        batchSize={workerBatchSize}
-        pendingWorker={pendingWorkerSweep}
-        reason={workerReason}
-        onBatchSizeChange={setWorkerBatchSize}
-        onReasonChange={setWorkerReason}
-        onRunSweep={runWorkerSweep}
-      />
-
       <DogfoodLaunchGatePanel
         gate={launchGate}
         isLoading={launchStatusQuery.isLoading || launchStatusQuery.isFetching}
@@ -346,18 +322,38 @@ function DogfoodReadinessTab({
         status={launchStatus?.status}
       />
 
-      <DogfoodSmokePanel
-        smoke={launchStatus?.smoke ?? null}
-        isLoading={launchStatusQuery.isLoading || launchStatusQuery.isFetching}
-        onOpenSmokeOpsSearch={onOpenSmokeOpsSearch}
+      <SystemReadinessPanel
+        checks={systemChecks}
+        isLoading={readinessQuery.isLoading || readinessQuery.isFetching}
       />
+
+      <details className="rounded-md border bg-card">
+        <summary className="cursor-pointer p-4 font-semibold">
+          End-to-end order verification & manual worker sweeps
+        </summary>
+        <div className="space-y-5 border-t p-4">
+          <DogfoodSmokePanel
+            smoke={launchStatus?.smoke ?? null}
+            isLoading={launchStatusQuery.isLoading || launchStatusQuery.isFetching}
+            onOpenSmokeOpsSearch={onOpenSmokeOpsSearch}
+          />
+          <WorkerSweepPanel
+            batchSize={workerBatchSize}
+            pendingWorker={pendingWorkerSweep}
+            reason={workerReason}
+            onBatchSizeChange={setWorkerBatchSize}
+            onReasonChange={setWorkerReason}
+            onRunSweep={runWorkerSweep}
+          />
+        </div>
+      </details>
 
       <section className="rounded-md border bg-card p-4">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
           <div>
             <h2 className="text-lg font-semibold">Launch checklist</h2>
             <p className="text-sm text-muted-foreground">
-              Every vendor and store against the internal launch checklist.
+              Every partner and store against the launch checklist.
               These rows are the detail behind the verdict above: a blocker
               here is the thing to fix.
             </p>
@@ -368,8 +364,11 @@ function DogfoodReadinessTab({
               <Input
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") applyReadinessFilters();
+                }}
                 className="pl-9"
-                placeholder="Vendor, member, store, or domain"
+                placeholder="Partner, member, store, or domain"
               />
             </div>
             <Select
@@ -577,7 +576,7 @@ function WorkerSweepPanel({
             <Input
               value={reason}
               onChange={(event) => onReasonChange(event.target.value)}
-              placeholder="Dogfood manual sweep"
+              placeholder="Admin manual sweep"
             />
           </label>
         </div>
@@ -692,7 +691,7 @@ function DogfoodLaunchGatePanel({
         <div className="mt-4 border-t pt-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold uppercase tracking-normal text-muted-foreground">
-              Ready dogfood candidates
+              Ready partner stores
             </h3>
             <Badge
               variant="outline"

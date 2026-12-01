@@ -250,11 +250,20 @@ export function DropshipCostChangePolicyPanel({
 
       {overview && form && parsed && (
         <>
-          <DropshipCostChangeEnforcementPanel enforcement={overview.enforcement} />
           <DropshipCostChangeActivityPanel />
-          <SettingsInForceTable overview={overview} />
 
-          <section className="rounded-md border bg-card p-4" data-testid="cost-change-policy-form">
+          <details
+            open={needsConfirmation || dirty}
+            className="rounded-md border bg-card"
+          >
+            <summary className="cursor-pointer p-4 font-semibold">
+              Cost change policy rules & version history
+            </summary>
+            <div className="space-y-5 border-t p-4">
+              <DropshipCostChangeEnforcementPanel enforcement={overview.enforcement} />
+              <SettingsInForceTable overview={overview} />
+
+              <section className="rounded-md border bg-card p-4" data-testid="cost-change-policy-form">
             <h3 className="font-semibold">New policy version</h3>
             <p className="text-sm text-muted-foreground">
               {canEdit
@@ -328,7 +337,9 @@ export function DropshipCostChangePolicyPanel({
             )}
           </section>
 
-          <VersionHistory overview={overview} />
+              <VersionHistory overview={overview} />
+            </div>
+          </details>
         </>
       )}
     </div>

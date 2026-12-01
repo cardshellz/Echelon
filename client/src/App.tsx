@@ -9,7 +9,6 @@ import { AuthProvider, useAuth } from "@/lib/auth";
 import type { StaffSystemRole } from "@/lib/staff-authority";
 import { StaffAccessNotice } from "@/components/staff-access-notice";
 import { PURCHASING_DASHBOARD_READ_PERMISSIONS, PURCHASING_READ_PERMISSION, RECEIVING_READ_PERMISSIONS } from "@/lib/procurement-access";
-import { VendorAuthProvider, useVendorAuth } from "@/lib/vendor-auth";
 import { isDropshipPortalHost } from "@/lib/dropship-auth";
 import { PWAUpdatePrompt } from "@/components/PWAUpdatePrompt";
 import { loadChunkWithRetry } from "@/lib/chunk-loading";
@@ -56,15 +55,6 @@ function lazyPage<T extends React.ComponentType<any>>(
 
 const Layout = lazyWithRetry(() => import("@/components/layout/AppShell"));
 const Login = lazyPage(() => import("@/pages/Login"));
-
-const VendorLayout = lazyWithRetry(() => import("@/components/vendor/VendorLayout"));
-const VendorLogin = lazyPage(() => import("@/pages/vendor/VendorLogin"));
-const VendorRegister = lazyPage(() => import("@/pages/vendor/VendorRegister"));
-const VendorDashboard = lazyPage(() => import("@/pages/vendor/VendorDashboard"));
-const VendorProducts = lazyPage(() => import("@/pages/vendor/VendorProducts"));
-const VendorOrders = lazyPage(() => import("@/pages/vendor/VendorOrders"));
-const VendorWallet = lazyPage(() => import("@/pages/vendor/VendorWallet"));
-const VendorSettings = lazyPage(() => import("@/pages/vendor/VendorSettings"));
 const Dashboard = lazyPage(() => import("@/pages/Dashboard"));
 const Inventory = lazyPage(() => import("@/pages/Inventory"));
 const Builds = lazyPage(() => import("@/pages/Builds"));
@@ -146,8 +136,6 @@ const SyncLogPage = lazyPage(() => import("@/pages/SyncLogPage"));
 const OmsOrders = lazyPage(() => import("@/pages/OmsOrders"));
 const OrderEdits = lazyPage(() => import("@/pages/OrderEdits"));
 const FlowMonitor = lazyPage(() => import("@/pages/FlowMonitor"));
-const VendorList = lazyPage(() => import("@/pages/VendorList"));
-const VendorDetail = lazyPage(() => import("@/pages/VendorDetail"));
 const DemandPlanner = lazyPage(() => import("@/pages/DemandPlanner"));
 
 function RouteSuspenseFallback({ fullScreen = false }: { fullScreen?: boolean }) {
@@ -250,55 +238,8 @@ function ProtectedRoute({
   return <Component />;
 }
 
-function VendorProtectedRoute({ component: Component }: { component: React.ComponentType }) {
-  const { isAuthenticated, isLoading } = useVendorAuth();
-  
-  if (isLoading) {
-    return (
-      <div className="flex items-center justify-center min-h-screen">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-red-600"></div>
-      </div>
-    );
-  }
-  
-  if (!isAuthenticated) {
-    return <Redirect to="/vendor/login" />;
-  }
-  
-  return (
-    <VendorLayout>
-      <Component />
-    </VendorLayout>
-  );
-}
-
-function VendorRouter() {
-  return (
-    <VendorAuthProvider>
-      <Switch>
-        <Route path="/vendor/login" component={VendorLogin} />
-        <Route path="/vendor/register" component={VendorRegister} />
-        <Route path="/vendor/dashboard">
-          <VendorProtectedRoute component={VendorDashboard} />
-        </Route>
-        <Route path="/vendor/products">
-          <VendorProtectedRoute component={VendorProducts} />
-        </Route>
-        <Route path="/vendor/orders">
-          <VendorProtectedRoute component={VendorOrders} />
-        </Route>
-        <Route path="/vendor/wallet">
-          <VendorProtectedRoute component={VendorWallet} />
-        </Route>
-        <Route path="/vendor/settings">
-          <VendorProtectedRoute component={VendorSettings} />
-        </Route>
-        <Route path="/vendor">
-          <Redirect to="/vendor/dashboard" />
-        </Route>
-      </Switch>
-    </VendorAuthProvider>
-  );
+function RedirectToDropshipStores() {
+  return <Redirect to="/dropship?tab=stores" />;
 }
 
 const DropshipPortalRouter = lazyPage(() => import("@/pages/dropship/DropshipPortalRouter"));
@@ -323,11 +264,6 @@ function Router() {
 
   if (isDropshipPortalHost() || location.startsWith("/dropship-portal")) {
     return <DropshipPortalRouter />;
-  }
-
-  // Vendor portal routes — completely separate auth
-  if (location.startsWith("/vendor")) {
-    return <VendorRouter />;
   }
 
   if (location === "/login") {
@@ -425,10 +361,10 @@ function Router() {
           <ProtectedRoute component={Subscriptions} requiredPermission={{ resource: "shellz", action: "admin" }} />
         </Route>
         <Route path="/vendors/:id">
-          <ProtectedRoute component={VendorDetail} requiredPermission={{ resource: "dropship", action: "view" }} />
+          <ProtectedRoute component={RedirectToDropshipStores} requiredPermission={{ resource: "dropship", action: "view" }} />
         </Route>
         <Route path="/vendors">
-          <ProtectedRoute component={VendorList} requiredPermission={{ resource: "dropship", action: "view" }} />
+          <ProtectedRoute component={RedirectToDropshipStores} requiredPermission={{ resource: "dropship", action: "view" }} />
         </Route>
         <Route path="/picking">
           <ProtectedRoute component={PickingPage} requiredPermission={{ resource: "picking", action: "view" }} />

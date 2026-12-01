@@ -238,8 +238,11 @@ function TrackingPushOpsTab({
               <Input
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") applyTrackingPushFilters();
+                }}
                 className="pl-9"
-                placeholder="Order, tracking, carrier, vendor, or error"
+                placeholder="Order, tracking, carrier, partner, or error"
               />
             </div>
             <Select
@@ -283,25 +286,23 @@ function TrackingPushOpsTab({
             </Button>
           </div>
         </div>
-        <div className="mt-4 max-w-3xl">
-          <label
-            className="text-sm font-medium"
-            htmlFor="dropship-tracking-retry-reason"
-          >
-            Retry reason
-          </label>
-          <Input
-            id="dropship-tracking-retry-reason"
-            value={retryReason}
-            onChange={(event) => setRetryReason(event.target.value)}
-            placeholder="Optional retry audit note"
-            className="mt-2"
-            maxLength={1000}
-          />
-        </div>
+        <details className="mt-3 text-sm">
+          <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
+            Optional audit note for retries
+          </summary>
+          <div className="mt-2 max-w-xl">
+            <Input
+              id="dropship-tracking-retry-reason"
+              value={retryReason}
+              onChange={(event) => setRetryReason(event.target.value)}
+              placeholder="Optional retry audit note"
+              maxLength={1000}
+            />
+          </div>
+        </details>
       </section>
 
-      <section className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+      <section className="grid gap-3 md:grid-cols-3">
         <CatalogMetric
           icon={<Truck className="h-4 w-4" />}
           label="Matching pushes"
@@ -309,19 +310,12 @@ function TrackingPushOpsTab({
         />
         <CatalogMetric
           icon={<AlertCircle className="h-4 w-4" />}
-          label="Visible recoverable"
+          label="Can retry now"
           value={String(recoverablePushCount)}
         />
         <CatalogMetric
-          icon={<RefreshCw className="h-4 w-4" />}
-          label="Visible attempts"
-          value={String(
-            pushes.reduce((sum, push) => sum + push.attemptCount, 0),
-          )}
-        />
-        <CatalogMetric
           icon={<CheckCircle2 className="h-4 w-4" />}
-          label="Visible succeeded"
+          label="Succeeded (shown)"
           value={String(
             pushes.filter((push) => push.status === "succeeded").length,
           )}
@@ -469,8 +463,11 @@ function NotificationOpsTab() {
               <Input
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") applyNotificationFilters();
+                }}
                 className="pl-9"
-                placeholder="Event, title, vendor, email, or hash"
+                placeholder="Event, title, partner, or email"
               />
             </div>
             <Select
@@ -533,45 +530,43 @@ function NotificationOpsTab() {
             </Button>
           </div>
         </div>
-        <div className="mt-4">
-          <label
-            htmlFor="dropship-notification-retry-reason"
-            className="text-sm font-medium"
-          >
-            Retry audit note
-          </label>
-          <Input
-            id="dropship-notification-retry-reason"
-            value={retryReason}
-            onChange={(event) => setRetryReason(event.target.value)}
-            placeholder="Optional retry audit note"
-            className="mt-2"
-            maxLength={1000}
-          />
-        </div>
+        <details className="mt-3 text-sm">
+          <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
+            Optional audit note for retries
+          </summary>
+          <div className="mt-2 max-w-xl">
+            <Input
+              id="dropship-notification-retry-reason"
+              value={retryReason}
+              onChange={(event) => setRetryReason(event.target.value)}
+              placeholder="Optional retry audit note"
+              maxLength={1000}
+            />
+          </div>
+        </details>
       </section>
 
       <section className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
         <CatalogMetric
           icon={<Bell className="h-4 w-4" />}
-          label="Matching events"
+          label="Matching alerts"
           value={String(notificationEventsQuery.data?.total ?? 0)}
         />
         <CatalogMetric
           icon={<AlertCircle className="h-4 w-4" />}
-          label="Visible recoverable"
+          label="Can retry now"
           value={String(recoverableEventCount)}
         />
         <CatalogMetric
           icon={<RefreshCw className="h-4 w-4" />}
-          label="Visible pending"
+          label="Pending (shown)"
           value={String(
             events.filter((event) => event.status === "pending").length,
           )}
         />
         <CatalogMetric
           icon={<ShieldAlert className="h-4 w-4" />}
-          label="Critical visible"
+          label="Critical (shown)"
           value={String(events.filter((event) => event.critical).length)}
         />
       </section>
@@ -906,11 +901,6 @@ function NotificationEventsTable({
                 <TableCell>
                   <div className="font-medium">
                     {formatStatus(event.channel)}
-                  </div>
-                  <div className="max-w-[220px] truncate text-xs text-muted-foreground">
-                    {event.requestHash ||
-                      event.idempotencyKey ||
-                      "No request hash"}
                   </div>
                 </TableCell>
                 <TableCell>

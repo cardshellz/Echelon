@@ -123,15 +123,15 @@ describe("procurement sidebar grant boundaries", () => {
     expect(hrefs(renderAt("/purchasing"))).not.toContain("/purchasing");
   });
 
-  it("requires explicit dropship:view and inventory:audit capabilities for /vendors and /inventory/history regardless of assigned system roles", () => {
-    expect(hrefs(renderAt("/vendors"))).not.toContain("/vendors");
+  it("requires explicit dropship:view and inventory:audit capabilities for Dropship Partners & Stores and /inventory/history regardless of assigned system roles", () => {
+    expect(hrefs(renderAt("/dropship"))).not.toContain("/dropship?tab=stores");
     identity.role = "lead";
     identity.assignedRoles = [{ id: 2, name: "Team Lead", isSystem: true }];
     identity.systemRoles = ["lead", "admin"];
-    expect(hrefs(renderAt("/vendors"))).not.toContain("/vendors");
+    expect(hrefs(renderAt("/dropship"))).not.toContain("/dropship?tab=stores");
     identity.systemRoles = [];
     identity.permissions.push("dropship:view");
-    expect(hrefs(renderAt("/vendors"))).toContain("/vendors");
+    expect(hrefs(renderAt("/dropship"))).toContain("/dropship?tab=stores");
     expect(hrefs(renderAt("/inventory/history"))).not.toContain("/inventory/history");
     identity.role = "admin";
     identity.assignedRoles = [{ id: 1, name: "Administrator", isSystem: true }];
@@ -146,7 +146,7 @@ describe("procurement sidebar grant boundaries", () => {
     identity.role = "admin";
     identity.assignedRoles = [{ id: 902, name: "Administrator", isSystem: false }];
     expect(hrefs(renderAt("/inventory/history"))).not.toContain("/inventory/history");
-    expect(hrefs(renderAt("/vendors"))).not.toContain("/vendors");
+    expect(hrefs(renderAt("/dropship"))).not.toContain("/dropship?tab=stores");
     expect(hrefs(renderAt("/inventory"))).toContain("/inventory");
   });
 

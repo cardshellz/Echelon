@@ -146,7 +146,8 @@ describe("dropship cost changes tab", () => {
     expect(page).toContain('  "cost-changes",');
     expect(page).toContain('<TabsContent value="cost-changes" className="m-0">');
     expect(page).toContain("<CostChangePolicyTab />");
-    expect(shell).toContain('{ label: "Cost Changes", icon: TrendingUp, href: "/dropship?tab=cost-changes" },');
+    expect(page).toContain('{ value: "cost-changes", label: "Cost Changes" }');
+    expect(shell).toContain('{ label: "Catalog & Pricing", icon: Package, href: "/dropship?tab=catalog" },');
   });
 
   it("gates the tab on the two dropship permissions the routes enforce, not on the page role", () => {

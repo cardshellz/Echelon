@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   FileSearch,
   MinusCircle,
   RefreshCw,
@@ -107,6 +109,8 @@ function StoreConnectionOpsTab() {
     status: "all" as StoreConnectionStatusFilter,
     platform: "all" as StoreConnectionPlatformFilter,
   });
+  const [page, setPage] = useState(1);
+  const pageLimit = 50;
   const [disableTarget, setDisableTarget] =
     useState<DropshipAdminStoreConnectionListItem | null>(null);
   const [disableReason, setDisableReason] = useState(
@@ -137,8 +141,10 @@ function StoreConnectionOpsTab() {
         search: appliedFilters.search,
         status: appliedFilters.status,
         platform: appliedFilters.platform,
+        page,
+        limit: pageLimit,
       }),
-    [appliedFilters],
+    [appliedFilters, page],
   );
 
   const storeConnectionsQuery =
@@ -179,6 +185,7 @@ function StoreConnectionOpsTab() {
   );
 
   function applyStoreFilters() {
+    setPage(1);
     setAppliedFilters({ search, status, platform });
   }
 
@@ -429,6 +436,9 @@ function StoreConnectionOpsTab() {
               <Input
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") applyStoreFilters();
+                }}
                 className="pl-9"
                 placeholder="Store, owner, email, or domain"
               />
@@ -519,6 +529,40 @@ function StoreConnectionOpsTab() {
         savingListingModeConnectionId={savingListingModeConnectionId}
         total={storeConnectionsQuery.data?.total ?? 0}
       />
+
+      {(storeConnectionsQuery.data?.total ?? 0) > pageLimit && (
+        <div className="flex items-center justify-between rounded-md border bg-card px-4 py-3 text-sm">
+          <span className="text-muted-foreground">
+            Page {page} of{" "}
+            {Math.max(1, Math.ceil((storeConnectionsQuery.data?.total ?? 0) / pageLimit))}
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={page <= 1 || storeConnectionsQuery.isFetching}
+              onClick={() => setPage((current) => Math.max(1, current - 1))}
+            >
+              <ChevronLeft className="h-4 w-4" />
+              Previous
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={
+                page >= Math.ceil((storeConnectionsQuery.data?.total ?? 0) / pageLimit) ||
+                storeConnectionsQuery.isFetching
+              }
+              onClick={() => setPage((current) => current + 1)}
+            >
+              Next
+              <ChevronRight className="h-4 w-4" />
+            </Button>
+          </div>
+        </div>
+      )}
 
       <Dialog
         open={listingModeTarget !== null}
@@ -617,7 +661,14 @@ function StoreConnectionOpsTab() {
         </DialogContent>
       </Dialog>
 
-      <EbayOAuthBrandingAdminPanel />
+      <details className="rounded-md border bg-card">
+        <summary className="cursor-pointer p-4 font-semibold">
+          eBay OAuth Display Title & consent branding (one-time setup)
+        </summary>
+        <div className="border-t p-4">
+          <EbayOAuthBrandingAdminPanel />
+        </div>
+      </details>
 
       <Dialog
         open={warehouseTarget !== null}

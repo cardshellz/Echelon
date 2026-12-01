@@ -1,7 +1,9 @@
 import type * as React from "react";
-import type { ReactNode } from "react";
 import {
+  ArrowRight,
   Bell,
+  ChevronLeft,
+  ChevronRight,
   ClipboardList,
   FileSearch,
   History,
@@ -11,7 +13,6 @@ import {
   ShieldAlert,
   Store,
   Truck,
-  Wallet,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -44,55 +45,40 @@ import {
 } from "@/lib/dropship-ops-surface";
 import { EmptyState, type AuditSeverityFilter } from "./dropship-admin-shared";
 
-function OverviewTab({ overview }: { overview: DropshipAdminOpsOverview }) {
+function targetTabForRiskBucket(key: string): string | null {
+  switch (key) {
+    case "store_connections_attention":
+      return "stores";
+    case "payment_holds":
+    case "marketplace_cancellation_failures":
+      return "order-intake";
+    case "tracking_push_failures":
+      return "tracking-pushes";
+    case "notification_delivery_failures":
+      return "notifications";
+    default:
+      return null;
+  }
+}
+
+function OverviewTab({
+  overview,
+  onSelectTab,
+  onNavigatePath,
+}: {
+  overview: DropshipAdminOpsOverview;
+  onSelectTab?: (tab: string) => void;
+  onNavigatePath?: (path: string) => void;
+}) {
   return (
     <>
-      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
-        <MetricTile
-          icon={<Store className="h-4 w-4" />}
-          label="Store connections needing attention"
-          value={String(
-            riskCount(overview.riskBuckets, "store_connections_attention"),
-          )}
-        />
-        <MetricTile
-          icon={<Wallet className="h-4 w-4" />}
-          label="Payment holds"
-          value={String(riskCount(overview.riskBuckets, "payment_holds"))}
-        />
-        <MetricTile
-          icon={<Truck className="h-4 w-4" />}
-          label="Tracking push failures"
-          value={String(
-            riskCount(overview.riskBuckets, "tracking_push_failures"),
-          )}
-        />
-        <MetricTile
-          icon={<Bell className="h-4 w-4" />}
-          label="Notification failures"
-          value={String(
-            riskCount(overview.riskBuckets, "notification_delivery_failures"),
-          )}
-        />
-        <MetricTile
-          icon={<RotateCcw className="h-4 w-4" />}
-          label="Cancellation failures"
-          value={String(
-            riskCount(
-              overview.riskBuckets,
-              "marketplace_cancellation_failures",
-            ),
-          )}
-        />
-      </div>
-
       <div className="grid gap-5 xl:grid-cols-[1fr_0.9fr]">
         <section className="rounded-md border bg-card p-4">
           <div className="flex items-center justify-between gap-3">
             <div>
-              <h2 className="text-lg font-semibold">Risk buckets</h2>
+              <h2 className="text-lg font-semibold">Needs attention</h2>
               <p className="text-sm text-muted-foreground">
-                Launch-critical blockers and exceptions
+                Click any exception queue below to jump straight to open items.
               </p>
             </div>
             <Badge variant="outline">
@@ -104,9 +90,20 @@ function OverviewTab({ overview }: { overview: DropshipAdminOpsOverview }) {
             </Badge>
           </div>
           <div className="mt-4 grid gap-3 md:grid-cols-2">
-            {overview.riskBuckets.map((bucket) => (
-              <RiskBucketCard key={bucket.key} bucket={bucket} />
-            ))}
+            {overview.riskBuckets.map((bucket) => {
+              const targetTab = targetTabForRiskBucket(bucket.key);
+              return (
+                <RiskBucketCard
+                  key={bucket.key}
+                  bucket={bucket}
+                  onOpen={
+                    targetTab && onSelectTab
+                      ? () => onSelectTab(targetTab)
+                      : undefined
+                  }
+                />
+              );
+            })}
           </div>
         </section>
 
@@ -114,63 +111,85 @@ function OverviewTab({ overview }: { overview: DropshipAdminOpsOverview }) {
           <div>
             <h2 className="text-lg font-semibold">Status counts</h2>
             <p className="text-sm text-muted-foreground">
-              Current state by dropship subsystem
+              Current state across each dropship area
             </p>
           </div>
           <div className="mt-4 grid gap-3">
             <StatusCountGroup
-              title="Vendors"
+              title="Partners"
               counts={overview.vendorStatusCounts}
               icon={<ShieldAlert className="h-4 w-4" />}
+              onOpen={onSelectTab ? () => onSelectTab("stores") : undefined}
             />
             <StatusCountGroup
               title="Store connections"
               counts={overview.storeConnectionStatusCounts}
               icon={<Store className="h-4 w-4" />}
+              onOpen={onSelectTab ? () => onSelectTab("stores") : undefined}
             />
             <StatusCountGroup
               title="Order intake"
               counts={overview.orderIntakeStatusCounts}
               icon={<ClipboardList className="h-4 w-4" />}
+              onOpen={onSelectTab ? () => onSelectTab("order-intake") : undefined}
             />
             <StatusCountGroup
               title="Marketplace cancellations"
               counts={overview.orderCancellationStatusCounts}
               icon={<RotateCcw className="h-4 w-4" />}
+              onOpen={onSelectTab ? () => onSelectTab("order-intake") : undefined}
             />
             <StatusCountGroup
               title="Listing push jobs"
               counts={overview.listingPushJobStatusCounts}
               icon={<RefreshCw className="h-4 w-4" />}
+              onOpen={onSelectTab ? () => onSelectTab("listing-pushes") : undefined}
             />
             <StatusCountGroup
               title="Tracking pushes"
               counts={overview.trackingPushStatusCounts}
               icon={<Truck className="h-4 w-4" />}
+              onOpen={onSelectTab ? () => onSelectTab("tracking-pushes") : undefined}
             />
             <StatusCountGroup
               title="Returns"
               counts={overview.rmaStatusCounts}
               icon={<RotateCcw className="h-4 w-4" />}
+              onOpen={onNavigatePath ? () => onNavigatePath("/returns/cases") : undefined}
             />
             <StatusCountGroup
               title="Notifications"
               counts={overview.notificationStatusCounts}
               icon={<Bell className="h-4 w-4" />}
+              onOpen={onSelectTab ? () => onSelectTab("notifications") : undefined}
             />
           </div>
         </section>
       </div>
 
       <section className="rounded-md border bg-card p-4">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold">Recent audit events</h2>
             <p className="text-sm text-muted-foreground">
-              Latest dropship operational trail
+              Latest operational actions across partners and queues
             </p>
           </div>
-          <History className="h-5 w-5 text-muted-foreground" />
+          {onSelectTab ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="gap-1.5"
+              onClick={() => onSelectTab("audit")}
+            >
+              <History className="h-4 w-4" />
+              View full audit log
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+          ) : (
+            <History className="h-5 w-5 text-muted-foreground" />
+          )}
         </div>
         <AuditEventsTable
           events={overview.recentAuditEvents}
@@ -203,38 +222,71 @@ function MetricTile({
   );
 }
 
-function RiskBucketCard({ bucket }: { bucket: DropshipOpsRiskBucket }) {
-  return (
-    <div className="rounded-md border p-4">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <h3 className="font-semibold">{bucket.label}</h3>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {formatStatus(bucket.severity)} severity
-          </p>
-        </div>
+function RiskBucketCard({
+  bucket,
+  onOpen,
+}: {
+  bucket: DropshipOpsRiskBucket;
+  onOpen?: () => void;
+}) {
+  const body = (
+    <div className="flex items-start justify-between gap-3">
+      <div className="text-left">
+        <h3 className="font-semibold">{bucket.label}</h3>
+        <p className="mt-1 text-sm text-muted-foreground">
+          {formatStatus(bucket.severity)} severity
+        </p>
+      </div>
+      <div className="flex items-center gap-2">
         <Badge variant="outline" className={riskSeverityTone(bucket.severity)}>
           {bucket.count}
         </Badge>
+        {onOpen && <ArrowRight className="h-4 w-4 text-muted-foreground" />}
       </div>
     </div>
   );
+  if (onOpen) {
+    return (
+      <button
+        type="button"
+        onClick={onOpen}
+        className="w-full rounded-md border p-4 text-left transition-colors hover:bg-muted/50"
+      >
+        {body}
+      </button>
+    );
+  }
+  return <div className="rounded-md border p-4">{body}</div>;
 }
 
 function StatusCountGroup({
   counts,
   icon,
   title,
+  onOpen,
 }: {
   counts: DropshipOpsCount[];
   icon: React.ReactNode;
   title: string;
+  onOpen?: () => void;
 }) {
   return (
     <div className="rounded-md border p-3">
-      <div className="mb-3 flex items-center gap-2 text-sm font-medium">
-        {icon}
-        {title}
+      <div className="mb-3 flex items-center justify-between gap-2 text-sm font-medium">
+        <div className="flex items-center gap-2">
+          {icon}
+          {title}
+        </div>
+        {onOpen && (
+          <button
+            type="button"
+            onClick={onOpen}
+            className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground"
+          >
+            Open
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        )}
       </div>
       {counts.length === 0 ? (
         <div className="text-sm text-muted-foreground">No rows</div>
@@ -310,9 +362,20 @@ function AuditEventsTable({
                   {formatStatus(event.eventType)}
                 </div>
                 <div className="text-xs text-muted-foreground">
-                  {event.actorType}
-                  {event.actorId ? `: ${event.actorId}` : ""}
+                  {event.actorType === "system"
+                    ? "Automated worker"
+                    : `${formatStatus(event.actorType)}${event.actorId ? ` · ${event.actorId}` : ""}`}
                 </div>
+                {!compact && event.payload && Object.keys(event.payload).length > 0 && (
+                  <details className="mt-1 text-xs text-muted-foreground">
+                    <summary className="cursor-pointer font-medium hover:text-foreground">
+                      Event details
+                    </summary>
+                    <pre className="mt-1 max-w-md overflow-x-auto rounded bg-muted p-2 font-mono text-[11px] text-foreground">
+                      {JSON.stringify(event.payload, null, 2)}
+                    </pre>
+                  </details>
+                )}
               </TableCell>
               <TableCell>
                 <div className="font-medium">
@@ -365,6 +428,9 @@ function AuditEventsTab({
   onApply,
   onSearchChange,
   onSeverityChange,
+  page = 1,
+  pageLimit = 25,
+  onPageChange,
   total,
 }: {
   auditSearch: string;
@@ -374,8 +440,12 @@ function AuditEventsTab({
   onApply: () => void;
   onSearchChange: (value: string) => void;
   onSeverityChange: (value: AuditSeverityFilter) => void;
+  page?: number;
+  pageLimit?: number;
+  onPageChange?: (page: number) => void;
   total: number;
 }) {
+  const totalPages = Math.max(1, Math.ceil(total / pageLimit));
   return (
     <>
       <div className="rounded-md border bg-card p-4">
@@ -394,6 +464,9 @@ function AuditEventsTab({
                   id="dropship-audit-search"
                   value={auditSearch}
                   onChange={(event) => onSearchChange(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") onApply();
+                  }}
                   className="pl-9"
                   placeholder="Event type, entity, or actor"
                 />
@@ -434,6 +507,36 @@ function AuditEventsTab({
         isLoading={isLoading}
         total={total}
       />
+
+      {onPageChange && total > pageLimit && (
+        <div className="flex items-center justify-between rounded-md border bg-card px-4 py-3 text-sm">
+          <span className="text-muted-foreground">
+            Page {page} of {totalPages}
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={page <= 1 || isLoading}
+              onClick={() => onPageChange(page - 1)}
+            >
+              <ChevronLeft className="h-4 w-4" />
+              Previous
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={page >= totalPages || isLoading}
+              onClick={() => onPageChange(page + 1)}
+            >
+              Next
+              <ChevronRight className="h-4 w-4" />
+            </Button>
+          </div>
+        </div>
+      )}
     </>
   );
 }
