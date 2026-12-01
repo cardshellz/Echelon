@@ -54,13 +54,21 @@ export function parseStrictUnitCostDollarsToMills(
   if (!cleaned) {
     return { ok: false, error: "Cost per unit is blank." };
   }
-  if (!/^\d{1,12}(?:\.\d{1,4})?$/.test(cleaned)) {
+  if (!/^(?:\d{1,12}(?:\.\d+)?|\.\d+)$/.test(cleaned)) {
     return {
       ok: false,
-      error: "Enter a non-negative dollar amount with at most 4 decimal places (e.g. 0.0380).",
+      error: "Enter a non-negative dollar amount (e.g. 0.0380).",
     };
   }
-  const mills = dollarsToMills(cleaned);
+  let mills: number;
+  try {
+    mills = dollarsToMills(cleaned);
+  } catch {
+    return {
+      ok: false,
+      error: "Enter a non-negative dollar amount (e.g. 0.0380).",
+    };
+  }
   if (mills <= 0) {
     return { ok: false, error: "Cost per unit must be greater than $0.0000." };
   }
@@ -89,7 +97,12 @@ export async function buildLegacyCostTemplateCsv(
 ): Promise<string> {
   const report = await getUnitEconomicsReport(database);
   const rows = report.products
-    .filter((p) => (scope === "all" ? true : p.basePieceTotalMills === null || p.basePieceTotalMills <= 0))
+    .filter((p) => {
+      if (scope === "all") return true;
+      const hasZeroCostLots =
+        (p.zeroCostLotCount ?? 0) > 0 || p.lots.some((l) => l.totalPerPieceMills === 0);
+      return p.basePieceTotalMills === null || p.basePieceTotalMills <= 0 || hasZeroCostLots;
+    })
     .sort(
       (a, b) =>
         b.onHandBasePieces - a.onHandBasePieces || a.productName.localeCompare(b.productName),
@@ -100,7 +113,6 @@ export async function buildLegacyCostTemplateCsv(
     "product_name",
     "selling_uoms",
     "on_hand_units",
-    "current_cost_per_unit",
     "cost_per_unit",
   ].join(",");
 
@@ -109,8 +121,8 @@ export async function buildLegacyCostTemplateCsv(
     const uomSummary = p.variants
       .map((v) => `${v.name} (x${v.unitsPerVariant})`)
       .join(" | ");
-    const currentUnit =
-      p.basePieceTotalMills !== null && p.basePieceTotalMills > 0
+    const prefilledUnitCost =
+      scope === "all" && p.basePieceTotalMills !== null && p.basePieceTotalMills > 0
         ? millsToDollarString(p.basePieceTotalMills)
         : "";
     return [
@@ -118,8 +130,7 @@ export async function buildLegacyCostTemplateCsv(
       escapeCsvField(p.productName),
       escapeCsvField(uomSummary),
       escapeCsvField(p.onHandBasePieces),
-      escapeCsvField(currentUnit),
-      "",
+      escapeCsvField(prefilledUnitCost),
     ].join(",");
   });
 
@@ -192,7 +203,7 @@ async function applyResolvedProductUnitCost(params: {
     unitsPerVariant: Math.max(1, Number(r.units_per_variant ?? 1)),
   }));
 
-  // Find pre-PO / zero-cost lots on this product. Never clobber PO-linked lots that already carry a non-zero cost.
+  // Find pre-PO / zero-cost lots on this product. Never clobber PO-linked lots.
   const lotsRes = await database.execute(sql`
     SELECT
       il.id AS lot_id,
@@ -202,9 +213,10 @@ async function applyResolvedProductUnitCost(params: {
     INNER JOIN catalog.product_variants pv ON pv.id = il.product_variant_id
     WHERE pv.product_id = ${productId}
       AND il.status = 'active'
+      AND il.purchase_order_id IS NULL
       AND (
         COALESCE(il.total_unit_cost_mills, 0) = 0
-        OR (il.purchase_order_id IS NULL AND COALESCE(il.cost_source, 'manual') IN ('manual', 'backfill'))
+        OR COALESCE(il.cost_source, 'manual') IN ('manual', 'backfill')
       )
     ORDER BY il.id ASC
   `);

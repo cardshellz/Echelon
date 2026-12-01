@@ -32,6 +32,8 @@ export interface RawActiveLotSnapshot {
   qtyOnHand: number;
   qtyReceived: number | null;
   receivedAt: string | null;
+  locationCode?: string | null;
+  locationType?: string | null;
   poUnitCostMills: number;
   landedCostMills: number;
   totalUnitCostMills: number;
@@ -182,6 +184,8 @@ export async function readUnitEconomicsSnapshot(dbClient: any): Promise<UnitEcon
         il.qty_on_hand,
         il.qty_received,
         il.received_at,
+        wl.code AS location_code,
+        wl.location_type AS location_type,
         il.po_unit_cost_mills,
         il.po_unit_cost_cents,
         il.landed_cost_mills,
@@ -198,6 +202,7 @@ export async function readUnitEconomicsSnapshot(dbClient: any): Promise<UnitEcon
         ish.shipment_number
       FROM inventory.inventory_lots il
       INNER JOIN catalog.product_variants pv ON pv.id = il.product_variant_id
+      LEFT JOIN warehouse.warehouse_locations wl ON wl.id = il.warehouse_location_id
       LEFT JOIN procurement.purchase_orders po ON po.id = il.purchase_order_id
       LEFT JOIN procurement.inbound_shipments ish ON ish.id = il.inbound_shipment_id
       WHERE il.status = 'active' AND il.qty_on_hand > 0
@@ -234,6 +239,8 @@ export async function readUnitEconomicsSnapshot(dbClient: any): Promise<UnitEcon
             : r.received_at
               ? String(r.received_at)
               : null,
+        locationCode: r.location_code ? String(r.location_code) : null,
+        locationType: r.location_type ? String(r.location_type) : null,
         poUnitCostMills,
         landedCostMills,
         totalUnitCostMills,

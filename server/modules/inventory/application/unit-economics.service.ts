@@ -81,6 +81,8 @@ export function buildUnitEconomicsReportFromSnapshot(
     let prodLandedAddMillsBig = BigInt(0);
     let prodTotalValueMillsBig = BigInt(0);
     let hasLandedPending = false;
+    let zeroCostLotCount = 0;
+    let unvaluedBasePieces = 0;
     const onHandUnitsByVariant = new Map<number, number>();
 
     const formattedLots: UnitEconomicsLotRow[] = prodLots.map((lot) => {
@@ -96,6 +98,11 @@ export function buildUnitEconomicsReportFromSnapshot(
       prodQuoteMillsBig += lotQuoteMillsBig;
       prodLandedAddMillsBig += lotLandedAddMillsBig;
       prodTotalValueMillsBig += lotTotalValueMillsBig;
+
+      if (lot.totalUnitCostMills <= 0) {
+        zeroCostLotCount += 1;
+        unvaluedBasePieces += lot.qtyOnHand * lot.unitsPerVariant;
+      }
 
       const pending = Boolean(lot.costProvisional && lot.inboundShipmentId !== null);
       if (pending) {
@@ -118,6 +125,8 @@ export function buildUnitEconomicsReportFromSnapshot(
         qtyOnHand: lot.qtyOnHand,
         qtyReceived: lot.qtyReceived,
         receivedAt: lot.receivedAt,
+        locationCode: lot.locationCode ?? null,
+        locationType: lot.locationType ?? null,
         quotePerPieceMills: readIntegerMills(
           roundHalfUpBigIntDivision(BigInt(lot.poUnitCostMills), upvBig),
           "lot_quote_per_piece_mills",
@@ -393,6 +402,8 @@ export function buildUnitEconomicsReportFromSnapshot(
       onHandBasePieces: Number(prodPiecesBig),
       onHandValueCents,
       activeLotCount: formattedLots.length,
+      zeroCostLotCount,
+      zeroCostBasePieces: unvaluedBasePieces,
       basePieceQuoteMills,
       basePieceLandedAddMills,
       basePieceTotalMills,
