@@ -33,7 +33,7 @@ databaseTests.sequential(
       // Approved source state is a fixture prerequisite; the actual payment owner
       // persists and reconciles settlement and its immutable allocation records.
       await fixture.pool.query(
-        "UPDATE procurement.vendor_invoices SET status='approved',due_date='2026-12-01' WHERE id=$1",
+        "UPDATE procurement.vendor_invoices SET status='approved',due_date=NOW() + INTERVAL '30 days' WHERE id=$1",
         [invoiceId],
       );
       return fixture.service.recordPayment({
@@ -227,7 +227,7 @@ databaseTests.sequential(
     it("keeps cancelled PO debt and open exceptions while excluding proven no-work cancellations", async () => {
       const invoiceId = await fixture.createInvoice([10]);
       await fixture.pool.query(
-        "UPDATE procurement.vendor_invoices SET status='approved',due_date='2026-12-01' WHERE id=$1",
+        "UPDATE procurement.vendor_invoices SET status='approved',due_date=NOW() + INTERVAL '30 days' WHERE id=$1",
         [invoiceId],
       );
       await makeHistoricalClosed([10, 20]);

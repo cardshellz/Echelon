@@ -928,7 +928,7 @@ function maxBuilds(
         qty(component.componentQty, "recipe.componentQty"),
         "recipe.componentRequired",
       );
-      if (fulfillUpTo(trial, component.componentVariantId, required, lineKey, stack).total !== required) {
+      if (fulfillUpTo(trial, component.componentVariantId, required, lineKey, stack, "feasibility:recipe").total !== required) {
         possible = false;
         break;
       }
@@ -945,12 +945,13 @@ function maxFulfillableQty(
   maximumQty: bigint,
   lineKey: string,
   stack: ReadonlySet<number> = new Set<number>(),
+  consumerOperationKey: string | null = null,
 ): bigint {
   if (maximumQty <= BigInt(0)) return BigInt(0);
   const feasible = (quantity: bigint): boolean => {
     try {
       const trial = cloneContext(context);
-      return fulfillUpTo(trial, targetVariantId, quantity, lineKey, stack).total === quantity;
+      return fulfillUpTo(trial, targetVariantId, quantity, lineKey, stack, consumerOperationKey).total === quantity;
     } catch (error) {
       if (error instanceof InventoryAvailabilityPlannerError
         && error.code === "PLANNER_QUANTITY_OVERFLOW") return false;
@@ -1031,6 +1032,7 @@ function fulfillUpTo(
       maxInput,
       lineKey,
       nextStack,
+      "feasibility:path",
     );
     const executions = sourceCapacity / inputQty;
     if (executions === BigInt(0)) continue;
