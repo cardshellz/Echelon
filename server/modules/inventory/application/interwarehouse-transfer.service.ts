@@ -201,6 +201,7 @@ export class InterwarehouseTransferService {
         notes: input.notes || `Dispatched ${transitCode}`,
         referenceType: "interwarehouse_transfer",
         referenceId: `${id}:dispatch`,
+        ...(input.moveReserved ? { moveReserved: true } : {}),
         interwarehouseTransfer: { transferId: id, stage: "dispatch" },
         deferUntilCommit: () => { /* durable event follow-up owns publication */ },
       });
@@ -252,6 +253,18 @@ export class InterwarehouseTransferService {
 
       let receiptId: number | null = null;
       let adjustmentId: number | null = null;
+      if (input.damagedQuantity > 0) {
+        const adjustment = await this.inventory.withTx(tx).adjustInventory({
+          commandKey: `${commandKey}:damage`,
+          productVariantId: current.productVariantId,
+          warehouseLocationId: current.transitLocationId,
+          qtyDelta: -input.damagedQuantity,
+          reason: `Damaged during inter-warehouse transfer: ${input.notes}`,
+          userId: actor,
+          deferUntilCommit: () => { /* durable event follow-up owns publication */ },
+        });
+        adjustmentId = adjustment.adjustmentTransactionId;
+      }
       if (input.quantity > 0) {
         const movement = await this.inventory.withTx(tx).transfer({
           commandKey: `${commandKey}:receive`,
@@ -268,18 +281,6 @@ export class InterwarehouseTransferService {
         });
         receiptId = movement.transferReceiptId;
         if (!receiptId) throw new IntegrityError("Receipt did not produce physical movement evidence", { transferId });
-      }
-      if (input.damagedQuantity > 0) {
-        const adjustment = await this.inventory.withTx(tx).adjustInventory({
-          commandKey: `${commandKey}:damage`,
-          productVariantId: current.productVariantId,
-          warehouseLocationId: current.transitLocationId,
-          qtyDelta: -input.damagedQuantity,
-          reason: `Damaged during inter-warehouse transfer: ${input.notes}`,
-          userId: actor,
-          deferUntilCommit: () => { /* durable event follow-up owns publication */ },
-        });
-        adjustmentId = adjustment.adjustmentTransactionId;
       }
 
       const next = {

@@ -4,6 +4,7 @@ export interface ReservedTransferAllocation {
   resourceId: string;
   claimId: string;
   claimLineId: string;
+  consumerOperationKey: string | null;
   orderId: number;
   orderItemId: number;
   sourceLotId: number;
@@ -41,6 +42,8 @@ export interface ReservedInventoryTransferOwner {
     quantity: number;
     sourceLevelId: number;
     warehouseId: number;
+    targetWarehouseId?: number;
+    allowTransitCustody?: boolean;
     onHand: number;
     reserved: number;
   }): Promise<ReservedTransferPlan>;

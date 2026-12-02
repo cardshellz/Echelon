@@ -165,4 +165,106 @@ describe("InterwarehouseTransferService", () => {
     expect(execute).toHaveBeenCalledTimes(3);
     expect(effects.deliver).not.toHaveBeenCalled();
   });
+
+  it("forwards moveReserved on dispatch and applies transit damage before receiving reserved stock", async () => {
+    const callOrder: string[] = [];
+    const executeDispatch = vi.fn()
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{
+        source_location_id: 9, source_warehouse_id: 2, source_active: 1, source_type: "reserve",
+        destination_location_id: 10, destination_warehouse_id: 1, destination_active: 1, destination_type: "pick",
+        source_warehouse_active: 1, source_warehouse_type: "operations",
+        destination_warehouse_active: 1, destination_warehouse_type: "operations",
+      }] })
+      .mockResolvedValueOnce({ rows: [{ id: 99 }] })
+      .mockResolvedValueOnce({ rows: [{ id: 42 }] })
+      .mockResolvedValueOnce({ rows: [{ id: 901 }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ id: 702 }] })
+      .mockResolvedValueOnce({ rows: [{
+        id: 702, transfer_id: 42, event_type: "dispatched", effects_completed_at: null,
+        product_variant_id: 174, source_location_id: 9, destination_location_id: 10,
+      }] })
+      .mockResolvedValueOnce({ rows: [{ id: 702 }] })
+      .mockResolvedValueOnce({ rows: [{ ...summaryRow(), id: 42 }] });
+    const txDispatch = { execute: executeDispatch };
+    const dbDispatch = {
+      execute: executeDispatch,
+      transaction: vi.fn(async (work: (value: typeof txDispatch) => Promise<unknown>) => work(txDispatch)),
+    };
+    const transferDispatch = vi.fn(async () => ({ reservedMoved: 27, orderItemsRepointed: 3, transferReceiptId: 610 }));
+    const serviceDispatch = new InterwarehouseTransferService(
+      dbDispatch as never,
+      { withTx: vi.fn(() => ({ transfer: transferDispatch })) } as never,
+      { deliver: vi.fn(async () => undefined) },
+      () => now,
+    );
+
+    await serviceDispatch.createAndDispatch({
+      commandKey: "inventory:dispatch:42",
+      fromLocationId: 9,
+      toLocationId: 10,
+      variantId: 174,
+      quantity: 27,
+      moveReserved: true,
+    }, "operator");
+
+    expect(transferDispatch).toHaveBeenCalledWith(expect.objectContaining({
+      moveReserved: true,
+      interwarehouseTransfer: { transferId: 42, stage: "dispatch" },
+    }));
+
+    const executeReceive = vi.fn()
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{
+        id: 42, status: "in_transit", source_warehouse_id: 2, destination_warehouse_id: 1,
+        source_location_id: 9, destination_location_id: 10, transit_location_id: 901, revision: 1,
+        product_variant_id: 174, requested_qty: 27, dispatched_qty: 27, received_qty: 0,
+        damaged_qty: 0, lost_qty: 0, cancelled_qty: 0,
+      }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ id: 703 }] })
+      .mockResolvedValueOnce({ rows: [{
+        id: 703, transfer_id: 42, event_type: "received", effects_completed_at: null,
+        product_variant_id: 174, source_location_id: 9, destination_location_id: 10,
+      }] })
+      .mockResolvedValueOnce({ rows: [{ id: 703 }] })
+      .mockResolvedValueOnce({ rows: [{
+        ...summaryRow(), id: 42, status: "exception", requested_qty: 27, dispatched_qty: 27, received_qty: 20, damaged_qty: 2, revision: 2,
+      }] });
+    const txReceive = { execute: executeReceive };
+    const dbReceive = {
+      execute: executeReceive,
+      transaction: vi.fn(async (work: (value: typeof txReceive) => Promise<unknown>) => work(txReceive)),
+    };
+    const adjustInventory = vi.fn(async () => {
+      callOrder.push("adjustInventory");
+      return { adjustmentTransactionId: 611 };
+    });
+    const transferReceive = vi.fn(async () => {
+      callOrder.push("transfer");
+      return { reservedMoved: 20, orderItemsRepointed: 3, transferReceiptId: 612 };
+    });
+    const serviceReceive = new InterwarehouseTransferService(
+      dbReceive as never,
+      { withTx: vi.fn(() => ({ transfer: transferReceive, adjustInventory })) } as never,
+      { deliver: vi.fn(async () => undefined) },
+      () => now,
+    );
+
+    await serviceReceive.receive(42, {
+      commandKey: "inventory:receive:42:1",
+      quantity: 20,
+      damagedQuantity: 2,
+      notes: "2 damaged",
+    }, "receiver");
+
+    expect(callOrder).toEqual(["adjustInventory", "transfer"]);
+  });
 });

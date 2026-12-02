@@ -1060,12 +1060,40 @@ export class PostgresCanonicalClaimInventoryRepository implements CanonicalClaim
 
     const levelsById = new Map(lockedLevels.map((level) => [Number(level.id), level] as const));
     const lotsById = new Map(lockedLots.map((lot) => [Number(lot.id), lot] as const));
+    const remoteSourceWarehouseIds = [...new Set(
+      relocations
+        .map((relocation) => {
+          const level = levelsById.get(relocation.resource.inventoryLevelId);
+          return level ? positiveInteger(level.warehouse_id, "sourceLevel.warehouseId") : 0;
+        })
+        .filter((warehouseId) => warehouseId > 0 && warehouseId !== targetWarehouseId),
+    )];
+    const satelliteWarehouseIds = new Set<number>();
+    if (remoteSourceWarehouseIds.length > 0) {
+      const hasWarehousesTable = rows(await input.client.query(
+        "SELECT to_regclass('warehouse.warehouses') AS rel",
+      ))[0]?.rel != null;
+      if (hasWarehousesTable) {
+        const satelliteRows = rows(await input.client.query(
+          `SELECT id
+           FROM warehouse.warehouses
+           WHERE id = ANY($1::integer[])
+             AND is_active = 1
+             AND to_jsonb(warehouses)->>'hub_warehouse_id' = $2::text`,
+          [remoteSourceWarehouseIds, targetWarehouseId],
+        ));
+        for (const row of satelliteRows) {
+          satelliteWarehouseIds.add(positiveInteger(row.id, "warehouse.id"));
+        }
+      }
+    }
     const relocationByLevel = new Map<number, bigint>();
     for (const relocation of relocations) {
       const level = levelsById.get(relocation.resource.inventoryLevelId);
       const lot = lotsById.get(relocation.inventoryLotId);
+      const sourceWarehouseId = level ? positiveInteger(level.warehouse_id, "sourceLevel.warehouseId") : 0;
       if (!level || !lot
-        || positiveInteger(level.warehouse_id, "sourceLevel.warehouseId") !== targetWarehouseId
+        || (sourceWarehouseId !== targetWarehouseId && !satelliteWarehouseIds.has(sourceWarehouseId))
         || Number(level.warehouse_location_id) !== relocation.resource.warehouseLocationId
         || Number(level.product_variant_id) !== relocation.resource.sourceVariantId
         || Number(lot.warehouse_location_id) !== relocation.resource.warehouseLocationId

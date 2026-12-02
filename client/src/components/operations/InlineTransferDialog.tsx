@@ -28,7 +28,12 @@ interface InlineTransferDialogProps {
 }
 
 const skuAtLocationSchema = z.object({
-  variantId: z.number().int().positive(), sku: z.string(), name: z.string(), available: z.number().int(),
+  variantId: z.number().int().positive(),
+  sku: z.string(),
+  name: z.string(),
+  available: z.number().int(),
+  onHand: z.number().int().optional(),
+  reserved: z.number().int().optional(),
 });
 
 async function readList<T>(url: string, schema: z.ZodType<T>, signal: AbortSignal): Promise<T> {
@@ -85,17 +90,25 @@ export default function InlineTransferDialog({
   const to = locations.find((location) => location.id === toLocationId);
   const crossWarehouse = from?.warehouseId != null && to?.warehouseId != null && from.warehouseId !== to.warehouseId;
   const selectedSku = skusQuery.data?.find((sku) => sku.variantId === variantId);
-  // This endpoint's legacy "available" field is physical on-hand, not ATP.
-  // The posting service separately protects reservations.
-  const maxQty = selectedSku?.available;
+  const onHandQty = selectedSku ? (selectedSku.onHand ?? selectedSku.available) : undefined;
+  const reservedQty = selectedSku
+    ? (selectedSku.reserved ?? Math.max(0, (selectedSku.onHand ?? selectedSku.available) - selectedSku.available))
+    : 0;
+  const unreservedQty = onHandQty !== undefined ? Math.max(0, onHandQty - reservedQty) : undefined;
+  const maxQty = onHandQty;
   const qtyNum = Number(quantity);
   const overMax = maxQty !== undefined && qtyNum > maxQty;
+  const reservedMovingQty = unreservedQty !== undefined && Number.isSafeInteger(qtyNum) && qtyNum > unreservedQty
+    ? Math.min(reservedQty, qtyNum - unreservedQty)
+    : 0;
+  const destinationBlocksReserved = reservedMovingQty > 0 && to != null
+    && !(to.isPickable === 1 || (from?.isPickable === 0 && to.locationType === "reserve"));
   const loadFailed = locationsQuery.isError || warehousesQuery.isError || skusQuery.isError;
   const optionsReady = locationsQuery.isSuccess && warehousesQuery.isSuccess && !loadFailed;
   const activeWarehouse = (warehouseId: number | null | undefined) => warehouses.some((warehouse) => warehouse.id === warehouseId && warehouse.isActive === 1);
   const isValid = optionsReady && isActionableWarehouseLocation(from) && isActionableWarehouseLocation(to)
     && activeWarehouse(from?.warehouseId) && activeWarehouse(to?.warehouseId)
-    && variantId !== null && Number.isSafeInteger(qtyNum) && qtyNum > 0 && !overMax
+    && variantId !== null && Number.isSafeInteger(qtyNum) && qtyNum > 0 && !overMax && !destinationBlocksReserved
     && fromLocationId !== toLocationId;
 
   const transferMutation = useMutation({
@@ -104,7 +117,12 @@ export default function InlineTransferDialog({
       return inventoryCommand(crossWarehouse
         ? "/api/inventory/interwarehouse-transfers"
         : "/api/inventory/transfer", {
-        fromLocationId, toLocationId, variantId, quantity: qtyNum, notes: notes || undefined,
+        fromLocationId,
+        toLocationId,
+        variantId,
+        quantity: qtyNum,
+        notes: notes || undefined,
+        ...(reservedMovingQty > 0 ? { moveReserved: true } : {}),
       });
     },
     onSuccess: () => {
@@ -149,21 +167,45 @@ export default function InlineTransferDialog({
           {defaultSku ? <Input id={`${id}-sku`} value={defaultSku} readOnly className="font-mono" /> : (
             <Select value={variantId?.toString() ?? ""} onValueChange={(value) => setVariantId(Number(value))} disabled={!fromLocationId || busy}>
               <SelectTrigger id={`${id}-sku`}><SelectValue placeholder={fromLocationId ? "Select SKU" : "Select source first"} /></SelectTrigger>
-              <SelectContent className="max-h-[200px]">{skusQuery.data?.map((sku) =>
-                <SelectItem key={sku.variantId} value={String(sku.variantId)}>{sku.sku} — {sku.name} (on hand: {sku.available})</SelectItem>)}
+              <SelectContent className="max-h-[200px]">{skusQuery.data?.map((sku) => {
+                const skuOnHand = sku.onHand ?? sku.available;
+                const skuReserved = sku.reserved ?? Math.max(0, skuOnHand - sku.available);
+                return (
+                  <SelectItem key={sku.variantId} value={String(sku.variantId)}>
+                    {sku.sku} — {sku.name} (on hand: {skuOnHand}{skuReserved > 0 ? `, ${skuReserved} reserved` : ""})
+                  </SelectItem>
+                );
+              })}
               </SelectContent>
             </Select>
           )}
         </div>
         <div className="space-y-2">
-          <Label htmlFor={`${id}-qty`}>Quantity {maxQty !== undefined && <span className="text-muted-foreground">(on hand {maxQty})</span>}</Label>
+          <Label htmlFor={`${id}-qty`}>
+            Quantity{" "}
+            {maxQty !== undefined && (
+              <span className="text-muted-foreground">
+                (on hand {maxQty}{reservedQty > 0 ? ` · ${reservedQty} reserved` : ""})
+              </span>
+            )}
+          </Label>
           <div className="flex gap-2">
             <Input id={`${id}-qty`} type="number" min="1" step="1" max={maxQty} value={quantity} disabled={busy}
               onChange={(event) => setQuantity(event.target.value)} placeholder="Enter quantity" className="font-mono" />
             {maxQty !== undefined && maxQty > 0 && <Button variant="outline" size="sm" disabled={busy}
               onClick={() => setQuantity(String(maxQty))}>All</Button>}
           </div>
-          {overMax && <p className="text-xs text-destructive">Exceeds on-hand quantity ({maxQty}). Reserved stock cannot be moved.</p>}
+          {overMax && <p className="text-xs text-destructive">Exceeds on-hand quantity ({maxQty}).</p>}
+          {!overMax && destinationBlocksReserved && (
+            <p className="text-xs text-destructive">
+              Reserved order stock from a pick bin must move to a pickable destination bin.
+            </p>
+          )}
+          {!overMax && !destinationBlocksReserved && reservedMovingQty > 0 && (
+            <p className="text-xs text-amber-700 dark:text-amber-400">
+              Includes {reservedMovingQty} reserved unit(s) — active order reservations will move with this stock.
+            </p>
+          )}
         </div>
         <TransferLocationField key={`${open}-to`} direction="To" locations={locations} warehouses={warehouses}
           locationId={toLocationId} warehouseId={toWarehouseId} fixed={defaultToLocationId != null}

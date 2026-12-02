@@ -80,6 +80,31 @@ type PlannedOperation = {
   outputLocationId: number | null;
 };
 
+type PooledSurplusResource = {
+  donorClaimId: string;
+  donorOperationKey: string;
+  warehouseId: number;
+  operationType: "break_pack" | "assemble_pack" | "directed_conversion";
+  authorityId: number;
+  sourceVariantId: number;
+  destinationVariantId: number;
+  remainingOutputQty: bigint;
+  outputLocationId: number | null;
+};
+
+type PlannedPooledOperation = {
+  lineKey: string;
+  donorClaimId: string;
+  donorOperationKey: string;
+  warehouseId: number;
+  operationType: "break_pack" | "assemble_pack" | "directed_conversion";
+  authorityId: number;
+  sourceVariantId: number;
+  destinationVariantId: number;
+  committedOutputQty: bigint;
+  outputLocationId: number | null;
+};
+
 type Breakdown = { total: bigint; direct: bigint; convertible: bigint; buildable: bigint };
 
 type Context = {
@@ -87,6 +112,7 @@ type Context = {
   warehouseId: number;
   variantsById: ReadonlyMap<number, Variant>;
   resourcesByVariant: Map<number, Resource[]>;
+  pooledSurplusesByDestination: Map<number, PooledSurplusResource[]>;
   pathsByDestination: ReadonlyMap<number, Path[]>;
   recipesByOutput: ReadonlyMap<number, Recipe[]>;
   outputLocations: ReadonlyMap<number, number>;
@@ -94,6 +120,7 @@ type Context = {
   safetyEvidence: SafetyEvidence[];
   resourceClaims: ResourceClaim[];
   operations: PlannedOperation[];
+  pooledOperations: PlannedPooledOperation[];
   nextOperationSequence: number;
   directEvidence: ReadonlyMap<number, { exactPhysical: bigint; claims: bigint; protected: bigint }>;
   simulation: boolean;
@@ -670,6 +697,32 @@ function buildContext(snapshot: PlannerSupplySnapshot, warehouseId: number, simu
     positionsByVariant.set(position.productVariantId, entries);
   }
 
+  const pooledSurplusesByDestination = new Map<number, PooledSurplusResource[]>();
+  for (const surplus of snapshot.pooledConversionSurpluses ?? []) {
+    if (surplus.warehouseId !== warehouseId) continue;
+    if (!variantsById.get(surplus.destinationVariantId)?.isActive) continue;
+    const list = pooledSurplusesByDestination.get(surplus.destinationVariantId) ?? [];
+    list.push({
+      donorClaimId: surplus.donorClaimId,
+      donorOperationKey: surplus.donorOperationKey,
+      warehouseId: surplus.warehouseId,
+      operationType: surplus.operationType,
+      authorityId: surplus.authorityId,
+      sourceVariantId: surplus.sourceVariantId,
+      destinationVariantId: surplus.destinationVariantId,
+      remainingOutputQty: clamp(qty(surplus.availableOutputQty, "pooledSurplus.availableOutputQty")),
+      outputLocationId: surplus.outputLocationId,
+    });
+    pooledSurplusesByDestination.set(surplus.destinationVariantId, list);
+  }
+  for (const list of pooledSurplusesByDestination.values()) {
+    list.sort((left, right) => {
+      const claimDiff = BigInt(left.donorClaimId) - BigInt(right.donorClaimId);
+      if (claimDiff !== BigInt(0)) return claimDiff < BigInt(0) ? -1 : 1;
+      return left.donorOperationKey.localeCompare(right.donorOperationKey, "en");
+    });
+  }
+
   const resourcesByVariant = new Map<number, Resource[]>();
   const directEvidence = new Map<number, { exactPhysical: bigint; claims: bigint; protected: bigint }>();
   const safetyEvidence: SafetyEvidence[] = [];
@@ -692,7 +745,16 @@ function buildContext(snapshot: PlannerSupplySnapshot, warehouseId: number, simu
     const safety = resolveSafety(snapshot, warehouseId, variant.id);
     blockers.push(...safety.blockers);
     safetyEvidence.push(safety.evidence);
-    consumeAcross(resources, safety.protectedQty);
+    const absorbedSafety = consumeAcross(resources, safety.protectedQty);
+    let remainingSafety = safety.protectedQty - absorbedSafety;
+    if (remainingSafety > BigInt(0)) {
+      for (const surplus of pooledSurplusesByDestination.get(variant.id) ?? []) {
+        if (remainingSafety === BigInt(0)) break;
+        const take = surplus.remainingOutputQty < remainingSafety ? surplus.remainingOutputQty : remainingSafety;
+        surplus.remainingOutputQty -= take;
+        remainingSafety -= take;
+      }
+    }
     resourcesByVariant.set(variant.id, resources);
     directEvidence.set(variant.id, { exactPhysical, claims: totalClaims, protected: safety.protectedQty });
   }
@@ -764,6 +826,7 @@ function buildContext(snapshot: PlannerSupplySnapshot, warehouseId: number, simu
     warehouseId,
     variantsById,
     resourcesByVariant,
+    pooledSurplusesByDestination,
     pathsByDestination,
     recipesByOutput,
     outputLocations: new Map(snapshot.outputLocations
@@ -773,6 +836,7 @@ function buildContext(snapshot: PlannerSupplySnapshot, warehouseId: number, simu
     safetyEvidence,
     resourceClaims: [],
     operations: [],
+    pooledOperations: [],
     nextOperationSequence: 1,
     directEvidence,
     simulation,
@@ -786,10 +850,15 @@ function cloneContext(context: Context): Context {
       variantId,
       resources.map((resource) => ({ ...resource })),
     ])),
+    pooledSurplusesByDestination: new Map([...context.pooledSurplusesByDestination].map(([variantId, surpluses]) => [
+      variantId,
+      surpluses.map((surplus) => ({ ...surplus })),
+    ])),
     blockers: [...context.blockers],
     safetyEvidence: [...context.safetyEvidence],
     resourceClaims: [],
     operations: [],
+    pooledOperations: [],
     nextOperationSequence: context.nextOperationSequence,
     simulation: true,
   };
@@ -921,6 +990,32 @@ function fulfillUpTo(
   result.total += direct;
   result.direct += direct;
   let remaining = requestedQty - direct;
+
+  if (remaining > BigInt(0) && consumerOperationKey === null) {
+    for (const surplus of context.pooledSurplusesByDestination.get(targetVariantId) ?? []) {
+      if (remaining === BigInt(0)) break;
+      const take = surplus.remainingOutputQty < remaining ? surplus.remainingOutputQty : remaining;
+      if (take === BigInt(0)) continue;
+      surplus.remainingOutputQty -= take;
+      remaining -= take;
+      result.total += take;
+      result.convertible += take;
+      if (!context.simulation) {
+        context.pooledOperations.push({
+          lineKey,
+          donorClaimId: surplus.donorClaimId,
+          donorOperationKey: surplus.donorOperationKey,
+          warehouseId: surplus.warehouseId,
+          operationType: surplus.operationType,
+          authorityId: surplus.authorityId,
+          sourceVariantId: surplus.sourceVariantId,
+          destinationVariantId: surplus.destinationVariantId,
+          committedOutputQty: take,
+          outputLocationId: surplus.outputLocationId ?? context.outputLocations.get(surplus.destinationVariantId) ?? null,
+        });
+      }
+    }
+  }
 
   for (const path of context.pathsByDestination.get(targetVariantId) ?? []) {
     if (remaining === BigInt(0)) break;
@@ -1275,6 +1370,10 @@ export function planCanonicalClaim(
     });
   }
   const resolvedBlockers = uniqueProblems(blockers);
+  const pooledOperations = contexts.flatMap((context) => context.pooledOperations).map((pooled) => ({
+    ...pooled,
+    committedOutputQty: pooled.committedOutputQty.toString(),
+  }));
   return claimPlanSchema.parse({
     requestKey: request.requestKey,
     scope: request.scope,
@@ -1294,6 +1393,7 @@ export function planCanonicalClaim(
       outputQty: operation.outputQty.toString(),
       committedOutputQty: operation.committedOutputQty.toString(),
     })),
+    ...(pooledOperations.length > 0 ? { pooledOperations } : {}),
     fulfillmentGroups: [...lineAllocationsByWarehouse]
       .sort(([left], [right]) => left - right)
       .map(([warehouseId, lineAllocations]) => ({

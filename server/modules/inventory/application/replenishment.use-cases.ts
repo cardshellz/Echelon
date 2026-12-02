@@ -2983,7 +2983,66 @@ export class ReplenishmentUseCases {
           AND cr.claimed_qty - cr.released_qty - cr.consumed_qty - cr.picked_qty > 0
           AND wl.is_active = 1
           AND wl.cycle_count_freeze_id IS NULL
-        ORDER BY co.operation_key ASC, cr.id ASC
+        UNION ALL
+        SELECT
+          donor_c.id::text AS claim_id,
+          co.operation_key,
+          co.warehouse_id,
+          co.output_location_id,
+          COALESCE((pooled.entry->>'committedOutputQty')::int, co.committed_output_qty::int, co.output_qty::int) AS committed_output_qty,
+          cr.warehouse_location_id AS location_id,
+          wl.code AS location_code,
+          cr.source_variant_id AS variant_id,
+          pv.sku AS variant_sku,
+          pv.name AS variant_name,
+          GREATEST(COALESCE(pv.units_per_variant, 1), 1)::int AS units_per_variant,
+          GREATEST(COALESCE(pv_dest.units_per_variant, 1), 1)::int AS dest_units_per_variant,
+          COALESCE(pv_dest.hierarchy_level, 1)::int AS dest_hierarchy_level,
+          pv_dest.product_id AS dest_product_id,
+          GREATEST(cr.claimed_qty - cr.released_qty - cr.consumed_qty - cr.picked_qty, 0)::int AS claimed_qty,
+          GREATEST(COALESCE(il.variant_qty, 0) - COALESCE(il.reserved_qty, 0), 0)::int AS free_qty,
+          co.output_qty::int AS output_qty,
+          co.operation_type,
+          false AS has_component_build
+        FROM inventory.availability_claims fc
+        JOIN inventory.availability_claim_lines fcl
+          ON fcl.claim_id = fc.id
+         AND fcl.order_item_id = ${orderItemId}
+        CROSS JOIN LATERAL jsonb_array_elements(
+          CASE
+            WHEN jsonb_typeof(fc.plan_payload->'pooledOperations') = 'array'
+            THEN fc.plan_payload->'pooledOperations'
+            ELSE '[]'::jsonb
+          END
+        ) AS pooled(entry)
+        JOIN inventory.availability_claims donor_c
+          ON donor_c.id = (pooled.entry->>'donorClaimId')::bigint
+         AND donor_c.status = 'active'
+        JOIN inventory.availability_claim_operations co
+          ON co.claim_id = donor_c.id
+         AND co.operation_key = (pooled.entry->>'donorOperationKey')
+        JOIN inventory.availability_claim_resources cr
+          ON cr.claim_id = donor_c.id
+         AND cr.consumer_operation_key = co.operation_key
+        JOIN warehouse.warehouse_locations wl
+          ON wl.id = cr.warehouse_location_id
+        JOIN catalog.product_variants pv
+          ON pv.id = cr.source_variant_id
+        JOIN catalog.product_variants pv_dest
+          ON pv_dest.id = co.destination_variant_id
+        LEFT JOIN inventory.inventory_levels il
+          ON il.id = cr.inventory_level_id
+        WHERE fc.order_id = ${orderId}
+          AND fc.status = 'active'
+          AND (pooled.entry->>'lineKey') = fcl.line_key
+          AND co.status IN ('pending', 'ready')
+          AND co.executed_executions = 0
+          AND co.released_executions = 0
+          AND co.destination_variant_id = ${pickVariantId}
+          AND co.operation_type IN ('break_pack', 'assemble_pack', 'directed_conversion')
+          AND cr.claimed_qty - cr.released_qty - cr.consumed_qty - cr.picked_qty > 0
+          AND wl.is_active = 1
+          AND wl.cycle_count_freeze_id IS NULL
         LIMIT 1
       `);
       const row = opRes?.rows?.[0] as any;
@@ -3115,7 +3174,20 @@ export class ReplenishmentUseCases {
           JOIN wms.orders o ON o.id = c.order_id
           JOIN inventory.availability_claim_operations co ON co.claim_id = c.id
           WHERE c.status = 'active'
-            AND COALESCE(o.warehouse_status, '') NOT IN ('shipped', 'cancelled', 'completed')
+            AND (
+              COALESCE(o.warehouse_status, '') NOT IN ('shipped', 'cancelled', 'completed')
+              OR (
+                o.warehouse_status = 'shipped'
+                AND EXISTS (
+                  SELECT 1
+                  FROM inventory.availability_claim_lines cl_corr
+                  JOIN wms.pick_corrections pc ON pc.order_item_id = cl_corr.order_item_id
+                  WHERE cl_corr.claim_id = c.id
+                    AND cl_corr.id = co.claim_line_id
+                    AND pc.state <> 'resolved'
+                )
+              )
+            )
             AND co.status IN ('pending', 'ready')
             AND co.executed_executions = 0
             AND co.released_executions = 0
@@ -3175,9 +3247,20 @@ export class ReplenishmentUseCases {
       FROM inventory.availability_claims c
       JOIN wms.orders o
         ON o.id = c.order_id
-       AND COALESCE(o.warehouse_status, '') NOT IN ('shipped', 'cancelled', 'completed')
       JOIN inventory.availability_claim_lines cl
         ON cl.claim_id = c.id
+       AND (
+         COALESCE(o.warehouse_status, '') NOT IN ('shipped', 'cancelled', 'completed')
+         OR (
+           o.warehouse_status = 'shipped'
+           AND EXISTS (
+             SELECT 1
+             FROM wms.pick_corrections pc
+             WHERE pc.order_item_id = cl.order_item_id
+               AND pc.state <> 'resolved'
+           )
+         )
+       )
       JOIN inventory.availability_claim_operations co
         ON co.claim_id = c.id
        AND co.claim_line_id = cl.id

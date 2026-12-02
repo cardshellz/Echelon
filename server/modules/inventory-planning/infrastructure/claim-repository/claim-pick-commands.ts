@@ -14,7 +14,11 @@ import { recordAssemblyOutputPickLocation } from "../../../wms/assembly-and-pack
 import { persistCanonicalWmsPickProgress } from "../../../wms/order-intake-and-items.api";
 import { lockClaimPickCorrection } from "../../../wms/pick-corrections-and-holds.api";
 import type { CanonicalClaimInventoryUnpickResource } from "../../application/canonical-claim-inventory.port";
-import { materializePickPackageConversions } from "./claim-operation-commands";
+import {
+  executeLockedPackageOperation,
+  materializePickPackageConversions,
+} from "./claim-operation-commands";
+import { materializePooledFollowerPick } from "./claim-pooled-conversions";
 import {
   loadClaimById,
   loadClaimProductIds,
@@ -82,7 +86,7 @@ export async function executePickClaimLine(
         await client.query("COMMIT");
         return replay;
       }
-      await requireCanonicalAuthority(client);
+      const authority = await requireCanonicalAuthority(client);
       const preliminaryClaim = await loadClaimById(client, claimId, false);
       if (!preliminaryClaim || preliminaryClaim.status !== "active") {
         throw new InventoryAvailabilityClaimRepositoryError(
@@ -126,14 +130,15 @@ export async function executePickClaimLine(
           command.wmsProgress.pickCorrectionRevision,
         );
       }
-      const claim = await loadClaimById(client, claimId, true);
-      if (!claim || claim.status !== "active" || claim.orderId !== preliminaryClaim.orderId) {
+      const lockedClaim = await loadClaimById(client, claimId, true);
+      if (!lockedClaim || lockedClaim.status !== "active" || lockedClaim.orderId !== preliminaryClaim.orderId) {
         throw new InventoryAvailabilityClaimRepositoryError(
           "ACTIVE_CLAIM_CHANGED",
           "The active canonical claim changed while fulfillment locks were being acquired.",
           { claimId: claimId.toString() },
         );
       }
+      let claim = lockedClaim;
       const pickWarehouseId = await requirePickableLocation(client, command.warehouseLocationId, order.warehouseId);
       let line = await loadFulfillmentClaimLine(client, claim.id, command.orderItemId);
       if (command.wmsProgress) {
@@ -186,9 +191,43 @@ export async function executePickClaimLine(
           { claimLineId: line.id.toString(), requestedQty: quantity.toString(), openQty: openTarget.toString() },
         );
       }
-      if (command.wmsProgress && !command.assemblyWork && command.skipPackageConversions !== true
-        && await materializePickPackageConversions(deps, client, claim, line, command, quantity, pickWarehouseId, occurredAt)) {
-        line = await loadFulfillmentClaimLine(client, claim.id, command.orderItemId);
+      if (command.wmsProgress && !command.assemblyWork && command.skipPackageConversions !== true) {
+        const pooledResolved = await materializePooledFollowerPick(deps, client, {
+          claim,
+          order,
+          line,
+          command,
+          quantity,
+          pickWarehouseId,
+          authority,
+          occurredAt,
+          executeDonorOperation: async ({ donorClaim, executionCommand, relocatedTarget }) => {
+            await executeLockedPackageOperation(
+              deps,
+              client,
+              donorClaim,
+              executionCommand,
+              occurredAt,
+              command.preferredConversionSourceLocationId,
+              relocatedTarget,
+            );
+          },
+        });
+        if (pooledResolved) {
+          claim = pooledResolved.claim;
+          line = pooledResolved.line;
+        } else if (await materializePickPackageConversions(
+          deps,
+          client,
+          claim,
+          line,
+          command,
+          quantity,
+          pickWarehouseId,
+          occurredAt,
+        )) {
+          line = await loadFulfillmentClaimLine(client, claim.id, command.orderItemId);
+        }
       }
       const selectedOpen = line.resources
         .filter((resource) => resource.warehouseLocationId === command.warehouseLocationId)
@@ -443,7 +482,7 @@ export async function executeUnpickClaimLine(
         await client.query("COMMIT");
         return replay;
       }
-      await requireCanonicalAuthority(client);
+      const authority = await requireCanonicalAuthority(client);
       const preliminaryClaim = await loadClaimById(client, claimId, false);
       if (!preliminaryClaim) {
         throw new InventoryAvailabilityClaimRepositoryError(

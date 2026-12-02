@@ -2035,11 +2035,17 @@ export class PickingUseCases {
       // to cover this order's untouched conversion, fulfill directly from those loose
       // packs (`skipPackageConversions: true`) and release the redundant Reserve case!
       const lineKey = `order-item:${input.itemId}`;
-      const plannedConversion = claim.plan?.operations?.find?.(
-        (op: any) =>
-          op.lineKey === lineKey &&
-          ["break_pack", "assemble_pack", "directed_conversion"].includes(String(op.operationType)),
-      );
+      const plannedConversion =
+        claim.plan?.operations?.find?.(
+          (op: any) =>
+            op.lineKey === lineKey &&
+            ["break_pack", "assemble_pack", "directed_conversion"].includes(String(op.operationType)),
+        ) ??
+        claim.plan?.pooledOperations?.find?.(
+          (op: any) =>
+            op.lineKey === lineKey &&
+            ["break_pack", "assemble_pack", "directed_conversion"].includes(String(op.operationType)),
+        );
       const hasBuildOp = claim.plan?.operations?.some?.(
         (op: any) => op.lineKey === lineKey && String(op.operationType) === "component_build",
       );
@@ -2089,11 +2095,17 @@ export class PickingUseCases {
         }
       }
 
-      const plannedConversion = claim.plan?.operations?.find?.(
-        (op: any) =>
-          op.lineKey === lineKey &&
-          ["break_pack", "assemble_pack", "directed_conversion"].includes(String(op.operationType)),
-      );
+      const plannedConversion =
+        claim.plan?.operations?.find?.(
+          (op: any) =>
+            op.lineKey === lineKey &&
+            ["break_pack", "assemble_pack", "directed_conversion"].includes(String(op.operationType)),
+        ) ??
+        claim.plan?.pooledOperations?.find?.(
+          (op: any) =>
+            op.lineKey === lineKey &&
+            ["break_pack", "assemble_pack", "directed_conversion"].includes(String(op.operationType)),
+        );
       const claimConversionSource =
         typeof this.replenishment?.loadActiveClaimConversionSource === "function"
           ? await this.replenishment.loadActiveClaimConversionSource(
@@ -2164,9 +2176,12 @@ export class PickingUseCases {
           ...(availableSources.length > 0 ? { availableSources } : {}),
         };
       } else if (plannedConversion && !claimConversionIsQueued) {
-        const planInputResource = claim.plan?.resourceClaims?.find?.(
-          (res) => res.consumerOperationKey === plannedConversion.operationKey,
-        );
+        const planInputResource =
+          "operationKey" in plannedConversion
+            ? claim.plan?.resourceClaims?.find?.(
+                (res) => res.consumerOperationKey === plannedConversion.operationKey,
+              )
+            : undefined;
         const planSourceLoc = planInputResource
           ? resolved.locations.find((loc) => loc.id === Number(planInputResource.warehouseLocationId))
           : undefined;
@@ -2174,6 +2189,10 @@ export class PickingUseCases {
           input.replenSourceLocationId != null
             ? availableSources.find((src) => src.locationId === input.replenSourceLocationId)
             : availableSources[0];
+        const fallbackOutputQty =
+          "outputQty" in plannedConversion
+            ? plannedConversion.outputQty
+            : plannedConversion.committedOutputQty;
         caseBreakDetails = {
           sourceLocationId: preferred?.locationId ?? (planInputResource ? Number(planInputResource.warehouseLocationId) : null),
           sourceLocationCode: preferred?.locationCode ?? planSourceLoc?.code ?? "RESERVE",
@@ -2181,7 +2200,7 @@ export class PickingUseCases {
           sourceVariantSku: preferred?.variantSku ?? null,
           sourceVariantName: preferred?.variantName ?? null,
           qtySourceUnits: preferred?.qtySourceUnits ?? Math.max(1, Number(planInputResource?.claimedQty ?? 1)),
-          qtyTargetUnits: preferred?.qtyTargetUnits ?? Math.max(1, Number(plannedConversion.outputQty ?? 1)),
+          qtyTargetUnits: preferred?.qtyTargetUnits ?? Math.max(1, Number(fallbackOutputQty ?? 1)),
           replenMethod: plannedConversion.operationType === "break_pack" ? "case_break" : "package_conversion",
           ...(availableSources.length > 0 ? { availableSources } : {}),
         };
@@ -2487,20 +2506,48 @@ export class PickingUseCases {
         try {
           canonicalResult = await run("reconcile_recorded_stock");
         } catch (recordedError) {
-          const observationEligibleCodes = new Set([
-            "CLAIM_PICK_LOCATION_INVENTORY_MISSING",
-            "CLAIM_RESOURCE_CONFLICT",
-            "CLAIM_LOT_SHORTFALL",
-            "CLAIM_LEVEL_CONFLICT",
-            "CLAIM_LOT_CONFLICT",
-          ]);
-          // A missed-pick Yes uses the same reconciliation as a live scan: the item
-          // physically shipped, and the order's own reserved units (often booked in a
-          // reserve bin such as K-09 while the card shows the pick face) are moved
-          // into the directed bin by a costed transfer plus a warehouse review. No
-          // stock is created. Refusing here left such corrections stuck forever.
-          if (!observationEligibleCodes.has(structuredErrorCode(recordedError) ?? "")) throw recordedError;
-          canonicalResult = await run("reconcile_picker_observation");
+          if (structuredErrorCode(recordedError) === "CLAIM_PICK_TARGET_STOCK_SHORTFALL" && recordsConfirmedShipment(input)) {
+            const displaced = await displaceClaimsForConfirmedShipment(context, {
+              orderId: input.beforeItem.orderId,
+              claimId: claim.claimId,
+              orderItemId: input.itemId,
+              quantity: remainingPickQuantity,
+              actor,
+              reason: `Record shipped item ${input.itemId} of order ${input.beforeItem.orderId} from stock held by unstarted orders`,
+            });
+            if (displaced.outcome === "displaced" || displaced.code === "ACTIVE_CLAIM_CHANGED") {
+              const previousClaimId = claim.claimId;
+              claim = await loadActiveClaim();
+              const refreshMeta = input.commandKey && claim.claimId !== previousClaimId
+                ? { fromClaimId: previousClaimId, toClaimId: claim.claimId, occurredAt: this.clock() }
+                : undefined;
+              try {
+                canonicalResult = await run("strict", refreshMeta);
+              } catch (postDisplaceStrictError) {
+                if (structuredErrorCode(postDisplaceStrictError) !== "CLAIM_PICK_LOCATION_SHORTFALL") {
+                  throw postDisplaceStrictError;
+                }
+                canonicalResult = await run("reconcile_recorded_stock", refreshMeta);
+              }
+            } else {
+              throw recordedError;
+            }
+          } else {
+            const observationEligibleCodes = new Set([
+              "CLAIM_PICK_LOCATION_INVENTORY_MISSING",
+              "CLAIM_RESOURCE_CONFLICT",
+              "CLAIM_LOT_SHORTFALL",
+              "CLAIM_LEVEL_CONFLICT",
+              "CLAIM_LOT_CONFLICT",
+            ]);
+            // A missed-pick Yes uses the same reconciliation as a live scan: the item
+            // physically shipped, and the order's own reserved units (often booked in a
+            // reserve bin such as K-09 while the card shows the pick face) are moved
+            // into the directed bin by a costed transfer plus a warehouse review. No
+            // stock is created. Refusing here left such corrections stuck forever.
+            if (!observationEligibleCodes.has(structuredErrorCode(recordedError) ?? "")) throw recordedError;
+            canonicalResult = await run("reconcile_picker_observation");
+          }
         }
       }
     }

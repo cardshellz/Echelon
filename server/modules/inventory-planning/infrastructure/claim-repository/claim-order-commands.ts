@@ -45,6 +45,7 @@ import {
   releaseClaimResources,
   reserveClaimResources,
 } from "./claim-persistence";
+import { replanPooledFollowerClaims } from "./claim-pooled-conversions";
 import {
   hash,
   InventoryAvailabilityClaimRepositoryError,
@@ -450,6 +451,14 @@ export async function executeReplaceOrderClaim(
         result,
         occurredAt,
       });
+      await replanPooledFollowerClaims(deps, client, {
+        donorClaim: claim,
+        authority,
+        actor: command.actor,
+        reason: command.reason,
+        idempotencyPrefix: `replace:${command.idempotencyKey}`,
+        occurredAt,
+      });
       await client.query("COMMIT");
       return result;
     } catch (error) {
@@ -502,7 +511,7 @@ export async function executeReleaseOrderClaim(
         await client.query("COMMIT");
         return replay;
       }
-      await requireCanonicalAuthority(client);
+      const authority = await requireCanonicalAuthority(client);
 
       const preliminaryClaim = await loadActiveClaim(client, command.orderId, false);
       if (!preliminaryClaim) {
@@ -612,6 +621,14 @@ export async function executeReleaseOrderClaim(
         command,
         requestHash,
         result,
+        occurredAt,
+      });
+      await replanPooledFollowerClaims(deps, client, {
+        donorClaim: claim,
+        authority,
+        actor: command.actor,
+        reason: command.reason,
+        idempotencyPrefix: `release:${command.idempotencyKey}`,
         occurredAt,
       });
       await client.query("COMMIT");

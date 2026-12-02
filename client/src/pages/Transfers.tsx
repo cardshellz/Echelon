@@ -332,19 +332,7 @@ export default function Transfers() {
       // Reserved stock blocks the transfer: offer to move the reservation too
       // (Option A) instead of dead-ending. Re-fires with moveReserved: true.
       const context = error?.context ?? error?.responseBody?.context;
-      const source = locations.find((location) => location.id === variables.fromLocationId);
-      const destination = locations.find((location) => location.id === variables.toLocationId);
-      const crossWarehouseRequest = source?.warehouseId != null && destination?.warehouseId != null
-        && source.warehouseId !== destination.warehouseId;
       if (error?.code === "TRANSFER_BLOCKED_BY_RESERVATION" && context) {
-        if (crossWarehouseRequest) {
-          toast({
-            title: "Reserved stock cannot be dispatched",
-            description: `Only ${context.availableAtSource ?? 0} unreserved unit(s) are available at the source. Release or reallocate the open-order reservation before shipping more to another warehouse.`,
-            variant: "destructive",
-          });
-          return;
-        }
         setReservationPrompt({ payload: variables, ...context });
         return;
       }
@@ -354,14 +342,6 @@ export default function Transfers() {
         try {
           const body = JSON.parse(error.message.replace(/^\d+:\s*/, ""));
           if (body.context) {
-            if (crossWarehouseRequest) {
-              toast({
-                title: "Reserved stock cannot be dispatched",
-                description: `Only ${body.context.availableAtSource ?? 0} unreserved unit(s) are available at the source. Release or reallocate the open-order reservation before shipping more to another warehouse.`,
-                variant: "destructive",
-              });
-              return;
-            }
             setReservationPrompt({ payload: variables, ...body.context });
             return;
           }
