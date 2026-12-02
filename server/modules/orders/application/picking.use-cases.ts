@@ -2535,7 +2535,6 @@ export class PickingUseCases {
           } else {
             const observationEligibleCodes = new Set([
               "CLAIM_PICK_LOCATION_INVENTORY_MISSING",
-              "CLAIM_RECONCILIATION_SOURCE_SHORTFALL",
               "CLAIM_RESOURCE_CONFLICT",
               "CLAIM_LOT_SHORTFALL",
               "CLAIM_LEVEL_CONFLICT",

@@ -42,28 +42,25 @@ function harness(pickClaimLine: ReturnType<typeof vi.fn>, pickMethod: string) {
 }
 
 describe("missed-pick Yes when the reservation sits in another bin", () => {
-  it.each(["CLAIM_RESOURCE_CONFLICT", "CLAIM_RECONCILIATION_SOURCE_SHORTFALL"])(
-    "moves the order's own reserved unit into the directed bin and records the pick (%s)",
-    async (recordedFailureCode) => {
-      const pickClaimLine = vi.fn()
-        .mockRejectedValueOnce(codedError("CLAIM_PICK_LOCATION_SHORTFALL"))
-        .mockRejectedValueOnce(codedError(recordedFailureCode))
-        .mockResolvedValueOnce({ outcome: "picked_with_observation", warehouseLocationIds: [14], observedRelocatedQuantity: "1" });
+  it("moves the order's own reserved unit into the directed bin and records the pick", async () => {
+    const pickClaimLine = vi.fn()
+      .mockRejectedValueOnce(codedError("CLAIM_PICK_LOCATION_SHORTFALL"))
+      .mockRejectedValueOnce(codedError("CLAIM_RESOURCE_CONFLICT"))
+      .mockResolvedValueOnce({ outcome: "picked_with_observation", warehouseLocationIds: [14], observedRelocatedQuantity: "1" });
 
-      await expect(harness(pickClaimLine, "missed_pick_confirmation")()).resolves.toMatchObject({ item: { pickedQuantity: 1 } });
+    await expect(harness(pickClaimLine, "missed_pick_confirmation")()).resolves.toMatchObject({ item: { pickedQuantity: 1 } });
 
-      expect(pickClaimLine.mock.calls.map(([command]) => command.locationStrategy))
-        .toEqual(["strict", "reconcile_recorded_stock", "reconcile_picker_observation"]);
-      const observed = pickClaimLine.mock.calls[2][0];
-      expect(observed).toMatchObject({
-        claimId: "9", warehouseLocationId: 14, quantity: "1",
-        observation: { kind: "picker_confirmed_physical_stock", observedPhysicalQty: "1", locationCode: "RACK-14" },
-        wmsProgress: expect.objectContaining({ pickCorrectionId: 77, pickCorrectionRevision: 4 }),
-      });
-      // The audit trail must distinguish a retrospective confirmation from a live scan.
-      expect(observed.reason).toContain("Missed-pick confirmation");
-    },
-  );
+    expect(pickClaimLine.mock.calls.map(([command]) => command.locationStrategy))
+      .toEqual(["strict", "reconcile_recorded_stock", "reconcile_picker_observation"]);
+    const observed = pickClaimLine.mock.calls[2][0];
+    expect(observed).toMatchObject({
+      claimId: "9", warehouseLocationId: 14, quantity: "1",
+      observation: { kind: "picker_confirmed_physical_stock", observedPhysicalQty: "1", locationCode: "RACK-14" },
+      wmsProgress: expect.objectContaining({ pickCorrectionId: 77, pickCorrectionRevision: 4 }),
+    });
+    // The audit trail must distinguish a retrospective confirmation from a live scan.
+    expect(observed.reason).toContain("Missed-pick confirmation");
+  });
 
   it("still fails closed on errors that observation cannot repair", async () => {
     const pickClaimLine = vi.fn()
