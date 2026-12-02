@@ -288,6 +288,15 @@ const navStructure: NavEntry[] = [
       { label: "Product Lines", icon: Tag, href: "/product-lines", requiredPermission: { resource: "channels", action: "view" } },
       { label: "Channels", icon: Store, href: "/channels", requiredPermission: { resource: "channels", action: "view" } },
       {
+        label: "Channel Prices",
+        icon: DollarSign,
+        href: "/channels/prices",
+        allOfPermissions: [
+          { resource: "channels", action: "view" },
+          { resource: "inventory", action: "view" },
+        ],
+      },
+      {
         label: "Channel Inventory",
         icon: GitBranch,
         href: "/channels/inventory",

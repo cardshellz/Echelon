@@ -113,13 +113,18 @@ export type CostLotsReport = z.infer<typeof costLotsReportSchema>;
 export class CostReportResponseError extends Error {
   readonly code = "COST_REPORT_RESPONSE_INVALID";
 
-  constructor(readonly report: "valuation" | "lots" | "unit-margins", readonly fields: string[]) {
+  constructor(
+    readonly report: "valuation" | "lots" | "unit-margins" | "channel-price-guardrails",
+    readonly fields: string[],
+  ) {
     const label =
       report === "valuation"
         ? "inventory valuation"
         : report === "unit-margins"
           ? "unit & tier margin"
-          : "cost lot";
+          : report === "channel-price-guardrails"
+            ? "channel price guardrails"
+            : "cost lot";
     super(`The ${label} response is incomplete or invalid. Retry to load the report again.`);
     this.name = "CostReportResponseError";
   }

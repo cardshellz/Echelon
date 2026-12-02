@@ -219,6 +219,12 @@ export default function CostDashboard() {
         </div>
 
         <div className="flex items-center gap-2">
+          <Button variant="outline" size="sm" asChild>
+            <Link href="/channels/prices">
+              Channel Prices &amp; Guardrails
+              <ExternalLink className="ml-1.5 h-3.5 w-3.5" />
+            </Link>
+          </Button>
           <Button type="button" size="sm" onClick={() => setShowUploadDialog(true)}>
             <FileSpreadsheet className="mr-1.5 h-4 w-4" />
             Upload Cost Spreadsheet (CSV)

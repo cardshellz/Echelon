@@ -1,5 +1,6 @@
 import { createChannelPricingService } from "../../application/channel-pricing.service";
 import { sendChannelPricingError } from "./channel-pricing.error";
+import { registerChannelPriceGuardrailsRoutes } from "./channel-price-guardrails.routes";
 import { EbayBusinessPolicyError } from "@shared/ebay-business-policies";
 import type { Express } from "express";
 import { z } from "zod";
@@ -1469,6 +1470,7 @@ export function registerChannelRoutes(app: Express) {
   });
 
   registerChannelPricingRoutes(app);
+  registerChannelPriceGuardrailsRoutes(app);
 
   // Channel asset overrides
   app.get("/api/channels/:channelId/products/:productId/asset-overrides", requirePermission("channels", "view"), async (req, res) => {

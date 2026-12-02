@@ -111,6 +111,7 @@ const OutboundShipments = lazyPage(() => import("@/pages/OutboundShipments"));
 const ShipmentOrderContext = lazyPage(() => import("@/pages/ShipmentOrderContext"));
 const InboundShipmentDetail = lazyPage(() => import("@/pages/InboundShipmentDetail"));
 const CostDashboard = lazyPage(() => import("@/pages/CostDashboard"));
+const ChannelPrices = lazyPage(() => import("@/pages/ChannelPrices"));
 const PurchasingBillsHub = lazyPage(() => import("@/pages/PurchasingBillsHub"));
 const APDashboard = lazyPage(() => import("@/pages/APDashboard"));
 const APInvoices = lazyPage(() => import("@/pages/APInvoices"));
@@ -437,6 +438,15 @@ function Router() {
         </Route>
         <Route path={/^\/channels\/walmart\/[1-9]\d*(?:\/listings\/bulk)?$/}>
           {hasPermission("channels", "view") ? null : <StaffAccessNotice denied />}
+        </Route>
+        <Route path="/channels/prices">
+          <ProtectedRoute
+            component={ChannelPrices}
+            allOfPermissions={[
+              { resource: "channels", action: "view" },
+              { resource: "inventory", action: "view" },
+            ]}
+          />
         </Route>
         <Route path="/channels/inventory">
           <ProtectedRoute

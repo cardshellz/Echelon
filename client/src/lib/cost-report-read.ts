@@ -25,7 +25,9 @@ export async function readCostReport<T>(
       ? "valuation"
       : url.includes("unit-margins")
         ? "unit-margins"
-        : "lots";
+        : url.includes("guardrails")
+          ? "channel-price-guardrails"
+          : "lots";
     throw new CostReportResponseError(kind, ["response"]);
   }
   return parse(value);
