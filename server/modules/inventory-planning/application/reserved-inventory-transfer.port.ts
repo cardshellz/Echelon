@@ -44,6 +44,7 @@ export interface ReservedInventoryTransferOwner {
     warehouseId: number;
     targetWarehouseId?: number;
     allowTransitCustody?: boolean;
+    sourceIsPickable?: boolean;
     onHand: number;
     reserved: number;
   }): Promise<ReservedTransferPlan>;

@@ -126,6 +126,20 @@ function buildSemiRigidSnapshot(input: {
         validationErrors: [],
         paths: [
           {
+            pathId: 417,
+            sourceVariantId: 173,
+            destinationVariantId: 174,
+            inputQty: "10",
+            outputQty: "1",
+            sourceUnitsPerVariant: 200,
+            destinationUnitsPerVariant: 2000,
+            operationType: "assemble_pack",
+            authorityState: "allowed",
+            validationState: "valid",
+            validationErrors: [],
+            transformationRecipeBindingId: null,
+          },
+          {
             pathId: 418,
             sourceVariantId: 174,
             destinationVariantId: 173,
@@ -277,6 +291,38 @@ describe("multi-order case-break source pooling", () => {
     // C2000 ATP = 1 intact unreserved case (the 2 reserved cases are committed to breaking and cannot be sold as intact cases)
     const c2000Atp = projectCanonicalAtp(finalSnapshot, { targetVariantId: 174, scope });
     expect(c2000Atp.atpUnits).toBe("1");
+
+    // Even when >10 pooled B200 surplus boxes exist across multiple broken cases, C2000 ATP never tries to re-assemble pooled B200 surplus back into C2000
+    const largeSurplusSnapshot = buildSemiRigidSnapshot({
+      c2000Physical: 2,
+      c2000Reserved: 2,
+      pooledConversionSurpluses: [
+        {
+          donorClaimId: "10",
+          donorOperationKey: "op-10",
+          warehouseId: 2,
+          authorityId: 418,
+          operationType: "break_pack",
+          sourceVariantId: 174,
+          destinationVariantId: 173,
+          outputLocationId: null,
+          availableOutputQty: "9",
+        },
+        {
+          donorClaimId: "11",
+          donorOperationKey: "op-11",
+          warehouseId: 2,
+          authorityId: 418,
+          operationType: "break_pack",
+          sourceVariantId: 174,
+          destinationVariantId: 173,
+          outputLocationId: null,
+          availableOutputQty: "9",
+        },
+      ],
+    });
+    expect(projectCanonicalAtp(largeSurplusSnapshot, { targetVariantId: 173, scope }).atpUnits).toBe("18");
+    expect(projectCanonicalAtp(largeSurplusSnapshot, { targetVariantId: 174, scope }).atpUnits).toBe("0");
   });
 
   it("respects safety stock holdbacks across pooled conversion surpluses", () => {

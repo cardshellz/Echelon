@@ -72,6 +72,7 @@ export function createReservedInventoryTransferOwner(): ReservedInventoryTransfe
         || resources.reduce((sum, resource) => sum + resource.open_qty, 0) !== input.reserved) {
         conflict("Source reservations changed or lack exact order ownership. Refresh before moving reserved stock.", "TRANSFER_RESERVATION_EVIDENCE_REQUIRED");
       }
+      const sourceIsPickable = input.sourceIsPickable !== false;
       const groups = new Map<number, { orderItemId: number; quantity: number }>();
       const blocked = new Map<number, { code: string; message: string; orderId: number }>();
       for (const resource of resources) {
@@ -94,13 +95,22 @@ export function createReservedInventoryTransferOwner(): ReservedInventoryTransfe
         const isDirectTargetResource = resource.consumer_operation_key === null
           && resource.producer_operation_key === null
           && resource.target_variant_id === input.productVariantId;
+        const blockedByPickState = sourceIsPickable
+          ? Boolean(
+              resource.picked_qty
+              || resource.line_picked
+              || resource.line_consumed
+              || resource.item_picked
+              || resource.item_status !== "pending"
+              || ["shipped", "cancelled", "completed"].includes(resource.order_status),
+            )
+          : Boolean(resource.picked_qty || resource.order_status === "cancelled");
         if (!warehouseCompatible) {
           blocked.set(resource.order_item_id, {
             code: "TRANSFER_RESERVED_WAREHOUSE_MISMATCH", orderId: resource.order_id,
             message: "Reserved order stock must remain in its order's warehouse."
           });
-        } else if (resource.picked_qty || resource.line_picked || resource.line_consumed || resource.item_picked
-          || resource.item_status !== "pending" || ["shipped", "cancelled", "completed"].includes(resource.order_status)) {
+        } else if (blockedByPickState) {
           blocked.set(resource.order_item_id, {
             code: "TRANSFER_BLOCKED_BY_ACTIVE_PICK", orderId: resource.order_id,
             message: "An order using this stock has started picking or completed. Finish or reverse that pick before moving its reservation."
@@ -123,13 +133,16 @@ export function createReservedInventoryTransferOwner(): ReservedInventoryTransfe
       const moving = resources.filter(r => selectedIds.has(r.order_item_id));
       const lineIds = [...new Set(moving.map(r => r.claim_line_id))];
       // Existing canonical picking pins a line's first picked bin. Preserve that
-      // invariant rather than creating an unpickable split or changing a build's output identity.
-      const elsewhere = (await client.query(`SELECT id FROM inventory.availability_claim_resources
-        WHERE claim_line_id=ANY($1::bigint[]) AND source_variant_id=$2
-          AND warehouse_location_id NOT IN ($3,$4)
-          AND claimed_qty-released_qty-consumed_qty>0 LIMIT 1`, [lineIds, input.productVariantId, input.fromLocationId, input.toLocationId])).rows;
-      if (elsewhere.length)
-        conflict("This pick line already spans another bin. Replan its locations before transferring it.", "TRANSFER_WHOLE_PICK_LINE_REQUIRED");
+      // invariant when moving out of a pick bin rather than creating an unpickable split;
+      // non-pickable reserve/transit moves consolidate unpicked stock toward pickable storage.
+      if (sourceIsPickable) {
+        const elsewhere = (await client.query(`SELECT id FROM inventory.availability_claim_resources
+          WHERE claim_line_id=ANY($1::bigint[]) AND source_variant_id=$2
+            AND warehouse_location_id NOT IN ($3,$4)
+            AND claimed_qty-released_qty-consumed_qty>0 LIMIT 1`, [lineIds, input.productVariantId, input.fromLocationId, input.toLocationId])).rows;
+        if (elsewhere.length)
+          conflict("This pick line already spans another bin. Replan its locations before transferring it.", "TRANSFER_WHOLE_PICK_LINE_REQUIRED");
+      }
       const allocations = z.array(allocationSchema).parse((await client.query(`SELECT id::text AS allocation_id,claim_resource_id::text AS resource_id,
         inventory_lot_id,(claimed_qty-released_qty-consumed_qty-picked_qty)::text AS open_qty,
         unit_cost_mills::text,po_unit_cost_mills::text,packaging_unit_cost_mills::text,landed_unit_cost_mills::text
@@ -147,7 +160,14 @@ export function createReservedInventoryTransferOwner(): ReservedInventoryTransfe
       const byResource = new Map(moving.map(r => [r.resource_id, r]));
       const directOrderItemIds = [...new Set(
         moving
-          .filter(r => r.consumer_operation_key === null && r.target_variant_id === input.productVariantId)
+          .filter(r =>
+            r.consumer_operation_key === null
+            && r.target_variant_id === input.productVariantId
+            && r.item_picked === 0
+            && r.line_picked === 0
+            && r.line_consumed === 0
+            && r.item_status === "pending"
+            && !["shipped", "cancelled", "completed"].includes(r.order_status))
           .map(r => r.order_item_id),
       )];
       return {
@@ -202,7 +222,7 @@ export function createReservedInventoryTransferOwner(): ReservedInventoryTransfe
         if (existing.length === 1) {
           destinationId = String(existing[0].id);
           await changed(client, `UPDATE inventory.availability_claim_resources SET claimed_qty=claimed_qty+$1,updated_at=$2
-            WHERE id=$3 AND picked_qty=0 RETURNING id`, [amount, occurredAt, destinationId]);
+            WHERE id=$3 RETURNING id`, [amount, occurredAt, destinationId]);
         } else {
           const inserted = await client.query(`INSERT INTO inventory.availability_claim_resources
             (claim_id,claim_line_id,consumer_operation_key,warehouse_id,warehouse_location_id,inventory_level_id,source_variant_id,claimed_qty,created_at,updated_at)

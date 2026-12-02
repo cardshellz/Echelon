@@ -241,4 +241,62 @@ describe("createReservedInventoryTransferOwner", () => {
       new Date("2026-12-01T15:00:00.000Z"),
     ]);
   });
+
+  it("allows moving unpicked stock from a non-pickable reserve bin even when a shipped order awaits pick_correction or spans another bin", async () => {
+    const owner = createReservedInventoryTransferOwner();
+    const query = vi.fn()
+      .mockResolvedValueOnce({ rows: [{ id: 1, hub_warehouse_id: null }] })
+      .mockResolvedValueOnce({
+        rows: [
+          // #65347 shape: shipped order awaiting pick_correction with 0 picked at FLOOR-01 reserve
+          makeResourceRow({
+            resource_id: "28145",
+            claim_id: "1870",
+            claim_line_id: "4693",
+            order_id: 210889,
+            order_item_id: 327166,
+            order_status: "shipped",
+            open_qty: "1",
+            picked_qty: "0",
+            target_variant_id: 174,
+          }),
+          // Normal ready order at FLOOR-01 reserve
+          makeResourceRow({
+            resource_id: "34563",
+            claim_id: "2750",
+            claim_line_id: "7175",
+            order_id: 211823,
+            order_item_id: 329741,
+            order_status: "ready",
+            open_qty: "2",
+            picked_qty: "0",
+            target_variant_id: 174,
+          }),
+        ],
+      })
+      // Note: sourceIsPickable: false skips the spanning-line elsewhere query!
+      .mockResolvedValueOnce({
+        rows: [
+          makeAllocationRow({ allocation_id: "901", resource_id: "28145", inventory_lot_id: 801, open_qty: "1" }),
+          makeAllocationRow({ allocation_id: "902", resource_id: "34563", inventory_lot_id: 801, open_qty: "2" }),
+        ],
+      });
+
+    const plan = await owner.plan({ query } as never, {
+      productVariantId: 174,
+      fromLocationId: 1423,
+      toLocationId: 900,
+      sourceLevelId: 9001,
+      warehouseId: 2,
+      targetWarehouseId: 1,
+      sourceIsPickable: false,
+      quantity: 3,
+      onHand: 3,
+      reserved: 3,
+    });
+
+    expect(plan.reservedQuantity).toBe(3);
+    // Only the ready order item is repointed; the shipped order item keeps its existing pick bin
+    expect(plan.orderItemIds).toEqual([329741]);
+  });
 });
