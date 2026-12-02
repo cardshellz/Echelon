@@ -471,27 +471,41 @@ suite.sequential("canonical picker case conversions with active quantity authori
     await context.pool.query("UPDATE inventory.replen_rules SET auto_replen=0; UPDATE inventory.warehouse_settings SET warehouse_code='DEFAULT'");
     await expect(owner.pickClaimLine(command())).resolves.toMatchObject({ outcome:"picked" });
   });
-  it("recovers an already-confirmed Yes on a shipped order through the real correction and inventory owners", async () => {
-    await context.pool.query(`UPDATE wms.orders SET warehouse_status='shipped' WHERE id=2;
-      UPDATE wms.order_items SET fulfilled_quantity=2 WHERE id=21;
+  it.each([1, 2])("posts %i confirmed shipped packs once and preserves only the unshipped reservation", async shipped => {
+    const status = shipped === 2 ? "shipped" : "partially_shipped";
+    await context.pool.query(`UPDATE wms.orders SET warehouse_status='${status}' WHERE id=2;
+      UPDATE wms.order_items SET fulfilled_quantity=${shipped} WHERE id=21;
       INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id,status) VALUES(20,'shipstation','test-case-shipment','shipped');`);
     const db = drizzle(context.pool);
-    await observeMissingPick(db, { orderItemId:21,physicalShipmentId:20,declaredQuantity:2,pickedQuantity:0,occurredAt:now });
+    await observeMissingPick(db, { orderItemId:21,physicalShipmentId:20,declaredQuantity:shipped,pickedQuantity:0,occurredAt:now });
     const id = (await context.pool.query("SELECT id FROM wms.pick_corrections")).rows[0].id;
+    let clockTime = now;
     const service = new PickCorrectionService(db, async ({ correction, actor, targetQuantity }) => {
-      await owner.pickClaimLine(command({ actor, wmsProgress: { expectedStatus:"pending", expectedPickedQuantity:0,
-        expectedFulfilledQuantity:2,pickCorrectionId:id,pickCorrectionRevision:correction.revision,
-        targetStatus:"completed",targetPickedQuantity:targetQuantity } }));
-    }, () => now);
+      await owner.pickClaimLine(command({ actor, quantity:String(shipped), wmsProgress: { expectedStatus:"pending", expectedPickedQuantity:0,
+        expectedFulfilledQuantity:shipped,pickCorrectionId:id,pickCorrectionRevision:correction.revision,
+        targetStatus:shipped === 2 ? "completed" : "in_progress",targetPickedQuantity:targetQuantity } }));
+    }, () => clockTime);
     const accepted = { commandId:"526b2451-c6c1-464f-bf55-d4e144c12c69",expectedRevision:1,answer:"yes" };
     await context.pool.query("UPDATE inventory.warehouse_settings SET replen_mode='queue'");
-    await expect(service.answer(id, accepted, "picker")).rejects.toMatchObject({ code:"CLAIM_PICK_REPLENISHMENT_REQUIRED" });
-    await context.pool.query("UPDATE inventory.warehouse_settings SET replen_mode='inline'");
-    await expect(service.answer(id, accepted, "picker")).resolves.toMatchObject({ state:"resolved",pickedQuantity:2,answer:"yes" });
+    const readPickBin = async () => (await context.pool.query(
+      "SELECT reserved_qty,picked_qty FROM inventory.inventory_levels WHERE id=10")).rows[0];
+    const pickBinBefore = await readPickBin();
+    await expect(service.answer(id, accepted, "picker")).resolves.toMatchObject({ state:"picking_required",pickedQuantity:0,answer:"yes" });
+    expect((await context.pool.query("SELECT variant_qty,reserved_qty FROM inventory.inventory_levels WHERE id=20")).rows[0])
+      .toEqual({ variant_qty:2,reserved_qty:1 });
+    clockTime = new Date(now.getTime() + 31_000);
+    expect(await service.retryConfirmedPicks(10)).toEqual({ resolved:1,waiting:0 });
+    expect((await context.pool.query("SELECT variant_qty,reserved_qty FROM inventory.inventory_levels WHERE id=20")).rows[0])
+      .toEqual({ variant_qty:1,reserved_qty:0 });
+    expect(await readPickBin()).toEqual({
+      reserved_qty:pickBinBefore.reserved_qty + 2 - shipped,
+      picked_qty:pickBinBefore.picked_qty + shipped,
+    });
     const before = await evidence();
-    await service.answer(id, accepted, "picker");
+    await expect(service.answer(id, accepted, "picker")).resolves.toMatchObject({ state:"resolved",pickedQuantity:shipped,answer:"yes" });
+    expect(await service.retryConfirmedPicks(10)).toEqual({ resolved:0,waiting:0 });
     expect(await evidence()).toEqual(before);
-    expect((await context.pool.query("SELECT warehouse_status FROM wms.orders WHERE id=2")).rows[0].warehouse_status).toBe("shipped");
-    expect((await context.pool.query("SELECT fulfilled_quantity FROM wms.order_items WHERE id=21")).rows[0].fulfilled_quantity).toBe(2);
+    expect((await context.pool.query("SELECT warehouse_status FROM wms.orders WHERE id=2")).rows[0].warehouse_status).toBe(status);
+    expect((await context.pool.query("SELECT fulfilled_quantity FROM wms.order_items WHERE id=21")).rows[0].fulfilled_quantity).toBe(shipped);
   });
 });
