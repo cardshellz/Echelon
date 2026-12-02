@@ -39072,7 +39072,11 @@ CREATE TABLE public.shopify_orders (
     rewards_ineligible_reason text,
     reward_channel_setting_id character varying,
     channel_id integer,
-    CONSTRAINT shopify_orders_id_format_chk CHECK (((id)::text ~~ 'gid://shopify/Order/%'::text))
+    original_total_cents integer,
+    refunded_cents integer DEFAULT 0 NOT NULL,
+    CONSTRAINT shopify_orders_id_format_chk CHECK (((id)::text ~~ 'gid://shopify/Order/%'::text)),
+    CONSTRAINT shopify_orders_original_total_cents_check CHECK ((original_total_cents >= 0)),
+    CONSTRAINT shopify_orders_refunded_cents_check CHECK ((refunded_cents >= 0))
 );
 
 
@@ -62910,6 +62914,13 @@ CREATE UNIQUE INDEX reorder_exclusion_rules_field_value_uq ON public.reorder_exc
 --
 
 CREATE INDEX shopify_orders_channel_idx ON public.shopify_orders USING btree (channel_id);
+
+
+--
+-- Name: shopify_orders_member_order_date; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX shopify_orders_member_order_date ON public.shopify_orders USING btree (member_id, order_date);
 
 
 --
