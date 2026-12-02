@@ -138,9 +138,9 @@ function parseBooleanQuery(value: unknown, fallback: boolean): boolean {
   return fallback;
 }
 
-function parsePreviewVisibilityQuery(value: unknown): "all" | "visible" | "hidden" | undefined {
+function parsePreviewVisibilityQuery(value: unknown): "all" | "visible" | "hidden" | "missing_package_data" | undefined {
   const parsed = parseOptionalStringQuery(value);
-  if (parsed === "all" || parsed === "visible" || parsed === "hidden") {
+  if (parsed === "all" || parsed === "visible" || parsed === "hidden" || parsed === "missing_package_data") {
     return parsed;
   }
   return undefined;

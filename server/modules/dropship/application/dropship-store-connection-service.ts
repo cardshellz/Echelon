@@ -723,6 +723,12 @@ export class DropshipStoreConnectionService {
       },
     });
 
+    connection = await this.ensureDefaultOrderProcessingWarehouse({
+      connection,
+      vendorId: vendor.vendorId,
+      connectedAt: now,
+    });
+
     connection = await this.runPostConnectSetup({
       connection,
       vendorId: vendor.vendorId,
@@ -957,6 +963,62 @@ export class DropshipStoreConnectionService {
       );
     }
     return target;
+  }
+
+  private async ensureDefaultOrderProcessingWarehouse(input: {
+    connection: DropshipStoreConnectionProfile;
+    vendorId: number;
+    connectedAt: Date;
+  }): Promise<DropshipStoreConnectionProfile> {
+    if (input.connection.orderProcessingConfig?.defaultWarehouseId !== null
+      && input.connection.orderProcessingConfig?.defaultWarehouseId !== undefined) {
+      return input.connection;
+    }
+    if (typeof this.deps.dropshipOmsWarehouses?.listEnabledWarehouseIds !== "function"
+      || typeof this.deps.repository.updateOrderProcessingConfig !== "function") {
+      return input.connection;
+    }
+    try {
+      const enabledWarehouseIds = await this.deps.dropshipOmsWarehouses.listEnabledWarehouseIds();
+      const validIds = enabledWarehouseIds
+        .filter((id) => Number.isInteger(id) && id > 0)
+        .sort((left, right) => left - right);
+      if (validIds.length === 0) {
+        return input.connection;
+      }
+      const autoWarehouseId = validIds[0]!;
+      const updated = await this.deps.repository.updateOrderProcessingConfig({
+        storeConnectionId: input.connection.storeConnectionId,
+        defaultWarehouseId: autoWarehouseId,
+        actor: {
+          actorType: "system",
+          actorId: "dropship-store-post-connect",
+        },
+        idempotencyKey: `auto-warehouse:${input.connection.storeConnectionId}:${input.connectedAt.getTime()}`,
+        updatedAt: input.connectedAt,
+      });
+      this.deps.logger.info({
+        code: "DROPSHIP_STORE_DEFAULT_WAREHOUSE_ASSIGNED",
+        message: "Dropship store connection automatically assigned default OMS warehouse.",
+        context: {
+          vendorId: input.vendorId,
+          storeConnectionId: input.connection.storeConnectionId,
+          defaultWarehouseId: autoWarehouseId,
+        },
+      });
+      return updated;
+    } catch (error) {
+      this.deps.logger.warn({
+        code: "DROPSHIP_STORE_DEFAULT_WAREHOUSE_AUTO_ASSIGN_SKIPPED",
+        message: "Could not automatically assign default OMS warehouse during store connection.",
+        context: {
+          vendorId: input.vendorId,
+          storeConnectionId: input.connection.storeConnectionId,
+          ...formatDropshipStoreConnectionSetupError(error),
+        },
+      });
+      return input.connection;
+    }
   }
 
   private async runPostConnectSetup(

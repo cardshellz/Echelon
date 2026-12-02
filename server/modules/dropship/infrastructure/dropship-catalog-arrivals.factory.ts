@@ -7,6 +7,7 @@ import { seededJitterSource } from "../application/dropship-selection-change-ser
 import { DropshipSelectionConversionFollowUp } from "../application/dropship-selection-conversion-followup";
 import { catalogChooseUrl } from "../domain/catalog-arrivals";
 import { PgDropshipCatalogArrivalsRepository } from "./dropship-catalog-arrivals.repository";
+import { createPgCatalogPackageReadinessReader } from "./dropship-catalog-package-readiness.reader";
 import { createDropshipNotificationServiceFromEnv } from "./dropship-notification.factory";
 import { PgDropshipSelectionConversionFollowUpRepository } from "./dropship-selection-conversion-followup.repository";
 
@@ -44,5 +45,6 @@ export function createDropshipCatalogArrivalsServiceFromEnv(environment: NodeJS.
     timer: () => performance.now(),
     log: platformJobLog,
     catalogUrl: catalogChooseUrl(environment.DROPSHIP_PORTAL_URL || environment.VENDOR_PORTAL_URL),
+    packageReadiness: createPgCatalogPackageReadinessReader(),
   });
 }
