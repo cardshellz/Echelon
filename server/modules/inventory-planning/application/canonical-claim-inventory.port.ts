@@ -1,6 +1,8 @@
 import type { CanonicalClaimDispatchPlan } from "../../../../shared/types/inventory-availability-dispatch";
 import type { ExactRecordedCostTotals } from "../../../../shared/utils/recorded-cost-total";
 
+export const CLAIM_PICK_REQUIRES_COST_GRAPH = "CLAIM_PICK_REQUIRES_COST_GRAPH";
+
 export type CanonicalClaimTransactionClient = {
   query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }>;
 };
@@ -272,6 +274,8 @@ export interface CanonicalClaimInventoryMutationPort {
     claimId: bigint;
     claimLineId: bigint;
     resources: readonly CanonicalClaimInventoryPickResource[];
+      /** Only for a strict pick of lots already owned in the selected bin. */
+      costLockScope?: "claimed-lots";
     orderId: number;
     orderItemId: number;
     actor: string;

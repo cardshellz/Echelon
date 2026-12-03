@@ -88,6 +88,7 @@ import {
 import { canonicalJson } from "@shared/utils/canonical-json";
 import { requireCorrectivePick, PickCorrectionError, recordCorrectionEvent, correctionHash } from "../../wms/pick-corrections-and-holds.api";
 import { planConfirmedPickShipment, type ConfirmedPickShipmentPlan } from "./confirmed-pick-shipment";
+import { waitForPickFollowup } from "./pick-acknowledgment";
 import type { PickingAssignmentSnapshot } from "@shared/types/picking-assignment-release";
 import { releasePickingAssignment } from "./picking-assignment-release.service";
 import { createPickingAssignmentReleaseRepository } from "../infrastructure/picking-assignment-release.repository";
@@ -793,6 +794,8 @@ function shareWithinRead<K, T>(entries: Map<K, Promise<T>>, key: K, load: () => 
 }
 
 export class PickingUseCases {
+  private readonly deliveringPickingFollowups = new Map<string, Promise<PickItemResult>>();
+
   constructor(
     private readonly db: DrizzleDb,
     private readonly inventoryCore: InventoryCore,
@@ -2656,14 +2659,12 @@ export class PickingUseCases {
     await preparePickingCommand(this.db, key, { action: "pick", itemId,
       actor: canonicalPickerActor(params.userId), params: JSON.parse(JSON.stringify(params)) }, this.clock);
     return executePickingCommand(this.db, key, async command => {
-      if (command.physical_receipt) return this.resumePickingCommand(command);
+      if (command.physical_receipt) return this.respondToCommittedPick(command);
       try {
-        const result = await this.performPickItem(itemId, params, command);
-        const committed = await readPickingCommand(this.db, key);
-        return committed?.physical_receipt ? this.resumePickingCommand(committed) : result;
+        return await this.performPickItem(itemId, params, command);
       } catch (error) {
         const committed = await readPickingCommand(this.db, key);
-        if (committed?.physical_receipt) return this.resumePickingCommand(committed);
+        if (committed?.physical_receipt) return this.respondToCommittedPick(committed);
         throw error;
       }
     });
@@ -3056,12 +3057,41 @@ export class PickingUseCases {
 
     if (command) {
       const committed = await readPickingCommand(this.db, command.command_key);
-      if (committed?.physical_receipt) return this.resumePickingCommand(committed);
+      if (committed?.physical_receipt) return this.respondToCommittedPick(committed);
     }
     return this.finishCommittedPick({ beforeItem, item, pickDeductResult, params });
   }
 
-  private async resumePickingCommand(command: PickingCommandRecord): Promise<PickItemResult> {
+  private async respondToCommittedPick(command: PickingCommandRecord): Promise<PickItemResult> {
+    const request = canonicalAvailabilityClaimPickCommandSchema.safeParse(command.physical_receipt?.canonicalRequest);
+    if (command.completed_at || !request.success || request.data.locationStrategy !== "strict"
+      || request.data.assemblyWork || request.data.wmsProgress?.pickCorrectionId
+      || !["in_progress", "completed"].includes(request.data.wmsProgress?.targetStatus ?? "")) {
+      return this.resumePickingCommand(command);
+    }
+    // The receipt is also the durable worker worklist. An HTTP timeout or web
+    // process restart cannot lose the remaining replenishment/projection work.
+    const delivered = await waitForPickFollowup(this.resumePickingCommand(command)).catch(error => {
+      platformLogger.warn("orders.pick_confirmation.followup_deferred", {
+        outcome: "retry_pending", error_code: "PICK_FOLLOWUP_PENDING", error_class: "transient",
+        command_key: command.command_key, wms_order_id: command.order_id, order_item_id: command.order_item_id,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    });
+    return delivered ?? this.pendingPickingResult(command);
+  }
+
+  private resumePickingCommand(command: PickingCommandRecord): Promise<PickItemResult> {
+    const running = this.deliveringPickingFollowups.get(command.command_key);
+    if (running) return running;
+    const pending = this.deliverCommittedPickingCommand(command)
+      .finally(() => this.deliveringPickingFollowups.delete(command.command_key));
+    this.deliveringPickingFollowups.set(command.command_key, pending);
+    return pending;
+  }
+
+  private async deliverCommittedPickingCommand(command: PickingCommandRecord): Promise<PickItemResult> {
     const followupOrder = await this.storage.getOrderById(command.before_item.orderId);
     const followupSettings = await this.getPickSettings(followupOrder?.warehouseId ?? undefined);
     const delivered = await deliverPickingFollowup(this.db, command.command_key, async current => {
@@ -3126,6 +3156,10 @@ export class PickingUseCases {
       if (order && ["ready_to_ship","picked","staged"].includes(order.warehouseStatus)) this.triggerCartonizationShadow(order.id);
       return result;
     }
+    return this.pendingPickingResult(command);
+  }
+
+  private async pendingPickingResult(command: PickingCommandRecord): Promise<PickItemResult> {
     const item = await this.storage.getOrderItemById(command.request_payload.itemId);
     if (!item) throw new IntegrityError("Committed picking command item is missing", { commandKey: command.command_key });
     const inventory = emptyPickInventoryContext(item.sku);
