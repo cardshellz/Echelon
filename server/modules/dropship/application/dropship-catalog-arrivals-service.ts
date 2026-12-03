@@ -167,6 +167,8 @@ export interface DropshipCatalogArrivalsServiceDependencies {
   log: CatalogJobLog;
   /** Step 1's address for the email (catalogChooseUrl), or null for the words without a link. */
   catalogUrl: string | null;
+  /** Optional package-data filter so unpicked arrivals lacking weight/dimensions are not advertised as new. */
+  packageReadiness?: { listCompleteVariantIds(productVariantIds: readonly number[]): Promise<ReadonlySet<number>> };
 }
 
 export interface CatalogArrivalsLedgerStageResult {
@@ -320,7 +322,15 @@ export class DropshipCatalogArrivalsService {
     const categoryIds = input.categoryId === null ? sellFrom : sellFrom.filter((categoryId) => categoryId === input.categoryId);
     if (categoryIds.length === 0) return null;
     const facts = await this.deps.repository.readNewForVendorFacts({ vendorId: input.vendorId, categoryIds, watermark: "seen" });
-    return freshArrivalsFromFacts(facts, "seen", input.now);
+    const fresh = freshArrivalsFromFacts(facts, "seen", input.now);
+    if (!this.deps.packageReadiness || fresh.arrivals.length === 0) {
+      return fresh;
+    }
+    const completeIds = await this.deps.packageReadiness.listCompleteVariantIds(
+      fresh.arrivals.map((arrival) => arrival.productVariantId),
+    );
+    const filteredArrivals = fresh.arrivals.filter((arrival) => completeIds.has(arrival.productVariantId));
+    return { arrivals: filteredArrivals, categoryNames: fresh.categoryNames };
   }
 
   /**

@@ -186,6 +186,10 @@ export interface DropshipCatalogPagePricingReader {
   }): Promise<ReadonlyMap<number, { unitCostCents: number | null; retailPriceCents: number | null }>>;
 }
 
+export interface DropshipCatalogPackageReadinessReader {
+  listCompleteVariantIds(productVariantIds: readonly number[]): Promise<ReadonlySet<number>>;
+}
+
 export interface DropshipSelectionAtpServiceDependencies {
   clock: DropshipClock;
   logger: DropshipLogger;
@@ -197,6 +201,8 @@ export interface DropshipSelectionAtpServiceDependencies {
   newItems: DropshipCatalogNewItemsReader;
   /** Optional page-scoped cost & retail lookup for Choose Step 1 display. */
   pricing?: DropshipCatalogPagePricingReader;
+  /** Optional package-data filter hiding unpicked variants that lack weight/dimensions. */
+  packageReadiness?: DropshipCatalogPackageReadinessReader;
 }
 
 export class DropshipSelectionAtpService {
@@ -244,9 +250,17 @@ export class DropshipSelectionAtpService {
       // The facets apply search only (today's behaviour); one scan fewer when the page reads no facets (TESTS9).
       parsed.includeFacets ? this.deps.repository.listVendorCatalogCandidates(facetFilter) : Promise.resolve(null),
     ]);
+    const facetCompleteIds = facetCandidates !== null && this.deps.packageReadiness
+      ? await this.deps.packageReadiness.listCompleteVariantIds(
+        facetCandidates.filter((candidate) => !candidate.picked).map((candidate) => candidate.productVariantId),
+      )
+      : null;
     const facets = facetCandidates === null
       ? null
       : buildCatalogFacets(facetCandidates.filter((candidate) => {
+        if (facetCompleteIds !== null && !candidate.picked && !facetCompleteIds.has(candidate.productVariantId)) {
+          return false;
+        }
         return evaluateDropshipCatalogExposure(candidate, decided.adminRules, decided.now).exposed;
       }));
 
@@ -447,13 +461,24 @@ export class DropshipSelectionAtpService {
       this.deps.repository.listVendorCatalogCandidates(candidateFilter),
     ]);
     const now = this.deps.clock.now();
-    const overrideRows = await this.deps.repository.listVariantOverrides({
-      vendorId: filter.vendorId,
-      productVariantIds: uniqueNumbers(candidates.map((candidate) => candidate.productVariantId)),
-    });
+    const unpickedVariantIds = candidates
+      .filter((candidate) => !candidate.picked)
+      .map((candidate) => candidate.productVariantId);
+    const [overrideRows, completePackageIds] = await Promise.all([
+      this.deps.repository.listVariantOverrides({
+        vendorId: filter.vendorId,
+        productVariantIds: uniqueNumbers(candidates.map((candidate) => candidate.productVariantId)),
+      }),
+      this.deps.packageReadiness && unpickedVariantIds.length > 0
+        ? this.deps.packageReadiness.listCompleteVariantIds(uniqueNumbers(unpickedVariantIds))
+        : Promise.resolve(null),
+    ]);
     const overridesByVariantId = new Map(overrideRows.map((override) => [override.productVariantId, override]));
     const exposedRows: DecidedCatalogRow[] = [];
     for (const candidate of candidates) {
+      if (completePackageIds !== null && !candidate.picked && !completePackageIds.has(candidate.productVariantId)) {
+        continue;
+      }
       const adminExposureDecision = evaluateDropshipCatalogExposure(candidate, adminRules, now);
       if (!adminExposureDecision.exposed) continue;
       const override = overridesByVariantId.get(candidate.productVariantId) ?? null;

@@ -31,6 +31,7 @@ import { ChannelAllocationDropshipAtpProvider } from "../../infrastructure/drops
 import { createDropshipListingTierServiceFromEnv } from "../../infrastructure/dropship-listing-tier.factory";
 import { resolveDropshipOmsChannelIdWithClient } from "../../infrastructure/dropship-order-intake.repository";
 import { PgDropshipSelectionAtpRepository } from "../../infrastructure/dropship-selection-atp.repository";
+import { createPgCatalogPackageReadinessReader } from "../../infrastructure/dropship-catalog-package-readiness.reader";
 import { PgDropshipSelectionChangeRepository } from "../../infrastructure/dropship-selection-change.repository";
 import { platformDropshipLogger } from "../../infrastructure/dropship-listing-push-run.factory";
 import { PgShellzClubProductCostAdapter } from "../../infrastructure/shellz-club-product-cost.adapter";
@@ -433,6 +434,7 @@ function createDropshipSelectionAtpServiceFromEnv(): DropshipSelectionAtpService
     listingTiers: createDropshipListingTierServiceFromEnv(),
     // `selection=new` reads the new-items notice's own rule (PLAN-B v4.1 §11.4).
     newItems: createDropshipCatalogArrivalsServiceFromEnv(),
+    packageReadiness: createPgCatalogPackageReadinessReader(pool),
     pricing: {
       async loadPagePricing({ vendorId, productVariantIds }) {
         const result = new Map<number, { unitCostCents: number | null; retailPriceCents: number | null }>();
