@@ -78,6 +78,7 @@ describe("dropship self-serve store warehouse & catalog package readiness", () =
     };
 
     const ebayOAuth: DropshipMarketplaceOAuthProvider = {
+      platform: "ebay",
       createAuthorizationUrl: vi.fn(),
       exchangeCode: vi.fn(async () => ({
         accessToken: "access-token",
@@ -88,6 +89,10 @@ describe("dropship self-serve store warehouse & catalog package readiness", () =
         externalAccountIdentityScheme: "provider_user_id",
         externalDisplayName: "cardshellz_test_seller",
       })),
+    };
+    const shopifyOAuth: DropshipMarketplaceOAuthProvider = {
+      ...ebayOAuth,
+      platform: "shopify",
     };
 
     const tokenCipher: DropshipStoreTokenCipher = {
@@ -103,6 +108,7 @@ describe("dropship self-serve store warehouse & catalog package readiness", () =
     };
 
     const statePayload: DropshipOAuthStatePayload = {
+      version: 1,
       nonce: "nonce-12345678",
       vendorId: 12,
       memberId: "member-12",
@@ -146,7 +152,7 @@ describe("dropship self-serve store warehouse & catalog package readiness", () =
       dropshipOmsWarehouses: {
         listEnabledWarehouseIds: vi.fn(async () => [3, 1]),
       },
-      oauthProviders: { ebay: ebayOAuth, shopify: ebayOAuth },
+      oauthProviders: { ebay: ebayOAuth, shopify: shopifyOAuth },
       stateSigner: {
         sign: () => "signed-state",
         verify: () => statePayload,
@@ -256,8 +262,28 @@ describe("dropship self-serve store warehouse & catalog package readiness", () =
       listingTiers: {
         resolveForVendor: vi.fn(async () => ({
           eligibility: {
-            pack: { tier: "pack" as const, onSale: true, reason: "eligible" as const },
-            case: { tier: "case" as const, onSale: true, reason: "eligible" as const },
+            pack: {
+              tier: "pack" as const,
+              eligible: true,
+              reason: null,
+              policyMinimumCents: 10_000,
+              minimumCents: 10_000,
+              alreadyOn: true,
+              reserveShortfallCents: 0,
+              balanceShortfallCents: 0,
+              upcoming: null,
+            },
+            case: {
+              tier: "case" as const,
+              eligible: true,
+              reason: null,
+              policyMinimumCents: 50_000,
+              minimumCents: 50_000,
+              alreadyOn: true,
+              reserveShortfallCents: 0,
+              balanceShortfallCents: 0,
+              upcoming: null,
+            },
           },
         })),
       },
