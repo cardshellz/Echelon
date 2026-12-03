@@ -35,6 +35,7 @@ export interface DropshipCatalogPreviewCandidate extends DropshipCatalogVariantC
   variantSku: string | null;
   variantName: string;
   productLineNames: string[];
+  hasCatalogPackageData?: boolean;
 }
 
 export interface DropshipCatalogExposurePreviewRow extends DropshipCatalogPreviewCandidate {
@@ -126,6 +127,8 @@ export class DropshipCatalogExposureService {
     total: number;
     page: number;
     limit: number;
+    readyForVendorsCount: number;
+    missingPackageDataCount: number;
   }> {
     const parsed = previewDropshipCatalogExposureInputSchema.parse(input);
     const previewFilters = resolvePreviewFilters(parsed);
@@ -138,6 +141,12 @@ export class DropshipCatalogExposureService {
       ...candidate,
       decision: evaluateDropshipCatalogExposure(candidate, rules, now),
     }));
+    const readyForVendorsCount = evaluatedRows.filter(
+      (row) => row.decision.exposed && row.hasCatalogPackageData !== false,
+    ).length;
+    const missingPackageDataCount = evaluatedRows.filter(
+      (row) => row.decision.exposed && row.hasCatalogPackageData === false,
+    ).length;
     const filteredRows = filterPreviewRowsByVisibility(evaluatedRows, previewFilters.visibility);
     const start = (previewFilters.page - 1) * previewFilters.limit;
 
@@ -146,12 +155,14 @@ export class DropshipCatalogExposureService {
       total: filteredRows.length,
       page: previewFilters.page,
       limit: previewFilters.limit,
+      readyForVendorsCount,
+      missingPackageDataCount,
     };
   }
 }
 
 function resolvePreviewFilters(input: PreviewDropshipCatalogExposureInput): PreviewDropshipCatalogExposureInput & {
-  visibility: "all" | "visible" | "hidden";
+  visibility: "all" | "visible" | "hidden" | "missing_package_data";
   catalogStatus: "active" | "inactive" | "all";
 } {
   return {
@@ -163,9 +174,10 @@ function resolvePreviewFilters(input: PreviewDropshipCatalogExposureInput): Prev
 
 function filterPreviewRowsByVisibility(
   rows: DropshipCatalogExposurePreviewRow[],
-  visibility: "all" | "visible" | "hidden",
+  visibility: "all" | "visible" | "hidden" | "missing_package_data",
 ): DropshipCatalogExposurePreviewRow[] {
-  if (visibility === "visible") return rows.filter((row) => row.decision.exposed);
+  if (visibility === "visible") return rows.filter((row) => row.decision.exposed && row.hasCatalogPackageData !== false);
+  if (visibility === "missing_package_data") return rows.filter((row) => row.decision.exposed && row.hasCatalogPackageData === false);
   if (visibility === "hidden") return rows.filter((row) => !row.decision.exposed);
   return rows;
 }

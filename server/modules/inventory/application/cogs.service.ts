@@ -22,7 +22,7 @@ import type { CostComponent } from "@shared/procurement/cost-source-contracts";
 
 import { eq, and, sql, asc, desc, isNull, isNotNull } from "drizzle-orm";
 import type { PgTransactionConfig } from "drizzle-orm/pg-core";
-import { millsToCents, centsToMills, dollarsToMills } from "@shared/utils/money";
+import { millsToCents, centsToMills, dollarsToMills, perUnitMills } from "@shared/utils/money";
 import {
   inventoryLots,
   productVariants,
@@ -1247,6 +1247,401 @@ export class COGSService {
     }
 
     return { processed, lotsUpdated, cogsRowsUpdated, skipped };
+  }
+
+  /**
+   * When a shipment closes (`Complete Costing & Close`), clear `cost_provisional = 0`
+   * and stamp `cost_source = 'po_landed'` (preserving `'manual'`) on all root lots of
+   * that shipment and their conversion/transfer descendants whose PO lines do not
+   * use receipt-segmented AP invoice provisional tracking.
+   */
+  async markClosedShipmentLotsFinalizedInTx(
+    tx: any,
+    shipmentId: number,
+    nonReceiptCostedPoLineIds: readonly number[],
+  ): Promise<number> {
+    const cleanShipmentId = costInteger(shipmentId, "shipmentId", 1);
+    const poLineIds = [...new Set(nonReceiptCostedPoLineIds.map((id) => costInteger(id, "poLineId", 1)))];
+    if (poLineIds.length === 0) return 0;
+
+    await lockInventoryCostGraph(tx);
+    const updated = await tx.execute(sql`
+      WITH RECURSIVE root_lots AS (
+        SELECT il.id
+        FROM inventory.inventory_lots il
+        JOIN catalog.product_variants pv ON pv.id = il.product_variant_id
+        WHERE il.inbound_shipment_id = ${cleanShipmentId}
+          AND (
+            il.po_line_id = ANY(${sql.param(poLineIds)}::int[])
+            OR (
+              il.po_line_id IS NULL
+              AND EXISTS (
+                SELECT 1
+                FROM procurement.purchase_order_lines pol
+                WHERE pol.id = ANY(${sql.param(poLineIds)}::int[])
+                  AND pol.purchase_order_id = il.purchase_order_id
+                  AND pol.product_id = pv.product_id
+              )
+            )
+          )
+        UNION
+        SELECT origin.inventory_lot_id AS id
+        FROM inventory.effective_lot_cost_origins origin
+        JOIN procurement.inbound_shipment_lines isl ON isl.id = origin.inbound_shipment_line_id
+        WHERE isl.inbound_shipment_id = ${cleanShipmentId}
+          AND origin.purchase_order_line_id = ANY(${sql.param(poLineIds)}::int[])
+      ),
+      descendant_graph(id) AS (
+        SELECT id FROM root_lots
+        UNION
+        SELECT edge.output_lot_id
+        FROM inventory.lot_cost_contributions edge
+        JOIN descendant_graph g ON g.id = edge.source_lot_id
+      )
+      UPDATE inventory.inventory_lots il
+      SET cost_provisional = 0,
+          cost_source = CASE
+            WHEN il.cost_source IN ('po', 'cost_revision') THEN 'po_landed'
+            ELSE il.cost_source
+          END
+      FROM descendant_graph g
+      WHERE il.id = g.id
+        AND (
+          il.cost_provisional = 1
+          OR il.cost_source IN ('po', 'cost_revision')
+        )
+      RETURNING il.id
+    `);
+    return updated.rows?.length ?? 0;
+  }
+
+  /**
+   * Backfill finalized or provisional landed costs onto legacy pre-`lot_cost_origins`
+   * shipment lots AND any child broken-pack / transferred lots in `inventory.lot_cost_contributions`,
+   * cascading into `oms.order_item_costs`, `inventory.cost_adjustment_log`, and `catalog.product_variants`.
+   */
+  async revalueLegacyShipmentLotsFromSnapshotsInTx(
+    tx: any,
+    params: {
+      shipmentId: number;
+      lineShares: ReadonlyArray<{
+        purchaseOrderId: number;
+        purchaseOrderLineId: number;
+        netAllocatedCents: number;
+        qtyShipped: number;
+      }>;
+      actorId: string;
+      recordedAt: Date;
+      clearProvisional: boolean;
+      reason?: string;
+    },
+  ): Promise<{
+    rootLotsUpdated: number;
+    childLotsUpdated: number;
+    cogsRowsUpdated: number;
+    totalCogsDeltaCents: number;
+    lotChanges: Array<{
+      lotId: number;
+      lotNumber: string;
+      sku: string;
+      unitsPerVariant: number;
+      isChildLot: boolean;
+      oldLandedMills: number;
+      newLandedMills: number;
+      oldTotalMills: number;
+      newTotalMills: number;
+      qtyOnHand: number;
+      cogsRowsUpdated: number;
+    }>;
+  }> {
+    await lockInventoryCostGraph(tx);
+    const cleanShipmentId = costInteger(params.shipmentId, "shipmentId", 1);
+    const shareByPoLineId = new Map<number, {
+      purchaseOrderId: number;
+      purchaseOrderLineId: number;
+      netAllocatedCents: number;
+      qtyShipped: number;
+    }>();
+    for (const share of params.lineShares) {
+      const poLineId = costInteger(share.purchaseOrderLineId, "purchaseOrderLineId", 1);
+      const existing = shareByPoLineId.get(poLineId);
+      if (existing) {
+        existing.netAllocatedCents = readIntegerCents(
+          BigInt(existing.netAllocatedCents) + BigInt(readIntegerCents(share.netAllocatedCents, "netAllocatedCents", true)),
+          "combinedNetAllocatedCents",
+          true,
+        );
+        existing.qtyShipped += costInteger(share.qtyShipped, "qtyShipped", 1);
+      } else {
+        shareByPoLineId.set(poLineId, {
+          purchaseOrderId: costInteger(share.purchaseOrderId, "purchaseOrderId", 1),
+          purchaseOrderLineId: poLineId,
+          netAllocatedCents: readIntegerCents(share.netAllocatedCents, "netAllocatedCents", true),
+          qtyShipped: costInteger(share.qtyShipped, "qtyShipped", 1),
+        });
+      }
+    }
+    if (shareByPoLineId.size === 0) {
+      return { rootLotsUpdated: 0, childLotsUpdated: 0, cogsRowsUpdated: 0, totalCogsDeltaCents: 0, lotChanges: [] };
+    }
+
+    const poLineIds = [...shareByPoLineId.keys()];
+    const rootRes = await tx.execute(sql`
+      SELECT
+        il.*,
+        pv.sku,
+        GREATEST(COALESCE(pv.units_per_variant, 1), 1) AS units_per_variant,
+        COALESCE(
+          il.po_line_id,
+          (
+            SELECT CASE WHEN COUNT(*) = 1 THEN MIN(pol.id) ELSE NULL END
+            FROM procurement.purchase_order_lines pol
+            WHERE pol.id = ANY(${sql.param(poLineIds)}::int[])
+              AND (il.purchase_order_id IS NULL OR pol.purchase_order_id = il.purchase_order_id)
+              AND pol.product_id = pv.product_id
+          )
+        ) AS resolved_po_line_id
+      FROM inventory.inventory_lots il
+      JOIN catalog.product_variants pv ON pv.id = il.product_variant_id
+      WHERE il.inbound_shipment_id = ${cleanShipmentId}
+        AND NOT EXISTS (
+          SELECT 1 FROM inventory.effective_lot_cost_origins origin
+          WHERE origin.inventory_lot_id = il.id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM inventory.lot_cost_contributions edge
+          WHERE edge.output_lot_id = il.id
+        )
+      ORDER BY il.id ASC
+      FOR UPDATE OF il
+    `);
+
+    let rootLotsUpdated = 0;
+    let childLotsUpdated = 0;
+    let cogsRowsUpdated = 0;
+    let totalCogsDeltaBig = BigInt(0);
+    const lotChanges: Array<{
+      lotId: number;
+      lotNumber: string;
+      sku: string;
+      unitsPerVariant: number;
+      isChildLot: boolean;
+      oldLandedMills: number;
+      newLandedMills: number;
+      oldTotalMills: number;
+      newTotalMills: number;
+      qtyOnHand: number;
+      cogsRowsUpdated: number;
+    }> = [];
+
+    const computedLandedByLotId = new Map<number, number>();
+    const rootLotIds: number[] = [];
+    const reason = params.reason ?? `legacy_shipment_landed_backfill:${cleanShipmentId}`;
+
+    for (const root of rootRes.rows ?? []) {
+      if (root.resolved_po_line_id == null) continue;
+      const lotId = costInteger(root.id, "root.id", 1);
+      const poLineId = costInteger(root.resolved_po_line_id, "root.poLineId", 1);
+      const share = shareByPoLineId.get(poLineId);
+      if (!share || share.qtyShipped <= 0) continue;
+
+      const upv = Math.max(1, Number(root.units_per_variant ?? 1));
+      const newLandedMills = perUnitMills(
+        Math.max(0, share.netAllocatedCents) * 100 * upv,
+        share.qtyShipped,
+      );
+      const current = normalizeLotCosts(root);
+      const oldLandedMills = moneyToSafeNumber(current.landedMills, "oldLandedMills");
+      const oldTotalMills = moneyToSafeNumber(current.totalMills, "oldTotalMills");
+      computedLandedByLotId.set(lotId, newLandedMills);
+      rootLotIds.push(lotId);
+
+      const needsProvisionalClear = params.clearProvisional && Number(root.cost_provisional ?? 0) === 1;
+      if (oldLandedMills === newLandedMills && !needsProvisionalClear) continue;
+
+      const revalued = await this.revalueLotCostMills(
+        {
+          lotId,
+          landedCostMills: newLandedMills,
+          costSource: params.clearProvisional ? "po_landed" : "cost_revision",
+          reason,
+          actorId: params.actorId,
+          clearProvisional: params.clearProvisional,
+          preserveExistingCostSourceUnlessPo: true,
+          recordedAt: params.recordedAt,
+        },
+        tx,
+      );
+      if (!revalued) continue;
+
+      const newTotalMills = costInteger(
+        (current.poMills + current.packagingMills + BigInt(newLandedMills)).toString(),
+        "newTotalMills",
+      );
+      rootLotsUpdated += 1;
+      cogsRowsUpdated += revalued.cogsRowsUpdated;
+      totalCogsDeltaBig += BigInt(revalued.totalCogsDeltaCents);
+      lotChanges.push({
+        lotId,
+        lotNumber: String(root.lot_number ?? lotId),
+        sku: String(root.sku ?? ""),
+        unitsPerVariant: upv,
+        isChildLot: false,
+        oldLandedMills,
+        newLandedMills,
+        oldTotalMills,
+        newTotalMills,
+        qtyOnHand: Math.max(0, Number(root.qty_on_hand ?? 0)),
+        cogsRowsUpdated: revalued.cogsRowsUpdated,
+      });
+    }
+
+    if (rootLotIds.length > 0) {
+      const descRes = await tx.execute(sql`
+        WITH RECURSIVE descendants(id) AS (
+          SELECT unnest(${sql.param(rootLotIds)}::int[])
+          UNION
+          SELECT edge.output_lot_id
+          FROM inventory.lot_cost_contributions edge
+          JOIN descendants d ON d.id = edge.source_lot_id
+        )
+        SELECT
+          edge.id AS edge_id,
+          edge.source_lot_id,
+          edge.output_lot_id,
+          edge.source_qty,
+          edge.output_qty
+        FROM inventory.lot_cost_contributions edge
+        WHERE edge.output_lot_id IN (SELECT id FROM descendants)
+        ORDER BY edge.id ASC
+      `);
+
+      const edgesByOutput = new Map<number, Array<{ sourceLotId: number; sourceQty: number; outputQty: number }>>();
+      for (const edge of descRes.rows ?? []) {
+        const outputLotId = costInteger(edge.output_lot_id, "edge.outputLotId", 1);
+        if (computedLandedByLotId.has(outputLotId)) continue;
+        const list = edgesByOutput.get(outputLotId) ?? [];
+        list.push({
+          sourceLotId: costInteger(edge.source_lot_id, "edge.sourceLotId", 1),
+          sourceQty: costInteger(edge.source_qty, "edge.sourceQty", 1),
+          outputQty: costInteger(edge.output_qty, "edge.outputQty", 1),
+        });
+        edgesByOutput.set(outputLotId, list);
+      }
+
+      const pendingOutputs = new Set(edgesByOutput.keys());
+      while (pendingOutputs.size > 0) {
+        let advanced = false;
+        for (const outputLotId of [...pendingOutputs]) {
+          const inputs = edgesByOutput.get(outputLotId) ?? [];
+          if (inputs.length === 0) {
+            pendingOutputs.delete(outputLotId);
+            continue;
+          }
+          let allParentsKnown = true;
+          for (const inp of inputs) {
+            if (!computedLandedByLotId.has(inp.sourceLotId)) {
+              if (pendingOutputs.has(inp.sourceLotId)) {
+                allParentsKnown = false;
+                break;
+              }
+              const extParent = await tx.execute(sql`
+                SELECT * FROM inventory.inventory_lots WHERE id = ${inp.sourceLotId}
+              `);
+              const extRow = extParent.rows?.[0];
+              computedLandedByLotId.set(
+                inp.sourceLotId,
+                extRow ? moneyToSafeNumber(normalizeLotCosts(extRow).landedMills, "extParentLandedMills") : 0,
+              );
+            }
+          }
+          if (!allParentsKnown) continue;
+
+          const outputQty = Math.max(1, inputs[0].outputQty);
+          let numeratorBig = BigInt(0);
+          for (const inp of inputs) {
+            const parentLanded = BigInt(computedLandedByLotId.get(inp.sourceLotId) ?? 0);
+            numeratorBig += parentLanded * BigInt(inp.sourceQty);
+          }
+          const denomBig = BigInt(outputQty);
+          const childLandedMills = costInteger(
+            ((numeratorBig * BigInt(2) + denomBig) / (denomBig * BigInt(2))).toString(),
+            "childLandedMills",
+          );
+          computedLandedByLotId.set(outputLotId, childLandedMills);
+          pendingOutputs.delete(outputLotId);
+          advanced = true;
+
+          const childRes = await tx.execute(sql`
+            SELECT
+              il.*,
+              pv.sku,
+              GREATEST(COALESCE(pv.units_per_variant, 1), 1) AS units_per_variant
+            FROM inventory.inventory_lots il
+            JOIN catalog.product_variants pv ON pv.id = il.product_variant_id
+            WHERE il.id = ${outputLotId}
+            FOR UPDATE OF il
+          `);
+          const childRow = childRes.rows?.[0];
+          if (!childRow) continue;
+
+          const current = normalizeLotCosts(childRow);
+          const oldLandedMills = moneyToSafeNumber(current.landedMills, "childOldLandedMills");
+          const oldTotalMills = moneyToSafeNumber(current.totalMills, "childOldTotalMills");
+          const needsProvisionalClear = params.clearProvisional && Number(childRow.cost_provisional ?? 0) === 1;
+          if (oldLandedMills === childLandedMills && !needsProvisionalClear) continue;
+
+          const revalued = await this.revalueLotCostMills(
+            {
+              lotId: outputLotId,
+              landedCostMills: childLandedMills,
+              costSource: params.clearProvisional ? "po_landed" : "cost_revision",
+              reason,
+              actorId: params.actorId,
+              clearProvisional: params.clearProvisional,
+              preserveExistingCostSourceUnlessPo: true,
+              recordedAt: params.recordedAt,
+            },
+            tx,
+          );
+          if (!revalued) continue;
+
+          const newTotalMills = costInteger(
+            (current.poMills + current.packagingMills + BigInt(childLandedMills)).toString(),
+            "childNewTotalMills",
+          );
+          childLotsUpdated += 1;
+          cogsRowsUpdated += revalued.cogsRowsUpdated;
+          totalCogsDeltaBig += BigInt(revalued.totalCogsDeltaCents);
+          lotChanges.push({
+            lotId: outputLotId,
+            lotNumber: String(childRow.lot_number ?? outputLotId),
+            sku: String(childRow.sku ?? ""),
+            unitsPerVariant: Math.max(1, Number(childRow.units_per_variant ?? 1)),
+            isChildLot: true,
+            oldLandedMills,
+            newLandedMills: childLandedMills,
+            oldTotalMills,
+            newTotalMills,
+            qtyOnHand: Math.max(0, Number(childRow.qty_on_hand ?? 0)),
+            cogsRowsUpdated: revalued.cogsRowsUpdated,
+          });
+        }
+        if (!advanced) break;
+      }
+    }
+
+    return {
+      rootLotsUpdated,
+      childLotsUpdated,
+      cogsRowsUpdated,
+      totalCogsDeltaCents: costInteger(
+        totalCogsDeltaBig.toString(),
+        "legacyTotalCogsDeltaCents",
+        -Number.MAX_SAFE_INTEGER,
+      ),
+      lotChanges,
+    };
   }
 
   withTx(tx: any): COGSService {

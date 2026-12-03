@@ -95,7 +95,7 @@ export const listDropshipCatalogExposureRulesInputSchema = z.object({
   includeInactive: z.boolean().default(false),
 }).strict();
 
-export const dropshipCatalogPreviewVisibilitySchema = z.enum(["all", "visible", "hidden"]);
+export const dropshipCatalogPreviewVisibilitySchema = z.enum(["all", "visible", "hidden", "missing_package_data"]);
 export const dropshipCatalogPreviewCatalogStatusSchema = z.enum(["active", "inactive", "all"]);
 
 export const previewDropshipCatalogExposureInputSchema = z.object({

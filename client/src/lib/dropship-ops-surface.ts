@@ -1080,6 +1080,7 @@ export interface DropshipAdminCatalogExposurePreviewRow {
   variantSku: string | null;
   variantName: string;
   productLineNames: string[];
+  hasCatalogPackageData?: boolean;
   decision: DropshipCatalogExposureDecision;
 }
 
@@ -1088,6 +1089,8 @@ export interface DropshipAdminCatalogExposurePreviewResponse {
   total: number;
   page: number;
   limit: number;
+  readyForVendorsCount?: number;
+  missingPackageDataCount?: number;
 }
 
 export interface DropshipAdminOrderOpsVendorSummary {
@@ -2891,7 +2894,7 @@ export function optionalQueryErrorMessage(
 
 export function buildAdminCatalogExposurePreviewUrl(input: {
   search: string;
-  visibility?: "all" | "visible" | "hidden";
+  visibility?: "all" | "visible" | "hidden" | "missing_package_data";
   catalogStatus?: "active" | "inactive" | "all";
   exposedOnly?: boolean;
   includeInactiveCatalog?: boolean;

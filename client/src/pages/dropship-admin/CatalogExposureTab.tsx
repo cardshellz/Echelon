@@ -85,7 +85,7 @@ type CatalogExposureScopeFilter =
 type CatalogExposureActionFilter =
   DropshipAdminCatalogExposureRuleInput["action"];
 
-type CatalogPreviewVisibilityFilter = "all" | "visible" | "hidden";
+type CatalogPreviewVisibilityFilter = "all" | "visible" | "hidden" | "missing_package_data";
 
 type CatalogPreviewStatusFilter = "active" | "inactive" | "all";
 
@@ -551,11 +551,21 @@ function CatalogExposureTab() {
         </Alert>
       )}
 
-      <div className="grid gap-3 md:grid-cols-2">
+      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
         <CatalogMetric
           icon={<Boxes className="h-4 w-4" />}
           label="Published rules"
           value={String(activeRuleInputs.length)}
+        />
+        <CatalogMetric
+          icon={<CheckCircle2 className="h-4 w-4" />}
+          label="Ready for sellers"
+          value={String(previewQuery.data?.readyForVendorsCount ?? 0)}
+        />
+        <CatalogMetric
+          icon={<AlertCircle className="h-4 w-4" />}
+          label="Missing weight / dims"
+          value={String(previewQuery.data?.missingPackageDataCount ?? 0)}
         />
         <CatalogMetric
           icon={<FileSearch className="h-4 w-4" />}
@@ -563,6 +573,26 @@ function CatalogExposureTab() {
           value={hasUnsavedExposureChanges ? "Unpublished draft" : "Published"}
         />
       </div>
+
+      {(previewQuery.data?.missingPackageDataCount ?? 0) > 0 && (
+        <Alert className="border-amber-200 bg-amber-50 text-amber-950">
+          <AlertCircle className="h-4 w-4 text-amber-700" />
+          <AlertDescription className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <span>
+              <strong>{previewQuery.data?.missingPackageDataCount}</strong> exposed SKU(s) are automatically hidden from `.ops` sellers until weight and package dimensions (`L × W × H`) are filled in on their Echelon Product records.
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="shrink-0 border-amber-300 bg-white text-amber-950 hover:bg-amber-100"
+              onClick={() => applyVisibilityFilter("missing_package_data")}
+            >
+              Show missing weight / dims ({previewQuery.data?.missingPackageDataCount})
+            </Button>
+          </AlertDescription>
+        </Alert>
+      )}
 
       <div className="grid gap-5 xl:grid-cols-[0.85fr_1.15fr]">
         <section className="rounded-md border bg-card p-4">
@@ -668,8 +698,9 @@ function CatalogExposureTab() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All visibility</SelectItem>
-                <SelectItem value="visible">Visible only</SelectItem>
-                <SelectItem value="hidden">Hidden only</SelectItem>
+                <SelectItem value="visible">Visible to sellers</SelectItem>
+                <SelectItem value="missing_package_data">Missing weight / dims</SelectItem>
+                <SelectItem value="hidden">Hidden by rule</SelectItem>
               </SelectContent>
             </Select>
             <Select
@@ -1246,15 +1277,23 @@ function CatalogPreviewTable({
                 <Badge
                   variant="outline"
                   className={
-                    row.decision.exposed
-                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                      : "border-zinc-200 bg-zinc-50 text-zinc-700"
+                    row.decision.exposed && row.hasCatalogPackageData === false
+                      ? "border-amber-200 bg-amber-50 text-amber-900"
+                      : row.decision.exposed
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                        : "border-zinc-200 bg-zinc-50 text-zinc-700"
                   }
                 >
-                  {row.decision.exposed ? "Visible" : "Hidden"}
+                  {row.decision.exposed && row.hasCatalogPackageData === false
+                    ? "Auto-hidden (no weight/dims)"
+                    : row.decision.exposed
+                      ? "Visible"
+                      : "Hidden"}
                 </Badge>
                 <div className="mt-1 text-xs text-muted-foreground">
-                  {catalogVisibilityReasonLabel(row.decision.reason)}
+                  {row.decision.exposed && row.hasCatalogPackageData === false
+                    ? "Add weight & L×W×H in Products to show to sellers"
+                    : catalogVisibilityReasonLabel(row.decision.reason)}
                 </div>
               </TableCell>
               <TableCell>

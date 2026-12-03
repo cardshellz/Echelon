@@ -458,9 +458,14 @@ export default function CostDashboard() {
                                 </div>
                                 <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                                   <span className="font-mono">{product.baseSku}</span>
-                                  {sourceKind === "po_landed" && (
+                                  {sourceKind === "po_landed" && !product.hasLandedPending && (
                                     <span className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0 text-[10px] font-medium text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
                                       PO Landed
+                                    </span>
+                                  )}
+                                  {sourceKind === "po_landed" && product.hasLandedPending && (
+                                    <span className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0 text-[10px] font-medium text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-300">
+                                      PO + Est. Freight
                                     </span>
                                   )}
                                   {sourceKind === "po_quote" && (
@@ -915,7 +920,17 @@ function InlineProductCostDetail({
                     {formatExactPieceMills(lot.quotePerPieceMills)}
                   </TableCell>
                   <TableCell className="py-2.5 text-right font-mono text-xs">
-                    {formatExactPieceMills(lot.landedAddPerPieceMills)}
+                    <div className="inline-flex items-center justify-end gap-1">
+                      <span>{formatExactPieceMills(lot.landedAddPerPieceMills)}</span>
+                      {lot.costProvisional && lot.landedAddPerPieceMills > 0 && (
+                        <span
+                          className="rounded border border-indigo-200 bg-indigo-50 px-1 py-0 font-sans text-[9px] font-medium text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-300"
+                          title="Provisional freight — shipment costing is still open"
+                        >
+                          Est.
+                        </span>
+                      )}
+                    </div>
                   </TableCell>
                   <TableCell className="py-2.5 text-right font-mono text-xs font-bold">
                     {formatExactPieceMills(lot.totalPerPieceMills)}
@@ -942,11 +957,22 @@ function InlineProductCostDetail({
                       )}
                       {lot.inboundShipmentId && (
                         <Link
-                          href={`/shipments/${lot.inboundShipmentId}`}
-                          className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50/70 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300"
+                          href={
+                            lot.costProvisional
+                              ? `/shipments/${lot.inboundShipmentId}?tab=allocation`
+                              : `/shipments/${lot.inboundShipmentId}`
+                          }
+                          className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                            lot.costProvisional
+                              ? "border-amber-300 bg-amber-50/80 text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
+                              : "border-emerald-200 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300"
+                          }`}
                         >
                           <Ship className="h-3 w-3" />
                           {lot.shipmentNumber ?? `SHP #${lot.inboundShipmentId}`}
+                          {lot.costProvisional && (
+                            <span className="font-sans text-[10px]">· Open</span>
+                          )}
                           <ExternalLink className="h-3 w-3" />
                         </Link>
                       )}

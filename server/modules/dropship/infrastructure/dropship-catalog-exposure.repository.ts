@@ -45,6 +45,7 @@ interface CatalogPreviewRow {
   variant_name: string;
   variant_is_active: boolean;
   uom_type: string;
+  has_catalog_package_data?: boolean;
   product_line_ids: number[] | null;
   product_line_names: string[] | null;
 }
@@ -216,6 +217,12 @@ export class PgDropshipCatalogExposureRepository implements DropshipCatalogExpos
            pv.name AS variant_name,
            pv.is_active AS variant_is_active,
            pv.uom_type,
+           (
+             COALESCE(pv.weight_grams, 0) > 0
+             AND COALESCE(pv.length_mm, 0) > 0
+             AND COALESCE(pv.width_mm, 0) > 0
+             AND COALESCE(pv.height_mm, 0) > 0
+           ) AS has_catalog_package_data,
            ARRAY_REMOVE(ARRAY_AGG(DISTINCT plp.product_line_id), NULL) AS product_line_ids,
            ARRAY_REMOVE(ARRAY_AGG(DISTINCT pl.name), NULL) AS product_line_names
          FROM catalog.product_variants pv
@@ -224,7 +231,8 @@ export class PgDropshipCatalogExposureRepository implements DropshipCatalogExpos
          LEFT JOIN catalog.product_lines pl ON pl.id = plp.product_line_id
          ${whereSql}
          GROUP BY p.id, p.sku, p.name, p.category, p.is_active,
-                  pv.id, pv.sku, pv.name, pv.is_active, pv.uom_type, pv.position
+                  pv.id, pv.sku, pv.name, pv.is_active, pv.uom_type, pv.position,
+                  pv.weight_grams, pv.length_mm, pv.width_mm, pv.height_mm
          ORDER BY p.name ASC, pv.position ASC, pv.name ASC`,
         params,
       );
@@ -356,6 +364,7 @@ function mapCatalogPreviewRow(row: CatalogPreviewRow): DropshipCatalogPreviewCan
     productIsActive: row.product_is_active,
     variantIsActive: row.variant_is_active,
     variantUomType: parseCatalogVariantUomType(row.uom_type, { productVariantId: row.product_variant_id }),
+    hasCatalogPackageData: row.has_catalog_package_data !== false,
   };
 }
 

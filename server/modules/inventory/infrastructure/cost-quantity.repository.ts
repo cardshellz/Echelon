@@ -64,6 +64,9 @@ export interface LotQuantityCostAllocation {
   costs: LotCosts;
 }
 
+/** Roll back the lot-only transaction before attempting historical graph work. */
+export class CostQuantityGraphLockRequired extends Error {}
+
 function auditIdentity(actor: string, now: Date): void {
   if (
     typeof actor !== "string" ||
@@ -239,7 +242,7 @@ export async function ensureLotCostQuantityBasis(
   lot: LotCostRecord & { id: unknown; qty_on_hand?: unknown; lot_number?: unknown },
   actor: string,
   now: Date,
-  options: { retainUnresolvedQuantity?: boolean; verifyOnHand?: boolean } = {},
+  options: { retainUnresolvedQuantity?: boolean; verifyOnHand?: boolean; lockedLotOnly?: boolean } = {},
 ): Promise<number> {
   const lotId = costInteger(lot.id, "lot.id", 1);
   const basis = costInteger(lot.qty_received, "lot.qtyReceived", 1);
@@ -270,6 +273,9 @@ export async function ensureLotCostQuantityBasis(
   const cogs = await tx.execute(sql`SELECT *,
     trunc(EXTRACT(EPOCH FROM created_at) * ${MICROSECONDS_PER_SECOND})::text AS created_at_micros FROM oms.order_item_costs
     WHERE inventory_lot_id=${lotId} ORDER BY created_at,id FOR UPDATE`);
+  if (options.lockedLotOnly && cogs.rows.some(row => row.cost_quantity_allocation_id == null)) {
+    throw new CostQuantityGraphLockRequired();
+  }
   const missingReversals = cogs.rows.filter(
     (row) => Number(row.qty) < 0 && row.cost_quantity_allocation_id == null,
   );
@@ -396,6 +402,7 @@ export async function ensureLotCostQuantityBasis(
     }
     throw error;
   }
+  if (options.lockedLotOnly && candidates.length > 0) throw new CostQuantityGraphLockRequired();
   // During an owning stock transaction quantity projections may be buffered.
   // Existing immutable custody remains the authority; only a newly observed
   // legacy operation requires a complete historical reconciliation.
@@ -410,7 +417,7 @@ export async function ensureLotCostQuantityBasis(
         { lotId },
       );
     }
-    await mapHistoricalReturnIntervals(tx, lotId, actor, now);
+    await mapHistoricalReturnIntervals(tx, lotId, actor, now, options.lockedLotOnly);
     return basis;
   }
   const occupied = occupiedCostQuantityIntervals(
@@ -519,7 +526,7 @@ export async function ensureLotCostQuantityBasis(
       unallocatedQuantity: onHandQuantity,
       ...(unresolved === null ? {} : { unresolvedQuantity: unresolved.unresolvedQuantity }),
     })}::jsonb,${actor},${now})`);
-  await mapHistoricalReturnIntervals(tx, lotId, actor, now);
+  await mapHistoricalReturnIntervals(tx, lotId, actor, now, options.lockedLotOnly);
   return basis;
 }
 
@@ -593,12 +600,14 @@ async function mapHistoricalReturnIntervals(
   lotId: number,
   actor: string,
   now: Date,
+  lockedLotOnly = false,
 ): Promise<void> {
   const missing =
     await tx.execute(sql`SELECT edge.id FROM inventory.lot_cost_contributions edge
     LEFT JOIN inventory.lot_cost_contribution_allocations mapping ON mapping.contribution_id=edge.id
     WHERE edge.source_lot_id=${lotId} AND edge.operation_kind='return' AND mapping.contribution_id IS NULL`);
   if (missing.rows.length === 0) return;
+  if (lockedLotOnly) throw new CostQuantityGraphLockRequired();
   const table = await tx.execute(
     sql`SELECT to_regclass('inventory.return_cost_allocations') IS NOT NULL AS present`,
   );
@@ -683,8 +692,35 @@ export async function allocateLotQuantityCost(
   evidence: Record<string, unknown> = {},
   key: string | null = null,
 ): Promise<LotQuantityCostAllocation> {
+  return allocateQuantityOnLot(tx, lotId, quantity, actor, now, evidence, key, false);
+}
+
+/** Exact pick only: same-lot cost updates serialize on the inventory lot row.
+ * If historical cross-lot evidence needs repair, this function fails closed. */
+export async function allocateClaimedLotQuantityCost(
+  tx: CostEvidenceTransaction,
+  lotId: number,
+  quantity: number,
+  actor: string,
+  now: Date,
+  evidence: Record<string, unknown>,
+  key: string,
+): Promise<LotQuantityCostAllocation> {
+  return allocateQuantityOnLot(tx, lotId, quantity, actor, now, evidence, key, true);
+}
+
+async function allocateQuantityOnLot(
+  tx: CostEvidenceTransaction,
+  lotId: number,
+  quantity: number,
+  actor: string,
+  now: Date,
+  evidence: Record<string, unknown>,
+  key: string | null,
+  lockedLotOnly: boolean,
+): Promise<LotQuantityCostAllocation> {
   costInteger(quantity, "allocatedQuantity", 1);
-  await lockInventoryCostGraph(tx);
+  if (!lockedLotOnly) await lockInventoryCostGraph(tx);
   const result = await tx.execute(
     sql`SELECT * FROM inventory.inventory_lots WHERE id=${lotId} FOR UPDATE`,
   );
@@ -711,7 +747,7 @@ export async function allocateLotQuantityCost(
       },
     };
   }
-  const basis = await ensureLotCostQuantityBasis(tx, lot, actor, now);
+  const basis = await ensureLotCostQuantityBasis(tx, lot, actor, now, { lockedLotOnly });
   if (key !== null) {
     const replay = await tx.execute(
       sql`SELECT id,quantity,intervals,direction,inventory_lot_id FROM inventory.lot_cost_quantity_allocations WHERE allocation_key=${key}`,

@@ -114,6 +114,7 @@ interface DogfoodReadinessRow {
   selected_variant_count: string | number;
   selected_package_profile_count: string | number;
   selected_variant_missing_package_profile_count: string | number;
+  vendor_picked_missing_package_profile_count?: string | number;
   active_shipping_markup_policy_count: string | number;
   active_shipping_insurance_policy_count: string | number;
   active_return_policy_count: string | number;
@@ -566,6 +567,7 @@ function dogfoodReadinessSql(): string {
       COALESCE(package_readiness.selected_variant_count, 0) AS selected_variant_count,
       COALESCE(package_readiness.selected_package_profile_count, 0) AS selected_package_profile_count,
       COALESCE(package_readiness.selected_variant_missing_package_profile_count, 0) AS selected_variant_missing_package_profile_count,
+      COALESCE(package_readiness.vendor_picked_missing_package_profile_count, 0) AS vendor_picked_missing_package_profile_count,
       COALESCE(shipping_policies.active_markup_policy_count, 0) AS active_shipping_markup_policy_count,
       COALESCE(shipping_policies.active_insurance_policy_count, 0) AS active_shipping_insurance_policy_count,
       COALESCE(return_policies.active_return_policy_count, 0) AS active_return_policy_count,
@@ -663,14 +665,24 @@ function dogfoodReadinessSql(): string {
       SELECT
         COUNT(*) AS selected_variant_count,
         COUNT(*) FILTER (WHERE selected_variants.has_catalog_package_data) AS selected_package_profile_count,
-        COUNT(*) FILTER (WHERE NOT selected_variants.has_catalog_package_data) AS selected_variant_missing_package_profile_count
+        COUNT(*) FILTER (WHERE NOT selected_variants.has_catalog_package_data) AS selected_variant_missing_package_profile_count,
+        COUNT(*) FILTER (
+          WHERE NOT selected_variants.has_catalog_package_data
+            AND selected_variants.vendor_picked
+        ) AS vendor_picked_missing_package_profile_count
       FROM (
         SELECT
           pv.id AS product_variant_id,
           COALESCE(pv.weight_grams, 0) > 0
             AND COALESCE(pv.length_mm, 0) > 0
             AND COALESCE(pv.width_mm, 0) > 0
-            AND COALESCE(pv.height_mm, 0) > 0 AS has_catalog_package_data
+            AND COALESCE(pv.height_mm, 0) > 0 AS has_catalog_package_data,
+          EXISTS (
+            SELECT 1
+            FROM dropship.dropship_vendor_selected_variants vsv
+            WHERE vsv.vendor_id = v.id
+              AND vsv.product_variant_id = pv.id
+          ) AS vendor_picked
         FROM catalog.product_variants pv
         INNER JOIN catalog.products p ON p.id = pv.product_id
         WHERE pv.is_active = true
@@ -1089,6 +1101,9 @@ function mapDogfoodReadinessRow(row: DogfoodReadinessRow): DropshipDogfoodReadin
   const selectedVariantCount = toNumber(row.selected_variant_count);
   const selectedPackageProfileCount = toNumber(row.selected_package_profile_count);
   const selectedVariantMissingPackageProfileCount = toNumber(row.selected_variant_missing_package_profile_count);
+  const vendorPickedMissingPackageProfileCount = row.vendor_picked_missing_package_profile_count === undefined
+    ? selectedVariantMissingPackageProfileCount
+    : toNumber(row.vendor_picked_missing_package_profile_count);
   const activeShippingMarkupPolicyCount = toNumber(row.active_shipping_markup_policy_count);
   const activeShippingInsurancePolicyCount = toNumber(row.active_shipping_insurance_policy_count);
   const activeReturnPolicyCount = toNumber(row.active_return_policy_count);
@@ -1117,6 +1132,7 @@ function mapDogfoodReadinessRow(row: DogfoodReadinessRow): DropshipDogfoodReadin
     selectedVariantCount,
     selectedPackageProfileCount,
     selectedVariantMissingPackageProfileCount,
+    vendorPickedMissingPackageProfileCount,
     activeShippingMarkupPolicyCount,
     activeShippingInsurancePolicyCount,
     activeReturnPolicyCount,
@@ -1539,6 +1555,7 @@ function buildDogfoodChecks(input: {
   selectedVariantCount: number;
   selectedPackageProfileCount: number;
   selectedVariantMissingPackageProfileCount: number;
+  vendorPickedMissingPackageProfileCount: number;
   activeShippingMarkupPolicyCount: number;
   activeShippingInsurancePolicyCount: number;
   activeReturnPolicyCount: number;
@@ -1628,12 +1645,18 @@ function buildDogfoodChecks(input: {
     {
       key: "catalog_package_data",
       label: "Catalog package data",
-      status: input.selectedVariantCount > 0 && input.selectedVariantMissingPackageProfileCount === 0 ? "ready" : "blocked",
+      status: input.selectedPackageProfileCount > 0 && input.vendorPickedMissingPackageProfileCount === 0
+        ? "ready"
+        : "blocked",
       message: input.selectedVariantCount === 0
         ? "No active selected variants are exposed for package-data evaluation."
-        : input.selectedVariantMissingPackageProfileCount === 0
-          ? `${input.selectedPackageProfileCount} selected variant(s) have complete catalog package data.`
-          : `${input.selectedVariantMissingPackageProfileCount} of ${input.selectedVariantCount} selected variant(s) are missing catalog weight or dimensions.`,
+        : input.selectedPackageProfileCount === 0
+          ? `${input.selectedVariantMissingPackageProfileCount} of ${input.selectedVariantCount} selected variant(s) are missing catalog weight or dimensions.`
+          : input.vendorPickedMissingPackageProfileCount > 0
+            ? `${input.selectedVariantMissingPackageProfileCount} of ${input.selectedVariantCount} selected variant(s) are missing catalog weight or dimensions.`
+            : input.selectedVariantMissingPackageProfileCount === 0
+              ? `${input.selectedPackageProfileCount} selected variant(s) have complete catalog package data.`
+              : `${input.selectedPackageProfileCount} exposed variant(s) ready for sellers (${input.selectedVariantMissingPackageProfileCount} auto-hidden until catalog weight & dimensions are added).`,
     },
     {
       key: "shipping_markup_policy",
