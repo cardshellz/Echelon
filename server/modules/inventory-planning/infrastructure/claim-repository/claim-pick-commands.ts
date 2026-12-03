@@ -13,7 +13,7 @@ import {
 import { recordAssemblyOutputPickLocation } from "../../../wms/assembly-and-packing.api";
 import { persistCanonicalWmsPickProgress } from "../../../wms/order-intake-and-items.api";
 import { lockClaimPickCorrection } from "../../../wms/pick-corrections-and-holds.api";
-import type { CanonicalClaimInventoryUnpickResource } from "../../application/canonical-claim-inventory.port";
+import { CLAIM_PICK_REQUIRES_COST_GRAPH, type CanonicalClaimInventoryUnpickResource } from "../../application/canonical-claim-inventory.port";
 import {
   executeLockedPackageOperation,
   materializePickPackageConversions,
@@ -74,13 +74,15 @@ export async function executePickClaimLine(
     : "pick" as const;
 
   let lastRetryableError: unknown;
+  let useLotLocks = command.locationStrategy === "strict" && !command.assemblyWork
+    && !command.wmsProgress?.pickCorrectionId;
   for (let attempt = 1; attempt <= MAX_SERIALIZATION_ATTEMPTS; attempt += 1) {
     const client = await deps.connectionPool.connect();
     try {
       await client.query("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE");
-      // Price binding and any case break share the cost graph lock. Always
-      // acquire it before product/order/level rows, including ordinary picks.
-      await deps.lockCostGraph(client);
+      // Graph-changing work acquires the global lock before any product/order/lot
+      // locks. An already reserved exact-bin pick can use the locked lot rows.
+      if (!useLotLocks) await deps.lockCostGraph(client);
       const replay = await loadPickReplay(client, command.idempotencyKey, requestHash, commandType);
       if (replay) {
         await client.query("COMMIT");
@@ -191,7 +193,20 @@ export async function executePickClaimLine(
           { claimLineId: line.id.toString(), requestedQty: quantity.toString(), openQty: openTarget.toString() },
         );
       }
-      if (command.wmsProgress && !command.assemblyWork && command.skipPackageConversions !== true) {
+      if (useLotLocks && line.resources
+        .filter(resource => resource.warehouseLocationId === command.warehouseLocationId)
+        .reduce((total, resource) => total + openResourceQty(resource), BigInt(0)) < quantity
+        && command.wmsProgress && command.skipPackageConversions !== true) {
+        // Re-enter in lock order if materialization could be needed. Never
+        // upgrade to the graph lock while holding order/claim/inventory rows.
+        const lineKey = `order-item:${line.orderItemId}`;
+        if (claim.plan.operations.some(operation => operation.lineKey === lineKey)
+          || claim.plan.pooledOperations?.some(operation => operation.lineKey === lineKey)) {
+          throw new InventoryAvailabilityClaimRepositoryError(CLAIM_PICK_REQUIRES_COST_GRAPH,
+            "Pick may need to materialize a package conversion.");
+        }
+      }
+      if (!useLotLocks && command.wmsProgress && !command.assemblyWork && command.skipPackageConversions !== true) {
         const pooledResolved = await materializePooledFollowerPick(deps, client, {
           claim,
           order,
@@ -304,6 +319,7 @@ export async function executePickClaimLine(
         claimId: claim.id,
         claimLineId: line.id,
         resources: pickResources,
+        ...(useLotLocks ? { costLockScope: "claimed-lots" as const } : {}),
         orderId: claim.orderId,
         orderItemId: line.orderItemId,
         actor: command.actor,
@@ -437,6 +453,13 @@ export async function executePickClaimLine(
       try {
         await rollback(client, error);
       } catch (rolledBackError) {
+        if (useLotLocks && (rolledBackError as { code?: string })?.code === CLAIM_PICK_REQUIRES_COST_GRAPH) {
+          useLotLocks = false;
+          // Switching lock protocols is not a serialization failure. The
+          // claim and exact lot evidence will be read again in a new transaction.
+          attempt -= 1;
+          continue;
+        }
         if (isRetryableTransactionError(rolledBackError) && attempt < MAX_SERIALIZATION_ATTEMPTS) {
           lastRetryableError = rolledBackError;
           continue;
