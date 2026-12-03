@@ -209,7 +209,69 @@ export async function readUnitEconomicsSnapshot(dbClient: any): Promise<UnitEcon
       ORDER BY il.received_at ASC, il.id ASC
     `);
 
+    const derivedLotIds = (lotRes.rows ?? [])
+      .filter((r: any) => r.purchase_order_id == null || r.inbound_shipment_id == null)
+      .map((r: any) => Number(r.lot_id))
+      .filter((id: number) => Number.isInteger(id) && id > 0);
+
+    const inheritedSourceByLotId = new Map<
+      number,
+      {
+        purchaseOrderId: number | null;
+        poNumber: string | null;
+        inboundShipmentId: number | null;
+        shipmentNumber: string | null;
+      }
+    >();
+
+    if (derivedLotIds.length > 0) {
+      const lineageRows = await safeOptionalQuery<{
+        target_lot_id: number;
+        purchase_order_id: number | null;
+        po_number: string | null;
+        inbound_shipment_id: number | null;
+        shipment_number: string | null;
+      }>(
+        tx,
+        "ue_lot_lineage_sources",
+        sql`
+          WITH RECURSIVE ancestors(target_lot_id, current_lot_id, depth) AS (
+            SELECT edge.output_lot_id, edge.source_lot_id, 1
+            FROM inventory.lot_cost_contributions edge
+            WHERE edge.output_lot_id = ANY(${sql.param(derivedLotIds)}::int[])
+            UNION
+            SELECT a.target_lot_id, edge.source_lot_id, a.depth + 1
+            FROM ancestors a
+            JOIN inventory.lot_cost_contributions edge ON edge.output_lot_id = a.current_lot_id
+            WHERE a.depth < 12
+          )
+          SELECT DISTINCT ON (a.target_lot_id)
+            a.target_lot_id,
+            src.purchase_order_id,
+            po.po_number,
+            src.inbound_shipment_id,
+            ish.shipment_number
+          FROM ancestors a
+          JOIN inventory.inventory_lots src ON src.id = a.current_lot_id
+          LEFT JOIN procurement.purchase_orders po ON po.id = src.purchase_order_id
+          LEFT JOIN procurement.inbound_shipments ish ON ish.id = src.inbound_shipment_id
+          WHERE src.purchase_order_id IS NOT NULL OR src.inbound_shipment_id IS NOT NULL
+          ORDER BY a.target_lot_id, a.depth ASC, src.id ASC
+        `,
+      );
+      for (const lr of lineageRows) {
+        inheritedSourceByLotId.set(Number(lr.target_lot_id), {
+          purchaseOrderId: lr.purchase_order_id != null ? Number(lr.purchase_order_id) : null,
+          poNumber: lr.po_number ? String(lr.po_number) : null,
+          inboundShipmentId: lr.inbound_shipment_id != null ? Number(lr.inbound_shipment_id) : null,
+          shipmentNumber: lr.shipment_number ? String(lr.shipment_number) : null,
+        });
+      }
+    }
+
     const lots: RawActiveLotSnapshot[] = (lotRes.rows ?? []).map((r: any) => {
+      const lotId = Number(r.lot_id);
+      const inherited = inheritedSourceByLotId.get(lotId);
       const poUnitCostMills =
         resolveOptionalMills(r.po_unit_cost_mills, r.po_unit_cost_cents, "lot_po_cost") ?? 0;
       const landedCostMills =
@@ -224,8 +286,23 @@ export async function readUnitEconomicsSnapshot(dbClient: any): Promise<UnitEcon
           ? explicitTotal
           : poUnitCostMills + landedCostMills;
 
+      const resolvedPoId =
+        r.purchase_order_id != null
+          ? Number(r.purchase_order_id)
+          : (inherited?.purchaseOrderId ?? null);
+      const resolvedPoNumber = r.po_number
+        ? String(r.po_number)
+        : (inherited?.poNumber ?? null);
+      const resolvedShipmentId =
+        r.inbound_shipment_id != null
+          ? Number(r.inbound_shipment_id)
+          : (inherited?.inboundShipmentId ?? null);
+      const resolvedShipmentNumber = r.shipment_number
+        ? String(r.shipment_number)
+        : (inherited?.shipmentNumber ?? null);
+
       return {
-        lotId: Number(r.lot_id),
+        lotId,
         lotNumber: String(r.lot_number ?? ""),
         productId: Number(r.product_id),
         variantId: Number(r.variant_id),
@@ -246,10 +323,10 @@ export async function readUnitEconomicsSnapshot(dbClient: any): Promise<UnitEcon
         totalUnitCostMills,
         costProvisional: Number(r.cost_provisional ?? 0) === 1,
         costSource: r.cost_source ? String(r.cost_source) : null,
-        purchaseOrderId: r.purchase_order_id != null ? Number(r.purchase_order_id) : null,
-        poNumber: r.po_number ? String(r.po_number) : null,
-        inboundShipmentId: r.inbound_shipment_id != null ? Number(r.inbound_shipment_id) : null,
-        shipmentNumber: r.shipment_number ? String(r.shipment_number) : null,
+        purchaseOrderId: resolvedPoId,
+        poNumber: resolvedPoNumber,
+        inboundShipmentId: resolvedShipmentId,
+        shipmentNumber: resolvedShipmentNumber,
       };
     });
 

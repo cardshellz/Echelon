@@ -629,6 +629,19 @@ DEF-456,25,,,5.00,,Location TBD`;
     option: any;
     returnHref: string;
   } | null>(null);
+  const [shipmentCostingPrompt, setShipmentCostingPrompt] = useState<{
+    shipmentId: number;
+    shipmentNumber: string | null;
+    shipmentStatus: string | null;
+    returnHref: string;
+    costSync?: {
+      synced: boolean;
+      status: string;
+      effectiveCostCents: number;
+      blockerCount: number;
+      lotsUpdated: number;
+    };
+  } | null>(null);
 
   const closeReceiptMutation = useMutation({
     onMutate: captureReceiptNavigation,
@@ -687,6 +700,8 @@ DEF-456,25,,,5.00,,Location TBD`;
       // still has unreceived PO lines, offer the next PO instead of bouncing
       // back to the PO page and orphaning the rest of the truck.
       if (chainShipmentId) {
+        queryClient.invalidateQueries({ queryKey: ["/api/inbound-shipments"] });
+        queryClient.invalidateQueries({ queryKey: [`/api/inbound-shipments/${chainShipmentId}`] });
         void (async () => {
           try {
             const res = await fetch(`/api/inbound-shipments/${chainShipmentId}/po-receive-options`);
@@ -697,6 +712,17 @@ DEF-456,25,,,5.00,,Location TBD`;
             );
             if (next) {
               setNextPoPrompt({ shipmentId: chainShipmentId, shipmentNumber: summary?.shipmentNumber ?? null, option: next, returnHref });
+              return;
+            }
+            const effectiveStatus = result.shipmentCostSync?.status ?? summary?.status ?? null;
+            if (effectiveStatus !== "closed") {
+              setShipmentCostingPrompt({
+                shipmentId: chainShipmentId,
+                shipmentNumber: summary?.shipmentNumber ?? null,
+                shipmentStatus: effectiveStatus,
+                returnHref,
+                costSync: result.shipmentCostSync,
+              });
               return;
             }
           } catch {
@@ -3513,6 +3539,82 @@ DEF-456,25,,,5.00,,Location TBD`;
               }}
             >
               {receiveNextPoMutation.isPending ? "Creating…" : "Receive next PO"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Post-receive Shipment Costing Close-Out Handoff: prevents received shipments from getting orphaned */}
+      <AlertDialog
+        open={!!shipmentCostingPrompt}
+        onOpenChange={(open) => {
+          if (!open && shipmentCostingPrompt) {
+            const href = shipmentCostingPrompt.returnHref;
+            setShipmentCostingPrompt(null);
+            navigate(href);
+          }
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Shipment Received — Review &amp; Close Landed Costing
+            </AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-2.5 text-sm">
+                <p>
+                  All items on{" "}
+                  <strong className="font-mono text-foreground">
+                    {shipmentCostingPrompt?.shipmentNumber ?? `Shipment #${shipmentCostingPrompt?.shipmentId}`}
+                  </strong>{" "}
+                  are received at the dock and the shipment is now in{" "}
+                  <strong className="text-foreground">Costing</strong>.
+                </p>
+                {shipmentCostingPrompt?.costSync?.synced ? (
+                  <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">
+                    <strong>Provisional Landed Cost Applied:</strong>{" "}
+                    ${((shipmentCostingPrompt.costSync.effectiveCostCents || 0) / 100).toLocaleString("en-US", {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}{" "}
+                    in freight &amp; duty has been automatically allocated across{" "}
+                    {shipmentCostingPrompt.costSync.lotsUpdated} FIFO lot
+                    {shipmentCostingPrompt.costSync.lotsUpdated === 1 ? "" : "s"}. Complete costing when final carrier/customs bills are confirmed to close out this shipment.
+                  </div>
+                ) : (shipmentCostingPrompt?.costSync?.blockerCount ?? 0) > 0 ? (
+                  <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                    <strong>Freight Split Needs Attention:</strong>{" "}
+                    ${((shipmentCostingPrompt?.costSync?.effectiveCostCents || 0) / 100).toLocaleString("en-US", {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}{" "}
+                    in freight is entered, but needs an allocation basis choice (for example, Split by Product Value) before it can land on inventory COGS.
+                  </div>
+                ) : (
+                  <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                    <strong>No Freight or Duty Entered ($0.00):</strong>{" "}
+                    Enter estimated or actual freight &amp; customs charges on this shipment so FIFO inventory valuation and channel margins reflect true landed cost.
+                  </div>
+                )}
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Done for Now</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={(event) => {
+                event.preventDefault();
+                if (!shipmentCostingPrompt) return;
+                const targetTab =
+                  (shipmentCostingPrompt.costSync?.effectiveCostCents ?? 0) === 0
+                    ? "costs"
+                    : "allocation";
+                const targetHref = `/shipments/${shipmentCostingPrompt.shipmentId}?tab=${targetTab}`;
+                setShipmentCostingPrompt(null);
+                navigate(procurementNavigation.childHref(targetHref, { replaceCurrent: true }));
+              }}
+            >
+              Open Shipment Costing →
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
