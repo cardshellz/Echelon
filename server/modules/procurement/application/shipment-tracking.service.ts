@@ -838,7 +838,18 @@ export function createShipmentTrackingService(
   }
 
   async function startCosting(id: number, userId?: string, notes?: string) {
-    return transitionTo(id, "costing", userId, notes || "Costing started");
+    const updated = await transitionTo(id, "costing", userId, notes || "Costing started");
+    try {
+      await syncReceivedShipmentLandedCosts(id, userId);
+    } catch (syncErr) {
+      logger.warn("procurement.shipment.start_costing_auto_sync_failed", {
+        event: "procurement.shipment.start_costing_auto_sync_failed",
+        shipmentId: id,
+        actorId: userId ?? null,
+        errorType: syncErr instanceof Error ? syncErr.name : typeof syncErr,
+      });
+    }
+    return updated;
   }
 
   async function reopenCosting(id: number, userId?: string, notes?: string) {
@@ -2024,6 +2035,7 @@ export function createShipmentTrackingService(
     shipmentId: number,
     actorId?: string,
     recordedAt?: Date,
+    options: { advanceToCosting?: boolean } = {},
   ) {
     const at = recordedAt ?? finalizationTime();
     const humanActorId = userActorIdOrUndefined(actorId);
@@ -2054,7 +2066,10 @@ export function createShipmentTrackingService(
       };
     }
 
-    if (["booked", "in_transit", "at_port", "customs_clearance", "delivered"].includes(shipment.status)) {
+    if (
+      options.advanceToCosting &&
+      ["booked", "in_transit", "at_port", "customs_clearance", "delivered"].includes(shipment.status)
+    ) {
       const prevStatus = shipment.status;
       const updates: Partial<InsertInboundShipment> = {
         status: "costing",
@@ -2071,7 +2086,7 @@ export function createShipmentTrackingService(
           prevStatus,
           "costing",
           humanActorId,
-          "Automatically moved to Costing upon dock receipt",
+          "Moved to Costing for provisional landed cost application",
           tx,
           at,
         );
@@ -2115,9 +2130,13 @@ export function createShipmentTrackingService(
     };
   }
 
-  async function syncReceivedShipmentLandedCosts(shipmentId: number, actorId?: string) {
+  async function syncReceivedShipmentLandedCosts(
+    shipmentId: number,
+    actorId?: string,
+    options: { advanceToCosting?: boolean } = {},
+  ) {
     return runInTransaction((tx) =>
-      syncReceivedShipmentLandedCostsInTransaction(tx, shipmentId, actorId, finalizationTime()),
+      syncReceivedShipmentLandedCostsInTransaction(tx, shipmentId, actorId, finalizationTime(), options),
     );
   }
 
@@ -2190,7 +2209,9 @@ export function createShipmentTrackingService(
       });
 
       const allocation = await runAllocationInTransaction(tx, shipmentId, updatedShipment, now, actorId);
-      const costSync = await syncReceivedShipmentLandedCostsInTransaction(tx, shipmentId, actorId, now);
+      const costSync = await syncReceivedShipmentLandedCostsInTransaction(tx, shipmentId, actorId, now, {
+        advanceToCosting: true,
+      });
       return {
         shipment: updatedShipment,
         allocationMethod: method,
@@ -2417,6 +2438,7 @@ export function createShipmentTrackingService(
       shipmentId,
       options.actorId,
       now,
+      { advanceToCosting: true },
     );
     return {
       kind: "open_provisional_sync" as const,

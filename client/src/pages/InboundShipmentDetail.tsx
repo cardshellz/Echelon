@@ -500,7 +500,8 @@ export default function InboundShipmentDetail() {
 
   const { data: shipmentPoReceiveOptions, isLoading: loadingShipmentPoReceiveOptions } = useQuery<any>({
     queryKey: [`/api/inbound-shipments/${shipmentId}/po-receive-options`],
-    enabled: !!shipmentId && !!shipment && !["draft", "cancelled"].includes(shipment.status || ""),
+    enabled: poPickerOpen && !!shipmentId,
+    staleTime: 0,
   });
 
   const { data: allocationStatus, isError: allocationStatusError, refetch: refetchAllocationStatus } = useQuery<AllocationStatus>({
@@ -799,6 +800,7 @@ export default function InboundShipmentDetail() {
       },
       onSuccess: (result: { costApplication?: LandedCostPushResult | { status: "retry_required"; code: string } }, _body, context) => {
         queryClient.invalidateQueries({ queryKey: [`/api/inbound-shipments/${shipmentId}`] });
+        queryClient.invalidateQueries({ queryKey: [`/api/inbound-shipments/${shipmentId}/po-receive-options`] });
         queryClient.invalidateQueries({ queryKey: ["/api/inbound-shipments"] });
         invalidatePoViews();
         if (!context?.isCurrent()) return;
@@ -888,6 +890,7 @@ export default function InboundShipmentDetail() {
     },
     onSuccess: (_res, _status, context) => {
       queryClient.invalidateQueries({ queryKey: [`/api/inbound-shipments/${shipmentId}`] });
+      queryClient.invalidateQueries({ queryKey: [`/api/inbound-shipments/${shipmentId}/po-receive-options`] });
       queryClient.invalidateQueries({ queryKey: ["/api/inbound-shipments"] });
       invalidatePoViews();
       if (!context?.isCurrent()) return;
@@ -1147,6 +1150,32 @@ export default function InboundShipmentDetail() {
     },
     onError: (err: Error) => {
       toast({ title: "Could not switch allocation basis", description: err.message, variant: "destructive" });
+    },
+  });
+
+  const applyProvisionalMutation = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", `/api/inbound-shipments/${shipmentId}/apply-provisional-costs`, {});
+      return res.json();
+    },
+    onSuccess: async (data) => {
+      await refreshShipmentCostingViews();
+      void queryClient.invalidateQueries({ queryKey: [`/api/inbound-shipments/${shipmentId}/cost-review`] });
+      void queryClient.invalidateQueries({ queryKey: [`/api/inbound-shipments/${shipmentId}/po-receive-options`] });
+      void queryClient.invalidateQueries({ queryKey: ["/api/inbound-shipments"] });
+      void queryClient.invalidateQueries({ queryKey: ["/api/cogs/unit-margins"] });
+      await invalidatePoViews();
+      toast({
+        title: data?.synced ? "Provisional landed cost applied" : "Costing status updated",
+        description: data?.synced
+          ? `Allocated freight & duty applied across ${data.lotsUpdated} FIFO lot(s).`
+          : data?.hasClosedReceipts === false
+            ? "Receive items at the dock first so FIFO lots exist to carry provisional freight."
+            : "Review freight charges or split basis in Cost review.",
+      });
+    },
+    onError: (err: Error) => {
+      toast({ title: "Could not apply provisional freight", description: err.message, variant: "destructive" });
     },
   });
 
@@ -1492,8 +1521,8 @@ export default function InboundShipmentDetail() {
               </Button>
             )}
 
-          {/* Create Receipt from shipment lines — available at port, customs, delivered, costing, or closed */}
-          {["at_port", "customs_clearance", "delivered", "costing", "closed"].includes(shipment.status) && lines.length > 0 && (
+          {/* Create Receipt from shipment lines — available once delivered */}
+          {["delivered", "costing", "closed"].includes(shipment.status) && lines.length > 0 && (
             <Button
               variant="outline"
               onClick={() => void triggerShipmentReceiptCreation()}
@@ -1512,14 +1541,14 @@ export default function InboundShipmentDetail() {
             </Button>
           )}
 
-          {["delivered", "costing"].includes(shipment.status) && hasPermission("purchasing", "approve") && (
+          {shipment.status === "costing" && (
             <Button
-              onClick={() => completeCostingMutation.mutate()}
-              disabled={completeCostingMutation.isPending || closeMutation.isPending}
+              onClick={() => closeMutation.mutate({})}
+              disabled={closeMutation.isPending}
               className="flex-1 sm:flex-none min-h-[44px]"
             >
               <CheckCircle className="h-4 w-4 mr-2" />
-              {completeCostingMutation.isPending ? "Completing..." : "Complete Costing & Close"}
+              Close Shipment
             </Button>
           )}
 
@@ -1565,23 +1594,23 @@ export default function InboundShipmentDetail() {
 
       {/* ═══════ Guided 3-Step Shipment Receive & Landed Cost Close-Out Card ═══════ */}
       {!["draft", "cancelled"].includes(shipment.status) && lines.length > 0 && (() => {
-        const poOptions = Array.isArray(shipmentPoReceiveOptions?.purchaseOrders)
-          ? shipmentPoReceiveOptions.purchaseOrders
-          : [];
-        const totalExpectedUnits = poOptions.reduce((s: number, o: any) => s + Number(o.expectedBaseQty ?? 0), 0);
-        const totalReceivedUnits = poOptions.reduce((s: number, o: any) => s + Number(o.receivedBaseQty ?? 0), 0);
-        const totalRemainingUnits = poOptions.reduce((s: number, o: any) => s + Number(o.remainingBaseQty ?? 0), 0);
-        const hasAnyClosedReceipt = totalReceivedUnits > 0;
-        const fullyReceived = poOptions.length > 0 && totalRemainingUnits === 0 && totalReceivedUnits > 0;
-        const canReceiveNow = ["at_port", "customs_clearance", "delivered", "costing", "closed"].includes(shipment.status);
+        const totalShippedUnits = lines.reduce((s: number, l: any) => s + Number(l.qtyShipped || 0), 0);
+        const canReceiveNow = ["at_port", "customs_clearance", "delivered", "costing"].includes(shipment.status);
+        const isPostArrival = ["delivered", "costing", "closed"].includes(shipment.status);
         const dimBlockerCount = (allocationStatus?.issues ?? []).filter((i) => i.code === "missing_dimensions").length;
         const effectiveChargesCents =
           allocationStatus?.effectiveCostCents ??
           costs.reduce((sum: number, c: any) => sum + (effectiveShipmentCostCents(c) ?? 0), 0);
+        const canApplyProvisional =
+          hasPermission("purchasing", "edit") &&
+          shipment.status !== "closed" &&
+          effectiveChargesCents > 0 &&
+          !costsPosted &&
+          (allocationStatus?.blockerCount ?? 0) === 0;
         const canCloseOut =
           hasPermission("purchasing", "approve") &&
           shipment.status !== "closed" &&
-          (shipment.status === "delivered" || shipment.status === "costing" || hasAnyClosedReceipt) &&
+          ["at_port", "customs_clearance", "delivered", "costing"].includes(shipment.status) &&
           (allocationStatus?.blockerCount ?? 0) === 0;
 
         return (
@@ -1591,14 +1620,14 @@ export default function InboundShipmentDetail() {
                 <div>
                   <h2 className="text-sm font-semibold">Shipment Receive &amp; Landed Cost Close-Out</h2>
                   <p className="text-xs text-muted-foreground">
-                    Freight entered on open shipments applies immediately as Provisional COGS upon dock receipt, then locks as Final Landed COGS when closed.
+                    Apply freight &amp; duty as Provisional COGS while invoices are open, then Complete Costing &amp; Close to lock Final Landed COGS across all FIFO lots.
                   </p>
                 </div>
                 {shipment.status === "closed" ? (
                   <Badge className="bg-emerald-600 text-white">Closed &amp; Landed Finalized ✓</Badge>
-                ) : hasAnyClosedReceipt ? (
+                ) : isPostArrival ? (
                   <Badge variant="outline" className="border-amber-500 bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
-                    Received · Needs Cost Close-Out
+                    Needs Cost Close-Out
                   </Badge>
                 ) : null}
               </div>
@@ -1611,30 +1640,28 @@ export default function InboundShipmentDetail() {
                       <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                         1. Dock Receipt
                       </span>
-                      {fullyReceived ? (
+                      {shipment.status === "closed" ? (
                         <Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-700 text-[11px]">
-                          Received ✓
+                          Complete ✓
                         </Badge>
-                      ) : hasAnyClosedReceipt ? (
+                      ) : isPostArrival ? (
                         <Badge variant="outline" className="border-blue-300 bg-blue-50 text-blue-700 text-[11px]">
-                          Partial
+                          At Dock
                         </Badge>
                       ) : (
                         <Badge variant="outline" className="text-[11px]">
-                          Awaiting Receipt
+                          In Transit
                         </Badge>
                       )}
                     </div>
                     <p className="mt-1.5 text-sm font-mono font-medium">
-                      {poOptions.length > 0
-                        ? `${totalReceivedUnits.toLocaleString()} / ${totalExpectedUnits.toLocaleString()} units received`
-                        : `${lines.reduce((s: number, l: any) => s + Number(l.qtyShipped || 0), 0).toLocaleString()} units on shipment`}
+                      {totalShippedUnits.toLocaleString()} units across {lines.length} line{lines.length === 1 ? "" : "s"}
                     </p>
                   </div>
-                  {!fullyReceived && canReceiveNow && (
+                  {canReceiveNow && (
                     <Button
                       size="sm"
-                      variant={hasAnyClosedReceipt ? "outline" : "default"}
+                      variant={shipment.status === "costing" ? "outline" : "default"}
                       className="w-full"
                       disabled={checkingShipmentReceiptPacks || creatingShipmentReceipt}
                       onClick={() => void triggerShipmentReceiptCreation()}
@@ -1644,9 +1671,7 @@ export default function InboundShipmentDetail() {
                         ? "Checking..."
                         : creatingShipmentReceipt
                           ? "Creating..."
-                          : hasAnyClosedReceipt
-                            ? "Receive Remaining PO"
-                            : "Receive Shipment at Dock"}
+                          : "Receive Shipment at Dock"}
                     </Button>
                   )}
                 </div>
@@ -1746,24 +1771,36 @@ export default function InboundShipmentDetail() {
                         ? "All FIFO lots, child broken-pack lots, and order COGS updated."
                         : costsPosted && effectiveChargesCents > 0
                           ? "Provisional freight is live on FIFO lots. Close when final bills are confirmed."
-                          : hasAnyClosedReceipt
-                            ? "Ready to push landed costs onto received lots and close out shipment."
-                            : "Complete dock receipt first, then finalize and close shipment."}
+                          : "Apply provisional freight now or complete costing & close shipment."}
                     </p>
                   </div>
 
                   {shipment.status !== "closed" && (
-                    <Button
-                      size="sm"
-                      className="w-full"
-                      disabled={!canCloseOut || completeCostingMutation.isPending}
-                      onClick={() => completeCostingMutation.mutate()}
-                    >
-                      <CheckCircle className="h-3.5 w-3.5 mr-1.5" />
-                      {completeCostingMutation.isPending
-                        ? "Completing..."
-                        : "Complete Costing & Close"}
-                    </Button>
+                    <div className="flex flex-col gap-1.5">
+                      {canApplyProvisional && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="w-full text-xs"
+                          disabled={applyProvisionalMutation.isPending}
+                          onClick={() => applyProvisionalMutation.mutate()}
+                        >
+                          <DollarSign className="h-3.5 w-3.5 mr-1" />
+                          {applyProvisionalMutation.isPending ? "Applying..." : "Apply Provisional Freight"}
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        className="w-full"
+                        disabled={!canCloseOut || completeCostingMutation.isPending}
+                        onClick={() => completeCostingMutation.mutate()}
+                      >
+                        <CheckCircle className="h-3.5 w-3.5 mr-1.5" />
+                        {completeCostingMutation.isPending
+                          ? "Completing..."
+                          : "Complete Costing & Close"}
+                      </Button>
+                    </div>
                   )}
                 </div>
               </div>

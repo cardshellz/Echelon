@@ -2267,35 +2267,6 @@ export class ReceivingService {
     }
 
     const costReconciliation = await this.retryCosts(orderId, userId);
-    let shipmentCostSync:
-      | {
-          synced: boolean;
-          hasClosedReceipts: boolean;
-          status: string;
-          effectiveCostCents: number;
-          blockerCount: number;
-          lotsUpdated: number;
-          issues: Array<{ severity: "blocker" | "warning"; code: string; message: string }>;
-        }
-      | undefined;
-    if (
-      updated.inboundShipmentId != null &&
-      typeof this.shipmentTracking?.syncReceivedShipmentLandedCosts === "function"
-    ) {
-      try {
-        shipmentCostSync = await this.shipmentTracking.syncReceivedShipmentLandedCosts(
-          Number(updated.inboundShipmentId),
-          userId || undefined,
-        );
-      } catch (syncError) {
-        logger.warn("procurement.receiving.shipment_landed_sync_failed", {
-          event: "procurement.receiving.shipment_landed_sync_failed",
-          receivingOrderId: orderId,
-          inboundShipmentId: Number(updated.inboundShipmentId),
-          errorType: syncError instanceof Error ? syncError.name : typeof syncError,
-        });
-      }
-    }
     return {
       ...this.buildCloseResult(updated, closedLines, Array.from(putawayLocationIds), poReconciliation, {
         dockStagedCount,
@@ -2303,7 +2274,6 @@ export class ReceivingService {
         expressPutawayProductIds: Array.from(expressPutawayProductIds),
       }),
       costReconciliation,
-      ...(shipmentCostSync ? { shipmentCostSync } : {}),
     };
   }
 

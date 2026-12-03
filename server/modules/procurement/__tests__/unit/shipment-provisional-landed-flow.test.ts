@@ -207,14 +207,16 @@ describe("2-Stage Provisional -> Final Shipment Landed Cost Flow", () => {
     });
   });
 
-  it("auto-transitions a received customs_clearance shipment to costing and pushes provisional landed cost", async () => {
+  it("auto-transitions a received customs_clearance shipment to costing and pushes provisional landed cost when advanceToCosting is set", async () => {
     const h = makeHarness({
       initialStatus: "customs_clearance",
       hasClosedReceipts: true,
       allocationMethodDefault: "by_value",
     });
 
-    const res = await h.service.syncReceivedShipmentLandedCosts(98, "user-dock");
+    const res = await h.service.syncReceivedShipmentLandedCosts(98, "user-dock", {
+      advanceToCosting: true,
+    });
 
     expect(res).toMatchObject({
       synced: true,
@@ -235,6 +237,23 @@ describe("2-Stage Provisional -> Final Shipment Landed Cost Flow", () => {
     expect(applyShipmentCostRevisions).toHaveBeenCalledTimes(1);
   });
 
+  it("preserves delivered status on passive sync until startCosting or explicit provisional apply runs", async () => {
+    const h = makeHarness({
+      initialStatus: "delivered",
+      hasClosedReceipts: true,
+      allocationMethodDefault: "by_value",
+    });
+
+    const passive = await h.service.syncReceivedShipmentLandedCosts(98, "user-dock");
+    expect(passive.synced).toBe(false);
+    expect(passive.status).toBe("delivered");
+    expect(applyShipmentCostRevisions).not.toHaveBeenCalled();
+
+    await h.service.startCosting(98, "user-purchasing");
+    expect(h.getShipmentState().status).toBe("costing");
+    expect(applyShipmentCostRevisions).toHaveBeenCalledTimes(1);
+  });
+
   it("moves a received ocean shipment to costing without throwing when CBM dimensions are missing, then unblocks via 1-click switchAllocationMethod", async () => {
     const h = makeHarness({
       initialStatus: "delivered",
@@ -244,7 +263,9 @@ describe("2-Stage Provisional -> Final Shipment Landed Cost Flow", () => {
       totalVolumeCbm: "0.000000",
     });
 
-    const blocked = await h.service.syncReceivedShipmentLandedCosts(98, "user-dock");
+    const blocked = await h.service.syncReceivedShipmentLandedCosts(98, "user-dock", {
+      advanceToCosting: true,
+    });
     expect(blocked.synced).toBe(false);
     expect(blocked.status).toBe("costing");
     expect(blocked.blockerCount).toBe(1);

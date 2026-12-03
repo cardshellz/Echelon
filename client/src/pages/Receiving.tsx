@@ -3567,8 +3567,7 @@ DEF-456,25,,,5.00,,Location TBD`;
                   <strong className="font-mono text-foreground">
                     {shipmentCostingPrompt?.shipmentNumber ?? `Shipment #${shipmentCostingPrompt?.shipmentId}`}
                   </strong>{" "}
-                  are received at the dock and the shipment is now in{" "}
-                  <strong className="text-foreground">Costing</strong>.
+                  are received at the dock. Open shipment costing next to apply provisional freight &amp; duty or close out the shipment so it does not remain orphaned.
                 </p>
                 {shipmentCostingPrompt?.costSync?.synced ? (
                   <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">
@@ -3577,23 +3576,14 @@ DEF-456,25,,,5.00,,Location TBD`;
                       minimumFractionDigits: 2,
                       maximumFractionDigits: 2,
                     })}{" "}
-                    in freight &amp; duty has been automatically allocated across{" "}
+                    in freight &amp; duty has been allocated across{" "}
                     {shipmentCostingPrompt.costSync.lotsUpdated} FIFO lot
                     {shipmentCostingPrompt.costSync.lotsUpdated === 1 ? "" : "s"}. Complete costing when final carrier/customs bills are confirmed to close out this shipment.
                   </div>
-                ) : (shipmentCostingPrompt?.costSync?.blockerCount ?? 0) > 0 ? (
-                  <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-                    <strong>Freight Split Needs Attention:</strong>{" "}
-                    ${((shipmentCostingPrompt?.costSync?.effectiveCostCents || 0) / 100).toLocaleString("en-US", {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })}{" "}
-                    in freight is entered, but needs an allocation basis choice (for example, Split by Product Value) before it can land on inventory COGS.
-                  </div>
                 ) : (
                   <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-                    <strong>No Freight or Duty Entered ($0.00):</strong>{" "}
-                    Enter estimated or actual freight &amp; customs charges on this shipment so FIFO inventory valuation and channel margins reflect true landed cost.
+                    <strong>Review Freight &amp; Close Costing:</strong>{" "}
+                    Confirm freight &amp; customs charges on this shipment so FIFO inventory valuation and channel margins reflect true landed cost instead of quote-only cost.
                   </div>
                 )}
               </div>
@@ -3605,13 +3595,29 @@ DEF-456,25,,,5.00,,Location TBD`;
               onClick={(event) => {
                 event.preventDefault();
                 if (!shipmentCostingPrompt) return;
-                const targetTab =
-                  (shipmentCostingPrompt.costSync?.effectiveCostCents ?? 0) === 0
-                    ? "costs"
-                    : "allocation";
-                const targetHref = `/shipments/${shipmentCostingPrompt.shipmentId}?tab=${targetTab}`;
+                const targetShipmentId = shipmentCostingPrompt.shipmentId;
                 setShipmentCostingPrompt(null);
-                navigate(procurementNavigation.childHref(targetHref, { replaceCurrent: true }));
+                void (async () => {
+                  let targetTab = "costs";
+                  try {
+                    const syncRes = await fetch(`/api/inbound-shipments/${targetShipmentId}/apply-provisional-costs`, {
+                      method: "POST",
+                      credentials: "include",
+                      headers: { "Content-Type": "application/json" },
+                      body: "{}",
+                    });
+                    if (syncRes.ok) {
+                      const syncData = await syncRes.json().catch(() => null);
+                      if ((syncData?.effectiveCostCents ?? 0) > 0) {
+                        targetTab = "allocation";
+                      }
+                    }
+                  } catch {
+                    // Navigate to shipment detail even if provisional sync needs attention
+                  }
+                  queryClient.invalidateQueries({ queryKey: [`/api/inbound-shipments/${targetShipmentId}`] });
+                  navigate(procurementNavigation.childHref(`/shipments/${targetShipmentId}?tab=${targetTab}`, { replaceCurrent: true }));
+                })();
               }}
             >
               Open Shipment Costing →

@@ -380,6 +380,23 @@ export function registerInboundShipmentRoutes(app: Express) {
     }
   });
 
+  app.post("/api/inbound-shipments/:id/apply-provisional-costs", requireAuth, async (req, res) => {
+    try {
+      const shipmentId = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(shipmentCostWorkflowIdSchema).parse(req.params.id);
+      const actorId = getActorId(req);
+      if (!actorId) return res.status(401).json({ code: "SHIPMENT_COST_ACTOR_REQUIRED", error: "Sign in before applying provisional shipment costs." });
+      const result = await shipmentTracking.syncReceivedShipmentLandedCosts(shipmentId, actorId, {
+        advanceToCosting: true,
+      });
+      return res.json(result);
+    } catch (error: unknown) {
+      if (error instanceof z.ZodError) return res.status(400).json({ code: "SHIPMENT_COST_UPDATE_ID_INVALID", error: "Choose a valid shipment." });
+      if (error instanceof ShipmentTrackingError) return res.status(error.statusCode).json({ code: error.details?.code, error: error.message, details: error.details });
+      logger.error("procurement.shipment.apply_provisional_costs_failed", { event: "procurement.shipment.apply_provisional_costs_failed", shipmentId: req.params.id, actorId: getActorId(req) ?? null, errorType: error instanceof Error ? error.name : typeof error });
+      return res.status(503).json({ code: "SHIPMENT_PROVISIONAL_SYNC_UNAVAILABLE", error: "Could not apply provisional shipment costs. Reload the shipment before retrying." });
+    }
+  });
+
   app.post("/api/inbound-shipments/:id/complete-costing", requirePermission("purchasing", "approve"), async (req, res) => {
     try {
       const shipmentId = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(shipmentCostWorkflowIdSchema).parse(req.params.id);
