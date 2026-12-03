@@ -116,6 +116,15 @@ interface Purchasing extends ReceivingOrchestrationPurchasing {}
 interface ShipmentTracking {
   getLandedCostForPoLine(purchaseOrderLineId: number): Promise<number | null>;
   getLandedCostMillsForPoLine?(purchaseOrderLineId: number): Promise<number | null>;
+  syncReceivedShipmentLandedCosts?(shipmentId: number, actorId?: string): Promise<{
+    synced: boolean;
+    hasClosedReceipts: boolean;
+    status: string;
+    effectiveCostCents: number;
+    blockerCount: number;
+    lotsUpdated: number;
+    issues: Array<{ severity: "blocker" | "warning"; code: string; message: string }>;
+  }>;
 }
 
 interface ApprovedInvoiceCostReconciler {

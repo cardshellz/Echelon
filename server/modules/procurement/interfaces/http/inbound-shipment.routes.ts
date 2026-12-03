@@ -61,7 +61,31 @@ export function registerInboundShipmentRoutes(app: Express) {
         actorType: "service", actorId: SHIPMENT_COST_COMMAND_PRINCIPAL,
         ...shipmentCostCommandScope({ operation, resourceId }),
       });
+      const preDeleteCost =
+        operation === "delete" && typeof shipmentTracking.getCost === "function"
+          ? await shipmentTracking.getCost(resourceId).catch(() => undefined)
+          : undefined;
       const result = await shipmentCostCommands.execute({ operation, resourceId, body: req.body }, actorId, descriptor);
+      if (
+        result.httpStatus < 400 &&
+        typeof shipmentTracking.syncReceivedShipmentLandedCosts === "function"
+      ) {
+        const targetShipmentId =
+          operation === "create"
+            ? resourceId
+            : Number((result.body as any)?.inboundShipmentId ?? preDeleteCost?.inboundShipmentId ?? 0);
+        if (Number.isInteger(targetShipmentId) && targetShipmentId > 0) {
+          await shipmentTracking.syncReceivedShipmentLandedCosts(targetShipmentId, actorId).catch((syncErr: unknown) => {
+            logger.warn("procurement.shipment_cost.auto_sync_failed", {
+              event: "procurement.shipment_cost.auto_sync_failed",
+              shipmentId: targetShipmentId,
+              operation,
+              actorId,
+              errorType: syncErr instanceof Error ? syncErr.name : typeof syncErr,
+            });
+          });
+        }
+      }
       res.setHeader("Idempotency-Replayed", result.replayed ? "true" : "false");
       return res.status(result.httpStatus).json(result.body);
     } catch (error) {
@@ -324,6 +348,68 @@ export function registerInboundShipmentRoutes(app: Express) {
       if (error instanceof ShipmentTrackingError) return res.status(error.statusCode).json({ code: error.details?.code, error: error.message, details: error.details });
       logger.error("procurement.shipment.close_failed", { event: "procurement.shipment.close_failed", shipmentId: req.params.id, actorId: getActorId(req) ?? null, code: "SHIPMENT_CLOSE_UNAVAILABLE", errorType: error instanceof Error ? error.name : typeof error });
       return res.status(503).json({ code: "SHIPMENT_CLOSE_UNAVAILABLE", error: "The shipment close could not be confirmed. Reload its saved status before retrying." });
+    }
+  });
+
+  const switchAllocationMethodSchema = z
+    .object({
+      method: z.enum([
+        "by_value",
+        "by_quantity",
+        "by_line_count",
+        "by_weight",
+        "by_volume",
+        "by_chargeable_weight",
+      ]),
+    })
+    .strict();
+
+  app.post("/api/inbound-shipments/:id/switch-allocation-method", requirePermission("purchasing", "edit"), async (req, res) => {
+    try {
+      const shipmentId = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(shipmentCostWorkflowIdSchema).parse(req.params.id);
+      const actorId = getActorId(req);
+      if (!actorId) return res.status(401).json({ code: "SHIPMENT_ALLOCATION_ACTOR_REQUIRED", error: "Sign in before changing the allocation method." });
+      const { method } = switchAllocationMethodSchema.parse(req.body ?? {});
+      const result = await shipmentTracking.switchAllocationMethod(shipmentId, method, actorId);
+      return res.json(result);
+    } catch (error: unknown) {
+      if (error instanceof z.ZodError) return res.status(400).json({ code: "SHIPMENT_ALLOCATION_INPUT_INVALID", error: "Choose a valid shipment and allocation method." });
+      if (error instanceof ShipmentTrackingError) return res.status(error.statusCode).json({ code: error.details?.code, error: error.message, details: error.details });
+      logger.error("procurement.shipment.switch_allocation_method_failed", { event: "procurement.shipment.switch_allocation_method_failed", shipmentId: req.params.id, actorId: getActorId(req) ?? null, errorType: error instanceof Error ? error.name : typeof error });
+      return res.status(503).json({ code: "SHIPMENT_ALLOCATION_UNAVAILABLE", error: "Could not switch the allocation method. Reload the shipment before retrying." });
+    }
+  });
+
+  app.post("/api/inbound-shipments/:id/apply-provisional-costs", requireAuth, async (req, res) => {
+    try {
+      const shipmentId = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(shipmentCostWorkflowIdSchema).parse(req.params.id);
+      const actorId = getActorId(req);
+      if (!actorId) return res.status(401).json({ code: "SHIPMENT_COST_ACTOR_REQUIRED", error: "Sign in before applying provisional shipment costs." });
+      const result = await shipmentTracking.syncReceivedShipmentLandedCosts(shipmentId, actorId, {
+        advanceToCosting: true,
+      });
+      return res.json(result);
+    } catch (error: unknown) {
+      if (error instanceof z.ZodError) return res.status(400).json({ code: "SHIPMENT_COST_UPDATE_ID_INVALID", error: "Choose a valid shipment." });
+      if (error instanceof ShipmentTrackingError) return res.status(error.statusCode).json({ code: error.details?.code, error: error.message, details: error.details });
+      logger.error("procurement.shipment.apply_provisional_costs_failed", { event: "procurement.shipment.apply_provisional_costs_failed", shipmentId: req.params.id, actorId: getActorId(req) ?? null, errorType: error instanceof Error ? error.name : typeof error });
+      return res.status(503).json({ code: "SHIPMENT_PROVISIONAL_SYNC_UNAVAILABLE", error: "Could not apply provisional shipment costs. Reload the shipment before retrying." });
+    }
+  });
+
+  app.post("/api/inbound-shipments/:id/complete-costing", requirePermission("purchasing", "approve"), async (req, res) => {
+    try {
+      const shipmentId = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(shipmentCostWorkflowIdSchema).parse(req.params.id);
+      const actorId = getActorId(req);
+      if (!actorId) return res.status(401).json({ code: "SHIPMENT_CLOSE_ACTOR_REQUIRED", error: "Sign in before completing costing." });
+      const notes = typeof req.body?.notes === "string" ? req.body.notes : undefined;
+      const result = await shipmentTracking.completeCostingAndClose(shipmentId, actorId, notes);
+      return res.json(result);
+    } catch (error: unknown) {
+      if (error instanceof z.ZodError) return res.status(400).json({ code: "SHIPMENT_CLOSE_ID_INVALID", error: "Choose a valid shipment." });
+      if (error instanceof ShipmentTrackingError) return res.status(error.statusCode).json({ code: error.details?.code, error: error.message, details: error.details });
+      logger.error("procurement.shipment.complete_costing_failed", { event: "procurement.shipment.complete_costing_failed", shipmentId: req.params.id, actorId: getActorId(req) ?? null, code: "SHIPMENT_COMPLETE_COSTING_UNAVAILABLE", errorType: error instanceof Error ? error.name : typeof error });
+      return res.status(503).json({ code: "SHIPMENT_COMPLETE_COSTING_UNAVAILABLE", error: "Could not complete costing and close the shipment. Reload its saved status before retrying." });
     }
   });
 

@@ -7,6 +7,24 @@ const headerResultSchema = z.object({
   receivingLocationId: locationId,
 });
 
+const shipmentCostSyncSchema = z.object({
+  synced: z.boolean(),
+  hasClosedReceipts: z.boolean(),
+  status: z.string(),
+  effectiveCostCents: z.number().int().safe(),
+  blockerCount: z.number().int().nonnegative().safe(),
+  lotsUpdated: z.number().int().nonnegative().safe(),
+  issues: z
+    .array(
+      z.object({
+        severity: z.enum(["blocker", "warning"]),
+        code: z.string(),
+        message: z.string(),
+      }),
+    )
+    .optional(),
+});
+
 const closeResultSchema = z.object({
   success: z.literal(true),
   unitsReceived: z.number().int().nonnegative().safe(),
@@ -14,6 +32,7 @@ const closeResultSchema = z.object({
   dockStagedCount: z.number().int().nonnegative().safe().optional(),
   order: z.object({ id: z.number().int().positive(), status: z.literal("closed") }).optional(),
   costReconciliation: z.object({ state: z.enum(["applied", "review_required", "retry_required", "not_applicable"]) }).optional(),
+  shipmentCostSync: shipmentCostSyncSchema.optional(),
 });
 
 export function parseReceivingCloseResult(value: unknown, expectedId: number) {

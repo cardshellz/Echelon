@@ -838,7 +838,18 @@ export function createShipmentTrackingService(
   }
 
   async function startCosting(id: number, userId?: string, notes?: string) {
-    return transitionTo(id, "costing", userId, notes || "Costing started");
+    const updated = await transitionTo(id, "costing", userId, notes || "Costing started");
+    try {
+      await syncReceivedShipmentLandedCosts(id, userId);
+    } catch (syncErr) {
+      logger.warn("procurement.shipment.start_costing_auto_sync_failed", {
+        event: "procurement.shipment.start_costing_auto_sync_failed",
+        shipmentId: id,
+        actorId: userId ?? null,
+        errorType: syncErr instanceof Error ? syncErr.name : typeof syncErr,
+      });
+    }
+    return updated;
   }
 
   async function reopenCosting(id: number, userId?: string, notes?: string) {
@@ -1977,6 +1988,472 @@ export function createShipmentTrackingService(
     });
   }
 
+  async function hasClosedReceiptsInTx(tx: any, shipmentId: number): Promise<boolean> {
+    const res = await tx.execute(sqlTag`
+      SELECT EXISTS (
+        SELECT 1
+        FROM procurement.receiving_orders
+        WHERE inbound_shipment_id = ${shipmentId}
+          AND status = 'closed'
+      ) AS "hasReceipts"
+    `);
+    return res.rows?.[0]?.hasReceipts === true;
+  }
+
+  async function readNonReceiptCostedPoLineIdsInTx(tx: any, lines: readonly InboundShipmentLine[]): Promise<number[]> {
+    const poLineIds = [...new Set(
+      lines
+        .map((line) => line.purchaseOrderLineId)
+        .filter((id): id is number => typeof id === "number" && Number.isInteger(id) && id > 0),
+    )];
+    if (poLineIds.length === 0) return [];
+    const res = await tx.execute(sqlTag`
+      SELECT id
+      FROM procurement.purchase_order_lines
+      WHERE id = ANY(${sqlTag.param(poLineIds)}::int[])
+        AND COALESCE(receipt_costing_enabled, 0) = 0
+    `);
+    return (res.rows ?? []).map((row: { id: number }) => Number(row.id)).filter((id: number) => Number.isInteger(id) && id > 0);
+  }
+
+  /**
+   * Stage 1 (Provisional Landed Cost Sync):
+   * Whenever a shipment has at least one closed dock receipt:
+   *  1. Auto-transitions pre-costing shipments (`booked`, `in_transit`, `at_port`,
+   *     `customs_clearance`, `delivered`) into `costing` so they cannot remain orphaned.
+   *  2. If freight/duty charges are allocated with zero blockers (`blockerCount === 0`
+   *     and `allocatableCostCount > 0`), immediately finalizes snapshots and applies
+   *     Provisional Landed Cost onto FIFO lots, child broken-pack lots, and order COGS.
+   */
+  function userActorIdOrUndefined(actorId?: string): string | undefined {
+    if (!actorId || !actorId.trim() || actorId.startsWith("system:")) return undefined;
+    return actorId;
+  }
+
+  async function syncReceivedShipmentLandedCostsInTransaction(
+    tx: any,
+    shipmentId: number,
+    actorId?: string,
+    recordedAt?: Date,
+    options: { advanceToCosting?: boolean } = {},
+  ) {
+    const at = recordedAt ?? finalizationTime();
+    const humanActorId = userActorIdOrUndefined(actorId);
+    const auditActorId = actorId?.trim() || "system:shipment-costs";
+    let shipment = await lockShipment(tx, shipmentId);
+    if (shipment.status === "cancelled" || shipment.status === "draft") {
+      return {
+        synced: false,
+        hasClosedReceipts: false,
+        status: shipment.status,
+        effectiveCostCents: 0,
+        blockerCount: 0,
+        lotsUpdated: 0,
+        issues: [] as Array<{ severity: "blocker" | "warning"; code: string; message: string }>,
+      };
+    }
+
+    const hasClosedReceipts = await hasClosedReceiptsInTx(tx, shipmentId);
+    if (!hasClosedReceipts) {
+      return {
+        synced: false,
+        hasClosedReceipts: false,
+        status: shipment.status,
+        effectiveCostCents: 0,
+        blockerCount: 0,
+        lotsUpdated: 0,
+        issues: [] as Array<{ severity: "blocker" | "warning"; code: string; message: string }>,
+      };
+    }
+
+    if (
+      options.advanceToCosting &&
+      ["booked", "in_transit", "at_port", "customs_clearance", "delivered"].includes(shipment.status)
+    ) {
+      const prevStatus = shipment.status;
+      const updates: Partial<InsertInboundShipment> = {
+        status: "costing",
+        deliveredDate: shipment.deliveredDate || at,
+      };
+      if (prevStatus === "customs_clearance") {
+        updates.customsClearedDate = shipment.customsClearedDate || at;
+      }
+      const updated = await storage.updateInboundShipment(shipmentId, updates, tx, at);
+      if (updated) {
+        shipment = updated;
+        await recordStatusChange(
+          shipmentId,
+          prevStatus,
+          "costing",
+          humanActorId,
+          "Moved to Costing for provisional landed cost application",
+          tx,
+          at,
+        );
+      }
+    }
+
+    const allocationStatus = await getAllocationStatus(shipmentId, tx);
+    if (
+      ["costing", "closed"].includes(shipment.status) &&
+      allocationStatus.blockerCount === 0 &&
+      allocationStatus.allocatableCostCount > 0
+    ) {
+      await finalizeAllocationsInTransaction(tx, shipment, auditActorId, at);
+      const application = await applyShipmentCostRevisions(
+        tx,
+        shipmentId,
+        new COGSService(tx),
+        auditActorId,
+        at,
+      );
+      return {
+        synced: true,
+        hasClosedReceipts: true,
+        status: shipment.status,
+        effectiveCostCents: allocationStatus.effectiveCostCents,
+        blockerCount: 0,
+        lotsUpdated: application.total,
+        applicationStatus: application.status,
+        issues: [] as Array<{ severity: "blocker" | "warning"; code: string; message: string }>,
+      };
+    }
+
+    return {
+      synced: false,
+      hasClosedReceipts: true,
+      status: shipment.status,
+      effectiveCostCents: allocationStatus.effectiveCostCents,
+      blockerCount: allocationStatus.blockerCount,
+      lotsUpdated: 0,
+      issues: allocationStatus.issues,
+    };
+  }
+
+  async function syncReceivedShipmentLandedCosts(
+    shipmentId: number,
+    actorId?: string,
+    options: { advanceToCosting?: boolean } = {},
+  ) {
+    return runInTransaction((tx) =>
+      syncReceivedShipmentLandedCostsInTransaction(tx, shipmentId, actorId, finalizationTime(), options),
+    );
+  }
+
+  /**
+   * 1-Click Allocation Method Switch:
+   * Updates `allocationMethodDefault` on an open shipment and clears explicit dimensional
+   * overrides on non-invoice-locked charges when switching to a non-dimensional basis
+   * (`by_value`, `by_quantity`, `by_line_count`), re-allocates immediately, and pushes
+   * Provisional Landed Costs onto received lots if the shipment has closed receipts.
+   */
+  async function switchAllocationMethod(
+    shipmentId: number,
+    method: "by_value" | "by_quantity" | "by_line_count" | "by_weight" | "by_volume" | "by_chargeable_weight",
+    actorId?: string,
+  ) {
+    const allowedMethods = new Set([
+      "by_value",
+      "by_quantity",
+      "by_line_count",
+      "by_weight",
+      "by_volume",
+      "by_chargeable_weight",
+    ]);
+    if (!allowedMethods.has(method)) {
+      throw new ShipmentTrackingError("Unsupported allocation method", 400, { code: "INVALID_ALLOCATION_METHOD" });
+    }
+
+    return runInTransaction(async (tx) => {
+      const now = finalizationTime();
+      const shipment = await lockShipment(tx, shipmentId);
+      if (shipment.status === "closed" || shipment.status === "cancelled") {
+        throw new ShipmentTrackingError(
+          "Reopen costing before changing the shipment allocation method.",
+          409,
+          { code: "SHIPMENT_COST_TERMINAL" },
+        );
+      }
+
+      const previousDefault = shipment.allocationMethodDefault ?? null;
+      const updatedShipment = await storage.updateInboundShipment(
+        shipmentId,
+        { allocationMethodDefault: method },
+        tx,
+        now,
+      );
+      if (!updatedShipment) throw new ShipmentTrackingError("Shipment not found", 404);
+
+      const clearedChargeIds: number[] = [];
+      if (!DIMENSIONAL_METHODS.has(method)) {
+        const costs = await storage.getInboundFreightCosts(shipmentId, tx);
+        for (const cost of costs) {
+          if (cost.allocationMethod && DIMENSIONAL_METHODS.has(cost.allocationMethod)) {
+            await storage.updateInboundFreightCost(cost.id, { allocationMethod: null }, tx, now);
+            clearedChargeIds.push(cost.id);
+          }
+        }
+      }
+
+      await insertAuditEventDrizzle(tx, {
+        timestamp: now,
+        level: "AUDIT",
+        actor: actorId ?? "system:shipment-allocation",
+        action: "procurement.shipment.allocation_method_switched",
+        target: `shipment:${shipmentId}`,
+        changes: {
+          before: { allocationMethodDefault: previousDefault },
+          after: { allocationMethodDefault: method, clearedDimensionalChargeIds: clearedChargeIds },
+        },
+        context: { shipmentId, method },
+      });
+
+      const allocation = await runAllocationInTransaction(tx, shipmentId, updatedShipment, now, actorId);
+      const costSync = await syncReceivedShipmentLandedCostsInTransaction(tx, shipmentId, actorId, now, {
+        advanceToCosting: true,
+      });
+      return {
+        shipment: updatedShipment,
+        allocationMethod: method,
+        clearedChargeIds,
+        allocation,
+        costSync,
+      };
+    });
+  }
+
+  /**
+   * Stage 2 (1-Click Complete Costing & Close Shipment):
+   * Advances delivered / received shipments into `costing` if needed, finalizes
+   * `landed_cost_snapshots`, pushes landed costs across all root lots, child
+   * broken-pack lots, `oms.order_item_costs`, and `catalog.product_variants`,
+   * clears `cost_provisional = 0` (`cost_source = 'po_landed'`), and closes the shipment.
+   */
+  async function completeCostingAndClose(shipmentId: number, actorId: string, notes?: string) {
+    if (!actorId || !actorId.trim()) {
+      throw new ShipmentTrackingError("Sign in before completing shipment costing.", 401, {
+        code: "SHIPMENT_CLOSE_ACTOR_REQUIRED",
+      });
+    }
+    return runInTransaction(async (tx) => {
+      const closedAt = finalizationTime();
+      const humanActorId = userActorIdOrUndefined(actorId);
+      let shipment = await lockShipment(tx, shipmentId);
+      if (shipment.status === "cancelled" || shipment.status === "draft") {
+        throw new ShipmentTrackingError(
+          `Cannot complete costing for a shipment in '${shipment.status}' status.`,
+          409,
+          { code: "SHIPMENT_CLOSE_STATUS_INVALID" },
+        );
+      }
+
+      const hasClosedReceipts = await hasClosedReceiptsInTx(tx, shipmentId);
+      if (
+        ["booked", "in_transit", "at_port", "customs_clearance"].includes(shipment.status) &&
+        !hasClosedReceipts
+      ) {
+        throw new ShipmentTrackingError(
+          "Receive the shipment at the dock or mark it Delivered before completing costing and closing.",
+          409,
+          { code: "SHIPMENT_NOT_YET_RECEIVED" },
+        );
+      }
+
+      if (["booked", "in_transit", "at_port", "customs_clearance", "delivered"].includes(shipment.status)) {
+        const prevStatus = shipment.status;
+        const stepUpdates: Partial<InsertInboundShipment> = {
+          status: "costing",
+          deliveredDate: shipment.deliveredDate || closedAt,
+        };
+        if (prevStatus === "customs_clearance") {
+          stepUpdates.customsClearedDate = shipment.customsClearedDate || closedAt;
+        }
+        const stepped = await storage.updateInboundShipment(shipmentId, stepUpdates, tx, closedAt);
+        if (!stepped) throw new ShipmentTrackingError("Shipment not found", 404);
+        await recordStatusChange(
+          shipmentId,
+          prevStatus,
+          "costing",
+          humanActorId,
+          "Entered costing during close-out",
+          tx,
+          closedAt,
+        );
+        shipment = stepped;
+      }
+
+      const finalization = await finalizeAllocationsInTransaction(tx, shipment, actorId, closedAt);
+
+      let closedShipment = shipment;
+      if (shipment.status !== "closed") {
+        const updated = await storage.updateInboundShipment(
+          shipmentId,
+          { status: "closed", closedBy: humanActorId ?? null, closedAt },
+          tx,
+          closedAt,
+        );
+        if (!updated) throw new ShipmentTrackingError("Shipment not found", 404);
+        await recordStatusChange(
+          shipmentId,
+          shipment.status,
+          "closed",
+          humanActorId,
+          notes || "Costing completed — shipment closed and landed costs finalized",
+          tx,
+          closedAt,
+        );
+        closedShipment = updated;
+      }
+
+      const cogsTx = new COGSService(tx);
+      const costApplication = await applyShipmentCostRevisions(tx, shipmentId, cogsTx, actorId, closedAt);
+      let finalizedLotFlagsCleared = 0;
+      if (costApplication.status === "applied") {
+        const lines = await storage.getInboundShipmentLines(shipmentId, tx);
+        const nonReceiptPoLineIds = await readNonReceiptCostedPoLineIdsInTx(tx, lines);
+        finalizedLotFlagsCleared = await cogsTx.markClosedShipmentLotsFinalizedInTx(
+          tx,
+          shipmentId,
+          nonReceiptPoLineIds,
+        );
+      }
+
+      return {
+        ...closedShipment,
+        costReviewIssues: finalization.costReviewIssues,
+        costApplication,
+        finalizedLotFlagsCleared,
+      };
+    });
+  }
+
+  /**
+   * Transaction-bound backfill helper for stranded shipments (open received shipments
+   * `#95`, `#96`, `#98`, `#99` as well as historical pre-`lot_cost_origins` closed
+   * shipments `#77`, `#78`, `#79`, `#90`). Keeps all procurement & inventory writes inside
+   * their canonical module owners.
+   */
+  async function backfillStrandedShipmentLandedCostsInTransaction(
+    tx: any,
+    shipmentId: number,
+    options: {
+      actorId: string;
+      switchBlockedDimensionalTo?: "by_value" | "by_quantity" | "by_line_count";
+      recordedAt?: Date;
+    },
+  ) {
+    await lockInventoryCostGraph(tx);
+    const now = options.recordedAt ?? finalizationTime();
+    let shipment = await lockShipment(tx, shipmentId);
+
+    if (shipment.status === "closed") {
+      const lines = await storage.getInboundShipmentLines(shipmentId, tx);
+      const lineShares: Array<{
+        purchaseOrderId: number;
+        purchaseOrderLineId: number;
+        netAllocatedCents: number;
+        qtyShipped: number;
+      }> = [];
+      for (const line of lines) {
+        if (!line.purchaseOrderId || !line.purchaseOrderLineId) continue;
+        const snaps = await storage.getLandedCostSnapshots(line.id, tx);
+        const snap = snaps[0];
+        if (!snap) continue;
+        const netAllocatedCents = snapshotAllocatedCostCents(snap);
+        const qtyShipped = Number(snap.qty ?? line.qtyShipped ?? 0);
+        if (netAllocatedCents === null || qtyShipped <= 0) continue;
+        lineShares.push({
+          purchaseOrderId: Number(line.purchaseOrderId),
+          purchaseOrderLineId: Number(line.purchaseOrderLineId),
+          netAllocatedCents,
+          qtyShipped,
+        });
+      }
+
+      const cogsTx = new COGSService(tx);
+      const graphApplication = await applyShipmentCostRevisions(tx, shipmentId, cogsTx, options.actorId, now);
+      const legacyResult = await cogsTx.revalueLegacyShipmentLotsFromSnapshotsInTx(tx, {
+        shipmentId,
+        lineShares,
+        actorId: options.actorId,
+        recordedAt: now,
+        clearProvisional: true,
+        reason: `closed_shipment_landed_backfill:${shipment.shipmentNumber ?? shipmentId}`,
+      });
+      const nonReceiptPoLineIds = await readNonReceiptCostedPoLineIdsInTx(tx, lines);
+      await cogsTx.markClosedShipmentLotsFinalizedInTx(tx, shipmentId, nonReceiptPoLineIds);
+
+      return {
+        kind: "closed_legacy_backfill" as const,
+        shipmentId,
+        shipmentNumber: shipment.shipmentNumber,
+        status: shipment.status,
+        graphLotsUpdated: graphApplication.total,
+        rootLotsUpdated: legacyResult.rootLotsUpdated,
+        childLotsUpdated: legacyResult.childLotsUpdated,
+        cogsRowsUpdated: legacyResult.cogsRowsUpdated,
+        totalCogsDeltaCents: legacyResult.totalCogsDeltaCents,
+        lotChanges: legacyResult.lotChanges,
+      };
+    }
+
+    let switchedAllocationMethod: string | null = null;
+    const preAlloc = await getAllocationStatus(shipmentId, tx);
+    const hasMissingDims = preAlloc.issues.some((i) => i.code === "missing_dimensions");
+    const needsAllocationRefresh = preAlloc.issues.some((i) =>
+      ["stale_allocation_basis", "cost_not_allocated", "stale_allocation_line", "allocation_total_mismatch"].includes(i.code),
+    );
+    if (hasMissingDims && options.switchBlockedDimensionalTo) {
+      const targetMethod = options.switchBlockedDimensionalTo;
+      const updated = await storage.updateInboundShipment(
+        shipmentId,
+        { allocationMethodDefault: targetMethod },
+        tx,
+        now,
+      );
+      if (updated) shipment = updated;
+      const costs = await storage.getInboundFreightCosts(shipmentId, tx);
+      for (const cost of costs) {
+        if (cost.allocationMethod && DIMENSIONAL_METHODS.has(cost.allocationMethod)) {
+          await storage.updateInboundFreightCost(cost.id, { allocationMethod: null }, tx, now);
+        }
+      }
+      await insertAuditEventDrizzle(tx, {
+        timestamp: now,
+        level: "AUDIT",
+        actor: options.actorId,
+        action: "procurement.shipment.allocation_method_switched",
+        target: `shipment:${shipmentId}`,
+        changes: { after: { allocationMethodDefault: targetMethod } },
+        context: { shipmentId, source: "stranded_shipment_backfill" },
+      });
+      await runAllocationInTransaction(tx, shipmentId, shipment, now, options.actorId);
+      switchedAllocationMethod = targetMethod;
+    } else if (needsAllocationRefresh && !hasMissingDims) {
+      await runAllocationInTransaction(tx, shipmentId, shipment, now, options.actorId);
+    }
+
+    const syncResult = await syncReceivedShipmentLandedCostsInTransaction(
+      tx,
+      shipmentId,
+      options.actorId,
+      now,
+      { advanceToCosting: true },
+    );
+    return {
+      kind: "open_provisional_sync" as const,
+      shipmentId,
+      shipmentNumber: shipment.shipmentNumber,
+      status: syncResult.status,
+      switchedAllocationMethod,
+      synced: syncResult.synced,
+      effectiveCostCents: syncResult.effectiveCostCents,
+      lotsUpdated: syncResult.lotsUpdated,
+      blockerCount: syncResult.blockerCount,
+      issues: syncResult.issues,
+    };
+  }
+
   /**
    * Get the landed unit cost for a PO line (used by receiving.close).
    * Returns null if no finalized landed cost exists.
@@ -2134,6 +2611,11 @@ export function createShipmentTrackingService(
 
     // Receiving integration
     pushLandedCostsToLots,
+    syncReceivedShipmentLandedCosts,
+    syncReceivedShipmentLandedCostsInTransaction,
+    switchAllocationMethod,
+    completeCostingAndClose,
+    backfillStrandedShipmentLandedCostsInTransaction,
     getLandedCostForPoLine,
     getLandedCostMillsForPoLine,
     getShipmentForReceiving,
