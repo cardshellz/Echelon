@@ -10,6 +10,8 @@ import type { CanonicalAvailabilityClaimPickCommand } from "@shared/types/invent
 import { createQuantityLedgerTestContext, prepareQuantityLotCreationMetadata,
   type QuantityLedgerTestContext } from "../../../inventory/__tests__/fixtures/quantity-ledger-database";
 import { PostgresCanonicalClaimInventoryRepository } from "../../../inventory/infrastructure/canonical-claim-inventory.repository";
+import { costEvidenceTransactionFromPg } from "../../../inventory/infrastructure/cost-evidence-pg";
+import { ensureLotCostQuantityBasis } from "../../../inventory/infrastructure/cost-quantity.repository";
 import { PostgresInventoryAvailabilityClaimRepository } from "../../infrastructure/inventory-availability-claim.repository";
 import { PickCorrectionService } from "../../../orders/application/pick-correction.service";
 import { observeMissingPick } from "../../../wms/infrastructure/pick-correction.repository";
@@ -399,12 +401,78 @@ suite.sequential("canonical picker case conversions with active quantity authori
     await context.pool.query("DROP TRIGGER fail_case_pick ON wms.order_items");
     await expect(owner.pickClaimLine(command())).resolves.toMatchObject({ outcome:"picked" });
   });
-  it("uses the completed conversion for later partial picks without opening another case", async () => {
+  async function pickFirstPackFromCase() {
     await owner.pickClaimLine(command({ quantity:"1", wmsProgress:{ expectedStatus:"pending",expectedPickedQuantity:0,
       targetStatus:"in_progress",targetPickedQuantity:1 } }));
-    await owner.pickClaimLine(command({ quantity:"1",idempotencyKey:"second-pack",wmsProgress:{ expectedStatus:"in_progress",expectedPickedQuantity:1,
-      targetStatus:"completed",targetPickedQuantity:2 } }));
+    return command({ quantity:"1",idempotencyKey:"second-pack",wmsProgress:{ expectedStatus:"in_progress",expectedPickedQuantity:1,
+      targetStatus:"completed",targetPickedQuantity:2 } });
+  }
+
+  async function exactCostForOwnedPack() {
+    await context.pool.query(readFileSync("migrations/0751_exact_inventory_cost_totals.sql", "utf8"));
+    const input = await pickFirstPackFromCase();
+    const sourceLotId = await context.transaction(async client => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('inventory.cost_graph'),hashtext('version_1'))");
+      const { rows: [lot] } = await client.query(`UPDATE inventory.inventory_lots lot SET cost_basis_qty=qty_received,
+        product_total_cost_mills=qty_received::bigint*po_unit_cost_mills,packaging_total_cost_mills=qty_received::bigint*packaging_cost_mills,
+        landed_total_cost_mills=qty_received::bigint*landed_cost_mills
+        FROM inventory.availability_claim_pick_movements movement WHERE movement.inventory_lot_id=lot.id RETURNING lot.*`);
+      await ensureLotCostQuantityBasis(costEvidenceTransactionFromPg(client), lot, "fixture", now);
+      return Number(lot.id);
+    });
+    return { input, sourceLotId };
+  }
+
+  it("records an exact lot cost while unrelated costing holds the graph lock", async () => {
+    const { input } = await exactCostForOwnedPack();
+    const blocker = await context.pool.connect();
+    let pick: Promise<void> | undefined;
+    let result: Awaited<ReturnType<typeof owner.pickClaimLine>> | undefined;
+    let failure: unknown;
+    try {
+      await blocker.query("BEGIN");
+      await blocker.query("SELECT pg_advisory_xact_lock(hashtext('inventory.cost_graph'),hashtext('version_1'))");
+      await blocker.query("UPDATE inventory.inventory_lots SET landed_cost_mills=1 WHERE id=6");
+      pick = owner.pickClaimLine(input).then(value => { result = value; }, error => { failure = error; });
+      await vi.waitFor(() => {
+        if (failure) throw failure;
+        expect(result?.outcome).toBe("picked");
+      }, { timeout: 3000 });
+    } finally {
+      await blocker.query("ROLLBACK");
+      blocker.release();
+      await pick;
+    }
     expect((await context.pool.query("SELECT count(*)::int AS n FROM inventory.availability_claim_commands WHERE command_type='execute'")).rows[0].n).toBe(1);
+    expect((await context.pool.query(`SELECT count(*)::int AS n FROM oms.order_item_costs WHERE order_item_id=21
+      AND cost_quantity_allocation_id IS NOT NULL`)).rows[0].n).toBe(2);
+    await expect(owner.pickClaimLine(input)).resolves.toMatchObject({ idempotentReplay: true });
+    expect((await context.pool.query("SELECT picked_quantity FROM wms.order_items WHERE id=21")).rows[0].picked_quantity).toBe(2);
+  });
+
+  it("waits for a reprice of its own lot and binds the newly committed cost", async () => {
+    const { input, sourceLotId } = await exactCostForOwnedPack();
+    const blocker = await context.pool.connect();
+    let pick: Promise<PromiseSettledResult<Awaited<ReturnType<typeof owner.pickClaimLine>>>> | undefined;
+    try {
+      await blocker.query("BEGIN");
+      await blocker.query("SELECT pg_advisory_xact_lock(hashtext('inventory.cost_graph'),hashtext('version_1'))");
+      await blocker.query(`UPDATE inventory.inventory_lots SET unit_cost_mills=175,po_unit_cost_mills=175,total_unit_cost_mills=175,
+        product_total_cost_mills=cost_basis_qty::bigint*175 WHERE id=$1`, [sourceLotId]);
+      pick = owner.pickClaimLine(input).then(value => ({ status: "fulfilled" as const, value }), reason => ({ status: "rejected" as const, reason }));
+      const pid = (await blocker.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      await vi.waitFor(async () => {
+        const { rows } = await context.pool.query<{ wait_event: string }>(
+          "SELECT wait_event FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))", [pid]);
+        expect(rows.some(row => row.wait_event === "transactionid" || row.wait_event === "tuple")).toBe(true);
+      }, { timeout: 3000 });
+      await blocker.query("COMMIT");
+    } finally {
+      await blocker.query("ROLLBACK");
+      blocker.release();
+      await pick;
+    }
+    expect(await pick).toMatchObject({ status: "fulfilled", value: { totalCostMills: "175" } });
   });
   it("rejects a competing new command after one picker consumes the claim", async () => {
     const results = await Promise.allSettled([owner.pickClaimLine(command()), owner.pickClaimLine(command({ idempotencyKey:"competing-pick" }))]);

@@ -75,6 +75,36 @@ function canonicalContext(canonical: Record<string, unknown>): InventoryAvailabi
 }
 
 describe("PickingUseCases canonical authority routing", () => {
+  it("acknowledges the saved scan without waiting for replenishment and shares delivery with the worker", async () => {
+    vi.useFakeTimers();
+    try {
+      const picked = item({ status: "completed", pickedQuantity: 1 });
+      const service = new PickingUseCases({} as any, {} as any, {} as any,
+        { getOrderItemById: async () => picked } as any);
+      let finish!: (value: { success: true; item: typeof picked; inventory: any }) => void;
+      const delivery = vi.spyOn(service as any, "deliverCommittedPickingCommand")
+        .mockReturnValue(new Promise(resolve => { finish = resolve; }));
+      const command = {
+        command_key: "wms-pick:00000000-0000-4000-8000-000000000099",
+        order_id: 900, order_item_id: 500, completed_at: null,
+        request_payload: { action: "pick", itemId: 500 },
+        physical_receipt: { canonicalRequest: {
+          claimId: "9", orderItemId: 500, warehouseLocationId: 1, quantity: "1",
+          locationStrategy: "strict", idempotencyKey: "wms-pick:00000000-0000-4000-8000-000000000099",
+          actor: "picker", reason: "Validated barcode scan",
+          wmsProgress: { expectedStatus: "pending", expectedPickedQuantity: 0, targetStatus: "completed", targetPickedQuantity: 1 },
+        } },
+      };
+      const acknowledgment = (service as any).respondToCommittedPick(command);
+      const workerDelivery = (service as any).resumePickingCommand(command);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(acknowledgment).resolves.toMatchObject({ success: true, followupPending: true,
+        item: { pickedQuantity: 1 }, inventory: { deducted: true, locationId: 1 } });
+      expect(delivery).toHaveBeenCalledOnce();
+      finish({ success: true, item: picked, inventory: {} });
+      await expect(workerDelivery).resolves.toMatchObject({ success: true });
+    } finally { vi.useRealTimers(); }
+  });
 
   it.each(["strict", "reconcile_picker_observation"] as const)("completes existing partial custody with only the remaining delta (%s)", async (strategy) => {
     const beforeItem = item({ quantity: 6, pickedQuantity: 2, fulfilledQuantity: 1, status: "in_progress", location: "UNASSIGNED" });

@@ -41,6 +41,12 @@ describe("list-view scan wiring", () => {
     expect(between(mutation, "onError:", "onSettled:")).toMatch(/pickScanQueue\.failed\(variables\.itemId\)/);
   });
 
+  it("keeps queued scans when the prior physical pick is recorded but operational work is pending", () => {
+    const onSuccess = between(PAGE_SRC, "onSuccess: (data: PickResponse) => {", "onError: (error: Error, variables) => {");
+    expect(onSuccess).toMatch(/if \(notRecorded\) pickScanQueue\.failed/);
+    expect(onSuccess).toMatch(/if \(data\.followupPending\) \{\s*if \(pickScanQueue\.hasQueued\(updatedItem\.id\)\) return;/);
+  });
+
   it("does not refetch the whole queue after an ordinary scan, only after an unclean save or a finished order", () => {
     const onSuccess = between(PAGE_SRC, "onSuccess: (data: PickResponse) => {", "onError: (error: Error, variables) => {");
     const head = onSuccess.slice(0, onSuccess.indexOf("if (data.followupPending) {"));

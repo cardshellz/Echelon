@@ -424,9 +424,9 @@ function PickingWorkspace() {
     onSuccess: (data: PickResponse) => {
       const { item: updatedItem, inventory } = data;
       const notRecorded = Boolean(inventory?.resolution?.reviewRequired && !inventory.resolution.autoResolved);
-      // When this save did not go through cleanly the server's count wins:
-      // drop any scans counted on top of it.
-      if (data.followupPending || notRecorded) pickScanQueue.failed(updatedItem.id);
+      // A committed pick may still have operational follow-up. It is safe to
+      // send later scans; only an unrecorded pick invalidates their base count.
+      if (notRecorded) pickScanQueue.failed(updatedItem.id);
       // A newer count for this line is about to be saved; don't step the
       // screen back to this response's older count.
       if (!pickScanQueue.hasQueued(updatedItem.id)) {
@@ -446,6 +446,7 @@ function PickingWorkspace() {
       // refetch re-downloads and redraws the whole queue on the gun.
 
       if (data.followupPending) {
+        if (pickScanQueue.hasQueued(updatedItem.id)) return;
         orderCompletedPendingRef.current = false;
         queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
         toast({ title: "Pick recorded; follow-up pending", description: data.message, duration: 8000 });

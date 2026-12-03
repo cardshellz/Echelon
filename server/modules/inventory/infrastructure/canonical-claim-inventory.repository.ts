@@ -1,6 +1,7 @@
 import { lockInventoryCostGraph, recordLotCostContribution } from "./cost-evidence.repository";
-import { allocateLotQuantityCost, reverseLotQuantityCost } from "./cost-quantity.repository";
+import { allocateClaimedLotQuantityCost, allocateLotQuantityCost, CostQuantityGraphLockRequired, reverseLotQuantityCost } from "./cost-quantity.repository";
 import { costEvidenceTransactionFromPg } from "./cost-evidence-pg";
+import { CLAIM_PICK_REQUIRES_COST_GRAPH } from "../../inventory-planning/canonical-claim-inventory.port.api";
 import type {
   CanonicalClaimInventoryExecutionResource,
   CanonicalClaimInventoryObservationCostLayer,
@@ -1448,9 +1449,11 @@ export class PostgresCanonicalClaimInventoryRepository implements CanonicalClaim
     });
     const physicalResources = validatePickResources(input.resources);
     const costTransaction = costEvidenceTransactionFromPg(input.client);
-    await lockInventoryCostGraph(costTransaction);
+    const lotOnly = input.costLockScope === "claimed-lots";
+    if (!lotOnly) await lockInventoryCostGraph(costTransaction);
     const { levelsById, lotsById } = await lockPickInventory(input.client, physicalResources);
     validatePickInventory(physicalResources, levelsById, lotsById);
+    const allocateCost = lotOnly ? allocateClaimedLotQuantityCost : allocateLotQuantityCost;
     const resources = physicalResources.map((resource) => ({
       ...resource,
       lotAllocations: resource.lotAllocations.map((allocation) => {
@@ -1474,9 +1477,14 @@ export class PostgresCanonicalClaimInventoryRepository implements CanonicalClaim
           warehouseLocationId: resource.warehouseLocationId, productVariantId: resource.sourceVariantId,
           delta: { onHand: -pickQty, reserved: -pickQty, picked: pickQty, packed: 0 } });
         const exactAllocation=hasExactLotCostTotals(lotsById.get(allocation.inventoryLotId)!)
-          ? await allocateLotQuantityCost(costTransaction,allocation.inventoryLotId,pickQty,input.actor,input.occurredAt,
+          ? await allocateCost(costTransaction,allocation.inventoryLotId,pickQty,input.actor,input.occurredAt,
             {commandKey:input.commandKey,orderId:input.orderId,orderItemId:input.orderItemId},
-            `claim_pick:${input.commandKey}:${allocation.claimLotAllocationId}`) : null;
+            `claim_pick:${input.commandKey}:${allocation.claimLotAllocationId}`).catch(error => {
+              if (error instanceof CostQuantityGraphLockRequired)
+                throw new CanonicalClaimInventoryMutationError(CLAIM_PICK_REQUIRES_COST_GRAPH,
+                  "The selected lot needs historical cost reconciliation before picking.", { inventoryLotId: allocation.inventoryLotId });
+              throw error;
+            }) : null;
         const totalMills = exactAllocation?.costs.totalMills ?? allocation.unitCostMills * BigInt(pickQty);
         const unitMirror = exactAllocation ? normalizeBuildLotCosts(lotsById.get(allocation.inventoryLotId)!).totalMills : allocation.unitCostMills;
         postgresBigInt(totalMills, "claimLot.totalCostMills");
@@ -2666,7 +2674,7 @@ async function lockPickInventory(
             landed_cost_mills, total_unit_cost_mills, cost_precision_version, cost_provisional, cost_source, qty_received, to_jsonb(inventory_lots)->>'cost_basis_qty' AS cost_basis_qty
      FROM inventory.inventory_lots
      WHERE id = ANY($1::integer[])
-     ORDER BY warehouse_location_id, product_variant_id, received_at, id
+     ORDER BY id
      FOR UPDATE`,
     [lotIds],
   ));
