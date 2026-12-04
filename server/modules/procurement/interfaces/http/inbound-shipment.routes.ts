@@ -182,9 +182,19 @@ export function registerInboundShipmentRoutes(app: Express) {
           throw error;
         }),
         shipmentTracking.getShipmentPurchaseOrders(shipment.id),
-        shipmentTracking.getShipmentOperationalState(shipment.id),
+        typeof shipmentTracking.getShipmentOperationalState === "function"
+          ? shipmentTracking.getShipmentOperationalState(shipment.id)
+          : Promise.resolve(undefined),
       ]);
-      res.json({ ...shipment, lines, costs, statusHistory: history, paymentStatus, purchaseOrders, operationalState });
+      res.json({
+        ...shipment,
+        lines,
+        costs,
+        statusHistory: history,
+        paymentStatus,
+        purchaseOrders,
+        ...(operationalState !== undefined ? { operationalState } : {}),
+      });
     } catch (error: any) {
       if (error instanceof ShipmentTrackingError) return res.status(error.statusCode).json({ error: error.message });
       res.status(500).json({ error: error.message });
