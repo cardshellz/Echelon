@@ -3,15 +3,9 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { pickerAdjustmentKey } from "../../application/picking.use-cases";
 
-// Regression (2026-11-30, order #66075): answering "No" to "Did you break a
-// case?" returned a 500 every time:
-//   InventoryQuantityError: This inventory operation requires a stable command
-//   key supplied by its owner
-// The quantity ledger refuses any standalone stock adjustment without a
-// command key, but `commandKey` is optional in adjustInventory's type, so six
-// picker adjustments compiled cleanly and failed at runtime: case-break "No"
-// and found-on-shelf "Yes" in both pick paths, the bin count, and the
-// short-pick phantom-stock cleanup.
+// The quantity ledger rejects unkeyed stock adjustments at runtime, even
+// though the inventory port accepts an optional command key. Keep checking
+// every call site, including the remaining paths after retiring case-break No.
 
 const PICKING_SRC = readFileSync(resolve(__dirname, "../../application/picking.use-cases.ts"), "utf8");
 
@@ -28,17 +22,22 @@ describe("picker adjustment command keys", () => {
       }
       calls.push({ line: PICKING_SRC.slice(0, match.index).split("\n").length, args: PICKING_SRC.slice(match.index, i) });
     }
-    expect(calls.length).toBeGreaterThanOrEqual(6);
+    const operations = calls.map((call) => /pickerAdjustmentKey\("([^"]+)"/.exec(call.args)?.[1]).sort();
+    expect(operations).toEqual([
+      "bin-count-adjustment",
+      "found-on-shelf-adjustment",
+      "found-on-shelf-adjustment",
+      "short-pick-phantom-adjustment",
+    ]);
     const keyless = calls.filter((call) => !/commandKey\s*:/.test(call.args)).map((call) => call.line);
     expect(keyless).toEqual([]);
   });
 
   it("uses the picker command's own key, suffixed per operation", () => {
     const commandKey = "3f1c2a9e-1b2c-4d5e-8f90-123456789abc";
-    expect(pickerAdjustmentKey("case-break-skipped-adjustment", commandKey, {})).toBe(`${commandKey}:case-break-skipped-adjustment`);
     expect(pickerAdjustmentKey("found-on-shelf-adjustment", commandKey, {})).toBe(`${commandKey}:found-on-shelf-adjustment`);
     // Never the pick's own key, so the adjustment cannot collide with the pick's receipt.
-    expect(pickerAdjustmentKey("case-break-skipped-adjustment", commandKey, {})).not.toBe(commandKey);
+    expect(pickerAdjustmentKey("found-on-shelf-adjustment", commandKey, {})).not.toBe(commandKey);
   });
 
   it("derives a stable key from the operation's evidence when the request has no command key", () => {
@@ -54,7 +53,7 @@ describe("picker adjustment command keys", () => {
 
   it("always satisfies the ledger's key rules: non-empty, trimmed, at most 200 characters", () => {
     const keys = [
-      pickerAdjustmentKey("case-break-skipped-adjustment", "  padded-key  ", {}),
+      pickerAdjustmentKey("found-on-shelf-adjustment", "  padded-key  ", {}),
       pickerAdjustmentKey("found-on-shelf-adjustment", "x".repeat(400), { orderItemId: 1 }),
       pickerAdjustmentKey("short-pick-phantom-adjustment", "   ", { orderItemId: 1 }),
       pickerAdjustmentKey("bin-count-adjustment", undefined, {}),
@@ -64,6 +63,6 @@ describe("picker adjustment command keys", () => {
       expect(key.length).toBeGreaterThan(0);
       expect(key.length).toBeLessThanOrEqual(200);
     }
-    expect(keys[0]).toBe("padded-key:case-break-skipped-adjustment");
+    expect(keys[0]).toBe("padded-key:found-on-shelf-adjustment");
   });
 });

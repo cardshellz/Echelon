@@ -593,6 +593,8 @@ describe.skipIf(!enabled).sequential(
         limit: 20,
       });
       expect(searchAfterBoth.orders).toHaveLength(0);
+      await expect(openService.open(buildOpenCanonicalInput(1, "canon-after-all-claimed")))
+        .rejects.toMatchObject({ code: "RETURN_CASE_ITEM_NOT_FOUND", status: 409 });
     });
 
     it("deducts active or credited legacy dropship RMAs from canonical ReturnCase eligibility and restores rejected uncredited RMAs", async () => {
@@ -652,15 +654,14 @@ describe.skipIf(!enabled).sequential(
       const fulfilledCount = [canonicalOutcome, legacyOutcome].filter(
         (outcome) => outcome.status === "fulfilled",
       ).length;
-      const rejectedOutcomes = [canonicalOutcome, legacyOutcome].filter(
-        (outcome): outcome is PromiseRejectedResult => outcome.status === "rejected",
-      );
-
       expect(fulfilledCount).toBe(1);
-      expect(rejectedOutcomes).toHaveLength(1);
-      expect(["DROPSHIP_RETURN_QUANTITY_EXCEEDED", "RETURN_SOURCE_PARTITION_NOT_FOUND"]).toContain(
-        (rejectedOutcomes[0].reason as { code?: string })?.code,
-      );
+      if (canonicalOutcome.status === "rejected") {
+        // The legacy claim exhausts the item, not the fulfillment partition.
+        // Canonical eligibility omits items with no remaining quantity.
+        expect(canonicalOutcome.reason).toMatchObject({ code: "RETURN_CASE_ITEM_NOT_FOUND", status: 409 });
+      } else {
+        expect(legacyOutcome).toMatchObject({ status: "rejected", reason: { code: "DROPSHIP_RETURN_QUANTITY_EXCEEDED" } });
+      }
 
       const totalClaimedCheck = await testPool.query<{
         canonical_units: number;
