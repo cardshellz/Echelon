@@ -1971,6 +1971,9 @@ export class PickingUseCases {
     let prePickReplen: PrePickReplenResult | undefined;
     let foundOnShelfResolved: InventoryAutoResolved | undefined;
     let skipCanonicalConversion = false;
+    // Where a case break should come from: the picker's choice, else (filled in
+    // below for a short bin) the bin's assigned replen location.
+    let replenSourceLocationId = input.replenSourceLocationId;
     const pickLocObj = resolved.locations.find((loc) => loc.id === target.locationId);
     const locationIsPickerSafe =
       pickLocObj?.isPickable === 1 &&
@@ -2150,6 +2153,26 @@ export class PickingUseCases {
               .catch(() => [])
           : [];
 
+      // The bin's assigned replen location is where the replen engine, and the
+      // gun's "grab more from" hint, send the picker. The order's claim may have
+      // reserved its case somewhere else (a claim on FLOOR for a bin fed from
+      // F-03), so unless the picker chose a source, ask about and break from the
+      // assigned location whenever it can supply the break. A claim-owned case
+      // is moved there on execution (rebindPackageOperationInputSourceIfRequested).
+      if (
+        replenSourceLocationId == null &&
+        availableSources.length > 0 &&
+        typeof this.replenishment?.resolveDedicatedReplenBin === "function"
+      ) {
+        const assignedBin = await this.replenishment
+          .resolveDedicatedReplenBin(target.productVariantId, target.locationId)
+          .catch(() => null);
+        const assignedSource = assignedBin
+          ? availableSources.find((src) => src.locationId === assignedBin.locationId)
+          : undefined;
+        if (assignedSource) replenSourceLocationId = assignedSource.locationId;
+      }
+
       const guidance =
         !claimOwnsConversion && typeof this.replenishment?.checkReplenNeeded === "function"
           ? await this.replenishment
@@ -2163,8 +2186,8 @@ export class PickingUseCases {
       let caseBreakDetails: CaseBreakPromptDetails | null = null;
       if (claimOwnedSource) {
         const preferred =
-          input.replenSourceLocationId != null
-            ? availableSources.find((src) => src.locationId === input.replenSourceLocationId)
+          replenSourceLocationId != null
+            ? availableSources.find((src) => src.locationId === replenSourceLocationId)
             : undefined;
         caseBreakDetails = {
           sourceLocationId: preferred?.locationId ?? claimOwnedSource.locationId,
@@ -2189,8 +2212,8 @@ export class PickingUseCases {
           ? resolved.locations.find((loc) => loc.id === Number(planInputResource.warehouseLocationId))
           : undefined;
         const preferred =
-          input.replenSourceLocationId != null
-            ? availableSources.find((src) => src.locationId === input.replenSourceLocationId)
+          replenSourceLocationId != null
+            ? availableSources.find((src) => src.locationId === replenSourceLocationId)
             : availableSources[0];
         const fallbackOutputQty =
           "outputQty" in plannedConversion
@@ -2214,8 +2237,8 @@ export class PickingUseCases {
         guidance.sourceLocationCode
       ) {
         const preferred =
-          input.replenSourceLocationId != null
-            ? availableSources.find((src) => src.locationId === input.replenSourceLocationId)
+          replenSourceLocationId != null
+            ? availableSources.find((src) => src.locationId === replenSourceLocationId)
             : undefined;
         caseBreakDetails = {
           sourceLocationId: preferred?.locationId ?? guidance.sourceLocationId ?? null,
@@ -2321,7 +2344,7 @@ export class PickingUseCases {
             item: provisionalItem,
             order: orderSnapshot,
             userId: input.userId,
-            replenSourceLocationId: input.replenSourceLocationId,
+            replenSourceLocationId,
             minDestinationQty: remainingPickQuantity - currentBinQty,
           });
           if (prePickReplen && typeof this.inventoryCore?.getLevel === "function") {
@@ -2417,8 +2440,8 @@ export class PickingUseCases {
         wmsProgress,
         pickMovementCursor: claim.pickMovementCursor,
         ...(skipCanonicalConversion ? { skipPackageConversions: true } : {}),
-        ...(!skipCanonicalConversion && input.replenSourceLocationId != null
-          ? { preferredConversionSourceLocationId: input.replenSourceLocationId }
+        ...(!skipCanonicalConversion && replenSourceLocationId != null
+          ? { preferredConversionSourceLocationId: replenSourceLocationId }
           : {}),
       };
       const request = {
@@ -2428,8 +2451,8 @@ export class PickingUseCases {
         quantity: String(remainingPickQuantity),
         locationStrategy,
         ...(skipCanonicalConversion ? { skipPackageConversions: true as const } : {}),
-        ...(!skipCanonicalConversion && input.replenSourceLocationId != null
-          ? { preferredConversionSourceLocationId: input.replenSourceLocationId }
+        ...(!skipCanonicalConversion && replenSourceLocationId != null
+          ? { preferredConversionSourceLocationId: replenSourceLocationId }
           : {}),
         ...(locationStrategy === "reconcile_picker_observation" ? {
           observation: {

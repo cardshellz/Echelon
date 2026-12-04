@@ -3799,21 +3799,30 @@ export class ReplenishmentUseCases {
               orderContext,
             ).catch(() => undefined)
           : undefined;
+        // Same default as the case-break question: the bin's assigned replen
+        // location when it can supply the break, not wherever the order's claim
+        // reserved its case.
+        const assignedBin = availableSources && availableSources.length > 0
+          ? await this.resolveDedicatedReplenBin(productVariantId, warehouseLocationId).catch(() => null)
+          : null;
+        const assigned = assignedBin
+          ? availableSources?.find((src) => src.locationId === assignedBin.locationId)
+          : undefined;
         return {
           systemQty,
           postPickQty,
           triggerValue: guidance.triggerValue,
           replenNeeded: true,
-          replenMethod: claimOwnedSource.replenMethod,
+          replenMethod: assigned?.replenMethod ?? claimOwnedSource.replenMethod,
           autoReplen: mode === "queue" ? (guidance.autoReplen || 2) : guidance.autoReplen,
           stockout: false,
           executionMode: mode,
-          sourceLocationId: claimOwnedSource.locationId,
-          sourceLocationCode: claimOwnedSource.locationCode,
-          sourceQty: claimOwnedSource.freeQty + claimOwnedSource.claimedQty,
-          sourceVariantName: claimOwnedSource.variantName,
-          qtySourceUnits: claimOwnedSource.claimedQty,
-          qtyTargetUnits: claimOwnedSource.claimedQty * claimOwnedSource.unitsPerVariant,
+          sourceLocationId: assigned?.locationId ?? claimOwnedSource.locationId,
+          sourceLocationCode: assigned?.locationCode ?? claimOwnedSource.locationCode,
+          sourceQty: assigned ? assigned.availableQty : claimOwnedSource.freeQty + claimOwnedSource.claimedQty,
+          sourceVariantName: assigned?.variantName ?? claimOwnedSource.variantName,
+          qtySourceUnits: assigned?.qtySourceUnits ?? claimOwnedSource.claimedQty,
+          qtyTargetUnits: assigned?.qtyTargetUnits ?? claimOwnedSource.claimedQty * claimOwnedSource.unitsPerVariant,
           ...(availableSources && availableSources.length > 0 ? { availableSources } : {}),
           existingTaskId,
           existingTaskStatus,
