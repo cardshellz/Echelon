@@ -169,7 +169,7 @@ export function registerInboundShipmentRoutes(app: Express) {
   app.get("/api/inbound-shipments/:id", requirePermission("purchasing", "view"), async (req, res) => {
     try {
       const shipment = await shipmentTracking.getShipment(Number(req.params.id));
-      const [lines, costs, history, paymentStatus, purchaseOrders] = await Promise.all([
+      const [lines, costs, history, paymentStatus, purchaseOrders, operationalState] = await Promise.all([
         shipmentTracking.getEnrichedLines(shipment.id),
         apLedger.enrichCostsWithInvoiceInfo(shipment.id).then((costs) => shipmentTracking.versionCosts(costs)),
         shipmentTracking.getStatusHistory(shipment.id),
@@ -182,8 +182,9 @@ export function registerInboundShipmentRoutes(app: Express) {
           throw error;
         }),
         shipmentTracking.getShipmentPurchaseOrders(shipment.id),
+        shipmentTracking.getShipmentOperationalState(shipment.id),
       ]);
-      res.json({ ...shipment, lines, costs, statusHistory: history, paymentStatus, purchaseOrders });
+      res.json({ ...shipment, lines, costs, statusHistory: history, paymentStatus, purchaseOrders, operationalState });
     } catch (error: any) {
       if (error instanceof ShipmentTrackingError) return res.status(error.statusCode).json({ error: error.message });
       res.status(500).json({ error: error.message });

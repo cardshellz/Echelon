@@ -10,6 +10,7 @@ import { ShipmentQuantityEditor } from "@/features/purchasing/ReceiptShipmentQua
 import { InboundShipmentTracking } from "@/components/purchasing/InboundShipmentTracking";
 import { clearReceiptUnitDraft, fetchShipmentReceiptResolution, requiresReceiptUnitReview, shipmentReceiveCoverageLabel } from "@/lib/shipment-receipt-units";
 import type { ShipmentReceiptUnitSelection } from "@shared/procurement/shipment-receipt-plan";
+import type { ShipmentOperationalState } from "@shared/procurement/shipment-operational-state";
 import { shipmentReceivingSetupSchema } from "@shared/procurement/shipment-receiving-setup";
 import { ShipmentCustodyReceiptLinks } from "@/components/purchasing/ShipmentCustodyReceiptLinks";
 import { formatMills } from "@shared/utils/money";
@@ -591,7 +592,9 @@ export default function InboundShipmentDetail() {
   const allocationChecksumDeltaCents = allocatableCostTotalCents - lineAllocatedTotalCents;
 
   const isEditable = !["closed", "cancelled"].includes(shipment?.status || "");
-  const lineActions = useShipmentLineActions({ shipmentId, navigationIdentity, lines, editable: isEditable, draftAllowed: shipment?.status === "draft" });
+  const opState: ShipmentOperationalState | undefined = shipment?.operationalState;
+  const canEditLinesDirectly = opState ? opState.capabilities.canEditLinesDirectly : isEditable;
+  const lineActions = useShipmentLineActions({ shipmentId, navigationIdentity, lines, editable: canEditLinesDirectly, draftAllowed: shipment?.status === "draft" });
   const isPreClosed = !["closed", "cancelled"].includes(shipment?.status || "");
 
   // Container utilization
@@ -1333,7 +1336,7 @@ export default function InboundShipmentDetail() {
           </Link>
         </Button>
         <div className="flex-1">
-          <div className="flex items-center gap-3 flex-wrap">
+          <div className="flex items-center gap-2.5 flex-wrap">
             <h1 className="text-xl md:text-2xl font-bold font-mono">{shipment.shipmentNumber}</h1>
             <Badge
               variant={STATUS_BADGES[shipment.status]?.variant || "secondary"}
@@ -1347,6 +1350,88 @@ export default function InboundShipmentDetail() {
                 {MODE_BADGES[shipment.mode].label}
               </Badge>
             )}
+            {opState && shipment.status !== "draft" && shipment.status !== "cancelled" && (() => {
+              const rcv = opState.receiving;
+              if (rcv.state === "received") {
+                const label = rcv.receipts.length === 1
+                  ? `Received ✓ · ${rcv.receipts[0].receiptNumber} (100%)`
+                  : `Received ✓ · ${rcv.receipts.length} Receipts (100%)`;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("receipts")}
+                    className="inline-flex items-center rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 transition-colors dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-200"
+                    data-testid="pill-shipment-receiving-state"
+                  >
+                    {label}
+                  </button>
+                );
+              }
+              if (rcv.state === "in_progress") {
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("receipts")}
+                    className="inline-flex items-center rounded-full border border-blue-300 bg-blue-50 px-2.5 py-0.5 text-xs font-medium text-blue-800 hover:bg-blue-100 transition-colors dark:border-blue-700 dark:bg-blue-950/50 dark:text-blue-200"
+                    data-testid="pill-shipment-receiving-state"
+                  >
+                    {`Open on Dock · ${rcv.activeReceiptNumber ?? "In Progress"}`}
+                  </button>
+                );
+              }
+              if (rcv.state === "partially_received") {
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("receipts")}
+                    className="inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-900 hover:bg-amber-100 transition-colors"
+                    data-testid="pill-shipment-receiving-state"
+                  >
+                    {`Partial Receipt (${rcv.receivedBaseUnits.toLocaleString()} / ${rcv.expectedBaseUnits.toLocaleString()})`}
+                  </button>
+                );
+              }
+              return (
+                <span
+                  className="inline-flex items-center rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                  data-testid="pill-shipment-receiving-state"
+                >
+                  {`Not Received (0 / ${rcv.expectedBaseUnits.toLocaleString()})`}
+                </span>
+              );
+            })()}
+            {opState && shipment.status !== "draft" && shipment.status !== "cancelled" && (() => {
+              const c = opState.costing;
+              if (c.state === "finalized_closed") {
+                return (
+                  <span className="inline-flex items-center rounded-full border border-emerald-600 bg-emerald-600 px-2.5 py-0.5 text-xs font-medium text-white">
+                    PO Landed Finalized ✓
+                  </span>
+                );
+              }
+              if (c.state === "provisional_live") {
+                return (
+                  <span className="inline-flex items-center rounded-full border border-sky-300 bg-sky-50 px-2.5 py-0.5 text-xs font-medium text-sky-900 dark:border-sky-700 dark:bg-sky-950/50 dark:text-sky-200">
+                    Provisional Freight Live · Needs Close
+                  </span>
+                );
+              }
+              if (c.state === "blocked") {
+                return (
+                  <span className="inline-flex items-center rounded-full border border-red-300 bg-red-50 px-2.5 py-0.5 text-xs font-medium text-red-800">
+                    Cost Split Needs Review
+                  </span>
+                );
+              }
+              if (c.state === "no_charges") {
+                return (
+                  <span className="inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-900">
+                    $0.00 Freight Entered
+                  </span>
+                );
+              }
+              return null;
+            })()}
           </div>
 
           {(shipment.purchaseOrders !== undefined || linkedPurchaseOrderIds.length > 0) && (
@@ -1418,162 +1503,181 @@ export default function InboundShipmentDetail() {
           </div>
         </div>
 
-        {/* Action buttons */}
-        <div className="flex gap-2 flex-wrap w-full sm:w-auto">
-          <ShipmentHistoryCorrection key={`history-${shipment.id}`} shipmentId={shipment.id} />
-          {shipment.status !== "cancelled" && (
-            <ShipmentQuantityEditor key={shipment.id} shipmentId={shipment.id} shipmentStatus={shipment.status} shipmentLines={lines} />
-          )}
-          {isEditable && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setEditForm({
-                  carrierName: shipment.carrierName || "",
-                  forwarderName: shipment.forwarderName || "",
-                  shipperName: shipment.shipperName || "",
-                  mode: shipment.mode || "",
-                  originPort: shipment.originPort || "",
-                  destinationPort: shipment.destinationPort || "",
-                  originCountry: shipment.originCountry || "",
-                  destinationCountry: shipment.destinationCountry || "",
-                  containerNumber: shipment.containerNumber || "",
-                  containerSize: shipment.containerSize || "",
-                  containerCapacityCbm: shipment.containerCapacityCbm || "",
-                  sealNumber: shipment.sealNumber || "",
-                  bolNumber: shipment.bolNumber || "",
-                  houseBol: shipment.houseBol || "",
-                  bookingReference: shipment.bookingReference || "",
-                  trackingNumber: shipment.trackingNumber || "",
-                  grossWeightKg: shipment.grossWeightKg || "",
-                  totalGrossVolumeCbm: shipment.totalGrossVolumeCbm || "",
-                  palletCount: shipment.palletCount ?? "",
-                  etd: shipment.etd ? format(new Date(shipment.etd), "yyyy-MM-dd") : "",
-                  eta: shipment.eta ? format(new Date(shipment.eta), "yyyy-MM-dd") : "",
-                  notes: shipment.notes || "",
-                  internalNotes: shipment.internalNotes || "",
-                });
-                setShowEditDialog(true);
-              }}
-              className="flex-1 sm:flex-none min-h-[44px]"
-            >
-              <Pencil className="h-4 w-4 mr-2" />
-              Shipment details
-            </Button>
-          )}
-
-          {shipment.status === "draft" && (
-            <Button onClick={() => bookMutation.mutate({})} disabled={bookMutation.isPending || receivingSetup.isFetching || !receivingSetup.data?.ready || receivingSetup.isError} className="flex-1 sm:flex-none min-h-[44px]">
-              <CheckCircle className="h-4 w-4 mr-2" />
-              Confirm
-            </Button>
-          )}
-
-          {shipment.status === "booked" && (
-            <Button onClick={() => inTransitMutation.mutate({})} disabled={inTransitMutation.isPending || receivingSetup.isFetching || !receivingSetup.data?.ready || receivingSetup.isError} className="flex-1 sm:flex-none min-h-[44px]">
-              <Ship className="h-4 w-4 mr-2" />
-              Mark In Transit
-            </Button>
-          )}
-
-          {shipment.status === "in_transit" && (
-            <>
-              <Button onClick={() => atPortMutation.mutate({})} disabled={atPortMutation.isPending} className="flex-1 sm:flex-none min-h-[44px]">
-                <Anchor className="h-4 w-4 mr-2" />
-                At Port
-              </Button>
-              <Button variant="outline" onClick={() => deliveredMutation.mutate({})} disabled={deliveredMutation.isPending} className="flex-1 sm:flex-none min-h-[44px]">
+        {/* Action buttons — strictly gated by server operationalState.capabilities */}
+        <div className="flex flex-col items-stretch sm:items-end gap-2 w-full sm:w-auto">
+          <div className="flex gap-2 flex-wrap justify-end">
+            {shipment.status === "draft" && (
+              <Button onClick={() => bookMutation.mutate({})} disabled={bookMutation.isPending || receivingSetup.isFetching || !receivingSetup.data?.ready || receivingSetup.isError} className="flex-1 sm:flex-none min-h-[40px]">
                 <CheckCircle className="h-4 w-4 mr-2" />
-                Delivered
-              </Button>
-            </>
-          )}
-
-          {shipment.status === "at_port" && (
-            <Button onClick={() => customsClearanceMutation.mutate({})} disabled={customsClearanceMutation.isPending} className="flex-1 sm:flex-none min-h-[44px]">
-              <FileText className="h-4 w-4 mr-2" />
-              Customs Clearance
-            </Button>
-          )}
-
-          {shipment.status === "customs_clearance" && (
-            <Button onClick={() => deliveredMutation.mutate({})} disabled={deliveredMutation.isPending} className="flex-1 sm:flex-none min-h-[44px]">
-              <CheckCircle className="h-4 w-4 mr-2" />
-              Delivered
-            </Button>
-          )}
-
-          {hasPermission("purchasing", "edit") &&
-            ["draft", "booked", "at_port"].includes(shipment.status) && (
-              <Button
-                variant="outline"
-                onClick={() => fastForwardDeliveredMutation.mutate(shipment.status)}
-                disabled={
-                  fastForwardDeliveredMutation.isPending ||
-                  (["draft", "booked"].includes(shipment.status) &&
-                    (receivingSetup.isFetching || !receivingSetup.data?.ready || receivingSetup.isError))
-                }
-                className="flex-1 sm:flex-none min-h-[44px]"
-              >
-                <CheckCircle className="h-4 w-4 mr-2" />
-                {fastForwardDeliveredMutation.isPending ? "Advancing..." : "Fast-Forward to Delivered"}
+                Confirm
               </Button>
             )}
 
-          {/* Create Receipt from shipment lines — available once delivered */}
-          {["delivered", "costing", "closed"].includes(shipment.status) && lines.length > 0 && (
-            <Button
-              variant="outline"
-              onClick={() => void triggerShipmentReceiptCreation()}
-              disabled={checkingShipmentReceiptPacks || creatingShipmentReceipt}
-              className="flex-1 sm:flex-none min-h-[44px]"
-            >
-              <Truck className="h-4 w-4 mr-2" />
-              {checkingShipmentReceiptPacks ? "Checking..." : creatingShipmentReceipt ? "Creating..." : "Create Receipt"}
-            </Button>
-          )}
+            {shipment.status === "booked" && (
+              <Button onClick={() => inTransitMutation.mutate({})} disabled={inTransitMutation.isPending || receivingSetup.isFetching || !receivingSetup.data?.ready || receivingSetup.isError} className="flex-1 sm:flex-none min-h-[40px]">
+                <Ship className="h-4 w-4 mr-2" />
+                Mark In Transit
+              </Button>
+            )}
 
-          {shipment.status === "delivered" && (
-            <Button onClick={() => startCostingMutation.mutate({})} disabled={startCostingMutation.isPending} variant="outline" className="flex-1 sm:flex-none min-h-[44px]">
-              <DollarSign className="h-4 w-4 mr-2" />
-              Start Costing
-            </Button>
-          )}
+            {shipment.status === "in_transit" && (
+              <>
+                <Button onClick={() => atPortMutation.mutate({})} disabled={atPortMutation.isPending} className="flex-1 sm:flex-none min-h-[40px]">
+                  <Anchor className="h-4 w-4 mr-2" />
+                  At Port
+                </Button>
+                <Button variant="outline" onClick={() => deliveredMutation.mutate({})} disabled={deliveredMutation.isPending} className="flex-1 sm:flex-none min-h-[40px]">
+                  <CheckCircle className="h-4 w-4 mr-2" />
+                  Delivered
+                </Button>
+              </>
+            )}
 
-          {shipment.status === "costing" && (
-            <Button
-              onClick={() => closeMutation.mutate({})}
-              disabled={closeMutation.isPending}
-              className="flex-1 sm:flex-none min-h-[44px]"
-            >
-              <CheckCircle className="h-4 w-4 mr-2" />
-              Close Shipment
-            </Button>
-          )}
+            {shipment.status === "at_port" && (!opState || opState.capabilities.canAdvanceTransit) && (
+              <Button onClick={() => customsClearanceMutation.mutate({})} disabled={customsClearanceMutation.isPending} className="flex-1 sm:flex-none min-h-[40px]">
+                <FileText className="h-4 w-4 mr-2" />
+                Customs Clearance
+              </Button>
+            )}
 
-          {shipment.status === "closed" && hasPermission("purchasing", "edit") && (
-            <Button
-              variant="outline"
-              onClick={() => reopenCostingMutation.mutate({ openAddCost: false })}
-              disabled={reopenCostingMutation.isPending}
-              className="flex-1 sm:flex-none min-h-[44px]"
-            >
-              <RefreshCw className="h-4 w-4 mr-2" />
-              {reopenCostingMutation.isPending ? "Reopening..." : "Reopen Costing"}
-            </Button>
-          )}
+            {shipment.status === "customs_clearance" && (!opState || opState.capabilities.canAdvanceTransit) && (
+              <Button onClick={() => deliveredMutation.mutate({})} disabled={deliveredMutation.isPending} className="flex-1 sm:flex-none min-h-[40px]">
+                <CheckCircle className="h-4 w-4 mr-2" />
+                Delivered
+              </Button>
+            )}
 
-          {isPreClosed && (
-            <Button
-              variant="outline"
-              onClick={() => { setCancelError(null); setShowCancelDialog(true); }}
-              className="flex-1 sm:flex-none min-h-[44px] text-red-600 hover:text-red-700"
-            >
-              <Ban className="h-4 w-4 mr-2" />
-              Cancel
-            </Button>
-          )}
+            {hasPermission("purchasing", "edit") &&
+              ["draft", "booked", "at_port"].includes(shipment.status) &&
+              (!opState || opState.capabilities.canAdvanceTransit) && (
+                <Button
+                  variant="outline"
+                  onClick={() => fastForwardDeliveredMutation.mutate(shipment.status)}
+                  disabled={
+                    fastForwardDeliveredMutation.isPending ||
+                    (["draft", "booked"].includes(shipment.status) &&
+                      (receivingSetup.isFetching || !receivingSetup.data?.ready || receivingSetup.isError))
+                  }
+                  className="flex-1 sm:flex-none min-h-[40px]"
+                >
+                  <CheckCircle className="h-4 w-4 mr-2" />
+                  {fastForwardDeliveredMutation.isPending ? "Advancing..." : "Fast-Forward to Delivered"}
+                </Button>
+              )}
+
+            {/* Active Open Receipt at Dock -> Continue Receiving (never duplicate) */}
+            {opState?.capabilities.canOpenActiveReceipt && opState.receiving.activeReceiptId && (
+              <Button
+                onClick={() => navigate(procurementNavigation.childHref(`/receiving?open=${opState.receiving.activeReceiptId}`))}
+                className="flex-1 sm:flex-none min-h-[40px]"
+              >
+                <Truck className="h-4 w-4 mr-2" />
+                {`Continue Receipt ${opState.receiving.activeReceiptNumber ?? `#${opState.receiving.activeReceiptId}`} →`}
+              </Button>
+            )}
+
+            {/* Create Receipt — ONLY rendered when server capabilities allow creating a receipt */}
+            {["delivered", "costing", "closed"].includes(shipment.status) &&
+              lines.length > 0 &&
+              (opState ? opState.capabilities.canCreateReceipt : true) && (
+                <Button
+                  variant="outline"
+                  onClick={() => void triggerShipmentReceiptCreation()}
+                  disabled={checkingShipmentReceiptPacks || creatingShipmentReceipt}
+                  className="flex-1 sm:flex-none min-h-[40px]"
+                >
+                  <Truck className="h-4 w-4 mr-2" />
+                  {checkingShipmentReceiptPacks ? "Checking..." : creatingShipmentReceipt ? "Creating..." : "Create Receipt"}
+                </Button>
+              )}
+
+            {shipment.status === "delivered" && (
+              <Button onClick={() => startCostingMutation.mutate({})} disabled={startCostingMutation.isPending} variant="outline" className="flex-1 sm:flex-none min-h-[40px]">
+                <DollarSign className="h-4 w-4 mr-2" />
+                Start Costing
+              </Button>
+            )}
+
+            {shipment.status === "costing" && (
+              <Button
+                onClick={() => closeMutation.mutate({})}
+                disabled={closeMutation.isPending || (opState ? !opState.capabilities.canCloseShipment : false)}
+                title={opState && !opState.capabilities.canCloseShipment ? "Complete physical dock receipt before closing shipment" : undefined}
+                className="flex-1 sm:flex-none min-h-[40px]"
+              >
+                <CheckCircle className="h-4 w-4 mr-2" />
+                Close Shipment
+              </Button>
+            )}
+
+            {shipment.status === "closed" && hasPermission("purchasing", "edit") && (
+              <Button
+                variant="outline"
+                onClick={() => reopenCostingMutation.mutate({ openAddCost: false })}
+                disabled={reopenCostingMutation.isPending}
+                className="flex-1 sm:flex-none min-h-[40px]"
+              >
+                <RefreshCw className="h-4 w-4 mr-2" />
+                {reopenCostingMutation.isPending ? "Reopening..." : "Reopen Costing"}
+              </Button>
+            )}
+          </div>
+
+          {/* Quiet secondary metadata / audit correction strip */}
+          <div className="flex items-center gap-1.5 flex-wrap justify-end text-xs">
+            <ShipmentHistoryCorrection key={`history-${shipment.id}`} shipmentId={shipment.id} />
+            {shipment.status !== "cancelled" && (
+              <ShipmentQuantityEditor key={shipment.id} shipmentId={shipment.id} shipmentStatus={shipment.status} shipmentLines={lines} />
+            )}
+            {isEditable && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setEditForm({
+                    carrierName: shipment.carrierName || "",
+                    forwarderName: shipment.forwarderName || "",
+                    shipperName: shipment.shipperName || "",
+                    mode: shipment.mode || "",
+                    originPort: shipment.originPort || "",
+                    destinationPort: shipment.destinationPort || "",
+                    originCountry: shipment.originCountry || "",
+                    destinationCountry: shipment.destinationCountry || "",
+                    containerNumber: shipment.containerNumber || "",
+                    containerSize: shipment.containerSize || "",
+                    containerCapacityCbm: shipment.containerCapacityCbm || "",
+                    sealNumber: shipment.sealNumber || "",
+                    bolNumber: shipment.bolNumber || "",
+                    houseBol: shipment.houseBol || "",
+                    bookingReference: shipment.bookingReference || "",
+                    trackingNumber: shipment.trackingNumber || "",
+                    grossWeightKg: shipment.grossWeightKg || "",
+                    totalGrossVolumeCbm: shipment.totalGrossVolumeCbm || "",
+                    palletCount: shipment.palletCount ?? "",
+                    etd: shipment.etd ? format(new Date(shipment.etd), "yyyy-MM-dd") : "",
+                    eta: shipment.eta ? format(new Date(shipment.eta), "yyyy-MM-dd") : "",
+                    notes: shipment.notes || "",
+                    internalNotes: shipment.internalNotes || "",
+                  });
+                  setShowEditDialog(true);
+                }}
+              >
+                <Pencil className="h-3.5 w-3.5 mr-1.5" />
+                Shipment details
+              </Button>
+            )}
+            {(opState ? opState.capabilities.canCancel : isPreClosed) && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => { setCancelError(null); setShowCancelDialog(true); }}
+                className="text-red-600 hover:text-red-700"
+              >
+                <Ban className="h-3.5 w-3.5 mr-1.5" />
+                Cancel
+              </Button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1592,77 +1696,175 @@ export default function InboundShipmentDetail() {
           shipmentLines={lines} buttonLabel={receivingSetup.data.ready ? "Edit receiving setup" : "Set up receiving"} onSaved={() => void receivingSetup.refetch()} />}
       </section>}
 
-      {/* ═══════ Guided 3-Step Shipment Receive & Landed Cost Close-Out Card ═══════ */}
+      {/* ═══════ 3-Owner Lifecycle Tracker (Transit → Dock Receipt → Landed Cost & Close) ═══════ */}
       {!["draft", "cancelled"].includes(shipment.status) && lines.length > 0 && (() => {
-        const totalShippedUnits = lines.reduce((s: number, l: any) => s + Number(l.qtyShipped || 0), 0);
-        const canReceiveNow = ["at_port", "customs_clearance", "delivered", "costing"].includes(shipment.status);
-        const isPostArrival = ["delivered", "costing", "closed"].includes(shipment.status);
+        const totalShippedUnits = opState?.receiving.expectedBaseUnits
+          ?? lines.reduce((s: number, l: any) => s + Number(l.qtyShipped || 0), 0);
+        const rcv = opState?.receiving;
+        const caps = opState?.capabilities;
+        const isArrived = opState
+          ? opState.transitStage === "arrived"
+          : ["delivered", "costing", "closed"].includes(shipment.status);
         const dimBlockerCount = (allocationStatus?.issues ?? []).filter((i) => i.code === "missing_dimensions").length;
         const effectiveChargesCents =
           allocationStatus?.effectiveCostCents ??
           costs.reduce((sum: number, c: any) => sum + (effectiveShipmentCostCents(c) ?? 0), 0);
+        const isProvisionalLive = opState?.costing.state === "provisional_live" || (costsPosted && effectiveChargesCents > 0);
         const canApplyProvisional =
           hasPermission("purchasing", "edit") &&
-          shipment.status !== "closed" &&
-          effectiveChargesCents > 0 &&
-          !costsPosted &&
-          (allocationStatus?.blockerCount ?? 0) === 0;
+          (caps ? caps.canApplyProvisionalCosts : (
+            shipment.status !== "closed" &&
+            effectiveChargesCents > 0 &&
+            !costsPosted &&
+            (allocationStatus?.blockerCount ?? 0) === 0
+          ));
         const canCloseOut =
           hasPermission("purchasing", "approve") &&
           shipment.status !== "closed" &&
-          ["at_port", "customs_clearance", "delivered", "costing"].includes(shipment.status) &&
+          (caps ? caps.canCloseShipment : ["delivered", "costing"].includes(shipment.status)) &&
           (allocationStatus?.blockerCount ?? 0) === 0;
 
         return (
-          <Card className="border-primary/25 bg-muted/20" data-testid="shipment-guided-closeout-card">
-            <CardContent className="p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                <div>
-                  <h2 className="text-sm font-semibold">Shipment Receive &amp; Landed Cost Close-Out</h2>
-                  <p className="text-xs text-muted-foreground">
-                    Apply freight &amp; duty as Provisional COGS while invoices are open, then Complete Costing &amp; Close to lock Final Landed COGS across all FIFO lots.
+          <Card className="overflow-hidden border-border shadow-sm" data-testid="shipment-guided-closeout-card">
+            <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-border">
+              {/* Stage 1: Physical Transit & Arrival (ShipmentTrackingService) */}
+              <div className="p-4 flex flex-col justify-between gap-3">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                        1. Transit &amp; Arrival
+                      </div>
+                      <div className="text-[11px] text-muted-foreground/80">
+                        Owner: <span className="font-mono">ShipmentTracking</span>
+                      </div>
+                    </div>
+                    {isArrived ? (
+                      <Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-700 text-[11px]">
+                        Delivered ✓
+                      </Badge>
+                    ) : (
+                      <Badge variant="outline" className="text-[11px]">
+                        {STATUS_BADGES[shipment.status]?.label || shipment.status}
+                      </Badge>
+                    )}
+                  </div>
+                  <p className="text-xs text-muted-foreground leading-relaxed pt-1">
+                    {isArrived
+                      ? `Delivered to warehouse${shipment.deliveredDate ? ` on ${formatDate(shipment.deliveredDate)}` : ""}.`
+                      : shipment.eta
+                        ? `In transit · ETA ${formatDate(shipment.eta)}.`
+                        : "Advance shipment transit milestones as carrier documents arrive."}
                   </p>
                 </div>
-                {shipment.status === "closed" ? (
-                  <Badge className="bg-emerald-600 text-white">Closed &amp; Landed Finalized ✓</Badge>
-                ) : isPostArrival ? (
-                  <Badge variant="outline" className="border-amber-500 bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
-                    Needs Cost Close-Out
-                  </Badge>
-                ) : null}
+                <div className="pt-1 text-xs">
+                  {isArrived ? (
+                    <span className="text-emerald-700 font-medium">✓ Physical transit complete</span>
+                  ) : (
+                    <span className="text-muted-foreground">Use top transit milestone button when arrived</span>
+                  )}
+                </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                {/* Step 1: Physical Dock Receipt */}
-                <div className="rounded-lg border bg-background p-3 flex flex-col justify-between gap-2">
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                        1. Dock Receipt
-                      </span>
-                      {shipment.status === "closed" ? (
-                        <Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-700 text-[11px]">
-                          Complete ✓
-                        </Badge>
-                      ) : isPostArrival ? (
-                        <Badge variant="outline" className="border-blue-300 bg-blue-50 text-blue-700 text-[11px]">
-                          At Dock
-                        </Badge>
-                      ) : (
-                        <Badge variant="outline" className="text-[11px]">
-                          In Transit
-                        </Badge>
-                      )}
+              {/* Stage 2: Dock Receipt & Custody (Purchasing + ReceivingService) */}
+              <div className="p-4 flex flex-col justify-between gap-3">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                        2. Dock Receipt
+                      </div>
+                      <div className="text-[11px] text-muted-foreground/80">
+                        Owner: <span className="font-mono">Warehouse Receiving</span>
+                      </div>
                     </div>
-                    <p className="mt-1.5 text-sm font-mono font-medium">
-                      {totalShippedUnits.toLocaleString()} units across {lines.length} line{lines.length === 1 ? "" : "s"}
-                    </p>
+                    {rcv?.state === "received" ? (
+                      <Badge className="bg-emerald-600 text-white text-[11px]">
+                        100% Received ✓
+                      </Badge>
+                    ) : rcv?.state === "in_progress" ? (
+                      <Badge variant="outline" className="border-blue-300 bg-blue-50 text-blue-800 text-[11px]">
+                        Counting on Dock
+                      </Badge>
+                    ) : rcv?.state === "partially_received" ? (
+                      <Badge variant="outline" className="border-amber-300 bg-amber-50 text-amber-900 text-[11px]">
+                        Partial Receipt
+                      </Badge>
+                    ) : (
+                      <Badge variant="outline" className="text-[11px]">
+                        Not Received
+                      </Badge>
+                    )}
                   </div>
-                  {canReceiveNow && (
+
+                  {rcv?.state === "received" ? (
+                    <p className="text-xs text-muted-foreground leading-relaxed pt-1">
+                      <strong className="font-mono text-foreground">
+                        {rcv.receivedBaseUnits.toLocaleString()} / {rcv.expectedBaseUnits.toLocaleString()}
+                      </strong>{" "}
+                      units received{rcv.putawayComplete ? " & put away" : ""} on{" "}
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("receipts")}
+                        className="font-mono font-medium text-primary underline"
+                      >
+                        {rcv.receipts.length === 1
+                          ? rcv.receipts[0].receiptNumber
+                          : `${rcv.receipts.length} receipts`}
+                      </button>
+                      {rcv.receipts[0]?.closedDate ? ` (Closed ${formatDate(rcv.receipts[0].closedDate)})` : ""}.
+                    </p>
+                  ) : rcv?.state === "in_progress" ? (
+                    <p className="text-xs text-muted-foreground leading-relaxed pt-1">
+                      Active dock receipt{" "}
+                      <strong className="font-mono text-foreground">
+                        {rcv.activeReceiptNumber ?? `#${rcv.activeReceiptId}`}
+                      </strong>{" "}
+                      is currently open in Warehouse Receiving.
+                    </p>
+                  ) : rcv?.state === "partially_received" ? (
+                    <p className="text-xs text-muted-foreground leading-relaxed pt-1">
+                      <strong className="font-mono text-foreground">
+                        {rcv.receivedBaseUnits.toLocaleString()} / {rcv.expectedBaseUnits.toLocaleString()}
+                      </strong>{" "}
+                      units received ({rcv.remainingBaseUnits.toLocaleString()} remaining).
+                    </p>
+                  ) : (
+                    <p className="text-xs text-muted-foreground leading-relaxed pt-1">
+                      <span className="font-mono font-medium text-foreground">
+                        0 / {totalShippedUnits.toLocaleString()}
+                      </span>{" "}
+                      units received across {lines.length} line{lines.length === 1 ? "" : "s"}.
+                    </p>
+                  )}
+                </div>
+
+                <div className="pt-1">
+                  {rcv?.state === "received" ? (
                     <Button
                       size="sm"
-                      variant={shipment.status === "costing" ? "outline" : "default"}
-                      className="w-full"
+                      variant="outline"
+                      className="w-full text-xs"
+                      onClick={() => setActiveTab("receipts")}
+                    >
+                      {rcv.receipts.length === 1
+                        ? `View Receipt ${rcv.receipts[0].receiptNumber} →`
+                        : `View ${rcv.receipts.length} Receipts →`}
+                    </Button>
+                  ) : rcv?.state === "in_progress" && rcv.activeReceiptId ? (
+                    <Button
+                      size="sm"
+                      className="w-full text-xs"
+                      onClick={() => navigate(procurementNavigation.childHref(`/receiving?open=${rcv.activeReceiptId}`))}
+                    >
+                      <Truck className="h-3.5 w-3.5 mr-1.5" />
+                      {`Continue Receipt ${rcv.activeReceiptNumber ?? `#${rcv.activeReceiptId}`} →`}
+                    </Button>
+                  ) : (caps ? caps.canCreateReceipt : ["at_port", "customs_clearance", "delivered", "costing"].includes(shipment.status)) ? (
+                    <Button
+                      size="sm"
+                      variant={rcv?.state === "partially_received" ? "outline" : "default"}
+                      className="w-full text-xs"
                       disabled={checkingShipmentReceiptPacks || creatingShipmentReceipt}
                       onClick={() => void triggerShipmentReceiptCreation()}
                     >
@@ -1671,140 +1873,144 @@ export default function InboundShipmentDetail() {
                         ? "Checking..."
                         : creatingShipmentReceipt
                           ? "Creating..."
-                          : "Receive Shipment at Dock"}
+                          : rcv?.state === "partially_received"
+                            ? `Receive Remaining (${rcv.remainingBaseUnits.toLocaleString()} units)`
+                            : "Start Dock Receipt"}
                     </Button>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">
+                      {rcv?.blockedReason ?? "Awaiting arrival to start dock receipt"}
+                    </span>
                   )}
                 </div>
+              </div>
 
-                {/* Step 2: Freight & Duty Charges */}
-                <div className="rounded-lg border bg-background p-3 flex flex-col justify-between gap-2">
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                        2. Freight &amp; Duty
-                      </span>
-                      {dimBlockerCount > 0 ? (
-                        <Badge variant="destructive" className="text-[11px]">
-                          Missing CBM / Weight
-                        </Badge>
-                      ) : effectiveChargesCents > 0 ? (
-                        <Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-700 text-[11px]">
-                          {costs.length} charge{costs.length === 1 ? "" : "s"}
-                        </Badge>
-                      ) : (
-                        <Badge variant="outline" className="border-amber-400 bg-amber-50 text-amber-800 text-[11px]">
-                          $0.00 Entered
-                        </Badge>
-                      )}
+              {/* Stage 3: Landed Cost & Close-Out (ShipmentTracking → COGSService) */}
+              <div className="p-4 flex flex-col justify-between gap-3">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                        3. Landed Cost &amp; Close
+                      </div>
+                      <div className="text-[11px] text-muted-foreground/80">
+                        Owner: <span className="font-mono">Costing → COGSService</span>
+                      </div>
                     </div>
-                    <p className="mt-1.5 text-sm font-mono font-medium">
-                      {formatCents(effectiveChargesCents)} total freight &amp; duty
-                    </p>
-                    {dimBlockerCount > 0 && isEditable && (
-                      <p className="mt-1 text-xs text-destructive">
-                        Carton dimensions are 0 — enter CBM or switch split basis in 1 click:
-                      </p>
+                    {shipment.status === "closed" ? (
+                      <Badge className="bg-emerald-600 text-white text-[11px]">
+                        Finalized &amp; Closed ✓
+                      </Badge>
+                    ) : dimBlockerCount > 0 ? (
+                      <Badge variant="destructive" className="text-[11px]">
+                        Missing CBM / Weight
+                      </Badge>
+                    ) : isProvisionalLive ? (
+                      <Badge variant="outline" className="border-sky-300 bg-sky-50 text-sky-800 text-[11px]">
+                        Provisional Live ✓
+                      </Badge>
+                    ) : effectiveChargesCents === 0 ? (
+                      <Badge variant="outline" className="border-amber-400 bg-amber-50 text-amber-900 text-[11px]">
+                        $0.00 Entered
+                      </Badge>
+                    ) : (
+                      <Badge variant="outline" className="text-[11px]">
+                        {costs.length} charge{costs.length === 1 ? "" : "s"}
+                      </Badge>
                     )}
                   </div>
 
-                  <div className="flex flex-wrap gap-1.5">
-                    {dimBlockerCount > 0 && isEditable ? (
+                  <p className="text-xs text-muted-foreground leading-relaxed pt-1">
+                    {shipment.status === "closed" ? (
                       <>
-                        <Button
-                          size="sm"
-                          className="flex-1 text-xs"
-                          disabled={switchAllocationMethodMutation.isPending}
-                          onClick={() => switchAllocationMethodMutation.mutate("by_value")}
-                        >
-                          Split by Product Value
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className="text-xs"
-                          disabled={switchAllocationMethodMutation.isPending}
-                          onClick={() => switchAllocationMethodMutation.mutate("by_quantity")}
-                        >
-                          By Qty
-                        </Button>
+                        <strong className="font-mono text-foreground">{formatCents(effectiveChargesCents)}</strong> locked as{" "}
+                        <strong className="text-foreground">PO Landed</strong> across all FIFO lots, child lots, and order COGS.
                       </>
-                    ) : isEditable ? (
-                      <Button
-                        size="sm"
-                        variant={effectiveChargesCents === 0 ? "default" : "outline"}
-                        className="w-full"
-                        onClick={() => {
-                          setActiveTab("costs");
-                          setShowAddCostDialog(true);
-                        }}
-                      >
-                        <Plus className="h-3.5 w-3.5 mr-1.5" />
-                        {effectiveChargesCents === 0 ? "Enter Freight / Duty" : "Add / Edit Charges"}
-                      </Button>
-                    ) : null}
-                  </div>
+                    ) : dimBlockerCount > 0 ? (
+                      <>
+                        <strong className="font-mono text-foreground">{formatCents(effectiveChargesCents)}</strong> entered, but carton CBM/weight is 0 — enter dimensions or switch split basis:
+                      </>
+                    ) : isProvisionalLive ? (
+                      <>
+                        <strong className="font-mono text-foreground">{formatCents(effectiveChargesCents)}</strong> across {costs.length} charge{costs.length === 1 ? "" : "s"} is live on FIFO lots. Close when final bills are confirmed.
+                      </>
+                    ) : rcv && (rcv.state === "not_started" || rcv.state === "in_progress") ? (
+                      <>
+                        <strong className="font-mono text-foreground">{formatCents(effectiveChargesCents)}</strong> entered. Complete dock receipt first before closing shipment.
+                      </>
+                    ) : (
+                      <>
+                        <strong className="font-mono text-foreground">{formatCents(effectiveChargesCents)}</strong> total freight &amp; duty ({costs.length} charge{costs.length === 1 ? "" : "s"}).
+                      </>
+                    )}
+                  </p>
                 </div>
 
-                {/* Step 3: Landed Cost Application & Close-Out */}
-                <div className="rounded-lg border bg-background p-3 flex flex-col justify-between gap-2">
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                        3. Finalize &amp; Close
-                      </span>
-                      {shipment.status === "closed" ? (
-                        <Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-700 text-[11px]">
-                          Finalized ✓
-                        </Badge>
-                      ) : costsPosted && effectiveChargesCents > 0 ? (
-                        <Badge variant="outline" className="border-sky-300 bg-sky-50 text-sky-700 text-[11px]">
-                          Provisional Applied ✓
-                        </Badge>
-                      ) : (
-                        <Badge variant="outline" className="text-[11px]">
-                          Open Costing
-                        </Badge>
-                      )}
+                <div className="pt-1 flex flex-col gap-1.5">
+                  {shipment.status === "closed" ? (
+                    <span className="text-xs text-emerald-700 font-medium">✓ Shipment closed out</span>
+                  ) : dimBlockerCount > 0 && isEditable ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      <Button
+                        size="sm"
+                        className="flex-1 text-xs"
+                        disabled={switchAllocationMethodMutation.isPending}
+                        onClick={() => switchAllocationMethodMutation.mutate("by_value")}
+                      >
+                        Split by Product Value
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="text-xs"
+                        disabled={switchAllocationMethodMutation.isPending}
+                        onClick={() => switchAllocationMethodMutation.mutate("by_quantity")}
+                      >
+                        By Qty
+                      </Button>
                     </div>
-                    <p className="mt-1.5 text-xs text-muted-foreground">
-                      {shipment.status === "closed"
-                        ? "All FIFO lots, child broken-pack lots, and order COGS updated."
-                        : costsPosted && effectiveChargesCents > 0
-                          ? "Provisional freight is live on FIFO lots. Close when final bills are confirmed."
-                          : "Apply provisional freight now or complete costing & close shipment."}
-                    </p>
-                  </div>
-
-                  {shipment.status !== "closed" && (
-                    <div className="flex flex-col gap-1.5">
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5">
+                      {isEditable && (
+                        <Button
+                          size="sm"
+                          variant={effectiveChargesCents === 0 ? "default" : "outline"}
+                          className={effectiveChargesCents === 0 && !canCloseOut ? "w-full text-xs" : "text-xs"}
+                          onClick={() => {
+                            setActiveTab("costs");
+                            setShowAddCostDialog(true);
+                          }}
+                        >
+                          <Plus className="h-3.5 w-3.5 mr-1" />
+                          {effectiveChargesCents === 0 ? "Enter Freight / Duty" : "Add / Edit Bill"}
+                        </Button>
+                      )}
                       {canApplyProvisional && (
                         <Button
                           size="sm"
                           variant="outline"
-                          className="w-full text-xs"
+                          className="text-xs"
                           disabled={applyProvisionalMutation.isPending}
                           onClick={() => applyProvisionalMutation.mutate()}
                         >
                           <DollarSign className="h-3.5 w-3.5 mr-1" />
-                          {applyProvisionalMutation.isPending ? "Applying..." : "Apply Provisional Freight"}
+                          {applyProvisionalMutation.isPending ? "Applying..." : "Apply Provisional"}
                         </Button>
                       )}
                       <Button
                         size="sm"
-                        className="w-full"
+                        className="flex-1 text-xs"
                         disabled={!canCloseOut || completeCostingMutation.isPending}
                         onClick={() => completeCostingMutation.mutate()}
                       >
-                        <CheckCircle className="h-3.5 w-3.5 mr-1.5" />
-                        {completeCostingMutation.isPending
-                          ? "Completing..."
-                          : "Complete Costing & Close"}
+                        <CheckCircle className="h-3.5 w-3.5 mr-1" />
+                        {completeCostingMutation.isPending ? "Closing..." : "Close & Lock COGS"}
                       </Button>
                     </div>
                   )}
                 </div>
               </div>
-            </CardContent>
+            </div>
           </Card>
         );
       })()}
@@ -1853,12 +2059,136 @@ export default function InboundShipmentDetail() {
       <Tabs value={activeTab} onValueChange={setActiveTab}>
         <TabsList className="h-auto flex-wrap justify-start gap-1">
           <TabsTrigger value="lines">Lines ({lines.length})</TabsTrigger>
+          {opState && (
+            <TabsTrigger value="receipts">
+              Receipts ({opState.receiving.receipts.length})
+            </TabsTrigger>
+          )}
           <TabsTrigger value="costs">Costs ({costs.length})</TabsTrigger>
           <TabsTrigger value="allocation">Cost review</TabsTrigger>
           <TabsTrigger value="invoices">Invoices ({invoicesData?.summary?.invoiceCount ?? 0})</TabsTrigger>
           <TabsTrigger value="timeline">Timeline</TabsTrigger>
           <TabsTrigger value="tracking">Tracking</TabsTrigger>
         </TabsList>
+
+        {/* ══ Tab: Receipts (Warehouse Receiving Records) ══ */}
+        {opState && (
+          <TabsContent value="receipts" className="space-y-4">
+            <Card>
+              <CardHeader className="py-3 px-4 flex flex-row items-center justify-between space-y-0 border-b">
+                <div>
+                  <CardTitle className="text-sm font-semibold">Linked Warehouse Receipts</CardTitle>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    Owned by Warehouse Receiving (<code className="font-mono">procurement.receiving_orders</code>). Physical counts and FIFO inventory lots originate from these receipts.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {opState.receiving.state === "received" ? (
+                    <span className="text-xs font-medium text-emerald-700">
+                      ✓ All {opState.receiving.expectedBaseUnits.toLocaleString()} shipped units accounted for
+                    </span>
+                  ) : opState.capabilities.canOpenActiveReceipt && opState.receiving.activeReceiptId ? (
+                    <Button
+                      size="sm"
+                      onClick={() => navigate(procurementNavigation.childHref(`/receiving?open=${opState.receiving.activeReceiptId}`))}
+                    >
+                      {`Continue ${opState.receiving.activeReceiptNumber ?? "Open Receipt"} →`}
+                    </Button>
+                  ) : opState.capabilities.canCreateReceipt ? (
+                    <Button
+                      size="sm"
+                      disabled={checkingShipmentReceiptPacks || creatingShipmentReceipt}
+                      onClick={() => void triggerShipmentReceiptCreation()}
+                    >
+                      <Truck className="h-3.5 w-3.5 mr-1.5" />
+                      Start Dock Receipt
+                    </Button>
+                  ) : null}
+                </div>
+              </CardHeader>
+              <CardContent className="p-0">
+                {opState.receiving.receipts.length === 0 ? (
+                  <div className="p-6 text-center text-sm text-muted-foreground">
+                    No warehouse receipts have been created for this shipment yet.
+                  </div>
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Receipt #</TableHead>
+                        <TableHead>Purchase Order</TableHead>
+                        <TableHead>Status</TableHead>
+                        <TableHead>Closed Date</TableHead>
+                        <TableHead className="text-right">Received Base Units</TableHead>
+                        <TableHead>Putaway</TableHead>
+                        <TableHead className="text-right"></TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {opState.receiving.receipts.map((rcpt) => (
+                        <TableRow key={rcpt.id}>
+                          <TableCell className="font-mono font-medium">
+                            <Link
+                              href={procurementNavigation.childHref(`/receiving?open=${rcpt.id}`, { currentLabel: shipment.shipmentNumber })}
+                              className="text-primary hover:underline"
+                            >
+                              {rcpt.receiptNumber}
+                            </Link>
+                          </TableCell>
+                          <TableCell className="font-mono text-sm">
+                            {rcpt.purchaseOrderId && rcpt.poNumber ? (
+                              <Link
+                                href={procurementNavigation.childHref(`/purchase-orders/${rcpt.purchaseOrderId}`, { currentLabel: shipment.shipmentNumber })}
+                                className="text-primary hover:underline"
+                              >
+                                {rcpt.poNumber}
+                              </Link>
+                            ) : (
+                              rcpt.poNumber ?? "—"
+                            )}
+                          </TableCell>
+                          <TableCell>
+                            {rcpt.status === "closed" ? (
+                              <Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-700">
+                                Closed ✓
+                              </Badge>
+                            ) : (
+                              <Badge variant="outline" className="border-blue-300 bg-blue-50 text-blue-800">
+                                {rcpt.status}
+                              </Badge>
+                            )}
+                          </TableCell>
+                          <TableCell className="text-sm text-muted-foreground">
+                            {rcpt.closedDate ? formatDate(rcpt.closedDate) : rcpt.createdAt ? `Opened ${formatDate(rcpt.createdAt)}` : "—"}
+                          </TableCell>
+                          <TableCell className="text-right font-mono font-medium">
+                            {rcpt.receivedBaseUnits.toLocaleString()} / {rcpt.expectedBaseUnits.toLocaleString()}
+                          </TableCell>
+                          <TableCell className="text-sm">
+                            {rcpt.putawayComplete ? (
+                              <span className="text-emerald-700 font-medium">✓ Put away</span>
+                            ) : rcpt.status === "closed" ? (
+                              <span className="text-amber-700">Staged on dock</span>
+                            ) : (
+                              <span className="text-muted-foreground">Pending</span>
+                            )}
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <Button variant="ghost" size="sm" asChild>
+                              <Link href={procurementNavigation.childHref(`/receiving?open=${rcpt.id}`, { currentLabel: shipment.shipmentNumber })}>
+                                Open Receipt →
+                              </Link>
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
+              </CardContent>
+            </Card>
+          </TabsContent>
+        )}
 
         {/* ══ Tab 1: Lines ══ */}
         <TabsContent value="lines" className="space-y-4">
@@ -1909,7 +2239,7 @@ export default function InboundShipmentDetail() {
             );
           })()}
 
-          {isEditable && (
+          {canEditLinesDirectly && (
             <div className="flex gap-2 flex-wrap">
               <Button variant="outline" onClick={lineActions.openAdd} className="min-h-[44px]">
                 <Plus className="h-4 w-4 mr-2" />
@@ -1922,7 +2252,7 @@ export default function InboundShipmentDetail() {
               <Button
                 variant="outline"
                 onClick={() => lineActions.resolve()}
-                disabled={!isEditable || lineActions.busy || lines.length === 0}
+                disabled={!canEditLinesDirectly || lineActions.busy || lines.length === 0}
                 className="min-h-[44px]"
               >
                 <RefreshCw className={`h-4 w-4 mr-2 ${lineActions.busy ? "animate-spin" : ""}`} />
@@ -1931,7 +2261,26 @@ export default function InboundShipmentDetail() {
             </div>
           )}
 
-          <DocumentRelationships root={{ kind: "shipment", id: shipment.id }} lineActions={isEditable ? (relationshipLine) => {
+          {opState && !canEditLinesDirectly && opState.receiving.receipts.length > 0 && shipment.status !== "cancelled" && (
+            <div className="rounded-md border border-emerald-200 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Shipment lines are locked to warehouse receipt{" "}
+                <strong className="font-mono">
+                  {opState.receiving.receipts[0].receiptNumber}
+                </strong>
+                . Use <strong>Edit shipment</strong> in the header for audited quantity corrections.
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveTab("receipts")}
+                className="font-medium text-primary underline"
+              >
+                View Receipt Record →
+              </button>
+            </div>
+          )}
+
+          <DocumentRelationships root={{ kind: "shipment", id: shipment.id }} lineActions={canEditLinesDirectly ? (relationshipLine) => {
             const source = lines.find((line: { id: number }) => line.id === relationshipLine.id);
             return source ? <div className="flex gap-1">
               <Button variant="outline" size="sm" aria-label="Edit shipment line" onClick={() => lineActions.openEditor(source)}>Edit line</Button>

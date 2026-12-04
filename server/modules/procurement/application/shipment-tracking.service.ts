@@ -71,6 +71,14 @@ import { shipmentCostReviewLines } from "@shared/procurement/cost-review-adapter
 import { shipmentAllocationsEqual } from "../domain/shipment-allocation-equality";
 import { shipmentCancellationBlockers, SHIPMENT_CANCELLATION_REASON_MAX_LENGTH } from "../domain/shipment-cancellation";
 import { readShipmentCancellationEvidence } from "../infrastructure/shipment-cancellation.repository";
+import {
+  deriveShipmentOperationalState,
+  deriveShipmentReceivingProjection,
+} from "../domain/shipment-operational-state.domain";
+import {
+  readShipmentReceivingEvidenceBatch,
+  readSingleShipmentOperationalCounts,
+} from "../infrastructure/shipment-operational-state.repository";
 import { readShipmentHealthEvidence, readShipmentProvisionalLotCounts, type ShipmentProvisionalLotCounts, type ShipmentAllocationReadEvidence, type ShipmentHealthReadEvidence } from "../infrastructure/shipment-health-evidence.repository";
 import { CostEvidenceError } from "../../inventory/cost-evidence-values.api";
 import { applyShipmentMeasurementCorrection, type ShipmentCostUpdateApplicationResult } from "./shipment-measurement-correction.service";
@@ -724,6 +732,24 @@ export function createShipmentTrackingService(
 
   async function getShipmentPurchaseOrders(id: number): Promise<ShipmentPurchaseOrderReference[]> {
     return (await storage.getInboundShipmentPurchaseOrders([id])).get(id) ?? [];
+  }
+
+  async function getShipmentOperationalState(id: number) {
+    const shipment = await storage.getInboundShipmentById(id);
+    if (!shipment) throw new ShipmentTrackingError("Shipment not found", 404);
+    const [allocationStatus, operationalCounts] = await Promise.all([
+      getAllocationStatus(id),
+      readSingleShipmentOperationalCounts(db, id, shipment.status),
+    ]);
+    return deriveShipmentOperationalState({
+      shipmentStatus: shipment.status,
+      receivingInput: operationalCounts.receivingInput,
+      effectiveCostCents: allocationStatus.effectiveCostCents,
+      blockerCount: allocationStatus.blockerCount,
+      provisionalLotsCount: operationalCounts.provisionalLotsCount,
+      appliedCostCount: operationalCounts.appliedCostCount,
+      cancellationEvidence: operationalCounts.cancellationEvidence,
+    });
   }
 
   async function updateShipment(id: number, rawUpdates: unknown) {
@@ -1683,11 +1709,20 @@ export function createShipmentTrackingService(
       }
       const purchaseOrders = await storage.getInboundShipmentPurchaseOrders(shipments.map(shipment => shipment.id), tx);
       const physicalLines = await readShipmentPhysicalLines(tx, shipments.map(shipment => shipment.id));
+      const receivingEvidenceByShipment = typeof tx.execute === "function"
+        ? await readShipmentReceivingEvidenceBatch(tx, shipments.map(shipment => ({ id: shipment.id, status: shipment.status })))
+        : new Map();
       // JSON serialization is also the existing HTTP date boundary. Validate the
       // entire outgoing page before sending it, including exact integer money.
       const result = shipmentWorkListPageSchema.safeParse(JSON.parse(JSON.stringify({
-        shipments: shipments.map(shipment => ({ ...readPhysicalShipmentProjection(shipment, physicalLines.get(shipment.id) ?? []),
-          purchaseOrders: purchaseOrders.get(shipment.id) ?? [] })),
+        shipments: shipments.map(shipment => {
+          const rcvEvidence = receivingEvidenceByShipment.get(shipment.id);
+          return {
+            ...readPhysicalShipmentProjection(shipment, physicalLines.get(shipment.id) ?? []),
+            purchaseOrders: purchaseOrders.get(shipment.id) ?? [],
+            ...(rcvEvidence ? { receivingSummary: deriveShipmentReceivingProjection(rcvEvidence).summary } : {}),
+          };
+        }),
         total, limit: query.limit, offset: query.offset, hasMore: query.offset + shipments.length < total, costHealthItems,
       })));
       if (!result.success) throw new ShipmentTrackingError("Current shipment list evidence is incomplete or invalid. Reload shipments.", 500,
@@ -2559,6 +2594,7 @@ export function createShipmentTrackingService(
     getShipments,
     getShipmentPage,
     getShipmentPurchaseOrders,
+    getShipmentOperationalState,
     getReceivingSetup,
     getShipmentsCount: (filters?: any) => storage.getInboundShipmentsCount(filters),
     getShipmentByNumber: (num: string) => storage.getInboundShipmentByNumber(num),

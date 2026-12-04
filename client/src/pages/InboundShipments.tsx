@@ -298,6 +298,43 @@ export default function InboundShipments() {
     { value: "ready_to_push", label: "Ready To Push" }, { value: "stale_provisional", label: "Stale Provisional" },
   ];
 
+  function renderReceivingBadge(shipment: (typeof shipments)[number]) {
+    const rcv = shipment.receivingSummary;
+    if (!rcv || shipment.status === "draft" || shipment.status === "cancelled") {
+      return null;
+    }
+    if (rcv.state === "received") {
+      return (
+        <Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-800 text-[11px] font-medium">
+          {rcv.receiptCount > 1
+            ? `Received ✓ (${rcv.receiptCount})`
+            : rcv.primaryReceiptNumber
+              ? `Received ✓ · ${rcv.primaryReceiptNumber}`
+              : "Received ✓"}
+        </Badge>
+      );
+    }
+    if (rcv.state === "in_progress") {
+      return (
+        <Badge variant="outline" className="border-blue-300 bg-blue-50 text-blue-800 text-[11px] font-medium">
+          {`Open · ${rcv.activeReceiptNumber ?? "At Dock"}`}
+        </Badge>
+      );
+    }
+    if (rcv.state === "partially_received") {
+      return (
+        <Badge variant="outline" className="border-amber-300 bg-amber-50 text-amber-900 text-[11px] font-medium">
+          {`Partial (${rcv.receivedBaseUnits.toLocaleString()}/${rcv.expectedBaseUnits.toLocaleString()})`}
+        </Badge>
+      );
+    }
+    return (
+      <Badge variant="outline" className="text-[11px] text-muted-foreground">
+        Not Received
+      </Badge>
+    );
+  }
+
   function renderLandedCostFollowupBadges(shipmentId: number) {
     const issues = landedCostIssuesByShipment.get(shipmentId) ?? [];
     if (issues.length === 0) return null;
@@ -604,6 +641,7 @@ export default function InboundShipments() {
                         {STATUS_BADGES[shipment.status]?.label || shipment.status}
                       </Badge>
                       {renderModeBadge(shipment.mode)}
+                      {renderReceivingBadge(shipment)}
                       {renderLandedCostFollowupBadges(shipment.id)}
                     </div>
                     <div className="text-sm mt-1">{shipment.carrierName || "No carrier"}</div>
@@ -643,6 +681,7 @@ export default function InboundShipments() {
               <TableHead>Route</TableHead>
               <TableHead>ETA</TableHead>
               <TableHead>Status</TableHead>
+              <TableHead>Dock Receipt</TableHead>
               <TableHead>Landed Cost</TableHead>
               <TableHead className="text-right">Est. Cost</TableHead>
               <TableHead className="text-right">Actual Cost</TableHead>
@@ -651,7 +690,7 @@ export default function InboundShipments() {
           <TableBody>
             {shipments.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={11} className="text-center text-muted-foreground py-8">
+                <TableCell colSpan={12} className="text-center text-muted-foreground py-8">
                   No inbound shipments match these filters.
                 </TableCell>
               </TableRow>
@@ -684,6 +723,7 @@ export default function InboundShipments() {
                       {STATUS_BADGES[shipment.status]?.label || shipment.status}
                     </Badge>
                   </TableCell>
+                  <TableCell>{renderReceivingBadge(shipment) || <span className="text-muted-foreground">—</span>}</TableCell>
                   <TableCell>{renderLandedCostFollowupBadges(shipment.id) || <span className="text-muted-foreground">-</span>}</TableCell>
                   <TableCell className="text-right font-mono">{formatCents(shipment.estimatedTotalCostCents)}</TableCell>
                   <TableCell className="text-right font-mono">{formatCents(shipment.actualTotalCostCents)}</TableCell>
