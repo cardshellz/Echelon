@@ -270,8 +270,8 @@ describe("WH-7: Unified Pick, Replenishment & Single-Owner Inline Case-Break", (
     });
   });
 
-  describe("4. Unified Yes/No Inline Case-Break Flow & Zero Double-Break", () => {
-    it("prompts case_break_confirmation_required, executes ONLY 1 canonical break on YES, and skips break + queues draft Cycle Count on NO", async () => {
+  describe("4. Automatic case replenishment and loose-stock picks", () => {
+    it("uses the canonical conversion when needed and picks existing packs without adding stock or a count", async () => {
       const beforeItem = makeOrderItem({ quantity: 2, pickedQuantity: 0, status: "pending" });
       const completedItem = makeOrderItem({ quantity: 2, pickedQuantity: 2, status: "completed" });
       const binState = { variantQty: 0, reservedQty: 0 };
@@ -339,7 +339,7 @@ describe("WH-7: Unified Pick, Replenishment & Single-Owner Inline Case-Break", (
         }),
       };
       const replenishment = {
-        loadActiveClaimInlineConversionSource: vi.fn(async () => ({
+        loadActiveClaimConversionSource: vi.fn(async () => ({
           locationId: 10,
           locationCode: "R-10",
           variantId: 201,
@@ -401,97 +401,30 @@ describe("WH-7: Unified Pick, Replenishment & Single-Owner Inline Case-Break", (
 
       const service = new PickingUseCases(db as any, inventoryCore as any, replenishment as any, storage as any);
 
-      // Step A: Unconfirmed scan -> prompts Yes/No modal (`case_break_confirmation_required`)
-      const promptRes = await (service as any).applyCanonicalPickProgress(context, {
-        itemId: 501,
-        beforeItem,
-        status: "completed",
-        effectivePickedQuantity: 2,
-        warehouseId: 1,
-        userId: "picker-1",
-        pickMethod: "scan",
-        confirmFoundOnShelf: false,
-      });
-      expect(promptRes.deductResult).toMatchObject({
-        success: false,
-        error: "case_break_confirmation_required",
-        locationCode: "A-01",
-        systemQty: 0,
-        caseBreak: expect.objectContaining({
-          sourceLocationCode: "R-10",
-          qtySourceUnits: 1,
-        }),
-      });
-      expect(pickClaimLine).not.toHaveBeenCalled();
+      const input = {
+        itemId: 501, beforeItem, status: "completed", effectivePickedQuantity: 2,
+        warehouseId: 1, userId: "picker-1", pickMethod: "scan", confirmFoundOnShelf: false,
+      };
+      // Zero recorded stock: the canonical conversion owner handles the
+      // configured replenishment; no popup or second replenishment engine.
+      const pickedAfterReplen = await (service as any).applyCanonicalPickProgress(context, input);
+      expect(pickedAfterReplen.deductResult).toMatchObject({ success: true, authority: "canonical" });
+      expect(pickClaimLine).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ locationStrategy: "strict" }));
       expect(replenishment.createAndExecuteReplen).not.toHaveBeenCalled();
 
-      // Step B: `[ YES ]` (`confirmCaseBreak: true`, picker selected alternate R-11) ->
-      // NEVER calls `replenishment.createAndExecuteReplen` (zero double-break!), passes preferredConversionSourceLocationId=11
-      const yesRes = await (service as any).applyCanonicalPickProgress(context, {
-        itemId: 501,
-        beforeItem,
-        status: "completed",
-        effectivePickedQuantity: 2,
-        warehouseId: 1,
-        userId: "picker-1",
-        pickMethod: "scan",
-        replenSourceLocationId: 11,
-        confirmFoundOnShelf: false,
-        confirmCaseBreak: true,
-      });
-      expect(yesRes.deductResult).toMatchObject({ success: true, authority: "canonical" });
+      // Existing free packs, including stock recorded by the retired No flow,
+      // use recorded stock without opening a case or increasing either count.
+      binState.variantQty = 2;
+      for (const attempt of [input, { ...input, confirmCaseBreak: false, replenSourceLocationId: 10 }]) {
+        const pickedFromBin = await (service as any).applyCanonicalPickProgress(context, attempt);
+        expect(pickedFromBin.deductResult).toMatchObject({ success: true, authority: "canonical" });
+        expect(pickClaimLine).toHaveBeenLastCalledWith(expect.objectContaining({
+          locationStrategy: "reconcile_recorded_stock", skipPackageConversions: true,
+        }));
+      }
       expect(replenishment.createAndExecuteReplen).not.toHaveBeenCalled();
-      expect(pickClaimLine).toHaveBeenCalledTimes(1);
-      expect(pickClaimLine).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          locationStrategy: "strict",
-          preferredConversionSourceLocationId: 11,
-        }),
-      );
+      expect(inventoryCore.adjustInventory).not.toHaveBeenCalled();
       expect(draftCounts).toHaveLength(0);
-
-      // Step C: `[ NO — Stock Was in A-01 ]` (`confirmCaseBreak: false`) ->
-      // Skips case break, adds +2 to A-01, reconciles recorded stock with `skipPackageConversions: true`,
-      // and queues a non-freezing `draft` Cycle Count for `A-01,R-10`!
-      const noRes = await (service as any).applyCanonicalPickProgress(context, {
-        itemId: 501,
-        beforeItem,
-        status: "completed",
-        effectivePickedQuantity: 2,
-        warehouseId: 1,
-        userId: "picker-1",
-        pickMethod: "scan",
-        confirmFoundOnShelf: false,
-        confirmCaseBreak: false,
-      });
-      expect(noRes.deductResult).toMatchObject({
-        success: true,
-        authority: "canonical",
-        autoResolved: expect.objectContaining({
-          adjustment: 2,
-          pickedQty: 2,
-        }),
-      });
-      expect(inventoryCore.adjustInventory).toHaveBeenCalledWith(
-        expect.objectContaining({
-          productVariantId: 101,
-          warehouseLocationId: 1,
-          qtyDelta: 2,
-          reason: expect.stringContaining("case_break_skipped_found_in_pick_bin:"),
-          commandKey: expect.stringContaining("case-break-skipped-adjustment"),
-        }),
-      );
-      expect(pickClaimLine).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          locationStrategy: "reconcile_recorded_stock",
-          skipPackageConversions: true,
-        }),
-      );
-      expect(draftCounts).toHaveLength(1);
-      expect(draftCounts[0]).toMatchObject({
-        status: "draft",
-        locationCodes: "A-01,R-10",
-      });
     });
 
     it("allows replacing an untouched same-warehouse break_pack operation when allowSameWarehouse=true", () => {

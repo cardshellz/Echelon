@@ -496,8 +496,9 @@ async function planRemoteConversionReplacement(
 }
 
 /**
- * Releases the selected remote conversions and reserves their committed
- * finished units at the pick bin, in the caller's SERIALIZABLE transaction.
+ * Replaces conversion-backed demand with recorded finished units at the
+ * pick bin, in the caller's SERIALIZABLE transaction. A pooled follower
+ * doesn't own the donor's case, so it has no source rows to release.
  * The bin's free stock is checked first. When it is short, nothing is written
  * and the error says which bin to count or receive.
  */
@@ -512,6 +513,7 @@ async function replaceRemoteConversionsAtPickLocation(
     warehouseLocationId: number;
     targetInventoryLevelId: number;
     requestedQty: bigint;
+    pooledFollower?: boolean;
     actor: string;
     reason: string;
     occurredAt: Date;
@@ -660,7 +662,7 @@ async function replaceRemoteConversionsAtPickLocation(
 
   const allocations = await inventoryWriter.reserveResource({
     client,
-    commandKey: `${input.commandKey}:remote-conversion-reserve`,
+    commandKey: `${input.commandKey}:${input.pooledFollower ? "pooled-stock" : "remote-conversion"}-reserve`,
     claimId: input.claim.id,
     claimResourceId: targetResourceId,
     inventoryLevelId: input.targetInventoryLevelId,
@@ -713,6 +715,7 @@ async function replaceRemoteConversionsAtPickLocation(
     targetClaimResourceId: targetResourceId.toString(),
     requestedPickQty: input.requestedQty.toString(),
     replacedTargetQty: replacement.replacedTargetQty.toString(),
+    ...(input.pooledFollower ? { replacedPooledFollowerQty: replacement.replacedTargetQty.toString() } : {}),
     releasedOperations: replacement.operations.map((operation) => ({
       operationKey: operation.operationKey,
       warehouseId: operation.warehouseId,
@@ -883,6 +886,25 @@ export async function reconcilePickLocation(
         reason: input.reason,
         occurredAt: input.occurredAt,
       }, replacement);
+      return;
+    }
+    // A follower's frozen plan describes a promise, not a reservation of the
+    // donor's case. Bind only this line using free finished stock; picking it
+    // reduces the live remaining demand used by the pooled-capacity query.
+    const lineKey = `order-item:${input.line.orderItemId}`;
+    const pooledQty = (input.claim.plan.pooledOperations ?? [])
+      .filter(op => op.lineKey === lineKey && op.destinationVariantId === input.line.targetVariantId
+        && op.warehouseId === targetWarehouseId)
+      .reduce((sum, op) => sum + BigInt(op.committedOutputQty), BigInt(0));
+    if (input.allowSameWarehouseConversionReplacement && pooledQty >= input.quantity
+      && !input.claim.plan.operations.some(op => op.lineKey === lineKey)) {
+      await replaceRemoteConversionsAtPickLocation(client, inventoryWriter, {
+        ...input,
+        pickWarehouseId: targetWarehouseId,
+        targetInventoryLevelId: positiveInteger(targetRow.inventory_level_id, "inventoryLevel.id"),
+        requestedQty: input.quantity,
+        pooledFollower: true,
+      }, { operations: [], releases: [], replacedTargetQty: input.quantity });
       return;
     }
   }
