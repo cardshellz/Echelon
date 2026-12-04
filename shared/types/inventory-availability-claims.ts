@@ -171,9 +171,8 @@ const canonicalAvailabilityClaimPickCommandBaseSchema = z.object({
   wmsProgress: canonicalWmsPickProgressSchema.optional(),
   assemblyWork: assemblyOutputPickFenceSchema.optional(),
   /**
-   * When true, picker confirmed physical stock was already in the pick bin (`[ NO ]`
-   * on inline case-break prompt), so untouched package conversions for this line
-   * are skipped and replaced by direct stock at the pick location.
+   * Use recorded finished stock for the line instead of executing an untouched
+   * package conversion. The inventory owner rechecks exact availability.
    */
   skipPackageConversions: z.literal(true).optional(),
   /**

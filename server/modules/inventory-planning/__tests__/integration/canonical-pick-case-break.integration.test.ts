@@ -135,6 +135,69 @@ suite.sequential("canonical picker case conversions with active quantity authori
     expect(await evidence()).toEqual(committed);
   });
 
+  it.each(["reconcile_recorded_stock", "strict"] as const)("picks loose stock for a pooled follower without touching its donor or another picked line (%s)", async locationStrategy => {
+    const donorClaimId = claimId;
+    const donorOperationKey = "case-pack";
+    const key = pickingCommandKey("pick", randomUUID());
+    await installWarehouseOperationMigration(context.pool);
+    await context.pool.query(`INSERT INTO wms.orders(id,order_number,warehouse_id,warehouse_status,on_hold)
+      VALUES(3,'#POOLED-PICK',1,'in_progress',0);
+      INSERT INTO wms.order_items(id,order_id,sku,name,location,product_id,catalog_product_id,inventory_tracking,
+        quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping,unit_price_cents,paid_price_cents,total_price_cents,zone)
+        VALUES(31,3,'P5','Pooled pack','PICK',101,20,true,1,0,0,'pending',false,1,100,100,100,'P'),
+              (32,3,'P5','Direct pack','PICK',101,20,true,1,0,0,'pending',false,1,100,100,100,'P')`);
+    const plan = claimPlanSchema.parse({ requestKey: "pooled-pick", scope: { kind: "warehouse", warehouseId: 1 }, status: "satisfied",
+      lines: [31, 32].map(id => ({ lineKey: `order-item:${id}`, targetVariantId: 101, requestedQty: "1", plannedQty: "1", shortfallQty: "0" })),
+      resourceClaims: [{ lineKey: "order-item:32", consumerOperationKey: null, warehouseId: 1, warehouseLocationId: 100,
+        inventoryLevelId: 10, sourceVariantId: 101, claimedQty: "1" }],
+      operations: [], pooledOperations: [{ lineKey: "order-item:31", warehouseId: 1, donorClaimId, donorOperationKey,
+        operationType: "break_pack", authorityId: 1, sourceVariantId: 102, destinationVariantId: 101,
+        committedOutputQty: "1", outputLocationId: 100 }],
+      fulfillmentGroups: [{ groupKey: "pooled-pick:warehouse:1", warehouseId: 1,
+        lineAllocations: [31, 32].map(id => ({ lineKey: `order-item:${id}`, targetVariantId: 101, plannedQty: "1" })) }],
+      modelEvidence: [], blockers: [], snapshotFingerprint: "b".repeat(64) });
+    await context.transaction(async client => {
+      claimId = (await client.query(`INSERT INTO inventory.availability_claims(claim_key,order_id,revision,status,plan_status,scope_kind,scope_warehouse_id,
+        activation_run_id,runtime_authority_revision,request_hash,plan_hash,snapshot_fingerprint,request_payload,plan_payload,model_evidence,requested_by,reason,reserved_at)
+        SELECT 'pooled-pick',3,1,'active','satisfied','warehouse',1,activation_run_id,revision,$1,$1,$2,$3,$3,'[]','picker','Fixture follower',$4
+        FROM inventory.availability_runtime_authority RETURNING id`, [hash(plan), plan.snapshotFingerprint, JSON.stringify(plan), now])).rows[0].id;
+      await client.query(`INSERT INTO inventory.availability_claim_lines(claim_id,line_key,order_item_id,target_variant_id,requested_qty,planned_qty,shortfall_qty)
+        VALUES($1,'order-item:31',31,101,1,1,0)`, [claimId]);
+      const lineId = (await client.query(`INSERT INTO inventory.availability_claim_lines(claim_id,line_key,order_item_id,target_variant_id,requested_qty,planned_qty,shortfall_qty)
+        VALUES($1,'order-item:32',32,101,1,1,0) RETURNING id`, [claimId])).rows[0].id;
+      const resourceId = (await client.query(`INSERT INTO inventory.availability_claim_resources(claim_id,claim_line_id,warehouse_id,
+        warehouse_location_id,inventory_level_id,source_variant_id,claimed_qty) VALUES($1,$2,1,100,10,101,1) RETURNING id`, [claimId,lineId])).rows[0].id;
+      const allocations = await new PostgresCanonicalClaimInventoryRepository().reserveResource({ client,
+        commandKey: "pooled-sibling-reserve", claimId: BigInt(claimId), claimResourceId: BigInt(resourceId), inventoryLevelId: 10,
+        warehouseLocationId: 100, sourceVariantId: 101, claimedQty: 1, orderId: 3, orderItemId: 32, consumerOperationKey: null,
+        actor: "fixture", occurredAt: now });
+      for (const lot of allocations) await client.query(`INSERT INTO inventory.availability_claim_lot_allocations
+        (claim_id,claim_resource_id,inventory_lot_id,claimed_qty,unit_cost_mills,po_unit_cost_mills,packaging_unit_cost_mills,landed_unit_cost_mills)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, [claimId,resourceId,lot.inventoryLotId,lot.qty,lot.unitCostMills.toString(),
+        lot.poUnitCostMills.toString(),lot.packagingUnitCostMills.toString(),lot.landedUnitCostMills.toString()]);
+    });
+    const progress = { expectedStatus: "pending", expectedPickedQuantity: 0, targetStatus: "completed", targetPickedQuantity: 1 } as const;
+    await owner.pickClaimLine(command({ orderItemId: 32, quantity: "1", idempotencyKey: "already-picked-sibling", wmsProgress: progress }));
+    const donor = (await context.pool.query("SELECT * FROM inventory.availability_claim_operations WHERE claim_id=$1", [donorClaimId])).rows;
+    const stock = (await context.pool.query("SELECT * FROM inventory.inventory_levels WHERE id IN (10,20) ORDER BY id")).rows;
+    const sibling = (await context.pool.query("SELECT * FROM inventory.availability_claim_lines WHERE order_item_id=32")).rows;
+    const adjustments = () => context.pool.query(`SELECT id FROM inventory.inventory_transactions
+      WHERE transaction_type='adjustment' AND product_variant_id IN (101,102) ORDER BY id`);
+    const previousAdjustments = (await adjustments()).rows;
+    const orm = drizzle(context.pool);
+    await preparePickingCommand(orm as any, key, { action: "pick", itemId: 31, actor: "picker", params: { pickedQuantity: 1, status: "completed" } }, () => now);
+    const input = command({ orderItemId: 31, quantity: "1", idempotencyKey: key, wmsProgress: progress,
+      locationStrategy, ...(locationStrategy === "reconcile_recorded_stock" ? { skipPackageConversions: true } : {}) });
+    await expect(owner.pickClaimLine(input)).resolves.toMatchObject({ outcome: "picked", claimId, quantity: "1" });
+    await expect(owner.pickClaimLine(input)).resolves.toMatchObject({ idempotentReplay: true });
+    const latest = (await context.pool.query("SELECT * FROM inventory.inventory_levels WHERE id IN (10,20) ORDER BY id")).rows;
+    expect(latest[0]).toMatchObject({ variant_qty: stock[0].variant_qty - 1, reserved_qty: stock[0].reserved_qty, picked_qty: stock[0].picked_qty + 1 });
+    expect(latest[1]).toEqual(stock[1]);
+    expect((await context.pool.query("SELECT * FROM inventory.availability_claim_operations WHERE claim_id=$1", [donorClaimId])).rows).toEqual(donor);
+    expect((await context.pool.query("SELECT * FROM inventory.availability_claim_lines WHERE order_item_id=32")).rows).toEqual(sibling);
+    expect((await adjustments()).rows).toEqual(previousAdjustments);
+  });
+
   it("posts inline case replenishment with missing history and retains accounting follow-up after commit", async () => {
     await context.pool.query("UPDATE inventory.inventory_lots SET qty_received=0 WHERE id=5");
     const results = await Promise.all([owner.pickClaimLine(command()),owner.pickClaimLine(command())]);

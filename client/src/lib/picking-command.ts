@@ -96,10 +96,16 @@ export async function sendPickingCommand<T>(
       ? rest
       : body;
   };
-  if (
-    canonicalJson(intent(command.payload)) !==
-    canonicalJson(intent(JSON.parse(JSON.stringify(payload))))
-  ) {
+  const nextIntent = intent(JSON.parse(JSON.stringify(payload)));
+  const priorIntent = intent(command.payload);
+  // The retired No button saved a source-bin hint even though it explicitly
+  // forbade using that case. A fresh scan of the same pick may retry that
+  // exact stored command instead of forcing the picker to clear it first.
+  const retryRetiredNo = action === "pick" && priorIntent.confirmCaseBreak === false
+    && nextIntent.confirmCaseBreak === undefined && nextIntent.replenSourceLocationId === undefined;
+  const comparablePrior = retryRetiredNo ? Object.fromEntries(Object.entries(priorIntent)
+    .filter(([field]) => field !== "confirmCaseBreak" && field !== "replenSourceLocationId")) : priorIntent;
+  if (canonicalJson(comparablePrior) !== canonicalJson(nextIntent)) {
     throw new PendingPickingCommandConflictError(action, itemId, command);
   }
   const serialized = JSON.stringify(command);
