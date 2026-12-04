@@ -257,6 +257,18 @@ describe("unit-economics domain math, tier deduplication & legacy spreadsheet up
         sortedProductUpvs: [100, 10_000],
       }),
     ).toBe("pack");
+
+    // Live Shopify retail price takes precedence over stale catalog.product_variants.price_cents
+    const liveOverrideSnapshot: UnitEconomicsSnapshot = {
+      ...snapshot,
+      shopifyPricesByNumericVariantId: new Map([
+        ["9001", 349],
+        ["9002", 5999],
+      ]),
+    };
+    const liveReport = buildUnitEconomicsReportFromSnapshot(liveOverrideSnapshot);
+    expect(liveReport.products[0].variants[0].retail.priceCents).toBe(349);
+    expect(liveReport.products[0].variants[0].retail.source).toBe("shopify");
   });
 
   it("skips blank spreadsheet rows and scales per-unit cost to pack & case variants", async () => {

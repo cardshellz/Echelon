@@ -233,12 +233,12 @@ export function buildUnitEconomicsReportFromSnapshot(
       const shopifyFallbackCents = numericVarId
         ? snapshot.shopifyPricesByNumericVariantId.get(numericVarId) ?? null
         : null;
-      const retailPriceCents = pv.catalogPriceCents ?? shopifyFallbackCents;
+      const retailPriceCents = shopifyFallbackCents ?? pv.catalogPriceCents;
       const retailSource: VariantPriceMargin["source"] =
-        pv.catalogPriceCents !== null
-          ? "catalog"
-          : shopifyFallbackCents !== null
-            ? "shopify"
+        shopifyFallbackCents !== null
+          ? "shopify"
+          : pv.catalogPriceCents !== null
+            ? "catalog"
             : "missing";
 
       const retail = computeVariantPriceMargin({
