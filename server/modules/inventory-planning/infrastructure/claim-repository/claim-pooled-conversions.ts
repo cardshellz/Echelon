@@ -348,6 +348,7 @@ export async function materializePooledFollowerPick(
     pickWarehouseId: number;
     authority: RuntimeAuthority;
     occurredAt: Date;
+    confirmedShipment: boolean;
     executeDonorOperation: (donorInput: {
       donorClaim: PersistedClaim;
       executionCommand: ReturnType<typeof canonicalAvailabilityClaimOperationExecutionCommandSchema.parse>;
@@ -438,7 +439,7 @@ export async function materializePooledFollowerPick(
         { claimId: donorClaim.id.toString(), operationKey: donorPlannedOp.operationKey },
       );
     }
-    if (!await deps.isPackageConversionInline(client, {
+    if (!input.confirmedShipment && !await deps.isPackageConversionInline(client, {
       destinationVariantId: donorPlannedOp.destinationVariantId,
       warehouseId: input.pickWarehouseId,
       outputQty: BigInt(donorPlannedOp.outputQty),

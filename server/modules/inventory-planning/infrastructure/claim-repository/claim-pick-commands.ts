@@ -122,16 +122,15 @@ export async function executePickClaimLine(
           },
         );
       }
-      if (command.wmsProgress?.pickCorrectionId) {
-        await lockClaimPickCorrection(
+      const confirmedShipment = command.wmsProgress?.pickCorrectionId
+        ? await lockClaimPickCorrection(
           client,
           command.wmsProgress.pickCorrectionId,
           command.orderItemId,
           command.wmsProgress.targetPickedQuantity,
           command.actor,
           command.wmsProgress.pickCorrectionRevision,
-        );
-      }
+        ) : false;
       const lockedClaim = await loadClaimById(client, claimId, true);
       if (!lockedClaim || lockedClaim.status !== "active" || lockedClaim.orderId !== preliminaryClaim.orderId) {
         throw new InventoryAvailabilityClaimRepositoryError(
@@ -216,6 +215,7 @@ export async function executePickClaimLine(
           pickWarehouseId,
           authority,
           occurredAt,
+          confirmedShipment,
           executeDonorOperation: async ({ donorClaim, executionCommand, relocatedTarget }) => {
             await executeLockedPackageOperation(
               deps,
@@ -240,6 +240,7 @@ export async function executePickClaimLine(
           quantity,
           pickWarehouseId,
           occurredAt,
+          confirmedShipment,
         )) {
           line = await loadFulfillmentClaimLine(client, claim.id, command.orderItemId);
         }
