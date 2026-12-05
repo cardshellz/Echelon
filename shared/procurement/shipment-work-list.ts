@@ -2,6 +2,7 @@ import { z } from "zod";
 import { SHIPMENT_HEADER_MODES } from "./shipment-header-input";
 import { shipmentPurchaseOrderReferencesSchema } from "./shipment-purchase-orders";
 import { landedCostHealthSchema } from "./landed-cost-health";
+import { shipmentListReceivingSummarySchema } from "./shipment-operational-state";
 
 export const SHIPMENT_LIST_STATUSES = ["draft", "booked", "in_transit", "at_port", "customs_clearance", "delivered", "costing", "closed", "cancelled"] as const;
 export const SHIPMENT_COST_FILTERS = ["all", "any", "critical", "warning", "allocation", "needs_finalize", "ready_to_push", "stale_provisional"] as const;
@@ -44,6 +45,7 @@ export const shipmentWorkListItemSchema = z.object({
   allocationMethodDefault: text.optional(), internalNotes: text.optional(), createdBy: text.optional(), closedBy: text.optional(),
   shipDate: date.optional(), etd: date.optional(), actualArrival: date.optional(), customsClearedDate: date.optional(),
   deliveredDate: date.optional(), closedAt: date.optional(), updatedAt: date.optional(), lineCount: count.optional(),
+  receivingSummary: shipmentListReceivingSummarySchema.optional(),
 }).strict();
 export const shipmentWorkListPageSchema = z.object({
   shipments: z.array(shipmentWorkListItemSchema), total: count,

@@ -224,6 +224,54 @@ describe("inbound shipment routes", () => {
     expect(shipmentTracking.getShipmentPurchaseOrders).toHaveBeenCalledExactlyOnceWith(42);
   });
 
+  it("includes server-computed operationalState on shipment detail when provided by shipmentTracking", async () => {
+    const operationalState = {
+      transitStage: "arrived",
+      receiving: {
+        state: "received",
+        expectedBaseUnits: 525000,
+        receivedBaseUnits: 525000,
+        remainingBaseUnits: 0,
+        putawayComplete: true,
+        receipts: [],
+        activeReceiptId: null,
+        activeReceiptNumber: null,
+        canCreateReceipt: false,
+        blockedReason: "All 525,000 shipped units have already been received.",
+      },
+      costing: {
+        state: "provisional_live",
+        effectiveCostCents: 562178,
+        blockerCount: 0,
+        provisionalLotsCount: 117,
+      },
+      capabilities: {
+        canAdvanceTransit: false,
+        canCreateReceipt: false,
+        canOpenActiveReceipt: false,
+        canEditLinesDirectly: false,
+        canApplyProvisionalCosts: false,
+        canCloseShipment: true,
+        canReopenCosting: false,
+        canCancel: false,
+        cancelBlockedReasons: ["receivingHistory"],
+      },
+    };
+    const shipmentTracking = buildShipmentTrackingMock({
+      getShipment: vi.fn().mockResolvedValue({ id: 95, shipmentNumber: "#S260808000749" }),
+      getEnrichedLines: vi.fn().mockResolvedValue([]),
+      getShipmentPurchaseOrders: vi.fn().mockResolvedValue([]),
+      getStatusHistory: vi.fn().mockResolvedValue([]),
+      getShipmentOperationalState: vi.fn().mockResolvedValue(operationalState),
+    });
+    mocks.apLedger.getShipmentCostPaymentStatus.mockResolvedValue(null);
+    server = await startServer(buildApp(shipmentTracking));
+    const response = await requestJson(server.url, "GET", "/api/inbound-shipments/95");
+    expect(response.status).toBe(200);
+    expect(response.body.operationalState).toEqual(operationalState);
+    expect(shipmentTracking.getShipmentOperationalState).toHaveBeenCalledExactlyOnceWith(95);
+  });
+
   it("does not conceal a failed purchase-reference read as an unlinked shipment", async () => {
     const shipmentTracking = buildShipmentTrackingMock({
       getShipment: vi.fn().mockResolvedValue({ id: 42, shipmentNumber: "S-42" }),
