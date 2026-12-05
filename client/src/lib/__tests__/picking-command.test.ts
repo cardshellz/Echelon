@@ -26,6 +26,22 @@ function memoryStorage(): Storage {
   };
 }
 describe("retained warehouse command intent", () => {
+  it("retries the exact retired No payload from an equivalent scan after reload", async () => {
+    const storage = memoryStorage();
+    const send = vi.fn<PickingCommandSender>()
+      .mockRejectedValueOnce(new Error("original pick failed"))
+      .mockResolvedValueOnce({ pickedQuantity: 1 });
+    const scan = { pickedQuantity: 1, status: "completed", pickMethod: "scan",
+      warehouseLocationId: 1134, confirmFoundOnShelf: false };
+    await expect(sendPickingCommand("pick", 330247, { ...scan, confirmCaseBreak: false, replenSourceLocationId: 1287 },
+      send, storage, () => uuid)).rejects.toThrow("original pick failed");
+    await expect(sendPickingCommand("pick", 330247, { ...scan, pickedQuantity: 2 }, send, storage))
+      .rejects.toBeInstanceOf(PendingPickingCommandConflictError);
+    await expect(sendPickingCommand("pick", 330247, scan, send, storage)).resolves.toEqual({ pickedQuantity: 1 });
+    expect(send.mock.calls[1][0]).toEqual(send.mock.calls[0][0]);
+    expect(storage.length).toBe(0);
+  });
+
   it("retains one UUID/body through response loss and page restart", async () => {
     const storage = memoryStorage();
     const send = vi

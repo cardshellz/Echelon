@@ -29,7 +29,7 @@ import {
   releaseClaimResources,
   reserveClaimResources,
 } from "./claim-persistence";
-import { loadFulfillmentClaimLine } from "./claim-pick-reconciliation";
+import { loadFulfillmentClaimLine, reconcilePickLocation } from "./claim-pick-reconciliation";
 import {
   hash,
   InventoryAvailabilityClaimRepositoryError,
@@ -340,7 +340,7 @@ export async function materializePooledFollowerPick(
   deps: ClaimRepositoryDependencies,
   client: PoolClient,
   input: {
-    claim: PersistedClaim;
+    claim: FulfillmentClaim;
     order: LockedOrder;
     line: FulfillmentClaimLine;
     command: CanonicalAvailabilityClaimPickCommand;
@@ -378,6 +378,28 @@ export async function materializePooledFollowerPick(
     : BigInt(0);
 
   if (freeAtPickBin >= neededQty) {
+    const selectedBin = input.command.warehouseLocationId;
+    const directStockElsewhere = input.line.resources.some(resource =>
+      resource.warehouseLocationId !== selectedBin && openResourceQty(resource) > BigInt(0));
+    const selectedOpen = input.line.resources.filter(resource => resource.warehouseLocationId === selectedBin)
+      .reduce((sum, resource) => sum + openResourceQty(resource), BigInt(0));
+    const missingInBin = input.quantity - selectedOpen;
+    const pooledHere = pooledOps.filter(op => op.warehouseId === input.pickWarehouseId)
+      .reduce((sum, op) => sum + BigInt(op.committedOutputQty), BigInt(0));
+    if (!directStockElsewhere && freeAtPickBin >= missingInBin && pooledHere >= missingInBin
+      && !input.claim.plan.operations.some(op => op.lineKey === lineKey)) {
+      // If stock arrived after the gun read its queue, use the same safe
+      // line-local path as a recorded-stock pick. Never replace already-picked
+      // sibling lines merely to bind this pack.
+      await reconcilePickLocation(client, deps.inventoryWriter, {
+        commandKey: `canonical:pooled-pick-rebind:${input.command.idempotencyKey}`,
+        claim: input.claim, line: input.line, orderWarehouseId: input.order.warehouseId,
+        warehouseLocationId: selectedBin, quantity: missingInBin,
+        allowSameWarehouseConversionReplacement: true,
+        actor: input.command.actor, reason: input.command.reason, occurredAt: input.occurredAt,
+      });
+      return { claim: input.claim, line: await loadFulfillmentClaimLine(client, input.claim.id, input.command.orderItemId) };
+    }
     const rebound = await supersedeSingleFollowerOntoAvailableStock(deps, client, {
       order: input.order,
       claim: input.claim,

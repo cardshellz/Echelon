@@ -357,29 +357,6 @@ type Storage = {
 
 export type PickInventoryContext = PickingInventoryContext;
 
-export type CaseBreakPromptDetails = {
-  sourceLocationId: number | null;
-  sourceLocationCode: string;
-  sourceVariantId: number | null;
-  sourceVariantSku: string | null;
-  sourceVariantName: string | null;
-  qtySourceUnits: number;
-  qtyTargetUnits: number;
-  replenMethod: string;
-  availableSources?: Array<{
-    locationId: number;
-    locationCode: string;
-    variantId: number;
-    variantSku: string | null;
-    variantName: string | null;
-    availableQty: number;
-    unitsPerVariant: number;
-    qtySourceUnits: number;
-    qtyTargetUnits: number;
-    replenMethod: string;
-  }>;
-};
-
 export type PickItemResult =
   | { success: true; item: OrderItem; inventory: PickInventoryContext; followupPending?: boolean; message?: string }
   | {
@@ -389,7 +366,6 @@ export type PickItemResult =
       locationId?: number | null;
       locationCode?: string | null;
       systemQty?: number;
-      caseBreak?: CaseBreakPromptDetails;
     };
 
 export type UnpickItemResult =
@@ -444,7 +420,6 @@ type DeductInventoryResult =
       systemQty: number;
       pickerBlocking?: boolean;
       shipmentBlocking?: boolean;
-      caseBreak?: CaseBreakPromptDetails;
     }
   | {
       success: true;
@@ -1970,7 +1945,9 @@ export class PickingUseCases {
     const target = resolved.target!;
     let prePickReplen: PrePickReplenResult | undefined;
     let foundOnShelfResolved: InventoryAutoResolved | undefined;
-    let skipCanonicalConversion = false;
+    // A retained command from the old UI that explicitly declined a break
+    // must not do the opposite on retry, or add stock a second time.
+    let skipCanonicalConversion = input.confirmCaseBreak === false;
     const pickLocObj = resolved.locations.find((loc) => loc.id === target.locationId);
     const locationIsPickerSafe =
       pickLocObj?.isPickable === 1 &&
@@ -2030,25 +2007,14 @@ export class PickingUseCases {
       currentBinQty >= remainingPickQuantity &&
       !recordsConfirmedShipment(input) &&
       locationIsPickerSafe &&
-      input.confirmCaseBreak !== true &&
-      input.replenSourceLocationId == null
+      input.confirmCaseBreak !== true
     ) {
-      // Surplus reuse across concurrent orders: if an earlier order's inline or queued
-      // case break already deposited enough unreserved loose packs into this pick bin
-      // to cover this order's untouched conversion, fulfill directly from those loose
-      // packs (`skipPackageConversions: true`) and release the redundant Reserve case!
+      // Prefer loose stock to an owned case. The canonical pick owner makes
+      // this choice for pooled promises against current, locked stock instead
+      // of freezing a no-conversion intent from this earlier read.
       const lineKey = `order-item:${input.itemId}`;
-      const plannedConversion =
-        claim.plan?.operations?.find?.(
-          (op: any) =>
-            op.lineKey === lineKey &&
-            ["break_pack", "assemble_pack", "directed_conversion"].includes(String(op.operationType)),
-        ) ??
-        claim.plan?.pooledOperations?.find?.(
-          (op: any) =>
-            op.lineKey === lineKey &&
-            ["break_pack", "assemble_pack", "directed_conversion"].includes(String(op.operationType)),
-        );
+      const ownedConversion = claim.plan?.operations?.find?.(op => op.lineKey === lineKey
+        && ["break_pack", "assemble_pack", "directed_conversion"].includes(op.operationType));
       const hasBuildOp = claim.plan?.operations?.some?.(
         (op: any) => op.lineKey === lineKey && String(op.operationType) === "component_build",
       );
@@ -2058,7 +2024,7 @@ export class PickingUseCases {
           !res.consumerOperationKey &&
           Number(res.sourceVariantId) === target.productVariantId,
       );
-      if (plannedConversion && !hasBuildOp && !hasDirectResource) {
+      if (ownedConversion && !hasBuildOp && !hasDirectResource) {
         const openConversion =
           typeof this.replenishment?.loadActiveClaimConversionSource === "function"
             ? await this.replenishment.loadActiveClaimConversionSource(
@@ -2071,14 +2037,14 @@ export class PickingUseCases {
           const freeInPickBin = Math.max(0, currentBinQty - currentBinReservedQty);
           const requiredFree = Math.max(
             remainingPickQuantity,
-            Number(openConversion.committedOutputQty ?? plannedConversion.committedOutputQty ?? remainingPickQuantity),
+            Number(openConversion.committedOutputQty ?? ownedConversion.committedOutputQty ?? remainingPickQuantity),
           );
           if (freeInPickBin >= requiredFree) {
             skipCanonicalConversion = true;
           }
         }
       }
-    } else if (currentBinQty < remainingPickQuantity && !recordsConfirmedShipment(input) && locationIsPickerSafe) {
+    } else if (currentBinQty < remainingPickQuantity && !skipCanonicalConversion && !recordsConfirmedShipment(input) && locationIsPickerSafe) {
       // If the claim line was planned short when the order arrived and a Case was
       // received into Reserve later, refresh claim supply first so the claim can
       // own that single Case break cleanly without dual-engine collisions.
@@ -2134,207 +2100,29 @@ export class PickingUseCases {
           })
           .catch(() => null);
       }
-      const claimOwnedSource =
-        claimConversionSource && claimConversionSource.executionMode !== "queue"
-          ? claimConversionSource
-          : null;
       const claimOwnsConversion = Boolean(claimConversionSource || plannedConversion);
-
-      const availableSources =
-        !claimConversionIsQueued && typeof this.replenishment?.listEligibleReplenSources === "function"
-          ? await this.replenishment
-              .listEligibleReplenSources(target.productVariantId, target.locationId, remainingPickQuantity, {
-                orderId: input.beforeItem.orderId,
-                orderItemId: input.itemId,
-              })
-              .catch(() => [])
-          : [];
-
-      const guidance =
-        !claimOwnsConversion && typeof this.replenishment?.checkReplenNeeded === "function"
-          ? await this.replenishment
-              .checkReplenNeeded(target.productVariantId, target.locationId, {
-                forceWhenAtOrBelowZero: true,
-                minDestinationQty: remainingPickQuantity - currentBinQty,
-              })
-              .catch(() => null)
-          : null;
-
-      let caseBreakDetails: CaseBreakPromptDetails | null = null;
-      if (claimOwnedSource) {
-        const preferred =
-          input.replenSourceLocationId != null
-            ? availableSources.find((src) => src.locationId === input.replenSourceLocationId)
-            : undefined;
-        caseBreakDetails = {
-          sourceLocationId: preferred?.locationId ?? claimOwnedSource.locationId,
-          sourceLocationCode: preferred?.locationCode ?? claimOwnedSource.locationCode,
-          sourceVariantId: preferred?.variantId ?? claimOwnedSource.variantId,
-          sourceVariantSku: preferred?.variantSku ?? claimOwnedSource.variantSku,
-          sourceVariantName: preferred?.variantName ?? claimOwnedSource.variantName,
-          qtySourceUnits: preferred?.qtySourceUnits ?? claimOwnedSource.claimedQty,
-          qtyTargetUnits:
-            preferred?.qtyTargetUnits ?? claimOwnedSource.claimedQty * claimOwnedSource.unitsPerVariant,
-          replenMethod: preferred?.replenMethod ?? claimOwnedSource.replenMethod,
-          ...(availableSources.length > 0 ? { availableSources } : {}),
-        };
-      } else if (plannedConversion && !claimConversionIsQueued) {
-        const planInputResource =
-          "operationKey" in plannedConversion
-            ? claim.plan?.resourceClaims?.find?.(
-                (res) => res.consumerOperationKey === plannedConversion.operationKey,
-              )
-            : undefined;
-        const planSourceLoc = planInputResource
-          ? resolved.locations.find((loc) => loc.id === Number(planInputResource.warehouseLocationId))
-          : undefined;
-        const preferred =
-          input.replenSourceLocationId != null
-            ? availableSources.find((src) => src.locationId === input.replenSourceLocationId)
-            : availableSources[0];
-        const fallbackOutputQty =
-          "outputQty" in plannedConversion
-            ? plannedConversion.outputQty
-            : plannedConversion.committedOutputQty;
-        caseBreakDetails = {
-          sourceLocationId: preferred?.locationId ?? (planInputResource ? Number(planInputResource.warehouseLocationId) : null),
-          sourceLocationCode: preferred?.locationCode ?? planSourceLoc?.code ?? "RESERVE",
-          sourceVariantId: preferred?.variantId ?? (planInputResource ? Number(planInputResource.sourceVariantId) : null),
-          sourceVariantSku: preferred?.variantSku ?? null,
-          sourceVariantName: preferred?.variantName ?? null,
-          qtySourceUnits: preferred?.qtySourceUnits ?? Math.max(1, Number(planInputResource?.claimedQty ?? 1)),
-          qtyTargetUnits: preferred?.qtyTargetUnits ?? Math.max(1, Number(fallbackOutputQty ?? 1)),
-          replenMethod: plannedConversion.operationType === "break_pack" ? "case_break" : "package_conversion",
-          ...(availableSources.length > 0 ? { availableSources } : {}),
-        };
-      } else if (
-        guidance?.needed &&
-        !guidance.stockout &&
-        guidance.executionMode === "inline" &&
-        guidance.sourceLocationCode
-      ) {
-        const preferred =
-          input.replenSourceLocationId != null
-            ? availableSources.find((src) => src.locationId === input.replenSourceLocationId)
-            : undefined;
-        caseBreakDetails = {
-          sourceLocationId: preferred?.locationId ?? guidance.sourceLocationId ?? null,
-          sourceLocationCode: preferred?.locationCode ?? guidance.sourceLocationCode,
-          sourceVariantId: preferred?.variantId ?? guidance.sourceVariantId ?? null,
-          sourceVariantSku: preferred?.variantSku ?? guidance.sourceVariantSku ?? null,
-          sourceVariantName: preferred?.variantName ?? guidance.sourceVariantName ?? null,
-          qtySourceUnits: preferred?.qtySourceUnits ?? Math.max(1, Number(guidance.qtySourceUnits ?? 1)),
-          qtyTargetUnits: preferred?.qtyTargetUnits ?? Math.max(1, Number(guidance.qtyTargetUnits ?? 1)),
-          replenMethod: preferred?.replenMethod ?? guidance.replenMethod,
-          ...(availableSources.length > 0 ? { availableSources } : {}),
-        };
-      }
-
-      if (caseBreakDetails) {
-        // Prompt Yes/No confirmation on interactive picker requests (`confirmFoundOnShelf === false`)
-        // whenever `confirmCaseBreak` has not been answered yet.
-        if (input.confirmCaseBreak === undefined && input.confirmFoundOnShelf === false) {
-          return {
-            item: input.beforeItem,
-            idempotentReplay: false,
-            deductResult: {
-              success: false,
-              error: "case_break_confirmation_required",
-              message: `Did you break ${caseBreakDetails.qtySourceUnits} from ${caseBreakDetails.sourceLocationCode}?`,
-              productVariantId: target.productVariantId,
-              locationId: target.locationId,
-              locationCode: target.locationCode,
-              systemQty: currentBinQty,
-              pickerBlocking: true,
-              shipmentBlocking: false,
-              caseBreak: caseBreakDetails,
-            },
-          };
-        }
-
-        if (input.confirmCaseBreak === false) {
-          // `[ NO — Stock Was in A-01 ]`: Do NOT break Reserve case! Add found stock
-          // to A-01, release the Reserve case claim cleanly inside `pickClaimLine`,
-          // complete the pick, and queue a non-freezing `draft` Cycle Count for A-01 + R-10.
-          skipCanonicalConversion = true;
-          const freeInPickBin = Math.max(0, currentBinQty - currentBinReservedQty);
-          const committedConversionQty = Number(plannedConversion?.committedOutputQty ?? remainingPickQuantity);
-          const requiredFreeInBin = claimOwnsConversion
-            ? Math.max(remainingPickQuantity, committedConversionQty)
-            : remainingPickQuantity;
-          const adjustment = Math.max(1, requiredFreeInBin - freeInPickBin);
-          const isScanVerified = input.pickMethod === "scan";
-          const resolutionCode = isScanVerified
-            ? ("picker_scan_bin_shortage" as const)
-            : ("picker_confirmed_bin_shortage" as const);
-          const message =
-            `case_break_skipped_found_in_pick_bin: Picker reported stock was already in ${target.locationCode} ` +
-            `(did NOT break ${caseBreakDetails.qtySourceUnits} from ${caseBreakDetails.sourceLocationCode}). ` +
-            `Added ${adjustment} ${resolved.variant.sku} at ${target.locationCode} and queued cycle count for ${target.locationCode}, ${caseBreakDetails.sourceLocationCode}.`;
-          await adjustOrReconcileStock(this.inventoryCore, {
-            productVariantId: target.productVariantId,
-            warehouseLocationId: target.locationId,
-            qtyDelta: adjustment,
-            reason: message,
-            userId: input.userId,
-            commandKey: pickerAdjustmentKey("case-break-skipped-adjustment", input.commandKey, {
-              orderItemId: input.itemId,
-              productVariantId: target.productVariantId,
-              warehouseLocationId: target.locationId,
-              qtyDelta: adjustment,
-              systemQtyBefore: currentBinQty,
-              pickedQuantity: input.effectivePickedQuantity,
-            }),
-          });
-          foundOnShelfResolved = {
-            code: resolutionCode,
-            adjustment,
-            systemQtyBefore: currentBinQty,
-            pickedQty: remainingPickQuantity,
-            message,
-          };
-          currentBinQty += adjustment;
-          await this.queueDraftDiscrepancyCycleCount({
-            name: `Case-break mismatch: ${resolved.variant.sku}`,
-            description: message,
-            warehouseId: target.warehouseId,
-            locationCodes: [target.locationCode, caseBreakDetails.sourceLocationCode],
-            createdBy: input.userId,
-          });
-        } else if (!claimOwnsConversion) {
-          // `[ YES ]` when the Canonical Claim did NOT already hold a conversion
-          // operation: execute 1 inline replen move so `A-01` receives the broken packs.
-          // When `claimOwnsConversion === true`, `pickClaimLine` (`materializePickPackageConversions`)
-          // executes the single case break atomically — NEVER run both!
-          const orderSnapshot =
-            typeof this.storage?.getOrderById === "function"
-              ? await this.storage.getOrderById(input.beforeItem.orderId)
-              : undefined;
-          const provisionalItem = {
-            ...input.beforeItem,
-            status: input.status,
-            pickedQuantity: input.effectivePickedQuantity,
-          } as OrderItem;
-          prePickReplen = await this.tryInlineReplenBeforePick({
-            productVariantId: target.productVariantId,
-            locationId: target.locationId,
-            item: provisionalItem,
-            order: orderSnapshot,
-            userId: input.userId,
-            replenSourceLocationId: input.replenSourceLocationId,
-            minDestinationQty: remainingPickQuantity - currentBinQty,
-          });
-          if (prePickReplen && typeof this.inventoryCore?.getLevel === "function") {
-            const refreshed = await this.inventoryCore.getLevel(target.productVariantId, target.locationId);
-            currentBinQty = Number(refreshed?.variantQty ?? currentBinQty);
-          }
+      // Owned (including pooled) conversions execute through the canonical
+      // claim. Only unplanned inline replenishment uses the other service.
+      if (!claimOwnsConversion && typeof this.replenishment?.checkReplenNeeded === "function") {
+        prePickReplen = await this.tryInlineReplenBeforePick({
+          productVariantId: target.productVariantId,
+          locationId: target.locationId,
+          item: { ...input.beforeItem, status: input.status, pickedQuantity: input.effectivePickedQuantity },
+          order: await this.storage.getOrderById(input.beforeItem.orderId),
+          userId: input.userId,
+          replenSourceLocationId: input.replenSourceLocationId,
+          minDestinationQty: remainingPickQuantity - currentBinQty,
+        });
+        if (prePickReplen && typeof this.inventoryCore?.getLevel === "function") {
+          const refreshed = await this.inventoryCore.getLevel(target.productVariantId, target.locationId);
+          currentBinQty = Number(refreshed?.variantQty ?? currentBinQty);
         }
       }
 
       const hasOtherBinStock = resolved.levels.some(
         (l: any) => l.warehouseLocationId !== target.locationId && Number(l.variantQty ?? 0) > 0,
       );
-      if (!claimOwnsConversion && currentBinQty < remainingPickQuantity && !hasOtherBinStock) {
+      if (input.pickMethod !== "scan" && !claimOwnsConversion && currentBinQty < remainingPickQuantity && !hasOtherBinStock) {
         if (input.confirmFoundOnShelf === false) {
           return {
             item: input.beforeItem,
@@ -3011,8 +2799,7 @@ export class PickingUseCases {
       if (
         atomicResult.deductResult &&
         !atomicResult.deductResult.success &&
-        (atomicResult.deductResult.error === "found_on_shelf_confirmation_required" ||
-          atomicResult.deductResult.error === "case_break_confirmation_required")
+        atomicResult.deductResult.error === "found_on_shelf_confirmation_required"
       ) {
         return {
           success: false,
@@ -3021,9 +2808,6 @@ export class PickingUseCases {
           locationId: atomicResult.deductResult.locationId,
           locationCode: atomicResult.deductResult.locationCode,
           systemQty: atomicResult.deductResult.systemQty,
-          ...(atomicResult.deductResult.caseBreak
-            ? { caseBreak: atomicResult.deductResult.caseBreak }
-            : {}),
         };
       }
 
@@ -3864,86 +3648,9 @@ export class PickingUseCases {
           guidance.executionMode === "inline" &&
           guidance.sourceLocationCode
         ) {
-          const availableSources =
-            typeof this.replenishment?.listEligibleReplenSources === "function"
-              ? await this.replenishment
-                  .listEligibleReplenSources(
-                    productVariant.id,
-                    pickLocationId,
-                    pickedQty - systemQtyAvailableForPick,
-                    { orderId: item.orderId, orderItemId: item.id },
-                  )
-                  .catch(() => [])
-              : [];
-          const preferred =
-            opts.replenSourceLocationId != null
-              ? availableSources.find((src) => src.locationId === opts.replenSourceLocationId)
-              : undefined;
-          const caseBreakDetails: CaseBreakPromptDetails = {
-            sourceLocationId: preferred?.locationId ?? guidance.sourceLocationId ?? null,
-            sourceLocationCode: preferred?.locationCode ?? guidance.sourceLocationCode,
-            sourceVariantId: preferred?.variantId ?? guidance.sourceVariantId ?? null,
-            sourceVariantSku: preferred?.variantSku ?? guidance.sourceVariantSku ?? null,
-            sourceVariantName: preferred?.variantName ?? guidance.sourceVariantName ?? null,
-            qtySourceUnits: preferred?.qtySourceUnits ?? Math.max(1, Number(guidance.qtySourceUnits ?? 1)),
-            qtyTargetUnits: preferred?.qtyTargetUnits ?? Math.max(1, Number(guidance.qtyTargetUnits ?? 1)),
-            replenMethod: preferred?.replenMethod ?? guidance.replenMethod,
-            ...(availableSources.length > 0 ? { availableSources } : {}),
-          };
-
-          if (opts.confirmCaseBreak === undefined && opts.confirmFoundOnShelf === false) {
-            return {
-              success: false,
-              error: "case_break_confirmation_required",
-              message: `Did you break ${caseBreakDetails.qtySourceUnits} from ${caseBreakDetails.sourceLocationCode}?`,
-              productVariantId: productVariant.id,
-              locationId: pickLocationId,
-              locationCode,
-              systemQty: systemQtyAvailableForPick,
-              pickerBlocking: true,
-              shipmentBlocking: false,
-              caseBreak: caseBreakDetails,
-            };
-          }
-
-          if (opts.confirmCaseBreak === false) {
-            const adjustment = pickedQty - systemQtyAvailableForPick;
-            const resolutionCode = isScanVerified ? "picker_scan_bin_shortage" : "picker_confirmed_bin_shortage";
-            const message =
-              `case_break_skipped_found_in_pick_bin: Picker reported stock was already in ${locationCode} ` +
-              `(did NOT break ${caseBreakDetails.qtySourceUnits} from ${caseBreakDetails.sourceLocationCode}). ` +
-              `Added ${adjustment} ${productVariant.sku} at ${locationCode} and queued cycle count for ${locationCode}, ${caseBreakDetails.sourceLocationCode}.`;
-            await adjustOrReconcileStock(inventoryCore, {
-              productVariantId: productVariant.id,
-              warehouseLocationId: pickLocationId,
-              qtyDelta: adjustment,
-              reason: message,
-              userId: opts.userId,
-              commandKey: pickerAdjustmentKey("case-break-skipped-adjustment", opts.commandKey, {
-                orderItemId: item.id,
-                productVariantId: productVariant.id,
-                warehouseLocationId: pickLocationId,
-                qtyDelta: adjustment,
-                systemQtyBefore: systemQtyAvailableForPick,
-                pickedQuantity: item.pickedQuantity,
-              }),
-            });
-            autoResolvedInventory = {
-              code: resolutionCode,
-              adjustment,
-              systemQtyBefore: systemQtyAvailableForPick,
-              pickedQty,
-              message,
-            };
-            systemQtyAvailableForPick += adjustment;
-            await this.queueDraftDiscrepancyCycleCount({
-              name: `Case-break mismatch: ${productVariant.sku}`,
-              description: message,
-              warehouseId: pickLocation?.warehouseId ?? null,
-              locationCodes: [locationCode, caseBreakDetails.sourceLocationCode],
-              createdBy: opts.userId,
-            });
-          } else {
+          // Preserve configured inline replenishment without making the
+          // picker answer a question. An old "No" retry cannot open a case.
+          if (opts.confirmCaseBreak !== false) {
             prePickReplen = await this.tryInlineReplenBeforePick({
               productVariantId: productVariant.id,
               locationId: pickLocationId,
@@ -3954,7 +3661,6 @@ export class PickingUseCases {
               minDestinationQty: pickedQty - systemQtyAvailableForPick,
               precheckedGuidance: guidance,
             });
-
             if (prePickReplen) {
               const afterReplenLevel = await inventoryCore.getLevel(productVariant.id, pickLocationId);
               systemQtyAvailableForPick = afterReplenLevel?.variantQty ?? systemQtyAvailableForPick;
