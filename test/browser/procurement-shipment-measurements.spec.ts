@@ -207,3 +207,214 @@ for (const action of ["update-costs", "close"] as const) {
     expect(failures).toEqual([]);
   });
 }
+
+test("received delivered shipment routes missing-dimensions CTA to audited measurement correction instead of read-only line editor", async ({ page }) => {
+  const failures = await installFixtures(page);
+  const state = { saved: false, status: "delivered" };
+  const before = { cartonCount: 20, dimensionBasis: "carton" as const, weightKg: "6.805", lengthCm: null, widthCm: null, heightCm: null };
+  const after = { cartonCount: 20, dimensionBasis: "carton" as const, weightKg: "6.805", lengthCm: "40.00", widthCm: "30.00", heightCm: "25.00" };
+  let approvedPreview: ShipmentMeasurementPreview;
+
+  await page.route("**/api/**", async route => {
+    const request = route.request(), path = new URL(request.url()).pathname;
+    if (path === "/api/inbound-shipments/97" && request.method() === "GET") {
+      return route.fulfill({
+        json: {
+          id: 97,
+          shipmentNumber: "S260929002035",
+          status: state.status,
+          mode: "sea_lcl",
+          purchaseOrderId: 120,
+          allocationMethodDefault: "by_chargeable_weight",
+          statusHistory: [],
+          lines: [{
+            id: 501,
+            purchaseOrderId: 120,
+            purchaseOrderLineId: 601,
+            sku: "EG-SLV-SLM-C10000",
+            productName: "Easy Glide Soft Sleeves",
+            qtyShipped: 200000,
+            ...(state.saved ? after : before),
+            allocatedCostCents: state.saved ? 132366 : 0,
+          }],
+          costs: [{
+            id: 91,
+            costType: "freight",
+            actualCents: 132366,
+            estimatedCents: 132366,
+            allocationMethod: "by_chargeable_weight",
+            currency: "USD",
+            costStatus: "finalized",
+          }],
+          operationalState: {
+            transitStage: "arrived",
+            receiving: {
+              state: "received",
+              expectedBaseUnits: 200000,
+              receivedBaseUnits: 200000,
+              remainingBaseUnits: 0,
+              putawayComplete: true,
+              receipts: [{
+                id: 301,
+                receiptNumber: "RCV-20261019-001",
+                purchaseOrderId: 120,
+                poNumber: "PO-20260903-001",
+                status: "closed",
+                expectedBaseUnits: 200000,
+                receivedBaseUnits: 200000,
+                lineCount: 1,
+                putawayComplete: true,
+                closedDate: "2026-10-19T18:00:00.000Z",
+                createdAt: "2026-10-19T14:00:00.000Z",
+              }],
+              activeReceiptId: null,
+              activeReceiptNumber: null,
+              canCreateReceipt: false,
+              blockedReason: "All 200,000 shipped units have already been received on RCV-20261019-001.",
+            },
+            costing: {
+              state: state.saved ? "provisional_live" : "blocked",
+              effectiveCostCents: 132366,
+              blockerCount: state.saved ? 0 : 1,
+              provisionalLotsCount: state.saved ? 1 : 0,
+            },
+            capabilities: {
+              canAdvanceTransit: false,
+              canCreateReceipt: false,
+              canOpenActiveReceipt: false,
+              canEditLinesDirectly: false,
+              canApplyProvisionalCosts: false,
+              canCloseShipment: true,
+              canReopenCosting: false,
+              canCancel: false,
+              cancelBlockedReasons: ["receivingHistory", "inventoryHistory"],
+            },
+          },
+        },
+      });
+    }
+    if (path === "/api/inbound-shipments/97/allocation-status" && request.method() === "GET") {
+      return route.fulfill({
+        json: {
+          shipmentId: 97,
+          status: state.saved ? "allocated" : "blocked",
+          lineCount: 1,
+          costCount: 1,
+          allocatableCostCount: 1,
+          effectiveCostCents: 132366,
+          allocatedCostCents: state.saved ? 132366 : 0,
+          unallocatedCents: state.saved ? 0 : 132366,
+          blockerCount: state.saved ? 0 : 1,
+          warningCount: 0,
+          issues: state.saved ? [] : [{
+            severity: "blocker",
+            code: "missing_dimensions",
+            message: "freight is allocated by chargeable weight, but 1 line(s) are missing it: EG-SLV-SLM-C10000.",
+          }],
+          costs: [],
+        },
+      });
+    }
+    if (path === "/api/inbound-shipments/97/measurements" && request.method() === "GET") {
+      return route.fulfill({
+        json: {
+          shipmentId: 97,
+          shipmentNumber: "S260929002035",
+          status: state.status,
+          sourceVersion: state.saved ? "c".repeat(64) : "a".repeat(64),
+          canApprove: true,
+          blockedReason: null,
+          lines: [{
+            lineId: 501,
+            sku: "EG-SLV-SLM-C10000",
+            purchaseOrderId: 120,
+            shippedPieces: 200000,
+            measurements: state.saved ? after : before,
+          }],
+          approvals: state.saved ? [{
+            id: 1,
+            actorId: "test-user",
+            actorName: "Test administrator",
+            approvedAt: "2026-12-07T14:30:00Z",
+            preview: approvedPreview,
+          }] : [],
+        },
+      });
+    }
+    if (path === "/api/inbound-shipments/97/measurements/preview" && request.method() === "POST") {
+      const input = request.postDataJSON();
+      approvedPreview = {
+        shipmentId: 97,
+        shipmentNumber: "S260929002035",
+        status: "costing",
+        sourceVersion: input.sourceVersion,
+        previewVersion: "b".repeat(64),
+        reason: input.reason,
+        chargeCents: 132366,
+        lines: [{
+          lineId: 501,
+          sku: "EG-SLV-SLM-C10000",
+          purchaseOrderId: 120,
+          shippedPieces: 200000,
+          before,
+          after,
+          physicalTotals: {
+            before: { totalWeightKg: "136.100", totalVolumeCbm: "0.000000", chargeableWeightKg: "136.100" },
+            after: { totalWeightKg: "136.100", totalVolumeCbm: "0.600000", chargeableWeightKg: "136.100" },
+          },
+          allocatedCents: { before: 0, after: 132366 },
+          landedTotalCents: { before: 200000, after: 332366 },
+        }],
+        impact: {
+          lots: [{ lotId: 801, lotNumber: "LOT-97-1", onHandUnits: 200000, unitCostMills: { before: 1000, after: 1662 } }],
+          orderCosts: [],
+          historicalCosts: [],
+          applications: [],
+        },
+      };
+      return route.fulfill({ json: approvedPreview });
+    }
+    if (path === "/api/inbound-shipments/97/update-costs" && request.method() === "POST") {
+      state.saved = true;
+      state.status = "costing";
+      return route.fulfill({
+        json: {
+          shipmentId: 97,
+          status: "applied",
+          updated: 1,
+          total: 1,
+          skipped: [],
+          finalizedLines: 1,
+          adjustments: 0,
+          measurementCorrection: {
+            auditEventId: 1,
+            actorId: "test-user",
+            actorName: "Test administrator",
+            approvedAt: "2026-12-07T14:30:00Z",
+            preview: approvedPreview,
+          },
+        },
+      });
+    }
+    return route.fallback();
+  });
+
+  await page.goto("/shipments/97?tab=lines");
+  await expect(page.getByRole("button", { name: "Enter dimensions", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Resolve from product data", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Correct measurements and costs", exact: true }).click();
+  await expect(page.getByText("This shipment is read-only")).toHaveCount(0);
+
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("heading", { name: "Correct shipment measurements" })).toBeVisible();
+  await dialog.getByLabel("Length (cm) EG-SLV-SLM-C10000", { exact: true }).fill("40");
+  await dialog.getByLabel("Width (cm) EG-SLV-SLM-C10000", { exact: true }).fill("30");
+  await dialog.getByLabel("Height (cm) EG-SLV-SLM-C10000", { exact: true }).fill("25");
+  await dialog.getByLabel("Reason / packing document reference").fill("Packing list confirms 40x30x25cm shipping cartons");
+  await dialog.getByRole("button", { name: "Review changes", exact: true }).click();
+  await expect(dialog).toContainText("Shipment moves to costing.");
+  await dialog.getByLabel("I checked these measurements against the packing document and reviewed the cost changes.").check();
+  await dialog.getByRole("button", { name: "Approve and update costs" }).click();
+  await expect(dialog.getByRole("heading", { name: "Measurements and costs saved" })).toBeVisible();
+  expect(failures).toEqual([]);
+});

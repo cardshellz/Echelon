@@ -14,6 +14,26 @@ export class ShipmentMeasurementCorrectionError extends Error {
 /** Graph before shipment locks matches receiving and the existing cost command.
  * Include the complete shared shipments/lot graph, rather than approving a
  * partial PO share when a measurement changes the freight split. */
+export async function hasProtectedShipmentLineHistory(
+  tx: { execute: AmendmentTransaction["execute"] },
+  shipmentId: number,
+): Promise<boolean> {
+  const result = await tx.execute(sql`
+    SELECT EXISTS (SELECT 1 FROM procurement.receiving_orders WHERE inbound_shipment_id = ${shipmentId})
+      OR EXISTS (SELECT 1 FROM procurement.receiving_lines r
+        JOIN procurement.inbound_shipment_lines l ON l.id = r.inbound_shipment_line_id
+        WHERE l.inbound_shipment_id = ${shipmentId})
+      OR EXISTS (SELECT 1 FROM inventory.inventory_lots WHERE inbound_shipment_id = ${shipmentId})
+      OR EXISTS (SELECT 1 FROM procurement.landed_cost_snapshots s
+        JOIN procurement.inbound_shipment_lines l ON l.id = s.inbound_shipment_line_id
+        WHERE l.inbound_shipment_id = ${shipmentId})
+      OR EXISTS (SELECT 1 FROM procurement.landed_cost_adjustments a
+        JOIN procurement.inbound_shipment_lines l ON l.id = a.inbound_shipment_line_id
+        WHERE l.inbound_shipment_id = ${shipmentId}) AS protected
+  `);
+  return (result.rows[0] as { protected?: boolean } | undefined)?.protected === true;
+}
+
 export async function readShipmentMeasurementSource(tx: AmendmentTransaction, shipmentId: number, actorId: string) {
   await lockInventoryCostGraph(tx);
   const [shipment] = await tx.select().from(inboundShipments).where(eq(inboundShipments.id, shipmentId)).for("update");
@@ -25,8 +45,11 @@ export async function readShipmentMeasurementSource(tx: AmendmentTransaction, sh
   // Costed shipment lines must have PO ownership for allocation and receipt
   // lineage. Do not manufacture ownership for an unlinked historical line.
   if (lines.some(line => line.purchaseOrderLineId === null)) throw new ShipmentMeasurementCorrectionError("Link every shipment line to its PO before reviewing costs.", "SHIPMENT_MEASUREMENTS_PO_LINK_REQUIRED");
-  const dependencies = await readPoAmendmentDependencies(tx, poLineIds);
-  return { shipment, lines, actor, dependencies,
+  const [dependencies, hasProtectedLineHistory] = await Promise.all([
+    readPoAmendmentDependencies(tx, poLineIds),
+    hasProtectedShipmentLineHistory(tx, shipmentId),
+  ]);
+  return { shipment, lines, actor, dependencies, hasProtectedLineHistory,
     sourceVersion: costFingerprint({ measurementReviewVersion: 1, shipment, lines, actor, dependencies }) };
 }
 export type ShipmentMeasurementSource = Awaited<ReturnType<typeof readShipmentMeasurementSource>>;

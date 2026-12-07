@@ -123,6 +123,30 @@ export function registerShipmentMeasurementCorrectionCases(fixture: {
     expect((await query("SELECT status FROM procurement.inbound_shipments WHERE id=1")).rows[0].status).toBe("closed");
   });
 
+  it("permits measurement correction on a received delivered shipment, advances to costing on approval, and unblocks closing", async () => {
+    await fixture.receive();
+    await fixture.approveSupplier();
+    await query(`UPDATE procurement.inbound_shipments SET status='delivered' WHERE id=1;
+      UPDATE procurement.inbound_shipment_lines SET dimension_basis='carton',weight_kg=6.8,length_cm=NULL,width_cm=NULL,height_cm=NULL WHERE id=11;
+      UPDATE procurement.inbound_freight_costs SET allocation_method='by_chargeable_weight' WHERE id=31`);
+    expect((await fixture.shipments().getAllocationStatus(1)).issues.some(issue => issue.code === "missing_dimensions")).toBe(true);
+    const current = await service().context(1, "admin-user");
+    expect(current.blockedReason).toBeNull();
+    const input: ShipmentMeasurementReviewRequest = {
+      sourceVersion: current.sourceVersion,
+      reason: "Confirmed carton dimensions on received delivered shipment",
+      lines: [{ lineId: 11, measurements: { cartonCount: 2, dimensionBasis: "carton", weightKg: "6.8", lengthCm: "40", widthCm: "30", heightCm: "25" } }],
+    };
+    const reviewed = await review(input);
+    expect(reviewed.preview.status).toBe("costing");
+    expect((await query("SELECT status FROM procurement.inbound_shipments WHERE id=1")).rows[0].status).toBe("delivered");
+    expect((await approve(reviewed.approval)).httpStatus).toBe(200);
+    expect((await query("SELECT status FROM procurement.inbound_shipments WHERE id=1")).rows[0].status).toBe("costing");
+    expect((await fixture.shipments().getAllocationStatus(1)).issues.filter(issue => issue.code === "missing_dimensions")).toEqual([]);
+    await fixture.shipments().close(1, "admin-user");
+    expect((await query("SELECT status FROM procurement.inbound_shipments WHERE id=1")).rows[0].status).toBe("closed");
+  });
+
   it("changes linked sold-order costs through the existing COGS owner and never records an invented expense", async () => {
     await prepare(); await fixture.sell();
     const reviewed = await review();

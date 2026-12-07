@@ -250,6 +250,7 @@ export async function readSingleShipmentOperationalCounts(
 ): Promise<{
   receivingInput: ShipmentReceivingEvidenceInput;
   cancellationEvidence: ShipmentCancellationEvidence;
+  hasProtectedLineHistory: boolean;
   provisionalLotsCount: number;
   appliedCostCount: number;
 }> {
@@ -270,12 +271,17 @@ export async function readSingleShipmentOperationalCounts(
     finalizedCostHistory: false,
     invoiceHistory: false,
   };
+  let hasProtectedLineHistory = receivingInput.receipts.length > 0;
   let provisionalLotsCount = 0;
   let appliedCostCount = 0;
 
   const relRes = await tx.execute(sql`
     SELECT
+      to_regclass('procurement.receiving_orders') AS ro_rel,
+      to_regclass('procurement.receiving_lines') AS rl_rel,
       to_regclass('inventory.inventory_lots') AS lots_rel,
+      to_regclass('procurement.landed_cost_snapshots') AS lcs_rel,
+      to_regclass('procurement.landed_cost_adjustments') AS lca_rel,
       to_regclass('procurement.cost_applications') AS ca_rel,
       to_regclass('procurement.vendor_invoices') AS vi_rel
   `);
@@ -283,6 +289,29 @@ export async function readSingleShipmentOperationalCounts(
 
   if (relRow.lots_rel && relRow.vi_rel) {
     cancellationEvidence = await readShipmentCancellationEvidence(tx, shipmentId);
+  }
+
+  if (relRow.ro_rel && relRow.rl_rel && relRow.lots_rel && relRow.lcs_rel && relRow.lca_rel) {
+    const protectedRes = await tx.execute(sql`
+      SELECT EXISTS (SELECT 1 FROM procurement.receiving_orders WHERE inbound_shipment_id = ${shipmentId})
+        OR EXISTS (SELECT 1 FROM procurement.receiving_lines r
+          JOIN procurement.inbound_shipment_lines l ON l.id = r.inbound_shipment_line_id
+          WHERE l.inbound_shipment_id = ${shipmentId})
+        OR EXISTS (SELECT 1 FROM inventory.inventory_lots WHERE inbound_shipment_id = ${shipmentId})
+        OR EXISTS (SELECT 1 FROM procurement.landed_cost_snapshots s
+          JOIN procurement.inbound_shipment_lines l ON l.id = s.inbound_shipment_line_id
+          WHERE l.inbound_shipment_id = ${shipmentId})
+        OR EXISTS (SELECT 1 FROM procurement.landed_cost_adjustments a
+          JOIN procurement.inbound_shipment_lines l ON l.id = a.inbound_shipment_line_id
+          WHERE l.inbound_shipment_id = ${shipmentId}) AS protected
+    `);
+    hasProtectedLineHistory =
+      (protectedRes.rows[0] as { protected?: boolean } | undefined)?.protected === true;
+  } else {
+    hasProtectedLineHistory =
+      receivingInput.receipts.length > 0 ||
+      cancellationEvidence.receivingHistory ||
+      cancellationEvidence.inventoryHistory;
   }
 
   if (relRow.lots_rel) {
@@ -315,6 +344,7 @@ export async function readSingleShipmentOperationalCounts(
   return {
     receivingInput,
     cancellationEvidence,
+    hasProtectedLineHistory,
     provisionalLotsCount,
     appliedCostCount,
   };

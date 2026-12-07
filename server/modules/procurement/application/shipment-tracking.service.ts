@@ -82,6 +82,7 @@ import {
 import { readShipmentHealthEvidence, readShipmentProvisionalLotCounts, type ShipmentProvisionalLotCounts, type ShipmentAllocationReadEvidence, type ShipmentHealthReadEvidence } from "../infrastructure/shipment-health-evidence.repository";
 import { CostEvidenceError } from "../../inventory/cost-evidence-values.api";
 import { applyShipmentMeasurementCorrection, type ShipmentCostUpdateApplicationResult } from "./shipment-measurement-correction.service";
+import { hasProtectedShipmentLineHistory } from "../infrastructure/shipment-measurement-correction.repository";
 import { logger } from "../../../platform/observability/logger";
 
 type ShipmentHealthCostReview = Pick<ShipmentCostReview, "shipmentId" | "lines"> & {
@@ -749,6 +750,7 @@ export function createShipmentTrackingService(
       provisionalLotsCount: operationalCounts.provisionalLotsCount,
       appliedCostCount: operationalCounts.appliedCostCount,
       cancellationEvidence: operationalCounts.cancellationEvidence,
+      hasProtectedLineHistory: operationalCounts.hasProtectedLineHistory,
     });
   }
 
@@ -1825,7 +1827,32 @@ export function createShipmentTrackingService(
     // Durable commands enter outside runInTransaction. Match its graph-before-
     // shipment lock order so receiving, PO edits and revaluation cannot deadlock.
     await lockInventoryCostGraph(tx);
-    const shipment = await lockShipment(tx, shipmentId);
+    let shipment = await lockShipment(tx, shipmentId);
+    if (
+      ["booked", "in_transit", "at_port", "customs_clearance", "delivered"].includes(shipment.status) &&
+      await hasProtectedShipmentLineHistory(tx, shipmentId)
+    ) {
+      const prevStatus = shipment.status;
+      const stepUpdates: Partial<InsertInboundShipment> = {
+        status: "costing",
+        deliveredDate: shipment.deliveredDate || now,
+      };
+      if (prevStatus === "customs_clearance") {
+        stepUpdates.customsClearedDate = shipment.customsClearedDate || now;
+      }
+      const stepped = await storage.updateInboundShipment(shipmentId, stepUpdates, tx, now);
+      if (!stepped) throw new ShipmentTrackingError("Shipment not found", 404);
+      await recordStatusChange(
+        shipmentId,
+        prevStatus,
+        "costing",
+        userActorIdOrUndefined(actorId),
+        "Entered costing during measurement and landed cost update",
+        tx,
+        now,
+      );
+      shipment = stepped;
+    }
     const finalization = await finalizeAllocationsInTransaction(tx, shipment, actorId, now);
     const application = await applyShipmentCostRevisions(tx, shipmentId, new COGSService(tx), actorId, now, options);
     return { ...shipmentCostUpdateResultSchema.parse({ ...application, shipmentId,

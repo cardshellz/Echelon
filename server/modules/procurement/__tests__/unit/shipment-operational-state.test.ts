@@ -159,4 +159,47 @@ describe("deriveShipmentOperationalState (Single-Writer Capability Architecture)
     expect(state.capabilities.canEditLinesDirectly).toBe(true);
     expect(state.capabilities.canCancel).toBe(true);
   });
+
+  it("locks direct line edits on a received delivered shipment (#S260929002035) so dimension fixes route to audited measurement correction", () => {
+    const state = deriveShipmentOperationalState({
+      shipmentStatus: "delivered",
+      receivingInput: {
+        shipmentStatus: "delivered",
+        expectedBaseUnits: 200_000,
+        positiveLineCount: 1,
+        distinctPoCount: 1,
+        receipts: [
+          {
+            id: 301,
+            receiptNumber: "RCV-20261019-001",
+            purchaseOrderId: 120,
+            poNumber: "PO-20260903-001",
+            status: "closed",
+            expectedBaseUnits: 200_000,
+            receivedBaseUnits: 200_000,
+            lineCount: 1,
+            putawayComplete: true,
+            closedDate: "2026-10-19T18:00:00.000Z",
+            createdAt: "2026-10-19T14:00:00.000Z",
+          },
+        ],
+      },
+      effectiveCostCents: 132_366,
+      blockerCount: 1,
+      provisionalLotsCount: 0,
+      appliedCostCount: 0,
+      cancellationEvidence: {
+        receivingHistory: true,
+        inventoryHistory: true,
+        finalizedCostHistory: false,
+        invoiceHistory: false,
+      },
+      hasProtectedLineHistory: true,
+    });
+
+    expect(state.receiving.state).toBe("received");
+    expect(state.costing.state).toBe("blocked");
+    expect(state.capabilities.canEditLinesDirectly).toBe(false);
+    expect(state.capabilities.canCloseShipment).toBe(true);
+  });
 });

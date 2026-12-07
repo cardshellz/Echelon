@@ -140,6 +140,7 @@ export function deriveShipmentOperationalState(params: {
   provisionalLotsCount: number;
   appliedCostCount: number;
   cancellationEvidence: ShipmentCancellationEvidence;
+  hasProtectedLineHistory?: boolean;
 }): ShipmentOperationalState {
   const { detail: receiving } = deriveShipmentReceivingProjection(params.receivingInput);
   const hasClosedReceipts = receiving.receivedBaseUnits > 0;
@@ -166,6 +167,9 @@ export function deriveShipmentOperationalState(params: {
       : shipmentCancellationBlockers(params.cancellationEvidence);
 
   const hasAnyReceiptRecord = receiving.receipts.length > 0 || params.cancellationEvidence.receivingHistory;
+  const hasProtectedLines =
+    params.hasProtectedLineHistory ??
+    (hasAnyReceiptRecord || params.cancellationEvidence.inventoryHistory);
   const canCloseShipment =
     params.shipmentStatus !== "closed" &&
     params.shipmentStatus !== "cancelled" &&
@@ -188,7 +192,7 @@ export function deriveShipmentOperationalState(params: {
       canCreateReceipt: receiving.canCreateReceipt,
       canOpenActiveReceipt: receiving.activeReceiptId !== null,
       canEditLinesDirectly:
-        !hasAnyReceiptRecord &&
+        !hasProtectedLines &&
         params.shipmentStatus !== "closed" &&
         params.shipmentStatus !== "cancelled",
       canApplyProvisionalCosts:

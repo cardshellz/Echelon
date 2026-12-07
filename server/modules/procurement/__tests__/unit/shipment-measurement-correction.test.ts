@@ -3,6 +3,7 @@ import { shipmentMeasurementReviewRequestSchema, shipmentMeasurementApprovalSche
 import { shipmentCostUpdateInputSchema } from "@shared/procurement/shipment-cost-workflow";
 import { ShipmentMeasurementCorrectionError } from "../../infrastructure/shipment-measurement-correction.repository";
 import { classifyShipmentCostUpdateFailure } from "../../application/shipment-cost-update.commands";
+import { shipmentMeasurementCorrectionBlockedReason } from "../../application/shipment-measurement-correction.service";
 
 const request = () => ({ sourceVersion: "a".repeat(64), reason: "Confirmed packing document measurements",
   lines: [{ lineId: 11, measurements: { cartonCount: 2, dimensionBasis: "carton", weightKg: "5.125", lengthCm: "30.25", widthCm: "10", heightCm: "10" } }] });
@@ -41,5 +42,19 @@ describe("measurement-only cost correction boundary", () => {
   });
   it("classifies stale and authority failures as definite rejections", () => {
     for (const status of [403, 409]) expect(classifyShipmentCostUpdateFailure(new ShipmentMeasurementCorrectionError("Review changed.", "SHIPMENT_MEASUREMENTS_STALE", status))).toMatchObject({ kind: "rejected", httpStatus: status });
+  });
+  it("permits audited measurement corrections once receiving/cost history exists on pre-costing shipments while blocking unreceived pre-costing and draft/cancelled states", () => {
+    for (const status of ["costing", "closed"]) {
+      expect(shipmentMeasurementCorrectionBlockedReason(status, false)).toBeNull();
+      expect(shipmentMeasurementCorrectionBlockedReason(status, true)).toBeNull();
+    }
+    for (const status of ["booked", "in_transit", "at_port", "customs_clearance", "delivered"]) {
+      expect(shipmentMeasurementCorrectionBlockedReason(status, true)).toBeNull();
+      expect(shipmentMeasurementCorrectionBlockedReason(status, false)).toContain("Measurement cost corrections are available");
+    }
+    for (const status of ["draft", "cancelled"]) {
+      expect(shipmentMeasurementCorrectionBlockedReason(status, false)).toContain("Measurement cost corrections are available");
+      expect(shipmentMeasurementCorrectionBlockedReason(status, true)).toContain("Measurement cost corrections are available");
+    }
   });
 });
