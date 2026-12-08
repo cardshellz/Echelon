@@ -22,11 +22,11 @@ const display = (value: string | number | null) => value === null ? "Not recorde
 const amount = (value: number | null) => value === null ? "Not posted" : formatCents(value);
 const mills = (value: number | null) => value === null ? "Not recorded" : value < 0 ? `-${formatMills(-value)}` : formatMills(value);
 
-export function ShipmentMeasurementImpact({ preview }: { preview: ShipmentMeasurementPreview }) {
+export function ShipmentMeasurementImpact({ preview, initialStatus }: { preview: ShipmentMeasurementPreview; initialStatus?: string }) {
   const changedLines = preview.lines.filter(line => JSON.stringify(line.before) !== JSON.stringify(line.after));
   const historicalChanges = preview.impact.historicalCosts.filter(row => row.totalMills.before !== row.totalMills.after);
   return <div className="space-y-4 text-sm">
-    <p>Shipment charges: <strong>{formatCents(preview.chargeCents)}</strong>. Shipment stays <strong>{preview.status.replace(/_/g, " ")}</strong>. Shipped pieces, receipts and stock counts stay unchanged.</p>
+    <p>Shipment charges: <strong>{formatCents(preview.chargeCents)}</strong>. Shipment {initialStatus && initialStatus !== preview.status ? <>moves to <strong>{preview.status.replace(/_/g, " ")}</strong></> : <>stays <strong>{preview.status.replace(/_/g, " ")}</strong></>}. Shipped pieces, receipts and stock counts stay unchanged.</p>
     {changedLines.map(line => <div key={line.lineId} className="rounded-md border p-3">
       <p className="mb-2 font-medium">{line.sku ?? `Line ${line.lineId}`} <span className="font-normal text-muted-foreground">· PO #{line.purchaseOrderId}</span></p>
       <table className="w-full text-left text-xs" aria-label={`Measurement changes for ${line.sku ?? line.lineId}`}>
@@ -135,7 +135,7 @@ export function ShipmentMeasurementCorrection({ shipmentId, buttonLabel = "Measu
             {context.data.blockedReason && <p role="alert">{context.data.blockedReason}</p>}
             {!context.data.canApprove && <p>A current Administrator with purchasing approval permission must approve this correction.</p>}
             {save.isSuccess ? <p role="status">Saved with your approval. {save.data.status === "review_required" ? "Measurements and charge shares are updated. Remaining stock-history issues are shown in Cost review." : "Stock and sold-order costs were updated through the existing cost flow."}</p>
-              : preview ? <ShipmentMeasurementImpact preview={preview} /> : draft && <>
+              : preview ? <ShipmentMeasurementImpact preview={preview} initialStatus={context.data.status} /> : draft && <>
                 <div className="space-y-3">{context.data.lines.map(source => {
                   const line = draft.lines.find(row => row.lineId === source.lineId)!;
                   return <fieldset key={line.lineId} className="rounded-md border p-3" disabled={!context.data.canApprove || !!context.data.blockedReason || review.isPending || context.isError || context.isFetching}>

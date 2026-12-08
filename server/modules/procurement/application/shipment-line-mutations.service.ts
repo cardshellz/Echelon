@@ -16,6 +16,7 @@ import { computeShipmentLinePhysicalTotals } from "./shipment-line-physical-valu
 import { insertAuditEventDrizzle } from "../../../infrastructure/transactional-audit";
 import { lockShipmentSourceCapacity } from "./shipment-source-capacity";
 import { lockInventoryCostGraph } from "../../inventory/cost-evidence.repository.api";
+import { hasProtectedShipmentLineHistory } from "../infrastructure/shipment-measurement-correction.repository";
 import type { ShipmentReceivingSetup } from "@shared/procurement/shipment-receiving-setup";
 
 type Dimensions = Pick<InboundShipmentLine, "weightKg" | "lengthCm" | "widthCm" | "heightCm">;
@@ -66,20 +67,7 @@ export async function assertShipmentLineHistoryMutable(tx: any, shipmentId: numb
   // Receipt provenance can be on the header or directly on a shipment line.
   // Protect both forms, including cancelled receipts and ambiguous source
   // lines, before replacing any part of the shipment's physical history.
-  const result = await tx.execute(sql`
-    SELECT EXISTS (SELECT 1 FROM procurement.receiving_orders WHERE inbound_shipment_id = ${shipmentId})
-      OR EXISTS (SELECT 1 FROM procurement.receiving_lines r
-        JOIN procurement.inbound_shipment_lines l ON l.id = r.inbound_shipment_line_id
-        WHERE l.inbound_shipment_id = ${shipmentId})
-      OR EXISTS (SELECT 1 FROM inventory.inventory_lots WHERE inbound_shipment_id = ${shipmentId})
-      OR EXISTS (SELECT 1 FROM procurement.landed_cost_snapshots s
-        JOIN procurement.inbound_shipment_lines l ON l.id = s.inbound_shipment_line_id
-        WHERE l.inbound_shipment_id = ${shipmentId})
-      OR EXISTS (SELECT 1 FROM procurement.landed_cost_adjustments a
-        JOIN procurement.inbound_shipment_lines l ON l.id = a.inbound_shipment_line_id
-        WHERE l.inbound_shipment_id = ${shipmentId}) AS protected
-  `);
-  if (result.rows[0]?.protected === true) reject(
+  if (await hasProtectedShipmentLineHistory(tx, shipmentId)) reject(
     "This shipment has receiving or finalized cost history. Its physical lines cannot be changed here; use the receiving or cost correction workflow.",
     "SHIPMENT_LINE_HISTORY_PROTECTED",
   );

@@ -594,6 +594,9 @@ export default function InboundShipmentDetail() {
   const isEditable = !["closed", "cancelled"].includes(shipment?.status || "");
   const opState: ShipmentOperationalState | undefined = shipment?.operationalState;
   const canEditLinesDirectly = opState ? opState.capabilities.canEditLinesDirectly : isEditable;
+  const useAuditedMeasurementCorrection =
+    !["draft", "cancelled"].includes(shipment?.status || "") &&
+    (["costing", "closed"].includes(shipment?.status || "") || !canEditLinesDirectly);
   const lineActions = useShipmentLineActions({ shipmentId, navigationIdentity, lines, editable: canEditLinesDirectly, draftAllowed: shipment?.status === "draft" });
   const isPreClosed = !["closed", "cancelled"].includes(shipment?.status || "");
 
@@ -1223,6 +1226,10 @@ export default function InboundShipmentDetail() {
       if (!context?.isCurrent()) return;
       if (err instanceof FinancialCommandRequestError && err.code === "MISSING_ALLOCATION_DIMENSIONS") {
         setActiveTab("allocation");
+        if (useAuditedMeasurementCorrection) {
+          setShowMeasurementCorrection(true);
+          return;
+        }
         toast({
           title: "Missing carton dimensions",
           description: "Enter carton dimensions or click 'Split by Product Value' to unblock freight allocation.",
@@ -1953,6 +1960,19 @@ export default function InboundShipmentDetail() {
                     <div className="flex flex-wrap gap-1.5">
                       <Button
                         size="sm"
+                        className="text-xs bg-red-600 hover:bg-red-700"
+                        disabled={useAuditedMeasurementCorrection ? false : !canEditLinesDirectly || lineActions.busy}
+                        onClick={() =>
+                          useAuditedMeasurementCorrection
+                            ? setShowMeasurementCorrection(true)
+                            : lineActions.openDimensions()
+                        }
+                      >
+                        {useAuditedMeasurementCorrection ? "Correct Box Dimensions" : "Enter Box Dimensions"}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
                         className="flex-1 text-xs"
                         disabled={switchAllocationMethodMutation.isPending}
                         onClick={() => switchAllocationMethodMutation.mutate("by_value")}
@@ -2207,9 +2227,17 @@ export default function InboundShipmentDetail() {
                       ))}
                     </ul>
                     <div className="mt-2 flex flex-wrap items-center gap-2">
-                      <Button size="sm" className="bg-red-600 hover:bg-red-700" onClick={() => ["costing", "closed"].includes(shipment.status) ? setShowMeasurementCorrection(true) : lineActions.openDimensions()}
-                        disabled={["costing", "closed"].includes(shipment.status) ? false : !isEditable || lineActions.busy}>
-                        {["costing", "closed"].includes(shipment.status) ? "Correct measurements and costs" : "Enter dimensions"}
+                      <Button
+                        size="sm"
+                        className="bg-red-600 hover:bg-red-700"
+                        onClick={() =>
+                          useAuditedMeasurementCorrection
+                            ? setShowMeasurementCorrection(true)
+                            : lineActions.openDimensions()
+                        }
+                        disabled={useAuditedMeasurementCorrection ? false : !canEditLinesDirectly || lineActions.busy}
+                      >
+                        {useAuditedMeasurementCorrection ? "Correct measurements and costs" : "Enter dimensions"}
                       </Button>
                       {isEditable && (
                         <Button
@@ -2222,12 +2250,12 @@ export default function InboundShipmentDetail() {
                           Split by Product Value Instead
                         </Button>
                       )}
-                      {!["costing", "closed"].includes(shipment.status) && <Button
+                      {!useAuditedMeasurementCorrection && canEditLinesDirectly && <Button
                         size="sm"
                         variant="outline"
                         className="border-red-300"
                         onClick={() => lineActions.resolve()}
-                        disabled={!isEditable || lineActions.busy || lines.length === 0}
+                        disabled={!canEditLinesDirectly || lineActions.busy || lines.length === 0}
                       >
                         <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${lineActions.busy ? "animate-spin" : ""}`} />
                         Resolve from product data
@@ -2300,7 +2328,7 @@ export default function InboundShipmentDetail() {
             ) : (
               lines.map((line: any) => {
                 return (
-                  <Card key={line.id} className={isEditable ? "cursor-pointer hover:border-primary/50 transition-colors" : ""} onClick={() => isEditable && lineActions.openEditor(line)}>
+                  <Card key={line.id} className={canEditLinesDirectly ? "cursor-pointer hover:border-primary/50 transition-colors" : ""} onClick={() => canEditLinesDirectly && lineActions.openEditor(line)}>
                     <CardContent className="p-3">
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex-1 min-w-0">
@@ -2320,7 +2348,7 @@ export default function InboundShipmentDetail() {
                             </div>
                           )}
                         </div>
-                        {isEditable && (
+                        {canEditLinesDirectly && (
                           <Button
                             variant="ghost"
                             size="sm"
@@ -2353,13 +2381,13 @@ export default function InboundShipmentDetail() {
                   <TableHead className="text-right">Net CBM</TableHead>
                   <TableHead className="text-right">Alloc. Cost</TableHead>
                   <TableHead className="text-right">Landed $/unit</TableHead>
-                  {isEditable && <TableHead className="w-20"></TableHead>}
+                  {canEditLinesDirectly && <TableHead className="w-20"></TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {lines.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={isEditable ? 10 : 9} className="text-center text-muted-foreground py-8">
+                    <TableCell colSpan={canEditLinesDirectly ? 10 : 9} className="text-center text-muted-foreground py-8">
                       No lines. Click "Add from PO" or "Import Packing List" to add items.
                     </TableCell>
                   </TableRow>
@@ -2378,7 +2406,7 @@ export default function InboundShipmentDetail() {
                           <AllocationAmountCell cents={line.allocatedCostCents} millsPerUnit={line.totalAllocatedMillsPerUnit} pending={line.allocationPending} />
                         </TableCell>
                         <TableCell className="text-right font-mono">{formatMillsOrDash(line.landedUnitCostMills)}</TableCell>
-                        {isEditable && (
+                        {canEditLinesDirectly && (
                           <TableCell>
                             <div className="flex gap-1">
                               <Button
@@ -2724,16 +2752,16 @@ export default function InboundShipmentDetail() {
                     {allocationStatus.issues.map((issue) => (
                       <div key={`${issue.code}-${issue.costId ?? issue.lineId ?? "shipment"}`} className="flex flex-wrap items-center gap-2 text-sm">
                         <AlertTriangle className={`h-4 w-4 ${issue.severity === "blocker" ? "text-destructive" : "text-amber-600"}`} />
-                        <span>{allocationIssueLabel(issue, allocationStatus.costs, ["costing", "closed"].includes(shipment.status))}</span>
+                        <span>{allocationIssueLabel(issue, allocationStatus.costs, useAuditedMeasurementCorrection)}</span>
                       </div>
                     ))}
                   </div>
                 )}
-                {["costing", "closed"].includes(shipment.status) && <div className="space-y-2">
+                {useAuditedMeasurementCorrection && <div className="space-y-2">
                   <Button variant="outline" className="min-h-[44px]" onClick={() => setShowMeasurementCorrection(true)}>Measurements and approvals</Button>
                   <p className="text-xs text-muted-foreground">Correct saved box dimensions or weights here, then approve their cost impact. Existing receiving history stays unchanged.</p>
                 </div>}
-                {["costing", "closed"].includes(shipment.status) ? costsPosted ? <div className="space-y-2 rounded-md bg-green-50 p-3 dark:bg-green-950/30">
+                {useAuditedMeasurementCorrection ? costsPosted ? <div className="space-y-2 rounded-md bg-green-50 p-3 dark:bg-green-950/30">
                   <p className="text-sm font-medium text-green-800 dark:text-green-300">Costs posted. No update or approval is needed for the saved charges.</p>
                   <details className="text-sm">
                     <summary className="cursor-pointer">Reapply costs (optional)</summary>
@@ -2921,7 +2949,7 @@ export default function InboundShipmentDetail() {
         {/* ══ Tab 5: Timeline ══ */}
         <TabsContent value="timeline" className="space-y-4">
           <ShipmentHistoryCorrection shipmentId={shipment.id} buttonLabel="View history corrections and approvals" />
-          {["costing", "closed"].includes(shipment.status) && <Button variant="outline" onClick={() => setShowMeasurementCorrection(true)}>View measurement changes and approvals</Button>}
+          {useAuditedMeasurementCorrection && <Button variant="outline" onClick={() => setShowMeasurementCorrection(true)}>View measurement changes and approvals</Button>}
           {statusHistory.length === 0 ? (
             <Card>
               <CardContent className="p-4 text-center text-muted-foreground">
@@ -3621,7 +3649,7 @@ export default function InboundShipmentDetail() {
       </Dialog>
 
       {lineActions.dialogs}
-      {["costing", "closed"].includes(shipment.status) && <ShipmentMeasurementCorrection key={`measurements-${shipment.id}`} shipmentId={shipment.id}
+      {useAuditedMeasurementCorrection && <ShipmentMeasurementCorrection key={`measurements-${shipment.id}`} shipmentId={shipment.id}
         hideTrigger open={showMeasurementCorrection} onOpenChange={setShowMeasurementCorrection} />}
       <ShipmentReceiptPackResolutionDialog
         open={!!shipmentReceiptPackResolution}

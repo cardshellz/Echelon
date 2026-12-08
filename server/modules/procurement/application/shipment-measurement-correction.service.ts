@@ -18,8 +18,13 @@ import { ShipmentMeasurementCorrectionError, readShipmentMeasurementSource, meas
 export type ShipmentCostUpdateApplicationResult = ShipmentCostUpdateResult & { costApplications: CostRevisionApplicationResult[] };
 type UpdateSavedCosts = (recordedAt: Date) => Promise<ShipmentCostUpdateApplicationResult>;
 const integer = (value: unknown) => costInteger(value, "measurement cost impact", -Number.MAX_SAFE_INTEGER);
-function blockedReason(status: string) {
-  return ["costing", "closed"].includes(status) ? null : "Use Edit shipment for packing changes before costing. Measurement cost corrections are available while costing or after closing.";
+export function shipmentMeasurementCorrectionBlockedReason(
+  status: string,
+  hasProtectedLineHistory = false,
+): string | null {
+  if (["costing", "closed"].includes(status)) return null;
+  if (hasProtectedLineHistory && !["draft", "cancelled"].includes(status)) return null;
+  return "Use Edit shipment for packing changes before costing. Measurement cost corrections are available while costing, after closing, or once receiving history exists.";
 }
 
 /** Change only physical inputs, then measure the existing financial owner's
@@ -29,7 +34,7 @@ export async function applyShipmentMeasurementCorrection(tx: AmendmentTransactio
   updateSavedCosts: UpdateSavedCosts, enforcePreview = true) {
   const source = await readShipmentMeasurementSource(tx, shipmentId, actorId);
   if (!hasQuantityAmendmentAuthority(source.actor)) throw new ShipmentMeasurementCorrectionError("A current Administrator with purchasing approval permission must approve measurement corrections.", "SHIPMENT_MEASUREMENTS_ADMIN_REQUIRED", 403);
-  const blocked = blockedReason(source.shipment.status);
+  const blocked = shipmentMeasurementCorrectionBlockedReason(source.shipment.status, source.hasProtectedLineHistory);
   if (blocked) throw new ShipmentMeasurementCorrectionError(blocked, "SHIPMENT_MEASUREMENTS_STATUS_INVALID");
   if (source.sourceVersion !== request.sourceVersion) throw new ShipmentMeasurementCorrectionError("The shipment, charges, receiving history or cost balances changed. Reload and review the measurements again.", "SHIPMENT_MEASUREMENTS_STALE");
   const changed = request.lines.some(change => {
@@ -70,8 +75,10 @@ export async function applyShipmentMeasurementCorrection(tx: AmendmentTransactio
   const chargeTotal = (dependencies: typeof after) => integer(dependencies.costs.filter(cost => integer(cost.inbound_shipment_id) === shipmentId)
     .reduce((sum, cost) => sum + BigInt(integer(cost.actual_cents ?? cost.estimated_cents ?? 0)), BigInt(0)).toString());
   if (chargeTotal(source.dependencies) !== chargeTotal(after)) throw new Error("Measurement correction changed shipment charges");
+  const updatedShipmentRow = after.shipments.find(row => integer(row.id) === shipmentId);
+  const effectiveStatus = typeof updatedShipmentRow?.status === "string" ? updatedShipmentRow.status : source.shipment.status;
   const summary = {
-    shipmentId, shipmentNumber: source.shipment.shipmentNumber, status: source.shipment.status,
+    shipmentId, shipmentNumber: source.shipment.shipmentNumber, status: effectiveStatus,
     sourceVersion: source.sourceVersion, reason: request.reason, chargeCents: chargeTotal(after),
     lines: source.lines.map(line => {
       const next = afterLines.get(line.id);
@@ -105,7 +112,7 @@ export function createShipmentMeasurementCorrectionService(database: AmendmentDa
         const source = await readShipmentMeasurementSource(tx, shipmentId, actorId);
         return shipmentMeasurementContextSchema.parse({ shipmentId, shipmentNumber: source.shipment.shipmentNumber,
           status: source.shipment.status, sourceVersion: source.sourceVersion, canApprove: hasQuantityAmendmentAuthority(source.actor),
-          blockedReason: blockedReason(source.shipment.status), lines: source.lines.map(line => ({ lineId: line.id, sku: line.sku,
+          blockedReason: shipmentMeasurementCorrectionBlockedReason(source.shipment.status, source.hasProtectedLineHistory), lines: source.lines.map(line => ({ lineId: line.id, sku: line.sku,
             purchaseOrderId: line.purchaseOrderId, shippedPieces: line.qtyShipped, measurements: measurementsOf(line) })),
           approvals: await readShipmentMeasurementApprovals(tx, shipmentId) });
       });
