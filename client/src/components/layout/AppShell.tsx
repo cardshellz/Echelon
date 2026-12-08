@@ -140,7 +140,7 @@ function navHrefBelongsToLocation(pathname: string, href: string): boolean {
 const DROPSHIP_TAB_HREF_PREFIX = "/dropship?tab=";
 
 const DROPSHIP_SECTION_TABS: Readonly<Record<string, readonly string[]>> = {
-  stores: ["stores", "wallet-ops"],
+  stores: ["stores", "partners", "wallet-ops"],
   "order-intake": ["order-intake", "listing-pushes", "tracking-pushes", "notifications", "audit"],
   catalog: ["catalog", "cost-changes"],
   shipping: ["shipping", "wallet-policy", "dogfood"],

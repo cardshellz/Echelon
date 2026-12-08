@@ -49,6 +49,9 @@ const LazyWalletOpsTab = lazy(() =>
 const StoreConnectionOpsTab = lazy(() =>
   loadChunkWithRetry(() => import("./dropship-admin/StoreConnectionOpsTab")),
 );
+const PartnerLifecycleOpsTab = lazy(() =>
+  loadChunkWithRetry(() => import("./dropship-admin/PartnerLifecycleOpsTab")),
+);
 const ListingPushOpsTab = lazy(() =>
   loadChunkWithRetry(() => import("./dropship-admin/ListingPushOpsTab")),
 );
@@ -78,6 +81,7 @@ type DropshipOpsTabValue =
   | "finance"
   | "cost-changes"
   | "stores"
+  | "partners"
   | "listing-pushes"
   | "tracking-pushes"
   | "notifications"
@@ -94,6 +98,7 @@ const dropshipOpsTabValues = new Set<DropshipOpsTabValue>([
   "finance",
   "cost-changes",
   "stores",
+  "partners",
   "listing-pushes",
   "tracking-pushes",
   "notifications",
@@ -141,12 +146,14 @@ function sectionForDropshipTab(tab: DropshipOpsTabValue): DropshipSectionConfig 
         subTabs: [],
       };
     case "stores":
+    case "partners":
     case "wallet-ops":
       return {
         title: "Partners & Stores",
-        subtitle: "Manage connected partner stores, fulfillment warehouses, listing modes, and partner wallet balances.",
+        subtitle: "Manage partner account lifecycle, connected stores, fulfillment warehouses, listing modes, and wallet balances.",
         subTabs: [
           { value: "stores", label: "Connected Stores", riskKeys: ["store_connections_attention"] },
+          { value: "partners", label: "Partner Accounts" },
           { value: "wallet-ops", label: "Wallet Balances & Credits" },
         ],
       };
@@ -454,6 +461,10 @@ export default function Dropship() {
 
             <TabsContent value="stores" className="m-0">
               <StoreConnectionOpsTab />
+            </TabsContent>
+
+            <TabsContent value="partners" className="m-0">
+              <PartnerLifecycleOpsTab />
             </TabsContent>
 
             <TabsContent value="listing-pushes" className="m-0">

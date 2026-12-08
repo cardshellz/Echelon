@@ -17,7 +17,11 @@ export interface ResolveDropshipVendorStatusInput {
 export function resolveDropshipVendorProvisioningStatus(
   input: ResolveDropshipVendorStatusInput,
 ): DropshipProvisionedVendorStatus {
-  if (input.currentStatus === "closed" || input.currentStatus === "paused") {
+  if (
+    input.currentStatus === "closed"
+    || input.currentStatus === "paused"
+    || input.currentStatus === "suspended"
+  ) {
     return input.currentStatus;
   }
 
@@ -64,9 +68,9 @@ export function resolveDropshipMembershipStandingSync(
 ): DropshipMembershipStandingSyncDecision {
   const graceMs = (input.graceHours ?? DROPSHIP_ENTITLEMENT_GRACE_HOURS) * 3_600_000;
 
-  if (input.currentStatus === "closed") {
+  if (input.currentStatus === "closed" || input.currentStatus === "suspended") {
     return {
-      status: "closed",
+      status: input.currentStatus,
       standingReason: null,
       pausedAt: null,
       membershipGraceEndsAt: null,

@@ -58,6 +58,7 @@ import { registerMarketplaceListingReplacementRoutes } from "./modules/marketpla
 import { registerDropshipAuthRoutes } from "./modules/dropship/interfaces/http/dropship-auth.routes";
 import { registerDropshipAdminCatalogRoutes } from "./modules/dropship/interfaces/http/dropship-admin-catalog.routes";
 import { registerDropshipAdminStoreConnectionRoutes } from "./modules/dropship/interfaces/http/dropship-admin-store-connection.routes";
+import { registerDropshipAdminVendorLifecycleRoutes } from "./modules/dropship/interfaces/http/dropship-admin-vendor-lifecycle.routes";
 import { registerDropshipAdminOrderOpsRoutes } from "./modules/dropship/interfaces/http/dropship-admin-order-ops.routes";
 import { registerDropshipAdminListingPushOpsRoutes } from "./modules/dropship/interfaces/http/dropship-admin-listing-push-ops.routes";
 import { registerDropshipAdminListingEndOpsRoutes } from "./modules/dropship/interfaces/http/dropship-admin-listing-end-ops.routes";
@@ -163,6 +164,7 @@ export async function registerRoutes(
   registerDropshipAuthRoutes(app);
   registerDropshipAdminCatalogRoutes(app);
   registerDropshipAdminStoreConnectionRoutes(app);
+  registerDropshipAdminVendorLifecycleRoutes(app);
   registerDropshipAdminOrderOpsRoutes(app);
   registerDropshipAdminListingPushOpsRoutes(app);
   // PR C (PLAN-C v4.1 §10): the eBay listings Card Shellz could not end, with Retry and Mark resolved.
