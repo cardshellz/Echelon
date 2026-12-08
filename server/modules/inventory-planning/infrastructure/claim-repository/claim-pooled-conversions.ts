@@ -29,7 +29,7 @@ import {
   releaseClaimResources,
   reserveClaimResources,
 } from "./claim-persistence";
-import { loadFulfillmentClaimLine, reconcilePickLocation } from "./claim-pick-reconciliation";
+import { loadFulfillmentClaimLine, pickTargetStockShortfall, reconcilePickLocation } from "./claim-pick-reconciliation";
 import {
   hash,
   InventoryAvailabilityClaimRepositoryError,
@@ -330,6 +330,31 @@ async function supersedeSingleFollowerOntoAvailableStock(
   return replacementClaim;
 }
 
+/** Operation states from which a package conversion can still be executed. */
+const EXECUTABLE_CONVERSION_STATUSES: readonly string[] = ["pending", "ready"];
+
+/**
+ * Whether a donor's conversion can still run. Mirrors the executable check in
+ * claim-operation-lineage.ts so a follower never asks to execute a conversion
+ * that check would refuse.
+ */
+async function donorConversionIsExecutable(
+  client: PoolClient,
+  donorClaimId: bigint,
+  operationKey: string,
+): Promise<boolean> {
+  const operation = rows(await client.query(
+    `SELECT status, executed_executions, released_executions
+     FROM inventory.availability_claim_operations
+     WHERE claim_id = $1 AND operation_key = $2`,
+    [donorClaimId.toString(), operationKey],
+  ))[0];
+  return Boolean(operation)
+    && EXECUTABLE_CONVERSION_STATUSES.includes(String(operation.status))
+    && BigInt(String(operation.executed_executions)) === BigInt(0)
+    && BigInt(String(operation.released_executions)) === BigInt(0);
+}
+
 /**
  * Resolves a pooled follower line at pick time:
  * - If loose finished stock is already free at the pick bin, binds directly onto it.
@@ -416,6 +441,7 @@ export async function materializePooledFollowerPick(
   }
 
   let covered = readyQty;
+  let executedDonorConversion = false;
   const seenDonorOps = new Set<string>();
   for (const pooledOp of pooledOps) {
     if (covered >= input.quantity) break;
@@ -429,6 +455,10 @@ export async function materializePooledFollowerPick(
       (op) => op.operationKey === pooledOp.donorOperationKey,
     );
     if (!donorPlannedOp) continue;
+    // The donor's frozen plan still lists a conversion it has since executed
+    // or released (it picked loose stock instead). Such a conversion can never
+    // supply this follower; executing it fails with CLAIM_OPERATION_NOT_EXECUTABLE.
+    if (!await donorConversionIsExecutable(client, donorClaim.id, donorPlannedOp.operationKey)) continue;
 
     if (donorPlannedOp.operationType !== "break_pack"
       && !isClaimPickRepackaging(donorPlannedOp, await readClaimPickPackagingPath(client, donorPlannedOp.authorityId))) {
@@ -474,7 +504,23 @@ export async function materializePooledFollowerPick(
         ? { warehouseId: input.pickWarehouseId, outputLocationId: effectiveOutputLocationId }
         : undefined,
     });
+    executedDonorConversion = true;
     covered += BigInt(pooledOp.committedOutputQty);
+  }
+
+  if (!executedDonorConversion && covered < input.quantity
+    && input.command.locationStrategy === "reconcile_recorded_stock") {
+    // No donor can still supply this line and the pick bin has too little free
+    // stock to bind. Say so in the words the picker can act on. A strict pick
+    // is left to fail its location check first, so the caller's existing
+    // strict -> recorded-stock sequence (and confirmed-shipment displacement,
+    // which answers this error code) is unchanged.
+    throw await pickTargetStockShortfall(client, {
+      line: input.line,
+      warehouseLocationId: input.command.warehouseLocationId,
+      freeQty: freeAtPickBin,
+      requiredQty: neededQty,
+    });
   }
 
   const latestActiveClaim = await loadActiveClaim(client, input.order.orderId, true);

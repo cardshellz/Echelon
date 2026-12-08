@@ -18,7 +18,7 @@ import {
   executeLockedPackageOperation,
   materializePickPackageConversions,
 } from "./claim-operation-commands";
-import { materializePooledFollowerPick } from "./claim-pooled-conversions";
+import { materializePooledFollowerPick, replanPooledFollowerClaims } from "./claim-pooled-conversions";
 import {
   loadClaimById,
   loadClaimProductIds,
@@ -297,7 +297,7 @@ export async function executePickClaimLine(
             },
           );
         } else {
-          await reconcilePickLocation(client, deps.inventoryWriter, {
+          const reconciliation = await reconcilePickLocation(client, deps.inventoryWriter, {
             commandKey: `canonical:reconcile:${command.idempotencyKey}`,
             claim,
             line,
@@ -309,6 +309,21 @@ export async function executePickClaimLine(
             reason: command.reason,
             occurredAt,
           });
+          if (reconciliation.releasedConversionOperationKeys.length > 0) {
+            // This order picked loose stock instead of breaking its case, so the
+            // case break is gone. Orders holding a pooled share of it would stay
+            // promised to a released operation and fail at pick with
+            // CLAIM_OPERATION_NOT_EXECUTABLE (#66505, 2026-12-08). Re-plan them
+            // now, in this transaction, as executing or replacing a donor does.
+            await replanPooledFollowerClaims(deps, client, {
+              donorClaim: claim,
+              authority,
+              actor: command.actor,
+              reason: command.reason,
+              idempotencyPrefix: `pick-release:${command.idempotencyKey}`,
+              occurredAt,
+            });
+          }
         }
         line = await loadFulfillmentClaimLine(client, claim.id, command.orderItemId);
       }
