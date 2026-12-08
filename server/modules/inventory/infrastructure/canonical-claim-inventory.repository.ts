@@ -148,6 +148,61 @@ async function lockLevel(
   ))[0];
 }
 
+/**
+ * Marks a second or later reservation booked onto one claim resource.
+ * A resource row is topped up in place (ON CONFLICT ... claimed_qty + n) when a
+ * line is picked in several steps, so one resource can own several reserve rows.
+ */
+const RESERVE_TOP_UP_SEGMENT = ":top-up:";
+
+/**
+ * Returns the ledger reference for the next reserve row of a claim resource.
+ *
+ * uq_inventory_transactions_reserve_dedup allows one live reserve row per
+ * (order, order item, reference). The first reservation keeps the plain
+ * resource reference; each later one gets the next ":top-up:<n>" suffix so the
+ * append-only ledger records every reservation instead of rejecting the pick
+ * (#66505, 2026-12-08). Replays are stopped earlier by the claim command's
+ * idempotency key, not by this reference.
+ *
+ * The caller holds the resource's inventory-level row lock, which serializes
+ * every reservation of the same resource, so the sequence cannot race.
+ */
+async function nextReserveLedgerReference(
+  client: CanonicalClaimTransactionClient,
+  input: { orderId: number; orderItemId: number; resourceReference: string },
+): Promise<string> {
+  const topUpPrefix = `${input.resourceReference}${RESERVE_TOP_UP_SEGMENT}`;
+  // Same predicate as the unique index, so only rows that can collide are read.
+  const existing = rows(await client.query(
+    `SELECT reference_id
+     FROM inventory.inventory_transactions
+     WHERE transaction_type = 'reserve'
+       AND order_id = $1
+       AND order_item_id = $2
+       AND reference_type = 'availability_claim'
+       AND voided_at IS NULL
+       AND (reference_id = $3 OR starts_with(reference_id, $4))`,
+    [input.orderId, input.orderItemId, input.resourceReference, topUpPrefix],
+  ));
+  if (existing.length === 0) return input.resourceReference;
+  let highestTopUp = 0;
+  for (const row of existing) {
+    const reference = String(row.reference_id);
+    if (reference === input.resourceReference) continue;
+    const sequence = reference.slice(topUpPrefix.length);
+    if (!/^[1-9]\d*$/.test(sequence)) {
+      throw new CanonicalClaimInventoryMutationError(
+        "CLAIM_RESERVE_REFERENCE_INVALID",
+        "An existing reserve ledger row has an unrecognized top-up reference.",
+        { orderId: input.orderId, orderItemId: input.orderItemId, referenceId: reference },
+      );
+    }
+    highestTopUp = Math.max(highestTopUp, positiveInteger(Number(sequence), "reserveTopUp.sequence"));
+  }
+  return `${topUpPrefix}${highestTopUp + 1}`;
+}
+
 export class PostgresCanonicalClaimInventoryRepository implements CanonicalClaimInventoryMutationPort, CanonicalClaimInventoryDispatchPort {
   async assertCountableCustody(input: Parameters<CanonicalClaimInventoryMutationPort["assertCountableCustody"]>[0]): Promise<void> {
     await assertReceivingCustodyCountable(input.client, {
@@ -698,6 +753,11 @@ export class PostgresCanonicalClaimInventoryRepository implements CanonicalClaim
         { inventoryLevelId: input.inventoryLevelId, claimedQty },
       );
     }
+    const ledgerReference = await nextReserveLedgerReference(input.client, {
+      orderId: input.orderId,
+      orderItemId: input.orderItemId,
+      resourceReference: `claim:${input.claimId}:resource:${input.claimResourceId}`,
+    });
     await input.client.query(
       `INSERT INTO inventory.inventory_transactions (
          product_variant_id, to_location_id, transaction_type,
@@ -713,7 +773,7 @@ export class PostgresCanonicalClaimInventoryRepository implements CanonicalClaim
         claimedQty,
         input.orderId,
         input.orderItemId,
-        `claim:${input.claimId}:resource:${input.claimResourceId}`,
+        ledgerReference,
         input.actor,
         input.consumerOperationKey == null
           ? "Canonical direct finished allocation"

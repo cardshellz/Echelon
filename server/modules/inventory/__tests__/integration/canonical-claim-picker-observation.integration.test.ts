@@ -177,6 +177,7 @@ describeWithDisposableDb.sequential("canonical claim picker-observation PostgreS
         reference_id varchar(300),
         user_id varchar(100),
         notes text,
+        voided_at timestamp,
         created_at timestamptz NOT NULL
       );
 
@@ -297,6 +298,85 @@ describeWithDisposableDb.sequential("canonical claim picker-observation PostgreS
       `DELETE FROM "${schemas.inventory}".inventory_levels
        WHERE product_variant_id = 105 AND warehouse_location_id = 4`,
     );
+  });
+
+  it("tops up one claim resource twice under the production reserve dedup index (#66505)", async () => {
+    const client = await pool.connect();
+    const rewritingClient = {
+      query: (text: string, values?: unknown[]) => client.query(qualify(text), values),
+    };
+    const repository = new PostgresCanonicalClaimInventoryRepository();
+    const reserve = (claimedQty: number) => repository.reserveResource({
+      client: rewritingClient,
+      claimId: BigInt(9),
+      claimResourceId: BigInt(77),
+      inventoryLevelId: 21,
+      warehouseLocationId: 4,
+      sourceVariantId: 205,
+      claimedQty,
+      orderId: 70,
+      orderItemId: 71,
+      consumerOperationKey: null,
+      actor: "integration-test",
+      occurredAt: OCCURRED_AT,
+    });
+    try {
+      // Everything here, including the index, is rolled back so later tests
+      // keep the shared seed. The index is migration 209's definition.
+      await client.query("BEGIN");
+      await client.query(`
+        CREATE UNIQUE INDEX uq_inventory_transactions_reserve_dedup
+          ON "${schemas.inventory}".inventory_transactions (
+            order_id, order_item_id,
+            (COALESCE(reference_type, 'order')),
+            (COALESCE(reference_id, order_id::text))
+          )
+          WHERE transaction_type = 'reserve'
+            AND order_id IS NOT NULL
+            AND order_item_id IS NOT NULL
+            AND voided_at IS NULL;
+        INSERT INTO "${schemas.inventory}".inventory_levels (
+          id, product_variant_id, warehouse_location_id, variant_qty, reserved_qty, updated_at
+        ) VALUES (21, 205, 4, 5, 0, '${OCCURRED_AT.toISOString()}');
+        INSERT INTO "${schemas.inventory}".inventory_lots (
+          id, lot_number, product_variant_id, warehouse_location_id,
+          unit_cost_cents, po_unit_cost_cents, packaging_cost_cents, landed_cost_cents,
+          total_unit_cost_cents, unit_cost_mills, po_unit_cost_mills,
+          packaging_cost_mills, landed_cost_mills, total_unit_cost_mills,
+          qty_received, qty_on_hand, qty_reserved, received_at, status,
+          cost_provisional, cost_source, created_at
+        ) VALUES (61, 'TOPUP-61', 205, 4,
+          1, 1, 0, 0, 1, 125, 100, 20, 5, 125,
+          5, 5, 0, '${OCCURRED_AT.toISOString()}', 'active', 0, 'purchase_order', '${OCCURRED_AT.toISOString()}');
+      `);
+
+      await reserve(1);
+      // The second bind on the same resource used to violate the index.
+      await reserve(2);
+
+      const ledger = await client.query<{ reference_id: string; reserved_qty_delta: number }>(
+        `SELECT reference_id, reserved_qty_delta
+         FROM "${schemas.inventory}".inventory_transactions
+         WHERE transaction_type = 'reserve' AND order_item_id = 71
+           AND reference_id LIKE 'claim:9:resource:77%'
+         ORDER BY id`,
+      );
+      expect(ledger.rows).toEqual([
+        { reference_id: "claim:9:resource:77", reserved_qty_delta: 1 },
+        { reference_id: "claim:9:resource:77:top-up:1", reserved_qty_delta: 2 },
+      ]);
+      const level = await client.query<{ variant_qty: number; reserved_qty: number }>(
+        `SELECT variant_qty, reserved_qty FROM "${schemas.inventory}".inventory_levels WHERE id = 21`,
+      );
+      expect(level.rows).toEqual([{ variant_qty: 5, reserved_qty: 3 }]);
+      const lot = await client.query<{ qty_on_hand: number; qty_reserved: number }>(
+        `SELECT qty_on_hand, qty_reserved FROM "${schemas.inventory}".inventory_lots WHERE id = 61`,
+      );
+      expect(lot.rows).toEqual([{ qty_on_hand: 5, qty_reserved: 3 }]);
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
   });
 
   it("rejects a picker observation that would relocate claim stock across warehouses", async () => {
