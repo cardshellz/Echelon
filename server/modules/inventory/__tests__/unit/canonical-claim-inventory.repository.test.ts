@@ -123,6 +123,8 @@ describe("PostgresCanonicalClaimInventoryRepository", () => {
       if (text.startsWith("UPDATE inventory.inventory_lots")) return { rows: [], rowCount: 1 };
       if (text.startsWith("UPDATE inventory.inventory_levels")) return { rows: [], rowCount: 1 };
       if (text.startsWith("INSERT INTO inventory.inventory_transactions")) return { rows: [], rowCount: 1 };
+      // No earlier reservation on this resource: the plain reference is used.
+      if (text.includes("SELECT reference_id") && text.includes("FROM inventory.inventory_transactions")) return { rows: [] };
       throw new Error(`Unexpected query: ${text}`);
     });
     const repository = new PostgresCanonicalClaimInventoryRepository();
@@ -166,6 +168,89 @@ describe("PostgresCanonicalClaimInventoryRepository", () => {
       .toEqual([4, 11, OCCURRED_AT]);
     expect(calls.find((call) => call.text.startsWith("INSERT INTO inventory.inventory_transactions"))?.values)
       .toEqual([101, 2, 10, 4, 70, 71, "claim:9:resource:12", "unit-test", "Canonical source allocation for operation operation:1", OCCURRED_AT]);
+  });
+
+  describe("reserve ledger reference for a topped-up claim resource", () => {
+    // One resource row is topped up when a line is picked in several steps.
+    const reserveWithLiveReferences = async (liveReferences: readonly string[]) => {
+      const fake = createClient(async (text, values) => {
+        if (text.includes("FROM inventory.inventory_levels") && text.includes("WHERE id = $1")) {
+          return { rows: [{ id: 11, warehouse_location_id: 2, product_variant_id: 101, variant_qty: 75, reserved_qty: 61 }] };
+        }
+        if (text.includes("FROM inventory.inventory_lots")) {
+          return { rows: [{ id: 51, qty_on_hand: 75, qty_reserved: 61, unit_cost_mills: "3150" }] };
+        }
+        if (text.includes("FROM inventory.inventory_transactions")) {
+          expect(text).toContain("transaction_type = 'reserve'");
+          expect(text).toContain("reference_type = 'availability_claim'");
+          expect(text).toContain("voided_at IS NULL");
+          expect(values).toEqual([70, 71, "claim:9:resource:12", "claim:9:resource:12:top-up:"]);
+          return { rows: liveReferences.map((reference_id) => ({ reference_id })) };
+        }
+        if (text.startsWith("UPDATE inventory.inventory_lots")) return { rows: [], rowCount: 1 };
+        if (text.startsWith("UPDATE inventory.inventory_levels")) return { rows: [], rowCount: 1 };
+        if (text.startsWith("INSERT INTO inventory.inventory_transactions")) return { rows: [], rowCount: 1 };
+        throw new Error(`Unexpected query: ${text}`);
+      });
+      const result = new PostgresCanonicalClaimInventoryRepository().reserveResource({
+        client: fake.client,
+        claimId: BigInt(9),
+        claimResourceId: BigInt(12),
+        inventoryLevelId: 11,
+        warehouseLocationId: 2,
+        sourceVariantId: 101,
+        claimedQty: 5,
+        orderId: 70,
+        orderItemId: 71,
+        consumerOperationKey: null,
+        actor: "unit-test",
+        occurredAt: OCCURRED_AT,
+      });
+      const insertedReference = () => fake.query.mock.calls
+        .find(([text]) => String(text).startsWith("INSERT INTO inventory.inventory_transactions"))?.[1]?.[6];
+      const mutated = () => fake.query.mock.calls.some(([text]) => /^\s*(UPDATE|INSERT)/i.test(String(text))
+        && String(text).includes("inventory_transactions"));
+      return { result, insertedReference, mutated };
+    };
+
+    it("keeps the plain resource reference for the first reservation", async () => {
+      const run = await reserveWithLiveReferences([]);
+      await run.result;
+      expect(run.insertedReference()).toBe("claim:9:resource:12");
+    });
+
+    it("suffixes the second reservation instead of colliding with the first (#66505)", async () => {
+      const run = await reserveWithLiveReferences(["claim:9:resource:12"]);
+      await run.result;
+      expect(run.insertedReference()).toBe("claim:9:resource:12:top-up:1");
+    });
+
+    it("continues after the highest live top-up, whatever order the rows come back in", async () => {
+      const run = await reserveWithLiveReferences([
+        "claim:9:resource:12:top-up:10",
+        "claim:9:resource:12",
+        "claim:9:resource:12:top-up:2",
+      ]);
+      await run.result;
+      expect(run.insertedReference()).toBe("claim:9:resource:12:top-up:11");
+    });
+
+    it("continues the sequence when the first reservation was voided", async () => {
+      const run = await reserveWithLiveReferences(["claim:9:resource:12:top-up:1"]);
+      await run.result;
+      expect(run.insertedReference()).toBe("claim:9:resource:12:top-up:2");
+    });
+
+    it.each(["claim:9:resource:12:top-up:", "claim:9:resource:12:top-up:0", "claim:9:resource:12:top-up:1x"])(
+      "refuses to write a ledger row beside an unrecognized reference %s",
+      async (reference) => {
+        const run = await reserveWithLiveReferences([reference]);
+        await expect(run.result).rejects.toEqual(expect.objectContaining<Partial<CanonicalClaimInventoryMutationError>>({
+          code: "CLAIM_RESERVE_REFERENCE_INVALID",
+        }));
+        expect(run.mutated()).toBe(false);
+      },
+    );
   });
 
   it("detects a FIFO lot shortfall before issuing any mutation", async () => {
@@ -281,6 +366,8 @@ describe("PostgresCanonicalClaimInventoryRepository", () => {
         || text.startsWith("INSERT INTO inventory.inventory_transactions")) {
         return { rows: [], rowCount: 1 };
       }
+      // No earlier reservation on this resource: the plain reference is used.
+      if (text.includes("SELECT reference_id") && text.includes("FROM inventory.inventory_transactions")) return { rows: [] };
       throw new Error(`Unexpected query: ${text}`);
     }, new Map([[51, 3], [53, 2]]));
     const repository = new PostgresCanonicalClaimInventoryRepository();
