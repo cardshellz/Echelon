@@ -198,6 +198,62 @@ suite.sequential("canonical picker case conversions with active quantity authori
     expect((await adjustments()).rows).toEqual(previousAdjustments);
   });
 
+  // Prod shape (#66505, 2026-12-08): the donor picked loose stock, which released
+  // its case break, while a follower's frozen plan still pointed at it. The pick
+  // bin then ran out of free stock and the follower's pick tried to execute the
+  // released conversion ("The package transformation is not in an executable state").
+  it.each([
+    ["strict", "CLAIM_PICK_LOCATION_SHORTFALL"],
+    ["reconcile_recorded_stock", "CLAIM_PICK_TARGET_STOCK_SHORTFALL"],
+  ] as const)("never executes a donor conversion that was already released (%s)", async (locationStrategy, expectedCode) => {
+    const donorClaimId = claimId;
+    // More than the pick face has free, so loose stock cannot cover the line.
+    const followerQty = 30;
+    await context.pool.query(`INSERT INTO wms.orders(id,order_number,warehouse_id,warehouse_status,on_hold)
+      VALUES(3,'#STRANDED-FOLLOWER',1,'in_progress',0);
+      INSERT INTO wms.order_items(id,order_id,sku,name,location,product_id,catalog_product_id,inventory_tracking,
+        quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping)
+        VALUES(31,3,'P5','Pooled pack','PICK',101,20,true,${followerQty},0,0,'pending',false,1)`);
+    const plan = claimPlanSchema.parse({ requestKey: "stranded-follower", scope: { kind: "warehouse", warehouseId: 1 }, status: "satisfied",
+      lines: [{ lineKey: "order-item:31", targetVariantId: 101, requestedQty: String(followerQty), plannedQty: String(followerQty), shortfallQty: "0" }],
+      resourceClaims: [],
+      operations: [], pooledOperations: [{ lineKey: "order-item:31", warehouseId: 1, donorClaimId, donorOperationKey: "case-pack",
+        operationType: "break_pack", authorityId: 1, sourceVariantId: 102, destinationVariantId: 101,
+        committedOutputQty: String(followerQty), outputLocationId: 100 }],
+      fulfillmentGroups: [{ groupKey: "stranded-follower:warehouse:1", warehouseId: 1,
+        lineAllocations: [{ lineKey: "order-item:31", targetVariantId: 101, plannedQty: String(followerQty) }] }],
+      modelEvidence: [], blockers: [], snapshotFingerprint: "c".repeat(64) });
+    let followerClaimId = "";
+    await context.transaction(async client => {
+      followerClaimId = (await client.query(`INSERT INTO inventory.availability_claims(claim_key,order_id,revision,status,plan_status,scope_kind,scope_warehouse_id,
+        activation_run_id,runtime_authority_revision,request_hash,plan_hash,snapshot_fingerprint,request_payload,plan_payload,model_evidence,requested_by,reason,reserved_at)
+        SELECT 'stranded-follower',3,1,'active','satisfied','warehouse',1,activation_run_id,revision,$1,$1,$2,$3,$3,'[]','picker','Fixture follower',$4
+        FROM inventory.availability_runtime_authority RETURNING id`, [hash(plan), plan.snapshotFingerprint, JSON.stringify(plan), now])).rows[0].id;
+      await client.query(`INSERT INTO inventory.availability_claim_lines(claim_id,line_key,order_item_id,target_variant_id,requested_qty,planned_qty,shortfall_qty)
+        VALUES($1,'order-item:31',31,101,$2,$2,0)`, [followerClaimId, followerQty]);
+      // What a donor's loose-stock pick leaves behind (claim_remote_conversion_replaced).
+      await client.query(`UPDATE inventory.availability_claim_operations
+        SET status='released', released_executions=planned_executions-executed_executions WHERE claim_id=$1`, [donorClaimId]);
+    });
+    const free = (await context.pool.query("SELECT variant_qty-reserved_qty AS free FROM inventory.inventory_levels WHERE id=10")).rows[0].free;
+    expect(Number(free)).toBeLessThan(followerQty);
+    const before = await evidence();
+
+    const rejection = await owner.pickClaimLine(command({ claimId: followerClaimId, orderItemId: 31, quantity: String(followerQty),
+      idempotencyKey: `stranded-follower-${locationStrategy}`, locationStrategy,
+      wmsProgress: { expectedStatus: "pending", expectedPickedQuantity: 0, expectedFulfilledQuantity: 0,
+        targetStatus: "completed", targetPickedQuantity: followerQty } })).then(() => null, (error: unknown) => error);
+
+    expect(rejection).toMatchObject({ code: expectedCode });
+    if (expectedCode === "CLAIM_PICK_TARGET_STOCK_SHORTFALL") {
+      // The picker is told which bin to count or receive, with the real numbers.
+      expect((rejection as Error).message).toContain(`needs ${followerQty}`);
+      expect((rejection as Error).message).toContain("Count or receive");
+    }
+    // The refused pick wrote nothing: no conversion, stock, receipt or progress change.
+    expect(await evidence()).toEqual(before);
+  });
+
   it("posts inline case replenishment with missing history and retains accounting follow-up after commit", async () => {
     await context.pool.query("UPDATE inventory.inventory_lots SET qty_received=0 WHERE id=5");
     const results = await Promise.all([owner.pickClaimLine(command()),owner.pickClaimLine(command())]);

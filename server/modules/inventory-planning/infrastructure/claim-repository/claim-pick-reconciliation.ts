@@ -496,6 +496,44 @@ async function planRemoteConversionReplacement(
 }
 
 /**
+ * The error a picker sees when the pick bin has too little free recorded stock
+ * to back the pick. It names the bin to count or receive, and is the code the
+ * confirmed-shipment flow answers by displacing unstarted orders.
+ */
+export async function pickTargetStockShortfall(
+  client: PoolClient,
+  input: {
+    line: FulfillmentClaimLine;
+    warehouseLocationId: number;
+    freeQty: bigint;
+    requiredQty: bigint;
+  },
+): Promise<InventoryAvailabilityClaimRepositoryError> {
+  const identity = rows(await client.query(
+    `SELECT location.code AS location_code, variant.sku
+     FROM warehouse.warehouse_locations AS location
+     CROSS JOIN catalog.product_variants AS variant
+     WHERE location.id = $1 AND variant.id = $2`,
+    [input.warehouseLocationId, input.line.targetVariantId],
+  ))[0];
+  const binCode = String(identity?.location_code ?? `location ${input.warehouseLocationId}`);
+  const sku = String(identity?.sku ?? `variant ${input.line.targetVariantId}`);
+  const shownFree = input.freeQty < BigInt(0) ? BigInt(0) : input.freeQty;
+  return new InventoryAvailabilityClaimRepositoryError(
+    "CLAIM_PICK_TARGET_STOCK_SHORTFALL",
+    `The system shows ${shownFree} free ${sku} at ${binCode}, but recording this pick needs `
+      + `${input.requiredQty}. Count or receive ${binCode}, then retry.`,
+    {
+      claimLineId: input.line.id.toString(),
+      warehouseLocationId: input.warehouseLocationId,
+      targetVariantId: input.line.targetVariantId,
+      freeQty: shownFree.toString(),
+      requiredQty: input.requiredQty.toString(),
+    },
+  );
+}
+
+/**
  * Replaces conversion-backed demand with recorded finished units at the
  * pick bin, in the caller's SERIALIZABLE transaction. A pooled follower
  * doesn't own the donor's case, so it has no source rows to release.
@@ -538,28 +576,12 @@ async function replaceRemoteConversionsAtPickLocation(
     ? BigInt(Number(targetLevel.variant_qty)) - BigInt(Number(targetLevel.reserved_qty))
     : BigInt(0);
   if (freeQty < replacement.replacedTargetQty) {
-    const identity = rows(await client.query(
-      `SELECT location.code AS location_code, variant.sku
-       FROM warehouse.warehouse_locations AS location
-       CROSS JOIN catalog.product_variants AS variant
-       WHERE location.id = $1 AND variant.id = $2`,
-      [input.warehouseLocationId, input.line.targetVariantId],
-    ))[0];
-    const binCode = String(identity?.location_code ?? `location ${input.warehouseLocationId}`);
-    const sku = String(identity?.sku ?? `variant ${input.line.targetVariantId}`);
-    const shownFree = freeQty < BigInt(0) ? BigInt(0) : freeQty;
-    throw new InventoryAvailabilityClaimRepositoryError(
-      "CLAIM_PICK_TARGET_STOCK_SHORTFALL",
-      `The system shows ${shownFree} free ${sku} at ${binCode}, but recording this pick needs `
-        + `${replacement.replacedTargetQty}. Count or receive ${binCode}, then retry.`,
-      {
-        claimLineId: input.line.id.toString(),
-        warehouseLocationId: input.warehouseLocationId,
-        targetVariantId: input.line.targetVariantId,
-        freeQty: shownFree.toString(),
-        requiredQty: replacement.replacedTargetQty.toString(),
-      },
-    );
+    throw await pickTargetStockShortfall(client, {
+      line: input.line,
+      warehouseLocationId: input.warehouseLocationId,
+      freeQty,
+      requiredQty: replacement.replacedTargetQty,
+    });
   }
   const sourceLotIds = [...new Set(replacement.releases.flatMap((release) =>
     release.inventory.lotAllocations.map((allocation) => allocation.inventoryLotId)))];
@@ -819,6 +841,15 @@ export async function tryReplaceUntouchedConversionWithAvailablePickBinStock(
   return true;
 }
 
+/**
+ * What reconciling a pick location changed beyond this line's own reservation.
+ * A released conversion frees its source case; other orders may hold a pooled
+ * share of that conversion and must be re-planned by the caller.
+ */
+export type PickLocationReconciliation = {
+  releasedConversionOperationKeys: readonly string[];
+};
+
 export async function reconcilePickLocation(
   client: PoolClient,
   inventoryWriter: CanonicalClaimInventoryMutationPort,
@@ -834,7 +865,7 @@ export async function reconcilePickLocation(
     reason: string;
     occurredAt: Date;
   },
-): Promise<void> {
+): Promise<PickLocationReconciliation> {
   const targetRow = rows(await client.query(
     `SELECT level.id AS inventory_level_id, location.warehouse_id,
             location.is_active, location.is_pickable, location.cycle_count_freeze_id
@@ -886,7 +917,7 @@ export async function reconcilePickLocation(
         reason: input.reason,
         occurredAt: input.occurredAt,
       }, replacement);
-      return;
+      return { releasedConversionOperationKeys: replacement.operations.map((operation) => operation.operationKey) };
     }
     // A follower's frozen plan describes a promise, not a reservation of the
     // donor's case. Bind only this line using free finished stock; picking it
@@ -905,7 +936,7 @@ export async function reconcilePickLocation(
         requestedQty: input.quantity,
         pooledFollower: true,
       }, { operations: [], releases: [], replacedTargetQty: input.quantity });
-      return;
+      return { releasedConversionOperationKeys: [] };
     }
   }
   const releases = selectReconciliationReleases(input.line, input.warehouseLocationId, input.quantity);
@@ -1032,6 +1063,7 @@ export async function reconcilePickLocation(
       input.reason, input.occurredAt,
     ],
   );
+  return { releasedConversionOperationKeys: [] };
 }
 
 export type PickerObservationCommand = Extract<
