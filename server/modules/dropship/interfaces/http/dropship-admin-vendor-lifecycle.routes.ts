@@ -1,0 +1,218 @@
+import type { Express, Request, Response } from "express";
+import { requirePermission } from "../../../../routes/middleware";
+import { logger } from "../../../../platform/observability/logger";
+import {
+  DropshipAdminVendorLifecycleService,
+  makeDropshipAdminVendorLifecycleLogger,
+  systemDropshipAdminVendorLifecycleClock,
+} from "../../application/dropship-admin-vendor-lifecycle-service";
+import { DropshipError } from "../../domain/errors";
+import { PgDropshipAdminVendorLifecycleRepository } from "../../infrastructure/dropship-admin-vendor-lifecycle.repository";
+
+type SessionUser = { id: string };
+
+export function createDropshipAdminVendorLifecycleServiceFromEnv(): DropshipAdminVendorLifecycleService {
+  return new DropshipAdminVendorLifecycleService({
+    repository: new PgDropshipAdminVendorLifecycleRepository(),
+    clock: systemDropshipAdminVendorLifecycleClock,
+    logger: makeDropshipAdminVendorLifecycleLogger(),
+  });
+}
+
+export function registerDropshipAdminVendorLifecycleRoutes(
+  app: Express,
+  service: DropshipAdminVendorLifecycleService = createDropshipAdminVendorLifecycleServiceFromEnv(),
+): void {
+  app.get(
+    "/api/dropship/admin/vendors",
+    requirePermission("dropship", "view"),
+    async (req, res) => {
+      try {
+        const result = await service.listVendors({
+          status: parseStatusQuery(req.query.status),
+          search: parseOptionalStringQuery(req.query.search),
+          page: parseNumberQuery(req.query.page, 1),
+          limit: parseNumberQuery(req.query.limit, 50),
+        });
+        return res.json(result);
+      } catch (error) {
+        return sendLifecycleError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    "/api/dropship/admin/vendors/:vendorId/pause",
+    requirePermission("dropship", "manage_operations"),
+    async (req, res) => {
+      try {
+        const result = await service.pauseVendor({
+          vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
+          reason: req.body?.reason,
+          idempotencyKey: extractIdempotencyKey(req),
+          actor: { actorType: "admin", actorId: sessionUser(req)?.id },
+        });
+        return res.json(result);
+      } catch (error) {
+        return sendLifecycleError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    "/api/dropship/admin/vendors/:vendorId/resume",
+    requirePermission("dropship", "manage_operations"),
+    async (req, res) => {
+      try {
+        const result = await service.resumeVendor({
+          vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
+          reason: req.body?.reason,
+          idempotencyKey: extractIdempotencyKey(req),
+          actor: { actorType: "admin", actorId: sessionUser(req)?.id },
+        });
+        return res.json(result);
+      } catch (error) {
+        return sendLifecycleError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    "/api/dropship/admin/vendors/:vendorId/suspend",
+    requirePermission("dropship", "manage_operations"),
+    async (req, res) => {
+      try {
+        const result = await service.suspendVendor({
+          vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
+          reason: req.body?.reason,
+          idempotencyKey: extractIdempotencyKey(req),
+          actor: { actorType: "admin", actorId: sessionUser(req)?.id },
+        });
+        return res.json(result);
+      } catch (error) {
+        return sendLifecycleError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    "/api/dropship/admin/vendors/:vendorId/close",
+    requirePermission("dropship", "manage_operations"),
+    async (req, res) => {
+      try {
+        const result = await service.closeVendor({
+          vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
+          reason: req.body?.reason,
+          idempotencyKey: extractIdempotencyKey(req),
+          actor: { actorType: "admin", actorId: sessionUser(req)?.id },
+        });
+        return res.json(result);
+      } catch (error) {
+        return sendLifecycleError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    "/api/dropship/admin/vendors/:vendorId/reset-test",
+    requirePermission("dropship", "manage_operations"),
+    async (req, res) => {
+      try {
+        const result = await service.resetTestVendor({
+          vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
+          confirmation: req.body?.confirmation,
+          reason: req.body?.reason,
+          idempotencyKey: extractIdempotencyKey(req),
+          actor: { actorType: "admin", actorId: sessionUser(req)?.id },
+        });
+        return res.json(result);
+      } catch (error) {
+        return sendLifecycleError(res, error);
+      }
+    },
+  );
+}
+
+function sessionUser(req: Request): SessionUser | null {
+  const candidate = req.session?.user as SessionUser | undefined;
+  return candidate?.id ? candidate : null;
+}
+
+function extractIdempotencyKey(req: Request): string {
+  const headerKey = req.header("Idempotency-Key")?.trim();
+  const bodyKey = typeof req.body?.idempotencyKey === "string" ? req.body.idempotencyKey.trim() : "";
+  return headerKey || bodyKey;
+}
+
+function parsePositiveInteger(raw: unknown, field: string): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new DropshipError(
+      "DROPSHIP_INVALID_VENDOR_ID",
+      `${field} must be a positive integer.`,
+      { field, retryable: false },
+    );
+  }
+  return n;
+}
+
+function parseOptionalStringQuery(value: unknown): string | undefined {
+  if (Array.isArray(value)) return parseOptionalStringQuery(value[0]);
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function parseNumberQuery(value: unknown, fallback: number): number {
+  const raw = parseOptionalStringQuery(value);
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+function parseStatusQuery(
+  value: unknown,
+): "all" | "onboarding" | "active" | "paused" | "lapsed" | "suspended" | "closed" {
+  const raw = parseOptionalStringQuery(value);
+  if (
+    raw === "onboarding"
+    || raw === "active"
+    || raw === "paused"
+    || raw === "lapsed"
+    || raw === "suspended"
+    || raw === "closed"
+  ) {
+    return raw;
+  }
+  return "all";
+}
+
+function sendLifecycleError(res: Response, error: unknown): Response {
+  if (error instanceof DropshipError) {
+    const status = error.code === "DROPSHIP_VENDOR_NOT_FOUND"
+      ? 404
+      : error.code === "DROPSHIP_IDEMPOTENCY_CONFLICT"
+        || error.code === "DROPSHIP_VENDOR_CLOSE_BLOCKED"
+        || error.code === "DROPSHIP_VENDOR_PAUSE_INVALID_STATE"
+        || error.code === "DROPSHIP_VENDOR_CLOSED_IMMUTABLE"
+        || error.code === "DROPSHIP_VENDOR_TEST_RESET_ACTIVE_ORDERS_BLOCKED"
+        ? 409
+        : 400;
+    return res.status(status).json({
+      error: {
+        code: error.code,
+        message: error.message,
+        context: error.context ?? {},
+      },
+    });
+  }
+  logger.error("dropship.admin_vendor_lifecycle.unhandled_error", {
+    error: error instanceof Error ? error.message : String(error),
+  });
+  return res.status(500).json({
+    error: {
+      code: "DROPSHIP_ADMIN_VENDOR_LIFECYCLE_ERROR",
+      message: "Vendor lifecycle request failed.",
+    },
+  });
+}

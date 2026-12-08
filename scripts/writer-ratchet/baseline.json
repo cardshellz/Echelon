@@ -401,6 +401,9 @@
   "dropship.dropship_sensitive_action_challenges": [
     "modules/dropship"
   ],
+  "dropship.dropship_setup_blockers": [
+    "modules/dropship"
+  ],
   "dropship.dropship_shipment_shipping_allocations": [
     "modules/dropship"
   ],
@@ -459,6 +462,9 @@
     "modules/dropship"
   ],
   "dropship.dropship_vendor_selection_rule_set_revisions": [
+    "modules/dropship"
+  ],
+  "dropship.dropship_vendor_variant_overrides": [
     "modules/dropship"
   ],
   "dropship.dropship_vendors": [

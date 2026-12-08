@@ -53,7 +53,7 @@ describe("dropship vendor provisioning status policy", () => {
     })).toBe("suspended");
   });
 
-  it("preserves manual closed and paused states", () => {
+  it("preserves manual closed, paused, and suspended states", () => {
     expect(resolveDropshipVendorProvisioningStatus({
       currentStatus: "closed",
       entitlementStatus: "active",
@@ -62,6 +62,10 @@ describe("dropship vendor provisioning status policy", () => {
       currentStatus: "paused",
       entitlementStatus: "active",
     })).toBe("paused");
+    expect(resolveDropshipVendorProvisioningStatus({
+      currentStatus: "suspended",
+      entitlementStatus: "active",
+    })).toBe("suspended");
   });
 });
 
