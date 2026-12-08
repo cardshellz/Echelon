@@ -1,5 +1,6 @@
 import { createHash } from "crypto";
 import type { Pool, PoolClient } from "pg";
+import { readIntegerCents } from "../../../../shared/money-read";
 import type {
   DropshipListingHoldState,
   DropshipVendorStandingReason,
@@ -864,9 +865,9 @@ async function recordLifecycleAudit(
 }
 
 function mapVendorSummaryRow(row: VendorSummaryRow): DropshipAdminVendorSummaryItem {
-  const availableBalanceCents = Number(row.available_balance_cents ?? 0);
-  const pendingBalanceCents = Number(row.pending_balance_cents ?? 0);
-  const rewardsBalanceCents = Number(row.rewards_balance_cents ?? 0);
+  const availableBalanceCents = readIntegerCents(row.available_balance_cents ?? 0, "available_balance_cents", true);
+  const pendingBalanceCents = readIntegerCents(row.pending_balance_cents ?? 0, "pending_balance_cents", true);
+  const rewardsBalanceCents = readIntegerCents(row.rewards_balance_cents ?? 0, "rewards_balance_cents", true);
   const refundableCashBalanceCents = Math.max(0, availableBalanceCents - rewardsBalanceCents);
 
   return {
