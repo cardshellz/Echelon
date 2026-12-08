@@ -2297,7 +2297,28 @@ export class PickingUseCases {
         try {
           canonicalResult = await run("reconcile_recorded_stock");
         } catch (recordedError) {
-          if (structuredErrorCode(recordedError) === "CLAIM_PICK_TARGET_STOCK_SHORTFALL" && recordsConfirmedShipment(input)) {
+          // The bin can hold plenty on hand and still have nothing free: every
+          // unit is reserved by other orders, and this line's own case break is
+          // gone (#66505, 2026-12-08: C-10 held 60, all reserved, 52 cases in
+          // reserve). The pre-pick replenishment above only looks at on-hand, so
+          // it never ran. Break a case now, then record the same pick.
+          const brokenCase = structuredErrorCode(recordedError) === "CLAIM_PICK_TARGET_STOCK_SHORTFALL"
+            && !recordsConfirmedShipment(input) && locationIsPickerSafe
+            ? await this.replenishPickBinWithNoFreeStock({
+                target, input, remainingPickQuantity, shortfallError: recordedError,
+              })
+            : undefined;
+          if (brokenCase) {
+            prePickReplen = brokenCase;
+            try {
+              canonicalResult = await run("strict");
+            } catch (postReplenStrictError) {
+              if (structuredErrorCode(postReplenStrictError) !== "CLAIM_PICK_LOCATION_SHORTFALL") {
+                throw postReplenStrictError;
+              }
+              canonicalResult = await run("reconcile_recorded_stock");
+            }
+          } else if (structuredErrorCode(recordedError) === "CLAIM_PICK_TARGET_STOCK_SHORTFALL" && recordsConfirmedShipment(input)) {
             const displaced = await displaceClaimsForConfirmedShipment(context, {
               orderId: input.beforeItem.orderId,
               claimId: claim.claimId,
@@ -3835,6 +3856,60 @@ export class PickingUseCases {
     }
 
     return replenResult;
+  }
+
+  /**
+   * Inline replenishment for a pick the claim engine refused because the pick
+   * bin has too little FREE stock (on hand minus reserved). Returns the
+   * completed replenishment, or undefined when none ran (not configured, no
+   * source stock, queued-only method, or it failed) so the caller surfaces the
+   * original shortfall. Runs in the replenishment service's own transaction,
+   * like the pre-pick call: a case broken here stays broken and free in the
+   * bin even if the retried pick fails.
+   */
+  private async replenishPickBinWithNoFreeStock(params: {
+    target: { productVariantId: number; locationId: number; locationCode: string };
+    input: {
+      itemId: number;
+      beforeItem: OrderItem;
+      status: ItemStatus;
+      effectivePickedQuantity: number;
+      userId?: string;
+      replenSourceLocationId?: number;
+    };
+    remainingPickQuantity: number;
+    shortfallError: unknown;
+  }): Promise<PrePickReplenResult | undefined> {
+    if (typeof this.replenishment?.checkReplenNeeded !== "function") return undefined;
+    const { target, input, remainingPickQuantity } = params;
+    try {
+      const level = typeof this.inventoryCore?.getLevel === "function"
+        ? await this.inventoryCore.getLevel(target.productVariantId, target.locationId)
+        : null;
+      const freeQty = Math.max(0, Number(level?.variantQty ?? 0) - Number(level?.reservedQty ?? 0));
+      return await this.tryInlineReplenBeforePick({
+        productVariantId: target.productVariantId,
+        locationId: target.locationId,
+        item: { ...input.beforeItem, status: input.status, pickedQuantity: input.effectivePickedQuantity },
+        order: await this.storage.getOrderById(input.beforeItem.orderId),
+        userId: input.userId,
+        replenSourceLocationId: input.replenSourceLocationId,
+        minDestinationQty: Math.max(1, remainingPickQuantity - freeQty),
+      });
+    } catch (replenError) {
+      // Deliberate: the picker still gets the actionable shortfall message; the
+      // replenishment failure is logged for whoever investigates the bin.
+      platformLogger.warn("orders.picking_use_cases", {
+        message: `[Replen] inline replenishment for a pick with no free stock failed for item=${input.itemId} sku=${input.beforeItem.sku} bin=${target.locationCode}`,
+        action: "pick_no_free_stock_replen",
+        outcome: "failed",
+        orderId: input.beforeItem.orderId,
+        orderItemId: input.itemId,
+        shortfallCode: structuredErrorCode(params.shortfallError),
+        error: (replenError as any)?.message || String(replenError),
+      });
+      return undefined;
+    }
   }
 
   /** Check if any non-pick location has stock for this variant OR its fungible source (e.g. case variant) */
