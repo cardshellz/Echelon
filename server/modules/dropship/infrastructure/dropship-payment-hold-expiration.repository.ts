@@ -229,3 +229,82 @@ async function rollbackQuietly(client: PoolClient): Promise<void> {
     // Preserve the original error.
   }
 }
+
+/**
+ * Rejects unfunded `payment_hold` order intakes when an admin suspends a partner
+ * account (e.g. T&C termination), cancelling any staged pending OMS orders so
+ * reconciliation check N2 remains clean while funded warehouse orders continue shipping.
+ */
+export async function rejectVendorPaymentHoldsOnSuspensionWithClient(
+  client: PoolClient,
+  input: {
+    vendorId: number;
+    reason: string;
+    actorId?: string | null;
+    now: Date;
+  },
+): Promise<{ rejectedCount: number }> {
+  const rejectionReason = `Account suspended before wallet funding completed: ${input.reason}`;
+  const result = await client.query<{
+    id: number;
+    vendor_id: number;
+    store_connection_id: number;
+    external_order_id: string;
+    oms_order_id: string | number | null;
+  }>(
+    `WITH candidates AS (
+       SELECT id
+       FROM dropship.dropship_order_intake
+       WHERE vendor_id = $1
+         AND status = 'payment_hold'
+         AND NOT EXISTS (
+           SELECT 1
+           FROM dropship.dropship_order_acceptance_stages AS stage
+           WHERE stage.intake_id = dropship.dropship_order_intake.id
+             AND stage.state IN ('inventory_claimed', 'compensation_pending')
+         )
+       FOR UPDATE
+     )
+     UPDATE dropship.dropship_order_intake AS oi
+     SET status = 'rejected',
+         cancellation_status = 'order_intake_rejected',
+         rejection_reason = $3,
+         updated_at = $2
+     FROM candidates
+     WHERE oi.id = candidates.id
+     RETURNING oi.id, oi.vendor_id, oi.store_connection_id, oi.external_order_id, oi.oms_order_id`,
+    [input.vendorId, input.now, rejectionReason],
+  );
+
+  for (const row of result.rows) {
+    if (row.oms_order_id != null) {
+      await expireUnfinalizedCanonicalStageWithClient(client, {
+        intakeId: row.id,
+        occurredAt: input.now,
+        reason: "order_intake_rejected",
+      });
+    }
+    await client.query(
+      `INSERT INTO dropship.dropship_audit_events
+        (vendor_id, store_connection_id, entity_type, entity_id, event_type,
+         actor_type, actor_id, severity, payload, created_at)
+       VALUES ($1, $2, 'dropship_order_intake', $3, 'order_payment_hold_rejected_on_suspension',
+               'admin', $4, 'warning', $5::jsonb, $6)`,
+      [
+        row.vendor_id,
+        row.store_connection_id,
+        String(row.id),
+        input.actorId ?? null,
+        JSON.stringify({
+          previousStatus: "payment_hold",
+          cancellationStatus: "order_intake_rejected",
+          externalOrderId: row.external_order_id,
+          reason: rejectionReason,
+        }),
+        input.now,
+      ],
+    );
+  }
+
+  return { rejectedCount: result.rows.length };
+}
