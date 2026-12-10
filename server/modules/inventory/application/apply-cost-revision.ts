@@ -4,7 +4,7 @@ import { costForQuantityIntervals, validateCostQuantityIntervals, type CostQuant
 import { ensureLotCostQuantityBasis } from "../infrastructure/cost-quantity.repository";
 import { readCostQuantityReview } from "./cost-quantity-review";
 import { reviewRepairedOrderCosts } from "./repaired-cost-order-review";
-import { postCostReconciliation, readReconciliationLedger, reconciliationScope } from "../infrastructure/cost-reconciliation.repository";
+import { postCostReconciliation, readReconciliationLedger, reconciliationScopeOrNull } from "../infrastructure/cost-reconciliation.repository";
 import { planCostReconciliation } from "./plan-cost-reconciliation";
 import { sql } from "drizzle-orm";
 import { canonicalJson } from "@shared/utils/canonical-json";
@@ -87,8 +87,9 @@ export async function applyCostRevision(
   const rootIds = roots.map((root) => costInteger(root.inventory_lot_id, "root.inventoryLotId", 1));
   const issues: CostIssue[] = [];
   if (historicalReconciliation === "preserve") {
-    const ledger = await readReconciliationLedger(tx, reconciliationScope(source));
-    if (ledger.balances.historical_cogs > 0 || ledger.balances.inventory_variance > 0) {
+    const scope = reconciliationScopeOrNull(source);
+    const ledger = scope !== null ? await readReconciliationLedger(tx, scope) : null;
+    if (ledger && (ledger.balances.historical_cogs > 0 || ledger.balances.inventory_variance > 0)) {
       // Do not duplicate an existing expense by adding the same amount to
       // inventory/order costs. The quantity correction can still be saved;
       // replacing that posting belongs to the explicit reconciliation owner.

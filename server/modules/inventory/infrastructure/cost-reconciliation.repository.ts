@@ -32,9 +32,20 @@ export interface ReconciliationLedger {
   lastIds: Partial<Record<Approval["destination"], number>>;
 }
 export type ReconciliationScope = number | { purchaseOrderLineId: number; component: "product" | "packaging" };
+export function reconciliationScopeOrNull(source: CostSourceRevision): ReconciliationScope | null {
+  if (source.scope.kind === "shipment_line") return source.scope.inboundShipmentLineId;
+  if (source.component === "landed") return null;
+  return { purchaseOrderLineId: source.scope.purchaseOrderLineId, component: z.enum(["product", "packaging"]).parse(source.component) };
+}
 export function reconciliationScope(source: CostSourceRevision): ReconciliationScope {
-  return source.scope.kind === "shipment_line" ? source.scope.inboundShipmentLineId
-    : { purchaseOrderLineId: source.scope.purchaseOrderLineId, component: z.enum(["product", "packaging"]).parse(source.component) };
+  const scope = reconciliationScopeOrNull(source);
+  if (scope === null) {
+    throw new CostEvidenceError(
+      "COST_RECONCILIATION_SCOPE",
+      "Direct PO landed costs do not use a separate historical reconciliation subledger.",
+    );
+  }
+  return scope;
 }
 function scopePredicate(scope: ReconciliationScope) {
   return typeof scope === "number" ? sql`inbound_shipment_line_id=${scope}`

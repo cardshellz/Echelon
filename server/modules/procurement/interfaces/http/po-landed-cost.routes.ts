@@ -18,14 +18,17 @@ function getActorId(req: Request): string {
   return String(req.session?.user?.id ?? "").trim();
 }
 
-function sendPoLandedCostError(res: Response, error: unknown, context: Record<string, unknown>) {
-  if (error instanceof z.ZodError) {
-    return res.status(400).json({
-      code: "PO_LANDED_COST_INPUT_INVALID",
-      error: error.issues[0]?.message ?? "Invalid landed cost input.",
-      details: error.issues,
+function parsePositiveIdParam(raw: string, label: string): number {
+  const parsed = positiveIdParamSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new PoLandedCostError(`Invalid ${label}.`, 400, "PO_LANDED_COST_INPUT_INVALID", {
+      issues: parsed.error.issues,
     });
   }
+  return parsed.data;
+}
+
+function sendPoLandedCostError(res: Response, error: unknown, context: Record<string, unknown>) {
   if (error instanceof PoLandedCostError) {
     return res.status(error.statusCode).json({
       code: error.code,
@@ -54,7 +57,7 @@ export function registerPoLandedCostRoutes(
     requirePermission("purchasing", "view"),
     async (req, res) => {
       try {
-        const poId = positiveIdParamSchema.parse(req.params.id);
+        const poId = parsePositiveIdParam(req.params.id, "purchase order id");
         const result = await service.getPoLandedCosts(poId);
         return res.json(result);
       } catch (error) {
@@ -68,7 +71,7 @@ export function registerPoLandedCostRoutes(
     requirePermission("purchasing", "edit"),
     async (req, res) => {
       try {
-        const poId = positiveIdParamSchema.parse(req.params.id);
+        const poId = parsePositiveIdParam(req.params.id, "purchase order id");
         const actorId = getActorId(req);
         const result = await service.addPoLandedCost(poId, req.body, actorId);
         return res.status(201).json(result);
@@ -83,8 +86,8 @@ export function registerPoLandedCostRoutes(
     requirePermission("purchasing", "edit"),
     async (req, res) => {
       try {
-        const poId = positiveIdParamSchema.parse(req.params.id);
-        const chargeId = positiveIdParamSchema.parse(req.params.chargeId);
+        const poId = parsePositiveIdParam(req.params.id, "purchase order id");
+        const chargeId = parsePositiveIdParam(req.params.chargeId, "landed cost charge id");
         const actorId = getActorId(req);
         const result = await service.updatePoLandedCost(poId, chargeId, req.body, actorId);
         return res.json(result);
@@ -103,8 +106,8 @@ export function registerPoLandedCostRoutes(
     requirePermission("purchasing", "edit"),
     async (req, res) => {
       try {
-        const poId = positiveIdParamSchema.parse(req.params.id);
-        const chargeId = positiveIdParamSchema.parse(req.params.chargeId);
+        const poId = parsePositiveIdParam(req.params.id, "purchase order id");
+        const chargeId = parsePositiveIdParam(req.params.chargeId, "landed cost charge id");
         const actorId = getActorId(req);
         const result = await service.removePoLandedCost(poId, chargeId, actorId);
         return res.json(result);

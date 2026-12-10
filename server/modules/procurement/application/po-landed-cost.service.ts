@@ -176,7 +176,16 @@ export function createPoLandedCostService(
     if (!actorId || !actorId.trim()) {
       throw new PoLandedCostError("An authenticated user is required.", 401, "ACTOR_REQUIRED");
     }
-    const input = poLandedCostCreateSchema.parse(rawBody);
+    const parsedInput = poLandedCostCreateSchema.safeParse(rawBody);
+    if (!parsedInput.success) {
+      throw new PoLandedCostError(
+        parsedInput.error.issues[0]?.message ?? "Invalid landed cost input.",
+        400,
+        "PO_LANDED_COST_INPUT_INVALID",
+        { issues: parsedInput.error.issues },
+      );
+    }
+    const input = parsedInput.data;
     const now = clock();
 
     return db.transaction(async (tx) => {
@@ -246,7 +255,16 @@ export function createPoLandedCostService(
     if (!actorId || !actorId.trim()) {
       throw new PoLandedCostError("An authenticated user is required.", 401, "ACTOR_REQUIRED");
     }
-    const patch = poLandedCostPatchSchema.parse(rawBody);
+    const parsedPatch = poLandedCostPatchSchema.safeParse(rawBody);
+    if (!parsedPatch.success) {
+      throw new PoLandedCostError(
+        parsedPatch.error.issues[0]?.message ?? "Invalid landed cost input.",
+        400,
+        "PO_LANDED_COST_INPUT_INVALID",
+        { issues: parsedPatch.error.issues },
+      );
+    }
+    const patch = parsedPatch.data;
     const now = clock();
 
     return db.transaction(async (tx) => {
