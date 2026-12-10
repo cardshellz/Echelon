@@ -14,7 +14,7 @@ import {
   hasReconciliationRoots,
   readReconciliationLedger,
   readReconciliationRecords,
-  reconciliationScope,
+  reconciliationScopeOrNull,
   type CostReconciliationPlan,
 } from "../infrastructure/cost-reconciliation.repository";
 
@@ -26,7 +26,9 @@ export async function planCostReconciliation(
   fullyApplied: boolean,
 ): Promise<CostReconciliationPlan | null> {
   const source = revision.contract;
-  const ledger = await readReconciliationLedger(tx, reconciliationScope(source));
+  const scope = reconciliationScopeOrNull(source);
+  if (scope === null) return null;
+  const ledger = await readReconciliationLedger(tx, scope);
   if (!ledger.approval) return null;
   const records = await readReconciliationRecords(tx, source, issues);
   const eligible = reconciliationEligibility(source, issues, records);

@@ -13,6 +13,7 @@ import {
 } from "../../domain/po-landed-cost-allocation";
 import { createShipmentTrackingService } from "../../application/shipment-tracking.service";
 import { createPoLandedCostService, PoLandedCostError } from "../../application/po-landed-cost.service";
+import { reconciliationScope, reconciliationScopeOrNull } from "../../../inventory/cost-reconciliation.repository.api";
 import type { PoLandedCostRecord } from "@shared/procurement/po-landed-cost";
 
 vi.mock("../../../../infrastructure/transactional-audit", () => ({
@@ -459,5 +460,140 @@ describe("COGS-2: PO-direct landed cost allocation and source revisions", () => 
       code: "PO_HAS_ACTIVE_SHIPMENT",
       details: { shipmentId: 42, shipmentNumber: "SHP-2026-0042" },
     } satisfies Partial<PoLandedCostError>);
+  });
+
+  it("saves and applies a PO-direct freight charge on an unreceived PO (PO-20261127-001 regression) without throwing reconciliation enum errors", async () => {
+    const proposals = buildPoLandedCostRevisionInputs(10, sampleLines, sampleCharges);
+    const poLandedContract = costSourceRevisionSchema.parse({
+      ...proposals[0].input,
+      revision: 1,
+      fingerprint: "c".repeat(64),
+    });
+    expect(reconciliationScopeOrNull(poLandedContract)).toBeNull();
+    expect(() => reconciliationScope(poLandedContract)).toThrow(/Direct PO landed costs/);
+
+    let insertedRevisionId = 500;
+    let insertedAppId = 900;
+    const savedCharges: any[] = [];
+    const tx = {
+      execute: vi.fn().mockImplementation(async (query: any) => {
+        const text = JSON.stringify(query);
+        if (text.includes("to_regclass('procurement.po_landed_costs')")) {
+          return { rows: [{ rel: "procurement.po_landed_costs" }] };
+        }
+        if (text.includes("FROM procurement.purchase_order_lines")) {
+          return {
+            rows: [
+              {
+                id: 21,
+                purchase_order_id: 10,
+                sku: "SKU-A",
+                product_name: "Item A",
+                order_qty: 189000,
+                received_qty: 0,
+                status: "open",
+                total_product_cost_cents: 744660,
+                currency: "USD",
+              },
+              {
+                id: 22,
+                purchase_order_id: 10,
+                sku: "SKU-B",
+                product_name: "Item B",
+                order_qty: 10400,
+                received_qty: 0,
+                status: "open",
+                total_product_cost_cents: 114400,
+                currency: "USD",
+              },
+              {
+                id: 23,
+                purchase_order_id: 10,
+                sku: "SKU-C",
+                product_name: "Item C",
+                order_qty: 14400,
+                received_qty: 0,
+                status: "open",
+                total_product_cost_cents: 100800,
+                currency: "USD",
+              },
+            ],
+          };
+        }
+        if (text.includes("FROM procurement.purchase_orders")) {
+          return { rows: [{ id: 10, currency: "USD", status: "sent" }] };
+        }
+        if (text.includes("FROM procurement.inbound_shipment_lines")) {
+          return { rows: [] };
+        }
+        if (text.includes("INSERT INTO procurement.po_landed_costs")) {
+          const row = {
+            id: 1,
+            purchase_order_id: 10,
+            cost_type: "freight",
+            description: null,
+            amount_cents: 373820,
+            currency: "USD",
+            allocation_method: "by_value",
+            vendor_id: 12,
+            vendor_name: "Freightos",
+            vendor_invoice_id: null,
+            invoice_number: null,
+            cost_date: new Date("2026-10-29T00:00:00.000Z"),
+            notes: null,
+            created_by: "buyer-1",
+            created_at: new Date("2026-12-10T18:58:00.000Z"),
+            updated_at: new Date("2026-12-10T18:58:00.000Z"),
+          };
+          savedCharges.push(row);
+          return { rows: [row] };
+        }
+        if (text.includes("FROM procurement.po_landed_costs")) {
+          return { rows: savedCharges };
+        }
+        if (text.includes("COALESCE(MAX(revision), 0) + 1")) {
+          return { rows: [{ revision: 1 }] };
+        }
+        if (text.includes("INSERT INTO procurement.cost_source_revisions")) {
+          insertedRevisionId += 1;
+          return { rows: [{ id: insertedRevisionId }] };
+        }
+        if (text.includes("INSERT INTO inventory.cost_applications")) {
+          insertedAppId += 1;
+          return { rows: [{ id: insertedAppId }] };
+        }
+        return { rows: [] };
+      }),
+    };
+    const db = {
+      execute: tx.execute,
+      transaction: async (fn: any) => fn(tx),
+    };
+
+    const svc = createPoLandedCostService(db as any, () => new Date("2026-12-10T18:58:00.000Z"));
+    const outcome = await svc.addPoLandedCost(
+      10,
+      {
+        costType: "freight",
+        amountCents: 373820,
+        currency: "USD",
+        allocationMethod: "by_value",
+        vendorId: 12,
+        costDate: "2026-10-29T00:00:00.000Z",
+      },
+      "buyer-1",
+    );
+
+    expect(outcome.totalCents).toBe(373820);
+    expect(outcome.freightCents).toBe(373820);
+    expect(outcome.lineAllocations).toHaveLength(3);
+    expect(
+      outcome.lineAllocations.reduce((sum, l) => sum + l.totalAllocatedCents, 0),
+    ).toBe(373820);
+    expect(outcome.revaluation).toEqual({
+      lotsUpdated: 0,
+      cogsRowsUpdated: 0,
+      totalCogsDeltaCents: 0,
+    });
   });
 });
