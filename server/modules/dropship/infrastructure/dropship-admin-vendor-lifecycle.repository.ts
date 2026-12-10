@@ -102,13 +102,22 @@ const VENDOR_SUMMARY_SELECT_SQL = `
   LEFT JOIN LATERAL (
     SELECT COUNT(*) AS in_flight_count
     FROM dropship.dropship_order_intake oi
-    LEFT JOIN wms.physical_shipments ps ON ps.oms_order_id = oi.oms_order_id
+    LEFT JOIN oms.oms_orders o ON o.id = oi.oms_order_id
     WHERE oi.vendor_id = v.id
       AND (
         oi.status IN ('received', 'processing', 'retrying', 'payment_hold', 'exception')
         OR (
           oi.status = 'accepted'
-          AND (ps.id IS NULL OR ps.status NOT IN ('shipped', 'delivered', 'cancelled', 'voided'))
+          AND COALESCE(o.status, '') NOT IN ('shipped', 'delivered', 'cancelled')
+          AND NOT EXISTS (
+            SELECT 1
+            FROM wms.orders wo
+            JOIN wms.outbound_shipments os ON os.order_id = wo.id
+            WHERE oi.oms_order_id IS NOT NULL
+              AND wo.source = 'oms'
+              AND wo.oms_fulfillment_order_id = oi.oms_order_id::text
+              AND os.status::text = 'shipped'
+          )
         )
       )
   ) orders ON true
@@ -470,7 +479,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         reason: input.reason,
       },
       now: input.now,
-      mutate: async (client, before) => {
+      mutate: async (client, before, requestHash) => {
         if (before.inFlightOrderCount > 0) {
           throw new DropshipError(
             "DROPSHIP_VENDOR_TEST_RESET_ACTIVE_ORDERS_BLOCKED",
@@ -493,28 +502,21 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
           [input.vendorId, input.now],
         );
 
-        // 2. Clear catalog selections, variant overrides, category seen marks, and listing settings.
+        // 2. Clear catalog selections, variant overrides, category arrival marks, and per-size policy/shelf leftovers.
         await client.query(`DELETE FROM dropship.dropship_vendor_selected_variants WHERE vendor_id = $1`, [input.vendorId]);
         await client.query(`DELETE FROM dropship.dropship_vendor_variant_overrides WHERE vendor_id = $1`, [input.vendorId]);
         await client.query(`DELETE FROM dropship.dropship_vendor_category_notice_marks WHERE vendor_id = $1`, [input.vendorId]);
-        await client.query(`DELETE FROM dropship.dropship_listing_price_settings WHERE vendor_id = $1`, [input.vendorId]);
         await client.query(`DELETE FROM dropship.dropship_ebay_listing_policy_overrides WHERE vendor_id = $1`, [input.vendorId]);
         await client.query(`DELETE FROM dropship.dropship_ebay_store_category_assignments WHERE vendor_id = $1`, [input.vendorId]);
-        await client.query(
-          `DELETE FROM dropship.dropship_product_listing_settings
-           WHERE store_connection_id IN (SELECT id FROM dropship.dropship_store_connections WHERE vendor_id = $1)`,
-          [input.vendorId],
-        );
-        await client.query(
-          `DELETE FROM dropship.dropship_category_listing_settings
-           WHERE store_connection_id IN (SELECT id FROM dropship.dropship_store_connections WHERE vendor_id = $1)`,
-          [input.vendorId],
-        );
-        await client.query(
-          `DELETE FROM dropship.dropship_product_category_seen
-           WHERE store_connection_id IN (SELECT id FROM dropship.dropship_store_connections WHERE vendor_id = $1)`,
-          [input.vendorId],
-        );
+
+        // 2b. Reset coherence-guarded Step 2 price, product, and category listing settings via new immutable revisions
+        //     (triggers forbid DELETE on these tables; dropship_product_category_seen is append-only history and left intact).
+        await resetVendorListingSettingsViaRevisions(client, {
+          vendorId: input.vendorId,
+          actor: input.actor,
+          requestHash,
+          now: input.now,
+        });
 
         // 3. Remove unpushed draft/failed listing rows; mark pushed test rows ended at qty 0.
         await client.query(
@@ -647,7 +649,11 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
     actor: AdminVendorLifecycleMutationInput["actor"];
     requestPayload: Record<string, unknown>;
     now: Date;
-    mutate: (client: PoolClient, before: DropshipAdminVendorSummaryItem) => Promise<string>;
+    mutate: (
+      client: PoolClient,
+      before: DropshipAdminVendorSummaryItem,
+      requestHash: string,
+    ) => Promise<string>;
   }): Promise<DropshipAdminVendorLifecycleMutationResult> {
     const requestHash = createHash("sha256")
       .update(JSON.stringify(input.requestPayload))
@@ -660,9 +666,8 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
 
       const existingCmd = await client.query<{
         request_hash: string;
-        response_payload: { summary?: string } | null;
       }>(
-        `SELECT request_hash, response_payload
+        `SELECT request_hash
          FROM dropship.dropship_admin_config_commands
          WHERE idempotency_key = $1
          FOR UPDATE`,
@@ -683,25 +688,25 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
           vendor: currentVendor,
           idempotentReplay: true,
           action: input.action,
-          summary: existingCmd.rows[0].response_payload?.summary ?? `Replayed ${input.action} on partner #${input.vendorId}.`,
+          summary: `Replayed ${input.action} on partner #${input.vendorId} (current status: '${currentVendor.status}').`,
         };
       }
 
       const before = await loadVendorSummaryForUpdate(client, input.vendorId);
-      const summary = await input.mutate(client, before);
+      const summary = await input.mutate(client, before, requestHash);
       const after = await loadVendorSummaryById(client, input.vendorId);
 
       await client.query(
         `INSERT INTO dropship.dropship_admin_config_commands
-           (command_type, idempotency_key, request_hash, actor_type, actor_id, response_payload, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
+           (command_type, idempotency_key, request_hash, entity_type, entity_id, actor_type, actor_id, created_at, completed_at)
+         VALUES ($1, $2, $3, 'dropship_vendor', $4, $5, $6, $7, $7)`,
         [
           commandType,
           input.idempotencyKey,
           requestHash,
+          String(input.vendorId),
           input.actor.actorType,
           input.actor.actorId ?? null,
-          JSON.stringify({ summary, vendorId: input.vendorId, status: after.status }),
           input.now,
         ],
       );
@@ -908,4 +913,173 @@ function normalizeEntitlementStatus(value: string): DropshipEntitlementStatus {
     return value;
   }
   return "not_entitled";
+}
+
+async function resetVendorListingSettingsViaRevisions(
+  client: PoolClient,
+  input: {
+    vendorId: number;
+    actor: AdminVendorLifecycleMutationInput["actor"];
+    requestHash: string;
+    now: Date;
+  },
+): Promise<void> {
+  const actorId = input.actor.actorId?.trim() || "system-admin";
+  const hashPrefix = input.requestHash.slice(0, 24);
+
+  // 1. Reset per-size listing price overrides back to rule-derived pricing.
+  const priceRows = await client.query<{
+    store_connection_id: number;
+    product_variant_id: number;
+    revision_id: number;
+  }>(
+    `SELECT store_connection_id, product_variant_id, revision_id
+     FROM dropship.dropship_listing_price_settings
+     WHERE vendor_id = $1
+       AND (override_price_cents IS NOT NULL OR pricing_mode IS DISTINCT FROM 'rules')
+     FOR UPDATE`,
+    [input.vendorId],
+  );
+
+  for (const row of priceRows.rows) {
+    const revKey = `qa-reset:${hashPrefix}:price:${row.store_connection_id}:${row.product_variant_id}`;
+    const inserted = await client.query<{ id: number }>(
+      `INSERT INTO dropship.dropship_listing_price_revisions
+         (vendor_id, store_connection_id, product_variant_id, previous_revision_id,
+          override_price_cents, pricing_mode, idempotency_key, request_hash, actor_id, created_at)
+       VALUES ($1, $2, $3, $4, NULL, 'rules', $5, $6, $7, $8)
+       RETURNING id`,
+      [
+        input.vendorId,
+        row.store_connection_id,
+        row.product_variant_id,
+        row.revision_id,
+        revKey,
+        input.requestHash,
+        actorId,
+        input.now,
+      ],
+    );
+    const newRevId = inserted.rows[0]?.id;
+    if (newRevId) {
+      await client.query(
+        `UPDATE dropship.dropship_listing_price_settings
+         SET revision_id = $1,
+             override_price_cents = NULL,
+             pricing_mode = 'rules',
+             updated_at = $2
+         WHERE store_connection_id = $3
+           AND product_variant_id = $4`,
+        [newRevId, input.now, row.store_connection_id, row.product_variant_id],
+      );
+    }
+  }
+
+  // 2. Reset per-product listing settings back to all-NULL (inherit category/store defaults).
+  const productRows = await client.query<{
+    store_connection_id: number;
+    product_id: number;
+    revision_id: number;
+  }>(
+    `SELECT s.store_connection_id, s.product_id, s.revision_id
+     FROM dropship.dropship_product_listing_settings s
+     JOIN dropship.dropship_product_listing_setting_revisions r ON r.id = s.revision_id
+     WHERE s.vendor_id = $1
+       AND num_nonnulls(
+         r.price_basis, r.ebay_category_id, r.shelf_mode,
+         r.fulfillment_policy_id, r.return_policy_id, r.payment_policy_id,
+         r.text_above_mode, r.text_below_mode, r.body_text
+       ) > 0
+     FOR UPDATE OF s`,
+    [input.vendorId],
+  );
+
+  for (const row of productRows.rows) {
+    const revKey = `qa-reset:${hashPrefix}:prod:${row.store_connection_id}:${row.product_id}`;
+    const inserted = await client.query<{ id: number }>(
+      `INSERT INTO dropship.dropship_product_listing_setting_revisions
+         (vendor_id, store_connection_id, product_id, previous_revision_id,
+          idempotency_key, request_hash, actor_type, actor_id, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       RETURNING id`,
+      [
+        input.vendorId,
+        row.store_connection_id,
+        row.product_id,
+        row.revision_id,
+        revKey,
+        input.requestHash,
+        input.actor.actorType,
+        actorId,
+        input.now,
+      ],
+    );
+    const newRevId = inserted.rows[0]?.id;
+    if (newRevId) {
+      await client.query(
+        `UPDATE dropship.dropship_product_listing_settings
+         SET revision_id = $1
+         WHERE store_connection_id = $2
+           AND product_id = $3`,
+        [newRevId, row.store_connection_id, row.product_id],
+      );
+    }
+  }
+
+  // 3. Reset per-category listing settings back to all-NULL (inherit store defaults).
+  const categoryRows = await client.query<{
+    store_connection_id: number;
+    category_id: number;
+    revision_id: number;
+    category_name: string;
+  }>(
+    `SELECT s.store_connection_id,
+            s.category_id,
+            s.revision_id,
+            COALESCE(pc.name, r.category_name) AS category_name
+     FROM dropship.dropship_category_listing_settings s
+     JOIN dropship.dropship_category_listing_setting_revisions r ON r.id = s.revision_id
+     LEFT JOIN catalog.product_categories pc ON pc.id = s.category_id
+     WHERE s.vendor_id = $1
+       AND num_nonnulls(
+         r.price_basis, r.ebay_category_id, r.shelf_mode,
+         r.fulfillment_policy_id, r.return_policy_id, r.payment_policy_id,
+         r.text_above_mode, r.text_below_mode
+       ) > 0
+     FOR UPDATE OF s`,
+    [input.vendorId],
+  );
+
+  for (const row of categoryRows.rows) {
+    const revKey = `qa-reset:${hashPrefix}:cat:${row.store_connection_id}:${row.category_id}`;
+    const inserted = await client.query<{ id: number }>(
+      `INSERT INTO dropship.dropship_category_listing_setting_revisions
+         (vendor_id, store_connection_id, category_id, category_name, previous_revision_id,
+          idempotency_key, request_hash, actor_type, actor_id, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       RETURNING id`,
+      [
+        input.vendorId,
+        row.store_connection_id,
+        row.category_id,
+        row.category_name,
+        row.revision_id,
+        revKey,
+        input.requestHash,
+        input.actor.actorType,
+        actorId,
+        input.now,
+      ],
+    );
+    const newRevId = inserted.rows[0]?.id;
+    if (newRevId) {
+      await client.query(
+        `UPDATE dropship.dropship_category_listing_settings
+         SET revision_id = $1
+         WHERE store_connection_id = $2
+           AND category_id = $3`,
+        [newRevId, row.store_connection_id, row.category_id],
+      );
+    }
+  }
 }

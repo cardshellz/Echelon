@@ -44,7 +44,7 @@ interface MockRepoState {
     created_at: Date;
     updated_at: Date;
   } | null;
-  commands: Map<string, { request_hash: string; response_payload: { summary?: string } }>;
+  commands: Map<string, { request_hash: string }>;
   executedSql: Array<{ sql: string; params: unknown[] }>;
 }
 
@@ -96,8 +96,7 @@ function createMockLifecyclePool(overrides: Partial<NonNullable<MockRepoState["v
     if (sql.startsWith("INSERT INTO dropship.dropship_admin_config_commands")) {
       const key = String(params[1]);
       const requestHash = String(params[2]);
-      const payload = JSON.parse(String(params[5])) as { summary?: string };
-      state.commands.set(key, { request_hash: requestHash, response_payload: payload });
+      state.commands.set(key, { request_hash: requestHash });
       return { rows: [], rowCount: 1 };
     }
 
@@ -475,6 +474,18 @@ describe("DropshipAdminVendorLifecycleService & Repository", () => {
     expect(
       state.executedSql.some((q) => q.sql.includes("DELETE FROM dropship.dropship_wallet_ledger")),
     ).toBe(false);
+    expect(
+      state.executedSql.some((q) => q.sql.includes("DELETE FROM dropship.dropship_listing_price_settings")),
+    ).toBe(false);
+    expect(
+      state.executedSql.some((q) => q.sql.includes("DELETE FROM dropship.dropship_product_listing_settings")),
+    ).toBe(false);
+    expect(
+      state.executedSql.some((q) => q.sql.includes("DELETE FROM dropship.dropship_category_listing_settings")),
+    ).toBe(false);
+    expect(
+      state.executedSql.some((q) => q.sql.includes("DELETE FROM dropship.dropship_product_category_seen")),
+    ).toBe(false);
   });
 
   it("replays idempotent commands cleanly and rejects conflicting payloads on the same idempotencyKey", async () => {
@@ -495,7 +506,7 @@ describe("DropshipAdminVendorLifecycleService & Repository", () => {
       actor: { actorType: "admin", actorId: "admin-1" },
     });
     expect(replay.idempotentReplay).toBe(true);
-    expect(replay.summary).toBe(first.summary);
+    expect(replay.vendor.status).toBe("paused");
 
     await expect(
       service.pauseVendor({
