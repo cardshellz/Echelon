@@ -19,10 +19,8 @@ import type {
   FinancialCommandResult,
 } from "../../../platform/commands/transactional-command.service";
 import { apPaymentCommands } from "./ap-payment-commands";
-import {
-  ensureApprovedPoBillForSettlement,
-  type EnsureApprovedPoBillOutcome,
-} from "./ap-ledger.service";
+import * as apLedger from "./ap-ledger.service";
+import type { EnsureApprovedPoBillOutcome } from "./ap-ledger.service";
 import {
   findPoDepositByPaymentId,
   listPoDepositsWithBalances,
@@ -89,7 +87,8 @@ function deriveAutoApplyDescriptor(
 export function createPoDepositService(
   database: any = db,
   paymentCommands: Pick<typeof apPaymentCommands, "recordPayment" | "applyPayment"> = apPaymentCommands,
-  ensurePoBill: EnsurePoSettlementBillFn = ensureApprovedPoBillForSettlement,
+  ensurePoBill: EnsurePoSettlementBillFn = (params) =>
+    apLedger.ensureApprovedPoBillForSettlement(params),
 ) {
   async function getPoDeposits(purchaseOrderId: number): Promise<PoDepositsResponse> {
     const header = await readPoDepositHeader(database, purchaseOrderId);
