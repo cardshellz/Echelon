@@ -4365,3 +4365,232 @@ export function invoiceCostReviewVersion(line: { id: number; qtyInvoiced: number
   return costFingerprint({ id: line.id, qtyInvoiced: line.qtyInvoiced, unitCostCents: line.unitCostCents,
     unitCostMills: line.unitCostMills, lineTotalCents: line.lineTotalCents, costComponentEvidence: line.costComponentEvidence ?? null });
 }
+
+export interface PayablePoInvoiceTarget {
+  invoiceId: number;
+  invoiceNumber: string;
+  balanceCents: number;
+  created: boolean;
+}
+
+export interface EnsureApprovedPoBillOutcome {
+  targets: PayablePoInvoiceTarget[];
+  hasPendingReviewInvoices: boolean;
+}
+
+/**
+ * Ensures an approved, single-PO vendor bill exists for direct PO payment settlement.
+ * - If the PO has zero non-voided linked invoices, atomically creates a vendor bill
+ *   from the PO's non-cancelled lines and approves it so payment & supplier COGS
+ *   confirmation complete in one step.
+ * - If the PO already has non-voided linked invoices, returns open payable single-PO
+ *   invoices (`approved` / `partially_paid` with `balanceCents > 0`) without auto-approving
+ *   disputed or manually entered bills that may carry price variances.
+ */
+export async function ensureApprovedPoBillForSettlement(params: {
+  purchaseOrderId: number;
+  actorId: string;
+  invoiceDate?: Date;
+  referenceNumber?: string | null;
+  now?: Date;
+}): Promise<EnsureApprovedPoBillOutcome> {
+  const normalizedPoId = requireCommandId(params.purchaseOrderId, "purchaseOrderId");
+  if (!params.actorId || !params.actorId.trim()) {
+    throw new ApLedgerError("An authenticated operator is required.", 403, {
+      code: "AP_INVOICE_AUTHORITY_REQUIRED",
+    });
+  }
+  const at = params.now ?? new Date();
+
+  const txOutcome = await runApCostTransaction(async (tx: ApLedgerDbClient) => {
+    const [po] = await tx
+      .select()
+      .from(purchaseOrders)
+      .where(eq(purchaseOrders.id, normalizedPoId))
+      .for("update");
+    if (!po) {
+      throw new ApLedgerError("Purchase order not found", 404, {
+        code: "AP_PURCHASE_ORDER_NOT_FOUND",
+        purchaseOrderId: normalizedPoId,
+      });
+    }
+    if (po.status === "cancelled") {
+      throw new ApLedgerError("Cannot settle payments against a cancelled purchase order", 409, {
+        code: "AP_PURCHASE_ORDER_CANCELLED",
+        purchaseOrderId: normalizedPoId,
+      });
+    }
+    const currency = requireUsdFinancialDocumentCurrency(
+      (po.currency ?? "USD").trim().toUpperCase(),
+      "purchaseOrder.currency",
+    );
+
+    const linkedLinks = await tx
+      .select({ vendorInvoiceId: vendorInvoicePoLinks.vendorInvoiceId })
+      .from(vendorInvoicePoLinks)
+      .where(eq(vendorInvoicePoLinks.purchaseOrderId, normalizedPoId));
+    const ownedLines = await tx
+      .select({ vendorInvoiceId: vendorInvoiceLines.vendorInvoiceId })
+      .from(vendorInvoiceLines)
+      .innerJoin(
+        purchaseOrderLines,
+        eq(vendorInvoiceLines.purchaseOrderLineId, purchaseOrderLines.id),
+      )
+      .where(eq(purchaseOrderLines.purchaseOrderId, normalizedPoId));
+
+    const existingInvoiceIds = uniqueNumbers([
+      ...linkedLinks.map((row) => row.vendorInvoiceId),
+      ...ownedLines.map((row) => row.vendorInvoiceId),
+    ]);
+
+    if (existingInvoiceIds.length > 0) {
+      const existingInvoices = await tx
+        .select()
+        .from(vendorInvoices)
+        .where(inArray(vendorInvoices.id, existingInvoiceIds))
+        .orderBy(asc(vendorInvoices.id))
+        .for("update");
+
+      const nonVoided = existingInvoices.filter((inv) => inv.status !== "voided");
+      if (nonVoided.length > 0) {
+        const targets: PayablePoInvoiceTarget[] = [];
+        let hasPendingReviewInvoices = false;
+        for (const inv of nonVoided) {
+          if (inv.status === "received" || inv.status === "disputed") {
+            hasPendingReviewInvoices = true;
+            continue;
+          }
+          if (!["approved", "partially_paid"].includes(inv.status)) continue;
+          const poIdsForInv = await getPoIdsForInvoice(inv.id, tx);
+          if (poIdsForInv.length !== 1 || poIdsForInv[0] !== normalizedPoId) continue;
+          const balanceCents = readIntegerCents(
+            inv.balanceCents ?? 0,
+            `invoice[${inv.id}].balanceCents`,
+            true,
+          );
+          if (balanceCents > 0) {
+            targets.push({
+              invoiceId: inv.id,
+              invoiceNumber: inv.invoiceNumber,
+              balanceCents,
+              created: false,
+            });
+          }
+        }
+        return { targets, hasPendingReviewInvoices, createdNewInvoice: false };
+      }
+    }
+
+    const activePoLines = await tx
+      .select()
+      .from(purchaseOrderLines)
+      .where(eq(purchaseOrderLines.purchaseOrderId, normalizedPoId))
+      .orderBy(asc(purchaseOrderLines.lineNumber));
+    const billableLines = activePoLines.filter((line) => line.status !== "cancelled");
+    if (billableLines.length === 0) {
+      return { targets: [] as PayablePoInvoiceTarget[], hasPendingReviewInvoices: false, createdNewInvoice: false };
+    }
+
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('document_number.invoice_suggestion'))`);
+    const invoiceNumber = await readSuggestedInvoiceNumber(
+      tx as any,
+      documentNumberPrefix("INV", at, "utc"),
+    );
+    const ourReference = normalizeOptionalText(
+      params.referenceNumber && params.referenceNumber.trim().length > 0
+        ? params.referenceNumber
+        : po.poNumber,
+      "ourReference",
+      100,
+    );
+
+    const [inserted] = await tx
+      .insert(vendorInvoices)
+      .values({
+        invoiceNumber,
+        ourReference,
+        vendorId: po.vendorId,
+        status: "received",
+        receivedDate: at,
+        invoiceDate: params.invoiceDate ?? at,
+        invoicedAmountCents: 0,
+        paidAmountCents: 0,
+        balanceCents: 0,
+        currency,
+        paymentTermsDays: po.paymentTermsDays ?? undefined,
+        paymentTermsType: po.paymentTermsType ?? undefined,
+        notes: `Auto-settled from ${po.poNumber}`,
+        internalNotes: `Auto-created from ${po.poNumber} during PO payment settlement`,
+        createdBy: params.actorId,
+        updatedBy: params.actorId,
+      })
+      .returning();
+
+    await tx.insert(vendorInvoicePoLinks).values({
+      vendorInvoiceId: inserted.id,
+      purchaseOrderId: normalizedPoId,
+    });
+    await importLinesFromPOWithClient(inserted.id, normalizedPoId, tx);
+    await recalculateInvoiceFromLines(inserted.id, tx, at);
+    await recomputePoFinancialAggregatesForMany([normalizedPoId], tx, {
+      actorId: params.actorId,
+      reason: `Vendor invoice ${inserted.id} auto-created for ${po.poNumber} payment settlement.`,
+      now: at,
+    });
+    await appendApMutationAudit(
+      "invoice_created",
+      `invoice:${inserted.id}`,
+      params.actorId,
+      {
+        invoiceId: inserted.id,
+        vendorId: po.vendorId,
+        purchaseOrderIds: [normalizedPoId],
+        source: "po_payment_settlement",
+      },
+      tx,
+      at,
+    );
+
+    const approval = await approveInvoiceInTransaction(tx, inserted.id, params.actorId, at);
+    const outcome = buildApLedgerOutcome({
+      command: "approve_invoice",
+      entityType: "invoice",
+      entityId: inserted.id,
+      affectedInvoiceIds: [inserted.id],
+      affectedPurchaseOrderIds: approval.affectedPoIds.length ? approval.affectedPoIds : [normalizedPoId],
+    });
+    await appendApLedgerCommandAudit(outcome, params.actorId, tx, at);
+
+    const [finalInv] = await tx
+      .select()
+      .from(vendorInvoices)
+      .where(eq(vendorInvoices.id, inserted.id));
+    const balanceCents = finalInv
+      ? readIntegerCents(finalInv.balanceCents ?? 0, `invoice[${inserted.id}].balanceCents`, true)
+      : 0;
+
+    return {
+      targets:
+        finalInv && balanceCents > 0
+          ? [
+              {
+                invoiceId: finalInv.id,
+                invoiceNumber: finalInv.invoiceNumber,
+                balanceCents,
+                created: true,
+              },
+            ]
+          : [],
+      hasPendingReviewInvoices: false,
+      createdNewInvoice: true,
+    };
+  });
+
+  if (txOutcome.createdNewInvoice) {
+    await runPoFinancialDetectionHooksForMany([normalizedPoId]);
+  }
+  return {
+    targets: txOutcome.targets,
+    hasPendingReviewInvoices: txOutcome.hasPendingReviewInvoices,
+  };
+}
