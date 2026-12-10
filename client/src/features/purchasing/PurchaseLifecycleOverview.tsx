@@ -35,10 +35,12 @@ function RecordLink({ record, navigation, children }: {
   );
 }
 
-function ReceiptRow({ receipt, navigation }: {
+function ReceiptRow({ receipt, navigation, currentPurchaseId }: {
   receipt: PurchaseWorkspace["receipts"][number];
   navigation: ProcurementNavigation;
+  currentPurchaseId: number;
 }) {
+  const isOtherPo = receipt.purchaseOrderId != null && receipt.purchaseOrderId !== currentPurchaseId;
   return (
     <li className="rounded-md border bg-background p-3">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -49,7 +51,9 @@ function ReceiptRow({ receipt, navigation }: {
         <WorkspaceStatus status={receipt.status} />
       </div>
       <p className="mt-1 text-xs text-muted-foreground">
-        {receipt.purchaseOrderId ? `PO #${receipt.purchaseOrderId}` : "PO link not recorded"}
+        {receipt.purchaseOrderId
+          ? `PO #${receipt.purchaseOrderId}${isOtherPo ? " (other PO on shared shipment)" : ""}`
+          : "PO link not recorded"}
         {receipt.receivedDate ? ` · Received ${formatWorkspaceDate(receipt.receivedDate)}` : " · Receipt date not recorded"}
       </p>
     </li>
@@ -143,7 +147,7 @@ export function PurchaseLifecycleOverview({ data, navigation }: OverviewProps) {
                 </Card>
                 {linkedReceiptIds.length > 0 ? (
                   <ul className="ml-3 mt-2 space-y-2 border-l border-border pl-3" aria-label={`Receipts for shipment ${shipment.shipmentNumber}`}>
-                    {linkedReceiptIds.map((id) => <ReceiptRow key={id} receipt={receiptById.get(id)!} navigation={navigation} />)}
+                    {linkedReceiptIds.map((id) => <ReceiptRow key={id} receipt={receiptById.get(id)!} navigation={navigation} currentPurchaseId={purchase.id} />)}
                   </ul>
                 ) : <p className="py-2 text-xs text-muted-foreground">No linked receipts recorded.</p>}
               </li>
@@ -153,7 +157,7 @@ export function PurchaseLifecycleOverview({ data, navigation }: OverviewProps) {
         {otherReceipts.length > 0 && (
           <div className="mt-4">
             <h4 className="mb-2 text-sm font-medium">Other receipts linked to this purchase</h4>
-            <ul className="space-y-2">{otherReceipts.map((receipt) => <ReceiptRow key={receipt.id} receipt={receipt} navigation={navigation} />)}</ul>
+            <ul className="space-y-2">{otherReceipts.map((receipt) => <ReceiptRow key={receipt.id} receipt={receipt} navigation={navigation} currentPurchaseId={purchase.id} />)}</ul>
           </div>
         )}
       </section>

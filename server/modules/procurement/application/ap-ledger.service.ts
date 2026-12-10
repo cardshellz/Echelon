@@ -2037,6 +2037,65 @@ async function lockAndValidatePaymentInvoices(
   }
 }
 
+async function assertNoDuplicatePaymentReferenceOnSamePo(
+  tx: ApLedgerDbClient,
+  data: Pick<RecordApPaymentInput, "vendorId" | "totalAmountCents" | "allocations">,
+  trimmedRef: string,
+): Promise<void> {
+  if (!trimmedRef || data.allocations.length === 0 || typeof (tx as any).execute !== "function") {
+    return;
+  }
+  const targetInvoiceIds = data.allocations.map((a) => a.vendorInvoiceId);
+  const targetIdsSql = sql.join(
+    targetInvoiceIds.map((id) => sql`${id}`),
+    sql`, `,
+  );
+  const res = await tx.execute(sql`
+    WITH target_pos AS (
+      SELECT DISTINCT l.purchase_order_id
+      FROM procurement.vendor_invoice_po_links l
+      WHERE l.vendor_invoice_id IN (${targetIdsSql})
+    )
+    SELECT
+      p.id AS payment_id,
+      p.payment_number,
+      vi.invoice_number,
+      po.po_number
+    FROM procurement.ap_payments p
+    JOIN procurement.ap_payment_allocations a ON a.ap_payment_id = p.id
+    JOIN procurement.vendor_invoices vi ON vi.id = a.vendor_invoice_id
+    LEFT JOIN procurement.vendor_invoice_po_links l ON l.vendor_invoice_id = vi.id
+    LEFT JOIN procurement.purchase_orders po ON po.id = l.purchase_order_id
+    WHERE p.vendor_id = ${data.vendorId}
+      AND p.status = 'completed'
+      AND p.total_amount_cents = ${data.totalAmountCents}
+      AND LOWER(BTRIM(COALESCE(p.reference_number, ''))) = LOWER(${trimmedRef})
+      AND vi.status <> 'voided'
+      AND (
+        vi.id IN (${targetIdsSql})
+        OR l.purchase_order_id IN (SELECT purchase_order_id FROM target_pos)
+      )
+    ORDER BY p.id ASC
+    LIMIT 1
+  `);
+  const dup = res.rows?.[0] as Record<string, unknown> | undefined;
+  if (dup) {
+    const poLabel = dup.po_number ? ` on ${String(dup.po_number)}` : "";
+    throw new ApLedgerError(
+      `Duplicate wire/payment reference '${trimmedRef}' is already recorded as ${String(dup.payment_number)} against bill ${String(dup.invoice_number)}${poLabel}. Void the duplicate bill/payment first or enter a distinct reference if this is a separate payment.`,
+      409,
+      {
+        code: "AP_PAYMENT_DUPLICATE_REFERENCE_ON_PO",
+        referenceNumber: trimmedRef,
+        existingPaymentId: Number(dup.payment_id),
+        existingPaymentNumber: String(dup.payment_number),
+        existingInvoiceNumber: String(dup.invoice_number),
+        poNumber: dup.po_number ? String(dup.po_number) : null,
+      },
+    );
+  }
+}
+
 async function recordPaymentInTransaction(
   tx: ApLedgerDbClient,
   data: RecordApPaymentInput,
@@ -2053,6 +2112,10 @@ async function recordPaymentInTransaction(
       throw new ApLedgerError("The payment references invalid or incompatible AP records", 422, { code: "AP_PAYMENT_REFERENCE_INVALID" });
     }
     throw error;
+  }
+  const trimmedRef = typeof data.referenceNumber === "string" ? data.referenceNumber.trim() : "";
+  if (trimmedRef.length > 0 && data.allocations.length > 0) {
+    await assertNoDuplicatePaymentReferenceOnSamePo(tx, data, trimmedRef);
   }
   const paymentNumber = await generatePaymentNumber(tx, at);
   const affectedPoIds = new Set<number>();

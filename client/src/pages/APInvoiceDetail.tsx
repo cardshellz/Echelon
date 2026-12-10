@@ -2,6 +2,7 @@ import { SupplierHeaderCosts } from "@/features/purchasing/SupplierHeaderCosts";
 import { ReceiptInvoiceCosts } from "@/features/purchasing/ReceiptInvoiceCosts";
 import { FreightInvoiceCosts } from "@/features/purchasing/FreightInvoiceCosts";
 import { InvoiceTransitionHistory, InvoiceTransitionReview } from "@/features/purchasing/InvoiceTransitionReview";
+import { VoidVendorBillDialog } from "@/features/purchasing/VoidVendorBillDialog";
 import type { ApInvoiceTransitionAction } from "@shared/procurement/ap-invoice-transition";
 import { createFinancialCommandIntentStore, financialCommandFetchJson } from "@/lib/financial-command";
 import { SupplierCreditLink } from "@/features/purchasing/SupplierCreditLink";
@@ -169,6 +170,9 @@ export default function APInvoiceDetail() {
 
   // Dialogs
   const [transitionAction, setTransitionAction] = useState<ApInvoiceTransitionAction | null>(null);
+  const [showPaidVoidDialog, setShowPaidVoidDialog] = useState(false);
+  const [voidingPaymentRow, setVoidingPaymentRow] = useState<{ apPaymentId: number; paymentNumber: string } | null>(null);
+  const [paymentVoidReason, setPaymentVoidReason] = useState("");
   const [showLinkPoDialog, setShowLinkPoDialog] = useState(false);
   const [showPaymentDialog, setShowPaymentDialog] = useState(false);
   const [showAddLineDialog, setShowAddLineDialog] = useState(false);
@@ -301,6 +305,11 @@ export default function APInvoiceDetail() {
     if (paymentCommands.confirmed?.operation === "record_payment") {
       setShowPaymentDialog(false);
       setPayment({ paymentDate: format(new Date(), "yyyy-MM-dd"), paymentMethod: "ach", referenceNumber: "", checkNumber: "", bankAccountLabel: "", amountDollars: "", notes: "" });
+      invalidate();
+    } else if (paymentCommands.confirmed?.operation === "void_payment") {
+      setVoidingPaymentRow(null);
+      setPaymentVoidReason("");
+      invalidate();
     }
   }, [paymentCommands.confirmed]);
 
@@ -457,7 +466,8 @@ export default function APInvoiceDetail() {
   // locked server approval enforce authority and source/impact versions.
   const recordedSourceCapabilities = invoiceSourceCapabilitiesSchema.safeParse(invoice.id === invoiceId ? invoice.sourceCapabilities : undefined);
   const canDispute = hasPermission("purchasing", "edit") && ["received", "approved", "partially_paid"].includes(status);
-  const canVoid = hasPermission("purchasing", "approve") && status !== "voided" && invoice.paidAmountCents === 0 && invoice.creditedAmountCents === 0 && invoice.hasSupplierCreditHistory === false;
+  const canVoid = hasPermission("purchasing", "approve") && status !== "voided" && (invoice.creditedAmountCents ?? 0) === 0 && invoice.hasSupplierCreditHistory === false;
+  const hasActivePaidAmount = Number(invoice.paidAmountCents ?? 0) > 0;
   const canPay = !invoiceError && !invoiceRefreshing && hasPermission("purchasing", "approve") && sourceCapabilities.success && sourceCapabilities.data.payment.allowed && !invoice.paymentReviewRequired && !invoice.settlementReviewRequired && ["approved", "partially_paid"].includes(status);
   // Evidence attachments and reviewed quantity corrections retain their own owners.
   const canManageAttachments = hasPermission("purchasing", "edit") && status !== "voided";
@@ -559,7 +569,18 @@ export default function APInvoiceDetail() {
               </Button>
             )}
             {canVoid && (
-              <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => setTransitionAction("void")}>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-muted-foreground hover:text-destructive"
+                onClick={() => {
+                  if (hasActivePaidAmount) {
+                    setShowPaidVoidDialog(true);
+                  } else {
+                    setTransitionAction("void");
+                  }
+                }}
+              >
                 <XCircle className="h-4 w-4 mr-1" />
                 Void
               </Button>
@@ -926,6 +947,7 @@ export default function APInvoiceDetail() {
                   <TableHead>Reference</TableHead>
                   <TableHead className="text-right">Applied</TableHead>
                   <TableHead>Status</TableHead>
+                  {hasPermission("purchasing", "approve") && <TableHead></TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -941,6 +963,26 @@ export default function APInvoiceDetail() {
                     <TableCell className="text-sm font-mono text-muted-foreground">{p.referenceNumber || "—"}</TableCell>
                     <TableCell className="text-right font-mono font-medium">{formatCents(p.appliedAmountCents)}</TableCell>
                     <TableCell><Badge variant="outline" className="text-xs">{p.paymentStatus}</Badge></TableCell>
+                    {hasPermission("purchasing", "approve") && (
+                      <TableCell className="text-right">
+                        {p.paymentStatus === "completed" && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive"
+                            aria-label={`Void payment ${p.paymentNumber}`}
+                            disabled={paymentCommands.blocked}
+                            onClick={() => {
+                              setVoidingPaymentRow({ apPaymentId: Number(p.apPaymentId), paymentNumber: String(p.paymentNumber) });
+                              setPaymentVoidReason("");
+                            }}
+                          >
+                            <XCircle className="h-3.5 w-3.5 mr-1" />
+                            Void
+                          </Button>
+                        )}
+                      </TableCell>
+                    )}
                   </TableRow>
                 ))}
               </TableBody>
@@ -952,6 +994,59 @@ export default function APInvoiceDetail() {
       {invoiceId !== null && <InvoiceTransitionHistory invoiceId={invoiceId} />}
       {invoiceId !== null && transitionAction && <InvoiceTransitionReview key={`${invoiceId}:${transitionAction}`} invoiceId={invoiceId}
         action={transitionAction} onClose={() => setTransitionAction(null)} onSaved={invalidate} />}
+      {invoiceId !== null && showPaidVoidDialog && (
+        <VoidVendorBillDialog
+          invoiceId={invoiceId}
+          onClose={() => setShowPaidVoidDialog(false)}
+          onSaved={() => {
+            setShowPaidVoidDialog(false);
+            invalidate();
+          }}
+        />
+      )}
+
+      {/* ── Void Applied Payment Dialog ── */}
+      <Dialog open={voidingPaymentRow !== null} onOpenChange={(open) => { if (!open && !paymentCommands.pending) { setVoidingPaymentRow(null); setPaymentVoidReason(""); } }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Void Payment {voidingPaymentRow?.paymentNumber}</DialogTitle>
+            <DialogDescription>
+              Voiding this payment reverses its applied amount on {invoice.invoiceNumber} while preserving audit history.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="ap-invoice-void-payment-reason">Reason *</Label>
+              <Textarea
+                id="ap-invoice-void-payment-reason"
+                rows={2}
+                value={paymentVoidReason}
+                onChange={(e) => setPaymentVoidReason(e.target.value)}
+                placeholder="e.g. Duplicate payment entry"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" disabled={paymentCommands.pending} onClick={() => { setVoidingPaymentRow(null); setPaymentVoidReason(""); }}>
+                Cancel
+              </Button>
+              <Button
+                variant="destructive"
+                disabled={paymentCommands.blocked || !paymentVoidReason.trim() || !voidingPaymentRow}
+                onClick={() => {
+                  if (!voidingPaymentRow) return;
+                  void paymentCommands.execute({
+                    operation: "void_payment",
+                    paymentId: voidingPaymentRow.apPaymentId,
+                    payload: { reason: paymentVoidReason.trim() },
+                  });
+                }}
+              >
+                {paymentCommands.pending ? "Voiding…" : "Void Payment"}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {/* ── Link PO Dialog ── */}
       <Dialog open={showLinkPoDialog} onOpenChange={setShowLinkPoDialog}>
