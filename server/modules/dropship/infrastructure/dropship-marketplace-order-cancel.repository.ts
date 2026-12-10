@@ -472,3 +472,152 @@ function checkedAdd(left: number, right: number): number {
 function refundInvalid(message: string, context: Record<string, unknown>): DropshipError {
   return new DropshipError("DROPSHIP_EBAY_ORDER_CANCEL_REFUND_INVALID", message, { ...context, classification: "permanent", retryable: false });
 }
+
+export interface QaResetAcceptedOrderCandidate {
+  intakeId: number;
+  vendorId: number;
+  storeConnectionId: number;
+  externalOrderId: string;
+  externalOrderNumber: string | null;
+  omsOrderId: number | null;
+}
+
+/**
+ * Lists accepted, unshipped dropship order intakes for an explicit QA test reset
+ * so OMS can stop each order (cancelling WMS orders & releasing reservations)
+ * before the wallet debit is refunded.
+ */
+export async function listAcceptedUnshippedIntakesForQaReset(
+  pool: Pick<Pool, "query">,
+  vendorId: number,
+): Promise<QaResetAcceptedOrderCandidate[]> {
+  const result = await pool.query<{
+    id: number;
+    vendor_id: number;
+    store_connection_id: number;
+    external_order_id: string;
+    external_order_number: string | null;
+    oms_order_id: string | number | null;
+  }>(
+    `SELECT
+       oi.id,
+       oi.vendor_id,
+       oi.store_connection_id,
+       oi.external_order_id,
+       oi.external_order_number,
+       oi.oms_order_id
+     FROM dropship.dropship_order_intake oi
+     LEFT JOIN oms.oms_orders o ON o.id = oi.oms_order_id
+     WHERE oi.vendor_id = $1
+       AND oi.status = 'accepted'
+       AND COALESCE(oi.cancellation_status, '') <> $2
+       AND COALESCE(o.status, '') NOT IN ('shipped', 'delivered', 'cancelled')
+       AND NOT EXISTS (
+         SELECT 1
+         FROM wms.orders wo
+         JOIN wms.outbound_shipments os ON os.order_id = wo.id
+         WHERE oi.oms_order_id IS NOT NULL
+           AND wo.source = 'oms'
+           AND wo.oms_fulfillment_order_id = oi.oms_order_id::text
+           AND os.status::text = 'shipped'
+       )
+     ORDER BY oi.id ASC`,
+    [vendorId, MARKETPLACE_CANCEL_STATUSES.stopped],
+  );
+
+  return result.rows.map((row) => ({
+    intakeId: row.id,
+    vendorId: row.vendor_id,
+    storeConnectionId: row.store_connection_id,
+    externalOrderId: row.external_order_id,
+    externalOrderNumber: row.external_order_number,
+    omsOrderId: row.oms_order_id === null ? null : safeId(row.oms_order_id, "oms_order_id"),
+  }));
+}
+
+/**
+ * Finalizes an accepted QA test order after OMS stopped its fulfillment:
+ * marks sales-ledger lines cancelled, posts the full wallet cash + rewards
+ * refund (`order_marketplace_cancel_refund` / `order_marketplace_cancel_rewards`)
+ * so finance checks O1/N1/W1/W3/W4 close at 0 exceptions, and stamps
+ * `cancellation_status = 'marketplace_cancel_stopped'`.
+ */
+export async function finalizeStoppedAcceptedIntakeForQaResetWithClient(
+  client: PoolClient,
+  input: {
+    intakeId: number;
+    vendorId: number;
+    reason: string;
+    actorId?: string | null;
+    now: Date;
+  },
+): Promise<{ refundedCashCents: number; refundedRewardsCents: number }> {
+  const locked = await client.query<IntakeCancelRow>(
+    `SELECT ${INTAKE_CANCEL_COLUMNS}
+     FROM dropship.dropship_order_intake oi
+     WHERE oi.id = $1
+       AND oi.vendor_id = $2
+     FOR UPDATE OF oi`,
+    [input.intakeId, input.vendorId],
+  );
+  const row = locked.rows[0];
+  if (!row || row.status !== "accepted") {
+    return { refundedCashCents: 0, refundedRewardsCents: 0 };
+  }
+
+  await markMarketplaceSaleOrderCancelledWithClient(client, {
+    storeConnectionId: row.store_connection_id,
+    externalOrderId: row.external_order_id,
+    cancelledAt: input.now,
+  });
+
+  const refund = await postMarketplaceCancelRefundWithClient(client, {
+    intakeId: row.id,
+    vendorId: row.vendor_id,
+    at: input.now,
+  });
+
+  await client.query(
+    `UPDATE dropship.dropship_order_intake
+     SET marketplace_cancelled_at = COALESCE(marketplace_cancelled_at, $2),
+         cancellation_status = $3,
+         next_processing_attempt_at = NULL,
+         updated_at = $2
+     WHERE id = $1`,
+    [row.id, input.now, MARKETPLACE_CANCEL_STATUSES.stopped],
+  );
+
+  await client.query(
+    `INSERT INTO dropship.dropship_audit_events
+      (vendor_id, store_connection_id, entity_type, entity_id, event_type,
+       actor_type, actor_id, severity, payload, created_at)
+     VALUES ($1, $2, 'dropship_order_intake', $3, 'order_accepted_stopped_by_qa_test_reset',
+             'admin', $4, 'warning', $5::jsonb, $6)`,
+    [
+      row.vendor_id,
+      row.store_connection_id,
+      String(row.id),
+      input.actorId ?? null,
+      JSON.stringify({
+        externalOrderId: row.external_order_id,
+        omsOrderId: row.oms_order_id,
+        reason: input.reason,
+        refund: {
+          cashCents: refund.cashCents,
+          rewardsCents: refund.rewardsCents,
+          orderDebitRefundCents: refund.orderDebitRefundCents,
+          advanceFeeRefundCents: refund.advanceFeeRefundCents,
+          replayed: refund.replayed,
+        },
+        before: { cancellationStatus: row.cancellation_status },
+        after: { cancellationStatus: MARKETPLACE_CANCEL_STATUSES.stopped },
+      }),
+      input.now,
+    ],
+  );
+
+  return {
+    refundedCashCents: refund.cashCents,
+    refundedRewardsCents: refund.rewardsCents,
+  };
+}

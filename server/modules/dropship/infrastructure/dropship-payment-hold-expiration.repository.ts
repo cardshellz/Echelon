@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
 import { cancelStagedDropshipOrderInTransaction } from "../../oms/dropship-order-authority.api";
+import { markMarketplaceSaleOrderCancelledWithClient } from "./dropship-listing-marketplace-sales.repository";
 import type {
   DropshipExpiringPaymentHoldRecord,
   DropshipExpiredPaymentHoldRecord,
@@ -307,4 +308,91 @@ export async function rejectVendorPaymentHoldsOnSuspensionWithClient(
   }
 
   return { rejectedCount: result.rows.length };
+}
+
+/**
+ * Cancels never-charged in-flight test intakes (`received`, `processing`, `retrying`,
+ * `payment_hold`, `exception`) during an explicit `QA Test Mode` reset, marking
+ * `cancellation_status = 'cancelled_on_marketplace'` (so outbound eBay cancel
+ * workers do not call eBay for synthetic QA smoke orders) and cancelling any
+ * staged pending OMS orders so reconciliation check N2 remains clean.
+ */
+export async function cancelNeverChargedTestIntakesForQaResetWithClient(
+  client: PoolClient,
+  input: {
+    vendorId: number;
+    reason: string;
+    actorId?: string | null;
+    now: Date;
+  },
+): Promise<{ cancelledCount: number }> {
+  const rejectionReason = `QA test account reset: ${input.reason}`;
+  const result = await client.query<{
+    id: number;
+    vendor_id: number;
+    store_connection_id: number;
+    external_order_id: string;
+    oms_order_id: string | number | null;
+  }>(
+    `WITH candidates AS (
+       SELECT id
+       FROM dropship.dropship_order_intake
+       WHERE vendor_id = $1
+         AND status IN ('received', 'processing', 'retrying', 'payment_hold', 'exception')
+         AND NOT EXISTS (
+           SELECT 1
+           FROM dropship.dropship_order_acceptance_stages AS stage
+           WHERE stage.intake_id = dropship.dropship_order_intake.id
+             AND stage.state IN ('inventory_claimed', 'compensation_pending')
+         )
+       FOR UPDATE
+     )
+     UPDATE dropship.dropship_order_intake AS oi
+     SET status = 'cancelled',
+         cancellation_status = 'cancelled_on_marketplace',
+         rejection_reason = $3,
+         marketplace_cancelled_at = COALESCE(oi.marketplace_cancelled_at, $2),
+         next_processing_attempt_at = NULL,
+         updated_at = $2
+     FROM candidates
+     WHERE oi.id = candidates.id
+     RETURNING oi.id, oi.vendor_id, oi.store_connection_id, oi.external_order_id, oi.oms_order_id`,
+    [input.vendorId, input.now, rejectionReason],
+  );
+
+  for (const row of result.rows) {
+    await markMarketplaceSaleOrderCancelledWithClient(client, {
+      storeConnectionId: row.store_connection_id,
+      externalOrderId: row.external_order_id,
+      cancelledAt: input.now,
+    });
+    if (row.oms_order_id != null) {
+      await expireUnfinalizedCanonicalStageWithClient(client, {
+        intakeId: row.id,
+        occurredAt: input.now,
+        reason: "qa_test_account_reset",
+      });
+    }
+    await client.query(
+      `INSERT INTO dropship.dropship_audit_events
+        (vendor_id, store_connection_id, entity_type, entity_id, event_type,
+         actor_type, actor_id, severity, payload, created_at)
+       VALUES ($1, $2, 'dropship_order_intake', $3, 'order_cancelled_by_qa_test_reset',
+               'admin', $4, 'warning', $5::jsonb, $6)`,
+      [
+        row.vendor_id,
+        row.store_connection_id,
+        String(row.id),
+        input.actorId ?? null,
+        JSON.stringify({
+          cancellationStatus: "cancelled_on_marketplace",
+          externalOrderId: row.external_order_id,
+          reason: rejectionReason,
+        }),
+        input.now,
+      ],
+    );
+  }
+
+  return { cancelledCount: result.rows.length };
 }

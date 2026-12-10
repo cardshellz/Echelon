@@ -63,6 +63,7 @@ export const adminSetQaTestModeInputSchema = z.object({
 export const adminResetTestVendorInputSchema = z.object({
   vendorId: positiveIntSchema,
   confirmation: z.literal("RESET"),
+  cancelOpenTestOrdersAndRmas: z.boolean().default(false),
   reason: reasonSchema,
   idempotencyKey: idempotencyKeySchema,
   actor: dropshipAdminVendorLifecycleActorSchema,

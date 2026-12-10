@@ -2903,3 +2903,86 @@ async function rollbackQuietly(client: PoolClient): Promise<void> {
     // Preserve the original failure.
   }
 }
+
+/**
+ * Closes open, uncredited test RMAs (`requested`, `in_transit`, `received`,
+ * `inspecting`) during an explicit `QA Test Mode` reset, recording status
+ * updates and audit events without posting payouts or deleting RMA history.
+ */
+export async function closeOpenTestRmasForQaResetWithClient(
+  client: PoolClient,
+  input: {
+    vendorId: number;
+    reason: string;
+    actorId?: string | null;
+    idempotencyKey: string;
+    now: Date;
+  },
+): Promise<{ closedCount: number }> {
+  const candidates = await client.query<{
+    id: number;
+    vendor_id: number;
+    status: string;
+    policy_version_id: number | null;
+  }>(
+    `SELECT id, vendor_id, status, policy_version_id
+     FROM dropship.dropship_rmas
+     WHERE vendor_id = $1
+       AND status IN ('requested', 'in_transit', 'received', 'inspecting')
+       AND credited_at IS NULL
+     ORDER BY id ASC
+     FOR UPDATE`,
+    [input.vendorId],
+  );
+
+  let closedCount = 0;
+  const notes = `Closed by QA test account reset: ${input.reason}`;
+  for (const rma of candidates.rows) {
+    const stepKey = `qa-reset-rma-close:${input.idempotencyKey}:${rma.id}`.slice(0, 200);
+    const updated = await client.query(
+      `UPDATE dropship.dropship_rmas
+       SET status = 'closed',
+           updated_at = $2
+       WHERE id = $1
+         AND credited_at IS NULL`,
+      [rma.id, input.now],
+    );
+    if (updated.rowCount !== 1) continue;
+
+    await client.query(
+      `INSERT INTO dropship.dropship_rma_status_updates
+        (rma_id, vendor_id, previous_status, status, notes, actor_type, actor_id,
+         policy_version_id, idempotency_key, request_hash, created_at)
+       VALUES ($1, $2, $3, 'closed', $4, 'admin', $5, $6, $7, $8, $9)
+       ON CONFLICT (idempotency_key) DO NOTHING`,
+      [
+        rma.id,
+        rma.vendor_id,
+        rma.status,
+        notes,
+        input.actorId ?? null,
+        rma.policy_version_id,
+        stepKey,
+        createHash("sha256").update(stepKey).digest("hex"),
+        input.now,
+      ],
+    );
+
+    await recordReturnAuditEvent(client, {
+      vendorId: rma.vendor_id,
+      entityId: String(rma.id),
+      eventType: "rma_closed_by_qa_test_reset",
+      actor: { actorType: "admin", actorId: input.actorId ?? undefined },
+      severity: "warning",
+      payload: {
+        previousStatus: rma.status,
+        status: "closed",
+        notes,
+      },
+      createdAt: input.now,
+    });
+    closedCount += 1;
+  }
+
+  return { closedCount };
+}
