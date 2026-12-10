@@ -9,6 +9,7 @@ import { useToast } from "@/hooks/use-toast";
 import { usePurchaseTaxTypes } from "@/features/purchasing/PurchaseTaxTypes";
 import { apiRequest } from "@/lib/queryClient";
 import { financialCommandFetchJson } from "@/lib/financial-command";
+import { invalidatePurchaseCosts } from "@/lib/invalidate-purchase-costs";
 import {
   poLandedCostsResponseSchema,
   type PoLandedCostsResponse,
@@ -224,6 +225,7 @@ export function PoSeamlessFreightDutyDialog(props: {
       return { kind: "shipment" as const, shipmentNumber: shipment.number, shipmentId: shipment.id, wasClosed, wasCosting };
     },
     onSuccess: async (result) => {
+      await invalidatePurchaseCosts(queryClient);
       await queryClient.invalidateQueries({
         predicate: (q) =>
           typeof q.queryKey[0] === "string" &&
@@ -254,9 +256,21 @@ export function PoSeamlessFreightDutyDialog(props: {
       }
     },
     onError: (err: Error) => {
+      let cleanMessage = err.message;
+      const jsonStart = cleanMessage.indexOf("{");
+      if (jsonStart >= 0) {
+        try {
+          const parsed = JSON.parse(cleanMessage.slice(jsonStart));
+          if (typeof parsed?.error === "string" && parsed.error.trim().length > 0) {
+            cleanMessage = parsed.error.trim();
+          }
+        } catch {
+          // keep original message
+        }
+      }
       toast({
         title: "Could not save landed charge",
-        description: err.message,
+        description: cleanMessage,
         variant: "destructive",
       });
     },
