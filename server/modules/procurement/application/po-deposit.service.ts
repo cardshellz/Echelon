@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { db } from "../../../db";
 import { readIntegerCents } from "@shared/money-read";
 import {
@@ -8,14 +9,18 @@ import {
   applyPoDepositRequestSchema,
   poDepositsResponseSchema,
   recordPoDepositRequestSchema,
+  settlePoDepositRequestSchema,
   type PoDepositItem,
   type PoDepositsResponse,
 } from "@shared/procurement/po-deposit";
+import { hashHttpFinancialCommand } from "../../../platform/commands/http-command";
 import type {
   FinancialCommandDescriptor,
   FinancialCommandResult,
 } from "../../../platform/commands/transactional-command.service";
 import { apPaymentCommands } from "./ap-payment-commands";
+import * as apLedger from "./ap-ledger.service";
+import type { EnsureApprovedPoBillOutcome } from "./ap-ledger.service";
 import {
   findPoDepositByPaymentId,
   listPoDepositsWithBalances,
@@ -41,9 +46,49 @@ export interface PoDepositCommandOutcome {
   summary?: PoDepositsResponse;
 }
 
+export type EnsurePoSettlementBillFn = (params: {
+  purchaseOrderId: number;
+  actorId: string;
+  invoiceDate?: Date;
+  referenceNumber?: string | null;
+  now?: Date;
+}) => Promise<EnsureApprovedPoBillOutcome>;
+
+function deriveAutoApplyDescriptor(
+  base: FinancialCommandDescriptor,
+  purchaseOrderId: number,
+  apPaymentId: number,
+  body: unknown,
+): FinancialCommandDescriptor {
+  const suffix = ":auto-apply";
+  const idempotencyKey =
+    base.idempotencyKey.length + suffix.length <= 200
+      ? `${base.idempotencyKey}${suffix}`
+      : `po-apply:${createHash("sha256").update(base.idempotencyKey).digest("hex")}`;
+  const routeTemplate = "/api/purchase-orders/:id/deposits/:paymentId/apply";
+  const resourceKey = `purchase_order:${purchaseOrderId}:deposit:${apPaymentId}`;
+  return {
+    ...base,
+    method: "POST",
+    routeTemplate,
+    resourceKey,
+    commandName: "procurement.po.deposit.apply",
+    idempotencyKey,
+    requestHash: hashHttpFinancialCommand({
+      method: "POST",
+      routeTemplate,
+      resourceKey,
+      params: { id: String(purchaseOrderId), paymentId: String(apPaymentId) },
+      body,
+    }),
+  };
+}
+
 export function createPoDepositService(
   database: any = db,
   paymentCommands: Pick<typeof apPaymentCommands, "recordPayment" | "applyPayment"> = apPaymentCommands,
+  ensurePoBill: EnsurePoSettlementBillFn = (params) =>
+    apLedger.ensureApprovedPoBillForSettlement(params),
 ) {
   async function getPoDeposits(purchaseOrderId: number): Promise<PoDepositsResponse> {
     const header = await readPoDepositHeader(database, purchaseOrderId);
@@ -203,6 +248,55 @@ export function createPoDepositService(
       createdBy: actorId,
     });
 
+    if (input.settleAgainstPo) {
+      const currentSummary = await getPoDeposits(header.id);
+      const depositItem = currentSummary.deposits.find((d) => d.apPaymentId === apPaymentId);
+      if (
+        depositItem &&
+        depositItem.balanceState === "available" &&
+        depositItem.unappliedAmountCents != null &&
+        depositItem.unappliedAmountCents > 0
+      ) {
+        const billOutcome = await ensurePoBill({
+          purchaseOrderId: header.id,
+          actorId,
+          invoiceDate: paymentCalendarDateToUtc(calendarDate),
+          referenceNumber: input.referenceNumber ?? null,
+        });
+        let remaining = depositItem.unappliedAmountCents;
+        const allocations: Array<{ vendorInvoiceId: number; appliedAmountCents: number }> = [];
+        for (const target of billOutcome.targets) {
+          if (remaining <= 0) break;
+          if (target.balanceCents <= 0) continue;
+          const applyCents = Math.min(remaining, target.balanceCents);
+          allocations.push({ vendorInvoiceId: target.invoiceId, appliedAmountCents: applyCents });
+          remaining -= applyCents;
+        }
+        if (allocations.length > 0) {
+          const reason = `Settle PO payment ${depositItem.paymentNumber} against ${header.poNumber}`;
+          const applyBody = {
+            expectedVersion: depositItem.balanceVersion,
+            allocations,
+            reason,
+          };
+          const applyDescriptor = deriveAutoApplyDescriptor(
+            descriptor,
+            header.id,
+            apPaymentId,
+            applyBody,
+          );
+          await paymentCommands.applyPayment(
+            apPaymentId,
+            {
+              application: applyBody,
+              userId: actorId,
+            },
+            applyDescriptor,
+          );
+        }
+      }
+    }
+
     const summary = await getPoDeposits(header.id);
     return { commandResult, summary };
   }
@@ -269,9 +363,143 @@ export function createPoDepositService(
     return { commandResult, summary };
   }
 
+  async function settlePoDepositAgainstPo(
+    purchaseOrderId: number,
+    apPaymentId: number,
+    rawInput: unknown,
+    actorId: string,
+    descriptor: FinancialCommandDescriptor,
+  ): Promise<PoDepositCommandOutcome> {
+    if (!actorId) {
+      throw new PoDepositError("Authenticated user is required.", 403, "PO_DEPOSIT_AUTH_REQUIRED");
+    }
+    const input = settlePoDepositRequestSchema.parse(rawInput ?? {});
+
+    const header = await readPoDepositHeader(database, purchaseOrderId);
+    if (!header) {
+      throw new PoDepositError("Purchase order not found.", 404, "PO_DEPOSIT_PO_NOT_FOUND", {
+        purchaseOrderId,
+      });
+    }
+    if (header.status === "cancelled") {
+      throw new PoDepositError(
+        "Cannot settle a payment on a cancelled purchase order.",
+        409,
+        "PO_DEPOSIT_PO_CANCELLED",
+        { purchaseOrderId },
+      );
+    }
+
+    const depositLink = await findPoDepositByPaymentId(database, purchaseOrderId, apPaymentId);
+    if (!depositLink) {
+      throw new PoDepositError(
+        "Deposit payment is not linked to this purchase order.",
+        404,
+        "PO_DEPOSIT_NOT_FOUND",
+        { purchaseOrderId, apPaymentId },
+      );
+    }
+
+    const beforeSummary = await getPoDeposits(purchaseOrderId);
+    const depositItem = beforeSummary.deposits.find((d) => d.apPaymentId === apPaymentId);
+    if (!depositItem) {
+      throw new PoDepositError(
+        "Deposit payment is not linked to this purchase order.",
+        404,
+        "PO_DEPOSIT_NOT_FOUND",
+        { purchaseOrderId, apPaymentId },
+      );
+    }
+    if (depositItem.balanceState === "fully_applied") {
+      return {
+        commandResult: {
+          commandId: 0,
+          terminalState: "succeeded",
+          replayed: true,
+          httpStatus: 200,
+          body: {
+            command: "apply_payment",
+            paymentId: apPaymentId,
+            alreadySettled: true,
+          },
+        },
+        summary: beforeSummary,
+      };
+    }
+    if (
+      depositItem.balanceState !== "available" ||
+      depositItem.unappliedAmountCents == null ||
+      depositItem.unappliedAmountCents <= 0
+    ) {
+      throw new PoDepositError(
+        "This payment has no unapplied funds remaining to settle.",
+        409,
+        "PO_DEPOSIT_NO_AVAILABLE_FUNDS",
+        { purchaseOrderId, apPaymentId, balanceState: depositItem.balanceState },
+      );
+    }
+
+    const billOutcome = await ensurePoBill({
+      purchaseOrderId,
+      actorId,
+      invoiceDate: depositItem.paymentCalendarDate
+        ? paymentCalendarDateToUtc(paymentCalendarDateSchema.parse(depositItem.paymentCalendarDate))
+        : new Date(depositItem.paymentDate),
+      referenceNumber: depositItem.referenceNumber,
+    });
+
+    let remaining = depositItem.unappliedAmountCents;
+    const allocations: Array<{ vendorInvoiceId: number; appliedAmountCents: number }> = [];
+    for (const target of billOutcome.targets) {
+      if (remaining <= 0) break;
+      if (target.balanceCents <= 0) continue;
+      const applyCents = Math.min(remaining, target.balanceCents);
+      allocations.push({ vendorInvoiceId: target.invoiceId, appliedAmountCents: applyCents });
+      remaining -= applyCents;
+    }
+
+    if (allocations.length === 0) {
+      if (billOutcome.hasPendingReviewInvoices) {
+        throw new PoDepositError(
+          "This PO has a linked vendor bill awaiting approval or dispute resolution. Approve that bill first, then apply the deposit.",
+          409,
+          "PO_DEPOSIT_BILL_AWAITING_REVIEW",
+          { purchaseOrderId, apPaymentId },
+        );
+      }
+      throw new PoDepositError(
+        "No open unbilled or unpaid balance remains on this purchase order to settle.",
+        409,
+        "PO_DEPOSIT_NO_OPEN_PO_BALANCE",
+        { purchaseOrderId, apPaymentId },
+      );
+    }
+
+    const commandResult = await paymentCommands.applyPayment(
+      apPaymentId,
+      {
+        application: {
+          expectedVersion: depositItem.balanceVersion,
+          allocations,
+          reason: input.reason,
+        },
+        userId: actorId,
+      },
+      descriptor,
+    );
+
+    if (commandResult.terminalState !== "succeeded") {
+      return { commandResult };
+    }
+
+    const summary = await getPoDeposits(purchaseOrderId);
+    return { commandResult, summary };
+  }
+
   return {
     getPoDeposits,
     recordPoDeposit,
     applyPoDepositToInvoices,
+    settlePoDepositAgainstPo,
   };
 }

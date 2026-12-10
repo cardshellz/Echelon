@@ -288,6 +288,204 @@ describe("COGS-3: PO Deposit Service & AP Command Delegation", () => {
     ).rejects.toMatchObject({ code: "PO_DEPOSIT_CURRENCY_UNSUPPORTED", statusCode: 422 });
     expect(noopCommands.recordPayment).not.toHaveBeenCalled();
   });
+
+  it("auto-settles a 100% PO payment in one step when settleAgainstPo is true (no leftover unapplied deposit)", async () => {
+    const fakeDb = buildInMemoryDb({ linkedInvoiceIds: [] });
+    const recordPayment = vi.fn(async (input: any) => {
+      const paymentRow = {
+        id: 601,
+        paymentNumber: "PAY-20261204-001",
+        vendorId: input.payment.vendorId,
+        paymentDate: input.payment.paymentDate,
+        paymentCalendarDate: input.payment.paymentCalendarDate,
+        paymentMethod: input.payment.paymentMethod,
+        referenceNumber: input.payment.referenceNumber,
+        bankAccountLabel: input.payment.bankAccountLabel,
+        totalAmountCents: input.payment.totalAmountCents,
+        currency: "USD",
+        status: "completed",
+        voidedAt: null,
+        notes: input.payment.notes,
+        createdBy: input.payment.createdBy,
+      };
+      fakeDb._payments.set(601, paymentRow);
+      return {
+        commandId: 10,
+        terminalState: "succeeded" as const,
+        replayed: false,
+        httpStatus: 201,
+        body: { id: 601, paymentNumber: "PAY-20261204-001", totalAmountCents: 175_450 },
+      };
+    });
+
+    const applyPayment = vi.fn(async (_paymentId: number, input: any) => {
+      for (const alloc of input.application.allocations) {
+        fakeDb._allocations.push({
+          id: fakeDb._allocations.length + 1,
+          apPaymentId: 601,
+          vendorInvoiceId: alloc.vendorInvoiceId,
+          appliedAmountCents: alloc.appliedAmountCents,
+          invoiceVendorId: 7,
+          invoiceCurrency: "USD",
+          invoiceStatus: "paid",
+        });
+      }
+      return {
+        commandId: 11,
+        terminalState: "succeeded" as const,
+        replayed: false,
+        httpStatus: 200,
+        body: { command: "apply_payment", paymentId: 601 },
+      };
+    });
+
+    const ensurePoBill = vi.fn(async () => ({
+      targets: [
+        {
+          invoiceId: 88,
+          invoiceNumber: "INV-20261204-001",
+          balanceCents: 175_450,
+          created: true,
+        },
+      ],
+      hasPendingReviewInvoices: false,
+    }));
+
+    const service = createPoDepositService(fakeDb, { recordPayment, applyPayment }, ensurePoBill);
+    const recorded = await service.recordPoDeposit(
+      42,
+      {
+        amountCents: 175_450,
+        depositPercent: 100,
+        paymentDate: "2026-12-04",
+        paymentMethod: "wire",
+        referenceNumber: "12065752995",
+        settleAgainstPo: true,
+      },
+      "admin-1",
+      sampleDescriptor,
+    );
+
+    expect(ensurePoBill).toHaveBeenCalledTimes(1);
+    expect(applyPayment).toHaveBeenCalledTimes(1);
+    expect(applyPayment.mock.calls[0][1].application.allocations).toEqual([
+      { vendorInvoiceId: 88, appliedAmountCents: 175_450 },
+    ]);
+    expect(recorded.summary).toMatchObject({
+      totalDepositCents: 175_450,
+      appliedDepositCents: 175_450,
+      unappliedDepositCents: 0,
+    });
+    expect(recorded.summary?.deposits[0].balanceState).toBe("fully_applied");
+  });
+
+  it("settles an existing unapplied PO deposit (like PO-20261204-001 / PAY-20261204-001) in 1 click via settlePoDepositAgainstPo", async () => {
+    const fakeDb = buildInMemoryDb({ linkedInvoiceIds: [] });
+    const recordPayment = vi.fn(async (input: any) => {
+      fakeDb._payments.set(701, {
+        id: 701,
+        paymentNumber: "PAY-20261204-001",
+        vendorId: input.payment.vendorId,
+        paymentDate: input.payment.paymentDate,
+        paymentCalendarDate: input.payment.paymentCalendarDate,
+        paymentMethod: input.payment.paymentMethod,
+        referenceNumber: input.payment.referenceNumber,
+        bankAccountLabel: null,
+        totalAmountCents: input.payment.totalAmountCents,
+        currency: "USD",
+        status: "completed",
+        voidedAt: null,
+        notes: input.payment.notes,
+        createdBy: input.payment.createdBy,
+      });
+      return {
+        commandId: 20,
+        terminalState: "succeeded" as const,
+        replayed: false,
+        httpStatus: 201,
+        body: { id: 701, paymentNumber: "PAY-20261204-001", totalAmountCents: 175_450 },
+      };
+    });
+    const applyPayment = vi.fn(async (_paymentId: number, input: any) => {
+      for (const alloc of input.application.allocations) {
+        fakeDb._allocations.push({
+          id: fakeDb._allocations.length + 1,
+          apPaymentId: 701,
+          vendorInvoiceId: alloc.vendorInvoiceId,
+          appliedAmountCents: alloc.appliedAmountCents,
+          invoiceVendorId: 7,
+          invoiceCurrency: "USD",
+          invoiceStatus: "paid",
+        });
+      }
+      return {
+        commandId: 21,
+        terminalState: "succeeded" as const,
+        replayed: false,
+        httpStatus: 200,
+        body: { command: "apply_payment", paymentId: 701 },
+      };
+    });
+    const ensurePoBill = vi.fn(async () => ({
+      targets: [
+        {
+          invoiceId: 91,
+          invoiceNumber: "INV-20261204-002",
+          balanceCents: 175_450,
+          created: true,
+        },
+      ],
+      hasPendingReviewInvoices: false,
+    }));
+
+    const service = createPoDepositService(fakeDb, { recordPayment, applyPayment }, ensurePoBill);
+    await service.recordPoDeposit(
+      42,
+      {
+        amountCents: 175_450,
+        depositPercent: 100,
+        paymentDate: "2026-12-04",
+        paymentMethod: "wire",
+        referenceNumber: "12065752995",
+      },
+      "admin-1",
+      sampleDescriptor,
+    );
+    expect(applyPayment).not.toHaveBeenCalled();
+
+    const settled = await service.settlePoDepositAgainstPo(
+      42,
+      701,
+      { reason: "Settle PAY-20261204-001 directly against PO-20261204-001" },
+      "admin-1",
+      {
+        ...sampleDescriptor,
+        routeTemplate: "/api/purchase-orders/:id/deposits/:paymentId/settle-po",
+        resourceKey: "purchase_order:42:deposit:701",
+        commandName: "procurement.po.deposit.settle_po",
+      },
+    );
+
+    expect(ensurePoBill).toHaveBeenCalledTimes(1);
+    expect(applyPayment).toHaveBeenCalledTimes(1);
+    expect(settled.summary).toMatchObject({
+      totalDepositCents: 175_450,
+      appliedDepositCents: 175_450,
+      unappliedDepositCents: 0,
+    });
+    expect(settled.summary?.deposits[0].balanceState).toBe("fully_applied");
+
+    // Replaying settle when already settled returns idempotent success without re-applying
+    const replayed = await service.settlePoDepositAgainstPo(
+      42,
+      701,
+      {},
+      "admin-1",
+      sampleDescriptor,
+    );
+    expect(replayed.commandResult.replayed).toBe(true);
+    expect(applyPayment).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("COGS-3: PO Deposit HTTP Routes", () => {
@@ -314,6 +512,16 @@ describe("COGS-3: PO Deposit HTTP Routes", () => {
         summary: stubSummary,
       })),
       applyPoDepositToInvoices: vi.fn(),
+      settlePoDepositAgainstPo: vi.fn(async () => ({
+        commandResult: {
+          commandId: 4,
+          terminalState: "succeeded" as const,
+          replayed: false,
+          httpStatus: 200,
+          body: { command: "apply_payment", paymentId: 501 },
+        },
+        summary: { ...stubSummary, appliedDepositCents: 300_000, unappliedDepositCents: 0 },
+      })),
     };
 
     const app = express();
@@ -352,6 +560,21 @@ describe("COGS-3: PO Deposit HTTP Routes", () => {
         id: 501,
         paymentNumber: "PAY-20261128-001",
         depositSummary: stubSummary,
+      });
+
+      const settleRes = await fetch(`${baseUrl}/api/purchase-orders/42/deposits/501/settle-po`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": "33333333-4444-4555-8666-777777777777",
+        },
+        body: JSON.stringify({ reason: "Settle deposit directly against PO" }),
+      });
+      expect(settleRes.status).toBe(200);
+      expect(await settleRes.json()).toMatchObject({
+        command: "apply_payment",
+        paymentId: 501,
+        depositSummary: { appliedDepositCents: 300_000, unappliedDepositCents: 0 },
       });
     } finally {
       await new Promise<void>((done, reject) =>

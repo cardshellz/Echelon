@@ -40,6 +40,7 @@ import type { usePoShipmentCosts } from "@/features/purchasing/use-po-shipment-c
 import type { useProcurementNavigation } from "@/hooks/use-procurement-navigation";
 import { useToast } from "@/hooks/use-toast";
 import { financialCommandFetchJson } from "@/lib/financial-command";
+import { invalidatePurchaseCosts } from "@/lib/invalidate-purchase-costs";
 import { apiRequest } from "@/lib/queryClient";
 import {
   formatLandedCostPerPiece,
@@ -243,6 +244,52 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
     },
     onError: (err: Error) => {
       toast({ title: "Could not apply deposit", description: err.message, variant: "destructive" });
+    },
+  });
+
+  const settleDepositAgainstPoMutation = useMutation({
+    mutationFn: async (params: { apPaymentId: number; paymentNumber: string }) => {
+      const idempotencyKey =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `po-dep-settle-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      return financialCommandFetchJson<any>(
+        `/api/purchase-orders/${poId}/deposits/${params.apPaymentId}/settle-po`,
+        {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": idempotencyKey,
+          },
+          body: JSON.stringify({
+            reason: `Settle PO payment ${params.paymentNumber} directly against ${po.poNumber || `PO #${poId}`}`,
+          }),
+        },
+      );
+    },
+    onSuccess: async (_res, vars) => {
+      await invalidatePurchaseCosts(queryClient);
+      await queryClient.invalidateQueries({
+        predicate: (q) => {
+          const key = q.queryKey[0];
+          return (
+            typeof key === "string" &&
+            (key.startsWith(`/api/purchase-orders/${poId}`) ||
+              key === "/api/purchase-orders" ||
+              key.startsWith("/api/vendor-invoices") ||
+              key.startsWith("/api/ap-payments") ||
+              key === "/api/ap/summary")
+          );
+        },
+      });
+      toast({
+        title: "Payment settled against PO",
+        description: `${vars.paymentNumber} is now settled directly against ${po.poNumber || `PO #${poId}`}.`,
+      });
+    },
+    onError: (err: Error) => {
+      toast({ title: "Could not settle payment", description: err.message, variant: "destructive" });
     },
   });
 
@@ -535,7 +582,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 flex-wrap">
                 <StageStateIcon state={stageMap.get("bills")!.state} />
-                <span className="font-semibold text-sm">2. Deposits, Bills &amp; Payments</span>
+                <span className="font-semibold text-sm">2. Payments &amp; Vendor Bills</span>
                 <Badge variant="outline" className={`text-xs ${stageBadgeStyles(stageMap.get("bills")!.state)}`}>
                   {stageMap.get("bills")!.badgeLabel}
                 </Badge>
@@ -550,7 +597,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                       onClick={() => setShowDepositDialog(true)}
                     >
                       <DollarSign className="h-3.5 w-3.5 mr-1" />
-                      Record Deposit / Wire
+                      Record Payment / Wire
                     </Button>
                   )}
                 {canCreatePurchasing &&
@@ -566,93 +613,133 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
               </div>
             </div>
 
-            {financialEvidence.isSuccess && financialEvidence.data.state === "complete" && (
-              <div className="grid grid-cols-3 gap-2 rounded-md bg-muted/40 p-2.5 text-xs">
-                <div>
-                  <div className="text-muted-foreground">Billed to PO</div>
-                  <div className="font-mono font-semibold mt-0.5">
-                    {financialEvidence.data.invoicedAmountCents != null
-                      ? formatIntegerCents(financialEvidence.data.invoicedAmountCents, financialEvidence.data.currency)
-                      : "Unknown"}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-muted-foreground">Paid / Settled</div>
-                  <div className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
-                    {financialEvidence.data.settledAmountCents != null
-                      ? formatIntegerCents(financialEvidence.data.settledAmountCents, financialEvidence.data.currency)
-                      : "Unknown"}
-                  </div>
-                  {unappliedDepositCents > 0 && (
-                    <div className="text-[11px] font-mono text-blue-700 dark:text-blue-400 mt-0.5">
-                      +{formatIntegerCents(unappliedDepositCents, "USD")} unapplied deposit
+            {financialEvidence.isSuccess && financialEvidence.data.state === "complete" && (() => {
+              const currency = financialEvidence.data.currency;
+              const poTotalCents = Math.max(0, Math.trunc(Number(po.totalCents || 0)));
+              const hasBills = activeInvoices.length > 0;
+              const billedOrPoCents = hasBills
+                ? financialEvidence.data.invoicedAmountCents
+                : poTotalCents;
+              const settledBillsCents = financialEvidence.data.settledAmountCents;
+              const totalPaidOrSettledCents =
+                settledBillsCents != null ? settledBillsCents + unappliedDepositCents : null;
+              const remainingCents =
+                hasBills
+                  ? financialEvidence.data.outstandingAmountCents != null
+                    ? Math.max(0, financialEvidence.data.outstandingAmountCents - unappliedDepositCents)
+                    : null
+                  : Math.max(0, poTotalCents - unappliedDepositCents);
+
+              return (
+                <div className="grid grid-cols-3 gap-2 rounded-md bg-muted/40 p-2.5 text-xs">
+                  <div>
+                    <div className="text-muted-foreground">{hasBills ? "Billed to PO" : "PO Total"}</div>
+                    <div className="font-mono font-semibold mt-0.5">
+                      {billedOrPoCents != null
+                        ? formatIntegerCents(billedOrPoCents, currency)
+                        : "Unknown"}
                     </div>
-                  )}
-                </div>
-                <div>
-                  <div className="text-muted-foreground">Remaining</div>
-                  <div className="font-mono font-semibold mt-0.5">
-                    {financialEvidence.data.outstandingAmountCents != null
-                      ? formatIntegerCents(financialEvidence.data.outstandingAmountCents, financialEvidence.data.currency)
-                      : "Unknown"}
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">Paid / Settled</div>
+                    <div className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                      {totalPaidOrSettledCents != null
+                        ? formatIntegerCents(totalPaidOrSettledCents, currency)
+                        : "Unknown"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">Remaining</div>
+                    <div className="font-mono font-semibold mt-0.5">
+                      {remainingCents != null
+                        ? formatIntegerCents(remainingCents, currency)
+                        : "Unknown"}
+                    </div>
                   </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {poDeposits.length > 0 && (
               <div className="space-y-1.5">
                 <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                  PO Deposits &amp; Split Wires ({poDeposits.length})
+                  PO Payments &amp; Wires ({poDeposits.length})
                 </div>
-                {poDeposits.map((dep) => (
-                  <div
-                    key={dep.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2 text-xs"
-                  >
-                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                      <DollarSign className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
-                      <span className="font-mono font-medium">{dep.paymentNumber}</span>
-                      {dep.depositPercent != null && (
-                        <Badge variant="outline" className="text-[11px]">
-                          {dep.depositPercent}%
-                        </Badge>
-                      )}
-                      <Badge
-                        variant="outline"
-                        className={`text-[11px] capitalize ${
-                          dep.balanceState === "fully_applied"
-                            ? "border-emerald-300 text-emerald-700 dark:text-emerald-400"
+                {poDeposits.map((dep) => {
+                  const canSettleDirectly =
+                    canApprovePurchasing &&
+                    po.status !== "cancelled" &&
+                    dep.balanceState === "available" &&
+                    dep.unappliedAmountCents != null &&
+                    dep.unappliedAmountCents > 0;
+                  return (
+                    <div
+                      key={dep.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2 text-xs"
+                    >
+                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                        <DollarSign className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+                        <span className="font-mono font-medium">{dep.paymentNumber}</span>
+                        {dep.depositPercent != null && (
+                          <Badge variant="outline" className="text-[11px]">
+                            {dep.depositPercent}%
+                          </Badge>
+                        )}
+                        <Badge
+                          variant="outline"
+                          className={`text-[11px] ${
+                            dep.balanceState === "fully_applied"
+                              ? "border-emerald-300 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400"
+                              : dep.balanceState === "available"
+                                ? "border-amber-300 bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                                : "capitalize"
+                          }`}
+                        >
+                          {dep.balanceState === "fully_applied"
+                            ? "Settled ✓"
                             : dep.balanceState === "available"
-                              ? "border-blue-300 text-blue-700 dark:text-blue-400"
-                              : ""
-                        }`}
-                      >
-                        {dep.balanceState === "available" && dep.unappliedAmountCents != null
-                          ? `Available ${formatIntegerCents(dep.unappliedAmountCents, "USD")}`
-                          : dep.balanceState.replace(/_/g, " ")}
-                      </Badge>
-                      {dep.referenceNumber && (
-                        <span className="text-muted-foreground font-mono truncate">
-                          Ref: {dep.referenceNumber}
+                              ? "Paid (unmatched)"
+                              : dep.balanceState.replace(/_/g, " ")}
+                        </Badge>
+                        {dep.referenceNumber && (
+                          <span className="text-muted-foreground font-mono truncate">
+                            Ref: {dep.referenceNumber}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {canSettleDirectly && (
+                          <Button
+                            size="sm"
+                            variant="default"
+                            className="h-7 px-2.5 text-xs"
+                            disabled={settleDepositAgainstPoMutation.isPending}
+                            onClick={() =>
+                              settleDepositAgainstPoMutation.mutate({
+                                apPaymentId: dep.apPaymentId,
+                                paymentNumber: dep.paymentNumber,
+                              })
+                            }
+                          >
+                            {settleDepositAgainstPoMutation.isPending ? "Settling…" : "Settle against PO"}
+                          </Button>
+                        )}
+                        <span className="font-mono font-semibold">
+                          {formatIntegerCents(dep.totalAmountCents, "USD")}
                         </span>
-                      )}
+                      </div>
                     </div>
-                    <div className="font-mono font-semibold">
-                      {formatIntegerCents(dep.totalAmountCents, "USD")}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
-            {activeInvoices.length === 0 ? (
+            {activeInvoices.length === 0 && poDeposits.length === 0 && (
               <p className="text-xs text-muted-foreground">
-                {poDeposits.length > 0
-                  ? "No vendor bills recorded yet. Your recorded PO deposit is ready to apply in 1 click when the supplier bill arrives."
-                  : "No vendor bills recorded yet. Record a deposit or supplier invoice whenever ready—before or after receiving."}
+                No payments or vendor bills recorded yet. Click <strong>Record Payment / Wire</strong> to pay &amp; settle against PO prices in one step.
               </p>
-            ) : (
+            )}
+            {activeInvoices.length > 0 && (
               <div className="space-y-1.5">
                 {activeInvoices.slice(0, 4).map((inv: any) => {
                   const invBalance = Number(inv.balanceCents || 0);
