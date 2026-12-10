@@ -96,12 +96,56 @@ export function registerDropshipAdminVendorLifecycleRoutes(
   );
 
   app.post(
+    "/api/dropship/admin/vendors/:vendorId/settle-wallet",
+    requirePermission("dropship", "manage_operations"),
+    async (req, res) => {
+      try {
+        const result = await service.settleVendorWallet({
+          vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
+          method: req.body?.method ?? "stripe_refund",
+          externalReference:
+            typeof req.body?.externalReference === "string" && req.body.externalReference.trim()
+              ? req.body.externalReference.trim()
+              : undefined,
+          waiveReturnWindowHold: req.body?.waiveReturnWindowHold === true,
+          reason: req.body?.reason,
+          idempotencyKey: extractIdempotencyKey(req),
+          actor: { actorType: "admin", actorId: sessionUser(req)?.id },
+        });
+        return res.json(result);
+      } catch (error) {
+        return sendLifecycleError(res, error);
+      }
+    },
+  );
+
+  app.post(
     "/api/dropship/admin/vendors/:vendorId/close",
     requirePermission("dropship", "manage_operations"),
     async (req, res) => {
       try {
         const result = await service.closeVendor({
           vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
+          waiveReturnWindowHold: req.body?.waiveReturnWindowHold === true,
+          reason: req.body?.reason,
+          idempotencyKey: extractIdempotencyKey(req),
+          actor: { actorType: "admin", actorId: sessionUser(req)?.id },
+        });
+        return res.json(result);
+      } catch (error) {
+        return sendLifecycleError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    "/api/dropship/admin/vendors/:vendorId/qa-test-mode",
+    requirePermission("dropship", "manage_operations"),
+    async (req, res) => {
+      try {
+        const result = await service.setQaTestMode({
+          vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
+          enabled: req.body?.enabled,
           reason: req.body?.reason,
           idempotencyKey: extractIdempotencyKey(req),
           actor: { actorType: "admin", actorId: sessionUser(req)?.id },
@@ -187,15 +231,25 @@ function parseStatusQuery(
   return "all";
 }
 
+const CONFLICT_CODES = new Set([
+  "DROPSHIP_IDEMPOTENCY_CONFLICT",
+  "DROPSHIP_VENDOR_CLOSE_BLOCKED",
+  "DROPSHIP_VENDOR_PAUSE_INVALID_STATE",
+  "DROPSHIP_VENDOR_CLOSED_IMMUTABLE",
+  "DROPSHIP_VENDOR_NOT_QA_TEST_ACCOUNT",
+  "DROPSHIP_VENDOR_TEST_RESET_ACTIVE_ORDERS_BLOCKED",
+  "DROPSHIP_VENDOR_RETURN_WINDOW_HOLD_ACTIVE",
+  "DROPSHIP_VENDOR_WALLET_SETTLEMENT_BLOCKED",
+  "DROPSHIP_WALLET_SETTLEMENT_PENDING_FUNDS_BLOCKED",
+  "DROPSHIP_WALLET_NEGATIVE_BALANCE_BLOCKED",
+  "DROPSHIP_WALLET_STRIPE_REFUND_CAPACITY_INSUFFICIENT",
+]);
+
 function sendLifecycleError(res: Response, error: unknown): Response {
   if (error instanceof DropshipError) {
     const status = error.code === "DROPSHIP_VENDOR_NOT_FOUND"
       ? 404
-      : error.code === "DROPSHIP_IDEMPOTENCY_CONFLICT"
-        || error.code === "DROPSHIP_VENDOR_CLOSE_BLOCKED"
-        || error.code === "DROPSHIP_VENDOR_PAUSE_INVALID_STATE"
-        || error.code === "DROPSHIP_VENDOR_CLOSED_IMMUTABLE"
-        || error.code === "DROPSHIP_VENDOR_TEST_RESET_ACTIVE_ORDERS_BLOCKED"
+      : CONFLICT_CODES.has(error.code)
         ? 409
         : 400;
     return res.status(status).json({

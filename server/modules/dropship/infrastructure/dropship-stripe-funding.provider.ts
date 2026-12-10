@@ -131,6 +131,49 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
   }
 
   /**
+   * Refund settled prepaid wallet cash back to the original Stripe PaymentIntent
+   * during admin account closure / wallet settlement. Processing fees collected on
+   * top of card deposits (`card_fee_cents`) are non-refundable and excluded by
+   * capping refunds against the settled wallet credit (`amount_cents`).
+   */
+  async refundWalletPaymentIntent(input: {
+    paymentIntentId: string;
+    amountCents: number;
+    vendorId: number;
+    reason: string;
+    idempotencyKey: string;
+  }): Promise<{ refundId: string; amountCents: number; status: string | null }> {
+    if (!Number.isSafeInteger(input.amountCents) || input.amountCents <= 0) {
+      throw new DropshipError(
+        "DROPSHIP_INVALID_WALLET_REFUND_AMOUNT",
+        "Wallet refund amount must be a positive integer number of cents.",
+        { vendorId: input.vendorId, amountCents: input.amountCents, retryable: false },
+      );
+    }
+    const stripe = this.getStripe();
+    const refund = await this.callStripe("refunds.create", () =>
+      stripe.refunds.create(
+        {
+          payment_intent: input.paymentIntentId,
+          amount: input.amountCents,
+          reason: "requested_by_customer",
+          metadata: {
+            type: "dropship_wallet_closure_refund",
+            dropship_vendor_id: String(input.vendorId),
+            audit_reason: input.reason.slice(0, 250),
+          },
+        },
+        { idempotencyKey: input.idempotencyKey },
+      ),
+    );
+    return {
+      refundId: refund.id,
+      amountCents: refund.amount,
+      status: refund.status ?? null,
+    };
+  }
+
+  /**
    * Detach a saved payment method from its Stripe customer. Called only after
    * the method is archived in our ledger: the ledger is what stops charges,
    * Stripe's side is hygiene. A payment method Stripe no longer has

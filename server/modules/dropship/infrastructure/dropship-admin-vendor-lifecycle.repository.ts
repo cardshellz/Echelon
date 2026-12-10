@@ -7,18 +7,30 @@ import type {
   DropshipVendorStatus,
 } from "../../../../shared/schema/dropship.schema";
 import { pool as defaultPool } from "../../../db";
-import type {
-  AdminResetTestVendorInput,
-  AdminVendorLifecycleMutationInput,
-  DropshipAdminVendorLifecycleMutationResult,
-  DropshipAdminVendorLifecycleRepository,
-  DropshipAdminVendorListResult,
-  DropshipAdminVendorSummaryItem,
-  ListDropshipAdminVendorsInput,
+import {
+  DROPSHIP_POST_SHIPMENT_SETTLEMENT_HOLD_DAYS,
+  type AdminCloseVendorInput,
+  type AdminResetTestVendorInput,
+  type AdminSetQaTestModeInput,
+  type AdminSettleVendorWalletInput,
+  type AdminVendorLifecycleMutationInput,
+  type DropshipAdminVendorLifecycleMutationResult,
+  type DropshipAdminVendorLifecycleRepository,
+  type DropshipAdminVendorListResult,
+  type DropshipAdminVendorSummaryItem,
+  type ListDropshipAdminVendorsInput,
 } from "../application/dropship-admin-vendor-lifecycle-service";
 import type { DropshipEntitlementStatus } from "../domain/auth";
 import { DropshipError } from "../domain/errors";
 import { resolveDropshipVendorProvisioningStatus } from "../domain/vendor-provisioning";
+import { rejectVendorPaymentHoldsOnSuspensionWithClient } from "./dropship-payment-hold-expiration.repository";
+import { StripeDropshipFundingProvider } from "./dropship-stripe-funding.provider";
+import {
+  forfeitRemainingWalletRewardsWithClient,
+  settleVendorWalletForClosureWithClient,
+} from "./dropship-wallet.repository";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 interface VendorSummaryRow {
   vendor_id: number;
@@ -31,12 +43,15 @@ interface VendorSummaryRow {
   paused_at: Date | null;
   entitlement_status: string;
   listing_hold_state: DropshipListingHoldState;
+  is_qa_test_account: boolean | null;
   connected_store_count: string | number;
   total_store_count: string | number;
   active_listing_count: string | number;
   selected_variant_count: string | number;
   in_flight_order_count: string | number;
+  unfunded_hold_order_count: string | number;
   open_rma_count: string | number;
+  last_shipped_at: Date | string | null;
   available_balance_cents: string | number | null;
   pending_balance_cents: string | number | null;
   rewards_balance_cents: string | number | null;
@@ -68,12 +83,18 @@ const VENDOR_SUMMARY_SELECT_SQL = `
     v.paused_at,
     v.entitlement_status,
     v.listing_hold_state,
+    CASE
+      WHEN LOWER(COALESCE(v.metadata->>'isQaTestAccount', 'false')) IN ('true', '1') THEN true
+      ELSE false
+    END AS is_qa_test_account,
     COALESCE(stores.connected_count, 0) AS connected_store_count,
     COALESCE(stores.total_count, 0) AS total_store_count,
     COALESCE(listings.active_count, 0) AS active_listing_count,
     COALESCE(picks.selected_count, 0) AS selected_variant_count,
     COALESCE(orders.in_flight_count, 0) AS in_flight_order_count,
+    COALESCE(orders.unfunded_hold_count, 0) AS unfunded_hold_order_count,
     COALESCE(rmas.open_count, 0) AS open_rma_count,
+    orders.last_shipped_at,
     wa.available_balance_cents,
     wa.pending_balance_cents,
     wa.rewards_balance_cents,
@@ -100,26 +121,41 @@ const VENDOR_SUMMARY_SELECT_SQL = `
     WHERE vsv.vendor_id = v.id
   ) picks ON true
   LEFT JOIN LATERAL (
-    SELECT COUNT(*) AS in_flight_count
+    SELECT
+      COUNT(*) FILTER (
+        WHERE oi.status IN ('received', 'processing', 'retrying', 'payment_hold', 'exception')
+           OR (
+             oi.status = 'accepted'
+             AND COALESCE(o.status, '') NOT IN ('shipped', 'delivered', 'cancelled')
+             AND COALESCE(ship.has_wms_shipped, false) = false
+           )
+      ) AS in_flight_count,
+      COUNT(*) FILTER (WHERE oi.status = 'payment_hold') AS unfunded_hold_count,
+      MAX(
+        CASE
+          WHEN oi.status = 'accepted'
+            AND (
+              COALESCE(o.status, '') IN ('shipped', 'delivered')
+              OR COALESCE(ship.has_wms_shipped, false) = true
+            )
+          THEN COALESCE(ship.latest_wms_shipped_at, o.shipped_at, o.updated_at)
+          ELSE NULL
+        END
+      ) AS last_shipped_at
     FROM dropship.dropship_order_intake oi
     LEFT JOIN oms.oms_orders o ON o.id = oi.oms_order_id
+    LEFT JOIN LATERAL (
+      SELECT
+        bool_or(true) AS has_wms_shipped,
+        MAX(os.shipped_at) AS latest_wms_shipped_at
+      FROM wms.orders wo
+      JOIN wms.outbound_shipments os ON os.order_id = wo.id
+      WHERE oi.oms_order_id IS NOT NULL
+        AND wo.source = 'oms'
+        AND wo.oms_fulfillment_order_id = oi.oms_order_id::text
+        AND os.status::text = 'shipped'
+    ) ship ON true
     WHERE oi.vendor_id = v.id
-      AND (
-        oi.status IN ('received', 'processing', 'retrying', 'payment_hold', 'exception')
-        OR (
-          oi.status = 'accepted'
-          AND COALESCE(o.status, '') NOT IN ('shipped', 'delivered', 'cancelled')
-          AND NOT EXISTS (
-            SELECT 1
-            FROM wms.orders wo
-            JOIN wms.outbound_shipments os ON os.order_id = wo.id
-            WHERE oi.oms_order_id IS NOT NULL
-              AND wo.source = 'oms'
-              AND wo.oms_fulfillment_order_id = oi.oms_order_id::text
-              AND os.status::text = 'shipped'
-          )
-        )
-      )
   ) orders ON true
   LEFT JOIN LATERAL (
     SELECT COUNT(*) AS open_count
@@ -131,10 +167,33 @@ const VENDOR_SUMMARY_SELECT_SQL = `
   LEFT JOIN dropship.dropship_auto_reload_settings ars ON ars.vendor_id = v.id
 `;
 
-export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVendorLifecycleRepository {
-  constructor(private readonly dbPool: Pool = defaultPool) {}
+export type RefundStripePaymentIntentFn = (input: {
+  paymentIntentId: string;
+  amountCents: number;
+  vendorId: number;
+  reason: string;
+  idempotencyKey: string;
+}) => Promise<{ refundId: string; amountCents: number; status: string | null }>;
 
-  async listVendors(input: ListDropshipAdminVendorsInput): Promise<DropshipAdminVendorListResult> {
+export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVendorLifecycleRepository {
+  private readonly refundStripePaymentIntent: RefundStripePaymentIntentFn;
+
+  constructor(
+    private readonly dbPool: Pool = defaultPool,
+    options?: {
+      refundStripePaymentIntent?: RefundStripePaymentIntentFn;
+    },
+  ) {
+    if (options?.refundStripePaymentIntent) {
+      this.refundStripePaymentIntent = options.refundStripePaymentIntent;
+    } else {
+      const stripeProvider = new StripeDropshipFundingProvider();
+      this.refundStripePaymentIntent = (input) => stripeProvider.refundWalletPaymentIntent(input);
+    }
+  }
+
+  async listVendors(input: ListDropshipAdminVendorsInput & { now?: Date }): Promise<DropshipAdminVendorListResult> {
+    const now = input.now ?? new Date();
     const params: unknown[] = [];
     const where: string[] = [];
 
@@ -183,7 +242,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
 
     const countRow = countsResult.rows[0];
     return {
-      items: rowsResult.rows.map(mapVendorSummaryRow),
+      items: rowsResult.rows.map((row) => mapVendorSummaryRow(row, now)),
       total: rowsResult.rows[0] ? Number(rowsResult.rows[0].total_count ?? 0) : 0,
       page: input.page,
       limit: input.limit,
@@ -360,6 +419,13 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
           now: input.now,
         });
 
+        const rejectedHolds = await rejectVendorPaymentHoldsOnSuspensionWithClient(client, {
+          vendorId: input.vendorId,
+          reason: input.reason,
+          actorId: input.actor.actorId ?? null,
+          now: input.now,
+        });
+
         await recordLifecycleAudit(client, {
           vendorId: input.vendorId,
           eventType: "vendor_suspended",
@@ -370,24 +436,144 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
             previousStatus: before.status,
             revokedStoreTokens: true,
             disabledAutoReload: true,
+            rejectedUnfundedPaymentHolds: rejectedHolds.rejectedCount,
           },
           now: input.now,
         });
 
-        return `Partner #${input.vendorId} suspended; store OAuth tokens revoked, autopay disabled, and portal access locked.`;
+        const holdSuffix = rejectedHolds.rejectedCount > 0
+          ? `; ${rejectedHolds.rejectedCount} unfunded payment-hold order(s) rejected while funded warehouse orders continue shipping`
+          : "";
+        return `Partner #${input.vendorId} suspended; store OAuth tokens revoked, autopay disabled, and portal access locked${holdSuffix}.`;
+      },
+    });
+  }
+
+  async settleVendorWallet(
+    input: AdminSettleVendorWalletInput & { now: Date },
+  ): Promise<DropshipAdminVendorLifecycleMutationResult> {
+    return this.executeIdempotentCommand({
+      action: "settle_wallet",
+      vendorId: input.vendorId,
+      idempotencyKey: input.idempotencyKey,
+      actor: input.actor,
+      requestPayload: {
+        action: "settle_wallet",
+        vendorId: input.vendorId,
+        method: input.method,
+        externalReference: input.externalReference ?? null,
+        waiveReturnWindowHold: input.waiveReturnWindowHold,
+        reason: input.reason,
+      },
+      now: input.now,
+      mutate: async (client, before) => {
+        if (before.status === "active") {
+          throw new DropshipError(
+            "DROPSHIP_VENDOR_WALLET_SETTLEMENT_BLOCKED",
+            "Pause, lapse, or suspend the partner account first so new marketplace orders cannot debit the wallet during settlement.",
+            { vendorId: input.vendorId, currentStatus: before.status, retryable: false },
+          );
+        }
+
+        const blockers: string[] = [];
+        if (before.inFlightOrderCount > 0) {
+          blockers.push(`${before.inFlightOrderCount} in-flight order(s) must ship or cancel first`);
+        }
+        if (before.openRmaCount > 0) {
+          blockers.push(`${before.openRmaCount} open RMA return(s) must settle first`);
+        }
+        if (before.pendingBalanceCents > 0) {
+          blockers.push(`$${(before.pendingBalanceCents / 100).toFixed(2)} in pending deposits must finish clearing first`);
+        }
+        if (blockers.length > 0) {
+          throw new DropshipError(
+            "DROPSHIP_VENDOR_WALLET_SETTLEMENT_BLOCKED",
+            `Cannot settle and refund wallet yet: ${blockers.join("; ")}.`,
+            {
+              vendorId: input.vendorId,
+              inFlightOrderCount: before.inFlightOrderCount,
+              openRmaCount: before.openRmaCount,
+              pendingBalanceCents: before.pendingBalanceCents,
+              retryable: false,
+            },
+          );
+        }
+
+        if (before.settlementHoldDaysRemaining > 0 && !input.waiveReturnWindowHold) {
+          throw new DropshipError(
+            "DROPSHIP_VENDOR_RETURN_WINDOW_HOLD_ACTIVE",
+            `${DROPSHIP_POST_SHIPMENT_SETTLEMENT_HOLD_DAYS}-day post-shipment buyer return window is still active (${before.settlementHoldDaysRemaining} day(s) remaining until ${before.settlementHoldEndsAt?.toISOString().slice(0, 10) ?? "expiry"}). Wait for the hold to clear or explicitly check 'Waive 30-day return hold'.`,
+            {
+              vendorId: input.vendorId,
+              settlementHoldDaysRemaining: before.settlementHoldDaysRemaining,
+              settlementHoldEndsAt: before.settlementHoldEndsAt?.toISOString() ?? null,
+              retryable: false,
+            },
+          );
+        }
+
+        if (before.refundableCashBalanceCents <= 0 && before.rewardsBalanceCents <= 0) {
+          throw new DropshipError(
+            "DROPSHIP_VENDOR_WALLET_SETTLEMENT_BLOCKED",
+            "Wallet already has $0.00 cash and $0.00 rewards points.",
+            { vendorId: input.vendorId, retryable: false },
+          );
+        }
+
+        const outcome = await settleVendorWalletForClosureWithClient(client, {
+          vendorId: input.vendorId,
+          method: input.method,
+          externalReference: input.externalReference ?? null,
+          reason: input.reason,
+          idempotencyKey: input.idempotencyKey,
+          now: input.now,
+          refundStripePaymentIntent: this.refundStripePaymentIntent,
+        });
+
+        await recordLifecycleAudit(client, {
+          vendorId: input.vendorId,
+          eventType: "vendor_wallet_settled_for_closure",
+          actor: input.actor,
+          severity: "warning",
+          payload: {
+            reason: input.reason,
+            method: input.method,
+            externalReference: input.externalReference ?? null,
+            waivedReturnWindowHold: input.waiveReturnWindowHold && before.settlementHoldDaysRemaining > 0,
+            settlementHoldDaysRemainingAtExecution: before.settlementHoldDaysRemaining,
+            refundedCashCents: outcome.refundedCashCents,
+            forfeitedRewardsCents: outcome.forfeitedRewardsCents,
+            cashRefundLedgerEntryId: outcome.cashRefundLedgerEntryId,
+            stripeRefunds: outcome.stripeRefunds,
+          },
+          now: input.now,
+        });
+
+        const cashMsg = outcome.refundedCashCents > 0
+          ? `refunded $${(outcome.refundedCashCents / 100).toFixed(2)} net cash (${input.method === "stripe_refund" ? `${outcome.stripeRefunds.length} Stripe refund(s)` : `ref ${input.externalReference}`})`
+          : "$0.00 cash to refund";
+        const rewardsMsg = outcome.forfeitedRewardsCents > 0
+          ? `; forfeited $${(outcome.forfeitedRewardsCents / 100).toFixed(2)} non-cash rewards points`
+          : "";
+        return `Partner #${input.vendorId} wallet settled: ${cashMsg}${rewardsMsg}.`;
       },
     });
   }
 
   async closeVendor(
-    input: AdminVendorLifecycleMutationInput & { now: Date },
+    input: AdminCloseVendorInput & { now: Date },
   ): Promise<DropshipAdminVendorLifecycleMutationResult> {
     return this.executeIdempotentCommand({
       action: "close",
       vendorId: input.vendorId,
       idempotencyKey: input.idempotencyKey,
       actor: input.actor,
-      requestPayload: { action: "close", vendorId: input.vendorId, reason: input.reason },
+      requestPayload: {
+        action: "close",
+        vendorId: input.vendorId,
+        waiveReturnWindowHold: input.waiveReturnWindowHold,
+        reason: input.reason,
+      },
       now: input.now,
       mutate: async (client, before) => {
         const blockers: string[] = [];
@@ -399,7 +585,12 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         }
         if (before.refundableCashBalanceCents > 0 || before.pendingBalanceCents > 0) {
           blockers.push(
-            `wallet still holds $${(before.refundableCashBalanceCents / 100).toFixed(2)} cash / $${(before.pendingBalanceCents / 100).toFixed(2)} pending funds that must settle or refund first`,
+            `wallet still holds $${(before.refundableCashBalanceCents / 100).toFixed(2)} refundable cash / $${(before.pendingBalanceCents / 100).toFixed(2)} pending funds (run 'Settle & Refund Wallet' first)`,
+          );
+        }
+        if (before.settlementHoldDaysRemaining > 0 && !input.waiveReturnWindowHold) {
+          blockers.push(
+            `${before.settlementHoldDaysRemaining} day(s) remain in the ${DROPSHIP_POST_SHIPMENT_SETTLEMENT_HOLD_DAYS}-day post-shipment buyer return window`,
           );
         }
         if (blockers.length > 0) {
@@ -412,10 +603,17 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
               openRmaCount: before.openRmaCount,
               refundableCashBalanceCents: before.refundableCashBalanceCents,
               pendingBalanceCents: before.pendingBalanceCents,
+              settlementHoldDaysRemaining: before.settlementHoldDaysRemaining,
               retryable: false,
             },
           );
         }
+
+        const forfeited = await forfeitRemainingWalletRewardsWithClient(client, {
+          vendorId: input.vendorId,
+          reason: `Account permanently closed: ${input.reason}`,
+          now: input.now,
+        });
 
         await client.query(
           `UPDATE dropship.dropship_vendors
@@ -454,12 +652,63 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
           payload: {
             reason: input.reason,
             previousStatus: before.status,
+            waivedReturnWindowHold: input.waiveReturnWindowHold && before.settlementHoldDaysRemaining > 0,
+            forfeitedRewardsCents: forfeited.forfeitedRewardsCents,
             preservedFinancialLedgers: true,
           },
           now: input.now,
         });
 
         return `Partner #${input.vendorId} permanently closed; credentials purged and financial/audit history archived.`;
+      },
+    });
+  }
+
+  async setQaTestMode(
+    input: AdminSetQaTestModeInput & { now: Date },
+  ): Promise<DropshipAdminVendorLifecycleMutationResult> {
+    return this.executeIdempotentCommand({
+      action: "set_qa_test_mode",
+      vendorId: input.vendorId,
+      idempotencyKey: input.idempotencyKey,
+      actor: input.actor,
+      requestPayload: {
+        action: "set_qa_test_mode",
+        vendorId: input.vendorId,
+        enabled: input.enabled,
+        reason: input.reason,
+      },
+      now: input.now,
+      mutate: async (client, before) => {
+        await client.query(
+          `UPDATE dropship.dropship_vendors
+           SET metadata = jsonb_set(
+                 COALESCE(metadata, '{}'::jsonb),
+                 '{isQaTestAccount}',
+                 $2::jsonb,
+                 true
+               ),
+               updated_at = $3
+           WHERE id = $1`,
+          [input.vendorId, input.enabled ? "true" : "false", input.now],
+        );
+
+        await recordLifecycleAudit(client, {
+          vendorId: input.vendorId,
+          eventType: input.enabled ? "vendor_qa_test_mode_enabled" : "vendor_qa_test_mode_disabled",
+          actor: input.actor,
+          severity: "info",
+          payload: {
+            reason: input.reason,
+            previousQaTestMode: before.isQaTestAccount,
+            isQaTestAccount: input.enabled,
+          },
+          now: input.now,
+        });
+
+        return input.enabled
+          ? `QA Test Mode ENABLED on Partner #${input.vendorId}; internal QA test resets are now unlocked.`
+          : `QA Test Mode DISABLED on Partner #${input.vendorId}; internal QA test resets are now locked.`;
       },
     });
   }
@@ -480,6 +729,14 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
       },
       now: input.now,
       mutate: async (client, before, requestHash) => {
+        if (!before.isQaTestAccount) {
+          throw new DropshipError(
+            "DROPSHIP_VENDOR_NOT_QA_TEST_ACCOUNT",
+            "Reset Test (QA) is locked on real customer accounts. Enable 'QA Test Mode' on this partner first if it is a designated internal test account.",
+            { vendorId: input.vendorId, isQaTestAccount: false, retryable: false },
+          );
+        }
+
         if (before.inFlightOrderCount > 0) {
           throw new DropshipError(
             "DROPSHIP_VENDOR_TEST_RESET_ACTIVE_ORDERS_BLOCKED",
@@ -603,7 +860,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         );
         await clearDropshipMemberSessions(client, before.memberId);
 
-        // 7. Reset vendor standing back to fresh onboarding.
+        // 7. Reset vendor standing back to fresh onboarding while keeping isQaTestAccount = true.
         await client.query(
           `UPDATE dropship.dropship_vendors
            SET status = 'onboarding',
@@ -617,6 +874,12 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
                listing_hold_state = 'released',
                listing_hold_reconciled_at = $2,
                listing_hold_detail = NULL,
+               metadata = jsonb_set(
+                 COALESCE(metadata, '{}'::jsonb),
+                 '{isQaTestAccount}',
+                 'true'::jsonb,
+                 true
+               ),
                standing_revision = standing_revision + 1,
                updated_at = $2
            WHERE id = $1`,
@@ -632,6 +895,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
             reason: input.reason,
             previousStatus: before.status,
             resetToStatus: "onboarding",
+            preservedQaTestMode: true,
             preservedImmutableLedgers: true,
           },
           now: input.now,
@@ -682,7 +946,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
             { idempotencyKey: input.idempotencyKey, retryable: false },
           );
         }
-        const currentVendor = await loadVendorSummaryForUpdate(client, input.vendorId);
+        const currentVendor = await loadVendorSummaryForUpdate(client, input.vendorId, input.now);
         await client.query("COMMIT");
         return {
           vendor: currentVendor,
@@ -692,9 +956,9 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         };
       }
 
-      const before = await loadVendorSummaryForUpdate(client, input.vendorId);
+      const before = await loadVendorSummaryForUpdate(client, input.vendorId, input.now);
       const summary = await input.mutate(client, before, requestHash);
-      const after = await loadVendorSummaryById(client, input.vendorId);
+      const after = await loadVendorSummaryById(client, input.vendorId, input.now);
 
       await client.query(
         `INSERT INTO dropship.dropship_admin_config_commands
@@ -730,6 +994,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
 async function loadVendorSummaryForUpdate(
   client: PoolClient,
   vendorId: number,
+  now: Date,
 ): Promise<DropshipAdminVendorSummaryItem> {
   const locked = await client.query<{ id: number }>(
     `SELECT id FROM dropship.dropship_vendors WHERE id = $1 FOR UPDATE`,
@@ -742,12 +1007,13 @@ async function loadVendorSummaryForUpdate(
       { vendorId, retryable: false },
     );
   }
-  return loadVendorSummaryById(client, vendorId);
+  return loadVendorSummaryById(client, vendorId, now);
 }
 
 async function loadVendorSummaryById(
   client: PoolClient,
   vendorId: number,
+  now: Date,
 ): Promise<DropshipAdminVendorSummaryItem> {
   const result = await client.query<VendorSummaryRow>(
     `${VENDOR_SUMMARY_SELECT_SQL} WHERE v.id = $1 LIMIT 1`,
@@ -761,7 +1027,7 @@ async function loadVendorSummaryById(
       { vendorId, retryable: false },
     );
   }
-  return mapVendorSummaryRow(row);
+  return mapVendorSummaryRow(row, now);
 }
 
 async function revokeVendorStoresAndSessions(
@@ -869,11 +1135,47 @@ async function recordLifecycleAudit(
   );
 }
 
-function mapVendorSummaryRow(row: VendorSummaryRow): DropshipAdminVendorSummaryItem {
+export function computePostShipmentSettlementHold(
+  lastShippedAtRaw: Date | string | null | undefined,
+  now: Date,
+): {
+  lastShippedOrderAt: Date | null;
+  settlementHoldEndsAt: Date | null;
+  settlementHoldDaysRemaining: number;
+} {
+  if (!lastShippedAtRaw) {
+    return {
+      lastShippedOrderAt: null,
+      settlementHoldEndsAt: null,
+      settlementHoldDaysRemaining: 0,
+    };
+  }
+  const parsed = lastShippedAtRaw instanceof Date ? lastShippedAtRaw : new Date(lastShippedAtRaw);
+  if (Number.isNaN(parsed.getTime())) {
+    return {
+      lastShippedOrderAt: null,
+      settlementHoldEndsAt: null,
+      settlementHoldDaysRemaining: 0,
+    };
+  }
+  const holdEndsMs = parsed.getTime() + DROPSHIP_POST_SHIPMENT_SETTLEMENT_HOLD_DAYS * DAY_MS;
+  const remainingMs = holdEndsMs - now.getTime();
+  const settlementHoldDaysRemaining = remainingMs > 0 ? Math.ceil(remainingMs / DAY_MS) : 0;
+  return {
+    lastShippedOrderAt: parsed,
+    settlementHoldEndsAt: new Date(holdEndsMs),
+    settlementHoldDaysRemaining,
+  };
+}
+
+function mapVendorSummaryRow(row: VendorSummaryRow, now: Date): DropshipAdminVendorSummaryItem {
   const availableBalanceCents = readIntegerCents(row.available_balance_cents ?? 0, "available_balance_cents", true);
   const pendingBalanceCents = readIntegerCents(row.pending_balance_cents ?? 0, "pending_balance_cents", true);
   const rewardsBalanceCents = readIntegerCents(row.rewards_balance_cents ?? 0, "rewards_balance_cents", true);
-  const refundableCashBalanceCents = Math.max(0, availableBalanceCents - rewardsBalanceCents);
+  // In Echelon wallet accounting (W1 vs W3), available_balance_cents is 100% pure cash;
+  // rewards_balance_cents is a separate non-cash points balance backed by dropship_wallet_rewards_lots.
+  const refundableCashBalanceCents = Math.max(0, availableBalanceCents);
+  const hold = computePostShipmentSettlementHold(row.last_shipped_at, now);
 
   return {
     vendorId: row.vendor_id,
@@ -886,12 +1188,17 @@ function mapVendorSummaryRow(row: VendorSummaryRow): DropshipAdminVendorSummaryI
     pausedAt: row.paused_at,
     entitlementStatus: row.entitlement_status,
     listingHoldState: row.listing_hold_state,
+    isQaTestAccount: row.is_qa_test_account === true,
     connectedStoreCount: Number(row.connected_store_count ?? 0),
     totalStoreCount: Number(row.total_store_count ?? 0),
     activeListingCount: Number(row.active_listing_count ?? 0),
     selectedVariantCount: Number(row.selected_variant_count ?? 0),
     inFlightOrderCount: Number(row.in_flight_order_count ?? 0),
+    unfundedHoldOrderCount: Number(row.unfunded_hold_order_count ?? 0),
     openRmaCount: Number(row.open_rma_count ?? 0),
+    lastShippedOrderAt: hold.lastShippedOrderAt,
+    settlementHoldEndsAt: hold.settlementHoldEndsAt,
+    settlementHoldDaysRemaining: hold.settlementHoldDaysRemaining,
     availableBalanceCents,
     pendingBalanceCents,
     rewardsBalanceCents,

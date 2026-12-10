@@ -9,6 +9,8 @@ import { DropshipError } from "../domain/errors";
 import type { DropshipClock, DropshipLogger } from "./dropship-ports";
 import { createDropshipPlatformLogger } from "./dropship-platform-logger";
 
+export const DROPSHIP_POST_SHIPMENT_SETTLEMENT_HOLD_DAYS = 30;
+
 const positiveIntSchema = z.number().int().positive();
 const idempotencyKeySchema = z.string().trim().min(8).max(200);
 const reasonSchema = z.string().trim().min(3).max(500);
@@ -32,6 +34,32 @@ export const adminVendorLifecycleMutationInputSchema = z.object({
   actor: dropshipAdminVendorLifecycleActorSchema,
 }).strict();
 
+export const adminCloseVendorInputSchema = z.object({
+  vendorId: positiveIntSchema,
+  waiveReturnWindowHold: z.boolean().default(false),
+  reason: reasonSchema,
+  idempotencyKey: idempotencyKeySchema,
+  actor: dropshipAdminVendorLifecycleActorSchema,
+}).strict();
+
+export const adminSettleVendorWalletInputSchema = z.object({
+  vendorId: positiveIntSchema,
+  method: z.enum(["stripe_refund", "external_payout"]).default("stripe_refund"),
+  externalReference: z.string().trim().min(1).max(200).optional(),
+  waiveReturnWindowHold: z.boolean().default(false),
+  reason: reasonSchema,
+  idempotencyKey: idempotencyKeySchema,
+  actor: dropshipAdminVendorLifecycleActorSchema,
+}).strict();
+
+export const adminSetQaTestModeInputSchema = z.object({
+  vendorId: positiveIntSchema,
+  enabled: z.boolean(),
+  reason: reasonSchema,
+  idempotencyKey: idempotencyKeySchema,
+  actor: dropshipAdminVendorLifecycleActorSchema,
+}).strict();
+
 export const adminResetTestVendorInputSchema = z.object({
   vendorId: positiveIntSchema,
   confirmation: z.literal("RESET"),
@@ -42,6 +70,9 @@ export const adminResetTestVendorInputSchema = z.object({
 
 export type ListDropshipAdminVendorsInput = z.infer<typeof listDropshipAdminVendorsInputSchema>;
 export type AdminVendorLifecycleMutationInput = z.infer<typeof adminVendorLifecycleMutationInputSchema>;
+export type AdminCloseVendorInput = z.infer<typeof adminCloseVendorInputSchema>;
+export type AdminSettleVendorWalletInput = z.infer<typeof adminSettleVendorWalletInputSchema>;
+export type AdminSetQaTestModeInput = z.infer<typeof adminSetQaTestModeInputSchema>;
 export type AdminResetTestVendorInput = z.infer<typeof adminResetTestVendorInputSchema>;
 
 export interface DropshipAdminVendorSummaryItem {
@@ -55,12 +86,17 @@ export interface DropshipAdminVendorSummaryItem {
   pausedAt: Date | null;
   entitlementStatus: DropshipEntitlementStatus | string;
   listingHoldState: DropshipListingHoldState;
+  isQaTestAccount: boolean;
   connectedStoreCount: number;
   totalStoreCount: number;
   activeListingCount: number;
   selectedVariantCount: number;
   inFlightOrderCount: number;
+  unfundedHoldOrderCount: number;
   openRmaCount: number;
+  lastShippedOrderAt: Date | null;
+  settlementHoldEndsAt: Date | null;
+  settlementHoldDaysRemaining: number;
   availableBalanceCents: number;
   pendingBalanceCents: number;
   rewardsBalanceCents: number;
@@ -86,19 +122,30 @@ export interface DropshipAdminVendorListResult {
   };
 }
 
+export type DropshipAdminVendorLifecycleAction =
+  | "pause"
+  | "resume"
+  | "suspend"
+  | "close"
+  | "settle_wallet"
+  | "set_qa_test_mode"
+  | "reset_test";
+
 export interface DropshipAdminVendorLifecycleMutationResult {
   vendor: DropshipAdminVendorSummaryItem;
   idempotentReplay: boolean;
-  action: "pause" | "resume" | "suspend" | "close" | "reset_test";
+  action: DropshipAdminVendorLifecycleAction;
   summary: string;
 }
 
 export interface DropshipAdminVendorLifecycleRepository {
-  listVendors(input: ListDropshipAdminVendorsInput): Promise<DropshipAdminVendorListResult>;
+  listVendors(input: ListDropshipAdminVendorsInput & { now?: Date }): Promise<DropshipAdminVendorListResult>;
   pauseVendor(input: AdminVendorLifecycleMutationInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
   resumeVendor(input: AdminVendorLifecycleMutationInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
   suspendVendor(input: AdminVendorLifecycleMutationInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
-  closeVendor(input: AdminVendorLifecycleMutationInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
+  settleVendorWallet(input: AdminSettleVendorWalletInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
+  closeVendor(input: AdminCloseVendorInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
+  setQaTestMode(input: AdminSetQaTestModeInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
   resetTestVendor(input: AdminResetTestVendorInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
 }
 
@@ -113,7 +160,7 @@ export class DropshipAdminVendorLifecycleService {
 
   async listVendors(input: unknown = {}): Promise<DropshipAdminVendorListResult> {
     const parsed = listDropshipAdminVendorsInputSchema.parse(input);
-    return this.deps.repository.listVendors(parsed);
+    return this.deps.repository.listVendors({ ...parsed, now: this.deps.clock.now() });
   }
 
   async pauseVendor(input: unknown): Promise<DropshipAdminVendorLifecycleMutationResult> {
@@ -137,9 +184,23 @@ export class DropshipAdminVendorLifecycleService {
     return result;
   }
 
+  async settleVendorWallet(input: unknown): Promise<DropshipAdminVendorLifecycleMutationResult> {
+    const parsed = parseOrThrow(adminSettleVendorWalletInputSchema, input);
+    const result = await this.deps.repository.settleVendorWallet({ ...parsed, now: this.deps.clock.now() });
+    this.logMutation(result, parsed.actor.actorId);
+    return result;
+  }
+
   async closeVendor(input: unknown): Promise<DropshipAdminVendorLifecycleMutationResult> {
-    const parsed = parseOrThrow(adminVendorLifecycleMutationInputSchema, input);
+    const parsed = parseOrThrow(adminCloseVendorInputSchema, input);
     const result = await this.deps.repository.closeVendor({ ...parsed, now: this.deps.clock.now() });
+    this.logMutation(result, parsed.actor.actorId);
+    return result;
+  }
+
+  async setQaTestMode(input: unknown): Promise<DropshipAdminVendorLifecycleMutationResult> {
+    const parsed = parseOrThrow(adminSetQaTestModeInputSchema, input);
+    const result = await this.deps.repository.setQaTestMode({ ...parsed, now: this.deps.clock.now() });
     this.logMutation(result, parsed.actor.actorId);
     return result;
   }

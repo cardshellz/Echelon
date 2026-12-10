@@ -7,6 +7,9 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Clock,
+  DollarSign,
+  FlaskConical,
   PauseCircle,
   PlayCircle,
   RotateCcw,
@@ -17,6 +20,7 @@ import {
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -72,7 +76,14 @@ type VendorStatusFilter =
   | "suspended"
   | "closed";
 
-type LifecycleActionKind = "pause" | "resume" | "suspend" | "close" | "reset_test";
+type LifecycleActionKind =
+  | "pause"
+  | "resume"
+  | "suspend"
+  | "settle_wallet"
+  | "close"
+  | "set_qa_test_mode"
+  | "reset_test";
 
 interface AdminVendorSummaryItem {
   vendorId: number;
@@ -85,12 +96,17 @@ interface AdminVendorSummaryItem {
   pausedAt: string | null;
   entitlementStatus: string;
   listingHoldState: "released" | "held";
+  isQaTestAccount: boolean;
   connectedStoreCount: number;
   totalStoreCount: number;
   activeListingCount: number;
   selectedVariantCount: number;
   inFlightOrderCount: number;
+  unfundedHoldOrderCount: number;
   openRmaCount: number;
+  lastShippedOrderAt: string | null;
+  settlementHoldEndsAt: string | null;
+  settlementHoldDaysRemaining: number;
   availableBalanceCents: number;
   pendingBalanceCents: number;
   rewardsBalanceCents: number;
@@ -160,6 +176,9 @@ export default function PartnerLifecycleOpsTab() {
   } | null>(null);
   const [reason, setReason] = useState("");
   const [resetConfirmation, setResetConfirmation] = useState("");
+  const [settlementMethod, setSettlementMethod] = useState<"stripe_refund" | "external_payout">("stripe_refund");
+  const [externalReference, setExternalReference] = useState("");
+  const [waiveReturnWindowHold, setWaiveReturnWindowHold] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
@@ -200,9 +219,16 @@ export default function PartnerLifecycleOpsTab() {
     setReason(
       action === "reset_test"
         ? "Internal pre-launch QA walkthrough reset"
-        : "",
+        : action === "set_qa_test_mode"
+          ? vendor.isQaTestAccount
+            ? "Lock QA test mode on account"
+            : "Designate internal pre-launch QA test account"
+          : "",
     );
     setResetConfirmation("");
+    setSettlementMethod("stripe_refund");
+    setExternalReference("");
+    setWaiveReturnWindowHold(false);
     setErrorMessage("");
   }
 
@@ -214,7 +240,16 @@ export default function PartnerLifecycleOpsTab() {
       return;
     }
     if (dialogTarget.action === "reset_test" && resetConfirmation.trim() !== "RESET") {
-      setErrorMessage('Type RESET in all caps to confirm resetting this internal test account.');
+      setErrorMessage("Type RESET in all caps to confirm resetting this internal test account.");
+      return;
+    }
+    if (
+      dialogTarget.action === "settle_wallet"
+      && dialogTarget.vendor.refundableCashBalanceCents > 0
+      && settlementMethod === "external_payout"
+      && !externalReference.trim()
+    ) {
+      setErrorMessage("Enter the external payout reference (ACH / wire / check / USDC tx hash).");
       return;
     }
 
@@ -222,14 +257,32 @@ export default function PartnerLifecycleOpsTab() {
     setErrorMessage("");
     setFeedback("");
     try {
-      const endpointAction =
-        dialogTarget.action === "reset_test" ? "reset-test" : dialogTarget.action;
+      const endpointMap: Record<LifecycleActionKind, string> = {
+        pause: "pause",
+        resume: "resume",
+        suspend: "suspend",
+        settle_wallet: "settle-wallet",
+        close: "close",
+        set_qa_test_mode: "qa-test-mode",
+        reset_test: "reset-test",
+      };
+      const endpointAction = endpointMap[dialogTarget.action];
       const body: Record<string, unknown> = {
         reason: trimmedReason,
         idempotencyKey: createDropshipIdempotencyKey(`vendor-${dialogTarget.action}`),
       };
       if (dialogTarget.action === "reset_test") {
         body.confirmation = "RESET";
+      } else if (dialogTarget.action === "set_qa_test_mode") {
+        body.enabled = !dialogTarget.vendor.isQaTestAccount;
+      } else if (dialogTarget.action === "settle_wallet") {
+        body.method = settlementMethod;
+        if (settlementMethod === "external_payout" && externalReference.trim()) {
+          body.externalReference = externalReference.trim();
+        }
+        body.waiveReturnWindowHold = waiveReturnWindowHold;
+      } else if (dialogTarget.action === "close") {
+        body.waiveReturnWindowHold = waiveReturnWindowHold;
       }
 
       const response = await postJson<AdminVendorLifecycleMutationResponse>(
@@ -243,6 +296,7 @@ export default function PartnerLifecycleOpsTab() {
         queryClient.invalidateQueries({ queryKey: ["/api/dropship/admin/ops/overview"] }),
         queryClient.invalidateQueries({ queryKey: ["/api/dropship/admin/store-connections"] }),
         queryClient.invalidateQueries({ queryKey: ["/api/dropship/admin/audit-events"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/dropship/admin/wallets"] }),
       ]);
     } catch (caught) {
       setErrorMessage(
@@ -302,7 +356,7 @@ export default function PartnerLifecycleOpsTab() {
           <div>
             <h2 className="text-lg font-semibold">Partner account lifecycle</h2>
             <p className="text-sm text-muted-foreground">
-              Manage `.ops` seller standing from onboarding through operator pause, suspension, permanent closure, or internal QA reset. Financial and fulfillment ledgers are always preserved immutably.
+              Manage `.ops` seller standing, 30-day post-shipment wallet settlement & cash refunds, suspension for cause, permanent closure, and fenced QA test resets. Financial and fulfillment ledgers are always preserved immutably.
             </p>
           </div>
           <div className="flex flex-col gap-2 sm:flex-row">
@@ -390,13 +444,26 @@ export default function PartnerLifecycleOpsTab() {
                     vendor.status === "paused" || vendor.status === "suspended";
                   const canSuspend =
                     vendor.status !== "suspended" && vendor.status !== "closed";
+                  const canSettleWallet =
+                    vendor.status !== "closed" &&
+                    (vendor.refundableCashBalanceCents > 0 || vendor.rewardsBalanceCents > 0);
                   const canClose = vendor.status !== "closed";
 
                   return (
                     <TableRow key={vendor.vendorId}>
                       <TableCell>
-                        <div className="font-medium">
-                          {vendor.businessName || vendor.contactName || vendor.email || `Partner #${vendor.vendorId}`}
+                        <div className="flex flex-wrap items-center gap-1.5 font-medium">
+                          <span>
+                            {vendor.businessName || vendor.contactName || vendor.email || `Partner #${vendor.vendorId}`}
+                          </span>
+                          {vendor.isQaTestAccount && (
+                            <Badge
+                              variant="outline"
+                              className="border-amber-300 bg-amber-50 text-[10px] text-amber-900"
+                            >
+                              QA Test
+                            </Badge>
+                          )}
                         </div>
                         <div className="text-xs text-muted-foreground">
                           {vendor.email || "No email"} · Partner #{vendor.vendorId}
@@ -439,16 +506,31 @@ export default function PartnerLifecycleOpsTab() {
                       </TableCell>
                       <TableCell className="text-xs">
                         <div>
-                          Wallet: <strong>{formatMoney(vendor.availableBalanceCents)}</strong>
+                          Cash: <strong>{formatMoney(vendor.refundableCashBalanceCents)}</strong>
+                          {vendor.pendingBalanceCents > 0 && (
+                            <span className="text-amber-800">
+                              {" "}· {formatMoney(vendor.pendingBalanceCents)} pending
+                            </span>
+                          )}
                           {vendor.rewardsBalanceCents > 0 && (
                             <span className="text-muted-foreground">
-                              {" "}({formatMoney(vendor.rewardsBalanceCents)} rewards)
+                              {" "}· {formatMoney(vendor.rewardsBalanceCents)} non-cash pts
                             </span>
                           )}
                         </div>
                         <div className="text-muted-foreground">
-                          {vendor.inFlightOrderCount} in-flight order(s) · {vendor.openRmaCount} open RMA(s) · Autopay {vendor.autoReloadEnabled ? "ON" : "OFF"}
+                          {vendor.inFlightOrderCount} in-flight
+                          {vendor.unfundedHoldOrderCount > 0
+                            ? ` (${vendor.unfundedHoldOrderCount} unfunded hold)`
+                            : ""}{" "}
+                          · {vendor.openRmaCount} open RMA(s) · Autopay {vendor.autoReloadEnabled ? "ON" : "OFF"}
                         </div>
+                        {vendor.settlementHoldDaysRemaining > 0 && (
+                          <div className="mt-0.5 flex items-center gap-1 text-[11px] text-amber-800">
+                            <Clock className="h-3 w-3" />
+                            30d return hold: {vendor.settlementHoldDaysRemaining}d remaining
+                          </div>
+                        )}
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap justify-end gap-1.5">
@@ -491,6 +573,19 @@ export default function PartnerLifecycleOpsTab() {
                               Suspend
                             </Button>
                           )}
+                          {canSettleWallet && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-8 gap-1 border-sky-300 text-sky-900 hover:bg-sky-50"
+                              onClick={() => openActionDialog(vendor, "settle_wallet")}
+                              data-testid={`vendor-settle-wallet-${vendor.vendorId}`}
+                            >
+                              <DollarSign className="h-3.5 w-3.5" />
+                              Settle Wallet
+                            </Button>
+                          )}
                           {canClose && (
                             <Button
                               type="button"
@@ -508,13 +603,26 @@ export default function PartnerLifecycleOpsTab() {
                             type="button"
                             variant="outline"
                             size="sm"
-                            className="h-8 gap-1 border-amber-300 bg-amber-50/50 text-amber-900 hover:bg-amber-100"
-                            onClick={() => openActionDialog(vendor, "reset_test")}
-                            data-testid={`vendor-reset-test-${vendor.vendorId}`}
+                            className="h-8 gap-1 border-zinc-300 text-zinc-700"
+                            onClick={() => openActionDialog(vendor, "set_qa_test_mode")}
+                            data-testid={`vendor-qa-mode-${vendor.vendorId}`}
                           >
-                            <RotateCcw className="h-3.5 w-3.5" />
-                            Reset Test (QA)
+                            <FlaskConical className="h-3.5 w-3.5" />
+                            {vendor.isQaTestAccount ? "QA Mode: ON" : "QA Mode"}
                           </Button>
+                          {vendor.isQaTestAccount && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-8 gap-1 border-amber-300 bg-amber-50/50 text-amber-900 hover:bg-amber-100"
+                              onClick={() => openActionDialog(vendor, "reset_test")}
+                              data-testid={`vendor-reset-test-${vendor.vendorId}`}
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              Reset Test (QA)
+                            </Button>
+                          )}
                         </div>
                       </TableCell>
                     </TableRow>
@@ -582,6 +690,79 @@ export default function PartnerLifecycleOpsTab() {
                 {actionMeta.warning}
               </div>
             )}
+
+            {dialogTarget?.action === "settle_wallet" && (
+              <div className="space-y-3 rounded-md border bg-muted/30 p-3 text-xs">
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <div className="text-muted-foreground">Refundable Net Cash</div>
+                    <div className="text-sm font-semibold">
+                      {formatMoney(dialogTarget.vendor.refundableCashBalanceCents)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">Non-Cash Rewards (Forfeited)</div>
+                    <div className="text-sm font-semibold text-muted-foreground">
+                      {formatMoney(dialogTarget.vendor.rewardsBalanceCents)}
+                    </div>
+                  </div>
+                </div>
+
+                {dialogTarget.vendor.refundableCashBalanceCents > 0 && (
+                  <div className="space-y-2 pt-1">
+                    <label className="text-xs font-medium" htmlFor="wallet-settlement-method">
+                      Cash payout rail
+                    </label>
+                    <Select
+                      value={settlementMethod}
+                      onValueChange={(v) => setSettlementMethod(v as "stripe_refund" | "external_payout")}
+                    >
+                      <SelectTrigger id="wallet-settlement-method">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="stripe_refund">
+                          Refund to original Stripe deposits (LIFO)
+                        </SelectItem>
+                        <SelectItem value="external_payout">
+                          Record external payout (ACH / Wire / USDC)
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+
+                    {settlementMethod === "external_payout" && (
+                      <div className="space-y-1">
+                        <label className="text-xs font-medium" htmlFor="wallet-external-ref">
+                          External payout reference *
+                        </label>
+                        <Input
+                          id="wallet-external-ref"
+                          value={externalReference}
+                          onChange={(e) => setExternalReference(e.target.value)}
+                          placeholder="e.g. wire_20261210_01 or 0x..."
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {(dialogTarget?.action === "settle_wallet" || dialogTarget?.action === "close")
+              && (dialogTarget.vendor.settlementHoldDaysRemaining ?? 0) > 0 && (
+                <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50/70 p-3 text-xs text-amber-950">
+                  <Checkbox
+                    id="waive-return-hold"
+                    checked={waiveReturnWindowHold}
+                    onCheckedChange={(checked) => setWaiveReturnWindowHold(checked === true)}
+                  />
+                  <label htmlFor="waive-return-hold" className="cursor-pointer leading-snug">
+                    <strong>Waive 30-day post-shipment buyer return hold early</strong> (
+                    {dialogTarget.vendor.settlementHoldDaysRemaining} day(s) remaining until{" "}
+                    {dialogTarget.vendor.settlementHoldEndsAt?.slice(0, 10) ?? "expiry"}). Only check this if you accept post-closure return/chargeback risk.
+                  </label>
+                </div>
+              )}
 
             <div className="space-y-1.5">
               <label className="text-sm font-medium" htmlFor="vendor-lifecycle-reason">
@@ -673,12 +854,40 @@ function describeActionDialog(
       return {
         title: `Suspend Account (For Cause) — ${label}`,
         description:
-          "Immediately suspends this partner account, revokes stored eBay/Shopify OAuth tokens, disables wallet auto-reload, locks `.ops` portal login, and holds stock at 0 while preserving all financial and fulfillment records for dispute resolution.",
+          "Immediately suspends this partner account, revokes stored eBay/Shopify OAuth tokens, disables wallet auto-reload, locks `.ops` portal login, holds stock at 0, and rejects any unfunded payment-hold order intakes while allowing already-funded warehouse orders to finish shipping.",
         warning:
-          "Use this for fraud, chargebacks, or Terms of Service termination. For temporary holds where store tokens should stay intact, use Pause instead.",
+          vendor.unfundedHoldOrderCount > 0
+            ? `${vendor.unfundedHoldOrderCount} unfunded payment-hold order(s) will be rejected immediately. Prepaid wallet cash remains held during the 30-day post-shipment buyer return window.`
+            : "Use this for fraud, chargebacks, or Terms of Service termination. Prepaid wallet cash remains held during the 30-day post-shipment buyer return window.",
         confirmLabel: "Suspend Account",
         destructive: true,
       };
+    case "settle_wallet": {
+      const blockers: string[] = [];
+      if (vendor.status === "active") {
+        blockers.push("partner standing is still Active (pause, lapse, or suspend first)");
+      }
+      if (vendor.inFlightOrderCount > 0) {
+        blockers.push(`${vendor.inFlightOrderCount} in-flight order(s)`);
+      }
+      if (vendor.openRmaCount > 0) {
+        blockers.push(`${vendor.openRmaCount} open RMA(s)`);
+      }
+      if (vendor.pendingBalanceCents > 0) {
+        blockers.push(`${formatMoney(vendor.pendingBalanceCents)} pending deposits`);
+      }
+      return {
+        title: `Settle & Refund Prepaid Wallet — ${label}`,
+        description:
+          "Refunds 100% of remaining net prepaid cash after all warehouse orders, RMAs, and the 30-day post-shipment buyer return window have cleared, and forfeits any remaining non-cash promotional rewards points so the wallet closes cleanly at $0.00.",
+        warning:
+          blockers.length > 0
+            ? `Settlement currently blocked until cleared: ${blockers.join(", ")}.`
+            : "Card processing fees paid on top of deposits are non-refundable; only net wallet cash is refunded.",
+        confirmLabel: "Settle & Refund Wallet",
+        destructive: false,
+      };
+    }
     case "close": {
       const blockers: string[] = [];
       if (vendor.inFlightOrderCount > 0) {
@@ -689,13 +898,13 @@ function describeActionDialog(
       }
       if (vendor.refundableCashBalanceCents > 0 || vendor.pendingBalanceCents > 0) {
         blockers.push(
-          `${formatMoney(vendor.refundableCashBalanceCents)} refundable cash / ${formatMoney(vendor.pendingBalanceCents)} pending funds`,
+          `${formatMoney(vendor.refundableCashBalanceCents)} refundable cash / ${formatMoney(vendor.pendingBalanceCents)} pending funds (run Settle Wallet first)`,
         );
       }
       return {
         title: `Permanently Close Account — ${label}`,
         description:
-          "Finalizes offboarding: revokes all marketplace tokens, archives saved payment methods, removes passkeys and active sessions, and marks the partner permanently closed while archiving immutable wallet, order, and audit ledgers.",
+          "Finalizes offboarding: revokes all marketplace tokens, archives saved payment methods, removes passkeys and active sessions, forfeits any leftover non-cash rewards points, and marks the partner permanently closed while archiving immutable wallet, order, and audit ledgers.",
         warning:
           blockers.length > 0
             ? `Closure currently blocked until settled: ${blockers.join(", ")}.`
@@ -704,13 +913,25 @@ function describeActionDialog(
         destructive: true,
       };
     }
+    case "set_qa_test_mode":
+      return {
+        title: `${vendor.isQaTestAccount ? "Disable" : "Enable"} QA Test Mode — ${label}`,
+        description: vendor.isQaTestAccount
+          ? "Locks 'Reset Test (QA)' on this partner so it behaves like a standard production customer account."
+          : "Designates this partner as an internal QA test account, unlocking 'Reset Test (QA)' in both Echelon and Shellz Club Admin.",
+        warning: vendor.isQaTestAccount
+          ? null
+          : "Only enable QA Test Mode on internal staff/founder test accounts — never on real external customers.",
+        confirmLabel: vendor.isQaTestAccount ? "Disable QA Test Mode" : "Enable QA Test Mode",
+        destructive: false,
+      };
     case "reset_test":
       return {
         title: `Reset Internal Test Account — ${label}`,
         description:
           "Internal QA only: resets this partner back to Step 1 onboarding (clears catalog picks, listing policies/prices, store OAuth tokens, saved funding methods, autopay, passkeys, and active sessions) while keeping append-only financial/audit ledgers and marketplace account bindings intact so you can reconnect the exact same eBay store cleanly.",
         warning:
-          "Do NOT use on real customers. Pair this with 'Reset Test Account (QA)' on the member in Shellz Club Admin if you also want to re-purchase the .ops subscription from scratch.",
+          "QA Test Mode stays ON after reset. Pair this with 'Reset Test Account (QA)' on the member in Shellz Club Admin if you also want to re-purchase the .ops subscription from scratch.",
         confirmLabel: "Reset Test Account",
         destructive: true,
       };
