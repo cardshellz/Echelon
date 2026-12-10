@@ -17,7 +17,9 @@ import {
   Trash2,
   Truck,
   AlertTriangle,
+  XCircle,
 } from "lucide-react";
+import { VoidVendorBillDialog } from "@/features/purchasing/VoidVendorBillDialog";
 import {
   PoSeamlessFreightDutyDialog,
   usePoDirectLandedCosts,
@@ -33,6 +35,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import {
   computePoLinearStageStates,
   computeShipmentDeliverySteps,
+  summarizePoLineReceiving,
   type PoLinearStageState,
 } from "@/features/purchasing/po-linear-workspace-helpers";
 import type { usePoFinancialEvidence } from "@/features/purchasing/PoFinancialEvidence";
@@ -178,6 +181,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
   const [fastForwardingShipmentId, setFastForwardingShipmentId] = useState<number | null>(null);
   const [showSeamlessFreightDialog, setShowSeamlessFreightDialog] = useState(false);
   const [showDepositDialog, setShowDepositDialog] = useState(false);
+  const [voidingInvoiceId, setVoidingInvoiceId] = useState<number | null>(null);
 
   const poDepositsQuery = usePoDeposits(poId, (po.currency ?? "USD") === "USD");
   const poDeposits = poDepositsQuery.data?.deposits ?? [];
@@ -301,6 +305,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
     (sum: number, l: any) => sum + (Number(shippingByLine.get(l.id)?.line.receivedPieces ?? l.receivedQty) || 0),
     0,
   );
+  const lineReceivingBreakdown = summarizePoLineReceiving(lines, shippingByLine);
   const activeShipments = linkedShipments.filter((s) => s.status !== "cancelled");
   const poDirectLanded = usePoDirectLandedCosts(
     poId,
@@ -630,32 +635,48 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                     : null
                   : Math.max(0, poTotalCents - unappliedDepositCents);
 
+              const overBilledCents =
+                hasBills && billedOrPoCents != null && poTotalCents > 0 && billedOrPoCents > poTotalCents
+                  ? billedOrPoCents - poTotalCents
+                  : 0;
+
               return (
-                <div className="grid grid-cols-3 gap-2 rounded-md bg-muted/40 p-2.5 text-xs">
-                  <div>
-                    <div className="text-muted-foreground">{hasBills ? "Billed to PO" : "PO Total"}</div>
-                    <div className="font-mono font-semibold mt-0.5">
-                      {billedOrPoCents != null
-                        ? formatIntegerCents(billedOrPoCents, currency)
-                        : "Unknown"}
+                <div className="space-y-2">
+                  <div className="grid grid-cols-3 gap-2 rounded-md bg-muted/40 p-2.5 text-xs">
+                    <div>
+                      <div className="text-muted-foreground">{hasBills ? "Billed to PO" : "PO Total"}</div>
+                      <div className={`font-mono font-semibold mt-0.5 ${overBilledCents > 0 ? "text-amber-700 dark:text-amber-400" : ""}`}>
+                        {billedOrPoCents != null
+                          ? formatIntegerCents(billedOrPoCents, currency)
+                          : "Unknown"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">Paid / Settled</div>
+                      <div className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                        {totalPaidOrSettledCents != null
+                          ? formatIntegerCents(totalPaidOrSettledCents, currency)
+                          : "Unknown"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">Remaining</div>
+                      <div className="font-mono font-semibold mt-0.5">
+                        {remainingCents != null
+                          ? formatIntegerCents(remainingCents, currency)
+                          : "Unknown"}
+                      </div>
                     </div>
                   </div>
-                  <div>
-                    <div className="text-muted-foreground">Paid / Settled</div>
-                    <div className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
-                      {totalPaidOrSettledCents != null
-                        ? formatIntegerCents(totalPaidOrSettledCents, currency)
-                        : "Unknown"}
+                  {overBilledCents > 0 && (
+                    <div role="status" className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50/80 dark:bg-amber-950/30 px-2.5 py-1.5 text-xs text-amber-900 dark:text-amber-200">
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <span>
+                        Billed total exceeds PO total ({formatIntegerCents(poTotalCents, currency)}) by{" "}
+                        <strong className="font-mono">{formatIntegerCents(overBilledCents, currency)}</strong>. If a duplicate bill was recorded, click <strong>Void</strong> on the duplicate row below.
+                      </span>
                     </div>
-                  </div>
-                  <div>
-                    <div className="text-muted-foreground">Remaining</div>
-                    <div className="font-mono font-semibold mt-0.5">
-                      {remainingCents != null
-                        ? formatIntegerCents(remainingCents, currency)
-                        : "Unknown"}
-                    </div>
-                  </div>
+                  )}
                 </div>
               );
             })()}
@@ -799,6 +820,21 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                         >
                           {invBalance > 0 ? "Open / Pay Bill →" : "Open Bill →"}
                         </Link>
+                        {canApprovePurchasing &&
+                          Number(inv.creditedAmountCents ?? 0) === 0 &&
+                          !inv.hasSupplierCreditHistory && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 px-1.5 text-xs text-muted-foreground hover:text-destructive"
+                              aria-label={`Void bill ${inv.invoiceNumber}`}
+                              onClick={() => setVoidingInvoiceId(Number(inv.id))}
+                            >
+                              <XCircle className="h-3.5 w-3.5 mr-1" />
+                              Void
+                            </Button>
+                          )}
                       </div>
                     </div>
                   );
@@ -997,10 +1033,16 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
             </div>
 
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center justify-between text-xs gap-2 flex-wrap">
                 <span className="text-muted-foreground">
                   Received <strong>{totalReceivedPieces.toLocaleString()}</strong> of{" "}
                   <strong>{totalOrderedPieces.toLocaleString()}</strong> pieces
+                  {lineReceivingBreakdown.totalActiveLines > 1 && (
+                    <span className="ml-1.5">
+                      · <strong>{lineReceivingBreakdown.completedLines}</strong> of{" "}
+                      <strong>{lineReceivingBreakdown.totalActiveLines}</strong> lines complete
+                    </span>
+                  )}
                 </span>
                 <span className="font-mono font-medium">{receivePct}%</span>
               </div>
@@ -1010,6 +1052,33 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                   style={{ width: `${receivePct}%` }}
                 />
               </div>
+              {lineReceivingBreakdown.completedLines > 0 && lineReceivingBreakdown.openLines.length > 0 && (
+                <div className="rounded-md border bg-muted/30 px-2.5 py-2 text-xs space-y-1">
+                  <div className="font-medium text-foreground">
+                    Still awaiting receipt ({lineReceivingBreakdown.openLines.length}{" "}
+                    {lineReceivingBreakdown.openLines.length === 1 ? "line" : "lines"}):
+                  </div>
+                  {lineReceivingBreakdown.openLines.slice(0, 3).map((openLine) => (
+                    <div key={openLine.id} className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
+                      <span className="font-mono text-foreground">{openLine.label}</span>
+                      <span>
+                        <strong className="font-mono text-foreground">
+                          {openLine.receivedPieces.toLocaleString()} / {openLine.orderedPieces.toLocaleString()}
+                        </strong>{" "}
+                        pcs{" "}
+                        {openLine.shippedPieces > openLine.receivedPieces
+                          ? "(on inbound shipment — awaiting dock receipt)"
+                          : "(not on an inbound shipment yet)"}
+                      </span>
+                    </div>
+                  ))}
+                  {lineReceivingBreakdown.openLines.length > 3 && (
+                    <div className="text-muted-foreground">
+                      +{lineReceivingBreakdown.openLines.length - 3} more open lines
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {linkedReceipts.length > 0 && (
@@ -1139,6 +1208,40 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
             : 0) + unappliedDepositCents
         }
       />
+      {voidingInvoiceId !== null && (
+        <VoidVendorBillDialog
+          invoiceId={voidingInvoiceId}
+          siblingOpenInvoices={activeInvoices
+            .filter(
+              (inv: any) =>
+                Number(inv.id) !== voidingInvoiceId &&
+                ["approved", "partially_paid"].includes(inv.status) &&
+                Number(inv.balanceCents || 0) > 0,
+            )
+            .map((inv: any) => ({
+              id: Number(inv.id),
+              invoiceNumber: String(inv.invoiceNumber || `Bill #${inv.id}`),
+              balanceCents: Math.max(0, Math.trunc(Number(inv.balanceCents || 0))),
+            }))}
+          onClose={() => setVoidingInvoiceId(null)}
+          onSaved={() => {
+            setVoidingInvoiceId(null);
+            void queryClient.invalidateQueries({
+              predicate: (q) => {
+                const key = q.queryKey[0];
+                return (
+                  typeof key === "string" &&
+                  (key.startsWith(`/api/purchase-orders/${poId}`) ||
+                    key === "/api/purchase-orders" ||
+                    key.startsWith("/api/vendor-invoices") ||
+                    key.startsWith("/api/ap-payments") ||
+                    key === "/api/ap/summary")
+                );
+              },
+            });
+          }}
+        />
+      )}
     </div>
   );
 }

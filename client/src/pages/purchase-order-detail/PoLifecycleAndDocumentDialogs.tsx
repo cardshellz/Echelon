@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "wouter";
 import { format } from "date-fns";
 import { AlertTriangle, Mail, Printer, RotateCcw } from "lucide-react";
+import { readIntegerCents } from "@shared/money-read";
+import { formatPaymentAmount } from "@/lib/ap-payment-command";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -334,12 +337,16 @@ export function PoLifecycleDialogs(props: {
   setAckData: React.Dispatch<React.SetStateAction<{ vendorRefNumber: string; confirmedDeliveryDate: string }>>;
   acknowledgePending: boolean;
   onConfirmAcknowledge: () => void;
+  existingInvoices?: any[];
+  childHref?: (path: string) => string;
 }) {
   const {
     po,
     poId,
     docAndEmail,
     canCreatePurchasing,
+    existingInvoices = [],
+    childHref = (p: string) => p,
     showCloseShortDialog,
     setShowCloseShortDialog,
     closeShortReason,
@@ -742,102 +749,201 @@ export function PoLifecycleDialogs(props: {
       </Dialog>
 
       {/* ── Create Invoice from PO Dialog ── */}
-      <Dialog open={docAndEmail.showCreateInvoiceDialog} onOpenChange={docAndEmail.setShowCreateInvoiceDialog}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle>Create Invoice from PO</DialogTitle>
-            <DialogDescription>
-              Pre-filled from {po?.poNumber}. Edit any field before creating.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-4">
-            <div className="space-y-2">
-              <Label>Vendor</Label>
-              <div className="text-sm font-medium p-2 bg-muted rounded-md">{po?.vendor?.name || `Vendor #${po?.vendorId}`}</div>
+      {(() => {
+        const activePoInvoices = existingInvoices.filter((inv: any) => inv?.status && inv.status !== "voided");
+        const existingBilledCents = activePoInvoices.reduce(
+          (sum: number, inv: any) => sum + readIntegerCents(inv.invoicedAmountCents ?? 0, "inv.invoicedAmountCents", true),
+          0,
+        );
+        const poTotalCents = readIntegerCents(po?.totalCents ?? 0, "po.totalCents", true);
+        const isAlreadyFullyBilled = activePoInvoices.length > 0 && poTotalCents > 0 && existingBilledCents >= poTotalCents;
+
+        return (
+          <CreatePoInvoiceDialog
+            po={po}
+            docAndEmail={docAndEmail}
+            canCreatePurchasing={canCreatePurchasing}
+            activePoInvoices={activePoInvoices}
+            existingBilledCents={existingBilledCents}
+            poTotalCents={poTotalCents}
+            isAlreadyFullyBilled={isAlreadyFullyBilled}
+            childHref={childHref}
+          />
+        );
+      })()}
+    </>
+  );
+}
+
+function CreatePoInvoiceDialog(props: {
+  po: any;
+  docAndEmail: PoDocumentAndEmailController;
+  canCreatePurchasing: boolean;
+  activePoInvoices: any[];
+  existingBilledCents: number;
+  poTotalCents: number;
+  isAlreadyFullyBilled: boolean;
+  childHref: (path: string) => string;
+}) {
+  const {
+    po,
+    docAndEmail,
+    canCreatePurchasing,
+    activePoInvoices,
+    existingBilledCents,
+    poTotalCents,
+    isAlreadyFullyBilled,
+    childHref,
+  } = props;
+  const [confirmOverBilling, setConfirmOverBilling] = useState(false);
+
+  useEffect(() => {
+    if (docAndEmail.showCreateInvoiceDialog) {
+      setConfirmOverBilling(false);
+    }
+  }, [docAndEmail.showCreateInvoiceDialog]);
+
+  return (
+    <Dialog open={docAndEmail.showCreateInvoiceDialog} onOpenChange={docAndEmail.setShowCreateInvoiceDialog}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Create Invoice from PO</DialogTitle>
+          <DialogDescription>
+            Pre-filled from {po?.poNumber}. Edit any field before creating.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-4">
+          {isAlreadyFullyBilled && (
+            <div role="alert" className="rounded-md border border-amber-400 bg-amber-50 dark:bg-amber-950/35 p-3 text-xs space-y-2">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="h-4 w-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="font-semibold text-amber-950 dark:text-amber-200">
+                    {po?.poNumber} is already 100% billed ({formatPaymentAmount(existingBilledCents)} of {formatPaymentAmount(poTotalCents)})
+                  </p>
+                  <p className="text-amber-900 dark:text-amber-300">
+                    To record a payment against an existing bill, open it directly instead of creating a duplicate full-PO bill:
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5 pl-6">
+                {activePoInvoices.map((inv: any) => (
+                  <Button
+                    key={inv.id}
+                    asChild
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs bg-background"
+                    onClick={() => docAndEmail.setShowCreateInvoiceDialog(false)}
+                  >
+                    <Link href={childHref(`/ap-invoices/${inv.id}`)}>
+                      Open {inv.invoiceNumber} ({formatPaymentAmount(readIntegerCents(inv.invoicedAmountCents ?? 0, "inv.invoicedAmountCents", true))}) →
+                    </Link>
+                  </Button>
+                ))}
+              </div>
+              <label className="flex items-start gap-2 pl-6 pt-1 cursor-pointer text-amber-950 dark:text-amber-200 font-medium">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={confirmOverBilling}
+                  onChange={(e) => setConfirmOverBilling(e.target.checked)}
+                />
+                <span>I confirm this is an intentional additional vendor bill (will exceed PO total)</span>
+              </label>
             </div>
+          )}
+          <div className="space-y-2">
+            <Label>Vendor</Label>
+            <div className="text-sm font-medium p-2 bg-muted rounded-md">{po?.vendor?.name || `Vendor #${po?.vendorId}`}</div>
+          </div>
+          <div className="space-y-2">
+            <Label>Invoice Number *</Label>
+            <Input
+              value={docAndEmail.invoiceForm.invoiceNumber}
+              onChange={(e) => docAndEmail.setInvoiceForm(f => ({ ...f, invoiceNumber: e.target.value }))}
+              placeholder="INV-..."
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-4">
             <div className="space-y-2">
-              <Label>Invoice Number *</Label>
+              <Label>Invoice Date</Label>
               <Input
-                value={docAndEmail.invoiceForm.invoiceNumber}
-                onChange={(e) => docAndEmail.setInvoiceForm(f => ({ ...f, invoiceNumber: e.target.value }))}
-                placeholder="INV-..."
+                type="date"
+                value={docAndEmail.invoiceForm.invoiceDate}
+                onChange={(e) => docAndEmail.setInvoiceForm(f => ({ ...f, invoiceDate: e.target.value }))}
               />
             </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <Label>Invoice Date</Label>
-                <Input
-                  type="date"
-                  value={docAndEmail.invoiceForm.invoiceDate}
-                  onChange={(e) => docAndEmail.setInvoiceForm(f => ({ ...f, invoiceDate: e.target.value }))}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label>Due Date</Label>
-                <Input
-                  type="date"
-                  value={docAndEmail.invoiceForm.dueDate}
-                  onChange={(e) => docAndEmail.setInvoiceForm(f => ({ ...f, dueDate: e.target.value }))}
-                />
-              </div>
-            </div>
             <div className="space-y-2">
-              <Label>Payment Schedule / Deposit Tag</Label>
-              <div className="flex flex-wrap gap-1.5">
-                {(["full", "deposit_30", "deposit_50", "balance_70"] as InvoiceSchedulePreset[]).map((preset) => {
-                  const built = buildInvoiceSchedulePresetNote(
-                    preset,
-                    po?.poNumber || `PO #${po?.id ?? ""}`,
-                    po?.totalCents,
-                    po?.currency || "USD",
-                  );
-                  const isActive =
-                    preset === "full"
-                      ? !docAndEmail.invoiceForm.notes.includes("deposit schedule") && !docAndEmail.invoiceForm.notes.includes("balance schedule")
-                      : docAndEmail.invoiceForm.notes === built.note;
-                  return (
-                    <Button
-                      key={preset}
-                      type="button"
-                      size="sm"
-                      variant={isActive ? "default" : "outline"}
-                      className="h-7 text-xs"
-                      onClick={() =>
-                        docAndEmail.setInvoiceForm((f) => ({
-                          ...f,
-                          notes: built.note,
-                        }))
-                      }
-                    >
-                      {built.label}
-                    </Button>
-                  );
-                })}
-              </div>
-            </div>
-            <div className="space-y-2">
-              <Label>Notes</Label>
+              <Label>Due Date</Label>
               <Input
-                value={docAndEmail.invoiceForm.notes}
-                onChange={(e) => docAndEmail.setInvoiceForm(f => ({ ...f, notes: e.target.value }))}
-                placeholder="Optional notes"
+                type="date"
+                value={docAndEmail.invoiceForm.dueDate}
+                onChange={(e) => docAndEmail.setInvoiceForm(f => ({ ...f, dueDate: e.target.value }))}
               />
-            </div>
-            <div className="p-2 bg-muted/50 rounded text-xs text-muted-foreground">
-              This invoice will be linked to {po?.poNumber} and PO line items will be auto-imported.
-            </div>
-            <div className="flex gap-2 justify-end">
-              <Button variant="outline" onClick={() => docAndEmail.setShowCreateInvoiceDialog(false)}>Cancel</Button>
-              <Button
-                onClick={() => docAndEmail.createInvoiceMutation.mutate()}
-                disabled={!canCreatePurchasing || docAndEmail.createInvoiceMutation.isPending || !docAndEmail.invoiceForm.invoiceNumber.trim()}
-              >
-                {docAndEmail.createInvoiceMutation.isPending ? "Creating..." : "Create Invoice"}
-              </Button>
             </div>
           </div>
-        </DialogContent>
-      </Dialog>
-    </>
+          <div className="space-y-2">
+            <Label>Payment Schedule / Deposit Tag</Label>
+            <div className="flex flex-wrap gap-1.5">
+              {(["full", "deposit_30", "deposit_50", "balance_70"] as InvoiceSchedulePreset[]).map((preset) => {
+                const built = buildInvoiceSchedulePresetNote(
+                  preset,
+                  po?.poNumber || `PO #${po?.id ?? ""}`,
+                  po?.totalCents,
+                  po?.currency || "USD",
+                );
+                const isActive =
+                  preset === "full"
+                    ? !docAndEmail.invoiceForm.notes.includes("deposit schedule") && !docAndEmail.invoiceForm.notes.includes("balance schedule")
+                    : docAndEmail.invoiceForm.notes === built.note;
+                return (
+                  <Button
+                    key={preset}
+                    type="button"
+                    size="sm"
+                    variant={isActive ? "default" : "outline"}
+                    className="h-7 text-xs"
+                    onClick={() =>
+                      docAndEmail.setInvoiceForm((f) => ({
+                        ...f,
+                        notes: built.note,
+                      }))
+                    }
+                  >
+                    {built.label}
+                  </Button>
+                );
+              })}
+            </div>
+          </div>
+          <div className="space-y-2">
+            <Label>Notes</Label>
+            <Input
+              value={docAndEmail.invoiceForm.notes}
+              onChange={(e) => docAndEmail.setInvoiceForm(f => ({ ...f, notes: e.target.value }))}
+              placeholder="Optional notes"
+            />
+          </div>
+          <div className="p-2 bg-muted/50 rounded text-xs text-muted-foreground">
+            This invoice will be linked to {po?.poNumber} and PO line items will be auto-imported.
+          </div>
+          <div className="flex gap-2 justify-end">
+            <Button variant="outline" onClick={() => docAndEmail.setShowCreateInvoiceDialog(false)}>Cancel</Button>
+            <Button
+              onClick={() => docAndEmail.createInvoiceMutation.mutate()}
+              disabled={
+                !canCreatePurchasing ||
+                docAndEmail.createInvoiceMutation.isPending ||
+                !docAndEmail.invoiceForm.invoiceNumber.trim() ||
+                (isAlreadyFullyBilled && !confirmOverBilling)
+              }
+            >
+              {docAndEmail.createInvoiceMutation.isPending ? "Creating..." : "Create Invoice"}
+            </Button>
+          </div>
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }

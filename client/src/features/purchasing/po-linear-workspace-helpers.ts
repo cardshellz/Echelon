@@ -190,3 +190,132 @@ export function buildInvoiceSchedulePresetNote(
       };
   }
 }
+
+export interface SnapshotReceiptSummary {
+  id: number;
+  number: string;
+  status: string;
+  purchaseId?: number | null;
+  shipmentId?: number | null;
+}
+
+/**
+ * Filters a `RelationshipSnapshot.receipts` list down to ONLY receipts that actually
+ * belong to `purchaseOrderId` (or contain receiving lines for one of its PO lines).
+ * Prevents sibling-PO receipts on a shared multi-PO container from leaking onto this PO's
+ * Stage 4 Dock Receiving card.
+ */
+export function filterReceiptsForPurchaseOrder<T extends SnapshotReceiptSummary>(params: {
+  purchaseOrderId: number;
+  poLineIds: readonly number[];
+  snapshot:
+    | {
+        receipts: readonly T[];
+        purchaseLines?: ReadonlyArray<{ id: number; purchaseId: number }>;
+        receiptLines?: ReadonlyArray<{ receiptId: number; purchaseLineId: number | null }>;
+      }
+    | null
+    | undefined;
+}): T[] {
+  const { purchaseOrderId, poLineIds, snapshot } = params;
+  if (!snapshot) return [];
+
+  const ownedLineIds = new Set<number>(poLineIds);
+  for (const pl of snapshot.purchaseLines ?? []) {
+    if (pl.purchaseId === purchaseOrderId) {
+      ownedLineIds.add(pl.id);
+    }
+  }
+
+  const linesByReceipt = new Map<number, Array<{ purchaseLineId: number | null }>>();
+  for (const rl of snapshot.receiptLines ?? []) {
+    const bucket = linesByReceipt.get(rl.receiptId);
+    if (bucket) {
+      bucket.push(rl);
+    } else {
+      linesByReceipt.set(rl.receiptId, [rl]);
+    }
+  }
+
+  return snapshot.receipts.filter((receipt) => {
+    const rLines = linesByReceipt.get(receipt.id);
+    if (rLines && rLines.length > 0) {
+      return rLines.some(
+        (rl) =>
+          (rl.purchaseLineId !== null && ownedLineIds.has(rl.purchaseLineId)) ||
+          (rl.purchaseLineId === null && receipt.purchaseId === purchaseOrderId),
+      );
+    }
+    return receipt.purchaseId === purchaseOrderId;
+  });
+}
+
+export interface PoLineReceivingStatusItem {
+  id: number;
+  label: string;
+  orderedPieces: number;
+  receivedPieces: number;
+  remainingPieces: number;
+  shippedPieces: number;
+}
+
+export interface PoLineReceivingBreakdown {
+  totalActiveLines: number;
+  completedLines: number;
+  openLines: PoLineReceivingStatusItem[];
+}
+
+export function summarizePoLineReceiving(
+  lines: ReadonlyArray<{
+    id: number;
+    sku?: string | null;
+    productName?: string | null;
+    description?: string | null;
+    orderQty?: number | null;
+    receivedQty?: number | null;
+    cancelledQty?: number | null;
+    status?: string | null;
+  }>,
+  shippingByLine: ReadonlyMap<
+    number,
+    {
+      line: {
+        orderedPieces?: number | null;
+        receivedPieces?: number | null;
+        cancelledPieces?: number | null;
+      };
+      shippedPieces?: number | null;
+    }
+  >,
+): PoLineReceivingBreakdown {
+  let totalActiveLines = 0;
+  let completedLines = 0;
+  const openLines: PoLineReceivingStatusItem[] = [];
+
+  for (const line of lines) {
+    if (line.status === "cancelled") continue;
+    const shipInfo = shippingByLine.get(line.id);
+    const ordered = Math.max(0, Math.trunc(Number(shipInfo?.line.orderedPieces ?? line.orderQty) || 0));
+    const cancelled = Math.max(0, Math.trunc(Number(shipInfo?.line.cancelledPieces ?? line.cancelledQty) || 0));
+    const effectiveOrdered = Math.max(0, ordered - cancelled);
+    if (effectiveOrdered <= 0) continue;
+
+    totalActiveLines += 1;
+    const received = Math.max(0, Math.trunc(Number(shipInfo?.line.receivedPieces ?? line.receivedQty) || 0));
+    const shipped = Math.max(0, Math.trunc(Number(shipInfo?.shippedPieces ?? 0) || 0));
+    if (received >= effectiveOrdered) {
+      completedLines += 1;
+    } else {
+      openLines.push({
+        id: line.id,
+        label: (line.sku && line.sku.trim()) || (line.productName && line.productName.trim()) || (line.description && line.description.trim()) || `Line #${line.id}`,
+        orderedPieces: effectiveOrdered,
+        receivedPieces: received,
+        remainingPieces: effectiveOrdered - received,
+        shippedPieces: shipped,
+      });
+    }
+  }
+
+  return { totalActiveLines, completedLines, openLines };
+}

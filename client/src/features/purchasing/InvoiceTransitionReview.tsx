@@ -48,10 +48,10 @@ export function InvoiceTransitionImpact({ preview }: { preview: ApInvoiceTransit
 }
 
 type Intent = { key: string; body: ApInvoiceTransitionInput };
-export function InvoiceTransitionReview({ invoiceId, action, onClose, onSaved }: {
-  invoiceId: number; action: ApInvoiceTransitionAction; onClose: () => void; onSaved: () => void;
+export function InvoiceTransitionReview({ invoiceId, action, initialReason, onClose, onSaved }: {
+  invoiceId: number; action: ApInvoiceTransitionAction; initialReason?: string; onClose: () => void; onSaved: () => void;
 }) {
-  const [reason, setReason] = useState(action === "approve" ? "Supplier invoice checked and approved." : "");
+  const [reason, setReason] = useState(initialReason ?? (action === "approve" ? "Supplier invoice checked and approved." : ""));
   const [preview, setPreview] = useState<ApInvoiceTransitionPreview | null>(null);
   const [unresolved, setUnresolved] = useState<Intent | null>(null);
   const [saved, setSaved] = useState<z.infer<typeof apInvoiceTransitionReceiptSchema> | null>(null);

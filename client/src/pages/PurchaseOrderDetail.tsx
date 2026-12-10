@@ -62,6 +62,7 @@ import {
   usePoShipmentsAndReceipts,
 } from "./purchase-order-detail/PoShipmentsAndReceiptsSection";
 import { PoLinearLifecycleStages } from "./purchase-order-detail/PoLinearLifecycleStages";
+import { filterReceiptsForPurchaseOrder } from "@/features/purchasing/po-linear-workspace-helpers";
 
 export type { StageTooltipInfo } from "./purchase-order-detail/po-detail-types-and-helpers";
 
@@ -1137,7 +1138,11 @@ export default function PurchaseOrderDetail() {
                     lines={lines}
                     shippingByLine={shippingByLine}
                     linkedShipments={linkedShipments}
-                    linkedReceipts={relatedDocuments?.receipts ?? []}
+                    linkedReceipts={filterReceiptsForPurchaseOrder({
+                      purchaseOrderId: poId,
+                      poLineIds: lines.map((l: any) => Number(l.id)).filter((n: number) => Number.isInteger(n) && n > 0),
+                      snapshot: relatedDocuments,
+                    })}
                     invoices={invoicesData?.invoices ?? []}
                     financialEvidence={financialEvidence}
                     financialCompletionSupported={financialCompletionSupported}
@@ -1349,6 +1354,8 @@ export default function PurchaseOrderDetail() {
         setAckData={setAckData}
         acknowledgePending={acknowledgeMutation.isPending}
         onConfirmAcknowledge={() => acknowledgeMutation.mutate(ackData)}
+        existingInvoices={invoicesData?.invoices ?? []}
+        childHref={procurementNavigation.childHref}
       />
 
       <PoReceiveAndShipmentDialogs
