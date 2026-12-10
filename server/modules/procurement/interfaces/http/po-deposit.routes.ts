@@ -149,4 +149,36 @@ export function registerPoDepositRoutes(
       }
     },
   );
+
+  app.post(
+    "/api/purchase-orders/:id/deposits/:paymentId/settle-po",
+    requirePermission("purchasing", "approve"),
+    async (req, res) => {
+      try {
+        const poId = positiveIdParamSchema.parse(req.params.id);
+        const paymentId = positiveIdParamSchema.parse(req.params.paymentId);
+        const actorId = getActorId(req);
+        const descriptor = financialCommandFromRequest(req, {
+          actorId,
+          routeTemplate: "/api/purchase-orders/:id/deposits/:paymentId/settle-po",
+          resourceKey: `purchase_order:${poId}:deposit:${paymentId}`,
+          commandName: "procurement.po.deposit.settle_po",
+        });
+        const outcome = await service.settlePoDepositAgainstPo(
+          poId,
+          paymentId,
+          req.body,
+          actorId,
+          descriptor,
+        );
+        return sendPoDepositCommandResponse(res, outcome.commandResult, outcome.summary);
+      } catch (error) {
+        return sendPoDepositError(res, error, {
+          poId: req.params.id,
+          paymentId: req.params.paymentId,
+          op: "settle_po",
+        });
+      }
+    },
+  );
 }

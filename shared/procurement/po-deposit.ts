@@ -21,9 +21,22 @@ export const recordPoDepositRequestSchema = z
     referenceNumber: z.string().trim().max(120).nullable().optional(),
     bankAccountLabel: z.string().trim().max(120).nullable().optional(),
     notes: z.string().trim().max(2000).nullable().optional(),
+    settleAgainstPo: z.boolean().optional(),
   })
   .strict();
 export type RecordPoDepositRequest = z.infer<typeof recordPoDepositRequestSchema>;
+
+export const settlePoDepositRequestSchema = z
+  .object({
+    reason: z
+      .string()
+      .trim()
+      .min(3)
+      .max(2000)
+      .default("Settle PO payment directly against purchase order lines"),
+  })
+  .strict();
+export type SettlePoDepositRequest = z.infer<typeof settlePoDepositRequestSchema>;
 
 export const applyPoDepositAllocationSchema = z
   .object({

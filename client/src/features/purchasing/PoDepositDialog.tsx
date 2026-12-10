@@ -20,6 +20,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
 import { financialCommandFetchJson } from "@/lib/financial-command";
+import { invalidatePurchaseCosts } from "@/lib/invalidate-purchase-costs";
 import { formatIntegerCents } from "@shared/utils/format-integer-cents";
 import {
   computeDepositAmountFromPercent,
@@ -122,14 +123,15 @@ export function PoDepositDialog(props: {
     alreadyCommittedCashCents,
   );
 
-  const [selectedPercent, setSelectedPercent] = useState<number | null>(30);
+  const [selectedPercent, setSelectedPercent] = useState<number | null>(100);
   const [amountInput, setAmountInput] = useState<string>(() =>
-    poTotalCents > 0 ? centsToInputDollars(computeDepositAmountFromPercent(poTotalCents, 30)) : "",
+    poTotalCents > 0 ? centsToInputDollars(poTotalCents) : "",
   );
   const [paymentDate, setPaymentDate] = useState<string>(() => todayCalendarDate());
   const [paymentMethod, setPaymentMethod] = useState<PoDepositPaymentMethod>("wire");
   const [referenceNumber, setReferenceNumber] = useState<string>("");
   const [notes, setNotes] = useState<string>("");
+  const [settleAgainstPo, setSettleAgainstPo] = useState<boolean>(true);
   const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -138,8 +140,8 @@ export function PoDepositDialog(props: {
       setSelectedPercent(null);
       setAmountInput(centsToInputDollars(remainingCents));
     } else if (poTotalCents > 0) {
-      setSelectedPercent(30);
-      setAmountInput(centsToInputDollars(computeDepositAmountFromPercent(poTotalCents, 30)));
+      setSelectedPercent(100);
+      setAmountInput(centsToInputDollars(poTotalCents));
     } else {
       setSelectedPercent(null);
       setAmountInput("");
@@ -148,6 +150,7 @@ export function PoDepositDialog(props: {
     setPaymentMethod("wire");
     setReferenceNumber("");
     setNotes("");
+    setSettleAgainstPo(true);
     setFormError(null);
   }, [open, poTotalCents, alreadyCommittedCashCents, remainingCents]);
 
@@ -180,10 +183,12 @@ export function PoDepositDialog(props: {
           paymentMethod,
           referenceNumber: referenceNumber.trim() || null,
           notes: notes.trim() || null,
+          settleAgainstPo,
         }),
       });
     },
     onSuccess: async (result) => {
+      await invalidatePurchaseCosts(queryClient);
       await queryClient.invalidateQueries({
         predicate: (q) => {
           const key = q.queryKey[0];
@@ -191,17 +196,23 @@ export function PoDepositDialog(props: {
             typeof key === "string" &&
             (key.startsWith(`/api/purchase-orders/${poId}`) ||
               key === "/api/purchase-orders" ||
+              key.startsWith("/api/vendor-invoices") ||
               key.startsWith("/api/ap-payments") ||
               key === "/api/ap/summary")
           );
         },
       });
       onOpenChange(false);
+      const settledDirectly =
+        settleAgainstPo &&
+        Number(result?.depositSummary?.unappliedDepositCents ?? -1) === 0;
       toast({
-        title: "PO deposit recorded",
+        title: settledDirectly ? "PO payment recorded & settled" : "PO payment recorded",
         description: result?.paymentNumber
-          ? `Recorded ${result.paymentNumber} (${formatIntegerCents(Number(result.totalAmountCents ?? 0), "USD")}). Ready to apply whenever the vendor bill arrives.`
-          : "Deposit wire recorded on the AP ledger and linked to this PO.",
+          ? settledDirectly
+            ? `Recorded ${result.paymentNumber} (${formatIntegerCents(Number(result.totalAmountCents ?? 0), "USD")}) and settled directly against ${poNumber}.`
+            : `Recorded ${result.paymentNumber} (${formatIntegerCents(Number(result.totalAmountCents ?? 0), "USD")}) on ${poNumber}.`
+          : "Payment recorded on the AP ledger and linked to this PO.",
       });
     },
     onError: (err: Error) => {
@@ -213,10 +224,10 @@ export function PoDepositDialog(props: {
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>Record PO Deposit / Split Wire · {poNumber}</DialogTitle>
+          <DialogTitle>Record PO Payment / Wire · {poNumber}</DialogTitle>
           <DialogDescription>
-            Record a supplier deposit or split payment in USD before or after dock receipt. It is
-            stored as an audited AP advance payment and applies to the vendor bill in 1 click.
+            Record a full PO payment or split deposit in USD. By default, Echelon settles it directly
+            against your PO lines so no separate vendor bill step is needed.
           </DialogDescription>
         </DialogHeader>
 
@@ -353,11 +364,26 @@ export function PoDepositDialog(props: {
             <Label htmlFor="po-deposit-notes">Notes (optional)</Label>
             <Input
               id="po-deposit-notes"
-              placeholder="e.g. 30% upfront production deposit"
+              placeholder="e.g. Paid via wire transfer"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
             />
           </div>
+
+          <label className="flex items-start gap-2.5 rounded-md border bg-muted/30 p-2.5 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              className="mt-0.5 h-4 w-4 rounded border-input"
+              checked={settleAgainstPo}
+              onChange={(e) => setSettleAgainstPo(e.target.checked)}
+            />
+            <span className="leading-relaxed">
+              <strong className="font-medium text-foreground">Settle directly against PO prices</strong>
+              <span className="block text-muted-foreground">
+                Automatically closes out PO billing from the PO lines—no separate vendor bill or apply step needed. Uncheck only if you expect a different final invoice from the supplier.
+              </span>
+            </span>
+          </label>
 
           {formError && (
             <p role="alert" className="text-xs text-destructive font-medium">
@@ -379,7 +405,11 @@ export function PoDepositDialog(props: {
               disabled={recordDepositMutation.isPending || !amountInput.trim() || !paymentDate}
               onClick={() => recordDepositMutation.mutate()}
             >
-              {recordDepositMutation.isPending ? "Recording…" : "Record Deposit / Wire"}
+              {recordDepositMutation.isPending
+                ? "Recording…"
+                : settleAgainstPo
+                  ? "Record & Settle Payment"
+                  : "Record Unapplied Deposit"}
             </Button>
           </div>
         </div>
