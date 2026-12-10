@@ -48,3 +48,54 @@ export async function queueHistoricalArchonOrders(pool: Pool, input: unknown) {
     db.release();
   }
 }
+
+const reviewOptionsSchema = z.object({
+  apply: z.boolean(),
+  code: z
+    .string()
+    .regex(/^[A-Z_]{1,80}$/)
+    .optional(),
+});
+const PARKED_FOR_REVIEW = `delivered_revision<revision AND next_attempt_at='infinity'
+   AND ($1::text IS NULL OR last_error=$1::text)`;
+
+/** Requeues deliveries parked for review (next_attempt_at 'infinity'), optionally
+ * only those with one error code, each with a fresh attempt budget. The default
+ * preview only counts them by code. Delivered rows and source orders are untouched. */
+export async function requeueArchonOrdersRequiringReview(
+  pool: Pool,
+  input: unknown,
+) {
+  const options = reviewOptionsSchema.parse(input);
+  const code = options.code ?? null;
+  const db = await pool.connect();
+  try {
+    await db.query(options.apply ? "BEGIN" : "BEGIN READ ONLY");
+    await db.query("SET LOCAL statement_timeout='15s'");
+    const parked = await db.query(
+      `SELECT COALESCE(last_error,'') AS code,count(*)::text AS orders FROM oms.archon_order_outbox
+   WHERE ${PARKED_FOR_REVIEW} GROUP BY 1 ORDER BY 1`,
+      [code],
+    );
+    const count = parked.rows.reduce((n, r) => n + BigInt(r.orders), BigInt(0));
+    const requeued = options.apply
+      ? await db.query(
+          `UPDATE oms.archon_order_outbox SET next_attempt_at=now(),attempts=0,last_error=NULL
+   WHERE ${PARKED_FOR_REVIEW}`,
+          [code],
+        )
+      : undefined;
+    await db.query("COMMIT");
+    return {
+      apply: options.apply,
+      orders: String(count),
+      codes: parked.rows,
+      ...(requeued ? { requeued: String(requeued.rowCount ?? 0) } : {}),
+    };
+  } catch (error) {
+    await db.query("ROLLBACK");
+    throw error;
+  } finally {
+    db.release();
+  }
+}

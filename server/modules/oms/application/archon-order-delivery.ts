@@ -135,6 +135,18 @@ export async function loadArchonSnapshot(
   return commerceSnapshotSchema.parse(payload);
 }
 
+/**
+ * The WMS orders of OMS order $1, which is passed as text. Comparing the two
+ * reference columns as text lets their btree indexes find the rows. A
+ * `column::bigint = $1` comparison cannot use those indexes, so each snapshot
+ * scanned wms.orders, and Postgres does not promise to evaluate a `~` guard
+ * before a cast in the same AND.
+ */
+const WMS_ORDERS_OF_OMS_ORDER = `(
+         (wo.source = 'oms' AND wo.oms_fulfillment_order_id = $1::text)
+         OR (wo.source <> 'oms' AND wo.source_table_id = $1::text)
+       )`;
+
 async function loadOptionalArchonOrderCosts(
   db: PoolClient,
   omsOrderId: number,
@@ -158,6 +170,7 @@ async function loadOptionalArchonOrderCosts(
   );
   const flags = reg.rows?.[0];
   if (!flags?.has_wms) return undefined;
+  const omsOrderIdText = String(omsOrderId);
 
   let cogsCents: number | undefined;
   let cogsMills: string | undefined;
@@ -165,18 +178,18 @@ async function loadOptionalArchonOrderCosts(
   let carrierCostCents: number | undefined;
 
   if (flags.has_shipments) {
+    // os.status is the wms.shipment_status enum, which has no '' label, so it is
+    // compared as text. COALESCE(os.status, '') made PostgreSQL convert '' to the
+    // enum while parsing the query, and the query failed for every order.
     const shipRes = await db.query(
       `SELECT
          (COUNT(*) FILTER (WHERE os.carrier_cost_cents IS NOT NULL) > 0) AS has_carrier_records,
          COALESCE(SUM(os.carrier_cost_cents) FILTER (WHERE os.carrier_cost_cents IS NOT NULL), 0)::bigint AS carrier_cost_cents
        FROM wms.outbound_shipments os
        JOIN wms.orders wo ON wo.id = os.order_id
-       WHERE (
-         (wo.source = 'oms' AND wo.oms_fulfillment_order_id ~ '^[0-9]{1,9}$' AND wo.oms_fulfillment_order_id::bigint = $1)
-         OR (wo.source <> 'oms' AND wo.source_table_id ~ '^[0-9]{1,9}$' AND wo.source_table_id::bigint = $1)
-       )
-       AND COALESCE(os.status, '') NOT IN ('cancelled', 'voided')`,
-      [omsOrderId],
+       WHERE ${WMS_ORDERS_OF_OMS_ORDER}
+       AND COALESCE(os.status::text, '') NOT IN ('cancelled', 'voided')`,
+      [omsOrderIdText],
     );
     const shipRow = shipRes.rows?.[0];
     if (Boolean(shipRow?.has_carrier_records)) {
@@ -211,11 +224,8 @@ async function loadOptionalArchonOrderCosts(
        FROM oms.order_item_costs oic
        JOIN wms.orders wo ON wo.id = oic.order_id
        ${lotJoin}
-       WHERE (
-         (wo.source = 'oms' AND wo.oms_fulfillment_order_id ~ '^[0-9]{1,9}$' AND wo.oms_fulfillment_order_id::bigint = $1)
-         OR (wo.source <> 'oms' AND wo.source_table_id ~ '^[0-9]{1,9}$' AND wo.source_table_id::bigint = $1)
-       )`,
-      [omsOrderId],
+       WHERE ${WMS_ORDERS_OF_OMS_ORDER}`,
+      [omsOrderIdText],
     );
     const cogsRow = cogsRes.rows?.[0];
     if (Number(cogsRow?.row_count ?? 0) > 0) {
@@ -241,10 +251,7 @@ async function loadOptionalArchonOrderCosts(
            FROM inventory.return_cost_allocations rca
            JOIN inventory.inventory_lots rlot ON rlot.id = rca.returned_lot_id
            JOIN wms.orders wo ON wo.id = rca.wms_order_id
-           WHERE (
-             (wo.source = 'oms' AND wo.oms_fulfillment_order_id ~ '^[0-9]{1,9}$' AND wo.oms_fulfillment_order_id::bigint = $1)
-             OR (wo.source <> 'oms' AND wo.source_table_id ~ '^[0-9]{1,9}$' AND wo.source_table_id::bigint = $1)
-           )
+           WHERE ${WMS_ORDERS_OF_OMS_ORDER}
            AND rca.source_order_item_cost_id IS NOT NULL
            AND (
              $2::boolean = FALSE
@@ -254,7 +261,7 @@ async function loadOptionalArchonOrderCosts(
                  AND (qtx.reference_type = 'return_quarantine' OR (qtx.transaction_type = 'return' AND qtx.target_state IN ('damaged', 'defective')))
              )
            )`,
-          [omsOrderId, Boolean(flags.has_tx)],
+          [omsOrderIdText, Boolean(flags.has_tx)],
         );
         const retRow = retRes.rows?.[0];
         totalMills -= BigInt(String(retRow?.ret_total_mills ?? "0"));
@@ -291,13 +298,172 @@ async function loadOptionalArchonOrderCosts(
   }
   return { cogsCents, cogsMills, carrierCostCents, costEvidence };
 }
+
+/**
+ * Retry policy for one outbox row, which holds one order revision. A new
+ * revision (any change to the order or its lines, or a replay) resets
+ * `attempts` to 0 and makes the row due at once.
+ */
+export interface ArchonDeliveryRetryPolicy {
+  /** Delay after the first failed attempt; each later failure doubles it. */
+  readonly baseDelayMs: number;
+  readonly maxDelayMs: number;
+  /** The failure of this attempt parks the row for review instead of retrying. */
+  readonly maxAttempts: number;
+}
+
+/**
+ * After failed attempts 1 to 7 the row waits 5, 10, 20, 40, 80, 160 and 320
+ * minutes, then 6 hours. Attempt 10 runs about 22.6 hours after the first; if it
+ * fails too, the row is parked for review.
+ */
+export const ARCHON_DELIVERY_RETRY_POLICY: ArchonDeliveryRetryPolicy = Object.freeze({
+  baseDelayMs: 5 * 60_000,
+  maxDelayMs: 6 * 60 * 60_000,
+  maxAttempts: 10,
+});
+
+/** Failures that repeat for the same revision: park at once. */
+const PERMANENT_ARCHON_DELIVERY_CODES: ReadonlySet<string> = new Set([
+  "ARCHON_SNAPSHOT_INVALID",
+  "ARCHON_IDENTITY_CONFLICT",
+  "OMS_CONNECTOR_UNSUPPORTED",
+  "OMS_CHANNEL_MISSING",
+]);
+
+export interface ArchonDeliveryCause {
+  /** Error class, e.g. DatabaseError, TypeError, MoneyInputError. */
+  name: string;
+  /** SQLSTATE, Node network code or library code, when the error carries one. */
+  code?: string;
+  message: string;
+}
+
+/**
+ * The plan for one failed attempt. "requires_review" means the row is parked:
+ * `next_attempt_at` is 'infinity', and it stays there until a new revision or
+ * a replay queues it again.
+ */
+export type ArchonDeliveryFailure =
+  | {
+      outcome: "retry_scheduled";
+      errorClass: "transient";
+      attempt: number;
+      nextAttemptAt: Date;
+      cause?: ArchonDeliveryCause;
+      httpStatus?: number;
+    }
+  | {
+      outcome: "requires_review";
+      errorClass: "permanent" | "retries_exhausted";
+      attempt: number;
+      nextAttemptAt: null;
+      cause?: ArchonDeliveryCause;
+      httpStatus?: number;
+    };
+
+/** A coded failure from Archon's HTTP response, which keeps the response status. */
+export function archonHttpRejection(code: string, httpStatus: number): Error & { httpStatus: number } {
+  return Object.assign(new Error(code), { httpStatus });
+}
+
+export function planArchonDeliveryFailure(
+  code: string,
+  attempt: number,
+  failedAt: Date,
+  policy: ArchonDeliveryRetryPolicy = ARCHON_DELIVERY_RETRY_POLICY,
+): ArchonDeliveryFailure {
+  if (PERMANENT_ARCHON_DELIVERY_CODES.has(code))
+    return { outcome: "requires_review", errorClass: "permanent", attempt, nextAttemptAt: null };
+  // An unreadable attempt count must not turn into retrying forever.
+  if (!Number.isSafeInteger(attempt) || attempt < 1 || attempt >= policy.maxAttempts)
+    return { outcome: "requires_review", errorClass: "retries_exhausted", attempt, nextAttemptAt: null };
+  const delayMs = Math.min(policy.maxDelayMs, policy.baseDelayMs * 2 ** Math.min(attempt - 1, 20));
+  return {
+    outcome: "retry_scheduled",
+    errorClass: "transient",
+    attempt,
+    nextAttemptAt: new Date(failedAt.getTime() + delayMs),
+  };
+}
+
+export function archonDeliveryErrorCode(error: unknown): string {
+  if (error instanceof ZodError) return "ARCHON_SNAPSHOT_INVALID";
+  if (error instanceof Error && /^[A-Z_]{1,80}$/.test(error.message)) return error.message;
+  return "ARCHON_DELIVERY_FAILED";
+}
+
+const CAUSE_MESSAGE_LIMIT = 200;
+
+function boundedMessage(message: string): string {
+  const flat = message.replace(/\s+/g, " ").trim();
+  return flat.length > CAUSE_MESSAGE_LIMIT ? flat.slice(0, CAUSE_MESSAGE_LIMIT - 1) + "…" : flat;
+}
+
+function errorCodeOf(error: Error): string | undefined {
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(code) ? code : undefined;
+}
+
+/**
+ * A short description of an unexpected error, for logs. It never includes the
+ * snapshot: a Zod failure is reported only as issue paths and issue codes.
+ */
+export function describeArchonDeliveryCause(error: unknown): ArchonDeliveryCause {
+  if (error instanceof ZodError) {
+    const issues = error.issues
+      .slice(0, 3)
+      .map((issue) => `${issue.path.join(".") || "(root)"}: ${issue.code}`);
+    return { name: "ZodError", message: boundedMessage(issues.join("; ")) };
+  }
+  if (!(error instanceof Error)) return { name: typeof error, message: "a non-Error value was thrown" };
+  const nested = (error as { cause?: unknown }).cause;
+  const code = errorCodeOf(error) ?? (nested instanceof Error ? errorCodeOf(nested) : undefined);
+  const message =
+    nested instanceof Error && nested.message && nested.message !== error.message
+      ? `${error.message}: ${nested.message}`
+      : error.message;
+  const className = error.constructor?.name;
+  return {
+    name: className && className !== "Error" ? className : error.name || "Error",
+    ...(code ? { code } : {}),
+    message: boundedMessage(message),
+  };
+}
+
+/** Flat fields for the `oms.archon_delivery` log line. */
+export function archonDeliveryFailureLogFields(
+  code: string,
+  orderId: number,
+  failure: ArchonDeliveryFailure,
+): Record<string, unknown> {
+  return {
+    error_code: code,
+    oms_order_id: orderId,
+    outcome: failure.outcome,
+    error_class: failure.errorClass,
+    attempt: failure.attempt,
+    next_attempt_at: failure.nextAttemptAt ? failure.nextAttemptAt.toISOString() : null,
+    ...(failure.httpStatus !== undefined ? { http_status: failure.httpStatus } : {}),
+    ...(failure.cause
+      ? {
+          cause_name: failure.cause.name,
+          ...(failure.cause.code ? { cause_code: failure.cause.code } : {}),
+          cause_message: failure.cause.message,
+        }
+      : {}),
+  };
+}
+
 export function createArchonOrderDelivery(deps: {
   pool: Pool;
   clock: () => Date;
   leaseId: () => string;
   send: (payload: unknown) => Promise<void>;
-  log: (code: string, orderId: number) => void;
+  log: (code: string, orderId: number, failure: ArchonDeliveryFailure) => void;
+  retryPolicy?: ArchonDeliveryRetryPolicy;
 }) {
+  const retryPolicy = deps.retryPolicy ?? ARCHON_DELIVERY_RETRY_POLICY;
   return async () => {
     for (let index = 0; index < 20; index++) {
       const now = deps.clock(),
@@ -305,11 +471,11 @@ export function createArchonOrderDelivery(deps: {
       const claimed = await deps.pool.query(
         `UPDATE oms.archon_order_outbox SET lease_id=$1,lease_until=$2,attempts=attempts+1 WHERE order_id=(
     SELECT order_id FROM oms.archon_order_outbox WHERE delivered_revision<revision AND next_attempt_at<=$3 AND (lease_until IS NULL OR lease_until<=$3)
-    ORDER BY next_attempt_at,order_id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING order_id,revision`,
+    ORDER BY next_attempt_at,order_id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING order_id,revision,attempts`,
         [lease, new Date(now.getTime() + 60000), now],
       );
       if (!claimed.rows.length) return;
-      const { order_id: orderId, revision } = claimed.rows[0];
+      const { order_id: orderId, revision, attempts } = claimed.rows[0];
       try {
         const db = await deps.pool.connect();
         let payload;
@@ -333,30 +499,19 @@ export function createArchonOrderDelivery(deps: {
           [revision, deps.clock(), orderId, lease],
         );
       } catch (error) {
-        const code =
-          error instanceof ZodError
-            ? "ARCHON_SNAPSHOT_INVALID"
-            : error instanceof Error && /^[A-Z_]{1,80}$/.test(error.message)
-              ? error.message
-              : "ARCHON_DELIVERY_FAILED";
+        const code = archonDeliveryErrorCode(error);
+        const failure = planArchonDeliveryFailure(code, Number(attempts), deps.clock(), retryPolicy);
+        // Coded errors are their own explanation; anything else carries its cause.
+        if (!(error instanceof Error && error.message === code))
+          failure.cause = describeArchonDeliveryCause(error);
+        const httpStatus = (error as { httpStatus?: unknown } | null)?.httpStatus;
+        if (Number.isSafeInteger(httpStatus)) failure.httpStatus = httpStatus as number;
+        // A revision that changed during the attempt keeps the trigger's reset.
         await deps.pool.query(
           "UPDATE oms.archon_order_outbox SET lease_id=NULL,lease_until=NULL,last_error=CASE WHEN revision=$5 THEN $1 ELSE last_error END,next_attempt_at=CASE WHEN revision=$5 THEN $2::timestamptz ELSE next_attempt_at END WHERE order_id=$3 AND lease_id=$4",
-          [
-            code,
-            [
-              "ARCHON_SNAPSHOT_INVALID",
-              "ARCHON_IDENTITY_CONFLICT",
-              "OMS_CONNECTOR_UNSUPPORTED",
-              "OMS_CHANNEL_MISSING",
-            ].includes(code)
-              ? "infinity"
-              : new Date(deps.clock().getTime() + 300000),
-            orderId,
-            lease,
-            revision,
-          ],
+          [code, failure.nextAttemptAt ?? "infinity", orderId, lease, revision],
         );
-        deps.log(code, Number(orderId));
+        deps.log(code, Number(orderId), failure);
       }
     }
   };
