@@ -14,6 +14,7 @@ import { decideFundingReversal } from "../domain/funding-reversal";
 import { decideRewardsAccrual, decideRewardsClawback, type DropshipRewardsRail } from "../domain/wallet-rewards";
 import { isRewardsLotDue, orderRewardsLotsForUse, rewardsLotExpiresAt } from "../domain/wallet-rewards-expiry";
 import { loadRewardsPolicyInForceWithClient } from "./dropship-wallet-rewards.reader";
+import { WALLET_CLOSURE_REFUND_REFERENCE_TYPE } from "./dropship-finance-sql";
 import {
   failPendingFundingWalletLedgerWithClient,
   insertWalletLedgerFullRowWithClient,
@@ -4529,4 +4530,392 @@ async function rollbackQuietly(client: PoolClient): Promise<void> {
   } catch {
     // Preserve the original error.
   }
+}
+
+export interface WalletClosureStripeRefundSlice {
+  paymentIntentId: string;
+  fundingLedgerEntryId: number;
+  amountCents: number;
+  refundId: string;
+  status: string | null;
+}
+
+export interface SettleVendorWalletForClosureInput {
+  vendorId: number;
+  method: "stripe_refund" | "external_payout";
+  externalReference?: string | null;
+  reason: string;
+  idempotencyKey: string;
+  now: Date;
+  refundStripePaymentIntent?: (input: {
+    paymentIntentId: string;
+    amountCents: number;
+    vendorId: number;
+    reason: string;
+    idempotencyKey: string;
+  }) => Promise<{ refundId: string; amountCents: number; status: string | null }>;
+}
+
+export interface SettleVendorWalletForClosureOutcome {
+  refundedCashCents: number;
+  forfeitedRewardsCents: number;
+  cashRefundLedgerEntryId: number | null;
+  stripeRefunds: WalletClosureStripeRefundSlice[];
+}
+
+async function lockVendorWalletAccountWithClient(
+  client: PoolClient,
+  vendorId: number,
+): Promise<DropshipWalletAccountRecord | null> {
+  const result = await client.query<WalletAccountRow>(
+    `SELECT id, vendor_id, available_balance_cents, pending_balance_cents, rewards_balance_cents,
+            currency, status, created_at, updated_at
+     FROM dropship.dropship_wallet_accounts
+     WHERE vendor_id = $1
+     LIMIT 1
+     FOR UPDATE`,
+    [vendorId],
+  );
+  return result.rows[0] ? mapWalletAccountRow(result.rows[0]) : null;
+}
+
+/**
+ * Forfeits any remaining non-cash promotional/loyalty rewards points on a vendor
+ * wallet during wallet settlement or permanent account closure. Records each lot
+ * expiry via `rewards_expired` + `takeRewardsFromLotsWithClient` so reconciliation
+ * checks W3 and N3 remain at 0 exceptions.
+ */
+export async function forfeitRemainingWalletRewardsWithClient(
+  client: PoolClient,
+  input: {
+    vendorId: number;
+    reason: string;
+    now: Date;
+  },
+): Promise<{ forfeitedRewardsCents: number }> {
+  const account = await lockVendorWalletAccountWithClient(client, input.vendorId);
+  if (!account || account.rewardsBalanceCents <= 0) {
+    return { forfeitedRewardsCents: 0 };
+  }
+
+  const lots = await reconcileRewardsLotsWithClient(client, {
+    account,
+    cause: "rewards_expired",
+    now: input.now,
+  });
+  const remainingLots = orderRewardsLotsForUse(lots.filter((lot) => lot.remainingCents > 0));
+  let rewardsBalanceCents = account.rewardsBalanceCents;
+  let forfeitedRewardsCents = 0;
+
+  for (const lot of remainingLots) {
+    const sequence = (await countRewardsLotExpiriesWithClient(client, lot.lotId)) + 1;
+    const referenceId = `${lot.lotId}:${sequence}`;
+    const nextRewards = rewardsBalanceCents - lot.remainingCents;
+    const ledgerEntry = await insertLedgerEntryWithClient(client, {
+      walletAccountId: account.walletAccountId,
+      vendorId: account.vendorId,
+      type: "rewards_expired",
+      status: "settled",
+      amountCents: -lot.remainingCents,
+      currency: account.currency,
+      availableBalanceAfterCents: account.availableBalanceCents,
+      pendingBalanceAfterCents: account.pendingBalanceCents,
+      rewardsBalanceAfterCents: nextRewards,
+      referenceType: REWARDS_EXPIRY_REFERENCE_TYPE,
+      referenceId,
+      idempotencyKey: `rewards-expired:${referenceId}`,
+      fundingMethodId: null,
+      externalTransactionId: null,
+      metadata: {
+        rewardsLotId: lot.lotId,
+        lotSource: lot.source,
+        originLedgerEntryId: lot.originLedgerEntryId,
+        earnedCents: lot.earnedCents,
+        earnedAt: lot.earnedAt.toISOString(),
+        expiryDays: lot.expiryDays,
+        expiresAt: lot.expiresAt?.toISOString() ?? null,
+        expiredCents: lot.remainingCents,
+        sequence,
+        closureForfeiture: true,
+        reason: input.reason,
+      },
+      createdAt: input.now,
+      settledAt: input.now,
+    });
+    await takeRewardsFromLotsWithClient(client, {
+      walletAccountId: account.walletAccountId,
+      lots: [lot],
+      amountCents: lot.remainingCents,
+      ledgerEntryId: ledgerEntry.ledgerEntryId,
+      now: input.now,
+    });
+    await recordWalletAuditEvent(client, {
+      vendorId: account.vendorId,
+      entityType: "dropship_wallet_ledger",
+      entityId: String(ledgerEntry.ledgerEntryId),
+      eventType: "wallet_rewards_expired",
+      payload: {
+        ...serializeLedgerForAudit(ledgerEntry),
+        rewardsLotId: lot.lotId,
+        closureForfeiture: true,
+        reason: input.reason,
+        before: { rewardsBalanceCents },
+        after: { rewardsBalanceCents: nextRewards },
+      },
+      createdAt: input.now,
+    });
+    forfeitedRewardsCents += lot.remainingCents;
+    rewardsBalanceCents = nextRewards;
+  }
+
+  if (forfeitedRewardsCents > 0) {
+    await updateWalletBalancesWithClient(client, {
+      walletAccountId: account.walletAccountId,
+      vendorId: account.vendorId,
+      availableBalanceCents: account.availableBalanceCents,
+      pendingBalanceCents: account.pendingBalanceCents,
+      rewardsBalanceCents,
+      updatedAt: input.now,
+    });
+  }
+
+  return { forfeitedRewardsCents };
+}
+
+/**
+ * Settles a vendor's prepaid `.ops` wallet for offboarding/closure:
+ * - Refunds 100% of net settled cash (`available_balance_cents`) either LIFO back
+ *   to original Stripe PaymentIntents (`stripe_refund`) or via recorded external
+ *   payout reference (`external_payout` for ACH wire / USDC / expired card charges).
+ * - Writes an immutable negative `refund_credit` (`reference_type = 'wallet_closure_refund'`)
+ *   row so W1, W4, P1, and N3 reconcile cleanly at 0 exceptions.
+ * - Forfeits any remaining non-cash `rewards_balance_cents` lots so W3 closes at 0.
+ */
+export async function settleVendorWalletForClosureWithClient(
+  client: PoolClient,
+  input: SettleVendorWalletForClosureInput,
+): Promise<SettleVendorWalletForClosureOutcome> {
+  const account = await lockVendorWalletAccountWithClient(client, input.vendorId);
+  if (!account) {
+    return {
+      refundedCashCents: 0,
+      forfeitedRewardsCents: 0,
+      cashRefundLedgerEntryId: null,
+      stripeRefunds: [],
+    };
+  }
+
+  if (account.pendingBalanceCents !== 0) {
+    throw new DropshipError(
+      "DROPSHIP_WALLET_SETTLEMENT_PENDING_FUNDS_BLOCKED",
+      `Cannot settle wallet while $${(account.pendingBalanceCents / 100).toFixed(2)} in pending deposits is still clearing.`,
+      {
+        vendorId: input.vendorId,
+        pendingBalanceCents: account.pendingBalanceCents,
+        retryable: false,
+      },
+    );
+  }
+
+  if (account.availableBalanceCents < 0) {
+    throw new DropshipError(
+      "DROPSHIP_WALLET_NEGATIVE_BALANCE_BLOCKED",
+      `Wallet has a negative cash balance ($${(account.availableBalanceCents / 100).toFixed(2)}) that must be collected or resolved before settlement.`,
+      {
+        vendorId: input.vendorId,
+        availableBalanceCents: account.availableBalanceCents,
+        retryable: false,
+      },
+    );
+  }
+
+  const cashToRefundCents = account.availableBalanceCents;
+  const stripeRefunds: WalletClosureStripeRefundSlice[] = [];
+  let cashRefundLedgerEntryId: number | null = null;
+
+  if (cashToRefundCents > 0) {
+    const trimmedExternalRef = input.externalReference?.trim() || null;
+
+    if (input.method === "external_payout") {
+      if (!trimmedExternalRef) {
+        throw new DropshipError(
+          "DROPSHIP_WALLET_EXTERNAL_PAYOUT_REFERENCE_REQUIRED",
+          "External payout settlement requires a wire, ACH, check, or USDC transaction reference.",
+          { vendorId: input.vendorId, retryable: false },
+        );
+      }
+    } else {
+      if (!input.refundStripePaymentIntent) {
+        throw new DropshipError(
+          "DROPSHIP_STRIPE_REFUND_PROVIDER_UNAVAILABLE",
+          "Stripe refund provider is not configured in this environment.",
+          { vendorId: input.vendorId, retryable: false },
+        );
+      }
+
+      const fundingRows = await client.query<{
+        funding_ledger_id: number;
+        payment_intent_id: string;
+        credited_cents: string | number;
+        reversed_cents: string | number;
+        previously_refunded_cents: string | number;
+      }>(
+        `SELECT
+           l.id AS funding_ledger_id,
+           l.reference_id AS payment_intent_id,
+           l.amount_cents AS credited_cents,
+           COALESCE(rev.reversed_cents, 0) AS reversed_cents,
+           COALESCE(prev_ref.refunded_cents, 0) AS previously_refunded_cents
+         FROM dropship.dropship_wallet_ledger l
+         LEFT JOIN LATERAL (
+           SELECT COALESCE(SUM(ABS(r.amount_cents)), 0) AS reversed_cents
+           FROM dropship.dropship_wallet_ledger r
+           WHERE r.vendor_id = l.vendor_id
+             AND r.type = 'funding_reversal'
+             AND r.status = 'settled'
+             AND (r.reference_id = l.id::text OR r.metadata->>'providerPaymentIntentId' = l.reference_id)
+         ) rev ON true
+         LEFT JOIN LATERAL (
+           SELECT COALESCE(SUM((elem->>'amountCents')::bigint), 0) AS refunded_cents
+           FROM dropship.dropship_wallet_ledger cr,
+                jsonb_array_elements(COALESCE(cr.metadata->'stripeRefunds', '[]'::jsonb)) elem
+           WHERE cr.vendor_id = l.vendor_id
+             AND cr.type = 'refund_credit'
+             AND cr.reference_type = $2
+             AND elem->>'paymentIntentId' = l.reference_id
+         ) prev_ref ON true
+         WHERE l.vendor_id = $1
+           AND l.type = 'funding'
+           AND l.status = 'settled'
+           AND l.reference_type = 'stripe_payment_intent'
+           AND l.reference_id IS NOT NULL
+         ORDER BY l.settled_at DESC NULLS LAST, l.id DESC`,
+        [input.vendorId, WALLET_CLOSURE_REFUND_REFERENCE_TYPE],
+      );
+
+      const plannedSlices: Array<{
+        fundingLedgerEntryId: number;
+        paymentIntentId: string;
+        amountCents: number;
+      }> = [];
+      let remaining = cashToRefundCents;
+
+      for (const row of fundingRows.rows) {
+        if (remaining <= 0) break;
+        const credited = toSafeInteger(row.credited_cents, "credited_cents");
+        const reversed = toSafeInteger(row.reversed_cents, "reversed_cents");
+        const previouslyRefunded = toSafeInteger(
+          row.previously_refunded_cents,
+          "previously_refunded_cents",
+        );
+        const capacity = Math.max(0, credited - reversed - previouslyRefunded);
+        if (capacity <= 0) continue;
+        const sliceCents = Math.min(remaining, capacity);
+        plannedSlices.push({
+          fundingLedgerEntryId: row.funding_ledger_id,
+          paymentIntentId: row.payment_intent_id,
+          amountCents: sliceCents,
+        });
+        remaining -= sliceCents;
+      }
+
+      if (remaining > 0) {
+        const refundableViaStripeCents = cashToRefundCents - remaining;
+        throw new DropshipError(
+          "DROPSHIP_WALLET_STRIPE_REFUND_CAPACITY_INSUFFICIENT",
+          `Only $${(refundableViaStripeCents / 100).toFixed(2)} of the $${(cashToRefundCents / 100).toFixed(2)} cash balance came from refundable Stripe deposits (remainder came from USDC, return credits, or non-Stripe credits). Use 'External Payout' to settle this wallet.`,
+          {
+            vendorId: input.vendorId,
+            cashToRefundCents,
+            refundableViaStripeCents,
+            unmatchedCents: remaining,
+            retryable: false,
+          },
+        );
+      }
+
+      for (const slice of plannedSlices) {
+        const refunded = await input.refundStripePaymentIntent({
+          paymentIntentId: slice.paymentIntentId,
+          amountCents: slice.amountCents,
+          vendorId: input.vendorId,
+          reason: input.reason,
+          idempotencyKey: `wallet-closure:${input.idempotencyKey}:pi:${slice.paymentIntentId}`,
+        });
+        stripeRefunds.push({
+          paymentIntentId: slice.paymentIntentId,
+          fundingLedgerEntryId: slice.fundingLedgerEntryId,
+          amountCents: slice.amountCents,
+          refundId: refunded.refundId,
+          status: refunded.status,
+        });
+      }
+    }
+
+    const payoutEntry = await insertLedgerEntryWithClient(client, {
+      walletAccountId: account.walletAccountId,
+      vendorId: account.vendorId,
+      type: "refund_credit",
+      status: "settled",
+      amountCents: -cashToRefundCents,
+      currency: account.currency,
+      availableBalanceAfterCents: 0,
+      pendingBalanceAfterCents: account.pendingBalanceCents,
+      rewardsBalanceAfterCents: account.rewardsBalanceCents,
+      referenceType: WALLET_CLOSURE_REFUND_REFERENCE_TYPE,
+      referenceId: `${account.vendorId}:${input.idempotencyKey}`,
+      idempotencyKey: `wallet-closure-refund:${input.idempotencyKey}`,
+      fundingMethodId: null,
+      externalTransactionId:
+        stripeRefunds[0]?.refundId ?? trimmedExternalRef ?? null,
+      metadata: {
+        method: input.method,
+        externalReference: trimmedExternalRef,
+        stripeRefunds,
+        reason: input.reason,
+      },
+      createdAt: input.now,
+      settledAt: input.now,
+    });
+    cashRefundLedgerEntryId = payoutEntry.ledgerEntryId;
+
+    await updateWalletBalancesWithClient(client, {
+      walletAccountId: account.walletAccountId,
+      vendorId: account.vendorId,
+      availableBalanceCents: 0,
+      pendingBalanceCents: account.pendingBalanceCents,
+      rewardsBalanceCents: account.rewardsBalanceCents,
+      updatedAt: input.now,
+    });
+
+    await recordWalletAuditEvent(client, {
+      vendorId: account.vendorId,
+      entityType: "dropship_wallet_ledger",
+      entityId: String(payoutEntry.ledgerEntryId),
+      eventType: "wallet_closure_cash_refunded",
+      payload: {
+        ...serializeLedgerForAudit(payoutEntry),
+        method: input.method,
+        externalReference: trimmedExternalRef,
+        stripeRefunds,
+        reason: input.reason,
+        before: { availableBalanceCents: account.availableBalanceCents },
+        after: { availableBalanceCents: 0 },
+      },
+      createdAt: input.now,
+    });
+  }
+
+  const forfeited = await forfeitRemainingWalletRewardsWithClient(client, {
+    vendorId: input.vendorId,
+    reason: input.reason,
+    now: input.now,
+  });
+
+  return {
+    refundedCashCents: cashToRefundCents,
+    forfeitedRewardsCents: forfeited.forfeitedRewardsCents,
+    cashRefundLedgerEntryId,
+    stripeRefunds,
+  };
 }

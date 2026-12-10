@@ -1559,9 +1559,11 @@ FROM dropship.dropship_order_intake i
 JOIN oms.oms_orders oo ON oo.id = i.oms_order_id
 WHERE i.status IN ('cancelled', 'rejected', 'failed', 'exception')`;
 
-/** A type nothing should write: refund_credit is expected only as an order refund (review MS3/ARCH-1, program-finance-lines.ts isOrderRefund). */
+export const WALLET_CLOSURE_REFUND_REFERENCE_TYPE = "wallet_closure_refund";
+
+/** A type nothing should write: refund_credit is expected only as an order refund (review MS3/ARCH-1, program-finance-lines.ts isOrderRefund) or an admin wallet closure cash refund. */
 const UNEXPECTED_TYPE_SQL = `(l.type = 'manual_adjustment'
-  OR (l.type = 'refund_credit' AND l.reference_type IS DISTINCT FROM '${MARKETPLACE_CANCEL_REFUND_REFERENCE_TYPES.cash}'))`;
+  OR (l.type = 'refund_credit' AND (l.reference_type IS NULL OR l.reference_type NOT IN ('${MARKETPLACE_CANCEL_REFUND_REFERENCE_TYPES.cash}', '${WALLET_CLOSURE_REFUND_REFERENCE_TYPE}'))))`;
 
 /**
  * N3: no wallet entry has a type nothing should write, an unexpected status,
