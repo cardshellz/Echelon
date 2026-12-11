@@ -19,6 +19,13 @@ SET client_min_messages = warning;
 SET row_security = off;
 
 --
+-- Name: _heroku; Type: SCHEMA; Schema: -; Owner: -
+--
+
+CREATE SCHEMA _heroku;
+
+
+--
 -- Name: catalog; Type: SCHEMA; Schema: -; Owner: -
 --
 
@@ -229,6 +236,226 @@ CREATE TYPE wms.shipment_status AS ENUM (
     'returned',
     'lost'
 );
+
+
+--
+-- Name: extension_before_run(); Type: FUNCTION; Schema: _heroku; Owner: -
+--
+
+CREATE FUNCTION _heroku.extension_before_run() RETURNS event_trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF tg_tag OPERATOR(pg_catalog.=) 'CREATE EXTENSION'
+       OR tg_tag OPERATOR(pg_catalog.=) 'ALTER EXTENSION'
+       OR tg_tag OPERATOR(pg_catalog.=) 'DROP EXTENSION' THEN
+    PERFORM _heroku.validate_search_path();
+    PERFORM _heroku.validate_pg_temp_clean();
+    PERFORM _heroku.validate_extension_query();
+    -- DROP runs no install script, so the reset value can't be applied mid-command.
+    IF tg_tag OPERATOR(pg_catalog.!=) 'DROP EXTENSION' THEN
+      PERFORM _heroku.validate_reset_search_path();
+    END IF;
+  END IF;
+END;
+$$;
+
+
+--
+-- Name: sanitize_search_path(text); Type: FUNCTION; Schema: _heroku; Owner: -
+--
+
+CREATE FUNCTION _heroku.sanitize_search_path(unsafe_search_path text DEFAULT NULL::text) RETURNS text
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  search_path_parts pg_catalog.TEXT[];
+  safe_search_path pg_catalog.TEXT;
+BEGIN
+  IF unsafe_search_path IS NULL THEN
+    unsafe_search_path := pg_catalog.current_setting('search_path');
+  END IF;
+
+  search_path_parts := pg_catalog.string_to_array(unsafe_search_path, ',');
+  search_path_parts := (
+    SELECT pg_catalog.array_agg(TRIM(schema_name::text))
+    FROM pg_catalog.unnest(search_path_parts) AS schema_name
+    WHERE TRIM(schema_name::text) OPERATOR(pg_catalog.!~~) 'pg_temp%'
+  );
+  search_path_parts := (SELECT pg_catalog.array_remove(search_path_parts, 'pg_catalog'));
+  search_path_parts := (SELECT pg_catalog.array_append(search_path_parts, 'pg_temp'));
+  SELECT pg_catalog.array_to_string(search_path_parts, ',') INTO safe_search_path;
+  RETURN safe_search_path;
+END;
+$$;
+
+
+--
+-- Name: validate_extension_query(); Type: FUNCTION; Schema: _heroku; Owner: -
+--
+
+CREATE FUNCTION _heroku.validate_extension_query() RETURNS void
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+DECLARE
+  query pg_catalog.text;
+BEGIN
+    query := pg_catalog.unistr(pg_catalog.lower(pg_catalog.current_query()));
+    IF query OPERATOR(pg_catalog.~) '\munpackaged\M' THEN
+      RAISE EXCEPTION 'Unable to perform this operation: extension version "unpackaged" is not allowed';
+    END IF;
+END;
+$$;
+
+
+--
+-- Name: validate_pg_temp_clean(); Type: FUNCTION; Schema: _heroku; Owner: -
+--
+
+CREATE FUNCTION _heroku.validate_pg_temp_clean() RETURNS void
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+BEGIN
+  IF pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.!=) 0 AND EXISTS (
+    SELECT 1 FROM pg_catalog.pg_class
+      WHERE relnamespace OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema()
+        AND relkind OPERATOR(pg_catalog.=) ANY(ARRAY['r', 'v', 'm', 'f', 'p', 'S']::"char"[])
+    UNION ALL
+    SELECT 1 FROM pg_catalog.pg_proc
+      WHERE pronamespace OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema()
+    UNION ALL
+    SELECT 1 FROM pg_catalog.pg_type
+      WHERE typnamespace OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema()
+    UNION ALL
+    SELECT 1 FROM pg_catalog.pg_operator
+      WHERE oprnamespace OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema()
+  ) THEN
+    RAISE EXCEPTION 'Unable to perform this operation with current session state. Reset your session and try again.';
+  END IF;
+END;
+$$;
+
+
+--
+-- Name: validate_reset_search_path(); Type: FUNCTION; Schema: _heroku; Owner: -
+--
+
+CREATE FUNCTION _heroku.validate_reset_search_path() RETURNS void
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $_$
+DECLARE
+
+  reset_search_path pg_catalog.TEXT;
+  entries pg_catalog.TEXT[] := '{}';
+  entry pg_catalog.TEXT := '';
+  ch pg_catalog.TEXT;
+  in_quotes pg_catalog.BOOL := false;
+  was_quoted pg_catalog.BOOL := false;
+  pos pg_catalog.INT4 := 1;
+  len pg_catalog.INT4;
+  pg_catalog_index pg_catalog.INT4;
+  error_message pg_catalog.TEXT;
+
+BEGIN
+
+  -- Extension install scripts can read the reset value (database/role setting or startup option)
+  -- and SET it mid-script, so it must satisfy the same ordering rules as the live session value.
+  -- Entries are checked as written, not resolved: "$user" and schema existence depend on the role
+  -- running the install script, which is not the role running this check.
+  error_message := pg_catalog.format(
+    'Unable to perform this operation with the default search_path configuration. '
+    'Try: ALTER DATABASE %s RESET search_path (or ALTER ROLE ... RESET search_path, '
+    'or remove search_path from connection options), then reconnect.',
+    pg_catalog.quote_ident(pg_catalog.current_database())
+  );
+
+  SELECT s.reset_val INTO reset_search_path
+    FROM pg_catalog.pg_settings AS s
+    WHERE s.name OPERATOR(pg_catalog.=) 'search_path';
+
+  -- Split like Postgres' SplitIdentifierString: comma separated, double quotes with "" escapes,
+  -- unquoted names downcased, surrounding whitespace ignored.
+  len := pg_catalog.length(reset_search_path);
+  WHILE pos OPERATOR(pg_catalog.<=) len LOOP
+    ch := pg_catalog.substr(reset_search_path, pos, 1);
+    IF in_quotes THEN
+      IF ch OPERATOR(pg_catalog.=) '"' THEN
+        IF pg_catalog.substr(reset_search_path, pos OPERATOR(pg_catalog.+) 1, 1) OPERATOR(pg_catalog.=) '"' THEN
+          entry := entry OPERATOR(pg_catalog.||) '"';
+          pos := pos OPERATOR(pg_catalog.+) 1;
+        ELSE
+          in_quotes := false;
+        END IF;
+      ELSE
+        entry := entry OPERATOR(pg_catalog.||) ch;
+      END IF;
+    ELSIF ch OPERATOR(pg_catalog.=) '"' THEN
+      in_quotes := true;
+      was_quoted := true;
+    ELSIF ch OPERATOR(pg_catalog.=) ',' THEN
+      entries := pg_catalog.array_append(entries, entry);
+      entry := '';
+      was_quoted := false;
+    ELSIF ch OPERATOR(pg_catalog.!~) '\s' THEN
+      entry := entry OPERATOR(pg_catalog.||) (CASE WHEN was_quoted THEN ch ELSE pg_catalog.lower(ch) END);
+    END IF;
+    pos := pos OPERATOR(pg_catalog.+) 1;
+  END LOOP;
+
+  IF in_quotes THEN
+    RAISE EXCEPTION '%', error_message;
+  END IF;
+  IF len OPERATOR(pg_catalog.>) 0 THEN
+    entries := pg_catalog.array_append(entries, entry);
+  END IF;
+
+  IF entries[1] OPERATOR(pg_catalog.~~) 'pg_temp%' THEN
+    RAISE EXCEPTION '%', error_message;
+  END IF;
+
+  pg_catalog_index := pg_catalog.array_position(entries, 'pg_catalog');
+  IF pg_catalog_index IS NOT NULL AND pg_catalog_index OPERATOR(pg_catalog.!=) 1 THEN
+    RAISE EXCEPTION '%', error_message;
+  END IF;
+END;
+$_$;
+
+
+--
+-- Name: validate_search_path(); Type: FUNCTION; Schema: _heroku; Owner: -
+--
+
+CREATE FUNCTION _heroku.validate_search_path() RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+
+  current_search_path pg_catalog.TEXT;
+  safe_search_path pg_catalog.TEXT;
+  current_schemas pg_catalog.TEXT[];
+  pg_catalog_index pg_catalog.INT4;
+
+BEGIN
+
+  current_search_path := pg_catalog.current_setting('search_path');
+  current_schemas := (SELECT pg_catalog.current_schemas(true));
+  safe_search_path := _heroku.sanitize_search_path(current_search_path);
+
+  IF current_schemas[1] OPERATOR(pg_catalog.~~) 'pg_temp%' THEN
+    RAISE EXCEPTION 'Unable to perform this operation with current schema configuration. Try: SET search_path TO %.', safe_search_path;
+  END IF;
+
+  IF ('pg_catalog' OPERATOR(pg_catalog.=) ANY(current_schemas)) THEN
+    SELECT pg_catalog.array_position(current_schemas, 'pg_catalog') INTO pg_catalog_index;
+    IF pg_catalog_index OPERATOR(pg_catalog.!=) 1 THEN
+      RAISE EXCEPTION 'Unable to perform this operation with current schema configuration. Try: SET search_path TO %.', safe_search_path;
+    END IF;
+  END IF;
+END;
+$$;
 
 
 --
@@ -84729,6 +84956,14 @@ ALTER TABLE ONLY wms.outbound_shipment_items
 
 ALTER TABLE ONLY wms.returns
     ADD CONSTRAINT wms_returns_shipment_id_fkey FOREIGN KEY (shipment_id) REFERENCES wms.outbound_shipments(id) ON DELETE SET NULL;
+
+
+--
+-- Name: 00_validate_before_start; Type: EVENT TRIGGER; Schema: -; Owner: -
+--
+
+CREATE EVENT TRIGGER "00_validate_before_start" ON ddl_command_start
+   EXECUTE FUNCTION _heroku.extension_before_run();
 
 
 --
