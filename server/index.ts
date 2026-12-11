@@ -789,6 +789,7 @@ app.use(createHttpRequestLogger());
           recoverInventoryTransfers: () => services.inventoryTransfers.recoverPending(),
           recoverInterwarehouseTransfers: () => services.interwarehouseTransfers.recoverPending(),
           recoverSupplierReturns: () => services.supplierReturnFollowups.recoverPending(),
+          reconcileConfirmedPicks: async () => { await services.pickCorrections.retryConfirmedPicks(10); },
         });
         httpServer.once("close", () => worker.stop());
       } else {
@@ -909,7 +910,8 @@ app.use(createHttpRequestLogger());
         startOmsFlowReconciliationScheduler(db, {
           reservation: services.reservation,
           fulfillmentAuthority: services.channelFulfillmentAuthority,
-          pickCorrections: services.pickCorrections,
+          pickCorrections: schedulersDisabled("WAREHOUSE_OPERATION_FOLLOWUP_WORKER_DISABLED")
+            ? services.pickCorrections : undefined,
           pickExceptions: services.picking,
         });
       } else {

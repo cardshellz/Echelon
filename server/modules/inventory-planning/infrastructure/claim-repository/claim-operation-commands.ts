@@ -715,6 +715,7 @@ export async function materializePickPackageConversions(
   quantity: bigint,
   warehouseId: number,
   occurredAt: Date,
+  confirmedShipment: boolean,
 ): Promise<boolean> {
   const readyQty = line.resources.filter((resource) => resource.warehouseId === warehouseId)
     .reduce((total, resource) => total + openResourceQty(resource), BigInt(0));
@@ -804,7 +805,9 @@ export async function materializePickPackageConversions(
         { claimId: claim.id.toString(), operationKey: operation.operationKey },
       );
     }
-    if (!assemblesAtPick && !await deps.isPackageConversionInline(client, {
+    // An affirmative correction accounts for work already shipped. It can
+    // post the approved, claim-owned conversion without queuing new floor work.
+    if (!confirmedShipment && !assemblesAtPick && !await deps.isPackageConversionInline(client, {
       destinationVariantId: operation.destinationVariantId,
       warehouseId,
       outputQty: BigInt(operation.outputQty),

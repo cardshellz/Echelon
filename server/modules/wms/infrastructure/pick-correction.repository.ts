@@ -157,12 +157,13 @@ export async function assertNoOpenPickCorrection(db: CorrectionExecutor, orderIt
 
 export async function lockClaimPickCorrection(client: {
   query(statement: string, parameters?: any[]): Promise<{ rows?: any[] }>;
-}, correctionId: number, orderItemId: number, targetQuantity: number, actor: string, expectedRevision?: number): Promise<void> {
-  const result = await client.query(`SELECT id FROM wms.pick_corrections
+}, correctionId: number, orderItemId: number, targetQuantity: number, actor: string, expectedRevision?: number): Promise<boolean> {
+  const result = await client.query(`SELECT answer, declared_quantity FROM wms.pick_corrections
     WHERE id=$1 AND order_item_id=$2 AND state='picking_required' AND declared_quantity >= $3
       AND assigned_picker_id=$4 AND revision=$5 FOR UPDATE`,
     [correctionId, orderItemId, targetQuantity, actor, expectedRevision ?? null]);
   if (result.rows?.length !== 1) throw new PickCorrectionError("CORRECTION_CHANGED", "Corrective pick authorization changed.");
+  return result.rows[0].answer === "yes" && Number(result.rows[0].declared_quantity) === targetQuantity;
 }
 
 export async function savePickCorrectionAnswer(db: CorrectionExecutor, id: number,
@@ -182,12 +183,14 @@ export async function reassignPickCorrection(db: CorrectionExecutor, id: number,
  * The picker's part is done; these wait only on the books.
  */
 export async function readConfirmedCorrectionsDueForRetry(db: CorrectionExecutor, input: {
-  lastAttemptBefore: Date; limit: number;
+  freshAnswerBefore: Date; lastAttemptBefore: Date; limit: number;
 }): Promise<number[]> {
   const result = await db.execute(sql`SELECT c.id FROM wms.pick_corrections c
     JOIN wms.order_items oi ON oi.id = c.order_item_id JOIN wms.orders o ON o.id = oi.order_id
     WHERE c.state = 'picking_required' AND c.answer = 'yes' AND c.assigned_picker_id IS NOT NULL
-      AND o.warehouse_status <> 'cancelled' AND c.updated_at < ${input.lastAttemptBefore}
+      AND o.warehouse_status <> 'cancelled'
+      AND c.updated_at <= CASE WHEN c.review_reason IS NULL THEN ${input.freshAnswerBefore}::timestamptz
+                              ELSE ${input.lastAttemptBefore}::timestamptz END
     ORDER BY c.updated_at, c.id LIMIT ${input.limit}`);
   return result.rows.map(row => Number(row.id));
 }

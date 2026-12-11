@@ -26,8 +26,10 @@ suite("confirmed missing pick uses the real atomic inventory and FIFO owners", (
   let service: PickCorrectionService;
   let correctionId: number;
   let shipId: number;
+  let clockTime: Date;
 
   beforeEach(async () => {
+    clockTime = now;
     context = await createQuantityLedgerTestContext(url, disposable);
     // Keep actual correction constraints/audit trigger and inventory admission
     // migrations. Other owners' columns use reduced ORM-shaped test tables.
@@ -77,12 +79,16 @@ suite("confirmed missing pick uses the real atomic inventory and FIFO owners", (
     const picker = new PickingUseCases(db, inventory as any, {
       createAndExecuteReplen: vi.fn(async () => null),
     } as any, storage as any);
-    service = createPickCorrectionService(db, storage, picker, () => now);
+    service = createPickCorrectionService(db, storage, picker, () => clockTime);
   }, 30_000);
   afterEach(async () => { await context?.close(); });
   const command = (expectedRevision = 1) => ({ commandId: randomUUID(), expectedRevision, answer: "yes" as const });
   const answer = (request = command()) => service.answer(correctionId, request, "picker");
   const read = () => readPickCorrection(db, correctionId);
+  const runBackground = (elapsedMs = 31_000) => {
+    clockTime = new Date(clockTime.getTime() + elapsedMs);
+    return service.retryConfirmedPicks(10);
+  };
   const balances = async () => (await context.pool.query(`SELECT
     (SELECT jsonb_build_object('onHand',variant_qty,'picked',picked_qty,'reserved',reserved_qty) FROM inventory.inventory_levels WHERE id=10) AS level,
     (SELECT jsonb_build_object('onHand',qty_on_hand,'picked',qty_picked,'reserved',qty_reserved) FROM inventory.inventory_lots WHERE id=4) AS lot,
@@ -96,7 +102,9 @@ suite("confirmed missing pick uses the real atomic inventory and FIFO owners", (
       revision=3,review_reason='Shipping already deducted units without matching pick evidence'`);
     const before = await balances();
     const request = command(3);
-    expect(await answer(request)).toMatchObject({ state: "resolved", answer: "yes", pickedQuantity: 2, reviewReason: null });
+    expect(await answer(request)).toMatchObject({ state: "picking_required", answer: "yes", pickedQuantity: 0 });
+    expect(await runBackground(31 * 60_000)).toEqual({ resolved: 1, waiting: 0 });
+    expect(await read()).toMatchObject({ state: "resolved", answer: "yes", pickedQuantity: 2, reviewReason: null });
     expect(await balances()).toEqual({ level: { onHand: 13, picked: 23, reserved: 0 },
       lot: { onHand: 13, picked: 23, reserved: 0 }, picks: 1, shipments: 1, costs: 1, progress: 2 });
     const after = await balances();
@@ -112,7 +120,10 @@ suite("confirmed missing pick uses the real atomic inventory and FIFO owners", (
   it("serializes concurrent duplicate confirmations into one movement and one cost allocation", async () => {
     const request = command();
     const results = await Promise.all([answer(request), answer(request), answer(request)]);
-    expect(results.every(result => result.state === "resolved")).toBe(true);
+    expect(results.every(result => result.state === "picking_required" && result.answer === "yes")).toBe(true);
+    expect(await balances()).toMatchObject({ picks: 0, costs: 0, shipments: 1, progress: 0 });
+    await Promise.all([runBackground(), service.retryConfirmedPicks(10)]);
+    expect(await read()).toMatchObject({ state: "resolved", pickedQuantity: 2 });
     expect(await balances()).toMatchObject({ picks: 1, costs: 1, shipments: 1, progress: 2 });
     expect((await context.pool.query("SELECT count(*)::int AS count FROM wms.pick_correction_events WHERE action='confirmed_pick_inventory_reconciled'")).rows[0].count).toBe(1);
   });
@@ -122,7 +133,9 @@ suite("confirmed missing pick uses the real atomic inventory and FIFO owners", (
       UPDATE inventory.inventory_transactions SET variant_qty_delta=-3 WHERE transaction_type='ship';
       INSERT INTO oms.order_item_costs(order_id,order_item_id,inventory_lot_id,product_variant_id,qty,unit_cost_mills,total_cost_mills,unit_cost_cents,total_cost_cents)
       VALUES(1,11,4,101,1,24150,24150,242,242)`);
-    expect(await answer()).toMatchObject({ state: "resolved", pickedQuantity: 3 });
+    await answer();
+    expect(await runBackground()).toEqual({ resolved: 1, waiting: 0 });
+    expect(await read()).toMatchObject({ state: "resolved", pickedQuantity: 3 });
     expect(await balances()).toMatchObject({ level: { onHand: 13, picked: 23 }, picks: 1, progress: 3 });
     expect((await context.pool.query("SELECT sum(qty)::int AS qty,sum(total_cost_mills)::text AS cost FROM oms.order_item_costs")).rows)
       .toEqual([{ qty: 3, cost: "72450" }]);
@@ -134,12 +147,14 @@ suite("confirmed missing pick uses the real atomic inventory and FIFO owners", (
       BEGIN IF ${condition} THEN RAISE EXCEPTION 'injected confirmation failure'; END IF; RETURN NEW; END $$;
       CREATE TRIGGER reject_confirmation BEFORE INSERT ON ${target} FOR EACH ROW EXECUTE FUNCTION public.reject_confirmation()`);
     const before = await balances();
-    await expect(answer()).rejects.toThrow("injected confirmation failure");
+    await answer();
+    expect(await runBackground()).toEqual({ resolved: 0, waiting: 1 });
     expect(await balances()).toEqual(before);
     const saved = await read();
-    expect(saved).toMatchObject({ answer: "yes", state: "picking_required", pickedQuantity: 0 });
+    expect(saved).toMatchObject({ answer: "yes", state: "picking_required", pickedQuantity: 0, reviewReason: "injected confirmation failure" });
     await context.pool.query(`DROP TRIGGER reject_confirmation ON ${target}`);
-    expect(await answer(command(saved.revision))).toMatchObject({ state: "resolved", pickedQuantity: 2 });
+    expect(await runBackground(31 * 60_000)).toEqual({ resolved: 1, waiting: 0 });
+    expect(await read()).toMatchObject({ state: "resolved", pickedQuantity: 2 });
     expect(await balances()).toMatchObject({ picks: 1, costs: 1 });
   });
   it.each(["on_hand", "mixed", "wrong_bin", "voided"])("retains review when shipment evidence cannot authorize this transfer: %s", async kind => {
@@ -148,42 +163,51 @@ suite("confirmed missing pick uses the real atomic inventory and FIFO owners", (
       kind === "wrong_bin" ? "from_location_id=999" : "voided_at=now()";
     await context.pool.query("UPDATE inventory.inventory_transactions SET " + change);
     const before = await balances();
-    await expect(answer()).rejects.toMatchObject({ code: "POSTED_INVENTORY_REVIEW_REQUIRED" });
+    await answer();
+    expect(await runBackground()).toEqual({ resolved: 0, waiting: 1 });
     expect(await balances()).toEqual(before);
-    expect(await read()).toMatchObject({ answer: "yes", state: "picking_required", pickedQuantity: 0 });
+    expect(await read()).toMatchObject({ answer: "yes", state: "picking_required", pickedQuantity: 0, reviewReason: expect.any(String) });
   });
   it("does not invent inventory when the original bin has no on-hand stock", async () => {
     await context.pool.query("UPDATE inventory.inventory_levels SET variant_qty=0,reserved_qty=0; UPDATE inventory.inventory_lots SET qty_on_hand=0,qty_reserved=0");
     const before = await balances();
-    await expect(answer()).rejects.toMatchObject({ code: "SOURCE_INVENTORY_REVIEW_REQUIRED" });
+    await answer();
+    expect(await runBackground()).toEqual({ resolved: 0, waiting: 1 });
     expect(await balances()).toEqual(before);
   });
   it("rolls back a level movement if FIFO lots cannot cover it", async () => {
     await context.pool.query("UPDATE inventory.inventory_lots SET qty_on_hand=0,qty_reserved=0");
     const before = await balances();
-    await expect(answer()).rejects.toThrow("Insufficient FIFO lot inventory");
+    await answer();
+    expect(await runBackground()).toEqual({ resolved: 0, waiting: 1 });
+    expect((await read()).reviewReason).toContain("Insufficient FIFO lot inventory");
     expect(await balances()).toEqual(before);
   });
   it("can finish after the inventory commit succeeded but closing the correction failed", async () => {
     await context.pool.query("CREATE FUNCTION public.reject_close() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.state='resolved' THEN RAISE EXCEPTION 'injected close failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_close BEFORE UPDATE ON wms.pick_corrections FOR EACH ROW EXECUTE FUNCTION public.reject_close()");
     const request = command();
-    await expect(answer(request)).rejects.toThrow("injected close failure");
+    await answer(request);
+    expect(await runBackground()).toEqual({ resolved: 0, waiting: 1 });
     expect(await balances()).toMatchObject({ picks: 1, costs: 1, shipments: 1, progress: 2 });
     expect(await read()).toMatchObject({ answer: "yes", state: "picking_required", pickedQuantity: 2 });
     const committed = await balances();
     await context.pool.query("DROP TRIGGER reject_close ON wms.pick_corrections");
+    expect(await runBackground()).toEqual({ resolved: 1, waiting: 0 });
     expect(await answer(request)).toMatchObject({ state: "resolved" });
     expect(await balances()).toEqual(committed);
   });
   it("does not certify a picked-balance transfer for a conflicting non-stock policy", async () => {
     await context.pool.query("UPDATE wms.order_items SET inventory_tracking=false WHERE id=11");
     const before = await balances();
-    await expect(answer()).rejects.toMatchObject({ code: "POSTED_INVENTORY_REVIEW_REQUIRED" });
+    await answer();
+    expect(await runBackground()).toEqual({ resolved: 0, waiting: 1 });
     expect(await balances()).toEqual(before);
   });
   it("still records Yes normally before shipping posts inventory", async () => {
     await context.pool.query("DELETE FROM inventory.inventory_transactions");
-    expect(await answer()).toMatchObject({ state: "resolved", pickedQuantity: 2 });
+    await answer();
+    expect(await runBackground()).toEqual({ resolved: 1, waiting: 0 });
+    expect(await read()).toMatchObject({ state: "resolved", pickedQuantity: 2 });
     expect(await balances()).toMatchObject({ picks: 1, costs: 1, shipments: 0, progress: 2 });
   });
 });

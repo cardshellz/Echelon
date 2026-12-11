@@ -183,6 +183,9 @@ describe("Priority 10 Batch WMS-1 — Warehouse Execution Safeguards", () => {
           recoverSupplierReturns: async () => {
             calls.push("returns");
           },
+          reconcileConfirmedPicks: async () => {
+            calls.push("confirmed-picks");
+          },
         },
         { operationTimeoutMs: 20 },
       );
@@ -190,7 +193,7 @@ describe("Priority 10 Batch WMS-1 — Warehouse Execution Safeguards", () => {
       await new Promise((r) => setTimeout(r, 80));
       worker.stop();
 
-      expect(calls).toEqual(["replen", "transfers", "interwarehouse", "returns"]);
+      expect(calls).toEqual(["replen", "transfers", "interwarehouse", "returns", "confirmed-picks"]);
       expect(errSpy).toHaveBeenCalledWith(
         expect.stringContaining("recoverPendingPickingCommands"),
       );
