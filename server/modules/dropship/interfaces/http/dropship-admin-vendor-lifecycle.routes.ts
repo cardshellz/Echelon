@@ -165,6 +165,7 @@ export function registerDropshipAdminVendorLifecycleRoutes(
         const result = await service.resetTestVendor({
           vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
           confirmation: req.body?.confirmation,
+          cancelOpenTestOrdersAndRmas: req.body?.cancelOpenTestOrdersAndRmas === true,
           reason: req.body?.reason,
           idempotencyKey: extractIdempotencyKey(req),
           actor: { actorType: "admin", actorId: sessionUser(req)?.id },
@@ -238,6 +239,7 @@ const CONFLICT_CODES = new Set([
   "DROPSHIP_VENDOR_CLOSED_IMMUTABLE",
   "DROPSHIP_VENDOR_NOT_QA_TEST_ACCOUNT",
   "DROPSHIP_VENDOR_TEST_RESET_ACTIVE_ORDERS_BLOCKED",
+  "DROPSHIP_QA_RESET_ORDER_STOP_BLOCKED",
   "DROPSHIP_VENDOR_RETURN_WINDOW_HOLD_ACTIVE",
   "DROPSHIP_VENDOR_WALLET_SETTLEMENT_BLOCKED",
   "DROPSHIP_WALLET_SETTLEMENT_PENDING_FUNDS_BLOCKED",

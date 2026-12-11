@@ -179,6 +179,7 @@ export default function PartnerLifecycleOpsTab() {
   const [settlementMethod, setSettlementMethod] = useState<"stripe_refund" | "external_payout">("stripe_refund");
   const [externalReference, setExternalReference] = useState("");
   const [waiveReturnWindowHold, setWaiveReturnWindowHold] = useState(false);
+  const [cancelOpenTestOrdersAndRmas, setCancelOpenTestOrdersAndRmas] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
@@ -229,6 +230,9 @@ export default function PartnerLifecycleOpsTab() {
     setSettlementMethod("stripe_refund");
     setExternalReference("");
     setWaiveReturnWindowHold(false);
+    setCancelOpenTestOrdersAndRmas(
+      action === "reset_test" && (vendor.inFlightOrderCount > 0 || vendor.openRmaCount > 0),
+    );
     setErrorMessage("");
   }
 
@@ -273,6 +277,7 @@ export default function PartnerLifecycleOpsTab() {
       };
       if (dialogTarget.action === "reset_test") {
         body.confirmation = "RESET";
+        body.cancelOpenTestOrdersAndRmas = cancelOpenTestOrdersAndRmas;
       } else if (dialogTarget.action === "set_qa_test_mode") {
         body.enabled = !dialogTarget.vendor.isQaTestAccount;
       } else if (dialogTarget.action === "settle_wallet") {
@@ -778,17 +783,36 @@ export default function PartnerLifecycleOpsTab() {
             </div>
 
             {dialogTarget?.action === "reset_test" && (
-              <div className="space-y-1.5">
-                <label className="text-sm font-medium" htmlFor="vendor-reset-confirm">
-                  Type <span className="font-mono font-bold">RESET</span> to confirm internal QA wipe *
-                </label>
-                <Input
-                  id="vendor-reset-confirm"
-                  value={resetConfirmation}
-                  onChange={(e) => setResetConfirmation(e.target.value)}
-                  placeholder="RESET"
-                  className="font-mono"
-                />
+              <div className="space-y-3">
+                {(dialogTarget.vendor.inFlightOrderCount > 0 || dialogTarget.vendor.openRmaCount > 0) && (
+                  <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50/70 p-3 text-xs text-amber-950">
+                    <Checkbox
+                      id="cancel-open-test-orders-rmas"
+                      checked={cancelOpenTestOrdersAndRmas}
+                      onCheckedChange={(checked) => setCancelOpenTestOrdersAndRmas(checked === true)}
+                    />
+                    <label htmlFor="cancel-open-test-orders-rmas" className="cursor-pointer leading-snug">
+                      <strong>
+                        Cancel {dialogTarget.vendor.inFlightOrderCount} unshipped QA test order(s) & close{" "}
+                        {dialogTarget.vendor.openRmaCount} open test RMA(s)
+                      </strong>
+                      : stops any unshipped OMS/WMS test orders, refunds debited test order funds back to the wallet ledger cleanly, and closes uncredited test RMAs so you can run <strong>Settle Wallet</strong> right after.
+                    </label>
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  <label className="text-sm font-medium" htmlFor="vendor-reset-confirm">
+                    Type <span className="font-mono font-bold">RESET</span> to confirm internal QA wipe *
+                  </label>
+                  <Input
+                    id="vendor-reset-confirm"
+                    value={resetConfirmation}
+                    onChange={(e) => setResetConfirmation(e.target.value)}
+                    placeholder="RESET"
+                    className="font-mono"
+                  />
+                </div>
               </div>
             )}
           </div>

@@ -23,7 +23,18 @@ import {
 import type { DropshipEntitlementStatus } from "../domain/auth";
 import { DropshipError } from "../domain/errors";
 import { resolveDropshipVendorProvisioningStatus } from "../domain/vendor-provisioning";
-import { rejectVendorPaymentHoldsOnSuspensionWithClient } from "./dropship-payment-hold-expiration.repository";
+import type { DropshipMarketplaceCancelStop } from "../application/dropship-ports";
+import { getDropshipMarketplaceCancelStop } from "./dropship-fulfillment-sync.registry";
+import {
+  finalizeStoppedAcceptedIntakeForQaResetWithClient,
+  listAcceptedUnshippedIntakesForQaReset,
+  type QaResetAcceptedOrderCandidate,
+} from "./dropship-marketplace-order-cancel.repository";
+import {
+  cancelNeverChargedTestIntakesForQaResetWithClient,
+  rejectVendorPaymentHoldsOnSuspensionWithClient,
+} from "./dropship-payment-hold-expiration.repository";
+import { closeOpenTestRmasForQaResetWithClient } from "./dropship-return.repository";
 import { StripeDropshipFundingProvider } from "./dropship-stripe-funding.provider";
 import {
   forfeitRemainingWalletRewardsWithClient,
@@ -126,6 +137,7 @@ const VENDOR_SUMMARY_SELECT_SQL = `
         WHERE oi.status IN ('received', 'processing', 'retrying', 'payment_hold', 'exception')
            OR (
              oi.status = 'accepted'
+             AND COALESCE(oi.cancellation_status, '') <> 'marketplace_cancel_stopped'
              AND COALESCE(o.status, '') NOT IN ('shipped', 'delivered', 'cancelled')
              AND COALESCE(ship.has_wms_shipped, false) = false
            )
@@ -175,13 +187,17 @@ export type RefundStripePaymentIntentFn = (input: {
   idempotencyKey: string;
 }) => Promise<{ refundId: string; amountCents: number; status: string | null }>;
 
+export type StopAcceptedOrderForCancelFn = DropshipMarketplaceCancelStop["stopOrderForMarketplaceCancel"];
+
 export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVendorLifecycleRepository {
   private readonly refundStripePaymentIntent: RefundStripePaymentIntentFn;
+  private readonly stopAcceptedOrderForCancel?: StopAcceptedOrderForCancelFn;
 
   constructor(
     private readonly dbPool: Pool = defaultPool,
     options?: {
       refundStripePaymentIntent?: RefundStripePaymentIntentFn;
+      stopAcceptedOrderForCancel?: StopAcceptedOrderForCancelFn;
     },
   ) {
     if (options?.refundStripePaymentIntent) {
@@ -190,6 +206,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
       const stripeProvider = new StripeDropshipFundingProvider();
       this.refundStripePaymentIntent = (input) => stripeProvider.refundWalletPaymentIntent(input);
     }
+    this.stopAcceptedOrderForCancel = options?.stopAcceptedOrderForCancel;
   }
 
   async listVendors(input: ListDropshipAdminVendorsInput & { now?: Date }): Promise<DropshipAdminVendorListResult> {
@@ -716,6 +733,75 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
   async resetTestVendor(
     input: AdminResetTestVendorInput & { now: Date },
   ): Promise<DropshipAdminVendorLifecycleMutationResult> {
+    let stoppedAcceptedCandidates: QaResetAcceptedOrderCandidate[] = [];
+    if (input.cancelOpenTestOrdersAndRmas) {
+      // Verify QA Test Mode BEFORE asking OMS to stop any accepted orders.
+      const preflight = await this.dbPool.query<{ is_qa_test_account: boolean }>(
+        `SELECT CASE
+           WHEN LOWER(COALESCE(metadata->>'isQaTestAccount', 'false')) IN ('true', '1') THEN true
+           ELSE false
+         END AS is_qa_test_account
+         FROM dropship.dropship_vendors
+         WHERE id = $1
+         LIMIT 1`,
+        [input.vendorId],
+      );
+      if (!preflight.rows[0]) {
+        throw new DropshipError(
+          "DROPSHIP_VENDOR_NOT_FOUND",
+          `Dropship partner #${input.vendorId} was not found.`,
+          { vendorId: input.vendorId, retryable: false },
+        );
+      }
+      if (!preflight.rows[0].is_qa_test_account) {
+        throw new DropshipError(
+          "DROPSHIP_VENDOR_NOT_QA_TEST_ACCOUNT",
+          "Reset Test (QA) is locked on real customer accounts. Enable 'QA Test Mode' on this partner first if it is a designated internal test account.",
+          { vendorId: input.vendorId, isQaTestAccount: false, retryable: false },
+        );
+      }
+
+      const acceptedCandidates = await listAcceptedUnshippedIntakesForQaReset(
+        this.dbPool,
+        input.vendorId,
+      );
+      if (acceptedCandidates.length > 0) {
+        const stopFn =
+          this.stopAcceptedOrderForCancel
+          ?? getDropshipMarketplaceCancelStop()?.stopOrderForMarketplaceCancel;
+        for (const candidate of acceptedCandidates) {
+          if (candidate.omsOrderId !== null) {
+            if (!stopFn) {
+              throw new DropshipError(
+                "DROPSHIP_QA_RESET_ORDER_STOP_BLOCKED",
+                "OMS marketplace cancellation port is not wired in this process; cannot stop accepted orders safely.",
+                { vendorId: input.vendorId, intakeId: candidate.intakeId, omsOrderId: candidate.omsOrderId, retryable: false },
+              );
+            }
+            const stopResult = await stopFn({
+              omsOrderId: candidate.omsOrderId,
+              intakeId: candidate.intakeId,
+            });
+            if (stopResult.kind === "already_shipped" || stopResult.kind === "not_stopped") {
+              throw new DropshipError(
+                "DROPSHIP_QA_RESET_ORDER_STOP_BLOCKED",
+                `Cannot auto-cancel order ${candidate.externalOrderNumber ?? candidate.externalOrderId} (OMS #${candidate.omsOrderId}): OMS reported '${stopResult.kind}' (a carrier label may already be purchased or shipped in ShipStation). Void the shipment first.`,
+                {
+                  vendorId: input.vendorId,
+                  intakeId: candidate.intakeId,
+                  omsOrderId: candidate.omsOrderId,
+                  verdict: stopResult.kind,
+                  shipments: stopResult.shipments,
+                  retryable: false,
+                },
+              );
+            }
+          }
+          stoppedAcceptedCandidates.push(candidate);
+        }
+      }
+    }
+
     return this.executeIdempotentCommand({
       action: "reset_test",
       vendorId: input.vendorId,
@@ -725,6 +811,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         action: "reset_test",
         vendorId: input.vendorId,
         confirmation: input.confirmation,
+        cancelOpenTestOrdersAndRmas: input.cancelOpenTestOrdersAndRmas,
         reason: input.reason,
       },
       now: input.now,
@@ -737,11 +824,61 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
           );
         }
 
-        if (before.inFlightOrderCount > 0) {
+        let cancelledUnchargedOrders = 0;
+        let stoppedAcceptedOrders = 0;
+        let refundedOrderCashCents = 0;
+        let refundedOrderRewardsCents = 0;
+        let closedTestRmas = 0;
+
+        if (input.cancelOpenTestOrdersAndRmas) {
+          const neverCharged = await cancelNeverChargedTestIntakesForQaResetWithClient(client, {
+            vendorId: input.vendorId,
+            reason: input.reason,
+            actorId: input.actor.actorId ?? null,
+            now: input.now,
+          });
+          cancelledUnchargedOrders = neverCharged.cancelledCount;
+
+          for (const candidate of stoppedAcceptedCandidates) {
+            const finalized = await finalizeStoppedAcceptedIntakeForQaResetWithClient(client, {
+              intakeId: candidate.intakeId,
+              vendorId: input.vendorId,
+              reason: input.reason,
+              actorId: input.actor.actorId ?? null,
+              now: input.now,
+            });
+            stoppedAcceptedOrders += 1;
+            refundedOrderCashCents += finalized.refundedCashCents;
+            refundedOrderRewardsCents += finalized.refundedRewardsCents;
+          }
+
+          const closedRmas = await closeOpenTestRmasForQaResetWithClient(client, {
+            vendorId: input.vendorId,
+            reason: input.reason,
+            actorId: input.actor.actorId ?? null,
+            idempotencyKey: input.idempotencyKey,
+            now: input.now,
+          });
+          closedTestRmas = closedRmas.closedCount;
+
+          const refreshed = await loadVendorSummaryById(client, input.vendorId, input.now);
+          if (refreshed.inFlightOrderCount > 0) {
+            throw new DropshipError(
+              "DROPSHIP_VENDOR_TEST_RESET_ACTIVE_ORDERS_BLOCKED",
+              `${refreshed.inFlightOrderCount} in-flight order(s) could not be stopped automatically (e.g. mid-claim or newly received). Retry in a moment or inspect Dropship Orders.`,
+              { vendorId: input.vendorId, inFlightOrderCount: refreshed.inFlightOrderCount, retryable: false },
+            );
+          }
+        } else if (before.inFlightOrderCount > 0 || before.openRmaCount > 0) {
           throw new DropshipError(
             "DROPSHIP_VENDOR_TEST_RESET_ACTIVE_ORDERS_BLOCKED",
-            `Cannot reset test vendor while ${before.inFlightOrderCount} in-flight order(s) are still unshipped or processing.`,
-            { vendorId: input.vendorId, inFlightOrderCount: before.inFlightOrderCount, retryable: false },
+            `Cannot reset test vendor while ${before.inFlightOrderCount} in-flight order(s) or ${before.openRmaCount} open RMA(s) remain. Check 'Cancel unshipped QA test orders & close open test RMAs' in the dialog to clear them safely.`,
+            {
+              vendorId: input.vendorId,
+              inFlightOrderCount: before.inFlightOrderCount,
+              openRmaCount: before.openRmaCount,
+              retryable: false,
+            },
           );
         }
 
@@ -897,11 +1034,29 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
             resetToStatus: "onboarding",
             preservedQaTestMode: true,
             preservedImmutableLedgers: true,
+            cancelledUnchargedOrders,
+            stoppedAcceptedOrders,
+            refundedOrderCashCents,
+            refundedOrderRewardsCents,
+            closedTestRmas,
           },
           now: input.now,
         });
 
-        return `Test partner #${input.vendorId} reset to clean onboarding (0 picks, disconnected store, autopay & passkeys cleared; financial ledgers preserved).`;
+        const clearedParts: string[] = [];
+        const totalOrdersCleared = cancelledUnchargedOrders + stoppedAcceptedOrders;
+        if (totalOrdersCleared > 0) {
+          const refundNote = refundedOrderCashCents > 0
+            ? ` ($${(refundedOrderCashCents / 100).toFixed(2)} refunded to wallet)`
+            : "";
+          clearedParts.push(`${totalOrdersCleared} unshipped test order(s) cancelled${refundNote}`);
+        }
+        if (closedTestRmas > 0) {
+          clearedParts.push(`${closedTestRmas} open test RMA(s) closed`);
+        }
+        const clearedSuffix = clearedParts.length > 0 ? `; ${clearedParts.join(", ")}` : "";
+
+        return `Test partner #${input.vendorId} reset to clean onboarding (0 picks, disconnected store, autopay & passkeys cleared${clearedSuffix}; financial ledgers preserved).`;
       },
     });
   }
