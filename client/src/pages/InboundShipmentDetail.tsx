@@ -420,7 +420,7 @@ export default function InboundShipmentDetail() {
     performedByName: "",
     costDate: "",
   });
-  const purchaseTaxTypes = usePurchaseTaxTypes(["duty", "tax"].includes(newCost.costType));
+  const purchaseTaxTypes = usePurchaseTaxTypes(newCost.costType === "tax");
 
   // Edit cost form
   const [editingCost, setEditingCost] = useState<ShipmentCostEditor | null>(null);
@@ -3329,6 +3329,7 @@ export default function InboundShipmentDetail() {
               <Select value={newCost.costType} onValueChange={(v) => setNewCost((prev) => ({
                 ...prev,
                 costType: v,
+                ...(v !== "tax" ? { taxTypeId: "" } : {}),
                 allocationMethod: COST_TYPE_ALLOCATION_OVERRIDES[v] || "default",
               }))}>
                 <SelectTrigger className="h-10">
@@ -3342,11 +3343,15 @@ export default function InboundShipmentDetail() {
               </Select>
             </div>
 
-            {["tax", "duty"].includes(newCost.costType) && <div className="space-y-2"><Label htmlFor="new-cost-tax-type">Tax type</Label>
+            {newCost.costType === "tax" && <div className="space-y-2"><Label htmlFor="new-cost-tax-type">Tax type *</Label>
               <select id="new-cost-tax-type" className="w-full rounded border bg-background p-2" value={newCost.taxTypeId ?? ""} onChange={event => setNewCost(previous => ({ ...previous, taxTypeId: event.target.value }))}>
                 <option value="">Choose a tax type</option>{purchaseTaxTypes.data?.map(type => <option value={type.id} key={type.id}>{type.code} · {type.name}</option>)}</select>
               {purchaseTaxTypes.error && <p role="alert">{purchaseTaxTypes.error.message}</p>}
-              <p className="text-xs text-muted-foreground">Uses the treatment saved in Settings → Procurement. Receiving inherits it automatically.</p>
+              {!purchaseTaxTypes.isLoading && (purchaseTaxTypes.data?.length ?? 0) === 0 ? (
+                <p className="text-xs text-amber-700">No VAT/sales tax types are configured in Settings → Procurement. For US customs import duties or tariffs (included in landed inventory COGS), select Cost Type = Duty.</p>
+              ) : (
+                <p className="text-xs text-muted-foreground">Uses the treatment saved in Settings → Procurement. Receiving inherits it automatically.</p>
+              )}
             </div>}
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-2">

@@ -34,8 +34,8 @@ const PO_DIRECT_COST_TYPE_OPTIONS = [
 
 const SHIPMENT_COST_TYPE_OPTIONS = [
   { value: "freight", label: "Freight / Carrier Shipping" },
-  { value: "duty", label: "Customs Duty" },
-  { value: "tax", label: "Import Tax / Tariff" },
+  { value: "duty", label: "Customs Duty / Tariff" },
+  { value: "tax", label: "Import VAT / Sales Tax" },
   { value: "brokerage", label: "Customs Brokerage" },
   { value: "insurance", label: "Cargo Insurance" },
   { value: "drayage", label: "Drayage / Port Trucking" },
@@ -106,7 +106,7 @@ export function PoSeamlessFreightDutyDialog(props: {
   const [costDate, setCostDate] = useState<string>("");
   const [description, setDescription] = useState<string>("");
 
-  const needsTaxType = hasShipments && (costType === "duty" || costType === "tax");
+  const needsTaxType = hasShipments && costType === "tax";
   const purchaseTaxTypes = usePurchaseTaxTypes(open && needsTaxType);
 
   React.useEffect(() => {
@@ -157,7 +157,7 @@ export function PoSeamlessFreightDutyDialog(props: {
       const shipment = activeShipments.find((s) => String(s.id) === selectedShipmentId) ?? activeShipments[0];
       if (!shipment) throw new Error("Select a linked Inbound Shipment.");
       if (needsTaxType && !taxTypeId) {
-        throw new Error("Choose a configured tax type for duty or tax charges.");
+        throw new Error("Choose a configured tax type for tax charges (or select Customs Duty / Tariff for import duties).");
       }
 
       const wasClosed = shipment.status === "closed";
@@ -352,20 +352,25 @@ export function PoSeamlessFreightDutyDialog(props: {
 
           {needsTaxType && (
             <div className="space-y-1.5">
-              <Label htmlFor="po-seamless-tax-type">Tax / Duty Rule *</Label>
+              <Label htmlFor="po-seamless-tax-type">Tax Rule *</Label>
               <select
                 id="po-seamless-tax-type"
                 className="w-full rounded-md border bg-background px-3 py-2 text-sm"
                 value={taxTypeId}
                 onChange={(e) => setTaxTypeId(e.target.value)}
               >
-                <option value="">Choose configured tax/duty type...</option>
+                <option value="">Choose configured tax type...</option>
                 {purchaseTaxTypes.data?.map((t) => (
                   <option key={t.id} value={t.id}>
                     {t.code} · {t.name} ({t.treatment})
                   </option>
                 ))}
               </select>
+              {!purchaseTaxTypes.isLoading && (purchaseTaxTypes.data?.length ?? 0) === 0 && (
+                <p className="text-xs text-amber-700">
+                  No VAT/sales tax types are configured in Settings → Procurement. Use Customs Duty / Tariff for US import duties.
+                </p>
+              )}
             </div>
           )}
 

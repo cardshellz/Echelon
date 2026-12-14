@@ -29,7 +29,7 @@ describe("shipment cost command boundary", () => {
 
   it("accepts all existing cost types and allocation methods", () => {
     for (const costType of SHIPMENT_COST_TYPES) {
-      const taxType = costType === "tax" || costType === "duty" ? { taxTypeId: 1 } : {};
+      const taxType = costType === "tax" ? { taxTypeId: 1 } : {};
       expect(shipmentCostCreateSchema.safeParse({ costType, ...taxType }).success).toBe(true);
     }
     for (const allocationMethod of [...SHIPMENT_COST_ALLOCATION_METHODS, null]) {
@@ -37,13 +37,26 @@ describe("shipment cost command boundary", () => {
     }
   });
 
-  it.each(["tax", "duty"])("requires a configured type for a new %s charge", (costType) => {
+  it("requires a configured type for a new tax charge while allowing duty without one", () => {
     for (const taxTypeId of [undefined, null, 0, -1, "1", 1.5, 2_147_483_648]) {
-      expect(shipmentCostCreateSchema.safeParse({ costType, taxTypeId }).success).toBe(false);
+      expect(shipmentCostCreateSchema.safeParse({ costType: "tax", taxTypeId }).success).toBe(false);
     }
-    expect(shipmentCostCreateSchema.parse({ costType, taxTypeId: 12, actualCents: 0 })).toEqual({
-      costType, taxTypeId: 12, actualCents: 0,
+    expect(shipmentCostCreateSchema.parse({ costType: "tax", taxTypeId: 12, actualCents: 0 })).toEqual({
+      costType: "tax", taxTypeId: 12, actualCents: 0,
     });
+
+    expect(shipmentCostCreateSchema.parse({ costType: "duty", actualCents: 185375 })).toEqual({
+      costType: "duty", actualCents: 185375,
+    });
+    expect(shipmentCostCreateSchema.parse({ costType: "duty", taxTypeId: null, actualCents: 185375 })).toEqual({
+      costType: "duty", taxTypeId: null, actualCents: 185375,
+    });
+    expect(shipmentCostCreateSchema.parse({ costType: "duty", taxTypeId: 12, actualCents: 0 })).toEqual({
+      costType: "duty", taxTypeId: 12, actualCents: 0,
+    });
+    for (const badId of [0, -1, "1", 1.5, 2_147_483_648]) {
+      expect(shipmentCostCreateSchema.safeParse({ costType: "duty", taxTypeId: badId }).success).toBe(false);
+    }
   });
 
   it.each([
