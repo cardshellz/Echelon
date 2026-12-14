@@ -44,6 +44,16 @@ export function usePurchaseOrderEntry() {
       const generation = visit.current.generation;
       return { isCurrent: () => mounted.current && active.current === context && visit.current.generation === generation };
     },
+    discard(saved: PurchaseOrderEntryRecovery) {
+      if (!context || !mounted.current || active.current !== context || running.current.has(context)) return;
+      try {
+        context.store.complete(saved.key);
+        setCommandError(null);
+      } catch (error) {
+        setCommandError(error instanceof Error ? error.message : "Saved purchase request could not be cleared.");
+      }
+      refresh();
+    },
     async execute(body: PurchaseOrderEntryCommand, pinned?: PurchaseOrderEntryRecovery) {
       if (!context || !mounted.current || active.current !== context || !allowed(body.action)) throw new Error("The purchasing operator or permission changed. Review the current operator and saved request before sending.");
       if (running.current.has(context)) throw new Error("The saved purchase request is already being confirmed.");

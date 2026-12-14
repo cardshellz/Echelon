@@ -26,7 +26,7 @@ function buildInsertChain(returnValue: any[] = []) {
   };
 }
 
-function buildMockDb(headerReturn: any, captureInserts: any[]) {
+function buildMockDb(headerReturn: any, captureInserts: any[], vendorProductRows: any[] = []) {
   // We capture each .insert(table).values(rows) call so we can assert on
   // the row payload written for purchase_order_lines.
   const txInsert = vi.fn((table: any) => {
@@ -61,7 +61,7 @@ function buildMockDb(headerReturn: any, captureInserts: any[]) {
         isActive: true,
       }];
     }
-    if (table === vendorProducts) return [];
+    if (table === vendorProducts) return vendorProductRows;
     return [];
   };
   const tx = {
@@ -293,6 +293,71 @@ describe("mills — createPurchaseOrderWithLines stores both columns", () => {
     expect(linesInsert.rows[0].unitCostMills).toBe(12345);
     // millsToCents(12345) = round_half_up(12345/100) = 123
     expect(linesInsert.rows[0].unitCostCents).toBe(123);
+  });
+
+  it("detaches variant-mismatched vendorProductId and downgrades vendor_catalog to manual while preserving verified quote terms", async () => {
+    const quotedAt = new Date("2026-12-10T00:00:00.000Z");
+    const catalogRow = {
+      id: 91,
+      vendorId: 1,
+      productId: 1,
+      productVariantId: 67, // catalog mapping points to old/different variant 67
+      vendorSku: "SUP-SKU-67",
+      isActive: 1,
+      pricingBasis: "per_piece",
+      unitCostMills: 700,
+      unitCostCents: 7,
+      quotedUnitCostMills: 700,
+      quotedAt,
+      quoteValidUntil: "2099-12-31",
+      quoteReference: "QT-2026-91",
+    };
+    const storage = buildMockStorage({
+      getVendorProductById: vi.fn().mockResolvedValue(catalogRow),
+    });
+    const captureInserts: any[] = [];
+    const svc = createPurchasingService(
+      buildMockDb({ id: 100 }, captureInserts, [catalogRow]),
+      storage,
+      { now: () => new Date("2026-12-14T12:00:00.000Z") },
+    );
+
+    await svc.createPurchaseOrderWithLines({
+      vendorId: 1,
+      lines: [
+        {
+          productId: 1,
+          expectedReceiveVariantId: 11, // buyer chose active receive variant 11 (!== 67)
+          expectedReceiveUnitsPerVariant: 1,
+          vendorProductId: 91,
+          pricingSource: "vendor_catalog",
+          orderQty: 100,
+          pricing: {
+            basis: "per_piece",
+            quantityPieces: 100,
+            unitCostMills: 700,
+          },
+        } as any,
+      ],
+    });
+
+    const linesInsert = captureInserts.find(
+      (c) => Array.isArray(c.rows) && c.rows[0]?.unitCostMills !== undefined,
+    );
+    expect(linesInsert).toBeTruthy();
+    expect(linesInsert.rows[0]).toMatchObject({
+      productId: 1,
+      productVariantId: 11,
+      expectedReceiveVariantId: 11,
+      vendorProductId: null,
+      pricingSource: "manual",
+      pricingBasis: "per_piece",
+      quotedUnitCostMills: 700,
+      vendorSku: "SUP-SKU-67",
+      quoteReference: "QT-2026-91",
+      quotedAt,
+      quoteValidUntil: "2099-12-31",
+    });
   });
 });
 

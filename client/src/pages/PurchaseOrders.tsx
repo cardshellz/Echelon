@@ -463,7 +463,7 @@ export default function PurchaseOrders() {
   }
   const recoveryPanel = <PurchaseOrderEntryRecoveryNotice recovery={purchaseEntry.recovery} storageError={purchaseEntry.error}
     error={purchaseEntry.commandError} pending={purchaseEntry.pending} allowed={purchaseEntry.recovery ? purchaseEntry.allowed(purchaseEntry.recovery.body.action) : false}
-    onRecover={recoverPurchaseEntry} onRead={purchaseEntry.refresh} />;
+    onRecover={recoverPurchaseEntry} onDiscard={purchaseEntry.discard} onRead={purchaseEntry.refresh} />;
 
   const createVendorMutation = useMutation({
     mutationFn: async (data: typeof newVendor) => {
@@ -557,6 +557,10 @@ export default function PurchaseOrders() {
     const normalized = inlinePricingEvaluation.normalized;
     const quoteMetadata = inlineQuoteMetadataEvaluation.metadata;
     if (!inlineSelectedVariant || !pricing || !normalized || !quoteMetadata) return;
+    const catalogMatchesReceiveVariant =
+      Boolean(inlineSelectedCatalogEntry) &&
+      (inlineSelectedCatalogEntry.productVariantId == null ||
+        Number(inlineSelectedCatalogEntry.productVariantId) === Number(inlineSelectedVariant.id));
     const newItem: InlineLineItem = {
       id: `temp-${Date.now()}-${Math.random()}`,
       productId: inlineSelectedProduct?.id || 0,
@@ -569,11 +573,11 @@ export default function PurchaseOrders() {
       unitCostMills: normalized.unitCostMills,
       unitCostCents: normalized.unitCostCents,
       pricing,
-      pricingSource: inlineSelectedCatalogEntry && inlineCatalogPricingUntouched
+      pricingSource: catalogMatchesReceiveVariant && inlineCatalogPricingUntouched
         ? "vendor_catalog"
         : "manual",
       vendorSku: inlineVendorSku,
-      vendorProductId: inlineSelectedCatalogEntry?.id,
+      vendorProductId: catalogMatchesReceiveVariant ? inlineSelectedCatalogEntry?.id : undefined,
       saveToVendorCatalog:
         inlineSaveToVendorCatalog &&
         pricing.basis !== "extended_total" &&
