@@ -23,7 +23,66 @@ import { registerPickingHistoryRoutes } from "./picking-history.routes";
 import { registerPickCorrectionRoutes } from "./pick-correction.routes";
 import { registerPickingAssignmentReleaseRoutes } from "./picking-assignment-release.routes";
 import { pickingCommandSchema, unpickingCommandSchema } from "@shared/types/picking-command";
+import { z } from "zod";
 import { logger } from "../../../../platform/observability/logger";
+
+const DETERMINISTIC_DOMAIN_ERROR_NAMES = new Set([
+  "InventoryAvailabilityClaimRepositoryError",
+  "InventoryAvailabilityClaimServiceError",
+  "InventoryAvailabilityRuntimeClaimError",
+  "CanonicalClaimInventoryMutationError",
+  "BuildDomainError",
+  "WmsOrderItemCommandError",
+  "InventoryQuantityError",
+  "PickCorrectionError",
+  "TransformationExecutionAuthorityError",
+  "ReplenishmentExecutionDomainError",
+]);
+
+const TRANSIENT_SQL_STATES = new Set(["40001", "40P01", "55P03"]);
+
+const reconcilePendingPickingCommandSchema = z.object({
+  action: z.enum(["pick", "unpick"]),
+  itemId: z.number().int().positive(),
+  commandId: z.string().uuid(),
+}).strict();
+
+export function resolvePickingRouteErrorResponse(
+  error: any,
+  fallbackMessage: string,
+): { status: number; body: Record<string, unknown> } {
+  const code = typeof error?.code === "string" ? error.code : undefined;
+  const errorName = typeof error?.name === "string" ? error.name : "";
+  const isTransient =
+    (code != null && (TRANSIENT_SQL_STATES.has(code) || /RETRY_EXHAUSTED$/.test(code))) ||
+    error?.ambiguous === true;
+  const isDeterministicDomainError =
+    !isTransient && DETERMINISTIC_DOMAIN_ERROR_NAMES.has(errorName);
+
+  const status = isTransient
+    ? 503
+    : error?.isOperational && typeof error.statusCode === "number"
+      ? error.statusCode
+      : errorName === "ValidationError"
+        ? 400
+        : isDeterministicDomainError
+          ? 409
+          : 500;
+
+  const reason = error?.context?.reason ?? error?.details?.reason ?? error?.reason ?? null;
+  const inProgress = code === "PICKING_COMMAND_IN_PROGRESS" || code === "FINANCIAL_COMMAND_IN_PROGRESS";
+  const commandRejected = status >= 400 && status < 500 && !inProgress;
+
+  return {
+    status,
+    body: {
+      error: error?.message || fallbackMessage,
+      ...(code ? { code } : {}),
+      ...(reason ? { reason } : {}),
+      ...(commandRejected ? { commandRejected: true } : {}),
+    },
+  };
+}
 
 export function registerPickingRoutes(app: Express) {
   registerPickingHistoryRoutes(app);
@@ -253,18 +312,27 @@ export function registerPickingRoutes(app: Express) {
       res.json(result);
     } catch (error: any) {
       logger.error("orders.picking_routes", { message: "Error updating item:", error: error });
-      const status = error?.isOperational && typeof error.statusCode === "number"
-        ? error.statusCode
-        : error?.name === "ValidationError" ? 400 : 500;
-      const reason = error?.context?.reason ?? error?.details?.reason ?? error?.reason ?? null;
-      const inProgress = error?.code === "PICKING_COMMAND_IN_PROGRESS" || error?.code === "FINANCIAL_COMMAND_IN_PROGRESS";
-      const commandRejected = status >= 400 && status < 500 && !inProgress;
-      res.status(status).json({
-        error: error.message || "Failed to update item",
-        code: error.code,
-        ...(reason ? { reason } : {}),
-        ...(commandRejected ? { commandRejected: true } : {}),
-      });
+      const resolved = resolvePickingRouteErrorResponse(error, "Failed to update item");
+      res.status(resolved.status).json(resolved.body);
+    }
+  });
+
+  app.post("/api/picking/commands/reconcile", requireAuth, requirePermission("picking", "perform"), async (req, res) => {
+    try {
+      const parsed = reconcilePendingPickingCommandSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          code: "RECONCILE_COMMAND_INVALID",
+          error: "Invalid command reconciliation request",
+          details: parsed.error.flatten(),
+        });
+      }
+      const { picking } = req.app.locals.services;
+      const result = await picking.reconcilePendingCommand(parsed.data);
+      res.json(result);
+    } catch (error: any) {
+      logger.error("orders.picking_routes", { message: "Error reconciling picking command:", error });
+      res.status(500).json({ error: "Failed to reconcile pending picking command" });
     }
   });
 
@@ -291,18 +359,8 @@ export function registerPickingRoutes(app: Express) {
       res.json(result);
     } catch (error: any) {
       logger.error("orders.picking_routes", { message: "Error unpicking item:", error: error });
-      const status = error?.isOperational && typeof error.statusCode === "number"
-        ? error.statusCode
-        : error?.name === "ValidationError" ? 400 : 500;
-      const reason = error?.context?.reason ?? error?.details?.reason ?? error?.reason ?? null;
-      const inProgress = error?.code === "PICKING_COMMAND_IN_PROGRESS" || error?.code === "FINANCIAL_COMMAND_IN_PROGRESS";
-      const commandRejected = status >= 400 && status < 500 && !inProgress;
-      res.status(status).json({
-        error: error.message || "Failed to unpick item",
-        code: error.code,
-        ...(reason ? { reason } : {}),
-        ...(commandRejected ? { commandRejected: true } : {}),
-      });
+      const resolved = resolvePickingRouteErrorResponse(error, "Failed to unpick item");
+      res.status(resolved.status).json(resolved.body);
     }
   });
 

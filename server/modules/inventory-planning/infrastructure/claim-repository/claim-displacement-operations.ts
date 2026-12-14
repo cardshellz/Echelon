@@ -46,6 +46,7 @@ import {
   releaseClaimResources,
   reserveClaimResources,
 } from "./claim-persistence";
+import { replanPooledFollowerClaims } from "./claim-pooled-conversions";
 import {
   hash,
   InventoryAvailabilityClaimRepositoryError,
@@ -489,6 +490,17 @@ export async function executeDisplaceForConfirmedShipment(
         const donorCommand = donorCommands.get(donorClaim.id.toString())!;
         await persistReplacement(donorOrder, donorClaim, donorPlan, donorCommand,
           releasedByClaim.get(donorClaim.id.toString())!, hash(donorCommand));
+      }
+
+      for (const supersededClaim of [claim, ...donorClaims]) {
+        await replanPooledFollowerClaims(deps, client, {
+          donorClaim: supersededClaim,
+          authority,
+          actor: command.actor,
+          reason: command.reason,
+          idempotencyPrefix: `displace:${command.idempotencyKey}:${supersededClaim.id}`,
+          occurredAt,
+        });
       }
 
       await client.query("COMMIT");

@@ -66,6 +66,10 @@ export class PendingPickingCommandConflictError extends Error {
   }
 }
 
+export type PendingCommandConflictReconciler = (
+  pendingCommand: StoredPickingCommand,
+) => Promise<"release" | "retain">;
+
 /** A lost response retains the exact intent across retry and page restart. Success releases it for the next action. */
 export async function sendPickingCommand<T>(
   action: PickingCommandAction,
@@ -74,10 +78,11 @@ export async function sendPickingCommand<T>(
   send: (command: StoredPickingCommand) => Promise<T>,
   storage: Storage = localStorage,
   newId = () => crypto.randomUUID(),
+  reconcileConflict?: PendingCommandConflictReconciler,
 ): Promise<T> {
   const key = `${storagePrefix}${action}:${itemId}`;
-  const existing = readStoredCommand(storage, key);
-  const command: StoredPickingCommand = existing
+  let existing = readStoredCommand(storage, key);
+  let command: StoredPickingCommand = existing
     ? existing.command
     : storedCommandSchema.parse({
         commandId: newId(),
@@ -106,7 +111,25 @@ export async function sendPickingCommand<T>(
   const comparablePrior = retryRetiredNo ? Object.fromEntries(Object.entries(priorIntent)
     .filter(([field]) => field !== "confirmCaseBreak" && field !== "replenSourceLocationId")) : priorIntent;
   if (canonicalJson(comparablePrior) !== canonicalJson(nextIntent)) {
-    throw new PendingPickingCommandConflictError(action, itemId, command);
+    let resolution: "release" | "retain" = "retain";
+    if (existing && reconcileConflict) {
+      try {
+        resolution = await reconcileConflict(command);
+      } catch {
+        resolution = "retain";
+      }
+    }
+    if (resolution !== "release") {
+      throw new PendingPickingCommandConflictError(action, itemId, command);
+    }
+    if (storage.getItem(key) === existing?.raw) {
+      storage.removeItem(key);
+    }
+    existing = null;
+    command = storedCommandSchema.parse({
+      commandId: newId(),
+      payload: JSON.parse(JSON.stringify(payload)),
+    });
   }
   const serialized = JSON.stringify(command);
   if (!existing) storage.setItem(key, serialized);

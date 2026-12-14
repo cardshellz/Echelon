@@ -220,4 +220,57 @@ describe("retained warehouse command intent", () => {
     expect(result).toEqual({ ok: true });
     expect(storage.length).toBe(0);
   });
+
+  it("automatically releases a stale uncommitted pending command when server reconciliation confirms zero physical commit", async () => {
+    const storage = memoryStorage();
+    const stuckPickAllId = "3dd24f69-8ec7-469b-89f7-3ff409ae935f";
+    const freshScanId = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+
+    // Simulate a historical 500 on Pick All (pickedQuantity: 6) leaving pending intent in localStorage.
+    await expect(
+      sendPickingCommand(
+        "pick",
+        330730,
+        { status: "completed", pickedQuantity: 6, pickMethod: "pick_all", warehouseLocationId: 1165 },
+        async () => {
+          throw new Error("Internal Server Error (500)");
+        },
+        storage,
+        () => stuckPickAllId,
+      ),
+    ).rejects.toThrow("Internal Server Error (500)");
+    expect(getPendingPickingCommand("pick", 330730, storage)?.commandId).toBe(stuckPickAllId);
+
+    // If the server says the prior command actually committed (or network is unreachable), keep blocking.
+    const committedReconciler = vi.fn(async () => "retain" as const);
+    await expect(
+      sendPickingCommand(
+        "pick",
+        330730,
+        { status: "in_progress", pickedQuantity: 2, pickMethod: "scan", warehouseLocationId: 1165 },
+        async () => ({ ok: true }),
+        storage,
+        () => freshScanId,
+        committedReconciler,
+      ),
+    ).rejects.toBeInstanceOf(PendingPickingCommandConflictError);
+    expect(committedReconciler).toHaveBeenCalledOnce();
+    expect(getPendingPickingCommand("pick", 330730, storage)?.commandId).toBe(stuckPickAllId);
+
+    // When the server confirms the stuck commandId never committed a physical receipt, release and execute the new scan!
+    const uncommittedReconciler = vi.fn(async () => "release" as const);
+    const sendScan = vi.fn(async (cmd) => ({ pickedQuantity: 2, usedCommandId: cmd.commandId }));
+    const scanResult = await sendPickingCommand(
+      "pick",
+      330730,
+      { status: "in_progress", pickedQuantity: 2, pickMethod: "scan", warehouseLocationId: 1165 },
+      sendScan,
+      storage,
+      () => freshScanId,
+      uncommittedReconciler,
+    );
+    expect(uncommittedReconciler).toHaveBeenCalledWith(expect.objectContaining({ commandId: stuckPickAllId }));
+    expect(scanResult).toEqual({ pickedQuantity: 2, usedCommandId: freshScanId });
+    expect(getPendingPickingCommand("pick", 330730, storage)).toBeNull();
+  });
 });

@@ -53,6 +53,18 @@ export interface RuntimeCanonicalClaimService {
   pickClaimLine(input: unknown): Promise<CanonicalAvailabilityClaimPickResult>;
   unpickClaimLine(input: unknown): Promise<CanonicalAvailabilityClaimPickResult>;
   reconcileCycleCount(input: unknown): Promise<CanonicalAvailabilityCycleCountReconciliationResult>;
+  repairStrandedPooledClaims?(input: {
+    actor: string;
+    reason: string;
+    orderIds?: readonly number[];
+  }): Promise<{
+    repaired: Array<{
+      orderId: number;
+      previousClaimId: string;
+      activeClaimId: string;
+      strategy: "in_place_line_promotion" | "whole_claim_replan";
+    }>;
+  }>;
 }
 
 export interface InventoryAvailabilityRuntimeClaimContext {
@@ -528,6 +540,31 @@ export class AuthorityAwareReservationService implements ReservationServiceContr
         claimId: cursor.claimId,
         actor: canonicalActor(userId),
         reason: "Re-reserve short order from newly available stock",
+      });
+    });
+  }
+
+  /** Heal active canonical claims whose pooled conversion shares point at released or superseded donors. */
+  async repairStrandedPooledClaims(
+    orderIds?: readonly number[],
+    userId?: string,
+  ): Promise<{
+    repaired: Array<{
+      orderId: number;
+      previousClaimId: string;
+      activeClaimId: string;
+      strategy: "in_place_line_promotion" | "whole_claim_replan";
+    }>;
+  }> {
+    const validatedIds = orderIds?.map((id) => positiveInteger(id, "orderId"));
+    return this.executor.execute(async (context) => {
+      if (context.authority !== "canonical" || typeof context.canonical.repairStrandedPooledClaims !== "function") {
+        return { repaired: [] };
+      }
+      return context.canonical.repairStrandedPooledClaims({
+        actor: canonicalActor(userId),
+        reason: "Heal stranded pooled conversion share against released or superseded donor",
+        ...(validatedIds ? { orderIds: validatedIds } : {}),
       });
     });
   }

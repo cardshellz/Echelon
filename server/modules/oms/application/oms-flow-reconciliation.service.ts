@@ -1111,6 +1111,22 @@ export async function refreshShortClaims(
 ): Promise<{ refreshed: number; declined: number; failed: number }> {
   const totals = { refreshed: 0, declined: 0, failed: 0 };
   const svc = dependencies.reservation;
+  if (typeof (svc as any)?.repairStrandedPooledClaims === "function") {
+    try {
+      const pooledRepair = await (svc as any).repairStrandedPooledClaims();
+      if (pooledRepair?.repaired?.length > 0) {
+        logger.info("oms.flow_reconciliation_service", {
+          message: `${LOG_PREFIX} healed ${pooledRepair.repaired.length} stranded pooled claim(s): ${pooledRepair.repaired
+            .map((r: any) => `order=${r.orderId}(${r.strategy}:${r.previousClaimId}->${r.activeClaimId})`)
+            .join(", ")}`,
+        });
+      }
+    } catch (err: any) {
+      logger.error("oms.flow_reconciliation_service", {
+        message: `${LOG_PREFIX} stranded pooled claim repair failed: ${err?.message ?? String(err)}`,
+      });
+    }
+  }
   if (!svc?.refreshShortClaimSupply) return totals;
 
   const candidates = await db.execute(sql`

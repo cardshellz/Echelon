@@ -682,3 +682,511 @@ suite.sequential("canonical picker case conversions with active quantity authori
     expect((await context.pool.query("SELECT fulfilled_quantity FROM wms.order_items WHERE id=21")).rows[0].fulfilled_quantity).toBe(2);
   });
 });
+
+suite.sequential("canonical pooled conversion in-place promotion, transitive cascade, and stranded repair (#66505, #66614)", () => {
+  let context: QuantityLedgerTestContext;
+  let owner: PostgresInventoryAvailabilityClaimRepository;
+  let donorClaimId: string;
+  let breakPathId: number;
+
+  beforeEach(async () => {
+    context = await createQuantityLedgerTestContext(url, disposable);
+    await prepareQuantityLotCreationMetadata(context.pool);
+    await context.pool.query("DROP TABLE inventory.availability_claim_dispatch_movements; DROP TABLE inventory.availability_claim_dispatch_receipts");
+    await context.pool.query(readFileSync("migrations/0662_inventory_availability_claim_dispatch.sql", "utf8"));
+    for (const table of ["availability_claim_dispatch_movements", "availability_claim_dispatch_receipts"]) {
+      await context.pool.query(`CREATE TRIGGER aa_cutover_writer_admission BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON inventory.${table}
+        FOR EACH STATEMENT EXECUTE FUNCTION inventory.pin_cutover_writer_admission()`);
+    }
+    await context.pool.query(readFileSync("migrations/0703_corrective_picking.sql", "utf8"));
+    for (const table of [replenRules, replenTierDefaults, warehouseSettings]) {
+      const definition = getTableConfig(table);
+      await context.pool.query(`CREATE TABLE IF NOT EXISTS inventory.${definition.name} (${definition.columns
+        .map((column) => `"${column.name}" ${column.getSQLType()}`).join(",")})`);
+    }
+
+    // Seed case variant 102->101 AND second pack/case pair 105->104 on product 20 BEFORE cutover opening freezes configuration!
+    await context.pool.query(`
+      INSERT INTO warehouse.warehouse_locations(id, warehouse_id, code) VALUES (200, 1, 'CASE');
+      INSERT INTO warehouse.product_locations(id, product_variant_id, warehouse_location_id, is_primary, status)
+        VALUES (101, 101, 100, 1, 'active');
+      INSERT INTO catalog.product_variants(id, product_id, sku, units_per_variant, hierarchy_level)
+        VALUES (102, 20, 'C200', 200, 2),
+               (104, 20, 'P10', 10, 1),
+               (105, 20, 'C400', 400, 2);
+      INSERT INTO warehouse.product_locations(id, product_variant_id, warehouse_location_id, is_primary, status)
+        VALUES (104, 104, 100, 1, 'active');
+      INSERT INTO inventory.inventory_levels(id, warehouse_location_id, product_variant_id, variant_qty, reserved_qty, picked_qty, packed_qty)
+        VALUES (20, 200, 102, 0, 0, 0, 0),
+               (40, 100, 104, 0, 0, 0, 0),
+               (50, 200, 105, 0, 0, 0, 0);
+      INSERT INTO inventory.inventory_lots(id, warehouse_location_id, product_variant_id, qty_received, qty_on_hand, qty_reserved, qty_picked, qty_packed,
+        status, received_at, unit_cost_mills, po_unit_cost_mills, packaging_cost_mills, landed_cost_mills, total_unit_cost_mills, cost_provisional, cost_source, qty_consumed)
+        VALUES (5, 200, 102, 3, 0, 0, 0, 0, 'active', '2026-09-29', 4000, 4000, 0, 0, 4000, 0, 'purchase_order', 0),
+               (7, 200, 105, 3, 0, 0, 0, 0, 'active', '2026-09-29', 8000, 8000, 0, 0, 8000, 0, 'purchase_order', 0);
+      INSERT INTO inventory.warehouse_settings(id, warehouse_id, warehouse_code, replen_mode, inline_replen_max_units)
+        VALUES (1, 1, 'MAIN', 'inline', 50);
+    `);
+
+    const insertedPaths = await context.pool.query(
+      `INSERT INTO inventory.transformation_model_paths
+         (model_id, source_variant_id, destination_variant_id, input_qty, output_qty,
+          source_units_per_variant, destination_units_per_variant,
+          operation_type, authority_state, validation_state)
+       SELECT m.id, v.src, v.dst, 1, 40, v.src_u, v.dst_u, 'break_pack', 'allowed', 'valid'
+       FROM inventory.transformation_model_versions AS m
+       CROSS JOIN (VALUES (102, 101, 200, 5), (105, 104, 400, 10)) AS v(src, dst, src_u, dst_u)
+       WHERE m.product_id = 20 AND m.version = 1
+       ORDER BY v.src ASC
+       RETURNING id`,
+    );
+    breakPathId = Number(insertedPaths.rows[0].id);
+    await context.pool.query(
+      `UPDATE inventory.transformation_model_versions
+       SET inventory_behavior = 'package_hierarchy',
+           validation_state = 'valid',
+           validation_errors = '[]'
+       WHERE product_id = 20 AND version = 1;
+       UPDATE inventory.transformation_model_versions
+       SET lifecycle_status = 'sealed',
+           sealed_by = 'operator',
+           sealed_at = now()
+       WHERE product_id = 20 AND version = 1;
+       UPDATE inventory.transformation_model_heads
+       SET active_model_id = draft_model_id, draft_model_id = NULL, revision = revision + 1
+       WHERE product_id = 20;
+       UPDATE inventory.promise_safety_policy_versions
+       SET lifecycle_status = 'sealed', sealed_by = 'operator', sealed_at = now()
+       WHERE scope_key = 'business' AND version = 1;
+       UPDATE inventory.promise_safety_policy_heads
+       SET active_policy_id = draft_policy_id, draft_policy_id = NULL, revision = revision + 1
+       WHERE scope_key = 'business';`,
+    );
+
+    await context.open();
+
+    await context.transaction(async (client) => {
+      // Receive 3 cases of C200 (102) and 3 cases of C400 (105), and reserve all 17 remaining loose P5 packs in PICK (level 10)
+      // so level 10 has 0 free loose packs while CASE (level 20 & level 50) has plenty of bulk cases.
+      await context.ledger.postInsideTransaction(client, {
+        contractVersion: "inventory_quantity_v1",
+        kind: "receive",
+        idempotencyKey: "seed-c200-cases",
+        actor: "fixture",
+        reason: "Receive 3 cases of C200",
+        occurredAt: now.toISOString(),
+        reference: { type: "test", id: "seed-c200" },
+        reversesCommandId: null,
+        movements: [{ inventoryLotId: 5, inventoryLevelId: 20, warehouseLocationId: 200, warehouseId: 1, productVariantId: 102, delta: { onHand: 3, reserved: 0, picked: 0, packed: 0 } }],
+      });
+      await context.ledger.postInsideTransaction(client, {
+        contractVersion: "inventory_quantity_v1",
+        kind: "receive",
+        idempotencyKey: "seed-c400-cases",
+        actor: "fixture",
+        reason: "Receive 3 cases of C400",
+        occurredAt: now.toISOString(),
+        reference: { type: "test", id: "seed-c400" },
+        reversesCommandId: null,
+        movements: [{ inventoryLotId: 7, inventoryLevelId: 50, warehouseLocationId: 200, warehouseId: 1, productVariantId: 105, delta: { onHand: 3, reserved: 0, picked: 0, packed: 0 } }],
+      });
+      await context.ledger.postInsideTransaction(client, {
+        contractVersion: "inventory_quantity_v1",
+        kind: "reserve",
+        idempotencyKey: "drain-free-p5",
+        actor: "fixture",
+        reason: "Reserve remaining loose P5 packs",
+        occurredAt: now.toISOString(),
+        reference: { type: "test", id: "drain-p5" },
+        reversesCommandId: null,
+        movements: [{ inventoryLotId: 4, inventoryLevelId: 10, warehouseLocationId: 100, warehouseId: 1, productVariantId: 101, delta: { onHand: 0, reserved: 17, picked: 0, packed: 0 } }],
+      });
+    });
+
+    owner = new PostgresInventoryAvailabilityClaimRepository(
+      new PostgresCanonicalClaimInventoryRepository(),
+      context.pool,
+      () => now,
+    );
+
+    // Order A (#2): claims 2 packs of P5 -> reserves 1 case of C200 (outputQty=40, committedOutputQty=2 -> 38 surplus).
+    await context.pool.query(`
+      INSERT INTO wms.orders(id, order_number, warehouse_id, warehouse_status, on_hold)
+      VALUES (2, '#DONOR-A', 1, 'ready', 0);
+      INSERT INTO wms.order_items(id, order_id, sku, name, location, product_id, catalog_product_id, inventory_tracking,
+        quantity, picked_quantity, fulfilled_quantity, status, on_hold, requires_shipping)
+      VALUES (21, 2, 'P5', 'Pack of five', 'PICK', 101, 20, true, 2, 0, 0, 'pending', false, 1);
+    `);
+    const donorClaimResult = await owner.claimOrder({
+      orderId: 2,
+      idempotencyKey: "claim-donor-A",
+      actor: "oms",
+      reason: "Claim donor A",
+    });
+    if (donorClaimResult.outcome !== "claimed") {
+      throw new Error(`Expected donor A to be claimed, got ${donorClaimResult.outcome}`);
+    }
+    donorClaimId = donorClaimResult.claimId;
+  }, 30_000);
+
+  afterEach(async () => {
+    await context?.close();
+  });
+
+  const command = (overrides: Partial<CanonicalAvailabilityClaimPickCommand> = {}): CanonicalAvailabilityClaimPickCommand => ({
+    claimId: donorClaimId,
+    orderItemId: 21,
+    warehouseLocationId: 100,
+    quantity: "1",
+    locationStrategy: "strict",
+    idempotencyKey: "pooled-pick-cmd",
+    actor: "picker",
+    reason: "Pick pooled pack",
+    wmsProgress: {
+      expectedStatus: "pending",
+      expectedPickedQuantity: 0,
+      expectedFulfilledQuantity: 0,
+      targetStatus: "in_progress",
+      targetPickedQuantity: 1,
+    },
+    ...overrides,
+  } as CanonicalAvailabilityClaimPickCommand);
+
+  it("binds a pooled follower's full remaining line demand on scan #1 and promotes an in-place case break when partially picked with 0 free bin stock (#66505)", async () => {
+    const donorOpKey = (await context.pool.query(
+      `SELECT operation_key FROM inventory.availability_claim_operations WHERE claim_id = $1`,
+      [donorClaimId],
+    )).rows[0].operation_key as string;
+
+    // Part 1: Verify scan #1 on a multi-unit pooled follower binds ALL 6 packs of free loose stock in-place
+    // (not 1 pack at a time!), keeping the remaining 5 packs reserved on the same claimId.
+    await context.transaction(async (client) => {
+      await context.ledger.postInsideTransaction(client, {
+        contractVersion: "inventory_quantity_v1",
+        kind: "receive",
+        idempotencyKey: "receive-6-loose-packs",
+        actor: "fixture",
+        reason: "6 free loose packs arrive in C-10",
+        occurredAt: now.toISOString(),
+        reference: { type: "test", id: "loose-6" },
+        reversesCommandId: null,
+        movements: [{ inventoryLotId: 4, inventoryLevelId: 10, warehouseLocationId: 100, warehouseId: 1, productVariantId: 101, delta: { onHand: 6, reserved: 0, picked: 0, packed: 0 } }],
+      });
+    });
+    await context.pool.query("UPDATE inventory.inventory_lots SET qty_received = qty_received + 6 WHERE id = 4");
+
+    await context.pool.query(`
+      INSERT INTO wms.orders(id, order_number, warehouse_id, warehouse_status, on_hold)
+      VALUES (66504, '#66504', 1, 'ready', 0);
+      INSERT INTO wms.order_items(id, order_id, sku, name, location, product_id, catalog_product_id, inventory_tracking,
+        quantity, picked_quantity, fulfilled_quantity, status, on_hold, requires_shipping)
+      VALUES (330700, 66504, 'P5', 'Full-bind follower', 'PICK', 101, 20, true, 6, 0, 0, 'pending', false, 1);
+    `);
+    const fullBindPlan = claimPlanSchema.parse({
+      requestKey: "order-66504-rev-1",
+      scope: { kind: "warehouse", warehouseId: 1 },
+      status: "satisfied",
+      lines: [{ lineKey: "order-item:330700", targetVariantId: 101, requestedQty: "6", plannedQty: "6", shortfallQty: "0" }],
+      resourceClaims: [],
+      operations: [],
+      pooledOperations: [{
+        lineKey: "order-item:330700",
+        warehouseId: 1,
+        donorClaimId,
+        donorOperationKey: donorOpKey,
+        operationType: "break_pack",
+        authorityId: breakPathId,
+        sourceVariantId: 102,
+        destinationVariantId: 101,
+        committedOutputQty: "6",
+        outputLocationId: 100,
+      }],
+      fulfillmentGroups: [{
+        groupKey: "order-66504:warehouse:1",
+        warehouseId: 1,
+        lineAllocations: [{ lineKey: "order-item:330700", targetVariantId: 101, plannedQty: "6" }],
+      }],
+      modelEvidence: [],
+      blockers: [],
+      snapshotFingerprint: "f".repeat(64),
+    });
+    let fullBindClaimId = "";
+    await context.transaction(async (client) => {
+      fullBindClaimId = (await client.query(
+        `INSERT INTO inventory.availability_claims(
+           claim_key, order_id, revision, status, plan_status, scope_kind, scope_warehouse_id,
+           activation_run_id, runtime_authority_revision, request_hash, plan_hash,
+           snapshot_fingerprint, request_payload, plan_payload, model_evidence, requested_by, reason, reserved_at
+         )
+         SELECT 'order-66504-rev-1', 66504, 1, 'active', 'satisfied', 'warehouse', 1,
+                activation_run_id, revision, $1, $1, $2, $3, $3, '[]', 'picker', 'Pooled follower', $4
+         FROM inventory.availability_runtime_authority
+         RETURNING id`,
+        [hash(fullBindPlan), fullBindPlan.snapshotFingerprint, JSON.stringify(fullBindPlan), now],
+      )).rows[0].id;
+      await client.query(
+        `INSERT INTO inventory.availability_claim_lines(claim_id, line_key, order_item_id, target_variant_id, requested_qty, planned_qty, shortfall_qty)
+         VALUES ($1, 'order-item:330700', 330700, 101, 6, 6, 0)`,
+        [fullBindClaimId],
+      );
+    });
+
+    // Scan #1 of 1 unit on #66504: binds ALL 6 free packs onto fullBindClaimId (1 picked, 5 stay reserved -> 0 free left!).
+    const scan1 = await owner.pickClaimLine(command({
+      claimId: fullBindClaimId,
+      orderItemId: 330700,
+      quantity: "1",
+      idempotencyKey: "66504-scan-1",
+      wmsProgress: { expectedStatus: "pending", expectedPickedQuantity: 0, expectedFulfilledQuantity: 0, targetStatus: "in_progress", targetPickedQuantity: 1 },
+    }));
+    expect(scan1).toMatchObject({ outcome: "picked", claimId: fullBindClaimId, quantity: "1" });
+    expect((await context.pool.query("SELECT variant_qty - reserved_qty AS free FROM inventory.inventory_levels WHERE id = 10")).rows[0].free).toBe(0);
+    expect((await context.pool.query("SELECT claimed_qty::text, picked_qty::text FROM inventory.availability_claim_resources WHERE claim_id = $1", [fullBindClaimId])).rows[0])
+      .toEqual({ claimed_qty: "6", picked_qty: "1" });
+
+    // Part 2: Exact production shape of Order #66505:
+    // - Pick bin C-10 (level 10) has 0 free packs.
+    // - Order #66505 has 1/6 already picked on 330730 + completed sibling 330731 (2/2 picked),
+    //   and 5 remaining packs pointing at a RELEASED donor conversion!
+    await context.pool.query(`
+      INSERT INTO wms.orders(id, order_number, warehouse_id, warehouse_status, on_hold)
+      VALUES (66505, '#66505', 1, 'in_progress', 0);
+      INSERT INTO wms.order_items(id, order_id, sku, name, location, product_id, catalog_product_id, inventory_tracking,
+        quantity, picked_quantity, fulfilled_quantity, status, on_hold, requires_shipping)
+      VALUES (330730, 66505, 'P5', 'Thick sleeves P50', 'PICK', 101, 20, true, 6, 1, 0, 'in_progress', false, 1),
+             (330731, 66505, 'P5', 'Completed sibling', 'PICK', 101, 20, true, 2, 2, 0, 'completed', false, 1);
+    `);
+
+    const strandedPlan = claimPlanSchema.parse({
+      requestKey: "order-66505-rev-4",
+      scope: { kind: "warehouse", warehouseId: 1 },
+      status: "satisfied",
+      lines: [
+        { lineKey: "order-item:330730", targetVariantId: 101, requestedQty: "6", plannedQty: "6", shortfallQty: "0" },
+        { lineKey: "order-item:330731", targetVariantId: 101, requestedQty: "2", plannedQty: "2", shortfallQty: "0" },
+      ],
+      resourceClaims: [
+        { lineKey: "order-item:330730", consumerOperationKey: null, warehouseId: 1, warehouseLocationId: 100, inventoryLevelId: 10, sourceVariantId: 101, claimedQty: "1" },
+      ],
+      operations: [],
+      pooledOperations: [{
+        lineKey: "order-item:330730",
+        warehouseId: 1,
+        donorClaimId,
+        donorOperationKey: donorOpKey,
+        operationType: "break_pack",
+        authorityId: breakPathId,
+        sourceVariantId: 102,
+        destinationVariantId: 101,
+        committedOutputQty: "5",
+        outputLocationId: 100,
+      }],
+      fulfillmentGroups: [{
+        groupKey: "order-66505:warehouse:1",
+        warehouseId: 1,
+        lineAllocations: [
+          { lineKey: "order-item:330730", targetVariantId: 101, plannedQty: "6" },
+          { lineKey: "order-item:330731", targetVariantId: 101, plannedQty: "2" },
+        ],
+      }],
+      modelEvidence: [],
+      blockers: [],
+      snapshotFingerprint: "d".repeat(64),
+    });
+
+    let followerClaimId = "";
+    await context.transaction(async (client) => {
+      // Donor released its case break earlier when picking loose stock.
+      await client.query(
+        `UPDATE inventory.availability_claim_operations
+         SET status = 'released', released_executions = planned_executions - executed_executions
+         WHERE claim_id = $1`,
+        [donorClaimId],
+      );
+      followerClaimId = (await client.query(
+        `INSERT INTO inventory.availability_claims(
+           claim_key, order_id, revision, status, plan_status, scope_kind, scope_warehouse_id,
+           activation_run_id, runtime_authority_revision, request_hash, plan_hash,
+           snapshot_fingerprint, request_payload, plan_payload, model_evidence, requested_by, reason, reserved_at
+         )
+         SELECT 'order-66505-rev-4', 66505, 4, 'active', 'satisfied', 'warehouse', 1,
+                activation_run_id, revision, $1, $1, $2, $3, $3, '[]', 'picker', 'Partially picked stranded follower', $4
+         FROM inventory.availability_runtime_authority
+         RETURNING id`,
+        [hash(strandedPlan), strandedPlan.snapshotFingerprint, JSON.stringify(strandedPlan), now],
+      )).rows[0].id;
+      const lineId = (await client.query(
+        `INSERT INTO inventory.availability_claim_lines(
+           claim_id, line_key, order_item_id, target_variant_id,
+           requested_qty, planned_qty, shortfall_qty, picked_target_qty
+         ) VALUES ($1, 'order-item:330730', 330730, 101, 6, 6, 0, 1)
+         RETURNING id`,
+        [followerClaimId],
+      )).rows[0].id;
+      await client.query(
+        `INSERT INTO inventory.availability_claim_lines(
+           claim_id, line_key, order_item_id, target_variant_id,
+           requested_qty, planned_qty, shortfall_qty, picked_target_qty
+         ) VALUES ($1, 'order-item:330731', 330731, 101, 2, 2, 0, 2)`,
+        [followerClaimId],
+      );
+      const resId = (await client.query(
+        `INSERT INTO inventory.availability_claim_resources(
+           claim_id, claim_line_id, warehouse_id, warehouse_location_id,
+           inventory_level_id, source_variant_id, claimed_qty, picked_qty
+         ) VALUES ($1, $2, 1, 100, 10, 101, 1, 1)
+         RETURNING id`,
+        [followerClaimId, lineId],
+      )).rows[0].id;
+      await client.query(
+        `INSERT INTO inventory.availability_claim_lot_allocations(
+           claim_id, claim_resource_id, inventory_lot_id, claimed_qty, picked_qty,
+           unit_cost_mills, po_unit_cost_mills, packaging_unit_cost_mills, landed_unit_cost_mills
+         ) VALUES ($1, $2, 4, 1, 1, 100, 100, 0, 0)`,
+        [followerClaimId, resId],
+      );
+    });
+
+    expect((await context.pool.query("SELECT variant_qty - reserved_qty AS free FROM inventory.inventory_levels WHERE id = 10")).rows[0].free).toBe(0);
+
+    // Scan pack #2 (1 -> 2, strict mode, single barcode scan): promotes case break in-place onto followerClaimId,
+    // breaks 1 case (40 packs), picks 1 pack, and keeps the remaining 4 packs reserved on followerClaimId!
+    const secondScan = await owner.pickClaimLine(command({
+      claimId: followerClaimId,
+      orderItemId: 330730,
+      quantity: "1",
+      locationStrategy: "strict",
+      idempotencyKey: "66505-scan-pack-2",
+      wmsProgress: {
+        expectedStatus: "in_progress",
+        expectedPickedQuantity: 1,
+        expectedFulfilledQuantity: 0,
+        targetStatus: "in_progress",
+        targetPickedQuantity: 2,
+      },
+    }));
+    expect(secondScan).toMatchObject({
+      outcome: "picked",
+      claimId: followerClaimId,
+      quantity: "1",
+    });
+
+    // 1 free case at CASE (level 20: 3 -> 2 on-hand, 1 still reserved by donorClaimId) was broken into 40 packs!
+    expect((await context.pool.query("SELECT variant_qty, reserved_qty FROM inventory.inventory_levels WHERE id = 20")).rows[0])
+      .toEqual({ variant_qty: 2, reserved_qty: 1 });
+    expect((await context.pool.query("SELECT status FROM inventory.availability_claim_pooled_shares WHERE follower_claim_id = $1", [followerClaimId])).rows[0].status)
+      .toBe("promoted");
+
+    // Pick remaining 4 packs (2 -> 6) on the exact same claimId without breaking another case!
+    const finishPick = await owner.pickClaimLine(command({
+      claimId: followerClaimId,
+      orderItemId: 330730,
+      quantity: "4",
+      locationStrategy: "strict",
+      idempotencyKey: "66505-pick-remaining-4",
+      wmsProgress: {
+        expectedStatus: "in_progress",
+        expectedPickedQuantity: 2,
+        expectedFulfilledQuantity: 0,
+        targetStatus: "completed",
+        targetPickedQuantity: 6,
+      },
+    }));
+    expect(finishPick).toMatchObject({
+      outcome: "picked",
+      claimId: followerClaimId,
+      quantity: "4",
+    });
+    expect((await context.pool.query("SELECT picked_quantity, status FROM wms.order_items WHERE id = 330730")).rows[0])
+      .toEqual({ picked_quantity: 6, status: "completed" });
+    expect((await context.pool.query("SELECT variant_qty FROM inventory.inventory_levels WHERE id = 20")).rows[0].variant_qty)
+      .toBe(2);
+  });
+
+  it("transitively cascades pooled follower replanning when a superseded follower is itself a donor on another line (#66614) and heals stranded claims via repairStrandedPooledClaims", async () => {
+    // Order B (id=66500): pools onto Order A (id=2, donorClaimId) for P5 (variant 101) AND breaks a case of C400 -> P10 (variant 105 -> 104).
+    // Order C (id=66614): pools onto Order B for P10 (variant 104).
+    await context.pool.query(`
+      INSERT INTO wms.orders(id, order_number, warehouse_id, warehouse_status, on_hold)
+      VALUES (66500, '#66500', 1, 'ready', 0), (66614, '#66614', 1, 'ready', 0);
+      INSERT INTO wms.order_items(id, order_id, sku, name, location, product_id, catalog_product_id, inventory_tracking,
+        quantity, picked_quantity, fulfilled_quantity, status, on_hold, requires_shipping)
+      VALUES (665001, 66500, 'P5', 'P5 pack', 'PICK', 101, 20, true, 3, 0, 0, 'pending', false, 1),
+             (665002, 66500, 'P10', 'P10 pack', 'PICK', 104, 20, true, 4, 0, 0, 'pending', false, 1),
+             (666141, 66614, 'P10', 'P10 follower', 'PICK', 104, 20, true, 5, 0, 0, 'pending', false, 1);
+    `);
+
+    const claimB = await owner.claimOrder({
+      orderId: 66500,
+      idempotencyKey: "claim-order-B",
+      actor: "oms",
+      reason: "Initial claim B",
+    });
+    expect(claimB.outcome).toBe("claimed");
+    if (claimB.outcome !== "claimed") throw new Error("expected claimed");
+
+    const claimC = await owner.claimOrder({
+      orderId: 66614,
+      idempotencyKey: "claim-order-C",
+      actor: "oms",
+      reason: "Initial claim C",
+    });
+    expect(claimC.outcome).toBe("claimed");
+    if (claimC.outcome !== "claimed") throw new Error("expected claimed");
+
+    // Verify Order C pooled onto Order B's initial claimId!
+    expect(claimC.plan.pooledOperations?.[0]?.donorClaimId).toBe(claimB.claimId);
+
+    // Cancel Order A (id=2) and release its claim -> supersedes Order B AND transitively cascades to Order C!
+    await context.pool.query(`UPDATE wms.orders SET warehouse_status = 'cancelled' WHERE id = 2`);
+    await owner.releaseOrderClaim({
+      orderId: 2,
+      expectedClaimId: donorClaimId,
+      disposition: "cancel",
+      idempotencyKey: "cancel-donor-A",
+      actor: "oms",
+      reason: "Donor A cancelled",
+    });
+
+    const activeB = (await context.pool.query(
+      `SELECT id::text, plan_payload FROM inventory.availability_claims WHERE order_id = 66500 AND status = 'active'`,
+    )).rows[0];
+    const activeC = (await context.pool.query(
+      `SELECT id::text, plan_payload FROM inventory.availability_claims WHERE order_id = 66614 AND status = 'active'`,
+    )).rows[0];
+    expect(activeB.id).not.toBe(claimB.claimId);
+    expect(activeC.id).not.toBe(claimC.claimId);
+    // Order C now points to Order B's NEW active claim, never stranded on superseded claimB!
+    expect(activeC.plan_payload.pooledOperations[0].donorClaimId).toBe(activeB.id);
+
+    // Also verify repairStrandedPooledClaims heals historical stranded claims (#66614) if pointing at superseded claimB.claimId!
+    const oldDonorOpKey = claimC.plan.pooledOperations?.[0]?.donorOperationKey!;
+    const brokenPlanC = structuredClone(activeC.plan_payload);
+    brokenPlanC.pooledOperations[0].donorClaimId = claimB.claimId;
+    brokenPlanC.pooledOperations[0].donorOperationKey = oldDonorOpKey;
+    await context.pool.query(
+      `UPDATE inventory.availability_claims SET plan_payload = $2::jsonb, plan_hash = $3 WHERE id = $1`,
+      [activeC.id, JSON.stringify(brokenPlanC), hash(brokenPlanC)],
+    );
+    await context.pool.query(
+      `UPDATE inventory.availability_claim_pooled_shares SET donor_claim_id = $2, donor_operation_key = $3 WHERE follower_claim_id = $1`,
+      [activeC.id, claimB.claimId, oldDonorOpKey],
+    );
+
+    const repairResult = await owner.repairStrandedPooledClaims({
+      actor: "sweeper",
+      reason: "Repair historical stranded pooled claims",
+    });
+    expect(repairResult.repaired).toEqual([
+      expect.objectContaining({
+        orderId: 66614,
+        previousClaimId: activeC.id,
+        strategy: "whole_claim_replan",
+      }),
+    ]);
+    const healedC = (await context.pool.query(
+      `SELECT id::text, plan_payload FROM inventory.availability_claims WHERE order_id = 66614 AND status = 'active'`,
+    )).rows[0];
+    expect(healedC.plan_payload.pooledOperations[0].donorClaimId).toBe(activeB.id);
+  });
+});

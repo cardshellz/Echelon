@@ -29,7 +29,10 @@ import {
   type CanonicalAvailabilityReservationStatusProjection,
 } from "@shared/types/inventory-availability-claims";
 
-import type { InventoryAvailabilityClaimStore } from "./inventory-availability-claim.port";
+import type {
+  InventoryAvailabilityClaimStore,
+  StrandedPooledClaimRepairOutcome,
+} from "./inventory-availability-claim.port";
 
 export type InventoryAvailabilityClaimOperation =
   | "get_reservation_status"
@@ -178,6 +181,17 @@ export class InventoryAvailabilityClaimService {
       await this.store.reconcileCycleCount(command),
       operation,
     );
+  }
+
+  async repairStrandedPooledClaims(input: {
+    actor: string;
+    reason: string;
+    orderIds?: readonly number[];
+  }): Promise<{ repaired: StrandedPooledClaimRepairOutcome[] }> {
+    if (typeof this.store.repairStrandedPooledClaims !== "function") {
+      return { repaired: [] };
+    }
+    return this.store.repairStrandedPooledClaims(input);
   }
 }
 
