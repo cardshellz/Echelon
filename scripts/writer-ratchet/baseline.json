@@ -575,6 +575,9 @@
   "inventory.availability_claim_pick_movements": [
     "modules/inventory-planning"
   ],
+  "inventory.availability_claim_pooled_shares": [
+    "modules/inventory-planning"
+  ],
   "inventory.availability_claim_resources": [
     "modules/inventory-planning"
   ],
