@@ -44,6 +44,36 @@ const METADATA_WALLET_CREDIT_CENTS = "wallet_credit_cents";
 const METADATA_CARD_FEE_CENTS = "card_fee_cents";
 const METADATA_CARD_FEE_BPS = "card_fee_bps";
 
+export interface DropshipStripePaymentIntentRefundInspection {
+  paymentIntentId: string;
+  status:
+    | "eligible"
+    | "already_refunded"
+    | "disputed"
+    | "not_succeeded"
+    | "missing_in_stripe_mode"
+    | "inspection_failed";
+  rail: "stripe_ach" | "stripe_card" | null;
+  displayLabel: string | null;
+  createdAt: Date | null;
+  capturedCents: number;
+  alreadyRefundedCents: number;
+  stripeRemainingCents: number;
+  detail: string | null;
+}
+
+export interface DropshipAdminStripeBalanceSnapshot {
+  availableUsdCents: number;
+  pendingUsdCents: number;
+}
+
+export interface DropshipAdminStripeTopupResult {
+  topupId: string;
+  amountCents: number;
+  status: string;
+  expectedAvailabilityAt: Date | null;
+}
+
 export type DropshipStripeFundingWebhookEvent =
   | {
       kind: "funding_method_setup_completed";
@@ -135,6 +165,10 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
    * during admin account closure / wallet settlement. Processing fees collected on
    * top of card deposits (`card_fee_cents`) are non-refundable and excluded by
    * capping refunds against the settled wallet credit (`amount_cents`).
+   *
+   * Because this method is strictly admin-only (never exposed to vendor portals),
+   * Stripe rejections surface the exact Stripe error code, PaymentIntent ID, and
+   * plain-English operational guidance instead of vendor-sanitized copy.
    */
   async refundWalletPaymentIntent(input: {
     paymentIntentId: string;
@@ -151,8 +185,8 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
       );
     }
     const stripe = this.getStripe();
-    const refund = await this.callStripe("refunds.create", () =>
-      stripe.refunds.create(
+    try {
+      const refund = await stripe.refunds.create(
         {
           payment_intent: input.paymentIntentId,
           amount: input.amountCents,
@@ -164,13 +198,287 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
           },
         },
         { idempotencyKey: input.idempotencyKey },
-      ),
-    );
-    return {
-      refundId: refund.id,
-      amountCents: refund.amount,
-      status: refund.status ?? null,
-    };
+      );
+      return {
+        refundId: refund.id,
+        amountCents: refund.amount,
+        status: refund.status ?? null,
+      };
+    } catch (error) {
+      logStripeCallFailure(this.logger, "refunds.create", error);
+      if (error instanceof Stripe.errors.StripeError) {
+        const stripeReason = error.message.trim() || "Stripe rejected refunds.create.";
+        const codeTag = error.code ? ` (${error.code})` : "";
+        const lowerMsg = stripeReason.toLowerCase();
+        const isInsufficientBalance =
+          error.code === "insufficient_funds"
+          || lowerMsg.includes("insufficient funds")
+          || lowerMsg.includes("available balance");
+        const guidance = isInsufficientBalance
+          ? " Enable Automatic Bank Debits on Card Shellz's payout bank account in Stripe, pull an exact-shortfall Stripe Top-Up in this dialog, or settle via External Payout."
+          : "";
+        throw new DropshipError(
+          "DROPSHIP_STRIPE_REFUND_REJECTED",
+          `Stripe refused refund of $${(input.amountCents / 100).toFixed(2)} on ${input.paymentIntentId}${codeTag}: ${stripeReason}${guidance}`,
+          {
+            operation: "refunds.create",
+            vendorId: input.vendorId,
+            paymentIntentId: input.paymentIntentId,
+            amountCents: input.amountCents,
+            stripeType: error.type,
+            stripeCode: error.code ?? null,
+            stripeParam: error.param ?? null,
+            stripeStatusCode: error.statusCode ?? null,
+            stripeRequestId: error.requestId ?? null,
+            retryable: false,
+          },
+        );
+      }
+      throw toDropshipStripeError("refunds.create", error);
+    }
+  }
+
+  /**
+   * Admin-only preflight inspection of a settled Stripe PaymentIntent before
+   * executing wallet closure refunds. Checks live remaining unrefunded capacity,
+   * rail (`stripe_ach` vs `stripe_card`), creation timestamp (for the 180-day
+   * ACH refund cutoff), and test-vs-live mode mismatches.
+   */
+  async inspectWalletPaymentIntentForAdminRefund(input: {
+    paymentIntentId: string;
+  }): Promise<DropshipStripePaymentIntentRefundInspection> {
+    let stripe: Stripe;
+    try {
+      stripe = this.getStripe();
+    } catch (error) {
+      return {
+        paymentIntentId: input.paymentIntentId,
+        status: "inspection_failed",
+        rail: null,
+        displayLabel: null,
+        createdAt: null,
+        capturedCents: 0,
+        alreadyRefundedCents: 0,
+        stripeRemainingCents: 0,
+        detail: error instanceof Error ? error.message : "Stripe is not configured.",
+      };
+    }
+
+    try {
+      const pi = await stripe.paymentIntents.retrieve(input.paymentIntentId, {
+        expand: ["latest_charge", "payment_method"],
+      });
+      const pm =
+        pi.payment_method && typeof pi.payment_method === "object" && !("deleted" in pi.payment_method)
+          ? (pi.payment_method as Stripe.PaymentMethod)
+          : null;
+      const charge =
+        pi.latest_charge && typeof pi.latest_charge === "object"
+          ? (pi.latest_charge as Stripe.Charge)
+          : null;
+
+      const pmRail = pm
+        ? pm.type === "us_bank_account"
+          ? "stripe_ach"
+          : pm.type === "card"
+            ? "stripe_card"
+            : null
+        : null;
+      const rail: "stripe_ach" | "stripe_card" | null = pmRail
+        ? pmRail
+        : pi.payment_method_types?.includes("us_bank_account")
+          ? "stripe_ach"
+          : pi.payment_method_types?.includes("card")
+            ? "stripe_card"
+            : railFromMetadata(pi.metadata?.rail) === "stripe_ach"
+              ? "stripe_ach"
+              : railFromMetadata(pi.metadata?.rail) === "stripe_card"
+                ? "stripe_card"
+                : null;
+
+      const displayLabel = pm ? displayLabelForPaymentMethod(pm) : null;
+      const createdAt =
+        Number.isSafeInteger(pi.created) && pi.created > 0 ? new Date(pi.created * 1000) : null;
+
+      const capturedCents = charge
+        ? Number.isSafeInteger(charge.amount_captured) && charge.amount_captured > 0
+          ? charge.amount_captured
+          : Number.isSafeInteger(charge.amount)
+            ? charge.amount
+            : 0
+        : Number.isSafeInteger(pi.amount_received) && pi.amount_received > 0
+          ? pi.amount_received
+          : Number.isSafeInteger(pi.amount)
+            ? pi.amount
+            : 0;
+      const alreadyRefundedCents =
+        charge && Number.isSafeInteger(charge.amount_refunded) ? charge.amount_refunded : 0;
+
+      if (pi.status !== "succeeded") {
+        return {
+          paymentIntentId: input.paymentIntentId,
+          status: "not_succeeded",
+          rail,
+          displayLabel,
+          createdAt,
+          capturedCents,
+          alreadyRefundedCents,
+          stripeRemainingCents: 0,
+          detail: `Stripe PaymentIntent status is '${pi.status}'.`,
+        };
+      }
+      if (charge?.disputed) {
+        return {
+          paymentIntentId: input.paymentIntentId,
+          status: "disputed",
+          rail,
+          displayLabel,
+          createdAt,
+          capturedCents,
+          alreadyRefundedCents,
+          stripeRemainingCents: 0,
+          detail: "Charge is currently disputed in Stripe and cannot be refunded.",
+        };
+      }
+      const stripeRemainingCents = Math.max(0, capturedCents - alreadyRefundedCents);
+      if (stripeRemainingCents <= 0 || charge?.refunded) {
+        return {
+          paymentIntentId: input.paymentIntentId,
+          status: "already_refunded",
+          rail,
+          displayLabel,
+          createdAt,
+          capturedCents,
+          alreadyRefundedCents,
+          stripeRemainingCents: 0,
+          detail: "Already fully refunded in Stripe.",
+        };
+      }
+      return {
+        paymentIntentId: input.paymentIntentId,
+        status: "eligible",
+        rail,
+        displayLabel,
+        createdAt,
+        capturedCents,
+        alreadyRefundedCents,
+        stripeRemainingCents,
+        detail: null,
+      };
+    } catch (error) {
+      logStripeCallFailure(this.logger, "paymentIntents.retrieve", error);
+      if (error instanceof Stripe.errors.StripeError && error.code === "resource_missing") {
+        return {
+          paymentIntentId: input.paymentIntentId,
+          status: "missing_in_stripe_mode",
+          rail: null,
+          displayLabel: null,
+          createdAt: null,
+          capturedCents: 0,
+          alreadyRefundedCents: 0,
+          stripeRemainingCents: 0,
+          detail: error.message.trim() || "PaymentIntent was not found in the active Stripe mode.",
+        };
+      }
+      return {
+        paymentIntentId: input.paymentIntentId,
+        status: "inspection_failed",
+        rail: null,
+        displayLabel: null,
+        createdAt: null,
+        capturedCents: 0,
+        alreadyRefundedCents: 0,
+        stripeRemainingCents: 0,
+        detail: error instanceof Error ? error.message : "Could not inspect PaymentIntent on Stripe.",
+      };
+    }
+  }
+
+  /**
+   * Read Card Shellz's live USD Stripe balance so the Admin Settle Wallet dialog
+   * can detect when an ACH refund exceeds available Stripe funds before submission.
+   */
+  async getAdminStripeUsdBalanceSnapshot(): Promise<DropshipAdminStripeBalanceSnapshot | null> {
+    try {
+      const balance = await this.getStripe().balance.retrieve();
+      let availableUsdCents = 0;
+      let pendingUsdCents = 0;
+      for (const entry of balance.available ?? []) {
+        if (entry.currency?.toLowerCase() === "usd" && Number.isSafeInteger(entry.amount)) {
+          availableUsdCents += entry.amount;
+        }
+      }
+      for (const entry of balance.pending ?? []) {
+        if (entry.currency?.toLowerCase() === "usd" && Number.isSafeInteger(entry.amount)) {
+          pendingUsdCents += entry.amount;
+        }
+      }
+      return { availableUsdCents, pendingUsdCents };
+    } catch (error) {
+      logStripeCallFailure(this.logger, "balance.retrieve", error);
+      return null;
+    }
+  }
+
+  /**
+   * Initiate an exact-shortfall USD balance Top-Up from Card Shellz's linked
+   * Stripe bank account when an ACH refund exceeds the current Stripe balance
+   * and negative-balance allowance.
+   */
+  async createAdminBalanceTopup(input: {
+    amountCents: number;
+    vendorId: number;
+    reason: string;
+    idempotencyKey: string;
+  }): Promise<DropshipAdminStripeTopupResult> {
+    if (!Number.isSafeInteger(input.amountCents) || input.amountCents <= 0) {
+      throw new DropshipError(
+        "DROPSHIP_INVALID_STRIPE_TOPUP_AMOUNT",
+        "Stripe top-up amount must be a positive integer number of cents.",
+        { vendorId: input.vendorId, amountCents: input.amountCents, retryable: false },
+      );
+    }
+    try {
+      const topup = await this.getStripe().topups.create(
+        {
+          amount: input.amountCents,
+          currency: "usd",
+          description: `Dropship wallet settlement shortfall for Partner #${input.vendorId}: ${input.reason}`.slice(0, 250),
+          metadata: {
+            type: "dropship_wallet_settlement_shortfall_topup",
+            dropship_vendor_id: String(input.vendorId),
+          },
+        },
+        { idempotencyKey: input.idempotencyKey },
+      );
+      return {
+        topupId: topup.id,
+        amountCents: topup.amount,
+        status: topup.status,
+        expectedAvailabilityAt:
+          typeof topup.expected_availability_date === "number" && topup.expected_availability_date > 0
+            ? new Date(topup.expected_availability_date * 1000)
+            : null,
+      };
+    } catch (error) {
+      logStripeCallFailure(this.logger, "topups.create", error);
+      if (error instanceof Stripe.errors.StripeError) {
+        const codeTag = error.code ? ` (${error.code})` : "";
+        throw new DropshipError(
+          "DROPSHIP_STRIPE_TOPUP_REJECTED",
+          `Stripe could not initiate a $${(input.amountCents / 100).toFixed(2)} balance top-up${codeTag}: ${error.message.trim()} (Ensure Automatic Bank Debits / Top-ups are enabled on Card Shellz's payout bank account in Stripe Dashboard -> Balances -> Add funds).`,
+          {
+            operation: "topups.create",
+            vendorId: input.vendorId,
+            amountCents: input.amountCents,
+            stripeType: error.type,
+            stripeCode: error.code ?? null,
+            retryable: false,
+          },
+        );
+      }
+      throw toDropshipStripeError("topups.create", error);
+    }
   }
 
   /**

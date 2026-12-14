@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -81,9 +81,56 @@ type LifecycleActionKind =
   | "resume"
   | "suspend"
   | "settle_wallet"
+  | "topup_stripe_shortfall"
   | "close"
   | "set_qa_test_mode"
   | "reset_test";
+
+type SettlementMethodOption =
+  | "stripe_refund"
+  | "split_stripe_and_external"
+  | "external_payout";
+
+interface AdminWalletSettlementPreviewSlice {
+  fundingLedgerEntryId: number;
+  referenceType: string;
+  paymentIntentId: string | null;
+  rail: string | null;
+  displayLabel: string | null;
+  createdAt: string | null;
+  settledAt: string | null;
+  ageDays: number | null;
+  ledgerCapacityCents: number;
+  stripeEligibleCents: number;
+  plannedStripeRefundCents: number;
+  eligibility:
+    | "eligible"
+    | "expired_ach_180d"
+    | "already_refunded_in_stripe"
+    | "disputed_in_stripe"
+    | "missing_in_stripe_mode"
+    | "non_stripe_funding"
+    | "inspection_failed";
+  detail: string | null;
+}
+
+interface AdminWalletSettlementPreviewResponse {
+  vendorId: number;
+  availableBalanceCents: number;
+  pendingBalanceCents: number;
+  rewardsBalanceCents: number;
+  stripeEligibleCashCents: number;
+  externalRequiredCashCents: number;
+  plannedAchRefundCents: number;
+  plannedCardRefundCents: number;
+  stripeAvailableUsdCents: number | null;
+  stripePendingUsdCents: number | null;
+  achBalanceShortfallCents: number;
+  achCoolingHoldDaysRemaining: number;
+  achCoolingHoldEndsAt: string | null;
+  recommendedMethod: SettlementMethodOption;
+  slices: AdminWalletSettlementPreviewSlice[];
+}
 
 interface AdminVendorSummaryItem {
   vendorId: number;
@@ -137,6 +184,7 @@ interface AdminVendorLifecycleMutationResponse {
   idempotentReplay: boolean;
   action: LifecycleActionKind;
   summary: string;
+  partialWarning?: string | null;
 }
 
 function formatMoney(cents: number): string {
@@ -176,11 +224,16 @@ export default function PartnerLifecycleOpsTab() {
   } | null>(null);
   const [reason, setReason] = useState("");
   const [resetConfirmation, setResetConfirmation] = useState("");
-  const [settlementMethod, setSettlementMethod] = useState<"stripe_refund" | "external_payout">("stripe_refund");
+  const [settlementMethod, setSettlementMethod] = useState<SettlementMethodOption>("stripe_refund");
+  const [userPickedMethod, setUserPickedMethod] = useState(false);
+  const [allowPartialStripeOnly, setAllowPartialStripeOnly] = useState(false);
   const [externalReference, setExternalReference] = useState("");
   const [waiveReturnWindowHold, setWaiveReturnWindowHold] = useState(false);
+  const [waiveAchCoolingHold, setWaiveAchCoolingHold] = useState(false);
   const [cancelOpenTestOrdersAndRmas, setCancelOpenTestOrdersAndRmas] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [topupSubmitting, setTopupSubmitting] = useState(false);
+  const [topupMessage, setTopupMessage] = useState("");
   const [feedback, setFeedback] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
 
@@ -195,6 +248,24 @@ export default function PartnerLifecycleOpsTab() {
     queryKey: [listUrl],
     queryFn: () => fetchJson<AdminVendorListResponse>(listUrl),
   });
+
+  const settlePreviewVendorId =
+    dialogTarget?.action === "settle_wallet" ? dialogTarget.vendor.vendorId : null;
+  const settlementPreviewQuery = useQuery({
+    queryKey: ["/api/dropship/admin/vendors/wallet-settlement-preview", settlePreviewVendorId],
+    queryFn: () =>
+      fetchJson<AdminWalletSettlementPreviewResponse>(
+        `/api/dropship/admin/vendors/${settlePreviewVendorId}/wallet-settlement-preview`,
+      ),
+    enabled: settlePreviewVendorId !== null,
+  });
+  const settlementPreview = settlementPreviewQuery.data ?? null;
+
+  useEffect(() => {
+    if (settlementPreview && !userPickedMethod) {
+      setSettlementMethod(settlementPreview.recommendedMethod);
+    }
+  }, [settlementPreview, userPickedMethod]);
 
   const counts = vendorsQuery.data?.counts ?? {
     total: 0,
@@ -228,12 +299,42 @@ export default function PartnerLifecycleOpsTab() {
     );
     setResetConfirmation("");
     setSettlementMethod("stripe_refund");
+    setUserPickedMethod(false);
+    setAllowPartialStripeOnly(false);
     setExternalReference("");
     setWaiveReturnWindowHold(false);
+    setWaiveAchCoolingHold(false);
+    setTopupMessage("");
     setCancelOpenTestOrdersAndRmas(
       action === "reset_test" && (vendor.inFlightOrderCount > 0 || vendor.openRmaCount > 0),
     );
     setErrorMessage("");
+  }
+
+  async function submitStripeShortfallTopup() {
+    if (!dialogTarget || !settlementPreview || settlementPreview.achBalanceShortfallCents <= 0) return;
+    const trimmedReason = reason.trim() || "Cover vendor ACH wallet settlement balance shortfall";
+    setTopupSubmitting(true);
+    setErrorMessage("");
+    setTopupMessage("");
+    try {
+      const response = await postJson<AdminVendorLifecycleMutationResponse>(
+        `/api/dropship/admin/vendors/${dialogTarget.vendor.vendorId}/topup-stripe-shortfall`,
+        {
+          amountCents: settlementPreview.achBalanceShortfallCents,
+          reason: trimmedReason,
+          idempotencyKey: createDropshipIdempotencyKey("vendor-topup-stripe-shortfall"),
+        },
+      );
+      setTopupMessage(response.summary);
+      await settlementPreviewQuery.refetch();
+    } catch (caught) {
+      setErrorMessage(
+        queryErrorMessage(caught, "Failed to initiate Stripe shortfall top-up."),
+      );
+    } finally {
+      setTopupSubmitting(false);
+    }
   }
 
   async function submitLifecycleAction() {
@@ -250,7 +351,7 @@ export default function PartnerLifecycleOpsTab() {
     if (
       dialogTarget.action === "settle_wallet"
       && dialogTarget.vendor.refundableCashBalanceCents > 0
-      && settlementMethod === "external_payout"
+      && (settlementMethod === "external_payout" || settlementMethod === "split_stripe_and_external")
       && !externalReference.trim()
     ) {
       setErrorMessage("Enter the external payout reference (ACH / wire / check / USDC tx hash).");
@@ -266,6 +367,7 @@ export default function PartnerLifecycleOpsTab() {
         resume: "resume",
         suspend: "suspend",
         settle_wallet: "settle-wallet",
+        topup_stripe_shortfall: "topup-stripe-shortfall",
         close: "close",
         set_qa_test_mode: "qa-test-mode",
         reset_test: "reset-test",
@@ -282,10 +384,17 @@ export default function PartnerLifecycleOpsTab() {
         body.enabled = !dialogTarget.vendor.isQaTestAccount;
       } else if (dialogTarget.action === "settle_wallet") {
         body.method = settlementMethod;
-        if (settlementMethod === "external_payout" && externalReference.trim()) {
+        if (
+          (settlementMethod === "external_payout" || settlementMethod === "split_stripe_and_external")
+          && externalReference.trim()
+        ) {
           body.externalReference = externalReference.trim();
         }
+        if (settlementMethod === "stripe_refund" && allowPartialStripeOnly) {
+          body.allowPartialStripeOnly = true;
+        }
         body.waiveReturnWindowHold = waiveReturnWindowHold;
+        body.waiveAchCoolingHold = waiveAchCoolingHold;
       } else if (dialogTarget.action === "close") {
         body.waiveReturnWindowHold = waiveReturnWindowHold;
       }
@@ -713,6 +822,101 @@ export default function PartnerLifecycleOpsTab() {
                   </div>
                 </div>
 
+                {settlementPreviewQuery.isLoading && (
+                  <div className="rounded border bg-background p-2 text-muted-foreground">
+                    Checking live Stripe deposits, 180-day ACH windows, and Stripe balance...
+                  </div>
+                )}
+
+                {settlementPreview && dialogTarget.vendor.refundableCashBalanceCents > 0 && (
+                  <div className="space-y-2 rounded border bg-background p-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-medium">
+                      <span>
+                        Stripe-eligible (&lt;180d):{" "}
+                        <strong className="text-emerald-700">
+                          {formatMoney(settlementPreview.stripeEligibleCashCents)}
+                        </strong>
+                      </span>
+                      <span>
+                        External payout needed:{" "}
+                        <strong className={settlementPreview.externalRequiredCashCents > 0 ? "text-amber-800" : ""}>
+                          {formatMoney(settlementPreview.externalRequiredCashCents)}
+                        </strong>
+                      </span>
+                    </div>
+
+                    {settlementPreview.slices.length > 0 && (
+                      <div className="max-h-28 space-y-1 overflow-y-auto border-t pt-1.5 text-[11px]">
+                        {settlementPreview.slices.map((s) => (
+                          <div key={s.fundingLedgerEntryId} className="flex flex-col gap-0.5 border-b pb-1 last:border-b-0 last:pb-0">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate font-medium">
+                                {s.displayLabel || s.paymentIntentId || s.referenceType}
+                                {s.rail ? ` (${s.rail === "stripe_ach" ? "ACH" : s.rail === "stripe_card" ? "Card" : s.rail})` : ""}
+                                {s.ageDays !== null ? ` · ${s.ageDays}d old` : ""}
+                              </span>
+                              <span className={s.eligibility === "eligible" ? "text-emerald-700" : "text-amber-800"}>
+                                {s.eligibility === "eligible"
+                                  ? `${formatMoney(s.plannedStripeRefundCents)} eligible`
+                                  : s.eligibility === "expired_ach_180d"
+                                    ? ">=180d ACH (External)"
+                                    : s.eligibility === "already_refunded_in_stripe"
+                                      ? "Already refunded in Stripe"
+                                      : "External required"}
+                              </span>
+                            </div>
+                            {s.detail && <div className="text-[10px] text-muted-foreground">{s.detail}</div>}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {settlementPreview.plannedAchRefundCents > 0 && settlementPreview.stripeAvailableUsdCents !== null && (
+                      <div
+                        className={`rounded border p-2 text-[11px] ${
+                          settlementPreview.achBalanceShortfallCents > 0
+                            ? "border-amber-300 bg-amber-50 text-amber-950"
+                            : "border-emerald-200 bg-emerald-50 text-emerald-900"
+                        }`}
+                      >
+                        <div>
+                          Card Shellz Stripe Available Balance:{" "}
+                          <strong>{formatMoney(settlementPreview.stripeAvailableUsdCents)}</strong> · Planned ACH refund:{" "}
+                          <strong>{formatMoney(settlementPreview.plannedAchRefundCents)}</strong>
+                        </div>
+                        {settlementPreview.achBalanceShortfallCents > 0 && (
+                          <div className="mt-1 space-y-1.5">
+                            <div>
+                              Stripe sits {formatMoney(settlementPreview.achBalanceShortfallCents)} below this ACH refund. If{" "}
+                              <strong>Automatic Bank Debits</strong> are enabled on Card Shellz&apos;s Stripe payout bank, clicking{" "}
+                              <strong>Settle &amp; Refund Wallet</strong> queues the refund and auto-pulls{" "}
+                              {formatMoney(settlementPreview.achBalanceShortfallCents)} from Card Shellz&apos;s bank. Otherwise, pull an exact shortfall top-up first or use External Payout:
+                            </div>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={topupSubmitting || submitting}
+                              onClick={submitStripeShortfallTopup}
+                              className="h-7 border-amber-400 bg-white text-[11px] text-amber-950 hover:bg-amber-100"
+                            >
+                              {topupSubmitting
+                                ? "Initiating Stripe Top-Up..."
+                                : `Pull Exact ${formatMoney(settlementPreview.achBalanceShortfallCents)} Top-Up into Stripe`}
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {topupMessage && (
+                      <div className="rounded border border-emerald-300 bg-emerald-50 p-2 text-[11px] text-emerald-950">
+                        {topupMessage}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {dialogTarget.vendor.refundableCashBalanceCents > 0 && (
                   <div className="space-y-2 pt-1">
                     <label className="text-xs font-medium" htmlFor="wallet-settlement-method">
@@ -720,7 +924,10 @@ export default function PartnerLifecycleOpsTab() {
                     </label>
                     <Select
                       value={settlementMethod}
-                      onValueChange={(v) => setSettlementMethod(v as "stripe_refund" | "external_payout")}
+                      onValueChange={(v) => {
+                        setUserPickedMethod(true);
+                        setSettlementMethod(v as SettlementMethodOption);
+                      }}
                     >
                       <SelectTrigger id="wallet-settlement-method">
                         <SelectValue />
@@ -729,22 +936,50 @@ export default function PartnerLifecycleOpsTab() {
                         <SelectItem value="stripe_refund">
                           Refund to original Stripe deposits (LIFO)
                         </SelectItem>
+                        {(settlementPreview?.stripeEligibleCashCents ?? 0) > 0
+                          && (settlementPreview?.externalRequiredCashCents ?? 0) > 0 && (
+                            <SelectItem value="split_stripe_and_external">
+                              Split: {formatMoney(settlementPreview!.stripeEligibleCashCents)} via Stripe +{" "}
+                              {formatMoney(settlementPreview!.externalRequiredCashCents)} External Payout
+                            </SelectItem>
+                          )}
                         <SelectItem value="external_payout">
-                          Record external payout (ACH / Wire / USDC)
+                          Record external payout (ACH / Wire / Check / USDC)
                         </SelectItem>
                       </SelectContent>
                     </Select>
 
-                    {settlementMethod === "external_payout" && (
+                    {settlementMethod === "stripe_refund"
+                      && (settlementPreview?.stripeEligibleCashCents ?? 0) > 0
+                      && (settlementPreview?.externalRequiredCashCents ?? 0) > 0 && (
+                        <div className="flex items-start gap-2 rounded border border-sky-200 bg-sky-50/70 p-2 text-[11px] text-sky-950">
+                          <Checkbox
+                            id="allow-partial-stripe-only"
+                            checked={allowPartialStripeOnly}
+                            onCheckedChange={(checked) => setAllowPartialStripeOnly(checked === true)}
+                          />
+                          <label htmlFor="allow-partial-stripe-only" className="cursor-pointer leading-snug">
+                            <strong>
+                              Refund eligible {formatMoney(settlementPreview!.stripeEligibleCashCents)} via Stripe right now
+                            </strong>{" "}
+                            and leave {formatMoney(settlementPreview!.externalRequiredCashCents)} (&gt;180d ACH / non-Stripe) in the wallet until you send the external payout.
+                          </label>
+                        </div>
+                      )}
+
+                    {(settlementMethod === "external_payout" || settlementMethod === "split_stripe_and_external") && (
                       <div className="space-y-1">
                         <label className="text-xs font-medium" htmlFor="wallet-external-ref">
                           External payout reference *
+                          {settlementMethod === "split_stripe_and_external" && settlementPreview
+                            ? ` (for ${formatMoney(settlementPreview.externalRequiredCashCents)} non-Stripe / >=180d portion)`
+                            : ""}
                         </label>
                         <Input
                           id="wallet-external-ref"
                           value={externalReference}
                           onChange={(e) => setExternalReference(e.target.value)}
-                          placeholder="e.g. wire_20261210_01 or 0x..."
+                          placeholder="e.g. ach_20261214_01, check_1042, or 0x..."
                         />
                       </div>
                     )}
@@ -752,6 +987,22 @@ export default function PartnerLifecycleOpsTab() {
                 )}
               </div>
             )}
+
+            {dialogTarget?.action === "settle_wallet"
+              && (settlementPreview?.achCoolingHoldDaysRemaining ?? 0) > 0 && (
+                <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50/70 p-3 text-xs text-amber-950">
+                  <Checkbox
+                    id="waive-ach-cooling-hold"
+                    checked={waiveAchCoolingHold}
+                    onCheckedChange={(checked) => setWaiveAchCoolingHold(checked === true)}
+                  />
+                  <label htmlFor="waive-ach-cooling-hold" className="cursor-pointer leading-snug">
+                    <strong>Waive 14-day newly-settled ACH deposit return hold early</strong> (
+                    {settlementPreview!.achCoolingHoldDaysRemaining} day(s) remaining until{" "}
+                    {settlementPreview!.achCoolingHoldEndsAt?.slice(0, 10) ?? "expiry"}). Prevents double-crediting if the customer&apos;s bank returns a recent ACH debit.
+                  </label>
+                </div>
+              )}
 
             {(dialogTarget?.action === "settle_wallet" || dialogTarget?.action === "close")
               && (dialogTarget.vendor.settlementHoldDaysRemaining ?? 0) > 0 && (
@@ -912,6 +1163,14 @@ function describeActionDialog(
         destructive: false,
       };
     }
+    case "topup_stripe_shortfall":
+      return {
+        title: `Top Up Stripe Balance Shortfall — ${label}`,
+        description: "Initiates an exact-shortfall Stripe balance top-up for ACH wallet settlement.",
+        warning: null,
+        confirmLabel: "Initiate Top-Up",
+        destructive: false,
+      };
     case "close": {
       const blockers: string[] = [];
       if (vendor.inFlightOrderCount > 0) {
