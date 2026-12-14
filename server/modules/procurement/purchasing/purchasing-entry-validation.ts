@@ -979,17 +979,31 @@ export function createPurchasingEntryValidation(
     lineNumber: number,
   ): Record<string, unknown> {
     const isProduct = resolved.lineType === "product";
+    const receiveVariantId = isProduct ? (resolved.variant?.id ?? null) : null;
+    const catalogMatchesReceiveVariant =
+      resolved.vendorProduct != null &&
+      (resolved.vendorProduct.productVariantId == null ||
+        Number(resolved.vendorProduct.productVariantId) === receiveVariantId);
     const trustedCatalog =
       isProduct && resolved.line.pricingSource === "vendor_catalog"
         ? resolved.vendorProduct
         : null;
+    const effectivePricingSource = isProduct
+      ? resolved.pricing
+        ? resolved.line.pricingSource === "vendor_catalog" && !catalogMatchesReceiveVariant
+          ? "manual"
+          : (resolved.line.pricingSource ?? "manual")
+        : "legacy"
+      : "manual";
     return {
       purchaseOrderId,
       lineNumber,
       productId: isProduct ? resolved.product.id : null,
-      productVariantId: isProduct ? (resolved.variant?.id ?? null) : null,
-      expectedReceiveVariantId: isProduct ? (resolved.variant?.id ?? null) : null,
-      vendorProductId: isProduct ? (resolved.line.vendorProductId ?? null) : null,
+      productVariantId: receiveVariantId,
+      expectedReceiveVariantId: receiveVariantId,
+      vendorProductId: isProduct && catalogMatchesReceiveVariant
+        ? (resolved.line.vendorProductId ?? null)
+        : null,
       sku: isProduct ? (resolved.product.sku ?? resolved.variant?.sku ?? null) : null,
       productName: isProduct ? resolved.product.name : null,
       vendorSku: isProduct
@@ -1015,9 +1029,7 @@ export function createPurchasingEntryValidation(
       pricingBasis: isProduct
         ? (resolved.pricing?.pricingBasis ?? "legacy_unknown")
         : "not_applicable",
-      pricingSource: isProduct
-        ? (resolved.pricing ? (resolved.line.pricingSource ?? "manual") : "legacy")
-        : "manual",
+      pricingSource: effectivePricingSource,
       purchaseUom: resolved.pricing?.purchaseUom ?? null,
       purchaseUomQuantity: resolved.pricing?.purchaseUomQuantity ?? null,
       piecesPerPurchaseUom: resolved.pricing?.piecesPerPurchaseUom ?? null,

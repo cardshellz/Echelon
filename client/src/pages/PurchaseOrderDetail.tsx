@@ -940,6 +940,7 @@ export default function PurchaseOrderDetail() {
       pending={purchaseEntry.pending}
       allowed={purchaseEntry.recovery ? purchaseEntry.allowed(purchaseEntry.recovery.body.action) : false}
       onRecover={recoverPurchaseEntry}
+      onDiscard={purchaseEntry.discard}
       onRead={purchaseEntry.refresh}
     />
   );

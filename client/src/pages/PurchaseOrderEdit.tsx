@@ -1930,13 +1930,18 @@ export default function PurchaseOrderEdit() {
         vendor_notes: vendorNotes || null,
         internal_notes: internalNotes || null,
         lines: linesToSave.map((l, index) => {
+          const catalogVariantMatchesReceive =
+            l.lineType !== "product" ||
+            l.productVariantId == null ||
+            (l.expectedReceiveVariantId != null &&
+              Number(l.productVariantId) === Number(l.expectedReceiveVariantId));
           const common = {
             line_id: l.serverLineId ?? undefined,
             line_type: l.lineType,
             client_id: l.clientId,
             parent_client_id: l.parentClientId ?? null,
             description: l.description || null,
-            vendor_product_id: l.vendorProductId ?? null,
+            vendor_product_id: catalogVariantMatchesReceive ? (l.vendorProductId ?? null) : null,
           };
 
           if (l.lineType === "product") {
@@ -1985,7 +1990,10 @@ export default function PurchaseOrderEdit() {
               ...productIdentity,
               quantity_ordered: pricingEvaluation.normalized.orderQty,
               pricing: pricingEvaluation.pricing,
-              pricingSource: l.pricingSource ?? "manual",
+              pricingSource:
+                l.pricingSource === "vendor_catalog" && !catalogVariantMatchesReceive
+                  ? "manual"
+                  : (l.pricingSource ?? "manual"),
               quoteReference: l.quoteReference,
               quotedAt: l.quotedAt,
               quoteValidUntil: l.quoteValidUntil,
@@ -2107,7 +2115,7 @@ export default function PurchaseOrderEdit() {
 
   const recoveryPanel = <PurchaseOrderEntryRecoveryNotice recovery={purchaseEntry.recovery} storageError={purchaseEntry.error}
     error={purchaseEntry.commandError} pending={purchaseEntry.pending} allowed={purchaseEntry.recovery ? purchaseEntry.allowed(purchaseEntry.recovery.body.action) : false}
-    onRecover={recoverPurchaseEntry} onRead={purchaseEntry.refresh} />;
+    onRecover={recoverPurchaseEntry} onDiscard={purchaseEntry.discard} onRead={purchaseEntry.refresh} />;
 
   function handleCancel() {
     if (saving) return;

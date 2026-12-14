@@ -17,8 +17,16 @@ function sendEntryError(res: Response, error: unknown, actorId: string | null): 
     return res.status(error.statusCode).json({ error: error.message, code: error.code,
       details: { code: error.code, ...(error instanceof FinancialCommandError ? error.details : {}) } });
   }
-  logger.error("procurement.purchase_order_entry.request_failed", { actorId, error_code: "PURCHASE_ORDER_ENTRY_UNAVAILABLE",
-    error_type: error instanceof Error ? error.name : "unknown" });
+  const cause = error instanceof Error ? error.cause ?? error : error;
+  const pgError = cause && typeof cause === "object" ? cause as Record<string, unknown> : null;
+  logger.error("procurement.purchase_order_entry.request_failed", {
+    actorId,
+    error_code: "PURCHASE_ORDER_ENTRY_UNAVAILABLE",
+    error_type: error instanceof Error ? error.name : "unknown",
+    ...(typeof pgError?.code === "string" ? { pg_code: pgError.code } : {}),
+    ...(typeof pgError?.table === "string" ? { pg_table: pgError.table } : {}),
+    ...(typeof pgError?.constraint === "string" ? { pg_constraint: pgError.constraint } : {}),
+  });
   return res.status(503).json({ code: "PURCHASE_ORDER_ENTRY_UNAVAILABLE",
     error: "The purchase order result is not confirmed. Retry the saved request with the same command key." });
 }

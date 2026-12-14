@@ -33,6 +33,22 @@ export function classifyPurchaseOrderEntryFailure(error: unknown): FinancialComm
       return { kind: "rejected", httpStatus: error.statusCode, body: { code, error: error.message }, errorCode: code, errorMessage: error.message };
     }
   }
+  const cause = error instanceof Error ? error.cause ?? error : error;
+  const pgError = cause && typeof cause === "object" ? cause as Record<string, unknown> : null;
+  if (
+    (pgError?.code === "23503" || pgError?.code === "23514" || pgError?.code === "23502" || pgError?.code === "22P02") &&
+    pgError.schema === "procurement" &&
+    (pgError.table === "purchase_orders" || pgError.table === "purchase_order_lines")
+  ) {
+    const message = "The purchase order lines or supplier catalog mapping did not pass validation. Refresh and review the product, receive configuration, and quote terms.";
+    return {
+      kind: "rejected",
+      httpStatus: 422,
+      body: { code: "PURCHASE_ORDER_ENTRY_CONSTRAINT_REJECTED", error: message },
+      errorCode: "PURCHASE_ORDER_ENTRY_CONSTRAINT_REJECTED",
+      errorMessage: message,
+    };
+  }
   return { kind: "retryable", errorCode: "PURCHASE_ORDER_ENTRY_TRANSIENT_FAILURE", errorMessage: "The purchase order transaction did not commit. Retry the original request." };
 }
 
