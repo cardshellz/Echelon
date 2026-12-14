@@ -364,7 +364,10 @@ describe("Spec F Phase 1 — totals-based cost storage", () => {
       expect(row.orderQty).toBe(10_000);
       expect(row.totalProductCostCents).toBe(60_400);
       expect(row.packagingCostCents).toBe(11_800);
-      expect(row.vendorProductId).toBe(27);
+      // Vendor product 27 is bound to archived productVariantId=11; once
+      // expectedReceiveVariantId is cleared to null, vendorProductId must also
+      // be detached to satisfy guard_po_line_vendor_product_identity (migration 146).
+      expect(row.vendorProductId).toBeNull();
       expect(row.productVariantId).toBeNull();
       expect(row.expectedReceiveVariantId).toBeNull();
       expect(row.expectedReceiveUnitsPerVariant).toBe(1);
