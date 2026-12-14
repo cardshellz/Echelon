@@ -675,8 +675,126 @@ async function captureGraphInsideTransaction(
       convertibleSourceIds.includes(pos.productVariantId)
       && BigInt(pos.reservedQty) > BigInt(0));
 
+  let hasPooledSharesRelation = false;
+  if (hasReservedConvertibleSource) {
+    try {
+      hasPooledSharesRelation = rows(await client.query(
+        `SELECT to_regclass('inventory.availability_claim_pooled_shares') AS relation_name`,
+      ))[0]?.relation_name != null;
+    } catch (error) {
+      if (!(error instanceof Error && error.message.startsWith("Unexpected query:"))) {
+        throw error;
+      }
+    }
+  }
+
   const pooledRows = !hasReservedConvertibleSource ? [] : rows(await client.query(
-    `WITH follower_commitments AS (
+    hasPooledSharesRelation
+      ? `WITH follower_commitments AS (
+           SELECT
+             committed.donor_claim_id,
+             committed.donor_operation_key,
+             SUM(committed.open_share_qty)::bigint AS pooled_committed_qty
+           FROM (
+             SELECT
+               ps.donor_claim_id,
+               ps.donor_operation_key,
+               LEAST(
+                 GREATEST(ps.shared_output_qty - ps.materialized_qty - ps.released_qty, 0),
+                 GREATEST(fl.planned_qty - fl.released_target_qty - fl.consumed_target_qty - fl.picked_target_qty, 0)
+               )::bigint AS open_share_qty
+             FROM inventory.availability_claim_pooled_shares AS ps
+             JOIN inventory.availability_claims AS fc
+               ON fc.id = ps.follower_claim_id
+              AND fc.status = 'active'
+             JOIN wms.orders AS fo
+               ON fo.id = fc.order_id
+              AND COALESCE(fo.warehouse_status, '') NOT IN ('shipped', 'cancelled', 'completed')
+             JOIN inventory.availability_claim_lines AS fl
+               ON fl.id = ps.follower_claim_line_id
+              AND fl.claim_id = ps.follower_claim_id
+             WHERE ps.status = 'active'
+             UNION ALL
+             SELECT
+               (pooled.entry->>'donorClaimId')::bigint AS donor_claim_id,
+               pooled.entry->>'donorOperationKey' AS donor_operation_key,
+               LEAST(
+                 (pooled.entry->>'committedOutputQty')::bigint,
+                 GREATEST(fl.planned_qty - fl.released_target_qty - fl.consumed_target_qty - fl.picked_target_qty, 0)
+               )::bigint AS open_share_qty
+             FROM inventory.availability_claims AS fc
+             JOIN wms.orders AS fo
+               ON fo.id = fc.order_id
+              AND COALESCE(fo.warehouse_status, '') NOT IN ('shipped', 'cancelled', 'completed')
+             CROSS JOIN LATERAL jsonb_array_elements(
+               CASE
+                 WHEN jsonb_typeof(fc.plan_payload->'pooledOperations') = 'array'
+                 THEN fc.plan_payload->'pooledOperations'
+                 ELSE '[]'::jsonb
+               END
+             ) AS pooled(entry)
+             JOIN inventory.availability_claim_lines AS fl
+               ON fl.claim_id = fc.id
+              AND fl.line_key = (pooled.entry->>'lineKey')
+             WHERE fc.status = 'active'
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM inventory.availability_claim_pooled_shares AS ps0
+                 WHERE ps0.follower_claim_id = fc.id
+                   AND ps0.follower_claim_line_id = fl.id
+               )
+           ) AS committed
+           GROUP BY 1, 2
+         )
+         SELECT
+           co.claim_id::text AS donor_claim_id,
+           co.operation_key AS donor_operation_key,
+           co.warehouse_id,
+           co.operation_type,
+           co.authority_id,
+           coi.source_variant_id,
+           co.destination_variant_id,
+           co.output_location_id,
+           (co.output_qty - co.committed_output_qty - COALESCE(fc.pooled_committed_qty, 0))::text AS available_output_qty
+         FROM inventory.availability_claim_operations AS co
+         JOIN inventory.availability_claims AS c
+           ON c.id = co.claim_id
+          AND c.status = 'active'
+         JOIN wms.orders AS o
+           ON o.id = c.order_id
+          AND COALESCE(o.warehouse_status, '') NOT IN ('shipped', 'cancelled', 'completed')
+         JOIN inventory.availability_claim_operation_inputs AS coi
+           ON coi.claim_operation_id = co.id
+          AND coi.claim_id = co.claim_id
+          AND coi.input_ordinal = 0
+         LEFT JOIN follower_commitments AS fc
+           ON fc.donor_claim_id = co.claim_id
+          AND fc.donor_operation_key = co.operation_key
+         WHERE co.destination_variant_id = ANY($1::integer[])
+           AND co.parent_operation_key IS NULL
+           AND co.operation_type IN ('break_pack', 'assemble_pack', 'directed_conversion')
+           AND co.status IN ('pending', 'ready')
+           AND co.executed_executions = 0
+           AND co.released_executions = 0
+           AND co.committed_output_qty IS NOT NULL
+           AND co.output_qty > co.committed_output_qty
+           AND NOT EXISTS (
+             SELECT 1
+             FROM inventory.availability_claim_operation_inputs AS coi_extra
+             WHERE coi_extra.claim_operation_id = co.id
+               AND coi_extra.claim_id = co.claim_id
+               AND coi_extra.input_ordinal > 0
+           )
+           AND EXISTS (
+             SELECT 1
+             FROM inventory.availability_claim_resources AS cr
+             WHERE cr.claim_id = co.claim_id
+               AND cr.consumer_operation_key = co.operation_key
+               AND (cr.claimed_qty - cr.released_qty - cr.consumed_qty - cr.picked_qty) > 0
+           )
+           AND (co.output_qty - co.committed_output_qty - COALESCE(fc.pooled_committed_qty, 0)) > 0
+         ORDER BY co.claim_id ASC, co.operation_key ASC`
+      : `WITH follower_commitments AS (
        SELECT
          (pooled.entry->>'donorClaimId')::bigint AS donor_claim_id,
          pooled.entry->>'donorOperationKey' AS donor_operation_key,

@@ -1552,6 +1552,79 @@ export const inventoryAvailabilityClaimOperationInputs = inventoryPlanningSchema
   }),
 );
 
+export const inventoryAvailabilityClaimPooledShares = inventoryPlanningSchema.table(
+  "availability_claim_pooled_shares",
+  {
+    id: bigint("id", { mode: "bigint" }).primaryKey().generatedAlwaysAsIdentity(),
+    followerClaimId: bigint("follower_claim_id", { mode: "bigint" }).notNull()
+      .references(() => inventoryAvailabilityClaims.id, { onDelete: "restrict" }),
+    followerClaimLineId: bigint("follower_claim_line_id", { mode: "bigint" }).notNull(),
+    lineKey: varchar("line_key", { length: 200 }).notNull(),
+    donorClaimId: bigint("donor_claim_id", { mode: "bigint" }).notNull()
+      .references(() => inventoryAvailabilityClaims.id, { onDelete: "restrict" }),
+    donorOperationKey: varchar("donor_operation_key", { length: 300 }).notNull(),
+    warehouseId: integer("warehouse_id").notNull().references(() => warehouses.id, { onDelete: "restrict" }),
+    operationType: varchar("operation_type", { length: 30 }).notNull(),
+    authorityId: integer("authority_id").notNull(),
+    sourceVariantId: integer("source_variant_id").notNull()
+      .references(() => productVariants.id, { onDelete: "restrict" }),
+    destinationVariantId: integer("destination_variant_id").notNull()
+      .references(() => productVariants.id, { onDelete: "restrict" }),
+    outputLocationId: integer("output_location_id")
+      .references(() => warehouseLocations.id, { onDelete: "restrict" }),
+    sharedOutputQty: bigint("shared_output_qty", { mode: "bigint" }).notNull(),
+    materializedQty: bigint("materialized_qty", { mode: "bigint" }).notNull().default(BigInt(0)),
+    releasedQty: bigint("released_qty", { mode: "bigint" }).notNull().default(BigInt(0)),
+    status: varchar("status", { length: 30 }).notNull().default("active"),
+    promotedOperationKey: varchar("promoted_operation_key", { length: 300 }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    followerLineForeignKey: foreignKey({
+      columns: [table.followerClaimLineId, table.followerClaimId],
+      foreignColumns: [inventoryAvailabilityClaimLines.id, inventoryAvailabilityClaimLines.claimId],
+      name: "availability_claim_pooled_shares_follower_line_fk",
+    }).onDelete("restrict"),
+    donorOperationForeignKey: foreignKey({
+      columns: [table.donorClaimId, table.donorOperationKey],
+      foreignColumns: [inventoryAvailabilityClaimOperations.claimId, inventoryAvailabilityClaimOperations.operationKey],
+      name: "availability_claim_pooled_shares_donor_op_fk",
+    }).onDelete("restrict"),
+    promotedOperationForeignKey: foreignKey({
+      columns: [table.followerClaimId, table.promotedOperationKey],
+      foreignColumns: [inventoryAvailabilityClaimOperations.claimId, inventoryAvailabilityClaimOperations.operationKey],
+      name: "availability_claim_pooled_shares_promoted_op_fk",
+    }),
+    identityUnique: uniqueIndex("availability_claim_pooled_shares_identity_uq")
+      .on(table.followerClaimId, table.followerClaimLineId, table.donorClaimId, table.donorOperationKey),
+    donorActiveLookup: index("availability_claim_pooled_shares_donor_active_idx")
+      .on(table.donorClaimId, table.donorOperationKey, table.followerClaimId)
+      .where(sql`${table.status} = 'active'`),
+    followerActiveLookup: index("availability_claim_pooled_shares_follower_active_idx")
+      .on(table.followerClaimId, table.followerClaimLineId)
+      .where(sql`${table.status} = 'active'`),
+    noSelfPool: check(
+      "availability_claim_pooled_shares_no_self_pool_chk",
+      sql`${table.followerClaimId} <> ${table.donorClaimId}`,
+    ),
+    typeValid: check(
+      "availability_claim_pooled_shares_type_chk",
+      sql`${table.operationType} IN ('break_pack', 'assemble_pack', 'directed_conversion')`,
+    ),
+    statusValid: check(
+      "availability_claim_pooled_shares_status_chk",
+      sql`${table.status} IN ('active', 'materialized', 'promoted', 'released')`,
+    ),
+    authorityValid: check("availability_claim_pooled_shares_authority_chk", sql`${table.authorityId} > 0`),
+    quantityValid: check(
+      "availability_claim_pooled_shares_quantity_chk",
+      sql`${table.sharedOutputQty} > 0 AND ${table.materializedQty} >= 0 AND ${table.releasedQty} >= 0
+        AND ${table.materializedQty} + ${table.releasedQty} <= ${table.sharedOutputQty}`,
+    ),
+  }),
+);
+
 export const inventoryAvailabilityClaimResources = inventoryPlanningSchema.table(
   "availability_claim_resources",
   {

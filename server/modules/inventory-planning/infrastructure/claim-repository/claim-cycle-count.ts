@@ -34,6 +34,7 @@ import {
   releaseClaimResources,
   reserveClaimResources,
 } from "./claim-persistence";
+import { replanPooledFollowerClaims } from "./claim-pooled-conversions";
 import {
   hash,
   InventoryAvailabilityClaimRepositoryError,
@@ -783,6 +784,17 @@ export async function executeReconcileCycleCount(
           command: replacementCommand,
           requestHash: hash(replacementCommand),
           result: replacement,
+          occurredAt,
+        });
+      }
+
+      for (const supersededClaim of lockedClaims) {
+        await replanPooledFollowerClaims(deps, client, {
+          donorClaim: supersededClaim,
+          authority,
+          actor: command.actor,
+          reason: command.reason,
+          idempotencyPrefix: `cycle-count:${command.cycleCountId}:${command.cycleCountItemId}:${supersededClaim.id}`,
           occurredAt,
         });
       }

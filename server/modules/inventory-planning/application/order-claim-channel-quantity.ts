@@ -67,5 +67,23 @@ export function withChannelQuantityUpdates(
       await announceOrders([result.orderId, ...result.displacedOrderIds], "order_claim_displace");
       return result;
     },
+    ...(typeof store.repairStrandedPooledClaims === "function"
+      ? {
+          async repairStrandedPooledClaims(input: {
+            actor: string;
+            reason: string;
+            orderIds?: readonly number[];
+          }) {
+            const result = await store.repairStrandedPooledClaims!(input);
+            if (result.repaired.length > 0) {
+              await announceOrders(
+                result.repaired.map((entry) => entry.orderId),
+                "order_claim_pooled_repair",
+              );
+            }
+            return result;
+          },
+        }
+      : {}),
   };
 }

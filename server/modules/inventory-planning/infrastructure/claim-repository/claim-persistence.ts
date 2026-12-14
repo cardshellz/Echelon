@@ -206,6 +206,126 @@ export async function insertClaimOperations(
       );
     }
   }
+  await insertClaimPooledShares(client, claimId, lineIds, plan);
+}
+
+export async function pooledSharesRelationExists(client: PoolClient): Promise<boolean> {
+  try {
+    const row = rows(await client.query(
+      `SELECT to_regclass('inventory.availability_claim_pooled_shares') AS relation_name`,
+    ))[0];
+    return row?.relation_name != null;
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Unexpected query:")) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+export async function insertClaimPooledShares(
+  client: PoolClient,
+  claimId: bigint,
+  lineIds: ReadonlyMap<string, { claimLineId: bigint }>,
+  plan: ClaimPlanDto,
+): Promise<void> {
+  const pooledOperations = plan.pooledOperations ?? [];
+  if (pooledOperations.length === 0) return;
+  if (!await pooledSharesRelationExists(client)) return;
+
+  const aggregated = new Map<
+    string,
+    {
+      claimLineId: bigint;
+      lineKey: string;
+      donorClaimId: bigint;
+      donorOperationKey: string;
+      warehouseId: number;
+      operationType: "break_pack" | "assemble_pack" | "directed_conversion";
+      authorityId: number;
+      sourceVariantId: number;
+      destinationVariantId: number;
+      outputLocationId: number | null;
+      sharedOutputQty: bigint;
+    }
+  >();
+
+  for (const pooledOp of pooledOperations) {
+    const line = lineIds.get(pooledOp.lineKey);
+    if (!line) {
+      throw new InventoryAvailabilityClaimRepositoryError(
+        "CLAIM_PLAN_POOLED_OPERATION_LINE_MISMATCH",
+        "A planner pooled operation does not reference a persisted claim line.",
+        { lineKey: pooledOp.lineKey, donorClaimId: pooledOp.donorClaimId, donorOperationKey: pooledOp.donorOperationKey },
+      );
+    }
+    const donorClaimId = positiveBigInt(pooledOp.donorClaimId, "pooledShare.donorClaimId");
+    if (donorClaimId === claimId) {
+      throw new InventoryAvailabilityClaimRepositoryError(
+        "CLAIM_POOLED_SELF_DEPENDENCY",
+        "A canonical claim cannot pool onto its own operation.",
+        { claimId: claimId.toString(), donorOperationKey: pooledOp.donorOperationKey },
+      );
+    }
+    const committedQty = positiveBigInt(pooledOp.committedOutputQty, "pooledShare.committedOutputQty");
+    const key = `${line.claimLineId}:${donorClaimId}:${pooledOp.donorOperationKey}`;
+    const existing = aggregated.get(key);
+    if (existing) {
+      existing.sharedOutputQty += committedQty;
+    } else {
+      aggregated.set(key, {
+        claimLineId: line.claimLineId,
+        lineKey: pooledOp.lineKey,
+        donorClaimId,
+        donorOperationKey: pooledOp.donorOperationKey,
+        warehouseId: pooledOp.warehouseId,
+        operationType: pooledOp.operationType,
+        authorityId: pooledOp.authorityId,
+        sourceVariantId: pooledOp.sourceVariantId,
+        destinationVariantId: pooledOp.destinationVariantId,
+        outputLocationId: pooledOp.outputLocationId,
+        sharedOutputQty: committedQty,
+      });
+    }
+  }
+
+  for (const share of aggregated.values()) {
+    await client.query(
+      `INSERT INTO inventory.availability_claim_pooled_shares (
+         follower_claim_id, follower_claim_line_id, line_key,
+         donor_claim_id, donor_operation_key, warehouse_id,
+         operation_type, authority_id, source_variant_id,
+         destination_variant_id, output_location_id,
+         shared_output_qty, materialized_qty, released_qty, status
+       )
+       SELECT $1::bigint, $2::bigint, $3::text, $4::bigint, $5::text, $6::integer,
+              $7::text, $8::integer, $9::integer, $10::integer, $11::integer,
+              $12::bigint, 0, 0, 'active'
+       WHERE EXISTS (
+         SELECT 1
+         FROM inventory.availability_claim_operations AS dco
+         WHERE dco.claim_id = $4::bigint AND dco.operation_key = $5::text
+       )
+       ON CONFLICT (follower_claim_id, follower_claim_line_id, donor_claim_id, donor_operation_key)
+       DO UPDATE SET
+         shared_output_qty = EXCLUDED.shared_output_qty,
+         updated_at = now()`,
+      [
+        claimId.toString(),
+        share.claimLineId.toString(),
+        share.lineKey,
+        share.donorClaimId.toString(),
+        share.donorOperationKey,
+        share.warehouseId,
+        share.operationType,
+        share.authorityId,
+        share.sourceVariantId,
+        share.destinationVariantId,
+        share.outputLocationId,
+        share.sharedOutputQty.toString(),
+      ],
+    );
+  }
 }
 
 async function reserveClaimResource(
@@ -554,6 +674,17 @@ export async function releaseClaimResources(
      WHERE claim_id = $1`,
     [input.claim.id.toString(), input.occurredAt],
   );
+  if ((input.claim.plan.pooledOperations?.length ?? 0) > 0 && await pooledSharesRelationExists(client)) {
+    await client.query(
+      `UPDATE inventory.availability_claim_pooled_shares
+       SET released_qty = shared_output_qty - materialized_qty,
+           status = 'released',
+           updated_at = $2
+       WHERE follower_claim_id = $1
+         AND status = 'active'`,
+      [input.claim.id.toString(), input.occurredAt],
+    );
+  }
   const status = input.disposition === "cancel"
     ? "cancelled"
     : input.disposition === "supersede"

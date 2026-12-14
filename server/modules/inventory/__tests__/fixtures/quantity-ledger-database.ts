@@ -47,6 +47,21 @@ export async function createQuantityLedgerTestContextInDatabase(database: Invent
     for (const name of ["236_inventory_cutover_admission.sql", "240_inventory_cutover_verified_opening.sql", "242_inventory_quantity_ledger.sql"]) {
       await pool.query(readFileSync(resolve(process.cwd(), "migrations", name), "utf8"));
     }
+    await pool.query(`DO $$
+      BEGIN
+        IF to_regclass('inventory.availability_claim_pooled_shares') IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM pg_trigger
+             WHERE tgrelid = 'inventory.availability_claim_pooled_shares'::regclass
+               AND tgname = 'aa_cutover_writer_admission'
+           ) THEN
+          CREATE TRIGGER aa_cutover_writer_admission
+            BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE
+            ON inventory.availability_claim_pooled_shares
+            FOR EACH STATEMENT
+            EXECUTE FUNCTION inventory.pin_cutover_writer_admission();
+        END IF;
+      END $$;`);
   } catch (error) {
     await database.close();
     throw error;

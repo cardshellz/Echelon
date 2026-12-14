@@ -61,6 +61,10 @@ import {
   executeUnpickClaimLine,
 } from "./claim-repository/claim-pick-commands";
 import {
+  executeRepairStrandedPooledClaims,
+  type StrandedPooledClaimRepairEntry,
+} from "./claim-repository/claim-pooled-conversions";
+import {
   InventoryAvailabilityClaimRepositoryError,
   MAX_GRAPH_PRODUCTS,
   positiveInteger,
@@ -79,6 +83,7 @@ export {
   persistReconstructedCutoverClaim,
   selectCycleCountDisplacedClaims,
   type CycleCountOpenClaimAtLevel,
+  type StrandedPooledClaimRepairEntry,
 };
 
 // Bound the transaction's locked orders while leaving ordinary free-stock moves unchanged.
@@ -240,5 +245,13 @@ export class PostgresInventoryAvailabilityClaimRepository implements InventoryAv
     rawCommand: CanonicalAvailabilityClaimReleaseCommand,
   ): Promise<CanonicalAvailabilityClaimResult> {
     return executeReleaseOrderClaim(this.deps(), rawCommand);
+  }
+
+  async repairStrandedPooledClaims(input: {
+    actor: string;
+    reason: string;
+    orderIds?: readonly number[];
+  }): Promise<{ repaired: StrandedPooledClaimRepairEntry[] }> {
+    return executeRepairStrandedPooledClaims(this.deps(), input);
   }
 }

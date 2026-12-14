@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "migration": "900000079000022060001_availability_claim_pooled_shares.sql",
+  "generation": 79,
+  "pr": 2206,
+  "ordinal": 1,
+  "after": [
+    "900000078000021750004_dropship_batch4_immutability_and_ledger_fences.sql"
+  ]
+}
