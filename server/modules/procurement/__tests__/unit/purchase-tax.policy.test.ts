@@ -84,9 +84,14 @@ describe("shared purchase tax treatment", () => {
     expect(purchaseTaxTypeInputSchema.safeParse({ code: "VAT", name: "VAT", treatment: "guess" }).success).toBe(false);
     expect(purchaseTaxDocumentSchema.safeParse({ kind: "purchase_order", id: 1, reference: "PO", currency: "USD", taxMills: 100, inventoryMills: 100, recoverableMills: 100, unclassifiedMills: 0 }).success).toBe(false);
   });
-  it.each(["tax", "duty"])("requires a configured type on each new %s charge without assuming a credit allocation", costType => {
-    expect(shipmentCostCreateSchema.safeParse({ costType, actualCents: 100 }).success).toBe(false);
-    expect(shipmentCostCreateSchema.safeParse({ costType, actualCents: 100, taxTypeId: 1 }).success).toBe(true);
-    expect(shipmentCostCreateSchema.safeParse({ costType, actualCents: -100, taxTypeId: 1 }).success).toBe(false);
+  it("requires a configured type on each new tax charge while allowing duty without a tax type", () => {
+    expect(shipmentCostCreateSchema.safeParse({ costType: "tax", actualCents: 100 }).success).toBe(false);
+    expect(shipmentCostCreateSchema.safeParse({ costType: "tax", actualCents: 100, taxTypeId: 1 }).success).toBe(true);
+    expect(shipmentCostCreateSchema.safeParse({ costType: "tax", actualCents: -100, taxTypeId: 1 }).success).toBe(false);
+
+    expect(shipmentCostCreateSchema.safeParse({ costType: "duty", actualCents: 100 }).success).toBe(true);
+    expect(shipmentCostCreateSchema.safeParse({ costType: "duty", actualCents: 100, taxTypeId: null }).success).toBe(true);
+    expect(shipmentCostCreateSchema.safeParse({ costType: "duty", actualCents: 100, taxTypeId: 1 }).success).toBe(true);
+    expect(shipmentCostCreateSchema.safeParse({ costType: "duty", actualCents: -100, taxTypeId: 1 }).success).toBe(false);
   });
 });

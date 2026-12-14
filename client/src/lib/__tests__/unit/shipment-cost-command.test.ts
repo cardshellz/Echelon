@@ -40,6 +40,52 @@ describe("shipment cost edit payloads", () => {
     });
   });
 
+  it("allows customs duty charges without a taxTypeId while still requiring taxTypeId on tax charges", () => {
+    const dutyPayload = createShipmentCostPayload({
+      ...form,
+      costType: "duty",
+      amount: "1853.75",
+      allocationMethod: "by_value",
+      taxTypeId: "",
+    });
+    expect(dutyPayload).toMatchObject({
+      costType: "duty",
+      estimatedCents: 185375,
+      actualCents: 185375,
+      allocationMethod: "by_value",
+    });
+    expect(dutyPayload).not.toHaveProperty("taxTypeId");
+
+    // Optional taxTypeId on duty remains accepted when explicitly supplied
+    const dutyWithTaxType = createShipmentCostPayload({
+      ...form,
+      costType: "duty",
+      amount: "100.00",
+      allocationMethod: "by_value",
+      taxTypeId: "1",
+    });
+    expect(dutyWithTaxType.taxTypeId).toBe(1);
+
+    // Switching away from tax/duty strips any stale taxTypeId from the form state
+    const freightWithStaleTaxType = createShipmentCostPayload({
+      ...form,
+      costType: "freight",
+      taxTypeId: "1",
+    });
+    expect(freightWithStaleTaxType).not.toHaveProperty("taxTypeId");
+
+    // Recoverable/VAT tax charges still require a configured tax type
+    expect(() =>
+      createShipmentCostPayload({
+        ...form,
+        costType: "tax",
+        amount: "120.00",
+        allocationMethod: "by_value",
+        taxTypeId: "",
+      }),
+    ).toThrow("Choose a configured tax type");
+  });
+
   it.each([["0", 0], ["-0.55", -55], ["-55.00", -5500], [".05", 5], ["90071992547409.91", Number.MAX_SAFE_INTEGER]])("parses signed exact cents from %s", (amount, cents) => {
     expect(createShipmentCostPayload({ ...form, amount }).actualCents).toBe(cents);
   });

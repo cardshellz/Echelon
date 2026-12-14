@@ -161,8 +161,9 @@ function economicPayload(form: ShipmentCostForm) {
 }
 
 export function createShipmentCostPayload(form: ShipmentCostForm) {
-  if (["tax", "duty"].includes(form.costType) && !form.taxTypeId) throw new Error("Choose a configured tax type. Add missing types in Settings → Procurement.");
-  return shipmentCostCreateSchema.parse({ ...economicPayload(form), ...(form.taxTypeId ? { taxTypeId: Number(form.taxTypeId) } : {}), reason: "Added shipment charge from shipment detail" });
+  if (form.costType === "tax" && !form.taxTypeId) throw new Error("Choose a configured tax type. Add missing types in Settings → Procurement.");
+  const includeTaxType = ["tax", "duty"].includes(form.costType) && Boolean(form.taxTypeId);
+  return shipmentCostCreateSchema.parse({ ...economicPayload(form), ...(includeTaxType ? { taxTypeId: Number(form.taxTypeId) } : {}), reason: "Added shipment charge from shipment detail" });
 }
 
 export function shipmentCostFormFromCreate(body: ReturnType<typeof createShipmentCostPayload>): ShipmentCostForm {

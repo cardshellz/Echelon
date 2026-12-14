@@ -46,7 +46,7 @@ export const shipmentCostCreateSchema = editableSchema.extend({
   costType: editableShape.costType,
   reason,
 }).strict().superRefine((value, context) => {
-  if (["tax", "duty"].includes(value.costType) && value.taxTypeId == null) context.addIssue({ code: "custom", path: ["taxTypeId"], message: "Choose a configured tax type." });
+  if (value.costType === "tax" && value.taxTypeId == null) context.addIssue({ code: "custom", path: ["taxTypeId"], message: "Choose a configured tax type." });
   if (value.taxTypeId != null && !["duty", "tax"].includes(value.costType)) context.addIssue({ code: "custom", path: ["taxTypeId"], message: "Only tax and duty charges use a tax type." });
   if (value.taxTypeId != null && [value.actualCents, value.estimatedCents].some(amount => amount != null && amount < 0))
     context.addIssue({ code: "custom", message: "Record a supplier tax credit against its original charge; a tax charge cannot assume a refund allocation." });
