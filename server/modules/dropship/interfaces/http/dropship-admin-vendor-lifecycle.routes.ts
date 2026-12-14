@@ -95,6 +95,21 @@ export function registerDropshipAdminVendorLifecycleRoutes(
     },
   );
 
+  app.get(
+    "/api/dropship/admin/vendors/:vendorId/wallet-settlement-preview",
+    requirePermission("dropship", "view"),
+    async (req, res) => {
+      try {
+        const result = await service.previewVendorWalletSettlement({
+          vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
+        });
+        return res.json(result);
+      } catch (error) {
+        return sendLifecycleError(res, error);
+      }
+    },
+  );
+
   app.post(
     "/api/dropship/admin/vendors/:vendorId/settle-wallet",
     requirePermission("dropship", "manage_operations"),
@@ -107,7 +122,28 @@ export function registerDropshipAdminVendorLifecycleRoutes(
             typeof req.body?.externalReference === "string" && req.body.externalReference.trim()
               ? req.body.externalReference.trim()
               : undefined,
+          allowPartialStripeOnly: req.body?.allowPartialStripeOnly === true,
           waiveReturnWindowHold: req.body?.waiveReturnWindowHold === true,
+          waiveAchCoolingHold: req.body?.waiveAchCoolingHold === true,
+          reason: req.body?.reason,
+          idempotencyKey: extractIdempotencyKey(req),
+          actor: { actorType: "admin", actorId: sessionUser(req)?.id },
+        });
+        return res.json(result);
+      } catch (error) {
+        return sendLifecycleError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    "/api/dropship/admin/vendors/:vendorId/topup-stripe-shortfall",
+    requirePermission("dropship", "manage_operations"),
+    async (req, res) => {
+      try {
+        const result = await service.topupStripeShortfall({
+          vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
+          amountCents: req.body?.amountCents,
           reason: req.body?.reason,
           idempotencyKey: extractIdempotencyKey(req),
           actor: { actorType: "admin", actorId: sessionUser(req)?.id },
@@ -241,6 +277,7 @@ const CONFLICT_CODES = new Set([
   "DROPSHIP_VENDOR_TEST_RESET_ACTIVE_ORDERS_BLOCKED",
   "DROPSHIP_QA_RESET_ORDER_STOP_BLOCKED",
   "DROPSHIP_VENDOR_RETURN_WINDOW_HOLD_ACTIVE",
+  "DROPSHIP_VENDOR_FRESH_ACH_HOLD_ACTIVE",
   "DROPSHIP_VENDOR_WALLET_SETTLEMENT_BLOCKED",
   "DROPSHIP_WALLET_SETTLEMENT_PENDING_FUNDS_BLOCKED",
   "DROPSHIP_WALLET_NEGATIVE_BALANCE_BLOCKED",

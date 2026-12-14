@@ -4532,6 +4532,15 @@ async function rollbackQuietly(client: PoolClient): Promise<void> {
   }
 }
 
+export const DROPSHIP_STRIPE_ACH_REFUND_WINDOW_DAYS = 180;
+export const DROPSHIP_FRESH_ACH_SETTLEMENT_HOLD_DAYS = 14;
+const WALLET_SETTLEMENT_DAY_MS = 24 * 60 * 60 * 1000;
+
+export type WalletClosureSettlementMethod =
+  | "stripe_refund"
+  | "external_payout"
+  | "split_stripe_and_external";
+
 export interface WalletClosureStripeRefundSlice {
   paymentIntentId: string;
   fundingLedgerEntryId: number;
@@ -4540,10 +4549,78 @@ export interface WalletClosureStripeRefundSlice {
   status: string | null;
 }
 
+export type InspectStripePaymentIntentForSettlementFn = (input: {
+  paymentIntentId: string;
+}) => Promise<{
+  paymentIntentId: string;
+  status:
+    | "eligible"
+    | "already_refunded"
+    | "disputed"
+    | "not_succeeded"
+    | "missing_in_stripe_mode"
+    | "inspection_failed";
+  rail: "stripe_ach" | "stripe_card" | null;
+  displayLabel: string | null;
+  createdAt: Date | null;
+  capturedCents: number;
+  alreadyRefundedCents: number;
+  stripeRemainingCents: number;
+  detail: string | null;
+}>;
+
+export type GetStripeUsdBalanceForSettlementFn = () => Promise<{
+  availableUsdCents: number;
+  pendingUsdCents: number;
+} | null>;
+
+export interface WalletClosureDepositPreflightSlice {
+  fundingLedgerEntryId: number;
+  referenceType: string;
+  paymentIntentId: string | null;
+  rail: string | null;
+  displayLabel: string | null;
+  createdAt: string | null;
+  settledAt: string | null;
+  ageDays: number | null;
+  ledgerCapacityCents: number;
+  stripeEligibleCents: number;
+  plannedStripeRefundCents: number;
+  eligibility:
+    | "eligible"
+    | "expired_ach_180d"
+    | "already_refunded_in_stripe"
+    | "disputed_in_stripe"
+    | "missing_in_stripe_mode"
+    | "non_stripe_funding"
+    | "inspection_failed";
+  detail: string | null;
+}
+
+export interface WalletClosureSettlementPreflightPlan {
+  vendorId: number;
+  availableBalanceCents: number;
+  pendingBalanceCents: number;
+  rewardsBalanceCents: number;
+  stripeEligibleCashCents: number;
+  externalRequiredCashCents: number;
+  plannedAchRefundCents: number;
+  plannedCardRefundCents: number;
+  stripeAvailableUsdCents: number | null;
+  stripePendingUsdCents: number | null;
+  achBalanceShortfallCents: number;
+  achCoolingHoldDaysRemaining: number;
+  achCoolingHoldEndsAt: Date | null;
+  recommendedMethod: WalletClosureSettlementMethod;
+  slices: WalletClosureDepositPreflightSlice[];
+}
+
 export interface SettleVendorWalletForClosureInput {
   vendorId: number;
-  method: "stripe_refund" | "external_payout";
+  method: WalletClosureSettlementMethod;
   externalReference?: string | null;
+  allowPartialStripeOnly?: boolean;
+  waiveAchCoolingHold?: boolean;
   reason: string;
   idempotencyKey: string;
   now: Date;
@@ -4554,13 +4631,20 @@ export interface SettleVendorWalletForClosureInput {
     reason: string;
     idempotencyKey: string;
   }) => Promise<{ refundId: string; amountCents: number; status: string | null }>;
+  inspectStripePaymentIntent?: InspectStripePaymentIntentForSettlementFn;
+  getStripeUsdBalance?: GetStripeUsdBalanceForSettlementFn;
 }
 
 export interface SettleVendorWalletForClosureOutcome {
   refundedCashCents: number;
+  refundedViaStripeCents: number;
+  refundedViaExternalCents: number;
+  remainingCashBalanceCents: number;
   forfeitedRewardsCents: number;
   cashRefundLedgerEntryId: number | null;
+  externalCashRefundLedgerEntryId: number | null;
   stripeRefunds: WalletClosureStripeRefundSlice[];
+  partialStripeFailureMessage: string | null;
 }
 
 async function lockVendorWalletAccountWithClient(
@@ -4682,26 +4766,310 @@ export async function forfeitRemainingWalletRewardsWithClient(
   return { forfeitedRewardsCents };
 }
 
+interface WalletFundingSettlementRow {
+  funding_ledger_id: number;
+  reference_type?: string | null;
+  payment_intent_id: string | null;
+  rail?: string | null;
+  created_at?: Date | string | null;
+  settled_at?: Date | string | null;
+  credited_cents: string | number;
+  reversed_cents: string | number;
+  previously_refunded_cents: string | number;
+}
+
+function parseOptionalDate(raw: Date | string | null | undefined): Date | null {
+  if (!raw) return null;
+  const parsed = raw instanceof Date ? raw : new Date(raw);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/**
+ * Preflights all settled wallet funding deposits LIFO against live Stripe state,
+ * the 180-day NACHA/Stripe ACH refund cutoff, Card Shellz's current Stripe USD
+ * available balance, and the 14-day newly-settled ACH cooling window.
+ */
+export async function planVendorWalletClosureSettlementWithClient(
+  client: PoolClient,
+  input: {
+    vendorId: number;
+    now: Date;
+    lockAccount?: boolean;
+    inspectStripePaymentIntent?: InspectStripePaymentIntentForSettlementFn;
+    getStripeUsdBalance?: GetStripeUsdBalanceForSettlementFn;
+  },
+): Promise<{
+  account: DropshipWalletAccountRecord | null;
+  plan: WalletClosureSettlementPreflightPlan;
+}> {
+  const account = input.lockAccount
+    ? await lockVendorWalletAccountWithClient(client, input.vendorId)
+    : await loadVendorWalletAccountSnapshotWithClient(client, input.vendorId);
+
+  if (!account) {
+    return {
+      account: null,
+      plan: {
+        vendorId: input.vendorId,
+        availableBalanceCents: 0,
+        pendingBalanceCents: 0,
+        rewardsBalanceCents: 0,
+        stripeEligibleCashCents: 0,
+        externalRequiredCashCents: 0,
+        plannedAchRefundCents: 0,
+        plannedCardRefundCents: 0,
+        stripeAvailableUsdCents: null,
+        stripePendingUsdCents: null,
+        achBalanceShortfallCents: 0,
+        achCoolingHoldDaysRemaining: 0,
+        achCoolingHoldEndsAt: null,
+        recommendedMethod: "stripe_refund",
+        slices: [],
+      },
+    };
+  }
+
+  const cashToSettleCents = Math.max(0, account.availableBalanceCents);
+  const fundingRows = await client.query<WalletFundingSettlementRow>(
+    `SELECT
+       l.id AS funding_ledger_id,
+       l.reference_type,
+       l.reference_id AS payment_intent_id,
+       l.metadata->>'rail' AS rail,
+       l.created_at,
+       l.settled_at,
+       l.amount_cents AS credited_cents,
+       COALESCE(rev.reversed_cents, 0) AS reversed_cents,
+       COALESCE(prev_ref.refunded_cents, 0) AS previously_refunded_cents
+     FROM dropship.dropship_wallet_ledger l
+     LEFT JOIN LATERAL (
+       SELECT COALESCE(SUM(ABS(r.amount_cents)), 0) AS reversed_cents
+       FROM dropship.dropship_wallet_ledger r
+       WHERE r.vendor_id = l.vendor_id
+         AND r.type = 'funding_reversal'
+         AND r.status = 'settled'
+         AND (r.reference_id = l.id::text OR r.metadata->>'providerPaymentIntentId' = l.reference_id)
+     ) rev ON true
+     LEFT JOIN LATERAL (
+       SELECT COALESCE(SUM((elem->>'amountCents')::bigint), 0) AS refunded_cents
+       FROM dropship.dropship_wallet_ledger cr,
+            jsonb_array_elements(COALESCE(cr.metadata->'stripeRefunds', '[]'::jsonb)) elem
+       WHERE cr.vendor_id = l.vendor_id
+         AND cr.type = 'refund_credit'
+         AND cr.reference_type = $2
+         AND elem->>'paymentIntentId' = l.reference_id
+     ) prev_ref ON true
+     WHERE l.vendor_id = $1
+       AND l.type = 'funding'
+       AND l.status = 'settled'
+       AND (l.reference_type = 'stripe_payment_intent' OR l.reference_type IS DISTINCT FROM 'stripe_payment_intent')
+     ORDER BY l.settled_at DESC NULLS LAST, l.id DESC`,
+    [input.vendorId, WALLET_CLOSURE_REFUND_REFERENCE_TYPE],
+  );
+
+  let remainingToAllocate = cashToSettleCents;
+  let stripeEligibleCashCents = 0;
+  let plannedAchRefundCents = 0;
+  let plannedCardRefundCents = 0;
+  let achCoolingHoldDaysRemaining = 0;
+  let achCoolingHoldEndsAt: Date | null = null;
+  const slices: WalletClosureDepositPreflightSlice[] = [];
+
+  for (const row of fundingRows.rows) {
+    const credited = toSafeInteger(row.credited_cents, "credited_cents");
+    const reversed = toSafeInteger(row.reversed_cents, "reversed_cents");
+    const previouslyRefunded = toSafeInteger(row.previously_refunded_cents, "previously_refunded_cents");
+    const ledgerCapacityCents = Math.max(0, credited - reversed - previouslyRefunded);
+    if (ledgerCapacityCents <= 0) continue;
+
+    const referenceType = row.reference_type ?? "stripe_payment_intent";
+    const paymentIntentId = row.payment_intent_id?.trim() || null;
+    const ledgerCreatedAt = parseOptionalDate(row.created_at);
+    const ledgerSettledAt = parseOptionalDate(row.settled_at);
+    let rail = row.rail ?? null;
+    let displayLabel: string | null = null;
+    let effectiveCreatedAt = ledgerCreatedAt;
+    let eligibility: WalletClosureDepositPreflightSlice["eligibility"] = "eligible";
+    let stripeEligibleCents = 0;
+    let detail: string | null = null;
+
+    if (referenceType !== "stripe_payment_intent" || !paymentIntentId) {
+      eligibility = "non_stripe_funding";
+      detail = `Non-Stripe funding (${referenceType}) requires External Payout.`;
+    } else if (input.inspectStripePaymentIntent) {
+      const inspected = await input.inspectStripePaymentIntent({ paymentIntentId });
+      rail = inspected.rail ?? rail;
+      displayLabel = inspected.displayLabel;
+      effectiveCreatedAt = inspected.createdAt ?? ledgerCreatedAt;
+      if (inspected.status === "already_refunded") {
+        eligibility = "already_refunded_in_stripe";
+        detail = inspected.detail ?? "Already refunded in Stripe Dashboard.";
+      } else if (inspected.status === "disputed") {
+        eligibility = "disputed_in_stripe";
+        detail = inspected.detail ?? "Charge is disputed in Stripe.";
+      } else if (inspected.status === "missing_in_stripe_mode") {
+        eligibility = "missing_in_stripe_mode";
+        detail = inspected.detail ?? "PaymentIntent not found in active Stripe mode.";
+      } else if (inspected.status !== "eligible") {
+        eligibility = "inspection_failed";
+        detail = inspected.detail ?? "Could not verify refundable charge on Stripe.";
+      } else {
+        stripeEligibleCents = Math.min(ledgerCapacityCents, inspected.stripeRemainingCents);
+        if (stripeEligibleCents < ledgerCapacityCents) {
+          detail = `Stripe reports $${(inspected.stripeRemainingCents / 100).toFixed(2)} remaining unrefunded on this charge.`;
+        }
+      }
+    } else {
+      stripeEligibleCents = ledgerCapacityCents;
+    }
+
+    const ageDays = effectiveCreatedAt
+      ? Math.max(0, Math.floor((input.now.getTime() - effectiveCreatedAt.getTime()) / WALLET_SETTLEMENT_DAY_MS))
+      : null;
+
+    if (
+      eligibility === "eligible"
+      && rail === "stripe_ach"
+      && ageDays !== null
+      && ageDays >= DROPSHIP_STRIPE_ACH_REFUND_WINDOW_DAYS
+    ) {
+      eligibility = "expired_ach_180d";
+      stripeEligibleCents = 0;
+      detail = `ACH deposit is ${ageDays} days old (past Stripe/NACHA ${DROPSHIP_STRIPE_ACH_REFUND_WINDOW_DAYS}-day refund window); safe to send via External ACH Payout (all dispute clawback windows expired).`;
+    }
+
+    if (rail === "stripe_ach" && ledgerSettledAt) {
+      const holdEndsMs = ledgerSettledAt.getTime() + DROPSHIP_FRESH_ACH_SETTLEMENT_HOLD_DAYS * WALLET_SETTLEMENT_DAY_MS;
+      const remMs = holdEndsMs - input.now.getTime();
+      if (remMs > 0) {
+        const remDays = Math.ceil(remMs / WALLET_SETTLEMENT_DAY_MS);
+        if (remDays > achCoolingHoldDaysRemaining) {
+          achCoolingHoldDaysRemaining = remDays;
+          achCoolingHoldEndsAt = new Date(holdEndsMs);
+        }
+      }
+    }
+
+    const plannedStripeRefundCents =
+      eligibility === "eligible" && remainingToAllocate > 0
+        ? Math.min(remainingToAllocate, stripeEligibleCents)
+        : 0;
+    remainingToAllocate -= plannedStripeRefundCents;
+    stripeEligibleCashCents += plannedStripeRefundCents;
+    if (plannedStripeRefundCents > 0) {
+      if (rail === "stripe_ach") {
+        plannedAchRefundCents += plannedStripeRefundCents;
+      } else {
+        plannedCardRefundCents += plannedStripeRefundCents;
+      }
+    }
+
+    slices.push({
+      fundingLedgerEntryId: row.funding_ledger_id,
+      referenceType,
+      paymentIntentId,
+      rail,
+      displayLabel,
+      createdAt: effectiveCreatedAt ? effectiveCreatedAt.toISOString() : null,
+      settledAt: ledgerSettledAt ? ledgerSettledAt.toISOString() : null,
+      ageDays,
+      ledgerCapacityCents,
+      stripeEligibleCents,
+      plannedStripeRefundCents,
+      eligibility,
+      detail,
+    });
+  }
+
+  const externalRequiredCashCents = Math.max(0, cashToSettleCents - stripeEligibleCashCents);
+  const stripeBalance =
+    plannedAchRefundCents > 0 && input.getStripeUsdBalance
+      ? await input.getStripeUsdBalance()
+      : null;
+  const achBalanceShortfallCents =
+    stripeBalance !== null && plannedAchRefundCents > 0
+      ? Math.max(0, plannedAchRefundCents - Math.max(0, stripeBalance.availableUsdCents))
+      : 0;
+
+  const recommendedMethod: WalletClosureSettlementMethod =
+    cashToSettleCents === 0 || externalRequiredCashCents === 0
+      ? "stripe_refund"
+      : stripeEligibleCashCents > 0
+        ? "split_stripe_and_external"
+        : "external_payout";
+
+  return {
+    account,
+    plan: {
+      vendorId: input.vendorId,
+      availableBalanceCents: account.availableBalanceCents,
+      pendingBalanceCents: account.pendingBalanceCents,
+      rewardsBalanceCents: account.rewardsBalanceCents,
+      stripeEligibleCashCents,
+      externalRequiredCashCents,
+      plannedAchRefundCents,
+      plannedCardRefundCents,
+      stripeAvailableUsdCents: stripeBalance?.availableUsdCents ?? null,
+      stripePendingUsdCents: stripeBalance?.pendingUsdCents ?? null,
+      achBalanceShortfallCents,
+      achCoolingHoldDaysRemaining,
+      achCoolingHoldEndsAt,
+      recommendedMethod,
+      slices,
+    },
+  };
+}
+
+async function loadVendorWalletAccountSnapshotWithClient(
+  client: PoolClient,
+  vendorId: number,
+): Promise<DropshipWalletAccountRecord | null> {
+  const result = await client.query<WalletAccountRow>(
+    `SELECT id, vendor_id, available_balance_cents, pending_balance_cents, rewards_balance_cents,
+            currency, status, created_at, updated_at
+     FROM dropship.dropship_wallet_accounts
+     WHERE vendor_id = $1
+     LIMIT 1`,
+    [vendorId],
+  );
+  return result.rows[0] ? mapWalletAccountRow(result.rows[0]) : null;
+}
+
 /**
  * Settles a vendor's prepaid `.ops` wallet for offboarding/closure:
- * - Refunds 100% of net settled cash (`available_balance_cents`) either LIFO back
- *   to original Stripe PaymentIntents (`stripe_refund`) or via recorded external
- *   payout reference (`external_payout` for ACH wire / USDC / expired card charges).
- * - Writes an immutable negative `refund_credit` (`reference_type = 'wallet_closure_refund'`)
- *   row so W1, W4, P1, and N3 reconcile cleanly at 0 exceptions.
- * - Forfeits any remaining non-cash `rewards_balance_cents` lots so W3 closes at 0.
+ * - Preflights every deposit slice (live Stripe remaining capacity, 180-day ACH
+ *   refund window, and 14-day newly-settled ACH cooling hold).
+ * - Supports full LIFO Stripe refunds (`stripe_refund`), partial Stripe-only
+ *   refunds (`allowPartialStripeOnly`), simultaneous split settlement
+ *   (`split_stripe_and_external`), and 100% external payout (`external_payout`).
+ * - Prevents Postgres/Stripe split-brain on multi-slice refunds: if an earlier
+ *   Stripe slice succeeds and a subsequent slice throws, the succeeded slice(s)
+ *   are committed to `dropship_wallet_ledger` so W1 never diverges from Stripe.
+ * - Forfeits remaining non-cash `rewards_balance_cents` lots once cash reaches $0.
  */
 export async function settleVendorWalletForClosureWithClient(
   client: PoolClient,
   input: SettleVendorWalletForClosureInput,
 ): Promise<SettleVendorWalletForClosureOutcome> {
-  const account = await lockVendorWalletAccountWithClient(client, input.vendorId);
+  const { account, plan } = await planVendorWalletClosureSettlementWithClient(client, {
+    vendorId: input.vendorId,
+    now: input.now,
+    lockAccount: true,
+    inspectStripePaymentIntent: input.inspectStripePaymentIntent,
+    getStripeUsdBalance: input.getStripeUsdBalance,
+  });
+
   if (!account) {
     return {
       refundedCashCents: 0,
+      refundedViaStripeCents: 0,
+      refundedViaExternalCents: 0,
+      remainingCashBalanceCents: 0,
       forfeitedRewardsCents: 0,
       cashRefundLedgerEntryId: null,
+      externalCashRefundLedgerEntryId: null,
       stripeRefunds: [],
+      partialStripeFailureMessage: null,
     };
   }
 
@@ -4732,8 +5100,26 @@ export async function settleVendorWalletForClosureWithClient(
   const cashToRefundCents = account.availableBalanceCents;
   const stripeRefunds: WalletClosureStripeRefundSlice[] = [];
   let cashRefundLedgerEntryId: number | null = null;
+  let externalCashRefundLedgerEntryId: number | null = null;
+  let refundedViaStripeCents = 0;
+  let refundedViaExternalCents = 0;
+  let partialStripeFailureMessage: string | null = null;
+  let currentAvailableBalanceCents = account.availableBalanceCents;
 
   if (cashToRefundCents > 0) {
+    if (plan.achCoolingHoldDaysRemaining > 0 && !input.waiveAchCoolingHold) {
+      throw new DropshipError(
+        "DROPSHIP_VENDOR_FRESH_ACH_HOLD_ACTIVE",
+        `${DROPSHIP_FRESH_ACH_SETTLEMENT_HOLD_DAYS}-day newly-settled ACH deposit return hold is still active (${plan.achCoolingHoldDaysRemaining} day(s) remaining until ${plan.achCoolingHoldEndsAt?.toISOString().slice(0, 10) ?? "expiry"}) to prevent double-crediting an in-flight bank ACH return. Wait for the hold to clear or explicitly check 'Waive ${DROPSHIP_FRESH_ACH_SETTLEMENT_HOLD_DAYS}-day fresh ACH deposit hold'.`,
+        {
+          vendorId: input.vendorId,
+          achCoolingHoldDaysRemaining: plan.achCoolingHoldDaysRemaining,
+          achCoolingHoldEndsAt: plan.achCoolingHoldEndsAt?.toISOString() ?? null,
+          retryable: false,
+        },
+      );
+    }
+
     const trimmedExternalRef = input.externalReference?.trim() || null;
 
     if (input.method === "external_payout") {
@@ -4744,6 +5130,61 @@ export async function settleVendorWalletForClosureWithClient(
           { vendorId: input.vendorId, retryable: false },
         );
       }
+      const nextAvailable = 0;
+      const payoutEntry = await insertLedgerEntryWithClient(client, {
+        walletAccountId: account.walletAccountId,
+        vendorId: account.vendorId,
+        type: "refund_credit",
+        status: "settled",
+        amountCents: -cashToRefundCents,
+        currency: account.currency,
+        availableBalanceAfterCents: nextAvailable,
+        pendingBalanceAfterCents: account.pendingBalanceCents,
+        rewardsBalanceAfterCents: account.rewardsBalanceCents,
+        referenceType: WALLET_CLOSURE_REFUND_REFERENCE_TYPE,
+        referenceId: `${account.vendorId}:${input.idempotencyKey}`,
+        idempotencyKey: `wallet-closure-refund:${input.idempotencyKey}`,
+        fundingMethodId: null,
+        externalTransactionId: trimmedExternalRef,
+        metadata: {
+          method: "external_payout",
+          externalReference: trimmedExternalRef,
+          stripeRefunds: [],
+          reason: input.reason,
+        },
+        createdAt: input.now,
+        settledAt: input.now,
+      });
+      cashRefundLedgerEntryId = payoutEntry.ledgerEntryId;
+      externalCashRefundLedgerEntryId = payoutEntry.ledgerEntryId;
+      refundedViaExternalCents = cashToRefundCents;
+      currentAvailableBalanceCents = nextAvailable;
+
+      await updateWalletBalancesWithClient(client, {
+        walletAccountId: account.walletAccountId,
+        vendorId: account.vendorId,
+        availableBalanceCents: nextAvailable,
+        pendingBalanceCents: account.pendingBalanceCents,
+        rewardsBalanceCents: account.rewardsBalanceCents,
+        updatedAt: input.now,
+      });
+
+      await recordWalletAuditEvent(client, {
+        vendorId: account.vendorId,
+        entityType: "dropship_wallet_ledger",
+        entityId: String(payoutEntry.ledgerEntryId),
+        eventType: "wallet_closure_cash_refunded",
+        payload: {
+          ...serializeLedgerForAudit(payoutEntry),
+          method: "external_payout",
+          externalReference: trimmedExternalRef,
+          stripeRefunds: [],
+          reason: input.reason,
+          before: { availableBalanceCents: account.availableBalanceCents },
+          after: { availableBalanceCents: nextAvailable },
+        },
+        createdAt: input.now,
+      });
     } else {
       if (!input.refundStripePaymentIntent) {
         throw new DropshipError(
@@ -4753,169 +5194,263 @@ export async function settleVendorWalletForClosureWithClient(
         );
       }
 
-      const fundingRows = await client.query<{
-        funding_ledger_id: number;
-        payment_intent_id: string;
-        credited_cents: string | number;
-        reversed_cents: string | number;
-        previously_refunded_cents: string | number;
-      }>(
-        `SELECT
-           l.id AS funding_ledger_id,
-           l.reference_id AS payment_intent_id,
-           l.amount_cents AS credited_cents,
-           COALESCE(rev.reversed_cents, 0) AS reversed_cents,
-           COALESCE(prev_ref.refunded_cents, 0) AS previously_refunded_cents
-         FROM dropship.dropship_wallet_ledger l
-         LEFT JOIN LATERAL (
-           SELECT COALESCE(SUM(ABS(r.amount_cents)), 0) AS reversed_cents
-           FROM dropship.dropship_wallet_ledger r
-           WHERE r.vendor_id = l.vendor_id
-             AND r.type = 'funding_reversal'
-             AND r.status = 'settled'
-             AND (r.reference_id = l.id::text OR r.metadata->>'providerPaymentIntentId' = l.reference_id)
-         ) rev ON true
-         LEFT JOIN LATERAL (
-           SELECT COALESCE(SUM((elem->>'amountCents')::bigint), 0) AS refunded_cents
-           FROM dropship.dropship_wallet_ledger cr,
-                jsonb_array_elements(COALESCE(cr.metadata->'stripeRefunds', '[]'::jsonb)) elem
-           WHERE cr.vendor_id = l.vendor_id
-             AND cr.type = 'refund_credit'
-             AND cr.reference_type = $2
-             AND elem->>'paymentIntentId' = l.reference_id
-         ) prev_ref ON true
-         WHERE l.vendor_id = $1
-           AND l.type = 'funding'
-           AND l.status = 'settled'
-           AND l.reference_type = 'stripe_payment_intent'
-           AND l.reference_id IS NOT NULL
-         ORDER BY l.settled_at DESC NULLS LAST, l.id DESC`,
-        [input.vendorId, WALLET_CLOSURE_REFUND_REFERENCE_TYPE],
+      if (input.method === "split_stripe_and_external") {
+        if (!trimmedExternalRef && plan.externalRequiredCashCents > 0) {
+          throw new DropshipError(
+            "DROPSHIP_WALLET_EXTERNAL_PAYOUT_REFERENCE_REQUIRED",
+            `Split settlement requires an external payout reference for the $${(plan.externalRequiredCashCents / 100).toFixed(2)} non-Stripe / >180-day portion.`,
+            {
+              vendorId: input.vendorId,
+              stripeEligibleCashCents: plan.stripeEligibleCashCents,
+              externalRequiredCashCents: plan.externalRequiredCashCents,
+              retryable: false,
+            },
+          );
+        }
+        if (plan.stripeEligibleCashCents <= 0) {
+          throw new DropshipError(
+            "DROPSHIP_WALLET_STRIPE_REFUND_CAPACITY_INSUFFICIENT",
+            `None of the $${(cashToRefundCents / 100).toFixed(2)} cash balance is currently refundable via Stripe (${summarizeIneligibleSlices(plan.slices)}). Select 'Record external payout' instead.`,
+            {
+              vendorId: input.vendorId,
+              cashToRefundCents,
+              refundableViaStripeCents: 0,
+              unmatchedCents: cashToRefundCents,
+              retryable: false,
+            },
+          );
+        }
+      } else if (plan.externalRequiredCashCents > 0) {
+        if (!input.allowPartialStripeOnly || plan.stripeEligibleCashCents <= 0) {
+          const reasonDetail = summarizeIneligibleSlices(plan.slices);
+          const actionHint =
+            plan.stripeEligibleCashCents > 0
+              ? `Choose 'Split (Stripe + External Payout)' or check 'Refund eligible $${(plan.stripeEligibleCashCents / 100).toFixed(2)} Stripe portion first'.`
+              : "Use 'Record external payout' to settle this wallet.";
+          throw new DropshipError(
+            "DROPSHIP_WALLET_STRIPE_REFUND_CAPACITY_INSUFFICIENT",
+            `Only $${(plan.stripeEligibleCashCents / 100).toFixed(2)} of the $${(cashToRefundCents / 100).toFixed(2)} cash balance is eligible for automatic Stripe refund (${reasonDetail}). ${actionHint}`,
+            {
+              vendorId: input.vendorId,
+              cashToRefundCents,
+              refundableViaStripeCents: plan.stripeEligibleCashCents,
+              unmatchedCents: plan.externalRequiredCashCents,
+              retryable: false,
+            },
+          );
+        }
+      }
+
+      const plannedSlices = plan.slices.filter(
+        (s): s is WalletClosureDepositPreflightSlice & { paymentIntentId: string } =>
+          s.plannedStripeRefundCents > 0 && Boolean(s.paymentIntentId),
       );
 
-      const plannedSlices: Array<{
-        fundingLedgerEntryId: number;
-        paymentIntentId: string;
-        amountCents: number;
-      }> = [];
-      let remaining = cashToRefundCents;
-
-      for (const row of fundingRows.rows) {
-        if (remaining <= 0) break;
-        const credited = toSafeInteger(row.credited_cents, "credited_cents");
-        const reversed = toSafeInteger(row.reversed_cents, "reversed_cents");
-        const previouslyRefunded = toSafeInteger(
-          row.previously_refunded_cents,
-          "previously_refunded_cents",
-        );
-        const capacity = Math.max(0, credited - reversed - previouslyRefunded);
-        if (capacity <= 0) continue;
-        const sliceCents = Math.min(remaining, capacity);
-        plannedSlices.push({
-          fundingLedgerEntryId: row.funding_ledger_id,
-          paymentIntentId: row.payment_intent_id,
-          amountCents: sliceCents,
-        });
-        remaining -= sliceCents;
-      }
-
-      if (remaining > 0) {
-        const refundableViaStripeCents = cashToRefundCents - remaining;
-        throw new DropshipError(
-          "DROPSHIP_WALLET_STRIPE_REFUND_CAPACITY_INSUFFICIENT",
-          `Only $${(refundableViaStripeCents / 100).toFixed(2)} of the $${(cashToRefundCents / 100).toFixed(2)} cash balance came from refundable Stripe deposits (remainder came from USDC, return credits, or non-Stripe credits). Use 'External Payout' to settle this wallet.`,
-          {
-            vendorId: input.vendorId,
-            cashToRefundCents,
-            refundableViaStripeCents,
-            unmatchedCents: remaining,
-            retryable: false,
-          },
-        );
-      }
-
       for (const slice of plannedSlices) {
-        const refunded = await input.refundStripePaymentIntent({
-          paymentIntentId: slice.paymentIntentId,
-          amountCents: slice.amountCents,
-          vendorId: input.vendorId,
-          reason: input.reason,
-          idempotencyKey: `wallet-closure:${input.idempotencyKey}:pi:${slice.paymentIntentId}`,
+        try {
+          const refunded = await input.refundStripePaymentIntent({
+            paymentIntentId: slice.paymentIntentId,
+            amountCents: slice.plannedStripeRefundCents,
+            vendorId: input.vendorId,
+            reason: input.reason,
+            idempotencyKey: `wallet-closure:${input.idempotencyKey}:pi:${slice.paymentIntentId}`,
+          });
+          stripeRefunds.push({
+            paymentIntentId: slice.paymentIntentId,
+            fundingLedgerEntryId: slice.fundingLedgerEntryId,
+            amountCents: slice.plannedStripeRefundCents,
+            refundId: refunded.refundId,
+            status: refunded.status,
+          });
+          refundedViaStripeCents += slice.plannedStripeRefundCents;
+        } catch (error) {
+          if (stripeRefunds.length === 0) {
+            throw error;
+          }
+          partialStripeFailureMessage =
+            error instanceof Error
+              ? error.message
+              : "Subsequent Stripe refund slice failed after earlier slice(s) succeeded.";
+          break;
+        }
+      }
+
+      if (refundedViaStripeCents > 0) {
+        const balanceBeforeStripe = currentAvailableBalanceCents;
+        const balanceAfterStripe = balanceBeforeStripe - refundedViaStripeCents;
+        const stripeIdempSuffix =
+          input.method === "split_stripe_and_external" ? `${input.idempotencyKey}:stripe` : input.idempotencyKey;
+        const stripeEntry = await insertLedgerEntryWithClient(client, {
+          walletAccountId: account.walletAccountId,
+          vendorId: account.vendorId,
+          type: "refund_credit",
+          status: "settled",
+          amountCents: -refundedViaStripeCents,
+          currency: account.currency,
+          availableBalanceAfterCents: balanceAfterStripe,
+          pendingBalanceAfterCents: account.pendingBalanceCents,
+          rewardsBalanceAfterCents: account.rewardsBalanceCents,
+          referenceType: WALLET_CLOSURE_REFUND_REFERENCE_TYPE,
+          referenceId: `${account.vendorId}:${stripeIdempSuffix}`,
+          idempotencyKey: `wallet-closure-refund:${stripeIdempSuffix}`,
+          fundingMethodId: null,
+          externalTransactionId: stripeRefunds[0]?.refundId ?? null,
+          metadata: {
+            method: "stripe_refund",
+            splitSettlement: input.method === "split_stripe_and_external" || Boolean(input.allowPartialStripeOnly),
+            partialStripeFailureMessage,
+            externalReference: null,
+            stripeRefunds,
+            reason: input.reason,
+          },
+          createdAt: input.now,
+          settledAt: input.now,
         });
-        stripeRefunds.push({
-          paymentIntentId: slice.paymentIntentId,
-          fundingLedgerEntryId: slice.fundingLedgerEntryId,
-          amountCents: slice.amountCents,
-          refundId: refunded.refundId,
-          status: refunded.status,
+        cashRefundLedgerEntryId = stripeEntry.ledgerEntryId;
+        currentAvailableBalanceCents = balanceAfterStripe;
+
+        await updateWalletBalancesWithClient(client, {
+          walletAccountId: account.walletAccountId,
+          vendorId: account.vendorId,
+          availableBalanceCents: balanceAfterStripe,
+          pendingBalanceCents: account.pendingBalanceCents,
+          rewardsBalanceCents: account.rewardsBalanceCents,
+          updatedAt: input.now,
+        });
+
+        await recordWalletAuditEvent(client, {
+          vendorId: account.vendorId,
+          entityType: "dropship_wallet_ledger",
+          entityId: String(stripeEntry.ledgerEntryId),
+          eventType: "wallet_closure_cash_refunded",
+          payload: {
+            ...serializeLedgerForAudit(stripeEntry),
+            method: "stripe_refund",
+            stripeRefunds,
+            partialStripeFailureMessage,
+            reason: input.reason,
+            before: { availableBalanceCents: balanceBeforeStripe },
+            after: { availableBalanceCents: balanceAfterStripe },
+          },
+          createdAt: input.now,
+        });
+      }
+
+      if (
+        input.method === "split_stripe_and_external"
+        && partialStripeFailureMessage === null
+        && currentAvailableBalanceCents > 0
+        && trimmedExternalRef
+      ) {
+        const balanceBeforeExternal = currentAvailableBalanceCents;
+        const extSuffix = `${input.idempotencyKey}:external`;
+        const externalEntry = await insertLedgerEntryWithClient(client, {
+          walletAccountId: account.walletAccountId,
+          vendorId: account.vendorId,
+          type: "refund_credit",
+          status: "settled",
+          amountCents: -balanceBeforeExternal,
+          currency: account.currency,
+          availableBalanceAfterCents: 0,
+          pendingBalanceAfterCents: account.pendingBalanceCents,
+          rewardsBalanceAfterCents: account.rewardsBalanceCents,
+          referenceType: WALLET_CLOSURE_REFUND_REFERENCE_TYPE,
+          referenceId: `${account.vendorId}:${extSuffix}`,
+          idempotencyKey: `wallet-closure-refund:${extSuffix}`,
+          fundingMethodId: null,
+          externalTransactionId: trimmedExternalRef,
+          metadata: {
+            method: "external_payout",
+            splitSettlement: true,
+            externalReference: trimmedExternalRef,
+            stripeRefunds: [],
+            reason: input.reason,
+          },
+          createdAt: input.now,
+          settledAt: input.now,
+        });
+        externalCashRefundLedgerEntryId = externalEntry.ledgerEntryId;
+        refundedViaExternalCents = balanceBeforeExternal;
+        currentAvailableBalanceCents = 0;
+
+        await updateWalletBalancesWithClient(client, {
+          walletAccountId: account.walletAccountId,
+          vendorId: account.vendorId,
+          availableBalanceCents: 0,
+          pendingBalanceCents: account.pendingBalanceCents,
+          rewardsBalanceCents: account.rewardsBalanceCents,
+          updatedAt: input.now,
+        });
+
+        await recordWalletAuditEvent(client, {
+          vendorId: account.vendorId,
+          entityType: "dropship_wallet_ledger",
+          entityId: String(externalEntry.ledgerEntryId),
+          eventType: "wallet_closure_cash_refunded",
+          payload: {
+            ...serializeLedgerForAudit(externalEntry),
+            method: "external_payout",
+            splitSettlement: true,
+            externalReference: trimmedExternalRef,
+            stripeRefunds: [],
+            reason: input.reason,
+            before: { availableBalanceCents: balanceBeforeExternal },
+            after: { availableBalanceCents: 0 },
+          },
+          createdAt: input.now,
         });
       }
     }
-
-    const payoutEntry = await insertLedgerEntryWithClient(client, {
-      walletAccountId: account.walletAccountId,
-      vendorId: account.vendorId,
-      type: "refund_credit",
-      status: "settled",
-      amountCents: -cashToRefundCents,
-      currency: account.currency,
-      availableBalanceAfterCents: 0,
-      pendingBalanceAfterCents: account.pendingBalanceCents,
-      rewardsBalanceAfterCents: account.rewardsBalanceCents,
-      referenceType: WALLET_CLOSURE_REFUND_REFERENCE_TYPE,
-      referenceId: `${account.vendorId}:${input.idempotencyKey}`,
-      idempotencyKey: `wallet-closure-refund:${input.idempotencyKey}`,
-      fundingMethodId: null,
-      externalTransactionId:
-        stripeRefunds[0]?.refundId ?? trimmedExternalRef ?? null,
-      metadata: {
-        method: input.method,
-        externalReference: trimmedExternalRef,
-        stripeRefunds,
-        reason: input.reason,
-      },
-      createdAt: input.now,
-      settledAt: input.now,
-    });
-    cashRefundLedgerEntryId = payoutEntry.ledgerEntryId;
-
-    await updateWalletBalancesWithClient(client, {
-      walletAccountId: account.walletAccountId,
-      vendorId: account.vendorId,
-      availableBalanceCents: 0,
-      pendingBalanceCents: account.pendingBalanceCents,
-      rewardsBalanceCents: account.rewardsBalanceCents,
-      updatedAt: input.now,
-    });
-
-    await recordWalletAuditEvent(client, {
-      vendorId: account.vendorId,
-      entityType: "dropship_wallet_ledger",
-      entityId: String(payoutEntry.ledgerEntryId),
-      eventType: "wallet_closure_cash_refunded",
-      payload: {
-        ...serializeLedgerForAudit(payoutEntry),
-        method: input.method,
-        externalReference: trimmedExternalRef,
-        stripeRefunds,
-        reason: input.reason,
-        before: { availableBalanceCents: account.availableBalanceCents },
-        after: { availableBalanceCents: 0 },
-      },
-      createdAt: input.now,
-    });
   }
 
-  const forfeited = await forfeitRemainingWalletRewardsWithClient(client, {
-    vendorId: input.vendorId,
-    reason: input.reason,
-    now: input.now,
-  });
+  const forfeited =
+    currentAvailableBalanceCents === 0
+      ? await forfeitRemainingWalletRewardsWithClient(client, {
+          vendorId: input.vendorId,
+          reason: input.reason,
+          now: input.now,
+        })
+      : { forfeitedRewardsCents: 0 };
 
   return {
-    refundedCashCents: cashToRefundCents,
+    refundedCashCents: refundedViaStripeCents + refundedViaExternalCents,
+    refundedViaStripeCents,
+    refundedViaExternalCents,
+    remainingCashBalanceCents: currentAvailableBalanceCents,
     forfeitedRewardsCents: forfeited.forfeitedRewardsCents,
     cashRefundLedgerEntryId,
+    externalCashRefundLedgerEntryId,
     stripeRefunds,
+    partialStripeFailureMessage,
   };
+}
+
+function summarizeIneligibleSlices(slices: WalletClosureDepositPreflightSlice[]): string {
+  const reasons: string[] = [];
+  const expiredAch = slices.filter((s) => s.eligibility === "expired_ach_180d");
+  if (expiredAch.length > 0) {
+    const sum = expiredAch.reduce((acc, s) => acc + s.ledgerCapacityCents, 0);
+    reasons.push(`$${(sum / 100).toFixed(2)} is from ACH deposit(s) >= ${DROPSHIP_STRIPE_ACH_REFUND_WINDOW_DAYS} days old`);
+  }
+  const alreadyRefunded = slices.filter((s) => s.eligibility === "already_refunded_in_stripe");
+  if (alreadyRefunded.length > 0) {
+    reasons.push(`${alreadyRefunded.length} deposit(s) already refunded in Stripe Dashboard`);
+  }
+  const missingMode = slices.filter((s) => s.eligibility === "missing_in_stripe_mode");
+  if (missingMode.length > 0) {
+    reasons.push(`${missingMode.length} PaymentIntent(s) not found in active Stripe mode`);
+  }
+  const disputed = slices.filter((s) => s.eligibility === "disputed_in_stripe");
+  if (disputed.length > 0) {
+    reasons.push(`${disputed.length} deposit(s) disputed in Stripe`);
+  }
+  const nonStripe = slices.filter((s) => s.eligibility === "non_stripe_funding");
+  if (nonStripe.length > 0) {
+    const sum = nonStripe.reduce((acc, s) => acc + s.ledgerCapacityCents, 0);
+    reasons.push(`$${(sum / 100).toFixed(2)} came from USDC / non-Stripe funding`);
+  }
+  if (reasons.length === 0) {
+    return "remainder came from USDC, return credits, or non-Stripe credits";
+  }
+  return reasons.join("; ");
 }

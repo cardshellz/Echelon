@@ -10,14 +10,17 @@ import { pool as defaultPool } from "../../../db";
 import {
   DROPSHIP_POST_SHIPMENT_SETTLEMENT_HOLD_DAYS,
   type AdminCloseVendorInput,
+  type AdminPreviewVendorWalletSettlementInput,
   type AdminResetTestVendorInput,
   type AdminSetQaTestModeInput,
   type AdminSettleVendorWalletInput,
+  type AdminTopupStripeShortfallInput,
   type AdminVendorLifecycleMutationInput,
   type DropshipAdminVendorLifecycleMutationResult,
   type DropshipAdminVendorLifecycleRepository,
   type DropshipAdminVendorListResult,
   type DropshipAdminVendorSummaryItem,
+  type DropshipAdminWalletSettlementPreviewResult,
   type ListDropshipAdminVendorsInput,
 } from "../application/dropship-admin-vendor-lifecycle-service";
 import type { DropshipEntitlementStatus } from "../domain/auth";
@@ -35,10 +38,16 @@ import {
   rejectVendorPaymentHoldsOnSuspensionWithClient,
 } from "./dropship-payment-hold-expiration.repository";
 import { closeOpenTestRmasForQaResetWithClient } from "./dropship-return.repository";
-import { StripeDropshipFundingProvider } from "./dropship-stripe-funding.provider";
+import {
+  StripeDropshipFundingProvider,
+  type DropshipAdminStripeTopupResult,
+} from "./dropship-stripe-funding.provider";
 import {
   forfeitRemainingWalletRewardsWithClient,
+  planVendorWalletClosureSettlementWithClient,
   settleVendorWalletForClosureWithClient,
+  type GetStripeUsdBalanceForSettlementFn,
+  type InspectStripePaymentIntentForSettlementFn,
 } from "./dropship-wallet.repository";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -187,26 +196,73 @@ export type RefundStripePaymentIntentFn = (input: {
   idempotencyKey: string;
 }) => Promise<{ refundId: string; amountCents: number; status: string | null }>;
 
+export type CreateStripeTopupFn = (input: {
+  amountCents: number;
+  vendorId: number;
+  reason: string;
+  idempotencyKey: string;
+}) => Promise<DropshipAdminStripeTopupResult>;
+
 export type StopAcceptedOrderForCancelFn = DropshipMarketplaceCancelStop["stopOrderForMarketplaceCancel"];
 
 export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVendorLifecycleRepository {
   private readonly refundStripePaymentIntent: RefundStripePaymentIntentFn;
+  private readonly inspectStripePaymentIntent?: InspectStripePaymentIntentForSettlementFn;
+  private readonly getStripeUsdBalance?: GetStripeUsdBalanceForSettlementFn;
+  private readonly createStripeTopup?: CreateStripeTopupFn;
   private readonly stopAcceptedOrderForCancel?: StopAcceptedOrderForCancelFn;
 
   constructor(
     private readonly dbPool: Pool = defaultPool,
     options?: {
       refundStripePaymentIntent?: RefundStripePaymentIntentFn;
+      inspectStripePaymentIntent?: InspectStripePaymentIntentForSettlementFn;
+      getStripeUsdBalance?: GetStripeUsdBalanceForSettlementFn;
+      createStripeTopup?: CreateStripeTopupFn;
       stopAcceptedOrderForCancel?: StopAcceptedOrderForCancelFn;
     },
   ) {
     if (options?.refundStripePaymentIntent) {
       this.refundStripePaymentIntent = options.refundStripePaymentIntent;
+      this.inspectStripePaymentIntent = options.inspectStripePaymentIntent;
+      this.getStripeUsdBalance = options.getStripeUsdBalance;
+      this.createStripeTopup = options.createStripeTopup;
     } else {
       const stripeProvider = new StripeDropshipFundingProvider();
       this.refundStripePaymentIntent = (input) => stripeProvider.refundWalletPaymentIntent(input);
+      this.inspectStripePaymentIntent =
+        options?.inspectStripePaymentIntent
+        ?? ((input) => stripeProvider.inspectWalletPaymentIntentForAdminRefund(input));
+      this.getStripeUsdBalance =
+        options?.getStripeUsdBalance
+        ?? (() => stripeProvider.getAdminStripeUsdBalanceSnapshot());
+      this.createStripeTopup =
+        options?.createStripeTopup
+        ?? ((input) => stripeProvider.createAdminBalanceTopup(input));
     }
     this.stopAcceptedOrderForCancel = options?.stopAcceptedOrderForCancel;
+  }
+
+  async previewVendorWalletSettlement(
+    input: AdminPreviewVendorWalletSettlementInput & { now: Date },
+  ): Promise<DropshipAdminWalletSettlementPreviewResult> {
+    const client = await this.dbPool.connect();
+    try {
+      await loadVendorSummaryById(client, input.vendorId, input.now);
+      const { plan } = await planVendorWalletClosureSettlementWithClient(client, {
+        vendorId: input.vendorId,
+        now: input.now,
+        lockAccount: false,
+        inspectStripePaymentIntent: this.inspectStripePaymentIntent,
+        getStripeUsdBalance: this.getStripeUsdBalance,
+      });
+      return {
+        ...plan,
+        achCoolingHoldEndsAt: plan.achCoolingHoldEndsAt ? plan.achCoolingHoldEndsAt.toISOString() : null,
+      };
+    } finally {
+      client.release();
+    }
   }
 
   async listVendors(input: ListDropshipAdminVendorsInput & { now?: Date }): Promise<DropshipAdminVendorListResult> {
@@ -479,7 +535,9 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         vendorId: input.vendorId,
         method: input.method,
         externalReference: input.externalReference ?? null,
+        allowPartialStripeOnly: input.allowPartialStripeOnly,
         waiveReturnWindowHold: input.waiveReturnWindowHold,
+        waiveAchCoolingHold: input.waiveAchCoolingHold,
         reason: input.reason,
       },
       now: input.now,
@@ -541,10 +599,14 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
           vendorId: input.vendorId,
           method: input.method,
           externalReference: input.externalReference ?? null,
+          allowPartialStripeOnly: input.allowPartialStripeOnly,
+          waiveAchCoolingHold: input.waiveAchCoolingHold,
           reason: input.reason,
           idempotencyKey: input.idempotencyKey,
           now: input.now,
           refundStripePaymentIntent: this.refundStripePaymentIntent,
+          inspectStripePaymentIntent: this.inspectStripePaymentIntent,
+          getStripeUsdBalance: this.getStripeUsdBalance,
         });
 
         await recordLifecycleAudit(client, {
@@ -556,23 +618,104 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
             reason: input.reason,
             method: input.method,
             externalReference: input.externalReference ?? null,
+            allowPartialStripeOnly: input.allowPartialStripeOnly,
             waivedReturnWindowHold: input.waiveReturnWindowHold && before.settlementHoldDaysRemaining > 0,
+            waivedAchCoolingHold: input.waiveAchCoolingHold,
             settlementHoldDaysRemainingAtExecution: before.settlementHoldDaysRemaining,
             refundedCashCents: outcome.refundedCashCents,
+            refundedViaStripeCents: outcome.refundedViaStripeCents,
+            refundedViaExternalCents: outcome.refundedViaExternalCents,
+            remainingCashBalanceCents: outcome.remainingCashBalanceCents,
             forfeitedRewardsCents: outcome.forfeitedRewardsCents,
             cashRefundLedgerEntryId: outcome.cashRefundLedgerEntryId,
+            externalCashRefundLedgerEntryId: outcome.externalCashRefundLedgerEntryId,
             stripeRefunds: outcome.stripeRefunds,
+            partialStripeFailureMessage: outcome.partialStripeFailureMessage,
           },
           now: input.now,
         });
 
+        const railParts: string[] = [];
+        if (outcome.refundedViaStripeCents > 0) {
+          railParts.push(
+            `$${(outcome.refundedViaStripeCents / 100).toFixed(2)} via ${outcome.stripeRefunds.length} Stripe refund(s)`,
+          );
+        }
+        if (outcome.refundedViaExternalCents > 0) {
+          railParts.push(
+            `$${(outcome.refundedViaExternalCents / 100).toFixed(2)} via external payout (ref ${input.externalReference})`,
+          );
+        }
         const cashMsg = outcome.refundedCashCents > 0
-          ? `refunded $${(outcome.refundedCashCents / 100).toFixed(2)} net cash (${input.method === "stripe_refund" ? `${outcome.stripeRefunds.length} Stripe refund(s)` : `ref ${input.externalReference}`})`
+          ? `refunded $${(outcome.refundedCashCents / 100).toFixed(2)} net cash (${railParts.join(" + ")})`
           : "$0.00 cash to refund";
+        const remainingMsg = outcome.remainingCashBalanceCents > 0
+          ? `; $${(outcome.remainingCashBalanceCents / 100).toFixed(2)} remains in wallet for External Payout`
+          : "";
         const rewardsMsg = outcome.forfeitedRewardsCents > 0
           ? `; forfeited $${(outcome.forfeitedRewardsCents / 100).toFixed(2)} non-cash rewards points`
           : "";
-        return `Partner #${input.vendorId} wallet settled: ${cashMsg}${rewardsMsg}.`;
+        const partialMsg = outcome.partialStripeFailureMessage
+          ? ` Partial Stripe failure committed safely without ledger split-brain: ${outcome.partialStripeFailureMessage}`
+          : "";
+        return {
+          summary: `Partner #${input.vendorId} wallet settled: ${cashMsg}${remainingMsg}${rewardsMsg}.${partialMsg}`,
+          partialWarning: outcome.partialStripeFailureMessage,
+        };
+      },
+    });
+  }
+
+  async topupStripeShortfall(
+    input: AdminTopupStripeShortfallInput & { now: Date },
+  ): Promise<DropshipAdminVendorLifecycleMutationResult> {
+    if (!this.createStripeTopup) {
+      throw new DropshipError(
+        "DROPSHIP_STRIPE_TOPUP_UNAVAILABLE",
+        "Stripe balance top-up provider is not configured in this environment.",
+        { vendorId: input.vendorId, retryable: false },
+      );
+    }
+    const createTopup = this.createStripeTopup;
+    return this.executeIdempotentCommand({
+      action: "topup_stripe_shortfall",
+      vendorId: input.vendorId,
+      idempotencyKey: input.idempotencyKey,
+      actor: input.actor,
+      requestPayload: {
+        action: "topup_stripe_shortfall",
+        vendorId: input.vendorId,
+        amountCents: input.amountCents,
+        reason: input.reason,
+      },
+      now: input.now,
+      mutate: async (client) => {
+        const topup = await createTopup({
+          amountCents: input.amountCents,
+          vendorId: input.vendorId,
+          reason: input.reason,
+          idempotencyKey: `wallet-settlement-topup:${input.idempotencyKey}`,
+        });
+
+        await recordLifecycleAudit(client, {
+          vendorId: input.vendorId,
+          eventType: "stripe_settlement_shortfall_topup_initiated",
+          actor: input.actor,
+          severity: "info",
+          payload: {
+            reason: input.reason,
+            topupId: topup.topupId,
+            amountCents: topup.amountCents,
+            status: topup.status,
+            expectedAvailabilityAt: topup.expectedAvailabilityAt?.toISOString() ?? null,
+          },
+          now: input.now,
+        });
+
+        const eta = topup.expectedAvailabilityAt
+          ? ` (expected available ${topup.expectedAvailabilityAt.toISOString().slice(0, 10)})`
+          : "";
+        return `Initiated $${(topup.amountCents / 100).toFixed(2)} Stripe balance top-up (${topup.topupId}, status: ${topup.status})${eta} to cover Partner #${input.vendorId} ACH settlement.`;
       },
     });
   }
@@ -1072,7 +1215,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
       client: PoolClient,
       before: DropshipAdminVendorSummaryItem,
       requestHash: string,
-    ) => Promise<string>;
+    ) => Promise<string | { summary: string; partialWarning?: string | null }>;
   }): Promise<DropshipAdminVendorLifecycleMutationResult> {
     const requestHash = createHash("sha256")
       .update(JSON.stringify(input.requestPayload))
@@ -1112,7 +1255,9 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
       }
 
       const before = await loadVendorSummaryForUpdate(client, input.vendorId, input.now);
-      const summary = await input.mutate(client, before, requestHash);
+      const mutationOut = await input.mutate(client, before, requestHash);
+      const summary = typeof mutationOut === "string" ? mutationOut : mutationOut.summary;
+      const partialWarning = typeof mutationOut === "string" ? null : mutationOut.partialWarning ?? null;
       const after = await loadVendorSummaryById(client, input.vendorId, input.now);
 
       await client.query(
@@ -1136,6 +1281,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         idempotentReplay: false,
         action: input.action,
         summary,
+        ...(partialWarning ? { partialWarning } : {}),
       };
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined);

@@ -9,9 +9,14 @@ import type { DropshipLogger } from "../../application/dropship-ports";
 import { DropshipError } from "../../domain/errors";
 import {
   PgDropshipAdminVendorLifecycleRepository,
+  type CreateStripeTopupFn,
   type RefundStripePaymentIntentFn,
   type StopAcceptedOrderForCancelFn,
 } from "../../infrastructure/dropship-admin-vendor-lifecycle.repository";
+import type {
+  GetStripeUsdBalanceForSettlementFn,
+  InspectStripePaymentIntentForSettlementFn,
+} from "../../infrastructure/dropship-wallet.repository";
 
 const FIXED_NOW = new Date("2026-12-10T12:00:00.000Z");
 
@@ -53,7 +58,11 @@ interface MockRepoState {
   } | null;
   stripeFundingRows: Array<{
     funding_ledger_id: number;
-    payment_intent_id: string;
+    reference_type?: string | null;
+    payment_intent_id: string | null;
+    rail?: string | null;
+    created_at?: Date | string | null;
+    settled_at?: Date | string | null;
     credited_cents: number;
     reversed_cents: number;
     previously_refunded_cents: number;
@@ -305,7 +314,7 @@ function createMockLifecyclePool(
       };
     }
 
-    if (sql.includes("FROM dropship.dropship_wallet_accounts WHERE vendor_id = $1 LIMIT 1 FOR UPDATE")) {
+    if (sql.includes("FROM dropship.dropship_wallet_accounts WHERE vendor_id = $1 LIMIT 1")) {
       if (!state.vendor) return { rows: [], rowCount: 0 };
       return {
         rows: [
@@ -515,6 +524,9 @@ function createServiceWithMockPool(
   options?: {
     stripeFundingRows?: MockRepoState["stripeFundingRows"];
     refundStripePaymentIntent?: RefundStripePaymentIntentFn;
+    inspectStripePaymentIntent?: InspectStripePaymentIntentForSettlementFn;
+    getStripeUsdBalance?: GetStripeUsdBalanceForSettlementFn;
+    createStripeTopup?: CreateStripeTopupFn;
     stopAcceptedOrderForCancel?: StopAcceptedOrderForCancelFn;
   },
 ) {
@@ -534,6 +546,9 @@ function createServiceWithMockPool(
     }));
   const repository = new PgDropshipAdminVendorLifecycleRepository(pool, {
     refundStripePaymentIntent: refundMock,
+    inspectStripePaymentIntent: options?.inspectStripePaymentIntent,
+    getStripeUsdBalance: options?.getStripeUsdBalance,
+    createStripeTopup: options?.createStripeTopup,
     stopAcceptedOrderForCancel: stopOrderMock,
   });
   const service = new DropshipAdminVendorLifecycleService({
@@ -996,5 +1011,344 @@ describe("DropshipAdminVendorLifecycleService & Repository", () => {
         actor: { actorType: "admin", actorId: "admin-1" },
       }),
     ).rejects.toBeInstanceOf(DropshipError);
+  });
+
+  it("handles 180-day ACH expiration cleanly: blocks blind Stripe-only refund, supports partial Stripe refund, and supports 1-step split_stripe_and_external settlement", async () => {
+    const thirtyDaysAgo = new Date(FIXED_NOW.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const twoHundredFortyDaysAgo = new Date(FIXED_NOW.getTime() - 240 * 24 * 60 * 60 * 1000);
+    const { service, refundMock } = createServiceWithMockPool(
+      {
+        status: "onboarding",
+        in_flight_order_count: 0,
+        open_rma_count: 0,
+        available_balance_cents: 120000, // $1,200.00 ($300 <180d + $900 >=180d)
+        pending_balance_cents: 0,
+        rewards_balance_cents: 0,
+        last_shipped_at: null,
+      },
+      {
+        stripeFundingRows: [
+          {
+            funding_ledger_id: 302,
+            payment_intent_id: "pi_recent_ach",
+            rail: "stripe_ach",
+            created_at: thirtyDaysAgo,
+            settled_at: thirtyDaysAgo,
+            credited_cents: 30000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+          {
+            funding_ledger_id: 301,
+            payment_intent_id: "pi_expired_ach_240d",
+            rail: "stripe_ach",
+            created_at: twoHundredFortyDaysAgo,
+            settled_at: twoHundredFortyDaysAgo,
+            credited_cents: 200000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+        ],
+      },
+    );
+
+    const preview = await service.previewVendorWalletSettlement({ vendorId: 1 });
+    expect(preview.stripeEligibleCashCents).toBe(30000);
+    expect(preview.externalRequiredCashCents).toBe(90000);
+    expect(preview.recommendedMethod).toBe("split_stripe_and_external");
+    expect(preview.slices[0]?.eligibility).toBe("eligible");
+    expect(preview.slices[1]?.eligibility).toBe("expired_ach_180d");
+
+    // 1. Plain stripe_refund refuses upfront BEFORE calling Stripe on Slice 1 (zero split-brain!)
+    await expect(
+      service.settleVendorWallet({
+        vendorId: 1,
+        method: "stripe_refund",
+        reason: "Attempt full Stripe refund across >180d ACH deposit",
+        idempotencyKey: "settle-180d-blocked-001",
+        actor: { actorType: "admin", actorId: "admin-1" },
+      }),
+    ).rejects.toMatchObject({ code: "DROPSHIP_WALLET_STRIPE_REFUND_CAPACITY_INSUFFICIENT" });
+    expect(refundMock).not.toHaveBeenCalled();
+
+    // 2. Simultaneous split_stripe_and_external refunds $300 via Stripe + records $900 external ACH to $0.00
+    const splitSettled = await service.settleVendorWallet({
+      vendorId: 1,
+      method: "split_stripe_and_external",
+      externalReference: "ach_chase_20261214_900",
+      reason: "Close split-age wallet: $300 Stripe + $900 external ACH",
+      idempotencyKey: "settle-180d-split-001",
+      actor: { actorType: "admin", actorId: "admin-1" },
+    });
+    expect(refundMock).toHaveBeenCalledTimes(1);
+    expect(refundMock).toHaveBeenCalledWith(
+      expect.objectContaining({ paymentIntentId: "pi_recent_ach", amountCents: 30000 }),
+    );
+    expect(splitSettled.vendor.availableBalanceCents).toBe(0);
+    expect(splitSettled.vendor.refundableCashBalanceCents).toBe(0);
+  });
+
+  it("supports two-step partial Stripe refund (allowPartialStripeOnly) leaving >180d remainder in wallet for later External Payout", async () => {
+    const thirtyDaysAgo = new Date(FIXED_NOW.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const twoHundredDaysAgo = new Date(FIXED_NOW.getTime() - 200 * 24 * 60 * 60 * 1000);
+    const { service, refundMock } = createServiceWithMockPool(
+      {
+        status: "paused",
+        available_balance_cents: 120000,
+      },
+      {
+        stripeFundingRows: [
+          {
+            funding_ledger_id: 402,
+            payment_intent_id: "pi_recent_300",
+            rail: "stripe_ach",
+            created_at: thirtyDaysAgo,
+            settled_at: thirtyDaysAgo,
+            credited_cents: 30000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+          {
+            funding_ledger_id: 401,
+            payment_intent_id: "pi_old_200d",
+            rail: "stripe_ach",
+            created_at: twoHundredDaysAgo,
+            settled_at: twoHundredDaysAgo,
+            credited_cents: 150000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+        ],
+      },
+    );
+
+    const step1 = await service.settleVendorWallet({
+      vendorId: 1,
+      method: "stripe_refund",
+      allowPartialStripeOnly: true,
+      reason: "Step 1: refund eligible $300 Stripe portion now",
+      idempotencyKey: "settle-partial-step1-001",
+      actor: { actorType: "admin", actorId: "admin-1" },
+    });
+    expect(refundMock).toHaveBeenCalledTimes(1);
+    expect(step1.vendor.availableBalanceCents).toBe(90000);
+
+    const step2 = await service.settleVendorWallet({
+      vendorId: 1,
+      method: "external_payout",
+      externalReference: "check_1099",
+      reason: "Step 2: mail check for >180d ACH portion",
+      idempotencyKey: "settle-partial-step2-001",
+      actor: { actorType: "admin", actorId: "admin-1" },
+    });
+    expect(step2.vendor.availableBalanceCents).toBe(0);
+  });
+
+  it("enforces 14-day newly-settled ACH cooling hold even when 0 orders shipped, unless waiveAchCoolingHold is checked", async () => {
+    const fiveDaysAgo = new Date(FIXED_NOW.getTime() - 5 * 24 * 60 * 60 * 1000);
+    const { service } = createServiceWithMockPool(
+      {
+        status: "onboarding",
+        in_flight_order_count: 0,
+        open_rma_count: 0,
+        available_balance_cents: 300000,
+        last_shipped_at: null,
+      },
+      {
+        stripeFundingRows: [
+          {
+            funding_ledger_id: 501,
+            payment_intent_id: "pi_fresh_ach_5d",
+            rail: "stripe_ach",
+            created_at: fiveDaysAgo,
+            settled_at: fiveDaysAgo,
+            credited_cents: 300000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+        ],
+      },
+    );
+
+    await expect(
+      service.settleVendorWallet({
+        vendorId: 1,
+        method: "stripe_refund",
+        waiveAchCoolingHold: false,
+        reason: "Attempt cash-out on 5-day-old ACH deposit with 0 orders",
+        idempotencyKey: "settle-fresh-ach-blocked-001",
+        actor: { actorType: "admin", actorId: "admin-1" },
+      }),
+    ).rejects.toMatchObject({ code: "DROPSHIP_VENDOR_FRESH_ACH_HOLD_ACTIVE" });
+
+    const settled = await service.settleVendorWallet({
+      vendorId: 1,
+      method: "stripe_refund",
+      waiveAchCoolingHold: true,
+      reason: "Admin-verified trusted partner fresh ACH refund waiver",
+      idempotencyKey: "settle-fresh-ach-waived-001",
+      actor: { actorType: "admin", actorId: "admin-1" },
+    });
+    expect(settled.vendor.availableBalanceCents).toBe(0);
+  });
+
+  it("prevents Postgres/Stripe split-brain if Slice 1 succeeds on Stripe and Slice 2 fails mid-flight", async () => {
+    const fortyDaysAgo = new Date(FIXED_NOW.getTime() - 40 * 24 * 60 * 60 * 1000);
+    const slice2FailingMock = vi.fn<RefundStripePaymentIntentFn>(async (req) => {
+      if (req.paymentIntentId === "pi_slice_2") {
+        throw new DropshipError(
+          "DROPSHIP_STRIPE_REFUND_REJECTED",
+          "Stripe refused refund of $15.00 on pi_slice_2 (insufficient_funds): Insufficient Stripe balance.",
+          { paymentIntentId: "pi_slice_2", stripeCode: "insufficient_funds", retryable: false },
+        );
+      }
+      return {
+        refundId: "re_slice_1",
+        amountCents: req.amountCents,
+        status: "succeeded",
+      };
+    });
+
+    const { service } = createServiceWithMockPool(
+      {
+        status: "paused",
+        available_balance_cents: 3500,
+      },
+      {
+        refundStripePaymentIntent: slice2FailingMock,
+        stripeFundingRows: [
+          {
+            funding_ledger_id: 602,
+            payment_intent_id: "pi_slice_1",
+            rail: "stripe_card",
+            created_at: fortyDaysAgo,
+            settled_at: fortyDaysAgo,
+            credited_cents: 2000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+          {
+            funding_ledger_id: 601,
+            payment_intent_id: "pi_slice_2",
+            rail: "stripe_ach",
+            created_at: fortyDaysAgo,
+            settled_at: fortyDaysAgo,
+            credited_cents: 2000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+        ],
+      },
+    );
+
+    const outcome = await service.settleVendorWallet({
+      vendorId: 1,
+      method: "stripe_refund",
+      reason: "Multi-slice settlement where slice 2 hits balance cap",
+      idempotencyKey: "settle-partial-commit-001",
+      actor: { actorType: "admin", actorId: "admin-1" },
+    });
+
+    // Slice 1 ($20.00) was committed to ledger so W1 stays in sync with Stripe; $15.00 remains!
+    expect(outcome.vendor.availableBalanceCents).toBe(1500);
+    expect(outcome.partialWarning).toContain("pi_slice_2");
+  });
+
+  it("skips deposits already refunded in Stripe Dashboard during live preflight and initiates exact-shortfall Stripe top-up", async () => {
+    const seventyEightDaysAgo = new Date(FIXED_NOW.getTime() - 78 * 24 * 60 * 60 * 1000);
+    const topupMock = vi.fn<CreateStripeTopupFn>(async (req) => ({
+      topupId: "tu_live_18576",
+      amountCents: req.amountCents,
+      status: "pending",
+      expectedAvailabilityAt: new Date("2026-12-16T12:00:00.000Z"),
+    }));
+
+    const { service, refundMock } = createServiceWithMockPool(
+      {
+        status: "onboarding",
+        available_balance_cents: 18576,
+      },
+      {
+        createStripeTopup: topupMock,
+        getStripeUsdBalance: async () => ({ availableUsdCents: 0, pendingUsdCents: 0 }),
+        inspectStripePaymentIntent: async ({ paymentIntentId }) => {
+          if (paymentIntentId === "pi_dashboard_refunded") {
+            return {
+              paymentIntentId,
+              status: "already_refunded",
+              rail: "stripe_card",
+              displayLabel: "Amex ending in 6800",
+              createdAt: seventyEightDaysAgo,
+              capturedCents: 10000,
+              alreadyRefundedCents: 10000,
+              stripeRemainingCents: 0,
+              detail: "Already fully refunded in Stripe.",
+            };
+          }
+          return {
+            paymentIntentId,
+            status: "eligible",
+            rail: "stripe_ach",
+            displayLabel: "JPMORGAN CHASE BANK, NA ending in 5990",
+            createdAt: seventyEightDaysAgo,
+            capturedCents: 20000,
+            alreadyRefundedCents: 0,
+            stripeRemainingCents: 20000,
+            detail: null,
+          };
+        },
+        stripeFundingRows: [
+          {
+            funding_ledger_id: 702,
+            payment_intent_id: "pi_dashboard_refunded",
+            rail: "stripe_card",
+            created_at: seventyEightDaysAgo,
+            settled_at: seventyEightDaysAgo,
+            credited_cents: 10000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+          {
+            funding_ledger_id: 701,
+            payment_intent_id: "pi_chase_ach_5990",
+            rail: "stripe_ach",
+            created_at: seventyEightDaysAgo,
+            settled_at: seventyEightDaysAgo,
+            credited_cents: 20000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+        ],
+      },
+    );
+
+    const preview = await service.previewVendorWalletSettlement({ vendorId: 1 });
+    expect(preview.stripeEligibleCashCents).toBe(18576);
+    expect(preview.achBalanceShortfallCents).toBe(18576);
+
+    const topupRes = await service.topupStripeShortfall({
+      vendorId: 1,
+      amountCents: 18576,
+      reason: "Cover Partner #1 ACH refund shortfall",
+      idempotencyKey: "topup-shortfall-18576",
+      actor: { actorType: "admin", actorId: "admin-1" },
+    });
+    expect(topupMock).toHaveBeenCalledWith(
+      expect.objectContaining({ amountCents: 18576, vendorId: 1 }),
+    );
+    expect(topupRes.summary).toContain("tu_live_18576");
+
+    const settled = await service.settleVendorWallet({
+      vendorId: 1,
+      method: "stripe_refund",
+      reason: "Settle wallet skipping dashboard-refunded pi",
+      idempotencyKey: "settle-skip-dash-refund-001",
+      actor: { actorType: "admin", actorId: "admin-1" },
+    });
+    expect(refundMock).toHaveBeenCalledTimes(1);
+    expect(refundMock).toHaveBeenCalledWith(
+      expect.objectContaining({ paymentIntentId: "pi_chase_ach_5990", amountCents: 18576 }),
+    );
+    expect(settled.vendor.availableBalanceCents).toBe(0);
   });
 });
