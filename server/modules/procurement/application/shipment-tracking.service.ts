@@ -1073,7 +1073,7 @@ export function createShipmentTrackingService(
     if (before?.taxTypeId != null && [updates.actualCents, updates.estimatedCents].some(amount => amount != null && amount < 0)) {
       costError("Record a supplier tax credit against its original charge; this editor cannot assume its refund allocation.", 422, "SHIPMENT_TAX_CREDIT_REVIEW");
     }
-    if (updates.costType !== undefined && ["tax", "duty"].includes(updates.costType)
+    if (updates.costType !== undefined && updates.costType === "tax"
       && updates.costType !== before?.costType && (updates.taxTypeId ?? before?.taxTypeId) == null) {
       costError("Add this tax charge with a configured tax type, then review its cost changes.", 422, "SHIPMENT_TAX_TYPE_MISSING");
     }
