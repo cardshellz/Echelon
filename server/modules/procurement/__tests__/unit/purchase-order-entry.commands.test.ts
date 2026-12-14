@@ -91,6 +91,47 @@ describe("purchase order entry exact recovery", () => {
     await expect(h.commands.execute(command, actor, descriptor())).rejects.toBe(error);
     expect(h.repository.markRetryable).toHaveBeenCalledOnce(); expect(h.repository.rejectClaim).not.toHaveBeenCalled();
   });
+  it("classifies deterministic purchase_orders and purchase_order_lines constraint errors as durable rejections without leaking SQL details", async () => {
+    const h = harness();
+    const pgConstraintError = new Error("private SQL row detail", {
+      cause: {
+        code: "23514",
+        schema: "procurement",
+        table: "purchase_order_lines",
+        constraint: "po_lines_pricing_source_basis_consistency_chk",
+        detail: "private vendor_product_id=91",
+      },
+    });
+    h.owner.executePurchaseEntryInTransaction.mockRejectedValue(pgConstraintError);
+    const rejected = await h.commands.execute(command, actor, descriptor());
+    expect(rejected).toMatchObject({
+      terminalState: "rejected",
+      httpStatus: 422,
+      body: {
+        code: "PURCHASE_ORDER_ENTRY_CONSTRAINT_REJECTED",
+        details: {
+          purchaseOrderEntryOutcome: "rejected",
+          idempotencyKey: key,
+          actorId: actor,
+          action: command.action,
+          targetId: null,
+          requestCanonical: canonicalJson(command),
+        },
+      },
+    });
+    expect(JSON.stringify(rejected)).not.toMatch(/private/);
+    expect(h.repository.rejectClaim).toHaveBeenCalledOnce();
+    expect(h.repository.markRetryable).not.toHaveBeenCalled();
+
+    // Infrastructure/event-table trigger failures stay retryable
+    const h2 = harness();
+    const auditFailure = new Error("audit event failure", {
+      cause: { code: "23514", schema: "procurement", table: "po_events" },
+    });
+    h2.owner.executePurchaseEntryInTransaction.mockRejectedValue(auditFailure);
+    await expect(h2.commands.execute(command, actor, descriptor())).rejects.toBe(auditFailure);
+    expect(h2.repository.markRetryable).toHaveBeenCalledOnce();
+  });
   it.each([{ lines: [] }, { lines: [lines[0], lines[0]] }, { po: { ...po, status: "sent", physicalStatus: "sent" } },
     { po: { ...po, updatedAt: undefined } }, { dispatch_recorded: true }])("refuses malformed or misleading success before commit %j", async patch => {
     const h = harness(); h.owner.executePurchaseEntryInTransaction.mockResolvedValue({ po, lines, ...patch });
