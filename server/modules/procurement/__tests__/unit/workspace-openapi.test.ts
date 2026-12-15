@@ -16,16 +16,16 @@ import { spyLoggerJson } from "../../../../__tests__/helpers/logger-spy";
 import { FinancialCommandError } from "../../../../platform/commands/transactional-command.service";
 import type { Transaction } from "../../application/purchase-workspace-read";
 import { registerProcurementWorkspace } from "../../interfaces/http/procurement-workspace.routes";
-import { restrictProcurementAgents } from "../../workspace/authority/session";
-import { composeOrderView } from "../../workspace/order-view";
+import { restrictProcurementAgents } from "../../application/workspace/authority/session";
+import { composeOrderView } from "../../application/workspace/order-view";
 import { delegation } from "../workspace-authority.fixture";
 
 // Exercise the real adapter, agent route gate and view composer. The session,
 // order data, live grants, approval tier and command owner are fixtures.
 vi.mock("../../../../db", () => ({ db: {} }));
 vi.mock("../../purchasing/approval-preview", () => ({ approvalPreview: async () => ({ revision: 1 }) }));
-vi.mock("../../workspace/authority", async importOriginal => {
-  const authority = await importOriginal<typeof import("../../workspace/authority")>();
+vi.mock("../../application/workspace/authority", async importOriginal => {
+  const authority = await importOriginal<typeof import("../../application/workspace/authority")>();
   const { configuration } = await import("../workspace-authority.fixture");
   return { ...authority, ...authority.createWorkspaceAuthority(configuration()) };
 });

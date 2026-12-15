@@ -13,7 +13,7 @@ import {
   vendors,
 } from "@shared/schema";
 import { createPurchasingService } from "../../application/purchasing.service";
-import * as authority from "../../workspace/authority";
+import * as authority from "../../application/workspace/authority";
 import { configuration } from "../workspace-authority.fixture";
 
 const readApprovalActor = async (_tx: unknown, userId: string) => ({

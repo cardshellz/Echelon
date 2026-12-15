@@ -5,7 +5,7 @@ import { hashHttpFinancialCommand } from "../../../platform/commands/http-comman
 import { FinancialCommandError, runTransactionalFinancialCommand, type FinancialCommandDescriptor, type FinancialCommandFailureDisposition, type FinancialCommandRepository } from "../../../platform/commands/transactional-command.service";
 import { PurchasingError } from "./purchasing.service";
 import { approvalIntent, legacyApprovalCommand } from "../purchasing/approval-intent";
-import { requireLegacyApprovalIdentity } from "../workspace/approval-decision";
+import { requireLegacyApprovalIdentity } from "./workspace/approval-decision";
 
 export function purchaseApprovalCommandScope(id: number) {
   return { method: "POST", routeTemplate: "/api/purchase-orders/:id/approve", resourceKey: `purchase_order:${id}`, commandName: legacyApprovalCommand } as const;

@@ -1,4 +1,4 @@
-import { restrictProcurementAgents } from "../../workspace/authority";
+import { restrictProcurementAgents } from "../../application/workspace/authority";
 import { procurementWorkspaceSchema } from "@shared/procurement/workspace";
 import { installWorkspaceTables } from "./workspace-snapshot.fixture";
 import { requestLocalHttp } from "../../../../__tests__/helpers/local-http";

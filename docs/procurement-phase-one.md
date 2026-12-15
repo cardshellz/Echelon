@@ -4,16 +4,16 @@ The entry point is **Purchase Orders → Overview**. A PO number still opens the
 
 ## Ownership
 
-[readWorkspaceSnapshot](../server/modules/procurement/workspace/snapshot.ts) composes one read. [createWorkspaceReader](../server/modules/procurement/workspace/index.ts) supplies a read-only, repeatable-read transaction. The composer owns no business table or ledger. Each adapter is allowed to read only its owner’s evidence. The [boundary tests](../server/modules/procurement/__tests__/unit/workspace-boundaries.test.ts) constrain imports, SQL and writes. Existing owner applications remain responsible for commands outside the three [v1 operations](openapi/procurement.v1.json).
+[readWorkspaceSnapshot](../server/modules/procurement/application/workspace/snapshot.ts) composes one read. [createWorkspaceReader](../server/modules/procurement/application/workspace/index.ts) supplies a read-only, repeatable-read transaction. The composer owns no business table or ledger. Each adapter is allowed to read only its owner’s evidence. The [boundary tests](../server/modules/procurement/__tests__/unit/workspace-boundaries.test.ts) constrain imports, SQL and writes. Existing owner applications remain responsible for commands outside the three [v1 operations](openapi/procurement.v1.json).
 
 | Owner | What the overview uses | Meaning |
 | --- | --- | --- |
-| [Purchasing](../server/modules/procurement/workspace/owners/purchasing.ts) | Reviewed terms, obligations, exceptions | Open pieces account for cancellation and credited receipts. |
-| [Inbound shipping](../server/modules/procurement/workspace/owners/shipping.ts) | Shipment line assignments | A shipment assignment does not add stock. |
-| [Receiving](../server/modules/procurement/workspace/owners/receiving.ts) | Posted lines, reversals and custody | Quarantine observations alone do not credit a PO. |
+| [Purchasing](../server/modules/procurement/infrastructure/workspace/purchasing.ts) | Reviewed terms, obligations, exceptions | Open pieces account for cancellation and credited receipts. |
+| [Inbound shipping](../server/modules/procurement/infrastructure/workspace/shipping.ts) | Shipment line assignments | A shipment assignment does not add stock. |
+| [Receiving](../server/modules/procurement/infrastructure/workspace/receiving.ts) | Posted lines, reversals and custody | Quarantine observations alone do not credit a PO. |
 | [Inventory](../server/modules/inventory/receipt-dock-stock.api.ts) | Dock movement allocations | Pending putaway does not establish availability or authorize a transfer. |
-| [Costing](../server/modules/procurement/workspace/owners/costing.ts) | Receipt cost requests | Attempts cannot certify current cost of goods sold. |
-| [AP](../server/modules/procurement/workspace/owners/ap.ts) | Bill attribution, credits, payments and advances | Amounts are USD cents. An unverified balance stays unknown. |
+| [Costing](../server/modules/procurement/infrastructure/workspace/costing.ts) | Receipt cost requests | Attempts cannot certify current cost of goods sold. |
+| [AP](../server/modules/procurement/infrastructure/workspace/ap.ts) | Bill attribution, credits, payments and advances | Amounts are USD cents. An unverified balance stays unknown. |
 
 Return navigation keeps a bounded trail of 12 documents and up to 200 characters of list search. Owner forms handle their own unsaved edits. Only submitted approval intent can be recovered after a hard refresh.
 
@@ -27,7 +27,7 @@ Return navigation keeps a bounded trail of 12 documents and up to 200 characters
 
 ## Authorization and deployment
 
-The [policy resolver](../server/modules/procurement/workspace/authority/policy.ts) assumes one organization per deployment. `ECHELON_PROCUREMENT_POLICY` is JSON read on process initialization. Without a setting, the organization is `echelon`, the approval separation threshold is disabled and there are no delegated accounts. A human with active permissions may self-approve within the applicable Purchasing tier. Invalid configuration blocks the new authority checks.
+The [policy resolver](../server/modules/procurement/application/workspace/authority/policy.ts) assumes one organization per deployment. `ECHELON_PROCUREMENT_POLICY` is JSON read on process initialization. Without a setting, the organization is `echelon`, the approval separation threshold is disabled and there are no delegated accounts. A human with active permissions may self-approve within the applicable Purchasing tier. Invalid configuration blocks the new authority checks.
 
 To require a second approver at every amount while keeping agents disabled, supply the following policy and ensure an independent approver has access before rollout.
 

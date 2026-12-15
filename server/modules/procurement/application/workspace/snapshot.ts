@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import { workspaceSnapshotSchema, type WorkspaceSnapshot } from "@shared/procurement/workspace";
 import { canonicalJson } from "@shared/utils/canonical-json";
-import type { Transaction } from "../application/purchase-workspace-read";
-import { readAp } from "./owners/ap";
-import { readCosting } from "./owners/costing";
-import { readInventory } from "./owners/inventory";
-import { projectObligations, readPurchasing } from "./owners/purchasing";
-import { readReceiving } from "./owners/receiving";
-import { readShipping } from "./owners/shipping";
+import type { Transaction } from "../purchase-workspace-read";
+import { readAp } from "../../infrastructure/workspace/ap";
+import { readCosting } from "../../infrastructure/workspace/costing";
+import { readInventory } from "../../infrastructure/workspace/inventory";
+import { projectObligations, readPurchasing } from "../../infrastructure/workspace/purchasing";
+import { readReceiving } from "../../infrastructure/workspace/receiving";
+import { readShipping } from "../../infrastructure/workspace/shipping";
 
 /** The authorized caller owns one read-only REPEATABLE READ transaction.
  * Each owner receives that reader; no pool, locks, caches or lazy repairs. */

@@ -23,8 +23,8 @@ import {
   readPoShipmentCosts,
 } from "../infrastructure/po-shipment-cost-summary.repository";
 import { ProcurementSettingsError } from "../domain/procurement-settings.policy";
-import { createWorkspaceReader } from "../workspace";
-import { isAgentAccount } from "../workspace/authority";
+import { createWorkspaceReader } from "./workspace";
+import { isAgentAccount } from "./workspace/authority";
 import { readProcurementSettings } from "../infrastructure/procurement-settings.repository";
 import { createPurchasingCatalog } from "../purchasing/purchasing-catalog";
 import { createPurchasingCosting } from "../purchasing/purchasing-costing";

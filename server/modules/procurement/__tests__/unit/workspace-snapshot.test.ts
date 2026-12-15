@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { projectObligations } from "../../workspace/owners/purchasing";
-import type { ReceiptEvidence } from "../../workspace/owners/receiving";
-import { projectReceipts } from "../../workspace/owners/receiving-balances";
-import { readWorkspaceSnapshot } from "../../workspace/snapshot";
+import { projectObligations } from "../../infrastructure/workspace/purchasing";
+import type { ReceiptEvidence } from "../../infrastructure/workspace/receiving";
+import { projectReceipts } from "../../infrastructure/workspace/receiving-balances";
+import { readWorkspaceSnapshot } from "../../application/workspace/snapshot";
 import type { Transaction } from "../../application/purchase-workspace-read";
 
 const product = {

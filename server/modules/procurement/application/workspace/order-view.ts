@@ -3,8 +3,8 @@ import { canonicalJson } from "@shared/utils/canonical-json";
 import {
   procurementWorkspaceSchema, sourceDestinations, type ProcurementWorkspace, type WorkspaceSnapshot,
 } from "@shared/procurement/workspace";
-import type { Transaction } from "../application/purchase-workspace-read";
-import { approvalPreview } from "../purchasing/approval-preview";
+import type { Transaction } from "../purchase-workspace-read";
+import { approvalPreview } from "../../purchasing/approval-preview";
 import { orderActions } from "./actions";
 import { canApproveWorkspaceOrder, type WorkspaceAuthority } from "./authority";
 

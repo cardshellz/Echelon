@@ -1,8 +1,8 @@
 import type { Request } from "express";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { readCommandAuthorityActor, type CommandAuthorityActor } from "../../../identity/command-authority.api";
-import type { PurchaseApprovalIdentityTransaction } from "../../../identity/purchase-approval-authority.api";
+import { readCommandAuthorityActor, type CommandAuthorityActor } from "../../../../identity/command-authority.api";
+import type { PurchaseApprovalIdentityTransaction } from "../../../../identity/purchase-approval-authority.api";
 import {
   assertIndependentApprover, authorityUnavailable, canRecordApproval, fingerprint, parseDeploymentPolicy,
   permissionDenied, resolveIdentity, workspaceScopes, WorkspaceAuthorityError,

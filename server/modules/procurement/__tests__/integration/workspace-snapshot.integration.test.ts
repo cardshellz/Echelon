@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import * as schema from "@shared/schema";
 import { createInventoryCutoverTestDatabase, type InventoryCutoverTestDatabase } from "../../../inventory/__tests__/fixtures/inventory-cutover-database";
 import { purchaseApprovalLinesFingerprint } from "../../application/purchase-approval-review";
-import { readWorkspaceSnapshot } from "../../workspace/snapshot";
+import { readWorkspaceSnapshot } from "../../application/workspace/snapshot";
 import { installWorkspaceTables } from "./workspace-snapshot.fixture";
 
 const run = process.env.ECHELON_TEST_DATABASE_URL && process.env.ECHELON_TEST_DATABASE_DISPOSABLE === "true" ? describe : describe.skip;

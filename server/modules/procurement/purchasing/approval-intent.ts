@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { canonicalJson } from "@shared/utils/canonical-json";
 import type { FinancialCommandIntent } from "../../../platform/commands/transactional-command.service";
-import type { WorkspaceIdentity } from "../workspace/authority";
+import type { WorkspaceIdentity } from "../application/workspace/authority";
 
 export const legacyApprovalCommand = "procurement.purchase_order.approve";
 export const approvalDigest = (value: unknown): string =>

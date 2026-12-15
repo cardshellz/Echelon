@@ -1,4 +1,4 @@
-import type { db as defaultDatabase } from "../../../db";
+import type { db as defaultDatabase } from "../../../../db";
 import { workspaceId } from "@shared/procurement/workspace";
 import { authorizeWorkspaceRead, type WorkspaceIdentity } from "./authority";
 import { composeOrderView } from "./order-view";

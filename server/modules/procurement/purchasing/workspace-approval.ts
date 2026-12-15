@@ -13,7 +13,7 @@ import {
 import type { Transaction } from "../application/purchase-workspace-read";
 import {
   authorizeWorkspaceRead, WorkspaceAuthorityError, type WorkspaceIdentity,
-} from "../workspace/authority";
+} from "../application/workspace/authority";
 import { PurchasingError } from "./purchasing.types";
 
 type Database = Pick<typeof defaultDatabase, "transaction">;

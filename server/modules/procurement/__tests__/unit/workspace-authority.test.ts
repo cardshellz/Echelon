@@ -1,6 +1,6 @@
 import type { Request, Response } from "express";
 import { describe, expect, it, vi } from "vitest";
-import { createWorkspaceAuthority, restrictProcurementAgents } from "../../workspace/authority";
+import { createWorkspaceAuthority, restrictProcurementAgents } from "../../application/workspace/authority";
 import { createStaffSessionGate } from "../../../identity/staff-session.api";
 import { approvedTerms, configuration, delegation } from "../workspace-authority.fixture";
 

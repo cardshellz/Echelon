@@ -3,7 +3,7 @@ import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import * as schema from "@shared/schema";
 import { validatePostgresTestEnvironment } from "../../../../../scripts/ci/postgres-tests";
-import { createWorkspaceAuthority } from "../../workspace/authority";
+import { createWorkspaceAuthority } from "../../application/workspace/authority";
 import { approvedTerms, configuration, delegation } from "../workspace-authority.fixture";
 import { fixtureForeignKeys, fixtureTable } from "./shipment-line-fixture";
 

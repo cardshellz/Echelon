@@ -9,7 +9,7 @@ import type { PurchasingService } from "../../application/purchasing.service";
 import { PurchasingError } from "../../purchasing/purchasing.types";
 import { ProcurementSettingsError } from "../../domain/procurement-settings.policy";
 import { PurchaseApprovalAuthorityError } from "../../domain/purchase-order-approval.policy";
-import { workspaceSession, WorkspaceAuthorityError } from "../../workspace/authority";
+import { workspaceSession, WorkspaceAuthorityError } from "../../application/workspace/authority";
 
 const base = "/api/v1/procurement";
 const quotedVersion = z.string().regex(/^"[a-f0-9]{64}"$/);

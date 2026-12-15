@@ -29,7 +29,7 @@ import {
   detectQtyVariance,
 } from "../application/po-exceptions.service";
 import { createWorkspaceApproval, type ApprovalContext } from "./workspace-approval";
-import { confirmWorkspaceReview, legacyApprovalDecision, requireLegacyApprovalIdentity } from "../workspace/approval-decision";
+import { confirmWorkspaceReview, legacyApprovalDecision, requireLegacyApprovalIdentity } from "../application/workspace/approval-decision";
 import { createPurchaseApprovalCommands } from "../application/purchase-approval.commands";
 import { purchaseApprovalLinesFingerprint } from "../application/purchase-approval-review";
 import {

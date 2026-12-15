@@ -18,7 +18,7 @@ const tables: Record<string, readonly string[]> = {
 const purchasingTables = ["purchaseOrders", "purchaseOrderLines", "poExceptions", "vendors"];
 const sourcePath = (file: string, specifier: string) => specifier.startsWith(".")
   ? path.posix.join(path.posix.dirname(file), specifier).replace(/\.[cm]?[jt]sx?$/, "") : specifier;
-const ownerOf = (file: string) => /^workspace\/owners\/([a-z-]+)\.ts$/.exec(file)?.[1];
+const ownerOf = (file: string) => /^infrastructure\/workspace\/([a-z-]+)\.ts$/.exec(file)?.[1];
 
 // Named imports from pure contracts and workspace-local helpers are unrestricted.
 // Restrict the exceptional data sources, read APIs, and crossing of owner boundaries.
@@ -28,7 +28,7 @@ function allowed(file: string, source: string, symbol: string, typeOnly: boolean
   if (source === "node:crypto") return symbol === "createHash";
   if (source === "express") return typeOnly;
   if (file === adapter) {
-    if (["workspace", "workspace/authority", "@shared/procurement/purchase-approval-command"].includes(source)) return true;
+    if (["application/workspace", "application/workspace/authority", "@shared/procurement/purchase-approval-command"].includes(source)) return true;
     if (source === "application/purchasing.service") return typeOnly && symbol === "PurchasingService";
     if (source === "../../platform/observability/logger") return symbol === "logger";
     return [
@@ -41,13 +41,13 @@ function allowed(file: string, source: string, symbol: string, typeOnly: boolean
   }
   if (source === "drizzle-orm") {
     if (typeOnly) return !!owner && symbol === "SQL";
-    if (symbol === "sql") return !!owner || file === "workspace/authority/index.ts";
+    if (symbol === "sql") return !!owner || file === "application/workspace/authority/index.ts";
     return owner === "purchasing" && ["eq", "and", "inArray"].includes(symbol);
   }
   if (owner) {
-    if (source === "workspace/owners/read") return true;
-    if (source.startsWith("workspace/owners/")) {
-      return typeOnly || (owner === "receiving" && source === "workspace/owners/receiving-balances");
+    if (source === "infrastructure/workspace/read") return true;
+    if (source.startsWith("infrastructure/workspace/")) {
+      return typeOnly || (owner === "receiving" && source === "infrastructure/workspace/receiving-balances");
     }
     if (owner === "purchasing") {
       if (source === "@shared/schema") {
@@ -69,24 +69,24 @@ function allowed(file: string, source: string, symbol: string, typeOnly: boolean
     }
     return false;
   }
-  if (file.startsWith("workspace/authority/")) {
-    return source.startsWith("workspace/authority/")
+  if (file.startsWith("application/workspace/authority/")) {
+    return source.startsWith("application/workspace/authority/")
       || (source === "../identity/command-authority.api" && (typeOnly || symbol === "readCommandAuthorityActor"))
       || (source === "../identity/purchase-approval-authority.api" && typeOnly);
   }
-  if (source.startsWith("workspace/owners/")) {
-    return file === "workspace/snapshot.ts" && (typeOnly || source !== "workspace/owners/read");
+  if (source.startsWith("infrastructure/workspace/")) {
+    return file === "application/workspace/snapshot.ts" && (typeOnly || source !== "infrastructure/workspace/read");
   }
-  if (/^workspace\/[a-z-]+$/.test(source)) return true;
-  if (file === "workspace/approval-decision.ts") {
+  if (/^application\/workspace\/[a-z-]+$/.test(source)) return true;
+  if (file === "application/workspace/approval-decision.ts") {
     return (source === "purchasing/purchasing.types" && symbol === "PurchasingError")
       || (source === "purchasing/workspace-approval" && typeOnly && symbol === "ApprovalContext");
   }
-  if (file === "workspace/index.ts") {
+  if (file === "application/workspace/index.ts") {
     return (source === "../../db" && typeOnly && symbol === "db") || source === "purchasing/workspace-approval"
       || (source === "../../platform/commands/command-results.repository" && symbol === "readCommandOutcome");
   }
-  return file === "workspace/order-view.ts" && source === "purchasing/approval-preview" && symbol === "approvalPreview";
+  return file === "application/workspace/order-view.ts" && source === "purchasing/approval-preview" && symbol === "approvalPreview";
 }
 
 // SQL lives only inside owner-tagged templates. Interpolations are data or
@@ -99,7 +99,7 @@ function sqlProblem(file: string, template: ts.TemplateLiteral): string | undefi
   if (/;|--|\/\*|\b(insert|delete|update|merge|drop|create|truncate|alter|copy|call|execute|set|notify|into|lock|grant|revoke|for share)\b/.test(text)) {
     return "SQL must be a single non-locking read";
   }
-  if (file === "workspace/authority/index.ts") {
+  if (file === "application/workspace/authority/index.ts") {
     return /^select\s+to_char\(statement_timestamp\(\)\s+at time zone '',\s*''\) as effectiveat$/.test(text)
       ? undefined : "authority may read only its transaction clock";
   }
@@ -180,7 +180,7 @@ function check(file: string, code: string): string[] {
         || (key === "delete" && !sets.has(receiver))) reject(`prohibited persistence access .${key}`);
       const ownerCommand = file === adapter && ts.isPropertyAccessExpression(node.expression)
         && node.expression.name.text === "workspaceApproval" && call;
-      if (key === "execute" && !ownerCommand && (!["workspace/authority/index.ts", "workspace/owners/read.ts"].includes(file)
+      if (key === "execute" && !ownerCommand && (!["application/workspace/authority/index.ts", "infrastructure/workspace/read.ts"].includes(file)
         || !call?.arguments[0] || !ts.isTaggedTemplateExpression(call.arguments[0]))) reject("direct SQL execution");
       if (/^(select|from|leftJoin|rightJoin|innerJoin|fullJoin)$/.test(key) && !["Array", "Buffer"].includes(receiver)) {
         if (ownerOf(file) !== "purchasing" || !call || (key !== "select" && !purchasingTables.includes(call.arguments[0]?.getText(tree)))) {
@@ -193,7 +193,7 @@ function check(file: string, code: string): string[] {
           && options.properties.every(prop => ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name))
           && ["accessMode:read only", "isolationLevel:repeatable read"].every(rule => options.properties.some(prop =>
             ts.isPropertyAssignment(prop) && ts.isStringLiteral(prop.initializer) && prop.name.getText(tree) + ":" + prop.initializer.text === rule));
-        if (file !== "workspace/index.ts" || !immutable) reject("workspace transaction must be repeatable and read only");
+        if (file !== "application/workspace/index.ts" || !immutable) reject("workspace transaction must be repeatable and read only");
       }
     }
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "readEvidence"
@@ -215,7 +215,7 @@ function discover(folder: string): string[] {
 
 describe("procurement workspace owner boundaries", () => {
   it("composes typed owner results without standalone database access or mutation", () => {
-    const files = discover("workspace");
+    const files = [...discover("application/workspace"), ...discover("infrastructure/workspace")];
     const issues = files.flatMap(file => check(file, fs.readFileSync(path.join(procurement, file), "utf8")));
     expect(issues).toEqual([]);
   });
@@ -224,7 +224,7 @@ describe("procurement workspace owner boundaries", () => {
     expect(check(adapter, fs.readFileSync(path.join(procurement, adapter), "utf8"))).toEqual([]);
   });
 
-  const owner = "workspace/owners/shipping.ts";
+  const owner = "infrastructure/workspace/shipping.ts";
   it.each([
     [adapter, 'import { db } from "../../../../db";'],
     [adapter, 'import * as services from "../../index";'],
@@ -237,18 +237,18 @@ describe("procurement workspace owner boundaries", () => {
     [adapter, 'services.updatePO(id, patch);'],
     [adapter, 'const mutate = services[action];'],
     [adapter, 'import {} from "../../infrastructure/procurement.storage";'],
-    ["workspace/order-view.ts", 'import { readRows as grab } from "../application/purchase-workspace-read";'],
-    ["workspace/index.ts", 'import { db as pool } from "../../../db";'],
-    ["workspace/index.ts", 'database.transaction(callback, { accessMode: "read write" });'],
-    ["workspace/new/nested/service.ts", 'import { db } from "../../../../../db";'],
-    ["workspace/approval-decision.ts", 'tx.execute(sql`select * from procurement.purchase_orders`);'],
-    ["workspace/authority/index.ts", 'tx.execute(sql`select * from identity.users`);'],
-    ["workspace/actions.ts", 'services.storage.updatePurchaseOrder(id, payload);'],
-    ["workspace/owners/purchasing.ts", 'import { apPayments as purchaseOrders } from "@shared/schema";'],
-    ["workspace/owners/purchasing.ts", 'reader.select().from(vendorInvoices);'],
-    ["workspace/owners/purchasing.ts", 'reader.select().from(purchaseOrders).for("update");'],
-    ["workspace/owners/inventory.ts", 'import { adjustInventory } from "../../../inventory/receipt-dock-stock.api";'],
-    ["workspace/owners/ap.ts", 'import { updateInvoice } from "../../infrastructure/po-financial-evidence.repository";'],
+    ["application/workspace/order-view.ts", 'import { readRows as grab } from "../purchase-workspace-read";'],
+    ["application/workspace/index.ts", 'import { db as pool } from "../../../../db";'],
+    ["application/workspace/index.ts", 'database.transaction(callback, { accessMode: "read write" });'],
+    ["application/workspace/new/nested/service.ts", 'import { db } from "../../../../../../db";'],
+    ["application/workspace/approval-decision.ts", 'tx.execute(sql`select * from procurement.purchase_orders`);'],
+    ["application/workspace/authority/index.ts", 'tx.execute(sql`select * from identity.users`);'],
+    ["application/workspace/actions.ts", 'services.storage.updatePurchaseOrder(id, payload);'],
+    ["infrastructure/workspace/purchasing.ts", 'import { apPayments as purchaseOrders } from "@shared/schema";'],
+    ["infrastructure/workspace/purchasing.ts", 'reader.select().from(vendorInvoices);'],
+    ["infrastructure/workspace/purchasing.ts", 'reader.select().from(purchaseOrders).for("update");'],
+    ["infrastructure/workspace/inventory.ts", 'import { adjustInventory } from "../../../inventory/receipt-dock-stock.api";'],
+    ["infrastructure/workspace/ap.ts", 'import { updateInvoice } from "../../infrastructure/po-financial-evidence.repository";'],
     [owner, 'const { insert: save } = tx; save(table);'],
     [owner, 'tx["up" + "date"](records);'],
     [owner, 'tx.delete(table);'],
@@ -268,8 +268,8 @@ describe("procurement workspace owner boundaries", () => {
 
   it("permits type-only wiring, map operations, bound values and owned invoice read code", () => {
     expect(check(adapter, 'services.workspaceApproval.execute(payload)')).toEqual([]);
-    expect(check("workspace/index.ts", 'import type { db as defaultDatabase } from "../../../db";')).toEqual([]);
-    expect(check("workspace/owners/ap.ts", [
+    expect(check("application/workspace/index.ts", 'import type { db as defaultDatabase } from "../../../../db";')).toEqual([]);
+    expect(check("infrastructure/workspace/ap.ts", [
       'import { sql } from "drizzle-orm";',
       'const pending = new Set(); pending.delete(id);',
       'const query = sql`SELECT id FROM procurement.vendor_invoices WHERE id = ${invoiceId}`;',

@@ -1,6 +1,6 @@
-import type { Transaction } from "../application/purchase-workspace-read";
-import { PurchasingError } from "../purchasing/purchasing.types";
-import type { ApprovalContext } from "../purchasing/workspace-approval";
+import type { Transaction } from "../purchase-workspace-read";
+import { PurchasingError } from "../../purchasing/purchasing.types";
+import type { ApprovalContext } from "../../purchasing/workspace-approval";
 import {
   WorkspaceAuthorityError, authorizeLegacyApproval, authorizeWorkspaceApproval, canRecordApproval, workspaceIdentity,
 } from "./authority";
