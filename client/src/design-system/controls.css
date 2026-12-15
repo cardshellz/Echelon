@@ -1,0 +1,258 @@
+/* Legacy defaults are kept in the components layer when staff styling needs
+   the same property. Utilities supplied by a caller then win in either theme,
+   including compact sizes, responsive classes and field-group overrides. */
+@layer components {
+  .ec-focus {
+    @apply focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring;
+  }
+
+  .ec-focus-offset {
+    @apply focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2;
+  }
+
+  .ec-select-trigger {
+    @apply focus:outline-none focus:ring-1 focus:ring-ring;
+  }
+
+  .ec-focus,
+  .ec-focus-offset,
+  .ec-select-trigger {
+    @variant staff {
+      &:focus-visible:not([data-slot="input-group-control"]) {
+        @apply ring-0 ring-offset-0;
+        outline: var(--ec-focus);
+        outline-offset: 3px;
+      }
+    }
+  }
+
+  .ec-button {
+    @apply font-medium;
+    @variant staff {
+      font-weight: 555;
+      letter-spacing: -.014em;
+    }
+  }
+
+  .ec-button-default {
+    @apply min-h-9;
+  }
+
+  .ec-button-large {
+    @apply min-h-10;
+  }
+
+  .ec-button-default,
+  .ec-button-large {
+    @variant staff {
+      /* Let h-* shrink dense actions and let labels grow on wrap or zoom. */
+      height: var(--ec-touch);
+      min-height: min-content;
+    }
+  }
+
+  .ec-button-icon {
+    @apply size-9;
+    @variant staff {
+      width: var(--ec-touch);
+      height: var(--ec-touch);
+    }
+  }
+
+  .ec-button-primary {
+    @apply bg-primary;
+    @variant staff {
+      @media (hover: hover) {
+        &:hover:not(:disabled) {
+          background-color: var(--ec-accent-hover);
+        }
+      }
+    }
+  }
+
+  .ec-button-secondary {
+    @apply bg-secondary;
+  }
+
+  .ec-button-primary,
+  .ec-button-secondary {
+    @variant staff {
+      border-color: transparent;
+    }
+  }
+
+  .ec-button-secondary,
+  .ec-button-quiet {
+    @variant staff {
+      @media (hover: hover) {
+        &:hover:not(:disabled) {
+          background-color: var(--ec-selected);
+        }
+      }
+    }
+  }
+
+  .ec-field {
+    @apply bg-transparent border-input shadow-sm;
+    @variant staff {
+      @apply shadow-none;
+      min-width: 0;
+      background-color: var(--ec-paper);
+      &[aria-invalid="true"] {
+        border-color: var(--ec-error);
+      }
+    }
+  }
+
+  .ec-field-row {
+    @apply h-9;
+    @variant staff {
+      height: var(--ec-touch);
+      &[data-slot="input-group-control"] {
+        height: 100%;
+      }
+      &:has(> [data-slot="input-group-control"]:focus-visible) {
+        outline: var(--ec-focus);
+        outline-offset: 3px;
+      }
+    }
+  }
+
+  .ec-field-label {
+    @apply text-sm font-medium leading-none;
+    @variant staff {
+      font-size: .8125rem;
+      line-height: 1.4;
+      font-weight: 525;
+    }
+  }
+
+  .ec-select-option {
+    @variant staff {
+      min-height: 2.25rem;
+      @media (pointer: coarse) {
+        min-height: var(--ec-touch);
+      }
+    }
+  }
+
+  .ec-choice {
+    @apply size-4 rounded-sm;
+    @variant staff {
+      width: 1.125rem;
+      height: 1.125rem;
+      border-radius: .3125rem;
+    }
+  }
+
+  .ec-card {
+    @apply rounded-xl shadow;
+    @variant staff {
+      @apply shadow-none;
+      min-width: 0;
+      border-radius: var(--ec-radius-panel);
+    }
+  }
+
+  .ec-panel-padding {
+    @apply p-6;
+    @variant staff {
+      padding: var(--ec-pad);
+    }
+  }
+
+  .ec-card-title {
+    @apply font-semibold leading-none tracking-tight;
+  }
+
+  .ec-dialog-title {
+    @apply text-lg font-semibold;
+  }
+
+  .ec-dialog-title-standard {
+    @apply leading-none tracking-tight;
+  }
+
+  .ec-card-title,
+  .ec-dialog-title {
+    @variant staff {
+      font-size: var(--ec-section);
+      font-weight: 640;
+      line-height: 1.35;
+      letter-spacing: -.032em;
+    }
+  }
+
+  .ec-badge {
+    @apply rounded-md py-0.5 font-semibold;
+    @variant staff {
+      --badge-outline: var(--ec-rule);
+      padding-block: .1875rem;
+      border-radius: 9999px;
+      font-weight: 570;
+    }
+  }
+
+  .ec-table-row {
+    @apply hover:bg-muted/50 data-[state=selected]:bg-muted;
+    @variant staff {
+      &[data-state="selected"] {
+        background-color: var(--ec-selected);
+      }
+    }
+  }
+
+  .ec-table-header {
+    @variant staff {
+      font-size: .75rem;
+    }
+  }
+
+  .ec-table-cell {
+    @apply p-2;
+    @variant staff {
+      padding-block: .6875rem;
+    }
+  }
+
+  .ec-overlay {
+    @apply bg-black/80;
+    @variant staff {
+      background-color: rgb(19 33 57 / 24%);
+      backdrop-filter: blur(4px);
+      @variant dark {
+        background-color: rgb(0 0 0 / 55%);
+      }
+    }
+  }
+
+  .ec-dialog {
+    @apply max-w-lg sm:rounded-lg;
+    @variant staff {
+      max-width: min(32rem, 94vw);
+      max-height: 90dvh;
+      overflow: auto;
+      overscroll-behavior: contain;
+      border-radius: var(--ec-radius-panel);
+    }
+  }
+
+  .ec-dialog-close {
+    @apply right-4 top-4 rounded-sm;
+    @variant staff {
+      top: .375rem;
+      right: .375rem;
+      display: grid;
+      place-items: center;
+      width: var(--ec-touch);
+      height: var(--ec-touch);
+      border-radius: var(--ec-radius-control);
+    }
+  }
+
+  .ec-dialog-heading {
+    @variant staff {
+      padding-right: calc(var(--ec-touch) + .375rem - var(--ec-pad));
+    }
+  }
+}
