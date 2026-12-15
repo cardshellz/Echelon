@@ -1,0 +1,70 @@
+import { z } from "zod";
+import { receiptExcessReview } from "./receipt-close";
+import { workspaceCommandError, workspaceCommandKey, workspaceVersion } from "./workspace";
+
+export const dockId = z.number().int().positive().max(2_147_483_647);
+const quantity = z.number().int().nonnegative().safe();
+const location = z.object({ id: dockId, code: z.string().trim().min(1) }).strict();
+export const dockDestinations = z.object({
+  receivingOrderId: dockId,
+  defaultDock: location.nullable(),
+  destinations: z.array(location.extend({
+    locationType: z.enum(["receiving", "pick", "reserve"]),
+    primaryForLineIds: z.array(dockId),
+  })),
+}).strict().superRefine((value, ctx) => {
+  const ids = new Set(value.destinations.map(item => item.id));
+  if (ids.size !== value.destinations.length || (value.defaultDock &&
+      !value.destinations.some(item => item.locationType === "receiving" &&
+        item.id === value.defaultDock?.id && item.code === value.defaultDock.code))) {
+    ctx.addIssue({ code: "custom", message: "Inconsistent warehouse locations" });
+  }
+});
+
+export const dockReviewLine = z.object({
+  lineId: dockId, purchaseOrderId: dockId.nullable(), purchaseOrderLineId: dockId.nullable(),
+  inboundShipmentLineId: dockId.nullable(), sku: z.string().nullable(),
+  expectedPieces: quantity.nullable(), acceptedPieces: quantity, destinationId: dockId.nullable(),
+  destinationCode: z.string().trim().min(1).nullable(), staged: z.boolean(),
+}).strict().refine(line => (line.destinationId === null) === (line.destinationCode === null)
+  && (line.acceptedPieces === 0 || line.destinationId !== null)
+  && (!line.staged || line.acceptedPieces > 0), "Invalid destination for counted pieces");
+
+const quantities = {
+  receivingOrderId: dockId, acceptedPieces: quantity, heldPieces: quantity,
+  // Unknown pack conversions are observations in the supplier's unit. Never
+  // turn a case or a pallet into one piece just to produce a numeric total.
+  unconvertedHolds: z.array(z.object({
+    observationId: dockId, quantity: dockId, unitLabel: z.string().nullable(),
+  }).strict()),
+};
+
+export const dockReview = z.object({
+  ...quantities, reviewVersion: workspaceVersion, defaultDock: location.nullable(),
+  lines: z.array(dockReviewLine), overLines: z.array(receiptExcessReview.shape.overLines.element),
+}).strict().superRefine((value, ctx) => {
+  const ids = new Set(value.lines.map(line => line.lineId));
+  if (ids.size !== value.lines.length || value.lines.reduce((n, line) => n + line.acceptedPieces, 0) !== value.acceptedPieces ||
+      value.overLines.some(item => !ids.has(item.lineId))) {
+    ctx.addIssue({ code: "custom", message: "Inconsistent receipt review" });
+  }
+});
+
+export const dockPost = z.object({ allowOverReceipt: z.boolean() }).strict();
+export const dockReceipt = z.object({
+  ...quantities, outcome: z.literal("succeeded"), commandKey: workspaceCommandKey,
+  status: z.literal("closed"), linesProcessed: quantity, dockStagedCount: quantity,
+}).strict().refine(value => value.dockStagedCount <= value.linesProcessed &&
+  (value.acceptedPieces > 0 || value.heldPieces > 0 || value.unconvertedHolds.length > 0),
+"Invalid posted receipt");
+
+export const dockCommandError = workspaceCommandError.extend({
+  context: z.object({
+    refresh: z.string().regex(/^\/api\/v1\/receiving\/orders\/[1-9]\d*\/review$/).optional(),
+    fields: z.array(z.string().min(1)).optional(),
+  }).strict(),
+});
+export type DockReview = z.infer<typeof dockReview>;
+export type DockReceipt = z.infer<typeof dockReceipt>;
+export type DockDestinations = z.infer<typeof dockDestinations>;
+export type DockCommandError = z.infer<typeof dockCommandError>;
