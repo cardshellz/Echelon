@@ -1,3 +1,4 @@
+import { reopenShortWmsOrderItemsForRepick } from "../../../wms/application/order-item-commands";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { readFileSync } from "node:fs";
@@ -1257,5 +1258,24 @@ suite("warehouse command owners with actual PostgreSQL migrations", () => {
       (await database.pool.query("SELECT * FROM inventory.cycle_count_items"))
         .rows,
     ).toHaveLength(1);
+  });
+  it("preserves already-confirmed units when a short line is reopened for repick", async () => {
+    // Use the same application command as the scanner route, without HTTP or a tracked-stock deduction.
+    const picker = new PickingUseCases(orm as any, {} as any, {} as any, {
+      getOrderById: async (id: number) => (await orm.select().from(schema.orders).where(eq(schema.orders.id, id)))[0],
+      getOrderItemById: async (id: number) => (await orm.select().from(schema.orderItems).where(eq(schema.orderItems.id, id)))[0],
+      getAllWarehouseSettings: async () => [],
+      getUser: async () => undefined,
+      createPickingLog: vi.fn(),
+    } as any, undefined, undefined, false, undefined, undefined, clock);
+    const input = { commandId: randomUUID(), status: "short", pickedQuantity: 4, shortReason: "supplier short", pickMethod: "scan", userId: actor };
+    expect(await picker.pickItem(11, input)).toMatchObject({ success: true, item: { status: "short", pickedQuantity: 4 } });
+    expect(await picker.pickItem(11, input)).toMatchObject({ success: true });
+    expect((await database.pool.query("SELECT status,picked_quantity FROM wms.order_items WHERE id=11")).rows)
+      .toEqual([{ status: "short", picked_quantity: 4 }]);
+    expect(await orm.transaction((tx) => reopenShortWmsOrderItemsForRepick(tx, { orderId: 1 }))).toBe(1);
+    expect(await orm.transaction((tx) => reopenShortWmsOrderItemsForRepick(tx, { orderId: 1 }))).toBe(0);
+    const { rows } = await database.pool.query("SELECT status,picked_quantity,short_reason FROM wms.order_items WHERE id=11");
+    expect(rows).toEqual([{ status: "in_progress", picked_quantity: 4, short_reason: null }]);
   });
 });

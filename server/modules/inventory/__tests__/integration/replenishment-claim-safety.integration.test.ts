@@ -156,7 +156,7 @@ dbDescribe("Replenishment canonical-claim safety / legacy compatibility", () => 
     expect(input.triggeredBy).toBe(reason);
   });
 
-  it.each(["existing task", "existing task in place", "picker shortage"] as const)("completes an exact case break without consuming reserved stock: %s", async (entryPoint) => {
+  it.each(["existing task", "existing task in place", "picker shortage", "concurrent workers"] as const)("completes an exact case break without consuming reserved stock: %s", async (entryPoint) => {
     expect((await context.pool.query("SELECT * FROM inventory.quantity_ledger_opening")).rows).toEqual([]);
     const executionAt = new Date("2026-09-03T13:15:30.000Z");
     const [warehouse] = await db.insert(warehouses).values({
@@ -265,18 +265,34 @@ dbDescribe("Replenishment canonical-claim safety / legacy compatibility", () => 
     let task: typeof replenTasks.$inferSelect;
     if (entryPoint !== "picker shortage") {
       [task] = await db.insert(replenTasks).values(taskInput).returning();
-      const publish=vi.spyOn(inventory,"publishInventoryChange").mockRejectedValueOnce(new Error("publication unavailable after movement"));
-      await expect(replenishment.executeTask(task.id, "system:test"))
-        .resolves.toEqual({ moved: 10 });
-      expect((await context.pool.query("SELECT completed_at,last_error FROM inventory.replen_followups WHERE task_id=$1",[task.id])).rows[0])
-        .toEqual({completed_at:null,last_error:"publication unavailable after movement"});
-      const committed=await context.state();
-      publish.mockRestore();
-      const restarted=createReplenishmentService(db,inventory,()=>executionAt,legacyTransformationExecutionAuthority);
-      await expect(restarted.executeTask(task.id,"system:test")).resolves.toEqual({moved:10});
-      expect(await context.state()).toEqual(committed);
-      expect((await context.pool.query("SELECT completed_at,last_error FROM inventory.replen_followups WHERE task_id=$1",[task.id])).rows[0])
-        .toEqual({completed_at:executionAt,last_error:null});
+      if (entryPoint === "concurrent workers") {
+        const second = createReplenishmentService(db, inventory, () => executionAt, legacyTransformationExecutionAuthority);
+        const results = await Promise.all([replenishment.executeTask(task.id, "system:worker-a"), second.executeTask(task.id, "system:worker-b")]);
+        expect(results).toEqual([{ moved: 10 }, { moved: 10 }]);
+        const [newTask] = await db.insert(replenTasks).values(taskInput).returning();
+        const effectsBefore = await context.state();
+        const [attempt] = await Promise.allSettled([second.executeTask(newTask.id, "system:worker-b")]);
+        if (attempt.status === "fulfilled") {
+          expect(attempt.value.moved).toBe(0);
+        } else {
+          expect(String(attempt.reason)).toContain("source had 0, needs 1");
+        }
+        expect(await context.state()).toEqual(effectsBefore);
+
+      } else {
+        const publish=vi.spyOn(inventory,"publishInventoryChange").mockRejectedValueOnce(new Error("publication unavailable after movement"));
+        await expect(replenishment.executeTask(task.id, "system:test"))
+          .resolves.toEqual({ moved: 10 });
+        expect((await context.pool.query("SELECT completed_at,last_error FROM inventory.replen_followups WHERE task_id=$1",[task.id])).rows[0])
+          .toEqual({completed_at:null,last_error:"publication unavailable after movement"});
+        const committed=await context.state();
+        publish.mockRestore();
+        const restarted=createReplenishmentService(db,inventory,()=>executionAt,legacyTransformationExecutionAuthority);
+        await expect(restarted.executeTask(task.id,"system:test")).resolves.toEqual({moved:10});
+        expect(await context.state()).toEqual(committed);
+        expect((await context.pool.query("SELECT completed_at,last_error FROM inventory.replen_followups WHERE task_id=$1",[task.id])).rows[0])
+          .toEqual({completed_at:executionAt,last_error:null});
+      }
     } else {
       await context.pool.query(`INSERT INTO wms.orders(id,warehouse_id,warehouse_status,on_hold) VALUES(10000,$1,'picking',0);
       `, [warehouse.id]);
