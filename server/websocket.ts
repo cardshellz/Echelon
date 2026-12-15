@@ -2,6 +2,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import type { Server } from "http";
 import type { Request, RequestHandler, Response } from "express";
 import { onStaffAuthorityChanged } from "./modules/identity/staff-authority.api";
+import { isAgentAccount } from "./modules/procurement/agent-access.api";
 import { readCurrentStaffAccess, readStaffCredentialState, isCurrentStaffCredential } from "./modules/identity";
 import { logger } from "./platform/observability/logger";
 import { classify } from "./platform/observability/errors";
@@ -159,6 +160,8 @@ export function setupWebSocket(server: Server, sessionMiddleware: RequestHandler
           return reject("503 Service Unavailable");
         }
         if (!userId) return reject("401 Unauthorized");
+        // Upgrades bypass the Express agent-route restriction.
+        if (isAgentAccount(userId)) return reject("403 Forbidden");
         const access = await readCurrentStaffAccess(userId);
         if (!access || access.roles.length === 0) return reject("403 Forbidden");
         const credentials=await readStaffCredentialState(userId);

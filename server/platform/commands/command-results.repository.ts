@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, lte, sql } from "drizzle-orm";
+import { and, eq, isNull, lte, ne, sql } from "drizzle-orm";
 
-import { financialCommandResults } from "@shared/schema";
+import { financialCommandOperators, financialCommandResults } from "@shared/schema";
 import { db as defaultDatabase } from "../../db";
 import {
   FinancialCommandError,
   type FinancialCommandClaim,
   type FinancialCommandDescriptor,
+  type FinancialCommandIntent,
   type FinancialCommandFailureDisposition,
   type FinancialCommandRepository,
   type FinancialCommandReservation,
@@ -21,7 +22,7 @@ const LEASE_SECONDS = 120;
 const RESULT_RETENTION_DAYS = 400;
 const DEFAULT_ATTEMPT_LIMIT = 5;
 
-function scopeWhere(descriptor: FinancialCommandDescriptor) {
+function scopeWhere(descriptor: Omit<FinancialCommandDescriptor, "requestHash">) {
   return and(
     eq(financialCommandResults.actorType, descriptor.actorType),
     eq(financialCommandResults.actorId, descriptor.actorId),
@@ -30,6 +31,63 @@ function scopeWhere(descriptor: FinancialCommandDescriptor) {
     eq(financialCommandResults.resourceKey, descriptor.resourceKey),
     eq(financialCommandResults.idempotencyKey, descriptor.idempotencyKey),
   );
+}
+
+/** Recovery never reserves a lease, retries work or searches by key alone. */
+export async function readCommandOutcome(
+  tx: Pick<Transaction, "select">, scope: Omit<FinancialCommandDescriptor, "requestHash"> & { intent: FinancialCommandIntent },
+) {
+  const [row] = await tx.select({
+    status: financialCommandResults.status, httpStatus: financialCommandResults.httpStatus,
+    responseBody: financialCommandResults.responseBody, requestHash: financialCommandResults.requestHash,
+    resultId: financialCommandResults.resultId, resultType: financialCommandResults.resultType,
+  }).from(financialCommandResults).innerJoin(financialCommandOperators, and(
+    eq(financialCommandOperators.commandResultId, financialCommandResults.id),
+    eq(financialCommandOperators.actorBindingHash, scope.intent.operatorHash),
+    eq(financialCommandOperators.intentScopeHash, scope.intent.scopeHash),
+  )).where(and(
+    scopeWhere(scope),
+    eq(financialCommandResults.commandName, scope.commandName),
+    eq(financialCommandResults.contractVersion, scope.contractVersion),
+  )).limit(1);
+  return row ?? null;
+}
+
+function intentConflict(): never {
+  throw new FinancialCommandError(
+    "Idempotency-Key is already reserved for a different request.", 409, "FINANCIAL_COMMAND_IDEMPOTENCY_KEY_REUSED",
+  );
+}
+
+async function bindIntent(tx: Transaction, id: number, descriptor: FinancialCommandDescriptor, intent: FinancialCommandIntent) {
+  // An old adapter may already have reserved this key before the migration.
+  // Its exact replay still goes through the original lease and payload hash.
+  if (intent.legacyCommandName) {
+    const [prior] = await tx.select({ id: financialCommandResults.id })
+      .from(financialCommandResults)
+      .leftJoin(financialCommandOperators, eq(financialCommandOperators.commandResultId, financialCommandResults.id))
+      .where(and(
+        eq(financialCommandResults.actorType, descriptor.actorType),
+        eq(financialCommandResults.actorId, descriptor.actorId),
+        eq(financialCommandResults.idempotencyKey, descriptor.idempotencyKey),
+        eq(financialCommandResults.commandName, intent.legacyCommandName),
+        ne(financialCommandResults.id, id),
+        isNull(financialCommandOperators.commandResultId),
+      )).limit(1);
+    if (prior) intentConflict();
+  }
+  const [claim] = await tx.insert(financialCommandOperators).values({
+    commandResultId: id, actorBindingHash: intent.operatorHash, intentScopeHash: intent.scopeHash,
+  }).onConflictDoNothing({ target: financialCommandOperators.intentScopeHash })
+    .returning({ id: financialCommandOperators.commandResultId });
+  if (!claim) intentConflict();
+}
+
+async function verifyIntent(tx: Transaction, id: number, commandName: string, intent: FinancialCommandIntent) {
+  const [row] = await tx.select().from(financialCommandOperators)
+    .where(eq(financialCommandOperators.commandResultId, id)).limit(1);
+  if (!row && commandName === intent.legacyCommandName) return;
+  if (row?.actorBindingHash !== intent.operatorHash || row.intentScopeHash !== intent.scopeHash) intentConflict();
 }
 
 function retryAfterSeconds(value: Date | string | null | undefined): number {
@@ -168,6 +226,7 @@ export function createDrizzleFinancialCommandRepository(
             })
             .returning();
           if (insertedRows[0]) {
+            if (descriptor.intent) await bindIntent(tx, insertedRows[0].id, descriptor, descriptor.intent);
             return {
               kind: "claimed" as const,
               claim: { commandId: insertedRows[0].id, leaseToken },
@@ -189,6 +248,7 @@ export function createDrizzleFinancialCommandRepository(
             );
           }
           assertSamePayload(existing, descriptor);
+          if (descriptor.intent) await verifyIntent(tx, existing.id, existing.commandName, descriptor.intent);
 
           if (existing.status === "succeeded" || existing.status === "rejected") {
             return replay(existing);
@@ -470,8 +530,14 @@ export async function purgeExpiredFinancialCommandResultsInRepository(
   const result = await dbPool.query(
     `WITH expired AS (
        SELECT id
-       FROM public.financial_command_results
+       FROM public.financial_command_results r
        WHERE status IN ('succeeded', 'rejected')
+         -- Pre-upgrade approvals have no operator row. Their original key
+         -- still blocks another PO or adapter from claiming the same intent.
+         AND command_name <> 'procurement.purchase_order.approve'
+         AND NOT EXISTS (
+           SELECT 1 FROM public.financial_command_operators op WHERE op.command_result_id = r.id
+         )
          AND expires_at <= transaction_timestamp()
        ORDER BY expires_at ASC, id ASC
        FOR UPDATE SKIP LOCKED

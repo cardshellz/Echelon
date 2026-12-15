@@ -60,6 +60,12 @@ afterEach(async () => {
 });
 
 describe("staff WebSocket current authority", () => {
+  it("denies a procurement agent before opening a staff socket", async () => {
+    const transport = await connect("agent:purchasing");
+    expect(transport.write).toHaveBeenCalledWith(expect.stringContaining("403 Forbidden"));
+    expect(sockets()).toHaveLength(0);
+    expect(readCurrentStaffAccess).not.toHaveBeenCalled();
+  });
   it("denies saved sessions with zero roles or missing/inactive accounts before upgrade", async () => {
     for (const access of [empty, undefined]) {
       readCurrentStaffAccess.mockResolvedValueOnce(access);

@@ -1,8 +1,9 @@
 import { MAX_WORKSPACE_TRAIL, parsePurchaseWorkspaceSelection, parseWorkspaceRef, workspaceRefKey, type ProcurementWorkspaceRef } from "./purchase-workspace-selection";
+import { orderOverviewContext } from "./procurement-order-list";
 import { shipmentListSearch } from "./shipment-list-navigation";
 
 /** Navigation metadata only: these references never authorize or reparent records. */
-export type ProcurementRecordKind = "purchase" | "shipment" | "invoice" | "receipt" | "credit" | "supplier-return";
+export type ProcurementRecordKind = "order" | "purchase" | "shipment" | "invoice" | "receipt" | "credit" | "supplier-return";
 
 export interface ProcurementRecord {
   kind: ProcurementRecordKind;
@@ -10,6 +11,7 @@ export interface ProcurementRecord {
   tab: string;
   relationship?: { po: number | "all" | null; line: number | null };
   label?: string;
+  orderContext?: string;
   workspace?: { selected: ProcurementWorkspaceRef; trail: ProcurementWorkspaceRef[] };
 }
 
@@ -35,6 +37,7 @@ export interface ProcurementJourney {
 }
 
 const TABS: Record<ProcurementRecordKind, readonly string[]> = {
+  order: ["overview"],
   purchase: ["lines", "lifecycle", "receipts", "invoices", "payments", "shipments", "exceptions", "history"],
   shipment: ["lines", "receipts", "costs", "allocation", "invoices", "timeline", "tracking"],
   invoice: ["lines", "details", "attachments"],
@@ -45,7 +48,7 @@ const TABS: Record<ProcurementRecordKind, readonly string[]> = {
 // Bound copied URLs even when users follow cycles through shared documents.
 const MAX_TRAIL_DEPTH = 12;
 const MAX_SEARCH_LENGTH = 8192;
-const LIST_PATHS = ["/purchase-orders", "/shipments", "/ap-invoices", "/receiving", "/supplier-credits", "/supplier-returns"];
+const LIST_PATHS = ["/purchase-orders", "/shipments", "/ap-invoices", "/ap-payments", "/receiving", "/supplier-credits", "/supplier-returns"];
 
 function positiveId(value: string | null): number | null {
   if (!value || !/^[1-9]\d*$/.test(value)) return null;
@@ -70,20 +73,22 @@ function relationshipMetadata(params: URLSearchParams): Pick<ProcurementRecord, 
 export function parseProcurementRecord(path: string, search: string): ProcurementRecord | null {
   if (search.length > MAX_SEARCH_LENGTH) return null;
   const params = new URLSearchParams(search);
-  const match = /^(\/purchase-orders|\/shipments|\/ap-invoices|\/supplier-credits|\/supplier-returns)\/([1-9]\d*)$/.exec(path);
+  const match = /^(\/procurement\/orders|\/purchase-orders|\/shipments|\/ap-invoices|\/supplier-credits|\/supplier-returns)\/([1-9]\d*)$/.exec(path);
   const kind: ProcurementRecordKind | null = path === "/receiving" ? "receipt"
+    : match?.[1] === "/procurement/orders" ? "order"
     : match?.[1] === "/purchase-orders" ? "purchase"
     : match?.[1] === "/shipments" ? "shipment"
     : match?.[1] === "/ap-invoices" ? "invoice"
     : match?.[1] === "/supplier-credits" ? "credit"
     : match?.[1] === "/supplier-returns" ? "supplier-return" : null;
   const id = positiveId(kind === "receipt" ? single(params, "open") : match?.[2] ?? null);
-  if (!kind || id === null) return null;
+  if (!kind || id === null || (kind === "order" && id > 2_147_483_647)) return null;
   const tab = single(params, "tab");
   const selectedTab = tab && TABS[kind].includes(tab) ? tab : TABS[kind][0];
   const workspace = parsePurchaseWorkspaceSelection(search);
   return {
     kind, id, tab: selectedTab, ...relationshipMetadata(params),
+    ...(kind === "order" ? { orderContext: orderOverviewContext(params) } : {}),
     ...(kind === "purchase" && selectedTab === "lifecycle" && workspace.selected && !workspace.invalid
       ? { workspace: { selected: workspace.selected, trail: workspace.trail } } : {}),
   };
@@ -93,7 +98,7 @@ function encodeReference(record: ProcurementRecord): string {
   const base = `${record.kind}:${record.id}:${record.tab}`;
   const reference = record.workspace && record.kind === "purchase" && record.tab === "lifecycle"
     ? [base, workspaceRefKey(record.workspace.selected), ...record.workspace.trail.map(workspaceRefKey)].join("~") : base;
-  const metadata = new URLSearchParams();
+  const metadata = new URLSearchParams(record.kind === "order" ? record.orderContext : undefined);
   if (record.relationship?.po !== null && record.relationship?.po !== undefined) metadata.set("poScope", String(record.relationship.po));
   if (record.relationship?.line) metadata.set("shipmentLine", String(record.relationship.line));
   if (record.label) metadata.set("document", record.label);
@@ -110,7 +115,12 @@ function decodeReference(value: string | null): ProcurementRecord | null {
   const kind = parts[0] as ProcurementRecordKind;
   const id = positiveId(parts[1]);
   if (id === null || !TABS[kind].includes(parts[2])) return null;
-  const record: ProcurementRecord = { kind, id, tab: parts[2], ...relationshipMetadata(new URLSearchParams(metadata)) };
+  const params = new URLSearchParams(metadata);
+  const record: ProcurementRecord = { kind, id, tab: parts[2], ...relationshipMetadata(params) };
+  if (kind === "order") {
+    if (id > 2_147_483_647) return null;
+    record.orderContext = orderOverviewContext(params);
+  }
   if (workspaceParts.length === 0) return record;
   if (kind !== "purchase" || record.tab !== "lifecycle" || workspaceParts.length > MAX_WORKSPACE_TRAIL + 1) return null;
   const refs = workspaceParts.map(parseWorkspaceRef);
@@ -126,7 +136,7 @@ export function parseProcurementJourney(search: string): ProcurementJourney {
   const values = params.getAll("via");
   const trail = values.map(decodeReference);
   return {
-    purchase: anchor?.kind === "purchase" ? anchor : null,
+    purchase: anchor?.kind === "purchase" || anchor?.kind === "order" ? anchor : null,
     ...(single(params, "shipmentsReturn") ? { shipmentList: shipmentListSearch(single(params, "shipmentsReturn")!) } : {}),
     trail: values.length <= MAX_TRAIL_DEPTH && trail.every((record) => record !== null)
       ? trail as ProcurementRecord[] : [],
@@ -134,14 +144,15 @@ export function parseProcurementJourney(search: string): ProcurementJourney {
 }
 
 export function procurementRecordHref(record: ProcurementRecord, journey?: ProcurementJourney): string {
-  const params = new URLSearchParams();
-  const path = record.kind === "purchase" ? `/purchase-orders/${record.id}`
+  const params = new URLSearchParams(record.kind === "order" ? record.orderContext : undefined);
+  const path = record.kind === "order" ? `/procurement/orders/${record.id}`
+    : record.kind === "purchase" ? `/purchase-orders/${record.id}`
     : record.kind === "shipment" ? `/shipments/${record.id}`
     : record.kind === "invoice" ? `/ap-invoices/${record.id}`
     : record.kind === "credit" ? `/supplier-credits/${record.id}`
     : record.kind === "supplier-return" ? `/supplier-returns/${record.id}` : "/receiving";
   if (record.kind === "receipt") params.set("open", String(record.id));
-  else params.set("tab", record.tab);
+  else if (record.kind !== "order") params.set("tab", record.tab);
   if (record.relationship?.po !== null && record.relationship?.po !== undefined) params.set("poScope", String(record.relationship.po));
   if (record.relationship?.line) params.set("shipmentLine", String(record.relationship.line));
   if (record.label) params.set("document", record.label);
@@ -152,13 +163,28 @@ export function procurementRecordHref(record: ProcurementRecord, journey?: Procu
   if (journey?.purchase) params.set("purchase", encodeReference(journey.purchase));
   if (journey?.shipmentList) params.set("shipmentsReturn", journey.shipmentList);
   for (const parent of journey?.trail ?? []) params.append("via", encodeReference(parent));
-  return `${path}?${params.toString()}`;
+  return params.size ? `${path}?${params}` : path;
 }
 
 export function procurementRecordLabel(record: ProcurementRecord): string {
   if (record.label) return record.label;
-  const label = { purchase: "purchase", shipment: "shipment", invoice: "invoice", receipt: "receipt", credit: "supplier credit", "supplier-return": "supplier return" }[record.kind];
+  const label = { order: "order overview", purchase: "purchase", shipment: "shipment", invoice: "invoice", receipt: "receipt", credit: "supplier credit", "supplier-return": "supplier return" }[record.kind];
   return `${label} #${record.id}`;
+}
+
+// The overview anchors its own journey. Coming from a stand-alone purchase
+// retains that purchase as the previous screen without making it its own exit.
+function nextJourney(
+  current: ProcurementRecord | null,
+  journey: ProcurementJourney,
+  options: { replaceCurrent?: boolean; toOverview?: boolean },
+): ProcurementJourney {
+  const newAnchor = current?.kind === "order" || (current?.kind === "purchase" && !options.toOverview);
+  const purchase = journey.purchase ?? (newAnchor ? current : null);
+  const overviewAtRoot = current?.kind === "order" && !journey.purchase && !journey.trail.length;
+  const append = current && !options.replaceCurrent && !overviewAtRoot;
+  const trail = append ? [...journey.trail, current].slice(-MAX_TRAIL_DEPTH) : journey.trail;
+  return { ...journey, purchase, trail };
 }
 
 export function procurementChildHref(
@@ -181,11 +207,12 @@ export function procurementChildHref(
     const metadata = new URLSearchParams({ ...(po !== null ? { poScope: String(po) } : {}), ...(line !== null ? { shipmentLine: String(line) } : {}) });
     current.relationship = relationshipMetadata(metadata).relationship;
   }
-  const journey = parseProcurementJourney(search);
-  const purchase = journey.purchase ?? (current?.kind === "purchase" ? current : null);
-  const trail = current && !options.replaceCurrent ? [...journey.trail, current] : journey.trail;
-  const href = procurementRecordHref(target, { purchase, trail: trail.slice(-MAX_TRAIL_DEPTH),
-    shipmentList: path === "/shipments" ? shipmentListSearch(search) : journey.shipmentList });
+  const journey = nextJourney(current, parseProcurementJourney(search), {
+    replaceCurrent: options.replaceCurrent, toOverview: target.kind === "order",
+  });
+  const href = procurementRecordHref(target, {
+    ...journey, shipmentList: path === "/shipments" ? shipmentListSearch(search) : journey.shipmentList,
+  });
   if (options.shipmentCostRepairLineId !== undefined) {
     const lineId = options.shipmentCostRepairLineId;
     if (target.kind !== "shipment" || options.editPo || options.invoiceCostLineId !== undefined || options.invoiceLineCorrectionId !== undefined
@@ -214,22 +241,26 @@ export function procurementChildHref(
 export function procurementListChildHref(path: string, search: string, destination: string): string {
   const separator = destination.indexOf("?");
   const listPath = separator < 0 ? destination : destination.slice(0, separator);
-  if (!LIST_PATHS.includes(listPath)) throw new Error("Invalid procurement list destination");
+  const editor = /^\/purchase-orders\/([1-9]\d*)\/edit$/.exec(listPath);
+  if (!LIST_PATHS.includes(listPath) && !(editor && positiveId(editor[1]))) {
+    throw new Error("Invalid procurement list destination");
+  }
   const params = new URLSearchParams(separator < 0 ? "" : destination.slice(separator + 1));
-  const journey = parseProcurementJourney(search);
-  const current = parseProcurementRecord(path, search);
-  const purchase = journey.purchase ?? (current?.kind === "purchase" ? current : null);
+  const journey = nextJourney(parseProcurementRecord(path, search), parseProcurementJourney(search), {});
   params.delete("purchase"); params.delete("via");
-  if (purchase) params.set("purchase", encodeReference(purchase));
+  if (journey.purchase) params.set("purchase", encodeReference(journey.purchase));
   if (journey.shipmentList) params.set("shipmentsReturn", journey.shipmentList);
-  for (const record of [...journey.trail, ...(current ? [current] : [])].slice(-MAX_TRAIL_DEPTH)) params.append("via", encodeReference(record));
+  for (const record of journey.trail) params.append("via", encodeReference(record));
   return `${listPath}${params.size ? `?${params}` : ""}`;
 }
 
 export function procurementBackHref(search: string, fallback: string): string {
   const journey = parseProcurementJourney(search);
   const parent = journey.trail.at(-1);
-  if (parent) return procurementRecordHref(parent, { ...journey, trail: journey.trail.slice(0, -1) });
+  if (parent) return procurementRecordHref(parent, {
+    ...journey, trail: journey.trail.slice(0, -1),
+    purchase: parent.kind === "order" ? null : journey.purchase,
+  });
   if (journey.shipmentList) return `/shipments?${journey.shipmentList}`;
   if (journey.purchase) return procurementRecordHref(journey.purchase);
   if (LIST_PATHS.includes(fallback)) return fallback;

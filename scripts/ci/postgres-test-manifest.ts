@@ -102,6 +102,8 @@ export const POSTGRES_TEST_FILES: readonly string[] = Object.freeze([
   "server/modules/procurement/__tests__/integration/procurement-settings-authority.integration.test.ts",
   "server/modules/procurement/__tests__/integration/purchase-planning-policy.integration.test.ts",
   "server/modules/procurement/__tests__/integration/purchase-approval-authority.integration.test.ts",
+  "server/modules/procurement/__tests__/integration/workspace-authority.integration.test.ts",
+  "server/modules/procurement/__tests__/integration/workspace-snapshot.integration.test.ts",
   "server/modules/procurement/__tests__/integration/purchase-pipeline.integration.test.ts",
   "server/modules/procurement/__tests__/integration/purchase-planning-receipt-supply.integration.test.ts",
   "server/modules/procurement/__tests__/integration/po-email-outbox.integration.test.ts",

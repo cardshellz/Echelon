@@ -13,6 +13,12 @@ import {
   vendors,
 } from "@shared/schema";
 import { createPurchasingService } from "../../application/purchasing.service";
+import * as authority from "../../application/workspace/authority";
+import { configuration } from "../workspace-authority.fixture";
+
+const readApprovalActor = async (_tx: unknown, userId: string) => ({
+  userId, active: true, roles: [], approvalGrantIds: [12], hasScopedApprovalGrant: false,
+});
 
 function baseStorage(overrides: Record<string, unknown> = {}) {
   return {
@@ -267,7 +273,7 @@ describe("purchase-order lifecycle concurrency", () => {
     });
     const service = createPurchasingService(db, baseStorage({
       getPurchaseOrderById: vi.fn().mockResolvedValue(lockedPo),
-    }));
+    }), { readApprovalActor });
 
     await expect(service.sendPurchaseOrder(1, "buyer-4")).rejects.toMatchObject({
       statusCode: 409,
@@ -309,6 +315,74 @@ describe("purchase-order lifecycle concurrency", () => {
     expect(db.insertedRows).toHaveLength(0);
   });
 
+  it.each([
+    { active: true, scoped: false, reason: "PO_APPROVAL_PERMISSION_REQUIRED" },
+    { active: true, scoped: true, reason: "PO_APPROVAL_SCOPE_UNSUPPORTED" },
+    { active: false, scoped: false, reason: "PO_APPROVAL_ACTOR_INACTIVE" },
+  ])("checks locked no-tier submission rights and records $reason", async ({ active, scoped, reason }) => {
+    const lockedPo = po();
+    const db = lifecycleDb({ lockedPo, lines: [exactLine()] });
+    const readActor = vi.fn(async (_tx: unknown, userId: string) => ({
+      userId, active, roles: [], approvalGrantIds: [], hasScopedApprovalGrant: scoped,
+    }));
+    const service = createPurchasingService(db, baseStorage({
+      getPurchaseOrderById: vi.fn().mockResolvedValue(lockedPo),
+    }), { readApprovalActor: readActor });
+    const result = service.submit(1, "buyer");
+    if (active) {
+      await expect(result).resolves.toMatchObject({
+        status: "pending_approval", approvedBy: null, approvedAt: null, approvalTierId: null,
+      });
+      expect(db.insertedRows).toContainEqual({
+        table: poEvents, row: expect.objectContaining({
+          actorId: "buyer", eventType: "submitted", payloadJson: expect.objectContaining({ approval_reason: reason }),
+        }),
+      });
+    } else {
+      await expect(result).rejects.toMatchObject({ statusCode: 403, details: { code: reason } });
+      expect(db.updatePatches).toHaveLength(0);
+      expect(db.insertedRows).toHaveLength(0);
+    }
+    expect(readActor).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ update: db.update }), "buyer");
+  });
+
+  it.each([
+    ["author", "WORKSPACE_INDEPENDENT_APPROVER_REQUIRED"],
+    ["second-buyer", "WORKSPACE_EXPLICIT_APPROVAL_REQUIRED"],
+  ])("requires an explicit decision from a different approver when %s prepares the supplier document", async (buyer, reason) => {
+    const policy = authority.createWorkspaceAuthority(configuration({ independentApprovalFromCents: 1 }));
+    const installed = vi.spyOn(authority, "authorizeLegacyApproval").mockImplementation(policy.authorizeLegacyApproval);
+    try {
+      const lockedPo = po({ createdBy: "author" });
+      const db = lifecycleDb({ lockedPo, lines: [exactLine()] });
+      const service = createPurchasingService(db, baseStorage({
+        getPurchaseOrderById: vi.fn().mockResolvedValue(lockedPo),
+      }), { readApprovalActor });
+      await expect(service.sendToVendor(1, buyer)).resolves.toMatchObject({
+        status: "pending_approval", approvedBy: null, approvedAt: null,
+      });
+      expect(db.insertedRows).toContainEqual({
+        table: poEvents, row: expect.objectContaining({
+          actorId: buyer, eventType: "submitted", payloadJson: expect.objectContaining({ approval_reason: reason }),
+        }),
+      });
+    } finally {
+      installed.mockRestore();
+    }
+  });
+
+  it("does not let grant-read failure or an unbound agent produce a lifecycle write", async () => {
+    const lockedPo = po();
+    const db = lifecycleDb({ lockedPo, lines: [exactLine()] });
+    const service = createPurchasingService(db, baseStorage({
+      getPurchaseOrderById: vi.fn().mockResolvedValue(lockedPo),
+    }), { readApprovalActor: async () => { throw new Error("Identity unavailable"); } });
+    await expect(service.sendToVendor(1, "agent:withdrawn")).rejects.toMatchObject({ statusCode: 403 });
+    await expect(service.sendToVendor(1, "buyer")).rejects.toThrow("Identity unavailable");
+    expect(db.updatePatches).toHaveLength(0);
+    expect(db.insertedRows).toHaveLength(0);
+  });
+
   it("uses the database-session quoted-at date near a timezone boundary", async () => {
     const lockedPo = po();
     const db = lifecycleDb({
@@ -327,7 +401,7 @@ describe("purchase-order lifecycle concurrency", () => {
     });
     const service = createPurchasingService(db, baseStorage({
       getPurchaseOrderById: vi.fn().mockResolvedValue(lockedPo),
-    }));
+    }), { readApprovalActor });
 
     const result = await service.submit(1, "buyer-timezone");
 
@@ -447,7 +521,7 @@ describe("purchase-order lifecycle concurrency", () => {
     });
     const service = createPurchasingService(db, baseStorage({
       getPurchaseOrderById: vi.fn().mockResolvedValue(lockedPo),
-    }));
+    }), { readApprovalActor });
 
     const result = await service.sendPurchaseOrder(1, "buyer-current");
 
@@ -455,7 +529,14 @@ describe("purchase-order lifecycle concurrency", () => {
     expect(db.lockCalls).toContainEqual({ table: vendorProducts, mode: "share" });
     expect(db.insertedRows).toContainEqual(expect.objectContaining({
       table: poEvents,
-      row: expect.objectContaining({ eventType: "approved" }),
+      row: expect.objectContaining({
+        eventType: "approved",
+        payloadJson: expect.objectContaining({
+          approval_authority: expect.objectContaining({
+            actor: expect.objectContaining({ userId: "buyer-current", approvalGrantIds: [12] }), tier: null,
+          }),
+        }),
+      }),
     }));
   });
 

@@ -153,6 +153,7 @@ export async function createConnectedReceivingDatabase(database: InventoryCutove
       if (released.rowCount !== 1) throw new Error("Connected fixture failed to release its activation freeze on the persisted clock");
     });
     for (const name of ["0085_idempotency_keys.sql", "136_financial_command_results.sql", "140_financial_command_operations.sql",
+      "900000081000022160001_financial_command_operators.sql",
       "900000001000017770001_receiving_integrity_audit_guard.sql", "900000010000018200001_receiving_discard_audit_guard.sql",
       "900000027000019030001_receiving_entry_audit_guard.sql"]) await pool.query(migration(name));
     await installConnectedWorkflowFixture(pool);

@@ -108,6 +108,7 @@ function navHrefHasQueryOrHash(href: string): boolean {
 
 function navHrefBelongsToLocation(pathname: string, href: string): boolean {
   const hrefPath = navPath(href);
+  if (hrefPath === "/purchase-orders" && /^\/procurement\/orders\/[1-9]\d*$/.test(pathname)) return true;
   if (hrefPath === "/purchasing") {
     return pathname === "/purchasing";
   }
@@ -739,7 +740,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                     if (!q) return;
                     if (/^po[-_#]/i.test(q)) {
                       navigate(`/purchase-orders?search=${encodeURIComponent(q)}`);
-                    } else if (hasPermission("purchasing", "view") && window.location.pathname.startsWith("/purchas")) {
+                    } else if (hasPermission("purchasing", "view") && (window.location.pathname.startsWith("/purchas") || window.location.pathname.startsWith("/procurement/orders/"))) {
                       navigate(`/purchase-orders?search=${encodeURIComponent(q)}`);
                     } else {
                       navigate(`/catalog?search=${encodeURIComponent(q)}`);

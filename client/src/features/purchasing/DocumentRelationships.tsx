@@ -1,10 +1,10 @@
 import React, { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Link, useLocation, useSearch } from "wouter";
+import { Link, useLocation } from "wouter";
 import { relationshipSnapshotSchema, projectDocumentRelationships, receivedRelationshipPieces,
   type RelationshipRoot, type RelationshipAmounts, type RelationshipLine, type RelationshipSnapshot } from "@shared/procurement/document-relationships";
 import { projectPurchaseLineShipping } from "@shared/procurement/purchase-line-shipping";
-import { useProcurementNavigation } from "@/hooks/use-procurement-navigation";
+import { useProcurementNavigation, useProcurementSearch } from "@/hooks/use-procurement-navigation";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
@@ -44,7 +44,7 @@ export function DocumentRelationships({ root, purchaseId, lineActions }: Documen
   const query = useQuery({ queryKey: relationshipQueryKey(root), queryFn: ({ signal }) => loadDocumentRelationships(root, signal) });
   const navigation = useProcurementNavigation();
   const [path, navigate] = useLocation();
-  const search = useSearch();
+  const search = useProcurementSearch();
   const projected = useMemo(() => query.data ? projectDocumentRelationships(query.data) : [], [query.data]);
   const scope = navigation.record?.relationship?.po ?? purchaseId ?? (root.kind === "purchase" ? root.id : "all");
   const selectedLine = navigation.record?.relationship?.line ?? null;

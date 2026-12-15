@@ -23,6 +23,8 @@ import {
   readPoShipmentCosts,
 } from "../infrastructure/po-shipment-cost-summary.repository";
 import { ProcurementSettingsError } from "../domain/procurement-settings.policy";
+import { createWorkspaceReader } from "./workspace";
+import { isAgentAccount } from "./workspace/authority";
 import { readProcurementSettings } from "../infrastructure/procurement-settings.repository";
 import { createPurchasingCatalog } from "../purchasing/purchasing-catalog";
 import { createPurchasingCosting } from "../purchasing/purchasing-costing";
@@ -86,13 +88,20 @@ export function createPurchasingService(
     return { actorType: "system", actorId: "system:auto" };
   }
 
+  // PO events distinguish reserved machine accounts from human operators.
+  // Other owners use resolveActor for their own contract and request hashes.
+  function resolvePoEventActor(userId: string | null | undefined) {
+    if (userId && isAgentAccount(userId)) return { actorType: "agent", actorId: userId } as const;
+    return resolveActor(userId);
+  }
+
   async function emitPoEvent(
     poId: number,
     eventType: string,
     userId: string | null | undefined,
     payload?: Record<string, unknown>,
   ): Promise<void> {
-    const { actorType, actorId } = resolveActor(userId);
+    const { actorType, actorId } = resolvePoEventActor(userId);
     await db.insert(poEventsTable).values({
       poId,
       eventType,
@@ -110,7 +119,7 @@ export function createPurchasingService(
     payload?: Record<string, unknown>,
     at?: Date,
   ): Promise<void> {
-    const { actorType, actorId } = resolveActor(userId);
+    const { actorType, actorId } = resolvePoEventActor(userId);
     await tx.insert(poEventsTable).values({
       poId,
       eventType,
@@ -188,6 +197,8 @@ export function createPurchasingService(
     returnToDraft: lifecycleActions.returnToDraft,
     approve: lifecycleActions.approve,
     approveCommand: lifecycleActions.approveCommand,
+    workspaceApproval: lifecycleActions.workspaceApproval,
+    readWorkspaceOrder: createWorkspaceReader(db),
     send: lifecycleActions.send,
     authorizeEmailDispatch: lifecycleActions.authorizeEmailDispatch,
     recordEmailDispatch: lifecycleActions.recordEmailDispatch,

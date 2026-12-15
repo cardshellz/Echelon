@@ -16,8 +16,8 @@ import { ShipmentCustodyReceiptLinks } from "@/components/purchasing/ShipmentCus
 import { formatMills } from "@shared/utils/money";
 import { useEffect, useMemo, useState, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Link, useLocation, useSearch } from "wouter";
-import { useProcurementNavigation } from "@/hooks/use-procurement-navigation";
+import { Link, useLocation } from "wouter";
+import { useProcurementNavigation, useProcurementSearch } from "@/hooks/use-procurement-navigation";
 import { ShipmentPurchaseOrderLinks } from "@/features/purchasing/ShipmentPurchaseOrderLinks";
 import { ShipmentCostUpdateAction } from "@/features/purchasing/ShipmentCostUpdateAction";
 import { ShipmentCostApplicationReview } from "@/features/purchasing/ShipmentCostApplicationReview";
@@ -348,7 +348,7 @@ export default function InboundShipmentDetail() {
   const { user, hasPermission } = useAuth();
   const queryClient = useQueryClient();
   const [location, navigate] = useLocation();
-  const searchStr = useSearch();
+  const searchStr = useProcurementSearch();
   const procurementNavigation = useProcurementNavigation();
   const shipmentId = procurementNavigation.record?.kind === "shipment" ? procurementNavigation.record.id : null;
   const navigationIdentity = procurementNavigation.record

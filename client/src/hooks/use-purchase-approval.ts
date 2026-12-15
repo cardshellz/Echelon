@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "@/lib/auth";
-import { createPurchaseApprovalClient, createPurchaseApprovalRecoveryStore, type PurchaseApprovalIntent, type PurchaseApprovalRecovery } from "@/lib/purchase-approval-command";
+import { createPurchaseApprovalClient, createPurchaseApprovalRecoveryStore, type PurchaseApprovalIntent, type PurchaseApprovalRecovery, type PurchaseApprovalRetryAvailable } from "@/lib/purchase-approval-command";
 
 export function usePurchaseApproval() {
   const { user, hasPermission } = useAuth();
@@ -30,9 +30,9 @@ export function usePurchaseApproval() {
   return {
     ready, allowed, recovery: ready ? snapshot.recovery : null, error: ready ? snapshot.error : null,
     captureVisit: () => ({ isCurrent: () => mounted.current && active.current === context }), refresh,
-    async execute(body: PurchaseApprovalIntent, pinned?: PurchaseApprovalRecovery) {
+    async execute(body: PurchaseApprovalIntent, pinned?: PurchaseApprovalRecovery, retry?: PurchaseApprovalRetryAvailable) {
       if (!context || !context.allowed || !mounted.current || active.current !== context) throw new Error("The approval operator or permission changed. Review the current operator and saved request before sending.");
-      const pending = context.client.execute(body, pinned);
+      const pending = context.client.execute(body, pinned, retry);
       refresh();
       try { return await pending; }
       finally { refresh(); }
