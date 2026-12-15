@@ -582,6 +582,8 @@ function createServiceWithMockPool(
     stopAcceptedOrderForCancel?: StopAcceptedOrderForCancelFn;
     maxSingleStripeTopupCents?: number;
     maxDailyStripeTopupCents?: number;
+    stripeWalletSettlementEnabled?: boolean;
+    autoStripeTopupsEnabled?: boolean;
   },
 ) {
   const { pool, state } = createMockLifecyclePool(overrides, options?.stripeFundingRows);
@@ -607,6 +609,8 @@ function createServiceWithMockPool(
     stopAcceptedOrderForCancel: stopOrderMock,
     maxSingleStripeTopupCents: options?.maxSingleStripeTopupCents,
     maxDailyStripeTopupCents: options?.maxDailyStripeTopupCents,
+    stripeWalletSettlementEnabled: options?.stripeWalletSettlementEnabled ?? true,
+    autoStripeTopupsEnabled: options?.autoStripeTopupsEnabled ?? true,
   });
   const service = new DropshipAdminVendorLifecycleService({
     repository,
@@ -617,6 +621,41 @@ function createServiceWithMockPool(
 }
 
 describe("DropshipAdminVendorLifecycleService & Repository", () => {
+  it("preserves the queued wallet and makes no Stripe calls when settlement execution is disabled", async () => {
+    const queued = {
+      status: "awaiting_topup",
+      topupId: "tu_held",
+      topupAmountCents: 3000,
+      netRefundCents: 3000,
+    };
+    const retrieveStripeTopup = vi.fn<RetrieveStripeTopupFn>();
+    const createStripeTopup = vi.fn<CreateStripeTopupFn>();
+    const { service, state, refundMock } = createServiceWithMockPool({
+      status: "paused",
+      available_balance_cents: 3000,
+      pending_wallet_settlement: queued,
+    }, { stripeWalletSettlementEnabled: false, retrieveStripeTopup, createStripeTopup });
+    const base = {
+      vendorId: 1,
+      reason: "Verify provider evidence before reattempting settlement",
+      idempotencyKey: "wallet-paused-regression",
+      actor: { actorType: "admin", actorId: "test-owner" },
+    } as const;
+    await expect(service.settleVendorWallet({ ...base, method: "stripe_refund" })).rejects.toMatchObject({
+      code: "DROPSHIP_STRIPE_WALLET_SETTLEMENT_DISABLED",
+    });
+    await expect(service.settleVendorWallet({ ...base, method: "external_payout", externalReference: "test-reference" })).rejects.toMatchObject({
+      code: "DROPSHIP_WALLET_SETTLEMENT_RECONCILIATION_REQUIRED",
+    });
+    expect(await service.reconcileQueuedWalletSettlements({ topupId: queued.topupId })).toMatchObject({
+      scannedQueuedCount: 1, stillPendingCount: 1, settledQueuedCount: 0,
+    });
+    expect(state.vendor?.pending_wallet_settlement).toEqual(queued);
+    expect(state.vendor?.available_balance_cents).toBe(3000);
+    expect(refundMock).not.toHaveBeenCalled();
+    expect(retrieveStripeTopup).not.toHaveBeenCalled();
+    expect(createStripeTopup).not.toHaveBeenCalled();
+  });
   it("lists partner accounts with pure cash refundable balance and 30-day post-shipment hold countdown", async () => {
     const tenDaysAgo = new Date(FIXED_NOW.getTime() - 10 * 24 * 60 * 60 * 1000);
     const { service } = createServiceWithMockPool({
