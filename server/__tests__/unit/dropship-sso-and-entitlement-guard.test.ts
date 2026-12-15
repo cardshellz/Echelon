@@ -19,6 +19,7 @@ import {
   type DropshipAuthIdentityRecord,
   type DropshipAuthIdentityRepository,
 } from "../../modules/dropship/application/dropship-auth-service";
+import { PgShellzClubMembershipReader } from "../../modules/dropship/infrastructure/shellz-club-membership.reader";
 
 const REPO_ROOT = process.cwd();
 const DROPSHIP_ROOT = resolve(REPO_ROOT, "server/modules/dropship");
@@ -312,5 +313,112 @@ describe("Dropship Batch 3 SSO & Membership Entitlement Guards (DRP-R03)", () =>
       bumpStandingRevision: true,
     });
     expect(listingHoldStateFor(expired.status)).toBe("held");
+  });
+
+  it("resolves active .ops dropship entitlement when stacked alongside newer .club or Hobby Shop subscriptions", async () => {
+    const now = new Date("2026-12-15T18:00:00.000Z");
+    const reader = new PgShellzClubMembershipReader(undefined, { now: () => now });
+    const queries: string[] = [];
+
+    const fakeClient = {
+      async query(sqlText: string) {
+        queries.push(sqlText);
+        if (sqlText.includes("FROM membership.members m")) {
+          return {
+            rows: [
+              {
+                member: {
+                  id: "mem-stacked-1",
+                  email: "stacked@cardshellz.com",
+                  status: "active",
+                },
+              },
+            ],
+          };
+        }
+        if (sqlText.includes("FROM membership.member_subscriptions ms")) {
+          return {
+            rows: [
+              {
+                subscription: {
+                  id: "sub-hobby-newest",
+                  member_id: "mem-stacked-1",
+                  plan_id: "plan-hobby",
+                  status: "active",
+                  billing_status: "current",
+                  cycle_ends_at: null,
+                  created_at: "2026-12-10T00:00:00.000Z",
+                },
+                plan: {
+                  id: "plan-hobby",
+                  name: "Hobby Shop",
+                  includes_dropship: false,
+                  is_active: true,
+                },
+              },
+              {
+                subscription: {
+                  id: "sub-ops-older",
+                  member_id: "mem-stacked-1",
+                  plan_id: "plan-ops",
+                  status: "active",
+                  billing_status: "current",
+                  cycle_ends_at: "2027-06-01T00:00:00.000Z",
+                  created_at: "2026-06-01T00:00:00.000Z",
+                },
+                plan: {
+                  id: "plan-ops",
+                  name: ".ops",
+                  includes_dropship: false,
+                  is_active: true,
+                },
+              },
+            ],
+          };
+        }
+        if (sqlText.includes("to_regclass('membership.plan_channel_access')")) {
+          return {
+            rows: [
+              {
+                has_channel_access: "membership.plan_channel_access",
+                has_channels: "channels.channels",
+                has_app_settings: null,
+              },
+            ],
+          };
+        }
+        if (sqlText.includes("FROM membership.plan_channel_access a")) {
+          return {
+            rows: [
+              {
+                plan_id: "plan-ops",
+                channel_id: 9,
+                enabled: true,
+                channel_name: "Dropship (.ops)",
+                channel_provider: "dropship",
+                channel_status: "active",
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+    };
+
+    const snapshot = await reader.getEntitlementByMemberIdWithClient(
+      fakeClient as never,
+      "mem-stacked-1",
+      now,
+    );
+
+    expect(queries.some((q) => q.includes("ORDER BY"))).toBe(true);
+    expect(snapshot).toMatchObject({
+      memberId: "mem-stacked-1",
+      status: "active",
+      subscriptionId: "sub-ops-older",
+      planId: "plan-ops",
+      planName: ".ops",
+      includesDropship: true,
+    });
   });
 });
