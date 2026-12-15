@@ -31,7 +31,7 @@ import { ReceivingCountControl } from "@/components/purchasing/ReceivingCountCon
 import { ReceivingQuarantineRecoveryNotice } from "@/components/purchasing/ReceivingQuarantineRecoveryNotice";
 import { ReceivingQuarantinePanel } from "@/components/purchasing/ReceivingQuarantinePanel";
 import { PutawayQueuePanel, type PutawayQueueItemDto } from "@/components/purchasing/PutawayQueuePanel";
-import { hasReceivingUnitVersion, ReceivingUnitVersionError, parseReceivingUnitRefresh, parseReceivingLineMutation, receivingSelectedFactor, receivingVariantChange, receivingCompleteAllCommand, receivingCountChange, receivingAddQuantity, receivingBaseQuantity, recordedReceivingFactor, type ReceivingUnitLine } from "@/lib/receiving-units";
+import { hasReceivingUnitVersion, ReceivingUnitVersionError, parseReceivingLocationRefresh, parseReceivingUnitRefresh, parseReceivingLineMutation, receivingSelectedFactor, receivingVariantChange, receivingCompleteAllCommand, receivingCountChange, receivingAddQuantity, receivingBaseQuantity, recordedReceivingFactor, type ReceivingUnitLine } from "@/lib/receiving-units";
 import { ProcurementContext } from "@/components/procurement-context";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -155,6 +155,10 @@ interface ReceiveValidationWarning {
   payload: Record<string, unknown>;
 }
 
+type ReceiptSettingsChange =
+  | { warehouseId?: number; receivingLocationId: null; applyDefaultToUnassigned?: false }
+  | { receivingLocationId: number; applyDefaultToUnassigned: true };
+
 interface ReceivingOrder {
   reversalCapability?: unknown;
   id: number;
@@ -259,7 +263,12 @@ export default function Receiving() {
   const entryBlocked = !receivingEntry.ready || !!receivingEntry.error || !!receivingEntry.recovery;
   // Receipt quantity/settings changes use the same grant as their APIs. Keep
   // this separate from approval-owned reversal and quarantine capabilities.
-  const adjustmentBlocked = entryBlocked || !receivingEntry.allowed;
+  // Lock immediately on selection and unlock alongside the refreshed receipt.
+  // Mutation notifications alone can render before the local receipt state.
+  const [locationSave, setLocationSave] = useState<{ receiptId: number; fromPriorVisit: boolean } | null>(null);
+  const applyingDefaultLocation = locationSave !== null && locationSave.receiptId === requestedReceiptId;
+  const waitForPriorLocationSave = applyingDefaultLocation && locationSave.fromPriorVisit;
+  const adjustmentBlocked = entryBlocked || !receivingEntry.allowed || applyingDefaultLocation;
   // Creating catalog metadata is a separate capability and does not link this receipt.
   const skuResolutionBlocked = entryBlocked || (!receivingEntry.allowed && !canCreateCatalogVariant);
   
@@ -1120,10 +1129,17 @@ DEF-456,25,,,5.00,,Location TBD`;
     if (!receivingEntry.allowed) throw new Error("Inventory adjustment permission is required to change this receipt.");
   }
 
-  function assertReceiptSettingsConfirmed() {
+  function assertReceiptSettingsEditable() {
     if (entryBlocked) throw new Error("Confirm the saved receiving entry before making another receiving change.");
     if (quarantineCommandPending) throw new Error("Confirm the saved quarantine command before changing this receipt.");
-    if (updateReceiptMutation.isPending || receiptSettingsError) {
+    if (receiptSettingsError) throw new Error("Load the latest receipt before making another change.");
+  }
+
+  // The settings command itself is already pending when its mutation runs.
+  // Only dependent commands must wait for that command and its readback.
+  function assertReceiptSettingsConfirmed() {
+    assertReceiptSettingsEditable();
+    if (applyingDefaultLocation || updateReceiptMutation.isPending) {
       throw new Error("Receipt settings are not confirmed. Wait for the save or load the latest receipt before changing a line.");
     }
   }
@@ -1138,7 +1154,7 @@ DEF-456,25,,,5.00,,Location TBD`;
   }
 
   function setReceivedDraft(line: ReceivingLine, value: string) {
-    if (quarantineCommandPending) return;
+    if (quarantineCommandPending || applyingDefaultLocation || updateReceiptMutation.isPending || receiptSettingsError) return;
     setCountDrafts((current) => {
       const next = { ...current };
       // An explicit zero is a draft too; saving never fills expectedQty.
@@ -1242,9 +1258,13 @@ DEF-456,25,,,5.00,,Location TBD`;
   }
   const updateReceiptMutation = useMutation({
     onMutate: captureReceiptNavigation,
-    mutationFn: async ({ id, updates }: { id: number; updates: Record<string, any> }) => {
+    retry: false,
+    mutationFn: async ({ id, updates }: { id: number; updates: ReceiptSettingsChange }) => {
       assertReceiptAdjustmentAllowed();
-      assertReceiptSettingsConfirmed();
+      assertReceiptSettingsEditable();
+      if (selectedReceipt?.id !== id || !selectedReceipt.lines) {
+        throw new Error("The receipt is no longer selected. Load the latest receipt before continuing.");
+      }
       const res = await fetch(`/api/receiving/${id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -1257,19 +1277,33 @@ DEF-456,25,,,5.00,,Location TBD`;
         const issues = body && typeof body === "object" && "issues" in body ? receivingIssueMessages(body.issues) : [];
         throw new Error(issues.length ? `${error} ${issues.join(" ")}` : error);
       }
-      return parseReceivingHeaderResult(body, id);
+      const header = parseReceivingHeaderResult(body, id);
+      if (!updates.applyDefaultToUnassigned) return header;
+
+      // The PATCH returns only the header. Keep this mutation pending until
+      // the updated line versions can replace the old ones in the same render.
+      if (header.receivingLocationId !== updates.receivingLocationId) {
+        throw new Error("The saved location did not match. Load the latest receipt before continuing.");
+      }
+      const refresh = await fetch(`/api/receiving/${id}`, { cache: "no-store" });
+      if (!refresh.ok) {
+        throw new Error(`Location saved, but the receipt could not be refreshed (HTTP ${refresh.status}). Load the latest receipt before continuing.`);
+      }
+      return parseReceivingLocationRefresh(await refresh.json(), {
+        id, warehouseId: header.warehouseId, receivingLocationId: updates.receivingLocationId,
+        lineIds: selectedReceipt.lines.map(line => line.id),
+      });
     },
-    onSuccess: (result, variables, context) => {
+    onSuccess: (result, _variables, context) => {
       queryClient.invalidateQueries({ queryKey: ["/api/receiving"] });
+      setLocationSave(null);
       if (!isCurrentReceiptNavigation(context)) return;
       setReceiptSettingsError(null);
       setCloseIssues([]);
       setSelectedReceipt((current) => current?.id === result.id ? { ...current, ...result } : current);
-      // A default can fill unassigned lines atomically. Reload the returned
-      // source evidence instead of fabricating new line versions in the UI.
-      if (variables.updates.applyDefaultToUnassigned === true) setReceiptLoadAttempt((attempt) => attempt + 1);
     },
     onError: (error: Error, _variables, context) => {
+      setLocationSave(null);
       if (!isCurrentReceiptNavigation(context)) return;
       setReceiptSettingsError(error.message);
       toast({ title: "Receipt settings were not confirmed", description: error.message, variant: "destructive" });
@@ -1505,6 +1539,9 @@ DEF-456,25,,,5.00,,Location TBD`;
     setReverseError(null);
     setOverReceiptPrompt(null);
     setNextPoPrompt(null);
+    // A visit can change while the same receipt is still saving. Its old
+    // callback cannot populate this visit, so defer the new read until it settles.
+    setLocationSave(current => current ? { ...current, fromPriorVisit: true } : null);
     setReceiptSettingsError(null);
     setCloseIssues([]);
     setQuarantineCommandPending(false);
@@ -1538,6 +1575,7 @@ DEF-456,25,,,5.00,,Location TBD`;
     if (requestedReceiptId === null) return () => controller.abort();
 
     setReceiptLoading(true);
+    if (waitForPriorLocationSave) return () => controller.abort();
     void (async () => {
       try {
         const response = await fetch(`/api/receiving/${requestedReceiptId}`, {
@@ -1583,7 +1621,7 @@ DEF-456,25,,,5.00,,Location TBD`;
     // Rapid record changes must not let an older response replace the receipt
     // named in the current address.
     return () => controller.abort();
-  }, [requestedReceiptId, invalidReceiptId, receiptLoadAttempt]);
+  }, [requestedReceiptId, invalidReceiptId, receiptLoadAttempt, waitForPriorLocationSave]);
 
   return (
     <div className="p-2 md:p-6 space-y-4 md:space-y-6">
@@ -2511,6 +2549,7 @@ DEF-456,25,,,5.00,,Location TBD`;
                     <Button variant="outline" size="sm" disabled={entryBlocked || entryMutation.isPending || quarantineCommandPending || updateReceiptMutation.isPending || updateLineMutation.isPending || closeReceiptMutation.isPending} onClick={() => {
                       setCountDrafts({});
                       setUnitErrors({});
+                      setSelectedReceipt(null);
                       setReceiptSettingsError(null);
                       setCloseIssues([]);
                       setReceiptLoadAttempt((attempt) => attempt + 1);
@@ -2560,9 +2599,11 @@ DEF-456,25,,,5.00,,Location TBD`;
                         ariaLabel="Default receiving location"
                         disabled={adjustmentBlocked || entryMutation.isPending || quarantineCommandPending || updateReceiptMutation.isPending || bulkImportMutation.isPending || updateLineMutation.isPending || closeReceiptMutation.isPending || !!receiptSettingsError || Object.keys(countDrafts).length > 0}
                         onChange={(locationId) => {
+                          if (locationId !== null) setLocationSave({ receiptId: selectedReceipt.id, fromPriorVisit: false });
                           updateReceiptMutation.mutate({
                             id: selectedReceipt.id,
-                            updates: { receivingLocationId: locationId, ...(locationId === null ? {} : { applyDefaultToUnassigned: true }) },
+                            updates: locationId === null ? { receivingLocationId: null }
+                              : { receivingLocationId: locationId, applyDefaultToUnassigned: true },
                           });
                         }}
                       />

@@ -64,6 +64,27 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); });
 
 describe("procurement sidebar grant boundaries", () => {
+  it.each([
+    ["/inventory/history", "/inventory/history"],
+    ["/inventory/builds/recipes/new", "/inventory/builds"],
+    ["/inventory/costs", "/inventory/costs"],
+    ["/channels/inventory", "/channels/inventory"],
+    ["/ap-invoices/7", "/purchasing/bills"],
+    ["/dropship?tab=finance&period=week", "/dropship?tab=finance"],
+    ["/dropship?tab=partners", "/dropship?tab=stores"],
+  ])("marks only the most specific destination current on %s", (path, expected) => {
+    identity.permissions.push("inventory:audit", "channels:view", "dropship:view");
+    const links = renderAt(path).match(/<a\b[^>]*aria-current="page"[^>]*>/g) ?? [];
+    expect(hrefs(links.join(""))).toEqual([expected]);
+  });
+
+  it("does not substitute a collection link for an inaccessible child", () => {
+    const markup = renderAt("/inventory/history");
+    expect(hrefs(markup)).toContain("/inventory");
+    expect(hrefs(markup)).not.toContain("/inventory/history");
+    expect(markup).not.toContain('aria-current="page"');
+  });
+
   it("requires picking:view for Picking navigation and hides non-live Packing", () => {
     identity.permissions = [];
     expect(hrefs(renderAt("/picking"))).not.toContain("/picking");

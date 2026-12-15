@@ -136,6 +136,27 @@ const unitRefreshSchema = z.object({
 
 export type ReceivingUnitRefresh = z.infer<typeof unitRefreshSchema>;
 
+/** Applying the default updates line versions even when quantities do not change.
+ * A header alone cannot authorize the next count. Accept only a complete read
+ * of the same receipt and destination, including all previously visible lines. */
+export function parseReceivingLocationRefresh(value: unknown, expected: {
+  id: number;
+  warehouseId: number | null;
+  receivingLocationId: number;
+  lineIds: readonly number[];
+}): ReceivingUnitRefresh {
+  const result = unitRefreshSchema.safeParse(value);
+  const receipt = result.success ? result.data : null;
+  const ids = new Set(receipt?.lines.map(line => line.id));
+  if (!receipt || receipt.id !== expected.id || receipt.warehouseId !== expected.warehouseId ||
+      receipt.receivingLocationId !== expected.receivingLocationId ||
+      receipt.lines.length !== ids.size || expected.lineIds.some(id => !ids.has(id)) ||
+      receipt.lines.some(line => line.receivingOrderId !== expected.id || line.putawayLocationId === null)) {
+    throw new Error("The saved receiving locations could not be verified. Load the latest receipt before continuing.");
+  }
+  return receipt;
+}
+
 /** Discard a draft only after verifying its parent, line identity and versions.
  * An incomplete read must not erase the operator's unsaved count.
  */

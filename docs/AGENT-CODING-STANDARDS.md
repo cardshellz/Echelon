@@ -28,6 +28,13 @@ Before finishing:
 - Remove dead code, misleading comments, and unnecessary complexity.
 - Ensure the final result is cohesive, production-ready, and understandable by another engineer.
 
+## Shared client interface
+
+All new and modified client flows follow [the shared design system](DESIGN-SYSTEM.md).
+Use the existing controls and compose the staff workspace from shared patterns.
+Run `npm run design:check` and test the affected journeys. The required CI
+preflight rejects new control and styling violations relative to the Git base.
+
 ## Inventory Location Selector Standard
 
 Any interactive warehouse or inventory-location picker must use

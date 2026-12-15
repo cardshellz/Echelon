@@ -7,7 +7,12 @@ const locations = [
   { id: 6, code: "RCV-02", name: "Receiving two", warehouseId: 1, isActive: 1, locationType: "receiving" },
   { id: 8, code: "OTHER-01", name: "Other warehouse", warehouseId: 2, isActive: 1, locationType: "receiving" },
 ];
-type Options = { warehouseFailure?: "rejected" | "lost"; close?: "source" | "cached_error" | "cost_pending"; delayDefault?: boolean };
+type Options = {
+  warehouseFailure?: "rejected" | "lost";
+  close?: "source" | "cached_error" | "cost_pending";
+  delayDefault?: boolean;
+  defaultRead?: "delayed" | "failed";
+};
 
 async function setup(page: Page, options: Options = {}) {
   const failures = await installFixtures(page, { permissions: ["inventory:view", "inventory:adjust", "purchasing:view"] });
@@ -16,9 +21,15 @@ async function setup(page: Page, options: Options = {}) {
     unitsPerVariantSnapshot: 1, unitVersion: "a".repeat(64), expectedQty: 2, receivedQty: 2, damagedQty: 0,
     status: "complete", putawayLocationId, putawayComplete: 0, unitCost: 25, notes: null, purchaseOrderLineId: 9,
   });
+  const secondLine = line(8, options.close ? 5 : null);
+  const awaitingCount = options.defaultRead !== undefined;
   const state = {
     order: { ...receipt(31), sourceType: "po", inboundShipmentId: null, status: "open", warehouseId: 1,
-      receivingLocationId: 5 as number | null, lines: [line(7, options.warehouseFailure === "lost" ? null : 5), line(8, options.close ? 5 : null)] },
+      poNumber: "PO-99", asnNumber: null, expectedDate: null, receivedDate: null, closedDate: null,
+      expectedLineCount: 2, receivedLineCount: awaitingCount ? 1 : 2, expectedTotalUnits: 4,
+      receivedTotalUnits: awaitingCount ? 2 : 4, notes: null, createdBy: null, receivingLocationId: 5 as number | null,
+      lines: [line(7, options.warehouseFailure === "lost" ? null : 5),
+        awaitingCount ? { ...secondLine, receivedQty: 0, status: "pending" } : secondLine] },
     writes: [] as Array<{ path: string; body: Record<string, unknown> }>,
     reads: 0,
   };
@@ -27,7 +38,12 @@ async function setup(page: Page, options: Options = {}) {
   await page.route("**/api/**", async (route) => {
     const request = route.request(), path = new URL(request.url()).pathname;
     if (request.method() === "GET") {
-      if (path === "/api/receiving/31") { state.reads++; return route.fulfill({ json: state.order }); }
+      if (path === "/api/receiving/31") {
+        state.reads++;
+        if (state.reads === 2 && options.defaultRead === "delayed") await gate;
+        if (state.reads === 2 && options.defaultRead === "failed") return route.fulfill({ status: 503, json: { error: "Unavailable" } });
+        return route.fulfill({ json: state.order });
+      }
       if (path === "/api/warehouse/locations") return route.fulfill({ json: locations });
       if (path === "/api/warehouses") return route.fulfill({ json: [
         { id: 1, code: "W1", name: "Main" }, { id: 2, code: "W2", name: "Other" },
@@ -48,7 +64,18 @@ async function setup(page: Page, options: Options = {}) {
       if (body.applyDefaultToUnassigned === true) state.order.lines = state.order.lines.map((item) => item.putawayLocationId === null
         ? { ...item, putawayLocationId: state.order.receivingLocationId, unitVersion: "b".repeat(64) } : item);
       if (body.warehouseId && options.warehouseFailure === "lost") return route.abort("connectionreset");
-      return route.fulfill({ json: state.order });
+      const { id, warehouseId, receivingLocationId } = state.order;
+      return route.fulfill({ json: { id, warehouseId, receivingLocationId } });
+    }
+    if (path === "/api/receiving/lines/8" && request.method() === "PATCH") {
+      const body = request.postDataJSON() as Record<string, unknown>;
+      state.writes.push({ path, body });
+      const saved = state.order.lines[1];
+      if (body.expectedUnitVersion !== saved.unitVersion) return route.fulfill({ status: 409, json: { error: "Stale count" } });
+      if (body.receivedQty !== saved.expectedQty) return route.fulfill({ status: 400, json: { error: "Unexpected count" } });
+      const confirmed = { ...saved, receivedQty: body.receivedQty, status: "complete", unitVersion: "c".repeat(64) };
+      state.order.lines[1] = confirmed;
+      return route.fulfill({ json: confirmed });
     }
     if (path === "/api/receiving/31/close") {
       state.writes.push({ path, body: request.postDataJSON() as Record<string, unknown> });
@@ -166,6 +193,69 @@ test("a pending default save cannot discard a newly edited count", async ({ page
   expect(state.writes).toHaveLength(1);
   release();
   await expect(savedLineLocation(page, 8)).toContainText("RCV-02");
+  expect(failures).toEqual([]);
+});
+
+test("default location keeps counts locked until the refreshed line versions are available", async ({ page }) => {
+  const { state, failures, release } = await setup(page, { defaultRead: "delayed" });
+  const count = page.getByRole("spinbutton", { name: "Received count for line 8", exact: true });
+  await page.getByRole("combobox", { name: "Default receiving location" }).click();
+  await page.getByRole("option", { name: /RCV-02/ }).click();
+  try {
+    await expect.poll(() => state.reads).toBe(2);
+    // The header has committed. Do not enable the old line, even briefly.
+    await expect(count).toBeDisabled();
+    await expect(page.getByTestId("btn-close-receipt")).toBeDisabled();
+    expect(state.writes).toHaveLength(1);
+  } finally {
+    release();
+  }
+  await expect(count).toBeEnabled();
+  await expect(count).toHaveValue("0");
+  await expect(savedLineLocation(page, 8)).toContainText("RCV-02");
+  await count.fill("2");
+  await page.getByTestId("btn-complete-line-8").click();
+  await expect(page.getByRole("status", { name: "Received count confirmed for line 8" })).toBeVisible();
+  expect(state.writes).toEqual([
+    { path: "/api/receiving/31", body: { receivingLocationId: 6, applyDefaultToUnassigned: true } },
+    { path: "/api/receiving/lines/8", body: { receivedQty: 2, expectedUnitVersion: "b".repeat(64) } },
+  ]);
+  expect(failures).toEqual([]);
+});
+
+test("a new visit to the same receipt during a location save loads the committed lines", async ({ page }) => {
+  const { state, failures, release } = await setup(page, { delayDefault: true });
+  await page.getByRole("combobox", { name: "Default receiving location" }).click();
+  await page.getByRole("option", { name: /RCV-02/ }).click();
+  try {
+    await expect.poll(() => state.writes.length).toBe(1);
+    await page.evaluate(() => {
+      history.pushState(null, "", "/receiving?open=31&purchase=purchase%3A17%3Alifecycle");
+      dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await expect(page.getByRole("heading", { name: "Loading receipt", exact: true })).toBeVisible();
+    expect(state.reads).toBe(1);
+  } finally {
+    release();
+  }
+  await expect(savedLineLocation(page, 8)).toContainText("RCV-02");
+  await expect(page.getByRole("spinbutton", { name: "Received count for line 8", exact: true })).toBeEnabled();
+  expect(state.writes).toHaveLength(1);
+  expect(failures).toEqual([]);
+});
+
+test("failed default location readback blocks changes and retries only the read", async ({ page }) => {
+  const { state, failures } = await setup(page, { defaultRead: "failed" });
+  await page.getByRole("combobox", { name: "Default receiving location" }).click();
+  await page.getByRole("option", { name: /RCV-02/ }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "Load the latest receipt" })).toBeVisible();
+  await expect(page.getByRole("spinbutton", { name: "Received count for line 8", exact: true })).toBeDisabled();
+  await expect(page.getByTestId("btn-close-receipt")).toBeDisabled();
+  await page.getByRole("button", { name: "Load latest receipt and discard unsaved counts" }).click();
+  await expect(savedLineLocation(page, 8)).toContainText("RCV-02");
+  await expect(page.getByRole("spinbutton", { name: "Received count for line 8", exact: true })).toBeEnabled();
+  expect(state.writes).toHaveLength(1);
+  expect(state.reads).toBe(3);
   expect(failures).toEqual([]);
 });
 

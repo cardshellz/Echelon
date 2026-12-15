@@ -1,0 +1,113 @@
+/* Local variable font from @fontsource-variable/inter 5.3.2 (Latin, normal).
+   Keep a separate family from the styles used by storefronts. */
+@font-face {
+  font-family: "Echelon Inter";
+  src: url("./Inter.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@custom-variant staff (&:where(html[data-echelon-theme="staff"] *));
+
+/* Existing Tailwind colors use HSL channels. Preserve alpha modifiers and
+   derive component tokens from these same channels for both appearances. */
+html[data-echelon-theme="staff"] {
+  color-scheme: light;
+  --font-sans: "Echelon Inter", Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --background: 0 0% 100%;
+  --foreground: 221.739 31.507% 14.314%;
+  --card: var(--background);
+  --card-foreground: var(--foreground);
+  --popover: var(--card);
+  --popover-foreground: var(--card-foreground);
+  --primary: 211.94 95.261% 41.373%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 214.286 25.926% 94.706%;
+  --secondary-foreground: var(--foreground);
+  --muted: 216 33.333% 97.059%;
+  --muted-foreground: 217.241 13.364% 42.549%;
+  --accent: 215.172 100% 94.314%;
+  --accent-foreground: 211.613 96.875% 37.647%;
+  --destructive: 5.714 69.668% 41.373%;
+  --destructive-foreground: 0 0% 100%;
+  --border: 216 21.739% 90.98%;
+  --input: 216.429 13.208% 58.431%;
+  --ring: var(--primary);
+  --button-outline: hsl(var(--input));
+  --sidebar: 216 38.462% 97.451%;
+  --sidebar-foreground: 218.571 17.5% 31.373%;
+  --sidebar-primary: var(--accent);
+  --sidebar-primary-foreground: var(--accent-foreground);
+  --sidebar-accent: 216.923 41.935% 93.922%;
+  --sidebar-accent-foreground: var(--foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
+  --radius: .6875rem;
+
+  --ec-paper: hsl(var(--background));
+  --ec-rail: hsl(var(--sidebar));
+  --ec-selected: hsl(var(--accent));
+  --ec-ink: hsl(var(--foreground));
+  --ec-muted: hsl(var(--muted-foreground));
+  --ec-rule: hsl(var(--border));
+  --ec-accent: hsl(var(--primary));
+  --ec-accent-hover: #005bbc;
+  --ec-on-accent: hsl(var(--primary-foreground));
+  --ec-positive: #046444;
+  --ec-positive-bg: #e4f6ee;
+  --ec-attention: #8b510b;
+  --ec-attention-bg: #fff4dc;
+  --ec-error: #a73419;
+  --ec-error-bg: #fff0ef;
+  --ec-font: var(--font-sans);
+  --ec-title: clamp(1.6875rem, 2.9vw, 2.25rem);
+  --ec-section: 1.1875rem;
+  --ec-body: .875rem;
+  --ec-caption: .78125rem;
+  --ec-radius-control: var(--radius);
+  --ec-radius-panel: 1.125rem;
+  --ec-touch: 2.75rem;
+  --ec-pad: clamp(1rem, 3vw, 1.5rem);
+  --ec-gap: .75rem;
+  --ec-focus: 3px solid var(--ec-accent);
+}
+
+html[data-echelon-theme="staff"].dark {
+  color-scheme: dark;
+  --background: 218.824 33.333% 10%;
+  --foreground: 220 60% 97.059%;
+  --card: 216.522 31.507% 14.314%;
+  --primary: 212.586 100% 77.255%;
+  --primary-foreground: 213.462 72.222% 14.118%;
+  --secondary: 212.903 27.434% 22.157%;
+  --muted: 213.333 29.67% 17.843%;
+  --muted-foreground: 214.545 28.696% 77.451%;
+  --accent: 213.529 51.515% 25.882%;
+  --accent-foreground: 212 100% 85.294%;
+  --destructive: 8.75 100% 81.176%;
+  --destructive-foreground: 7.347 75.385% 12.745%;
+  --border: 215.625 22.222% 28.235%;
+  --input: 214.286 20.192% 59.216%;
+  --sidebar: 216.522 35.385% 12.745%;
+  --sidebar-foreground: 213.913 36.508% 87.647%;
+  --sidebar-accent: var(--secondary);
+  --ec-accent-hover: #b1d6ff;
+  --ec-positive: #95ebc3;
+  --ec-positive-bg: #113c32;
+  --ec-attention: #ffda98;
+  --ec-attention-bg: #48300b;
+  --ec-error: #ffb8b2;
+  --ec-error-bg: #4c2327;
+}
+
+@layer base {
+  html[data-echelon-theme="staff"] body {
+    font-family: var(--ec-font);
+    font-variant-numeric: tabular-nums;
+  }
+  html[data-echelon-theme="staff"] nav a:focus-visible {
+    outline: var(--ec-focus);
+    outline-offset: -3px;
+  }
+}

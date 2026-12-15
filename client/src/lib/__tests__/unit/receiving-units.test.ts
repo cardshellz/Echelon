@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ReceivingUnitControl } from "@/components/purchasing/ReceivingUnitControl";
-import { hasReceivingUnitVersion, ReceivingUnitVersionError, parseReceivingUnitRefresh, parseReceivingLineMutation, receivingCompleteAllCommand, recordedReceivingFactor, receivingBaseQuantity, receivingVariantChange, receivingCountChange, receivingSelectedFactor, receivingAddQuantity } from "../../receiving-units";
+import { hasReceivingUnitVersion, ReceivingUnitVersionError, parseReceivingLocationRefresh, parseReceivingUnitRefresh, parseReceivingLineMutation, receivingCompleteAllCommand, recordedReceivingFactor, receivingBaseQuantity, receivingVariantChange, receivingCountChange, receivingSelectedFactor, receivingAddQuantity } from "../../receiving-units";
 import { parsePoDirectReceiveOption, parseShipmentReceiptResolution, requiresReceiptUnitReview, shipmentReceiveCoverageLabel, shipmentCustodyReceiptIds } from "../../shipment-receipt-units";
 
 const version = "a".repeat(64);
@@ -95,7 +95,7 @@ describe("receipt command boundaries", () => {
     }
   });
 
-  it("verifies refreshed line versions and identity before discarding a draft", () => {
+  function refreshedReceipt() {
     const saved = { ...line, status: "partial", sku: "SKU", productName: "Product", putawayLocationId: 5,
       putawayComplete: 0, unitCost: 25, notes: null, purchaseOrderLineId: 9 };
     const receipt = { id: 31, receiptNumber: "TEST-31", status: "open", lines: [saved], sourceType: "shipment",
@@ -103,6 +103,27 @@ describe("receipt command boundaries", () => {
       purchaseOrderId: 9, inboundShipmentId: 17, expectedDate: null, receivedDate: null, closedDate: null,
       expectedLineCount: 1, receivedLineCount: 0, expectedTotalUnits: 501, receivedTotalUnits: 401,
       notes: null, createdBy: "fixture-user", createdAt: "2026-10-04T12:00:00.000Z", vendor: null };
+    return { receipt, saved };
+  }
+
+  it("accepts only verified line versions for the saved default location", () => {
+    const { receipt, saved } = refreshedReceipt();
+    const target = { id: 31, warehouseId: 1, receivingLocationId: 5, lineIds: [7] };
+    const assigned = { ...saved, id: 8, putawayLocationId: 6 };
+    const updated = { ...receipt, lines: [saved, assigned] };
+    expect(parseReceivingLocationRefresh(updated, target)).toEqual(updated);
+    expect(parseReceivingLocationRefresh({ ...receipt, lines: [] }, { ...target, lineIds: [] }).lines).toEqual([]);
+    for (const invalid of [null, { ...receipt, id: 32 }, { ...receipt, warehouseId: 2 },
+      { ...receipt, receivingLocationId: 6 }, { ...receipt, lines: [assigned] },
+      { ...receipt, lines: [saved, saved] }, { ...receipt, lines: [{ ...saved, receivingOrderId: 32 }] },
+      { ...receipt, lines: [{ ...saved, putawayLocationId: null }] },
+      { ...receipt, lines: [{ ...saved, unitVersion: "invalid" }] }]) {
+      expect(() => parseReceivingLocationRefresh(invalid, target)).toThrow(/Load the latest receipt/);
+    }
+  });
+
+  it("verifies refreshed line versions and identity before discarding a draft", () => {
+    const { receipt, saved } = refreshedReceipt();
     const before = structuredClone(receipt);
     expect(hasReceivingUnitVersion(saved)).toBe(true);
     expect(parseReceivingUnitRefresh(receipt, { receiptId: 31, lineId: 7 })).toEqual(receipt);

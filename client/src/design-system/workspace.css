@@ -1,0 +1,140 @@
+@layer components {
+  .ec-page-header,
+  .ec-panel-header,
+  .ec-action-footer,
+  .ec-action-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--ec-gap);
+    min-width: 0;
+    color: var(--ec-ink);
+    overflow-wrap: anywhere;
+  }
+
+  .ec-page-header h1 {
+    font-size: var(--ec-title);
+    font-weight: 660;
+    letter-spacing: -.046em;
+    line-height: 1.18;
+    text-wrap: balance;
+  }
+
+  .ec-workspace-description {
+    margin-block-start: 6px;
+    font-size: var(--ec-body);
+    color: var(--ec-muted);
+  }
+
+  .ec-workspace-panel {
+    min-width: 0;
+    padding: var(--ec-pad);
+    border: 1px solid var(--ec-rule);
+    border-radius: var(--ec-radius-panel);
+    color: var(--ec-ink);
+    background: var(--ec-paper);
+  }
+
+  .ec-panel-header {
+    margin-block-end: var(--ec-gap);
+  }
+
+  .ec-panel-header h2 {
+    font-size: var(--ec-section);
+    font-weight: 640;
+    letter-spacing: -.032em;
+    line-height: 1.35;
+  }
+
+  .ec-metric-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.25rem), 1fr));
+    gap: var(--ec-pad);
+    color: var(--ec-ink);
+    line-height: 1.4;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+
+  .ec-metric-strip dt,
+  .ec-metric-detail {
+    font-size: var(--ec-caption);
+    color: var(--ec-muted);
+  }
+
+  .ec-metric-value {
+    margin-block-start: 4px;
+    font-size: clamp(1.25rem, 2vw, 1.75rem);
+    font-weight: 610;
+    letter-spacing: -.04em;
+  }
+
+  .ec-status-pill {
+    display: inline-block;
+    max-width: 100%;
+    padding: 4px 10px;
+    border-radius: 20px;
+    font-size: var(--ec-caption);
+    font-weight: 570;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+    color: var(--ec-ink);
+    background: var(--ec-rail);
+  }
+
+  .ec-status-pill[data-tone="info"] {
+    color: var(--ec-accent);
+    background: var(--ec-selected);
+  }
+
+  .ec-status-pill[data-tone="positive"] {
+    color: var(--ec-positive);
+    background: var(--ec-positive-bg);
+  }
+
+  .ec-status-pill[data-tone="attention"] {
+    color: var(--ec-attention);
+    background: var(--ec-attention-bg);
+  }
+
+  .ec-status-pill[data-tone="error"] {
+    color: var(--ec-error);
+    background: var(--ec-error-bg);
+  }
+
+  .ec-action-footer {
+    position: sticky;
+    inset-block-end: 0;
+    z-index: 2;
+    padding-block: var(--ec-gap) max(var(--ec-gap), env(safe-area-inset-bottom));
+    border-block-start: 1px solid var(--ec-rule);
+    background: var(--ec-paper);
+  }
+
+  .ec-action-summary {
+    min-width: 0;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ec-action-buttons {
+    margin-inline-start: auto;
+    justify-content: flex-end;
+    max-width: 100%;
+  }
+
+  /* Keep focused fields visible when a narrow footer wraps or height is limited. */
+  @media (max-height: 28rem), (max-width: 40rem), print {
+    .ec-action-footer {
+      position: static;
+    }
+  }
+}
+
+/* Action slots accept existing Button controls, including links via asChild. */
+:is(.ec-page-header, .ec-panel-header, .ec-action-buttons) > :is(a, button) {
+  max-width: 100%;
+  min-height: var(--ec-touch);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

@@ -43,6 +43,12 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
+      - name: Check the shared design system against the merge base
+        env:
+          DESIGN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          npm run design:test
+          npm run design:check -- --base "$DESIGN_BASE"
       # Guard suites execute here once; the unit lane excludes this exact manifest.
       - name: Validate CI coverage, test exclusions, migrations and writer ownership
         run: node scripts/ci/run-test-lane.mjs guards

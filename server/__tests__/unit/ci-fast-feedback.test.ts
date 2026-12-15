@@ -250,6 +250,18 @@ describe("fast CI preserves coverage and required checks", () => {
     }
   });
 
+  it("compares the UI against the actual base in the required preflight job", () => {
+    const preflight = job(workflow, "preflight");
+    const { scripts } = JSON.parse(source("package.json"));
+    expect(scripts["design:check"]).toBe("node scripts/design-system/check.mjs");
+    expect(scripts["design:test"]).toBe("node --test scripts/design-system/check.test.mjs");
+    expect(preflight).toContain("fetch-depth: 0");
+    expect(preflight).toContain("DESIGN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}");
+    expect(preflight).toMatch(/^          npm run design:test\n          npm run design:check -- --base "\$DESIGN_BASE"$/m);
+    expect(preflight).not.toMatch(/continue-on-error|^\s+if:/m);
+    expect(job(workflow, "check-and-unit")).toContain("require-success.mjs preflight app-bootstrap");
+  });
+
   it("requires the actual App startup smoke before the core check can pass", () => {
     const bootstrap = job(workflow, "app-bootstrap");
     expect(bootstrap).not.toContain("needs: preflight");

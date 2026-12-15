@@ -48,6 +48,8 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
+import { useStaffTheme } from "@/design-system/use-staff-theme";
+import { EchelonWordmark } from "@/components/ui/wordmark";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
@@ -329,6 +331,22 @@ const navStructure: NavEntry[] = [
 
 // --- Sidebar content ---
 
+// A detail page can match both a collection and a more specific entry.
+// Select one destination before rendering the desktop or mobile navigation.
+function activeDestination(entries: readonly NavEntry[], pathname: string, currentHref: string) {
+  let match: { href: string; group: string | null } | undefined;
+  for (const entry of entries) {
+    const links = isNavGroup(entry) ? entry.children : [entry];
+    for (const { href } of links) {
+      if (!isNavHrefActive(pathname, currentHref, href)) continue;
+      if (!match || navPath(href).length > navPath(match.href).length) {
+        match = { href, group: isNavGroup(entry) ? entry.label : null };
+      }
+    }
+  }
+  return match;
+}
+
 interface SidebarProps {
   collapsed: boolean;
   onToggle: () => void;
@@ -379,16 +397,11 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
     });
   }, [useNewReorderCockpit]);
 
-  // Find which group contains the active route
-  const getActiveGroupLabel = (pathname: string): string | null => {
-    for (const entry of navStructure) {
-      if (!isNavGroup(entry)) continue;
-      for (const child of entry.children) {
-        if (navHrefBelongsToLocation(pathname, child.href)) return entry.label;
-      }
-    }
-    return null;
-  };
+  const destination = useMemo(
+    () => activeDestination(navEntries, locationPath, currentHref),
+    [navEntries, locationPath, currentHref],
+  );
+  const activeLabel = destination?.group;
 
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => {
     const initial = new Set<string>();
@@ -405,14 +418,12 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
         }
       } catch {}
     }
-    const active = getActiveGroupLabel(locationPath);
-    if (active) initial.add(active);
+    if (activeLabel) initial.add(activeLabel);
     return initial;
   });
 
   // Auto-expand group when navigating to a page in another group without collapsing open groups
   useEffect(() => {
-    const activeLabel = getActiveGroupLabel(locationPath);
     if (!activeLabel) return;
     setExpandedGroups((prev) => {
       if (prev.has(activeLabel)) return prev;
@@ -425,7 +436,7 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
       }
       return next;
     });
-  }, [locationPath]);
+  }, [activeLabel, locationPath]);
 
   // Verified grants govern named capabilities. Unmapped surfaces retain their
   // assigned system-role requirement, never the compatibility users.role label.
@@ -476,38 +487,30 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
 
   return (
     <div className="flex flex-col h-full">
-      <div className="h-14 flex items-center px-4 border-b border-sidebar-border/50 shrink-0">
-        <div className={cn("font-bold text-lg tracking-tight flex items-center gap-2 overflow-hidden", collapsed && !mobile ? "w-0 opacity-0" : "w-auto opacity-100 transition-opacity")}>
-          <div className="bg-primary/20 p-1.5 rounded-md text-primary">
-            <Box size={20} />
-          </div>
-          <span>Echelon</span>
-        </div>
-        {collapsed && !mobile && (
-          <div className="mx-auto bg-primary/20 p-1.5 rounded-md text-primary">
-            <Box size={20} />
-          </div>
-        )}
+      <div className="h-16 flex items-center px-4 shrink-0">
+        <EchelonWordmark compact={collapsed && !mobile} />
       </div>
 
       <ScrollArea className="flex-1 py-2">
-        <nav className="space-y-0.5 px-2">
+        <nav aria-label="Main navigation" className="space-y-0.5 px-2">
           {navEntries.map((entry) => {
             // Top-level role check
             // Standalone link (Dashboard)
             if (!isNavGroup(entry)) {
               if (!isVisible(entry.roles, entry.requiredPermission)) return null;
-              const isActive = isNavHrefActive(locationPath, currentHref, entry.href);
+              const isActive = entry.href === destination?.href;
               const Icon = entry.icon;
               return (
                 <Link
                   key={entry.href}
                   href={entry.href}
+                  aria-current={isActive ? "page" : undefined}
+                  aria-label={entry.label}
                   className={cn(
                     "flex items-center gap-3 px-3 py-2.5 rounded-md transition-colors text-sm font-medium min-h-[44px]",
                     isActive
                       ? "bg-sidebar-primary text-sidebar-primary-foreground"
-                      : "text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+                      : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
                     collapsed && !mobile && "justify-center px-2"
                   )}
                   onClick={mobile ? onClose : undefined}
@@ -535,26 +538,27 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
 
             const GroupIcon = entry.icon;
             const isOpen = expandedGroups.has(entry.label);
-            const hasActiveChild = visibleChildren.some(child =>
-              navHrefBelongsToLocation(locationPath, child.href)
-            );
+            const hasActiveChild = visibleChildren.some(child => child.href === destination?.href);
 
             // Collapsed mode: show group icon only
             if (collapsed && !mobile) {
               return (
-                <button
+                <Button
                   key={entry.label}
+                  type="button"
+                  variant="ghost"
+                  aria-label={entry.label}
                   onClick={() => handleGroupClick(entry.label)}
                   className={cn(
                     "flex items-center justify-center w-full py-2.5 rounded-md transition-colors min-h-[44px]",
                     hasActiveChild
                       ? "bg-sidebar-primary text-sidebar-primary-foreground"
-                      : "text-sidebar-foreground/50 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                      : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
                   )}
                   title={entry.label}
                 >
                   <GroupIcon size={20} />
-                </button>
+                </Button>
               );
             }
 
@@ -566,15 +570,17 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
                 onOpenChange={() => handleGroupClick(entry.label)}
               >
                 <CollapsibleTrigger asChild>
-                  <button
+                  <Button
+                    type="button"
+                    variant="ghost"
                     className={cn(
-                      "flex items-center w-full gap-2.5 px-3 py-2 rounded-md transition-colors text-[11px] font-semibold uppercase tracking-wider mt-3 first:mt-0 min-h-[32px]",
+                      "w-full gap-2.5 px-3 py-2 text-sm font-semibold hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
                       hasActiveChild
-                        ? "text-sidebar-foreground"
-                        : "text-sidebar-foreground/40 hover:text-sidebar-foreground/70"
+                        ? "text-sidebar-primary-foreground"
+                        : "text-sidebar-foreground"
                     )}
                   >
-                    <GroupIcon size={15} className="shrink-0" />
+                    <GroupIcon size={18} className="shrink-0" />
                     <span className="flex-1 text-left">{entry.label}</span>
                     <ChevronDown
                       size={13}
@@ -583,22 +589,23 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
                         isOpen && "rotate-180"
                       )}
                     />
-                  </button>
+                  </Button>
                 </CollapsibleTrigger>
                 <CollapsibleContent>
                   <div className="relative ml-[22px] pl-2 border-l border-sidebar-border/30 space-y-0.5 pb-0.5">
                     {visibleChildren.map((child) => {
-                      const isActive = isNavHrefActive(locationPath, currentHref, child.href);
+                      const isActive = child.href === destination?.href;
                       const ChildIcon = child.icon;
                       return (
                         <Link
                           key={child.href}
                           href={child.href}
+                          aria-current={isActive ? "page" : undefined}
                           className={cn(
-                            "flex items-center gap-2.5 px-2.5 py-2 rounded-md transition-colors text-sm font-medium min-h-[38px]",
+                            "flex items-center gap-2.5 px-2.5 py-2 rounded-md transition-colors text-sm font-medium min-h-11",
                             isActive
                               ? "bg-sidebar-primary text-sidebar-primary-foreground"
-                              : "text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                              : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
                           )}
                           onClick={mobile ? onClose : undefined}
                         >
@@ -623,15 +630,16 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
             </Avatar>
             <div className="flex flex-col overflow-hidden">
               <span className="text-sm font-medium truncate">{user.displayName || user.username}</span>
-              <span className="text-xs text-sidebar-foreground/50 truncate" data-testid="sidebar-assigned-roles">{assignedRoles.length ? assignedRoles.map(role => role.name).join(", ") : "No assigned roles"}</span>
+              <span className="text-xs text-muted-foreground truncate" data-testid="sidebar-assigned-roles">{assignedRoles.length ? assignedRoles.map(role => role.name).join(", ") : "No assigned roles"}</span>
             </div>
           </div>
         )}
         <Button
           variant="ghost"
           onClick={handleLogout}
+          aria-label="Log out"
           className={cn(
-            "w-full text-sidebar-foreground/70 hover:text-sidebar-foreground hover:bg-sidebar-accent min-h-[44px]",
+            "w-full text-sidebar-foreground hover:bg-sidebar-accent min-h-11",
             collapsed && !mobile ? "justify-center px-2" : "justify-start gap-2"
           )}
         >
@@ -658,10 +666,11 @@ const Sidebar = ({ collapsed, onToggle }: SidebarProps) => {
         <Button
           variant="ghost"
           className={cn(
-            "w-full flex items-center text-sidebar-foreground/50 hover:text-sidebar-foreground hover:bg-sidebar-accent min-h-[44px]",
+            "w-full flex items-center text-sidebar-foreground hover:bg-sidebar-accent min-h-11",
             collapsed ? "justify-center px-0" : "justify-start gap-3"
           )}
           onClick={onToggle}
+          aria-label={collapsed ? "Expand navigation" : "Collapse"}
         >
           {collapsed ? <ChevronRight size={18} /> : <><ChevronLeft size={18} /> <span>Collapse</span></>}
         </Button>
@@ -671,6 +680,7 @@ const Sidebar = ({ collapsed, onToggle }: SidebarProps) => {
 };
 
 export default function Layout({ children }: { children: React.ReactNode }) {
+  useStaffTheme();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const isMobile = useIsMobile();
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -749,7 +759,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
             {hasAssignedAccess && (canEditSettings || canViewSettings || canViewProcurementSettings || canViewUsers || canViewRoles) && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <Button variant="ghost" size="icon" className="text-muted-foreground min-h-[44px] min-w-[44px]" data-testid="button-settings-menu">
+                  <Button variant="ghost" size="icon" aria-label="Settings" className="text-muted-foreground min-h-11 min-w-11" data-testid="button-settings-menu">
                     <Settings size={18} />
                   </Button>
                 </DropdownMenuTrigger>
@@ -805,7 +815,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
             <Separator orientation="vertical" className="h-6 mx-2 hidden md:block" />
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="ghost" className="gap-2 px-0 md:px-3 min-h-[44px]">
+                <Button variant="ghost" aria-label="Account" className="gap-2 px-0 md:px-3 min-h-11 min-w-11">
                   <Avatar className="h-8 w-8 md:h-7 md:w-7 border border-sidebar-border">
                      <AvatarFallback>{user ? (user.displayName || user.username).slice(0, 2).toUpperCase() : "CS"}</AvatarFallback>
                   </Avatar>
@@ -824,7 +834,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         </header>
 
         <main
-          className="min-h-0 flex-1 overflow-auto bg-muted/20"
+          className="min-h-0 flex-1 overflow-auto bg-background"
           data-app-scroll-container
         >
           <PageDataHealth />
