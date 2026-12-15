@@ -331,6 +331,22 @@ const navStructure: NavEntry[] = [
 
 // --- Sidebar content ---
 
+// A detail page can match both a collection and a more specific entry.
+// Select one destination before rendering the desktop or mobile navigation.
+function activeDestination(entries: readonly NavEntry[], pathname: string, currentHref: string) {
+  let match: { href: string; group: string | null } | undefined;
+  for (const entry of entries) {
+    const links = isNavGroup(entry) ? entry.children : [entry];
+    for (const { href } of links) {
+      if (!isNavHrefActive(pathname, currentHref, href)) continue;
+      if (!match || navPath(href).length > navPath(match.href).length) {
+        match = { href, group: isNavGroup(entry) ? entry.label : null };
+      }
+    }
+  }
+  return match;
+}
+
 interface SidebarProps {
   collapsed: boolean;
   onToggle: () => void;
@@ -381,16 +397,11 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
     });
   }, [useNewReorderCockpit]);
 
-  // Find which group contains the active route
-  const getActiveGroupLabel = (pathname: string): string | null => {
-    for (const entry of navStructure) {
-      if (!isNavGroup(entry)) continue;
-      for (const child of entry.children) {
-        if (navHrefBelongsToLocation(pathname, child.href)) return entry.label;
-      }
-    }
-    return null;
-  };
+  const destination = useMemo(
+    () => activeDestination(navEntries, locationPath, currentHref),
+    [navEntries, locationPath, currentHref],
+  );
+  const activeLabel = destination?.group;
 
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => {
     const initial = new Set<string>();
@@ -407,14 +418,12 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
         }
       } catch {}
     }
-    const active = getActiveGroupLabel(locationPath);
-    if (active) initial.add(active);
+    if (activeLabel) initial.add(activeLabel);
     return initial;
   });
 
   // Auto-expand group when navigating to a page in another group without collapsing open groups
   useEffect(() => {
-    const activeLabel = getActiveGroupLabel(locationPath);
     if (!activeLabel) return;
     setExpandedGroups((prev) => {
       if (prev.has(activeLabel)) return prev;
@@ -427,7 +436,7 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
       }
       return next;
     });
-  }, [locationPath]);
+  }, [activeLabel, locationPath]);
 
   // Verified grants govern named capabilities. Unmapped surfaces retain their
   // assigned system-role requirement, never the compatibility users.role label.
@@ -489,7 +498,7 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
             // Standalone link (Dashboard)
             if (!isNavGroup(entry)) {
               if (!isVisible(entry.roles, entry.requiredPermission)) return null;
-              const isActive = isNavHrefActive(locationPath, currentHref, entry.href);
+              const isActive = entry.href === destination?.href;
               const Icon = entry.icon;
               return (
                 <Link
@@ -529,9 +538,7 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
 
             const GroupIcon = entry.icon;
             const isOpen = expandedGroups.has(entry.label);
-            const hasActiveChild = visibleChildren.some(child =>
-              navHrefBelongsToLocation(locationPath, child.href)
-            );
+            const hasActiveChild = visibleChildren.some(child => child.href === destination?.href);
 
             // Collapsed mode: show group icon only
             if (collapsed && !mobile) {
@@ -587,7 +594,7 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
                 <CollapsibleContent>
                   <div className="relative ml-[22px] pl-2 border-l border-sidebar-border/30 space-y-0.5 pb-0.5">
                     {visibleChildren.map((child) => {
-                      const isActive = isNavHrefActive(locationPath, currentHref, child.href);
+                      const isActive = child.href === destination?.href;
                       const ChildIcon = child.icon;
                       return (
                         <Link
