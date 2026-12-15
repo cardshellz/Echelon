@@ -116,6 +116,7 @@ export function registerDropshipAdminVendorLifecycleRoutes(
     requirePermission("dropship", "manage_operations"),
     async (req, res) => {
       try {
+        const authorizeBankMandate = req.body?.authorizeBankMandate !== false;
         const result = await service.settleVendorWallet({
           vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
           method: req.body?.method ?? "stripe_refund",
@@ -127,6 +128,8 @@ export function registerDropshipAdminVendorLifecycleRoutes(
           waiveProcessingFee: req.body?.waiveProcessingFee === true,
           waiveReturnWindowHold: req.body?.waiveReturnWindowHold === true,
           waiveAchCoolingHold: req.body?.waiveAchCoolingHold === true,
+          authorizeBankMandate,
+          mandateAcceptance: authorizeBankMandate ? extractMandateAcceptance(req) : undefined,
           reason: req.body?.reason,
           idempotencyKey: extractIdempotencyKey(req),
           actor: { actorType: "admin", actorId: sessionUser(req)?.id },
@@ -146,11 +149,30 @@ export function registerDropshipAdminVendorLifecycleRoutes(
         const result = await service.topupStripeShortfall({
           vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
           amountCents: req.body?.amountCents,
+          mandateAcceptance: extractMandateAcceptance(req),
           reason: req.body?.reason,
           idempotencyKey: extractIdempotencyKey(req),
           actor: { actorType: "admin", actorId: sessionUser(req)?.id },
         });
         return res.json(result);
+      } catch (error) {
+        return sendLifecycleError(res, error);
+      }
+    },
+  );
+
+  app.post(
+    "/api/dropship/admin/vendors/:vendorId/reconcile-queued-settlement",
+    requirePermission("dropship", "manage_operations"),
+    async (req, res) => {
+      try {
+        const vendorId = parsePositiveInteger(req.params.vendorId, "vendorId");
+        const reconciled = await service.reconcileQueuedWalletSettlements({
+          vendorId,
+          includePreExpiryInactiveAchSweep: false,
+          actor: { actorType: "admin", actorId: sessionUser(req)?.id },
+        });
+        return res.json(reconciled);
       } catch (error) {
         return sendLifecycleError(res, error);
       }
@@ -204,6 +226,7 @@ export function registerDropshipAdminVendorLifecycleRoutes(
           vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
           confirmation: req.body?.confirmation,
           cancelOpenTestOrdersAndRmas: req.body?.cancelOpenTestOrdersAndRmas === true,
+          wipeTestWalletBalance: req.body?.wipeTestWalletBalance === true,
           reason: req.body?.reason,
           idempotencyKey: extractIdempotencyKey(req),
           actor: { actorType: "admin", actorId: sessionUser(req)?.id },
@@ -214,6 +237,18 @@ export function registerDropshipAdminVendorLifecycleRoutes(
       }
     },
   );
+}
+
+function extractMandateAcceptance(req: Request): { ipAddress: string; userAgent: string } {
+  const cfIp = req.header("cf-connecting-ip")?.trim();
+  const forwarded = req.header("x-forwarded-for")?.split(",")[0]?.trim();
+  const rawIp = cfIp || forwarded || req.ip?.trim() || "127.0.0.1";
+  const ipAddress = rawIp.startsWith("::ffff:") ? rawIp.slice(7) : rawIp;
+  const userAgent = (req.get("user-agent")?.trim() || "CardShellz-Echelon-Admin/1.0").slice(0, 500);
+  return {
+    ipAddress: ipAddress || "127.0.0.1",
+    userAgent,
+  };
 }
 
 function sessionUser(req: Request): SessionUser | null {
@@ -284,6 +319,7 @@ const CONFLICT_CODES = new Set([
   "DROPSHIP_WALLET_SETTLEMENT_PENDING_FUNDS_BLOCKED",
   "DROPSHIP_WALLET_NEGATIVE_BALANCE_BLOCKED",
   "DROPSHIP_WALLET_STRIPE_REFUND_CAPACITY_INSUFFICIENT",
+  "DROPSHIP_EXTERNAL_PAYOUT_RESTRICTED",
 ]);
 
 function sendLifecycleError(res: Response, error: unknown): Response {

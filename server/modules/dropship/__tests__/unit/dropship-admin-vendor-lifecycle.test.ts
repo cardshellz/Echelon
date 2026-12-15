@@ -11,6 +11,7 @@ import {
   PgDropshipAdminVendorLifecycleRepository,
   type CreateStripeTopupFn,
   type RefundStripePaymentIntentFn,
+  type RetrieveStripeTopupFn,
   type StopAcceptedOrderForCancelFn,
 } from "../../infrastructure/dropship-admin-vendor-lifecycle.repository";
 import type {
@@ -53,6 +54,7 @@ interface MockRepoState {
     pending_balance_cents: number;
     rewards_balance_cents: number;
     auto_reload_enabled: boolean;
+    pending_wallet_settlement: Record<string, unknown> | null;
     created_at: Date;
     updated_at: Date;
   } | null;
@@ -100,6 +102,7 @@ function createMockLifecyclePool(
       pending_balance_cents: 0,
       rewards_balance_cents: 0,
       auto_reload_enabled: true,
+      pending_wallet_settlement: null,
       created_at: FIXED_NOW,
       updated_at: FIXED_NOW,
       ...overrides,
@@ -396,9 +399,36 @@ function createMockLifecyclePool(
       return { rows: [], rowCount: 0 };
     }
 
+    if (sql.includes("COALESCE(v.metadata->'pendingWalletSettlement'->>'status', '') = 'awaiting_topup'")) {
+      const pending = state.vendor?.pending_wallet_settlement;
+      if (state.vendor && pending && pending.status === "awaiting_topup") {
+        return {
+          rows: [
+            {
+              vendor_id: state.vendor.vendor_id,
+              pending_wallet_settlement: pending,
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+
     if (sql.startsWith("UPDATE dropship.dropship_vendors SET metadata = jsonb_set")) {
       if (state.vendor) {
-        state.vendor.is_qa_test_account = String(params[1]) === "true";
+        if (sql.includes("'{pendingWalletSettlement}'")) {
+          state.vendor.pending_wallet_settlement = JSON.parse(String(params[1]));
+        } else {
+          state.vendor.is_qa_test_account = String(params[1]) === "true";
+        }
+      }
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (sql.startsWith("UPDATE dropship.dropship_vendors SET metadata = COALESCE(metadata, '{}'::jsonb) - 'pendingWalletSettlement'")) {
+      if (state.vendor) {
+        state.vendor.pending_wallet_settlement = null;
       }
       return { rows: [], rowCount: 1 };
     }
@@ -472,6 +502,7 @@ function createMockLifecyclePool(
         state.vendor.paused_at = null;
         state.vendor.listing_hold_state = "released";
         state.vendor.is_qa_test_account = true;
+        state.vendor.pending_wallet_settlement = null;
       }
       return { rows: [], rowCount: 1 };
     }
@@ -527,6 +558,7 @@ function createServiceWithMockPool(
     inspectStripePaymentIntent?: InspectStripePaymentIntentForSettlementFn;
     getStripeUsdBalance?: GetStripeUsdBalanceForSettlementFn;
     createStripeTopup?: CreateStripeTopupFn;
+    retrieveStripeTopup?: RetrieveStripeTopupFn;
     stopAcceptedOrderForCancel?: StopAcceptedOrderForCancelFn;
   },
 ) {
@@ -549,6 +581,7 @@ function createServiceWithMockPool(
     inspectStripePaymentIntent: options?.inspectStripePaymentIntent,
     getStripeUsdBalance: options?.getStripeUsdBalance,
     createStripeTopup: options?.createStripeTopup,
+    retrieveStripeTopup: options?.retrieveStripeTopup,
     stopAcceptedOrderForCancel: stopOrderMock,
   });
   const service = new DropshipAdminVendorLifecycleService({
@@ -1254,12 +1287,20 @@ describe("DropshipAdminVendorLifecycleService & Repository", () => {
     expect(outcome.partialWarning).toContain("pi_slice_2");
   });
 
-  it("skips deposits already refunded in Stripe Dashboard during live preflight and initiates exact-shortfall Stripe top-up", async () => {
+  it("skips deposits already refunded in Stripe Dashboard, auto-queues a shortfall bank pull without premature ledger zeroing, and auto-completes the refund once the top-up settles", async () => {
     const seventyEightDaysAgo = new Date(FIXED_NOW.getTime() - 78 * 24 * 60 * 60 * 1000);
+    let stripeAvailableUsdCents = 0;
+    let topupStatus: "pending" | "succeeded" = "pending";
     const topupMock = vi.fn<CreateStripeTopupFn>(async (req) => ({
       topupId: "tu_live_18576",
       amountCents: req.amountCents,
-      status: "pending",
+      status: topupStatus,
+      expectedAvailabilityAt: new Date("2026-12-16T12:00:00.000Z"),
+    }));
+    const retrieveTopupMock = vi.fn<RetrieveStripeTopupFn>(async ({ topupId }) => ({
+      topupId,
+      amountCents: 18427,
+      status: topupStatus,
       expectedAvailabilityAt: new Date("2026-12-16T12:00:00.000Z"),
     }));
 
@@ -1270,7 +1311,8 @@ describe("DropshipAdminVendorLifecycleService & Repository", () => {
       },
       {
         createStripeTopup: topupMock,
-        getStripeUsdBalance: async () => ({ availableUsdCents: 0, pendingUsdCents: 0 }),
+        retrieveStripeTopup: retrieveTopupMock,
+        getStripeUsdBalance: async () => ({ availableUsdCents: stripeAvailableUsdCents, pendingUsdCents: 0 }),
         inspectStripePaymentIntent: async ({ paymentIntentId }) => {
           if (paymentIntentId === "pi_dashboard_refunded") {
             return {
@@ -1294,6 +1336,8 @@ describe("DropshipAdminVendorLifecycleService & Repository", () => {
             capturedCents: 20000,
             alreadyRefundedCents: 0,
             stripeRemainingCents: 20000,
+            stripeProcessingFeeCents: 160,
+            unrecoveredDepositFeeCents: 160,
             detail: null,
           };
         },
@@ -1324,32 +1368,124 @@ describe("DropshipAdminVendorLifecycleService & Repository", () => {
 
     const preview = await service.previewVendorWalletSettlement({ vendorId: 1 });
     expect(preview.stripeEligibleCashCents).toBe(18576);
-    expect(preview.achBalanceShortfallCents).toBe(18576);
+    expect(preview.netStripeRefundCents).toBe(18427);
+    expect(preview.achBalanceShortfallCents).toBe(18427);
 
-    const topupRes = await service.topupStripeShortfall({
-      vendorId: 1,
-      amountCents: 18576,
-      reason: "Cover Partner #1 ACH refund shortfall",
-      idempotencyKey: "topup-shortfall-18576",
-      actor: { actorType: "admin", actorId: "admin-1" },
-    });
-    expect(topupMock).toHaveBeenCalledWith(
-      expect.objectContaining({ amountCents: 18576, vendorId: 1 }),
-    );
-    expect(topupRes.summary).toContain("tu_live_18576");
-
-    const settled = await service.settleVendorWallet({
+    // 1-click Settle Wallet while Stripe balance is $0 automatically pulls $184.27 into Stripe
+    // and queues the vendor refund WITHOUT prematurely zeroing the vendor's wallet ledger!
+    const queued = await service.settleVendorWallet({
       vendorId: 1,
       method: "stripe_refund",
+      authorizeBankMandate: true,
+      mandateAcceptance: { ipAddress: "203.0.113.10", userAgent: "Mozilla/5.0 Admin" },
       reason: "Settle wallet skipping dashboard-refunded pi",
       idempotencyKey: "settle-skip-dash-refund-001",
       actor: { actorType: "admin", actorId: "admin-1" },
     });
+    expect(queued.settlementQueued).toBe(true);
+    expect(topupMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        amountCents: 18427,
+        vendorId: 1,
+        mandateAcceptance: { ipAddress: "203.0.113.10", userAgent: "Mozilla/5.0 Admin" },
+      }),
+    );
+    expect(refundMock).not.toHaveBeenCalled();
+    expect(queued.vendor.availableBalanceCents).toBe(18576);
+    expect(queued.vendor.pendingWalletSettlement).toMatchObject({
+      status: "awaiting_topup",
+      topupId: "tu_live_18576",
+      topupAmountCents: 18427,
+      netRefundCents: 18427,
+    });
+
+    // While top-up is still pending, reconciliation leaves wallet intact.
+    const stillWaiting = await service.reconcileQueuedWalletSettlements({ topupId: "tu_live_18576" });
+    expect(stillWaiting.stillPendingCount).toBe(1);
+    expect(stillWaiting.settledQueuedCount).toBe(0);
+    expect(refundMock).not.toHaveBeenCalled();
+
+    // Once Stripe topup.succeeded fires (or hourly sweep detects settled funds), refund executes & wallet zeroes!
+    topupStatus = "succeeded";
+    stripeAvailableUsdCents = 18427;
+    const completed = await service.reconcileQueuedWalletSettlements({ topupId: "tu_live_18576" });
+    expect(completed.settledQueuedCount).toBe(1);
     expect(refundMock).toHaveBeenCalledTimes(1);
     expect(refundMock).toHaveBeenCalledWith(
-      expect.objectContaining({ paymentIntentId: "pi_chase_ach_5990", amountCents: 18576 }),
+      expect.objectContaining({ paymentIntentId: "pi_chase_ach_5990", amountCents: 18427 }),
     );
-    expect(settled.vendor.availableBalanceCents).toBe(0);
+
+    const listedAfter = await service.listVendors({});
+    expect(listedAfter.items[0]?.availableBalanceCents).toBe(0);
+    expect(listedAfter.items[0]?.pendingWalletSettlement).toBeNull();
+  });
+
+  it("blocks manual external_payout zeroing on real customer wallets refundable via Stripe, and fences no-transfer wallet wipes strictly to QA Reset", async () => {
+    const fortyDaysAgo = new Date(FIXED_NOW.getTime() - 40 * 24 * 60 * 60 * 1000);
+    const { service } = createServiceWithMockPool(
+      {
+        status: "lapsed",
+        is_qa_test_account: false,
+        available_balance_cents: 18576,
+      },
+      {
+        stripeFundingRows: [
+          {
+            funding_ledger_id: 901,
+            payment_intent_id: "pi_prod_customer_ach",
+            rail: "stripe_ach",
+            created_at: fortyDaysAgo,
+            settled_at: fortyDaysAgo,
+            credited_cents: 20000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+        ],
+      },
+    );
+
+    await expect(
+      service.settleVendorWallet({
+        vendorId: 1,
+        method: "external_payout",
+        externalReference: "fake-manual-zero",
+        reason: "Attempt to zero real customer wallet without moving money",
+        idempotencyKey: "block-fake-external-zero-001",
+        actor: { actorType: "admin", actorId: "admin-1" },
+      }),
+    ).rejects.toMatchObject({ code: "DROPSHIP_EXTERNAL_PAYOUT_RESTRICTED" });
+
+    await expect(
+      service.resetTestVendor({
+        vendorId: 1,
+        confirmation: "RESET",
+        wipeTestWalletBalance: true,
+        reason: "Attempt QA wipe on real customer",
+        idempotencyKey: "block-qa-wipe-real-customer-001",
+        actor: { actorType: "admin", actorId: "admin-1" },
+      }),
+    ).rejects.toMatchObject({ code: "DROPSHIP_VENDOR_NOT_QA_TEST_ACCOUNT" });
+
+    // Enabling QA Test Mode unlocks the explicit 1-step QA test wallet balance wipe inside Reset Test (QA).
+    await service.setQaTestMode({
+      vendorId: 1,
+      enabled: true,
+      reason: "Enable QA test mode on internal test account",
+      idempotencyKey: "enable-qa-for-wallet-wipe-001",
+      actor: { actorType: "admin", actorId: "admin-1" },
+    });
+
+    const qaReset = await service.resetTestVendor({
+      vendorId: 1,
+      confirmation: "RESET",
+      wipeTestWalletBalance: true,
+      reason: "Internal QA test reset with test balance wipe",
+      idempotencyKey: "qa-reset-with-wallet-wipe-001",
+      actor: { actorType: "admin", actorId: "admin-1" },
+    });
+    expect(qaReset.vendor.isQaTestAccount).toBe(true);
+    expect(qaReset.vendor.availableBalanceCents).toBe(0);
+    expect(qaReset.summary).toContain("QA test wallet wiped to $0.00 ($185.76 cash)");
   });
 
   it("deducts pro-rated unrecovered Stripe processing fees from the vendor's refund payout by default, and allows explicit goodwill waiver", async () => {

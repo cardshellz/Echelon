@@ -37,6 +37,7 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   Select,
   SelectContent,
@@ -142,6 +143,19 @@ interface AdminWalletSettlementPreviewResponse {
   slices: AdminWalletSettlementPreviewSlice[];
 }
 
+interface AdminPendingWalletSettlement {
+  status: "awaiting_topup" | "topup_failed";
+  topupId: string;
+  topupAmountCents: number;
+  grossBalanceCents: number;
+  deductedFeeCents: number;
+  netRefundCents: number;
+  expectedAvailabilityAt: string | null;
+  queuedAt: string;
+  lastCheckedAt: string | null;
+  lastError: string | null;
+}
+
 interface AdminVendorSummaryItem {
   vendorId: number;
   memberId: string;
@@ -169,6 +183,7 @@ interface AdminVendorSummaryItem {
   rewardsBalanceCents: number;
   refundableCashBalanceCents: number;
   autoReloadEnabled: boolean;
+  pendingWalletSettlement?: AdminPendingWalletSettlement | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -241,10 +256,11 @@ export default function PartnerLifecycleOpsTab() {
   const [externalReference, setExternalReference] = useState("");
   const [waiveReturnWindowHold, setWaiveReturnWindowHold] = useState(false);
   const [waiveAchCoolingHold, setWaiveAchCoolingHold] = useState(false);
+  const [authorizeBankMandate, setAuthorizeBankMandate] = useState(true);
   const [cancelOpenTestOrdersAndRmas, setCancelOpenTestOrdersAndRmas] = useState(false);
+  const [wipeTestWalletBalance, setWipeTestWalletBalance] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [topupSubmitting, setTopupSubmitting] = useState(false);
-  const [topupMessage, setTopupMessage] = useState("");
+  const [reconcilingVendorId, setReconcilingVendorId] = useState<number | null>(null);
   const [feedback, setFeedback] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
 
@@ -316,36 +332,42 @@ export default function PartnerLifecycleOpsTab() {
     setExternalReference("");
     setWaiveReturnWindowHold(false);
     setWaiveAchCoolingHold(false);
-    setTopupMessage("");
+    setAuthorizeBankMandate(true);
     setCancelOpenTestOrdersAndRmas(
       action === "reset_test" && (vendor.inFlightOrderCount > 0 || vendor.openRmaCount > 0),
+    );
+    setWipeTestWalletBalance(
+      action === "reset_test" && (vendor.refundableCashBalanceCents > 0 || vendor.rewardsBalanceCents > 0),
     );
     setErrorMessage("");
   }
 
-  async function submitStripeShortfallTopup() {
-    if (!dialogTarget || !settlementPreview || settlementPreview.achBalanceShortfallCents <= 0) return;
-    const trimmedReason = reason.trim() || "Cover vendor ACH wallet settlement balance shortfall";
-    setTopupSubmitting(true);
+  async function checkQueuedSettlementNow(vendorId: number) {
+    setReconcilingVendorId(vendorId);
     setErrorMessage("");
-    setTopupMessage("");
+    setFeedback("");
     try {
-      const response = await postJson<AdminVendorLifecycleMutationResponse>(
-        `/api/dropship/admin/vendors/${dialogTarget.vendor.vendorId}/topup-stripe-shortfall`,
-        {
-          amountCents: settlementPreview.achBalanceShortfallCents,
-          reason: trimmedReason,
-          idempotencyKey: createDropshipIdempotencyKey("vendor-topup-stripe-shortfall"),
-        },
-      );
-      setTopupMessage(response.summary);
-      await settlementPreviewQuery.refetch();
+      const res = await postJson<{
+        settledQueuedCount: number;
+        stillPendingCount: number;
+        failedTopupCount: number;
+      }>(`/api/dropship/admin/vendors/${vendorId}/reconcile-queued-settlement`, {});
+      await Promise.all([
+        vendorsQuery.refetch(),
+        queryClient.invalidateQueries({ queryKey: ["/api/dropship/admin/wallets"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/dropship/admin/audit-events"] }),
+      ]);
+      if (res.settledQueuedCount > 0) {
+        setFeedback(`Partner #${vendorId} queued Stripe refund completed and wallet settled to $0.00.`);
+      } else if (res.failedTopupCount > 0) {
+        setErrorMessage(`Partner #${vendorId} bank transfer into Stripe failed — open Settle Wallet to inspect and retry.`);
+      } else {
+        setFeedback(`Partner #${vendorId} bank transfer into Stripe is still clearing; Echelon will issue the refund automatically as soon as it lands.`);
+      }
     } catch (caught) {
-      setErrorMessage(
-        queryErrorMessage(caught, "Failed to initiate Stripe shortfall top-up."),
-      );
+      setErrorMessage(queryErrorMessage(caught, "Failed to check queued settlement status."));
     } finally {
-      setTopupSubmitting(false);
+      setReconcilingVendorId(null);
     }
   }
 
@@ -392,9 +414,17 @@ export default function PartnerLifecycleOpsTab() {
       if (dialogTarget.action === "reset_test") {
         body.confirmation = "RESET";
         body.cancelOpenTestOrdersAndRmas = cancelOpenTestOrdersAndRmas;
+        body.wipeTestWalletBalance = wipeTestWalletBalance;
       } else if (dialogTarget.action === "set_qa_test_mode") {
         body.enabled = !dialogTarget.vendor.isQaTestAccount;
       } else if (dialogTarget.action === "settle_wallet") {
+        if ((settlementPreview?.achBalanceShortfallCents ?? 0) > 0 && !authorizeBankMandate) {
+          setErrorMessage(
+            "Keep the Stripe bank debit authorization checked so Echelon can pull the shortfall from Card Shellz's payout bank automatically.",
+          );
+          setSubmitting(false);
+          return;
+        }
         body.method = settlementMethod;
         if (
           (settlementMethod === "external_payout" || settlementMethod === "split_stripe_and_external")
@@ -408,6 +438,7 @@ export default function PartnerLifecycleOpsTab() {
         body.waiveProcessingFee = waiveProcessingFee;
         body.waiveReturnWindowHold = waiveReturnWindowHold;
         body.waiveAchCoolingHold = waiveAchCoolingHold;
+        body.authorizeBankMandate = authorizeBankMandate;
       } else if (dialogTarget.action === "close") {
         body.waiveReturnWindowHold = waiveReturnWindowHold;
       }
@@ -656,6 +687,31 @@ export default function PartnerLifecycleOpsTab() {
                           <div className="mt-0.5 flex items-center gap-1 text-[11px] text-amber-800">
                             <Clock className="h-3 w-3" />
                             30d return hold: {vendor.settlementHoldDaysRemaining}d remaining
+                          </div>
+                        )}
+                        {vendor.pendingWalletSettlement?.status === "awaiting_topup" && (
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 rounded border bg-muted/40 px-2 py-1 text-xs">
+                            <span>
+                              Auto-refund queued: {formatMoney(vendor.pendingWalletSettlement.netRefundCents)} transferring via Stripe
+                              {vendor.pendingWalletSettlement.expectedAvailabilityAt
+                                ? ` (ETA ${vendor.pendingWalletSettlement.expectedAvailabilityAt.slice(0, 10)})`
+                                : ""}
+                            </span>
+                            <Button
+                              type="button"
+                              variant="link"
+                              size="sm"
+                              disabled={reconcilingVendorId === vendor.vendorId}
+                              onClick={() => checkQueuedSettlementNow(vendor.vendorId)}
+                              className="h-auto p-0 text-xs font-semibold"
+                            >
+                              {reconcilingVendorId === vendor.vendorId ? "Checking..." : "Check now"}
+                            </Button>
+                          </div>
+                        )}
+                        {vendor.pendingWalletSettlement?.status === "topup_failed" && (
+                          <div className="mt-1 rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-xs text-destructive">
+                            Stripe bank pull failed: {vendor.pendingWalletSettlement.lastError || "Click Settle Wallet to retry."}
                           </div>
                         )}
                       </TableCell>
@@ -926,44 +982,38 @@ export default function PartnerLifecycleOpsTab() {
                     {settlementPreview.plannedAchRefundCents > 0
                       && settlementPreview.stripeAvailableUsdCents !== null
                       && settlementPreview.achBalanceShortfallCents > 0 && (
-                        <div className="space-y-2 rounded border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-950">
+                        <div className="space-y-2 rounded border bg-muted/40 p-2.5 text-xs">
                           <div className="font-semibold">
-                            Your Stripe balance is {formatMoney(settlementPreview.stripeAvailableUsdCents)} (
-                            {formatMoney(settlementPreview.plannedAchRefundCents)} needed to send this bank refund).
+                            Automatic Bank Pull &amp; Refund ({formatMoney(settlementPreview.achBalanceShortfallCents)} needed in Stripe)
                           </div>
-                          <div>
-                            Transfer {formatMoney(settlementPreview.achBalanceShortfallCents)} from Card Shellz&apos;s bank into Stripe first, or pay the vendor{" "}
-                            <strong>{formatMoney(settlementPreview.netPayoutToVendorCents)}</strong> directly from your bank and select{" "}
-                            <strong>Record external payout</strong> below.
+                          <div className="text-muted-foreground">
+                            Your settled Stripe balance is currently{" "}
+                            <strong className="text-foreground">{formatMoney(settlementPreview.stripeAvailableUsdCents)}</strong>. Clicking{" "}
+                            <strong className="text-foreground">Settle &amp; Refund Wallet</strong> will automatically pull{" "}
+                            <strong className="text-foreground">{formatMoney(settlementPreview.achBalanceShortfallCents)}</strong> from Card Shellz&apos;s payout bank into Stripe and automatically refund{" "}
+                            <strong className="text-foreground">{formatMoney(settlementPreview.netStripeRefundCents)}</strong> to the vendor (closing the wallet to $0.00) as soon as that bank transfer clears.
                           </div>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            disabled={topupSubmitting || submitting}
-                            onClick={submitStripeShortfallTopup}
-                            className="h-7 border-amber-400 bg-white text-[11px] text-amber-950 hover:bg-amber-100"
-                          >
-                            {topupSubmitting
-                              ? "Starting transfer..."
-                              : `Transfer ${formatMoney(settlementPreview.achBalanceShortfallCents)} from Bank to Stripe`}
-                          </Button>
+                          <div className="flex items-start gap-2 rounded border bg-background p-2">
+                            <Checkbox
+                              id="authorize-stripe-bank-mandate"
+                              checked={authorizeBankMandate}
+                              onCheckedChange={(checked) => setAuthorizeBankMandate(checked === true)}
+                            />
+                            <Label htmlFor="authorize-stripe-bank-mandate" className="cursor-pointer text-xs font-normal leading-snug">
+                              Authorize Stripe ACH debit on Card Shellz&apos;s payout bank account to fund this vendor refund automatically
+                            </Label>
+                          </div>
                         </div>
                       )}
-
-                    {topupMessage && (
-                      <div className="rounded border border-emerald-300 bg-emerald-50 p-2 text-[11px] text-emerald-950">
-                        {topupMessage}
-                      </div>
-                    )}
                   </div>
                 )}
 
-                {dialogTarget.vendor.refundableCashBalanceCents > 0 && (
+                {dialogTarget.vendor.refundableCashBalanceCents > 0
+                  && (settlementPreview?.externalRequiredCashCents ?? 0) > 0 && (
                   <div className="space-y-2 pt-1">
-                    <label className="text-xs font-medium" htmlFor="wallet-settlement-method">
-                      How to pay the vendor
-                    </label>
+                    <Label className="text-xs font-medium" htmlFor="wallet-settlement-method">
+                      How to pay the non-Stripe / &gt;180-day portion
+                    </Label>
                     <Select
                       value={settlementMethod}
                       onValueChange={(v) => {
@@ -975,18 +1025,19 @@ export default function PartnerLifecycleOpsTab() {
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="stripe_refund">
-                          Refund through Stripe to original payment method
-                        </SelectItem>
-                        {(settlementPreview?.stripeEligibleCashCents ?? 0) > 0
-                          && (settlementPreview?.externalRequiredCashCents ?? 0) > 0 && (
-                            <SelectItem value="split_stripe_and_external">
-                              Split: {formatMoney(settlementPreview!.netStripeRefundCents)} via Stripe +{" "}
-                              {formatMoney(settlementPreview!.netExternalPayoutCents)} External Payout
-                            </SelectItem>
-                          )}
+                        {(settlementPreview?.stripeEligibleCashCents ?? 0) > 0 && (
+                          <SelectItem value="split_stripe_and_external">
+                            Split: {formatMoney(settlementPreview!.netStripeRefundCents)} via Stripe +{" "}
+                            {formatMoney(settlementPreview!.netExternalPayoutCents)} External Payout
+                          </SelectItem>
+                        )}
+                        {(settlementPreview?.stripeEligibleCashCents ?? 0) > 0 && (
+                          <SelectItem value="stripe_refund">
+                            Send eligible {formatMoney(settlementPreview!.netStripeRefundCents)} via Stripe first
+                          </SelectItem>
+                        )}
                         <SelectItem value="external_payout">
-                          Record external payout (paid from Card Shellz bank / check / USDC)
+                          Record external payout (USDC / &gt;180-day bank wire)
                         </SelectItem>
                       </SelectContent>
                     </Select>
@@ -994,18 +1045,18 @@ export default function PartnerLifecycleOpsTab() {
                     {settlementMethod === "stripe_refund"
                       && (settlementPreview?.stripeEligibleCashCents ?? 0) > 0
                       && (settlementPreview?.externalRequiredCashCents ?? 0) > 0 && (
-                        <div className="flex items-start gap-2 rounded border border-sky-200 bg-sky-50/70 p-2 text-[11px] text-sky-950">
+                        <div className="flex items-start gap-2 rounded border bg-muted/40 p-2 text-xs">
                           <Checkbox
                             id="allow-partial-stripe-only"
                             checked={allowPartialStripeOnly}
                             onCheckedChange={(checked) => setAllowPartialStripeOnly(checked === true)}
                           />
-                          <label htmlFor="allow-partial-stripe-only" className="cursor-pointer leading-snug">
+                          <Label htmlFor="allow-partial-stripe-only" className="cursor-pointer text-xs font-normal leading-snug">
                             <strong>
                               Send {formatMoney(settlementPreview!.netStripeRefundCents)} via Stripe right now
                             </strong>{" "}
                             and leave {formatMoney(settlementPreview!.externalRequiredCashCents)} in the wallet until you send the external payout.
-                          </label>
+                          </Label>
                         </div>
                       )}
 
@@ -1082,19 +1133,40 @@ export default function PartnerLifecycleOpsTab() {
             {dialogTarget?.action === "reset_test" && (
               <div className="space-y-3">
                 {(dialogTarget.vendor.inFlightOrderCount > 0 || dialogTarget.vendor.openRmaCount > 0) && (
-                  <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50/70 p-3 text-xs text-amber-950">
+                  <div className="flex items-start gap-2 rounded-md border bg-muted/40 p-3 text-xs">
                     <Checkbox
                       id="cancel-open-test-orders-rmas"
                       checked={cancelOpenTestOrdersAndRmas}
                       onCheckedChange={(checked) => setCancelOpenTestOrdersAndRmas(checked === true)}
                     />
-                    <label htmlFor="cancel-open-test-orders-rmas" className="cursor-pointer leading-snug">
+                    <Label htmlFor="cancel-open-test-orders-rmas" className="cursor-pointer text-xs font-normal leading-snug">
                       <strong>
-                        Cancel {dialogTarget.vendor.inFlightOrderCount} unshipped QA test order(s) & close{" "}
+                        Cancel {dialogTarget.vendor.inFlightOrderCount} unshipped QA test order(s) &amp; close{" "}
                         {dialogTarget.vendor.openRmaCount} open test RMA(s)
                       </strong>
-                      : stops any unshipped OMS/WMS test orders, refunds debited test order funds back to the wallet ledger cleanly, and closes uncredited test RMAs so you can run <strong>Settle Wallet</strong> right after.
-                    </label>
+                      : stops any unshipped OMS/WMS test orders, refunds debited test order funds back to the wallet ledger cleanly, and closes uncredited test RMAs.
+                    </Label>
+                  </div>
+                )}
+
+                {(dialogTarget.vendor.refundableCashBalanceCents > 0 || dialogTarget.vendor.rewardsBalanceCents > 0) && (
+                  <div className="flex items-start gap-2 rounded-md border bg-muted/40 p-3 text-xs">
+                    <Checkbox
+                      id="wipe-qa-test-wallet-balance"
+                      checked={wipeTestWalletBalance}
+                      onCheckedChange={(checked) => setWipeTestWalletBalance(checked === true)}
+                    />
+                    <Label htmlFor="wipe-qa-test-wallet-balance" className="cursor-pointer text-xs font-normal leading-snug">
+                      <strong>
+                        Also wipe remaining QA test wallet balance (
+                        {formatMoney(dialogTarget.vendor.refundableCashBalanceCents)}
+                        {dialogTarget.vendor.rewardsBalanceCents > 0
+                          ? ` + ${formatMoney(dialogTarget.vendor.rewardsBalanceCents)} pts`
+                          : ""}
+                        ) to $0.00
+                      </strong>{" "}
+                      (no Stripe money transfer — strictly locked to internal QA Test Mode accounts; uncheck if you want to test a live Stripe refund via Settle Wallet instead).
+                    </Label>
                   </div>
                 )}
 
