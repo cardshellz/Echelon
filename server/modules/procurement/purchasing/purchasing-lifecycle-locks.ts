@@ -1,4 +1,4 @@
-import { and, desc, eq, getTableColumns, inArray, lte, ne, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, ne, sql } from "drizzle-orm";
 import { readIntegerCents } from "@shared/money-read";
 import {
   poApprovalTiers as poApprovalTiersTable,
@@ -8,10 +8,7 @@ import {
   vendorProducts as vendorProductsTable,
 } from "@shared/schema";
 import { purchaseApprovalLinesFingerprint } from "../application/purchase-approval-review";
-import {
-  assertUniqueHighestApprovalTier,
-  PurchaseApprovalAuthorityError,
-} from "../domain/purchase-order-approval.policy";
+import { readMatchingApprovalTier } from "./approval-policy-reader";
 import { PoLifecycleError } from "../application/purchase-order-lifecycle.service";
 import {
   millisecondTransactionTimestamp,
@@ -219,25 +216,7 @@ export function createPurchasingLifecycleLocks(
     };
   }
 
-  async function getMatchingApprovalTierTx(tx: any, totalCents: number): Promise<any | null> {
-    const rows = await tx
-      .select()
-      .from(poApprovalTiersTable)
-      .where(and(
-        lte(poApprovalTiersTable.thresholdCents, totalCents),
-        eq(poApprovalTiersTable.active, 1),
-      ))
-      .orderBy(desc(poApprovalTiersTable.thresholdCents), poApprovalTiersTable.id)
-      .limit(2)
-      .for("share");
-    try {
-      assertUniqueHighestApprovalTier(rows);
-    } catch (error) {
-      if (error instanceof PurchaseApprovalAuthorityError) throw new PurchasingError(error.message, error.statusCode, error.details);
-      throw error;
-    }
-    return rows[0] ?? null;
-  }
+  const getMatchingApprovalTierTx = readMatchingApprovalTier;
 
   async function getActiveApprovalTiersTx(tx: any): Promise<any[]> {
     return await tx
@@ -573,16 +552,20 @@ export function createPurchasingLifecycleLocks(
   async function moveLockedPoToPendingApproval(
     tx: any,
     economics: LockedLifecycleEconomics,
-    tier: any,
+    requirement: { id: number; tierName: string } | {
+      reason: "PO_APPROVAL_PERMISSION_REQUIRED" | "PO_APPROVAL_SCOPE_UNSUPPORTED"
+        | "WORKSPACE_INDEPENDENT_APPROVER_REQUIRED" | "WORKSPACE_EXPLICIT_APPROVAL_REQUIRED";
+    },
     userId?: string,
     approvalInvalidated = false,
   ): Promise<any> {
     const fromStatus = economics.po.status;
+    const tier = "id" in requirement ? requirement : null;
     const updated = await updateLockedLifecycleHeader(tx, economics, {
       ...lifecycleTotalsPatch(economics),
       status: "pending_approval",
       physicalStatus: "draft",
-      approvalTierId: tier.id,
+      approvalTierId: tier?.id ?? null,
       approvedBy: null,
       approvedAt: null,
       approvalNotes: null,
@@ -594,7 +577,7 @@ export function createPurchasingLifecycleLocks(
       [{
         fromStatus,
         toStatus: "pending_approval",
-        notes: approvalInvalidated
+        notes: !tier ? "An authorized approver must explicitly approve this order." : approvalInvalidated
           ? `Approval invalidated by changed economics; ${tier.tierName} approval is required`
           : `Approval required: ${tier.tierName}`,
       }],
@@ -603,8 +586,9 @@ export function createPurchasingLifecycleLocks(
         payload: {
           from_status: fromStatus,
           to_status: "pending_approval",
-          tier_id: tier.id,
-          tier_name: tier.tierName,
+          tier_id: tier?.id ?? null,
+          tier_name: tier?.tierName ?? null,
+          ...("reason" in requirement ? { approval_reason: requirement.reason } : {}),
           total_cents: economics.totalCents,
           approval_invalidated: approvalInvalidated,
         },

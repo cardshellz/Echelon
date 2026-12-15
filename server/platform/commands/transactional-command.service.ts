@@ -2,6 +2,13 @@ export const FINANCIAL_COMMAND_CONTRACT_VERSION = 1;
 
 export type FinancialCommandActorType = "user" | "service" | "system";
 
+export type FinancialCommandIntent = Readonly<{
+  operatorHash: string;
+  scopeHash: string;
+  /** Preserve exact historical requests reserved before this binding existed. */
+  legacyCommandName?: string;
+}>;
+
 export type FinancialCommandDescriptor = {
   actorType: FinancialCommandActorType;
   actorId: string;
@@ -10,6 +17,8 @@ export type FinancialCommandDescriptor = {
   resourceKey: string;
   idempotencyKey: string;
   requestHash: string;
+  /** When specified, only this exact operator can recover the retained result. */
+  intent?: FinancialCommandIntent;
   commandName: string;
   contractVersion: number;
 };
@@ -87,6 +96,9 @@ export class FinancialCommandError extends Error {
 function assertDescriptor(descriptor: FinancialCommandDescriptor): void {
   if (!/^[a-f0-9]{64}$/.test(descriptor.requestHash)) {
     throw new TypeError("Financial command requestHash must be a lowercase SHA-256 digest");
+  }
+  if (descriptor.intent && ![descriptor.intent.operatorHash, descriptor.intent.scopeHash].every(hash => /^[a-f0-9]{64}$/.test(hash))) {
+    throw new TypeError("Command intent requires a valid operator and scope digest");
   }
   if (!descriptor.actorId || !descriptor.routeTemplate || !descriptor.resourceKey) {
     throw new TypeError("Financial command scope is incomplete");

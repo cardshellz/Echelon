@@ -1,0 +1,43 @@
+import { createHash } from "node:crypto";
+import { workspaceSnapshotSchema, type WorkspaceSnapshot } from "@shared/procurement/workspace";
+import { canonicalJson } from "@shared/utils/canonical-json";
+import type { Transaction } from "../application/purchase-workspace-read";
+import { readAp } from "./owners/ap";
+import { readCosting } from "./owners/costing";
+import { readInventory } from "./owners/inventory";
+import { projectObligations, readPurchasing } from "./owners/purchasing";
+import { readReceiving } from "./owners/receiving";
+import { readShipping } from "./owners/shipping";
+
+/** The authorized caller owns one read-only REPEATABLE READ transaction.
+ * Each owner receives that reader; no pool, locks, caches or lazy repairs. */
+export async function readWorkspaceSnapshot(reader: Transaction, orderId: number): Promise<WorkspaceSnapshot | null> {
+  const purchase = await readPurchasing(reader, orderId);
+  if (!purchase) return null;
+  const { scope, products, approvalReview } = purchase;
+  const shipping = await readShipping(reader, scope);
+  const receiving = await readReceiving(reader, scope, products, shipping.assignments);
+  const obligations = projectObligations(products, receiving.credits, shipping.exceptions.length ? null : receiving.assignments);
+  const inventory = await readInventory(reader, receiving.dock);
+  const costs = await readCosting(reader, scope, receiving.costs);
+  const ap = await readAp(reader, scope);
+
+  const view = {
+    order: { ...purchase.order, financialStatus: ap.financialStatus, lines: obligations.lines },
+    balances: { ...obligations.balances, ...ap.balances, pendingPutawayPieces: inventory.pendingPutawayPieces },
+    sources: { shipments: shipping.sources, receipts: receiving.sources, invoices: ap.invoices, payments: ap.payments },
+    costing: costs.costing,
+    approvalReview,
+    exceptions: [
+      ...purchase.exceptions, ...obligations.exceptions, ...shipping.exceptions, ...receiving.exceptions,
+      ...inventory.exceptions, ...costs.exceptions, ...ap.exceptions,
+    ],
+  };
+  // Hash sorted source evidence too. A move between unchanged totals, a
+  // replacement posting or revised purchase terms still invalidate review.
+  const version = createHash("sha256").update(canonicalJson({
+    contract: "procurement.order.v1", view, purchasing: purchase.evidence, shipping: shipping.evidence,
+    receiving: receiving.evidence, inventory: inventory.evidence, costing: costs.evidence, ap: ap.evidence,
+  })).digest("hex");
+  return workspaceSnapshotSchema.parse({ ...view, version });
+}

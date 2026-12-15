@@ -54,6 +54,16 @@ describe("reviewed purchase approval command identity", () => {
     await expect(commands.execute(1, body, "operator-a", descriptor)).rejects.toMatchObject({ code: "PO_APPROVAL_RESULT_INVALID" });
     expect(owner.approve).not.toHaveBeenCalled();
   });
+  it("rechecks permission after waiting on a replay", async () => {
+    const { descriptor, commands, owner, repository } = setup();
+    owner.authorize.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("revoked while waiting"));
+    vi.mocked(repository.reserve).mockResolvedValueOnce({ kind: "replay", result: {
+      commandId: 1, replayed: true, terminalState: "rejected", httpStatus: 412, body: {},
+    } });
+    await expect(commands.execute(1, body, "operator-a", descriptor)).rejects.toThrow("revoked while waiting");
+    expect(owner.approve).not.toHaveBeenCalled();
+  });
+
   it("does not publish an invalid fresh owner result as a successful durable command", async () => {
     const { commands, descriptor, repository, owner } = setup();
     owner.approve.mockResolvedValueOnce({ ...result, totalCents: 100000 });

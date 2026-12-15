@@ -5,7 +5,9 @@ import { PurchaseOrderStatusBadge } from "@/features/purchasing/PurchaseOrderSta
 import { purchaseOrderStatus, resolveCurrentPhysicalStatus } from "@shared/procurement/purchase-order-status";
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { useLocation } from "wouter";
+import { Link, useLocation } from "wouter";
+import { useProcurementSearch } from "@/hooks/use-procurement-navigation";
+import { ORDER_LIST_STAGES, orderListFilters, orderListReturnHref, orderListSearch, orderOverviewHref } from "@/lib/procurement-order-list";
 import { formatProcurementScheduleDate } from "@/lib/procurement-schedule-date";
 import { purchaseOrderFinancialDisplay, PO_FINANCIAL_WORKFLOW_LABELS } from "@/lib/po-financial-display";
 import { poFinancialWorkflowStateSchema, type PoFinancialWorkflow } from "@shared/procurement/po-financial-workflow";
@@ -206,15 +208,32 @@ export default function PurchaseOrders() {
   const [, navigate] = useLocation();
 
   // Filters
-  const [statusFilter, setStatusFilter] = useState("active");
-  const [searchQuery, setSearchQuery] = useState(() => {
-    if (typeof window === "undefined") return "";
-    return new URLSearchParams(window.location.search).get("search") ?? "";
-  });
+  const query = useProcurementSearch();
+  const [initial] = useState(() => orderListFilters(query));
+  const [statusFilter, setStatusFilter] = useState(initial.scope);
+  const [searchQuery, setSearchQuery] = useState(initial.search);
   const [vendorFilter, setVendorFilter] = useState<number | null>(null);
   // Phase 2: dual-track filter chips
-  const [physicalFilter, setPhysicalFilter] = useState<string | null>(null);
-  const [financialFilter, setFinancialFilter] = useState<PoFinancialWorkflow["state"] | null>(null);
+  const [physicalFilter, setPhysicalFilter] = useState(initial.physical);
+  const [financialFilter, setFinancialFilter] = useState<PoFinancialWorkflow["state"] | null>(initial.financial);
+  const listSearch = orderListSearch({
+    scope: statusFilter, search: searchQuery, physical: physicalFilter, financial: financialFilter,
+  });
+  const restoreFocus = useRef(new URLSearchParams(query).get("focusOrder"));
+
+  function overviewLink(po: PurchaseOrder) {
+    return (
+      <Link
+        className="inline-flex min-h-11 items-center text-sm font-medium text-primary hover:underline"
+        aria-label={`Overview for ${po.poNumber}`}
+        data-order-overview={po.id}
+        href={orderOverviewHref(po.id, listSearch)}
+        onClick={() => navigate(orderListReturnHref(po.id, listSearch), { replace: true })}
+      >
+        Overview
+      </Link>
+    );
+  }
 
   // Spec A feature flag. Default to the full-page spreadsheet editor unless an
   // admin explicitly disables `useNewPoEditor` in Purchasing Settings.
@@ -318,6 +337,16 @@ export default function PurchaseOrders() {
       return result;
     },
   });
+
+  useEffect(() => {
+    if (!restoreFocus.current || poListLoading || poListRefreshing || poListError) return;
+    // The desktop table and mobile cards share the result. Only the visible
+    // link can receive focus when returning from a workspace.
+    const visible = Array.from(document.querySelectorAll<HTMLElement>("[data-order-overview]"))
+      .find(link => link.dataset.orderOverview === restoreFocus.current && link.getClientRects().length);
+    restoreFocus.current = null;
+    visible?.focus();
+  }, [poListLoading, poListRefreshing, poListError]);
 
   const { data: vendors = [] } = useQuery<Vendor[]>({
     queryKey: ["/api/vendors"],
@@ -696,17 +725,7 @@ export default function PurchaseOrders() {
       <div className="flex flex-wrap gap-2 items-center">
         <span className="text-xs text-muted-foreground">Physical:</span>
         {(
-          [
-            null,
-            "draft",
-            "sent",
-            "acknowledged",
-            "shipped",
-            "in_transit",
-            "arrived",
-            "receiving",
-            "received",
-          ] as (string | null)[]
+          [null, ...ORDER_LIST_STAGES]
         ).map((val) => (
           <button
             key={val ?? "all-phys"}
@@ -754,7 +773,9 @@ export default function PurchaseOrders() {
             <Card
               key={po.id}
               className="cursor-pointer active:bg-accent/50"
-              onClick={() => navigate(poHref(po))}
+              onClick={event => {
+                if (!(event.target instanceof Element && event.target.closest("a"))) navigate(poHref(po));
+              }}
             >
               <CardContent className="p-3">
                 <div className="flex items-start justify-between gap-2">
@@ -762,6 +783,7 @@ export default function PurchaseOrders() {
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-mono font-medium text-sm">{po.poNumber}</span>
                       <PurchaseOrderStatusBadge purchaseOrder={po} />
+                      {overviewLink(po)}
                       {po.priority === "rush" && <Badge variant="destructive" className="text-xs">Rush</Badge>}
                       {po.priority === "high" && <Badge variant="outline" className="text-xs text-orange-600 border-orange-300">High</Badge>}
                     </div>
@@ -827,11 +849,14 @@ export default function PurchaseOrders() {
                 <TableRow
                   key={po.id}
                   className="cursor-pointer"
-                  onClick={() => navigate(poHref(po))}
+                  onClick={event => {
+                    if (!(event.target instanceof Element && event.target.closest("a"))) navigate(poHref(po));
+                  }}
                 >
                   <TableCell className="font-mono font-medium">
                     <div className="flex items-center gap-2">
-                      {po.poNumber}
+                      <span>{po.poNumber}</span>
+                      {overviewLink(po)}
                       {po.priority === "rush" && <Badge variant="destructive" className="text-xs">Rush</Badge>}
                       {po.priority === "high" && <Badge variant="outline" className="text-xs text-orange-600 border-orange-300">High</Badge>}
                     </div>

@@ -455,6 +455,7 @@ describe("writer-ratchet (P2.1)", () => {
 
   it.each([
     ["public.audit_events", "server/infrastructure/transactional-audit.ts"],
+    ["public.financial_command_operators", "server/platform/commands/command-results.repository.ts"],
     ["public.financial_command_results", "server/platform/commands/command-results.repository.ts"],
     ["public.idempotency_keys", "server/infrastructure/idempotency-keys.repository.ts"],
     ["shipping.pack_plan_parcels", "modules/cartonization"],
@@ -468,6 +469,7 @@ describe("writer-ratchet (P2.1)", () => {
 
   it.each([
     ["public.audit_events", "server/infrastructure/transactional-audit.ts"],
+    ["public.financial_command_operators", "server/platform/commands/command-results.repository.ts"],
     ["public.financial_command_results", "server/platform/commands/command-results.repository.ts"],
     ["public.idempotency_keys", "server/infrastructure/idempotency-keys.repository.ts"],
     ["shipping.pack_plan_parcels", "modules/cartonization"],

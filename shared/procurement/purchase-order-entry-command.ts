@@ -56,7 +56,15 @@ export function purchaseOrderEntryResultMatchesRequest(result: PurchaseOrderEntr
   if (result.dispatch_recorded !== undefined && result.dispatch_recorded !== false) return false;
   if (result.sendError !== undefined && (typeof result.sendError !== "string" || !result.sendError.trim())) return false;
   if (command.action === "duplicate") return result.po.status === "draft" && result.id === result.po.id && result.po_number === result.po.poNumber;
-  if (command.action === "prepare") return result.po.status === "approved" && result.id === result.po.id;
+  if (command.action === "prepare") {
+    if (result.id !== result.po.id) return false;
+    if (result.po.status === "approved") return true;
+    // The solo preparation route returns the same header flattened and nested.
+    // A submitted draft has no approver and is never evidence of dispatch.
+    return result.po.status === "pending_approval" && result.status === "pending_approval"
+      && result.po.approvedBy === null && result.po.approvedAt === null
+      && result.approvedBy === null && result.approvedAt === null;
+  }
   if (command.action === "prepare-document") return result.po.status !== "draft" && result.dispatch_recorded === false
     && result.pending_approval === (result.po.status === "pending_approval") && result.pdf === null;
   const prepare = command.payload.prepare_for_supplier === true || command.payload.advance_to_sent === true;

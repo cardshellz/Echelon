@@ -42,6 +42,24 @@ describe("purchase order entry durable client", () => {
     vi.stubGlobal("fetch", fetch);
     await client.execute(command); expect(store.read()).toBeNull(); expect(fetch).toHaveBeenCalledTimes(1);
   });
+  it("confirms a pending supplier preparation without representing it as approved", async () => {
+    const { store, client } = setup();
+    const command = commands[3];
+    const approved = result(command);
+    const po = { ...approved.po, status: "pending_approval", approvedBy: null, approvedAt: null };
+    const pending = { ...approved, ...po, po, pending_approval: true };
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(reply({ ...pending, status: "approved" }))
+      .mockResolvedValueOnce(reply({ ...pending, po: { ...po, approvedBy: "someone" } }))
+      .mockResolvedValueOnce(reply(pending));
+    vi.stubGlobal("fetch", fetch);
+    await expect(client.execute(command)).rejects.toMatchObject({ code: "PURCHASE_ORDER_ENTRY_RESPONSE_INVALID" });
+    const saved = store.read()!;
+    await expect(client.execute(command, saved)).rejects.toMatchObject({ code: "PURCHASE_ORDER_ENTRY_RESPONSE_INVALID" });
+    expect(store.read()).toEqual(saved);
+    await expect(client.execute(command, saved)).resolves.toMatchObject({ status: "pending_approval", po });
+    expect(store.read()).toBeNull();
+  });
   it.each(commands)("recovers $action after lost response and reload with identical method, body and key", async command => {
     const { storage, store, client } = setup();
     const fetch = vi.fn().mockRejectedValueOnce(new Error("reply lost")).mockResolvedValueOnce(reply(result(command))); vi.stubGlobal("fetch", fetch);

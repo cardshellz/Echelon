@@ -95,6 +95,7 @@ const SlottingSetup = lazyPage(() => import("@/pages/SlottingSetup"));
 const ChannelAllocation = lazyPage(() => import("@/pages/ChannelAllocation"));
 const ProductLines = lazyPage(() => import("@/pages/ProductLines"));
 const ShippingGroups = lazyPage(() => import("@/pages/ShippingGroups"));
+const ProcurementOrder = lazyPage(() => import("@/pages/ProcurementOrder"));
 const PurchaseOrders = lazyPage(() => import("@/pages/PurchaseOrders"));
 const PurchaseOrderDetail = lazyPage(() => import("@/pages/PurchaseOrderDetail"));
 const PurchaseOrderEdit = lazyPage(() => import("@/pages/PurchaseOrderEdit"));
@@ -494,6 +495,9 @@ function Router() {
         <Route path="/enterprise"><Redirect to="/" /></Route>
         <Route path="/demand-planner">
           <ProtectedRoute component={DemandPlanner} requiredPermission={{ resource: "purchasing", action: "view" }} />
+        </Route>
+        <Route path="/procurement/orders/:id">
+          {(params) => <ProtectedRoute key={params.id} component={ProcurementOrder} requiredPermission={PURCHASING_READ_PERMISSION} />}
         </Route>
         {/* New-PO editor routes (Spec A). MUST be registered before
             /purchase-orders/:id so wouter does not match 'new' as an :id. */}

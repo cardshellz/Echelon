@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useLocation, useSearch } from "wouter";
+import { Link, useLocation } from "wouter";
 import { RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -13,14 +13,16 @@ import { PurchaseApprovalRecovery as PurchaseApprovalRecoveryNotice } from "@/fe
 import { PurchaseLifecycleWorkspace } from "@/features/purchasing/PurchaseLifecycleWorkspace";
 import { PurchaseOrderEntryRecoveryNotice } from "@/features/purchasing/PurchaseOrderEntryRecovery";
 import { usePoShipmentCosts } from "@/features/purchasing/use-po-shipment-costs";
-import { useProcurementNavigation } from "@/hooks/use-procurement-navigation";
+import { useProcurementNavigation, useProcurementSearch } from "@/hooks/use-procurement-navigation";
 import { usePurchaseApproval } from "@/hooks/use-purchase-approval";
 import { usePurchaseOrderEntry } from "@/hooks/use-purchase-order-entry";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/lib/auth";
 import { parseProcurementJourney, procurementRecordHref } from "@/lib/procurement-navigation";
 import { procurementScheduleDateInput } from "@/lib/procurement-schedule-date";
-import type { PurchaseApprovalIntent, PurchaseApprovalRecovery } from "@/lib/purchase-approval-command";
+import { PurchaseApprovalRetryAvailable, type PurchaseApprovalIntent, type PurchaseApprovalRecovery } from "@/lib/purchase-approval-command";
+import { reviewedApproval } from "@/features/procurement/approval-review";
+import { loadOrderWorkspace } from "@/features/procurement/order-workspace";
 import { parseSupplierDispatchResult, parseSupplierPreparationResult, supplierDispatchReviewedVersion } from "@/lib/supplier-dispatch";
 import { poFinancialWorkflowSchema } from "@shared/procurement/po-financial-workflow";
 import { projectPurchaseLineShipping, type PurchaseLineShipping } from "@shared/procurement/purchase-line-shipping";
@@ -74,7 +76,7 @@ export default function PurchaseOrderDetail() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [location, navigate] = useLocation();
-  const searchStr = useSearch();
+  const searchStr = useProcurementSearch();
   const procurementNavigation = useProcurementNavigation();
   const poId = procurementNavigation.record?.kind === "purchase" ? procurementNavigation.record.id : null;
   const navigationIdentity = procurementNavigation.record
@@ -296,7 +298,21 @@ export default function PurchaseOrderDetail() {
 
   const canSubmitPo = canLifecycleAction("submit", po?.status === "draft");
   const canReturnPoToDraft = canLifecycleAction("return_to_draft", po?.status === "pending_approval");
-  const canApprovePo = canLifecycleAction("approve", po?.status === "pending_approval");
+  // Read before the click so an offline approval can still persist the
+  // reviewed version. Never silently upgrade a user's review at submission.
+  const needsApprovalReview = purchaseApproval.allowed && !!poId && po?.id === poId &&
+    (po.status === "draft" || po.status === "pending_approval");
+  const review = useQuery({
+    queryKey: ["/api/v1/procurement/orders", poId, "approval", shipmentCommandUser?.id, po?.status, po?.updatedAt, po?.approvalLinesFingerprint],
+    queryFn: ({ signal }) => loadOrderWorkspace(String(poId), signal),
+    enabled: needsApprovalReview,
+    staleTime: 0, gcTime: 0, retry: false, networkMode: "always", meta: { handlesLoadError: true },
+  });
+  const approvalIntent = React.useMemo(
+    () => needsApprovalReview && review.data ? reviewedApproval(po, review.data) : null,
+    [needsApprovalReview, po, review.data],
+  );
+  const canApprovePo = !!approvalIntent && !review.isError;
   // Supplier email uses purchasing:edit. Only the external attestation
   // endpoint requires purchasing:create, even for an approved order.
   const dispatchAvailable = canLifecycleAction("send", po?.status === "approved");
@@ -384,17 +400,19 @@ export default function PurchaseOrderDetail() {
     mutationFn: async (request: {
       body: PurchaseApprovalIntent;
       recovery?: PurchaseApprovalRecovery;
+      retry?: PurchaseApprovalRetryAvailable;
       navigation: NavigationSnapshot;
       visit: ReturnType<typeof purchaseApproval.captureVisit>;
     }) => {
       if (!request.navigation.isCurrent() || !request.visit.isCurrent()) {
         throw new Error("The purchase review changed. Review the current purchase and operator before approving.");
       }
-      return purchaseApproval.execute(request.body, request.recovery);
+      return purchaseApproval.execute(request.body, request.recovery, request.retry);
     },
     onSuccess: (_approved, request) => {
       void queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${request.body.purchaseOrderId}`] });
       void queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${request.body.purchaseOrderId}/history`] });
+      void queryClient.invalidateQueries({ queryKey: ["/api/v1/procurement/orders", request.body.purchaseOrderId] });
       void queryClient.invalidateQueries({ queryKey: ["/api/purchase-orders"] });
       if (request.navigation.isCurrent() && request.visit.isCurrent()) {
         toast({ title: "Purchase approval confirmed", description: "The reviewed purchase terms and approval are saved in history." });
@@ -403,38 +421,26 @@ export default function PurchaseOrderDetail() {
     onError: (error: Error, request) => {
       if (!request.navigation.isCurrent() || !request.visit.isCurrent()) return;
       void queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${request.body.purchaseOrderId}`] });
+      void queryClient.invalidateQueries({ queryKey: ["/api/v1/procurement/orders", request.body.purchaseOrderId] });
       toast({ title: "Purchase approval was not confirmed", description: error.message, variant: "destructive" });
     },
   });
-  const approvalBlocked = approveMutation.isPending || !purchaseApproval.allowed || !purchaseApproval.ready || Boolean(purchaseApproval.recovery || purchaseApproval.error);
+  const approvalBlocked = !canApprovePo || review.isFetching || isPoRefreshing || !!poError || approveMutation.isPending ||
+    !purchaseApproval.ready || Boolean(purchaseApproval.recovery || purchaseApproval.error);
 
   function approveReviewedPurchase() {
-    if (approvalBlocked || !poId || !po || po.id !== poId) return;
-    try {
-      const expectedUpdatedAt = supplierDispatchReviewedVersion(po.updatedAt);
-      approveMutation.mutate({
-        body: {
-          purchaseOrderId: poId,
-          expectedUpdatedAt,
-          expectedTotalCents: po.totalCents,
-          expectedLinesFingerprint: po.approvalLinesFingerprint,
-        },
-        navigation: captureNavigation(),
-        visit: purchaseApproval.captureVisit(),
-      });
-    } catch (error) {
-      toast({
-        title: "Purchase review required",
-        description: error instanceof Error ? error.message : "Reload and review the current purchase terms.",
-        variant: "destructive",
-      });
-    }
+    if (approvalBlocked || !approvalIntent || approvalIntent.purchaseOrderId !== poId) return;
+    approveMutation.mutate({
+      body: approvalIntent,
+      navigation: captureNavigation(),
+      visit: purchaseApproval.captureVisit(),
+    });
   }
 
-  function recoverPurchaseApproval(recovery: PurchaseApprovalRecovery) {
+  function recoverPurchaseApproval(recovery: PurchaseApprovalRecovery, retry?: PurchaseApprovalRetryAvailable) {
     approveMutation.mutate({
       body: recovery.body,
-      recovery,
+      recovery, retry,
       navigation: captureNavigation(),
       visit: purchaseApproval.captureVisit(),
     });
@@ -601,7 +607,9 @@ export default function PurchaseOrderDetail() {
       }
       toast({
         title: updatedPo.status === "pending_approval" ? "Submitted for approval" : "PO ready for supplier review",
-        description: "Supplier dispatch has not been recorded. Review the document before sending it outside Echelon.",
+        description: updatedPo.status === "pending_approval"
+          ? "An authorized approver must review the order before you prepare the supplier document. Supplier dispatch has not been recorded."
+          : "Supplier dispatch has not been recorded. Review the document before sending it outside Echelon.",
       });
     },
     onError: (err: Error, _variables, context) => {
@@ -956,6 +964,7 @@ export default function PurchaseOrderDetail() {
       error={purchaseApproval.error}
       pending={approveMutation.isPending}
       allowed={purchaseApproval.allowed}
+      retry={approveMutation.error instanceof PurchaseApprovalRetryAvailable ? approveMutation.error : null}
       onRecover={recoverPurchaseApproval}
       onRefresh={purchaseApproval.refresh}
     />
@@ -1034,6 +1043,16 @@ export default function PurchaseOrderDetail() {
       <ProcurementContext navigation={procurementNavigation} />
       {approvalRecoveryPanel}
       {entryRecoveryPanel}
+
+      {needsApprovalReview && !purchaseApproval.recovery && !review.isFetching && !isPoRefreshing &&
+        (review.isError || (review.data?.approvalReview && !approvalIntent)) && (
+          <div role="alert" className="flex flex-wrap items-center gap-3 rounded-md border p-3 text-sm">
+            Purchase terms or approval access could not be verified. Reload and review the order before approving.
+            <Button type="button" variant="outline" onClick={() => { void refetchPo(); void review.refetch(); }}>
+              Reload approval details
+            </Button>
+          </div>
+        )}
 
       <PoDetailHeaderBar
         po={po}
