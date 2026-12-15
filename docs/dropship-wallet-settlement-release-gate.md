@@ -1,0 +1,7 @@
+# Dropship wallet settlement release gate
+
+Stripe-funded wallet closure is off unless `DROPSHIP_ENABLE_STRIPE_WALLET_SETTLEMENT=true` is explicitly set. This covers manual Stripe closures, split closures, and all queued refund entry points (maintenance, Stripe webhook, and Admin Check now). Previews stay available. Queued records, references, and wallet balances are preserved while paused. An outstanding queue or failed settlement must be reconciled before recording an external payout.
+
+Automatic bank top-ups additionally require `DROPSHIP_ENABLE_AUTO_STRIPE_TOPUPS=true`. `DROPSHIP_DISABLE_AUTO_STRIPE_TOPUPS=true` overrides that setting. The worker no longer starts new refunds for inactive vendors; it can only process a previously authorized settlement when execution is enabled. A new admin click does not replace that queued request.
+
+Do not enable Stripe closure in production until integration tests prove that Stripe refund states (pending, succeeded, failed, and unknown after a timeout) govern wallet posting, not just the linked top-up. Reconcile existing work first. Match the bank transfer ID and amount, Stripe refund IDs and states, gross balance, vendor payout, and any verified external payout to the same wallet. Do not re-send, zero, or close a wallet on a pending or ambiguous outcome. A reference to an external payout is evidence to verify, not a payment instruction. Confirm the refund-fee policy and its effective date for existing deposits separately.
