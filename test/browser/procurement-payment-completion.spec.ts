@@ -113,3 +113,156 @@ for(const screen of ["payments","invoice","dashboard","po"] as const){
    expect(failures).toEqual([]);
  });
 }
+
+test.describe("PO advances", () => {
+  const url = "/purchase-orders/17?tab=lifecycle";
+  const depositUrl = "**/api/purchase-orders/17/deposits";
+
+  async function openOrder(page: Page, status: "approved" | "draft" | "cancelled" = "approved") {
+    const failures = await installFixtures(page);
+    await page.route("**/api/purchase-orders/17", route => route.fulfill({
+      json: { ...po(17), currency: "USD", status, physicalStatus: status === "cancelled" ? "cancelled" : "draft" },
+    }));
+    await page.route("**/api/purchase-orders/17/invoices", route => route.fulfill({ json: { invoices: [] } }));
+    return failures;
+  }
+
+  function summary(appliedCents: number) {
+    const available = 10000 - appliedCents;
+    return {
+      purchaseOrderId: 17, currency: "USD", poTotalCents: 10000, totalDepositCents: 10000,
+      appliedDepositCents: appliedCents, unappliedDepositCents: available,
+      deposits: [{
+        id: 53, purchaseOrderId: 17, apPaymentId: 90, paymentNumber: "PAY-90", vendorId: 2, currency: "USD",
+        paymentDate: "2026-10-19T00:00:00.000Z", paymentCalendarDate: "2026-10-19", paymentMethod: "wire",
+        referenceNumber: "WIRE-17", bankAccountLabel: null, status: "completed", totalAmountCents: 10000,
+        depositPercent: 100, notes: null, createdBy: "test-user", createdAt: "2026-10-19T10:00:00.000Z",
+        balanceState: available ? "available" : "fully_applied", appliedAmountCents: appliedCents,
+        unappliedAmountCents: available, balanceVersion: (appliedCents ? "b" : "a").repeat(64),
+      }],
+    };
+  }
+
+  test("drafts cannot record an advance", async ({ page }) => {
+    const failures = await openOrder(page, "draft");
+    await page.goto(url);
+    const bills = page.getByTestId("po-stage-bills");
+    await expect(bills).toBeVisible();
+    await expect(bills.getByRole("button", { name: "Record advance" })).toHaveCount(0);
+    expect(failures).toEqual([]);
+  });
+
+  test("unverified advance history blocks new cash until a verified reload", async ({ page }) => {
+    const failures = await openOrder(page);
+    let malformed = true;
+    await page.route(depositUrl, route => malformed ? route.fulfill({ json: [] }) : route.fallback());
+    await page.goto(url);
+    const bills = page.getByTestId("po-stage-bills");
+    const record = bills.getByRole("button", { name: "Record advance" });
+    await expect(bills.getByRole("alert")).toContainText("Payment history is unavailable");
+    await expect(record).toBeDisabled();
+    malformed = false;
+    await bills.getByRole("button", { name: "Reload balances" }).click();
+    await expect(record).toBeEnabled();
+    expect(failures).toEqual([]);
+  });
+
+  test("recovers a lost advance reply after navigation without creating or applying a bill", async ({ page }) => {
+    const failures = await openOrder(page);
+    const requests: Array<{ key: string; body: unknown }> = [];
+    await page.route(depositUrl, route => {
+      const request = route.request();
+      if (request.method() === "GET") return requests.length ? route.fulfill({ json: summary(0) }) : route.fallback();
+      if (request.method() !== "POST") return route.fallback();
+      const key = request.headers()["idempotency-key"];
+      const body = request.postDataJSON();
+      requests.push({ key, body });
+      if (requests.length === 1) return route.abort("failed");
+      const receipt = recordedPaymentReply({
+        vendorId: 2, totalAmountCents: 10000, paymentDate: "2026-10-19",
+        paymentMethod: "wire", referenceNumber: "WIRE-17", allocations: [],
+      }, key, "test-user");
+      return route.fulfill({ status: 201, headers: { "Idempotency-Replayed": "true" }, json: {
+        ...receipt, depositSummary: summary(0),
+      } });
+    });
+    await page.goto(url);
+    const bills = page.getByTestId("po-stage-bills");
+    const record = bills.getByRole("button", { name: "Record advance", exact: true });
+    await record.click();
+    const form = page.getByRole("dialog", { name: /Record advance/ });
+    await expect(form.getByRole("checkbox")).toHaveCount(0);
+    await form.getByLabel("Payment Date").fill("2026-10-19");
+    await form.getByLabel("Payment reference").fill("WIRE-17");
+    await form.getByRole("button", { name: "Record advance", exact: true }).click();
+    await expect(form.getByRole("button", { name: "Recover saved payment request" })).toBeVisible();
+    expect(requests[0].key).toBeTruthy();
+    expect(requests[0].body).toEqual({
+      expectedVendorId: 2, amountCents: 10000, depositPercent: 100, paymentDate: "2026-10-19",
+      paymentMethod: "wire", referenceNumber: "WIRE-17",
+    });
+    await page.reload();
+    await expect(record).toBeDisabled();
+    await bills.getByRole("button", { name: "Recover saved payment request" }).click();
+    await expect(bills.getByRole("region", { name: "Saved payment request" })).toHaveCount(0);
+    await expect(record).toBeEnabled();
+    await expect(bills.getByText("Available $100.00", { exact: true })).toBeVisible();
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual(requests[0]);
+    expect(failures).toEqual([]);
+  });
+
+  for (const status of ["approved", "cancelled"] as const) {
+    test(`keeps the ${status} order's bill balance intact until an explicit application`, async ({ page }) => {
+      const failures = await openOrder(page, status);
+      await applyToApprovedBill(page, status);
+      expect(failures).toEqual([]);
+    });
+  }
+
+  async function applyToApprovedBill(page: Page, status: "approved" | "cancelled") {
+    const applications: unknown[] = [];
+    await page.route("**/api/purchase-orders/17/invoices", route => route.fulfill({ json: { invoices: [{
+      id: 71, invoiceNumber: "BILL-71", vendorId: 2, status: applications.length ? "paid" : "approved",
+      invoicedAmountCents: 10000, balanceCents: applications.length ? 0 : 10000, currency: "USD",
+    }] } }));
+    await page.route("**/api/purchase-orders/17/financial-evidence", route => {
+      const applied = applications.length ? 10000 : 0;
+      return route.fulfill({ json: {
+        purchaseOrderId: 17, currency: "USD", state: "complete", invoiceCount: 1, invoicedAmountCents: 10000,
+        paidAmountCents: applied, settledAmountCents: applied, creditedAmountCents: 0,
+        outstandingAmountCents: 10000 - applied, reviewReasons: [],
+      } });
+    });
+    await page.route(depositUrl, route => route.request().method() === "GET"
+      ? route.fulfill({ json: summary(applications.length ? 10000 : 0) }) : route.fallback());
+    await page.route(depositUrl + "/90/apply", route => {
+      const request = route.request();
+      const body = request.postDataJSON();
+      applications.push(body);
+      const reply = appliedPaymentReply(body, request.headers()["idempotency-key"], 10000, "test-user");
+      return route.fulfill({ json: {
+        ...reply, apLedgerOutcome: { ...reply.apLedgerOutcome, affectedPurchaseOrderIds: [17] },
+        depositSummary: summary(10000),
+      } });
+    });
+    await page.goto(url);
+    const bills = page.getByTestId("po-stage-bills");
+    const openBalance = bills.getByText("Open bill balance", { exact: true }).locator("..");
+    await expect(openBalance).toContainText("$100.00");
+    const apply = bills.getByRole("button", { name: "Apply $100.00 from PAY-90", exact: true });
+    await expect(apply).toBeEnabled();
+    if (status === "cancelled") {
+      await expect(bills.getByRole("button", { name: "Record advance" })).toHaveCount(0);
+    }
+    expect(applications).toHaveLength(0);
+    await apply.click();
+    await expect(openBalance).toContainText("$0.00");
+    await expect(apply).toHaveCount(0);
+    await expect(bills.getByRole("region", { name: "Saved payment request" })).toHaveCount(0);
+    expect(applications).toEqual([{
+      expectedVersion: "a".repeat(64), reason: "Apply PO advance to vendor bill BILL-71",
+      allocations: [{ vendorInvoiceId: 71, appliedAmountCents: 10000 }],
+    }]);
+  }
+});

@@ -127,7 +127,7 @@ export async function readShipmentReceivingEvidenceBatch(
             ro.status = 'closed'
             AND COUNT(rl.id) > 0
             AND COALESCE(
-              BOOL_AND(COALESCE(rl.putaway_complete, 0) = 1 OR COALESCE(rl.received_qty, 0) <= 0),
+              BOOL_AND(COALESCE(rl.putaway_complete, 0) = 1 OR COALESCE(rl.received_qty, 0) <= COALESCE(rl.reversed_qty, 0)),
               false
             )
           ) AS putaway_complete

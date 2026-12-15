@@ -88,6 +88,79 @@ describe("persistent payment command recovery", () => {
     await expect(client.execute({...apply,reviewedUnappliedAmountCents:2400})).rejects.toThrow("exceeds");expect(store.read()).toBeNull();expect(fetch).not.toHaveBeenCalled();
   });
 });
+describe("PO advances in the shared payment recovery store", () => {
+  const advance: ApPaymentCommand = {
+    operation: "record_payment", originInvoiceId: null, advance: { purchaseOrderId: 42, depositPercent: 25 },
+    payload: { vendorId: 2, totalAmountCents: 2500, paymentDate: "2026-10-19", paymentMethod: "ach", allocations: [] },
+  };
+  const application: ApPaymentCommand = { ...apply, depositPurchaseOrderId: 42 };
+
+  function linkedReceipt(command: ApPaymentCommand, purchaseOrderId = 42) {
+    const original = reply(command);
+    if (!("paymentBalance" in original)) throw new Error("Expected AP balance");
+    const { paymentBalance } = original;
+    const isRecord = command.operation === "record_payment";
+    const totalAmountCents = isRecord ? command.payload.totalAmountCents : 10000;
+    const deposit = {
+      id: 99, purchaseOrderId, apPaymentId: 7, paymentNumber: "PAY-7", vendorId: 2, currency: "USD",
+      paymentDate: "2026-10-19T00:00:00.000Z", paymentCalendarDate: "2026-10-19", paymentMethod: "ach",
+      referenceNumber: null, bankAccountLabel: null, status: "completed", totalAmountCents, depositPercent: 25,
+      notes: null, createdBy: "buyer", createdAt: "2026-10-19T12:00:00.000Z",
+      balanceState: paymentBalance.state, balanceVersion: paymentBalance.version,
+      appliedAmountCents: paymentBalance.appliedAmountCents, unappliedAmountCents: paymentBalance.unappliedAmountCents,
+    };
+    return { ...original, depositSummary: {
+      purchaseOrderId, currency: "USD", poTotalCents: 10000, totalDepositCents: totalAmountCents,
+      appliedDepositCents: paymentBalance.appliedAmountCents, unappliedDepositCents: paymentBalance.unappliedAmountCents,
+      deposits: [deposit],
+    } };
+  }
+
+  it.each([advance, application])("pins the PO route and exact $operation across a lost reply", async command => {
+    const { client, store, memory } = setup();
+    const sent: Array<{ path: string; key: string | null; body: unknown }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
+      sent.push({ path, key: new Headers(init.headers).get("Idempotency-Key"), body: JSON.parse(String(init.body)) });
+      if (sent.length === 1) throw new Error("Lost reply");
+      return json(linkedReceipt(command));
+    }));
+    await expect(client.execute(command)).rejects.toThrow();
+    const pinned = store.read()!;
+    await expect(client.execute(record)).rejects.toThrow("unresolved");
+    const restored = createApPaymentRecoveryStore(() => memory, "buyer");
+    await createApPaymentCommandClient(() => "wrong-key", restored).execute(pinned.body, pinned);
+    expect(restored.read()).toBeNull();
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual(sent[0]);
+    expect(sent[0].key).toBe("payment-key-1");
+    if (command.operation === "record_payment") {
+      expect(sent[0].path).toBe("/api/purchase-orders/42/deposits");
+      expect(sent[0].body).toEqual({ expectedVendorId: 2, amountCents: 2500, depositPercent: 25,
+        paymentDate: "2026-10-19", paymentMethod: "ach" });
+    } else {
+      expect(sent[0].path).toBe("/api/purchase-orders/42/deposits/7/apply");
+      expect(sent[0].body).toEqual(command.payload);
+    }
+  });
+
+  it.each([advance, application])("retains $operation if the reply has no verified link to this PO", async command => {
+    const { client, store } = setup();
+    vi.stubGlobal("fetch", vi.fn(async () => json(linkedReceipt(command, 43))));
+    await expect(client.execute(command)).rejects.toThrow("could not be verified");
+    expect(store.read()?.body).toEqual(command);
+  });
+
+  it("rejects mixed record and application data before acquiring a key", async () => {
+    const { client, store } = setup();
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    await expect(client.execute({ ...advance, payload: { ...advance.payload,
+      allocations: [{ vendorInvoiceId: 21, appliedAmountCents: 2500 }] } })).rejects.toThrow("separately");
+    expect(store.read()).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
 describe("exact payment amount input",()=>{
   it.each([["0",0],[".01",1],["0.29",29],["100.10",10010],["90071992547409.91",Number.MAX_SAFE_INTEGER]])("parses %s exactly",(input,cents)=>expect(parsePaymentAmount(input as string)).toBe(cents));
   it.each(["", "-1", "1.001", "1e3", "Infinity", "1,000", "1x", "90071992547409.92"])("rejects %s without truncation",input=>expect(()=>parsePaymentAmount(input)).toThrow());

@@ -107,6 +107,37 @@ export async function processReceiptCostRequests(db: Database, receiptId: number
       requests.push(summary);
     }
   }
+  return summarizeRequests(requests);
+}
+
+/** Read the last committed outcome only. An absent attempt is pending work,
+ * never a reason to execute an AP or inventory command during a close replay. */
+export async function readReceiptCostOutcome(db: CostEvidenceTransaction, receiptId: number): Promise<ReceiptCostQueueResult> {
+  costInteger(receiptId, "receiptId", 1);
+  try {
+    const rows = (await db.execute(sql`
+      SELECT r.id, r.purchase_order_line_id, a.state, a.result
+      FROM procurement.receipt_cost_requests r
+      LEFT JOIN LATERAL (
+        SELECT state, result FROM procurement.receipt_cost_attempts
+        WHERE request_id=r.id ORDER BY id DESC LIMIT 1
+      ) a ON true
+      WHERE r.receiving_order_id=${receiptId} ORDER BY r.id`)).rows;
+    const requests: ReceiptCostRequestResult[] = rows.map(row => {
+      const requestId = costInteger(row.id, "requestId", 1);
+      const purchaseOrderLineId = costInteger(row.purchase_order_line_id, "purchaseOrderLineId", 1);
+      if (row.state == null) return { requestId, purchaseOrderLineId, state: "retry_required" as const, issues: [], attemptRecorded: false };
+      return readSavedResult(row.result?.summary, requestId, purchaseOrderLineId, row.state);
+    });
+    return summarizeRequests(requests);
+  } catch (error) {
+    logger.error("RECEIPT_COST_READ_UNAVAILABLE", { code: "RECEIPT_COST_READ_UNAVAILABLE", receiptId,
+      error: error instanceof Error ? error.message : "unknown" });
+    return { state: "retry_required", requests: [] };
+  }
+}
+
+function summarizeRequests(requests: ReceiptCostRequestResult[]): ReceiptCostQueueResult {
   return { state: requests.some((request) => request.state === "retry_required") ? "retry_required"
     : requests.some((request) => request.state === "review_required") ? "review_required"
     : requests.length > 0 ? "applied" : "not_applicable", requests };

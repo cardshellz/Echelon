@@ -25,7 +25,7 @@ export const receivingSourceEnum = ["po", "asn", "blind", "initial_load"] as con
 export type ReceivingSource = typeof receivingSourceEnum[number];
 
 // Receiving line status
-export const receivingLineStatusEnum = ["pending", "partial", "complete", "overage", "short"] as const;
+export const receivingLineStatusEnum = ["pending", "counted_zero", "partial", "complete", "overage", "short"] as const;
 export type ReceivingLineStatus = typeof receivingLineStatusEnum[number];
 
 // PO status (legacy single-track — kept for back-compat)
@@ -417,7 +417,7 @@ export const receivingLines = procurementSchema.table("receiving_lines", {
   putawayComplete: integer("putaway_complete").notNull().default(0), // 1 = put away
 
   // Status
-  status: varchar("status", { length: 20 }).notNull().default("pending"), // pending, partial, complete, overage, short
+  status: varchar("status", { length: 20 }).notNull().default("pending"), // pending, counted_zero, partial, complete, overage, short
 
   // Audit
   receivedBy: varchar("received_by").references(() => users.id, { onDelete: "set null" }),

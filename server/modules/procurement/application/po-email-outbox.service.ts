@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "crypto";
+import type { PoolClient } from "pg";
 import { pool } from "../../../db";
 import { buildPurchaseOrderEmail } from "./po-email-builder";
 import { inspectPoEmailDocument, type PoEmailDocumentMetadata } from "./po-email-document-contract";
@@ -11,14 +12,10 @@ export interface PoEmailOutboxQueryResult {
   rowCount?: number | null;
 }
 
-export interface PoEmailOutboxDbClient {
-  query(sql: string, params?: unknown[]): Promise<PoEmailOutboxQueryResult>;
-  release(): void;
-}
 
 export interface PoEmailOutboxDbPool {
   query(sql: string, params?: unknown[]): Promise<PoEmailOutboxQueryResult>;
-  connect(): Promise<PoEmailOutboxDbClient>;
+  connect(): Promise<PoolClient>;
 }
 
 export interface PoEmailDelivery extends PoEmailDocumentMetadata {
@@ -205,6 +202,16 @@ export async function replayDeadLetterPurchaseOrderEmail(input: {
       409,
       "DELIVERY_NOT_DEAD_LETTERED",
     );
+  }
+  if (source.lastErrorCode === "SMTP_OUTCOME_UNCERTAIN" || source.lastErrorCode === "LEASE_EXHAUSTED") {
+    throw new PoEmailOutboxError(
+      "Provider acceptance could not be confirmed. Check the previous delivery before requesting a new email.",
+      409,
+      "DELIVERY_OUTCOME_UNCERTAIN",
+    );
+  }
+  if (source.lastErrorCode === "PO_EMAIL_REVIEW_REQUIRED") {
+    throw new PoEmailOutboxError("Review the current purchase order before requesting a new email.", 409, "PO_EMAIL_REVIEW_REQUIRED");
   }
   if (source.providerMessageId || source.lastErrorCode === "LOCAL_FINALIZE_FAILED_AFTER_SMTP_ACCEPT") {
     throw new PoEmailOutboxError(

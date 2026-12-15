@@ -1,4 +1,7 @@
 import { randomUUID } from "crypto";
+import { drizzle } from "drizzle-orm/node-postgres";
+import * as schema from "@shared/schema";
+import type { PurchasingLifecycleActions } from "../purchasing/purchasing-lifecycle-actions";
 import { pool } from "../../../db";
 import { sendEmail, type EmailDeliveryResult } from "../../notifications/email-delivery.api";
 import type { PoEmailOutboxDbPool } from "./po-email-outbox.service";
@@ -9,6 +12,8 @@ const DEFAULT_INTERVAL_MS = 15_000;
 const DEFAULT_BATCH_SIZE = 10;
 const DEFAULT_LEASE_SECONDS = 120;
 const LOG_PREFIX = "[PO Email Outbox]";
+
+type DispatchOwner = Pick<PurchasingLifecycleActions, "authorizeEmailDispatch" | "recordEmailDispatch">;
 
 interface ClaimedDelivery extends PoEmailDocumentMetadata {
   id: number;
@@ -50,21 +55,21 @@ export function getPoEmailOutboxWorkerHeartbeat(): PoEmailOutboxWorkerHeartbeat 
   };
 }
 
-export function startPoEmailOutboxWorker(): void {
+export function startPoEmailOutboxWorker(purchasing: DispatchOwner): void {
   if (timer) {
     logger.warn("procurement.po_email_outbox_worker", { message: `${LOG_PREFIX} Worker already started; ignoring duplicate start` });
     return;
   }
   startedAt = new Date();
   const intervalMs = positiveIntegerEnv("PO_EMAIL_OUTBOX_WORKER_INTERVAL_MS", DEFAULT_INTERVAL_MS);
-  const run = () => void runPoEmailOutboxWorkerTick();
+  const run = () => void runPoEmailOutboxWorkerTick(() => processPoEmailOutboxBatch({ purchasing }));
   setTimeout(run, Math.min(intervalMs, 5_000));
   timer = setInterval(run, intervalMs);
   logger.info("procurement.po_email_outbox_worker", { message: `${LOG_PREFIX} Started durable delivery worker (interval ${intervalMs}ms)` });
 }
 
 export async function runPoEmailOutboxWorkerTick(
-  processor: () => Promise<unknown> = processPoEmailOutboxBatch,
+  processor: () => Promise<unknown>,
 ): Promise<"success" | "error" | "skipped"> {
   if (inFlight) return "skipped";
   inFlight = true;
@@ -84,12 +89,13 @@ export async function runPoEmailOutboxWorkerTick(
 }
 
 export async function processPoEmailOutboxBatch(dependencies: {
+  purchasing: DispatchOwner;
   dbPool?: PoEmailOutboxDbPool;
   deliver?: typeof sendEmail;
   batchSize?: number;
   leaseSeconds?: number;
   now?: Date;
-} = {}): Promise<{ claimed: number; sent: number; retried: number; deadLettered: number; held: number }> {
+}): Promise<{ claimed: number; sent: number; retried: number; deadLettered: number; held: number }> {
   const dbPool = dependencies.dbPool ?? pool;
   const deliver = dependencies.deliver ?? sendEmail;
   const batchSize = dependencies.batchSize
@@ -112,6 +118,20 @@ export async function processPoEmailOutboxBatch(dependencies: {
       held += 1;
       return;
     }
+    try {
+      await dependencies.purchasing.authorizeEmailDispatch(delivery.id, delivery.leaseToken);
+    } catch (error) {
+      logger.warn("procurement.po_email_dispatch_blocked", {
+        deliveryId: delivery.id, purchaseOrderId: delivery.purchaseOrderId,
+        errorType: error instanceof Error ? error.name : typeof error,
+      });
+      await markDeliveryFailed(dbPool, delivery, Object.assign(
+        new Error("Review the current purchase order, approval and permissions before requesting another email."),
+        { code: "PO_EMAIL_REVIEW_REQUIRED" },
+      ), now);
+      deadLettered += 1;
+      return;
+    }
     let result: EmailDeliveryResult;
     try {
       result = await deliver({
@@ -122,6 +142,15 @@ export async function processPoEmailOutboxBatch(dependencies: {
         text: delivery.textBody ?? undefined,
         messageId: delivery.messageId,
       });
+      // A resolved transport promise alone is not evidence. A missing supplier
+      // or message id could indicate a lost/partial response: do not retry it.
+      const includesSupplier = Array.isArray(result?.accepted) && result.accepted.some(address =>
+        typeof address === "string" && address.trim().toLowerCase() === delivery.toEmail.trim().toLowerCase(),
+      );
+      if (!result?.messageId?.trim() || !Array.isArray(result.rejected)
+          || !result.accepted?.length || (!includesSupplier && result.rejected.length === 0)) {
+        throw Object.assign(new Error("Incomplete SMTP acceptance evidence"), { command: "DATA" });
+      }
     } catch (error) {
       const disposition = await markDeliveryFailed(dbPool, delivery, error, now);
       if (disposition === "dead_letter") deadLettered += 1;
@@ -130,7 +159,7 @@ export async function processPoEmailOutboxBatch(dependencies: {
     }
 
     try {
-      await markDeliverySent(dbPool, delivery, result);
+      await markDeliverySent(dbPool, dependencies.purchasing, delivery, result);
       sent += 1;
     } catch (finalizeError) {
       await parkAcceptedDeliveryAfterLocalFailure(dbPool, delivery, result, finalizeError, now);
@@ -155,26 +184,31 @@ export async function claimDeliveries(
          dead_lettered_at = $1,
          lease_token = NULL,
          lease_expires_at = NULL,
-         last_error_code = COALESCE(last_error_code, 'LEASE_EXHAUSTED'),
-         last_error_message = COALESCE(last_error_message, 'Worker lease expired after the final allowed attempt'),
+         last_error_code = 'SMTP_OUTCOME_UNCERTAIN',
+         last_error_message = 'The worker stopped before saving a provider outcome. Verify delivery before requesting another email.',
          updated_at = $1
      WHERE status = 'processing'
        AND lease_expires_at <= $1
-       AND attempt_count >= max_attempts
        AND document_hold_reason IS NULL`,
     [input.now],
   );
 
+  // Serialize attempts for one PO across workers and batches. An earlier
+  // provider call can still be in progress after its preflight transaction
+  // commits. Once it finishes, the next request must pass fresh approval and
+  // revision checks against its outcome.
   const leaseToken = randomUUID();
   const result = await dbPool.query(
     `WITH candidates AS (
        SELECT id
-       FROM procurement.po_email_outbox
-       WHERE (
-         (status = 'queued' AND next_attempt_at <= $1)
-         OR
-         (status = 'processing' AND lease_expires_at <= $1)
-       )
+       FROM procurement.po_email_outbox candidate
+       WHERE status = 'queued' AND next_attempt_at <= $1
+         AND NOT EXISTS (
+           SELECT 1 FROM procurement.po_email_outbox earlier
+           WHERE earlier.purchase_order_id = candidate.purchase_order_id
+             AND earlier.document_hold_reason IS NULL
+             AND (earlier.status = 'processing' OR (earlier.status = 'queued' AND earlier.id < candidate.id))
+         )
          AND attempt_count < max_attempts
          AND document_hold_reason IS NULL
          AND procurement.po_email_document_is_verified(document_contract_version, document_hash,
@@ -269,6 +303,7 @@ function logDocumentHold(row: DocumentHoldAuditRow): void {
 
 async function markDeliverySent(
   dbPool: PoEmailOutboxDbPool,
+  purchasing: DispatchOwner,
   delivery: ClaimedDelivery,
   result: EmailDeliveryResult,
 ): Promise<void> {
@@ -278,47 +313,47 @@ async function markDeliverySent(
     ? `${result.rejected.length} recipient${result.rejected.length === 1 ? " was" : "s were"} rejected after another recipient was accepted; automatic retry suppressed to prevent duplicates`
     : null;
   try {
-    await client.query("BEGIN");
-    const updated = await client.query(
-      `UPDATE procurement.po_email_outbox
-       SET status = $5,
-           sent_at = now(),
-           provider_message_id = $3,
-           provider_response = $4,
-           last_error_code = $6,
-           last_error_message = $7,
-           lease_token = NULL,
-           lease_expires_at = NULL,
-           updated_at = now()
-       WHERE id = $1 AND status = 'processing' AND lease_token = $2
-       RETURNING id`,
-      [
-        delivery.id,
-        delivery.leaseToken,
-        truncate(result.messageId, 500),
-        truncate(formatProviderResponse(result), 1000),
-        partiallySent ? "partially_sent" : "sent",
-        partiallySent ? "PARTIAL_RECIPIENT_REJECTION" : null,
-        deliveryWarning,
-      ],
-    );
-    if (updated.rowCount !== 1) {
-      throw new Error(`Delivery ${delivery.id} lost its worker lease before completion`);
-    }
-    await client.query(
-      `INSERT INTO procurement.po_status_history (
-         purchase_order_id, from_status, to_status, changed_by, notes
-       ) VALUES ($1, NULL, 'email_sent', $2, $3)`,
-      [
-        delivery.purchaseOrderId,
-        delivery.createdBy,
-        `Email ${partiallySent ? "partially accepted by provider" : "accepted by provider"} to ${delivery.toEmail}${delivery.ccEmail ? `, cc: ${delivery.ccEmail}` : ""} (delivery #${delivery.id})${deliveryWarning ? `; ${deliveryWarning}` : ""}`,
-      ],
-    );
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
+    // Save transport evidence, PO history and any lifecycle transition in
+    // the same local transaction. The provider call has already completed.
+    await drizzle(client, { schema }).transaction(async (tx) => {
+      const updated = await client.query(
+        `UPDATE procurement.po_email_outbox
+         SET status = $5,
+             sent_at = now(),
+             provider_message_id = $3,
+             provider_response = $4,
+             last_error_code = $6,
+             last_error_message = $7,
+             lease_token = NULL,
+             lease_expires_at = NULL,
+             updated_at = now()
+         WHERE id = $1 AND status = 'processing' AND lease_token = $2
+         RETURNING id`,
+        [
+          delivery.id,
+          delivery.leaseToken,
+          truncate(result.messageId, 500),
+          truncate(formatProviderResponse(result), 1000),
+          partiallySent ? "partially_sent" : "sent",
+          partiallySent ? "PARTIAL_RECIPIENT_REJECTION" : null,
+          deliveryWarning,
+        ],
+      );
+      if (updated.rowCount !== 1) {
+        throw new Error(`Delivery ${delivery.id} lost its worker lease before completion`);
+      }
+      await client.query(
+        `INSERT INTO procurement.po_status_history (
+           purchase_order_id, from_status, to_status, changed_by, notes
+         ) VALUES ($1, NULL, 'email_sent', $2, $3)`,
+        [
+          delivery.purchaseOrderId,
+          delivery.createdBy,
+          `Email ${partiallySent ? "partially accepted by provider" : "accepted by provider"} to ${delivery.toEmail}${delivery.ccEmail ? `, cc: ${delivery.ccEmail}` : ""} (delivery #${delivery.id})${deliveryWarning ? `; ${deliveryWarning}` : ""}`,
+        ],
+      );
+      if (!partiallySent) await purchasing.recordEmailDispatch(tx, delivery.id);
+    });
   } finally {
     client.release();
   }
@@ -428,12 +463,6 @@ const PRE_COMMIT_NETWORK_CODES = new Set([
   "ENETUNREACH",
 ]);
 
-const AMBIGUOUS_POST_CONNECT_CODES = new Set([
-  "ETIMEDOUT",
-  "ESOCKET",
-  "ECONNRESET",
-  "EPIPE",
-]);
 
 export function classifyDeliveryError(error: unknown): {
   code: string;
@@ -449,7 +478,7 @@ export function classifyDeliveryError(error: unknown): {
   const command = typeof value?.command === "string" ? value.command.trim().toUpperCase() : "";
   const rawMessage = error instanceof Error ? error.message : String(error);
 
-  if ((responseCode >= 500 && responseCode < 600) || ["EENVELOPE", "EINVALID", "EAUTH"].includes(rawCode)) {
+  if ((responseCode >= 500 && responseCode < 600) || ["EENVELOPE", "EINVALID", "EAUTH", "PO_EMAIL_REVIEW_REQUIRED"].includes(rawCode)) {
     return {
       code: rawCode,
       message: rawMessage,
@@ -472,26 +501,12 @@ export function classifyDeliveryError(error: unknown): {
     };
   }
 
-  // Lost-response socket drop/timeout when DATA may already have been transmitted:
-  // park for operator verification rather than risking an automatic duplicate PO send (`PWF-01`).
-  if (
-    command === "DATA"
-    || command === "QUIT"
-    || AMBIGUOUS_POST_CONNECT_CODES.has(rawCode)
-  ) {
-    return {
-      code: "SMTP_OUTCOME_UNCERTAIN",
-      message: `Ambiguous transport failure (${rawCode}${command ? ` during ${command}` : ""}): ${rawMessage}. Automatic retry suppressed until provider/supplier receipt is verified.`,
-      permanent: true,
-      uncertain: true,
-    };
-  }
-
+  // Suppress retries unless a pre-acceptance failure was positively identified.
   return {
-    code: rawCode,
-    message: rawMessage,
-    permanent: false,
-    uncertain: false,
+    code: "SMTP_OUTCOME_UNCERTAIN",
+    message: `Ambiguous transport failure (${rawCode}${command ? ` during ${command}` : ""}): ${rawMessage}. Automatic retry suppressed until provider/supplier receipt is verified.`,
+    permanent: true,
+    uncertain: true,
   };
 }
 

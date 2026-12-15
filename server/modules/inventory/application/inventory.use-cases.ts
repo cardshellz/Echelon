@@ -2162,6 +2162,8 @@ export class InventoryUseCases {
     /** Audit reference for the owning workflow. Generic transfers retain the legacy internal reference. */
     referenceType?: string;
     referenceId?: string;
+    /** Server-only directed putaway must consume its own dock receipt, never an older FIFO neighbour. */
+    receiptLotId?: number;
     /** Cycle-count-authorized transfer: permits bins frozen by this active cycleCountId while still blocking bins frozen by any other cycle count. */
     cycleCountId?: number;
     /** Internal transaction orchestration hook; effects run only after the caller commits. */
@@ -2188,6 +2190,14 @@ export class InventoryUseCases {
       (!Number.isSafeInteger(params.cycleCountId) || params.cycleCountId <= 0 || params.cycleCountId > 2_147_483_647)
     ) {
       throw new ValidationError("cycleCountId must be a positive safe integer within PostgreSQL bounds");
+    }
+    if (params.receiptLotId !== undefined || params.referenceType === "receiving_putaway") {
+      const lotId = params.receiptLotId;
+      if (params.referenceType !== "receiving_putaway" || !params.referenceId || !this.lotService ||
+          lotId == null || !Number.isSafeInteger(lotId) || lotId <= 0 || lotId > 2_147_483_647 ||
+          params.moveReserved || params.interwarehouseTransfer || params.cycleCountId !== undefined) {
+        throw new ValidationError("Directed putaway requires one exact source lot and cannot move reserved or frozen stock");
+      }
     }
     if (params.interwarehouseTransfer &&
         (!Number.isSafeInteger(params.interwarehouseTransfer.transferId) || params.interwarehouseTransfer.transferId <= 0 ||
@@ -2538,6 +2548,7 @@ export class InventoryUseCases {
         }
         const lotSvc = this.lotService.withTx(tx);
         const lotMovements = await lotSvc.transferLots({
+          receiptLotId: params.receiptLotId,
           productVariantId: params.productVariantId,
           fromLocationId: params.fromLocationId,
           toLocationId: params.toLocationId,
@@ -2569,6 +2580,7 @@ export class InventoryUseCases {
         toLocationId: params.toLocationId,
         transactionType: "transfer",
         unitsPerVariantSnapshot: transferVariant.unitsPerVariant,
+        inventoryLotId: params.receiptLotId ?? null,
         variantQtyDelta: params.qty,
         variantQtyBefore: sourceLevel.variantQty,
         variantQtyAfter: sourceLevel.variantQty - params.qty,

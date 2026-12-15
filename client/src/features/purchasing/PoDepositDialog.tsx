@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import React, { useEffect, useRef, useState } from "react";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   Dialog,
   DialogContent,
@@ -18,9 +18,9 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
-import { useToast } from "@/hooks/use-toast";
-import { financialCommandFetchJson } from "@/lib/financial-command";
-import { invalidatePurchaseCosts } from "@/lib/invalidate-purchase-costs";
+import { ApPaymentRecovery } from "./ApPaymentRecovery";
+import type { ApPaymentCommands } from "./use-ap-payment-commands";
+import { parsePaymentAmount } from "@/lib/ap-payment-command";
 import { formatIntegerCents } from "@shared/utils/format-integer-cents";
 import {
   computeDepositAmountFromPercent,
@@ -48,33 +48,8 @@ function todayCalendarDate(): string {
 }
 
 function centsToInputDollars(cents: number): string {
-  const safe = Math.max(0, Math.trunc(cents));
-  const whole = Math.floor(safe / 100);
-  const rem = String(safe % 100).padStart(2, "0");
-  return `${whole}.${rem}`;
-}
-
-function parseUsdToCents(raw: string): number {
-  const trimmed = raw.trim();
-  if (!/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(trimmed)) {
-    throw new Error("Enter a valid USD amount with up to 2 decimal places.");
-  }
-  const [whole = "0", fraction = ""] = trimmed.split(".");
-  const cents = BigInt(whole || "0") * BigInt(100) + BigInt(fraction.padEnd(2, "0"));
-  if (cents <= BigInt(0)) {
-    throw new Error("Enter a positive USD deposit amount.");
-  }
-  if (cents > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new Error("Deposit amount exceeds the supported limit.");
-  }
-  return Number(cents);
-}
-
-function makeIdempotencyKey(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return `po-dep-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const amount = BigInt(cents);
+  return `${amount / BigInt(100)}.${String(amount % BigInt(100)).padStart(2, "0")}`;
 }
 
 export function usePoDeposits(poId: number | null, enabled: boolean) {
@@ -90,18 +65,9 @@ export function usePoDeposits(poId: number | null, enabled: boolean) {
         throw new Error(body?.error || "Failed to load PO deposits");
       }
       const raw = await res.json();
-      if (Array.isArray(raw)) {
-        return {
-          purchaseOrderId: poId ?? 1,
-          currency: "USD",
-          poTotalCents: 0,
-          totalDepositCents: 0,
-          appliedDepositCents: 0,
-          unappliedDepositCents: 0,
-          deposits: [],
-        };
-      }
-      return poDepositsResponseSchema.parse(raw);
+      const summary = poDepositsResponseSchema.parse(raw);
+      if (summary.purchaseOrderId !== poId) throw new Error("Advance history does not match this order.");
+      return summary;
     },
   });
 }
@@ -111,12 +77,15 @@ export function PoDepositDialog(props: {
   onOpenChange: (open: boolean) => void;
   poId: number;
   poNumber: string;
+  vendorId: number;
+  commands: ApPaymentCommands;
+  eligible: boolean;
   poTotalCents: number;
   alreadyCommittedCashCents: number;
 }) {
   const { open, onOpenChange, poId, poNumber, poTotalCents, alreadyCommittedCashCents } = props;
-  const { toast } = useToast();
-  const queryClient = useQueryClient();
+  const { commands, eligible, vendorId } = props;
+  const initializedFor = useRef<number | null>(null);
 
   const remainingCents = computeRemainingPoDepositBalanceCents(
     poTotalCents,
@@ -124,35 +93,29 @@ export function PoDepositDialog(props: {
   );
 
   const [selectedPercent, setSelectedPercent] = useState<number | null>(100);
-  const [amountInput, setAmountInput] = useState<string>(() =>
-    poTotalCents > 0 ? centsToInputDollars(poTotalCents) : "",
-  );
+  const [amountInput, setAmountInput] = useState("");
   const [paymentDate, setPaymentDate] = useState<string>(() => todayCalendarDate());
   const [paymentMethod, setPaymentMethod] = useState<PoDepositPaymentMethod>("wire");
   const [referenceNumber, setReferenceNumber] = useState<string>("");
   const [notes, setNotes] = useState<string>("");
-  const [settleAgainstPo, setSettleAgainstPo] = useState<boolean>(true);
   const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
-    if (alreadyCommittedCashCents > 0 && remainingCents > 0 && remainingCents < poTotalCents) {
-      setSelectedPercent(null);
-      setAmountInput(centsToInputDollars(remainingCents));
-    } else if (poTotalCents > 0) {
-      setSelectedPercent(100);
-      setAmountInput(centsToInputDollars(poTotalCents));
-    } else {
-      setSelectedPercent(null);
-      setAmountInput("");
+    if (!open) {
+      initializedFor.current = null;
+      return;
     }
+    // A background refetch must never overwrite an operator's edits.
+    if (initializedFor.current === poId) return;
+    initializedFor.current = poId;
+    setSelectedPercent(remainingCents > 0 && remainingCents === poTotalCents ? 100 : null);
+    setAmountInput(remainingCents > 0 ? centsToInputDollars(remainingCents) : "");
     setPaymentDate(todayCalendarDate());
     setPaymentMethod("wire");
     setReferenceNumber("");
     setNotes("");
-    setSettleAgainstPo(true);
     setFormError(null);
-  }, [open, poTotalCents, alreadyCommittedCashCents, remainingCents]);
+  }, [open, poId, poTotalCents, remainingCents]);
 
   function applyPercentPreset(percent: number) {
     setSelectedPercent(percent);
@@ -168,51 +131,25 @@ export function PoDepositDialog(props: {
 
   const recordDepositMutation = useMutation({
     mutationFn: async () => {
-      const amountCents = parseUsdToCents(amountInput);
-      return financialCommandFetchJson<any>(`/api/purchase-orders/${poId}/deposits`, {
-        method: "POST",
-        credentials: "include",
-        headers: {
-          "Content-Type": "application/json",
-          "Idempotency-Key": makeIdempotencyKey(),
-        },
-        body: JSON.stringify({
-          amountCents,
-          depositPercent: selectedPercent,
+      if (!eligible || commands.blocked) throw new Error("Review current payment history and permissions before recording an advance.");
+      const amountCents = parsePaymentAmount(amountInput);
+      if (amountCents <= 0) throw new Error("Enter a positive advance amount.");
+      if (selectedPercent != null && amountCents !== computeDepositAmountFromPercent(poTotalCents, selectedPercent)) {
+        throw new Error("The order total changed. Review the amount and choose the percentage again.");
+      }
+      return commands.execute({
+        operation: "record_payment",
+        originInvoiceId: null,
+        advance: { purchaseOrderId: poId, depositPercent: selectedPercent },
+        payload: {
+          vendorId,
+          totalAmountCents: amountCents,
           paymentDate,
           paymentMethod,
-          referenceNumber: referenceNumber.trim() || null,
-          notes: notes.trim() || null,
-          settleAgainstPo,
-        }),
-      });
-    },
-    onSuccess: async (result) => {
-      await invalidatePurchaseCosts(queryClient);
-      await queryClient.invalidateQueries({
-        predicate: (q) => {
-          const key = q.queryKey[0];
-          return (
-            typeof key === "string" &&
-            (key.startsWith(`/api/purchase-orders/${poId}`) ||
-              key === "/api/purchase-orders" ||
-              key.startsWith("/api/vendor-invoices") ||
-              key.startsWith("/api/ap-payments") ||
-              key === "/api/ap/summary")
-          );
+          referenceNumber: referenceNumber.trim() || undefined,
+          notes: notes.trim() || undefined,
+          allocations: [],
         },
-      });
-      onOpenChange(false);
-      const settledDirectly =
-        settleAgainstPo &&
-        Number(result?.depositSummary?.unappliedDepositCents ?? -1) === 0;
-      toast({
-        title: settledDirectly ? "PO payment recorded & settled" : "PO payment recorded",
-        description: result?.paymentNumber
-          ? settledDirectly
-            ? `Recorded ${result.paymentNumber} (${formatIntegerCents(Number(result.totalAmountCents ?? 0), "USD")}) and settled directly against ${poNumber}.`
-            : `Recorded ${result.paymentNumber} (${formatIntegerCents(Number(result.totalAmountCents ?? 0), "USD")}) on ${poNumber}.`
-          : "Payment recorded on the AP ledger and linked to this PO.",
       });
     },
     onError: (err: Error) => {
@@ -221,17 +158,18 @@ export function PoDepositDialog(props: {
   });
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={next => { if (!recordDepositMutation.isPending) onOpenChange(next); }}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>Record PO Payment / Wire · {poNumber}</DialogTitle>
+          <DialogTitle>Record advance · {poNumber}</DialogTitle>
           <DialogDescription>
-            Record a full PO payment or split deposit in USD. By default, Echelon settles it directly
-            against your PO lines so no separate vendor bill step is needed.
+            Record money already paid to this supplier. The advance stays available until you apply it to an approved bill.
           </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4">
+          {!commands.pending && <ApPaymentRecovery commands={commands} />}
+          {!eligible && !commands.pending && <p role="alert">Review the order and its payment history before recording an advance.</p>}
           {poTotalCents > 0 && (
             <div className="grid grid-cols-3 gap-2 rounded-md border bg-muted/40 p-2.5 text-xs">
               <div>
@@ -241,8 +179,8 @@ export function PoDepositDialog(props: {
                 </div>
               </div>
               <div>
-                <div className="text-muted-foreground">Committed Cash</div>
-                <div className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                <div className="text-muted-foreground">Already covered</div>
+                <div className="font-mono font-semibold mt-0.5">
                   {formatIntegerCents(alreadyCommittedCashCents, "USD")}
                 </div>
               </div>
@@ -257,7 +195,7 @@ export function PoDepositDialog(props: {
 
           {poTotalCents > 0 && (
             <div className="space-y-1.5">
-              <Label className="text-xs text-muted-foreground">Quick Split Presets</Label>
+              <Label className="text-xs text-muted-foreground">Percentage of order total</Label>
               <div className="flex flex-wrap gap-1.5">
                 {PO_DEPOSIT_PRESET_PERCENTS.map((pct) => {
                   const presetCents = computeDepositAmountFromPercent(poTotalCents, pct);
@@ -350,9 +288,10 @@ export function PoDepositDialog(props: {
             </div>
 
             <div className="space-y-1.5">
-              <Label htmlFor="po-deposit-ref">Wire / Trace Ref #</Label>
+              <Label htmlFor="po-deposit-ref">Payment reference</Label>
               <Input
                 id="po-deposit-ref"
+                maxLength={100}
                 placeholder="e.g. WIRE-90421"
                 value={referenceNumber}
                 onChange={(e) => setReferenceNumber(e.target.value)}
@@ -364,28 +303,14 @@ export function PoDepositDialog(props: {
             <Label htmlFor="po-deposit-notes">Notes (optional)</Label>
             <Input
               id="po-deposit-notes"
+              maxLength={2000}
               placeholder="e.g. Paid via wire transfer"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
             />
           </div>
 
-          <label className="flex items-start gap-2.5 rounded-md border bg-muted/30 p-2.5 text-xs cursor-pointer">
-            <input
-              type="checkbox"
-              className="mt-0.5 h-4 w-4 rounded border-input"
-              checked={settleAgainstPo}
-              onChange={(e) => setSettleAgainstPo(e.target.checked)}
-            />
-            <span className="leading-relaxed">
-              <strong className="font-medium text-foreground">Settle directly against PO prices</strong>
-              <span className="block text-muted-foreground">
-                Automatically closes out PO billing from the PO lines—no separate vendor bill or apply step needed. Uncheck only if you expect a different final invoice from the supplier.
-              </span>
-            </span>
-          </label>
-
-          {formError && (
+          {formError && !commands.recovery && formError !== commands.error && (
             <p role="alert" className="text-xs text-destructive font-medium">
               {formError}
             </p>
@@ -402,14 +327,10 @@ export function PoDepositDialog(props: {
             </Button>
             <Button
               type="button"
-              disabled={recordDepositMutation.isPending || !amountInput.trim() || !paymentDate}
+              disabled={recordDepositMutation.isPending || commands.blocked || !eligible || !amountInput.trim() || !paymentDate}
               onClick={() => recordDepositMutation.mutate()}
             >
-              {recordDepositMutation.isPending
-                ? "Recording…"
-                : settleAgainstPo
-                  ? "Record & Settle Payment"
-                  : "Record Unapplied Deposit"}
+              {recordDepositMutation.isPending ? "Recording…" : "Record advance"}
             </Button>
           </div>
         </div>

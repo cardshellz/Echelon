@@ -602,12 +602,12 @@ export function createInventoryMethods(
       if (regRes.rows?.[0]?.reg) {
         const idSql = sql.join(txIds.map((id) => sql`${id}`), sql`, `);
         const creditRows = await db.execute(sql`
-          SELECT transfer_transaction_id
+          SELECT transfer_id
           FROM inventory.replen_transfer_credits
-          WHERE transfer_transaction_id IN (${idSql})
+          WHERE transfer_id IN (${idSql})
         `);
         for (const row of (creditRows.rows ?? []) as any[]) {
-          creditedIds.add(Number(row.transfer_transaction_id));
+          creditedIds.add(Number(row.transfer_id));
         }
       }
     }
@@ -634,6 +634,7 @@ export function createInventoryMethods(
 
       const nonReversibleWorkflow =
         row.referenceType === "interwarehouse_transfer" ||
+        row.referenceType === "receiving_putaway" ||
         row.referenceType === "replenishment_task" ||
         row.referenceType === "transfer_reversal" ||
         Boolean(row.notes?.startsWith("Undo of transfer ")) ||
@@ -680,6 +681,9 @@ export function createInventoryMethods(
     if (txn.referenceType === "replenishment_task") {
       throw new Error("Replenishment task transfers cannot be undone directly");
     }
+    if (txn.referenceType === "receiving_putaway") {
+      throw new Error("Directed putaway transfers cannot be undone directly");
+    }
     if (txn.referenceType === "transfer_reversal" || txn.notes?.startsWith("Undo of transfer ")) {
       throw new Error("A reverse transfer cannot itself be undone; create a new transfer instead");
     }
@@ -688,7 +692,7 @@ export function createInventoryMethods(
     if (creditReg.rows?.[0]?.reg) {
       const credited = await tx.execute(sql`
         SELECT 1 FROM inventory.replen_transfer_credits
-        WHERE transfer_transaction_id = ${transactionId}
+        WHERE transfer_id = ${transactionId}
         LIMIT 1
       `);
       if ((credited.rows ?? []).length > 0) {

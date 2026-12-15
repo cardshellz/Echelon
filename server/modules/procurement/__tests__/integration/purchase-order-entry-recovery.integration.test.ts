@@ -37,7 +37,7 @@ const TABLES = [schema.products, schema.productVariants, schema.vendors, schema.
   schema.warehouseSettings, schema.purchasingRecommendationPoHandoffs, schema.inboundShipments, schema.inboundShipmentLines,
   schema.receivingOrders, schema.receivingLines, schema.poReceipts, schema.vendorInvoices, schema.supplierCredits, schema.supplierCreditLines,
   ...supplierReturnReadFixtureTables, schema.supplierCreditApplications, schema.supplierCreditApplicationReversals, schema.purchaseTaxTypes, schema.vendorInvoiceLineTaxes, schema.vendorInvoiceLines,
-  schema.vendorInvoicePoLinks, schema.landedCostSnapshots, schema.landedCostAdjustments, schema.inventoryLots];
+  schema.vendorInvoicePoLinks, schema.apPayments, schema.poDeposits, schema.landedCostSnapshots, schema.landedCostAdjustments, schema.inventoryLots];
 
 interface HttpResult { status: number; body: unknown; replayed: string | undefined }
 integration.sequential("purchase order entry HTTP and PostgreSQL recovery", () => {

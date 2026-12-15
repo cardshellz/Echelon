@@ -235,14 +235,14 @@ export function DualTrackHeader({
     sent: {
       ts: po.sentToVendorAt,
       extra: [
-        po.vendor?.name ? `Sent to ${po.vendor.name}` : null,
+        po.sentToVendorAt && po.vendor?.name ? `Sent to ${po.vendor.name}` : null,
         ...cancelExtras(po.sentToVendorAt),
       ],
     },
     acknowledged: {
       ts: po.vendorAckDate,
       extra: [
-        "Vendor confirmed receipt of PO",
+        po.vendorAckDate ? "Vendor confirmed receipt of PO" : null,
         ...cancelExtras(po.vendorAckDate),
       ],
     },

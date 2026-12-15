@@ -1201,6 +1201,7 @@ export class InventoryLotService {
    * lot with the same cost and receivedAt (FIFO identity preserved).
    */
   async transferLots(params: {
+    receiptLotId?: number;
     productVariantId: number;
     fromLocationId: number;
     toLocationId: number;
@@ -1231,10 +1232,14 @@ export class InventoryLotService {
     // The physical use-case takes the same graph lock before location locks;
     // repeat it here to protect direct transactional callers before cost reads.
     await lockInventoryCostGraph(this.db);
-    const lots = await this.getLotsAtLocation(
+    const sourceLots = await this.getLotsAtLocation(
       params.productVariantId,
       params.fromLocationId,
     );
+    // A directed task owns one receipt lot. A shortfall must roll back the transfer.
+    const lots = params.receiptLotId === undefined
+      ? sourceLots
+      : sourceLots.filter(lot => lot.id === params.receiptLotId);
 
     const reservedByLot = new Map((params.reservedLots ?? []).map(row => [row.inventoryLotId, row.quantity]));
     const reservedTotal = [...reservedByLot.values()].reduce((sum, value) => sum + value, 0);

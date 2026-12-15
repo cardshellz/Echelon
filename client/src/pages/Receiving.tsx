@@ -25,12 +25,15 @@ import { assertReceiptReversalLineTarget, type ReceiptReversalCommand, type Rece
 import { invalidatePurchaseCosts } from "@/lib/invalidate-purchase-costs";
 import { parseReceiptReversalHistory } from "@/lib/receipt-reversal-history";
 import { RECEIPT_REVERSAL_MAX_REASON_LENGTH } from "@shared/procurement/receipt-reversal-command";
+import { receiptAssignmentConflict, receiptExcessReview, type ReceiptExcessReview } from "@shared/procurement/receipt-close";
 import { parseReceivingHeaderResult, parseReceivingCloseResult, receivingIssueMessages, receivingCostOutcomeMessage } from "@/lib/receiving-outcomes";
+import { receiptNextStep, type ReceiptNextStep } from "@/lib/receiving-next-step";
 import { ReceivingUnitControl } from "@/components/purchasing/ReceivingUnitControl";
 import { ReceivingCountControl } from "@/components/purchasing/ReceivingCountControl";
 import { ReceivingQuarantineRecoveryNotice } from "@/components/purchasing/ReceivingQuarantineRecoveryNotice";
 import { ReceivingQuarantinePanel } from "@/components/purchasing/ReceivingQuarantinePanel";
-import { PutawayQueuePanel, type PutawayQueueItemDto } from "@/components/purchasing/PutawayQueuePanel";
+import { PutawayQueuePanel } from "@/components/purchasing/PutawayQueuePanel";
+import { putawayQueueQuery } from "@/lib/putaway-command";
 import { hasReceivingUnitVersion, ReceivingUnitVersionError, parseReceivingLocationRefresh, parseReceivingUnitRefresh, parseReceivingLineMutation, receivingSelectedFactor, receivingVariantChange, receivingCompleteAllCommand, receivingCountChange, receivingAddQuantity, receivingBaseQuantity, recordedReceivingFactor, type ReceivingUnitLine } from "@/lib/receiving-units";
 import { ProcurementContext } from "@/components/procurement-context";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -234,6 +237,12 @@ const STATUS_BADGES: Record<string, { variant: "default" | "secondary" | "outlin
   closed: { variant: "secondary", label: "Closed" },
   cancelled: { variant: "destructive", label: "Cancelled" },
 };
+
+class AssignedDeliveryError extends Error {
+  constructor(readonly purchaseOrderId: number, readonly shipmentIds: readonly number[]) {
+    super("These pieces are assigned to shipments. Open a shipment to receive them.");
+  }
+}
 
 export default function Receiving() {
   const { toast } = useToast();
@@ -446,7 +455,11 @@ DEF-456,25,,,5.00,,Location TBD`;
         });
         if (!res.ok) {
           const body = await res.json().catch(() => null);
-          throw new Error(body?.error || "Failed to create receipt from PO");
+          const conflict = receiptAssignmentConflict.safeParse(body?.details);
+          if (res.status === 409 && conflict.success && conflict.data.purchaseOrderId === selectedPoId) {
+            throw new AssignedDeliveryError(selectedPoId, conflict.data.shipmentIds);
+          }
+          throw new Error(typeof body?.error === "string" ? body.error : "Failed to create receipt from PO");
         }
         return res.json();
       }
@@ -463,7 +476,8 @@ DEF-456,25,,,5.00,,Location TBD`;
       toast({ title: "Receipt created", description: `Receipt ${receipt.receiptNumber} created` });
       navigate(procurementNavigation.childHref(`/receiving?open=${receipt.id}`));
     },
-    onError: (error: Error) => {
+    onError: (error: Error, _, context) => {
+      if (!isCurrentReceiptNavigation(context) || error instanceof AssignedDeliveryError) return;
       toast({ title: "Error", description: error.message || "Failed to create receipt", variant: "destructive" });
     },
   });
@@ -627,34 +641,17 @@ DEF-456,25,,,5.00,,Location TBD`;
     },
   });
 
-  // Over-receipt confirmation (shipment receipts) + multi-PO shipment chaining.
-  const [overReceiptPrompt, setOverReceiptPrompt] = useState<{
-    id: number;
-    overLines: Array<{ sku: string | null; expectedQty: number; receivedQty: number }>;
-  } | null>(null);
+  const [overReceiptPrompt, setOverReceiptPrompt] = useState<ReceiptExcessReview | null>(null);
   const [nextPoPrompt, setNextPoPrompt] = useState<{
     shipmentId: number;
-    shipmentNumber: string | null;
-    option: any;
+    step: ReceiptNextStep;
     returnHref: string;
-  } | null>(null);
-  const [shipmentCostingPrompt, setShipmentCostingPrompt] = useState<{
-    shipmentId: number;
-    shipmentNumber: string | null;
-    shipmentStatus: string | null;
-    returnHref: string;
-    costSync?: {
-      synced: boolean;
-      status: string;
-      effectiveCostCents: number;
-      blockerCount: number;
-      lotsUpdated: number;
-    };
   } | null>(null);
 
   const closeReceiptMutation = useMutation({
     onMutate: captureReceiptNavigation,
-    mutationFn: async ({ id, allowOverReceipt = false }: { id: number; allowOverReceipt?: boolean }) => {
+    retry: false,
+    mutationFn: async ({ id, reviewVersion }: { id: number; reviewVersion?: string }) => {
       assertReceiptAdjustmentAllowed();
       assertReceiptSettingsConfirmed();
       const res = await fetch(`/api/receiving/${id}/close`, {
@@ -663,7 +660,7 @@ DEF-456,25,,,5.00,,Location TBD`;
           "Content-Type": "application/json",
           "Idempotency-Key": createReceivingIdempotencyKey(`receiving-close-${id}`),
         },
-        body: JSON.stringify({ allowOverReceipt }),
+        body: JSON.stringify({ allowOverReceipt: reviewVersion !== undefined, reviewVersion }),
       });
       if (!res.ok) {
         const body = await res.json().catch(() => null);
@@ -673,11 +670,11 @@ DEF-456,25,,,5.00,,Location TBD`;
           throw err;
         }
         if (body?.code === "SHIPMENT_OVER_RECEIPT_CONFIRMATION_REQUIRED") {
-          const err = new Error(body.error) as Error & { code: string; overLines: any[]; receivingOrderId: number };
-          err.code = body.code;
-          err.overLines = body.overLines ?? [];
-          err.receivingOrderId = id;
-          throw err;
+          const review = receiptExcessReview.safeParse(body);
+          if (res.status !== 409 || !review.success || review.data.receivingOrderId !== id) {
+            throw new Error("The excess quantity review could not be verified. Reload the receipt and check the counts.");
+          }
+          throw Object.assign(new Error("Extra pieces need review."), { review: review.data });
         }
         throw new Error(body?.error || "Failed to close receipt");
       }
@@ -705,39 +702,24 @@ DEF-456,25,,,5.00,,Location TBD`;
       const returnHref = procurementNavigation.backHref(
         closedPoId ? `/purchase-orders/${closedPoId}` : "/receiving",
       );
-      // Multi-PO shipment chaining: if this receipt came from a shipment that
-      // still has unreceived PO lines, offer the next PO instead of bouncing
-      // back to the PO page and orphaning the rest of the truck.
       if (chainShipmentId) {
         queryClient.invalidateQueries({ queryKey: ["/api/inbound-shipments"] });
         queryClient.invalidateQueries({ queryKey: [`/api/inbound-shipments/${chainShipmentId}`] });
         void (async () => {
+          let summary: unknown = null;
           try {
-            const res = await fetch(`/api/inbound-shipments/${chainShipmentId}/po-receive-options`);
-            const summary = res.ok ? await res.json() : null;
-            if (!isCurrentReceiptNavigation(context)) return;
-            const next = (summary?.purchaseOrders ?? []).find(
-              (o: any) => o.receivable && o.action === "create_receipt" && o.remainingBaseQty > 0,
-            );
-            if (next) {
-              setNextPoPrompt({ shipmentId: chainShipmentId, shipmentNumber: summary?.shipmentNumber ?? null, option: next, returnHref });
-              return;
-            }
-            const effectiveStatus = result.shipmentCostSync?.status ?? summary?.status ?? null;
-            if (effectiveStatus !== "closed") {
-              setShipmentCostingPrompt({
-                shipmentId: chainShipmentId,
-                shipmentNumber: summary?.shipmentNumber ?? null,
-                shipmentStatus: effectiveStatus,
-                returnHref,
-                costSync: result.shipmentCostSync,
-              });
-              return;
-            }
+            const res = await fetch(`/api/inbound-shipments/${chainShipmentId}/po-receive-options`, { cache: "no-store" });
+            if (res.ok) summary = await res.json();
           } catch {
-            // fall through to the default navigation
+            // The receipt was posted. A failed options read must not trigger a retry of close.
+            summary = null;
           }
-          if (isCurrentReceiptNavigation(context)) navigate(returnHref);
+          if (!isCurrentReceiptNavigation(context)) return;
+          setNextPoPrompt({
+            shipmentId: chainShipmentId,
+            step: receiptNextStep(chainShipmentId, _variables.id, summary),
+            returnHref,
+          });
         })();
         return;
       }
@@ -745,8 +727,8 @@ DEF-456,25,,,5.00,,Location TBD`;
     },
     onError: (error: any, _variables, context) => {
       if (!isCurrentReceiptNavigation(context)) return;
-      if (error.code === "SHIPMENT_OVER_RECEIPT_CONFIRMATION_REQUIRED") {
-        setOverReceiptPrompt({ id: error.receivingOrderId, overLines: error.overLines ?? [] });
+      if (error.review) {
+        setOverReceiptPrompt(error.review);
         return;
       }
       if (error.issues) {
@@ -914,14 +896,8 @@ DEF-456,25,,,5.00,,Location TBD`;
     error={showAddLineDialog && !receivingEntry.recovery ? null : entryError} pending={entryMutation.isPending} allowed={receivingEntry.allowed}
     onRetry={saved => submitEntry(saved.body, saved)} onRead={receivingEntry.refresh} />;
 
-  const putawayQueueCountQuery = useQuery<PutawayQueueItemDto[]>({
-    queryKey: ["/api/receiving/putaway-queue", "all"],
-    queryFn: async () => {
-      const res = await fetch("/api/receiving/putaway-queue");
-      if (!res.ok) return [];
-      const data = await res.json().catch(() => []);
-      return Array.isArray(data) ? data : [];
-    },
+  const putawayQueueCountQuery = useQuery({
+    ...putawayQueueQuery(),
     enabled: activeTab === "putaway" && !showReceiptDetail,
   });
 
@@ -1214,10 +1190,10 @@ DEF-456,25,,,5.00,,Location TBD`;
       unitDescription={factor === null ? "The count unit needs confirmation." : factor === 1 ? "Count individual pieces." : `Count in packs of ${factor.toLocaleString("en-US")} pieces.`}
       value={draft?.value ?? String(line.receivedQty)}
       hasDraft={!!draft}
-      showSave={line.status !== "complete" || !!draft}
+      showSave={!(line.status === "complete" || line.status === "counted_zero") || !!draft}
       // A stale or ambiguous response must not leave a green confirmation on
       // the previous count after its draft is discarded; verify the source first.
-      confirmed={line.status === "complete" && !draft && hasReceivingUnitVersion(line) && recordedReceivingFactor(line) !== null && !unitErrors[line.id]}
+      confirmed={(line.status === "complete" || line.status === "counted_zero") && !draft && hasReceivingUnitVersion(line) && recordedReceivingFactor(line) !== null && !unitErrors[line.id]}
       disabled={adjustmentBlocked || entryMutation.isPending || quarantineCommandPending || updateReceiptMutation.isPending || !!receiptSettingsError || !!savingLineIds[line.id] || completeAllMutation.isPending || reloadingUnits || recordedReceivingFactor(line) === null || !!unitErrors[line.id]?.needsRefresh}
       discardDisabled={!!savingLineIds[line.id]}
       compact={false}
@@ -1682,8 +1658,10 @@ DEF-456,25,,,5.00,,Location TBD`;
           <TabsTrigger value="receipts">Receipts</TabsTrigger>
           <TabsTrigger value="putaway" data-testid="tab-putaway-queue">
             Putaway Queue
-            {(putawayQueueCountQuery.data?.length ?? 0) > 0 && (
-              <Badge variant="secondary" className="ml-1.5 text-[10px] px-1.5 py-0">
+            {putawayQueueCountQuery.isError ? (
+              <Badge variant="outline" className="ml-1.5">Unavailable</Badge>
+            ) : (putawayQueueCountQuery.data?.length ?? 0) > 0 && (
+              <Badge variant="secondary" className="ml-1.5 text-xs px-1.5 py-0">
                 {putawayQueueCountQuery.data!.length}
               </Badge>
             )}
@@ -1960,7 +1938,10 @@ DEF-456,25,,,5.00,,Location TBD`;
       </Tabs>
 
       {/* New Receipt Dialog */}
-      <Dialog open={showNewReceiptDialog} onOpenChange={setShowNewReceiptDialog}>
+      <Dialog open={showNewReceiptDialog} onOpenChange={(open) => {
+        if (!open) createReceiptMutation.reset();
+        setShowNewReceiptDialog(open);
+      }}>
         <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto p-4">
           <DialogHeader>
             <DialogTitle>Create New Receipt</DialogTitle>
@@ -2031,6 +2012,7 @@ DEF-456,25,,,5.00,,Location TBD`;
                                 key={po.id}
                                 value={po.id.toString()}
                                 onSelect={() => {
+                                  createReceiptMutation.reset();
                                   setSelectedPoId(po.id);
                                   setNewReceipt(prev => ({
                                     ...prev,
@@ -2057,6 +2039,18 @@ DEF-456,25,,,5.00,,Location TBD`;
                     </Command>
                   </PopoverContent>
                 </Popover>
+                {createReceiptMutation.error instanceof AssignedDeliveryError &&
+                  createReceiptMutation.error.purchaseOrderId === selectedPoId && (
+                  <div role="alert" className="mt-3 rounded-md border p-3 text-sm">
+                    <p>{createReceiptMutation.error.message}</p>
+                    {createReceiptMutation.error.shipmentIds.map(id => (
+                      <Link key={id} className="flex min-h-11 items-center text-primary underline"
+                        href={procurementNavigation.childHref(`/shipments/${id}`)}>
+                        Open shipment #{id}
+                      </Link>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -2695,7 +2689,7 @@ DEF-456,25,,,5.00,,Location TBD`;
                                   <h3 className="break-words text-sm font-semibold leading-snug">{line.productName || "Unmatched product"}</h3>
                                 </div>
                                 {line.damagedQty > 0 && <Badge variant="destructive" className="shrink-0 text-xs">{line.damagedQty.toLocaleString("en-US")} damaged</Badge>}
-                                {line.status !== "pending" && (!active || line.status !== "complete") && <Badge variant={line.status === "complete" ? "default" : line.status === "overage" ? "destructive" : "outline"} className="shrink-0 text-xs">{line.status}</Badge>}
+                                {line.status !== "pending" && line.status !== "counted_zero" && (!active || line.status !== "complete") && <Badge variant={line.status === "complete" ? "default" : line.status === "overage" ? "destructive" : "outline"} className="shrink-0 text-xs">{line.status}</Badge>}
                               </div>
                               <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2">
                                 <p className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground" title={line.sku || undefined}>{line.sku || "SKU not recorded"}</p>
@@ -3503,166 +3497,92 @@ DEF-456,25,,,5.00,,Location TBD`;
       {/* Pre-Close Validation Dialog removed — server now auto-resolves SKU→variant
           and returns 400 with structured issues if lines can't be processed */}
 
-      {/* Over-receipt confirmation: shipment receipts refuse to close with more
-          than the shipment expects unless the operator explicitly confirms. */}
       <AlertDialog open={!!overReceiptPrompt} onOpenChange={(open) => { if (!open) setOverReceiptPrompt(null); }}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Received more than this shipment expects</AlertDialogTitle>
+            <AlertDialogTitle>Review extra pieces</AlertDialogTitle>
             <AlertDialogDescription asChild>
-              <div className="space-y-2">
-                <p>
-                  The overage may belong to another PO on this shipment — or the PO quantity itself
-                  is wrong. Double-check before closing:
-                </p>
-                <ul className="list-disc pl-5 text-sm">
-                  {(overReceiptPrompt?.overLines ?? []).map((l, idx) => (
-                    <li key={idx}>
-                      <span className="font-mono">{l.sku ?? "(no SKU)"}</span>: expected {l.expectedQty.toLocaleString()},
-                      entered {l.receivedQty.toLocaleString()} (+{(l.receivedQty - l.expectedQty).toLocaleString()})
+              <div className="space-y-3">
+                <p>Check the counts and source before adding these pieces to inventory.</p>
+                <ul className="space-y-2 text-sm">
+                  {overReceiptPrompt?.overLines.map(line => (
+                    <li key={line.lineId}>
+                      <div className="font-medium">{line.sku ?? "Item"} · PO line {line.purchaseOrderLineId}
+                        {line.inboundShipmentLineId ? ` · Shipment line ${line.inboundShipmentLineId}` : ""}</div>
+                      <div>Expected {line.expectedQty.toLocaleString()} pieces · Counted {line.receivedQty.toLocaleString()} pieces</div>
+                      <div className="font-medium">{(line.receivedQty - line.expectedQty).toLocaleString()} extra pieces</div>
                     </li>
                   ))}
                 </ul>
-                <p className="text-sm">
-                  Closing anyway books the full entered quantity to this PO and flags a quantity-over exception.
-                </p>
+                <p>Confirming records the full count. Payment approval stays separate.</p>
               </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Go back and fix quantities</AlertDialogCancel>
             <AlertDialogAction
-              disabled={adjustmentBlocked || entryMutation.isPending || quarantineCommandPending}
+              disabled={adjustmentBlocked || entryMutation.isPending || quarantineCommandPending || closeReceiptMutation.isPending}
               onClick={() => {
-                const id = overReceiptPrompt?.id;
+                if (!overReceiptPrompt || selectedReceipt?.id !== overReceiptPrompt.receivingOrderId) return;
                 setOverReceiptPrompt(null);
-                if (id) closeReceiptMutation.mutate({ id, allowOverReceipt: true });
+                closeReceiptMutation.mutate({ id: overReceiptPrompt.receivingOrderId, reviewVersion: overReceiptPrompt.reviewVersion });
               }}
             >
-              Close anyway
+              Confirm extra pieces and close
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* Multi-PO shipment chaining: after closing one PO's receipt, offer the
-          next PO with unreceived lines on the same shipment. */}
       <AlertDialog open={!!nextPoPrompt} onOpenChange={(open) => {
-        if (receiveNextPoMutation.isPending) return;
-        if (!open && nextPoPrompt) {
+        if (!open && nextPoPrompt && !receiveNextPoMutation.isPending) {
           navigate(nextPoPrompt.returnHref);
           setNextPoPrompt(null);
         }
       }}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Shipment has more to receive</AlertDialogTitle>
+            <AlertDialogTitle>
+              {nextPoPrompt?.step.kind === "create" ? "Shipment has more to receive" : "Receipt posted"}
+            </AlertDialogTitle>
             <AlertDialogDescription>
-              {nextPoPrompt?.shipmentNumber ? `Shipment ${nextPoPrompt.shipmentNumber}` : "This shipment"} still has{" "}
-              {Number(nextPoPrompt?.option?.remainingBaseQty ?? 0).toLocaleString()} unreceived unit(s) across{" "}
-              {nextPoPrompt?.option?.lineCount ?? 0} line(s) on{" "}
-              {nextPoPrompt?.option?.poNumber ?? `PO #${nextPoPrompt?.option?.purchaseOrderId}`}. Receive it now?
+              {nextPoPrompt?.step.kind === "resume"
+                ? `${nextPoPrompt.step.po} has an open receipt on this shipment. Resume where you left off.`
+                : nextPoPrompt?.step.kind === "create"
+                  ? `${nextPoPrompt.step.remaining.toLocaleString()} unit(s) remain on ${nextPoPrompt.step.po}. Receive them now?`
+                  : nextPoPrompt?.step.message}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={receiveNextPoMutation.isPending}>Later</AlertDialogCancel>
-            <AlertDialogAction
-              disabled={adjustmentBlocked || receiveNextPoMutation.isPending}
-              onClick={(event) => {
-                // Keep this prompt mounted until the request resolves. The
-                // cancel/escape route remains the original purchase context.
-                event.preventDefault();
-                if (!nextPoPrompt) return;
-                receiveNextPoMutation.mutate({
-                  shipmentId: nextPoPrompt.shipmentId,
-                  purchaseOrderId: nextPoPrompt.option.purchaseOrderId,
-                });
-              }}
-            >
-              {receiveNextPoMutation.isPending ? "Creating…" : "Receive next PO"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-
-      {/* Post-receive Shipment Costing Close-Out Handoff: prevents received shipments from getting orphaned */}
-      <AlertDialog
-        open={!!shipmentCostingPrompt}
-        onOpenChange={(open) => {
-          if (!open && shipmentCostingPrompt) {
-            const href = shipmentCostingPrompt.returnHref;
-            setShipmentCostingPrompt(null);
-            navigate(href);
-          }
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              Shipment Received — Review &amp; Close Landed Costing
-            </AlertDialogTitle>
-            <AlertDialogDescription asChild>
-              <div className="space-y-2.5 text-sm">
-                <p>
-                  All items on{" "}
-                  <strong className="font-mono text-foreground">
-                    {shipmentCostingPrompt?.shipmentNumber ?? `Shipment #${shipmentCostingPrompt?.shipmentId}`}
-                  </strong>{" "}
-                  are received at the dock. Open shipment costing next to apply provisional freight &amp; duty or close out the shipment so it does not remain orphaned.
-                </p>
-                {shipmentCostingPrompt?.costSync?.synced ? (
-                  <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">
-                    <strong>Provisional Landed Cost Applied:</strong>{" "}
-                    ${((shipmentCostingPrompt.costSync.effectiveCostCents || 0) / 100).toLocaleString("en-US", {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })}{" "}
-                    in freight &amp; duty has been allocated across{" "}
-                    {shipmentCostingPrompt.costSync.lotsUpdated} FIFO lot
-                    {shipmentCostingPrompt.costSync.lotsUpdated === 1 ? "" : "s"}. Complete costing when final carrier/customs bills are confirmed to close out this shipment.
-                  </div>
-                ) : (
-                  <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-                    <strong>Review Freight &amp; Close Costing:</strong>{" "}
-                    Confirm freight &amp; customs charges on this shipment so FIFO inventory valuation and channel margins reflect true landed cost instead of quote-only cost.
-                  </div>
-                )}
-              </div>
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Done for Now</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={(event) => {
-                event.preventDefault();
-                if (!shipmentCostingPrompt) return;
-                const targetShipmentId = shipmentCostingPrompt.shipmentId;
-                setShipmentCostingPrompt(null);
-                void (async () => {
-                  let targetTab = "costs";
-                  try {
-                    const syncRes = await fetch(`/api/inbound-shipments/${targetShipmentId}/apply-provisional-costs`, {
-                      method: "POST",
-                      credentials: "include",
-                      headers: { "Content-Type": "application/json" },
-                      body: "{}",
-                    });
-                    if (syncRes.ok) {
-                      const syncData = await syncRes.json().catch(() => null);
-                      if ((syncData?.effectiveCostCents ?? 0) > 0) {
-                        targetTab = "allocation";
-                      }
-                    }
-                  } catch {
-                    // Navigate to shipment detail even if provisional sync needs attention
-                  }
-                  queryClient.invalidateQueries({ queryKey: [`/api/inbound-shipments/${targetShipmentId}`] });
-                  navigate(procurementNavigation.childHref(`/shipments/${targetShipmentId}?tab=${targetTab}`, { replaceCurrent: true }));
-                })();
-              }}
-            >
-              Open Shipment Costing →
-            </AlertDialogAction>
+            {nextPoPrompt?.step.kind === "create" ? (
+              <AlertDialogAction
+                disabled={adjustmentBlocked || receiveNextPoMutation.isPending}
+                onClick={(event) => {
+                  event.preventDefault();
+                  if (nextPoPrompt.step.kind !== "create") return;
+                  receiveNextPoMutation.mutate({
+                    shipmentId: nextPoPrompt.shipmentId,
+                    purchaseOrderId: nextPoPrompt.step.purchaseOrderId,
+                  });
+                }}
+              >
+                {receiveNextPoMutation.isPending ? "Creating…" : "Receive next PO"}
+              </AlertDialogAction>
+            ) : nextPoPrompt && (nextPoPrompt.step.kind === "resume" || hasPermission("purchasing", "view")) ? (
+              <AlertDialogAction
+                onClick={(event) => {
+                  event.preventDefault();
+                  const target = nextPoPrompt.step.kind === "resume"
+                    ? `/receiving?open=${nextPoPrompt.step.receiptId}`
+                    : `/shipments/${nextPoPrompt.shipmentId}?tab=costs`;
+                  setNextPoPrompt(null);
+                  navigate(procurementNavigation.childHref(target, { replaceCurrent: true }));
+                }}
+              >
+                {nextPoPrompt.step.kind === "resume" ? `Resume receipt ${nextPoPrompt.step.receiptId}` : "View costs"}
+              </AlertDialogAction>
+            ) : null}
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -13,39 +13,14 @@ import {
 } from "@/components/ui/select";
 import { InventoryLocationCombobox } from "@/components/inventory/InventoryLocationCombobox";
 import { filterActionableWarehouseLocations } from "@/lib/warehouse-locations";
+import { useAuth } from "@/lib/auth";
+import {
+  putawayQuantity, putawayQueueQuery, putawayRecoveryStore, readPutawayRecovery, resolvePutawayScan, sendPutaway, type PutawayAttempt,
+} from "@/lib/putaway-command";
 import { useToast } from "@/hooks/use-toast";
 import { ArrowRight, CheckCircle2, MapPin, Package, ScanBarcode } from "lucide-react";
 
-export interface PutawayQueueItemDto {
-  receivingLineId: number;
-  receivingOrderId: number;
-  receiptNumber: string;
-  poNumber: string | null;
-  warehouseId: number;
-  productId: number | null;
-  productVariantId: number;
-  sku: string | null;
-  barcode: string | null;
-  productName: string | null;
-  unitsPerVariant: number;
-  netReceivedQty: number;
-  alreadyPutAwayQty: number;
-  remainingQty: number;
-  availableOnDockQty: number;
-  dockLocationId: number;
-  dockLocationCode: string;
-  dockLocationType: string | null;
-  suggestedLocationId: number | null;
-  suggestedLocationCode: string | null;
-  suggestedLocationType: string | null;
-  suggestionReason:
-    | "primary_pick_hungry"
-    | "primary_pick_slot"
-    | "consolidate_reserve"
-    | "empty_reserve"
-    | "manual_required";
-  closedDate: string | null;
-}
+import type { PutawayQueueItemDto } from "@shared/procurement/putaway-command";
 
 interface PutawayWarehouseOption {
   id: number;
@@ -86,199 +61,134 @@ export function PutawayQueuePanel({
   const queryClient = useQueryClient();
   const [warehouseFilter, setWarehouseFilter] = useState<string>("all");
   const [scanInput, setScanInput] = useState("");
-  const [selectedLineId, setSelectedLineId] = useState<number | null>(null);
-  const [destOverrides, setDestOverrides] = useState<Record<number, number | null>>({});
-  const [qtyOverrides, setQtyOverrides] = useState<Record<number, string>>({});
-  const [busyLineIds, setBusyLineIds] = useState<Record<number, boolean>>({});
+  const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
+  const [destOverrides, setDestOverrides] = useState<Record<string, number | null>>({});
+  const [qtyOverrides, setQtyOverrides] = useState<Record<string, string>>({});
+  const { user } = useAuth();
+  const store = useMemo(() => putawayRecoveryStore(user?.id ?? ""), [user?.id]);
 
-  const queueQuery = useQuery<PutawayQueueItemDto[]>({
-    queryKey: ["/api/receiving/putaway-queue", warehouseFilter],
-    queryFn: async () => {
-      const qs = warehouseFilter !== "all" ? `?warehouseId=${encodeURIComponent(warehouseFilter)}` : "";
-      const res = await fetch(`/api/receiving/putaway-queue${qs}`);
-      if (!res.ok) throw new Error("Failed to load putaway queue");
-      return res.json();
-    },
-  });
+  const queueQuery = useQuery(putawayQueueQuery(warehouseFilter));
 
   const items = queueQuery.data ?? [];
 
+  // Serialize scanner and pointer submissions in this tab, including the
+  // interval before React commits the pending state after a double scan.
+  const inFlight = useRef(false);
+  const scanner = useRef<HTMLInputElement>(null);
+  const resumeScan = useRef(false);
+  const recovery = readPutawayRecovery(store);
   const putawayMutation = useMutation({
-    mutationFn: async (vars: {
-      receivingLineId: number;
-      toLocationId: number;
-      qty?: number;
-      method: "manual" | "scan";
-      reconcileAlreadyMoved?: boolean;
-    }) => {
-      setBusyLineIds((prev) => ({ ...prev, [vars.receivingLineId]: true }));
-      try {
-        const res = await fetch(`/api/receiving/lines/${vars.receivingLineId}/putaway`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            toLocationId: vars.toLocationId,
-            qty: vars.qty,
-            method: vars.method,
-            reconcileAlreadyMoved: vars.reconcileAlreadyMoved,
-          }),
-        });
-        const body = await res.json().catch(() => null);
-        if (!res.ok) {
-          throw new Error(body?.error || "Failed to execute putaway");
-        }
-        return body as {
-          movedQty: number;
-          remainingQty: number;
-          putawayComplete: number;
-          toLocationCode?: string;
-        };
-      } finally {
-        setBusyLineIds((prev) => {
-          const next = { ...prev };
-          delete next[vars.receivingLineId];
-          return next;
-        });
-      }
-    },
-    onSuccess: (result, vars) => {
-      setQtyOverrides((prev) => {
-        const next = { ...prev };
-        delete next[vars.receivingLineId];
-        return next;
-      });
-      if (result.putawayComplete === 1) {
-        setDestOverrides((prev) => {
-          const next = { ...prev };
-          delete next[vars.receivingLineId];
-          return next;
-        });
-        if (selectedLineId === vars.receivingLineId) {
-          setSelectedLineId(null);
-        }
-      }
+    mutationFn: (pending: PutawayAttempt) => sendPutaway(store, pending),
+    retry: false,
+    onSuccess: result => {
+      setSelectedVersion(null);
+      setQtyOverrides(({ [result.taskVersion]: _saved, ...others }) => others);
+      setDestOverrides(({ [result.taskVersion]: _saved, ...others }) => others);
       toast({
-        title: result.putawayComplete === 1 ? "Putaway completed" : "Partial putaway moved",
-        description:
-          result.putawayComplete === 1
-            ? `Moved ${result.movedQty} unit(s) to ${result.toLocationCode || "bin"} — ATP & replen updated.`
-            : `Moved ${result.movedQty} unit(s) to ${result.toLocationCode || "bin"} (${result.remainingQty} remaining on dock).`,
+        title: `Moved ${result.movedQty} to ${result.toLocationCode}`,
+        description: result.remainingQty ? `${result.remainingQty} left after this transfer.` : "This receipt line is put away.",
       });
-      void queryClient.invalidateQueries({ queryKey: ["/api/receiving/putaway-queue"] });
-      void queryClient.invalidateQueries({ queryKey: ["/api/receiving"] });
     },
-    onError: (err: Error) => {
+    onError: (error: Error) => {
       toast({
-        title: "Putaway failed",
-        description: err.message,
+        title: readPutawayRecovery(store).pending ? "Transfer unconfirmed" : "Transfer declined",
+        description: error.message,
         variant: "destructive",
       });
+    },
+    onSettled: async () => {
+      try {
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["/api/receiving/putaway-queue"] }),
+          queryClient.invalidateQueries({ queryKey: ["/api/receiving"] }),
+        ]);
+      } finally {
+        inFlight.current = false;
+      }
     },
   });
+  const disabled = !canPutaway || !user?.id || !!recovery.error || !!recovery.pending ||
+    putawayMutation.isPending || queueQuery.isError;
+
+  useEffect(() => {
+    if (resumeScan.current && !disabled) {
+      resumeScan.current = false;
+      scanner.current?.focus();
+    }
+  }, [disabled]);
 
   function eligiblePutawayDestinations(item: PutawayQueueItemDto): PutawayLocationOption[] {
-    return filterActionableWarehouseLocations(locations, { warehouseId: item.warehouseId }).filter(
-      (loc) =>
-        loc.id !== item.dockLocationId &&
-        loc.locationType !== "receiving" &&
-        loc.locationType !== "quarantine" &&
-        loc.locationType !== "3pl_virtual",
-    );
-  }
-
-  function effectiveDestinationId(item: PutawayQueueItemDto): number | null {
-    if (item.receivingLineId in destOverrides) {
-      return destOverrides[item.receivingLineId];
-    }
-    return item.suggestedLocationId;
-  }
-
-  function handleExecuteRow(
-    item: PutawayQueueItemDto,
-    method: "manual" | "scan",
-    overrideLocationId?: number,
-    reconcileAlreadyMoved = false,
-  ) {
-    const toLocationId = overrideLocationId ?? effectiveDestinationId(item);
-    if (!toLocationId) {
-      toast({
-        title: "Destination required",
-        description: "Choose or scan a Pick or Reserve bin before completing putaway.",
-        variant: "destructive",
-      });
-      return;
-    }
-    const rawQty = qtyOverrides[item.receivingLineId];
-    const parsedQty = rawQty !== undefined && rawQty.trim() !== "" ? Number(rawQty) : item.remainingQty;
-    if (!reconcileAlreadyMoved && (!Number.isInteger(parsedQty) || parsedQty <= 0)) {
-      toast({
-        title: "Invalid quantity",
-        description: "Enter a whole putaway quantity greater than zero.",
-        variant: "destructive",
-      });
-      return;
-    }
-    putawayMutation.mutate({
-      receivingLineId: item.receivingLineId,
-      toLocationId,
-      qty: reconcileAlreadyMoved ? undefined : parsedQty,
-      method,
-      reconcileAlreadyMoved,
+    return filterActionableWarehouseLocations(locations, {
+      warehouseId: item.warehouseId, locationType: ["pick", "reserve"], excludeId: item.dockLocationId,
     });
   }
 
-  function handleScanSubmit(raw: string) {
-    const token = raw.trim();
-    if (!token) return;
-    setScanInput("");
-    const upper = token.toUpperCase();
+  function effectiveDestinationId(item: PutawayQueueItemDto): number | null {
+    if (item.taskVersion in destOverrides) return destOverrides[item.taskVersion];
+    return item.suggestedLocationId;
+  }
 
-    // 1. If a line is currently selected, check whether the scanned token matches an eligible destination bin
-    const activeItem = items.find((it) => it.receivingLineId === selectedLineId);
-    if (activeItem) {
-      const destBin = eligiblePutawayDestinations(activeItem).find(
-        (loc) => loc.code.toUpperCase() === upper,
-      );
-      if (destBin) {
-        setDestOverrides((prev) => ({ ...prev, [activeItem.receivingLineId]: destBin.id }));
-        handleExecuteRow(activeItem, "scan", destBin.id, activeItem.availableOnDockQty === 0);
-        return;
-      }
-    }
+  function submit(pending: PutawayAttempt) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    resumeScan.current = pending.body.method === "scan";
+    putawayMutation.mutate(pending);
+  }
 
-    // 2. Match against pending dock items by barcode or SKU
-    const matchedItem = items.find(
-      (it) =>
-        (it.barcode && it.barcode.toUpperCase() === upper) ||
-        (it.sku && it.sku.toUpperCase() === upper),
-    );
-    if (matchedItem) {
-      setSelectedLineId(matchedItem.receivingLineId);
-      const el = document.querySelector(`[data-testid="putaway-row-${matchedItem.receivingLineId}"]`);
-      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+  function handleExecuteRow(item: PutawayQueueItemDto, method: "manual" | "scan", overrideLocationId?: number) {
+    if (disabled || inFlight.current) return;
+    const toLocationId = overrideLocationId ?? effectiveDestinationId(item);
+    const { qty, maximum } = putawayQuantity(item, qtyOverrides[item.taskVersion]);
+    if (item.blockedReason || !qty) {
       toast({
-        title: `Selected ${matchedItem.sku || matchedItem.productName}`,
-        description: matchedItem.suggestedLocationCode
-          ? `Suggested bin: ${matchedItem.suggestedLocationCode}. Scan bin barcode or tap Put Away.`
-          : "Scan or choose a destination bin to complete putaway.",
+        title: "Check the dock quantity",
+        description: item.blockedReason || `Enter a whole number from 1 to ${maximum}.`,
+        variant: "destructive",
       });
       return;
     }
-
-    // 3. If only 1 item is in queue, check if user scanned a destination bin directly
-    if (items.length === 1) {
-      const sole = items[0];
-      const destBin = eligiblePutawayDestinations(sole).find((loc) => loc.code.toUpperCase() === upper);
-      if (destBin) {
-        setDestOverrides((prev) => ({ ...prev, [sole.receivingLineId]: destBin.id }));
-        handleExecuteRow(sole, "scan", destBin.id, sole.availableOnDockQty === 0);
-        return;
-      }
+    if (!toLocationId || !eligiblePutawayDestinations(item).some(loc => loc.id === toLocationId)) {
+      toast({ title: "Choose an active Pick or Reserve bin.", variant: "destructive" });
+      return;
     }
+    try {
+      const pending = store.acquire({
+        receivingLineId: item.receivingLineId, fromLocationId: item.dockLocationId, toLocationId, qty, method,
+        taskVersion: item.taskVersion, remainingBefore: item.remainingQty,
+      }, () => crypto.randomUUID());
+      submit(pending);
+    } catch (error) {
+      toast({
+        title: "Transfer was not sent",
+        description: error instanceof Error ? error.message : "Check session storage and refresh.",
+        variant: "destructive",
+      });
+    }
+  }
 
+  function handleScanSubmit(raw: string) {
+    if (!raw.trim() || disabled || inFlight.current) return;
+    setScanInput("");
+    const match = resolvePutawayScan(raw, items, selectedVersion, eligiblePutawayDestinations);
+    if (match.kind === "move") {
+      setDestOverrides(prev => ({ ...prev, [match.task.taskVersion]: match.bin.id }));
+      handleExecuteRow(match.task, "scan", match.bin.id);
+      return;
+    }
+    if (match.kind === "selected") {
+      setSelectedVersion(match.task.taskVersion);
+      document.querySelector(`[data-testid="putaway-row-${match.task.receivingLineId}"]`)
+        ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      toast({
+        title: `Selected ${match.task.sku || match.task.productName}`,
+        description: match.task.blockedReason || "Check the quantity, then scan a destination to move this stock.",
+      });
+      return;
+    }
+    setSelectedVersion(null);
     toast({
-      title: "Scan not matched",
-      description: `No pending dock item or destination bin matched "${token}".`,
+      title: match.kind === "ambiguous" ? "Several matches" : "Select a receipt line first",
+      description: "Check the receipt and dock, then select the line and scan the destination.",
       variant: "destructive",
     });
   }
@@ -287,7 +197,7 @@ export function PutawayQueuePanel({
     <div className="space-y-4" data-testid="putaway-queue-panel">
       <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-center justify-between">
         <div className="flex items-center gap-2">
-          <Select value={warehouseFilter} onValueChange={setWarehouseFilter}>
+          <Select value={warehouseFilter} onValueChange={value => { setWarehouseFilter(value); setSelectedVersion(null); setScanInput(""); }}>
             <SelectTrigger className="w-48 h-10" data-testid="select-putaway-warehouse">
               <SelectValue placeholder="All Warehouses" />
             </SelectTrigger>
@@ -315,20 +225,47 @@ export function PutawayQueuePanel({
           <div className="relative flex-1">
             <ScanBarcode className="h-4 w-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
             <Input
+              ref={scanner}
               value={scanInput}
               onChange={(e) => setScanInput(e.target.value)}
-              placeholder="Optional: scan SKU/barcode, then scan destination bin..."
+              aria-label="Scan SKU or destination bin"
+              placeholder="Scan SKU, then scan a bin to move stock"
               className="pl-9 h-10 text-sm"
               autoComplete="off"
-              disabled={!canPutaway}
+              disabled={disabled}
               data-testid="input-putaway-scan"
             />
           </div>
-          <Button type="submit" variant="outline" className="h-10" disabled={!canPutaway || !scanInput.trim()}>
+          <Button type="submit" variant="outline" className="h-10" disabled={disabled || !scanInput.trim()}>
             Scan
           </Button>
         </form>
       </div>
+
+      {recovery.error && <p role="alert" className="text-sm text-destructive">{recovery.error}</p>}
+      {recovery.pending && !putawayMutation.isPending && (
+        <Card role="alert">
+          <CardHeader>
+            <CardTitle>Confirm the previous transfer</CardTitle>
+            <CardDescription>
+              Line {recovery.pending.body.receivingLineId} · {recovery.pending.body.qty} units to {locations.find(
+                loc => loc.id === recovery.pending?.body.toLocationId,
+              )?.code ?? `bin #${recovery.pending.body.toLocationId}`}. Retry this saved request before moving more stock.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Button disabled={!canPutaway || !user?.id} onClick={() => recovery.pending && submit(recovery.pending)}>
+              Retry saved transfer
+            </Button>
+          </CardContent>
+        </Card>
+      )}
+      {queueQuery.isError && (
+        <div role="alert" className="flex items-center gap-2 text-sm">
+          Could not load current dock stock.
+          <Button variant="outline" onClick={() => void queueQuery.refetch()}>Reload</Button>
+        </div>
+      )}
 
       {queueQuery.isPending && (
         <Card>
@@ -338,10 +275,10 @@ export function PutawayQueuePanel({
         </Card>
       )}
 
-      {queueQuery.isSuccess && items.length === 0 && (
+      {!recovery.pending && !recovery.error && queueQuery.isSuccess && items.length === 0 && (
         <Card>
           <CardContent className="p-8 text-center space-y-2">
-            <CheckCircle2 className="h-8 w-8 text-green-600 mx-auto" />
+            <CheckCircle2 className="h-8 w-8 text-primary mx-auto" />
             <p className="font-medium">Receiving dock is clear</p>
             <p className="text-xs text-muted-foreground">
               All closed receipt lines have been put away into Pick or Reserve bins.
@@ -353,18 +290,18 @@ export function PutawayQueuePanel({
       {items.length > 0 && (
         <div className="space-y-3">
           {items.map((item) => {
-            const isSelected = selectedLineId === item.receivingLineId;
-            const isBusy = !!busyLineIds[item.receivingLineId];
+            const isSelected = selectedVersion === item.taskVersion;
+            const isBusy = putawayMutation.isPending && putawayMutation.variables?.body.receivingLineId === item.receivingLineId;
             const destId = effectiveDestinationId(item);
             const destOptions = eligiblePutawayDestinations(item);
-            const qtyVal = qtyOverrides[item.receivingLineId] ?? String(Math.min(item.remainingQty, Math.max(1, item.availableOnDockQty || item.remainingQty)));
-            const alreadyMovedOffDock = item.availableOnDockQty === 0;
+            const quantity = putawayQuantity(item, qtyOverrides[item.taskVersion]);
+            const blocked = disabled || !!item.blockedReason || quantity.maximum < 1;
 
             return (
               <Card
-                key={item.receivingLineId}
+                key={item.taskVersion}
                 data-testid={`putaway-row-${item.receivingLineId}`}
-                onClick={() => setSelectedLineId(item.receivingLineId)}
+                onClick={() => !blocked && setSelectedVersion(item.taskVersion)}
                 className={isSelected ? "ring-2 ring-primary border-primary" : ""}
               >
                 <CardHeader className="p-3 pb-2 flex flex-row items-start justify-between gap-2 space-y-0">
@@ -377,28 +314,29 @@ export function PutawayQueuePanel({
                         {item.sku || `VAR-${item.productVariantId}`}
                       </Badge>
                       <Badge variant="secondary" className="text-xs">
-                        {item.unitsPerVariant > 1 ? `Pack of ${item.unitsPerVariant}` : "Each"}
+                        {item.unitsPerVariant === null ? "Review unit" : item.unitsPerVariant > 1 ? `Pack of ${item.unitsPerVariant}` : "Each"}
                       </Badge>
                     </div>
                     <CardDescription className="text-xs mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
                       {onOpenReceipt ? (
-                        <button
+                        <Button
                           type="button"
-                          className="text-primary underline font-mono"
+                          variant="link"
+                          className="h-auto p-0 font-mono"
                           onClick={(e) => {
                             e.stopPropagation();
                             onOpenReceipt(item.receivingOrderId);
                           }}
                         >
                           {item.receiptNumber}
-                        </button>
+                        </Button>
                       ) : (
                         <span className="font-mono">{item.receiptNumber}</span>
                       )}
                       {item.poNumber && <span>PO {item.poNumber}</span>}
                       <span className="inline-flex items-center gap-1 font-medium text-foreground">
                         <Package className="h-3.5 w-3.5" />
-                        From {item.dockLocationCode}: {item.remainingQty} remaining
+                        From {item.dockLocationCode} · {item.remainingQty} remaining · {item.availableOnDockQty} available
                       </span>
                     </CardDescription>
                   </div>
@@ -412,19 +350,20 @@ export function PutawayQueuePanel({
                   </Badge>
                 </CardHeader>
                 <CardContent className="p-3 pt-1">
+                  {item.blockedReason && <p role="alert" className="mb-2 text-sm text-destructive">{item.blockedReason}</p>}
                   <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_120px_auto] gap-2 items-end">
                     <div>
-                      <label className="text-[11px] font-medium text-muted-foreground block mb-1">
+                      <label className="text-xs font-medium text-muted-foreground block mb-1">
                         Destination Bin (Pick / Reserve)
                       </label>
                       <InventoryLocationCombobox
                         locations={destOptions}
                         value={destId}
                         onValueChange={(val) =>
-                          setDestOverrides((prev) => ({ ...prev, [item.receivingLineId]: val }))
+                          setDestOverrides((prev) => ({ ...prev, [item.taskVersion]: val }))
                         }
                         ariaLabel={`Putaway destination for line ${item.receivingLineId}`}
-                        disabled={!canPutaway || isBusy}
+                        disabled={blocked}
                         placeholder="Choose Pick or Reserve bin..."
                         searchPlaceholder="Search bins..."
                         emptyMessage="No eligible Pick or Reserve bins found."
@@ -434,57 +373,42 @@ export function PutawayQueuePanel({
                       />
                     </div>
                     <div>
-                      <label className="text-[11px] font-medium text-muted-foreground block mb-1">
+                      <label className="text-xs font-medium text-muted-foreground block mb-1">
                         Putaway Qty
                       </label>
                       <Input
                         type="number"
                         inputMode="numeric"
                         min={1}
-                        max={item.remainingQty}
-                        value={qtyVal}
-                        disabled={!canPutaway || isBusy || alreadyMovedOffDock}
+                        max={quantity.maximum}
+                        value={quantity.value}
+                        disabled={blocked}
                         onChange={(e) =>
-                          setQtyOverrides((prev) => ({ ...prev, [item.receivingLineId]: e.target.value }))
+                          setQtyOverrides((prev) => ({ ...prev, [item.taskVersion]: e.target.value }))
                         }
                         aria-label={`Putaway quantity for line ${item.receivingLineId}`}
                         className="min-h-11 tabular-nums"
                       />
                     </div>
                     <div className="flex gap-2">
-                      {alreadyMovedOffDock ? (
-                        <Button
-                          className="min-h-11 w-full md:w-auto"
-                          variant="outline"
-                          disabled={!canPutaway || isBusy || !destId}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleExecuteRow(item, "manual", undefined, true);
-                          }}
-                          data-testid={`btn-reconcile-putaway-${item.receivingLineId}`}
-                        >
-                          {isBusy ? "Saving…" : "Mark Put Away (Moved)"}
-                        </Button>
-                      ) : (
-                        <Button
-                          className="min-h-11 w-full md:w-auto"
-                          disabled={!canPutaway || isBusy || !destId}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleExecuteRow(item, "manual");
-                          }}
-                          data-testid={`btn-execute-putaway-${item.receivingLineId}`}
-                        >
-                          <ArrowRight className="h-4 w-4 mr-1.5" />
-                          {isBusy
-                            ? "Moving…"
-                            : `Put Away${
-                                destId
-                                  ? ` → ${destOptions.find((l) => l.id === destId)?.code ?? "Bin"}`
-                                  : ""
-                              }`}
-                        </Button>
-                      )}
+                      <Button
+                        className="min-h-11 w-full md:w-auto"
+                        disabled={blocked || !quantity.qty || !destOptions.some(loc => loc.id === destId)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleExecuteRow(item, "manual");
+                        }}
+                        data-testid={`btn-execute-putaway-${item.receivingLineId}`}
+                      >
+                        <ArrowRight className="h-4 w-4 mr-1.5" />
+                        {isBusy
+                          ? "Moving…"
+                          : `Put Away${
+                              destId
+                                ? ` → ${destOptions.find((l) => l.id === destId)?.code ?? "Bin"}`
+                                : ""
+                            }`}
+                      </Button>
                     </div>
                   </div>
                 </CardContent>

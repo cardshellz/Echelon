@@ -98,6 +98,18 @@ describe("receiving routes", () => {
     if (server) await server.close();
   });
 
+  it("retires the unversioned putaway writer even for requests that contain a complete command", async () => {
+    const executeLinePutaway = vi.fn();
+    server = await startServer(buildApp({ putaway: { executeLinePutaway } }));
+    const current = { fromLocationId: 106, toLocationId: 108, qty: 2, method: "scan", taskVersion: "a".repeat(64) };
+    for (const payload of [current, { toLocationId: 108, reconcileAlreadyMoved: true }]) {
+      const legacy = await requestJson(server.url, "POST", "/api/receiving/lines/51/putaway", payload);
+      expect(legacy.status).toBe(410);
+      expect(legacy.body).toEqual({ code: "PUTAWAY_CLIENT_OUTDATED", error: expect.stringMatching(/reload/i) });
+    }
+    expect(executeLinePutaway).not.toHaveBeenCalled();
+  });
+
   it("lists receiving orders and enriches vendors", async () => {
     mocks.storage.getReceivingOrdersByStatus.mockResolvedValue([
       { id: 10, receiptNumber: "RCV-10", vendorId: 3 },
@@ -142,6 +154,22 @@ describe("receiving routes", () => {
         vendor: null,
       },
     ]);
+  });
+
+  it("validates confirmation input and skips post-commit effects on a close replay", async () => {
+    const receiving = { close: vi.fn().mockResolvedValue({ success: true, replayed: true, putawayLocationIds: [44] }) };
+    const replenishment = { checkReplenForLocation: vi.fn() };
+    server = await startServer(buildApp({ receiving, replenishment }));
+    const close = (body: Record<string, unknown>) => requestJson(server.url, "POST", "/api/receiving/20/close", body);
+    for (const body of [{ reviewVersion: "bad" }, { allowOverReceipt: "true" }, { expectedQty: 1 }]) {
+      expect((await close(body)).status).toBe(400);
+    }
+    expect(receiving.close).not.toHaveBeenCalled();
+    const confirmation = { allowOverReceipt: true, reviewVersion: "a".repeat(64) };
+    expect((await close(confirmation)).status).toBe(200);
+    expect(receiving.close).toHaveBeenCalledWith(20, "test-user", confirmation);
+    expect(mocks.notifications.notify).not.toHaveBeenCalled();
+    expect(replenishment.checkReplenForLocation).not.toHaveBeenCalled();
   });
 
   it("closes through the receiving service and schedules replen checks", async () => {

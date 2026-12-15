@@ -1,4 +1,7 @@
+import { receiptCloseOptions } from "@shared/procurement/receipt-close";
 import { registerReceivingEntryRoutes } from "./receiving-entry.routes";
+import { PUTAWAY_COMMAND_ROUTE, putawayBody, putawayCommand, putawayConflict, type PutawayCommand } from "@shared/procurement/putaway-command";
+import { PutawayError } from "../../application/putaway.service";
 import { ReceivingError } from "../../application/receiving.service";
 import { registerReceiptReversalRoutes } from "./receipt-reversal.routes";
 import { registerReceivingQuarantineRoutes } from "./receiving-quarantine.routes";
@@ -129,16 +132,17 @@ export function registerReceivingRoutes(app: Express) {
     try {
       const { putaway: putawayService } = req.app.locals.services;
       if (!putawayService) {
-        return res.json([]);
+        return res.status(503).json({ error: "Putaway service is unavailable" });
       }
       const warehouseIdRaw = req.query.warehouseId;
-      const warehouseId =
-        warehouseIdRaw !== undefined && warehouseIdRaw !== "" && warehouseIdRaw !== "all"
-          ? parseInt(String(warehouseIdRaw), 10)
-          : null;
-      const items = await putawayService.listPendingPutawayQueue(
-        warehouseId !== null && Number.isFinite(warehouseId) && warehouseId > 0 ? warehouseId : null,
-      );
+      let warehouseId: number | null = null;
+      if (warehouseIdRaw !== undefined && warehouseIdRaw !== "" && warehouseIdRaw !== "all") {
+        if (typeof warehouseIdRaw !== "string" || !/^[1-9]\d*$/.test(warehouseIdRaw) || Number(warehouseIdRaw) > 2_147_483_647) {
+          return res.status(400).json({ error: "Choose a valid warehouse." });
+        }
+        warehouseId = Number(warehouseIdRaw);
+      }
+      const items = await putawayService.listPendingPutawayQueue(warehouseId);
       res.json(items);
     } catch (error: any) {
       if (error?.statusCode) return res.status(error.statusCode).json({ error: error.message, ...error.details });
@@ -239,14 +243,20 @@ export function registerReceivingRoutes(app: Express) {
   app.post("/api/receiving/:id/close", requirePermission("inventory", "adjust"), requireIdempotency(), async (req, res) => {
     try {
       const { receiving: rcvService } = req.app.locals.services;
-      const result = await rcvService.close(parseInt(req.params.id), req.session.user?.id || null, {
-        allowOverReceipt: req.body?.allowOverReceipt === true,
-      });
+      const id = Number(req.params.id);
+      const options = receiptCloseOptions.safeParse(req.body === undefined ? {} : req.body);
+      if (!/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(id) || id > 2_147_483_647 || !options.success) {
+        return res.status(400).json({ code: "INVALID_RECEIPT_CLOSE", error: "Review the receipt and its confirmation before closing." });
+      }
+      const result = await rcvService.close(id, req.session.user?.id || null, options.data);
+      if (result.replayed) return res.json(result);
       notificationService.notify("po_received", {
         title: `Receiving Complete: ${(result.order as any)?.orderNumber || `#${req.params.id}`}`,
         message: result.unitsReceived ? `${result.unitsReceived} units received` : undefined,
-        data: { receivingOrderId: parseInt(req.params.id) },
-      }).catch(() => {});
+        data: { receivingOrderId: id },
+      }).catch((error: unknown) => logger.warn("procurement.receiving_routes", {
+        message: "Receipt notification failed", receivingOrderId: id, error,
+      }));
       const { replenishment: rcvReplen, picking: rcvPicking } = req.app.locals.services;
       if (rcvReplen && result.putawayLocationIds?.length && typeof rcvReplen.checkReplenForLocation === "function") {
         for (const locId of result.putawayLocationIds) {
@@ -350,30 +360,45 @@ export function registerReceivingRoutes(app: Express) {
     }
   });
 
-  app.post("/api/receiving/lines/:lineId/putaway", requirePermission("inventory", "adjust"), async (req, res) => {
+  // A previous client may already have moved stock. Never forward or replay
+  // its request against the versioned transfer writer.
+  app.post("/api/receiving/lines/:lineId/putaway", requirePermission("inventory", "adjust"), (_req, res) => {
+    res.status(410).json({
+      code: "PUTAWAY_CLIENT_OUTDATED",
+      error: "Reload Receiving and check the transfer history before moving any stock. This version of putaway is retired.",
+    });
+  });
+
+  app.post(PUTAWAY_COMMAND_ROUTE, requirePermission("inventory", "adjust"), async (req, res) => {
+    let identity: Pick<PutawayCommand, "commandKey" | "taskVersion"> | undefined;
     try {
-      const lineId = parseInt(req.params.lineId, 10);
-      const { putaway: putawayService } = req.app.locals.services;
-      if (!putawayService) {
-        return res.status(503).json({ error: "Putaway service is unavailable" });
-      }
+      const { putaway } = req.app.locals.services;
+      if (!putaway) return res.status(503).json({ error: "Putaway service is unavailable" });
+      const userId = req.session.user?.id;
+      if (!userId) return res.status(401).json({ error: "Sign in to move stock." });
+      const body = putawayBody.safeParse(req.body);
       const headerKey = req.header("Idempotency-Key")?.trim();
-      const result = await putawayService.executeLinePutaway({
-        receivingLineId: lineId,
-        toLocationId: Number(req.body?.toLocationId),
-        qty: req.body?.qty !== undefined ? Number(req.body.qty) : undefined,
-        method: req.body?.method === "scan" ? "scan" : "manual",
-        userId: req.session.user?.id ?? null,
-        commandKey: typeof req.body?.commandKey === "string" && req.body.commandKey.trim()
-          ? req.body.commandKey.trim()
-          : headerKey || undefined,
-        reconcileAlreadyMoved: req.body?.reconcileAlreadyMoved === true,
+      if (!body.success || !/^[1-9]\d*$/.test(req.params.lineId) ||
+          (headerKey !== undefined && body.data.commandKey !== undefined && headerKey !== body.data.commandKey)) {
+        return res.status(400).json({ code: "INVALID_PUTAWAY_COMMAND", error: "Refresh and review the dock, quantity and destination." });
+      }
+      const command = putawayCommand.safeParse({
+        ...body.data, receivingLineId: Number(req.params.lineId), commandKey: headerKey ?? body.data.commandKey,
       });
-      res.json(result);
-    } catch (error: any) {
-      if (error?.statusCode) return res.status(error.statusCode).json({ error: error.message, ...error.details });
-      logger.error("procurement.receiving_routes", { message: "Error executing line putaway:", error });
-      res.status(500).json({ error: error?.message || "Failed to execute putaway" });
+      if (!command.success) {
+        return res.status(400).json({ code: "INVALID_PUTAWAY_COMMAND", error: "A valid line and command key are required." });
+      }
+      identity = { commandKey: command.data.commandKey, taskVersion: command.data.taskVersion };
+      res.json(await putaway.executeLinePutaway({ ...command.data, userId }));
+    } catch (error) {
+      if (error instanceof PutawayError && error.statusCode === 409 && identity) {
+        const conflict = putawayConflict.safeParse({ error: error.message, ...error.details, ...identity });
+        if (conflict.success) return res.status(409).json(conflict.data);
+      } else if (error instanceof PutawayError && error.statusCode < 500) {
+        return res.status(error.statusCode).json({ error: error.message, ...error.details });
+      }
+      logger.error("procurement.receiving_routes", { message: "Error executing line putaway", error });
+      res.status(500).json({ code: "PUTAWAY_UNCONFIRMED", error: "Could not confirm the transfer. Retry the same command." });
     }
   });
 

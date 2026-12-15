@@ -189,6 +189,8 @@ export function createPurchasingService(
     approve: lifecycleActions.approve,
     approveCommand: lifecycleActions.approveCommand,
     send: lifecycleActions.send,
+    authorizeEmailDispatch: lifecycleActions.authorizeEmailDispatch,
+    recordEmailDispatch: lifecycleActions.recordEmailDispatch,
     sendToVendor: lifecycleActions.sendToVendor,
     acknowledge: lifecycleActions.acknowledge,
     cancel: lifecycleActions.cancel,

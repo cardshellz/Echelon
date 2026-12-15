@@ -8,6 +8,7 @@ const locations = [
   { id: 8, code: "OTHER-01", name: "Other warehouse", warehouseId: 2, isActive: 1, locationType: "receiving" },
 ];
 type Options = {
+  shipmentId?: number;
   warehouseFailure?: "rejected" | "lost";
   close?: "source" | "cached_error" | "cost_pending";
   delayDefault?: boolean;
@@ -24,7 +25,7 @@ async function setup(page: Page, options: Options = {}) {
   const secondLine = line(8, options.close ? 5 : null);
   const awaitingCount = options.defaultRead !== undefined;
   const state = {
-    order: { ...receipt(31), sourceType: "po", inboundShipmentId: null, status: "open", warehouseId: 1,
+    order: { ...receipt(31), sourceType: "po", inboundShipmentId: options.shipmentId ?? null, status: "open", warehouseId: 1,
       poNumber: "PO-99", asnNumber: null, expectedDate: null, receivedDate: null, closedDate: null,
       expectedLineCount: 2, receivedLineCount: awaitingCount ? 1 : 2, expectedTotalUnits: 4,
       receivedTotalUnits: awaitingCount ? 2 : 4, notes: null, createdBy: null, receivingLocationId: 5 as number | null,
@@ -179,6 +180,53 @@ test("physical close with pending costs says what remains unfinished", async ({ 
   await expect(page.getByText("Inventory received — costs unfinished", { exact: true })).toBeVisible();
   expect(failures).toEqual([]);
 });
+
+for (const mode of ["unavailable", "existing", "blocked", "complete", "new"] as const) {
+  test(`shipment after receipt close stays read-only when options are ${mode}`, async ({ page }) => {
+    const { state, failures } = await setup(page, { close: "cost_pending", shipmentId: 42 });
+    const writes: string[] = [];
+    const option = {
+      shipmentId: 42, purchaseOrderId: 17, poNumber: "TEST-PO-17", status: "delivered",
+      action: mode === "existing" ? "open_existing_receipt" : mode === "new" ? "create_receipt" : "blocked",
+      existingReceiptId: mode === "existing" ? 32 : null, existingReceiptStatus: mode === "existing" ? "open" : null,
+      receivable: mode === "existing" || mode === "new", remainingBaseQty: mode === "complete" ? 0 : 8, lineCount: 1,
+      receivedBaseQty: mode === "complete" ? 10 : 2, qtyShipped: 10, missingPurchaseOrderLineCount: 0,
+      reason: mode === "blocked" ? "Verify the receiving history." : null,
+    };
+    await page.route("**/api/inbound-shipments/42/po-receive-options", route => route.fulfill(mode === "unavailable"
+      ? { status: 503, json: { error: "Unavailable" } }
+      : { json: { shipmentId: 42, shipmentNumber: "TEST-SHIP-42", status: "delivered", unlinkedLineCount: 0, purchaseOrders: [option] } }));
+    await page.route("**/api/inbound-shipments/42/apply-provisional-costs", route => {
+      writes.push(route.request().method());
+      return route.fulfill({ status: 503, json: { error: "Unexpected cost write" } });
+    });
+    await page.route("**/api/receiving/32", route => route.fulfill({ json: { ...state.order, id: 32, receiptNumber: "TEST-RECEIPT-32", purchaseOrderId: 17 } }));
+    await page.getByTestId("btn-close-receipt").click();
+    const modal = page.getByRole("alertdialog");
+    await expect(modal).toBeVisible();
+    if (mode === "existing") {
+      await expect(modal.getByRole("button", { name: /Resume receipt 32/ })).toBeVisible();
+      await modal.getByRole("button", { name: /Resume receipt 32/ }).click();
+      await expect(page.getByRole("heading", { name: /TEST-RECEIPT-32/ })).toBeVisible();
+    } else if (mode === "new") {
+      await expect(modal.getByRole("button", { name: "Receive next PO" })).toBeVisible();
+      await modal.getByRole("button", { name: "Later" }).click();
+      await expect(modal).not.toBeVisible();
+    } else {
+      if (mode === "unavailable") await expect(modal).toContainText("Remaining deliveries could not be verified");
+      if (mode === "blocked") await expect(modal).toContainText("Verify the receiving history.");
+      await expect(modal).not.toContainText("are received at the dock");
+      await modal.getByRole("button", { name: "View costs" }).click();
+      await expect(page).toHaveURL(/shipments\/42\?tab=costs/);
+      await expect(page.getByText("TEST-SHIP-42", { exact: true }).first()).toBeVisible();
+      await page.reload();
+      await expect(page.getByText("TEST-SHIP-42", { exact: true }).first()).toBeVisible();
+    }
+    expect(writes).toEqual([]);
+    expect(state.writes.map(write => write.path)).toEqual(["/api/receiving/31/close"]);
+    expect(failures).toEqual([]);
+  });
+}
 
 test("a pending default save cannot discard a newly edited count", async ({ page }, testInfo) => {
   const { state, release, failures } = await setup(page, { delayDefault: true });

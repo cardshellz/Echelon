@@ -8,7 +8,7 @@ import {
 } from "@shared/schema";
 import type { FinancialCommandDescriptor } from "../../../platform/commands/transactional-command.service";
 import { captureDocumentNumberTime } from "../../../platform/document-numbering/document-number";
-import { hasPoInvoiceHistory, readPoInvoiceHistory } from "../infrastructure/po-invoice-history.repository";
+import { hasPoFinancialHistory, readPoInvoiceHistory } from "../infrastructure/po-invoice-history.repository";
 import {
   deliveryDateIso,
   sameDeliveryDate,
@@ -251,7 +251,7 @@ export function createPurchasingHeaderMutations(
         physicalStatus,
       });
     }
-    if (hasPoInvoiceHistory(await readPoInvoiceHistory(tx, id))) {
+    if (hasPoFinancialHistory(await readPoInvoiceHistory(tx, id))) {
       throw new PurchasingError("Cannot edit a draft after financial activity exists", 409, {
         code: "PO_DRAFT_HAS_FINANCIAL_ACTIVITY",
       });
@@ -475,6 +475,10 @@ export function createPurchasingHeaderMutations(
         const historyKinds = retainedPurchaseOrderHistoryKinds(await readPurchaseOrderHistoryPresence(tx, id));
         if (historyKinds.length > 0) {
           throw new PurchasingError(PURCHASE_ORDER_HISTORY_DELETE_MESSAGE, 409, { code: "PO_HISTORY_DELETE_BLOCKED", historyKinds });
+        }
+        if (hasPoFinancialHistory(await readPoInvoiceHistory(tx, id))) {
+          throw new PurchasingError("Cannot delete a draft with an advance or bill. Review its financial history.", 409,
+            { code: "PO_DRAFT_HAS_FINANCIAL_ACTIVITY" });
         }
         const [handoff] = await tx.select({ id: purchasingRecommendationPoHandoffsTable.id })
           .from(purchasingRecommendationPoHandoffsTable)

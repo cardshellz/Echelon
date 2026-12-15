@@ -207,7 +207,7 @@ function buildDb(options: HarnessOptions = {}) {
   const tx: any = {
     execute: vi.fn(async query => {
       const text = new PgDialect().sqlToQuery(query).sql;
-      if (text.includes('AS "hasInvoiceLinks"')) return { rows: [options.invoiceHistory ?? { hasInvoiceLinks: false, hasInvoiceLines: false }] };
+      if (text.includes('AS "hasInvoiceLinks"')) return { rows: [{ hasAdvanceLinks: false, hasInvoiceLinks: false, hasInvoiceLines: false, ...options.invoiceHistory }] };
       return { rows: options.downstreamRows ?? [] };
     }),
     select: vi.fn(() => {

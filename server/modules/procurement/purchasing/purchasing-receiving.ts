@@ -9,6 +9,8 @@ import { canonicalJson } from "@shared/utils/canonical-json";
 import { centsToMills, millsToCents } from "@shared/utils/money";
 import { insertAuditEventDrizzle } from "../../../infrastructure/transactional-audit";
 import { captureDocumentNumberTime } from "../../../platform/document-numbering/document-number";
+import { purchaseReceiptCapacity, type ReceiptAssignment } from "../domain/receipt-admission";
+import { readPurchaseAssignments } from "../infrastructure/purchase-receipt-assignments.repository";
 import { PoDirectCustodySourceError } from "../domain/po-direct-receipt-custody";
 import {
   summarizeShipmentReceiptCustodyCoverage,
@@ -173,6 +175,7 @@ export function createPurchasingReceiving(
         : [];
 
     return existingReceipts.find((receipt: any) =>
+      receipt.inboundShipmentId == null && receipt.sourceType === "po" &&
       ["draft", "open", "receiving", "verified"].includes(receipt.status),
     );
   }
@@ -202,12 +205,19 @@ export function createPurchasingReceiving(
     const lines = await storage.getPurchaseOrderLines(purchaseOrderId, executor);
     const candidateLines = lines.filter(isReceivablePurchaseProductLine);
     const custodySources = await readPoDirectCustodySources(executor, purchaseOrderId);
-    const receivableLines = candidateLines.filter((line: any) => !custodySources.has(line.id));
+    const assignments = await readPurchaseAssignments(executor, purchaseOrderId, true);
+    const receivableLines = candidateLines.filter((line: PurchaseOrderLine) =>
+      !custodySources.has(line.id) && purchaseReceiptCapacity(line, assignments).directPieces > 0);
 
     if (receivableLines.length === 0) {
       const blocked = new Map<number, readonly number[]>(candidateLines.filter((line: any) => custodySources.has(line.id))
         .map((line: any) => [line.id, custodySources.get(line.id)!]));
       if (blocked.size > 0) throw new PoDirectCustodySourceError(purchaseOrderId, blocked);
+      if (assignments.length && candidateLines.length) {
+        throw new PurchasingError("All remaining pieces are assigned. Open the linked shipment to receive them.", 409,
+          { code: "PO_RECEIPT_ASSIGNED_TO_SHIPMENT", purchaseOrderId,
+            shipmentIds: [...new Set(assignments.map(row => row.inboundShipmentId))] });
+      }
       throw new PurchasingError("No receivable lines on this PO", 400);
     }
 
@@ -217,7 +227,7 @@ export function createPurchasingReceiving(
     }
     for (const poLine of receivableLines) {
       receiptPlans.set(poLine.id, await resolveReceiptPlan(poLine,
-        poLine.orderQty - (poLine.receivedQty || 0) - (poLine.cancelledQty || 0), null, executor));
+        purchaseReceiptCapacity(poLine, assignments).directPieces, null, executor));
     }
 
     // Create receiving order
@@ -227,6 +237,8 @@ export function createPurchasingReceiving(
       poNumber: po.poNumber,
       purchaseOrderId: po.id,
       sourceType: "po",
+      expectedLineCount: receiptPlans.size,
+      expectedTotalUnits: [...receiptPlans.values()].reduce((sum, plan) => sum + plan.expectedQty, 0),
       vendorId: po.vendorId,
       warehouseId: po.warehouseId,
       status: "draft",
@@ -632,14 +644,26 @@ export function createPurchasingReceiving(
       // hide independently actionable shipment or existing-receipt navigation.
       directEvidenceIssue = error;
     }
-    const directPurchaseLines = directCustodySources.size > 0 ? await storage.getPurchaseOrderLines(purchaseOrderId) : [];
+    let assignments: ReceiptAssignment[] = [];
+    let assignmentIssue: string | null = null;
+    if (positiveShipmentLines.length > 0 && !directEvidenceIssue) {
+      try {
+        assignments = await readPurchaseAssignments(db, purchaseOrderId, false);
+      } catch (error) {
+        if (!(error instanceof ShipmentReceiptCoverageError)) throw error;
+        assignmentIssue = error.message;
+      }
+    }
+    const directPurchaseLines = directCustodySources.size || assignments.length ? await storage.getPurchaseOrderLines(purchaseOrderId) : [];
     const blockedDirectLines = directPurchaseLines.filter((line: any) => isReceivablePurchaseProductLine(line) && directCustodySources.has(line.id));
     const blockedDirectLineLabels = blockedDirectLines.map((line: any) => line.sku
       ? `${line.sku} (line ${line.lineNumber ?? line.id})` : `purchase line ${line.lineNumber ?? line.id}`);
     const blockedDirectSources = new Map<number, readonly number[]>(blockedDirectLines.map((line: any) => [line.id, directCustodySources.get(line.id)!]));
     const directSourceIssue = directEvidenceIssue ?? (blockedDirectSources.size > 0 ? new PoDirectCustodySourceError(purchaseOrderId, blockedDirectSources) : null);
-    const poDirectAllowed = poDirectStatusAllowed && directEvidenceIssue === null && (directCustodySources.size === 0
-      || directPurchaseLines.some((line: any) => isReceivablePurchaseProductLine(line) && !directCustodySources.has(line.id)));
+    const poDirectAllowed = poDirectStatusAllowed && directEvidenceIssue === null && assignmentIssue === null &&
+      ((directCustodySources.size === 0 && assignments.length === 0) ||
+        directPurchaseLines.some((line: PurchaseOrderLine) => isReceivablePurchaseProductLine(line) &&
+          !directCustodySources.has(line.id) && purchaseReceiptCapacity(line, assignments).directPieces > 0));
     const linkedShipmentCount = shipmentOptions.length;
     return {
       purchaseOrderId,
@@ -650,13 +674,14 @@ export function createPurchasingReceiving(
       poDirect: {
         allowed: poDirectAllowed,
         reason: poDirectAllowed ? null : !poDirectStatusAllowed ? `Cannot create receipt for PO in '${po.status}' status`
-          : directSourceIssue?.message ?? "No receivable lines on this PO",
+          : directSourceIssue?.message ?? assignmentIssue ?? (assignments.length
+            ? "All remaining pieces are assigned. Open the linked shipment to receive them." : "No receivable lines on this PO"),
         blockedPurchaseOrderLineIds: directSourceIssue?.details.purchaseOrderLineIds ?? [],
         custodyReceiptIds: directSourceIssue?.details.custodyReceiptIds ?? [],
         warning: directEvidenceIssue ? directEvidenceIssue.message : directSourceIssue
           ? `PO-direct receiving excludes ${blockedDirectLineLabels.join(", ")} because these lines have quarantine history. Use their shipment or original quarantine receipt.${poDirectAllowed ? " Unrelated eligible lines remain available for PO-direct receiving." : ""}`
           : linkedShipmentCount > 0
-          ? "PO-direct receiving does not attach shipment freight to the received lots."
+          ? "Direct receiving covers only unassigned pieces and excludes shipment freight."
           : "No inbound shipment exists for this PO. PO-direct receiving is appropriate for no-freight or domestic receipts.",
       },
     };

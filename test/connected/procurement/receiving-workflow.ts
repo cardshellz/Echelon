@@ -76,7 +76,15 @@ export async function receiveShipmentPurchase(page: Page, backend: Backend, ship
       })
       .filter({ visible: true }),
   ).toBeVisible();
-  await page.getByTestId("btn-close-receipt").click();
+  // A closed row is visible once stock commits. Wait for the same close
+  // command to finish its cost reconciliation before a dependent preview.
+  const [closed] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === "POST" &&
+      new URL(response.url()).pathname === `/api/receiving/${receiptId}/close`),
+    page.getByTestId("btn-close-receipt").click(),
+  ]);
+  expect(closed.status()).toBe(200);
+  expect(await closed.json()).toMatchObject({ success: true, order: { id: receiptId, status: "closed" } });
   await expect
     .poll(
       async () =>

@@ -22,6 +22,7 @@ async function expectDatabaseError(operation: () => Promise<unknown>, code: stri
 
 describeWithDisposableDb.sequential("PO email outbox PostgreSQL guarantees", () => {
   const actorId = "po-email-outbox-integration-user";
+  const purchasing = { authorizeEmailDispatch: vi.fn(), recordEmailDispatch: vi.fn() };
   const purchaseOrderId = 71001;
   const html = "<html>Verified supplier copy: café 📦</html>";
   const sourceRevision = "a".repeat(64);
@@ -75,6 +76,7 @@ describeWithDisposableDb.sequential("PO email outbox PostgreSQL guarantees", () 
 
   async function insertDelivery(input: {
     key: string;
+    poId?: number;
     status?: "queued" | "processing" | "sent" | "partially_sent" | "dead_letter";
     legacy?: boolean;
     metadata?: { version?: number | null; hash?: string | null; revision?: string | null; purpose?: string | null };
@@ -83,7 +85,7 @@ describeWithDisposableDb.sequential("PO email outbox PostgreSQL guarantees", () 
     const metadataColumns = input.legacy ? "" : ", document_contract_version, document_hash, document_source_revision, document_purpose";
     const metadataValues = input.legacy ? "" : ", $15, $16, $17, $18";
     const params: unknown[] = [
-      purchaseOrderId, input.key, input.key.padEnd(64, "0").slice(0, 64),
+      input.poId ?? purchaseOrderId, input.key, input.key.padEnd(64, "0").slice(0, 64),
       "vendor@example.com", "Purchase Order PO-71001", html, "Verified supplier copy",
       `<po-71001.${input.key}@example.test>`, actorId, status,
       status === "processing" ? "original-lease" : null,
@@ -131,7 +133,7 @@ describeWithDisposableDb.sequential("PO email outbox PostgreSQL guarantees", () 
       }
     });
     const deliver = vi.fn();
-    expect(await processPoEmailOutboxBatch({ dbPool: pool, deliver, now: new Date("2099-01-01T00:00:00Z") }))
+    expect(await processPoEmailOutboxBatch({ purchasing, dbPool: pool, deliver, now: new Date("2099-01-01T00:00:00Z") }))
       .toEqual({ claimed: 0, sent: 0, retried: 0, deadLettered: 0, held: 0 });
     expect(deliver).not.toHaveBeenCalled();
     expect((await pool.query("SELECT * FROM procurement.po_email_outbox ORDER BY id")).rows).toEqual(after.rows);
@@ -187,10 +189,11 @@ describeWithDisposableDb.sequential("PO email outbox PostgreSQL guarantees", () 
     await expectDatabaseError(() => pool.query("UPDATE procurement.po_email_outbox SET status = 'sent' WHERE id = $1", [id]), "23514");
   });
 
-  it("claims verified rows once across concurrent workers and renews an expired verified lease", async () => {
+  it("claims verified rows once across concurrent workers and prevents replay of an expired in-flight delivery", async () => {
     await installGate();
     await insertDelivery({ key: "concurrent-1" });
-    await insertDelivery({ key: "concurrent-2" });
+    await pool.query("INSERT INTO procurement.purchase_orders (id) VALUES ($1)", [purchaseOrderId + 1]);
+    await insertDelivery({ key: "concurrent-2", poId: purchaseOrderId + 1 });
     const now = new Date("2099-01-01T00:00:00Z");
     const [first, second] = await Promise.all([
       claimDeliveries(pool, { batchSize: 1, leaseSeconds: 120, now }),
@@ -200,9 +203,13 @@ describeWithDisposableDb.sequential("PO email outbox PostgreSQL guarantees", () 
     expect(second).toHaveLength(1);
     expect(first[0].id).not.toBe(second[0].id);
     const reclaimed = await claimDeliveries(pool, { batchSize: 2, leaseSeconds: 120, now: new Date(now.getTime() + 121_000) });
-    expect(reclaimed).toHaveLength(2);
-    expect(reclaimed.every(row => row.attemptCount === 2)).toBe(true);
-    expect(reclaimed.every(row => row.leaseToken !== first[0].leaseToken && row.leaseToken !== second[0].leaseToken)).toBe(true);
+    expect(reclaimed).toEqual([]);
+    const parked = (await pool.query("SELECT status, last_error_code FROM procurement.po_email_outbox")).rows;
+    expect(parked).toHaveLength(2);
+    for (const delivery of parked) expect(delivery).toEqual({ status: "dead_letter", last_error_code: "SMTP_OUTCOME_UNCERTAIN" });
+    await expect(replayDeadLetterPurchaseOrderEmail({
+      purchaseOrderId: first[0].purchaseOrderId, deliveryId: first[0].id, createdBy: actorId, idempotencyKey: "uncertain-replay", dbPool: pool,
+    })).rejects.toMatchObject({ code: "DELIVERY_OUTCOME_UNCERTAIN" });
   });
 
   it("enqueues the actual builder contract once for concurrent matching intents", async () => {
@@ -246,7 +253,7 @@ describeWithDisposableDb.sequential("PO email outbox PostgreSQL guarantees", () 
     const deliver = vi.fn().mockResolvedValue({
       messageId: "<provider-accepted@example.test>", response: "250 queued", accepted: ["vendor@example.com"], rejected: [],
     });
-    expect(await processPoEmailOutboxBatch({ dbPool: pool, deliver, batchSize: 1, now: new Date("2099-01-01T00:00:00Z") }))
+    expect(await processPoEmailOutboxBatch({ purchasing, dbPool: pool, deliver, batchSize: 1, now: new Date("2099-01-01T00:00:00Z") }))
       .toEqual({ claimed: 1, sent: 1, retried: 0, deadLettered: 0, held: 0 });
     expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ html }));
     const stored = await pool.query(`SELECT outbox.status, outbox.sent_at, outbox.provider_message_id,

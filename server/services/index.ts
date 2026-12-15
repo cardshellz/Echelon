@@ -663,11 +663,8 @@ export function createServices(
   }, () => new Date());
   const putaway = createPutawayService(
     db,
-    procurementStorage,
     inventoryCore,
-    channelSync,
-    replenishment,
-    picking,
+    inventoryTransfers,
   );
   const interwarehouseTransfers = new InterwarehouseTransferService(db, inventoryCore, {
     deliver: async event => {

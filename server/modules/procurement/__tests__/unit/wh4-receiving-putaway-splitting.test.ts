@@ -185,13 +185,8 @@ describe("WH-4: Two-Step Receive-to-Dock, Directed Putaway & Uneven Case+Remaind
     expect(res.expressPutawayProductIds).toEqual([11]);
   });
 
-  it("suggests hungry Primary Pick first, then Consolidate Reserve, and executes partial + final Directed Putaway via transferStock with wakeups", async () => {
+  it("suggests hungry Primary Pick first, then Consolidate Reserve, without executing any inventory movement", async () => {
     const dialect = new PgDialect();
-    let alreadyPutAway = 0;
-    let dockOnHand = 50;
-    let linePutawayComplete = 0;
-    let linePutawayLocationId = 5;
-
     const execute = vi.fn(async (query: any) => {
       const { sql: sqlText } = dialect.sqlToQuery(query);
       if (sqlText.includes("FROM warehouse.product_locations pl")) {
@@ -205,76 +200,13 @@ describe("WH-4: Two-Step Receive-to-Dock, Directed Putaway & Uneven Case+Remaind
           rows: [{ id: 30, code: "R-01", locationType: "reserve" }],
         };
       }
-      if (sqlText.includes("FROM procurement.receiving_lines rl") && sqlText.includes("LIMIT 1")) {
-        return {
-          rows: [
-            {
-              id: 801,
-              receivingOrderId: 80,
-              productId: 10,
-              productVariantId: 201,
-              receivedQty: 50,
-              reversedQty: 0,
-              fromLocationId: linePutawayLocationId,
-              putawayComplete: linePutawayComplete,
-              orderStatus: "closed",
-              receiptNumber: "RCV-80",
-              warehouseId: 1,
-              variantProductId: 10,
-              availableOnDockQty: dockOnHand,
-              alreadyPutAwayQty: alreadyPutAway,
-              isQuarantineAcceptance: false,
-            },
-          ],
-        };
-      }
-      if (sqlText.includes("FROM warehouse.warehouse_locations") && sqlText.includes("LIMIT 1")) {
-        if (query && JSON.stringify(dialect.sqlToQuery(query).params).includes("5")) {
-          return { rows: [{ id: 5, code: "RCV-DOCK", warehouseId: 1, isActive: 1, locationType: "receiving", freezeId: null }] };
-        }
-        const locId = Number(dialect.sqlToQuery(query).params[0]);
-        if (locId === 999) {
-          return { rows: [{ id: 999, code: "RCV-02", warehouseId: 1, isActive: 1, locationType: "receiving", freezeId: null }] };
-        }
-        return {
-          rows: [
-            locId === 20
-              ? { id: 20, code: "A-01", warehouseId: 1, isActive: 1, locationType: "pick", freezeId: null }
-              : { id: 30, code: "R-01", warehouseId: 1, isActive: 1, locationType: "reserve", freezeId: null },
-          ],
-        };
-      }
-      return { rows: [] };
+      throw new Error("Unexpected SQL in destination suggestion");
     });
-
-    const db: any = {
-      execute,
-      transaction: vi.fn(async (fn: any) => fn({ execute })),
-    };
-    const storage = {
-      updateReceivingLine: vi.fn(async (_id: number, patch: any) => {
-        if ("putawayComplete" in patch) linePutawayComplete = patch.putawayComplete;
-        if ("putawayLocationId" in patch) linePutawayLocationId = patch.putawayLocationId;
-        return {};
-      }),
-    };
-    const manualTransfers: any = {
-      transfer: vi.fn(async (req: any) => {
-        dockOnHand -= req.qty;
-        return { transferReceiptId: `XFER-${req.toLocationId}` };
-      }),
-    };
-    const channelSync = { queueSyncAfterInventoryChange: vi.fn(async () => {}) };
-    const replenishment = { reevaluateReplenForProduct: vi.fn(async () => ({})) };
-    const picking = { wakeShortedExceptionOrdersForVariant: vi.fn(async () => ({})) };
-
+    const withTx = vi.fn();
     const putaway = new PutawayService(
-      db,
-      storage as any,
-      manualTransfers,
-      channelSync,
-      replenishment,
-      picking,
+      { execute, transaction: vi.fn() } as unknown as ConstructorParameters<typeof PutawayService>[0],
+      { withTx },
+      { enqueuePutaway: vi.fn(), recover: vi.fn() },
     );
 
     // For 10 units -> fits maxQty=10 in hungry Primary Pick A-01
@@ -309,53 +241,29 @@ describe("WH-4: Two-Step Receive-to-Dock, Directed Putaway & Uneven Case+Remaind
       reason: "consolidate_reserve",
     });
 
-    // Rejects putting away onto another receiving dock bin
-    await expect(
-      putaway.executeLinePutaway({
-        receivingLineId: 801,
-        toLocationId: 999,
-        qty: 10,
-        userId: "operator-1",
-      }),
-    ).rejects.toMatchObject({ statusCode: 400 });
+    expect(withTx).not.toHaveBeenCalled();
+  });
 
-    // Partial split putaway: 10 units -> A-01
-    const firstLeg = await putaway.executeLinePutaway({
-      receivingLineId: 801,
-      toLocationId: 20,
-      qty: 10,
-      method: "manual",
-      userId: "operator-1",
-    });
-    alreadyPutAway += 10;
-    expect(firstLeg).toMatchObject({
-      movedQty: 10,
-      remainingQty: 40,
-      putawayComplete: 0,
-      toLocationCode: "A-01",
-    });
-    expect(linePutawayComplete).toBe(0);
-    expect(manualTransfers.transfer).toHaveBeenCalledTimes(1);
-    expect(replenishment.reevaluateReplenForProduct).toHaveBeenCalledWith(10);
-    expect(picking.wakeShortedExceptionOrdersForVariant).toHaveBeenCalledWith(201, "putaway");
-
-    // Final putaway: remaining 40 units -> R-01
-    const secondLeg = await putaway.executeLinePutaway({
-      receivingLineId: 801,
-      toLocationId: 30,
-      qty: 40,
-      method: "scan",
-      userId: "operator-1",
-    });
-    alreadyPutAway += 40;
-    expect(secondLeg).toMatchObject({
-      movedQty: 40,
-      remainingQty: 0,
-      putawayComplete: 1,
-      toLocationCode: "R-01",
-    });
-    expect(linePutawayComplete).toBe(1);
-    expect(linePutawayLocationId).toBe(30);
+  // Actual partial and final stock moves, wakeups and replay use the activated
+  // ledger in integration/putaway.cases.ts, not simulated balance counters.
+  it("rejects malformed or unversioned requests before beginning a putaway transaction", async () => {
+    const transaction = vi.fn();
+    const putaway = new PutawayService(
+      { execute: vi.fn(), transaction },
+      { withTx: vi.fn() },
+      { enqueuePutaway: vi.fn(), recover: vi.fn() },
+    );
+    const command = {
+      receivingLineId: 801, fromLocationId: 5, toLocationId: 20, qty: 10, userId: "operator-1",
+      method: "manual" as const, commandKey: "putaway-test", taskVersion: "f".repeat(64),
+    };
+    for (const patch of [
+      { commandKey: "" }, { userId: " " }, { taskVersion: "" }, { receivingLineId: 0 },
+      { fromLocationId: -1 }, { qty: 0 }, { qty: 1.25 }, { qty: 2_147_483_648 }, { toLocationId: Infinity },
+    ]) {
+      await expect(putaway.executeLinePutaway({ ...command, ...patch })).rejects.toMatchObject({ statusCode: 400 });
+    }
+    expect(transaction).not.toHaveBeenCalled();
   });
 
   it("splits an uneven 99-piece shipment/PO line into 3 × Case-25 + 24 × Each while preserving exact lineage and costs", async () => {
