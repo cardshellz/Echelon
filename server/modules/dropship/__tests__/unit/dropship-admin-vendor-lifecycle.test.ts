@@ -70,6 +70,7 @@ interface MockRepoState {
     previously_refunded_cents: number;
   }>;
   commands: Map<string, { request_hash: string }>;
+  rolling24hTopupCents: number;
   executedSql: Array<{ sql: string; params: unknown[] }>;
 }
 
@@ -109,6 +110,7 @@ function createMockLifecyclePool(
     },
     stripeFundingRows,
     commands: new Map(),
+    rolling24hTopupCents: 0,
     executedSql: [],
   };
 
@@ -530,6 +532,24 @@ function createMockLifecyclePool(
       return { rows: [], rowCount: 1 };
     }
 
+    if (sql.includes("AS rolling_24h_topup_cents FROM dropship.dropship_audit_events")) {
+      return {
+        rows: [{ rolling_24h_topup_cents: state.rolling24hTopupCents }],
+        rowCount: 1,
+      };
+    }
+
+    if (sql.startsWith("INSERT INTO dropship.dropship_audit_events")) {
+      const eventType = String(params[2] ?? "");
+      if (eventType === "vendor_wallet_settlement_queued_awaiting_topup") {
+        const parsedPayload = JSON.parse(String(params[6] ?? "{}")) as { topupAmountCents?: number };
+        if (typeof parsedPayload.topupAmountCents === "number") {
+          state.rolling24hTopupCents += parsedPayload.topupAmountCents;
+        }
+      }
+      return { rows: [], rowCount: 1 };
+    }
+
     if (sql.startsWith("SELECT to_regclass")) {
       return { rows: [{ oid: "public.user_sessions" }], rowCount: 1 };
     }
@@ -560,6 +580,8 @@ function createServiceWithMockPool(
     createStripeTopup?: CreateStripeTopupFn;
     retrieveStripeTopup?: RetrieveStripeTopupFn;
     stopAcceptedOrderForCancel?: StopAcceptedOrderForCancelFn;
+    maxSingleStripeTopupCents?: number;
+    maxDailyStripeTopupCents?: number;
   },
 ) {
   const { pool, state } = createMockLifecyclePool(overrides, options?.stripeFundingRows);
@@ -583,6 +605,8 @@ function createServiceWithMockPool(
     createStripeTopup: options?.createStripeTopup,
     retrieveStripeTopup: options?.retrieveStripeTopup,
     stopAcceptedOrderForCancel: stopOrderMock,
+    maxSingleStripeTopupCents: options?.maxSingleStripeTopupCents,
+    maxDailyStripeTopupCents: options?.maxDailyStripeTopupCents,
   });
   const service = new DropshipAdminVendorLifecycleService({
     repository,
@@ -1399,10 +1423,24 @@ describe("DropshipAdminVendorLifecycleService & Repository", () => {
       netRefundCents: 18427,
     });
 
-    // While top-up is still pending, reconciliation leaves wallet intact.
+    // While top-up is still pending, reconciliation leaves wallet intact — EVEN IF another vendor's
+    // deposit temporarily adds $500.00 of shared cash into Card Shellz's Stripe balance!
+    stripeAvailableUsdCents = 50000;
     const stillWaiting = await service.reconcileQueuedWalletSettlements({ topupId: "tu_live_18576" });
     expect(stillWaiting.stillPendingCount).toBe(1);
     expect(stillWaiting.settledQueuedCount).toBe(0);
+    expect(refundMock).not.toHaveBeenCalled();
+
+    // Clicking Settle Wallet again while tu_live_18576 is still pending also refuses to spend shared cash or double-pull!
+    const secondClickWhilePending = await service.settleVendorWallet({
+      vendorId: 1,
+      method: "stripe_refund",
+      reason: "Second admin click while linked topup still pending",
+      idempotencyKey: "settle-skip-dash-refund-002",
+      actor: { actorType: "admin", actorId: "admin-1" },
+    });
+    expect(secondClickWhilePending.settlementQueued).toBe(true);
+    expect(topupMock).toHaveBeenCalledTimes(1);
     expect(refundMock).not.toHaveBeenCalled();
 
     // Once Stripe topup.succeeded fires (or hourly sweep detects settled funds), refund executes & wallet zeroes!
@@ -1563,5 +1601,225 @@ describe("DropshipAdminVendorLifecycleService & Repository", () => {
     expect(settled.vendor.availableBalanceCents).toBe(0);
     expect(settled.summary).toContain("$184.27 sent via 1 Stripe refund(s)");
     expect(settled.summary).toContain("after deducting $1.49 Stripe processing fee");
+  });
+
+  it("halts automatic bank pulls when the single-transfer or rolling 24-hour circuit breaker cap is exceeded", async () => {
+    const fortyDaysAgo = new Date(FIXED_NOW.getTime() - 40 * 24 * 60 * 60 * 1000);
+    const topupMock = vi.fn<CreateStripeTopupFn>(async (req) => ({
+      topupId: "tu_capped",
+      amountCents: req.amountCents,
+      status: "pending",
+      expectedAvailabilityAt: null,
+    }));
+
+    const { service: singleCapSvc } = createServiceWithMockPool(
+      {
+        status: "lapsed",
+        available_balance_cents: 150000, // $1,500.00 > $1,000.00 single-pull cap
+      },
+      {
+        createStripeTopup: topupMock,
+        maxSingleStripeTopupCents: 100000,
+        maxDailyStripeTopupCents: 250000,
+        getStripeUsdBalance: async () => ({ availableUsdCents: 0, pendingUsdCents: 0 }),
+        inspectStripePaymentIntent: async ({ paymentIntentId }) => ({
+          paymentIntentId,
+          status: "eligible",
+          rail: "stripe_ach",
+          displayLabel: "Chase ending in 5990",
+          createdAt: fortyDaysAgo,
+          capturedCents: 150000,
+          alreadyRefundedCents: 0,
+          stripeRemainingCents: 150000,
+          detail: null,
+        }),
+        stripeFundingRows: [
+          {
+            funding_ledger_id: 990,
+            payment_intent_id: "pi_large_ach",
+            rail: "stripe_ach",
+            created_at: fortyDaysAgo,
+            settled_at: fortyDaysAgo,
+            credited_cents: 150000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+        ],
+      },
+    );
+
+    await expect(
+      singleCapSvc.settleVendorWallet({
+        vendorId: 1,
+        method: "stripe_refund",
+        reason: "Attempt single auto-pull above $1,000 cap",
+        idempotencyKey: "circuit-breaker-single-001",
+        actor: { actorType: "admin", actorId: "admin-1" },
+      }),
+    ).rejects.toMatchObject({ code: "DROPSHIP_STRIPE_TOPUP_CIRCUIT_BREAKER_TRIPPED" });
+    expect(topupMock).not.toHaveBeenCalled();
+
+    const { service: dailyCapSvc, state } = createServiceWithMockPool(
+      {
+        status: "lapsed",
+        available_balance_cents: 60000, // $600.00
+      },
+      {
+        createStripeTopup: topupMock,
+        maxSingleStripeTopupCents: 100000,
+        maxDailyStripeTopupCents: 250000, // $2,500.00 daily cap
+        getStripeUsdBalance: async () => ({ availableUsdCents: 0, pendingUsdCents: 0 }),
+        inspectStripePaymentIntent: async ({ paymentIntentId }) => ({
+          paymentIntentId,
+          status: "eligible",
+          rail: "stripe_ach",
+          displayLabel: "Chase ending in 5990",
+          createdAt: fortyDaysAgo,
+          capturedCents: 60000,
+          alreadyRefundedCents: 0,
+          stripeRemainingCents: 60000,
+          detail: null,
+        }),
+        stripeFundingRows: [
+          {
+            funding_ledger_id: 991,
+            payment_intent_id: "pi_daily_cap_ach",
+            rail: "stripe_ach",
+            created_at: fortyDaysAgo,
+            settled_at: fortyDaysAgo,
+            credited_cents: 60000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+        ],
+      },
+    );
+    state.rolling24hTopupCents = 210000; // $2,100 already pulled in last 24h -> +$600 = $2,700 > $2,500!
+
+    await expect(
+      dailyCapSvc.settleVendorWallet({
+        vendorId: 1,
+        method: "stripe_refund",
+        reason: "Attempt auto-pull pushing 24h total past $2,500 cap",
+        idempotencyKey: "circuit-breaker-daily-001",
+        actor: { actorType: "admin", actorId: "admin-1" },
+      }),
+    ).rejects.toMatchObject({ code: "DROPSHIP_STRIPE_TOPUP_CIRCUIT_BREAKER_TRIPPED" });
+    expect(topupMock).not.toHaveBeenCalled();
+  });
+
+  it("preserves both Stripe and external payout legs on a queued split_stripe_and_external settlement and never auto-starts unattended refunds", async () => {
+    const thirtyDaysAgo = new Date(FIXED_NOW.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const twoHundredDaysAgo = new Date(FIXED_NOW.getTime() - 200 * 24 * 60 * 60 * 1000);
+    let stripeAvailableUsdCents = 0;
+    let topupStatus: "pending" | "succeeded" = "pending";
+    const topupMock = vi.fn<CreateStripeTopupFn>(async (req) => ({
+      topupId: "tu_split_300",
+      amountCents: req.amountCents,
+      status: topupStatus,
+      expectedAvailabilityAt: new Date("2026-12-18T12:00:00.000Z"),
+    }));
+    const retrieveTopupMock = vi.fn<RetrieveStripeTopupFn>(async ({ topupId }) => ({
+      topupId,
+      amountCents: 30000,
+      status: topupStatus,
+      expectedAvailabilityAt: new Date("2026-12-18T12:00:00.000Z"),
+    }));
+
+    const { service, refundMock } = createServiceWithMockPool(
+      {
+        status: "lapsed",
+        is_qa_test_account: false,
+        available_balance_cents: 120000, // $300 <180d ACH + $900 >=180d ACH
+      },
+      {
+        createStripeTopup: topupMock,
+        retrieveStripeTopup: retrieveTopupMock,
+        getStripeUsdBalance: async () => ({ availableUsdCents: stripeAvailableUsdCents, pendingUsdCents: 0 }),
+        inspectStripePaymentIntent: async ({ paymentIntentId }) => ({
+          paymentIntentId,
+          status: "eligible",
+          rail: "stripe_ach",
+          displayLabel: "Chase ending in 5990",
+          createdAt: paymentIntentId === "pi_recent_300" ? thirtyDaysAgo : twoHundredDaysAgo,
+          capturedCents: paymentIntentId === "pi_recent_300" ? 30000 : 100000,
+          alreadyRefundedCents: 0,
+          stripeRemainingCents: paymentIntentId === "pi_recent_300" ? 30000 : 100000,
+          detail: null,
+        }),
+        stripeFundingRows: [
+          {
+            funding_ledger_id: 1002,
+            payment_intent_id: "pi_recent_300",
+            rail: "stripe_ach",
+            created_at: thirtyDaysAgo,
+            settled_at: thirtyDaysAgo,
+            credited_cents: 30000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+          {
+            funding_ledger_id: 1001,
+            payment_intent_id: "pi_expired_200d",
+            rail: "stripe_ach",
+            created_at: twoHundredDaysAgo,
+            settled_at: twoHundredDaysAgo,
+            credited_cents: 100000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+        ],
+      },
+    );
+
+    // 1. Background maintenance sweep NEVER auto-starts a refund or bank pull on an inactive account without an Admin click!
+    const unattendedSweep = await service.reconcileQueuedWalletSettlements({});
+    expect(unattendedSweep.scannedQueuedCount).toBe(0);
+    expect(unattendedSweep.settledQueuedCount).toBe(0);
+    expect(topupMock).not.toHaveBeenCalled();
+    expect(refundMock).not.toHaveBeenCalled();
+
+    // 2. Split settlement without externalReference is rejected BEFORE pulling any Stripe top-up!
+    await expect(
+      service.settleVendorWallet({
+        vendorId: 1,
+        method: "split_stripe_and_external",
+        reason: "Missing external reference on split",
+        idempotencyKey: "split-missing-ext-ref-001",
+        actor: { actorType: "admin", actorId: "admin-1" },
+      }),
+    ).rejects.toMatchObject({ code: "DROPSHIP_WALLET_EXTERNAL_PAYOUT_REFERENCE_REQUIRED" });
+    expect(topupMock).not.toHaveBeenCalled();
+
+    // 3. Valid split settlement queues $300 Stripe bank pull AND preserves method + externalReference!
+    const queuedSplit = await service.settleVendorWallet({
+      vendorId: 1,
+      method: "split_stripe_and_external",
+      externalReference: "wire_20261215_900",
+      reason: "Close split wallet once $300 top-up arrives",
+      idempotencyKey: "split-queued-valid-001",
+      actor: { actorType: "admin", actorId: "admin-1" },
+    });
+    expect(queuedSplit.settlementQueued).toBe(true);
+    expect(queuedSplit.vendor.availableBalanceCents).toBe(120000);
+    expect(queuedSplit.vendor.pendingWalletSettlement).toMatchObject({
+      status: "awaiting_topup",
+      topupId: "tu_split_300",
+      topupAmountCents: 30000,
+      method: "split_stripe_and_external",
+      externalReference: "wire_20261215_900",
+    });
+
+    // 4. Once tu_split_300 succeeds, reconciliation settles BOTH the $300 Stripe slice AND the $900 external leg to $0.00!
+    topupStatus = "succeeded";
+    stripeAvailableUsdCents = 30000;
+    const completedSplit = await service.reconcileQueuedWalletSettlements({ topupId: "tu_split_300" });
+    expect(completedSplit.settledQueuedCount).toBe(1);
+    expect(refundMock).toHaveBeenCalledWith(
+      expect.objectContaining({ paymentIntentId: "pi_recent_300", amountCents: 30000 }),
+    );
+    const listedAfter = await service.listVendors({});
+    expect(listedAfter.items[0]?.availableBalanceCents).toBe(0);
+    expect(listedAfter.items[0]?.pendingWalletSettlement).toBeNull();
   });
 });

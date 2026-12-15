@@ -10,6 +10,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   Select,
   SelectContent,
@@ -54,6 +55,7 @@ function WalletOpsTab() {
   const [vendorId, setVendorId] = useState("");
   const [amount, setAmount] = useState("");
   const [reason, setReason] = useState("");
+  const [manualAdminPassword, setManualAdminPassword] = useState("");
   const [usdcVendorId, setUsdcVendorId] = useState("");
   const [usdcFundingMethodId, setUsdcFundingMethodId] = useState("");
   const [usdcDollarAmount, setUsdcDollarAmount] = useState("");
@@ -62,6 +64,7 @@ function WalletOpsTab() {
   const [usdcFromAddress, setUsdcFromAddress] = useState("");
   const [usdcToAddress, setUsdcToAddress] = useState("");
   const [usdcConfirmations, setUsdcConfirmations] = useState("12");
+  const [usdcAdminPassword, setUsdcAdminPassword] = useState("");
   const [manualCreditIdempotencyKey, setManualCreditIdempotencyKey] = useState(
     () => createDropshipIdempotencyKey("admin-wallet-credit"),
   );
@@ -152,6 +155,10 @@ function WalletOpsTab() {
   }
 
   async function creditWallet() {
+    if (!manualAdminPassword.trim()) {
+      setError("Enter your Echelon admin password to authorize a manual wallet credit.");
+      return;
+    }
     setPendingAction("manual");
     setError("");
     setMessage("");
@@ -165,6 +172,7 @@ function WalletOpsTab() {
       const response = await postJson<DropshipAdminWalletManualCreditResponse>(
         "/api/dropship/admin/wallet/manual-credit",
         input,
+        { headers: { "X-Dropship-Admin-Password": manualAdminPassword } },
       );
       setMessage(
         response.idempotentReplay
@@ -173,6 +181,7 @@ function WalletOpsTab() {
       );
       setAmount("");
       setReason("");
+      setManualAdminPassword("");
       resetManualCreditIdempotencyKey();
       await Promise.all([
         queryClient.invalidateQueries({
@@ -200,6 +209,10 @@ function WalletOpsTab() {
   }
 
   async function creditConfirmedUsdc() {
+    if (!usdcAdminPassword.trim()) {
+      setError("Enter your Echelon admin password to authorize a verified USDC credit.");
+      return;
+    }
     setPendingAction("usdc");
     setError("");
     setMessage("");
@@ -219,6 +232,7 @@ function WalletOpsTab() {
         await postJson<DropshipAdminWalletConfirmedUsdcCreditResponse>(
           "/api/dropship/admin/wallet/usdc/confirmed-credit",
           input,
+          { headers: { "X-Dropship-Admin-Password": usdcAdminPassword } },
         );
       setMessage(
         response.idempotentReplay
@@ -231,6 +245,7 @@ function WalletOpsTab() {
       setUsdcFromAddress("");
       setUsdcToAddress("");
       setUsdcConfirmations("12");
+      setUsdcAdminPassword("");
       resetUsdcCreditIdempotencyKey();
       await Promise.all([
         queryClient.invalidateQueries({
@@ -400,7 +415,7 @@ function WalletOpsTab() {
           <Wallet className="h-5 w-5 text-muted-foreground" />
         </div>
 
-        <div className="mt-4 grid gap-4 lg:grid-cols-[0.45fr_0.45fr_1.1fr_auto] lg:items-end">
+        <div className="mt-4 grid gap-4 lg:grid-cols-[0.45fr_0.35fr_0.9fr_0.55fr_auto] lg:items-end">
           <SearchableOptionPicker
             label="Partner"
             value={vendorId}
@@ -453,6 +468,23 @@ function WalletOpsTab() {
               }}
               maxLength={1000}
               placeholder="Order #1042 shipping credit"
+            />
+          </div>
+          <div>
+            <Label
+              className="text-sm font-medium"
+              htmlFor="dropship-wallet-credit-password"
+            >
+              Admin password *
+            </Label>
+            <Input
+              id="dropship-wallet-credit-password"
+              type="password"
+              autoComplete="current-password"
+              className="mt-2"
+              value={manualAdminPassword}
+              onChange={(event) => setManualAdminPassword(event.target.value)}
+              placeholder="Confirm password"
             />
           </div>
           <Button
@@ -649,18 +681,37 @@ function WalletOpsTab() {
           </div>
         </div>
 
-        <Button
-          className="mt-4 h-10 gap-2 bg-[#C060E0] hover:bg-[#a94bc9]"
-          disabled={pending}
-          onClick={creditConfirmedUsdc}
-        >
-          <CircleDollarSign
-            className={
-              pendingAction === "usdc" ? "h-4 w-4 animate-pulse" : "h-4 w-4"
-            }
-          />
-          Record verified transfer
-        </Button>
+        <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+          <div className="w-full sm:w-64">
+            <Label
+              className="text-sm font-medium"
+              htmlFor="dropship-usdc-admin-password"
+            >
+              Admin password *
+            </Label>
+            <Input
+              id="dropship-usdc-admin-password"
+              type="password"
+              autoComplete="current-password"
+              className="mt-2"
+              value={usdcAdminPassword}
+              onChange={(event) => setUsdcAdminPassword(event.target.value)}
+              placeholder="Confirm password"
+            />
+          </div>
+          <Button
+            className="h-10 gap-2 bg-[#C060E0] hover:bg-[#a94bc9]"
+            disabled={pending}
+            onClick={creditConfirmedUsdc}
+          >
+            <CircleDollarSign
+              className={
+                pendingAction === "usdc" ? "h-4 w-4 animate-pulse" : "h-4 w-4"
+              }
+            />
+            Record verified transfer
+          </Button>
+        </div>
         </div>
       </details>
     </div>

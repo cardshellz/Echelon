@@ -165,7 +165,6 @@ export async function runDropshipReturnsMaintenanceSweep(input: {
   const queuedWalletSettlements = queuedWalletSettlementService
     ? await queuedWalletSettlementService.reconcileQueuedWalletSettlements({
         limit: batchSize,
-        includePreExpiryInactiveAchSweep: true,
         actor: { actorType: "system", actorId: workerId },
       })
     : undefined;

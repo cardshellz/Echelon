@@ -82,10 +82,18 @@ type LifecycleActionKind =
   | "resume"
   | "suspend"
   | "settle_wallet"
-  | "topup_stripe_shortfall"
   | "close"
   | "set_qa_test_mode"
   | "reset_test";
+
+function requiresFinancePasswordStepUp(action: LifecycleActionKind): boolean {
+  return (
+    action === "settle_wallet"
+    || action === "close"
+    || action === "set_qa_test_mode"
+    || action === "reset_test"
+  );
+}
 
 type SettlementMethodOption =
   | "stripe_refund"
@@ -259,6 +267,7 @@ export default function PartnerLifecycleOpsTab() {
   const [authorizeBankMandate, setAuthorizeBankMandate] = useState(true);
   const [cancelOpenTestOrdersAndRmas, setCancelOpenTestOrdersAndRmas] = useState(false);
   const [wipeTestWalletBalance, setWipeTestWalletBalance] = useState(false);
+  const [adminPassword, setAdminPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [reconcilingVendorId, setReconcilingVendorId] = useState<number | null>(null);
   const [feedback, setFeedback] = useState("");
@@ -339,6 +348,7 @@ export default function PartnerLifecycleOpsTab() {
     setWipeTestWalletBalance(
       action === "reset_test" && (vendor.refundableCashBalanceCents > 0 || vendor.rewardsBalanceCents > 0),
     );
+    setAdminPassword("");
     setErrorMessage("");
   }
 
@@ -391,6 +401,11 @@ export default function PartnerLifecycleOpsTab() {
       setErrorMessage("Enter the external payout reference (ACH / wire / check / USDC tx hash).");
       return;
     }
+    const needsStepUp = requiresFinancePasswordStepUp(dialogTarget.action);
+    if (needsStepUp && !adminPassword.trim()) {
+      setErrorMessage("Enter your Echelon admin password to authorize this financial or QA test action.");
+      return;
+    }
 
     setSubmitting(true);
     setErrorMessage("");
@@ -401,7 +416,6 @@ export default function PartnerLifecycleOpsTab() {
         resume: "resume",
         suspend: "suspend",
         settle_wallet: "settle-wallet",
-        topup_stripe_shortfall: "topup-stripe-shortfall",
         close: "close",
         set_qa_test_mode: "qa-test-mode",
         reset_test: "reset-test",
@@ -446,7 +460,11 @@ export default function PartnerLifecycleOpsTab() {
       const response = await postJson<AdminVendorLifecycleMutationResponse>(
         `/api/dropship/admin/vendors/${dialogTarget.vendor.vendorId}/${endpointAction}`,
         body,
+        needsStepUp
+          ? { headers: { "X-Dropship-Admin-Password": adminPassword } }
+          : undefined,
       );
+      setAdminPassword("");
       setFeedback(response.summary);
       setDialogTarget(null);
       await Promise.all([
@@ -1184,6 +1202,23 @@ export default function PartnerLifecycleOpsTab() {
                 </div>
               </div>
             )}
+
+            {dialogTarget && requiresFinancePasswordStepUp(dialogTarget.action) && (
+              <div className="space-y-1.5 rounded-md border bg-muted/40 p-3">
+                <Label className="text-sm font-medium" htmlFor="vendor-finance-step-up-password">
+                  Confirm your Echelon admin password *
+                </Label>
+                <Input
+                  id="vendor-finance-step-up-password"
+                  type="password"
+                  autoComplete="current-password"
+                  value={adminPassword}
+                  onChange={(e) => setAdminPassword(e.target.value)}
+                  placeholder="Required to authorize money movement & QA controls"
+                  className="bg-background"
+                />
+              </div>
+            )}
           </div>
 
           <DialogFooter>
@@ -1281,14 +1316,6 @@ function describeActionDialog(
         destructive: false,
       };
     }
-    case "topup_stripe_shortfall":
-      return {
-        title: `Top Up Stripe Balance Shortfall — ${label}`,
-        description: "Initiates an exact-shortfall Stripe balance top-up for ACH wallet settlement.",
-        warning: null,
-        confirmLabel: "Initiate Top-Up",
-        destructive: false,
-      };
     case "close": {
       const blockers: string[] = [];
       if (vendor.inFlightOrderCount > 0) {

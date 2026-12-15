@@ -12,7 +12,8 @@ import { createDropshipPlatformLogger } from "./dropship-platform-logger";
 export const DROPSHIP_POST_SHIPMENT_SETTLEMENT_HOLD_DAYS = 30;
 export const DROPSHIP_FRESH_ACH_SETTLEMENT_HOLD_DAYS = 14;
 export const DROPSHIP_STRIPE_ACH_REFUND_WINDOW_DAYS = 180;
-export const DROPSHIP_PRE_EXPIRY_ACH_AUTO_SETTLEMENT_DAYS = 150;
+export const DEFAULT_DROPSHIP_MAX_SINGLE_STRIPE_TOPUP_CENTS = 100_000; // $1,000.00 single-pull circuit breaker
+export const DEFAULT_DROPSHIP_MAX_DAILY_STRIPE_TOPUP_CENTS = 250_000; // $2,500.00 rolling 24h circuit breaker
 
 const positiveIntSchema = z.number().int().positive();
 const idempotencyKeySchema = z.string().trim().min(8).max(200);
@@ -70,15 +71,6 @@ export const adminPreviewVendorWalletSettlementInputSchema = z.object({
   waiveProcessingFee: z.boolean().default(false),
 }).strict();
 
-export const adminTopupStripeShortfallInputSchema = z.object({
-  vendorId: positiveIntSchema,
-  amountCents: positiveIntSchema,
-  mandateAcceptance: adminMandateAcceptanceSchema.optional(),
-  reason: reasonSchema,
-  idempotencyKey: idempotencyKeySchema,
-  actor: dropshipAdminVendorLifecycleActorSchema,
-}).strict();
-
 export const adminSetQaTestModeInputSchema = z.object({
   vendorId: positiveIntSchema,
   enabled: z.boolean(),
@@ -101,7 +93,6 @@ export const adminReconcileQueuedWalletSettlementsInputSchema = z.object({
   vendorId: positiveIntSchema.optional(),
   topupId: z.string().trim().min(3).max(200).optional(),
   limit: z.number().int().min(1).max(200).default(50),
-  includePreExpiryInactiveAchSweep: z.boolean().default(false),
   actor: dropshipAdminVendorLifecycleActorSchema.default({ actorType: "system" }),
 }).strict();
 
@@ -110,7 +101,6 @@ export type AdminVendorLifecycleMutationInput = z.infer<typeof adminVendorLifecy
 export type AdminCloseVendorInput = z.infer<typeof adminCloseVendorInputSchema>;
 export type AdminSettleVendorWalletInput = z.infer<typeof adminSettleVendorWalletInputSchema>;
 export type AdminPreviewVendorWalletSettlementInput = z.infer<typeof adminPreviewVendorWalletSettlementInputSchema>;
-export type AdminTopupStripeShortfallInput = z.infer<typeof adminTopupStripeShortfallInputSchema>;
 export type AdminSetQaTestModeInput = z.infer<typeof adminSetQaTestModeInputSchema>;
 export type AdminResetTestVendorInput = z.infer<typeof adminResetTestVendorInputSchema>;
 export type AdminReconcileQueuedWalletSettlementsInput = z.infer<
@@ -121,6 +111,9 @@ export interface DropshipAdminPendingWalletSettlement {
   status: "awaiting_topup" | "topup_failed";
   topupId: string;
   topupAmountCents: number;
+  method?: "stripe_refund" | "split_stripe_and_external";
+  externalReference?: string | null;
+  allowPartialStripeOnly?: boolean;
   grossBalanceCents: number;
   deductedFeeCents: number;
   netRefundCents: number;
@@ -189,7 +182,6 @@ export type DropshipAdminVendorLifecycleAction =
   | "suspend"
   | "close"
   | "settle_wallet"
-  | "topup_stripe_shortfall"
   | "reconcile_queued_settlement"
   | "set_qa_test_mode"
   | "reset_test";
@@ -259,8 +251,6 @@ export interface DropshipQueuedWalletSettlementReconcileResult {
   settledQueuedCount: number;
   stillPendingCount: number;
   failedTopupCount: number;
-  preExpiryAutoSettledCount: number;
-  preExpiryAutoQueuedCount: number;
   errorCount: number;
 }
 
@@ -273,9 +263,6 @@ export interface DropshipAdminVendorLifecycleRepository {
   resumeVendor(input: AdminVendorLifecycleMutationInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
   suspendVendor(input: AdminVendorLifecycleMutationInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
   settleVendorWallet(input: AdminSettleVendorWalletInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
-  topupStripeShortfall?(
-    input: AdminTopupStripeShortfallInput & { now: Date },
-  ): Promise<DropshipAdminVendorLifecycleMutationResult>;
   reconcileQueuedWalletSettlements?(
     input: AdminReconcileQueuedWalletSettlementsInput & { now: Date },
   ): Promise<DropshipQueuedWalletSettlementReconcileResult>;
@@ -338,20 +325,6 @@ export class DropshipAdminVendorLifecycleService {
     return result;
   }
 
-  async topupStripeShortfall(input: unknown): Promise<DropshipAdminVendorLifecycleMutationResult> {
-    const parsed = parseOrThrow(adminTopupStripeShortfallInputSchema, input);
-    if (!this.deps.repository.topupStripeShortfall) {
-      throw new DropshipError(
-        "DROPSHIP_STRIPE_TOPUP_UNSUPPORTED",
-        "Stripe balance top-up is not configured in this repository.",
-        { vendorId: parsed.vendorId, retryable: false },
-      );
-    }
-    const result = await this.deps.repository.topupStripeShortfall({ ...parsed, now: this.deps.clock.now() });
-    this.logMutation(result, parsed.actor.actorId);
-    return result;
-  }
-
   async closeVendor(input: unknown): Promise<DropshipAdminVendorLifecycleMutationResult> {
     const parsed = parseOrThrow(adminCloseVendorInputSchema, input);
     const result = await this.deps.repository.closeVendor({ ...parsed, now: this.deps.clock.now() });
@@ -383,8 +356,6 @@ export class DropshipAdminVendorLifecycleService {
         settledQueuedCount: 0,
         stillPendingCount: 0,
         failedTopupCount: 0,
-        preExpiryAutoSettledCount: 0,
-        preExpiryAutoQueuedCount: 0,
         errorCount: 0,
       };
     }
@@ -395,8 +366,6 @@ export class DropshipAdminVendorLifecycleService {
     if (
       result.settledQueuedCount > 0
       || result.failedTopupCount > 0
-      || result.preExpiryAutoSettledCount > 0
-      || result.preExpiryAutoQueuedCount > 0
       || result.errorCount > 0
     ) {
       this.deps.logger.info({
