@@ -49,6 +49,7 @@ export const adminSettleVendorWalletInputSchema = z.object({
   method: z.enum(["stripe_refund", "external_payout", "split_stripe_and_external"]).default("stripe_refund"),
   externalReference: z.string().trim().min(1).max(200).optional(),
   allowPartialStripeOnly: z.boolean().default(false),
+  waiveProcessingFee: z.boolean().default(false),
   waiveReturnWindowHold: z.boolean().default(false),
   waiveAchCoolingHold: z.boolean().default(false),
   reason: reasonSchema,
@@ -58,6 +59,7 @@ export const adminSettleVendorWalletInputSchema = z.object({
 
 export const adminPreviewVendorWalletSettlementInputSchema = z.object({
   vendorId: positiveIntSchema,
+  waiveProcessingFee: z.boolean().default(false),
 }).strict();
 
 export const adminTopupStripeShortfallInputSchema = z.object({
@@ -160,9 +162,13 @@ export interface DropshipAdminWalletSettlementPreviewSlice {
   createdAt: string | null;
   settledAt: string | null;
   ageDays: number | null;
+  creditedCents: number;
   ledgerCapacityCents: number;
   stripeEligibleCents: number;
+  unrecoveredDepositFeeCents: number;
   plannedStripeRefundCents: number;
+  plannedDeductedFeeCents: number;
+  plannedNetStripeRefundCents: number;
   eligibility:
     | "eligible"
     | "expired_ach_180d"
@@ -181,6 +187,12 @@ export interface DropshipAdminWalletSettlementPreviewResult {
   rewardsBalanceCents: number;
   stripeEligibleCashCents: number;
   externalRequiredCashCents: number;
+  totalDeductedFeeCents: number;
+  netPayoutToVendorCents: number;
+  stripeDeductedFeeCents: number;
+  netStripeRefundCents: number;
+  externalDeductedFeeCents: number;
+  netExternalPayoutCents: number;
   plannedAchRefundCents: number;
   plannedCardRefundCents: number;
   stripeAvailableUsdCents: number | null;
