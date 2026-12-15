@@ -32,13 +32,19 @@ The initial and repeat release checks both identified `cardshellz-echelon` v3678
 
 | Local check | Result |
 | --- | --- |
-| Application and test builds | Vite production build passed. TypeScript passed for application, server tests, client tests, connected tests and browser tests. |
+| Application and test builds | Vite production build passed. TypeScript passed for application, server tests, client tests, connected tests and the browser configuration. A separate typecheck covered all six changed Procurement browser files. |
 | Unit tests | 7,466 passed across 472 files covering Procurement, Inventory, shared purchase contracts, affected client logic and the PostgreSQL manifest. |
 | Database | Each of the 57 Procurement test files selected from the [CI manifest](../scripts/ci/postgres-test-manifest.ts) passed in local runs including targeted reruns. The corrected receipt integrity run passed 57 of 57, including all 15 directed putaway cases. The AP rerun passed 93 of 93 across four files. |
 | Browser with real API and database | All 70 connected cases passed across runs. One desktop cost preview in the 69-of-70 run started before its preceding close returned. The API rejected it with `RECEIPT_INVOICE_STALE`. After the helper waited for the close response, all 14 cases using that helper passed on desktop and mobile. |
 | Browser with mocked services | The receiving, putaway, costing and dispatch selection passed 204 cases. The payment selection passed 216. Follow-up checks included 10 versioned putaway and 30 dispatch cases. These groups overlap. |
 | Design and ownership | 11 design guard tests passed, with zero new violations on 16 changed UI sources. The [writer baseline](../scripts/writer-ratchet/baseline.json#L1382) adds a single Procurement writer for the allocation table. |
 | Release checks | The initial preflight blocked the unallocated putaway SQL. After [PR #2213](https://github.com/cardshellz/Echelon/pull/2213) supplied the owner number, `npm run migration:check -- --base origin/main --pr 2213` validated all 615 migrations, including the new [SQL](../migrations/900000080000022130001_putaway_movement_allocations.sql) and its [metadata](../migrations/metadata/900000080000022130001_putaway_movement_allocations.sql.json). Check [the current PR head](https://github.com/cardshellz/Echelon/pull/2213/checks) for hosted results. |
+
+### Verification after migration allocation
+
+The [database build check](../scripts/ci/build-database-from-repository.ts#L24) created 805 tables from the repository on PostgreSQL 17. The release runner recorded all 615 migrations and applied zero more on the second run. All 57 receipt integrity tests passed on this SQL. A new regression first demonstrated that a reversal completion audit could be rewritten. The [audit guard](../migrations/900000080000022130001_putaway_movement_allocations.sql#L88) now rejects edits and deletion of both movement and reversal completion records.
+
+All 565 local preflight tests passed after allocation. The [PR-only governance check](../server/__tests__/unit/dropship-batch4-isolation-and-ledger-guard.test.ts#L627) also requires the PR description to explain both protected file changes. The [writer baseline](../scripts/writer-ratchet/baseline.json#L1382) assigns the allocation table solely to Procurement. The [PostgreSQL manifest](../scripts/ci/postgres-test-manifest.ts#L169) adds the advance regressions. The guard passed locally using the updated PR body and actual base and head commits.
 
 ## Deployment and recovery
 
