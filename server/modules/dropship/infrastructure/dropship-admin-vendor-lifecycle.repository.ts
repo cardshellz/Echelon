@@ -253,6 +253,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         vendorId: input.vendorId,
         now: input.now,
         lockAccount: false,
+        waiveProcessingFee: input.waiveProcessingFee,
         inspectStripePaymentIntent: this.inspectStripePaymentIntent,
         getStripeUsdBalance: this.getStripeUsdBalance,
       });
@@ -536,6 +537,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         method: input.method,
         externalReference: input.externalReference ?? null,
         allowPartialStripeOnly: input.allowPartialStripeOnly,
+        waiveProcessingFee: input.waiveProcessingFee,
         waiveReturnWindowHold: input.waiveReturnWindowHold,
         waiveAchCoolingHold: input.waiveAchCoolingHold,
         reason: input.reason,
@@ -600,6 +602,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
           method: input.method,
           externalReference: input.externalReference ?? null,
           allowPartialStripeOnly: input.allowPartialStripeOnly,
+          waiveProcessingFee: input.waiveProcessingFee,
           waiveAchCoolingHold: input.waiveAchCoolingHold,
           reason: input.reason,
           idempotencyKey: input.idempotencyKey,
@@ -619,12 +622,17 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
             method: input.method,
             externalReference: input.externalReference ?? null,
             allowPartialStripeOnly: input.allowPartialStripeOnly,
+            waivedProcessingFee: input.waiveProcessingFee,
             waivedReturnWindowHold: input.waiveReturnWindowHold && before.settlementHoldDaysRemaining > 0,
             waivedAchCoolingHold: input.waiveAchCoolingHold,
             settlementHoldDaysRemainingAtExecution: before.settlementHoldDaysRemaining,
             refundedCashCents: outcome.refundedCashCents,
+            netPayoutToVendorCents: outcome.netPayoutToVendorCents,
+            deductedProcessingFeeCents: outcome.deductedProcessingFeeCents,
             refundedViaStripeCents: outcome.refundedViaStripeCents,
+            netStripeRefundCents: outcome.netStripeRefundCents,
             refundedViaExternalCents: outcome.refundedViaExternalCents,
+            netExternalPayoutCents: outcome.netExternalPayoutCents,
             remainingCashBalanceCents: outcome.remainingCashBalanceCents,
             forfeitedRewardsCents: outcome.forfeitedRewardsCents,
             cashRefundLedgerEntryId: outcome.cashRefundLedgerEntryId,
@@ -638,16 +646,20 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         const railParts: string[] = [];
         if (outcome.refundedViaStripeCents > 0) {
           railParts.push(
-            `$${(outcome.refundedViaStripeCents / 100).toFixed(2)} via ${outcome.stripeRefunds.length} Stripe refund(s)`,
+            `$${(outcome.netStripeRefundCents / 100).toFixed(2)} sent via ${outcome.stripeRefunds.length} Stripe refund(s)`,
           );
         }
         if (outcome.refundedViaExternalCents > 0) {
           railParts.push(
-            `$${(outcome.refundedViaExternalCents / 100).toFixed(2)} via external payout (ref ${input.externalReference})`,
+            `$${(outcome.netExternalPayoutCents / 100).toFixed(2)} via external payout (ref ${input.externalReference})`,
           );
         }
+        const feeNote =
+          outcome.deductedProcessingFeeCents > 0
+            ? ` after deducting $${(outcome.deductedProcessingFeeCents / 100).toFixed(2)} Stripe processing fee`
+            : "";
         const cashMsg = outcome.refundedCashCents > 0
-          ? `refunded $${(outcome.refundedCashCents / 100).toFixed(2)} net cash (${railParts.join(" + ")})`
+          ? `settled $${(outcome.refundedCashCents / 100).toFixed(2)} balance (${railParts.join(" + ")}${feeNote})`
           : "$0.00 cash to refund";
         const remainingMsg = outcome.remainingCashBalanceCents > 0
           ? `; $${(outcome.remainingCashBalanceCents / 100).toFixed(2)} remains in wallet for External Payout`

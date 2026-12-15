@@ -1,5 +1,6 @@
 import Stripe from "stripe";
 import { formatFeeRate } from "../../../../shared/dropship/wallet-funding-fee";
+import { readIntegerCents } from "../../../../shared/money-read";
 import { DropshipError } from "../domain/errors";
 import {
   FUNDING_METHOD_ACCOUNT_HOLDER_TYPE_KEY,
@@ -59,6 +60,8 @@ export interface DropshipStripePaymentIntentRefundInspection {
   capturedCents: number;
   alreadyRefundedCents: number;
   stripeRemainingCents: number;
+  stripeProcessingFeeCents?: number;
+  unrecoveredDepositFeeCents?: number;
   detail: string | null;
 }
 
@@ -215,7 +218,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
           || lowerMsg.includes("insufficient funds")
           || lowerMsg.includes("available balance");
         const guidance = isInsufficientBalance
-          ? " Enable Automatic Bank Debits on Card Shellz's payout bank account in Stripe, pull an exact-shortfall Stripe Top-Up in this dialog, or settle via External Payout."
+          ? " Card Shellz's Stripe balance is currently $0.00 — transfer funds from Card Shellz's bank into Stripe first, or pay the vendor directly from your bank and choose 'Record external payout'."
           : "";
         throw new DropshipError(
           "DROPSHIP_STRIPE_REFUND_REJECTED",
@@ -266,7 +269,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
 
     try {
       const pi = await stripe.paymentIntents.retrieve(input.paymentIntentId, {
-        expand: ["latest_charge", "payment_method"],
+        expand: ["latest_charge.balance_transaction", "payment_method"],
       });
       const pm =
         pi.payment_method && typeof pi.payment_method === "object" && !("deleted" in pi.payment_method)
@@ -276,6 +279,18 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
         pi.latest_charge && typeof pi.latest_charge === "object"
           ? (pi.latest_charge as Stripe.Charge)
           : null;
+      const balanceTx =
+        charge?.balance_transaction && typeof charge.balance_transaction === "object"
+          ? (charge.balance_transaction as Stripe.BalanceTransaction)
+          : null;
+      const stripeProcessingFeeCents =
+        balanceTx && Number.isSafeInteger(balanceTx.fee) && balanceTx.fee >= 0 ? balanceTx.fee : 0;
+      const rawCardFeeOnTop = pi.metadata?.[METADATA_CARD_FEE_CENTS];
+      const vendorPaidFeeOnTopCents =
+        typeof rawCardFeeOnTop === "string" && /^\d+$/.test(rawCardFeeOnTop)
+          ? readIntegerCents(rawCardFeeOnTop, "card_fee_cents", false)
+          : 0;
+      const unrecoveredDepositFeeCents = Math.max(0, stripeProcessingFeeCents - vendorPaidFeeOnTopCents);
 
       const pmRail = pm
         ? pm.type === "us_bank_account"
@@ -324,6 +339,8 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
           capturedCents,
           alreadyRefundedCents,
           stripeRemainingCents: 0,
+          stripeProcessingFeeCents,
+          unrecoveredDepositFeeCents,
           detail: `Stripe PaymentIntent status is '${pi.status}'.`,
         };
       }
@@ -337,6 +354,8 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
           capturedCents,
           alreadyRefundedCents,
           stripeRemainingCents: 0,
+          stripeProcessingFeeCents,
+          unrecoveredDepositFeeCents,
           detail: "Charge is currently disputed in Stripe and cannot be refunded.",
         };
       }
@@ -351,6 +370,8 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
           capturedCents,
           alreadyRefundedCents,
           stripeRemainingCents: 0,
+          stripeProcessingFeeCents,
+          unrecoveredDepositFeeCents,
           detail: "Already fully refunded in Stripe.",
         };
       }
@@ -363,6 +384,8 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
         capturedCents,
         alreadyRefundedCents,
         stripeRemainingCents,
+        stripeProcessingFeeCents,
+        unrecoveredDepositFeeCents,
         detail: null,
       };
     } catch (error) {
