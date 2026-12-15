@@ -493,6 +493,9 @@ suite.sequential("RFQ-origin shipment quarantine lifecycle preserves physical cu
     }
     const lines = await harness.storage.getReceivingLines(receipt.id);
     const line = lines.find(row => row.inboundShipmentLineId === shipmentLine.id)!;
+    await expect(harness.receiving.deleteLine(line.id)).rejects.toMatchObject({
+      statusCode: 409, details: { code: "RECEIVING_SOURCE_LINE_REQUIRED" },
+    });
     const held = await custody("intake", receipt.id, { kind: "receipt_line", receivingLineId: line.id,
       expectedUnitVersion: receivingUnitVersion(line), acceptedQty: 8, heldQty: 2, countsReviewed: true,
       condition: "damaged", holdingLocationId: HOLDING_LOCATION_ID, reason: CUSTODY_REASON,
@@ -512,6 +515,16 @@ suite.sequential("RFQ-origin shipment quarantine lifecycle preserves physical cu
       { purchase_order_id: purchase.purchaseOrderId, received_qty: 800, cancelled_qty: 100 },
       { purchase_order_id: 12, received_qty: 100, cancelled_qty: 0 },
     ]);
+    const next = await prepareAcceptance({ held, receipt, line, heldCases: 1 }, "mixed-after-close");
+    const followOnId = next.acceptance!.receivingOrderId;
+    const owner = (await harness.storage.getPurchaseOrderById(purchase.purchaseOrderId))!;
+    expect((await harness.pool.query(
+      "SELECT purchase_order_id,po_number,vendor_id,inbound_shipment_id FROM procurement.receiving_orders WHERE id=$1", [followOnId],
+    )).rows).toEqual([{ purchase_order_id: owner.id, po_number: owner.poNumber, vendor_id: owner.vendorId, inbound_shipment_id: shipment.id }]);
+    await harness.receiving.close(followOnId, FLOW_ACTOR);
+    await harness.receiving.close(followOnId, FLOW_ACTOR);
+    const settled = await harness.pool.query("SELECT purchase_order_id,received_qty,cancelled_qty FROM procurement.purchase_order_lines ORDER BY purchase_order_id");
+    expect(settled.rows).toEqual([{ ...balance.rows[0], received_qty: 900 }, balance.rows[1]]);
   }, 90_000);
 
   it("receives a direct replacement while protecting the remaining held case", async () => {
@@ -574,12 +587,14 @@ suite.sequential("RFQ-origin shipment quarantine lifecycle preserves physical cu
     expect((await harness.purchasing.getShipmentPoReceiveOptions(source.shipment.id)).purchaseOrders)
       .toMatchObject([{ receivedBaseQty: 800, custodyBaseQty: 200, heldBaseQty: 200, remainingBaseQty: 0,
         action: "open_existing_receipt", existingReceiptId: prepared.acceptance!.receivingOrderId }]);
+    // An existing ordinary line must keep the draft active when the acceptance is cancelled.
+    await historicalOrdinaryLine(prepared.acceptance!.receivingOrderId, source);
     await custody("cancel-acceptance", source.held.observation.id, { expectedVersion: 1, acceptanceId: prepared.acceptance!.id,
       reason: "Inspection needs another review" }, "controlled-custody-cancel");
     expect(await physicalState()).toEqual(before);
     expect((await harness.purchasing.getShipmentPoReceiveOptions(source.shipment.id)).purchaseOrders)
       .toMatchObject([{ receivedBaseQty: 800, custodyBaseQty: 200, heldBaseQty: 200, remainingBaseQty: 0 }]);
-    await historicalOrdinaryLine(prepared.acceptance!.receivingOrderId, source);
+    expect((await harness.storage.getReceivingOrderById(prepared.acceptance!.receivingOrderId))?.status).toBe("draft");
     await expect(harness.receiving.close(prepared.acceptance!.receivingOrderId, FLOW_ACTOR, { allowOverReceipt: true }))
       .rejects.toMatchObject({ statusCode: 409, details: { code: "SHIPMENT_RECEIPT_COVERAGE_REVIEW_REQUIRED" } });
     expect(await physicalState()).toEqual(before);

@@ -503,7 +503,12 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
 
     it("rejects closing a shipment when its last count row has been removed", async () => {
       const { receiptId, lineId } = await prepareReceipt();
-      await receiving.deleteLine(lineId);
+      await expect(receiving.deleteLine(lineId)).rejects.toMatchObject({
+        statusCode: 409, details: { code: "RECEIVING_SOURCE_LINE_REQUIRED" },
+      });
+      expect(await storage.getReceivingLineById(lineId)).toMatchObject({ id: lineId });
+      // Reproduce a historical missing row without relying on a now-forbidden command.
+      await pool.query("DELETE FROM procurement.receiving_lines WHERE id=$1", [lineId]);
       await expect(receiving.close(receiptId, actorId)).rejects.toMatchObject({ details: { code: "ZERO_SHIPMENT_RECEIPT_NOT_CLOSABLE" } });
       expect((await storage.getReceivingOrderById(receiptId)).status).toBe("open");
       expect((await posted()).received_qty).toBe(0);

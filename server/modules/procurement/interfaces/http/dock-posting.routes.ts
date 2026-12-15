@@ -1,6 +1,6 @@
 import type { Express, Request, Response } from "express";
 import { z } from "zod";
-import { dockCommandError, dockId, dockPost } from "@shared/procurement/dock-posting";
+import { dockCommandError, receivingPathId as pathId, dockPost } from "@shared/procurement/dock-posting";
 import { workspaceCommandKey } from "@shared/procurement/workspace";
 import { logger } from "../../../../platform/observability/logger";
 import { commandDigest } from "../../application/command-identity";
@@ -10,7 +10,6 @@ import { ReceivingEntryError } from "../../domain/receiving-entry";
 import type { ReceivingService } from "../../application/receiving.service";
 
 const base = "/api/v1/receiving";
-const pathId = z.string().regex(/^[1-9][0-9]{0,9}$/).transform(Number).pipe(dockId);
 const tag = z.string().regex(/^"[a-f0-9]{64}"$/);
 export type PostedDelivery = Awaited<ReturnType<ReceivingService["closeInTransaction"]>>["result"];
 

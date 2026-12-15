@@ -3,6 +3,7 @@ import { receiptExcessReview } from "./receipt-close";
 import { workspaceCommandError, workspaceCommandKey, workspaceVersion } from "./workspace";
 
 export const dockId = z.number().int().positive().max(2_147_483_647);
+export const receivingPathId = z.string().regex(/^[1-9][0-9]{0,9}$/).transform(Number).pipe(dockId);
 const quantity = z.number().int().nonnegative().safe();
 const location = z.object({ id: dockId, code: z.string().trim().min(1) }).strict();
 export const dockDestinations = z.object({

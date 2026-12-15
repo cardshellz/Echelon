@@ -40,7 +40,7 @@ export async function readReceivingCloseSources(tx: ReceivingIntegrityTransactio
   return { sources, purchaseLines, purchaseStatus, purchasePhysicalStatus, shipmentStatus };
 }
 
-const lineOwner = z.object({ id, purchaseOrderId: id, poNumber: z.string(), lineNumber: id });
+const lineOwner = z.object({ id, purchaseOrderId: id, vendorId: id, poNumber: z.string(), lineNumber: id });
 
 /** For consolidated deliveries ownership comes from exact lines, never the
  * first matching SKU, vendor or shipment header. Callers revalidate the
@@ -49,7 +49,7 @@ export async function readReceiptLineOwners(tx: ReceivingIntegrityTransaction, p
   const ids = [...new Set(purchaseLineIds)].sort((a, b) => a - b);
   if (!ids.length) return new Map<number, z.infer<typeof lineOwner>>();
   const result = await tx.execute(sql`
-    SELECT l.id, l.purchase_order_id AS "purchaseOrderId", p.po_number AS "poNumber", l.line_number AS "lineNumber"
+    SELECT l.id, l.purchase_order_id AS "purchaseOrderId", p.po_number AS "poNumber", p.vendor_id AS "vendorId", l.line_number AS "lineNumber"
     FROM procurement.purchase_order_lines l JOIN procurement.purchase_orders p ON p.id=l.purchase_order_id
     WHERE l.id = ANY(${sql.param(ids)}::int[]) ORDER BY l.id`);
   return new Map(z.array(lineOwner).parse(result.rows).map(row => [row.id, row]));

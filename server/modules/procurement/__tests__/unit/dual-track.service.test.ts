@@ -1,13 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
+import { withShortCloseReads } from "./short-close.fixture";
 
 const mockDetectQtyVariance = vi.hoisted(() => vi.fn());
+const mockDetectPastDue = vi.hoisted(() => vi.fn<(poId: number) => Promise<void>>().mockResolvedValue(undefined));
 const mockRecomputePoFinancialAggregates = vi.hoisted(() => vi.fn());
 
 vi.mock("../../application/po-exceptions.service", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../application/po-exceptions.service")>();
   return {
     ...actual,
+    detectPastDue: mockDetectPastDue,
     detectQtyVariance: (...args: any[]) => mockDetectQtyVariance(...args),
   };
 });
@@ -114,7 +117,7 @@ function buildMockDb() {
         };
       }),
     }),
-    execute: vi.fn(async query => new PgDialect().sqlToQuery(query).sql.includes("WITH purchase_lines AS MATERIALIZED")
+    execute: withShortCloseReads(async query => new PgDialect().sqlToQuery(query).sql.includes("WITH purchase_lines AS MATERIALIZED")
       ? { rows: [{ observations: [], acceptances: [], unidentifiedAcceptances: [] }] } : { rows: [] }),
   };
   mockDb.transaction = vi.fn(async (fn: any) => fn(mockDb));
@@ -202,6 +205,7 @@ function makePo(overrides: Partial<Record<string, any>> = {}): any {
 // ─── Test suites ─────────────────────────────────────────────────────────────
 
 describe("transitionPhysical", () => {
+  beforeEach(() => { mockDetectPastDue.mockClear(); });
   let svc: ReturnType<typeof createPurchasingService>;
   let storage: ReturnType<typeof buildMockStorage>;
   let mockDb: ReturnType<typeof buildMockDb>;
@@ -269,6 +273,7 @@ describe("transitionPhysical", () => {
 
     const patch = mockDb._updateCalls[0];
     expect(patch.physicalStatus).toBe("cancelled");
+    expect(mockDetectPastDue).toHaveBeenCalledExactlyOnceWith(1);
     expect(patch.status).toBe("cancelled");
   });
 

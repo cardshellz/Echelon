@@ -108,6 +108,27 @@ export async function readCustodyAcceptance(tx: CustodyTransaction, acceptanceId
   if (!rows.length) throw new ReceivingQuarantineError("RECEIVING_CUSTODY_ACCEPTANCE_NOT_FOUND", "Acceptance not found.", 404);
   return custodyAcceptanceRecordSchema.parse(rows[0]);
 }
+const acceptanceOrigin = z.object({
+  sourceReceiptId: id,
+  // An absent historical field cannot prove that a target was auto-created.
+  evidence: z.object({ targetReceivingOrderId: id.nullable().optional() }),
+});
+
+export async function lockPendingAcceptanceOrigin(tx: CustodyTransaction, input: {
+  acceptanceId: number; receivingOrderId: number; receivingLineId: number;
+}) {
+  const result = await tx.execute(sql`
+    SELECT q.receiving_order_id AS "sourceReceiptId", a.source_evidence AS evidence
+    FROM procurement.receiving_quarantine_acceptances a
+    JOIN procurement.receiving_quarantine_observations q ON q.id=a.observation_id
+    WHERE a.id=${input.acceptanceId} AND a.receiving_order_id=${input.receivingOrderId}
+      AND a.receiving_line_id=${input.receivingLineId} AND a.status='awaiting_receipt'
+    FOR UPDATE OF a`);
+  if (result.rows.length !== 1) throw new ReceivingQuarantineError("RECEIVING_CUSTODY_ACCEPTANCE_CHANGED",
+    "The prepared acceptance changed. Refresh quarantine before cancelling it.");
+  return acceptanceOrigin.parse(result.rows[0]);
+}
+
 export async function insertCustodyAcceptance(tx: CustodyTransaction, input: Omit<CustodyAcceptance,"id"|"status">,
   actorId: string, at: Date, reason: string, sourceEvidence: Readonly<Record<string, unknown>>): Promise<number> {
   return z.object({ id }).parse((await tx.execute(sql`INSERT INTO procurement.receiving_quarantine_acceptances

@@ -231,7 +231,7 @@ export function PutawayQueuePanel({
               value={scanInput}
               onChange={(e) => setScanInput(e.target.value)}
               aria-label="Scan SKU or destination bin"
-              placeholder="Scan SKU, then scan a bin to move stock"
+              placeholder="Scan SKU, then bin"
               className="h-11 pl-9 text-base"
               autoComplete="off"
               disabled={disabled}

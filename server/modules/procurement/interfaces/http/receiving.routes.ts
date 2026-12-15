@@ -1,3 +1,4 @@
+import { receivingPathId } from "@shared/procurement/dock-posting";
 import { receiptCloseOptions } from "@shared/procurement/receipt-close";
 import { registerReceivingEntryRoutes } from "./receiving-entry.routes";
 import { PUTAWAY_COMMAND_ROUTE, putawayBody, putawayCommand, putawayConflict, type PutawayCommand } from "@shared/procurement/putaway-command";
@@ -442,9 +443,10 @@ export function registerReceivingRoutes(app: Express) {
 
   app.delete("/api/receiving/lines/:lineId", requirePermission("inventory", "adjust"), async (req, res) => {
     try {
-      const lineId = parseInt(req.params.lineId);
+      const lineId = receivingPathId.safeParse(req.params.lineId);
+      if (!lineId.success) return res.status(400).json({ code: "RECEIVING_LINE_ID_INVALID", error: "Choose a valid receiving line." });
       const { receiving: rcvService } = req.app.locals.services;
-      await rcvService.deleteLine(lineId);
+      await rcvService.deleteLine(lineId.data);
       res.json({ success: true });
     } catch (error: any) {
       if (error.statusCode) return res.status(error.statusCode).json({ error: error.message, ...error.details });

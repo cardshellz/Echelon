@@ -397,6 +397,54 @@ run.sequential("real receiving custody commands and normal inventory recognition
     expect((await harness.database.transaction(tx => readView(tx, source.order.id, ACTOR))).observations[0])
       .toMatchObject({ physicalHeldQty: 5, unallocatedQty: 1, awaitingReceiptQty: 4, returnedQty: 0 });
   });
+  it("retires only the generated acceptance receipt so a shipment hold can be prepared again", async () => {
+    const source = await receipt();
+    const purchase = await linkPurchase(source, 10);
+    const db = harness.pool;
+    const shipment = (await db.query(`INSERT INTO procurement.inbound_shipments(shipment_number,status)
+      VALUES('CANCEL-ACCEPTANCE','delivered') RETURNING id`)).rows[0].id;
+    const assignment = (await db.query(`INSERT INTO procurement.inbound_shipment_lines
+      (inbound_shipment_id,purchase_order_id,purchase_order_line_id,qty_shipped)
+      VALUES($1,$2,$3,10) RETURNING id`, [shipment, purchase.purchaseOrderId, purchase.purchaseOrderLineId])).rows[0].id;
+    await db.query("UPDATE procurement.receiving_orders SET source_type='shipment',inbound_shipment_id=$1 WHERE id=$2",
+      [shipment, source.order.id]);
+    await db.query("UPDATE procurement.receiving_lines SET inbound_shipment_line_id=$1 WHERE id=$2", [assignment, source.line.id]);
+    const [line] = await harness.storage.getReceivingLines(source.order.id, harness.database);
+    const held = await success("intake", source.order.id, { kind: "receipt_line", receivingLineId: line.id,
+      expectedUnitVersion: receivingUnitVersion(line), acceptedQty: 8, heldQty: 2, countsReviewed: true, condition: "damaged",
+      holdingLocationId: 100, reason: REFERENCE, evidenceReference: "INSPECTION-CANCEL" });
+    await harness.receiving.close(source.order.id, ACTOR);
+    const before = await stock();
+    const id = held.observation.id;
+    const prepared = await success("prepare-acceptance", id, await acceptanceBody(source.order.id, 0, 2, 2));
+    const targetId = prepared.acceptance!.receivingOrderId;
+    const request = { expectedVersion: 1, acceptanceId: prepared.acceptance!.id, reason: "Inspect again" };
+    const key = randomUUID();
+    const cancelled = await success("cancel-acceptance", id, request, key);
+    expect(await execute("cancel-acceptance", id, request, key)).toMatchObject({ replayed: true, body: cancelled });
+    expect(cancelled.observation).toMatchObject({ awaitingReceiptQty: 0, unallocatedQty: 2, version: 2 });
+    expect(await stock()).toEqual(before);
+    expect((await db.query(`SELECT r.status,l.received_qty,l.expected_qty,a.status AS acceptance
+      FROM procurement.receiving_orders r JOIN procurement.receiving_lines l ON l.receiving_order_id=r.id
+      JOIN procurement.receiving_quarantine_acceptances a ON a.receiving_line_id=l.id WHERE r.id=$1`, [targetId])).rows)
+      .toEqual([{ status: "cancelled", received_qty: 0, expected_qty: 0, acceptance: "cancelled" }]);
+    expect((await db.query(`SELECT id FROM public.audit_events
+      WHERE action='procurement.receiving.quarantine_receipt_cancelled' AND target=$1`, ["receiving-order:" + targetId])).rows)
+      .toHaveLength(1);
+    const replacement = await success("prepare-acceptance", id, await acceptanceBody(source.order.id, 2, 2, 2));
+    expect(replacement.acceptance!.receivingOrderId).not.toBe(targetId);
+    await harness.receiving.close(replacement.acceptance!.receivingOrderId, ACTOR);
+    expect(await obligation(purchase.purchaseOrderLineId)).toMatchObject({ order_qty: 10, received_qty: 10 });
+  });
+  it("keeps the original draft editable after cancelling an acceptance on its own receipt", async () => {
+    const source = await unknown();
+    const id = source.result.observation.id;
+    const prepared = await success("prepare-acceptance", id, await acceptanceBody(source.order.id));
+    await success("cancel-acceptance", id, { expectedVersion: 1, acceptanceId: prepared.acceptance!.id, reason: "Inspect again" });
+    expect(await harness.storage.getReceivingOrderById(source.order.id, harness.database)).toMatchObject({ status: "draft" });
+    const next = await success("prepare-acceptance", id, await acceptanceBody(source.order.id, 2));
+    expect(next.acceptance!.receivingOrderId).toBe(source.order.id);
+  });
   it("creates normal acceptance after source close and exposes its origin on the target receipt", async () => {
     const source = await unknown();
     await harness.receiving.close(source.order.id, ACTOR);

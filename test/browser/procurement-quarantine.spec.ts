@@ -6,6 +6,17 @@ async function ready(page: Page) {
   await expect(page.getByRole("heading", { name: /Receipt TEST-RECEIPT-31/ })).toBeVisible();
   await expect(page.getByRole("button", { name: "Record quarantine", exact: true })).toBeEnabled();
 }
+// Linked receipts can only route extra goods to quarantine. Verify this even
+// after a reload when no local intake draft remains to lock the controls.
+async function expectLinkedIntakeLocked(page: Page) {
+  await expect(page.getByTestId("btn-record-unexpected")).toBeDisabled();
+  await expect(page.getByTestId("input-receiving-scan")).toBeDisabled();
+  await expect(page.getByTestId("btn-add-line")).toHaveCount(0);
+  await expect(page.getByTestId("btn-import-csv")).toHaveCount(0);
+  await expect(page.getByTestId("btn-close-receipt")).toBeDisabled();
+  await expect(page.locator('input[aria-label="Received count for line 7"]:visible')).toBeDisabled();
+}
+
 async function location(page: Page, label: string, code: string) {
   const trigger = page.getByRole("combobox", { name: label, exact: true });
   const option = page.getByRole("option", { name: new RegExp(code) });
@@ -100,12 +111,13 @@ for (const mode of ["lost", "invalid"] as const) test(`${mode} quarantine respon
   await unknownIntake(page);
   await page.getByRole("button", { name: "Record held goods", exact: true }).click();
   await expect(page.getByRole("button", { name: "Retry saved quarantine command", exact: true })).toBeVisible();
-  await expect(page.getByTestId("btn-close-receipt")).toBeDisabled();
-  await expect(page.getByTestId("btn-add-line")).toBeDisabled();
-  await expect(page.locator('input[aria-label="Received count for line 7"]:visible')).toBeDisabled();
+  await expectLinkedIntakeLocked(page);
   await expect(page.getByText("Held goods recorded in quarantine and unavailable for sale.", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Retry saved quarantine command", exact: true }).click();
   await expect(page.getByText("Held goods recorded in quarantine and unavailable for sale.", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("btn-record-unexpected")).toBeEnabled();
+  await expect(page.getByTestId("input-receiving-scan")).toBeEnabled();
+  await expect(page.getByTestId("btn-add-line")).toHaveCount(0);
   expect(state.commands).toHaveLength(2);
   expect(state.commands[1]).toEqual(state.commands[0]);
   expect(state.view.observations).toHaveLength(1);
@@ -121,6 +133,7 @@ test("lost command survives navigation and is recovered on its original receipt 
   await expect(page.getByRole("heading", { name: /Receipt OTHER-RECEIPT/ })).toBeVisible();
   await expect(page.getByRole("button", { name: "Retry saved quarantine command", exact: true })).toHaveCount(0);
   await page.goto("/receiving?open=31");
+  await expectLinkedIntakeLocked(page);
   await page.getByRole("button", { name: "Retry saved quarantine command", exact: true }).click();
   await expect(page.getByText("Held goods recorded in quarantine and unavailable for sale.", { exact: true })).toBeVisible();
   expect(state.commands).toHaveLength(2); expect(state.commands[1]).toEqual(state.commands[0]);

@@ -9,7 +9,8 @@ import { receivingQuarantineSourceVersion } from "../../application/receiving-qu
 const guards = vi.hoisted(() => ({
   history: vi.fn(), editable: vi.fn(), presence: vi.fn(), complete: vi.fn(),
 }));
-vi.mock("../../infrastructure/receiving-quarantine.repository", () => ({
+vi.mock("../../infrastructure/receiving-quarantine.repository", async original => ({
+  ...await original<typeof import("../../infrastructure/receiving-quarantine.repository")>(),
   assertNoReceivingCustodyHistory: guards.history,
   assertReceivingQuarantineLineEditable: guards.editable,
   readReceiptCustodyPresence: guards.presence,
@@ -62,6 +63,8 @@ function harness() {
     }] };
     if (sql.includes("SELECT receiving_line_id, id, observation_id")) return { rows: [] };
     if (sql.includes("FROM catalog.product_variants")) return { rows: [{ id: 100, product_id: 1, units_per_variant: state.catalogFactor, is_active: true }] };
+    if (sql.includes('AS "sourceReceiptId"')) return { rows: state.acceptanceExists
+      ? [{ sourceReceiptId: 10, evidence: { targetReceivingOrderId: null } }] : [] };
     if (sql.includes("FROM procurement.receiving_quarantine_acceptances")) return { rows:
       (sql.includes("WHERE receiving_line_id=") ? state.templateAcceptanceHistory : state.acceptanceExists) ? [{ id: 7 }] : [] };
     if (sql.includes("SELECT receiving_order_id")) return { rows: lines.filter(item => item.id === params[0]).map(item => ({ receiving_order_id: item.receivingOrderId })) };

@@ -24,7 +24,7 @@ import {
 } from "../infrastructure/receiving-close-integrity.repository";
 import {
   assertNoReceivingCustodyHistory, assertReceivingQuarantineLineEditable,
-  readReceiptCustodyPresence, completeReceivingQuarantineAcceptances,
+  readReceiptCustodyPresence, completeReceivingQuarantineAcceptances, lockPendingAcceptanceOrigin,
 } from "../infrastructure/receiving-quarantine.repository";
 import { lockReceivingCustodyFence } from "./receiving-custody-public";
 import { assertShipmentReceiptCustodyAdmission } from "../infrastructure/shipment-receipt-custody.repository";
@@ -908,7 +908,7 @@ export class ReceivingService {
       "Confirm the recorded receive unit before separating accepted and held goods.");
     // Resolve legacy source links before making the observation immutable.
     // Held goods are physical evidence even when acceptedQty is zero.
-    const { owners } = await this.resolveReceiptOwners(tx, order, [line], true);
+    const ownerId = await this.lockCustodyLineOwner(tx, order, line);
     const variant = await this.loadReceiveVariant(tx, line.productVariantId, line.productId);
     if (variant.unitsPerVariant !== line.unitsPerVariantSnapshot) throw new ReceivingQuarantineError("RECEIVING_CUSTODY_UNIT_CHANGED",
       "The catalog pack changed. Review the receive unit before recording quarantine.");
@@ -921,7 +921,7 @@ export class ReceivingService {
     );
     await this.assertReceiptSourceProduct(tx, line, order, variant.productId);
     const sources = await readReceivingSourceResolution(tx, { receivingOrderId: order.id,
-      purchaseOrderId: owners.get(line.id) ?? null, inboundShipmentId: order.inboundShipmentId ?? null,
+      purchaseOrderId: ownerId, inboundShipmentId: order.inboundShipmentId ?? null,
       lines: [{ id: line.id, productId: variant.productId, purchaseOrderLineId: line.purchaseOrderLineId ?? null,
         inboundShipmentLineId: line.inboundShipmentLineId ?? null, receivedQty: input.acceptedQty, damagedQty: input.heldQty }] });
     const resolved = sources.find(source => source.receivingLineId === line.id);
@@ -996,8 +996,7 @@ export class ReceivingService {
       throw new ReceivingQuarantineError("RECEIVING_CUSTODY_SOURCE_MISMATCH",
         "Select a receipt and exact purchase/shipment lines that belong to the same source.");
     }
-    const { owners } = await this.resolveReceiptOwners(tx, target, [templateLine], true);
-    const ownerId = owners.get(templateLine.id) ?? null;
+    const ownerId = await this.lockCustodyLineOwner(tx, target, templateLine);
     const variant = await this.loadReceiveVariant(tx, input.productVariantId);
     if (variant.unitsPerVariant !== input.expectedUnitsPerVariant) throw new ReceivingQuarantineError("RECEIVING_CUSTODY_UNIT_CHANGED",
       "The selected catalog pack changed. Review the acceptance conversion again.");
@@ -1022,10 +1021,20 @@ export class ReceivingService {
           "An active receipt already exists for this shipment. Select that receipt before preparing acceptance.", 409,
           { receivingOrderIds: active.rows.map((row) => (row as { id: number }).id) });
       }
+      // A release from a closed consolidated receipt belongs to one locked PO.
+      // Re-read its exact header under the locks before creating the new draft.
+      const consolidated = source.inboundShipmentId != null && source.purchaseOrderId == null;
+      const purchaseLineId = input.purchaseOrderLineId;
+      const owner = consolidated && purchaseLineId != null
+        ? (await readReceiptLineOwners(tx, [purchaseLineId])).get(purchaseLineId) : undefined;
+      if (consolidated && (!owner || owner.purchaseOrderId !== ownerId)) {
+        throw new ReceivingQuarantineError("RECEIVING_CUSTODY_TARGET_CHANGED",
+          "The purchase source changed. Refresh and review the selected line.");
+      }
       target = await this.storage.createReceivingOrder({
         receiptNumber: await this.storage.generateReceiptNumber(tx, recordedAt), sourceType: source.sourceType,
-        vendorId: source.vendorId ?? null, warehouseId: source.warehouseId,
-        poNumber: source.poNumber ?? null, purchaseOrderId: source.purchaseOrderId ?? null,
+        vendorId: owner?.vendorId ?? source.vendorId ?? null, warehouseId: source.warehouseId,
+        poNumber: owner?.poNumber ?? source.poNumber ?? null, purchaseOrderId: ownerId,
         inboundShipmentId: source.inboundShipmentId ?? null, asnNumber: source.asnNumber ?? null,
         status: "draft", createdBy: actorId, createdAt: recordedAt, updatedAt: recordedAt,
         notes: `Acceptance from quarantine observation ${input.observationId}. ${input.reason}`,
@@ -1072,15 +1081,30 @@ export class ReceivingService {
     const { line, order } = await this.lockReceivingLineAndOrder(tx, input.receivingLineId);
     if (order.id !== input.receivingOrderId || line.putawayComplete === 1) throw new ReceivingQuarantineError("RECEIVING_CUSTODY_ACCEPTANCE_POSTED",
       "This acceptance has already been posted or changed source. Use the recorded receipt correction workflow.");
-    const acceptance = await tx.execute(sql`SELECT id FROM procurement.receiving_quarantine_acceptances
-      WHERE id=${input.acceptanceId} AND receiving_order_id=${order.id} AND receiving_line_id=${line.id}
-        AND status='awaiting_receipt' FOR UPDATE`);
-    if (acceptance.rows.length !== 1) throw new ReceivingQuarantineError("RECEIVING_CUSTODY_ACCEPTANCE_CHANGED",
-      "The prepared acceptance changed. Refresh quarantine before cancelling it.");
+    const origin = await lockPendingAcceptanceOrigin(tx, input);
     const updated = await this.storage.updateReceivingLine(line.id, {
       receivedQty: 0, expectedQty: 0, damagedQty: 0, status: "pending", updatedAt: recordedAt,
     }, tx);
-    await this.updateReceivingOrderTotals(order.id, tx);
+    const lines = await this.updateReceivingOrderTotals(order.id, tx);
+    // A null requested target and a different source prove this receipt was
+    // generated for the acceptance. Keep the zero line and all its evidence,
+    // but release the shipment slot if there is no other receiving work.
+    if (origin.sourceReceiptId !== order.id && origin.evidence.targetReceivingOrderId === null
+      && lines.length === 1 && lines[0].id === line.id && lines[0].receivedQty === 0
+      && lines[0].expectedQty === 0 && lines[0].damagedQty === 0 && lines[0].putawayComplete === 0) {
+      const custody = await readCloseCustodyEvidence(tx, order.id);
+      if (!custody.observations.length && custody.acceptances.length === 1 && custody.acceptances[0].id === input.acceptanceId) {
+        const cancelled = await this.storage.updateReceivingOrder(order.id, { status: "cancelled" }, tx);
+        if (cancelled?.status !== "cancelled") throw new ReceivingQuarantineError("RECEIVING_CUSTODY_ACCEPTANCE_CHANGED",
+          "The acceptance receipt changed. Refresh quarantine before cancelling it.");
+        await insertAuditEventSql(tx, {
+          timestamp: recordedAt, actor: actorId, action: "procurement.receiving.quarantine_receipt_cancelled",
+          target: `receiving-order:${order.id}`,
+          changesJson: JSON.stringify({ before: order, after: cancelled }),
+          contextJson: JSON.stringify({ acceptanceId: input.acceptanceId, receivingLineId: line.id }),
+        });
+      }
+    }
     await insertAuditEventSql(tx, {
       timestamp: recordedAt,
       actor: actorId,
@@ -1459,9 +1483,17 @@ export class ReceivingService {
   }
 
   async deleteLine(lineId: number): Promise<boolean> {
+    receiptInteger(lineId, "Receiving line ID", true);
     return await this.db.transaction(async (tx) => {
-      const { line } = await this.lockReceivingLineAndOrder(tx, lineId);
+      const { line, order } = await this.lockReceivingLineAndOrder(tx, lineId);
       await assertNoReceivingCustodyHistory(tx, { receivingLineId: lineId });
+      // An ordinary add cannot recreate a PO or shipment assignment. Deleting
+      // it can strand an open receipt or erase one of its consolidated owners.
+      if (order.purchaseOrderId != null || order.inboundShipmentId != null || order.sourceType === "shipment"
+        || line.purchaseOrderLineId != null || line.inboundShipmentLineId != null) {
+        throw new ReceivingError("Keep the delivery line. Record zero if nothing arrived.", 409,
+          { code: "RECEIVING_SOURCE_LINE_REQUIRED", receivingOrderId: order.id, receivingLineId: line.id });
+      }
       const deleted = await this.storage.deleteReceivingLine(lineId, tx);
       if (deleted) {
         await this.updateReceivingOrderTotals(line.receivingOrderId, tx);
@@ -1804,6 +1836,22 @@ export class ReceivingService {
 
   receiptLineOwners(lines: readonly Pick<ReceivingLine, "purchaseOrderLineId">[]) {
     return readReceiptLineOwners(this.db, lines.flatMap(line => line.purchaseOrderLineId ? [line.purchaseOrderLineId] : []));
+  }
+
+  private async lockCustodyLineOwner(
+    tx: ReceivingIntegrityTransaction, order: ReceivingOrder, line: ReceivingLine,
+  ): Promise<number | null> {
+    // The order is locked. Only the complete set of lines proves why a
+    // consolidated shipment has no PO header. A single SKU cannot prove it.
+    const consolidated = order.inboundShipmentId != null && order.purchaseOrderId == null;
+    const lines = consolidated ? await this.storage.getReceivingLines(order.id, tx) : [line];
+    const { owners } = await this.resolveReceiptOwners(tx, order, lines, true);
+    const ownerId = owners.get(line.id);
+    if (consolidated && !ownerId) {
+      throw new ReceivingQuarantineError("RECEIVING_CUSTODY_TARGET_CHANGED",
+        "The selected receiving line is no longer part of this shipment.");
+    }
+    return ownerId ?? null;
   }
 
   private async resolveReceiptOwners(
