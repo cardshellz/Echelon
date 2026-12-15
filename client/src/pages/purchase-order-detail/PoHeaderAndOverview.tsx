@@ -544,6 +544,12 @@ export function PoDetailHeaderBar(props: {
         <div className="flex items-center gap-3 flex-wrap">
           <h1 className="text-xl md:text-2xl font-bold font-mono">{po.poNumber}</h1>
           <PurchaseOrderStatusBadge purchaseOrder={po} />
+          {!procurementNavigation.backLabel && (
+            <Link className="inline-flex min-h-11 items-center text-sm font-medium text-primary hover:underline"
+              href={procurementNavigation.childHref(`/procurement/orders/${po.id}`, { currentLabel: po.poNumber })}>
+              Order overview
+            </Link>
+          )}
           {po.priority === "rush" && <Badge variant="destructive">Rush</Badge>}
           {po.priority === "high" && <Badge variant="outline" className="text-orange-600 border-orange-300">High</Badge>}
           {Number(po.overReceiptTolerancePct) > 0 && <Badge variant="outline" className="border-blue-300 text-blue-700 bg-blue-50">Tol: {Number(po.overReceiptTolerancePct)}%</Badge>}
@@ -628,7 +634,7 @@ export function PoDetailHeaderBar(props: {
             Submit
           </Button>
         )}
-        {(canApprovePo || canReturnPoToDraft) && po.status === "pending_approval" && (
+        {(canApprovePo || (canReturnPoToDraft && po.status === "pending_approval")) && (
           <>
             {canApprovePo && (
               <Button onClick={onApprovePo} disabled={approvalBlocked} className="flex-1 sm:flex-none min-h-[44px]">
@@ -636,7 +642,7 @@ export function PoDetailHeaderBar(props: {
                 Approve
               </Button>
             )}
-            {canReturnPoToDraft && (
+            {canReturnPoToDraft && po.status === "pending_approval" && (
               <Button variant="outline" onClick={onReturnPoToDraft} disabled={returnToDraftPending} className="flex-1 sm:flex-none min-h-[44px]">
                 <RotateCcw className="h-4 w-4 mr-2" />
                 Return to Draft

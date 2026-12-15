@@ -237,6 +237,18 @@ export const financialCommandResults = pgTable("financial_command_results", {
 export type FinancialCommandResult = typeof financialCommandResults.$inferSelect;
 export type InsertFinancialCommandResult = typeof financialCommandResults.$inferInsert;
 
+export const financialCommandOperators = pgTable("financial_command_operators", {
+  commandResultId: bigint("command_result_id", { mode: "number" })
+    .primaryKey()
+    .references(() => financialCommandResults.id, { onDelete: "restrict" }),
+  actorBindingHash: text("actor_binding_hash").notNull(),
+  intentScopeHash: text("intent_scope_hash").notNull(),
+}, (table) => ({
+  intentScope: uniqueIndex("financial_command_operators_scope_uidx").on(table.intentScopeHash),
+  validScope: check("financial_command_operators_scope_chk", sql`${table.intentScopeHash} ~ '^[a-f0-9]{64}$'`),
+  bindingHash: check("financial_command_operators_hash_chk", sql`${table.actorBindingHash} ~ '^[a-f0-9]{64}$'`),
+}));
+
 export const financialCommandRecoveries = pgTable("financial_command_recoveries", {
   id: bigserial("id", { mode: "number" }).primaryKey(),
   commandResultId: bigint("command_result_id", { mode: "number" })

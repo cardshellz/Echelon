@@ -18,9 +18,9 @@ export async function readPurchaseApproverName(tx: PurchaseApprovalIdentityTrans
 /** Identity owns these reads. Share locks hold current account, membership and
  * grant evidence through the purchase transaction; session role strings never
  * authorize a financial command. No password leaves this reader. */
-async function readPurchasePermissionActor(tx: PurchaseApprovalIdentityTransaction, userId: string, action: "approve" | "edit"): Promise<PurchaseApprovalActor> {
+async function readPurchasePermissionActor(tx: PurchaseApprovalIdentityTransaction, userId: string, action: "approve" | "edit", lock = true): Promise<PurchaseApprovalActor> {
   const actorId = purchaseApprovalActorSchema.shape.userId.parse(userId);
-  const userResult = await tx.execute(sql`SELECT id,active FROM identity.users WHERE id=${actorId} FOR SHARE`);
+  const userResult = await tx.execute(sql`SELECT id,active FROM identity.users WHERE id=${actorId} ${lock ? sql`FOR SHARE` : sql``}`);
   const user = z.object({ id: z.string(), active: z.number().int() }).optional().parse(userResult.rows[0]);
   if (!user || user.active !== 1) return { userId: actorId, active: false, roles: [], approvalGrantIds: [], hasScopedApprovalGrant: false };
   const rolesResult = await tx.execute(sql`
@@ -28,7 +28,7 @@ async function readPurchasePermissionActor(tx: PurchaseApprovalIdentityTransacti
     FROM identity.auth_user_roles assignment
     JOIN identity.auth_roles role ON role.id=assignment.role_id
     WHERE assignment.user_id=${actorId} ORDER BY role.id,assignment.id
-    FOR SHARE OF role,assignment
+    ${lock ? sql`FOR SHARE OF role,assignment` : sql``}
   `);
   const grantsResult = await tx.execute(sql`
     SELECT grant_row.id,(grant_row.constraints IS NULL) AS unscoped
@@ -37,7 +37,7 @@ async function readPurchasePermissionActor(tx: PurchaseApprovalIdentityTransacti
     JOIN identity.auth_permissions permission ON permission.id=grant_row.permission_id
     WHERE assignment.user_id=${actorId} AND permission.resource='purchasing' AND permission.action=${action}
     ORDER BY assignment.id,grant_row.id,permission.id
-    FOR SHARE OF assignment,grant_row,permission
+    ${lock ? sql`FOR SHARE OF assignment,grant_row,permission` : sql``}
   `);
   const roleRows = z.array(z.object({ id: resourceId, name: z.string(), isSystem: z.number().int().min(0).max(1) })).parse(rolesResult.rows);
   const grants = z.array(z.object({ id: resourceId, unscoped: z.boolean() })).parse(grantsResult.rows);
@@ -52,8 +52,8 @@ async function readPurchasePermissionActor(tx: PurchaseApprovalIdentityTransacti
   });
 }
 
-export function readPurchaseApprovalActor(tx: PurchaseApprovalIdentityTransaction, userId: string): Promise<PurchaseApprovalActor> {
-  return readPurchasePermissionActor(tx, userId, "approve");
+export function readPurchaseApprovalActor(tx: PurchaseApprovalIdentityTransaction, userId: string, options: { lock?: boolean } = {}): Promise<PurchaseApprovalActor> {
+  return readPurchasePermissionActor(tx, userId, "approve", options.lock !== false);
 }
 
 /** Ordinary AP actions retain their established action permissions. Unlike

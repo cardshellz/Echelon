@@ -66,6 +66,11 @@ controlled.sequential("FLOW persisted RFQ, partial receipts, sale and late freig
     harness = await createFlowCostHarness(url!);
     disposeHarness = harness.dispose;
     await seedFlowMasterData(harness);
+    // This operator approves its own PO before dispatch. RFQ edit alone cannot approve.
+    await harness.pool.query(`
+      INSERT INTO identity.auth_permissions(id,resource,action,category) OVERRIDING SYSTEM VALUE
+        VALUES(11,'purchasing','approve','purchasing');
+      INSERT INTO identity.auth_role_permissions(role_id,permission_id,constraints) VALUES(1,11,NULL)`);
   });
   afterEach(async () => {
     const dispose = disposeHarness;

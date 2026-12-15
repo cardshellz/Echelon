@@ -40,6 +40,7 @@ import {
 import express, { type Request, Response, NextFunction } from "express";
 import session from "express-session";
 import { createStaffSessionGate } from "./modules/identity/staff-session.api";
+import { restrictProcurementAgents } from "./modules/procurement/agent-access.api";
 import connectPgSimple from "connect-pg-simple";
 import { Pool } from "pg";
 import cookieParser from "cookie-parser";
@@ -251,6 +252,7 @@ const sessionMiddleware = session({
 app.use(createOpsPortalHostBoundaryMiddleware());
 app.use(sessionMiddleware);
 app.use(createStaffSessionGate());
+app.use(restrictProcurementAgents);
 
 // Initialize WebSocket server with session support
 setupWebSocket(httpServer, sessionMiddleware);

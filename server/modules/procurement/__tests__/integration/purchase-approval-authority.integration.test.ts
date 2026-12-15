@@ -1,3 +1,6 @@
+import { restrictProcurementAgents } from "../../application/workspace/authority";
+import { procurementWorkspaceSchema } from "@shared/procurement/workspace";
+import { installWorkspaceTables } from "./workspace-snapshot.fixture";
 import { requestLocalHttp } from "../../../../__tests__/helpers/local-http";
 import { supplierReturnReadFixtureTables } from "./supplier-return-fixture";
 import { readFile } from "node:fs/promises";
@@ -13,6 +16,20 @@ import express from "express";
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as schema from "@shared/schema";
+
+// Load a dedicated synthetic agent alongside the default human policy. Only
+// this isolated Vitest file runs with this deployment configuration.
+vi.hoisted(() => {
+  vi.stubEnv("ECHELON_PROCUREMENT_POLICY", JSON.stringify({
+    version: 1, organizationId: "connected", independentApprovalFromCents: null,
+    agents: [{
+      actorId: "agent:buyer", principalId: "admin-user", enabled: true, delegationId: "approval-01",
+      scopes: ["purchasing:view", "purchasing:approve"], approvalLimitCents: 10000,
+      validFrom: "2000-01-01T00:00:00.000Z", expiresAt: "2100-01-01T00:00:00.000Z",
+    }],
+  }));
+});
+afterAll(() => vi.unstubAllEnvs());
 
 // Redirect only the connection boundary. HTTP permission middleware, identity
 // queries, purchase application service, policy and audit writes remain real.
@@ -144,6 +161,7 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
       ALTER TABLE procurement.po_revisions ADD FOREIGN KEY(purchase_order_id) REFERENCES procurement.purchase_orders(id) ON DELETE CASCADE;
       ALTER TABLE procurement.purchase_order_lines ADD FOREIGN KEY(purchase_order_id) REFERENCES procurement.purchase_orders(id) ON DELETE CASCADE;
     `);
+    await installWorkspaceTables(pool);
     for (const file of ["138_po_email_outbox.sql", "261_po_email_document_gate.sql"]) {
       await pool.query(await readFile(resolve(process.cwd(), "migrations", file), "utf8"));
     }
@@ -161,6 +179,7 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
       next();
     });
     app.locals.services = { purchasing: service, shipmentTracking: {} } as any;
+    app.use(restrictProcurementAgents);
     registerPurchaseOrderRoutes(app);
     server = createServer(app);
     await new Promise<void>((resolveValue) => server.listen(0, "127.0.0.1", resolveValue));
@@ -169,7 +188,11 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
 
   beforeEach(async () => {
     requestActor = "admin-user";
+    // The operator evidence rejects truncation, even via CASCADE. Install a
+    // fresh copy of the real migration for each disposable ledger.
+    await pool.query("DROP TABLE IF EXISTS public.financial_command_operators");
     await pool.query("TRUNCATE public.financial_command_results, public.audit_events RESTART IDENTITY CASCADE");
+    await pool.query(await readFile(resolve(process.cwd(), "migrations", "900000081000022160001_financial_command_operators.sql"), "utf8"));
     // Reset only this suite's explicitly disposable schemas between cases.
     // Every owner action below runs with migration227 reinstalled after seed.
     await pool.query(`
@@ -212,10 +235,227 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
     if (server) await new Promise<void>((resolveValue, reject) => server.close((error) => error ? reject(error) : resolveValue()));
     if (pool) {
       for (const name of [...ownedSchemas].reverse()) await pool.query(`DROP SCHEMA ${name} CASCADE`);
-      if (ownsCommandLedger) await pool.query("DROP TABLE IF EXISTS public.financial_command_recoveries, public.financial_command_results; DROP FUNCTION IF EXISTS public.guard_financial_command_result_update()");
+      if (ownsCommandLedger) await pool.query("DROP TABLE IF EXISTS public.financial_command_operators, public.financial_command_recoveries, public.financial_command_results; DROP FUNCTION IF EXISTS public.guard_financial_command_operator(), public.guard_financial_command_result_update()");
       if (ownsAuditTable) await pool.query("DROP TABLE public.audit_events");
       await pool.end();
     }
+  });
+
+  describe("versioned workspace approval through the Purchasing owner", () => {
+    const target = "/api/v1/procurement/orders/1";
+    const key = "reviewed-order-001";
+    const recovery = "/api/v1/procurement/commands/" + key;
+    const get = (path: string) => requestLocalHttp(url + path, { method: "GET" });
+    async function view() {
+      const response = await get(target);
+      const body = await response.json();
+      expect(response.status, JSON.stringify(body)).toBe(200);
+      const parsed = procurementWorkspaceSchema.parse(body);
+      const etag = response.headers.get("ETag");
+      expect(etag).toBe('"' + parsed.version + '"');
+      return { review: parsed.approvalReview!, etag: etag!, view: parsed };
+    }
+    async function post(review: unknown, etag: string, options: { key?: string; target?: string } = {}) {
+      const response = await requestLocalHttp(url + (options.target ?? target) + "/approve", {
+        method: "POST", body: JSON.stringify(review),
+        headers: { "Content-Type": "application/json", "Idempotency-Key": options.key ?? key, ...(etag ? { "If-Match": etag } : {}) },
+      });
+      return { status: response.status, replayed: response.headers.get("Idempotency-Replayed"), body: await response.json() };
+    }
+    beforeEach(async () => {
+      await pool.query(`
+        INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(11,'purchasing','view','purchasing');
+        INSERT INTO identity.auth_role_permissions(id,role_id,permission_id) VALUES(20,1,11),(21,2,11),(22,5,11);
+        UPDATE procurement.purchase_orders SET created_by='admin-user' WHERE id=1;
+        UPDATE procurement.purchase_order_lines SET received_qty=0,cancelled_qty=0 WHERE id=11;
+      `);
+    });
+
+    it("offers human self-approval, recovers the committed receipt and leaves one audit across replays", async () => {
+      const before = await evidence();
+      const page = await view();
+      expect(page.review).toEqual(await approvalReview());
+      expect(page.view.primaryActionId).toBe("approve");
+      expect((await view()).etag).toBe(page.etag);
+      expect((await get(recovery)).status).toBe(404);
+      expect(await evidence()).toEqual(before);
+      const sent = await post(page.review, page.etag);
+      expect(sent.status, JSON.stringify(sent.body)).toBe(200);
+      expect(sent.body).toMatchObject({ outcome: "succeeded", commandKey: key, orderId: "1", totalCents: 10000, approvedBy: "admin-user" });
+      const after = await evidence();
+      expect(after.events[0]).toMatchObject({ actor_type: "user", actor_id: "admin-user" });
+      const saved = await get(recovery);
+      expect(saved.status).toBe(200);
+      expect(await saved.json()).toEqual(sent.body);
+      expect(await post(page.review, page.etag)).toEqual({ ...sent, replayed: "true" });
+      expect((await post({ ...page.review, notes: "different" }, page.etag)).status).toBe(409);
+      expect((await post(page.review, page.etag, { target: "/api/v1/procurement/orders/2" })).status).toBe(409);
+      expect((await postApprovalExact(page.review, key)).status).toBe(409);
+      expect((await view()).view.approvalReview).toBeNull();
+      expect(await evidence()).toEqual(after);
+      const decisions = await pool.query("SELECT payload_json->'decision' AS decision FROM procurement.po_events WHERE event_type='approved'");
+      expect(decisions.rows).toEqual([{ decision: expect.objectContaining({
+        actorId: "admin-user", principalId: "admin-user", commandKey: key, policyVersion: expect.stringMatching(/^[0-9a-f]{64}$/),
+        reviewedVersion: page.view.version, effectiveAt: sent.body.approvedAt,
+      }) }]);
+      await pool.query("DELETE FROM identity.auth_role_permissions WHERE role_id=1 AND permission_id=1");
+      expect((await get(recovery)).status).toBe(403);
+      expect((await post(page.review, page.etag)).status).toBe(403);
+      expect(await evidence()).toEqual(after);
+    });
+
+    it("rejects forged identities, unreviewed requests and denied roles before any command reservation", async () => {
+      const before = await evidence();
+      const page = await view();
+      expect((await post({ ...page.review, principalId: "lead-user" }, page.etag)).status).toBe(403);
+      expect((await post({ ...page.review, force: true }, page.etag)).status).toBe(400);
+      expect((await post(page.review, "")).status).toBe(428);
+      expect((await post(page.review, "W/" + page.etag)).status).toBe(400);
+      expect((await get(target + "?userId=admin-user")).status).toBe(403);
+      expect((await get(target + "e0")).status).toBe(400);
+      requestActor = "lead-user";
+      expect((await view()).view.approvalReview).toBeNull();
+      requestActor = "no-grant-user";
+      expect((await view()).view.approvalReview).toBeNull();
+      expect((await post(page.review, page.etag)).status).toBe(403);
+      requestActor = "inactive-user";
+      expect((await get(target)).status).toBe(403);
+      requestActor = null;
+      expect((await get(target)).status).toBe(401);
+      expect((await pool.query("SELECT count(*)::int AS count FROM public.financial_command_results")).rows[0].count).toBe(0);
+      expect(await evidence()).toEqual(before);
+    });
+
+    it("protects a pending result and permanently preserves the operator binding", async () => {
+      await pool.query(`
+        INSERT INTO identity.users(id,username,password,role,active) VALUES ('agent:buyer','buyer-bot','unused','picker',1);
+        INSERT INTO identity.auth_user_roles(id,user_id,role_id) VALUES(20,'agent:buyer',1);
+      `);
+      requestActor = "agent:buyer";
+      const page = await view();
+      expect(page.view.actions[0]).toMatchObject({ method: "POST", href: target + "/approve" });
+      const blocker = await pool.connect();
+      await blocker.query("BEGIN");
+      await blocker.query("SELECT id FROM procurement.purchase_orders WHERE id=1 FOR UPDATE");
+      const pending = post(page.review, page.etag);
+      try {
+        await vi.waitFor(async () => {
+          const rows = await pool.query("SELECT status FROM public.financial_command_results WHERE idempotency_key=$1", [key]);
+          expect(rows.rows).toEqual([{ status: "claimed" }]);
+        }, { timeout: 3000 });
+        const status = await get(recovery);
+        expect(status.status).toBe(202);
+        expect(await status.json()).toMatchObject({ outcome: "pending", commandKey: key });
+        requestActor = "admin-user";
+        const hidden = await get(recovery);
+        expect(hidden.status).toBe(404);
+        expect(await hidden.json()).toMatchObject({ code: "WORKSPACE_COMMAND_NOT_FOUND" });
+      } finally {
+        await blocker.query("ROLLBACK");
+        blocker.release();
+        await pending;
+      }
+      expect((await pending).status).toBe(200);
+      for (const change of [
+        "UPDATE public.financial_command_operators SET actor_binding_hash=repeat('a',64)",
+        "DELETE FROM public.financial_command_operators",
+        "TRUNCATE public.financial_command_results CASCADE",
+      ]) {
+        await expect(pool.query(change)).rejects.toMatchObject({ code: "23514" });
+      }
+      await expect(pool.query("DELETE FROM public.financial_command_results WHERE idempotency_key=$1", [key]))
+        .rejects.toMatchObject({ code: "23503" });
+    });
+
+    it("keeps read access but refuses oversize approval actors before either command can reserve", async () => {
+      const owner = await view();
+      requestActor = "u".repeat(101);
+      await pool.query("INSERT INTO identity.users(id,username,password,role,active) VALUES ($1,'long-actor','unused','picker',1)", [requestActor]);
+      await pool.query("INSERT INTO identity.auth_user_roles(id,user_id,role_id) VALUES(20,$1,1)", [requestActor]);
+      const before = await evidence();
+      const page = await view();
+      expect(page.view.approvalReview).toBeNull();
+      expect((await post(owner.review, page.etag)).status).toBe(403);
+      expect((await postApprovalExact(owner.review)).status).toBe(403);
+      expect((await pool.query("SELECT id FROM public.financial_command_results")).rowCount).toBe(0);
+      expect(await evidence()).toEqual(before);
+    });
+
+    it("binds the delegated approval to both accounts and refuses cross-actor recovery or loss of a grant", async () => {
+      await pool.query(`
+        INSERT INTO identity.users(id,username,password,role,active) VALUES ('agent:buyer','buyer-bot','unused','picker',1);
+        INSERT INTO identity.auth_user_roles(id,user_id,role_id) VALUES(20,'agent:buyer',1);
+      `);
+      const owner = await view();
+      requestActor = "agent:buyer";
+      const page = await view();
+      expect(page.etag).not.toBe(owner.etag);
+      expect(page.view.actions.map(action => action.id)).toEqual(["approve"]);
+      expect((await postApprovalExact(page.review)).status).toBe(403);
+      expect((await post(page.review, owner.etag, { key: "borrowed-review" })).status).toBe(412);
+      const result = await post(page.review, page.etag);
+      expect(result.status, JSON.stringify(result.body)).toBe(200);
+      expect((await get(recovery)).status).toBe(200);
+      const after = await evidence();
+      expect(after.events[0]).toMatchObject({ actor_type: "agent", actor_id: "agent:buyer" });
+      expect(after.events[0].payload_json.decision).toMatchObject({
+        actorType: "agent", actorId: "agent:buyer", principalId: "admin-user", delegationId: "approval-01",
+      });
+      requestActor = "admin-user";
+      expect((await get(recovery)).status).toBe(404);
+      expect((await post(owner.review, owner.etag)).status).toBe(409);
+      requestActor = "agent:buyer";
+      await pool.query("DELETE FROM identity.auth_user_roles WHERE user_id='admin-user'");
+      expect((await get(recovery)).status).toBe(403);
+      expect((await post(page.review, page.etag)).status).toBe(403);
+      expect(await evidence()).toEqual(after);
+    });
+
+    it("refuses stale current-policy evidence even when the source total and reviewed terms are unchanged", async () => {
+      const page = await view();
+      await pool.query("UPDATE inventory.warehouse_settings SET procurement_policy_revision=procurement_policy_revision+1");
+      const before = await evidence();
+      expect((await view()).etag).not.toBe(page.etag);
+      const result = await post(page.review, page.etag);
+      expect(result.status, JSON.stringify(result.body)).toBe(412);
+      expect(await post(page.review, page.etag)).toEqual({ ...result, replayed: "true" });
+      const rejected = await get(recovery);
+      expect(rejected.status).toBe(412);
+      expect(await rejected.json()).toEqual(result.body);
+      expect(await evidence()).toEqual(before);
+    });
+
+    it("reserves one principal key even when legacy and v1 race on different pending POs", async () => {
+      await pool.query(`
+        INSERT INTO procurement.purchase_orders
+          SELECT (jsonb_populate_record(NULL::procurement.purchase_orders,
+            to_jsonb(po) || '{"id":2,"po_number":"APPROVAL-002"}'::jsonb)).*
+          FROM procurement.purchase_orders po WHERE id=1;
+        INSERT INTO procurement.purchase_order_lines
+          SELECT (jsonb_populate_record(NULL::procurement.purchase_order_lines,
+            to_jsonb(line) || '{"id":22,"purchase_order_id":2}'::jsonb)).*
+          FROM procurement.purchase_order_lines line WHERE id=11;
+      `);
+      const second = "/api/v1/procurement/orders/2";
+      const page = procurementWorkspaceSchema.parse(await (await get(second)).json());
+      expect(page.approvalReview).not.toBeNull();
+      const results = await Promise.all([
+        postApprovalExact(await approvalReview(), key),
+        post(page.approvalReview, '"' + page.version + '"', { target: second }),
+      ]);
+      expect(results.map(row => row.status).sort(), JSON.stringify(results)).toEqual([200, 409]);
+      expect((await pool.query("SELECT status FROM procurement.purchase_orders ORDER BY status")).rows)
+        .toEqual([{ status: "approved" }, { status: "pending_approval" }]);
+      expect((await pool.query("SELECT id FROM public.financial_command_results")).rowCount).toBe(1);
+      expect((await pool.query("SELECT command_result_id FROM public.financial_command_operators")).rowCount).toBe(1);
+    });
+
+    it("serializes competing approval intents and exposes one committed decision", async () => {
+      const page = await view();
+      const replies = await Promise.all([post(page.review, page.etag), post(page.review, page.etag, { key: "reviewed-order-002" })]);
+      expect(replies.map(row => row.status).sort()).toEqual([200, 412]);
+      expect((await pool.query("SELECT id FROM procurement.po_events WHERE event_type='approved'")).rows).toHaveLength(1);
+    });
   });
 
   const postCancellation = async (endpoint: "cancel" | "void") => {

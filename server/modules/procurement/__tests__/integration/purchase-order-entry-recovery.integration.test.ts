@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
+import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { getTableConfig, PgDialect } from "drizzle-orm/pg-core";
 import express, { type Request } from "express";
@@ -24,6 +25,7 @@ vi.mock("../../../../db", () => ({ db: new Proxy({}, { get(_target, property) {
 import { procurementMethods } from "../../infrastructure/procurement.storage";
 import { productMethods } from "../../../catalog/infrastructure/catalog.storage";
 import { createPurchasingService } from "../../application/purchasing.service";
+import { purchaseApprovalLinesFingerprint } from "../../application/purchase-approval-review";
 import { registerPurchaseOrderRoutes } from "../../interfaces/http/purchase-order.routes";
 import { PURCHASE_ORDER_ENTRY_COMMAND_PRINCIPAL } from "../../application/purchase-order-entry.commands";
 
@@ -130,13 +132,23 @@ integration.sequential("purchase order entry HTTP and PostgreSQL recovery", () =
         await pool.query(`ALTER TABLE "${definition.schema}"."${definition.name}" ADD CONSTRAINT "${check.name}" CHECK (${sqlText})`);
       }
     }
-    const existing = (await pool.query("SELECT to_regclass('public.idempotency_keys') AS legacy,to_regclass('public.financial_command_results') AS commands,to_regclass('public.audit_events') AS audit")).rows[0];
-    if (Object.values(existing).some(Boolean)) throw new Error("PO entry fixture requires empty public command/audit relations");
+    const existing = (await pool.query(`SELECT to_regclass('public.idempotency_keys') AS legacy,
+      to_regclass('public.financial_command_results') AS commands, to_regclass('public.audit_events') AS audit,
+      to_regclass('public.financial_command_recoveries') AS recoveries, to_regclass('public.financial_command_operators') AS operators,
+      to_regprocedure('public.guard_financial_command_result_update()') AS result_guard,
+      to_regprocedure('public.guard_financial_command_operator()') AS operator_guard`)).rows[0];
+    if (Object.values(existing).some(Boolean)) throw new Error("PO entry fixture requires an empty public command/audit schema");
     await pool.query(fixtureTable(schema.auditEvents)); ownedPublic.push("audit_events");
-    for (const migration of ["0085_idempotency_keys.sql", "136_financial_command_results.sql", "140_financial_command_operations.sql", "227_purchase_order_history_retention.sql"]) {
+    for (const [migration, table] of [
+      ["0085_idempotency_keys.sql", "idempotency_keys"],
+      ["136_financial_command_results.sql", "financial_command_results"],
+      ["140_financial_command_operations.sql", "financial_command_recoveries"],
+      ["900000081000022160001_financial_command_operators.sql", "financial_command_operators"],
+      ["227_purchase_order_history_retention.sql", null],
+    ] as const) {
       await pool.query(readFileSync(resolve(process.cwd(), "migrations", migration), "utf8"));
+      if (table) ownedPublic.push(table);
     }
-    ownedPublic.push("idempotency_keys", "financial_command_results", "financial_command_recoveries");
     await pool.query(`INSERT INTO identity.users(id,username,password,active) VALUES('${ACTOR}','buyer','unused',1),('other-buyer','other','unused',1);
       INSERT INTO identity.auth_roles(id,name) VALUES(1,'Buyer');
       INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(1,'purchasing','create','purchasing'),(2,'purchasing','edit','purchasing');
@@ -173,6 +185,8 @@ integration.sequential("purchase order entry HTTP and PostgreSQL recovery", () =
     if (pool) {
       for (const name of ownedSchemas.reverse()) await pool.query(`DROP SCHEMA ${name} CASCADE`);
       for (const name of ownedPublic.reverse()) await pool.query(`DROP TABLE public.${name} CASCADE`);
+      if (ownedPublic.includes("financial_command_operators")) await pool.query("DROP FUNCTION public.guard_financial_command_operator()");
+      if (ownedPublic.includes("financial_command_results")) await pool.query("DROP FUNCTION public.guard_financial_command_result_update()");
       await pool.end();
     }
   });
@@ -225,6 +239,80 @@ integration.sequential("purchase order entry HTTP and PostgreSQL recovery", () =
     const result = await create("prepare-rejected", body);
     expect(result).toMatchObject({ po: { status: "draft", physicalStatus: "draft" }, dispatch_recorded: false, sendError: expect.stringContaining("expired") });
     expect(await post("/api/purchase-orders", "po-entry:prepare-rejected", body)).toMatchObject({ status: 201, body: result, replayed: "true" });
+  });
+
+  it.each(["send-to-vendor", "send-pdf", "submit"])("keeps %s pending without an approval grant", async action => {
+    const order = await create("approval-source-" + action);
+    const path = `/api/purchase-orders/${order.po.id}/${action}`;
+    const key = "po-entry:approval-" + action;
+    const result = await post(path, key);
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    const pending = { status: "pending_approval", physicalStatus: "draft", approvalTierId: null, approvedBy: null, approvedAt: null };
+    expect(result.body).toMatchObject(action === "submit" ? pending : { po: pending });
+    if (action !== "submit") expect(await post(path, key)).toEqual({ ...result, replayed: "true" });
+    const changes = await pool.query(`
+      SELECT event_type, payload_json->>'approval_reason' AS reason, actor_id
+      FROM procurement.po_events WHERE po_id=$1 AND event_type IN ('submitted','approved','sent_to_vendor')`, [order.po.id]);
+    expect(changes.rows).toEqual([{ event_type: "submitted", reason: "PO_APPROVAL_PERMISSION_REQUIRED", actor_id: ACTOR }]);
+  });
+
+  it("keeps create and edit requests pending after a scoped approval grant, then permits explicit approval", async () => {
+    await pool.query(`
+      INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(3,'purchasing','approve','purchasing');
+      INSERT INTO identity.auth_role_permissions(role_id,permission_id,constraints) VALUES(1,3,'{"warehouseId":3}')`);
+    try {
+      const request = { ...input(), prepare_for_supplier: true };
+      const created = await create("approval-in-create", request);
+      const order = await create("approval-save-source");
+      const saved = await http("PUT", `/api/purchase-orders/${order.po.id}/draft`, "po-entry:approval-in-save", {
+        ...input(), expected_updated_at: order.po.updatedAt, advance_to_sent: true,
+        lines: [{ ...line(), line_id: order.lines[0].id }],
+      });
+      for (const result of [created, saved?.body]) {
+        expect(result).toMatchObject({ po: { status: "pending_approval", approvedBy: null }, pending_approval: true, dispatch_recorded: false });
+      }
+      await pool.query("UPDATE identity.auth_role_permissions SET constraints=NULL WHERE role_id=1 AND permission_id=3");
+      const review = purchaseOrderEntryCommandResultSchema.parse(saved?.body);
+      const lines = await connection.database!.select().from(schema.purchaseOrderLines)
+        .where(eq(schema.purchaseOrderLines.purchaseOrderId, order.po.id));
+      const approved = await post(`/api/purchase-orders/${order.po.id}/approve`, "po-entry:explicit-review", {
+        expectedUpdatedAt: review.po.updatedAt, expectedTotalCents: review.po.totalCents,
+        expectedLinesFingerprint: purchaseApprovalLinesFingerprint(lines),
+      });
+      expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+      expect(approved.body).toMatchObject({ status: "approved", approvedBy: ACTOR });
+    } finally {
+      await pool.query("DELETE FROM identity.auth_role_permissions WHERE permission_id=3; DELETE FROM identity.auth_permissions WHERE id=3");
+    }
+  });
+
+  it("rechecks a revoked approval grant after waiting and replays the pending handoff after restoration", async () => {
+    const order = await create("approval-wait-source");
+    const path = `/api/purchase-orders/${order.po.id}/send-to-vendor`;
+    const key = "po-entry:approval-wait";
+    await pool.query(`
+      INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(3,'purchasing','approve','purchasing');
+      INSERT INTO identity.auth_role_permissions(role_id,permission_id) VALUES(1,3)`);
+    const blocker = await pool.connect();
+    try {
+      await blocker.query("BEGIN");
+      await blocker.query("SELECT pg_advisory_xact_lock(hashtext('inventory.cost_graph'),hashtext('version_1'))");
+      const pending = post(path, key);
+      await waitFor(async () => (await ledger(key))?.status === "claimed", "Preparation did not reserve its command");
+      await pool.query("DELETE FROM identity.auth_role_permissions WHERE role_id=1 AND permission_id=3");
+      await blocker.query("COMMIT");
+      const response = await pending;
+      expect(response).toMatchObject({ status: 200, body: { po: { status: "pending_approval", approvedBy: null } } });
+      await pool.query("INSERT INTO identity.auth_role_permissions(role_id,permission_id) VALUES(1,3)");
+      expect(await post(path, key)).toEqual({ ...response, replayed: "true" });
+      const events = await pool.query(`
+        SELECT event_type FROM procurement.po_events WHERE po_id=$1 AND event_type IN ('approved','submitted')`, [order.po.id]);
+      expect(events.rows).toEqual([{ event_type: "submitted" }]);
+    } finally {
+      await blocker.query("ROLLBACK");
+      blocker.release();
+      await pool.query("DELETE FROM identity.auth_role_permissions WHERE permission_id=3; DELETE FROM identity.auth_permissions WHERE id=3");
+    }
   });
 
   it("preserves both preparation routes and their different approval-tier rules", async () => {

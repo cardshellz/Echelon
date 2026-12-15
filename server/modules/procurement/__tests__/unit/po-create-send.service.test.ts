@@ -261,7 +261,11 @@ describe("Spec A — sendPurchaseOrder status gate", () => {
     storage = buildMockStorage({
       getPurchaseOrderById: vi.fn().mockResolvedValue(po),
     });
-    svc = createPurchasingService(db, storage);
+    svc = createPurchasingService(db, storage, {
+      readApprovalActor: async (_tx, userId) => ({
+        userId, active: true, roles: [], approvalGrantIds: [12], hasScopedApprovalGrant: false,
+      }),
+    });
 
     const result = await svc.sendPurchaseOrder(1, "u1");
 

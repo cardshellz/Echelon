@@ -38,6 +38,8 @@ import {
 } from "@shared/utils/money";
 import { PoLineType, PO_LINE_TYPES } from "@shared/schema/procurement.schema";
 import { useLocation, useParams } from "wouter";
+import { useProcurementSearch } from "@/hooks/use-procurement-navigation";
+import { parseProcurementJourney, procurementBackHref, procurementChildHref } from "@/lib/procurement-navigation";
 import { useQuery, useQueries, useMutation } from "@tanstack/react-query";
 
 import { Card, CardContent } from "@/components/ui/card";
@@ -1162,6 +1164,13 @@ export default function PurchaseOrderEdit() {
   const params = useParams<{ id?: string }>();
   const isEditMode = Boolean(params?.id);
   const editId = params?.id ? Number(params.id) : null;
+  const editorSearch = useProcurementSearch();
+  const editorJourney = parseProcurementJourney(editorSearch);
+  const origin = editorJourney.trail.at(-1) ?? editorJourney.purchase;
+  const fromOverview = origin?.kind === "order" && origin.id === editId;
+  const orderDetailHref = (id: number) => fromOverview && id === editId
+    ? procurementChildHref(location, editorSearch, `/purchase-orders/${id}?tab=lifecycle`)
+    : `/purchase-orders/${id}`;
 
   // ── Query params (preload) ────────────────────────────────────────────
   const queryString = typeof window !== "undefined" ? window.location.search : "";
@@ -1440,7 +1449,7 @@ export default function PurchaseOrderEdit() {
     if (!canUseFullPurchaseOrderEditor(existingPo)) {
       // Non-drafts and recommendation-owned economic snapshots are managed
       // from detail, where lifecycle actions do not require a replacement PUT.
-      navigate(`/purchase-orders/${existingPo.id}`);
+      navigate(orderDetailHref(existingPo.id));
       return;
     }
     const nextVendor = existingPo.vendor ?? null;
@@ -2038,7 +2047,7 @@ export default function PurchaseOrderEdit() {
   async function handleSave(prepareForSupplier: boolean) {
     if (editorBlocked || (isEditMode && !prepareForSupplier && !dirty)) return;
     if (immutableExistingPo) {
-      if (existingPo?.id) navigate(`/purchase-orders/${existingPo.id}`);
+      if (existingPo?.id) navigate(orderDetailHref(existingPo.id));
       return;
     }
     const err = validateForSubmit();
@@ -2060,7 +2069,7 @@ export default function PurchaseOrderEdit() {
         description: preparationError ?? `${po.poNumber} is saved. Supplier dispatch has not been recorded.`,
         ...(preparationError ? { variant: "destructive" as const } : {}),
       });
-      if (prepareForSupplier) navigate(`/purchase-orders/${po.id}`);
+      if (prepareForSupplier) navigate(orderDetailHref(po.id));
       else if (!isEditMode) navigate(purchaseEntry.allowed("save-draft")
         ? `/purchase-orders/${po.id}/edit` : `/purchase-orders/${po.id}`);
       else await refreshConfirmedDraft();
@@ -2081,7 +2090,7 @@ export default function PurchaseOrderEdit() {
       if (!visit.isCurrent()) return;
       setDirty(false);
       toast({ title: "Purchase request confirmed", description: "Opening the current purchase order. The saved response is not a new change." });
-      navigate(`/purchase-orders/${result.po.id}`);
+      navigate(orderDetailHref(result.po.id));
     } catch { /* The persistent recovery notice owns the actionable error. */ }
   }
 
@@ -2095,7 +2104,7 @@ export default function PurchaseOrderEdit() {
       const ok = window.confirm("Discard this PO? Unsaved changes will be lost.");
       if (!ok) return;
     }
-    navigate("/purchase-orders");
+    navigate(fromOverview ? procurementBackHref(editorSearch, "/purchase-orders") : "/purchase-orders");
   }
 
   // ── Keyboard shortcuts ────────────────────────────────────────────────
@@ -2159,6 +2168,7 @@ export default function PurchaseOrderEdit() {
           </h1>
           <div className="text-sm text-muted-foreground">
             Draft {dirty ? "· unsaved changes" : "· saved"}
+            {fromOverview && " · Cancel to return to the order overview"}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">

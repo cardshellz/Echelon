@@ -1505,6 +1505,9 @@
   "public.auto_draft_runs": [
     "modules/procurement"
   ],
+  "public.financial_command_operators": [
+    "server/platform/commands/command-results.repository.ts"
+  ],
   "public.financial_command_recoveries": [
     "server/platform/commands/financial-command-operations.service.ts"
   ],

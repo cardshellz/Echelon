@@ -1,0 +1,773 @@
+{
+  "openapi": "3.1.0",
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "info": {
+    "title": "Echelon procurement workspace",
+    "version": "1.0.0",
+    "description": "One order read, one approval command and read-only recovery. Staff and delegated agents use their own verified sessions. The server resolves the organization and acting principal. Each operation rejects query parameters and caller-supplied identity claims. Use only the actions returned by the current workspace."
+  },
+  "security": [{"StaffSession": []}],
+  "paths": {
+    "/api/v1/procurement/orders/{id}": {
+      "get": {
+        "operationId": "getProcurementOrder",
+        "summary": "Read the order workspace",
+        "description": "Requires purchasing:view. The snapshot, actions and strong ETag reflect the current actor and effective policy. No query parameters or request body.",
+        "parameters": [{"$ref": "#/components/parameters/OrderId"}],
+        "responses": {
+          "200": {
+            "description": "Current order and permitted actions.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/Private"},
+              "ETag": {"$ref": "#/components/headers/Version"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OrderWorkspace"}}}
+          },
+          "304": {
+            "description": "An HTTP cache validator matches the current representation. No response body."
+          },
+          "400": {"$ref": "#/components/responses/Invalid"},
+          "401": {"$ref": "#/components/responses/Unauthenticated"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/Missing"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/procurement/orders/{id}/approve": {
+      "post": {
+        "operationId": "approveProcurementOrder",
+        "summary": "Approve exactly the reviewed terms",
+        "description": "Requires current view and approval access. Copy approvalReview from the workspace and optionally add notes. A submitted intent binds actor, delegation, order, version and normalized body. Reusing a key with different intent returns 409. If a response is lost, recover by key. An identical retry can replay the original result.",
+        "parameters": [
+          {"$ref": "#/components/parameters/OrderId"},
+          {"$ref": "#/components/parameters/IdempotencyKey"},
+          {"$ref": "#/components/parameters/IfMatch"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApprovalInput"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Saved approval receipt, including an authorized replay.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/Private"},
+              "Idempotency-Replayed": {"$ref": "#/components/headers/Replay"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApprovalReceipt"}}}
+          },
+          "202": {"$ref": "#/components/responses/Pending"},
+          "400": {"$ref": "#/components/responses/Invalid"},
+          "401": {"$ref": "#/components/responses/Unauthenticated"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/Missing"},
+          "409": {"$ref": "#/components/responses/Conflict"},
+          "412": {"$ref": "#/components/responses/Stale"},
+          "428": {"$ref": "#/components/responses/Required"},
+          "500": {"$ref": "#/components/responses/Unknown"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/procurement/commands/{key}": {
+      "get": {
+        "operationId": "recoverProcurementApproval",
+        "summary": "Read an approval outcome by key",
+        "description": "Requires current view and approval access. This read never executes a command. A terminal result retains the original HTTP status. Absence of a visible receipt alone does not establish rollback.",
+        "parameters": [{"$ref": "#/components/parameters/RecoveryKey"}],
+        "responses": {
+          "200": {
+            "description": "Previously committed approval.",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/Private"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApprovalReceipt"}}}
+          },
+          "202": {"$ref": "#/components/responses/Waiting"},
+          "304": {
+            "description": "An HTTP cache validator matches the visible command result. No response body."
+          },
+          "400": {"$ref": "#/components/responses/Invalid"},
+          "401": {"$ref": "#/components/responses/Unauthenticated"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/Missing"},
+          "409": {"$ref": "#/components/responses/Conflict"},
+          "412": {"$ref": "#/components/responses/Stale"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "StaffSession": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "connect.sid",
+        "description": "Authenticated staff session for the human or the delegated agent."
+      }
+    },
+    "parameters": {
+      "OrderId": {"name": "id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/Id"}},
+      "RecoveryKey": {
+        "name": "key",
+        "in": "path",
+        "required": true,
+        "description": "Percent-encode the full key as a single path segment. Encode a slash as %2F.",
+        "schema": {"$ref": "#/components/schemas/CommandKey"}
+      },
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "description": "One stable key for this approval intent. X-Idempotency-Key is rejected.",
+        "schema": {"$ref": "#/components/schemas/CommandKey"}
+      },
+      "IfMatch": {
+        "name": "If-Match",
+        "in": "header",
+        "required": true,
+        "description": "Send the exact quoted ETag from this actor’s reviewed order. Wildcards, weak validators and lists are rejected.",
+        "schema": {"$ref": "#/components/schemas/ETag"}
+      }
+    },
+    "headers": {
+      "Private": {
+        "description": "Workspace handlers disable storage.",
+        "schema": {"type": "string", "const": "private, no-store"}
+      },
+      "Version": {
+        "required": true,
+        "description": "Strong validator containing the quoted version in this response.",
+        "schema": {"$ref": "#/components/schemas/ETag"}
+      },
+      "Replay": {
+        "required": true,
+        "description": "True when returning a stored command result.",
+        "schema": {"type": "string", "enum": ["true", "false"]}
+      },
+      "Retry": {
+        "description": "Wait this many seconds before checking again.",
+        "schema": {"type": "integer", "const": 2}
+      },
+      "Recovery": {
+        "required": true,
+        "description": "Relative status URL for this command.",
+        "schema": {"type": "string", "pattern": "^/api/v1/procurement/commands/[^/?#]+$"}
+      }
+    },
+    "responses": {
+      "Invalid": {
+        "description": "Invalid path, query, request body, key or conditional header.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/Private"}},
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Rejected"}}}
+      },
+      "Unauthenticated": {
+        "description": "Sign in with a verified session.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/Private"}},
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Rejected"}}}
+      },
+      "Forbidden": {
+        "description": "The actor, principal or delegation lacks current permission, or the request attempts to supply another identity.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/Private"}},
+        "content": {
+          "application/json": {
+            "schema": {
+              "oneOf": [{"$ref": "#/components/schemas/Rejected"}, {"$ref": "#/components/schemas/SessionError"}]
+            }
+          }
+        }
+      },
+      "Missing": {
+        "description": "The requested order or authorized command result is unavailable.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/Private"}},
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Rejected"}}}
+      },
+      "Conflict": {
+        "description": "The key was reused with different intent, the command needs operator review or the order conflicts with the requested action.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/Private"}},
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Rejected"}}}
+      },
+      "Stale": {
+        "description": "The order or approval authority changed. Refresh, retain unsaved notes and review the new terms before a fresh intent.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/Private"}},
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Rejected"}}}
+      },
+      "Required": {
+        "description": "The request is missing If-Match.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/Private"}},
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Rejected"}}}
+      },
+      "Unavailable": {
+        "description": "The result or authorization could not be verified. Recover the original command before a retry.",
+        "headers": {
+          "Cache-Control": {"$ref": "#/components/headers/Private"},
+          "Retry-After": {"$ref": "#/components/headers/Retry"}
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "oneOf": [{"$ref": "#/components/schemas/Unknown"}, {"$ref": "#/components/schemas/SessionError"}]
+            }
+          }
+        }
+      },
+      "Pending": {
+        "description": "Approval is in progress. Check the supplied status URL.",
+        "headers": {
+          "Cache-Control": {"$ref": "#/components/headers/Private"},
+          "Retry-After": {"$ref": "#/components/headers/Retry"},
+          "Location": {"$ref": "#/components/headers/Recovery"}
+        },
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Pending"}}}
+      },
+      "Waiting": {
+        "description": "Pending means wait. Retryable permits an identical submission using the same key and review.",
+        "headers": {
+          "Cache-Control": {"$ref": "#/components/headers/Private"},
+          "Retry-After": {"$ref": "#/components/headers/Retry"}
+        },
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Pending"}}}
+      },
+      "Unknown": {
+        "description": "Stored command evidence could not be read safely. Investigate the outcome before taking further action.",
+        "headers": {"Cache-Control": {"$ref": "#/components/headers/Private"}},
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Unknown"}}}
+      }
+    },
+    "schemas": {
+      "Id": {
+        "type": "string",
+        "description": "Opaque decimal identifier in the positive PostgreSQL integer range. Leading zeroes are invalid.",
+        "pattern": "^(?:[1-9][0-9]{0,8}|1[0-9]{9}|20[0-9]{8}|21[0-3][0-9]{7}|214[0-6][0-9]{6}|2147[0-3][0-9]{5}|21474[0-7][0-9]{4}|214748[0-2][0-9]{3}|2147483[0-5][0-9]{2}|21474836[0-3][0-9]|214748364[0-7])$"
+      },
+      "Label": {"type": "string", "minLength": 1, "pattern": "\\S"},
+      "CommandKey": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{7,199}$"},
+      "Digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+      "ETag": {"type": "string", "pattern": "^\"[a-f0-9]{64}\"$"},
+      "Count": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+      "Metric": {
+        "anyOf": [{"$ref": "#/components/schemas/Count"}, {"type": "null"}],
+        "description": "Null means unavailable or not proven. Do not substitute zero."
+      },
+      "Owner": {"type": "string", "enum": ["purchasing", "shipping", "receiving", "inventory", "costing", "ap"]},
+      "ActionId": {
+        "type": "string",
+        "enum": [
+          "review",
+          "edit",
+          "approve",
+          "dispatch",
+          "shipments",
+          "receive",
+          "putaway",
+          "invoices",
+          "payments",
+          "exceptions",
+          "history"
+        ]
+      },
+      "ApprovalReview": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["expectedUpdatedAt", "expectedTotalCents", "expectedLinesFingerprint"],
+        "properties": {
+          "expectedUpdatedAt": {"type": "string", "format": "date-time"},
+          "expectedTotalCents": {"$ref": "#/components/schemas/Count"},
+          "expectedLinesFingerprint": {"$ref": "#/components/schemas/Digest"}
+        },
+        "description": "Return exactly these fields on approval. The total must equal the order total and the fingerprint binds the reviewed line terms."
+      },
+      "ApprovalInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["expectedUpdatedAt", "expectedTotalCents", "expectedLinesFingerprint"],
+        "properties": {
+          "expectedUpdatedAt": {"type": "string", "format": "date-time"},
+          "expectedTotalCents": {"$ref": "#/components/schemas/Count"},
+          "expectedLinesFingerprint": {"$ref": "#/components/schemas/Digest"},
+          "notes": {
+            "type": "string",
+            "maxLength": 4000,
+            "description": "Optional approval note. Leading and trailing whitespace is removed."
+          }
+        }
+      },
+      "OrderLine": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "sku",
+          "productName",
+          "orderedPieces",
+          "receivedPieces",
+          "cancelledPieces",
+          "openPieces",
+          "assignedPieces"
+        ],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "sku": {"type": ["string", "null"]},
+          "productName": {"type": ["string", "null"]},
+          "orderedPieces": {"$ref": "#/components/schemas/Metric"},
+          "receivedPieces": {"$ref": "#/components/schemas/Metric"},
+          "cancelledPieces": {"$ref": "#/components/schemas/Metric"},
+          "openPieces": {"$ref": "#/components/schemas/Metric"},
+          "assignedPieces": {
+            "$ref": "#/components/schemas/Metric",
+            "description": "Outstanding assignments by shipment. An excess on one shipment never reduces the balance of another."
+          }
+        }
+      },
+      "Order": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "poNumber",
+          "vendorId",
+          "vendorName",
+          "status",
+          "physicalStatus",
+          "financialStatus",
+          "currency",
+          "totalCents",
+          "lines"
+        ],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "poNumber": {"$ref": "#/components/schemas/Label"},
+          "vendorId": {"anyOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]},
+          "vendorName": {"type": ["string", "null"]},
+          "status": {"$ref": "#/components/schemas/Label"},
+          "physicalStatus": {"$ref": "#/components/schemas/Label"},
+          "financialStatus": {
+            "type": "string",
+            "enum": ["unbilled", "review_required", "awaiting_approval", "payment_due", "settled"]
+          },
+          "currency": {"const": "USD"},
+          "totalCents": {"$ref": "#/components/schemas/Metric"},
+          "lines": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/OrderLine"},
+            "uniqueItems": true,
+            "description": "Product lines only. Non-product charges affect the approval fingerprint and order total."
+          }
+        }
+      },
+      "Balances": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "orderedPieces",
+          "receivedPieces",
+          "cancelledPieces",
+          "openPieces",
+          "assignedPieces",
+          "unassignedPieces",
+          "pendingPutawayPieces",
+          "billedCents",
+          "paidCents",
+          "creditedCents",
+          "outstandingCents",
+          "advanceCents",
+          "unappliedAdvanceCents"
+        ],
+        "properties": {
+          "orderedPieces": {"$ref": "#/components/schemas/Metric"},
+          "receivedPieces": {"$ref": "#/components/schemas/Metric"},
+          "cancelledPieces": {"$ref": "#/components/schemas/Metric"},
+          "openPieces": {"$ref": "#/components/schemas/Metric"},
+          "assignedPieces": {
+            "$ref": "#/components/schemas/Metric",
+            "description": "Outstanding assignments by shipment. An excess on one shipment never reduces the balance of another."
+          },
+          "unassignedPieces": {"$ref": "#/components/schemas/Metric"},
+          "pendingPutawayPieces": {
+            "$ref": "#/components/schemas/Metric",
+            "description": "Dock quantity remaining after reversals and verified transfers. A positive value does not grant permission to move stock."
+          },
+          "billedCents": {"$ref": "#/components/schemas/Metric"},
+          "paidCents": {"$ref": "#/components/schemas/Metric"},
+          "creditedCents": {"$ref": "#/components/schemas/Metric"},
+          "outstandingCents": {"$ref": "#/components/schemas/Metric"},
+          "advanceCents": {"$ref": "#/components/schemas/Metric"},
+          "unappliedAdvanceCents": {"$ref": "#/components/schemas/Metric"}
+        },
+        "description": "All quantities use base pieces. Amounts are USD cents. Billed amounts include received invoices awaiting approval. Paid is applied cash, credited is supplier credit. Advances include any applied portion already counted as paid. Never add total advances to paid."
+      },
+      "Exception": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "owner", "message", "sourceId"],
+        "properties": {
+          "code": {"$ref": "#/components/schemas/Label"},
+          "owner": {"$ref": "#/components/schemas/Owner"},
+          "message": {"$ref": "#/components/schemas/Label"},
+          "sourceId": {"anyOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]}
+        }
+      },
+      "Costing": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "pendingCount"],
+        "properties": {
+          "status": {"type": "string", "enum": ["no_requests", "pending", "attempted", "review_required"]},
+          "pendingCount": {"$ref": "#/components/schemas/Metric"}
+        },
+        "description": "Receipt cost request history. An attempt does not certify current valuation or cost of goods sold."
+      },
+      "HumanSources": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["shipments", "receipts", "invoices", "payments"],
+        "properties": {
+          "shipments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "number", "status", "href"],
+              "properties": {
+                "id": {"$ref": "#/components/schemas/Id"},
+                "number": {"$ref": "#/components/schemas/Label"},
+                "status": {"$ref": "#/components/schemas/Label"},
+                "href": {"type": "string", "pattern": "^/shipments/[1-9][0-9]{0,9}\\?tab=lines$"}
+              }
+            },
+            "uniqueItems": true
+          },
+          "receipts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "number", "status", "href"],
+              "properties": {
+                "id": {"$ref": "#/components/schemas/Id"},
+                "number": {"$ref": "#/components/schemas/Label"},
+                "status": {"$ref": "#/components/schemas/Label"},
+                "href": {"type": "string", "pattern": "^/receiving\\?open=[1-9][0-9]{0,9}$"}
+              }
+            },
+            "uniqueItems": true
+          },
+          "invoices": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "number", "status", "href"],
+              "properties": {
+                "id": {"$ref": "#/components/schemas/Id"},
+                "number": {"$ref": "#/components/schemas/Label"},
+                "status": {"$ref": "#/components/schemas/Label"},
+                "href": {"type": "string", "pattern": "^/ap-invoices/[1-9][0-9]{0,9}\\?tab=lines$"}
+              }
+            },
+            "uniqueItems": true
+          },
+          "payments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "number", "status", "href"],
+              "properties": {
+                "id": {"$ref": "#/components/schemas/Id"},
+                "number": {"$ref": "#/components/schemas/Label"},
+                "status": {"$ref": "#/components/schemas/Label"},
+                "href": {"type": "string", "pattern": "^/ap-payments\\?paymentId=[1-9][0-9]{0,9}$"}
+              }
+            },
+            "uniqueItems": true
+          }
+        }
+      },
+      "AgentSource": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "number", "status", "href"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "number": {"$ref": "#/components/schemas/Label"},
+          "status": {"$ref": "#/components/schemas/Label"},
+          "href": {"type": "null"}
+        }
+      },
+      "AgentSources": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["shipments", "receipts", "invoices", "payments"],
+        "properties": {
+          "shipments": {"type": "array", "items": {"$ref": "#/components/schemas/AgentSource"}, "uniqueItems": true},
+          "receipts": {"type": "array", "items": {"$ref": "#/components/schemas/AgentSource"}, "uniqueItems": true},
+          "invoices": {"type": "array", "items": {"$ref": "#/components/schemas/AgentSource"}, "uniqueItems": true},
+          "payments": {"type": "array", "items": {"$ref": "#/components/schemas/AgentSource"}, "uniqueItems": true}
+        }
+      },
+      "HumanAction": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "owner", "label", "href"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/ActionId"},
+          "owner": {"$ref": "#/components/schemas/Owner"},
+          "label": {"$ref": "#/components/schemas/Label"},
+          "href": {"$ref": "#/components/schemas/Label"}
+        },
+        "description": "A staff application link. Opening it never approves an order.",
+        "oneOf": [
+          {
+            "properties": {
+              "id": {"type": "string", "enum": ["review", "approve", "dispatch"]},
+              "owner": {"const": "purchasing"},
+              "href": {"type": "string", "pattern": "^/purchase-orders/[1-9][0-9]{0,9}\\?tab=lifecycle$"}
+            }
+          },
+          {
+            "properties": {
+              "id": {"type": "string", "enum": ["edit"]},
+              "owner": {"const": "purchasing"},
+              "href": {"type": "string", "pattern": "^/purchase-orders/[1-9][0-9]{0,9}/edit$"}
+            }
+          },
+          {
+            "properties": {
+              "id": {"type": "string", "enum": ["shipments"]},
+              "owner": {"const": "shipping"},
+              "href": {"type": "string", "pattern": "^/purchase-orders/[1-9][0-9]{0,9}\\?tab=shipments$"}
+            }
+          },
+          {
+            "properties": {
+              "id": {"type": "string", "enum": ["receive"]},
+              "owner": {"const": "receiving"},
+              "href": {"type": "string", "pattern": "^/purchase-orders/[1-9][0-9]{0,9}\\?tab=receipts$"}
+            }
+          },
+          {
+            "properties": {
+              "id": {"type": "string", "enum": ["putaway"]},
+              "owner": {"const": "inventory"},
+              "href": {"type": "string", "pattern": "^/receiving\\?tab=putaway$"}
+            }
+          },
+          {
+            "properties": {
+              "id": {"type": "string", "enum": ["invoices"]},
+              "owner": {"const": "ap"},
+              "href": {"type": "string", "pattern": "^/purchase-orders/[1-9][0-9]{0,9}\\?tab=invoices$"}
+            }
+          },
+          {
+            "properties": {
+              "id": {"type": "string", "enum": ["payments"]},
+              "owner": {"const": "ap"},
+              "href": {"type": "string", "pattern": "^/purchase-orders/[1-9][0-9]{0,9}\\?tab=payments$"}
+            }
+          },
+          {
+            "properties": {
+              "id": {"type": "string", "enum": ["exceptions"]},
+              "owner": {"const": "purchasing"},
+              "href": {"type": "string", "pattern": "^/purchase-orders/[1-9][0-9]{0,9}\\?tab=exceptions$"}
+            }
+          },
+          {
+            "properties": {
+              "id": {"type": "string", "enum": ["history"]},
+              "owner": {"const": "purchasing"},
+              "href": {"type": "string", "pattern": "^/purchase-orders/[1-9][0-9]{0,9}\\?tab=history$"}
+            }
+          }
+        ]
+      },
+      "AgentAction": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "owner", "label", "method", "href"],
+        "properties": {
+          "id": {"const": "approve"},
+          "owner": {"const": "purchasing"},
+          "label": {"$ref": "#/components/schemas/Label"},
+          "method": {"const": "POST"},
+          "href": {"type": "string", "pattern": "^/api/v1/procurement/orders/[1-9][0-9]{0,9}/approve$"}
+        },
+        "description": "Invoke the documented approval command with the required headers and reviewed terms."
+      },
+      "HumanWorkspace": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "version",
+          "order",
+          "approvalReview",
+          "balances",
+          "costing",
+          "exceptions",
+          "sources",
+          "actions",
+          "primaryActionId"
+        ],
+        "properties": {
+          "version": {"$ref": "#/components/schemas/Digest"},
+          "order": {"$ref": "#/components/schemas/Order"},
+          "approvalReview": {"anyOf": [{"$ref": "#/components/schemas/ApprovalReview"}, {"type": "null"}]},
+          "balances": {"$ref": "#/components/schemas/Balances"},
+          "costing": {"$ref": "#/components/schemas/Costing"},
+          "exceptions": {"type": "array", "items": {"$ref": "#/components/schemas/Exception"}},
+          "sources": {"$ref": "#/components/schemas/HumanSources"},
+          "actions": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/HumanAction"},
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "primaryActionId": {"$ref": "#/components/schemas/ActionId"}
+        },
+        "if": {
+          "properties": {
+            "actions": {
+              "type": "array",
+              "contains": {"type": "object", "properties": {"id": {"const": "approve"}}}
+            }
+          }
+        },
+        "then": {"properties": {"approvalReview": {"$ref": "#/components/schemas/ApprovalReview"}}},
+        "else": {"properties": {"approvalReview": {"type": "null"}}}
+      },
+      "AgentWorkspace": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "version",
+          "order",
+          "approvalReview",
+          "balances",
+          "costing",
+          "exceptions",
+          "sources",
+          "actions",
+          "primaryActionId"
+        ],
+        "properties": {
+          "version": {"$ref": "#/components/schemas/Digest"},
+          "order": {"$ref": "#/components/schemas/Order"},
+          "approvalReview": {"anyOf": [{"$ref": "#/components/schemas/ApprovalReview"}, {"type": "null"}]},
+          "balances": {"$ref": "#/components/schemas/Balances"},
+          "costing": {"$ref": "#/components/schemas/Costing"},
+          "exceptions": {"type": "array", "items": {"$ref": "#/components/schemas/Exception"}},
+          "sources": {"$ref": "#/components/schemas/AgentSources"},
+          "actions": {"type": "array", "items": {"$ref": "#/components/schemas/AgentAction"}, "maxItems": 1},
+          "primaryActionId": {"enum": ["approve", null]}
+        },
+        "if": {
+          "properties": {
+            "actions": {
+              "type": "array",
+              "contains": {"type": "object", "properties": {"id": {"const": "approve"}}}
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "approvalReview": {"$ref": "#/components/schemas/ApprovalReview"},
+            "primaryActionId": {"const": "approve"}
+          }
+        },
+        "else": {"properties": {"approvalReview": {"type": "null"}, "primaryActionId": {"type": "null"}}}
+      },
+      "OrderWorkspace": {
+        "oneOf": [
+          {"$ref": "#/components/schemas/HumanWorkspace"},
+          {"$ref": "#/components/schemas/AgentWorkspace"}
+        ],
+        "description": "Line, document and action IDs are unique within their lists. Destinations must match their order or source ID. A primary action belongs to the action list. Approval terms appear only with an approve action. Agents receive no staff navigation links."
+      },
+      "ApprovalReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "outcome",
+          "commandKey",
+          "orderId",
+          "status",
+          "approvedBy",
+          "approvedAt",
+          "totalCents",
+          "currency"
+        ],
+        "properties": {
+          "outcome": {"const": "succeeded"},
+          "commandKey": {"$ref": "#/components/schemas/CommandKey"},
+          "orderId": {"$ref": "#/components/schemas/Id"},
+          "status": {"const": "approved"},
+          "approvedBy": {"$ref": "#/components/schemas/Label"},
+          "approvedAt": {"type": "string", "format": "date-time"},
+          "totalCents": {"$ref": "#/components/schemas/Count"},
+          "currency": {"const": "USD"}
+        }
+      },
+      "CommandError": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "message", "commandKey", "outcome", "retryable", "context", "correlationId"],
+        "properties": {
+          "code": {"$ref": "#/components/schemas/Label"},
+          "message": {"$ref": "#/components/schemas/Label"},
+          "commandKey": {"anyOf": [{"$ref": "#/components/schemas/CommandKey"}, {"type": "null"}]},
+          "outcome": {"type": "string", "enum": ["rejected", "pending", "unknown", "retryable"]},
+          "retryable": {"type": "boolean"},
+          "context": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "refresh": {"type": "string", "pattern": "^/api/v1/procurement/orders/[1-9][0-9]*$"},
+              "fields": {"type": "array", "items": {"$ref": "#/components/schemas/Label"}}
+            }
+          },
+          "correlationId": {"$ref": "#/components/schemas/Label"}
+        }
+      },
+      "SessionError": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "error"],
+        "properties": {
+          "code": {"$ref": "#/components/schemas/Label"},
+          "error": {"$ref": "#/components/schemas/Label"}
+        },
+        "description": "A session or delegation gate can reject the request before the workspace route runs."
+      },
+      "Rejected": {
+        "allOf": [
+          {"$ref": "#/components/schemas/CommandError"},
+          {
+            "type": "object",
+            "properties": {"outcome": {"const": "rejected"}, "retryable": {"const": false}}
+          }
+        ]
+      },
+      "Pending": {
+        "allOf": [
+          {"$ref": "#/components/schemas/CommandError"},
+          {
+            "type": "object",
+            "properties": {
+              "outcome": {"type": "string", "enum": ["pending", "retryable"]},
+              "commandKey": {"$ref": "#/components/schemas/CommandKey"},
+              "retryable": {"const": true}
+            }
+          }
+        ]
+      },
+      "Unknown": {
+        "allOf": [
+          {"$ref": "#/components/schemas/CommandError"},
+          {"type": "object", "properties": {"outcome": {"const": "unknown"}}}
+        ]
+      }
+    }
+  }
+}

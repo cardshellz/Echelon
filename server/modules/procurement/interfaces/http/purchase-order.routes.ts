@@ -1,4 +1,5 @@
 import { supplierDispatchConfirmationSchema } from "@shared/procurement/supplier-dispatch";
+import { registerProcurementWorkspace } from "./procurement-workspace.routes";
 import { registerPurchaseOrderEntryRoutes } from "./purchase-order-entry.routes";
 import { registerPoLandedCostRoutes } from "./po-landed-cost.routes";
 import { registerPoDepositRoutes } from "./po-deposit.routes";
@@ -128,6 +129,7 @@ export function registerPurchaseOrderRoutes(app: Express, financialEvidence: Pic
   registerPoQuantityAmendmentRoutes(app);
   registerPoVarianceApprovalRoutes(app);
   const { purchasing, shipmentTracking } = app.locals.services;
+  registerProcurementWorkspace(app, purchasing);
   const purchaseWorkspace = createPurchaseWorkspaceService(createPurchaseWorkspaceRepository(db));
 
   const withLifecycle = (po: any) => ({

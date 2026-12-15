@@ -21,6 +21,7 @@ function migration(name: string): string {
  * This does not claim a full production migration replay or cost-posting UAT. */
 export async function installConnectedNavigationFixture(pool: Pool): Promise<void> {
   const tables = [schema.vendorProducts, schema.vendorInvoicePoLinks, schema.vendorInvoiceAttachments,
+    schema.putawayMovementAllocations,
     schema.apPayments, schema.apPaymentAllocations, schema.poLandedCosts, schema.poExceptions, schema.poApprovalTiers, schema.poEvents, schema.poRevisions,
     schema.landedCostSnapshots, schema.landedCostAdjustments, schema.inboundShipmentStatusHistory,
     schema.purchasingRecommendationPoHandoffs, schema.requestForQuotes, schema.requestForQuoteLines,

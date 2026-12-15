@@ -1,5 +1,7 @@
 import { SupplierCreditLink } from "@/features/purchasing/SupplierCreditLink";
-import { useLocation, useSearch } from "wouter";
+import { useLocation } from "wouter";
+import { ProcurementContext } from "@/components/procurement-context";
+import { useProcurementNavigation, useProcurementSearch } from "@/hooks/use-procurement-navigation";
 import { ApPaymentApplications, PaymentBalanceSummary } from "@/features/purchasing/ApPaymentApplications";
 import { ApPaymentRecovery } from "@/features/purchasing/ApPaymentRecovery";
 import { useApPaymentCommands } from "@/features/purchasing/use-ap-payment-commands";
@@ -66,12 +68,19 @@ export default function APPayments() {
   const { toast } = useToast();
   const paymentCommands = useApPaymentCommands();
   const [, navigate] = useLocation();
-  const locationSearch = useSearch();
+  const locationSearch = useProcurementSearch();
+  const navigation = useProcurementNavigation();
   const requestedId = new URLSearchParams(locationSearch).get("paymentId");
   const parsedPaymentId = requestedId && /^[1-9]\d*$/.test(requestedId) && Number(requestedId) <= 2_147_483_647 ? Number(requestedId) : null;
   const [reviewPaymentId, setReviewPaymentId] = useState<number | null>(parsedPaymentId);
   useEffect(() => setReviewPaymentId(parsedPaymentId), [parsedPaymentId]);
-  const openPayment = (id: number | null) => { setReviewPaymentId(id); navigate(id === null ? "/ap-payments" : `/ap-payments?paymentId=${id}`); };
+  const openPayment = (id: number | null) => {
+    const params = new URLSearchParams(locationSearch);
+    if (id === null) params.delete("paymentId");
+    else params.set("paymentId", String(id));
+    setReviewPaymentId(id);
+    navigate(params.size ? `/ap-payments?${params}` : "/ap-payments");
+  };
   const [search, setSearch] = useState("");
   const [offset, setOffset] = useState(0);
   const [invoiceOffset, setInvoiceOffset] = useState(0);
@@ -145,6 +154,7 @@ export default function APPayments() {
 
   return (
     <div className="p-6 max-w-7xl mx-auto space-y-4">
+      <ProcurementContext navigation={navigation} />
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-bold">AP Payments</h1><SupplierCreditLink />

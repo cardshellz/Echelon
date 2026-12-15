@@ -9,8 +9,8 @@ import { ReceiptShipmentQuantityCorrection } from "@/features/purchasing/Receipt
 import type { ReceivingImportRowInput } from "@shared/procurement/receiving-import";
 import { useState, useRef, useEffect, useLayoutEffect, useCallback } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Link, useLocation, useSearch } from "wouter";
-import { useProcurementNavigation } from "@/hooks/use-procurement-navigation";
+import { Link, useLocation } from "wouter";
+import { useProcurementNavigation, useProcurementSearch } from "@/hooks/use-procurement-navigation";
 import { parseProcurementRecord } from "@/lib/procurement-navigation";
 import { createReceivingNavigationSession, type ReceivingNavigationVisit } from "@/lib/receiving-navigation-session";
 import { useReceiptReversal } from "@/hooks/use-receipt-reversal";
@@ -251,7 +251,7 @@ export default function Receiving() {
   const canCreateCatalogVariant = hasPermission("inventory", "create");
   const queryClient = useQueryClient();
   const [location, navigate] = useLocation();
-  const searchStr = useSearch();
+  const searchStr = useProcurementSearch();
   const procurementNavigation = useProcurementNavigation();
   const receiptRecord = parseProcurementRecord(location, searchStr);
   const requestedReceiptId = receiptRecord?.kind === "receipt" ? receiptRecord.id : null;
@@ -281,7 +281,10 @@ export default function Receiving() {
   // Creating catalog metadata is a separate capability and does not link this receipt.
   const skuResolutionBlocked = entryBlocked || (!receivingEntry.allowed && !canCreateCatalogVariant);
   
-  const [activeTab, setActiveTab] = useState("receipts");
+  const [activeTab, setActiveTab] = useState(() => {
+    const tabs = new URLSearchParams(searchStr).getAll("tab");
+    return !requestedReceiptId && tabs.length === 1 && tabs[0] === "putaway" ? "putaway" : "receipts";
+  });
   const [statusFilter, setStatusFilter] = useState("all");
   const [showNewReceiptDialog, setShowNewReceiptDialog] = useState(false);
   const [showNewVendorDialog, setShowNewVendorDialog] = useState(false);

@@ -28,6 +28,8 @@ import {
   detectPastDue,
   detectQtyVariance,
 } from "../application/po-exceptions.service";
+import { createWorkspaceApproval, type ApprovalContext } from "./workspace-approval";
+import { confirmWorkspaceReview, legacyApprovalDecision, requireLegacyApprovalIdentity } from "../application/workspace/approval-decision";
 import { createPurchaseApprovalCommands } from "../application/purchase-approval.commands";
 import { purchaseApprovalLinesFingerprint } from "../application/purchase-approval-review";
 import {
@@ -62,6 +64,7 @@ import {
   PurchasingError,
   VOIDABLE_FROM,
   type LifecycleExpectation,
+  type LockedLifecycleEconomics,
   type LockedSendResult,
   type PoLifecycleCommandInput,
   type PurchasingBaseContext,
@@ -223,6 +226,40 @@ export function createPurchasingLifecycleActions(
     });
   }
 
+  /** A no-tier policy permits an authorized buyer to self-approve. A buyer
+   * who can only create or edit may still submit the draft for human review.
+   * Only a known approval restriction permits that transition. Identity errors
+   * and inactive accounts must abort without changing the order. */
+  async function automaticApproval(
+    tx: PurchaseOrderEntryTransaction, economics: LockedLifecycleEconomics,
+    userId: string | undefined, requireApproval: boolean,
+  ) {
+    if (!userId) throw new PurchasingError("An authenticated buyer is required.", 403, { code: "PO_APPROVAL_ACTOR_REQUIRED" });
+    requireLegacyApprovalIdentity(userId);
+    try {
+      const actor = await readApprovalActor(tx, userId);
+      if (actor.userId !== userId) throw new PurchasingError("Approval identity changed.", 403, { code: "PO_APPROVAL_ACTOR_CHANGED" });
+      const authority = buildPurchaseApprovalSnapshot({ actor, requireApproval, tier: null, totalCents: economics.totalCents });
+      const decision = legacyApprovalDecision(userId, economics.po.createdBy ?? null, economics.totalCents, now(), true);
+      return { kind: "approved", decision, authority } as const;
+    } catch (error) {
+      if (error instanceof PurchaseApprovalAuthorityError) {
+        const reason = error.details.code;
+        if (reason === "PO_APPROVAL_PERMISSION_REQUIRED" || reason === "PO_APPROVAL_SCOPE_UNSUPPORTED") {
+          return { kind: "pending", reason } as const;
+        }
+        throw new PurchasingError(error.message, error.statusCode, error.details);
+      }
+      if (error instanceof PurchasingError) {
+        const reason: unknown = error.details?.code;
+        if (reason === "WORKSPACE_INDEPENDENT_APPROVER_REQUIRED" || reason === "WORKSPACE_EXPLICIT_APPROVAL_REQUIRED") {
+          return { kind: "pending", reason } as const;
+        }
+      }
+      throw error;
+    }
+  }
+
   async function sendWithLockedEconomics(
     poId: number,
     userId: string | undefined,
@@ -306,7 +343,12 @@ export function createPurchasingLifecycleActions(
         return { po, status: "approved", pendingApproval: false };
       }
       const dbTimestamp = sql`date_trunc('milliseconds', transaction_timestamp())`;
-      const autoApproved = po.status === "draft";
+      const automatic = po.status === "draft"
+        ? await automaticApproval(tx, economics, userId, requireApproval) : null;
+      if (automatic?.kind === "pending") {
+        const pendingPo = await moveLockedPoToPendingApproval(tx, economics, automatic, userId);
+        return { po: pendingPo, status: "pending_approval", pendingApproval: true };
+      }
       const approvalNotes = requireApproval
         ? "Auto-approved (no matching tier)"
         : options.soloModeOnly
@@ -316,7 +358,7 @@ export function createPurchasingLifecycleActions(
         ...lifecycleTotalsPatch(economics),
         status: recordDispatch ? "sent" : "approved",
         physicalStatus: recordDispatch ? "sent" : "draft",
-        ...(autoApproved ? {
+        ...(automatic ? {
           approvedBy: userId ?? null,
           approvedAt: dbTimestamp,
           approvalNotes,
@@ -331,7 +373,7 @@ export function createPurchasingLifecycleActions(
 
       const histories: Array<{ fromStatus: string | null; toStatus: string; notes?: string }> = [];
       const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
-      if (autoApproved) {
+      if (automatic) {
         histories.push({ fromStatus: "draft", toStatus: "approved", notes: approvalNotes });
         events.push({
           type: "approved",
@@ -339,6 +381,8 @@ export function createPurchasingLifecycleActions(
             from_status: "draft",
             to_status: "approved",
             auto: true,
+            decision: automatic.decision,
+            approval_authority: automatic.authority,
             require_approval: requireApproval,
             total_cents: economics.totalCents,
           },
@@ -462,6 +506,11 @@ export function createPurchasingLifecycleActions(
         return moveLockedPoToPendingApproval(tx, economics, tier, userId);
       }
 
+      const settings = await getProcurementSettingsTx(tx);
+      const automatic = await automaticApproval(tx, economics, userId, settings.requireApproval);
+      if (automatic.kind === "pending") {
+        return moveLockedPoToPendingApproval(tx, economics, automatic, userId);
+      }
       const dbTimestamp = sql`date_trunc('milliseconds', transaction_timestamp())`;
       const updated = await updateLockedLifecycleHeader(tx, economics, {
         ...lifecycleTotalsPatch(economics),
@@ -482,6 +531,8 @@ export function createPurchasingLifecycleActions(
             from_status: "draft",
             to_status: "approved",
             auto: true,
+            decision: automatic.decision,
+            approval_authority: automatic.authority,
             reason: "below_threshold",
             total_cents: economics.totalCents,
           },
@@ -534,7 +585,7 @@ export function createPurchasingLifecycleActions(
     });
   }
 
-  async function approveInTransaction(tx: any, id: number, userId: string | undefined, input: unknown) {
+  async function approveInTransaction(tx: any, id: number, userId: string | undefined, input: unknown, context?: ApprovalContext) {
     if (!userId?.trim()) {
       logger.warn("procurement.approval.denied", { event: "procurement.approval.denied", purchaseOrderId: id, code: "PO_APPROVAL_ACTOR_REQUIRED" });
       throw new PurchasingError("An authenticated user is required to approve this purchase order.", 403, { code: "PO_APPROVAL_ACTOR_REQUIRED" });
@@ -585,7 +636,13 @@ export function createPurchasingLifecycleActions(
         );
       }
 
-      const dbTimestamp = sql`date_trunc('milliseconds', transaction_timestamp())`;
+      const decision = context
+        ? await confirmWorkspaceReview(tx, context, id, userId, reviewed.createdBy ?? null, economics.totalCents)
+        : legacyApprovalDecision(userId, reviewed.createdBy ?? null, economics.totalCents, now());
+      // The transaction can begin before a lock wait. For a delegated review
+      // the receipt must show the instant PostgreSQL checked the live grants.
+      const dbTimestamp = context ? new Date(decision.effectiveAt)
+        : sql`date_trunc('milliseconds', transaction_timestamp())`;
       const updated = await updateLockedLifecycleHeader(tx, economics, {
         ...lifecycleTotalsPatch(economics),
         status: "approved",
@@ -608,6 +665,7 @@ export function createPurchasingLifecycleActions(
             tier_id: currentTier?.id ?? economics.po.approvalTierId ?? null,
             total_cents: economics.totalCents,
             approval_authority: approvalAuthority,
+            decision,
             reviewed_updated_at: expectedUpdatedAt,
             reviewed_lines_fingerprint: expectedLinesFingerprint,
           },
@@ -631,6 +689,7 @@ export function createPurchasingLifecycleActions(
 
   const approvalCommands = createPurchaseApprovalCommands({
     authorize: async (actorId) => {
+      requireLegacyApprovalIdentity(actorId);
       try { await db.transaction(async (tx: any) => assertPurchaseApprovalPermission(await readApprovalActor(tx, actorId))); }
       catch (error) {
         if (error instanceof PurchaseApprovalAuthorityError) throw new PurchasingError(error.message, error.statusCode, error.details);
@@ -1086,6 +1145,7 @@ export function createPurchasingLifecycleActions(
     returnToDraft,
     approve,
     approveCommand: approvalCommands.execute,
+    workspaceApproval: createWorkspaceApproval(db, approveInTransaction),
     send,
     sendToVendor,
     acknowledge,

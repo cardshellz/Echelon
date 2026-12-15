@@ -29,6 +29,7 @@ const describeWithDb = TEST_DB_URL ? describe : describe.skip;
 const migrationSql = [
   "136_financial_command_results.sql",
   "140_financial_command_operations.sql",
+  "900000081000022160001_financial_command_operators.sql",
 ].map((fileName) => readFileSync(resolve(process.cwd(), "migrations", fileName), "utf8"))
   .join("\n");
 
@@ -700,6 +701,45 @@ describeWithDb.sequential("financial command PostgreSQL transactions", () => {
       [input.commandId],
     );
     expect(evidence.rows).toEqual([{ attempt_limit: 6, recovery_count: 1, recovery_rows: "1" }]);
+  });
+
+  it("keeps expired approvals from both sides of the operator binding migration", async () => {
+    const { purgeExpiredFinancialCommandResultsInRepository } = await import("../../commands/command-results.repository");
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      // Roll back the fixture so the test never has to delete immutable evidence.
+      const names = ["procurement.purchase_order.approve", "procurement.workspace.approve", "test.retention"];
+      const seeded = await client.query<{ id: string; command_name: string }>(
+        `INSERT INTO public.financial_command_results (
+           actor_type, actor_id, method, route_template, resource_key, idempotency_key,
+           request_hash, command_name, contract_version, status, attempt_count, http_status,
+           response_body, completed_at, created_at, updated_at, expires_at
+         )
+         SELECT 'user', $1, 'POST', '/__tests__/retention/:id', name, $2 || name,
+                $3, name, 1, 'succeeded', 1, 200, '{"ok":true}'::jsonb,
+                transaction_timestamp() - interval '2 days', transaction_timestamp() - interval '3 days',
+                transaction_timestamp() - interval '2 days', transaction_timestamp() - interval '1 day'
+         FROM unnest($4::text[]) AS command(name)
+         RETURNING id, command_name`,
+        [actorId, runId, requestHash(runId), names],
+      );
+      const bound = seeded.rows.find(row => row.command_name === "procurement.workspace.approve");
+      if (!bound) throw new Error("Workspace approval fixture is incomplete");
+      await client.query(
+        "INSERT INTO public.financial_command_operators(command_result_id,actor_binding_hash,intent_scope_hash) VALUES($1,$2,$3)",
+        [bound.id, requestHash(actorId), requestHash(runId)],
+      );
+      expect(await purgeExpiredFinancialCommandResultsInRepository(client, 10)).toBe(1);
+      const retained = await client.query(
+        "SELECT command_name FROM public.financial_command_results WHERE id = ANY($1::bigint[]) ORDER BY command_name",
+        [seeded.rows.map(row => row.id)],
+      );
+      expect(retained.rows).toEqual([{ command_name: names[0] }, { command_name: names[1] }]);
+    } finally {
+      try { await client.query("ROLLBACK"); }
+      finally { client.release(); }
+    }
   });
 
   it("purges only expired replayable terminal results and retains dead evidence", async () => {

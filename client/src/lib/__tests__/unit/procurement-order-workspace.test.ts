@@ -1,0 +1,159 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { procurementWorkspaceSchema, type ProcurementWorkspace } from "@shared/procurement/workspace";
+import { reviewedApproval } from "@/features/procurement/approval-review";
+import { loadOrderWorkspace, workspaceLink } from "@/features/procurement/order-workspace";
+import { orderListFilters, orderListReturnHref, orderOverviewHref } from "../../procurement-order-list";
+import { parseProcurementRecord, procurementBackHref, procurementChildHref } from "../../procurement-navigation";
+
+const path = "/procurement/orders/17";
+const version = "8".repeat(64);
+const response: ProcurementWorkspace = {
+  version, approvalReview: null,
+  order: {
+    id: "17", poNumber: "PO-17", status: "draft", physicalStatus: "draft", financialStatus: "unbilled",
+    vendorId: null, vendorName: null, currency: "USD", totalCents: Number.MAX_SAFE_INTEGER, lines: [],
+  },
+  balances: {
+    orderedPieces: 0, receivedPieces: 0, openPieces: null, cancelledPieces: 0, assignedPieces: null, unassignedPieces: null,
+    pendingPutawayPieces: 0, billedCents: 0, outstandingCents: null, paidCents: 0, creditedCents: 0, advanceCents: 0, unappliedAdvanceCents: 0,
+  },
+  costing: { status: "no_requests", pendingCount: 0 },
+  exceptions: [],
+  sources: { receipts: [], invoices: [], shipments: [], payments: [] },
+  actions: [{ id: "edit", owner: "purchasing", label: "Edit order", href: "/purchase-orders/17/edit" }],
+  primaryActionId: "edit",
+};
+
+function parts(href: string): [string, string] {
+  const url = new URL(href, "https://example.invalid");
+  return [url.pathname, url.search];
+}
+
+describe("order workspace read", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const signal = new AbortController().signal;
+  const etag = '"' + version + '"';
+  const read = (body: unknown, tag = etag) => {
+    const request = vi.fn().mockResolvedValue(Response.json(body, { headers: { ETag: tag } }));
+    vi.stubGlobal("fetch", request);
+    return request;
+  };
+
+  it("uses only the versioned GET and keeps exact integer cents, null and zero distinct", async () => {
+    const request = read(response);
+    await expect(loadOrderWorkspace("17", signal)).resolves.toEqual(response);
+    expect(request).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledWith("/api/v1/procurement/orders/17", {
+      headers: { Accept: "application/json" }, redirect: "error", cache: "no-store", signal,
+    });
+  });
+
+  it.each(["", "0", "01", "2.3", "17?", "2147483648", "17/../3"])("never requests malformed id %s", async id => {
+    const request = read(response);
+    await expect(loadOrderWorkspace(id, signal)).rejects.toMatchObject({ retryable: false });
+    expect(request).not.toHaveBeenCalled();
+    expect(parseProcurementRecord("/procurement/orders/" + id, "")).toBeNull();
+  });
+
+  it.each(["", "W/" + etag, version, '"other"'])("refuses unverified response version %s", async tag => {
+    read(response, tag);
+    await expect(loadOrderWorkspace("17", signal)).rejects.toMatchObject({ retryable: true });
+  });
+
+  it("refuses mismatched identity, owner, amount, destination or permissions", async () => {
+    for (const patch of [
+      { order: { ...response.order, id: "18" } },
+      { order: { ...response.order, totalCents: Number.MAX_SAFE_INTEGER + 1 } },
+      { balances: { ...response.balances, openPieces: -1 } },
+      { actions: [{ ...response.actions[0], href: "/purchase-orders/99/edit" }] },
+      { actions: [{ ...response.actions[0], owner: "inventory" }] },
+      { actions: [], primaryActionId: "approve" },
+      { sources: { ...response.sources, receipts: [{ id: "1", number: "R", status: "open", href: "https://other.invalid" }] } },
+    ]) {
+      read({ ...response, ...patch });
+      await expect(loadOrderWorkspace("17", signal)).rejects.toMatchObject({ retryable: true });
+    }
+  });
+
+  it.each([401, 403, 404, 503])("handles HTTP %i without displaying server response bodies", async status => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("Private internal details", { status })));
+    await expect(loadOrderWorkspace("17", signal)).rejects.toMatchObject({
+      retryable: status === 503, message: expect.not.stringContaining("Private"),
+    });
+  });
+});
+
+describe("the owner grant matches the displayed terms", () => {
+  const review = { expectedUpdatedAt: "2026-10-23T12:00:00.000Z", expectedTotalCents: 0, expectedLinesFingerprint: "a".repeat(64) };
+  const line = { id: 3, sku: "SKU", productName: "Box", lineType: "product", orderQty: 12 };
+  const detail = {
+    id: 17, poNumber: "PO-17", vendorId: 5, vendor: { name: "Company" }, status: "draft", currency: "USD", totalCents: 0,
+    updatedAt: review.expectedUpdatedAt, approvalLinesFingerprint: review.expectedLinesFingerprint, lines: [line],
+  };
+  const view: ProcurementWorkspace = {
+    ...response, approvalReview: review, primaryActionId: "approve",
+    actions: [{ id: "approve", owner: "purchasing", label: "Review approval", href: "/purchase-orders/17?tab=lifecycle" }],
+    order: {
+      ...response.order, vendorId: "5", vendorName: "Company", totalCents: 0,
+      lines: [{ id: "3", productName: "Box", sku: "SKU", orderedPieces: 12, receivedPieces: 0, cancelledPieces: 0, assignedPieces: 0, openPieces: 12 }],
+    },
+  };
+
+  it("retains the reviewed zero and original grant, including the server fingerprint", () => {
+    expect(reviewedApproval(detail, view)).toEqual({ ...review, purchaseOrderId: 17, workspaceVersion: version });
+  });
+
+  it("does not approve changed supplier, amount, order, line or review evidence", () => {
+    for (const patch of [
+      { id: 18 }, { status: "pending_approval" }, { poNumber: "PO-X" }, { vendorId: 4 }, { vendor: { name: "Other" } },
+      { currency: "CAD" }, { totalCents: 1 }, { updatedAt: "2026-10-23T12:01:00.000Z" }, { approvalLinesFingerprint: "b".repeat(64) },
+      { lines: [] }, { lines: [line, line] }, { lines: [{ ...line, orderQty: 11 }] }, { lines: [{ ...line, id: 9 }] },
+      { lines: [{ ...line, sku: "OTHER" }] }, { lines: [{ ...line, productName: "Other" }] },
+    ]) expect(reviewedApproval({ ...detail, ...patch }, view)).toBeNull();
+  });
+
+  it("does not accept delegated command actions in the human browser", async () => {
+    const delegated = { ...view, actions: [{ ...view.actions[0], method: "POST", href: "/api/v1/procurement/orders/17/approve" }] };
+    expect(reviewedApproval(detail, procurementWorkspaceSchema.parse(delegated))).toBeNull();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(delegated, { headers: { ETag: '"' + version + '"' } })));
+    try { await expect(loadOrderWorkspace("17", new AbortController().signal)).rejects.toThrow(/could not be verified/); }
+    finally { vi.unstubAllGlobals(); }
+  });
+});
+
+describe("order workspace journeys", () => {
+  const filters = { scope: "all", search: "PO-17 & pack = 5", financial: "payment_due", physical: "sent" };
+  const list = new URLSearchParams(filters).toString();
+
+  it.each([
+    "/purchase-orders/17/edit", "/purchase-orders/17?tab=lifecycle",
+    "/shipments/42?tab=lines", "/receiving?open=31", "/receiving?tab=putaway",
+    "/ap-invoices/71?tab=lines", "/ap-payments?paymentId=8",
+  ])("returns from %s to the selected control and original PO filters", destination => {
+    const href = workspaceLink(path, list, destination, "action-review");
+    const back = procurementBackHref(parts(href.destination)[1], "/purchase-orders");
+    expect(parts(back)[0]).toBe(path);
+    expect(new URLSearchParams(parts(back)[1]).get("focus")).toBe("action-review");
+    expect(orderListFilters(parts(back)[1])).toEqual(filters);
+    const listHref = orderListReturnHref(17, parts(back)[1]);
+    expect(orderListFilters(parts(listHref)[1])).toEqual(filters);
+    expect(new URLSearchParams(parts(listHref)[1]).get("focusOrder")).toBe("17");
+  });
+
+  it("returns to the original purchase tab without a circular back link", () => {
+    const overview = procurementChildHref("/purchase-orders/17", "tab=history", path);
+    const child = workspaceLink(...parts(overview), "/shipments/42?tab=lines", "shipments-42");
+    const order = procurementBackHref(parts(child.destination)[1], "/shipments");
+    const purchase = procurementBackHref(parts(order)[1], "/purchase-orders");
+    expect(parts(order)[0]).toBe(path);
+    expect(purchase).toBe("/purchase-orders/17?tab=history");
+    expect(procurementBackHref(parts(purchase)[1], "/purchase-orders")).toBe("/purchase-orders");
+  });
+
+  it("discards arbitrary exit paths, corrupt filters and duplicate focus", () => {
+    const params = "scope=unknown&returnTo=https://other.invalid&financial=no&physical=no&focus=a&focus=b";
+    expect(orderOverviewHref(17, params)).toBe(path);
+    expect(orderListReturnHref(17, params)).toBe("/purchase-orders?focusOrder=17");
+    expect(() => workspaceLink(path, "", "//other.invalid/edit", "action-edit")).toThrow();
+  });
+});

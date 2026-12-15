@@ -4,9 +4,11 @@ import { canonicalJson } from "@shared/utils/canonical-json";
 import { hashHttpFinancialCommand } from "../../../platform/commands/http-command";
 import { FinancialCommandError, runTransactionalFinancialCommand, type FinancialCommandDescriptor, type FinancialCommandFailureDisposition, type FinancialCommandRepository } from "../../../platform/commands/transactional-command.service";
 import { PurchasingError } from "./purchasing.service";
+import { approvalIntent, legacyApprovalCommand } from "../purchasing/approval-intent";
+import { requireLegacyApprovalIdentity } from "./workspace/approval-decision";
 
 export function purchaseApprovalCommandScope(id: number) {
-  return { method: "POST", routeTemplate: "/api/purchase-orders/:id/approve", resourceKey: `purchase_order:${id}`, commandName: "procurement.purchase_order.approve" } as const;
+  return { method: "POST", routeTemplate: "/api/purchase-orders/:id/approve", resourceKey: `purchase_order:${id}`, commandName: legacyApprovalCommand } as const;
 }
 
 function classifyFailure(error: unknown): FinancialCommandFailureDisposition {
@@ -39,6 +41,7 @@ export function createPurchaseApprovalCommands<Transaction>(owner: {
       // A replay is read access to the original actor's result, not a fresh
       // approval. Current Identity authorization still applies before replay.
       await owner.authorize(actorId);
+      const intent = approvalIntent(requireLegacyApprovalIdentity(actorId), descriptor.idempotencyKey);
       const assertMatchingResult = (result: unknown) => {
         const reviewed = purchaseApprovalInputSchema.safeParse(body);
         const parsed = purchaseApprovalResultSchema.safeParse(result);
@@ -51,7 +54,7 @@ export function createPurchaseApprovalCommands<Transaction>(owner: {
         return parsed.data;
       };
       const result = await runTransactionalFinancialCommand({
-        repository, descriptor, classifyFailure,
+        repository, descriptor: { ...descriptor, intent }, classifyFailure,
         work: async (tx) => {
           const approved = await owner.approve(tx, id, actorId, body);
           const serialized: unknown = JSON.parse(canonicalJson(approved));
@@ -59,6 +62,7 @@ export function createPurchaseApprovalCommands<Transaction>(owner: {
           return { httpStatus: 200, body: verified, resultType: "purchase_order", resultId: id };
         },
       });
+      if (result.replayed) await owner.authorize(actorId);
       // Stored successes are checked too: recovery must never accept a valid
       // looking result from another request or a damaged historical payload.
       if (result.terminalState === "succeeded") assertMatchingResult(result.body);
