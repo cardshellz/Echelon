@@ -29,10 +29,10 @@ integration.sequential("PO advances through HTTP, transactional AP and PostgreSQ
     await harness.pool.query(fixtureTable(poRevisions));
     await harness.pool.query(`
       INSERT INTO procurement.purchase_orders(id,po_number,vendor_id,status,physical_status,subtotal_cents,total_cents)
-        SELECT i,'ADV-'||i,5,'sent','sent',10000,10000 FROM generate_series(101,120) i;
+        SELECT i,'ADV-'||i,5,'sent','sent',10000,10000 FROM generate_series(101,121) i;
       INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,product_id,product_variant_id,sku,
         order_qty,unit_cost_cents,unit_cost_mills,total_product_cost_cents,packaging_cost_cents,line_total_cents,status)
-        SELECT i,i,1,100,201,'PROC-UAT-FLOW-A-EACH',100,100,10000,10000,0,10000,'open' FROM generate_series(101,120) i;
+        SELECT i,i,1,100,201,'PROC-UAT-FLOW-A-EACH',100,100,10000,10000,0,10000,'open' FROM generate_series(101,121) i;
       UPDATE procurement.purchase_orders SET status='draft',physical_status='draft',subtotal_cents=400,total_cents=400
         WHERE id IN (103,104);
       UPDATE procurement.purchase_order_lines SET order_qty=4,total_product_cost_cents=400,line_total_cents=400
@@ -361,6 +361,31 @@ integration.sequential("PO advances through HTTP, transactional AP and PostgreSQ
       [bill.id],
     );
     expect(applied.rows).toEqual([{ cents: 1000 }]);
+  });
+
+  it("allows explicit settlement of a cancelled order's approved bill without reopening advances", async () => {
+    const recorded = await post(121, "before-cancellation", advance(121, false));
+    expect(recorded.status).toBe(201);
+    const payment = recorded.body.depositSummary.deposits[0];
+    const bill = await approvedBill(121);
+    // Historical cancellations can retain AP work. Reproduce that state without
+    // using cancellation as an approval or changing the bill or original wire.
+    await harness.pool.query("UPDATE procurement.purchase_orders SET status='cancelled',physical_status='cancelled' WHERE id=121");
+    const blocked = await post(121, "after-cancellation", { ...advance(121, false), referenceNumber: "SECOND-121" });
+    expect(blocked).toMatchObject({ status: 409, body: { details: { code: "PO_DEPOSIT_PO_NOT_APPROVED" } } });
+    expect(await effects(121)).toEqual({ ...oneAdvance, bills: 1 });
+    const application = {
+      expectedVersion: payment.balanceVersion,
+      allocations: [{ vendorInvoiceId: bill.id, appliedAmountCents: 10000 }],
+      reason: "Apply the existing wire to the approved liability",
+    };
+    const path = "/" + payment.apPaymentId + "/apply";
+    const applied = await post(121, "settle-approved", application, path);
+    expect(applied.status).toBe(200);
+    expect(await post(121, "settle-approved", application, path)).toEqual({ ...applied, replayed: "true" });
+    expect(await effects(121)).toEqual({ ...oneAdvance, bills: 1, applied: 10000 });
+    const { rows } = await harness.pool.query("SELECT status,physical_status FROM procurement.purchase_orders WHERE id=121");
+    expect(rows).toEqual([{ status: "cancelled", physical_status: "cancelled" }]);
   });
 
   it("prevents payment against an approved bill for an unapproved order", async () => {

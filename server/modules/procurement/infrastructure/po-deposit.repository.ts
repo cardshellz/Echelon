@@ -106,7 +106,6 @@ export async function findPoDepositByPaymentId(dbClient: ApLedgerDbClient, apPay
 const orderForPayment = z.object({
   id: z.number().int().positive(),
   status: z.string(),
-  physicalStatus: z.string(),
 }).strict();
 
 /** Preserve retained line provenance when the invoice header link is missing. */
@@ -126,7 +125,7 @@ export async function lockPaymentSourceOrders(tx: ApLedgerDbClient, invoiceIds: 
   const sources = invoiceOrderSources(sql`SELECT unnest(${sql.param(invoiceIds)}::integer[])`);
   const result = await tx.execute(sql`
     WITH sources AS (${sources})
-    SELECT po.id, po.status, po.physical_status AS "physicalStatus"
+    SELECT po.id, po.status
     FROM procurement.purchase_orders po
     WHERE po.id IN (SELECT purchase_order_id FROM sources)
     ORDER BY po.id FOR UPDATE OF po

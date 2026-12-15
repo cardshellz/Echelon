@@ -118,10 +118,10 @@ test.describe("PO advances", () => {
   const url = "/purchase-orders/17?tab=lifecycle";
   const depositUrl = "**/api/purchase-orders/17/deposits";
 
-  async function openOrder(page: Page, status: "approved" | "draft" = "approved") {
+  async function openOrder(page: Page, status: "approved" | "draft" | "cancelled" = "approved") {
     const failures = await installFixtures(page);
     await page.route("**/api/purchase-orders/17", route => route.fulfill({
-      json: { ...po(17), currency: "USD", status, physicalStatus: "draft" },
+      json: { ...po(17), currency: "USD", status, physicalStatus: status === "cancelled" ? "cancelled" : "draft" },
     }));
     await page.route("**/api/purchase-orders/17/invoices", route => route.fulfill({ json: { invoices: [] } }));
     return failures;
@@ -212,8 +212,15 @@ test.describe("PO advances", () => {
     expect(failures).toEqual([]);
   });
 
-  test("keeps open bill balance intact until a specific advance application is confirmed", async ({ page }) => {
-    const failures = await openOrder(page);
+  for (const status of ["approved", "cancelled"] as const) {
+    test(`keeps the ${status} order's bill balance intact until an explicit application`, async ({ page }) => {
+      const failures = await openOrder(page, status);
+      await applyToApprovedBill(page, status);
+      expect(failures).toEqual([]);
+    });
+  }
+
+  async function applyToApprovedBill(page: Page, status: "approved" | "cancelled") {
     const applications: unknown[] = [];
     await page.route("**/api/purchase-orders/17/invoices", route => route.fulfill({ json: { invoices: [{
       id: 71, invoiceNumber: "BILL-71", vendorId: 2, status: applications.length ? "paid" : "approved",
@@ -245,6 +252,9 @@ test.describe("PO advances", () => {
     await expect(openBalance).toContainText("$100.00");
     const apply = bills.getByRole("button", { name: "Apply $100.00 from PAY-90", exact: true });
     await expect(apply).toBeEnabled();
+    if (status === "cancelled") {
+      await expect(bills.getByRole("button", { name: "Record advance" })).toHaveCount(0);
+    }
     expect(applications).toHaveLength(0);
     await apply.click();
     await expect(openBalance).toContainText("$0.00");
@@ -254,6 +264,5 @@ test.describe("PO advances", () => {
       expectedVersion: "a".repeat(64), reason: "Apply PO advance to vendor bill BILL-71",
       allocations: [{ vendorInvoiceId: 71, appliedAmountCents: 10000 }],
     }]);
-    expect(failures).toEqual([]);
-  });
+  }
 });

@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import {
+  canPayPoBill,
   canRecordPoAdvance,
   computeDepositAmountFromPercent,
   computeRemainingPoDepositBalanceCents,
@@ -83,6 +84,15 @@ describe("PO advance boundary", () => {
     const owner = commands();
     await expect(createPoDepositService(undefined, owner).recordPoDeposit(42, { ...request, ...patch }, actor, sampleDescriptor)).rejects.toThrow();
     expect(owner.recordPayment).not.toHaveBeenCalled();
+  });
+
+  it.each(["draft", "pending_approval", "unknown"])("blocks bill payment on a %s order", status => {
+    expect(canPayPoBill(status)).toBe(false);
+  });
+
+  it.each(["closed", "cancelled"])("preserves approved bill settlement but denies new advances after %s", status => {
+    expect(canPayPoBill(status)).toBe(true);
+    expect(canRecordPoAdvance(status, "cancelled")).toBe(false);
   });
 
   it.each(["draft", "pending_approval", "cancelled", "closed", "unknown"])("denies %s independent of shipping progress", status => {

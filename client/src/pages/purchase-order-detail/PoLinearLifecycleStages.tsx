@@ -196,8 +196,9 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
   }, [poId, paymentCommands.userId]);
   const poDepositsQuery = usePoDeposits(poId, po.currency === "USD");
   const poDeposits = poDepositsQuery.data?.deposits ?? [];
-  const applyAllowed = canApprovePurchasing && po.currency === "USD" && canPayPoBill(po.status, po.physicalStatus);
-  const advanceAllowed = applyAllowed && canRecordPoAdvance(po.status, po.physicalStatus);
+  const canManagePayments = canApprovePurchasing && po.currency === "USD";
+  const applyAllowed = canManagePayments && canPayPoBill(po.status);
+  const advanceAllowed = canManagePayments && canRecordPoAdvance(po.status, po.physicalStatus);
   const advancesVerified = poDepositsQuery.isSuccess && poDepositsQuery.data.currency === "USD"
     && poDeposits.every(row => row.vendorId === po.vendorId && row.balanceState !== "review_required");
   const unappliedDepositCents = advancesVerified ? poDepositsQuery.data?.unappliedDepositCents ?? null : null;

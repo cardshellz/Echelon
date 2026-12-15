@@ -35,8 +35,10 @@ export type PoAdvance = { purchaseOrderId: number; request: RecordPoDepositReque
 async function lockAdvanceOrder(tx: ApLedgerDbClient, purchaseOrderId: number, action: "record" | "apply") {
   const header = await readPoDepositHeader(tx, purchaseOrderId, true);
   if (!header) throw new PoDepositError("Purchase order not found.", 404, "PO_DEPOSIT_PO_NOT_FOUND");
-  const eligible = action === "record" ? canRecordPoAdvance : canPayPoBill;
-  if (!eligible(header.status, header.physicalStatus)) {
+  const eligible = action === "record"
+    ? canRecordPoAdvance(header.status, header.physicalStatus)
+    : canPayPoBill(header.status);
+  if (!eligible) {
     throw new PoDepositError("This order is not eligible for advances. Review its approval and status.", 409,
       "PO_DEPOSIT_PO_NOT_APPROVED", { purchaseOrderId, status: header.status });
   }

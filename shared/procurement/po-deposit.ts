@@ -1,15 +1,17 @@
 import { z } from "zod";
 import { paymentApplicationInputSchema, paymentCalendarDateSchema } from "./ap-payment-contract";
 
-/** Physical closure does not erase obligations for previously approved bills. */
-export function canPayPoBill(status: string, physicalStatus?: string | null): boolean {
-  return ["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(status)
-    && physicalStatus !== "cancelled";
+const approvedOrderStatuses = ["approved", "sent", "acknowledged", "partially_received", "received"];
+
+/** Closing or cancelling physical work leaves AP responsible for outstanding
+ * liabilities. AP must independently verify the bill's approval and balance. */
+export function canPayPoBill(status: string): boolean {
+  return approvedOrderStatuses.includes(status) || status === "closed" || status === "cancelled";
 }
 
 /** Approval is a PO decision. Physical progress alone cannot authorize cash. */
 export function canRecordPoAdvance(status: string, physicalStatus?: string | null): boolean {
-  return canPayPoBill(status, physicalStatus) && status !== "closed" && physicalStatus !== "short_closed";
+  return approvedOrderStatuses.includes(status) && physicalStatus !== "cancelled" && physicalStatus !== "short_closed";
 }
 
 export const PO_DEPOSIT_PRESET_PERCENTS = [30, 50, 70, 100] as const;

@@ -2048,7 +2048,7 @@ async function lockAndValidatePaymentInvoices(
   }
   // Bill approval alone cannot authorize cash on an unapproved source order.
   const orders = await lockPaymentSourceOrders(tx, invoiceIds);
-  const blocked = orders.find(order => !canPayPoBill(order.status, order.physicalStatus));
+  const blocked = orders.find(order => !canPayPoBill(order.status));
   if (blocked) {
     throw new ApLedgerError("Review the linked purchase order's approval and status before paying this bill.", 409,
       { code: "AP_PAYMENT_SOURCE_PO_NOT_APPROVED", purchaseOrderId: blocked.id });
