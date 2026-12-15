@@ -8,19 +8,25 @@ import type {
 } from "../../../../shared/schema/dropship.schema";
 import { pool as defaultPool } from "../../../db";
 import {
+  DROPSHIP_FRESH_ACH_SETTLEMENT_HOLD_DAYS,
   DROPSHIP_POST_SHIPMENT_SETTLEMENT_HOLD_DAYS,
+  DROPSHIP_PRE_EXPIRY_ACH_AUTO_SETTLEMENT_DAYS,
+  DROPSHIP_STRIPE_ACH_REFUND_WINDOW_DAYS,
   type AdminCloseVendorInput,
   type AdminPreviewVendorWalletSettlementInput,
+  type AdminReconcileQueuedWalletSettlementsInput,
   type AdminResetTestVendorInput,
   type AdminSetQaTestModeInput,
   type AdminSettleVendorWalletInput,
   type AdminTopupStripeShortfallInput,
   type AdminVendorLifecycleMutationInput,
+  type DropshipAdminPendingWalletSettlement,
   type DropshipAdminVendorLifecycleMutationResult,
   type DropshipAdminVendorLifecycleRepository,
   type DropshipAdminVendorListResult,
   type DropshipAdminVendorSummaryItem,
   type DropshipAdminWalletSettlementPreviewResult,
+  type DropshipQueuedWalletSettlementReconcileResult,
   type ListDropshipAdminVendorsInput,
 } from "../application/dropship-admin-vendor-lifecycle-service";
 import type { DropshipEntitlementStatus } from "../domain/auth";
@@ -40,6 +46,7 @@ import {
 import { closeOpenTestRmasForQaResetWithClient } from "./dropship-return.repository";
 import {
   StripeDropshipFundingProvider,
+  type DropshipAdminStripeMandateAcceptance,
   type DropshipAdminStripeTopupResult,
 } from "./dropship-stripe-funding.provider";
 import {
@@ -76,6 +83,7 @@ interface VendorSummaryRow {
   pending_balance_cents: string | number | null;
   rewards_balance_cents: string | number | null;
   auto_reload_enabled: boolean | null;
+  pending_wallet_settlement: unknown;
   created_at: Date;
   updated_at: Date;
   total_count?: string | number;
@@ -119,6 +127,7 @@ const VENDOR_SUMMARY_SELECT_SQL = `
     wa.pending_balance_cents,
     wa.rewards_balance_cents,
     COALESCE(ars.enabled, false) AS auto_reload_enabled,
+    v.metadata->'pendingWalletSettlement' AS pending_wallet_settlement,
     v.created_at,
     v.updated_at
   FROM dropship.dropship_vendors v
@@ -201,6 +210,11 @@ export type CreateStripeTopupFn = (input: {
   vendorId: number;
   reason: string;
   idempotencyKey: string;
+  mandateAcceptance?: DropshipAdminStripeMandateAcceptance;
+}) => Promise<DropshipAdminStripeTopupResult>;
+
+export type RetrieveStripeTopupFn = (input: {
+  topupId: string;
 }) => Promise<DropshipAdminStripeTopupResult>;
 
 export type StopAcceptedOrderForCancelFn = DropshipMarketplaceCancelStop["stopOrderForMarketplaceCancel"];
@@ -210,6 +224,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
   private readonly inspectStripePaymentIntent?: InspectStripePaymentIntentForSettlementFn;
   private readonly getStripeUsdBalance?: GetStripeUsdBalanceForSettlementFn;
   private readonly createStripeTopup?: CreateStripeTopupFn;
+  private readonly retrieveStripeTopup?: RetrieveStripeTopupFn;
   private readonly stopAcceptedOrderForCancel?: StopAcceptedOrderForCancelFn;
 
   constructor(
@@ -219,6 +234,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
       inspectStripePaymentIntent?: InspectStripePaymentIntentForSettlementFn;
       getStripeUsdBalance?: GetStripeUsdBalanceForSettlementFn;
       createStripeTopup?: CreateStripeTopupFn;
+      retrieveStripeTopup?: RetrieveStripeTopupFn;
       stopAcceptedOrderForCancel?: StopAcceptedOrderForCancelFn;
     },
   ) {
@@ -227,6 +243,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
       this.inspectStripePaymentIntent = options.inspectStripePaymentIntent;
       this.getStripeUsdBalance = options.getStripeUsdBalance;
       this.createStripeTopup = options.createStripeTopup;
+      this.retrieveStripeTopup = options.retrieveStripeTopup;
     } else {
       const stripeProvider = new StripeDropshipFundingProvider();
       this.refundStripePaymentIntent = (input) => stripeProvider.refundWalletPaymentIntent(input);
@@ -239,6 +256,9 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
       this.createStripeTopup =
         options?.createStripeTopup
         ?? ((input) => stripeProvider.createAdminBalanceTopup(input));
+      this.retrieveStripeTopup =
+        options?.retrieveStripeTopup
+        ?? ((input) => stripeProvider.retrieveAdminBalanceTopup(input));
     }
     this.stopAcceptedOrderForCancel = options?.stopAcceptedOrderForCancel;
   }
@@ -540,6 +560,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         waiveProcessingFee: input.waiveProcessingFee,
         waiveReturnWindowHold: input.waiveReturnWindowHold,
         waiveAchCoolingHold: input.waiveAchCoolingHold,
+        authorizeBankMandate: input.authorizeBankMandate,
         reason: input.reason,
       },
       now: input.now,
@@ -590,6 +611,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         }
 
         if (before.refundableCashBalanceCents <= 0 && before.rewardsBalanceCents <= 0) {
+          await clearVendorPendingWalletSettlementWithClient(client, input.vendorId, input.now);
           throw new DropshipError(
             "DROPSHIP_VENDOR_WALLET_SETTLEMENT_BLOCKED",
             "Wallet already has $0.00 cash and $0.00 rewards points.",
@@ -597,20 +619,179 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
           );
         }
 
-        const outcome = await settleVendorWalletForClosureWithClient(client, {
+        const { plan } = await planVendorWalletClosureSettlementWithClient(client, {
           vendorId: input.vendorId,
-          method: input.method,
-          externalReference: input.externalReference ?? null,
-          allowPartialStripeOnly: input.allowPartialStripeOnly,
-          waiveProcessingFee: input.waiveProcessingFee,
-          waiveAchCoolingHold: input.waiveAchCoolingHold,
-          reason: input.reason,
-          idempotencyKey: input.idempotencyKey,
           now: input.now,
-          refundStripePaymentIntent: this.refundStripePaymentIntent,
+          lockAccount: true,
+          waiveProcessingFee: input.waiveProcessingFee,
           inspectStripePaymentIntent: this.inspectStripePaymentIntent,
           getStripeUsdBalance: this.getStripeUsdBalance,
         });
+
+        // Never allow free-text external payout zeroing when 100% of the balance is refundable via Stripe
+        // on a real customer account (no-transfer wallet wipes are strictly fenced to QA Test Mode).
+        if (
+          !before.isQaTestAccount
+          && (input.method === "external_payout" || input.method === "split_stripe_and_external")
+          && plan.externalRequiredCashCents <= 0
+        ) {
+          throw new DropshipError(
+            "DROPSHIP_EXTERNAL_PAYOUT_RESTRICTED",
+            "Manual external payout zeroing is disabled on production customer wallets when funds are refundable via Stripe. Use automatic Stripe settlement so real money transfers to the vendor.",
+            { vendorId: input.vendorId, isQaTestAccount: false, retryable: false },
+          );
+        }
+
+        if (before.refundableCashBalanceCents > 0 && plan.achCoolingHoldDaysRemaining > 0 && !input.waiveAchCoolingHold) {
+          throw new DropshipError(
+            "DROPSHIP_VENDOR_FRESH_ACH_HOLD_ACTIVE",
+            `${DROPSHIP_FRESH_ACH_SETTLEMENT_HOLD_DAYS}-day newly-settled ACH deposit return hold is still active (${plan.achCoolingHoldDaysRemaining} day(s) remaining until ${plan.achCoolingHoldEndsAt?.toISOString().slice(0, 10) ?? "expiry"}) to prevent double-crediting an in-flight bank ACH return. Wait for the hold to clear or explicitly check 'Waive ${DROPSHIP_FRESH_ACH_SETTLEMENT_HOLD_DAYS}-day fresh ACH deposit hold'.`,
+            {
+              vendorId: input.vendorId,
+              achCoolingHoldDaysRemaining: plan.achCoolingHoldDaysRemaining,
+              achCoolingHoldEndsAt: plan.achCoolingHoldEndsAt?.toISOString() ?? null,
+              retryable: false,
+            },
+          );
+        }
+
+        // If an automatic bank transfer into Stripe is already in progress, verify whether it has settled yet
+        // instead of double-pulling a second transfer.
+        const existingPending = before.pendingWalletSettlement;
+        if (
+          input.method === "stripe_refund"
+          && existingPending?.status === "awaiting_topup"
+          && plan.achBalanceShortfallCents > 0
+        ) {
+          const topupSnapshot = this.retrieveStripeTopup
+            ? await this.retrieveStripeTopup({ topupId: existingPending.topupId }).catch(() => null)
+            : null;
+          if (!topupSnapshot || topupSnapshot.status === "pending") {
+            const eta = existingPending.expectedAvailabilityAt
+              ? ` (expected available ${existingPending.expectedAvailabilityAt.slice(0, 10)})`
+              : "";
+            return {
+              summary: `Partner #${input.vendorId} settlement is already queued awaiting Stripe bank transfer ${existingPending.topupId} ($${(existingPending.topupAmountCents / 100).toFixed(2)})${eta}. Echelon will automatically send $${(existingPending.netRefundCents / 100).toFixed(2)} to the vendor and close the wallet to $0.00 as soon as that transfer clears.`,
+              settlementQueued: true,
+            };
+          }
+        }
+
+        const queueAutomaticTopupAndRefund = async (shortfallCents: number) => {
+          if (!this.createStripeTopup) {
+            return null;
+          }
+          const topup = await this.createStripeTopup({
+            amountCents: shortfallCents,
+            vendorId: input.vendorId,
+            reason: input.reason,
+            idempotencyKey: `wallet-settlement-auto-topup:${input.idempotencyKey}`,
+            mandateAcceptance: input.authorizeBankMandate ? input.mandateAcceptance : undefined,
+          });
+          if (topup.status === "succeeded") {
+            return { topup, settledImmediately: true as const };
+          }
+          const queuedRecord: DropshipAdminPendingWalletSettlement = {
+            status: "awaiting_topup",
+            topupId: topup.topupId,
+            topupAmountCents: topup.amountCents,
+            grossBalanceCents: plan.stripeEligibleCashCents,
+            deductedFeeCents: plan.stripeDeductedFeeCents,
+            netRefundCents: plan.netStripeRefundCents,
+            waiveProcessingFee: input.waiveProcessingFee,
+            waiveReturnWindowHold: input.waiveReturnWindowHold,
+            waiveAchCoolingHold: input.waiveAchCoolingHold,
+            reason: input.reason,
+            idempotencyKey: input.idempotencyKey,
+            expectedAvailabilityAt: topup.expectedAvailabilityAt?.toISOString() ?? null,
+            queuedAt: input.now.toISOString(),
+            lastCheckedAt: input.now.toISOString(),
+            lastError: null,
+          };
+          await setVendorPendingWalletSettlementWithClient(client, input.vendorId, queuedRecord, input.now);
+          await disableVendorAutoReloadWithClient(client, input.vendorId, input.now);
+          await recordLifecycleAudit(client, {
+            vendorId: input.vendorId,
+            eventType: "vendor_wallet_settlement_queued_awaiting_topup",
+            actor: input.actor,
+            severity: "info",
+            payload: {
+              reason: input.reason,
+              topupId: topup.topupId,
+              topupStatus: topup.status,
+              topupAmountCents: topup.amountCents,
+              grossBalanceCents: plan.stripeEligibleCashCents,
+              deductedFeeCents: plan.stripeDeductedFeeCents,
+              netRefundCents: plan.netStripeRefundCents,
+              expectedAvailabilityAt: queuedRecord.expectedAvailabilityAt,
+            },
+            now: input.now,
+          });
+          const eta = topup.expectedAvailabilityAt
+            ? ` (expected in Stripe by ${topup.expectedAvailabilityAt.toISOString().slice(0, 10)})`
+            : "";
+          return {
+            topup,
+            settledImmediately: false as const,
+            summary: `Partner #${input.vendorId} automated refund queued: initiated $${(topup.amountCents / 100).toFixed(2)} bank transfer into Stripe (${topup.topupId})${eta}. Wallet keeps its $${(before.refundableCashBalanceCents / 100).toFixed(2)} ledger balance until the transfer clears, then Echelon automatically sends $${(plan.netStripeRefundCents / 100).toFixed(2)} to the vendor and zeroes the wallet.`,
+          };
+        };
+
+        if (
+          (input.method === "stripe_refund" || input.method === "split_stripe_and_external")
+          && plan.achBalanceShortfallCents > 0
+          && this.createStripeTopup
+        ) {
+          if (plan.externalRequiredCashCents > 0 && input.method === "stripe_refund" && !input.allowPartialStripeOnly) {
+            // Let settleVendorWalletForClosureWithClient throw the exact partial-eligibility diagnostic below.
+          } else {
+            const queued = await queueAutomaticTopupAndRefund(plan.achBalanceShortfallCents);
+            if (queued && !queued.settledImmediately) {
+              return {
+                summary: queued.summary,
+                settlementQueued: true,
+              };
+            }
+          }
+        }
+
+        let outcome;
+        try {
+          outcome = await settleVendorWalletForClosureWithClient(client, {
+            vendorId: input.vendorId,
+            method: input.method,
+            externalReference: input.externalReference ?? null,
+            allowPartialStripeOnly: input.allowPartialStripeOnly,
+            waiveProcessingFee: input.waiveProcessingFee,
+            waiveAchCoolingHold: input.waiveAchCoolingHold,
+            reason: input.reason,
+            idempotencyKey: input.idempotencyKey,
+            now: input.now,
+            refundStripePaymentIntent: this.refundStripePaymentIntent,
+            inspectStripePaymentIntent: this.inspectStripePaymentIntent,
+            getStripeUsdBalance: this.getStripeUsdBalance,
+          });
+        } catch (settlementErr) {
+          if (
+            input.method === "stripe_refund"
+            && this.createStripeTopup
+            && plan.netStripeRefundCents > 0
+            && isInsufficientStripeBalanceError(settlementErr)
+          ) {
+            const shortfallToPull =
+              plan.achBalanceShortfallCents > 0 ? plan.achBalanceShortfallCents : plan.netStripeRefundCents;
+            const queued = await queueAutomaticTopupAndRefund(shortfallToPull);
+            if (queued && !queued.settledImmediately) {
+              return {
+                summary: queued.summary,
+                settlementQueued: true,
+              };
+            }
+          }
+          throw settlementErr;
+        }
+
+        await clearVendorPendingWalletSettlementWithClient(client, input.vendorId, input.now);
 
         await recordLifecycleAudit(client, {
           vendorId: input.vendorId,
@@ -707,6 +888,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
           vendorId: input.vendorId,
           reason: input.reason,
           idempotencyKey: `wallet-settlement-topup:${input.idempotencyKey}`,
+          mandateAcceptance: input.mandateAcceptance,
         });
 
         await recordLifecycleAudit(client, {
@@ -730,6 +912,270 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         return `Initiated $${(topup.amountCents / 100).toFixed(2)} Stripe balance top-up (${topup.topupId}, status: ${topup.status})${eta} to cover Partner #${input.vendorId} ACH settlement.`;
       },
     });
+  }
+
+  async reconcileQueuedWalletSettlements(
+    input: AdminReconcileQueuedWalletSettlementsInput & { now: Date },
+  ): Promise<DropshipQueuedWalletSettlementReconcileResult> {
+    const result: DropshipQueuedWalletSettlementReconcileResult = {
+      scannedQueuedCount: 0,
+      settledQueuedCount: 0,
+      stillPendingCount: 0,
+      failedTopupCount: 0,
+      preExpiryAutoSettledCount: 0,
+      preExpiryAutoQueuedCount: 0,
+      errorCount: 0,
+    };
+
+    const params: unknown[] = [];
+    const where: string[] = [
+      `COALESCE(v.metadata->'pendingWalletSettlement'->>'status', '') = 'awaiting_topup'`,
+    ];
+    if (input.vendorId !== undefined) {
+      params.push(input.vendorId);
+      where.push(`v.id = $${params.length}`);
+    }
+    if (input.topupId) {
+      params.push(input.topupId);
+      where.push(`v.metadata->'pendingWalletSettlement'->>'topupId' = $${params.length}`);
+    }
+    params.push(input.limit);
+
+    const queuedRows = await this.dbPool.query<{
+      vendor_id: number;
+      pending_wallet_settlement: unknown;
+    }>(
+      `SELECT v.id AS vendor_id,
+              v.metadata->'pendingWalletSettlement' AS pending_wallet_settlement
+       FROM dropship.dropship_vendors v
+       WHERE ${where.join(" AND ")}
+       ORDER BY v.updated_at ASC
+       LIMIT $${params.length}`,
+      params,
+    );
+
+    result.scannedQueuedCount = queuedRows.rows.length;
+
+    for (const row of queuedRows.rows) {
+      const pending = parsePendingWalletSettlement(row.pending_wallet_settlement);
+      if (!pending || pending.status !== "awaiting_topup") {
+        continue;
+      }
+
+      try {
+        const [topupSnapshot, stripeBalance] = await Promise.all([
+          this.retrieveStripeTopup
+            ? this.retrieveStripeTopup({ topupId: pending.topupId }).catch(() => null)
+            : Promise.resolve(null),
+          this.getStripeUsdBalance
+            ? this.getStripeUsdBalance().catch(() => null)
+            : Promise.resolve(null),
+        ]);
+
+        if (
+          topupSnapshot
+          && (topupSnapshot.status === "failed"
+            || topupSnapshot.status === "canceled"
+            || topupSnapshot.status === "reversed")
+        ) {
+          const failureReason =
+            topupSnapshot.failureMessage?.trim()
+            || `Stripe bank transfer ${pending.topupId} ended with status '${topupSnapshot.status}'.`;
+          const failClient = await this.dbPool.connect();
+          try {
+            await failClient.query("BEGIN");
+            await loadVendorSummaryForUpdate(failClient, row.vendor_id, input.now);
+            await setVendorPendingWalletSettlementWithClient(
+              failClient,
+              row.vendor_id,
+              {
+                ...pending,
+                status: "topup_failed",
+                lastCheckedAt: input.now.toISOString(),
+                lastError: failureReason,
+              },
+              input.now,
+            );
+            await recordLifecycleAudit(failClient, {
+              vendorId: row.vendor_id,
+              eventType: "vendor_wallet_settlement_topup_failed",
+              actor: input.actor,
+              severity: "error",
+              payload: {
+                topupId: pending.topupId,
+                topupStatus: topupSnapshot.status,
+                failureCode: topupSnapshot.failureCode ?? null,
+                failureMessage: failureReason,
+              },
+              now: input.now,
+            });
+            await failClient.query("COMMIT");
+            result.failedTopupCount += 1;
+          } catch (err) {
+            await failClient.query("ROLLBACK").catch(() => undefined);
+            throw err;
+          } finally {
+            failClient.release();
+          }
+          continue;
+        }
+
+        const balanceReady =
+          (topupSnapshot && topupSnapshot.status === "succeeded")
+          || (stripeBalance !== null && stripeBalance.availableUsdCents >= pending.netRefundCents);
+
+        if (!balanceReady) {
+          result.stillPendingCount += 1;
+          continue;
+        }
+
+        const settleClient = await this.dbPool.connect();
+        try {
+          await settleClient.query("BEGIN");
+          const lockedVendor = await loadVendorSummaryForUpdate(settleClient, row.vendor_id, input.now);
+          const lockedPending = lockedVendor.pendingWalletSettlement;
+          if (!lockedPending || lockedPending.status !== "awaiting_topup" || lockedPending.topupId !== pending.topupId) {
+            await settleClient.query("COMMIT");
+            continue;
+          }
+          if (lockedVendor.refundableCashBalanceCents <= 0 && lockedVendor.rewardsBalanceCents <= 0) {
+            await clearVendorPendingWalletSettlementWithClient(settleClient, row.vendor_id, input.now);
+            await settleClient.query("COMMIT");
+            continue;
+          }
+          if (
+            lockedVendor.status === "active"
+            || lockedVendor.inFlightOrderCount > 0
+            || lockedVendor.openRmaCount > 0
+            || lockedVendor.pendingBalanceCents > 0
+            || (lockedVendor.settlementHoldDaysRemaining > 0 && !lockedPending.waiveReturnWindowHold)
+          ) {
+            result.stillPendingCount += 1;
+            await settleClient.query("COMMIT");
+            continue;
+          }
+
+          const outcome = await settleVendorWalletForClosureWithClient(settleClient, {
+            vendorId: row.vendor_id,
+            method: "stripe_refund",
+            externalReference: null,
+            allowPartialStripeOnly: true,
+            waiveProcessingFee: lockedPending.waiveProcessingFee,
+            waiveAchCoolingHold: lockedPending.waiveAchCoolingHold,
+            reason: lockedPending.reason,
+            idempotencyKey: `${lockedPending.idempotencyKey}:queued-complete`,
+            now: input.now,
+            refundStripePaymentIntent: this.refundStripePaymentIntent,
+            inspectStripePaymentIntent: this.inspectStripePaymentIntent,
+            getStripeUsdBalance: this.getStripeUsdBalance,
+          });
+
+          await clearVendorPendingWalletSettlementWithClient(settleClient, row.vendor_id, input.now);
+          await recordLifecycleAudit(settleClient, {
+            vendorId: row.vendor_id,
+            eventType: "vendor_wallet_settled_from_queued_topup",
+            actor: input.actor,
+            severity: "warning",
+            payload: {
+              topupId: lockedPending.topupId,
+              reason: lockedPending.reason,
+              refundedCashCents: outcome.refundedCashCents,
+              netPayoutToVendorCents: outcome.netPayoutToVendorCents,
+              deductedProcessingFeeCents: outcome.deductedProcessingFeeCents,
+              remainingCashBalanceCents: outcome.remainingCashBalanceCents,
+              forfeitedRewardsCents: outcome.forfeitedRewardsCents,
+              stripeRefunds: outcome.stripeRefunds,
+            },
+            now: input.now,
+          });
+          await settleClient.query("COMMIT");
+          result.settledQueuedCount += 1;
+        } catch (settleErr) {
+          await settleClient.query("ROLLBACK").catch(() => undefined);
+          if (isInsufficientStripeBalanceError(settleErr)) {
+            result.stillPendingCount += 1;
+            continue;
+          }
+          throw settleErr;
+        } finally {
+          settleClient.release();
+        }
+      } catch {
+        result.errorCount += 1;
+      }
+    }
+
+    if (input.includePreExpiryInactiveAchSweep && input.vendorId === undefined && !input.topupId) {
+      const preExpiryCutoff = new Date(
+        input.now.getTime() - DROPSHIP_PRE_EXPIRY_ACH_AUTO_SETTLEMENT_DAYS * DAY_MS,
+      );
+      const maxCutoff = new Date(
+        input.now.getTime() - DROPSHIP_STRIPE_ACH_REFUND_WINDOW_DAYS * DAY_MS,
+      );
+      const expiringVendors = await this.dbPool.query<{ vendor_id: number }>(
+        `SELECT DISTINCT v.id AS vendor_id
+         FROM dropship.dropship_vendors v
+         JOIN dropship.dropship_wallet_accounts wa ON wa.vendor_id = v.id
+         JOIN dropship.dropship_wallet_ledger wl ON wl.vendor_id = v.id
+         WHERE v.status IN ('lapsed', 'paused', 'suspended')
+           AND LOWER(COALESCE(v.metadata->>'isQaTestAccount', 'false')) NOT IN ('true', '1')
+           AND COALESCE(v.metadata->'pendingWalletSettlement'->>'status', '') <> 'awaiting_topup'
+           AND wa.available_balance_cents > 0
+           AND wa.pending_balance_cents = 0
+           AND wl.type = 'funding'
+           AND wl.status = 'settled'
+           AND wl.reference_type = 'stripe_payment_intent'
+           AND wl.created_at <= $1
+           AND wl.created_at > $2
+         LIMIT $3`,
+        [preExpiryCutoff, maxCutoff, input.limit],
+      );
+
+      for (const candidate of expiringVendors.rows) {
+        try {
+          const checkClient = await this.dbPool.connect();
+          let eligible = false;
+          try {
+            const summary = await loadVendorSummaryById(checkClient, candidate.vendor_id, input.now);
+            eligible =
+              summary.status !== "active"
+              && summary.status !== "closed"
+              && summary.inFlightOrderCount === 0
+              && summary.openRmaCount === 0
+              && summary.pendingBalanceCents === 0
+              && summary.settlementHoldDaysRemaining === 0
+              && summary.refundableCashBalanceCents > 0;
+          } finally {
+            checkClient.release();
+          }
+          if (!eligible) continue;
+
+          const dateKey = input.now.toISOString().slice(0, 10);
+          const autoRes = await this.settleVendorWallet({
+            vendorId: candidate.vendor_id,
+            method: "stripe_refund",
+            allowPartialStripeOnly: true,
+            waiveProcessingFee: false,
+            waiveReturnWindowHold: false,
+            waiveAchCoolingHold: false,
+            authorizeBankMandate: false,
+            reason: `Automated pre-${DROPSHIP_STRIPE_ACH_REFUND_WINDOW_DAYS}-day ACH refund window settlement on inactive account`,
+            idempotencyKey: `auto-pre180d-ach-settle:${candidate.vendor_id}:${dateKey}`,
+            actor: { actorType: "system", actorId: "pre-180d-ach-sweep" },
+            now: input.now,
+          });
+          if (autoRes.settlementQueued) {
+            result.preExpiryAutoQueuedCount += 1;
+          } else {
+            result.preExpiryAutoSettledCount += 1;
+          }
+        } catch {
+          result.errorCount += 1;
+        }
+      }
+    }
+
+    return result;
   }
 
   async closeVendor(
@@ -967,6 +1413,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         vendorId: input.vendorId,
         confirmation: input.confirmation,
         cancelOpenTestOrdersAndRmas: input.cancelOpenTestOrdersAndRmas,
+        wipeTestWalletBalance: input.wipeTestWalletBalance,
         reason: input.reason,
       },
       now: input.now,
@@ -984,6 +1431,8 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         let refundedOrderCashCents = 0;
         let refundedOrderRewardsCents = 0;
         let closedTestRmas = 0;
+        let wipedTestWalletCashCents = 0;
+        let wipedTestWalletRewardsCents = 0;
 
         if (input.cancelOpenTestOrdersAndRmas) {
           const neverCharged = await cancelNeverChargedTestIntakesForQaResetWithClient(client, {
@@ -1136,6 +1585,33 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
           [input.vendorId, input.now],
         );
 
+        // 5b. Optional QA-only no-transfer test balance wipe (strictly fenced behind isQaTestAccount === true).
+        if (input.wipeTestWalletBalance) {
+          const postOrderSummary = await loadVendorSummaryById(client, input.vendorId, input.now);
+          if (postOrderSummary.pendingBalanceCents > 0) {
+            throw new DropshipError(
+              "DROPSHIP_WALLET_SETTLEMENT_PENDING_FUNDS_BLOCKED",
+              `Cannot wipe QA test wallet balance while $${(postOrderSummary.pendingBalanceCents / 100).toFixed(2)} in pending deposits is still clearing.`,
+              { vendorId: input.vendorId, pendingBalanceCents: postOrderSummary.pendingBalanceCents, retryable: false },
+            );
+          }
+          if (postOrderSummary.refundableCashBalanceCents > 0 || postOrderSummary.rewardsBalanceCents > 0) {
+            const wiped = await settleVendorWalletForClosureWithClient(client, {
+              vendorId: input.vendorId,
+              method: "external_payout",
+              externalReference: "qa-test-no-transfer-wipe",
+              allowPartialStripeOnly: false,
+              waiveProcessingFee: true,
+              waiveAchCoolingHold: true,
+              reason: `QA Test Reset no-transfer balance wipe: ${input.reason}`,
+              idempotencyKey: `qa-reset-wallet-wipe:${input.idempotencyKey}`,
+              now: input.now,
+            });
+            wipedTestWalletCashCents = wiped.refundedCashCents;
+            wipedTestWalletRewardsCents = wiped.forfeitedRewardsCents;
+          }
+        }
+
         // 6. Reset auth passkeys, password, challenges, and active browser sessions so Step 4 SSO & Passkey run fresh.
         await client.query(`DELETE FROM dropship.dropship_passkey_credentials WHERE member_id = $1`, [before.memberId]);
         await client.query(`DELETE FROM dropship.dropship_sensitive_action_challenges WHERE member_id = $1`, [before.memberId]);
@@ -1167,7 +1643,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
                listing_hold_reconciled_at = $2,
                listing_hold_detail = NULL,
                metadata = jsonb_set(
-                 COALESCE(metadata, '{}'::jsonb),
+                 COALESCE(metadata, '{}'::jsonb) - 'pendingWalletSettlement',
                  '{isQaTestAccount}',
                  'true'::jsonb,
                  true
@@ -1194,6 +1670,8 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
             refundedOrderCashCents,
             refundedOrderRewardsCents,
             closedTestRmas,
+            wipedTestWalletCashCents,
+            wipedTestWalletRewardsCents,
           },
           now: input.now,
         });
@@ -1208,6 +1686,11 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         }
         if (closedTestRmas > 0) {
           clearedParts.push(`${closedTestRmas} open test RMA(s) closed`);
+        }
+        if (wipedTestWalletCashCents > 0 || wipedTestWalletRewardsCents > 0) {
+          clearedParts.push(
+            `QA test wallet wiped to $0.00 ($${(wipedTestWalletCashCents / 100).toFixed(2)} cash${wipedTestWalletRewardsCents > 0 ? ` + $${(wipedTestWalletRewardsCents / 100).toFixed(2)} pts` : ""})`,
+          );
         }
         const clearedSuffix = clearedParts.length > 0 ? `; ${clearedParts.join(", ")}` : "";
 
@@ -1227,7 +1710,9 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
       client: PoolClient,
       before: DropshipAdminVendorSummaryItem,
       requestHash: string,
-    ) => Promise<string | { summary: string; partialWarning?: string | null }>;
+    ) => Promise<
+      string | { summary: string; partialWarning?: string | null; settlementQueued?: boolean }
+    >;
   }): Promise<DropshipAdminVendorLifecycleMutationResult> {
     const requestHash = createHash("sha256")
       .update(JSON.stringify(input.requestPayload))
@@ -1270,6 +1755,8 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
       const mutationOut = await input.mutate(client, before, requestHash);
       const summary = typeof mutationOut === "string" ? mutationOut : mutationOut.summary;
       const partialWarning = typeof mutationOut === "string" ? null : mutationOut.partialWarning ?? null;
+      const settlementQueued =
+        typeof mutationOut === "string" ? false : Boolean(mutationOut.settlementQueued);
       const after = await loadVendorSummaryById(client, input.vendorId, input.now);
 
       await client.query(
@@ -1294,6 +1781,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         action: input.action,
         summary,
         ...(partialWarning ? { partialWarning } : {}),
+        ...(settlementQueued ? { settlementQueued: true } : {}),
       };
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined);
@@ -1517,9 +2005,106 @@ function mapVendorSummaryRow(row: VendorSummaryRow, now: Date): DropshipAdminVen
     rewardsBalanceCents,
     refundableCashBalanceCents,
     autoReloadEnabled: row.auto_reload_enabled === true,
+    pendingWalletSettlement: parsePendingWalletSettlement(row.pending_wallet_settlement),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function parsePendingWalletSettlement(raw: unknown): DropshipAdminPendingWalletSettlement | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const status = obj.status;
+  if (status !== "awaiting_topup" && status !== "topup_failed") return null;
+  const topupId = typeof obj.topupId === "string" && obj.topupId.trim() ? obj.topupId.trim() : null;
+  if (!topupId) return null;
+  try {
+    return {
+      status,
+      topupId,
+      topupAmountCents: readIntegerCents(obj.topupAmountCents ?? 0, "topupAmountCents", false),
+      grossBalanceCents: readIntegerCents(obj.grossBalanceCents ?? 0, "grossBalanceCents", false),
+      deductedFeeCents: readIntegerCents(obj.deductedFeeCents ?? 0, "deductedFeeCents", false),
+      netRefundCents: readIntegerCents(obj.netRefundCents ?? 0, "netRefundCents", false),
+      waiveProcessingFee: obj.waiveProcessingFee === true,
+      waiveReturnWindowHold: obj.waiveReturnWindowHold === true,
+      waiveAchCoolingHold: obj.waiveAchCoolingHold === true,
+      reason: typeof obj.reason === "string" && obj.reason.trim() ? obj.reason.trim() : "Queued wallet settlement",
+      idempotencyKey:
+        typeof obj.idempotencyKey === "string" && obj.idempotencyKey.trim()
+          ? obj.idempotencyKey.trim()
+          : `queued-${topupId}`,
+      expectedAvailabilityAt:
+        typeof obj.expectedAvailabilityAt === "string" && obj.expectedAvailabilityAt.trim()
+          ? obj.expectedAvailabilityAt
+          : null,
+      queuedAt: typeof obj.queuedAt === "string" ? obj.queuedAt : new Date(0).toISOString(),
+      lastCheckedAt: typeof obj.lastCheckedAt === "string" ? obj.lastCheckedAt : null,
+      lastError: typeof obj.lastError === "string" && obj.lastError.trim() ? obj.lastError : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function setVendorPendingWalletSettlementWithClient(
+  client: PoolClient,
+  vendorId: number,
+  pending: DropshipAdminPendingWalletSettlement,
+  now: Date,
+): Promise<void> {
+  await client.query(
+    `UPDATE dropship.dropship_vendors
+     SET metadata = jsonb_set(
+           COALESCE(metadata, '{}'::jsonb),
+           '{pendingWalletSettlement}',
+           $2::jsonb,
+           true
+         ),
+         updated_at = $3
+     WHERE id = $1`,
+    [vendorId, JSON.stringify(pending), now],
+  );
+}
+
+async function clearVendorPendingWalletSettlementWithClient(
+  client: PoolClient,
+  vendorId: number,
+  now: Date,
+): Promise<void> {
+  await client.query(
+    `UPDATE dropship.dropship_vendors
+     SET metadata = COALESCE(metadata, '{}'::jsonb) - 'pendingWalletSettlement',
+         updated_at = $2
+     WHERE id = $1
+       AND metadata ? 'pendingWalletSettlement'`,
+    [vendorId, now],
+  );
+}
+
+async function disableVendorAutoReloadWithClient(
+  client: PoolClient,
+  vendorId: number,
+  now: Date,
+): Promise<void> {
+  await client.query(
+    `UPDATE dropship.dropship_auto_reload_settings
+     SET enabled = false,
+         updated_at = $2
+     WHERE vendor_id = $1
+       AND enabled = true`,
+    [vendorId, now],
+  );
+}
+
+function isInsufficientStripeBalanceError(error: unknown): boolean {
+  if (!(error instanceof DropshipError)) return false;
+  if (error.code !== "DROPSHIP_STRIPE_REFUND_REJECTED") return false;
+  const stripeCode = typeof error.context?.stripeCode === "string" ? error.context.stripeCode : "";
+  return (
+    stripeCode === "insufficient_funds"
+    || /insufficient funds|available balance|settled stripe balance is currently below/i.test(error.message)
+  );
 }
 
 function normalizeEntitlementStatus(value: string): DropshipEntitlementStatus {

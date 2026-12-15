@@ -960,7 +960,14 @@ function makeStripeDouble() {
       })),
     },
     setupIntents: {
+      create: vi.fn(),
+      list: vi.fn(async () => ({ data: [] })),
       retrieve: vi.fn(),
+    },
+    topups: {
+      create: vi.fn(),
+      retrieve: vi.fn(),
+      list: vi.fn(async () => ({ data: [] })),
     },
     accounts: {
       retrieve: vi.fn(async () => ({
@@ -977,7 +984,16 @@ function makeStripeDouble() {
     checkout: { sessions: { create: ReturnType<typeof vi.fn> } };
     webhooks: { constructEvent: ReturnType<typeof vi.fn> };
     paymentIntents: { create: ReturnType<typeof vi.fn> };
-    setupIntents: { retrieve: ReturnType<typeof vi.fn> };
+    setupIntents: {
+      create: ReturnType<typeof vi.fn>;
+      list: ReturnType<typeof vi.fn>;
+      retrieve: ReturnType<typeof vi.fn>;
+    };
+    topups: {
+      create: ReturnType<typeof vi.fn>;
+      retrieve: ReturnType<typeof vi.fn>;
+      list: ReturnType<typeof vi.fn>;
+    };
     accounts: { retrieve: ReturnType<typeof vi.fn> };
     paymentMethods: { retrieve: ReturnType<typeof vi.fn>; detach: ReturnType<typeof vi.fn> };
   };
@@ -1299,5 +1315,117 @@ describe("StripeDropshipFundingProvider.detachPaymentMethod (funding method remo
       if (prevShared === undefined) delete process.env.STRIPE_WEBHOOK_SECRET;
       else process.env.STRIPE_WEBHOOK_SECRET = prevShared;
     }
+  });
+
+  it("auto-authorizes an online ACH mandate on Card Shellz's payout BankAccount via SetupIntents when topups.create lacks a mandate", async () => {
+    const stripe = makeStripeDouble();
+    stripe.topups.create
+      .mockRejectedValueOnce(
+        new Stripe.errors.StripeInvalidRequestError({
+          type: "invalid_request_error",
+          message:
+            "BankAccount ba_1MheScLj9KCKEDkYBW7eMDDJ must have an active mandate to be valid. Please associate a mandate with this BankAccount by passing mandate_data to SetupIntents.",
+          statusCode: 400,
+          requestId: "req_mandate_missing",
+        }),
+      )
+      .mockResolvedValueOnce({
+        id: "tu_auto_mandated_18427",
+        amount: 18427,
+        status: "pending",
+        expected_availability_date: 1_797_500_000,
+        failure_code: null,
+        failure_message: null,
+      });
+    stripe.setupIntents.create.mockResolvedValueOnce({
+      id: "seti_platform_mandate_1",
+      status: "succeeded",
+      payment_method: "pm_platform_inbound_1",
+    });
+
+    const provider = new StripeDropshipFundingProvider({
+      stripeClient: stripe,
+      webhookSecret: "whsec_test",
+    });
+
+    const res = await provider.createAdminBalanceTopup({
+      amountCents: 18427,
+      vendorId: 1,
+      reason: "Cover Partner #1 ACH settlement",
+      idempotencyKey: "topup-mandate-test-001",
+      mandateAcceptance: {
+        ipAddress: "203.0.113.42",
+        userAgent: "Mozilla/5.0 EchelonAdmin",
+      },
+    });
+
+    expect(stripe.setupIntents.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        confirm: true,
+        payment_method: "ba_1MheScLj9KCKEDkYBW7eMDDJ",
+        payment_method_types: ["us_bank_account"],
+        attach_to_self: true,
+        flow_directions: ["inbound"],
+        mandate_data: {
+          customer_acceptance: {
+            type: "online",
+            online: {
+              ip_address: "203.0.113.42",
+              user_agent: "Mozilla/5.0 EchelonAdmin",
+            },
+          },
+        },
+      }),
+      { idempotencyKey: "topup-mandate-test-001:mandate:self" },
+    );
+    expect(stripe.topups.create).toHaveBeenCalledTimes(2);
+    expect(res).toMatchObject({
+      topupId: "tu_auto_mandated_18427",
+      amountCents: 18427,
+      status: "pending",
+    });
+  });
+
+  it("parses topup.succeeded and topup.failed webhooks into platform_topup_updated events", async () => {
+    const stripe = makeStripeDouble();
+    const provider = new StripeDropshipFundingProvider({
+      stripeClient: stripe,
+      webhookSecret: "whsec_test",
+    });
+
+    stripe.webhooks.constructEvent.mockReturnValueOnce({
+      id: "evt_tu_1",
+      type: "topup.succeeded",
+      data: {
+        object: {
+          id: "tu_live_18427",
+          object: "topup",
+          amount: 18427,
+          status: "succeeded",
+          metadata: {
+            type: "dropship_wallet_settlement_shortfall_topup",
+            dropship_vendor_id: "1",
+          },
+          failure_code: null,
+          failure_message: null,
+        },
+      },
+    });
+
+    const succeeded = await provider.parseWebhookEvent({
+      rawBody: Buffer.from("{}"),
+      signature: "t=1,v1=ok",
+    });
+    expect(succeeded).toEqual({
+      kind: "platform_topup_updated",
+      providerEventId: "evt_tu_1",
+      eventType: "topup.succeeded",
+      topupId: "tu_live_18427",
+      status: "succeeded",
+      amountCents: 18427,
+      vendorId: 1,
+      failureCode: null,
+      failureMessage: null,
+    });
   });
 });

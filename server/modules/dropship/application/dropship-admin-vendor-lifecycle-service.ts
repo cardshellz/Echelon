@@ -12,10 +12,16 @@ import { createDropshipPlatformLogger } from "./dropship-platform-logger";
 export const DROPSHIP_POST_SHIPMENT_SETTLEMENT_HOLD_DAYS = 30;
 export const DROPSHIP_FRESH_ACH_SETTLEMENT_HOLD_DAYS = 14;
 export const DROPSHIP_STRIPE_ACH_REFUND_WINDOW_DAYS = 180;
+export const DROPSHIP_PRE_EXPIRY_ACH_AUTO_SETTLEMENT_DAYS = 150;
 
 const positiveIntSchema = z.number().int().positive();
 const idempotencyKeySchema = z.string().trim().min(8).max(200);
 const reasonSchema = z.string().trim().min(3).max(500);
+
+export const adminMandateAcceptanceSchema = z.object({
+  ipAddress: z.string().trim().min(1).max(120),
+  userAgent: z.string().trim().min(1).max(512),
+}).strict();
 
 export const dropshipAdminVendorLifecycleActorSchema = z.object({
   actorType: z.enum(["admin", "system"]),
@@ -52,6 +58,8 @@ export const adminSettleVendorWalletInputSchema = z.object({
   waiveProcessingFee: z.boolean().default(false),
   waiveReturnWindowHold: z.boolean().default(false),
   waiveAchCoolingHold: z.boolean().default(false),
+  authorizeBankMandate: z.boolean().default(true),
+  mandateAcceptance: adminMandateAcceptanceSchema.optional(),
   reason: reasonSchema,
   idempotencyKey: idempotencyKeySchema,
   actor: dropshipAdminVendorLifecycleActorSchema,
@@ -65,6 +73,7 @@ export const adminPreviewVendorWalletSettlementInputSchema = z.object({
 export const adminTopupStripeShortfallInputSchema = z.object({
   vendorId: positiveIntSchema,
   amountCents: positiveIntSchema,
+  mandateAcceptance: adminMandateAcceptanceSchema.optional(),
   reason: reasonSchema,
   idempotencyKey: idempotencyKeySchema,
   actor: dropshipAdminVendorLifecycleActorSchema,
@@ -82,9 +91,18 @@ export const adminResetTestVendorInputSchema = z.object({
   vendorId: positiveIntSchema,
   confirmation: z.literal("RESET"),
   cancelOpenTestOrdersAndRmas: z.boolean().default(false),
+  wipeTestWalletBalance: z.boolean().default(false),
   reason: reasonSchema,
   idempotencyKey: idempotencyKeySchema,
   actor: dropshipAdminVendorLifecycleActorSchema,
+}).strict();
+
+export const adminReconcileQueuedWalletSettlementsInputSchema = z.object({
+  vendorId: positiveIntSchema.optional(),
+  topupId: z.string().trim().min(3).max(200).optional(),
+  limit: z.number().int().min(1).max(200).default(50),
+  includePreExpiryInactiveAchSweep: z.boolean().default(false),
+  actor: dropshipAdminVendorLifecycleActorSchema.default({ actorType: "system" }),
 }).strict();
 
 export type ListDropshipAdminVendorsInput = z.infer<typeof listDropshipAdminVendorsInputSchema>;
@@ -95,6 +113,27 @@ export type AdminPreviewVendorWalletSettlementInput = z.infer<typeof adminPrevie
 export type AdminTopupStripeShortfallInput = z.infer<typeof adminTopupStripeShortfallInputSchema>;
 export type AdminSetQaTestModeInput = z.infer<typeof adminSetQaTestModeInputSchema>;
 export type AdminResetTestVendorInput = z.infer<typeof adminResetTestVendorInputSchema>;
+export type AdminReconcileQueuedWalletSettlementsInput = z.infer<
+  typeof adminReconcileQueuedWalletSettlementsInputSchema
+>;
+
+export interface DropshipAdminPendingWalletSettlement {
+  status: "awaiting_topup" | "topup_failed";
+  topupId: string;
+  topupAmountCents: number;
+  grossBalanceCents: number;
+  deductedFeeCents: number;
+  netRefundCents: number;
+  waiveProcessingFee: boolean;
+  waiveReturnWindowHold: boolean;
+  waiveAchCoolingHold: boolean;
+  reason: string;
+  idempotencyKey: string;
+  expectedAvailabilityAt: string | null;
+  queuedAt: string;
+  lastCheckedAt: string | null;
+  lastError: string | null;
+}
 
 export interface DropshipAdminVendorSummaryItem {
   vendorId: number;
@@ -123,6 +162,7 @@ export interface DropshipAdminVendorSummaryItem {
   rewardsBalanceCents: number;
   refundableCashBalanceCents: number;
   autoReloadEnabled: boolean;
+  pendingWalletSettlement?: DropshipAdminPendingWalletSettlement | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -150,6 +190,7 @@ export type DropshipAdminVendorLifecycleAction =
   | "close"
   | "settle_wallet"
   | "topup_stripe_shortfall"
+  | "reconcile_queued_settlement"
   | "set_qa_test_mode"
   | "reset_test";
 
@@ -210,6 +251,17 @@ export interface DropshipAdminVendorLifecycleMutationResult {
   action: DropshipAdminVendorLifecycleAction;
   summary: string;
   partialWarning?: string | null;
+  settlementQueued?: boolean;
+}
+
+export interface DropshipQueuedWalletSettlementReconcileResult {
+  scannedQueuedCount: number;
+  settledQueuedCount: number;
+  stillPendingCount: number;
+  failedTopupCount: number;
+  preExpiryAutoSettledCount: number;
+  preExpiryAutoQueuedCount: number;
+  errorCount: number;
 }
 
 export interface DropshipAdminVendorLifecycleRepository {
@@ -224,6 +276,9 @@ export interface DropshipAdminVendorLifecycleRepository {
   topupStripeShortfall?(
     input: AdminTopupStripeShortfallInput & { now: Date },
   ): Promise<DropshipAdminVendorLifecycleMutationResult>;
+  reconcileQueuedWalletSettlements?(
+    input: AdminReconcileQueuedWalletSettlementsInput & { now: Date },
+  ): Promise<DropshipQueuedWalletSettlementReconcileResult>;
   closeVendor(input: AdminCloseVendorInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
   setQaTestMode(input: AdminSetQaTestModeInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
   resetTestVendor(input: AdminResetTestVendorInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
@@ -315,6 +370,41 @@ export class DropshipAdminVendorLifecycleService {
     const parsed = parseOrThrow(adminResetTestVendorInputSchema, input);
     const result = await this.deps.repository.resetTestVendor({ ...parsed, now: this.deps.clock.now() });
     this.logMutation(result, parsed.actor.actorId);
+    return result;
+  }
+
+  async reconcileQueuedWalletSettlements(
+    input: unknown = {},
+  ): Promise<DropshipQueuedWalletSettlementReconcileResult> {
+    const parsed = parseOrThrow(adminReconcileQueuedWalletSettlementsInputSchema, input);
+    if (!this.deps.repository.reconcileQueuedWalletSettlements) {
+      return {
+        scannedQueuedCount: 0,
+        settledQueuedCount: 0,
+        stillPendingCount: 0,
+        failedTopupCount: 0,
+        preExpiryAutoSettledCount: 0,
+        preExpiryAutoQueuedCount: 0,
+        errorCount: 0,
+      };
+    }
+    const result = await this.deps.repository.reconcileQueuedWalletSettlements({
+      ...parsed,
+      now: this.deps.clock.now(),
+    });
+    if (
+      result.settledQueuedCount > 0
+      || result.failedTopupCount > 0
+      || result.preExpiryAutoSettledCount > 0
+      || result.preExpiryAutoQueuedCount > 0
+      || result.errorCount > 0
+    ) {
+      this.deps.logger.info({
+        code: "DROPSHIP_QUEUED_WALLET_SETTLEMENTS_RECONCILED",
+        message: "Dropship queued wallet settlements reconciled.",
+        context: { ...result, vendorId: parsed.vendorId ?? null, topupId: parsed.topupId ?? null },
+      });
+    }
     return result;
   }
 
