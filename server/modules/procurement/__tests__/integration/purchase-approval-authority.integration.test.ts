@@ -994,6 +994,37 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
     expect(await evidence()).toEqual(before);
   });
 
+  it.each([
+    { endpoint: "cancel", status: "sent", active: true },
+    { endpoint: "void", status: "acknowledged", active: false },
+  ] as const)("blocks /$endpoint while purchase receiving remains unresolved", async ({ endpoint, status, active }) => {
+    requestActor = "lead-user";
+    await pool.query("UPDATE procurement.purchase_orders SET status=$1,physical_status=$1 WHERE id=1", [status]);
+    const before = await evidence();
+    try {
+      // A mixed receipt has no header PO. A posted hold-only receipt has
+      // no PO credit, so both purchases still have a voidable status.
+      await pool.query(`INSERT INTO procurement.receiving_orders(id,receipt_number,status,source_type,purchase_order_id)
+        VALUES(94,'CANCEL-TEST',$1,$2,$3)`, [active ? "open" : "closed", active ? "shipment" : "po", active ? null : 1]);
+      await pool.query("INSERT INTO procurement.receiving_lines(id,receiving_order_id,purchase_order_line_id) VALUES(95,94,11)");
+      if (!active) await pool.query(`INSERT INTO procurement.receiving_quarantine_observations(
+        id,receiving_order_id,purchase_order_line_id,observed_qty,received_qty,returned_qty,awaiting_receipt_qty)
+        VALUES(96,94,11,1,0,0,0)`);
+      expect(await postCancellation(endpoint)).toMatchObject({
+        status: 409, body: { details: { code: "PO_CANCEL_RECEIVING_PENDING", purchaseOrderId: 1,
+          activeReceiptId: active ? 94 : null, observationId: active ? null : 96 } },
+      });
+      expect(await evidence()).toEqual(before);
+      if (active) await pool.query("UPDATE procurement.receiving_orders SET status='cancelled' WHERE id=94");
+      else await pool.query("UPDATE procurement.receiving_quarantine_observations SET returned_qty=1 WHERE id=96");
+      expect((await postCancellation(endpoint)).status).toBe(200);
+    } finally {
+      await pool.query(`DELETE FROM procurement.receiving_quarantine_observations WHERE id=96;
+        DELETE FROM procurement.receiving_lines WHERE id=95;
+        DELETE FROM procurement.receiving_orders WHERE id=94`);
+    }
+  });
+
   it.each(["cancel", "void"] as const)("accepts current approval-only authority for an issued PO through /%s", async (endpoint) => {
     requestActor = "lead-user";
     await pool.query("UPDATE procurement.purchase_orders SET status='sent',physical_status='sent' WHERE id=1");

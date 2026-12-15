@@ -6,6 +6,7 @@ import { mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import pg from "pg";
+import type { PutawayQueueItemDto } from "../../../shared/procurement/putaway-command";
 
 export interface ConnectedActor { id: string; username: string; password: string; role: string; roleId: number }
 interface Ready {
@@ -18,13 +19,17 @@ export interface ConnectedState {
   authority: string; receiptStatus: string; receiptNotes: string | null;
   lines: Array<{ id: number; productId: number | null; productVariantId: number | null; expectedQty: number; receivedQty: number;
     damagedQty: number; unitsPerVariantSnapshot: number | null; putawayLocationId: number | null; status: string }>;
+  receivingAudits: { action: string; actor: string }[];
   entryAudits: number; receiptTransactions: number; stockReceivedBasePieces: number;
   quantityReceiptCommands: number; quantityReceiptEntries: number; onHandBasePieces: number;
+  dockOnHandQty: number; pickOnHandQty: number;
+  putawayAllocations: number; putawayAllocatedQty: number;
   catalogProducts: Array<Record<string, unknown>>; catalogVariants: Array<Record<string, unknown>>;
 }
 export interface Backend extends Ready {
   control<T>(path: string, body?: unknown): Promise<T>;
   state(): Promise<ConnectedState>;
+  pendingPutaway(): Promise<PutawayQueueItemDto[]>;
 }
 
 /** Only runtime essentials and explicit disposable-test configuration cross into
@@ -131,6 +136,7 @@ export const test = base.extend<{ backend: Backend }>({
       await use({ ...active,
         control: <T>(path: string, body?: unknown) => control<T>(request, active, token, path, body),
         state: () => control<ConnectedState>(request, active, token, "state"),
+        pendingPutaway: () => control<PutawayQueueItemDto[]>(request, active, token, "pending-putaway"),
       });
     } finally {
       const cleanupErrors: unknown[] = [];

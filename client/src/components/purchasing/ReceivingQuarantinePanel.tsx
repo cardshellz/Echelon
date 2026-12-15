@@ -24,7 +24,7 @@ interface Props {
   onCommandPendingChange(blocked: boolean): void;
   onAcceptAllCapabilityChange(capability: { allowed: boolean; reason: string | null }): void;
   onReceiptChanged(): Promise<void>;
-  requestedIntake?: { receivingLineId: number; requestId: number };
+  requestedIntake?: { receivingLineId: number | null; requestId: number };
   onDraftChange?(pending: boolean): void;
 }
 
@@ -113,12 +113,12 @@ export function ReceivingQuarantinePanel({ receipt, locations, disabled, onComma
       return;
     }
     if (locked || !view.canRecord.allowed || ["closed", "cancelled"].includes(receipt.status)
-      || !receipt.lines?.some(line => line.id === requestedIntake.receivingLineId)) {
+      || (requestedIntake.receivingLineId !== null && !receipt.lines?.some(line => line.id === requestedIntake.receivingLineId))) {
       setDraftNotice("This line cannot be held now. Review the receipt and any pending quarantine action.");
       return;
     }
     setSuccess(null); setDraftNotice(null);
-    setInitialLineId(requestedIntake.receivingLineId);
+    setInitialLineId(requestedIntake.receivingLineId ?? undefined);
     setShowIntake(true);
   }, [requestedIntake, loading, view, drafting, locked, receipt.lines, receipt.status]);
 
@@ -187,7 +187,7 @@ export function ReceivingQuarantinePanel({ receipt, locations, disabled, onComma
 
   return <Card data-testid="receiving-quarantine-panel" id="receipt-quarantine" ref={panel} tabIndex={-1}>
     <CardHeader className="pb-3"><CardTitle className="text-base">Quarantine custody</CardTitle>
-      <p className="text-sm text-muted-foreground">Damaged or unexpected goods are held separately and unavailable for sale until an explicit resolution and receipt acceptance.</p>
+      <p className="text-sm text-muted-foreground">Keep damaged or unexpected goods on hold until you decide what to do with them.</p>
     </CardHeader>
     <CardContent className="space-y-4">
       {loading && <p role="status" className="text-sm">Loading quarantine custody…</p>}
@@ -210,7 +210,7 @@ export function ReceivingQuarantinePanel({ receipt, locations, disabled, onComma
           {!view.canRecord.allowed && <p className="text-sm text-muted-foreground">{view.canRecord.reason}</p>}
         </div>
         {showIntake && <QuarantineIntakeForm receiptId={scope} initialLineId={initialLineId} lines={receipt.lines ?? []} allowKnownLine={!["closed", "cancelled"].includes(receipt.status)} locations={holdingLocations} disabled={locked} onSubmit={submit} onCancel={() => setShowIntake(false)} />}
-        {view.observations.length === 0 && <p className="text-sm text-muted-foreground">No quarantine custody recorded for this receipt.</p>}
+        {view.observations.length === 0 && <p className="text-sm text-muted-foreground">No goods on hold.</p>}
         {view.observations.map((observation) => <section key={observation.id} aria-label={`Quarantine observation ${observation.id}`} className="space-y-3 rounded border p-3">
           <div className="flex flex-wrap items-start justify-between gap-2"><h4 className="font-medium">{observation.description}</h4><Badge variant="outline">{observation.physicalHeldQty} {observation.unitLabel} held</Badge></div>
           <p className="text-sm">{observation.observedSku ? `${observation.observedSku} · ` : ""}{observation.condition} · {observation.holdingLocationLabel}</p>

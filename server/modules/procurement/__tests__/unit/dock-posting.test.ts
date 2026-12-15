@@ -63,10 +63,11 @@ describe("purchasing quarantine decisions", () => {
   });
 
   it("preserves half cents across repeated partial losses and rejects inconsistent historical evidence", () => {
-    expect(incrementalLossCents({ exactMills: "0", recordedCents: "0" }, 0, 1)).toBe(0);
-    expect(incrementalLossCents({ exactMills: "0", recordedCents: "0" }, 50, 1)).toBe(1);
-    expect(incrementalLossCents({ exactMills: "50", recordedCents: "1" }, 50, 1)).toBe(0);
-    expect(() => incrementalLossCents({ exactMills: "50", recordedCents: "0" }, 50, 1)).toThrow(/history/);
-    expect(() => incrementalLossCents({ exactMills: "0", recordedCents: "0" }, Number.MAX_SAFE_INTEGER, 2_147_483_647)).toThrow();
+    const first = { unitCostMills: 50, closedPieces: 1, lossCents: 1 };
+    expect(incrementalLossCents([], 0, 1)).toBe(0);
+    expect(incrementalLossCents([], 50, 1)).toBe(1);
+    expect(incrementalLossCents([first], 50, 1)).toBe(0);
+    expect(() => incrementalLossCents([{ ...first, lossCents: 0 }], 50, 1)).toThrow(/history/);
+    expect(() => incrementalLossCents([], Number.MAX_SAFE_INTEGER, 2_147_483_647)).toThrow();
   });
 });

@@ -161,3 +161,39 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Receiving quarantine disposition refers to another custody observation';
   END IF;
 END $$;
+
+-- The command result supports recovery. Retain the reviewed counts and the
+-- disposition decisions independently of any command retention policy.
+CREATE FUNCTION procurement.protect_receiving_posting_audit()
+RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  protected_actions CONSTANT text[] := ARRAY[
+    'procurement.receiving.posted',
+    'procurement.receiving.excess_confirmed',
+    'procurement.purchasing.quarantine_closure'
+  ];
+BEGIN
+  IF TG_OP = 'TRUNCATE' THEN
+    IF EXISTS (SELECT 1 FROM public.audit_events WHERE action = ANY(protected_actions)) THEN
+      RAISE EXCEPTION USING ERRCODE='23514', MESSAGE='Cannot truncate receiving posting evidence';
+    END IF;
+    RETURN NULL;
+  END IF;
+  IF OLD.action = ANY(protected_actions) THEN
+    RAISE EXCEPTION USING ERRCODE='23514', MESSAGE='Receiving posting evidence is immutable';
+  END IF;
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.action = ANY(protected_actions) THEN
+      RAISE EXCEPTION USING ERRCODE='23514', MESSAGE='Cannot reclassify a historical event as a receiving posting';
+    END IF;
+    RETURN NEW;
+  END IF;
+  RETURN OLD;
+END $$;
+
+CREATE TRIGGER receiving_posting_audit_immutable_rows
+  BEFORE UPDATE OR DELETE ON public.audit_events
+  FOR EACH ROW EXECUTE FUNCTION procurement.protect_receiving_posting_audit();
+CREATE TRIGGER receiving_posting_audit_immutable_truncate
+  BEFORE TRUNCATE ON public.audit_events
+  FOR EACH STATEMENT EXECUTE FUNCTION procurement.protect_receiving_posting_audit();

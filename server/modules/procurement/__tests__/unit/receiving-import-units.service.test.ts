@@ -144,6 +144,15 @@ function expectNoWrites(test: ReturnType<typeof harness>) {
 }
 
 describe("ReceivingService manual add unit evidence", () => {
+  it.each([{ purchaseOrderId: 3 }, { inboundShipmentId: 7, sourceType: "shipment" }])(
+    "keeps unexpected goods off a sourced receipt %j for both add and CSV", async order => {
+      const test = harness({ order });
+      const error = { statusCode: 409, details: { code: "RECEIVING_UNASSIGNED_GOODS_REQUIRE_HOLD" } };
+      await expect(test.service.addLine(10, { sku: "UNKNOWN", receivedQty: 1 })).rejects.toMatchObject(error);
+      await expect(test.service.bulkImportLines(10, [{ sku: "UNKNOWN", qty: "2" }], ACTOR)).rejects.toMatchObject(error);
+      expectNoWrites(test);
+    },
+  );
   it("keeps an unresolved SKU's unit snapshot unknown instead of inventing one piece", async () => {
     const test = harness();
     const input = { sku: "UNRESOLVED", expectedQty: 3, receivedQty: 0, damagedQty: 0 };

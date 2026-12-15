@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { dockDestinations, dockId } from "@shared/procurement/dock-posting";
+import { dockDestinations, dockId, type DockReceipt, type DockReview } from "@shared/procurement/dock-posting";
+import { insertAuditEventSql } from "../../../infrastructure/transactional-audit";
 import { readDefaultWarehouseReceivingDock, readPrimaryReceivingLocations, type ReceivingIntegrityTransaction as Tx }
   from "./receiving-close-integrity.repository";
 import { listCustodyObservations, readCustodyReceipt } from "./receiving-quarantine.repository";
@@ -24,6 +25,18 @@ async function readLocations(tx: Tx, warehouseId: number | null, selected?: read
   const locations = z.array(destination).parse(result.rows);
   const dock = locations.find(row => row.id === dockId);
   return { defaultDock: dock ? { id: dock.id, code: dock.code } : null, locations };
+}
+
+export async function recordDockPosting(tx: Tx, input: {
+  actor: string; at: Date; status: string; review: DockReview; receipt: DockReceipt; requestHash: string;
+}): Promise<void> {
+  const { actor, at, status, review, receipt, requestHash } = input;
+  await insertAuditEventSql(tx, {
+    timestamp: z.date().parse(at), actor, action: "procurement.receiving.posted",
+    target: "receiving-order:" + receipt.receivingOrderId,
+    changesJson: JSON.stringify({ before: { status, review }, after: receipt }),
+    contextJson: JSON.stringify({ requestHash, commandKey: receipt.commandKey, reviewVersion: review.reviewVersion }),
+  });
 }
 
 export async function readDockDestinations(tx: Tx, receivingOrderId: number) {

@@ -189,8 +189,7 @@ export function createPurchasingReceiving(
   function isReceivablePurchaseProductLine(line: Pick<PurchaseOrderLine, "status" | "orderQty" | "receivedQty" | "cancelledQty">
     & { lineType?: PurchaseOrderLine["lineType"] }): boolean {
     return (line.lineType ?? "product") === "product"
-      && (line.status === "open" || line.status === "partially_received")
-      && line.orderQty - (line.receivedQty || 0) - (line.cancelledQty || 0) > 0;
+      && (line.status === "open" || line.status === "partially_received");
   }
 
   /** Leave lines unassigned for the server's active receiving dock. An
@@ -211,7 +210,7 @@ export function createPurchasingReceiving(
     const po = await storage.getPurchaseOrderById(purchaseOrderId, executor);
     if (!po) throw new PurchasingError("Purchase order not found", 404);
 
-    if (!receivablePurchaseStatus(po.status, false) || po.physicalStatus === "cancelled") {
+    if (!receivablePurchaseStatus(po.status, false, po.physicalStatus)) {
       throw new PurchasingError(`Cannot create receipt for PO in '${po.status}' status`, 400);
     }
 
@@ -651,7 +650,7 @@ export function createPurchasingReceiving(
         existing,
         coverage,
         coverageIssue,
-        purchaseAvailable: !!po && receivablePurchaseStatus(po.status, true) && po.physicalStatus !== "cancelled",
+        purchaseAvailable: !!po && receivablePurchaseStatus(po.status, true, po.physicalStatus),
       }));
     }
 
@@ -661,7 +660,7 @@ export function createPurchasingReceiving(
       return b.shipmentId - a.shipmentId;
     });
 
-    const poDirectStatusAllowed = receivablePurchaseStatus(po.status, false) && po.physicalStatus !== "cancelled";
+    const poDirectStatusAllowed = receivablePurchaseStatus(po.status, false, po.physicalStatus);
     let availability: Awaited<ReturnType<typeof readPoDirectAvailability>> = { sources: new Map(), held: new Map(), blocked: new Set() };
     let directEvidenceIssue: PoDirectCustodySourceError | null = null;
     try {
@@ -683,16 +682,15 @@ export function createPurchasingReceiving(
         assignmentIssue = error.message;
       }
     }
-    const directPurchaseLines = directCustodySources.size || assignments.length ? await storage.getPurchaseOrderLines(purchaseOrderId) : [];
+    const directPurchaseLines = await storage.getPurchaseOrderLines(purchaseOrderId);
     const blockedDirectLines = directPurchaseLines.filter((line: any) => isReceivablePurchaseProductLine(line) && directCustodySources.has(line.id) && availableDirectPieces(line, assignments, availability) === 0);
     const blockedDirectLineLabels = blockedDirectLines.map((line: any) => line.sku
       ? `${line.sku} (line ${line.lineNumber ?? line.id})` : `purchase line ${line.lineNumber ?? line.id}`);
     const blockedDirectSources = new Map<number, readonly number[]>(blockedDirectLines.map((line: any) => [line.id, directCustodySources.get(line.id)!]));
     const directSourceIssue = directEvidenceIssue ?? (blockedDirectSources.size > 0 ? new PoDirectCustodySourceError(purchaseOrderId, blockedDirectSources) : null);
     const poDirectAllowed = poDirectStatusAllowed && directEvidenceIssue === null && assignmentIssue === null &&
-      ((directCustodySources.size === 0 && assignments.length === 0) ||
-        directPurchaseLines.some((line: PurchaseOrderLine) => isReceivablePurchaseProductLine(line) &&
-          availableDirectPieces(line, assignments, availability) > 0));
+      directPurchaseLines.some((line: PurchaseOrderLine) => isReceivablePurchaseProductLine(line) &&
+        availableDirectPieces(line, assignments, availability) > 0);
     const linkedShipmentCount = shipmentOptions.length;
     return {
       purchaseOrderId,
@@ -755,7 +753,7 @@ export function createPurchasingReceiving(
         existing,
         coverage,
         coverageIssue,
-        purchaseAvailable: !!po && receivablePurchaseStatus(po.status, true) && po.physicalStatus !== "cancelled",
+        purchaseAvailable: !!po && receivablePurchaseStatus(po.status, true, po.physicalStatus),
       });
       purchaseOrders.push({
         ...option,
@@ -842,7 +840,10 @@ export function createPurchasingReceiving(
       let receivePlan: ReceiptUnitPlan | null = null;
       let status: ShipmentReceiptPackResolutionLine["status"] = "resolved";
       let issue: string | null = null;
-      if (!poLine) { status = "invalid_po_line"; issue = "Shipment source PO line was not found."; }
+      if (!poLine || poLine.purchaseOrderId !== purchaseOrderId || ["closed", "cancelled"].includes(poLine.status)) {
+        status = "invalid_po_line";
+        issue = "Shipment source PO line is unavailable.";
+      }
       else if (!productId) { status = "missing_product"; issue = "The source PO line needs a product before receiving."; }
       else {
         try {
@@ -871,6 +872,7 @@ export function createPurchasingReceiving(
     });
 
     const blockingLines = lines.filter((line) => line.blocking);
+    const purchaseAvailable = receivablePurchaseStatus(po.status, true, po.physicalStatus);
     const shipmentIsReceivable = RECEIVABLE_SHIPMENT_STATUSES.has((shipment as any).status);
     return {
       shipmentId: inboundShipmentId,
@@ -889,10 +891,10 @@ export function createPurchasingReceiving(
       releasedBaseQty: coverage.totalReleasedBaseQty,
       replacementBaseQty: coverage.totalReplacementBaseQty,
       custodyReceiptIds: coverage.custodyReceiptIds,
-      canCreateReceipt: shipmentIsReceivable && lines.length > 0 && blockingLines.length === 0,
+      canCreateReceipt: purchaseAvailable && shipmentIsReceivable && lines.length > 0 && blockingLines.length === 0,
       unresolvedCount: blockingLines.length,
       lineCount: lines.length,
-      issue: shipmentIsReceivable
+      issue: !purchaseAvailable ? "The linked purchase status prevents receiving." : shipmentIsReceivable
         ? (lines.length === 0 ? coverage.totalCustodyBaseQty + coverage.totalReleasedBaseQty > 0 ? shipmentCustodyCoverageMessage(coverage)
           : "Shipment has no remaining quantity linked to this PO." : null)
         : `Cannot receive a shipment in '${(shipment as any).status}' status.`,
@@ -941,7 +943,7 @@ export function createPurchasingReceiving(
         },
       );
     }
-    if (!receivablePurchaseStatus(po.status, true) || po.physicalStatus === "cancelled") {
+    if (!receivablePurchaseStatus(po.status, true, po.physicalStatus)) {
       throw new PurchasingError("The linked purchase status prevents receiving.", 409, {
         code: "RECEIVING_PO_SOURCE_UNAVAILABLE", purchaseOrderId,
       });

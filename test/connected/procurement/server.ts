@@ -94,6 +94,8 @@ async function main(): Promise<void> {
     const { InventoryUseCases } = await import("../../../server/modules/inventory/application/inventory.use-cases");
     const { createInventoryMethods } = await import("../../../server/modules/inventory/infrastructure/inventory.repository");
     const { InventoryLotService } = await import("../../../server/modules/inventory/application/lots.service");
+    const { ManualInventoryTransferService } = await import("../../../server/modules/inventory/transfer-stock.api");
+    const { PutawayService } = await import("../../../server/modules/procurement/application/putaway.service");
     const { ReceiptReversalService } = await import("../../../server/modules/procurement/application/receipt-reversal.service");
     const { ReceiveValidationService } = await import("../../../server/modules/procurement/application/receive-validation.service");
     const { reconcileApprovedInvoiceVarianceForPurchaseOrderLineInTransaction } = await import("../../../server/modules/procurement/application/ap-ledger.service");
@@ -114,7 +116,15 @@ async function main(): Promise<void> {
     receiveValidation, null, () => new Date(fixture.CONNECTED_TIME));
     const shipmentTracking = createShipmentTrackingService(db, storage as unknown as Parameters<typeof createShipmentTrackingService>[1],
       undefined, () => new Date(fixture.CONNECTED_TIME));
-    const services = { receiving, purchasing, shipmentTracking, receiveValidation, receiptReversal: new ReceiptReversalService(db, inventory) };
+    const clock = () => new Date(fixture.CONNECTED_TIME);
+    inventory.onInventoryChange(async variantId => { channelRequests.push(variantId); });
+    const inventoryTransfers = new ManualInventoryTransferService(db, inventory, {
+      // Directed putaway uses its own publication path. Manual replenishment
+      // effects are outside this connected fixture and must never be invoked.
+      deliver: async () => { throw new Error("Unexpected manual transfer follow-up during directed putaway"); },
+    }, clock);
+    const putaway = new PutawayService(db, inventory, inventoryTransfers, clock);
+    const services = { receiving, purchasing, shipmentTracking, receiveValidation, putaway, inventoryTransfers, receiptReversal: new ReceiptReversalService(db, inventory) };
     app.locals.services = services as typeof app.locals.services;
     app.use(express.json());
     const PgSession = connectPgSimple(session);
@@ -131,6 +141,10 @@ async function main(): Promise<void> {
     });
     app.get("/__test/state", async (_req, res, next) => {
       try { res.json({ ...await fixture.readConnectedReceivingState(context.pool), channelRequests }); }
+      catch (error) { next(error); }
+    });
+    app.get("/__test/pending-putaway", async (_req, res, next) => {
+      try { res.json(await putaway.listPendingPutawayQueue(1)); }
       catch (error) { next(error); }
     });
     app.post("/__test/catalog-variant-failure", async (req, res, next) => {

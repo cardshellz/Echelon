@@ -12,10 +12,10 @@ import { readCommandAuthorityActor } from "../../identity/command-authority.api"
 import { lockInventoryCostGraph } from "../../inventory/cost-evidence.repository.api";
 import { assertReceivingEntryAuthority, ReceivingEntryError } from "../domain/receiving-entry";
 import { assertDockConfirmation, remainingHolds } from "../domain/dock-posting";
-import { readDockDestinations, readDockEvidence } from "../infrastructure/dock-posting.repository";
+import { readReceiptLineOwners } from "../infrastructure/receiving-close-integrity.repository";
+import { readDockDestinations, readDockEvidence, recordDockPosting } from "../infrastructure/dock-posting.repository";
 import { commandDigest, commandIntent } from "./command-identity";
 import { dockFailure } from "./dock-posting-errors";
-import { lockReceivingCustodyFence } from "./receiving-custody-public";
 import type { ReceivingService } from "./receiving.service";
 import type { Transaction } from "./purchase-workspace-read";
 import { workspaceIdentity, type WorkspaceIdentity } from "./workspace/authority";
@@ -51,16 +51,24 @@ async function authorize(tx: Transaction, identity: WorkspaceIdentity, lock: boo
 async function projectReview(tx: Transaction, id: number, authority: string, source: OrderReview, lock: boolean) {
   const selected = source.lines.flatMap(line => line.destinationId === null ? [] : [line.destinationId]);
   const { defaultDock, destinations, holds } = await readDockEvidence(tx, id, selected, lock);
+  const owners = await readReceiptLineOwners(tx, source.lines.flatMap(line => line.purchaseOrderLineId ? [line.purchaseOrderLineId] : []));
   const lines = source.lines.map(line => {
+    const owner = line.purchaseOrderLineId === null ? null : owners.get(line.purchaseOrderLineId);
+    if (line.purchaseOrderLineId && (!owner || owner.purchaseOrderId !== line.purchaseOrderId)) {
+      throw new ReceivingEntryError("RECEIVING_SOURCE_CHANGED", "Check the purchase line for this delivery.", 409);
+    }
     const location = line.destinationId === null ? null : destinations.get(line.destinationId);
-    return { ...line, destinationCode: location?.code ?? null, staged: line.acceptedPieces > 0 && location?.locationType === "receiving" };
+    return { ...line, poNumber: owner?.poNumber ?? null, orderLineNumber: owner?.lineNumber ?? null,
+      destinationCode: location?.code ?? null, staged: line.acceptedPieces > 0 && location?.locationType === "receiving" };
   });
   const acceptedPieces = lines.reduce((total, row) => total + row.acceptedPieces, 0);
   const remaining = remainingHolds(holds);
-  if (!acceptedPieces && !remaining.heldPieces && !remaining.unconvertedHolds.length) {
+  if (!acceptedPieces && !holds.length) {
     throw new ReceivingEntryError("EMPTY_RECEIPT_NOT_CLOSABLE", "Count or hold goods before posting.", 409);
   }
-  const view = { receivingOrderId: id, defaultDock, lines, acceptedPieces, ...remaining, overLines: source.overLines };
+  const resolvedHoldIds = holds.filter(hold => hold.observedQty === hold.returnedQty + hold.receivedQty).map(hold => hold.id);
+  const view = { receivingOrderId: id, defaultDock, lines, acceptedPieces, ...remaining, overLines: source.overLines,
+    ...(resolvedHoldIds.length ? { resolvedHoldIds } : {}) };
   return dockReview.parse({ ...view, reviewVersion: commandDigest({ authority, source: source.reviewVersion, holds, view }) });
 }
 
@@ -93,15 +101,16 @@ function classify(error: unknown, post: Post, requestHash: string): FinancialCom
     body: { actorBinding: commandIntent(post.identity, post.key).operatorHash, requestHash, response } };
 }
 
-function posted(review: DockReview | undefined, key: string, result: Close["result"]) {
-  if (!review || result.order?.status !== "closed" || result.order.id !== review.receivingOrderId ||
+function posted(review: DockReview, key: string, result: Close["result"]) {
+  if (result.order?.status !== "closed" || result.order.id !== review.receivingOrderId ||
       result.dockStagedCount !== review.lines.filter(line => line.staged).length) {
     throw new Error("Posted receipt does not match locked review");
   }
   const { receivingOrderId, acceptedPieces, heldPieces, unconvertedHolds } = review;
   return dockReceipt.parse({
     outcome: "succeeded", status: "closed", commandKey: key, receivingOrderId, acceptedPieces, heldPieces,
-    unconvertedHolds, linesProcessed: result.linesProcessed, dockStagedCount: result.dockStagedCount,
+    unconvertedHolds, ...(review.resolvedHoldIds ? { resolvedHoldIds: review.resolvedHoldIds } : {}),
+    linesProcessed: result.linesProcessed, dockStagedCount: result.dockStagedCount,
   });
 }
 
@@ -159,7 +168,6 @@ export function createDockPostingService(database: Database, receiving: Pick<Rec
       repository, descriptor: { ...command, requestHash }, classifyFailure: error => classify(error, post, requestHash),
       work: async tx => {
         await lockInventoryCostGraph(tx);
-        await lockReceivingCustodyFence(tx, "write");
         const authority = await authorize(tx, identity, true);
         let verified: DockReview | undefined;
         const close = await receiving.closeInTransaction(tx, id, identity.actorId, {
@@ -170,7 +178,10 @@ export function createDockPostingService(database: Database, receiving: Pick<Rec
             return source.reviewVersion;
           },
         });
+        if (!verified) throw new Error("Receiving skipped locked review");
         const response = posted(verified, key, close.result);
+        await recordDockPosting(tx, { actor: identity.actorId, at: close.result.order.closedDate,
+          status: close.review.status, review: verified, receipt: response, requestHash });
         afterCommit = async () => {
           try { await close.afterCommit(); }
           catch (error) { logger.error("procurement.receiving.follow_up_failed", { receivingOrderId: id, requestHash, error }); }

@@ -59,7 +59,7 @@ test("record damage opens the selected line, protects an unsaved recount and blo
   await options.locator("summary").click();
   const action = options.getByRole("button", { name: "Record damage", exact: true });
   await action.click();
-  await expect(page.getByLabel("Receipt line", { exact: true })).toHaveValue("7");
+  await expect(page.getByRole("combobox", { name: "Receipt line", exact: true })).toContainText("line 7 · TEST-CASE");
   await expect(page.getByLabel("Condition", { exact: true })).toHaveValue("damaged");
   await page.getByLabel("Held receive units").fill("1");
   await expect(action).toBeDisabled();
@@ -75,7 +75,8 @@ test("known goods require an explicit accepted and held recount and frozen sourc
   await ready(page);
   await page.getByRole("button", { name: "Record quarantine", exact: true }).click();
   await page.getByLabel("Goods being held", { exact: true }).selectOption("receipt_line");
-  await page.getByLabel("Receipt line", { exact: true }).selectOption("7");
+  await page.getByRole("combobox", { name: "Receipt line", exact: true }).click();
+  await page.getByRole("option", { name: /line 7 · TEST-CASE/ }).click();
   await expect(page.getByLabel("Accepted receive units", { exact: true })).toHaveValue("");
   await expect(page.getByLabel("Held receive units", { exact: true })).toHaveValue("");
   await page.getByLabel("Accepted receive units", { exact: true }).fill("2");
@@ -245,7 +246,9 @@ test("splits damaged goods into replacement, supplier credit and loss with an ex
     expect(state.commands[version].body).toMatchObject({ kind, observationQty: 1, expectedVersion: version, outcomeReviewed: true });
   }
   await expect(page.getByText(/Loss USD 2.50 recorded/)).toBeVisible();
-  await expect(page.getByText(/Review supplier credit for disposition/)).toHaveCount(1);
+  const links = page.getByRole("link", { name: /Review supplier credit for disposition/ });
+  await expect(links).toHaveCount(1);
+  await expect(links).toHaveAttribute("href", /returnDispositionId=2(?:&|$)/);
   expect(state.view.observations[0].physicalHeldQty).toBe(0);
   expect(failures).toEqual([]);
 });

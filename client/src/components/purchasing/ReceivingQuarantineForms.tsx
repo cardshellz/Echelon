@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "wouter";
 import {
   cancelQuarantineAcceptanceSchema, prepareQuarantineAcceptanceSchema,
@@ -8,6 +8,8 @@ import {
 import { InventoryLocationCombobox } from "@/components/inventory/InventoryLocationCombobox";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import type { WarehouseLocationLike } from "@/lib/warehouse-locations";
 
@@ -15,6 +17,8 @@ export interface QuarantineReceiptLine {
   id: number;
   sku: string | null;
   productName: string | null;
+  poNumber?: string | null;
+  purchaseOrderId?: number | null;
   unitVersion?: string;
   unitsPerVariantSnapshot?: number | null;
   damagedQty: number;
@@ -38,6 +42,7 @@ export function QuarantineIntakeForm({ receiptId, lines, allowKnownLine, locatio
   lines: readonly QuarantineReceiptLine[]; allowKnownLine: boolean; initialLineId?: number;
 }) {
   const [kind, changeKind] = useState<"receipt_line" | "unidentified">(initialLineId ? "receipt_line" : "unidentified");
+  const receiptLineFieldId = useId();
   const [lineId, setLineId] = useState(initialLineId ? String(initialLineId) : "");
   const [condition, setCondition] = useState(initialLineId ? "damaged" : "unexpected");
   const [locationId, setLocationId] = useState<number | null>(null);
@@ -76,10 +81,21 @@ export function QuarantineIntakeForm({ receiptId, lines, allowKnownLine, locatio
         {allowKnownLine && <option value="receipt_line">Goods on this receipt line</option>}
       </select></Field>
       {kind === "receipt_line" ? <>
-        <Field label="Receipt line"><select aria-label="Receipt line" className={selectClass} value={lineId} onChange={(event) => { setLineId(event.target.value); setAcceptedQty(""); setHeldQty(""); setReviewed(false); }}>
-          <option value="">Select the observed line</option>
-          {lines.map((line) => <option key={line.id} value={line.id}>{line.sku || `Line ${line.id}`} — {line.productName}</option>)}
-        </select></Field>
+        <div className="space-y-1">
+          <Label htmlFor={receiptLineFieldId}>Receipt line</Label>
+          <Select value={lineId} disabled={disabled} onValueChange={id => {
+            setLineId(id); setAcceptedQty(""); setHeldQty(""); setReviewed(false);
+          }}>
+            <SelectTrigger id={receiptLineFieldId} aria-label="Receipt line">
+              <SelectValue placeholder="Select the observed line" />
+            </SelectTrigger>
+            <SelectContent>
+              {lines.map(line => <SelectItem key={line.id} value={String(line.id)}>
+                {line.poNumber || (line.purchaseOrderId ? `PO #${line.purchaseOrderId}` : "Receipt")} · line {line.id} · {line.sku || line.productName}
+              </SelectItem>)}
+            </SelectContent>
+          </Select>
+        </div>
         {selected && <p className="text-sm">Recorded receive unit: {selected.unitsPerVariantSnapshot ?? "unconfirmed"} pieces per unit. Existing damaged count: {selected.damagedQty}. Recount the accepted and held goods separately.</p>}
         <Field label="Accepted receive units"><Input inputMode="numeric" value={acceptedQty} onChange={(event) => { setAcceptedQty(event.target.value); setReviewed(false); }} placeholder="Enter the actual accepted count" /></Field>
         <Field label="Held receive units"><Input inputMode="numeric" value={heldQty} onChange={(event) => { setHeldQty(event.target.value); setReviewed(false); }} placeholder="Enter the separate held count" /></Field>

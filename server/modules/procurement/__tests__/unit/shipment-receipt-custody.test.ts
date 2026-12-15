@@ -110,7 +110,7 @@ describe("shipment receipt custody coverage", () => {
       custodyAcceptances: [acceptance({ status: "received", receiptStatus: "closed" })],
       reversals: [{ id: 80, receivingLineId: 71, receivingOrderId: 61, qty: 1, baseUnitsReversed: 100 }] });
     input.receivingLines = [...input.receivingLines, { ...input.receivingLines[0], id: 71, receivingOrderId: 61, receivedQty: 2, reversedQty: 1 }];
-    expect(summarize(input)).toMatchObject({ totalReceivedBaseQty: 900, totalCustodyBaseQty: 0, totalReleasedBaseQty: 100, totalReplacementBaseQty: 100, totalRemainingBaseQty: 100 });
+    expect(summarize(input)).toMatchObject({ totalReceivedBaseQty: 900, totalCustodyBaseQty: 0, totalReleasedBaseQty: 0, totalReplacementBaseQty: 0, totalRemainingBaseQty: 100 });
   });
   it("guards old drafts while the original accepted source count is still unposted", () => {
     const input = evidence({ receivingLines: [], custodyObservations: [observation({ receiptStatus: "open" })] });

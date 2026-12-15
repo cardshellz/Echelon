@@ -511,8 +511,14 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
 
     it("groups late source resolutions in pieces and commits the exact confirmation once", async () => {
       const { receiptId } = await prepareReceipt();
-      await receiving.addLine(receiptId, { productVariantId: 200, productId: 100, sku: "AUDIT-CASE",
-        expectedUnitsPerVariant: 50, expectedQty: 2, receivedQty: 0, putawayLocationId: 99 });
+      await expect(receiving.addLine(receiptId, { productVariantId: 200, productId: 100, sku: "AUDIT-CASE",
+        expectedUnitsPerVariant: 50, expectedQty: 2, receivedQty: 0, putawayLocationId: 99 }))
+        .rejects.toMatchObject({ statusCode: 409, details: { code: "RECEIVING_UNASSIGNED_GOODS_REQUIRE_HOLD" } });
+      // Current entry cannot create this state. An existing draft may still
+      // have a legacy split line without its otherwise unambiguous source.
+      await pool.query(`INSERT INTO procurement.receiving_lines
+        (receiving_order_id,product_variant_id,product_id,sku,units_per_variant_snapshot,expected_qty,received_qty,putaway_location_id,status)
+        VALUES($1,200,100,'AUDIT-CASE',50,2,0,99,'pending')`, [receiptId]);
       const lines = await storage.getReceivingLines(receiptId);
       await receiving.completeAllLines(receiptId, { expectedUnitVersions: lines.map((line: Parameters<typeof receivingUnitVersion>[0]) =>
         ({ lineId: line.id, unitVersion: receivingUnitVersion(line) })) }, actorId);

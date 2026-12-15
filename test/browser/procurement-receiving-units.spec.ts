@@ -37,9 +37,11 @@ async function setup(page: Page, options: { catalogCreate?: boolean; catalogSku?
   const gate = new Promise<void>((resolve) => { release = resolve; });
   await page.route("**/api/**", async (route) => {
     const req = route.request(), path = new URL(req.url()).pathname;
-    const order = (id: number) => receiptWithLines(id,
+    const order = (id: number) => ({ ...receiptWithLines(id,
       [{ ...state.line, ...(id === 32 ? { id: 8, receivingOrderId: 32, sku: "OTHER-RECEIPT", receivedQty: 12 } : {}) }, ...(id === 31 ? state.addedLines : [])],
-      options.draft ? (state.opened ? "open" : "draft") : "receiving");
+      options.draft ? (state.opened ? "open" : "draft") : "receiving"),
+      ...(options.manualConflict ? { sourceType: "initial_load", purchaseOrderId: null, inboundShipmentId: null, poNumber: null } : {}),
+    });
     if (req.method() === "GET") {
       if (path === "/api/v1/receiving/orders/31/review") return respondToDockRequest(route, [state.line]);
       if (path === "/api/auth/me") return route.fulfill({ json: staffAuthorityFixture({ user: { id: "test-user", username: "test", role: "admin" }, systemRoles: ["admin"], permissions: ["inventory:adjust", ...(options.catalogCreate ? ["inventory:create"] : [])] }) });

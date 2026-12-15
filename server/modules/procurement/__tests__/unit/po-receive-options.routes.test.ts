@@ -132,6 +132,7 @@ describe("PO receive option routes", () => {
     const path = "/api/inbound-shipments/84/create-receipt";
     for (const input of [
       { purchaseOrderIds: [] }, { purchaseOrderIds: [140] }, { purchaseOrderIds: [140, 140] },
+      { purchaseOrderId: true }, { purchaseOrderId: [140] }, { purchaseOrderId: 140, purchase_order_id: 141 },
       { purchaseOrderIds: [140, -1] }, { purchaseOrderIds: [140, 141], purchaseOrderId: 140 },
     ]) expect((await requestJson(server.url, "POST", path, input)).status).toBe(400);
     expect(purchasing.createReceiptFromShipment).not.toHaveBeenCalled();

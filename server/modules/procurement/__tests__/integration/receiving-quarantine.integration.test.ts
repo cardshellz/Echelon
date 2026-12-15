@@ -79,9 +79,10 @@ run.sequential("real receiving custody commands and normal inventory recognition
     const result = await success("intake", source.order.id, unknownBody());
     return { ...source, result };
   }
-  async function acceptanceBody(receiptId: number, version = 0, observationQty = 2, acceptedVariantQty = 3) {
+  async function acceptanceBody(receiptId: number, version = 0, observationQty = 2, acceptedVariantQty = 3,
+    targetReceivingOrderId: number | null = null) {
     const source = await harness.database.transaction(tx => options(tx, receiptId, ACTOR, { q: "" }));
-    const option = source.items.find(item => item.targetReceivingOrderId === null)!;
+    const option = source.items.find(item => item.targetReceivingOrderId === targetReceivingOrderId)!;
     expect(option).toBeDefined();
     return { expectedVersion: version, observationQty, targetReceivingOrderId: option.targetReceivingOrderId,
       targetSourceReceivingLineId: option.receivingLineId, expectedTargetUnitVersion: option.unitVersion,
@@ -220,6 +221,15 @@ run.sequential("real receiving custody commands and normal inventory recognition
     expect(await obligation(purchaseOrderLineId)).toEqual({ ...opening, received_qty: 984, cancelled_qty: 12 });
     expect((await harness.database.transaction(tx => readView(tx, receiptId, ACTOR))).observations[0])
       .toMatchObject({ physicalHeldQty: 0, returnedQty: 16, receivedQty: 4, version: 6 });
+    const history = await harness.pool.query(`SELECT id FROM public.audit_events
+      WHERE action='procurement.purchasing.quarantine_closure' AND target=$1 ORDER BY id`, ["purchase-order:" + purchaseOrderId]);
+    expect(history.rows).toHaveLength(3);
+    const event = history.rows[0].id;
+    await expect(harness.pool.query("UPDATE public.audit_events SET action='other' WHERE id=$1", [event]))
+      .rejects.toMatchObject({ code: "23514" });
+    await expect(harness.pool.query("DELETE FROM public.audit_events WHERE id=$1", [event]))
+      .rejects.toMatchObject({ code: "23514" });
+    await expect(harness.pool.query("TRUNCATE public.audit_events")).rejects.toMatchObject({ code: "23514" });
   });
 
   it("rounds cumulative scrap losses once and serializes competing approvals on the same version", async () => {
@@ -276,6 +286,39 @@ run.sequential("real receiving custody commands and normal inventory recognition
       [key])).rows[0]?.due, { timeout: 6_000 }).toBe(true);
     await success("disposition", observationId, body, key);
     expect(await obligation(purchaseOrderLineId)).toEqual({ ...before, cancelled_qty: 1 });
+  });
+
+  it("assigns unexpected goods from a blind receipt to the reviewed open PO only, even with the same SKU on another PO", async () => {
+    const source = await unknown(false);
+    const other = await linkPurchase(await receipt(), 100);
+    const target = await receipt();
+    const assigned = await linkPurchase(target, 100);
+    const original = await obligation(assigned.purchaseOrderLineId);
+    const untouched = await obligation(other.purchaseOrderLineId);
+    const before = await stock();
+    const id = source.result.observation.id;
+    const request = await acceptanceBody(source.order.id, 0, 2, 3, target.order.id);
+    expect(request).toMatchObject({ purchaseOrderLineId: assigned.purchaseOrderLineId, targetSourceReceivingLineId: target.line.id });
+    expect(await execute("prepare-acceptance", id, request, randomUUID(), "custody-inventory"))
+      .toMatchObject({ httpStatus: 403 });
+    expect(await execute("prepare-acceptance", id, { ...request, purchaseOrderLineId: other.purchaseOrderLineId }))
+      .toMatchObject({ httpStatus: 409, body: { code: "RECEIVING_CUSTODY_TARGET_CHANGED" } });
+
+    const key = randomUUID();
+    const prepared = await success("prepare-acceptance", id, request, key);
+    expect(await execute("prepare-acceptance", id, request, key)).toMatchObject({ replayed: true, body: prepared });
+    expect(prepared.acceptance).toMatchObject({ receivingOrderId: target.order.id, acceptedVariantQty: 3 });
+    expect(prepared.observation).toMatchObject({ physicalHeldQty: 5, awaitingReceiptQty: 2 });
+    expect(await stock()).toEqual(before);
+    expect(await obligation(assigned.purchaseOrderLineId)).toEqual(original);
+
+    await harness.receiving.close(target.order.id, ACTOR);
+    await harness.receiving.close(target.order.id, ACTOR);
+    // The target receipt counted ten pieces before the reviewed three-piece conversion.
+    expect(await obligation(assigned.purchaseOrderLineId)).toEqual({ ...original, received_qty: 13 });
+    expect(await obligation(other.purchaseOrderLineId)).toEqual(untouched);
+    expect((await harness.database.transaction(tx => readView(tx, source.order.id, ACTOR))).observations[0])
+      .toMatchObject({ receivingOrderId: source.order.id, purchaseOrderLineId: null, physicalHeldQty: 3, receivedQty: 2 });
   });
 
   it("prepares partial unidentified acceptance without stock, then cancels it without deleting its source", async () => {

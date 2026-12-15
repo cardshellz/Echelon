@@ -199,7 +199,7 @@ function buildService(
     if (rendered.sql.includes("procurement.receiving_quarantine_")) return { rows: [] };
     if (rendered.sql.includes("FROM warehouse.warehouses")) return { rows: [{ isActive: 1 }] };
     if (rendered.sql.includes("FROM warehouse.warehouse_locations")) return { rows: [{ id: 22, warehouseId: 1, isActive: 1 }] };
-    if (rendered.sql.includes("SELECT status FROM procurement.purchase_orders")) return { rows: [{ status: "sent" }] };
+    if (rendered.sql.includes('physical_status AS "physicalStatus" FROM procurement.purchase_orders')) return { rows: [{ status: "sent", physicalStatus: "sent" }] };
     if (rendered.sql.includes('purchase_order_id AS "purchaseOrderId"') && rendered.sql.includes("FROM procurement.purchase_order_lines")) {
       return { rows: versionedLines.filter((line) => line.purchaseOrderLineId).map((line) => ({ id: line.purchaseOrderLineId,
         purchaseOrderId: 123, productId: 1, lineType: "product", status: "open", orderQty: 10000, receivedQty: 0, cancelledQty: 0 })) };

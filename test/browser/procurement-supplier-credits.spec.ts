@@ -80,7 +80,7 @@ test("another operator cannot replace an unresolved supplier credit",async({page
 test("malformed success retains recovery while durable rejection permits a newly reviewed request",async({page})=>{const{state}=await setup(page);state.mode="mismatch";await openCredit(page);await applyCredit(page);await expect(page.getByRole("region",{name:"Saved supplier credit request"})).toBeVisible();state.mode="ok";await page.getByRole("button",{name:"Recover saved credit request",exact:true}).click();await expect(page.getByRole("region",{name:"Saved supplier credit request"})).toHaveCount(0);state.mode="reject";await applyCredit(page,"1.00");await expect(page.getByText("Review current supplier credit",{exact:true}).first()).toBeVisible();await expect(page.getByRole("region",{name:"Saved supplier credit request"})).toHaveCount(0);state.mode="ok";await page.getByRole("button",{name:"Apply supplier credit",exact:true}).click();await expect.poll(()=>state.records.size).toBe(2);expect(state.requests.at(-1)!.key).not.toBe(state.requests.at(-2)!.key);});
 test("source and detail failures remain recoverable without presenting zero balances",async({page})=>{const{state}=await setup(page);state.detailFailed=true;await page.goto("/supplier-credits/9");await expect(page.getByRole("button",{name:"Retry supplier credit",exact:true})).toBeVisible();state.detailFailed=false;await page.getByRole("button",{name:"Retry supplier credit",exact:true}).click();await expect(page.getByRole("heading",{name:"Supplier credit CN-100",exact:true})).toBeVisible();state.sourceFailed=true;await page.goto("/supplier-credits?new=1&sourceInvoiceId=71");await expect(page.getByRole("button",{name:"Retry credit source",exact:true})).toBeVisible();await expect(page.getByRole("button",{name:"Create credit draft",exact:true})).toBeDisabled();state.sourceFailed=false;await page.getByRole("button",{name:"Retry credit source",exact:true}).click();await expect(page.getByLabel("Supplier credit reference",{exact:true})).toBeVisible();});
 test("read-only users inspect credit history but cannot create or settle",async({page})=>{const{state}=await setup(page);state.edit=false;state.approve=false;await page.goto("/supplier-credits");await expect(page.getByRole("link",{name:"CN-100",exact:true})).toBeVisible();await expect(page.getByRole("button",{name:"Record supplier credit",exact:true})).toHaveCount(0);await page.getByRole("link",{name:"CN-100",exact:true}).click();await expect(page.getByRole("region",{name:"Supplier credit application history"})).toBeVisible();await expect(page.getByRole("button",{name:"Apply supplier credit",exact:true})).toHaveCount(0);expect(state.requests).toEqual([]);});
-test("physical return credit requires verified source quantity and evidence",async({page})=>{const{state}=await setup(page);await page.goto("/supplier-credits?new=1&sourceInvoiceId=71&returnDispositionId=41");await page.getByLabel("Supplier credit reference",{exact:true}).fill("CN-RETURN");await page.getByLabel("Credit amount for Toploader cases",{exact:true}).fill("20.00");await page.getByLabel("Credit reason and cost treatment",{exact:true}).selectOption("return:41");await page.getByLabel("Returned quantity",{exact:false}).fill("4");await page.getByLabel("Credit reason / document evidence").fill("Two damaged cases returned to supplier");await page.getByRole("button",{name:"Create credit draft",exact:true}).click();await expect(page.getByRole("alert")).toContainText("valid returned quantity");expect(state.requests).toEqual([]);await page.getByLabel("Returned quantity",{exact:false}).fill("2");await page.getByRole("button",{name:"Create credit draft",exact:true}).click();await expect(page).toHaveURL(/supplier-credits\/9/);expect(state.requests[0].body.lines[0].disposition).toEqual({kind:"quarantine_return",returnDispositionId:41,quantity:2,evidenceReference:"RMA-41"});});
+test("physical return credit requires verified source quantity and evidence",async({page})=>{const{state}=await setup(page);await page.goto("/supplier-credits?new=1&sourceInvoiceId=71&returnDispositionId=41");await page.getByLabel("Supplier credit reference",{exact:true}).fill("CN-RETURN");await page.getByLabel("Credit amount for Toploader cases",{exact:true}).fill("20.00");await page.getByLabel("Credit reason and cost treatment",{exact:true}).selectOption("return:41");await page.getByLabel("Credit quantity",{exact:false}).fill("4");await page.getByLabel("Credit reason / document evidence").fill("Two damaged cases returned to supplier");await page.getByRole("button",{name:"Create credit draft",exact:true}).click();await expect(page.getByRole("alert")).toContainText("valid credit quantity");expect(state.requests).toEqual([]);await page.getByLabel("Credit quantity",{exact:false}).fill("2");await page.getByRole("button",{name:"Create credit draft",exact:true}).click();await expect(page).toHaveURL(/supplier-credits\/9/);expect(state.requests[0].body.lines[0].disposition).toEqual({kind:"quarantine_return",returnDispositionId:41,quantity:2,evidenceReference:"RMA-41"});});
 test("voided credit replacement retains the real reference and explicit predecessor",async({page})=>{const{state}=await setup(page);state.credit=supplierCreditFixture({status:"voided",balanceState:"voided",unappliedAmountCents:0,capabilities:{approve:creditDenied,apply:creditDenied,void:creditDenied,replace:creditAllowed}});await openCredit(page);await page.getByRole("link",{name:"Replace voided credit",exact:true}).click();await expect(page.getByLabel("Supplier credit reference",{exact:true})).toHaveValue("CN-100");await expect(page.getByLabel("Supplier credit reference",{exact:true})).toBeDisabled();await page.getByLabel("Credit amount for Toploader cases",{exact:true}).fill("10.00");await page.getByLabel("Credit reason and cost treatment",{exact:true}).selectOption("price:product");await page.getByLabel("Credit reason / document evidence").fill("Correct mistaken source amount");await page.getByRole("button",{name:"Create credit draft",exact:true}).click();await expect(page).toHaveURL(/supplier-credits\/10/);await expect(page.getByRole("link",{name:"Replaces credit #9",exact:true})).toBeVisible();expect(state.requests[0].body.replacesCreditId).toBe(9);expect(state.requests[0].body.supplierReference).toBe("CN-100");});
 test("failed persistent storage prevents the credit document request",async({page})=>{const{state}=await setup(page);await page.addInitScript(()=>{const save=Storage.prototype.setItem;Storage.prototype.setItem=function(key,value){if(key==="echelon:supplier-credit:v1")throw Error("Unavailable");return save.call(this,key,value);};});await createDraft(page);await expect(page.getByText(/request was not sent because its recovery could not be saved/).first()).toBeVisible();expect(state.requests).toEqual([]);});
 
@@ -104,8 +104,54 @@ test("negative shipment charge offers credit review without an ordinary invoice 
  await page.route("**/api/inbound-shipments/42",route=>route.fulfill({json:{id:42,shipmentNumber:"SHIP-CREDIT",status:"booked",mode:"sea_fcl",lines:[],statusHistory:[],costs:[{id:9,costType:"freight",vendorId:2,description:"Supplier reduction",estimatedCents:-2500,actualCents:null,billingOwnership:{...unbilledOwnershipFixture(),canCreateInvoice:false,message:"Negative charges require supplier credit review."}}]}}));
  await page.goto("/shipments/42?tab=costs");await expect(page.getByRole("button",{name:"Add Invoice",exact:true})).toHaveCount(0);await expect(page.getByRole("link",{name:"Review supplier credits",exact:true})).toHaveAttribute("href",/inboundShipmentId=42/);await page.getByRole("link",{name:"Review supplier credits",exact:true}).click();await expect(page).toHaveURL(/supplier-credits.*inboundShipmentId=42/);expect(failures).toEqual([]);
 });
-test("physical return opens credit source selection without inventing invoice ownership",async({page})=>{
- const{state,failures}=await installQuarantineFixtures(page,{existing:true});await page.route("**/api/auth/me",route=>route.fulfill({json:staffAuthorityFixture({user:{id:"test-user",username:"test-user",role:"admin"},permissions:["purchasing:view","purchasing:edit"],systemRoles: ["admin"]})}));const observation=state.view.observations[0];observation.returnedQty=1;observation.unallocatedQty=2;observation.physicalHeldQty=2;observation.dispositions=[{id:41,kind:"return",observationQty:1,actorId:"receiver",recordedAt:"2026-10-19T16:00:00.000Z",reason:"Returned damaged carton",evidenceReference:"RMA-41",acceptanceId:null}];await page.reload();const link=page.getByRole("link",{name:"Review supplier credit for return #41",exact:true});await expect(link).toBeVisible();const href=await link.getAttribute("href");expect(href).toContain("returnDispositionId=41");expect(href).not.toContain("sourceInvoiceId");await link.click();await expect(page.getByText(/Physical return #41: choose the supplier invoice/)).toBeVisible();expect(state.commands).toEqual([]);expect(failures).toEqual([]);
+for (const kind of ["return", "return_credit", "scrap_credit"] as const) {
+  test(`PO-linked ${kind} opens supplier credit selection without inventing invoice ownership`, async ({ page }) => {
+    const { state, failures } = await installQuarantineFixtures(page, { damaged: true });
+    await page.route("**/api/auth/me", route => route.fulfill({ json: staffAuthorityFixture({
+      user: { id: "test-user", username: "test-user", role: "admin" },
+      permissions: ["inventory:view", "purchasing:view", "purchasing:edit"], systemRoles: ["admin"],
+    }) }));
+    const observation = state.view.observations[0];
+    observation.returnedQty = 1;
+    observation.unallocatedQty = 2;
+    observation.physicalHeldQty = 2;
+    observation.version = 1;
+    observation.dispositions = [{
+      id: 41, kind, observationQty: 1, actorId: "receiver", recordedAt: "2026-10-19T16:00:00.000Z",
+      reason: kind === "scrap_credit" ? "Supplier authorized disposal" : "Returned damaged carton",
+      evidenceReference: "RMA-41", acceptanceId: null,
+    }];
+    await page.reload();
+    const link = page.getByRole("link", { name: "Review supplier credit for disposition #41", exact: true });
+    await expect(link).toBeVisible();
+    const href = await link.getAttribute("href");
+    expect(href).toContain("returnDispositionId=41");
+    expect(href).not.toContain("sourceInvoiceId");
+    await link.click();
+    await expect(page.getByText(/Choose the original supplier invoice for quarantine disposition #41/)).toBeVisible();
+    await expect(page.getByLabel("Search original supplier invoice")).toBeVisible();
+    expect(state.commands).toEqual([]);
+    expect(failures).toEqual([]);
+  });
+}
+
+test("unidentified physical returns do not offer supplier credit without a purchase source", async ({ page }) => {
+  const { state, failures } = await installQuarantineFixtures(page, { existing: true });
+  const observation = state.view.observations[0];
+  observation.returnedQty = 1;
+  observation.unallocatedQty = 2;
+  observation.physicalHeldQty = 2;
+  observation.version = 1;
+  observation.dispositions = [{
+    id: 41, kind: "return", observationQty: 1, actorId: "receiver", recordedAt: "2026-10-19T16:00:00.000Z",
+    reason: "Returned unidentified carton", evidenceReference: "RMA-41", acceptanceId: null,
+  }];
+  await page.reload();
+  const region = page.getByRole("region", { name: "Quarantine observation 41" });
+  await expect(region).toContainText("2 sealed cartons held");
+  await expect(region.getByRole("link", { name: /Review supplier credit/ })).toHaveCount(0);
+  expect(state.commands).toEqual([]);
+  expect(failures).toEqual([]);
 });
 test("saved credit recovery remains available when detail navigation fails",async({page})=>{const{state}=await setup(page);state.mode="lost";await openCredit(page);await applyCredit(page);await expect(page.getByRole("region",{name:"Saved supplier credit request"})).toBeVisible();state.detailFailed=true;await page.reload();await expect(page.getByRole("button",{name:"Retry supplier credit",exact:true})).toBeVisible();state.mode="ok";await page.getByRole("button",{name:"Recover saved credit request",exact:true}).click();await expect(page.getByRole("region",{name:"Saved supplier credit request"})).toHaveCount(0);expect(state.records.size).toBe(1);});
 

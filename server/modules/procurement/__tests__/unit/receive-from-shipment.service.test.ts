@@ -97,6 +97,16 @@ function build(overrides: Record<string, any> = {}, dbOverrides: Record<string, 
 }
 
 describe("createReceiptFromShipment", () => {
+  it.each(["short_closed", "cancelled"])("uses the same physical blocker in options, packing and creation for %s", async physicalStatus => {
+    const { svc, storage } = build();
+    storage.getPurchaseOrderById.mockResolvedValue({ ...await storage.getPurchaseOrderById(140), physicalStatus });
+    expect((await svc.getPurchaseOrderReceiveOptions(140)).shipmentOptions[0]).toMatchObject({ receivable: false });
+    expect(await svc.getShipmentReceiptPackResolution(84, { purchaseOrderId: 140 })).toMatchObject({ canCreateReceipt: false });
+    await expect(svc.createReceiptFromShipment(84, "u1", { purchaseOrderId: 140 }))
+      .rejects.toMatchObject({ statusCode: 409, details: { code: "RECEIVING_PO_SOURCE_UNAVAILABLE" } });
+    expect(storage.createReceivingOrder).not.toHaveBeenCalled();
+  });
+
   const selection = { shipmentLineId: 1, productVariantId: 469, unitsPerVariant: 10, expectedBaseQty: 20 };
   it("offers actual product configurations for missing legacy setup and freezes the reviewed choice on the receipt", async () => {
     const { svc, captured, storage, tx } = build({ getPurchaseOrderLines: vi.fn().mockResolvedValue([

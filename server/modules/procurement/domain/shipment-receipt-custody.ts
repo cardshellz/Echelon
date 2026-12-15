@@ -67,8 +67,8 @@ function addExact(left: number, right: number, context: Record<string, unknown>)
   return left + right;
 }
 
-/** Accepted stock and physical custody are different facts. A returned case was
- * still delivered by this shipment; it does not become a fresh arrival again.
+/** Only an explicit replacement return reopens the affected assignment.
+ * Legacy returns remain covered. Credits and losses retire the affected pieces.
  * Acceptance replaces custody coverage with posted coverage in one transaction.
  * Receipt reversals keep their existing net-posting semantics. */
 export function computeShipmentReceiptCustodyCoverage(input: ShipmentReceiptCustodyEvidence): ShipmentReceiptCustodyCoverage {

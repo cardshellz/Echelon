@@ -130,7 +130,8 @@ test("lost warehouse response requires readback before further receiving", async
   await warehouse(page).click();
   await page.getByRole("option", { name: "Other (W2)", exact: true }).click();
   await expect(page.getByText("Receipt settings were not confirmed", { exact: true })).toBeVisible();
-  await expect(page.getByTestId("btn-add-line")).toBeDisabled();
+  await expect(page.getByTestId("btn-add-line")).toHaveCount(0);
+  await expect(page.getByTestId("btn-record-unexpected")).toBeDisabled();
   await expect(warehouse(page)).toContainText("Main (W1)");
   await expect(page.getByTestId("btn-close-receipt")).toBeDisabled();
   if (testInfo.project.name === "mobile") {
@@ -177,7 +178,7 @@ test("an HTTP success containing an error cannot show receipt completion", async
 test("physical posting keeps cost work separate and offers directed putaway", async ({ page }) => {
   const { failures } = await setup(page, { close: "cost_pending" });
   await postReviewedReceipt(page);
-  await expect(page.getByText(/Costs are reviewed separately/)).toBeVisible();
+  await expect(page.getByText(/^4 accepted pieces .*Costs are reviewed separately/)).toBeVisible();
   await page.getByRole("button", { name: "Directed putaway" }).click();
   await expect(page.getByTestId("tab-putaway-queue")).toHaveAttribute("data-state", "active");
   await expect(page).toHaveURL(/tab=putaway&receiptId=31/);
@@ -236,7 +237,8 @@ test("a pending default save cannot discard a newly edited count", async ({ page
   await page.getByRole("combobox", { name: "Default receiving location" }).click();
   await page.getByRole("option", { name: /RCV-02/ }).click();
   await expect(page.locator('input[aria-label="Received count for line 7"]:visible')).toBeDisabled();
-  await expect(page.getByTestId("btn-add-line")).toBeDisabled();
+  await expect(page.getByTestId("btn-add-line")).toHaveCount(0);
+  await expect(page.getByTestId("btn-record-unexpected")).toBeDisabled();
   await expect(page.getByTestId("btn-close-receipt")).toBeDisabled();
   if (testInfo.project.name === "mobile") {
     await expect(page.getByRole("button", { name: "Use default (RCV-01)", exact: true })).toBeDisabled();

@@ -16,26 +16,28 @@ export const closureLine = z.object({
   unitCostMills: money.nullable(), unitCostCents: money,
 });
 export type ClosureLine = z.infer<typeof closureLine>;
-export const priorLoss = z.object({
-  exactMills: z.string().regex(/^(0|[1-9]\d*)$/), recordedCents: z.string().regex(/^(0|[1-9]\d*)$/),
-});
+type PriorLoss = { closedPieces: number; unitCostMills: number; lossCents: number };
 
 // One cent is 100 mills. Round the cumulative loss, then allocate only the
 // increment. The same damaged lot costs the same across any number of splits.
-export function incrementalLossCents(prior: z.infer<typeof priorLoss>, unitMills: number, pieces: number): number {
-  const { exactMills, recordedCents } = priorLoss.parse(prior);
+export function incrementalLossCents(prior: readonly PriorLoss[], unitMills: number, pieces: number): number {
   const round = (mills: bigint) => (mills + BigInt(50)) / BigInt(100);
-  const previous = BigInt(exactMills);
-  if (round(previous) !== BigInt(recordedCents)) throw new Error("Inconsistent purchase loss history");
+  let previous = BigInt(0);
+  let recorded = BigInt(0);
+  for (const entry of prior) {
+    previous += BigInt(money.parse(entry.unitCostMills)) * BigInt(id.parse(entry.closedPieces));
+    recorded += BigInt(money.parse(entry.lossCents));
+  }
+  if (round(previous) !== recorded) throw new Error("Inconsistent purchase loss history");
   const next = previous + BigInt(money.parse(unitMills)) * BigInt(id.parse(pieces));
-  return money.parse((round(next) - round(previous)).toString());
+  return money.parse((round(next) - recorded).toString());
 }
 
 export function planQuarantineClosure(input: QuarantineClosure, lines: ClosureLine[], assignments: ReceiptAssignment[]) {
   const line = lines.find(row => row.id === input.purchaseOrderLineId);
   if (!line || !["open", "partially_received"].includes(line.status)) return null;
   const balance = purchaseReceiptCapacity(line, assignments);
-  if (balance.conflictingCredits || balance.assigned > line.orderQty - line.cancelledQty) return null;
+  if (balance.conflictingCredits) return null;
   const source = assignments.find(row => row.id === input.inboundShipmentLineId && row.purchaseOrderLineId === line.id);
   const available = input.inboundShipmentLineId === null ? balance.directPieces
     : source ? source.qtyShipped - source.receivedPieces - (source.releasedPieces ?? 0) : 0;

@@ -1263,6 +1263,13 @@ export class ReceivingService {
     return { ...result.order, lines: result.lines.map(withReceivingUnitVersion), vendor };
   }
 
+  private assertUnassignedLineAllowed(order: Pick<ReceivingOrder, "purchaseOrderId" | "inboundShipmentId" | "sourceType">) {
+    if (order.purchaseOrderId != null || order.inboundShipmentId != null || order.sourceType === "shipment") {
+      throw new ReceivingError("Count against an existing delivery line or record unexpected goods in quarantine.", 409,
+        { code: "RECEIVING_UNASSIGNED_GOODS_REQUIRE_HOLD" });
+    }
+  }
+
   private async addLineInTransaction(tx: ReceivingEntryTransaction, orderId: number, input: Record<string, unknown>) {
     const { expectedUnitsPerVariant, ...fields } = input;
     assertOnlyAllowedFields(fields, RECEIVING_LINE_EDITABLE_FIELDS, "Receiving line create");
@@ -1276,6 +1283,7 @@ export class ReceivingService {
 
     const order = await this.lockReceivingOrder(tx, orderId);
     this.assertReceivingOrderMutable(order);
+    this.assertUnassignedLineAllowed(order);
     const productVariantId = lineData.productVariantId;
     const unitData = productVariantId
       ? await this.loadReceiveVariant(tx, Number(productVariantId), lineData.productId)
@@ -1816,6 +1824,12 @@ export class ReceivingService {
       }
     }
     const ids = [...new Set(order.purchaseOrderId ? [order.purchaseOrderId] : owners.values())].sort((a, b) => a - b);
+    // Only the consolidated start command omits the header PO. A single
+    // source with a missing header is damaged evidence, even for a unique SKU.
+    if (order.inboundShipmentId && !order.purchaseOrderId && ids.length < 2) {
+      throw new ReceivingError("This shipment is missing the order that owns its receipt.", 409,
+        { code: "RECEIVING_SHIPMENT_SOURCE_MISMATCH", receivingOrderId: order.id });
+    }
     if (lock) {
       for (const id of ids) {
         await tx.execute(sql`SELECT id FROM procurement.purchase_orders WHERE id = ${id} FOR UPDATE`);
@@ -1916,7 +1930,8 @@ export class ReceivingService {
     const reviewLines = groups.flatMap(group => group.lines.map(line => ({
       lineId: line.id, purchaseOrderId: group.purchaseOrderId,
       purchaseOrderLineId: line.purchaseOrderLineId ?? null, inboundShipmentLineId: line.inboundShipmentLineId ?? null,
-      sku: line.sku ?? null, destinationId: line.putawayLocationId ?? null,
+      sku: line.sku ?? null, productName: line.productName ?? null, destinationId: line.putawayLocationId ?? null,
+      receivedQty: line.receivedQty, unitsPerVariant: line.unitsPerVariantSnapshot ?? null,
       acceptedPieces: line.receivedQty ? line.receivedQty * line.unitsPerVariantSnapshot! : 0,
       expectedPieces: line.unitsPerVariantSnapshot ? receiptInteger(line.expectedQty * line.unitsPerVariantSnapshot, "Expected pieces") : null,
     }))).sort((a, b) => a.lineId - b.lineId);
@@ -1924,7 +1939,7 @@ export class ReceivingService {
       actor, order, saved: receivingLinesSnapshot(saved), groups, custody, lines: reviewLines,
       variants: [...variants.values()], locations: [...locationTypes.entries()].sort(([a], [b]) => a - b),
     })).digest("hex");
-    return { review: { reviewVersion, overLines, lines: reviewLines }, groups, owners, locationTypes, receiveVariants: variants };
+    return { review: { status: order.status, reviewVersion, overLines, lines: reviewLines }, groups, owners, locationTypes, receiveVariants: variants };
   }
 
   async reviewClose(tx: ReceivingIntegrityTransaction, orderId: number, userId: string | null) {
@@ -2665,6 +2680,7 @@ export class ReceivingService {
         );
       }
 
+      if (linesToCreate.length) this.assertUnassignedLineAllowed(lockedOrder);
       if (lockedOrder.purchaseOrderId) {
         await tx.execute(sql`SELECT id FROM procurement.purchase_orders WHERE id = ${lockedOrder.purchaseOrderId} FOR UPDATE`);
         await tx.execute(sql`SELECT id FROM procurement.purchase_order_lines WHERE purchase_order_id = ${lockedOrder.purchaseOrderId} ORDER BY id FOR UPDATE`);

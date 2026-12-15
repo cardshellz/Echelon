@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { purchaseReceiptCapacity, reviewReceiptCounts, type PurchaseBalance, type ReceiptAssignment } from "../../domain/receipt-admission";
+import { outstandingAfterReceipt, pendingShortCloseShipments, purchaseReceiptCapacity, reviewReceiptCounts,
+  type PurchaseBalance, type ReceiptAssignment } from "../../domain/receipt-admission";
 import { ReceivingCloseIntegrityError } from "../../domain/receiving-close-integrity.domain";
 
 const po: PurchaseBalance = { id: 9, orderQty: 1000, receivedQty: 0, cancelledQty: 0 };
@@ -16,6 +17,26 @@ const base = {
 };
 
 describe("piece admission by resolved purchase source", () => {
+  it("keeps shipment excess independent of unassigned purchases and supplier credits", () => {
+    const line = { ...po, receivedQty: 500, cancelledQty: 100 };
+    const sources = [{ ...b, receivedPieces: 500 }, { ...a, qtyShipped: 500, releasedPieces: 100 }];
+    expect(purchaseReceiptCapacity(line, sources)).toMatchObject({
+      directPieces: 100, outstandingAssignments: 400, conflictingCredits: false,
+    });
+    expect(outstandingAfterReceipt([line], sources, [{ ...count, receivedQty: 40 }]).get(po.id)).toBe(100);
+    expect(purchaseReceiptCapacity({ ...po, receivedQty: 1050 }, [])).toMatchObject({
+      directPieces: 0, outstandingAssignments: 0, conflictingCredits: false,
+    });
+  });
+
+  it("blocks only positive in-flight quantities after released and received pieces", () => {
+    expect(pendingShortCloseShipments([
+      { ...a, shipmentStatus: "draft", releasedPieces: 100, receivedPieces: 500 },
+      { ...b, shipmentStatus: "in_transit", receivedPieces: 399 },
+      { ...b, inboundShipmentId: 3, shipmentStatus: "delivered" },
+    ])).toEqual([2]);
+  });
+
   it("keeps shipment A intact after excess on B without exposing direct capacity", () => {
     const assignments = [a, { ...b, receivedPieces: 500 }];
     const balance = { ...po, receivedQty: 500 };

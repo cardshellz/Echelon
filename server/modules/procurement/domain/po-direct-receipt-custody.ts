@@ -66,8 +66,8 @@ function integer(value: unknown, positive = false): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= (positive ? 1 : 0) && value <= MAX_INTEGER;
 }
 
-/** Exact purchase-line identities only. Custody history remains a source
- * restriction after acceptance or return; neither event proves a new arrival. */
+/** Exact purchase-line identities only. Keep the complete source history to
+ * distinguish legacy returns, replacement eligibility and retired pieces. */
 export function inspectPoDirectCustodyEvidence(evidence: PoDirectCustodyEvidence): {
   sources: Map<number, number[]>;
   observationsByLine: Map<number, PoDirectCustodyObservation[]>;

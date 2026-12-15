@@ -20,7 +20,7 @@ const products = [
   ["GLV-TOP-260PT", "Glove-Fit Toploader 260PT", 500, 10],
 ] as const;
 
-async function setupWorkspace(page: Page, status: "draft" | "open" = "draft", permissions?: readonly string[]) {
+async function setupWorkspace(page: Page, status: "draft" | "open" = "draft", permissions?: readonly string[], manual = false) {
   const failures = await installFixtures(page, { permissions });
   const variants = products.flatMap(([sku, name, factor], index) => [
     { id: 100 + index, sku: `${sku}-C${factor}`, name: `${name} case`, productId: 1000 + index, unitsPerVariant: factor },
@@ -29,11 +29,12 @@ async function setupWorkspace(page: Page, status: "draft" | "open" = "draft", pe
   const state = {
     order: {
       ...receipt(31), sourceType: "shipment", poNumber: "PO-20991231-099", status: status as string,
+      ...(manual ? { sourceType: "blind", purchaseOrderId: null, inboundShipmentId: null, poNumber: null } : {}),
       warehouseId: 1, receivingLocationId: 5, vendor: { name: "Fixture supplier" },
       lines: products.map(([sku, productName, factor, expectedQty], index) => ({
         id: 7 + index, receivingOrderId: 31, sku: `${sku}-C${factor}`, productName,
         productId: 1000 + index, productVariantId: 100 + index,
-        unitsPerVariantSnapshot: Number(factor), unitVersion: initialVersion, inboundShipmentLineId: 157 + index,
+        unitsPerVariantSnapshot: Number(factor), unitVersion: initialVersion, inboundShipmentLineId: manual ? null : 157 + index,
         expectedQty: Number(expectedQty), receivedQty: 0, damagedQty: 0, status: "pending",
         putawayLocationId: 5, putawayComplete: 0, unitCost: null, unitCostMills: null as number | null,
         notes: null, purchaseOrderLineId: 9 + index,
@@ -212,7 +213,7 @@ test("changing a pack preserves the actual pieces and uses the saved receipt ver
 });
 
 test("warehouse settings and import tools remain reachable without crowding the count list", async ({ page }) => {
-  const { state, failures } = await setupWorkspace(page);
+  const { state, failures } = await setupWorkspace(page, "draft", undefined, true);
   await expect(page.getByTestId("btn-import-csv")).not.toBeVisible();
   await openReceivingSetup(page);
   await expect(page.getByRole("combobox", { name: "Receiving warehouse", exact: true })).toContainText("Leonberg");
@@ -287,11 +288,12 @@ for (const status of ["draft", "open"] as const) {
     const { state, failures } = await setupWorkspace(page, status, ["inventory:view"]);
     const workspace = page.getByTestId("receipt-workspace");
     await expect(workspace.getByRole("status").filter({ hasText: "Receiving is read-only" })).toBeVisible();
-    await expect(page.getByTestId("btn-add-line")).toBeDisabled();
+    await expect(page.getByTestId("btn-add-line")).toHaveCount(0);
+    await expect(page.getByTestId("btn-record-unexpected")).toBeDisabled();
     if (status === "draft") {
       await expect(page.getByTestId("btn-open-receipt")).toBeDisabled();
       await openReceivingMoreActions(page);
-      await expect(page.getByTestId("btn-import-csv")).toBeDisabled();
+      await expect(page.getByTestId("btn-import-csv")).toHaveCount(0);
       await expect(page.getByTestId("btn-discard-receipt")).toBeDisabled();
       await workspace.locator("summary").filter({ hasText: /^More actions$/ }).click();
     } else {
@@ -310,3 +312,24 @@ for (const status of ["draft", "open"] as const) {
     expect(failures).toEqual([]);
   });
 }
+
+test("discarding a locally invalid count restores the saved count and allows review without another save", async ({ page }) => {
+  const { state, failures } = await setupWorkspace(page, "open");
+  await count(page).fill("80");
+  await confirm(page).click();
+  const saved = page.getByRole("status", { name: "Received count confirmed for line 7" });
+  await expect(saved).toBeVisible();
+  await count(page).fill("-1");
+  await confirm(page).click();
+  await expect(row(page).getByRole("alert")).toContainText("Enter a whole received quantity");
+  await expect(page.getByTestId("btn-close-receipt")).toBeDisabled();
+  await row(page).getByRole("button", { name: "Discard count draft" }).click();
+  await expect(count(page)).toHaveValue("80");
+  await expect(row(page).getByRole("alert")).toHaveCount(0);
+  await expect(saved).toBeVisible();
+  await expect(page.getByTestId("btn-close-receipt")).toBeEnabled();
+  expect(state.writes).toEqual([
+    { path: "/api/receiving/lines/7", body: { receivedQty: 80, expectedUnitVersion: initialVersion } },
+  ]);
+  expect(failures).toEqual([]);
+});

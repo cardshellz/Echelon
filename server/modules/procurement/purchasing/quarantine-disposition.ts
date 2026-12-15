@@ -1,6 +1,7 @@
 import { incrementalLossCents, planQuarantineClosure, quarantineClosure, type QuarantineClosure } from "../domain/purchase-quarantine";
 import type { ReceivingIntegrityTransaction } from "../infrastructure/receiving-close-integrity.repository";
-import { lockClosureOrder, readPriorPurchaseLoss, writeQuarantineClosure } from "../infrastructure/purchase-quarantine.repository";
+import { readPriorPurchaseLoss } from "../application/receiving-custody-public";
+import { lockClosureOrder, writeQuarantineClosure } from "../infrastructure/purchase-quarantine.repository";
 import { readPurchaseAssignments } from "../infrastructure/purchase-receipt-assignments.repository";
 import { PurchasingError } from "./purchasing.types";
 
@@ -22,7 +23,7 @@ export async function settleQuarantineDisposition(tx: ReceivingIntegrityTransact
   const plan = planQuarantineClosure(input, current.lines, assignments);
   if (!plan) return conflict();
   const lossCents = input.kind === "scrap_loss"
-    ? incrementalLossCents(await readPriorPurchaseLoss(tx, input.purchaseOrderLineId), plan.unitCostMills, input.pieces)
+    ? incrementalLossCents(await readPriorPurchaseLoss(tx, purchaseOrderId, input.purchaseOrderLineId), plan.unitCostMills, input.pieces)
     : null;
   await writeQuarantineClosure(tx, input, current.order, plan, lossCents);
   return { purchaseOrderId, closedPieces: input.pieces, unitCostMills: plan.unitCostMills, lossCents, currency: "USD" as const };

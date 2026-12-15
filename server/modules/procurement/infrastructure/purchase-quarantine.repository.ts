@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { insertAuditEventSql } from "../../../infrastructure/transactional-audit";
-import { closureLine, priorLoss, type QuarantineClosure, type planQuarantineClosure } from "../domain/purchase-quarantine";
+import { closureLine, type QuarantineClosure, type planQuarantineClosure } from "../domain/purchase-quarantine";
 import type { ReceivingIntegrityTransaction as Tx } from "./receiving-close-integrity.repository";
 
 const header = z.object({
@@ -22,16 +22,6 @@ export async function lockClosureOrder(tx: Tx, lineId: number) {
   return { order, lines: z.array(closureLine).parse(products.rows) };
 }
 
-export async function readPriorPurchaseLoss(tx: Tx, lineId: number) {
-  const rows = await tx.execute(sql`
-    SELECT COALESCE(SUM((d.request_evidence#>>'{settlement,closedPieces}')::numeric *
-        (d.request_evidence#>>'{settlement,unitCostMills}')::numeric),0)::text AS "exactMills",
-      COALESCE(SUM((d.request_evidence#>>'{settlement,lossCents}')::numeric),0)::text AS "recordedCents"
-    FROM procurement.receiving_quarantine_observations q
-    JOIN procurement.receiving_quarantine_dispositions d ON d.observation_id=q.id
-    WHERE q.purchase_order_line_id=${lineId} AND d.kind='scrap_loss'`);
-  return priorLoss.parse(rows.rows[0]);
-}
 
 export async function writeQuarantineClosure(tx: Tx, input: QuarantineClosure,
   order: z.infer<typeof header>, plan: NonNullable<ReturnType<typeof planQuarantineClosure>>, lossCents: number | null) {

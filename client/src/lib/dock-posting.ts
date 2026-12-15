@@ -15,6 +15,7 @@ const recoverySchema = z.object({
     acceptedPieces: z.number().int().nonnegative().safe(),
     heldPieces: dockReceipt.innerType().shape.heldPieces,
     unconvertedHolds: dockReceipt.innerType().shape.unconvertedHolds,
+    resolvedHoldIds: dockReceipt.innerType().shape.resolvedHoldIds,
     allowOverReceipt: z.boolean(),
   }).strict(),
 }).strict();
@@ -88,9 +89,10 @@ function prepare(command: DockCommand, store: Store, generateKey: () => string):
     if (saved) throw new Error("Check the previous posting before posting again.");
     const review = dockReview.parse(command.review);
     if ((review.overLines.length > 0) !== command.confirmExtra) throw new Error("Confirm the extra pieces shown in this review.");
-    if (review.acceptedPieces === 0 && review.heldPieces === 0 && review.unconvertedHolds.length === 0) throw new Error("There are no accepted or held pieces to post.");
+    if (review.acceptedPieces === 0 && review.heldPieces === 0 && review.unconvertedHolds.length === 0 && !review.resolvedHoldIds) throw new Error("There are no accepted or held pieces to post.");
     const { receivingOrderId, reviewVersion, acceptedPieces, heldPieces, unconvertedHolds } = review;
-    return store.acquire({ receivingOrderId, reviewVersion, acceptedPieces, heldPieces, unconvertedHolds, allowOverReceipt: command.confirmExtra }, generateKey);
+    return store.acquire({ receivingOrderId, reviewVersion, acceptedPieces, heldPieces, unconvertedHolds,
+      ...(review.resolvedHoldIds ? { resolvedHoldIds: review.resolvedHoldIds } : {}), allowOverReceipt: command.confirmExtra }, generateKey);
   }
   if (command.kind === "retry" && !(command.authorization instanceof DockRetryAvailable)) {
     throw new Error("Check the previous posting before retrying.");
@@ -126,6 +128,7 @@ export async function sendDockCommand(command: DockCommand, store: Store, genera
     const result = dockReceipt.safeParse(raw);
     if (!result.success || result.data.receivingOrderId !== receivingOrderId || result.data.commandKey !== record.key ||
         result.data.acceptedPieces !== acceptedPieces || result.data.heldPieces !== heldPieces ||
+        canonicalJson(result.data.resolvedHoldIds ?? []) !== canonicalJson(record.body.resolvedHoldIds ?? []) ||
         canonicalJson(result.data.unconvertedHolds) !== canonicalJson(record.body.unconvertedHolds)) throw new Error(unresolved);
     store.complete(record.key);
     return result.data;

@@ -85,6 +85,29 @@ async function setup(page: Page, options: Options = {}) {
   return { state, failures, release };
 }
 
+test("blind entry adopts the verified warehouse dock without an extra location selection", async ({ page }) => {
+  const { state, failures } = await setup(page);
+  await page.route("**/api/receiving/31", async route => {
+    const order = { ...receipt(31), sourceType: "blind", purchaseOrderId: null, inboundShipmentId: null,
+      warehouseId: 1, receivingLocationId: null, vendorId: null, poNumber: null, status: "open",
+      expectedLineCount: 0, receivedLineCount: 0, expectedTotalUnits: 0, receivedTotalUnits: 0, lines: state.lines.get(31) };
+    return route.fulfill({ json: order });
+  });
+  await page.goto("/receiving?open=31");
+  await page.getByTestId("btn-add-line").click();
+  const dialog = page.getByRole("dialog", { name: "Add Line", exact: true });
+  await dialog.getByTestId("input-add-line-sku").fill("CASE-5");
+  await dialog.getByTestId("sku-option-CASE-5").click();
+  await expect(dialog.getByRole("combobox", { name: "Put-away location" })).toContainText("RCV-01");
+  expect(state.requests).toEqual([]);
+  await dialog.getByTestId("btn-confirm-add-line").click();
+  await expect(dialog).toBeHidden();
+  expect(state.requests).toHaveLength(1);
+  expect(state.requests[0]).toMatchObject({ path: "/api/receiving/31/lines",
+    body: { sku: "CASE-5", putawayLocationId: 5, expectedQty: 1, receivedQty: 1 } });
+  expect(failures).toEqual([]);
+});
+
 test("a direct receipt conflict keeps the selection and offers the assigned shipment", async ({ page }) => {
   await setup(page, { receive: true });
   await page.route("**/api/purchase-orders?status=*", route => route.fulfill({ json: {

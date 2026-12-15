@@ -1,9 +1,24 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
+import { quarantineSettlementSchema } from "@shared/procurement/receiving-quarantine";
 import { readVariantProductIdentity } from "../../catalog/variant-product.reader.api";
 import { lockInventoryCostGraph } from "../../inventory/cost-evidence.repository.api";
 import type { ReceivingIntegrityTransaction } from "../infrastructure/receiving-close-integrity.repository";
 import { ReceivingQuarantineError } from "../domain/receiving-quarantine";
+
+/** Immutable losses on one PO line, already serialized by the custody
+ * fence. Expose only the settled valuation inputs to Purchasing. */
+export async function readPriorPurchaseLoss(tx: ReceivingIntegrityTransaction, orderId: number, lineId: number) {
+  const rows = await tx.execute(sql`
+    SELECT d.request_evidence->'settlement' AS settlement
+    FROM procurement.receiving_quarantine_observations q
+    JOIN procurement.receiving_quarantine_dispositions d ON d.observation_id=q.id
+    WHERE q.purchase_order_line_id=${lineId} AND d.kind='scrap_loss' ORDER BY d.id`);
+  const settlement = quarantineSettlementSchema.extend({
+    purchaseOrderId: z.literal(orderId), lossCents: quarantineSettlementSchema.shape.lossCents.unwrap(),
+  });
+  return z.array(z.object({ settlement })).parse(rows.rows).map(({ settlement: value }) => value);
+}
 
 export async function lockReceivingCustodyFence(tx: ReceivingIntegrityTransaction, mode: "read" | "write"): Promise<void> {
   // SAVEPOINT fails in autocommit: a guard cannot protect a later independent write.

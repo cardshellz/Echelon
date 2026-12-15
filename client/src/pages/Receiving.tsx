@@ -268,7 +268,7 @@ export default function Receiving() {
   const dockPosting = useDockPosting(requestedReceiptId);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [holdDraft, setHoldDraft] = useState(false);
-  const [requestedIntake, setRequestedIntake] = useState<{ receivingLineId: number; requestId: number }>();
+  const [requestedIntake, setRequestedIntake] = useState<{ receivingLineId: number | null; requestId: number }>();
   const [entryError, setEntryError] = useState<string | null>(null);
   // Unresolved entry evidence blocks other changes; entry permission itself
   // must not replace the distinct authority of existing reversal workflows.
@@ -280,7 +280,7 @@ export default function Receiving() {
   const [locationSave, setLocationSave] = useState<{ receiptId: number; fromPriorVisit: boolean } | null>(null);
   const applyingDefaultLocation = locationSave !== null && locationSave.receiptId === requestedReceiptId;
   const waitForPriorLocationSave = applyingDefaultLocation && locationSave.fromPriorVisit;
-  const adjustmentBlocked = entryBlocked || !receivingEntry.allowed || applyingDefaultLocation;
+  const adjustmentBlocked = entryBlocked || !receivingEntry.allowed || applyingDefaultLocation || holdDraft;
   // Creating catalog metadata is a separate capability and does not link this receipt.
   const skuResolutionBlocked = entryBlocked || (!receivingEntry.allowed && !canCreateCatalogVariant);
   
@@ -346,7 +346,7 @@ export default function Receiving() {
     remainderVariantId: string;
     remainderReceivedQty: string;
   } | null>(null);
-  const [unitErrors, setUnitErrors] = useState<Record<number, { message: string; needsRefresh: boolean }>>({});
+  const [unitErrors, setUnitErrors] = useState<Record<number, { message: string; needsRefresh: boolean; localCount?: boolean }>>({});
   const [reloadingUnits, setReloadingUnits] = useState(false);
   const [legacyResolveVariant, setLegacyResolveVariant] = useState<number | null>(null);
   const [showResolveDialog, setShowResolveDialog] = useState(false);
@@ -666,8 +666,11 @@ DEF-456,25,,,5.00,,Location TBD`;
       setCloseIssues([]);
       setReviewOpen(false);
       toast({
-        title: result.acceptedPieces ? "Receipt closed — inventory updated" : "Receipt posted — holds only",
-        description: `${result.acceptedPieces.toLocaleString()} accepted pieces · ${result.heldPieces.toLocaleString()} held pieces. Costs are reviewed separately.`,
+        title: result.acceptedPieces ? "Receipt closed — inventory updated" :
+          result.heldPieces || result.unconvertedHolds.length ? "Receipt posted — holds only" : "Receipt closed — holds resolved",
+        description: result.unconvertedHolds.length
+          ? `${result.acceptedPieces.toLocaleString()} accepted pieces. Review unidentified goods in quarantine.`
+          : `${result.acceptedPieces.toLocaleString()} accepted pieces · ${result.heldPieces.toLocaleString()} held pieces. Costs are reviewed separately.`,
       });
       setShowReceiptDetail(false);
       const closedPoId = selectedReceipt?.purchaseOrderId;
@@ -1009,7 +1012,7 @@ DEF-456,25,,,5.00,,Location TBD`;
         updates: countChange(matched, countDrafts[matched.id], true),
       });
     } catch (cause) {
-      reportUnitError(matched.id, cause);
+      reportUnitError(matched.id, cause, "count");
     }
   }
 
@@ -1019,10 +1022,28 @@ DEF-456,25,,,5.00,,Location TBD`;
     }
   }
 
-  function reportUnitError(lineId: number, cause: unknown, needsRefresh = false) {
+  function reportUnitError(lineId: number, cause: unknown, source: "count" | "unit" | "reload" = "unit") {
     const message = cause instanceof Error ? cause.message : "The receive unit could not be changed.";
-    setUnitErrors((current) => ({ ...current, [lineId]: { message, needsRefresh: needsRefresh || cause instanceof ReceivingUnitVersionError } }));
+    const needsRefresh = source === "reload" || cause instanceof ReceivingUnitVersionError;
+    setUnitErrors(current => ({ ...current, [lineId]: { message, needsRefresh, localCount: source === "count" } }));
     toast({ title: "Line change needs review", description: message, variant: "destructive" });
+  }
+
+  function discardCountDraft(lineId: number) {
+    setCountDrafts(current => {
+      const next = { ...current };
+      delete next[lineId];
+      return next;
+    });
+    // Discarding invalid input resolves local validation only. A conflict or
+    // an uncertain save still requires authoritative readback before posting.
+    setUnitErrors(current => {
+      const error = current[lineId];
+      if (!error?.localCount || error.needsRefresh) return current;
+      const next = { ...current };
+      delete next[lineId];
+      return next;
+    });
   }
 
   function assertReceiptAdjustmentAllowed() {
@@ -1068,7 +1089,7 @@ DEF-456,25,,,5.00,,Location TBD`;
     try {
       const draft = countDrafts[line.id];
       updateLineMutation.mutate({ lineId: line.id, updates: countChange(line, draft) });
-    } catch (cause) { reportUnitError(line.id, cause); }
+    } catch (cause) { reportUnitError(line.id, cause, "count"); }
   }
 
   async function reloadReceiptUnits(lineId: number) {
@@ -1090,7 +1111,7 @@ DEF-456,25,,,5.00,,Location TBD`;
       setResolvingLine((line) => line?.id === lineId ? current.lines.find((item) => item.id === lineId) ?? null : line);
       setLegacyResolveVariant(null);
     } catch (cause) {
-      if (isCurrentReceiptNavigation(context)) reportUnitError(lineId, cause, true);
+      if (isCurrentReceiptNavigation(context)) reportUnitError(lineId, cause, "reload");
     } finally { if (isCurrentReceiptNavigation(context)) setReloadingUnits(false); }
   }
 
@@ -1105,6 +1126,7 @@ DEF-456,25,,,5.00,,Location TBD`;
 
   function renderReceivedCount(line: ReceivingLine) {
     if (selectedReceipt?.status !== "open" && selectedReceipt?.status !== "receiving") {
+      if (pendingCount(line)) return <span className="text-sm text-muted-foreground">Uncounted</span>;
       return <span className="text-lg font-semibold tabular-nums">{line.receivedQty.toLocaleString("en-US")}</span>;
     }
     const draft = countDrafts[line.id];
@@ -1125,11 +1147,7 @@ DEF-456,25,,,5.00,,Location TBD`;
       saveTestId={`btn-complete-line-${line.id}`}
       onChange={(value) => setReceivedDraft(line, value)}
       onSave={() => saveReceivedCount(line)}
-      onDiscard={() => setCountDrafts((current) => {
-        const next = { ...current };
-        delete next[line.id];
-        return next;
-      })}
+      onDiscard={() => discardCountDraft(line.id)}
     />;
   }
 
@@ -1269,6 +1287,11 @@ DEF-456,25,,,5.00,,Location TBD`;
     },
   });
 
+  // A free-text reference alone does not identify a purchasing source.
+  const manualLines = !!selectedReceipt && selectedReceipt.purchaseOrderId == null &&
+    selectedReceipt.inboundShipmentId == null && selectedReceipt.sourceType !== "shipment";
+  const allowImport = manualLines && selectedReceipt?.sourceType !== "po";
+
   // The owner selects eligible docks and bins. A stale general location list
   // must never grant a destination the receipt owner did not return.
   const destinations = useQuery({
@@ -1287,6 +1310,9 @@ DEF-456,25,,,5.00,,Location TBD`;
     ?? locations.find(item => item.id === id)?.code;
   const defaultDestination = selectedReceipt?.receivingLocationId ? destinationCode(selectedReceipt.receivingLocationId)
     : destinationData?.defaultDock?.code;
+  const manualDestinationId = newLine.putawayLocationId ? Number(newLine.putawayLocationId)
+    : selectedReceipt?.receivingLocationId ?? destinationData?.defaultDock?.id ?? null;
+  const manualDestination = warehouseFilteredLocations.find(item => item.id === manualDestinationId);
   const scanBlocked = adjustmentBlocked || entryMutation.isPending || quarantineCommandPending || updateReceiptMutation.isPending ||
     !!receiptSettingsError || completeAllMutation.isPending || reloadingUnits || closeReceiptMutation.isPending || bulkImportMutation.isPending;
 
@@ -2173,10 +2199,7 @@ DEF-456,25,,,5.00,,Location TBD`;
                       <details className="relative">
                         <summary className="flex min-h-11 cursor-pointer items-center rounded-md border px-3 text-sm">More actions</summary>
                         <div className="absolute right-0 top-full z-20 mt-1 flex w-56 flex-col gap-1 rounded-md border bg-popover p-2 shadow-md">
-                      {/* CSV bulk-entry builds the line list for blind/manual
-                          receipts; a PO receipt is already populated from the PO,
-                          so hide it here to keep the common flow clean. */}
-                      {selectedReceipt.sourceType !== "po" && (
+                      {allowImport && (
                         <>
                           <Button
                             variant="outline"
@@ -2259,7 +2282,7 @@ DEF-456,25,,,5.00,,Location TBD`;
                         <CheckCircle className="h-4 w-4 mr-1 md:mr-2" />
                         Review receipt
                       </Button>
-                      {selectedReceipt.sourceType !== "po" && (
+                      {allowImport && (
                         <details className="relative">
                           <summary className="flex min-h-11 cursor-pointer items-center rounded-md border px-3 text-sm">More actions</summary>
                           <div className="absolute right-0 top-full z-20 mt-1 flex w-56 flex-col gap-1 rounded-md border bg-popover p-2 shadow-md">
@@ -2491,17 +2514,21 @@ DEF-456,25,,,5.00,,Location TBD`;
                           </div>
                         </form>
                       )}
-                      {selectedReceipt.status !== "closed" && (
-                        <Button 
-                          variant="outline" 
-                          size="sm"
-                          className="min-h-[44px]"
+                      {selectedReceipt.status !== "closed" && selectedReceipt.status !== "cancelled" && (manualLines ?
+                        <Button variant="outline" size="sm" className="min-h-11"
                           onClick={() => setShowAddLineDialog(true)}
-                          disabled={adjustmentBlocked || entryMutation.isPending || quarantineCommandPending || updateReceiptMutation.isPending || !!receiptSettingsError || closeReceiptMutation.isPending}
+                          disabled={scanBlocked}
                           data-testid="btn-add-line"
                         >
                           <Plus className="h-4 w-4 mr-1" />
                           Add Line
+                        </Button> :
+                        <Button variant="outline" size="sm" className="min-h-11"
+                          disabled={scanBlocked || Object.keys(countDrafts).length > 0 || Object.keys(savingLineIds).length > 0}
+                          onClick={() => setRequestedIntake(previous => ({ receivingLineId: null, requestId: (previous?.requestId ?? 0) + 1 }))}
+                          data-testid="btn-record-unexpected"
+                        >
+                          Unexpected goods
                         </Button>
                       )}
                     </div>
@@ -2531,7 +2558,7 @@ DEF-456,25,,,5.00,,Location TBD`;
                   )}
                   <CardContent className="min-w-0 max-w-full p-0">
                     <div className="divide-y" role="list" aria-label="Receipt lines">
-                      {sortedLines.length === 0 ? <p className="p-6 text-center text-sm text-muted-foreground">No lines yet. Import CSV or add lines manually.</p> : sortedLines.map((line) => {
+                      {sortedLines.length === 0 ? <p className="p-6 text-center text-sm text-muted-foreground">{manualLines ? "No lines yet. Add a line to get started." : "No lines linked. Hold unexpected goods in quarantine."}</p> : sortedLines.map((line) => {
                         const factor = recordedReceivingFactor(line);
                         const expectedPieces = receivingBaseQuantity(line.expectedQty, factor);
                         const receivedPieces = receivingBaseQuantity(line.receivedQty, factor);
@@ -2556,7 +2583,7 @@ DEF-456,25,,,5.00,,Location TBD`;
                               <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2">
                                 <p className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground" title={line.sku || undefined}>{line.sku || "SKU not recorded"}</p>
                                 <details className="min-w-0 open:basis-full" data-testid={`receipt-line-options-${line.id}`}>
-                                  <summary className="flex min-h-11 cursor-pointer items-center gap-1 text-xs text-primary" aria-label={`Line options for ${line.sku || `line ${line.id}`}`}><MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />{locationCode}<span className="text-muted-foreground"> / Details</span></summary>
+                                  <summary className="flex min-h-11 cursor-pointer items-center gap-1 text-xs text-primary" aria-label={`Line options for ${line.sku || `line ${line.id}`}`}><MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />{locationCode}<span className="text-muted-foreground">{active ? " / Bin & damage" : " / Details"}</span></summary>
                                   <div className="grid gap-3 rounded-md bg-muted/30 p-3 text-xs sm:grid-cols-2">
                                     <div>
                                       <Label className="mb-1 block text-xs">Receive at dock or directly into a bin</Label>
@@ -2906,7 +2933,7 @@ DEF-456,25,,,5.00,,Location TBD`;
       </Dialog>
 
       {/* Add Line Dialog */}
-      <Dialog open={showAddLineDialog} onOpenChange={(open) => { setShowAddLineDialog(open); if (!open) setAddLineError(null); }}>
+      <Dialog open={showAddLineDialog && manualLines} onOpenChange={(open) => { setShowAddLineDialog(open); if (!open) setAddLineError(null); }}>
         <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto p-4">
           <DialogHeader>
             <DialogTitle>Add Line</DialogTitle>
@@ -2990,10 +3017,10 @@ DEF-456,25,,,5.00,,Location TBD`;
             </div>
 
             <div className="space-y-2">
-              <Label className="text-sm">Put-away Location <span className="text-red-500">*</span></Label>
+              <Label className="text-sm">Put-away location</Label>
               <InventoryLocationCombobox
                 locations={warehouseFilteredLocations}
-                value={newLine.putawayLocationId ? Number(newLine.putawayLocationId) : null}
+                value={manualDestination?.id ?? null}
                 onValueChange={(locationId) => setNewLine({
                   ...newLine,
                   putawayLocationId: locationId === null ? "" : String(locationId),
@@ -3004,6 +3031,9 @@ DEF-456,25,,,5.00,,Location TBD`;
                 emptyMessage="No matching put-away locations found."
                 triggerClassName="h-11"
               />
+              {!newLine.putawayLocationId && manualDestination && (
+                <p className="text-sm text-muted-foreground">Defaults to {manualDestination.code}. Select a different destination to override.</p>
+              )}
             </div>
 
             <div className="space-y-2">
@@ -3087,7 +3117,7 @@ DEF-456,25,,,5.00,,Location TBD`;
               <Button 
                 className="min-h-[44px]"
                 onClick={() => {
-                  if (!selectedReceipt || !newLine.sku) return;
+                  if (!selectedReceipt || !manualLines || !newLine.sku || !manualDestination) return;
                   let qty: number;
                   let normalizedCostPayload: { unitCostMills: number; unitCost: number } | undefined;
                   try {
@@ -3115,7 +3145,7 @@ DEF-456,25,,,5.00,,Location TBD`;
                       productName: newLine.productName,
                       expectedQty: qty,
                       receivedQty: isBlind ? qty : 0,
-                      putawayLocationId: newLine.putawayLocationId ? parseInt(newLine.putawayLocationId) : null,
+                      putawayLocationId: manualDestination.id,
                       productId: newLine.productId,
                       productVariantId: newLine.productVariantId,
                       ...(newLine.productVariantId !== null ? { expectedUnitsPerVariant: receivingSelectedFactor(newLine.expectedUnitsPerVariant) } : {}),
@@ -3123,7 +3153,7 @@ DEF-456,25,,,5.00,,Location TBD`;
                     },
                   });
                 }}
-                disabled={adjustmentBlocked || entryMutation.isPending || quarantineCommandPending || updateReceiptMutation.isPending || !!receiptSettingsError || closeReceiptMutation.isPending || !newLine.sku || !newLine.putawayLocationId || newLine.productVariantId !== null && !newLine.expectedUnitsPerVariant}
+                disabled={adjustmentBlocked || entryMutation.isPending || quarantineCommandPending || updateReceiptMutation.isPending || !!receiptSettingsError || closeReceiptMutation.isPending || !manualLines || !newLine.sku || !manualDestination || newLine.productVariantId !== null && !newLine.expectedUnitsPerVariant}
                 data-testid="btn-confirm-add-line"
               >
                 <Plus className="h-4 w-4 mr-2" />

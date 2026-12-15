@@ -88,7 +88,10 @@ export function purchaseReceiptCapacity(line: PurchaseBalance, assignments: read
   const cancelled = pieces(line.cancelledQty ?? 0);
   const directCredits = pieces(line.receivedQty ?? 0) - shipmentCredits;
   const available = purchaseCommitmentBalance(ordered, cancelled, assigned, directCredits);
-  const conflictingCredits = directCredits < 0 || cancelled > ordered || (directCredits > 0 && available < 0);
+  // Direct delivery may itself have a confirmed overage. An overlap is
+  // possible only when a second, still-outstanding assignment exists.
+  const conflictingCredits = directCredits < 0 || cancelled > ordered || assigned > ordered - cancelled ||
+    (directCredits > 0 && available < 0 && outstandingAssignments > 0);
   return {
     directPieces: conflictingCredits ? 0 : Math.max(0, available),
     assigned,
