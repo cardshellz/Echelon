@@ -81,7 +81,6 @@ import {
   Plus,
   ShoppingCart,
   AlertCircle,
-  Send,
   SlidersHorizontal,
 } from "lucide-react";
 import {
@@ -2036,7 +2035,7 @@ export default function PurchaseOrderEdit() {
     setReadbackRequired(false);
   }
 
-  async function handleSave(prepareForSupplier: boolean, markSentImmediately = false) {
+  async function handleSave(prepareForSupplier: boolean) {
     if (editorBlocked || (isEditMode && !prepareForSupplier && !dirty)) return;
     if (immutableExistingPo) {
       if (existingPo?.id) navigate(`/purchase-orders/${existingPo.id}`);
@@ -2054,32 +2053,6 @@ export default function PurchaseOrderEdit() {
       const { po, preparationError } = parseSupplierSaveResult(result, prepareForSupplier, isEditMode ? Number(editId) : undefined);
       setDirty(false);
 
-      if (markSentImmediately && !preparationError && po.status === "approved" && po.updatedAt) {
-        try {
-          const sendKey = typeof crypto !== "undefined" && "randomUUID" in crypto
-            ? crypto.randomUUID()
-            : `po-send-${po.id}-${Date.now()}`;
-          const sendRes = await fetch(`/api/purchase-orders/${po.id}/send`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "Idempotency-Key": sendKey,
-            },
-            body: JSON.stringify({
-              confirmedSentExternally: true,
-              expectedUpdatedAt: po.updatedAt,
-            }),
-          });
-          if (sendRes.ok) {
-            toast({
-              title: "PO saved & marked sent",
-              description: `${po.poNumber} is active and ready for shipping, deposits, or dock receiving.`,
-            });
-            navigate(`/purchase-orders/${po.id}`);
-            return;
-          }
-        } catch {}
-      }
 
       toast({ title: preparationError ? "PO saved; supplier review needs attention"
         : po.status === "pending_approval" ? "Submitted for approval"
@@ -2097,8 +2070,7 @@ export default function PurchaseOrderEdit() {
   }
 
   const handleSaveDraft = () => handleSave(false);
-  const handleSaveAndReview = () => handleSave(true, false);
-  const handleSaveAndSend = () => handleSave(true, true);
+  const handleSaveAndReview = () => handleSave(true);
 
   async function recoverPurchaseEntry() {
     const recovery = purchaseEntry.recovery;
@@ -2207,22 +2179,11 @@ export default function PurchaseOrderEdit() {
             Save draft
           </Button>
           <Button
-            variant={isSoloFastTrack ? "outline" : "default"}
             onClick={handleSaveAndReview}
             disabled={!canSave}
           >
             {isSoloFastTrack ? "Save & Review" : "Submit for Approval"}
           </Button>
-          {isSoloFastTrack && (
-            <Button
-              onClick={handleSaveAndSend}
-              disabled={!canSave}
-              data-testid="button-save-and-send"
-            >
-              <Send className="mr-1.5 h-4 w-4" />
-              Save &amp; Mark Sent
-            </Button>
-          )}
         </div>
       </div>
 
@@ -2714,23 +2675,12 @@ export default function PurchaseOrderEdit() {
           Save draft
         </Button>
         <Button
-          variant={isSoloFastTrack ? "outline" : "default"}
           onClick={handleSaveAndReview}
           disabled={!canSave}
           className="flex-1"
         >
           {isSoloFastTrack ? "Save & Review" : "Submit"}
         </Button>
-        {isSoloFastTrack && (
-          <Button
-            onClick={handleSaveAndSend}
-            disabled={!canSave}
-            className="flex-1"
-            data-testid="button-save-and-send-mobile"
-          >
-            Save & Sent
-          </Button>
-        )}
       </div>
 
     </div>

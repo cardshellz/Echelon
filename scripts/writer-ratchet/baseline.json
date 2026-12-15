@@ -1379,6 +1379,9 @@
   "procurement.purchasing_recommendation_po_handoffs": [
     "modules/procurement"
   ],
+  "procurement.putaway_movement_allocations": [
+    "modules/procurement"
+  ],
   "procurement.receipt_cost_attempts": [
     "modules/procurement"
   ],

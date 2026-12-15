@@ -27,6 +27,8 @@ vi.mock("../../../../db", () => ({ db: new Proxy({}, {
 import { procurementMethods } from "../../infrastructure/procurement.storage";
 import { isPurchaseOrderHistoryConstraintViolation } from "../../infrastructure/purchase-order-history.repository";
 import { createPurchasingService } from "../../application/purchasing.service";
+import { enqueuePurchaseOrderEmail } from "../../application/po-email-outbox.service";
+import { processPoEmailOutboxBatch } from "../../application/po-email-outbox.worker";
 import { purchaseApprovalLinesFingerprint } from "../../application/purchase-approval-review";
 import { synchronizeProcurementSkuReferences } from "../../application/procurement-sku-reference.service";
 import { createPurchaseOrderLineCommands } from "../../application/purchase-order-line-commands";
@@ -90,9 +92,9 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
     confirmedSentExternally: true as const,
     expectedUpdatedAt: (await storage.getPurchaseOrderById(1)).updatedAt.toISOString(),
   });
-  const postDispatch = async (body: unknown) => {
+  const postDispatch = async (body: unknown, explicit = true) => {
     const response = await requestLocalHttp(`${url}/api/purchase-orders/1/send`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(explicit ? { ...(body as object), dispatchMethod: "external" } : body),
     });
     return { status: response.status, body: await response.json() as any };
   };
@@ -118,13 +120,13 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
     }
     await pool.query(fixtureTable(schema.auditEvents));
     ownsAuditTable = true;
-    for (const name of ["identity", "procurement", "inventory"]) {
+    for (const name of ["identity", "procurement", "inventory", "warehouse"]) {
       await pool.query(`CREATE SCHEMA ${name}`);
       ownedSchemas.push(name);
     }
-    for (const table of [schema.users, schema.authRoles, schema.authPermissions, schema.authUserRoles, schema.authRolePermissions,
+    for (const table of [schema.users, schema.vendors, schema.echelonSettings, schema.warehouses, schema.authRoles, schema.authPermissions, schema.authUserRoles, schema.authRolePermissions,
       schema.purchaseOrders, schema.purchaseOrderLines, schema.inboundShipmentLines, schema.receivingLines, schema.vendorInvoices, schema.supplierCredits, schema.supplierCreditLines,
-  ...supplierReturnReadFixtureTables, schema.supplierCreditApplications, schema.supplierCreditApplicationReversals, schema.purchaseTaxTypes, schema.vendorInvoiceLineTaxes, schema.vendorInvoiceLines, schema.vendorInvoicePoLinks, schema.poApprovalTiers, schema.poStatusHistory, schema.poEvents, schema.poRevisions, schema.purchasingRecommendationPoHandoffs, schema.warehouseSettings]) {
+  ...supplierReturnReadFixtureTables, schema.supplierCreditApplications, schema.supplierCreditApplicationReversals, schema.purchaseTaxTypes, schema.vendorInvoiceLineTaxes, schema.vendorInvoiceLines, schema.vendorInvoicePoLinks, schema.apPayments, schema.poDeposits, schema.poApprovalTiers, schema.poStatusHistory, schema.poEvents, schema.poRevisions, schema.purchasingRecommendationPoHandoffs, schema.warehouseSettings]) {
       await pool.query(fixtureTable(table));
     }
     await pool.query(`
@@ -142,6 +144,10 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
       ALTER TABLE procurement.po_revisions ADD FOREIGN KEY(purchase_order_id) REFERENCES procurement.purchase_orders(id) ON DELETE CASCADE;
       ALTER TABLE procurement.purchase_order_lines ADD FOREIGN KEY(purchase_order_id) REFERENCES procurement.purchase_orders(id) ON DELETE CASCADE;
     `);
+    for (const file of ["138_po_email_outbox.sql", "261_po_email_document_gate.sql"]) {
+      await pool.query(await readFile(resolve(process.cwd(), "migrations", file), "utf8"));
+    }
+    await pool.query("INSERT INTO procurement.vendors (id, name, email) VALUES (1, 'Test supplier', 'supplier@example.invalid')");
     retentionMigration = await readFile(resolve(process.cwd(), "migrations/227_purchase_order_history_retention.sql"), "utf8");
     database = drizzle(pool, { schema });
     connection.database = database;
@@ -418,6 +424,143 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
     const before = await evidence();
     expect(await postDispatch(body)).toMatchObject({ status: 400, body: { details: { code: "PO_EXTERNAL_DISPATCH_CONFIRMATION_REQUIRED" } } });
     expect(await evidence()).toEqual(before);
+  });
+
+  it("requires purchasing:create to record external dispatch even with an approved order and a valid attestation", async () => {
+    await approveCurrent("admin-user");
+    const before = await evidence();
+    requestActor = "wrong-user";
+    expect(await postDispatch(await dispatchConfirmation())).toMatchObject({
+      status: 403, body: { error: "Permission denied: purchasing:create" },
+    });
+    expect(await evidence()).toEqual(before);
+  });
+
+  it("rejects the legacy automatic queue callback even with the current version", async () => {
+    await approveCurrent("admin-user");
+    const before = await evidence();
+    expect(await postDispatch(await dispatchConfirmation(), false)).toMatchObject({ status: 400 });
+    expect(await evidence()).toEqual(before);
+  });
+
+  const queueApproved = async () => {
+    await pool.query("UPDATE procurement.purchase_orders SET revision_number = 1 WHERE id = 1");
+    await approveCurrent("admin-user");
+    return enqueuePurchaseOrderEmail({
+      purchaseOrderId: 1, toEmail: "supplier@example.invalid", createdBy: "admin-user", idempotencyKey: "email-reviewed-1",
+    }, { dbPool: pool });
+  };
+  const accepted = { messageId: "accepted-test-1", response: "250 OK", accepted: ["supplier@example.invalid"], rejected: [] };
+  const processMail = (deliver: () => Promise<typeof accepted>, batchSize = 10) =>
+    processPoEmailOutboxBatch({ dbPool: pool, purchasing: service, batchSize, deliver, now: new Date("2099-01-01T00:00:00Z") });
+
+  it("records dispatch once only after supplier provider acceptance of the current approved revision", async () => {
+    const { delivery } = await queueApproved();
+    expect((await evidence()).header[0]).toMatchObject({ status: "approved", sent_to_vendor_at: null });
+    const deliver = vi.fn().mockResolvedValue(accepted);
+    await processMail(deliver);
+    await processMail(deliver);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    const after = await evidence();
+    expect(after.header[0]).toMatchObject({ status: "sent", physical_status: "sent" });
+    const audit = after.events.filter(row => row.event_type === "sent_to_vendor");
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ actor_id: "admin-user", payload_json: {
+      method: "email_provider", delivery_verified: false, email_delivery_id: delivery.id, provider_message_id: accepted.messageId,
+    } });
+  });
+
+  it("does not send the same approved revision twice for concurrent requests with distinct keys", async () => {
+    await queueApproved();
+    await enqueuePurchaseOrderEmail({
+      purchaseOrderId: 1, toEmail: "supplier@example.invalid", createdBy: "admin-user", idempotencyKey: "email-reviewed-2",
+    }, { dbPool: pool });
+    const started = deferred();
+    const release = deferred();
+    const deliver = vi.fn().mockResolvedValue(accepted).mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return accepted;
+    });
+    const first = processMail(deliver, 1);
+    try {
+      await started.promise;
+      await processMail(deliver, 1);
+    } finally {
+      release.resolve();
+      await first;
+    }
+    await processMail(deliver);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect((await evidence()).events.filter(row => row.event_type === "sent_to_vendor")).toHaveLength(1);
+  });
+
+  it("does not let a second queued request retry the first uncertain delivery", async () => {
+    await queueApproved();
+    await enqueuePurchaseOrderEmail({
+      purchaseOrderId: 1, toEmail: "supplier@example.invalid", createdBy: "admin-user", idempotencyKey: "second-waiting-request",
+    }, { dbPool: pool });
+    const deliver = vi.fn().mockRejectedValueOnce(Object.assign(new Error("Lost reply"), { command: "DATA" }))
+      .mockResolvedValue(accepted);
+    await processMail(deliver);
+    await processMail(deliver);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect((await evidence()).header[0]).toMatchObject({ status: "approved", sent_to_vendor_at: null });
+    const states = await pool.query("SELECT last_error_code FROM procurement.po_email_outbox ORDER BY id");
+    expect(states.rows.map(row => row.last_error_code)).toEqual(["SMTP_OUTCOME_UNCERTAIN", "PO_EMAIL_REVIEW_REQUIRED"]);
+  });
+
+  it("rolls back local dispatch when the PO audit fails and preserves provider acceptance for review", async () => {
+    await queueApproved();
+    const before = await evidence();
+    await pool.query(`CREATE FUNCTION procurement.fail_mail_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'failed mail audit'; END $$;
+      CREATE TRIGGER fail_mail_audit BEFORE INSERT ON procurement.po_events FOR EACH ROW EXECUTE FUNCTION procurement.fail_mail_audit()`);
+    const deliver = vi.fn().mockResolvedValue(accepted);
+    try {
+      await processMail(deliver);
+      await processMail(deliver);
+      expect(deliver).toHaveBeenCalledTimes(1);
+      expect(await evidence()).toEqual(before);
+      const stored = await pool.query("SELECT status, provider_message_id, last_error_code FROM procurement.po_email_outbox");
+      expect(stored.rows).toEqual([{ status: "dead_letter", provider_message_id: accepted.messageId, last_error_code: "LOCAL_FINALIZE_FAILED_AFTER_SMTP_ACCEPT" }]);
+    } finally {
+      await pool.query("DROP TRIGGER fail_mail_audit ON procurement.po_events; DROP FUNCTION procurement.fail_mail_audit()");
+    }
+  });
+
+  it("checks the requesting editor still has access before contacting a supplier", async () => {
+    await queueApproved();
+    await pool.query("UPDATE identity.users SET active=0 WHERE id='admin-user'");
+    const deliver = vi.fn().mockResolvedValue(accepted);
+    await processMail(deliver);
+    expect(deliver).not.toHaveBeenCalled();
+    expect((await evidence()).header[0]).toMatchObject({ status: "approved", sent_to_vendor_at: null });
+  });
+
+  it.each(["approval", "revision", "authority"])("will not contact a supplier after the queued PO changes its %s", async reason => {
+    await queueApproved();
+    if (reason === "approval") await pool.query("UPDATE procurement.purchase_orders SET status='pending_approval' WHERE id=1");
+    if (reason === "revision") await pool.query("UPDATE procurement.purchase_orders SET vendor_notes='Changed commercial terms' WHERE id=1");
+    if (reason === "authority") await pool.query("UPDATE procurement.po_approval_tiers SET approver_role='lead' WHERE id=1");
+    const deliver = vi.fn().mockResolvedValue(accepted);
+    await processMail(deliver);
+    expect(deliver).not.toHaveBeenCalled();
+    const after = await evidence();
+    expect(after.header[0].status).toBe(reason === "revision" ? "approved" : "pending_approval");
+    expect(after.events.filter(row => row.event_type === "sent_to_vendor")).toHaveLength(0);
+  });
+
+  it("retains acceptance without dispatching changed terms when a PO changes during SMTP", async () => {
+    await queueApproved();
+    const deliver = vi.fn(async () => {
+      await pool.query("UPDATE procurement.purchase_orders SET status='pending_approval' WHERE id=1");
+      return accepted;
+    });
+    await processMail(deliver);
+    await processMail(deliver);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect((await evidence()).header[0]).toMatchObject({ status: "pending_approval", sent_to_vendor_at: null });
+    expect((await pool.query("SELECT provider_message_id FROM procurement.po_email_outbox")).rows).toEqual([{ provider_message_id: accepted.messageId }]);
   });
 
   it("rejects a changed reviewed PO version before recording dispatch", async () => {

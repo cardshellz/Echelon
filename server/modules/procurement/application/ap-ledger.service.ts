@@ -3,6 +3,9 @@ import { invoiceCostComponentEvidenceSchema, type InvoiceCostComponentEvidence }
 import { insertAuditEventDrizzle } from "../../../infrastructure/transactional-audit";
 import { hasInvoiceCreditHistory, SupplierCreditEvidenceError, assertInvoiceHasNoCreditHistory, assertInvoiceSettlementEvidence, readInvoiceCreditAmount, readVerifiedInvoiceSettlementProjections } from "../infrastructure/supplier-credit-settlement.repository";
 import { paymentApplicationInputSchema, paymentCalendarDateSchema, type PaymentApplicationInput } from "@shared/procurement/ap-payment-contract";
+import { preparePoAdvance, assertAdvanceApplication, type PoAdvance } from "./po-advance";
+import { canPayPoBill } from "@shared/procurement/po-deposit";
+import { findOverlappingPayment, insertPoDepositLink, lockPaymentSourceOrders, type PaymentSourceScope } from "../infrastructure/po-deposit.repository";
 import { readPaymentBalances } from "../infrastructure/ap-payment-balance.repository";
 import { readCommandAuthorityActor } from "../../identity/command-authority.api";
 import { readShipmentBillingOwnership, readInvoiceSourceCapabilities } from "../infrastructure/shipment-billing-ownership.repository";
@@ -414,6 +417,8 @@ export type ApLedgerCommandInput = {
   reason?: string;
   userId?: string;
   payment?: RecordApPaymentInput;
+  advance?: PoAdvance;
+  depositPurchaseOrderId?: number;
   application?: PaymentApplicationInput;
   now?: Date;
   transitionReview?: unknown;
@@ -1899,6 +1904,11 @@ type PaymentMutationResult<T> = {
 };
 
 function validateRecordPaymentInput(data: RecordApPaymentInput): void {
+  // Never silently discard a PO target supplied to the unlinked AP endpoint.
+  rejectUnexpectedFields(data, new Set([
+    "vendorId", "paymentDate", "paymentCalendarDate", "paymentMethod", "referenceNumber", "checkNumber",
+    "bankAccountLabel", "totalAmountCents", "currency", "notes", "status", "allocations", "createdBy",
+  ]), "payment");
   if (!isRecordableApPaymentStatus(data.status)) {
     throw new ApLedgerError("Record payment only accepts completed payments. Scheduled, returned or other payment states require their own workflow.", 400, {
       code: "AP_PAYMENT_STATUS_INVALID",
@@ -1942,6 +1952,7 @@ function validateRecordPaymentInput(data: RecordApPaymentInput): void {
   const seenInvoiceIds = new Set<number>();
   for (const allocation of data.allocations) {
     if (!allocation || typeof allocation !== "object") throw new ApLedgerError("Every allocation must identify an invoice and amount", 400, { code: "AP_PAYMENT_ALLOCATION_INVALID" });
+    rejectUnexpectedFields(allocation, new Set(["vendorInvoiceId", "appliedAmountCents", "notes"]), "payment allocation");
     if (allocation.notes != null && typeof allocation.notes !== "string") throw new ApLedgerError("Allocation notes must be text", 400, { code: "AP_PAYMENT_METADATA_INVALID", field: "allocations.notes" });
     if (!Number.isSafeInteger(allocation.vendorInvoiceId) || allocation.vendorInvoiceId <= 0) {
       throw new ApLedgerError("Each allocation must reference a valid vendor invoice", 400, {
@@ -2035,71 +2046,44 @@ async function lockAndValidatePaymentInvoices(
       });
     }
   }
+  // Bill approval alone cannot authorize cash on an unapproved source order.
+  const orders = await lockPaymentSourceOrders(tx, invoiceIds);
+  const blocked = orders.find(order => !canPayPoBill(order.status, order.physicalStatus));
+  if (blocked) {
+    throw new ApLedgerError("Review the linked purchase order's approval and status before paying this bill.", 409,
+      { code: "AP_PAYMENT_SOURCE_PO_NOT_APPROVED", purchaseOrderId: blocked.id });
+  }
 }
 
 async function assertNoDuplicatePaymentReferenceOnSamePo(
   tx: ApLedgerDbClient,
-  data: Pick<RecordApPaymentInput, "vendorId" | "totalAmountCents" | "allocations">,
-  trimmedRef: string,
+  data: PaymentSourceScope & { referenceNumber?: string | null },
 ): Promise<void> {
-  if (!trimmedRef || data.allocations.length === 0 || typeof (tx as any).execute !== "function") {
-    return;
-  }
-  const targetInvoiceIds = data.allocations.map((a) => a.vendorInvoiceId);
-  const targetIdsSql = sql.join(
-    targetInvoiceIds.map((id) => sql`${id}`),
-    sql`, `,
+  const reference = data.referenceNumber?.trim();
+  if (!reference || (data.advancePoId === undefined && data.invoiceIds.length === 0)) return;
+  const duplicate = await findOverlappingPayment(tx, data, reference);
+  if (!duplicate) return;
+  const poLabel = duplicate.po_number ? ` on ${duplicate.po_number}` : "";
+  const billLabel = duplicate.invoice_number ? ` against bill ${duplicate.invoice_number}` : "";
+  throw new ApLedgerError(
+    `Duplicate wire/payment reference '${reference}' is already recorded as ${duplicate.payment_number}${billLabel}${poLabel}. Review the existing payment before continuing.`,
+    409,
+    {
+      code: "AP_PAYMENT_DUPLICATE_REFERENCE_ON_PO",
+      referenceNumber: reference,
+      existingPaymentId: duplicate.payment_id,
+      existingPaymentNumber: duplicate.payment_number,
+      existingInvoiceNumber: duplicate.invoice_number,
+      poNumber: duplicate.po_number,
+    },
   );
-  const res = await tx.execute(sql`
-    WITH target_pos AS (
-      SELECT DISTINCT l.purchase_order_id
-      FROM procurement.vendor_invoice_po_links l
-      WHERE l.vendor_invoice_id IN (${targetIdsSql})
-    )
-    SELECT
-      p.id AS payment_id,
-      p.payment_number,
-      vi.invoice_number,
-      po.po_number
-    FROM procurement.ap_payments p
-    JOIN procurement.ap_payment_allocations a ON a.ap_payment_id = p.id
-    JOIN procurement.vendor_invoices vi ON vi.id = a.vendor_invoice_id
-    LEFT JOIN procurement.vendor_invoice_po_links l ON l.vendor_invoice_id = vi.id
-    LEFT JOIN procurement.purchase_orders po ON po.id = l.purchase_order_id
-    WHERE p.vendor_id = ${data.vendorId}
-      AND p.status = 'completed'
-      AND p.total_amount_cents = ${data.totalAmountCents}
-      AND LOWER(BTRIM(COALESCE(p.reference_number, ''))) = LOWER(${trimmedRef})
-      AND vi.status <> 'voided'
-      AND (
-        vi.id IN (${targetIdsSql})
-        OR l.purchase_order_id IN (SELECT purchase_order_id FROM target_pos)
-      )
-    ORDER BY p.id ASC
-    LIMIT 1
-  `);
-  const dup = res.rows?.[0] as Record<string, unknown> | undefined;
-  if (dup) {
-    const poLabel = dup.po_number ? ` on ${String(dup.po_number)}` : "";
-    throw new ApLedgerError(
-      `Duplicate wire/payment reference '${trimmedRef}' is already recorded as ${String(dup.payment_number)} against bill ${String(dup.invoice_number)}${poLabel}. Void the duplicate bill/payment first or enter a distinct reference if this is a separate payment.`,
-      409,
-      {
-        code: "AP_PAYMENT_DUPLICATE_REFERENCE_ON_PO",
-        referenceNumber: trimmedRef,
-        existingPaymentId: Number(dup.payment_id),
-        existingPaymentNumber: String(dup.payment_number),
-        existingInvoiceNumber: String(dup.invoice_number),
-        poNumber: dup.po_number ? String(dup.po_number) : null,
-      },
-    );
-  }
 }
 
 async function recordPaymentInTransaction(
   tx: ApLedgerDbClient,
   data: RecordApPaymentInput,
   at: Date,
+  advancePoId?: number,
 ): Promise<PaymentMutationResult<any>> {
   validateRecordPaymentInput(data);
   const paymentCurrency = requireUsdFinancialDocumentCurrency(data.currency, "currency");
@@ -2113,10 +2097,13 @@ async function recordPaymentInTransaction(
     }
     throw error;
   }
-  const trimmedRef = typeof data.referenceNumber === "string" ? data.referenceNumber.trim() : "";
-  if (trimmedRef.length > 0 && data.allocations.length > 0) {
-    await assertNoDuplicatePaymentReferenceOnSamePo(tx, data, trimmedRef);
-  }
+  await assertNoDuplicatePaymentReferenceOnSamePo(tx, {
+    vendorId: data.vendorId,
+    totalAmountCents: data.totalAmountCents,
+    referenceNumber: data.referenceNumber,
+    invoiceIds: data.allocations.map(row => row.vendorInvoiceId),
+    advancePoId,
+  });
   const paymentNumber = await generatePaymentNumber(tx, at);
   const affectedPoIds = new Set<number>();
 
@@ -2408,9 +2395,19 @@ async function applyRecordedPaymentInTransaction(tx: ApLedgerDbClient, paymentId
   const requestedTotal = application.allocations.reduce((sum, row) => sum + BigInt(row.appliedAmountCents), BigInt(0));
   if (requestedTotal > BigInt(before.unappliedAmountCents!)) throw new ApLedgerError("Applications exceed the payment's remaining funds.", 409, { code: "AP_PAYMENT_APPLICATION_EXCEEDS_REMAINDER" });
   const allocations = [...application.allocations].sort((a, b) => a.vendorInvoiceId - b.vendorInvoiceId);
+  await assertAdvanceApplication(tx, payment, allocations.map(row => row.vendorInvoiceId), input.depositPurchaseOrderId);
   await lockAndValidatePaymentInvoices(tx, { vendorId: payment.vendorId, allocations }, payment.currency);
-  // Cached balances are not spending authority. Check them against immutable settlement evidence while invoice locks are held.
+  // Unallocated cash can acquire its first PO here. Match the original wire
+  // total even for a partial application, excluding this payment's prior uses.
   const targetIds = allocations.map(row => row.vendorInvoiceId);
+  await assertNoDuplicatePaymentReferenceOnSamePo(tx, {
+    vendorId: payment.vendorId,
+    totalAmountCents: payment.totalAmountCents,
+    referenceNumber: payment.referenceNumber,
+    invoiceIds: targetIds,
+    excludePaymentId: paymentId,
+  });
+  // Cached balances are not spending authority. Check them against immutable settlement evidence while invoice locks are held.
   const targets = await tx.select().from(vendorInvoices).where(inArray(vendorInvoices.id, targetIds)).orderBy(vendorInvoices.id);
   for (const invoice of targets) await assertInvoiceSettlementEvidence(tx, invoice);
   const applications = await tx.insert(apPaymentAllocations).values(allocations.map(row => ({ apPaymentId: paymentId,
@@ -2452,20 +2449,36 @@ export async function executeApPaymentCommandInTransaction(
     throw new ApLedgerError("Current purchasing approval permission is required for payment commands.", 403, { code: "AP_PAYMENT_AUTHORITY_REQUIRED" });
 
   if (command === "record_payment") {
-    if (!input.payment) throw new ApLedgerError("payment is required");
-    const mutation = await recordPaymentInTransaction(tx, input.payment, at);
-    const affectedInvoiceIds = uniqueNumbers(
-      input.payment.allocations.map((allocation) => allocation.vendorInvoiceId),
-    );
+    if (input.advance && input.payment) throw new ApLedgerError("Provide one payment instruction.");
+    const payment = input.advance ? await preparePoAdvance(tx, input.advance, actor) : input.payment;
+    if (!payment) throw new ApLedgerError("payment is required");
+    const mutation = await recordPaymentInTransaction(tx, payment, at, input.advance?.purchaseOrderId);
+    const advanceLink = input.advance ? await insertPoDepositLink(tx, {
+      purchaseOrderId: input.advance.purchaseOrderId,
+      apPaymentId: mutation.value.id,
+      depositPercent: input.advance.request.depositPercent ?? null,
+      notes: payment.notes ?? null,
+      createdBy: actor,
+      createdAt: at,
+    }) : null;
     const outcome = buildApLedgerOutcome({
       command,
       entityType: "payment",
       entityId: mutation.value.id,
-      affectedInvoiceIds,
+      affectedInvoiceIds: payment.allocations.map(row => row.vendorInvoiceId),
       affectedPaymentIds: [mutation.value.id],
-      affectedPurchaseOrderIds: mutation.affectedPoIds,
+      affectedPurchaseOrderIds: advanceLink ? [advanceLink.purchaseOrderId] : mutation.affectedPoIds,
     });
-    await appendApLedgerCommandAudit(outcome, actor, tx, at);
+    if (advanceLink) {
+      await appendApMutationAudit(command, `payment:${mutation.value.id}`, actor, {
+        ...outcome, before: null, after: {
+          depositId: advanceLink.id, purchaseOrderId: advanceLink.purchaseOrderId, vendorId: payment.vendorId,
+          totalAmountCents: payment.totalAmountCents, currency: payment.currency, appliedAmountCents: 0,
+        },
+      }, tx, at);
+    } else {
+      await appendApLedgerCommandAudit(outcome, actor, tx, at);
+    }
     const applications = await tx.select({ allocationId: apPaymentAllocations.id, vendorInvoiceId: apPaymentAllocations.vendorInvoiceId,
       appliedAmountCents: apPaymentAllocations.appliedAmountCents }).from(apPaymentAllocations)
       .where(eq(apPaymentAllocations.apPaymentId, mutation.value.id)).orderBy(apPaymentAllocations.id);
@@ -4427,233 +4440,4 @@ async function runApCostTransaction<T>(work: (tx: ApLedgerDbClient) => Promise<T
 export function invoiceCostReviewVersion(line: { id: number; qtyInvoiced: number; unitCostCents: number; unitCostMills: number | null; lineTotalCents: number; costComponentEvidence?: unknown }): string {
   return costFingerprint({ id: line.id, qtyInvoiced: line.qtyInvoiced, unitCostCents: line.unitCostCents,
     unitCostMills: line.unitCostMills, lineTotalCents: line.lineTotalCents, costComponentEvidence: line.costComponentEvidence ?? null });
-}
-
-export interface PayablePoInvoiceTarget {
-  invoiceId: number;
-  invoiceNumber: string;
-  balanceCents: number;
-  created: boolean;
-}
-
-export interface EnsureApprovedPoBillOutcome {
-  targets: PayablePoInvoiceTarget[];
-  hasPendingReviewInvoices: boolean;
-}
-
-/**
- * Ensures an approved, single-PO vendor bill exists for direct PO payment settlement.
- * - If the PO has zero non-voided linked invoices, atomically creates a vendor bill
- *   from the PO's non-cancelled lines and approves it so payment & supplier COGS
- *   confirmation complete in one step.
- * - If the PO already has non-voided linked invoices, returns open payable single-PO
- *   invoices (`approved` / `partially_paid` with `balanceCents > 0`) without auto-approving
- *   disputed or manually entered bills that may carry price variances.
- */
-export async function ensureApprovedPoBillForSettlement(params: {
-  purchaseOrderId: number;
-  actorId: string;
-  invoiceDate?: Date;
-  referenceNumber?: string | null;
-  now?: Date;
-}): Promise<EnsureApprovedPoBillOutcome> {
-  const normalizedPoId = requireCommandId(params.purchaseOrderId, "purchaseOrderId");
-  if (!params.actorId || !params.actorId.trim()) {
-    throw new ApLedgerError("An authenticated operator is required.", 403, {
-      code: "AP_INVOICE_AUTHORITY_REQUIRED",
-    });
-  }
-  const at = params.now ?? new Date();
-
-  const txOutcome = await runApCostTransaction(async (tx: ApLedgerDbClient) => {
-    const [po] = await tx
-      .select()
-      .from(purchaseOrders)
-      .where(eq(purchaseOrders.id, normalizedPoId))
-      .for("update");
-    if (!po) {
-      throw new ApLedgerError("Purchase order not found", 404, {
-        code: "AP_PURCHASE_ORDER_NOT_FOUND",
-        purchaseOrderId: normalizedPoId,
-      });
-    }
-    if (po.status === "cancelled") {
-      throw new ApLedgerError("Cannot settle payments against a cancelled purchase order", 409, {
-        code: "AP_PURCHASE_ORDER_CANCELLED",
-        purchaseOrderId: normalizedPoId,
-      });
-    }
-    const currency = requireUsdFinancialDocumentCurrency(
-      (po.currency ?? "USD").trim().toUpperCase(),
-      "purchaseOrder.currency",
-    );
-
-    const linkedLinks = await tx
-      .select({ vendorInvoiceId: vendorInvoicePoLinks.vendorInvoiceId })
-      .from(vendorInvoicePoLinks)
-      .where(eq(vendorInvoicePoLinks.purchaseOrderId, normalizedPoId));
-    const ownedLines = await tx
-      .select({ vendorInvoiceId: vendorInvoiceLines.vendorInvoiceId })
-      .from(vendorInvoiceLines)
-      .innerJoin(
-        purchaseOrderLines,
-        eq(vendorInvoiceLines.purchaseOrderLineId, purchaseOrderLines.id),
-      )
-      .where(eq(purchaseOrderLines.purchaseOrderId, normalizedPoId));
-
-    const existingInvoiceIds = uniqueNumbers([
-      ...linkedLinks.map((row) => row.vendorInvoiceId),
-      ...ownedLines.map((row) => row.vendorInvoiceId),
-    ]);
-
-    if (existingInvoiceIds.length > 0) {
-      const existingInvoices = await tx
-        .select()
-        .from(vendorInvoices)
-        .where(inArray(vendorInvoices.id, existingInvoiceIds))
-        .orderBy(asc(vendorInvoices.id))
-        .for("update");
-
-      const nonVoided = existingInvoices.filter((inv) => inv.status !== "voided");
-      if (nonVoided.length > 0) {
-        const targets: PayablePoInvoiceTarget[] = [];
-        let hasPendingReviewInvoices = false;
-        for (const inv of nonVoided) {
-          if (inv.status === "received" || inv.status === "disputed") {
-            hasPendingReviewInvoices = true;
-            continue;
-          }
-          if (!["approved", "partially_paid"].includes(inv.status)) continue;
-          const poIdsForInv = await getPoIdsForInvoice(inv.id, tx);
-          if (poIdsForInv.length !== 1 || poIdsForInv[0] !== normalizedPoId) continue;
-          const balanceCents = readIntegerCents(
-            inv.balanceCents ?? 0,
-            `invoice[${inv.id}].balanceCents`,
-            true,
-          );
-          if (balanceCents > 0) {
-            targets.push({
-              invoiceId: inv.id,
-              invoiceNumber: inv.invoiceNumber,
-              balanceCents,
-              created: false,
-            });
-          }
-        }
-        return { targets, hasPendingReviewInvoices, createdNewInvoice: false };
-      }
-    }
-
-    const activePoLines = await tx
-      .select()
-      .from(purchaseOrderLines)
-      .where(eq(purchaseOrderLines.purchaseOrderId, normalizedPoId))
-      .orderBy(asc(purchaseOrderLines.lineNumber));
-    const billableLines = activePoLines.filter((line) => line.status !== "cancelled");
-    if (billableLines.length === 0) {
-      return { targets: [] as PayablePoInvoiceTarget[], hasPendingReviewInvoices: false, createdNewInvoice: false };
-    }
-
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('document_number.invoice_suggestion'))`);
-    const invoiceNumber = await readSuggestedInvoiceNumber(
-      tx as any,
-      documentNumberPrefix("INV", at, "utc"),
-    );
-    const ourReference = normalizeOptionalText(
-      params.referenceNumber && params.referenceNumber.trim().length > 0
-        ? params.referenceNumber
-        : po.poNumber,
-      "ourReference",
-      100,
-    );
-
-    const [inserted] = await tx
-      .insert(vendorInvoices)
-      .values({
-        invoiceNumber,
-        ourReference,
-        vendorId: po.vendorId,
-        status: "received",
-        receivedDate: at,
-        invoiceDate: params.invoiceDate ?? at,
-        invoicedAmountCents: 0,
-        paidAmountCents: 0,
-        balanceCents: 0,
-        currency,
-        paymentTermsDays: po.paymentTermsDays ?? undefined,
-        paymentTermsType: po.paymentTermsType ?? undefined,
-        notes: `Auto-settled from ${po.poNumber}`,
-        internalNotes: `Auto-created from ${po.poNumber} during PO payment settlement`,
-        createdBy: params.actorId,
-        updatedBy: params.actorId,
-      })
-      .returning();
-
-    await tx.insert(vendorInvoicePoLinks).values({
-      vendorInvoiceId: inserted.id,
-      purchaseOrderId: normalizedPoId,
-    });
-    await importLinesFromPOWithClient(inserted.id, normalizedPoId, tx);
-    await recalculateInvoiceFromLines(inserted.id, tx, at);
-    await recomputePoFinancialAggregatesForMany([normalizedPoId], tx, {
-      actorId: params.actorId,
-      reason: `Vendor invoice ${inserted.id} auto-created for ${po.poNumber} payment settlement.`,
-      now: at,
-    });
-    await appendApMutationAudit(
-      "invoice_created",
-      `invoice:${inserted.id}`,
-      params.actorId,
-      {
-        invoiceId: inserted.id,
-        vendorId: po.vendorId,
-        purchaseOrderIds: [normalizedPoId],
-        source: "po_payment_settlement",
-      },
-      tx,
-      at,
-    );
-
-    const approval = await approveInvoiceInTransaction(tx, inserted.id, params.actorId, at);
-    const outcome = buildApLedgerOutcome({
-      command: "approve_invoice",
-      entityType: "invoice",
-      entityId: inserted.id,
-      affectedInvoiceIds: [inserted.id],
-      affectedPurchaseOrderIds: approval.affectedPoIds.length ? approval.affectedPoIds : [normalizedPoId],
-    });
-    await appendApLedgerCommandAudit(outcome, params.actorId, tx, at);
-
-    const [finalInv] = await tx
-      .select()
-      .from(vendorInvoices)
-      .where(eq(vendorInvoices.id, inserted.id));
-    const balanceCents = finalInv
-      ? readIntegerCents(finalInv.balanceCents ?? 0, `invoice[${inserted.id}].balanceCents`, true)
-      : 0;
-
-    return {
-      targets:
-        finalInv && balanceCents > 0
-          ? [
-              {
-                invoiceId: finalInv.id,
-                invoiceNumber: finalInv.invoiceNumber,
-                balanceCents,
-                created: true,
-              },
-            ]
-          : [],
-      hasPendingReviewInvoices: false,
-      createdNewInvoice: true,
-    };
-  });
-
-  if (txOutcome.createdNewInvoice) {
-    await runPoFinancialDetectionHooksForMany([normalizedPoId]);
-  }
-  return {
-    targets: txOutcome.targets,
-    hasPendingReviewInvoices: txOutcome.hasPendingReviewInvoices,
-  };
 }

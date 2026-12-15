@@ -31,7 +31,7 @@ import { FinancialCommandError } from "../../../../platform/commands/transaction
 
 let server: Server | undefined;
 let url: string;
-const service = { executeCostCommandInTransaction: vi.fn() };
+const service = { executeCostCommandInTransaction: vi.fn(), syncReceivedShipmentLandedCosts: vi.fn().mockResolvedValue({ synced: true }) };
 const KEY = "shipment-cost-http-fixture";
 
 async function send(method: string, path: string, body: unknown, headers: Record<string, string> = {}) {
@@ -108,6 +108,7 @@ describe("shipment cost HTTP command contract", () => {
     expect(result.status).toBe(201);
     expect(result.body).toEqual(body);
     expect(result.headers.get("Idempotency-Replayed")).toBe("true");
+    expect(service.syncReceivedShipmentLandedCosts).not.toHaveBeenCalled();
     expect(service.executeCostCommandInTransaction).not.toHaveBeenCalled();
   });
 

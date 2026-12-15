@@ -6,6 +6,7 @@ import {
   apPaymentAllocations as apPaymentAllocationsTable,
   apPayments as apPaymentsTable,
   poEvents as poEventsTable,
+  poEmailOutbox,
   poExceptions as poExceptionsTable,
   purchaseOrderLines as purchaseOrderLinesTable,
   purchaseOrders as purchaseOrdersTable,
@@ -43,6 +44,8 @@ import {
 } from "../application/purchase-order-close.service";
 import { validateDeliverySchedulePatch } from "../application/purchase-order-delivery-schedule";
 import type { PurchaseOrderEntryTransaction } from "../infrastructure/purchase-order-entry.repository";
+import { buildSupplierPoDocument } from "../application/supplier-po-document";
+import { loadSupplierPoDocumentSource } from "../infrastructure/supplier-po-document.repository";
 import {
   buildPhysicalTransitionChange,
   type PoLifecycleCommand,
@@ -229,6 +232,7 @@ export function createPurchasingLifecycleActions(
       soloModeOnly: boolean;
       sentNotes: string;
       recordExternalSend: boolean;
+      provider?: { deliveryId: number; messageId: string; sourceRevision: string };
     },
     transaction?: PurchaseOrderEntryTransaction,
   ): Promise<LockedSendResult> {
@@ -297,7 +301,8 @@ export function createPurchasingLifecycleActions(
 
       // Preparing documents is not supplier dispatch. A repeated preparation
       // of unchanged approved terms has no lifecycle or audit side effects.
-      if (!options.recordExternalSend && po.status === "approved") {
+      const recordDispatch = options.recordExternalSend || !!options.provider;
+      if (!recordDispatch && po.status === "approved") {
         return { po, status: "approved", pendingApproval: false };
       }
       const dbTimestamp = sql`date_trunc('milliseconds', transaction_timestamp())`;
@@ -309,15 +314,15 @@ export function createPurchasingLifecycleActions(
           : "Auto-approved (approval not required)";
       const updated = await updateLockedLifecycleHeader(tx, economics, {
         ...lifecycleTotalsPatch(economics),
-        status: options.recordExternalSend ? "sent" : "approved",
-        physicalStatus: options.recordExternalSend ? "sent" : "draft",
+        status: recordDispatch ? "sent" : "approved",
+        physicalStatus: recordDispatch ? "sent" : "draft",
         ...(autoApproved ? {
           approvedBy: userId ?? null,
           approvedAt: dbTimestamp,
           approvalNotes,
           approvalTierId: null,
         } : {}),
-        ...(options.recordExternalSend ? {
+        ...(recordDispatch ? {
           sentToVendorAt: dbTimestamp,
           orderDate: po.orderDate ?? dbTimestamp,
         } : {}),
@@ -339,12 +344,17 @@ export function createPurchasingLifecycleActions(
           },
         });
       }
-      if (options.recordExternalSend) {
+      if (recordDispatch) {
         histories.push({ fromStatus: "approved", toStatus: "sent", notes: options.sentNotes });
         events.push({
           type: "sent_to_vendor",
           payload: {
-            method: "operator_recorded",
+            ...(options.provider ? {
+              method: "email_provider",
+              email_delivery_id: options.provider.deliveryId,
+              provider_message_id: options.provider.messageId,
+              document_source_revision: options.provider.sourceRevision,
+            } : { method: "operator_recorded" }),
             delivery_verified: false,
             total_cents: economics.totalCents,
             source_updated_at: po.updatedAt,
@@ -352,8 +362,89 @@ export function createPurchasingLifecycleActions(
         });
       }
       await writeLifecycleAuditTx(tx, poId, histories, events, userId);
-      return { po: updated, status: options.recordExternalSend ? "sent" : "approved", pendingApproval: false };
+      return { po: updated, status: recordDispatch ? "sent" : "approved", pendingApproval: false };
     });
+  }
+
+  // Each pass reads the immutable outbox entry itself. Caller-supplied evidence
+  // (including a provider ID from an HTTP request) cannot authorize dispatch.
+  async function reviewEmailDispatch(
+    tx: PurchaseOrderEntryTransaction,
+    deliveryId: number,
+    stage: { kind: "before_transport"; leaseToken: string } | { kind: "provider_accepted" },
+  ): Promise<boolean> {
+    const [delivery] = await tx.select({
+      poId: poEmailOutbox.purchaseOrderId,
+      status: poEmailOutbox.status,
+      actor: poEmailOutbox.createdBy,
+      sourceRevision: poEmailOutbox.documentSourceRevision,
+      createdAt: poEmailOutbox.createdAt,
+      hold: poEmailOutbox.documentHoldReason,
+      leaseToken: poEmailOutbox.leaseToken,
+      providerId: poEmailOutbox.providerMessageId,
+      sentAt: poEmailOutbox.sentAt,
+    }).from(poEmailOutbox).where(eq(poEmailOutbox.id, deliveryId)).for("share");
+    if (!delivery?.actor || !delivery.sourceRevision || delivery.hold ||
+        (stage.kind === "before_transport"
+          ? delivery.status !== "processing" || delivery.leaseToken !== stage.leaseToken
+          : delivery.status !== "sent" || !delivery.providerId || !delivery.sentAt)) {
+      throw new PurchasingError("A verified email delivery is required.", 409, { code: "PO_EMAIL_EVIDENCE_REQUIRED" });
+    }
+
+    await lockInventoryCostGraph(tx);
+    if (stage.kind === "before_transport") {
+      // An intent queued before a different attempt became ambiguous must
+      // not implicitly retry it. Require a new, deliberate operator decision.
+      const [uncertain] = await tx.select({ id: poEmailOutbox.id }).from(poEmailOutbox).where(and(
+        eq(poEmailOutbox.purchaseOrderId, delivery.poId),
+        eq(poEmailOutbox.documentSourceRevision, delivery.sourceRevision),
+        sql`${poEmailOutbox.updatedAt} >= ${delivery.createdAt}`,
+        inArray(poEmailOutbox.lastErrorCode, [
+          "SMTP_OUTCOME_UNCERTAIN", "LEASE_EXHAUSTED", "LOCAL_FINALIZE_FAILED_AFTER_SMTP_ACCEPT", "PARTIAL_RECIPIENT_REJECTION",
+        ]),
+      )).limit(1);
+      if (uncertain) throw new PurchasingError("Verify the earlier provider outcome first.", 409, { code: "PO_EMAIL_OUTCOME_UNCERTAIN" });
+    }
+    const actor = await readCommandActor(tx, delivery.actor);
+    if (!actor.active || !actor.permissions.includes("purchasing:edit")) {
+      throw new PurchasingError("An active purchasing editor is required.", 403, { code: "PO_EMAIL_ACTOR_REQUIRED" });
+    }
+    const [po] = await tx.select({
+      status: purchaseOrdersTable.status, updatedAt: purchaseOrdersTable.updatedAt,
+    }).from(purchaseOrdersTable).where(eq(purchaseOrdersTable.id, delivery.poId)).for("update");
+    if (!po?.updatedAt || !["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status)) {
+      throw new PurchasingError("The purchase order requires review before sending.", 409, { code: "PO_EMAIL_APPROVAL_REQUIRED" });
+    }
+    const document = buildSupplierPoDocument(await loadSupplierPoDocumentSource(tx, delivery.poId));
+    if (document.purpose !== "current_copy" || document.sourceRevision !== delivery.sourceRevision) {
+      throw new PurchasingError("The supplier document has changed.", 409, { code: "PO_EMAIL_REVISION_CHANGED" });
+    }
+    // A copy requested after dispatch must never repeat the lifecycle transition.
+    if (po.status !== "approved") return true;
+    const result = await sendWithLockedEconomics(delivery.poId, delivery.actor, {
+      status: po.status, updatedAtMs: po.updatedAt.getTime(),
+    }, {
+      allowDraft: false,
+      soloModeOnly: false,
+      sentNotes: `Email provider accepted supplier document (delivery #${deliveryId})`,
+      recordExternalSend: false,
+      provider: stage.kind === "provider_accepted" && delivery.providerId
+        ? { deliveryId, messageId: delivery.providerId, sourceRevision: delivery.sourceRevision }
+        : undefined,
+    }, tx);
+    return !result.pendingApproval;
+  }
+
+  async function authorizeEmailDispatch(deliveryId: number, leaseToken: string): Promise<void> {
+    const allowed = await db.transaction(async (tx: PurchaseOrderEntryTransaction) => {
+      return reviewEmailDispatch(tx, deliveryId, { kind: "before_transport", leaseToken });
+    });
+    // Requiring a fresh approval must survive the decision to stop transport.
+    if (!allowed) throw new PurchasingError("Approval is required.", 409, { code: "PO_EMAIL_APPROVAL_REQUIRED" });
+  }
+
+  async function recordEmailDispatch(tx: PurchaseOrderEntryTransaction, deliveryId: number): Promise<void> {
+    await reviewEmailDispatch(tx, deliveryId, { kind: "provider_accepted" });
   }
 
   async function submit(id: number, userId?: string) {
@@ -986,6 +1077,8 @@ export function createPurchasingLifecycleActions(
 
   return {
     sendWithLockedEconomics,
+    authorizeEmailDispatch,
+    recordEmailDispatch,
     transitionPhysical,
     transitionFinancial,
     recomputeFinancialAggregates,

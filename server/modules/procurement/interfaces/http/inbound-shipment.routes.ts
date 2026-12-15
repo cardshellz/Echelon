@@ -67,7 +67,7 @@ export function registerInboundShipmentRoutes(app: Express) {
           : undefined;
       const result = await shipmentCostCommands.execute({ operation, resourceId, body: req.body }, actorId, descriptor);
       if (
-        result.httpStatus < 400 &&
+        !result.replayed && result.httpStatus < 400 &&
         typeof shipmentTracking.syncReceivedShipmentLandedCosts === "function"
       ) {
         const targetShipmentId =
@@ -391,11 +391,19 @@ export function registerInboundShipmentRoutes(app: Express) {
     }
   });
 
-  app.post("/api/inbound-shipments/:id/apply-provisional-costs", requireAuth, async (req, res) => {
+  app.post("/api/inbound-shipments/:id/apply-provisional-costs", requirePermission("purchasing", "edit"), async (req, res) => {
     try {
       const shipmentId = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(shipmentCostWorkflowIdSchema).parse(req.params.id);
       const actorId = getActorId(req);
       if (!actorId) return res.status(401).json({ code: "SHIPMENT_COST_ACTOR_REQUIRED", error: "Sign in before applying provisional shipment costs." });
+      // The legacy receiving page used POST {} just to open costs. Never let a
+      // cached client turn that navigation into a new valuation or status change.
+      if (!z.object({ confirmedApply: z.literal(true) }).strict().safeParse(req.body).success) {
+        return res.status(400).json({
+          code: "SHIPMENT_PROVISIONAL_CONFIRMATION_REQUIRED",
+          error: "Reload the shipment and choose Apply Provisional to apply these costs.",
+        });
+      }
       const result = await shipmentTracking.syncReceivedShipmentLandedCosts(shipmentId, actorId, {
         advanceToCosting: true,
       });

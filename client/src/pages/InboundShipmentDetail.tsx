@@ -1161,7 +1161,7 @@ export default function InboundShipmentDetail() {
 
   const applyProvisionalMutation = useMutation({
     mutationFn: async () => {
-      const res = await apiRequest("POST", `/api/inbound-shipments/${shipmentId}/apply-provisional-costs`, {});
+      const res = await apiRequest("POST", `/api/inbound-shipments/${shipmentId}/apply-provisional-costs`, { confirmedApply: true });
       return res.json();
     },
     onSuccess: async (data) => {

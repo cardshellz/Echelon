@@ -15,6 +15,10 @@ import {
   isFollowupReadyForRetry,
 } from "../domain/followup-retry-metadata";
 
+// Match the interwarehouse worker's five-minute recovery window. Never
+// hold a SQL transaction while the publication callback uses the same pool.
+const PUTAWAY_PUBLICATION_LEASE_MS = 5 * 60_000;
+
 type Database = Pick<typeof db, "transaction" | "execute">;
 type TransferFollowup = {
   transferId: number;
@@ -148,6 +152,21 @@ export class ManualInventoryTransferService {
     return { success: true as const, ...result, followupPending: !delivered };
   }
 
+  /** The caller owns the same transaction as the directed movement. Do not
+   * enqueue a manual transfer or use this as evidence for replenishment. */
+  async enqueuePutaway(tx: Pick<Database, "execute">, transferId: number, occurredAt: Date): Promise<void> {
+    const inserted = await tx.execute(sql`
+      INSERT INTO inventory.transfer_followups(transfer_id, actor, created_at)
+      SELECT id, user_id, ${occurredAt} FROM inventory.inventory_transactions
+      WHERE id = ${transferId} AND transaction_type = 'transfer'
+        AND reference_type = 'receiving_putaway' AND voided_at IS NULL
+      RETURNING transfer_id
+    `);
+    if (inserted.rows[0]?.transfer_id !== transferId) {
+      throw new IntegrityError("The putaway transfer has no durable notification", { transferId });
+    }
+  }
+
   async recoverPending(): Promise<void> {
     const now = z.date().parse(this.clock());
     const result = await this.database
@@ -167,9 +186,10 @@ export class ManualInventoryTransferService {
 
   async recover(transferId: number): Promise<boolean> {
     let previousLastError: string | null = null;
+    let putawayLease: Date | null = null;
     try {
       const result = await this.database
-        .execute(sql`SELECT f.actor,f.completed_at,f.last_error,t.product_variant_id,t.from_location_id,t.voided_at,
+        .execute(sql`SELECT f.actor,f.completed_at,f.last_error,t.product_variant_id,t.from_location_id,t.voided_at,t.reference_type,
         EXISTS (SELECT 1 FROM inventory.inventory_transactions u WHERE u.transaction_type='transfer' AND u.notes=('Undo of transfer ' || t.id::text) AND u.voided_at IS NULL) AS undone
         FROM inventory.transfer_followups f JOIN inventory.inventory_transactions t ON t.id=f.transfer_id WHERE f.transfer_id=${transferId}`);
       if (!result.rows[0])
@@ -184,6 +204,11 @@ export class ManualInventoryTransferService {
           "A voided transfer requires review before follow-up",
           { transferId },
         );
+      if (row.reference_type === "receiving_putaway") {
+        const now = z.date().parse(this.clock());
+        putawayLease = new Date(now.getTime() + PUTAWAY_PUBLICATION_LEASE_MS);
+        return await this.publishPutaway(transferId, now, putawayLease);
+      }
       await this.effects.deliver({
         transferId,
         productVariantId: z
@@ -219,7 +244,10 @@ export class ManualInventoryTransferService {
         z.date().parse(this.clock()),
       );
       await this.database.execute(
-        sql`UPDATE inventory.transfer_followups SET last_error=${retryInfo.formattedError} WHERE transfer_id=${transferId} AND completed_at IS NULL`,
+        sql`UPDATE inventory.transfer_followups SET last_error=${retryInfo.formattedError}
+          ${putawayLease ? sql`, putaway_claimed_until = NULL` : sql``}
+          WHERE transfer_id=${transferId} AND completed_at IS NULL
+          ${putawayLease ? sql`AND putaway_claimed_until = ${putawayLease}` : sql``}`,
       );
       if (retryInfo.deadLettered) {
         logger.error("inventory_transfer_followup_dead_letter", {
@@ -239,5 +267,29 @@ export class ManualInventoryTransferService {
       }
       return false;
     }
+  }
+
+  /** The foreground request and the recovery worker may meet here. Only
+   * one claims this row. Publishing marks inventory dirty and wakes dependent
+   * workers. It must never call the manual replenishment-credit callback. */
+  private async publishPutaway(transferId: number, now: Date, lease: Date): Promise<boolean> {
+    const claimed = await this.database.execute(sql`
+      UPDATE inventory.transfer_followups f SET putaway_claimed_until = ${lease}
+      FROM inventory.inventory_transactions t
+      WHERE f.transfer_id = ${transferId} AND t.id = f.transfer_id
+        AND t.reference_type = 'receiving_putaway' AND t.voided_at IS NULL AND f.completed_at IS NULL
+        AND (f.putaway_claimed_until IS NULL OR f.putaway_claimed_until <= ${now})
+      RETURNING t.product_variant_id
+    `);
+    const row = claimed.rows[0];
+    if (!row) return false;
+    await this.inventory.publishInventoryChange(z.number().int().positive().parse(row.product_variant_id), "putaway");
+    const completed = await this.database.execute(sql`
+      UPDATE inventory.transfer_followups
+      SET completed_at = ${z.date().parse(this.clock())}, last_error = NULL, putaway_claimed_until = NULL
+      WHERE transfer_id = ${transferId} AND putaway_claimed_until = ${lease}
+      RETURNING transfer_id
+    `);
+    return completed.rows[0]?.transfer_id === transferId;
   }
 }

@@ -7,8 +7,8 @@ import {
   defaultReceiveConfigurationOption,
   toggleInlinePoPurchaseBasis,
   type ReceiveConfigurationOption,
-} from "../../../pages/PurchaseOrderEdit";
-import { createEmptyPoLinePricingDraft } from "../PoLinePricingEditor";
+} from "../../../../pages/PurchaseOrderEdit";
+import { createEmptyPoLinePricingDraft } from "../../PoLinePricingEditor";
 
 const eachOption: ReceiveConfigurationOption = {
   variantId: 101,
@@ -138,7 +138,7 @@ describe("UI-1 — Unified Purchasing Navigation & Fast Spreadsheet PO Composer"
     });
   });
 
-  it("wires 1-click Save & Mark Sent and auto-mark-sent on supplier email", () => {
+  it("keeps external attestation out of editor saves and supplier email commands", () => {
     const editor = readFileSync(
       join(process.cwd(), "client/src/pages/PurchaseOrderEdit.tsx"),
       "utf8",
@@ -151,8 +151,8 @@ describe("UI-1 — Unified Purchasing Navigation & Fast Spreadsheet PO Composer"
       "utf8",
     );
 
-    expect(editor).toContain('data-testid="button-save-and-send"');
-    expect(editor).toContain("Save &amp; Mark Sent");
-    expect(dialogs).toContain("PO emailed & marked sent");
+    expect(editor).not.toContain("confirmedSentExternally");
+    expect(dialogs).not.toContain("confirmedSentExternally");
+    expect(dialogs).toContain("/send-email");
   });
 });

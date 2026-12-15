@@ -325,50 +325,23 @@ describe("ReceivingService - close reconciliation semantics", () => {
     expect(db.transaction).not.toHaveBeenCalled();
   });
 
-  it("blocks closing a shipment receipt that over-receives a line unless allowOverReceipt is passed", async () => {
-    const order = {
-      id: 191,
-      status: "open",
-      sourceType: "shipment",
-      purchaseOrderId: 118,
+  it("defers discrepancy analysis until the source is locked, even with a legacy override", async () => {
+    const storage = {
+      getReceivingOrderById: vi.fn().mockResolvedValue({ id: 191, status: "open", sourceType: "shipment", purchaseOrderId: 118 }),
+      getReceivingLines: vi.fn().mockResolvedValue([
+        { id: 2700, expectedQty: 50, receivedQty: 100, productVariantId: 472, putawayLocationId: 1387 },
+      ]),
     };
-    const lines = [
-      { id: 2700, sku: "SHLZ-MAG-35PT-SLV", expectedQty: 50, receivedQty: 100, productVariantId: 472, putawayLocationId: 1387 },
-      { id: 2701, sku: "EG-SLV-THK-P50", expectedQty: 5, receivedQty: 5, productVariantId: 104, putawayLocationId: 1387 },
-    ];
-    const mockStorage = {
-      getReceivingOrderById: vi.fn().mockResolvedValue(order),
-      getReceivingLines: vi.fn().mockResolvedValue(lines),
-    };
-    const db = { transaction: vi.fn().mockRejectedValue(new Error("SENTINEL_PAST_GUARD")) };
-    const inventoryCore = { receiveInventory: vi.fn() };
-    const service = new ReceivingService(
-      db as any,
-      inventoryCore as any,
-      {} as any,
-      mockStorage as any,
-    );
-
-    // Without the override: structured 409 naming the offending lines.
-    await expect(service.close(191, "user-1")).rejects.toMatchObject({
-      statusCode: 409,
-      details: expect.objectContaining({
-        code: "SHIPMENT_OVER_RECEIPT_CONFIRMATION_REQUIRED",
-        receivingOrderId: 191,
-        overLines: [
-          { lineId: 2700, sku: "SHLZ-MAG-35PT-SLV", expectedQty: 50, receivedQty: 100 },
-        ],
-      }),
-    });
-    expect(db.transaction).not.toHaveBeenCalled();
-
-    // With the override: the guard steps aside and close proceeds into the
-    // posting transaction (the sentinel proves we got past the guard).
-    await expect(service.close(191, "user-1", { allowOverReceipt: true })).rejects.toThrow("SENTINEL_PAST_GUARD");
-    expect(db.transaction).toHaveBeenCalled();
+    const db = { transaction: vi.fn().mockRejectedValue(new Error("LOCK_BEFORE_REVIEW")) };
+    const inventory = { receiveInventory: vi.fn() };
+    const service = new ReceivingService(db as any, inventory as any, {} as any, storage as any);
+    for (const allowOverReceipt of [false, true]) {
+      await expect(service.close(191, "user-1", { allowOverReceipt })).rejects.toThrow("LOCK_BEFORE_REVIEW");
+    }
+    expect(inventory.receiveInventory).not.toHaveBeenCalled();
   });
 
-  it("does not apply the over-receipt guard to non-shipment receipts", async () => {
+  it("checks PO quantities against the locked balance instead of the draft expectation", async () => {
     const order = {
       id: 192,
       status: "open",
@@ -454,7 +427,7 @@ describe("ReceivingService - close reconciliation semantics", () => {
     });
   });
 
-  it("retries PO reconciliation for an already closed receipt without reposting inventory", async () => {
+  it("reports the saved receipt without calling purchasing or retrying costing", async () => {
     const lines = [
       {
         id: 501,
@@ -497,17 +470,8 @@ describe("ReceivingService - close reconciliation semantics", () => {
     const result = await service.close(9, "user-1");
 
     expect(inventoryCore.receiveInventory).not.toHaveBeenCalled();
-    expect(purchasing.onReceivingOrderClosed).toHaveBeenCalledWith(
-      9,
-      [expect.objectContaining({
-        receivingLineId: 501,
-        purchaseOrderLineId: 100,
-        receivedQty: 3,
-        damagedQty: 0,
-        unitCost: 500,
-      })],
-      "user-1",
-    );
+    expect(purchasing.onReceivingOrderClosed).not.toHaveBeenCalled();
+    expect(result.replayed).toBe(true);
     expect(result).toMatchObject({
       success: true,
       linesProcessed: 1,
@@ -643,7 +607,7 @@ describe("ReceivingService - close reconciliation semantics", () => {
         if (text.includes("from procurement.inbound_shipments")) return { rows: [{ status: "delivered" }] };
         if (text.includes("from procurement.inbound_shipment_lines")) {
           if (text.includes('as "qtyshipped"')) return { rows: lines.map(line => ({ id: line.id,
-            purchaseOrderId: 1, purchaseOrderLineId: line.id, qtyShipped: line.expectedQty })) };
+            purchaseOrderId: 1, purchaseOrderLineId: line.id, ownerId: 1, status: "delivered", inboundShipmentId: 84, qtyShipped: line.expectedQty })) };
           if (text.includes('as "inboundshipmentid"')) return { rows: lines.map((line) => ({ id: line.id, inboundShipmentId: 84,
             purchaseOrderId: 1, purchaseOrderLineId: line.id })) };
           const sourceId = new PgDialect().sqlToQuery(query).params[0];

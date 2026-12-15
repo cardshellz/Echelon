@@ -14,6 +14,12 @@ const shipmentLine = z.object({ id, inboundShipmentId: id, purchaseOrderId: id.n
 export async function readReceivingSourceResolution(tx: ReceivingIntegrityTransaction, input: {
   receivingOrderId: number; purchaseOrderId: number | null; inboundShipmentId: number | null; lines: readonly ReceivingSourceLine[];
 }) {
+  return (await readReceivingCloseSources(tx, input)).sources;
+}
+
+export async function readReceivingCloseSources(tx: ReceivingIntegrityTransaction, input: {
+  receivingOrderId: number; purchaseOrderId: number | null; inboundShipmentId: number | null; lines: readonly ReceivingSourceLine[];
+}) {
   const po = input.purchaseOrderId ? (await tx.execute(sql`SELECT status FROM procurement.purchase_orders WHERE id=${input.purchaseOrderId} FOR SHARE`)).rows : [];
   const purchaseLines = input.purchaseOrderId ? z.array(purchaseLine).parse((await tx.execute(sql`
     SELECT id,purchase_order_id AS "purchaseOrderId",product_id AS "productId",line_type AS "lineType",status,
@@ -24,8 +30,9 @@ export async function readReceivingSourceResolution(tx: ReceivingIntegrityTransa
     SELECT id,inbound_shipment_id AS "inboundShipmentId",purchase_order_id AS "purchaseOrderId",purchase_order_line_id AS "purchaseOrderLineId"
     FROM procurement.inbound_shipment_lines WHERE inbound_shipment_id=${input.inboundShipmentId} ORDER BY id FOR SHARE`)).rows) : [];
   const status = z.array(z.object({ status: z.string() })).max(1);
-  return resolveReceivingSources({ ...input, purchaseStatus: status.parse(po)[0]?.status ?? null,
+  const sources = resolveReceivingSources({ ...input, purchaseStatus: status.parse(po)[0]?.status ?? null,
     shipmentStatus: status.parse(shipment)[0]?.status ?? null, purchaseLines, shipmentLines });
+  return { sources, purchaseLines };
 }
 
 export async function validateReceivingLocations(tx: ReceivingIntegrityTransaction, input: {

@@ -28,7 +28,8 @@ export async function creditTransferToReplenishment(
   );
   const receipt = (
     await tx.execute(sql`SELECT id,product_variant_id,from_location_id,to_location_id,variant_qty_delta,units_per_variant_snapshot
-    FROM inventory.inventory_transactions WHERE id=${transferId} AND transaction_type='transfer' AND voided_at IS NULL`)
+    FROM inventory.inventory_transactions WHERE id=${transferId} AND transaction_type='transfer' AND voided_at IS NULL
+    AND reference_type IS DISTINCT FROM 'receiving_putaway'`)
   ).rows[0];
   if (!receipt || !receipt.units_per_variant_snapshot)
     throw new IntegrityError(

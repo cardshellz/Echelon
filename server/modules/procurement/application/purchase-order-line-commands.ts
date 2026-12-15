@@ -1,5 +1,5 @@
 import { readIntegerCents, readIntegerMills } from "@shared/money-read";
-import { hasPoInvoiceHistory, readPoInvoiceHistory } from "../infrastructure/po-invoice-history.repository";
+import { hasPoFinancialHistory, readPoInvoiceHistory } from "../infrastructure/po-invoice-history.repository";
 import { lockInventoryCostGraph } from "../../inventory/cost-evidence.repository.api";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -581,7 +581,7 @@ async function assertDraftHeader(tx: any, header: any): Promise<void> {
       physicalStatus,
     });
   }
-  if (hasPoInvoiceHistory(await readPoInvoiceHistory(tx, header.id))) {
+  if (hasPoFinancialHistory(await readPoInvoiceHistory(tx, header.id))) {
     throw new PurchaseOrderLineCommandError("Purchase-order lines cannot change after financial activity", 409, {
       code: "PO_LINE_COMMAND_FINANCIAL_ACTIVITY",
     });

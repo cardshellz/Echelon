@@ -1,4 +1,16 @@
 import { z } from "zod";
+import { paymentApplicationInputSchema, paymentCalendarDateSchema } from "./ap-payment-contract";
+
+/** Physical closure does not erase obligations for previously approved bills. */
+export function canPayPoBill(status: string, physicalStatus?: string | null): boolean {
+  return ["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(status)
+    && physicalStatus !== "cancelled";
+}
+
+/** Approval is a PO decision. Physical progress alone cannot authorize cash. */
+export function canRecordPoAdvance(status: string, physicalStatus?: string | null): boolean {
+  return canPayPoBill(status, physicalStatus) && status !== "closed" && physicalStatus !== "short_closed";
+}
 
 export const PO_DEPOSIT_PRESET_PERCENTS = [30, 50, 70, 100] as const;
 export type PoDepositPresetPercent = (typeof PO_DEPOSIT_PRESET_PERCENTS)[number];
@@ -14,29 +26,19 @@ export type PoDepositPaymentMethod = z.infer<typeof poDepositPaymentMethodSchema
 
 export const recordPoDepositRequestSchema = z
   .object({
+    expectedVendorId: z.number().int().positive().max(2_147_483_647).optional(),
     amountCents: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
     depositPercent: z.number().int().min(1).max(100).nullable().optional(),
-    paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD calendar date"),
+    paymentDate: paymentCalendarDateSchema,
     paymentMethod: poDepositPaymentMethodSchema.default("wire"),
-    referenceNumber: z.string().trim().max(120).nullable().optional(),
-    bankAccountLabel: z.string().trim().max(120).nullable().optional(),
+    referenceNumber: z.string().trim().max(100).nullable().optional(),
+    bankAccountLabel: z.string().trim().max(100).nullable().optional(),
     notes: z.string().trim().max(2000).nullable().optional(),
+    // Accepted for compatibility only. Recording cash never implies bill approval or application.
     settleAgainstPo: z.boolean().optional(),
   })
   .strict();
 export type RecordPoDepositRequest = z.infer<typeof recordPoDepositRequestSchema>;
-
-export const settlePoDepositRequestSchema = z
-  .object({
-    reason: z
-      .string()
-      .trim()
-      .min(3)
-      .max(2000)
-      .default("Settle PO payment directly against purchase order lines"),
-  })
-  .strict();
-export type SettlePoDepositRequest = z.infer<typeof settlePoDepositRequestSchema>;
 
 export const applyPoDepositAllocationSchema = z
   .object({
@@ -56,7 +58,8 @@ export const applyPoDepositRequestSchema = z
       .max(2000)
       .default("Apply recorded PO deposit to vendor bill"),
   })
-  .strict();
+  .strict()
+  .pipe(paymentApplicationInputSchema);
 export type ApplyPoDepositRequest = z.infer<typeof applyPoDepositRequestSchema>;
 
 export const poDepositItemSchema = z

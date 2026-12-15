@@ -1,5 +1,31 @@
 import { describe, expect, it } from "vitest";
-import { poEmailDeliveryPresentation } from "../../po-email-delivery";
+import { parsePoEmailCommandResult, parsePoEmailDeliveries, poEmailDeliveryPresentation } from "../../po-email-delivery";
+
+describe("PO email command and history boundary", () => {
+  const delivery = {
+    id: 7, purchaseOrderId: 42, status: "queued", toEmail: "supplier@example.invalid",
+    createdAt: "2026-09-01T12:00:00.000Z",
+  };
+  it("accepts a matching delivery only for the requested action", () => {
+    expect(parsePoEmailCommandResult({ ok: true, delivery }, 42)).toMatchObject(delivery);
+    expect(parsePoEmailCommandResult({ ok: true, delivery: { ...delivery, replayOfId: 2 } }, 42, 2)).toMatchObject(delivery);
+    expect(parsePoEmailDeliveries({ deliveries: [delivery] }, 42).deliveries[0]).toMatchObject(delivery);
+  });
+  it.each([{ purchaseOrderId: 41 }, { status: "delivered" }, { id: 0 }, { createdAt: "bad" }])("rejects mismatched or malformed deliveries %j", patch => {
+    const invalid = { ...delivery, ...patch };
+    expect(() => parsePoEmailCommandResult({ ok: true, delivery: invalid }, 42)).toThrow("could not be verified");
+    expect(() => parsePoEmailDeliveries({ deliveries: [invalid] }, 42)).toThrow("could not be verified");
+  });
+  it("rejects an error envelope or the wrong replay source", () => {
+    expect(() => parsePoEmailCommandResult({ ok: false, delivery }, 42)).toThrow("could not be verified");
+    expect(() => parsePoEmailCommandResult({ ok: true, delivery }, 42, 2)).toThrow("could not be verified");
+  });
+  it.each(["PO_EMAIL_REVIEW_REQUIRED", "LEASE_EXHAUSTED"])("disables replay after %s", lastErrorCode => {
+    expect(poEmailDeliveryPresentation({ status: "dead_letter", lastErrorCode })).toMatchObject({
+      canReplay: false, needsAttention: true,
+    });
+  });
+});
 
 describe("PO email transport and document hold presentation", () => {
   it.each(["queued", "processing", "dead_letter"] as const)("does not describe held %s as queued or sending", (status) => {
@@ -28,14 +54,14 @@ describe("PO email transport and document hold presentation", () => {
     expect(result.canReplay).toBe(false);
     expect(result.description).toContain("prevent duplicate purchase orders");
   });
-  it("surfaces uncertain provider outcome warning before manual replay (PWF-01)", () => {
+  it("blocks replay when the provider outcome is uncertain", () => {
     const result = poEmailDeliveryPresentation({
       status: "dead_letter",
       lastErrorCode: "SMTP_OUTCOME_UNCERTAIN",
     });
     expect(result.label).toBe("Provider outcome uncertain");
     expect(result.needsAttention).toBe(true);
-    expect(result.canReplay).toBe(true);
-    expect(result.description).toContain("Verify with the supplier or email provider before replaying");
+    expect(result.canReplay).toBe(false);
+    expect(result.description).toContain("Replay is disabled");
   });
 });

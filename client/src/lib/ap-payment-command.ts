@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { applyPoDepositRequestSchema, poDepositsResponseSchema, recordPoDepositRequestSchema } from "@shared/procurement/po-deposit";
 import { canonicalJson } from "@shared/utils/canonical-json";
 import { paymentCalendarDateSchema, paymentApplicationInputSchema, paymentApplicationResultSchema, recordPaymentResultSchema, voidPaymentResultSchema } from "@shared/procurement/ap-payment-contract";
 import { createPersistentFinancialIntentStore } from "./persistent-financial-intent";
@@ -22,9 +23,10 @@ export const recordPaymentInputSchema = z.object({
     context.addIssue({ code: z.ZodIssueCode.custom, message: "Applied amounts exceed the payment total." });
 });
 export const apPaymentCommandSchema = z.discriminatedUnion("operation", [
-  z.object({ operation: z.literal("record_payment"), payload: recordPaymentInputSchema, originInvoiceId: id.nullable() }).strict(),
+  z.object({ operation: z.literal("record_payment"), payload: recordPaymentInputSchema, originInvoiceId: id.nullable(),
+    advance: z.object({ purchaseOrderId: id, depositPercent: z.number().int().min(1).max(100).nullable() }).strict().optional() }).strict(),
   z.object({ operation: z.literal("apply_payment"), paymentId: id, vendorId: id, paymentTotalAmountCents: cents,
-    reviewedUnappliedAmountCents: cents.positive(), payload: paymentApplicationInputSchema }).strict(),
+    reviewedUnappliedAmountCents: cents.positive(), depositPurchaseOrderId: id.optional(), payload: paymentApplicationInputSchema }).strict(),
   z.object({ operation: z.literal("void_payment"), paymentId: id, payload: z.object({ reason: z.string().trim().min(1).max(2000) }).strict() }).strict(),
 ]);
 export type ApPaymentCommand = z.infer<typeof apPaymentCommandSchema>;
@@ -48,6 +50,34 @@ export function createApPaymentRecoveryStore(storage: () => RecoveryStorage, use
 function allocationIdentity(rows: readonly { vendorInvoiceId: number; appliedAmountCents: number }[]): string {
   return canonicalJson(rows.map(row => ({ vendorInvoiceId: row.vendorInvoiceId, appliedAmountCents: row.appliedAmountCents })).sort((a, b) => a.vendorInvoiceId - b.vendorInvoiceId));
 }
+function paymentRequest(command: ApPaymentCommand) {
+  if (command.operation === "record_payment") {
+    if (!command.advance) return { url: "/api/ap-payments", body: command.payload };
+    const { payload, advance } = command;
+    if (payload.allocations.length || command.originInvoiceId !== null || payload.checkNumber !== undefined) {
+      throw new Error("An advance is recorded separately from a bill. Enter the payment reference on the advance.");
+    }
+    const body = recordPoDepositRequestSchema.parse({
+      expectedVendorId: payload.vendorId, amountCents: payload.totalAmountCents, depositPercent: advance.depositPercent,
+      paymentDate: payload.paymentDate, paymentMethod: payload.paymentMethod, referenceNumber: payload.referenceNumber,
+      bankAccountLabel: payload.bankAccountLabel, notes: payload.notes,
+    });
+    return { url: `/api/purchase-orders/${advance.purchaseOrderId}/deposits`, body };
+  }
+  if (command.operation === "apply_payment" && command.depositPurchaseOrderId) {
+    return {
+      url: `/api/purchase-orders/${command.depositPurchaseOrderId}/deposits/${command.paymentId}/apply`,
+      body: applyPoDepositRequestSchema.parse(command.payload),
+    };
+  }
+  return {
+    url: `/api/ap-payments/${command.paymentId}/${command.operation === "apply_payment" ? "applications" : "void"}`,
+    body: command.payload,
+  };
+}
+
+const poApplicationResultSchema = paymentApplicationResultSchema.extend({ depositSummary: poDepositsResponseSchema });
+
 export function createApPaymentCommandClient(generateKey: () => string, store: ReturnType<typeof createApPaymentRecoveryStore>, changed: () => void = () => undefined) {
   return { async execute(raw: ApPaymentCommand, pinned?: ApPaymentRecovery) {
     const command = apPaymentCommandSchema.parse(raw);
@@ -57,12 +87,13 @@ export function createApPaymentCommandClient(generateKey: () => string, store: R
       const original = recoverySchema.parse(pinned);
       if (original.userId !== store.userId || canonicalJson(original.body) !== canonicalJson(command)) throw new Error("The saved payment request belongs to another operator or command.");
     }
+    // Validate the exact route payload before persisting an intent. Validation failures require no recovery.
+    const request = paymentRequest(command);
     const record = store.acquire(command, pinned ? () => pinned.key : generateKey);
     if (pinned && record.key !== pinned.key) throw new Error("A different payment request requires recovery. Reload before retrying.");
     changed();
-    const url = command.operation === "record_payment" ? "/api/ap-payments" : `/api/ap-payments/${command.paymentId}/${command.operation === "apply_payment" ? "applications" : "void"}`;
     try {
-      const rawResult = await financialCommandFetchJson<unknown>(url, { method: "POST", credentials: "include", headers: { "Content-Type": "application/json", "Idempotency-Key": record.key }, body: JSON.stringify(command.payload) });
+      const rawResult = await financialCommandFetchJson<unknown>(request.url, { method: "POST", credentials: "include", headers: { "Content-Type": "application/json", "Idempotency-Key": record.key }, body: JSON.stringify(request.body) });
       const invalidResult = (): never => { throw new FinancialCommandRequestError("The payment may have completed, but its result could not be verified. Recover the saved request.", { status: 200, code: "AP_PAYMENT_RESPONSE_INVALID", retryable: false, ambiguous: true }); };
       const matchesIdentity = (result: { actorId: string; idempotencyKey: string; command: string }) => result.actorId === store.userId && result.idempotencyKey === record.key && result.command === command.operation;
       let result: z.infer<typeof recordPaymentResultSchema> | z.infer<typeof paymentApplicationResultSchema> | z.infer<typeof voidPaymentResultSchema>;
@@ -80,13 +111,14 @@ export function createApPaymentCommandClient(generateKey: () => string, store: R
           || result.totalAmountCents !== command.payload.totalAmountCents || result.paymentMethod !== command.payload.paymentMethod
           || result.paymentDateSource !== "recorded_calendar_date" || result.paymentCalendarDate !== command.payload.paymentDate
           || result.referenceNumber !== (command.payload.referenceNumber ?? null) || result.checkNumber !== (command.payload.checkNumber ?? null)
-          || result.bankAccountLabel !== (command.payload.bankAccountLabel ?? null) || result.notes !== (command.payload.notes ?? null)
+          || result.bankAccountLabel !== (command.payload.bankAccountLabel ?? null)
+          || ((!command.advance || command.payload.notes !== undefined) && result.notes !== (command.payload.notes ?? null))
           || allocationIdentity(result.applications) !== allocationIdentity(command.payload.allocations)
           || new Set(result.applications.map(row => row.allocationId)).size !== result.applications.length
           || result.paymentBalance.state !== (command.payload.totalAmountCents > applied ? "available" : "fully_applied")
           || result.paymentBalance.appliedAmountCents !== applied || result.paymentBalance.unappliedAmountCents !== command.payload.totalAmountCents - applied) return invalidResult();
       } else {
-        const parsed = paymentApplicationResultSchema.safeParse(rawResult);
+        const parsed = (command.depositPurchaseOrderId ? poApplicationResultSchema : paymentApplicationResultSchema).safeParse(rawResult);
         if (!parsed.success) return invalidResult();
         result = parsed.data;
         const expectedUnapplied = command.reviewedUnappliedAmountCents - sumPaymentCents(command.payload.allocations.map(row => row.appliedAmountCents));
@@ -97,6 +129,21 @@ export function createApPaymentCommandClient(generateKey: () => string, store: R
           || result.paymentBalance.unappliedAmountCents !== expectedUnapplied || result.paymentBalance.appliedAmountCents !== command.paymentTotalAmountCents - expectedUnapplied
           || result.apLedgerOutcome.entityId !== command.paymentId || canonicalJson([...result.apLedgerOutcome.affectedPaymentIds].sort((a,b) => a-b)) !== canonicalJson([command.paymentId])
           || canonicalJson([...result.apLedgerOutcome.affectedInvoiceIds].sort((a,b) => a-b)) !== canonicalJson(command.payload.allocations.map(row => row.vendorInvoiceId).sort((a,b) => a-b))) return invalidResult();
+      }
+      if (command.operation !== "void_payment" && result.command !== "void_payment") {
+        const poId = command.operation === "record_payment" ? command.advance?.purchaseOrderId : command.depositPurchaseOrderId;
+        if (poId !== undefined) {
+          const summary = poDepositsResponseSchema.safeParse("depositSummary" in result ? result.depositSummary : null);
+          if (!summary.success || summary.data.purchaseOrderId !== poId) return invalidResult();
+          const link = summary.data.deposits.find(row => row.apPaymentId === result.paymentId);
+          const vendorId = command.operation === "record_payment" ? command.payload.vendorId : command.vendorId;
+          const expectedTotal = command.operation === "record_payment" ? command.payload.totalAmountCents : command.paymentTotalAmountCents;
+          if (!link || link.purchaseOrderId !== poId || link.vendorId !== vendorId || link.balanceVersion !== result.paymentBalance.version
+            || link.totalAmountCents !== expectedTotal || link.currency !== "USD" || link.balanceState !== result.paymentBalance.state
+            || (command.operation === "record_payment" && link.depositPercent !== command.advance?.depositPercent)
+            || link.unappliedAmountCents !== result.paymentBalance.unappliedAmountCents
+            || link.appliedAmountCents !== result.paymentBalance.appliedAmountCents) return invalidResult();
+        }
       }
       store.complete(record.key); changed();
       return result;

@@ -206,8 +206,9 @@ function buildService(
     }
     if (rendered.sql.includes("FROM procurement.inbound_shipments")) return { rows: [{ status: "delivered" }] };
     if (rendered.sql.includes("FROM procurement.inbound_shipment_lines")) {
+      if (!opts.inboundShipmentId) return { rows: [] };
       return { rows: versionedLines.filter((line) => line.purchaseOrderLineId).map((line) => ({ id: line.id + 1000,
-        inboundShipmentId: opts.inboundShipmentId, purchaseOrderId: 123, purchaseOrderLineId: line.purchaseOrderLineId,
+        inboundShipmentId: opts.inboundShipmentId, purchaseOrderId: 123, ownerId: 123, status: "delivered", purchaseOrderLineId: line.purchaseOrderLineId,
         inbound_shipment_id: opts.inboundShipmentId, purchase_order_id: 123, purchase_order_line_id: line.purchaseOrderLineId,
         qtyShipped: 10000, qty_shipped: 10000 })) };
     }

@@ -1,3 +1,38 @@
+import { z } from "zod";
+
+const deliverySchema = z.object({
+  id: z.number().int().positive().safe(),
+  purchaseOrderId: z.number().int().positive().safe(),
+  status: z.enum(["queued", "processing", "sent", "partially_sent", "dead_letter"]),
+  toEmail: z.string().min(1),
+  createdAt: z.string().datetime(),
+  documentHoldReason: z.string().nullish(),
+  lastErrorCode: z.string().nullish(),
+  providerMessageId: z.string().nullish(),
+  lastErrorMessage: z.string().nullish(),
+  replayOfId: z.number().int().positive().safe().nullish(),
+  sentAt: z.string().datetime().nullish(),
+  attemptCount: z.number().int().nonnegative().default(0),
+  maxAttempts: z.number().int().positive().optional(),
+});
+
+export function parsePoEmailDeliveries(value: unknown, poId: number) {
+  const result = z.object({ deliveries: z.array(deliverySchema) }).safeParse(value);
+  if (!result.success || result.data.deliveries.some(delivery => delivery.purchaseOrderId !== poId)) {
+    throw new Error("Email history could not be verified. Refresh before requesting another email.");
+  }
+  return result.data;
+}
+
+export function parsePoEmailCommandResult(value: unknown, poId: number, replayOfId?: number) {
+  const result = z.object({ ok: z.literal(true), delivery: deliverySchema }).safeParse(value);
+  if (!result.success || result.data.delivery.purchaseOrderId !== poId
+      || (result.data.delivery.replayOfId ?? undefined) !== replayOfId) {
+    throw new Error("Email request could not be verified. Review email history before retrying.");
+  }
+  return result.data.delivery;
+}
+
 /** Transport evidence is provider acceptance, not confirmation of recipient delivery. */
 export interface PoEmailDeliveryState {
   status: "queued" | "processing" | "sent" | "partially_sent" | "dead_letter";
@@ -32,12 +67,20 @@ export function poEmailDeliveryPresentation(delivery: PoEmailDeliveryState): {
       canReplay: false,
     };
   }
-  if (delivery.status === "dead_letter" && delivery.lastErrorCode === "SMTP_OUTCOME_UNCERTAIN") {
+  if (delivery.status === "dead_letter" && delivery.lastErrorCode === "PO_EMAIL_REVIEW_REQUIRED") {
+    return {
+      label: "Purchase order review required",
+      description: "Email stopped before sending. Check the current document, approval and access before requesting another email.",
+      needsAttention: true,
+      canReplay: false,
+    };
+  }
+  if (delivery.status === "dead_letter" && ["SMTP_OUTCOME_UNCERTAIN", "LEASE_EXHAUSTED"].includes(delivery.lastErrorCode ?? "")) {
     return {
       label: "Provider outcome uncertain",
-      description: "The connection closed before provider acceptance could be confirmed. Verify with the supplier or email provider before replaying.",
+      description: "Provider acceptance could not be confirmed. Check with the supplier or email provider. Replay is disabled to prevent duplicate orders.",
       needsAttention: true,
-      canReplay: !held,
+      canReplay: false,
     };
   }
   const presentations = {

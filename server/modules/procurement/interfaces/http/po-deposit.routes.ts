@@ -37,16 +37,9 @@ function sendFinancialCommandError(res: Response, error: FinancialCommandError) 
 function sendPoDepositCommandResponse(
   res: Response,
   commandResult: FinancialCommandResult,
-  summary?: unknown,
 ) {
   res.setHeader("Idempotency-Replayed", commandResult.replayed ? "true" : "false");
-  if (commandResult.terminalState !== "succeeded") {
-    return res.status(commandResult.httpStatus).json(commandResult.body);
-  }
-  return res.status(commandResult.httpStatus).json({
-    ...(commandResult.body as Record<string, unknown>),
-    ...(summary ? { depositSummary: summary } : {}),
-  });
+  return res.status(commandResult.httpStatus).json(commandResult.body);
 }
 
 function sendPoDepositError(res: Response, error: unknown, context: Record<string, unknown>) {
@@ -71,7 +64,6 @@ function sendPoDepositError(res: Response, error: unknown, context: Record<strin
     event: "procurement.po_deposit.failed",
     ...context,
     errorType: error instanceof Error ? error.name : typeof error,
-    message: error instanceof Error ? error.message : String(error),
   });
   return res.status(500).json({
     code: "PO_DEPOSIT_INTERNAL_ERROR",
@@ -81,7 +73,7 @@ function sendPoDepositError(res: Response, error: unknown, context: Record<strin
 
 export function registerPoDepositRoutes(
   app: Express,
-  service = createPoDepositService(db as any),
+  service = createPoDepositService(db),
 ) {
   app.get(
     "/api/purchase-orders/:id/deposits",
@@ -111,7 +103,7 @@ export function registerPoDepositRoutes(
           commandName: "procurement.po.deposit.record",
         });
         const outcome = await service.recordPoDeposit(poId, req.body, actorId, descriptor);
-        return sendPoDepositCommandResponse(res, outcome.commandResult, outcome.summary);
+        return sendPoDepositCommandResponse(res, outcome.commandResult);
       } catch (error) {
         return sendPoDepositError(res, error, { poId: req.params.id, op: "record" });
       }
@@ -139,7 +131,7 @@ export function registerPoDepositRoutes(
           actorId,
           descriptor,
         );
-        return sendPoDepositCommandResponse(res, outcome.commandResult, outcome.summary);
+        return sendPoDepositCommandResponse(res, outcome.commandResult);
       } catch (error) {
         return sendPoDepositError(res, error, {
           poId: req.params.id,
@@ -153,32 +145,9 @@ export function registerPoDepositRoutes(
   app.post(
     "/api/purchase-orders/:id/deposits/:paymentId/settle-po",
     requirePermission("purchasing", "approve"),
-    async (req, res) => {
-      try {
-        const poId = positiveIdParamSchema.parse(req.params.id);
-        const paymentId = positiveIdParamSchema.parse(req.params.paymentId);
-        const actorId = getActorId(req);
-        const descriptor = financialCommandFromRequest(req, {
-          actorId,
-          routeTemplate: "/api/purchase-orders/:id/deposits/:paymentId/settle-po",
-          resourceKey: `purchase_order:${poId}:deposit:${paymentId}`,
-          commandName: "procurement.po.deposit.settle_po",
-        });
-        const outcome = await service.settlePoDepositAgainstPo(
-          poId,
-          paymentId,
-          req.body,
-          actorId,
-          descriptor,
-        );
-        return sendPoDepositCommandResponse(res, outcome.commandResult, outcome.summary);
-      } catch (error) {
-        return sendPoDepositError(res, error, {
-          poId: req.params.id,
-          paymentId: req.params.paymentId,
-          op: "settle_po",
-        });
-      }
-    },
+    (_req, res) => res.status(409).json({
+      code: "PO_DEPOSIT_EXPLICIT_APPLICATION_REQUIRED",
+      error: "Select an approved bill and confirm the amount to apply. No new bill was created.",
+    }),
   );
 }

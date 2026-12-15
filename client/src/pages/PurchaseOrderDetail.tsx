@@ -297,7 +297,10 @@ export default function PurchaseOrderDetail() {
   const canSubmitPo = canLifecycleAction("submit", po?.status === "draft");
   const canReturnPoToDraft = canLifecycleAction("return_to_draft", po?.status === "pending_approval");
   const canApprovePo = canLifecycleAction("approve", po?.status === "pending_approval");
-  const canSendPo = canLifecycleAction("send", po?.status === "approved");
+  // Supplier email uses purchasing:edit. Only the external attestation
+  // endpoint requires purchasing:create, even for an approved order.
+  const dispatchAvailable = canLifecycleAction("send", po?.status === "approved");
+  const canRecordExternalSend = dispatchAvailable && hasPermission("purchasing", "create");
   const canSendPoToVendor = canLifecycleAction(
     "send_to_vendor",
     po?.status === "draft" || po?.status === "approved",
@@ -440,10 +443,11 @@ export default function PurchaseOrderDetail() {
   const sendMutation = useMutation({
     mutationFn: async (review: ExternalSendReview) => {
       if (!review.isCurrent()) throw new Error("The selected PO changed. Review the current PO before recording an external send.");
+      if (!canRecordExternalSend) throw new Error("Purchasing create permission is required to record an external send.");
       const res = await fetch(`/api/purchase-orders/${review.poId}/send`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ confirmedSentExternally: true, expectedUpdatedAt: review.expectedUpdatedAt }),
+        body: JSON.stringify({ dispatchMethod: "external", confirmedSentExternally: true, expectedUpdatedAt: review.expectedUpdatedAt }),
       });
       const body: unknown = await res.json().catch(() => null);
       if (!res.ok) {
@@ -477,10 +481,10 @@ export default function PurchaseOrderDetail() {
   useEffect(() => {
     setExternalSendReview(null);
     sendMutation.reset();
-  }, [navigationIdentity]);
+  }, [navigationIdentity, canRecordExternalSend]);
 
   function openExternalSendConfirmation() {
-    if (!poId || !po || po.id !== poId || po.status !== "approved") return;
+    if (!canRecordExternalSend || !poId || !po || po.id !== poId || po.status !== "approved") return;
     try {
       const expectedUpdatedAt = supplierDispatchReviewedVersion(po.updatedAt);
       sendMutation.reset();
@@ -929,6 +933,7 @@ export default function PurchaseOrderDetail() {
   const autoDraftPrimaryButtonDisabled =
     !autoDraftActionPlan ||
     autoDraftPrimaryActionPending ||
+    (autoDraftActionPlan.primaryAction.id === "send" && !canRecordExternalSend) ||
     (reviewAutoDraftFinances && financialGuidanceLoading) ||
     (!reviewAutoDraftFinances && ["done", "cancelled"].includes(autoDraftActionPlan.primaryAction.id));
 
@@ -1053,7 +1058,7 @@ export default function PurchaseOrderDetail() {
         canReturnPoToDraft={canReturnPoToDraft}
         returnToDraftPending={returnToDraftMutation.isPending}
         onReturnPoToDraft={() => returnToDraftMutation.mutate()}
-        canSendPo={canSendPo}
+        canSendPo={canRecordExternalSend}
         sendPending={sendMutation.isPending}
         onOpenExternalSendConfirmation={openExternalSendConfirmation}
         canAcknowledgePo={canAcknowledgePo}
@@ -1077,6 +1082,15 @@ export default function PurchaseOrderDetail() {
         canCreatePurchasing={canCreatePurchasing}
         onOpenCreateInvoiceDialog={docAndEmail.openCreateInvoiceDialogFromPo}
       />
+
+      {docAndEmail.deliveryReadFailed ? (
+        <p role="alert" className="text-sm text-destructive">Email history unavailable. Check delivery before requesting another email.</p>
+      ) : docAndEmail.emailStatus ? (
+        <p role="status" className="text-sm">
+          Latest supplier email · <strong>{docAndEmail.emailStatus.label}</strong>{" "}
+          {docAndEmail.emailStatus.description}
+        </p>
+      ) : null}
 
       <PoStatusBannersAndSummary
         po={po}
@@ -1162,7 +1176,7 @@ export default function PurchaseOrderDetail() {
                     canPreparePurchaseEntry={purchaseEntry.allowed("prepare")}
                     sendToVendorPending={sendToVendorMutation.isPending}
                     onSendToVendor={() => sendToVendorMutation.mutate()}
-                    canSendPo={canSendPo}
+                    canSendPo={dispatchAvailable}
                     onOpenEmailDialog={() => {
                       docAndEmail.setEmailForm((f) => ({
                         ...f,
@@ -1344,7 +1358,7 @@ export default function PurchaseOrderDetail() {
         setScheduleData={setScheduleData}
         updateSchedulePending={updateScheduleMutation.isPending}
         onSaveSchedule={() => updateScheduleMutation.mutate(scheduleData)}
-        externalSendReview={externalSendReview}
+        externalSendReview={canRecordExternalSend ? externalSendReview : null}
         setExternalSendReview={setExternalSendReview}
         sendPending={sendMutation.isPending}
         sendError={sendMutation.error}

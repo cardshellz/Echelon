@@ -319,6 +319,182 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
     expect((await storage.getReceivingLines(receipt.id)).map((line: { putawayLocationId: number | null }) => line.putawayLocationId)).toEqual([null]);
   });
 
+  describe("receipt source admission", () => {
+    async function directCount(packs: number) {
+      const draft = await purchasing.createReceiptFromPO(10, actorId);
+      const [line] = await storage.getReceivingLines(draft.id);
+      await receiving.open(draft.id, actorId);
+      await receiving.updateLine(line.id, { receivedQty: packs, putawayLocationId: 99,
+        expectedUnitVersion: receivingUnitVersion(line) }, actorId);
+      return { id: draft.id as number, expected: line.expectedQty as number };
+    }
+
+    async function posted() {
+      return (await pool.query(`SELECT received_qty,
+          (SELECT sum(qty_received)::int FROM procurement.po_receipts) AS credited,
+          (SELECT sum(variant_qty)::int FROM inventory.inventory_levels) AS packs
+        FROM procurement.purchase_order_lines WHERE id=21`)).rows[0];
+    }
+
+    async function review(id: number) {
+      try {
+        await receiving.close(id, actorId);
+      } catch (error) {
+        expect(error).toMatchObject({ statusCode: 409, details: { code: "SHIPMENT_OVER_RECEIPT_CONFIRMATION_REQUIRED",
+          receivingOrderId: id, reviewVersion: expect.stringMatching(/^[a-f0-9]{64}$/) } });
+        return (error as { details: { reviewVersion: string } }).details.reviewVersion;
+      }
+      throw new Error("Overage was posted without review");
+    }
+
+    it("keeps A's 600 assigned when B delivers 500 of 400 and posts 1,100 once", async () => {
+      await pool.query(`
+        UPDATE procurement.purchase_order_lines SET order_qty=1000 WHERE id=21;
+        UPDATE procurement.inbound_shipment_lines SET qty_shipped=600 WHERE id=11;
+        INSERT INTO procurement.inbound_shipments(id,shipment_number,status,allocation_method_default)
+          VALUES(2,'SHIP-B','delivered','by_line_count');
+        INSERT INTO procurement.inbound_shipment_lines(id,inbound_shipment_id,purchase_order_id,purchase_order_line_id,product_variant_id,
+          sku,qty_shipped,carton_count,allocated_cost_cents)
+          VALUES(12,2,10,21,200,'AUDIT-PRODUCT',400,8,0)`);
+      const b = await purchasing.createReceiptFromShipment(2, actorId, { purchaseOrderId: 10 });
+      const [line] = await storage.getReceivingLines(b.id);
+      expect(line.expectedQty).toBe(8);
+      await receiving.open(b.id, actorId);
+      await receiving.updateLine(line.id, { receivedQty: 10, putawayLocationId: 99, expectedUnitVersion: receivingUnitVersion(line) }, actorId);
+      const approval = { allowOverReceipt: true, reviewVersion: await review(b.id) };
+      await receiving.close(b.id, actorId, approval);
+      expect(await posted()).toEqual({ received_qty: 500, credited: 500, packs: 10 });
+      await expect(purchasing.createReceiptFromPO(10, actorId)).rejects.toMatchObject({
+        statusCode: 409, details: { code: "PO_RECEIPT_ASSIGNED_TO_SHIPMENT" },
+      });
+      const a = await prepareReceipt(12);
+      await receiving.close(a.receiptId, actorId);
+      await receiving.close(b.id, actorId, approval);
+      expect(await posted()).toEqual({ received_qty: 1100, credited: 1100, packs: 22 });
+      expect((await pool.query("SELECT qty_shipped FROM procurement.inbound_shipment_lines ORDER BY id")).rows)
+        .toEqual([{ qty_shipped: 600 }, { qty_shipped: 400 }]);
+    });
+
+    it("excludes a saved draft assignment from direct intake and releases it on cancellation", async () => {
+      await pool.query("UPDATE procurement.inbound_shipments SET status='draft' WHERE id=1");
+      const first = await directCount(2);
+      expect(first.expected).toBe(2);
+      await receiving.close(first.id, actorId);
+      await pool.query("UPDATE procurement.inbound_shipments SET status='cancelled' WHERE id=1");
+      const next = await directCount(2);
+      expect(next.expected).toBe(2);
+      await receiving.close(next.id, actorId);
+      expect(await posted()).toEqual({ received_qty: 200, credited: 200, packs: 4 });
+    });
+
+    it("plans only the unassigned remainder and keeps the two receipt identities distinct", async () => {
+      const shipmentReceipt = await prepareReceipt();
+      const direct = await directCount(2);
+      expect(direct.id).not.toBe(shipmentReceipt.receiptId);
+      expect(direct.expected).toBe(2);
+      await receiving.close(direct.id, actorId);
+      await receiving.close(shipmentReceipt.receiptId, actorId);
+      expect(await posted()).toEqual({ received_qty: 200, credited: 200, packs: 4 });
+    });
+
+    it.each(["direct", "shipment", "concurrent"])("blocks a stale competing direct draft when %s closes first", async (order) => {
+      // Simulate a legacy draft that predates an assignment, as well as a
+      // second independent command key for the same delivery.
+      const direct = await directCount(2);
+      await pool.query("UPDATE procurement.purchase_order_lines SET order_qty=100 WHERE id=21");
+      const { receiptId } = await prepareReceipt();
+      const closeDirect = () => receiving.close(direct.id, actorId, { allowOverReceipt: true });
+      const closeShipment = () => receiving.close(receiptId, actorId);
+      const rejected = { statusCode: 409, details: { code: "RECEIVING_CLOSE_INTEGRITY_REVIEW_REQUIRED" } };
+      if (order === "concurrent") {
+        const [first, second] = await Promise.allSettled([closeDirect(), closeShipment()]);
+        expect(first).toMatchObject({ status: "rejected", reason: rejected });
+        expect(second).toMatchObject({ status: "fulfilled" });
+      } else {
+        if (order === "shipment") await closeShipment();
+        await expect(closeDirect()).rejects.toMatchObject(rejected);
+        if (order === "direct") await closeShipment();
+      }
+      expect(await posted()).toEqual({ received_qty: 100, credited: 100, packs: 2 });
+      expect((await storage.getReceivingOrderById(direct.id)).status).toBe("open");
+    });
+
+    it("keeps an explicitly saved zero when the operator accepts expected counts on untouched lines", async () => {
+      const { receiptId, lineId } = await prepareReceipt();
+      const line = await storage.getReceivingLineById(lineId);
+      const zero = await receiving.updateLine(lineId, { receivedQty: 0, expectedUnitVersion: receivingUnitVersion(line) }, actorId);
+      await receiving.completeAllLines(receiptId, { expectedUnitVersions: [{ lineId, unitVersion: zero.unitVersion }] }, actorId);
+      expect((await storage.getReceivingLineById(lineId)).receivedQty).toBe(0);
+      await expect(receiving.close(receiptId, actorId)).rejects.toMatchObject({ details: { code: "ZERO_SHIPMENT_RECEIPT_NOT_CLOSABLE" } });
+      expect((await posted()).received_qty).toBe(0);
+    });
+
+    it("rejects closing a shipment when its last count row has been removed", async () => {
+      const { receiptId, lineId } = await prepareReceipt();
+      await receiving.deleteLine(lineId);
+      await expect(receiving.close(receiptId, actorId)).rejects.toMatchObject({ details: { code: "ZERO_SHIPMENT_RECEIPT_NOT_CLOSABLE" } });
+      expect((await storage.getReceivingOrderById(receiptId)).status).toBe("open");
+      expect((await posted()).received_qty).toBe(0);
+    });
+
+    it("groups late source resolutions in pieces and commits the exact confirmation once", async () => {
+      const { receiptId } = await prepareReceipt();
+      await receiving.addLine(receiptId, { productVariantId: 200, productId: 100, sku: "AUDIT-CASE",
+        expectedUnitsPerVariant: 50, expectedQty: 2, receivedQty: 0, putawayLocationId: 99 });
+      const lines = await storage.getReceivingLines(receiptId);
+      await receiving.completeAllLines(receiptId, { expectedUnitVersions: lines.map((line: Parameters<typeof receivingUnitVersion>[0]) =>
+        ({ lineId: line.id, unitVersion: receivingUnitVersion(line) })) }, actorId);
+      const reviewVersion = await review(receiptId);
+      expect((await posted()).received_qty).toBe(0);
+      const approval = { allowOverReceipt: true, reviewVersion };
+      await expect(receiving.close(receiptId, "other-user", approval)).rejects.toMatchObject({ statusCode: 409 });
+      await receiving.close(receiptId, actorId, approval);
+      await receiving.close(receiptId, actorId, approval);
+      expect(await posted()).toEqual({ received_qty: 200, credited: 200, packs: 4 });
+      const audit = await pool.query("SELECT actor FROM public.audit_events WHERE action='procurement.receiving.excess_confirmed' AND actor=$1", [actorId]);
+      expect(audit.rows).toEqual([{ actor: actorId }]);
+    });
+
+    it("invalidates a review on a pack conversion or changed shipment source even when the piece count is unchanged", async () => {
+      const { receiptId, lineId } = await prepareReceipt();
+      const original = await storage.getReceivingLineById(lineId);
+      await receiving.updateLine(lineId, { receivedQty: 3, expectedUnitVersion: receivingUnitVersion(original) }, actorId);
+      const inCases = await review(receiptId);
+      const current = await storage.getReceivingLineById(lineId);
+      await receiving.updateLine(lineId, { productVariantId: 201, expectedUnitVersion: receivingUnitVersion(current) }, actorId);
+      expect(await storage.getReceivingLineById(lineId)).toMatchObject({ receivedQty: 150, unitsPerVariantSnapshot: 1 });
+      const inPieces = await review(receiptId);
+      expect(inPieces).not.toBe(inCases);
+      await expect(receiving.close(receiptId, actorId, { allowOverReceipt: true, reviewVersion: inCases }))
+        .rejects.toMatchObject({ statusCode: 409, details: { reviewVersion: inPieces } });
+      // Simulate a concurrent change of the supplying document without
+      // touching the receiving line or its version.
+      await pool.query("UPDATE procurement.inbound_shipment_lines SET qty_shipped=125 WHERE id=11");
+      await expect(receiving.close(receiptId, actorId, { allowOverReceipt: true, reviewVersion: inPieces }))
+        .rejects.toMatchObject({ statusCode: 409, details: { overLines: [{ expectedQty: 125, receivedQty: 150 }] } });
+      expect(await posted()).toEqual({ received_qty: 0, credited: null, packs: null });
+    });
+
+    it("rejects an old review after quantity or destination changes and never accepts a bare boolean", async () => {
+      const { receiptId, lineId } = await prepareReceipt();
+      const count = async (packs: number, bin = 99) => {
+        const saved = await storage.getReceivingLineById(lineId);
+        await receiving.updateLine(lineId, { receivedQty: packs, putawayLocationId: bin,
+          expectedUnitVersion: receivingUnitVersion(saved) }, actorId);
+      };
+      await count(3);
+      const three = await review(receiptId);
+      await count(5);
+      await expect(receiving.close(receiptId, actorId, { allowOverReceipt: true })).rejects.toMatchObject({ statusCode: 409 });
+      await expect(receiving.close(receiptId, actorId, { allowOverReceipt: true, reviewVersion: three })).rejects.toMatchObject({ statusCode: 409 });
+      const five = await review(receiptId);
+      await pool.query("INSERT INTO warehouse.warehouse_locations(id,warehouse_id,code) VALUES(98,1,'AUDIT-DOCK-2')");
+      await count(5, 98);
+      await expect(receiving.close(receiptId, actorId, { allowOverReceipt: true, reviewVersion: five })).rejects.toMatchObject({ statusCode: 409 });
+      expect((await posted()).received_qty).toBe(0);
+    });
+  });
+
   async function prepareReceipt(quantity = 2) {
     const receipt = await purchasing.createReceiptFromShipment(1, actorId, { purchaseOrderId: 10 });
     const [line] = await storage.getReceivingLines(receipt.id);
@@ -631,8 +807,12 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
     expect((await pool.query("SELECT count(*)::int AS count FROM inventory.inventory_lots")).rows[0].count).toBe(1);
     expect((await pool.query("SELECT count(*)::int AS count FROM inventory.cost_applications")).rows[0].count).toBe(0);
     expect((await pool.query("SELECT state FROM procurement.receipt_cost_attempts")).rows).toEqual([{ state: "retry_required" }]);
-    const retry = await receiving.close(ids.receiptId, actorId);
-    expect(retry.costReconciliation.state).toBe("applied");
+    const replay = await receiving.close(ids.receiptId, actorId);
+    expect(replay).toMatchObject({ replayed: true, costReconciliation: { state: "retry_required" } });
+    expect((await pool.query("SELECT state FROM procurement.receipt_cost_attempts")).rows).toEqual([{ state: "retry_required" }]);
+    expect((await pool.query("SELECT count(*)::int AS count FROM inventory.cost_applications")).rows[0].count).toBe(0);
+    const retry = await receiving.retryCosts(ids.receiptId, actorId);
+    expect(retry.state).toBe("applied");
     expect((await pool.query("SELECT count(*)::int AS count FROM inventory.inventory_lots")).rows[0].count).toBe(1);
     expect((await pool.query("SELECT count(*)::int AS count FROM procurement.receipt_cost_requests")).rows[0].count).toBe(1);
     const applicationCount = (await pool.query("SELECT count(*)::int AS count FROM inventory.cost_applications")).rows[0].count;
