@@ -73,6 +73,21 @@ it.skipIf(!enabled)("baselines scanner short-pick and lost-reply replay on dispo
     });
     const app = express();
     app.use(express.json());
+    let lostReplies = 0;
+    app.use((req, res, next) => {
+      if (req.path === "/api/picking/items/73" && req.get("x-pilot-discard-reply") === "true") {
+        const json = res.json.bind(res);
+        res.json = (body: unknown) => {
+          if (res.statusCode === 200 && (body as { success?: boolean })?.success === true) {
+            lostReplies++;
+            res.destroy(); // Application returned success after its durable commit; the scanner sees no reply.
+            return res;
+          }
+          return json(body);
+        };
+      }
+      next();
+    });
     // Fresh service per call makes the replay depend on persisted Postgres state.
     Object.defineProperty(app.locals, "services", { get: () => ({ picking: picker() }) });
     registerPickingRoutes(app);
@@ -83,9 +98,12 @@ it.skipIf(!enabled)("baselines scanner short-pick and lost-reply replay on dispo
     server = listener;
     const address = listener.address();
     if (!address || typeof address === "string") throw new Error("Missing local scanner endpoint");
-    const submit = async (line: number, command: ReturnType<typeof input>) => {
+    const submit = async (line: number, command: ReturnType<typeof input>, discardReply = false) => {
       const response = await fetch(`http://127.0.0.1:${address.port}/api/picking/items/${line}`, {
-        method: "PATCH", headers: { "content-type": "application/json", "x-device-type": "scanner" },
+        method: "PATCH", headers: {
+          "content-type": "application/json", "x-device-type": "scanner",
+          ...(discardReply ? { "x-pilot-discard-reply": "true" } : {}),
+        },
         body: JSON.stringify(command),
       });
       const result = await response.json();
@@ -116,9 +134,10 @@ it.skipIf(!enabled)("baselines scanner short-pick and lost-reply replay on dispo
       parallel.push(...await Promise.all(Array.from({ length: 4 }, (_, i) => measure(start + i, input()))));
     }
 
-    // Treat the successful application response as lost, then replay the original command from fresh service instances.
+    // Drop the HTTP reply after the command has committed, then replay the original command from fresh service instances.
     const replayKey = input();
-    await submit(73, replayKey);
+    await expect(submit(73, replayKey, true)).rejects.toThrow("fetch failed");
+    expect(lostReplies).toBe(1);
     const replay: number[] = [];
     for (let start = 0; start < n; start += 4) {
       replay.push(...await Promise.all(Array.from({ length: 4 }, () => measure(73, replayKey))));
