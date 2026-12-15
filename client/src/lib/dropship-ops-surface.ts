@@ -2745,10 +2745,14 @@ export async function fetchJson<T>(
   return response.json() as Promise<T>;
 }
 
-export async function postJson<T>(url: string, body: unknown): Promise<T> {
+export async function postJson<T>(
+  url: string,
+  body: unknown,
+  options?: { headers?: Record<string, string> },
+): Promise<T> {
   const response = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...(options?.headers ?? {}) },
     credentials: "include",
     body: JSON.stringify(body),
   });

@@ -8,6 +8,10 @@ import {
 } from "../../application/dropship-admin-vendor-lifecycle-service";
 import { DropshipError } from "../../domain/errors";
 import { PgDropshipAdminVendorLifecycleRepository } from "../../infrastructure/dropship-admin-vendor-lifecycle.repository";
+import {
+  createDropshipFinanceStepUpMiddleware,
+  type DropshipFinanceStepUpDependencies,
+} from "./dropship-finance-step-up.middleware";
 
 type SessionUser = { id: string };
 
@@ -22,6 +26,7 @@ export function createDropshipAdminVendorLifecycleServiceFromEnv(): DropshipAdmi
 export function registerDropshipAdminVendorLifecycleRoutes(
   app: Express,
   service: DropshipAdminVendorLifecycleService = createDropshipAdminVendorLifecycleServiceFromEnv(),
+  financeStepUpDeps?: DropshipFinanceStepUpDependencies,
 ): void {
   app.get(
     "/api/dropship/admin/vendors",
@@ -113,7 +118,7 @@ export function registerDropshipAdminVendorLifecycleRoutes(
 
   app.post(
     "/api/dropship/admin/vendors/:vendorId/settle-wallet",
-    requirePermission("dropship", "manage_operations"),
+    createDropshipFinanceStepUpMiddleware("settle_wallet", financeStepUpDeps),
     async (req, res) => {
       try {
         const authorizeBankMandate = req.body?.authorizeBankMandate !== false;
@@ -142,26 +147,6 @@ export function registerDropshipAdminVendorLifecycleRoutes(
   );
 
   app.post(
-    "/api/dropship/admin/vendors/:vendorId/topup-stripe-shortfall",
-    requirePermission("dropship", "manage_operations"),
-    async (req, res) => {
-      try {
-        const result = await service.topupStripeShortfall({
-          vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
-          amountCents: req.body?.amountCents,
-          mandateAcceptance: extractMandateAcceptance(req),
-          reason: req.body?.reason,
-          idempotencyKey: extractIdempotencyKey(req),
-          actor: { actorType: "admin", actorId: sessionUser(req)?.id },
-        });
-        return res.json(result);
-      } catch (error) {
-        return sendLifecycleError(res, error);
-      }
-    },
-  );
-
-  app.post(
     "/api/dropship/admin/vendors/:vendorId/reconcile-queued-settlement",
     requirePermission("dropship", "manage_operations"),
     async (req, res) => {
@@ -169,7 +154,6 @@ export function registerDropshipAdminVendorLifecycleRoutes(
         const vendorId = parsePositiveInteger(req.params.vendorId, "vendorId");
         const reconciled = await service.reconcileQueuedWalletSettlements({
           vendorId,
-          includePreExpiryInactiveAchSweep: false,
           actor: { actorType: "admin", actorId: sessionUser(req)?.id },
         });
         return res.json(reconciled);
@@ -181,7 +165,7 @@ export function registerDropshipAdminVendorLifecycleRoutes(
 
   app.post(
     "/api/dropship/admin/vendors/:vendorId/close",
-    requirePermission("dropship", "manage_operations"),
+    createDropshipFinanceStepUpMiddleware("close_vendor", financeStepUpDeps),
     async (req, res) => {
       try {
         const result = await service.closeVendor({
@@ -200,7 +184,7 @@ export function registerDropshipAdminVendorLifecycleRoutes(
 
   app.post(
     "/api/dropship/admin/vendors/:vendorId/qa-test-mode",
-    requirePermission("dropship", "manage_operations"),
+    createDropshipFinanceStepUpMiddleware("set_qa_test_mode", financeStepUpDeps),
     async (req, res) => {
       try {
         const result = await service.setQaTestMode({
@@ -219,7 +203,7 @@ export function registerDropshipAdminVendorLifecycleRoutes(
 
   app.post(
     "/api/dropship/admin/vendors/:vendorId/reset-test",
-    requirePermission("dropship", "manage_operations"),
+    createDropshipFinanceStepUpMiddleware("reset_test", financeStepUpDeps),
     async (req, res) => {
       try {
         const result = await service.resetTestVendor({
@@ -320,6 +304,7 @@ const CONFLICT_CODES = new Set([
   "DROPSHIP_WALLET_NEGATIVE_BALANCE_BLOCKED",
   "DROPSHIP_WALLET_STRIPE_REFUND_CAPACITY_INSUFFICIENT",
   "DROPSHIP_EXTERNAL_PAYOUT_RESTRICTED",
+  "DROPSHIP_STRIPE_TOPUP_CIRCUIT_BREAKER_TRIPPED",
 ]);
 
 function sendLifecycleError(res: Response, error: unknown): Response {

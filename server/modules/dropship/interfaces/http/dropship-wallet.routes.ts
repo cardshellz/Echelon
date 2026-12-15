@@ -18,6 +18,10 @@ import { dropshipVendorWalletResponseSchema } from "../../../../../shared/dropsh
 import { createDropshipUsdcDepositServiceFromEnv } from "../../infrastructure/dropship-usdc-deposit.factory";
 import { createDropshipAdminVendorLifecycleServiceFromEnv } from "./dropship-admin-vendor-lifecycle.routes";
 import type { DropshipAdminVendorLifecycleService } from "../../application/dropship-admin-vendor-lifecycle-service";
+import {
+  createDropshipFinanceStepUpMiddleware,
+  type DropshipFinanceStepUpDependencies,
+} from "./dropship-finance-step-up.middleware";
 import type {
   DropshipUsdcCustodyReport,
   DropshipUsdcDepositAddressRecord,
@@ -44,6 +48,7 @@ export function registerDropshipWalletRoutes(
   listingTierService: Pick<DropshipListingTierService, "resolveForVendor"> = createDropshipListingTierServiceFromEnv(),
   usdcDepositService: UsdcDepositRouteService = createDropshipUsdcDepositServiceFromEnv(),
   vendorLifecycleReconciler?: Pick<DropshipAdminVendorLifecycleService, "reconcileQueuedWalletSettlements">,
+  financeStepUpDeps?: DropshipFinanceStepUpDependencies,
 ): void {
   app.get(
     "/api/dropship/admin/wallet/vendors/:vendorId",
@@ -63,7 +68,7 @@ export function registerDropshipWalletRoutes(
 
   app.post(
     "/api/dropship/admin/wallet/manual-credit",
-    requirePermission("dropship", "manage_operations"),
+    createDropshipFinanceStepUpMiddleware("wallet_manual_credit", financeStepUpDeps),
     async (req, res) => {
       try {
         const result = await service.creditManualFunding({
@@ -87,7 +92,7 @@ export function registerDropshipWalletRoutes(
 
   app.post(
     "/api/dropship/admin/wallet/usdc/confirmed-credit",
-    requirePermission("dropship", "manage_operations"),
+    createDropshipFinanceStepUpMiddleware("wallet_usdc_confirmed_credit", financeStepUpDeps),
     async (req, res) => {
       try {
         const result = await service.creditConfirmedUsdcFunding({
@@ -186,7 +191,6 @@ export function registerDropshipWalletRoutes(
             await reconciler.reconcileQueuedWalletSettlements({
               topupId: event.topupId,
               ...(event.vendorId ? { vendorId: event.vendorId } : {}),
-              includePreExpiryInactiveAchSweep: false,
               actor: {
                 actorType: "system",
                 actorId: `stripe-webhook:${event.providerEventId}`,
