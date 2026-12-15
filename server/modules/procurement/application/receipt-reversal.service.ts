@@ -4,8 +4,8 @@ import { readIntegerMills } from "@shared/money-read";
  *
  * Posted (closed) receipts are immutable. Corrections happen via a reversal:
  * a compensating transaction linked to the original receiving order/line.
- * Closed receiving_orders / receiving_lines rows are NEVER mutated except for
- * the additive `reversed_qty` tally (migration 187).
+ * The original posted counts stay immutable. A reversal increments the
+ * reversed quantity and lets Putaway reconcile an outstanding dock task.
  *
  * One reversal = ONE DB transaction (Rule #7) that:
  *   1. Inserts uniquely identified reversal evidence. The HTTP command owner
@@ -28,6 +28,7 @@ import { readIntegerMills } from "@shared/money-read";
  */
 
 import { sql } from "drizzle-orm";
+import { reconcileCorrectedDockTask } from "./putaway.service";
 import { readReceiptReturnCapabilities } from "../infrastructure/receipt-reversal-return.repository";
 import { readReversalKeyEvidence } from "../infrastructure/receipt-reversal.repository";
 import { RECEIPT_REVERSAL_MAX_QUANTITY, RECEIPT_REVERSAL_MAX_REASON_LENGTH, receiptReversalLineResultSchema } from "@shared/procurement/receipt-reversal-command";
@@ -449,7 +450,7 @@ export class ReceiptReversalService {
     const lineRows = await tx.execute(sql`
       SELECT rl.id, rl.receiving_order_id, rl.received_qty, rl.reversed_qty,
              rl.product_variant_id, rl.purchase_order_line_id, rl.putaway_location_id,
-             rl.units_per_variant_snapshot,
+             rl.units_per_variant_snapshot, rl.putaway_complete,
              ro.status AS order_status, ro.purchase_order_id AS order_po_id,
              ro.receipt_number
       FROM procurement.receiving_lines rl
@@ -541,8 +542,7 @@ export class ReceiptReversalService {
       throw new ReceivingUnitSnapshotError(receivingLineId, "the PO received counter is below this reversal's recorded base quantity");
     }
 
-    // 3. Increment reversed_qty on the line (additive tally; the only
-    //    mutation allowed on a closed line). The CHECK constraint
+    // 3. Increment reversed_qty on the line. The CHECK constraint
     //    (reversed_qty <= received_qty) is the DB-level backstop.
     await tx.execute(sql`
       UPDATE procurement.receiving_lines
@@ -560,7 +560,7 @@ export class ReceiptReversalService {
          allow_negative, ap_reconciliation_reopened, idempotency_key, created_by)
       VALUES (${Number(line.receiving_order_id)}, ${receivingLineId}, ${qty}, ${reason},
         ${params.reversalScope}, ${params.orderReversalId}, ${baseUnits},
-        ${null}, ${allowNegative ? 1 : 0}, ${0}, ${idempotencyKey}, ${userId}) RETURNING id
+        ${null}, ${allowNegative ? 1 : 0}, ${0}, ${idempotencyKey}, ${userId}) RETURNING id, created_at
     `);
     const reversalId = Number(inserted.rows?.[0]?.id);
     if (!Number.isSafeInteger(reversalId) || reversalId <= 0) throw new ReceiptReversalError("Reversal audit identity is missing", 500, { code: "REVERSAL_RESULT_INVALID" });
@@ -605,6 +605,11 @@ export class ReceiptReversalService {
       throw error;
     }
     const lotUnitCostMills = inventoryResult.lotUnitCostMills;
+    if (line.putaway_complete === 0 && remainingReversible > qty) {
+      await reconcileCorrectedDockTask(tx, {
+        receivingLineId, reversalId, actor: userId, reversed: qty, recordedAt: inserted.rows[0].created_at,
+      });
+    }
 
     // 6. PO line: decrement received_qty by qty × units_per_variant and
     //    re-evaluate the line status.

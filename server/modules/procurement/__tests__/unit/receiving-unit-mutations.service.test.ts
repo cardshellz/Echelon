@@ -130,7 +130,7 @@ describe("ReceivingService frozen count commands", () => {
   it("preserves an explicitly entered zero rather than replacing it with expected quantity", async () => {
     const test = harness();
     const result = await test.service.updateLine(11, { receivedQty: 0, expectedUnitVersion: test.version() }, ACTOR);
-    expect(result).toMatchObject({ expectedQty: 4, receivedQty: 0, status: "pending", unitsPerVariantSnapshot: 250 });
+    expect(result).toMatchObject({ expectedQty: 4, receivedQty: 0, status: "counted_zero", unitsPerVariantSnapshot: 250 });
   });
 
   it("requires explicit legacy confirmation and retains the attested counts", async () => {

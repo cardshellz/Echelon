@@ -20,7 +20,7 @@ import {
 import { readCommandAuthorityActor } from "../../identity";
 import { captureDocumentNumberTime } from "../../../platform/document-numbering/document-number";
 import { assertPurchaseOrderEntryAuthority } from "../domain/purchase-order-entry";
-import { hasPoInvoiceHistory, readPoInvoiceHistory } from "../infrastructure/po-invoice-history.repository";
+import { hasPoFinancialHistory, readPoInvoiceHistory } from "../infrastructure/po-invoice-history.repository";
 import {
   assertNoLegacyPurchaseOrderEntry,
   type PurchaseOrderEntryTransaction,
@@ -300,7 +300,7 @@ export function createPurchasingEntryCommands(
           physicalStatus,
         });
       }
-      if (hasPoInvoiceHistory(await readPoInvoiceHistory(tx, id))) {
+      if (hasPoFinancialHistory(await readPoInvoiceHistory(tx, id))) {
         throw new PurchasingError("Cannot replace lines after financial activity exists", 409, {
           code: "PO_DRAFT_HAS_FINANCIAL_ACTIVITY",
         });

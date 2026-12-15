@@ -842,7 +842,7 @@ app.use(createHttpRequestLogger());
       }
 
       if (!schedulersDisabled("PO_EMAIL_OUTBOX_WORKER_DISABLED")) {
-        startPoEmailOutboxWorker();
+        startPoEmailOutboxWorker(services.purchasing);
       } else {
         logSchedulerDisabled("scheduler", "PO email outbox worker", "PO_EMAIL_OUTBOX_WORKER_DISABLED");
       }

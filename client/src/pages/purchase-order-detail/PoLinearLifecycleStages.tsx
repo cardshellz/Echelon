@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "wouter";
 import {
@@ -43,7 +43,9 @@ import type { usePoShipmentCosts } from "@/features/purchasing/use-po-shipment-c
 import type { useProcurementNavigation } from "@/hooks/use-procurement-navigation";
 import { useToast } from "@/hooks/use-toast";
 import { financialCommandFetchJson } from "@/lib/financial-command";
-import { invalidatePurchaseCosts } from "@/lib/invalidate-purchase-costs";
+import { ApPaymentRecovery } from "@/features/purchasing/ApPaymentRecovery";
+import { useApPaymentCommands } from "@/features/purchasing/use-ap-payment-commands";
+import { canPayPoBill, canRecordPoAdvance } from "@shared/procurement/po-deposit";
 import { apiRequest } from "@/lib/queryClient";
 import {
   formatLandedCostPerPiece,
@@ -183,9 +185,30 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
   const [showDepositDialog, setShowDepositDialog] = useState(false);
   const [voidingInvoiceId, setVoidingInvoiceId] = useState<number | null>(null);
 
-  const poDepositsQuery = usePoDeposits(poId, (po.currency ?? "USD") === "USD");
+  const paymentCommands = useApPaymentCommands();
+  useEffect(() => {
+    // A recovered payment is just as final as an immediate reply. Discard the
+    // form so the same amount cannot be submitted again with a fresh key.
+    if (paymentCommands.confirmed?.operation === "record_payment") setShowDepositDialog(false);
+  }, [paymentCommands.confirmed]);
+  useEffect(() => {
+    setShowDepositDialog(false);
+  }, [poId, paymentCommands.userId]);
+  const poDepositsQuery = usePoDeposits(poId, po.currency === "USD");
   const poDeposits = poDepositsQuery.data?.deposits ?? [];
-  const unappliedDepositCents = poDepositsQuery.data?.unappliedDepositCents ?? 0;
+  const canManagePayments = canApprovePurchasing && po.currency === "USD";
+  const applyAllowed = canManagePayments && canPayPoBill(po.status);
+  const advanceAllowed = canManagePayments && canRecordPoAdvance(po.status, po.physicalStatus);
+  const advancesVerified = poDepositsQuery.isSuccess && poDepositsQuery.data.currency === "USD"
+    && poDeposits.every(row => row.vendorId === po.vendorId && row.balanceState !== "review_required");
+  const unappliedDepositCents = advancesVerified ? poDepositsQuery.data?.unappliedDepositCents ?? null : null;
+  const settledCents = financialEvidence.isSuccess && financialEvidence.data.state === "complete"
+    ? financialEvidence.data.settledAmountCents ?? null : null;
+  const coveredCents = settledCents !== null && unappliedDepositCents !== null
+    && Number.isSafeInteger(settledCents + unappliedDepositCents) ? settledCents + unappliedDepositCents : null;
+  const historyReady = coveredCents !== null && !poDepositsQuery.isFetching && !financialEvidence.isFetching;
+  const canRecordAdvance = advanceAllowed && !paymentCommands.blocked && historyReady;
+  const canApplyAdvance = applyAllowed && !paymentCommands.blocked && historyReady;
   const firstAvailableDeposit = poDeposits.find(
     (dep) =>
       dep.balanceState === "available" &&
@@ -194,106 +217,23 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
   );
 
   const applyDepositMutation = useMutation({
-    mutationFn: async (params: {
-      apPaymentId: number;
-      expectedVersion: string;
-      vendorInvoiceId: number;
-      appliedAmountCents: number;
-      invoiceNumber: string;
-    }) => {
-      const idempotencyKey =
-        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-          ? crypto.randomUUID()
-          : `po-dep-apply-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      return financialCommandFetchJson<any>(
-        `/api/purchase-orders/${poId}/deposits/${params.apPaymentId}/apply`,
-        {
-          method: "POST",
-          credentials: "include",
-          headers: {
-            "Content-Type": "application/json",
-            "Idempotency-Key": idempotencyKey,
-          },
-          body: JSON.stringify({
-            expectedVersion: params.expectedVersion,
-            allocations: [
-              {
-                vendorInvoiceId: params.vendorInvoiceId,
-                appliedAmountCents: params.appliedAmountCents,
-              },
-            ],
-            reason: `Apply PO deposit to vendor bill ${params.invoiceNumber}`,
-          }),
-        },
-      );
-    },
-    onSuccess: async (_res, vars) => {
-      await queryClient.invalidateQueries({
-        predicate: (q) => {
-          const key = q.queryKey[0];
-          return (
-            typeof key === "string" &&
-            (key.startsWith(`/api/purchase-orders/${poId}`) ||
-              key === "/api/purchase-orders" ||
-              key.startsWith("/api/vendor-invoices") ||
-              key.startsWith("/api/ap-payments") ||
-              key === "/api/ap/summary")
-          );
+    mutationFn: (params: { vendorInvoiceId: number; appliedAmountCents: number; invoiceNumber: string }) => {
+      if (!firstAvailableDeposit?.unappliedAmountCents || !canApplyAdvance) {
+        throw new Error("Refresh advance and bill balances before applying this payment.");
+      }
+      return paymentCommands.execute({
+        operation: "apply_payment",
+        paymentId: firstAvailableDeposit.apPaymentId,
+        vendorId: firstAvailableDeposit.vendorId,
+        paymentTotalAmountCents: firstAvailableDeposit.totalAmountCents,
+        reviewedUnappliedAmountCents: firstAvailableDeposit.unappliedAmountCents,
+        depositPurchaseOrderId: poId,
+        payload: {
+          expectedVersion: firstAvailableDeposit.balanceVersion,
+          allocations: [{ vendorInvoiceId: params.vendorInvoiceId, appliedAmountCents: params.appliedAmountCents }],
+          reason: `Apply PO advance to vendor bill ${params.invoiceNumber}`,
         },
       });
-      toast({
-        title: "Deposit applied to bill",
-        description: `Applied ${formatIntegerCents(vars.appliedAmountCents, "USD")} to ${vars.invoiceNumber}.`,
-      });
-    },
-    onError: (err: Error) => {
-      toast({ title: "Could not apply deposit", description: err.message, variant: "destructive" });
-    },
-  });
-
-  const settleDepositAgainstPoMutation = useMutation({
-    mutationFn: async (params: { apPaymentId: number; paymentNumber: string }) => {
-      const idempotencyKey =
-        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-          ? crypto.randomUUID()
-          : `po-dep-settle-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      return financialCommandFetchJson<any>(
-        `/api/purchase-orders/${poId}/deposits/${params.apPaymentId}/settle-po`,
-        {
-          method: "POST",
-          credentials: "include",
-          headers: {
-            "Content-Type": "application/json",
-            "Idempotency-Key": idempotencyKey,
-          },
-          body: JSON.stringify({
-            reason: `Settle PO payment ${params.paymentNumber} directly against ${po.poNumber || `PO #${poId}`}`,
-          }),
-        },
-      );
-    },
-    onSuccess: async (_res, vars) => {
-      await invalidatePurchaseCosts(queryClient);
-      await queryClient.invalidateQueries({
-        predicate: (q) => {
-          const key = q.queryKey[0];
-          return (
-            typeof key === "string" &&
-            (key.startsWith(`/api/purchase-orders/${poId}`) ||
-              key === "/api/purchase-orders" ||
-              key.startsWith("/api/vendor-invoices") ||
-              key.startsWith("/api/ap-payments") ||
-              key === "/api/ap/summary")
-          );
-        },
-      });
-      toast({
-        title: "Payment settled against PO",
-        description: `${vars.paymentNumber} is now settled directly against ${po.poNumber || `PO #${poId}`}.`,
-      });
-    },
-    onError: (err: Error) => {
-      toast({ title: "Could not settle payment", description: err.message, variant: "destructive" });
     },
   });
 
@@ -481,10 +421,10 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                   {sendToVendorPending ? "Preparing..." : "Prepare & Review PO"}
                 </Button>
               )}
-              {canSendPo && po.status === "approved" && (
+              {canSendPo && hasPurchasingEdit && po.status === "approved" && (
                 <Button size="sm" onClick={onOpenEmailDialog}>
                   <Mail className="h-3.5 w-3.5 mr-1.5" />
-                  Email PO &amp; Mark Sent
+                  Email PO
                 </Button>
               )}
               {canAcknowledgePo && (
@@ -593,16 +533,15 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                 </Badge>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {canApprovePurchasing &&
-                  po.status !== "cancelled" &&
-                  (po.currency ?? "USD") === "USD" && (
+                {advanceAllowed && (
                     <Button
                       size="sm"
                       variant="outline"
+                      disabled={!canRecordAdvance}
                       onClick={() => setShowDepositDialog(true)}
                     >
                       <DollarSign className="h-3.5 w-3.5 mr-1" />
-                      Record Payment / Wire
+                      Record advance
                     </Button>
                   )}
                 {canCreatePurchasing &&
@@ -618,22 +557,33 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
               </div>
             </div>
 
+            {!showDepositDialog && !paymentCommands.pending && <ApPaymentRecovery commands={paymentCommands} />}
+            {applyAllowed && (poDepositsQuery.isFetching || financialEvidence.isFetching) && (
+              <p role="status">Checking advance and bill balances…</p>
+            )}
+            {applyAllowed && (poDepositsQuery.isError || financialEvidence.isError) && (
+              <p role="alert">
+                Payment history is unavailable.{" "}
+                <Button size="sm" variant="outline" onClick={() => {
+                  void poDepositsQuery.refetch();
+                  void financialEvidence.refetch();
+                }}>Reload balances</Button>
+              </p>
+            )}
+            {applyAllowed && poDepositsQuery.isSuccess && financialEvidence.isSuccess && coveredCents === null && (
+              <p role="alert">Review payment history and supplier details before using an advance.</p>
+            )}
             {financialEvidence.isSuccess && financialEvidence.data.state === "complete" && (() => {
               const currency = financialEvidence.data.currency;
               const poTotalCents = Math.max(0, Math.trunc(Number(po.totalCents || 0)));
-              const hasBills = activeInvoices.length > 0;
+              const hasBills = financialEvidence.data.invoiceCount > 0;
               const billedOrPoCents = hasBills
                 ? financialEvidence.data.invoicedAmountCents
                 : poTotalCents;
               const settledBillsCents = financialEvidence.data.settledAmountCents;
-              const totalPaidOrSettledCents =
-                settledBillsCents != null ? settledBillsCents + unappliedDepositCents : null;
-              const remainingCents =
-                hasBills
-                  ? financialEvidence.data.outstandingAmountCents != null
-                    ? Math.max(0, financialEvidence.data.outstandingAmountCents - unappliedDepositCents)
-                    : null
-                  : Math.max(0, poTotalCents - unappliedDepositCents);
+              // An unapplied advance never reduces the outstanding balance of a bill.
+              const remainingCents = hasBills ? financialEvidence.data.outstandingAmountCents
+                : coveredCents === null ? null : Math.max(0, poTotalCents - coveredCents);
 
               const overBilledCents =
                 hasBills && billedOrPoCents != null && poTotalCents > 0 && billedOrPoCents > poTotalCents
@@ -652,15 +602,15 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                       </div>
                     </div>
                     <div>
-                      <div className="text-muted-foreground">Paid / Settled</div>
+                      <div className="text-muted-foreground">{hasBills ? "Applied to bills" : "Unapplied advances"}</div>
                       <div className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
-                        {totalPaidOrSettledCents != null
-                          ? formatIntegerCents(totalPaidOrSettledCents, currency)
+                        {hasBills && settledBillsCents != null ? formatIntegerCents(settledBillsCents, currency)
+                          : !hasBills && unappliedDepositCents != null ? formatIntegerCents(unappliedDepositCents, currency)
                           : "Unknown"}
                       </div>
                     </div>
                     <div>
-                      <div className="text-muted-foreground">Remaining</div>
+                      <div className="text-muted-foreground">{hasBills ? "Open bill balance" : "Remaining PO"}</div>
                       <div className="font-mono font-semibold mt-0.5">
                         {remainingCents != null
                           ? formatIntegerCents(remainingCents, currency)
@@ -668,6 +618,9 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                       </div>
                     </div>
                   </div>
+                  {hasBills && unappliedDepositCents != null && unappliedDepositCents > 0 && (
+                    <p>Unapplied advances of {formatIntegerCents(unappliedDepositCents, currency)} are available for approved bills.</p>
+                  )}
                   {overBilledCents > 0 && (
                     <div role="status" className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50/80 dark:bg-amber-950/30 px-2.5 py-1.5 text-xs text-amber-900 dark:text-amber-200">
                       <AlertTriangle className="h-3.5 w-3.5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
@@ -684,15 +637,9 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
             {poDeposits.length > 0 && (
               <div className="space-y-1.5">
                 <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                  PO Payments &amp; Wires ({poDeposits.length})
+                  Supplier advances ({poDeposits.length})
                 </div>
                 {poDeposits.map((dep) => {
-                  const canSettleDirectly =
-                    canApprovePurchasing &&
-                    po.status !== "cancelled" &&
-                    dep.balanceState === "available" &&
-                    dep.unappliedAmountCents != null &&
-                    dep.unappliedAmountCents > 0;
                   return (
                     <div
                       key={dep.id}
@@ -717,9 +664,9 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                           }`}
                         >
                           {dep.balanceState === "fully_applied"
-                            ? "Settled ✓"
+                            ? "Applied"
                             : dep.balanceState === "available"
-                              ? "Paid (unmatched)"
+                              ? `Available ${formatIntegerCents(dep.unappliedAmountCents!, "USD")}`
                               : dep.balanceState.replace(/_/g, " ")}
                         </Badge>
                         {dep.referenceNumber && (
@@ -729,22 +676,6 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                         )}
                       </div>
                       <div className="flex items-center gap-2">
-                        {canSettleDirectly && (
-                          <Button
-                            size="sm"
-                            variant="default"
-                            className="h-7 px-2.5 text-xs"
-                            disabled={settleDepositAgainstPoMutation.isPending}
-                            onClick={() =>
-                              settleDepositAgainstPoMutation.mutate({
-                                apPaymentId: dep.apPaymentId,
-                                paymentNumber: dep.paymentNumber,
-                              })
-                            }
-                          >
-                            {settleDepositAgainstPoMutation.isPending ? "Settling…" : "Settle against PO"}
-                          </Button>
-                        )}
                         <span className="font-mono font-semibold">
                           {formatIntegerCents(dep.totalAmountCents, "USD")}
                         </span>
@@ -755,9 +686,12 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
               </div>
             )}
 
-            {activeInvoices.length === 0 && poDeposits.length === 0 && (
+            {activeInvoices.length === 0 && poDepositsQuery.isSuccess && poDeposits.length === 0 && (
               <p className="text-xs text-muted-foreground">
-                No payments or vendor bills recorded yet. Click <strong>Record Payment / Wire</strong> to pay &amp; settle against PO prices in one step.
+                {advanceAllowed ? "Record an advance for money already paid. You can apply it after approving a vendor bill."
+                  : po.status === "draft" || po.status === "pending_approval"
+                    ? "Approve this order before recording an advance."
+                    : "No advances recorded."}
               </p>
             )}
             {activeInvoices.length > 0 && (
@@ -765,7 +699,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                 {activeInvoices.slice(0, 4).map((inv: any) => {
                   const invBalance = Number(inv.balanceCents || 0);
                   const canApplyDeposit =
-                    canApprovePurchasing &&
+                    applyAllowed && advancesVerified && Number.isSafeInteger(invBalance) &&
                     firstAvailableDeposit != null &&
                     firstAvailableDeposit.unappliedAmountCents != null &&
                     firstAvailableDeposit.unappliedAmountCents > 0 &&
@@ -800,25 +734,23 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                             size="sm"
                             variant="secondary"
                             className="h-7 px-2 text-xs"
-                            disabled={applyDepositMutation.isPending}
+                            disabled={!canApplyAdvance || applyDepositMutation.isPending}
                             onClick={() =>
                               applyDepositMutation.mutate({
-                                apPaymentId: firstAvailableDeposit!.apPaymentId,
-                                expectedVersion: firstAvailableDeposit!.balanceVersion,
                                 vendorInvoiceId: Number(inv.id),
                                 appliedAmountCents: applyCents,
                                 invoiceNumber: String(inv.invoiceNumber || `Bill #${inv.id}`),
                               })
                             }
                           >
-                            Apply Deposit ({formatIntegerCents(applyCents, "USD")})
+                            Apply {formatIntegerCents(applyCents, "USD")} from {firstAvailableDeposit?.paymentNumber}
                           </Button>
                         )}
                         <Link
                           href={procurementNavigation.childHref(`/ap-invoices/${inv.id}`)}
                           className="font-medium text-primary hover:underline"
                         >
-                          {invBalance > 0 ? "Open / Pay Bill →" : "Open Bill →"}
+                          {invBalance > 0 && ["approved", "partially_paid"].includes(inv.status) && applyAllowed ? "Open / Pay Bill →" : "Open Bill →"}
                         </Link>
                         {canApprovePurchasing &&
                           Number(inv.creditedAmountCents ?? 0) === 0 &&
@@ -1201,12 +1133,11 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
         onOpenChange={setShowDepositDialog}
         poId={poId}
         poNumber={po.poNumber || `PO #${poId}`}
-        poTotalCents={Math.max(0, Number(po.totalCents || 0))}
-        alreadyCommittedCashCents={
-          (financialEvidence.isSuccess && financialEvidence.data.state === "complete"
-            ? Number(financialEvidence.data.paidAmountCents ?? 0)
-            : 0) + unappliedDepositCents
-        }
+        vendorId={po.vendorId}
+        commands={paymentCommands}
+        eligible={advanceAllowed && historyReady}
+        poTotalCents={poDepositsQuery.data?.poTotalCents ?? 0}
+        alreadyCommittedCashCents={coveredCents ?? 0}
       />
       {voidingInvoiceId !== null && (
         <VoidVendorBillDialog

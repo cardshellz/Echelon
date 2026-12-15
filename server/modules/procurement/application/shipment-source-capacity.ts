@@ -1,3 +1,4 @@
+import { purchaseCommitmentBalance, SHIPMENT_STATUSES } from "../domain/receipt-admission";
 import { readShipmentUnitOptions } from "../infrastructure/shipment-unit-selection.repository";
 import { and, inArray, sql } from "drizzle-orm";
 import { purchaseOrderLines, purchaseOrders } from "@shared/schema";
@@ -6,9 +7,6 @@ import { PO_PHYSICAL_STATUSES, poStatusEnum } from "@shared/schema/procurement.s
 
 const MAX_DATABASE_ID = 2_147_483_647;
 const MAX_EVIDENCE_ROWS = 10_000;
-const SHIPMENT_STATUSES = new Set([
-  "draft", "booked", "in_transit", "at_port", "customs_clearance", "delivered", "costing", "closed", "cancelled",
-]);
 
 export class ShipmentSourceCapacityError extends Error {
   constructor(message: string, public statusCode: number, public details: Record<string, unknown>) {
@@ -222,8 +220,7 @@ export function computeShipmentSourceCapacity(input: {
   // Exclude only after checking receipt overlap against the original complete
   // shipment commitment. The command owner separately blocks receipt history.
   committed -= excluded;
-  const consumed = sum(committed, directReceived, context);
-  const remaining = ordered - cancelled - consumed;
+  const remaining = purchaseCommitmentBalance(ordered, cancelled, committed, directReceived);
   if (!Number.isSafeInteger(remaining) || remaining < 0) review("Existing shipment and direct receipt commitments exceed the PO quantity.", context);
   return { purchaseOrder, line, committedShipmentQty: committed, directReceivedQty: directReceived, remainingQty: remaining };
 }

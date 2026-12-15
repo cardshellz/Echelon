@@ -1,4 +1,5 @@
 import { registerReceivingEntryRecoveryCases } from "./receiving-entry-recovery.cases";
+import { registerPutawayCases } from "./putaway.cases";
 import { registerReceivingEntryHttpRecoveryCases } from "./receiving-entry-http.cases";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -69,6 +70,8 @@ run.sequential("Receipt integrity with the activated quantity ledger", () => {
     await pool.query(`CREATE UNIQUE INDEX review_po_receipt_identity ON procurement.po_receipts(purchase_order_line_id,receiving_line_id);
       INSERT INTO warehouse.warehouses(id,code,name,is_active) VALUES(2,'OTHER','Other warehouse',1);
       INSERT INTO warehouse.warehouse_locations(id,warehouse_id,code) VALUES(105,1,'DEFAULT-DOCK');
+      INSERT INTO warehouse.warehouse_locations(id,warehouse_id,code,location_type,is_active,is_pickable)
+        VALUES(106,1,'TEST-DOCK','receiving',1,0),(107,1,'TEST-RESERVE','reserve',1,0),(108,1,'TEST-PICK','pick',1,1);
       INSERT INTO catalog.products(id,sku) VALUES(21,'ORDERED-PRODUCT');
       INSERT INTO catalog.product_variants(id,product_id,sku,units_per_variant,is_active) VALUES(102,21,'ORDERED-EACH',1,true);
       INSERT INTO procurement.vendors(id,code,name) VALUES(5,'REVIEW-VENDOR','Review vendor');
@@ -560,6 +563,7 @@ run.sequential("Receipt integrity with the activated quantity ledger", () => {
     expect(await state()).toEqual(before);
   });
   registerReceivingEntryRecoveryCases({ context: () => context, service: () => service, actorId: ACTOR, now: NOW });
+  registerPutawayCases({ context: () => context, service: () => service, actorId: ACTOR, now: NOW, executeReversal });
   registerReceivingEntryHttpRecoveryCases({ context: () => context, service: () => service, actorId: ACTOR });
 
 });

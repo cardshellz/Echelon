@@ -10,6 +10,12 @@ export function ApPaymentRecovery({ commands }: { commands: ApPaymentCommands })
   if (!command) return commands.error ? <p role="alert" className="text-sm text-destructive">{commands.error}</p> : null;
   return <section aria-label="Saved payment request" className="rounded border border-amber-400 bg-amber-50 p-3 text-sm space-y-2 dark:bg-amber-950">
     <p className="font-medium">Confirm the saved payment outcome before another payment action</p>
+    {command.operation === "record_payment" && command.advance && (
+      <p>Advance for purchase order #{command.advance.purchaseOrderId}. No bill will be created or paid.</p>
+    )}
+    {command.operation === "apply_payment" && command.depositPurchaseOrderId && (
+      <p>Apply an advance from purchase order #{command.depositPurchaseOrderId}.</p>
+    )}
     {command.operation === "record_payment" ? <><p>Record a completed payment of {formatPaymentAmount(command.payload.totalAmountCents)} to supplier #{command.payload.vendorId}, dated {command.payload.paymentDate}.</p><p>This is the original cash-payment request. Recovery reuses its exact key and amount.</p>{command.originInvoiceId && <Link className="underline" href={`/ap-invoices/${command.originInvoiceId}`}>Open original invoice #{command.originInvoiceId}</Link>}</>
       : command.operation === "apply_payment" ? <><p>Apply existing payment #{command.paymentId} to {command.payload.allocations.map(row => `invoice #${row.vendorInvoiceId}: ${formatPaymentAmount(row.appliedAmountCents)}`).join("; ")}.</p><p>No additional cash payment is recorded.</p><p>Reason: {command.payload.reason}</p></>
       : <><p>Void payment #{command.paymentId}.</p><p>Reason: {command.payload.reason}</p></>}

@@ -1,3 +1,5 @@
+import { poDepositsResponseSchema } from "@shared/procurement/po-deposit";
+import { PoDepositError, readPoDeposits } from "./po-advance";
 import { DocumentNumberError } from "../../../platform/document-numbering/document-number";
 import { SupplierCreditEvidenceError } from "../infrastructure/supplier-credit-settlement.repository";
 import { readLegacyPaymentCommandIdentities, resolveApPaymentCommandIdentity, type LegacyPaymentCommandLookup } from "./ap-payment-command-identity";
@@ -37,6 +39,9 @@ function rejection(
 export function classifyApPaymentCommandFailure(
   error: unknown,
 ): FinancialCommandFailureDisposition {
+  if (error instanceof PoDepositError) {
+    return rejection(error.statusCode, error.message, error.code, { code: error.code, ...error.details });
+  }
   if (error instanceof DocumentNumberError) {
     return rejection(error.statusCode, error.message, error.code, { code: error.code });
   }
@@ -67,9 +72,11 @@ export function classifyApPaymentCommandFailure(
   };
 }
 
+const poApplicationReceipt = paymentApplicationResultSchema.extend({ depositSummary: poDepositsResponseSchema.optional() });
+
 function validatePaymentReceipt(command: ApPaymentFinancialCommand, input: ApLedgerCommandInput, descriptor: FinancialCommandDescriptor, raw: unknown, paymentId?: number) {
   const saved = command === "record_payment" ? recordPaymentResultSchema.parse(raw)
-    : command === "apply_payment" ? paymentApplicationResultSchema.parse(raw) : voidPaymentResultSchema.parse(raw);
+    : command === "apply_payment" ? poApplicationReceipt.parse(raw) : voidPaymentResultSchema.parse(raw);
   const fail = () => { throw new FinancialCommandError("The saved payment response does not match the reviewed request. Keep its request key and review recovery.", 500, "AP_PAYMENT_RESULT_INVALID"); };
   if (saved.command !== command || saved.actorId !== descriptor.actorId || saved.idempotencyKey !== descriptor.idempotencyKey
     || (command !== "record_payment" && saved.paymentId !== paymentId)) fail();
@@ -81,7 +88,15 @@ function validatePaymentReceipt(command: ApPaymentFinancialCommand, input: ApLed
   if (command === "record_payment") {
     const record = recordPaymentResultSchema.parse(saved);
     const expected = input.payment;
-    if (!expected || record.id !== record.paymentId || record.vendorId !== expected.vendorId || record.totalAmountCents !== expected.totalAmountCents
+    if (input.advance) {
+      const request = input.advance.request;
+      if ((request.expectedVendorId !== undefined && request.expectedVendorId !== record.vendorId)
+        || record.id !== record.paymentId || record.totalAmountCents !== request.amountCents
+        || record.paymentMethod !== request.paymentMethod || record.paymentCalendarDate !== request.paymentDate
+        || record.paymentDate !== request.paymentDate + "T00:00:00.000Z" || record.paymentDateSource !== "recorded_calendar_date"
+        || record.referenceNumber !== (request.referenceNumber || null) || record.bankAccountLabel !== (request.bankAccountLabel || null)
+        || record.checkNumber !== null || (request.notes && record.notes !== request.notes) || record.applications.length !== 0) fail();
+    } else if (!expected || record.id !== record.paymentId || record.vendorId !== expected.vendorId || record.totalAmountCents !== expected.totalAmountCents
       || record.paymentMethod !== expected.paymentMethod || record.paymentDate !== expected.paymentDate.toISOString()
       || record.paymentCalendarDate !== (expected.paymentCalendarDate ?? null)
       || record.paymentDateSource !== (expected.paymentCalendarDate == null ? "legacy_timestamp" : "recorded_calendar_date")
@@ -93,9 +108,23 @@ function validatePaymentReceipt(command: ApPaymentFinancialCommand, input: ApLed
       || record.paymentBalance.unappliedAmountCents === null || BigInt(record.paymentBalance.appliedAmountCents) !== sum
       || sum + BigInt(record.paymentBalance.unappliedAmountCents) !== BigInt(record.totalAmountCents)) fail();
   } else if (command === "apply_payment") {
-    const application = paymentApplicationResultSchema.parse(saved);
+    const application = poApplicationReceipt.parse(saved);
     if (!input.application || !matchApplications(application.applications, input.application.allocations)
       || !["available", "fully_applied"].includes(application.paymentBalance.state)) fail();
+  }
+  const poId = input.advance?.purchaseOrderId ?? input.depositPurchaseOrderId;
+  // Older payment commands saved only the AP receipt. Replaying them must never
+  // rebuild links or take a new snapshot of today's balances.
+  if (poId !== undefined && "depositSummary" in saved && saved.depositSummary !== undefined) {
+    const summary = poDepositsResponseSchema.parse(saved.depositSummary);
+    const deposit = summary.deposits.find(row => row.apPaymentId === saved.paymentId);
+    if (!deposit || summary.purchaseOrderId !== poId || deposit.purchaseOrderId !== poId || saved.command === "void_payment"
+      || deposit.balanceState !== saved.paymentBalance.state || deposit.balanceVersion !== saved.paymentBalance.version
+      || deposit.appliedAmountCents !== saved.paymentBalance.appliedAmountCents
+      || deposit.unappliedAmountCents !== saved.paymentBalance.unappliedAmountCents) fail();
+    if (input.advance && saved.command === "record_payment"
+      && (deposit?.vendorId !== saved.vendorId || deposit.totalAmountCents !== saved.totalAmountCents
+        || deposit.depositPercent !== (input.advance.request.depositPercent ?? null) || deposit.createdBy !== saved.actorId)) fail();
   }
   return saved;
 }
@@ -130,7 +159,10 @@ export function createApPaymentCommands(
         if (!Number.isInteger(bodyResultId)) {
           throw new Error(`${command} result did not include a payment id`);
         }
-        const rawBody = { ...value, command, paymentId: bodyResultId, actorId: descriptor.actorId, idempotencyKey: descriptor.idempotencyKey };
+        // Freeze the validated PO receipt before committing the payment and audit.
+        const poId = input.advance?.purchaseOrderId ?? input.depositPurchaseOrderId;
+        const snapshot = poId === undefined ? {} : { depositSummary: await readPoDeposits(tx, poId) };
+        const rawBody = { ...value, ...snapshot, command, paymentId: bodyResultId, actorId: descriptor.actorId, idempotencyKey: descriptor.idempotencyKey };
         // Validate the exact JSON representation saved and sent, including Date serialization.
         const serialized = JSON.parse(JSON.stringify(rawBody));
         const body = validatePaymentReceipt(command, input, descriptor, serialized, fallbackResultId);

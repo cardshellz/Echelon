@@ -85,6 +85,24 @@ async function setup(page: Page, options: Options = {}) {
   return { state, failures, release };
 }
 
+test("a direct receipt conflict keeps the selection and offers the assigned shipment", async ({ page }) => {
+  await setup(page, {});
+  await page.route("**/api/purchase-orders?status=*", route => route.fulfill({ json: {
+    purchaseOrders: [{ id: 10, poNumber: "PO-ASSIGNED", status: "sent", lineCount: 1, vendorId: 5, totalCents: 0 }],
+  } }));
+  await page.route("**/api/purchase-orders/10/create-receipt", route => route.fulfill({ status: 409, json: {
+    details: { code: "PO_RECEIPT_ASSIGNED_TO_SHIPMENT", purchaseOrderId: 10, shipmentIds: [31] },
+  } }));
+  const { dialog, submit } = await prepare(page, "create");
+  await dialog.getByTestId("select-receipt-type").click();
+  await page.getByRole("option", { name: "Purchase Order", exact: true }).click();
+  await dialog.getByTestId("select-purchase-order").click();
+  await page.getByRole("option", { name: /PO-ASSIGNED/ }).click();
+  await submit.click();
+  await expect(dialog.getByRole("link", { name: "Open shipment #31" })).toHaveAttribute("href", /^\/shipments\/31(?:\?|$)/);
+  await expect(dialog.getByTestId("select-purchase-order")).toContainText("PO-ASSIGNED");
+});
+
 async function saved(page: Page) {
   return page.evaluate(key => { const raw = sessionStorage.getItem(key); return raw === null ? null : JSON.parse(raw); }, STORAGE_KEY);
 }

@@ -45,6 +45,9 @@ export function useApPaymentCommands() {
     onSettled: () => {
       read();
       void invalidateApPaymentQueries(queryClient);
+      void queryClient.invalidateQueries({
+        predicate: q => typeof q.queryKey[0] === "string" && /^\/api\/purchase-orders(?:[/?]|$)/.test(q.queryKey[0]),
+      });
       void invalidatePurchaseCosts(queryClient);
     },
   });

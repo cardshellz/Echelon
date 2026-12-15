@@ -323,6 +323,7 @@ describe("createReceiptFromPO — receipt idempotency", () => {
     const existingReceipt = {
       id: 77,
       receiptNumber: "RCV-TEST-077",
+      sourceType: "po",
       purchaseOrderId: 1,
       status: "open",
     };
@@ -371,7 +372,9 @@ describe("createReceiptFromPO — receipt idempotency", () => {
     const result = await svc.createReceiptFromPO(1, "user-1");
 
     expect(mockDb.transaction).toHaveBeenCalledOnce();
-    expect(mockDb.execute).toHaveBeenCalledTimes(6);
+    const queries = mockDb.execute.mock.calls.map(([query]: [Parameters<PgDialect["sqlToQuery"]>[0]]) =>
+      new PgDialect().sqlToQuery(query).sql);
+    expect(queries.some((query: string) => query.includes("FROM procurement.inbound_shipment_lines"))).toBe(true);
     expect((mockDb.execute as any).mock.invocationCallOrder[0]).toBeLessThan(
       (storage.createReceivingOrder as any).mock.invocationCallOrder[0],
     );
@@ -387,6 +390,7 @@ describe("createReceiptFromPO — receipt idempotency", () => {
     const existingReceipt = {
       id: 89,
       receiptNumber: "RCV-TEST-089",
+      sourceType: "po",
       purchaseOrderId: 1,
       status: "draft",
     };

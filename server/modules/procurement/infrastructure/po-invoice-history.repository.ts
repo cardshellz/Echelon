@@ -3,6 +3,7 @@ import { z } from "zod";
 import { poFinancialEvidenceIdSchema } from "@shared/procurement/po-financial-evidence";
 
 const historySchema = z.object({
+  hasAdvanceLinks: z.boolean(),
   hasInvoiceLinks: z.boolean(),
   hasInvoiceLines: z.boolean(),
 }).strict();
@@ -19,6 +20,8 @@ export async function readPoInvoiceHistory(
   const id = poFinancialEvidenceIdSchema.parse(purchaseOrderId);
   const result = await tx.execute(sql`
     SELECT EXISTS (
+      SELECT 1 FROM procurement.po_deposits WHERE purchase_order_id = ${id}
+    ) AS "hasAdvanceLinks", EXISTS (
       SELECT 1 FROM procurement.vendor_invoice_po_links
       WHERE purchase_order_id = ${id}
     ) AS "hasInvoiceLinks", EXISTS (
@@ -30,6 +33,6 @@ export async function readPoInvoiceHistory(
   return historySchema.parse(result.rows[0]);
 }
 
-export function hasPoInvoiceHistory(history: PoInvoiceHistory): boolean {
-  return history.hasInvoiceLinks || history.hasInvoiceLines;
+export function hasPoFinancialHistory(history: PoInvoiceHistory): boolean {
+  return history.hasAdvanceLinks || history.hasInvoiceLinks || history.hasInvoiceLines;
 }

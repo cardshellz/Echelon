@@ -1,13 +1,23 @@
 import { purchaseEntryFixture, purchasingAuthFixture } from "./procurement-purchase-order-entry-fixtures";
+import { staffAuthorityFixture } from "./fixtures/staff-authority.fixture";
 import { expect, test, type Page } from "@playwright/test";
 import { installFixtures, po } from "./procurement-fixtures";
 
 const REVIEWED_AT = "2026-10-18T12:00:00.000Z";
 const SAVED_AT = "2026-10-18T12:01:00.000Z";
-type Mode = "sent" | "pending" | "malformed" | "stale" | "delayed" | "prepare" | "prepare_delayed" | "approved_prepare";
-async function setup(page: Page, mode: Mode) {
+type Mode = "sent" | "pending" | "malformed" | "stale" | "delayed" | "prepare" | "prepare_delayed" | "approved_prepare" | "approved_send";
+async function setup(page: Page, mode: Mode, grant?: "view" | "edit" | "create") {
+  const authority = grant ? staffAuthorityFixture({
+    user: { id: "test-user", username: "test", role: "picker" },
+    permissions: grant === "view" ? ["purchasing:view"] : ["purchasing:view", `purchasing:${grant}`],
+    systemRoles: ["picker"],
+  }) : purchasingAuthFixture;
   const failures = await installFixtures(page);
   const purchases = new Map([17, 99].map((id) => [id, { ...po(id), status: mode.startsWith("prepare") ? "draft" : "approved", physicalStatus: "draft", updatedAt: REVIEWED_AT, sentToVendorAt: null as string | null,
+    ...(mode === "approved_send" ? { autoDraftActionPlan: {
+      primaryAction: { id: "send", label: "Record external send", detail: "Confirm the supplier dispatch.", severity: "info" },
+      checklist: [], context: { lineCount: 0, openExceptionCount: 0, availableLifecycleActionIds: ["send"] },
+    } } : {}),
     ...(mode === "approved_prepare" ? { autoDraftActionPlan: {
       primaryAction: { id: "send_to_vendor", label: "Prepare for supplier", detail: "Review the approved supplier document.", severity: "info" },
       checklist: [], context: { lineCount: 0, openExceptionCount: 0, availableLifecycleActionIds: ["send_to_vendor"] },
@@ -18,7 +28,7 @@ async function setup(page: Page, mode: Mode) {
   const gate = new Promise<void>((done) => { release = done; });
   await page.route("**/api/**", async (route) => {
     const request = route.request(), path = new URL(request.url()).pathname;
-    if (path === "/api/auth/me") return route.fulfill({ json: purchasingAuthFixture });
+    if (path === "/api/auth/me") return route.fulfill({ json: authority });
     if (mode.startsWith("prepare") && path === "/api/settings/procurement") return route.fulfill({ json: { useNewPoEditor: false } });
     const match = /^\/api\/purchase-orders\/(17|99)(\/send|\/send-to-vendor|\/workspace)?$/.exec(path);
     if (path === "/api/purchase-orders/17/document") return route.fulfill({ json: { html: "<html><body>Reviewed supplier PO TEST-PO-17</body></html>" } });
@@ -60,6 +70,66 @@ async function navigate(page: Page, id: number) {
   await expect(page.getByRole("heading", { name: `TEST-PO-${id}`, level: 1, exact: true })).toBeVisible();
 }
 
+for (const grant of ["view", "edit", "create"] as const) {
+  test(`external dispatch permission stays independent of email for purchasing:${grant}`, async ({ page }) => {
+    const { commands, failures } = await setup(page, "approved_send", grant);
+    const external = page.getByRole("button", { name: "Record external send", exact: true });
+    const email = page.getByRole("button", { name: "Email PO", exact: true });
+    if (grant === "create") await expect(external.first()).toBeVisible();
+    else await expect(external.filter({ visible: true })).toHaveCount(0, { timeout: 1000 });
+    if (grant === "edit") await expect(email).toBeVisible();
+    else await expect(email).toHaveCount(0);
+    await page.goto("/purchase-orders/17?tab=lines");
+    const next = page.getByRole("region", { name: "Auto-draft next action" }).getByRole("button", { name: "Record external send" });
+    if (grant === "create") await expect(next).toBeEnabled();
+    else await expect(next).toBeDisabled();
+    expect(commands).toEqual([]);
+    expect(failures).toEqual([]);
+  });
+}
+
+test("queue acceptance cannot attest external dispatch or turn pending approval into sent", async ({ page }) => {
+  const { commands, failures } = await setup(page, "pending");
+  const delivery = { id: 72, purchaseOrderId: 17, status: "queued", toEmail: "fictional@example.invalid", createdAt: SAVED_AT };
+  await page.route("**/api/purchase-orders/17/email-deliveries", route => route.fulfill({ json: { deliveries: [] } }));
+  await page.route("**/api/purchase-orders/17/send-email", async route => {
+    await page.route("**/api/purchase-orders/17", read => read.fulfill({ json: {
+      ...po(17), status: "pending_approval", physicalStatus: "draft", updatedAt: SAVED_AT,
+    } }));
+    await page.route("**/api/purchase-orders/17/email-deliveries", read => read.fulfill({ json: { deliveries: [delivery] } }));
+    await route.fulfill({ status: 202, json: { ok: true, replayed: false, delivery } });
+  });
+  await page.getByRole("button", { name: /^Email PO/ }).click();
+  await page.getByPlaceholder("vendor@example.com").fill(delivery.toEmail);
+  await page.getByRole("button", { name: "Queue Email", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "Email PO to Vendor" })).toHaveCount(0);
+  expect(commands).toEqual([]);
+  await expect(page.getByText("Queued", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText(/Pending approval/i).first()).toBeVisible();
+  await expect(page.getByText(/emailed & marked sent/i)).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByText("Queued", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Pending approval/i).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Email PO", exact: true })).toHaveCount(0);
+  expect(commands).toEqual([]);
+  expect(failures).toEqual([]);
+});
+
+test("uncertain supplier acceptance cannot be replayed or converted to dispatch", async ({ page }) => {
+  const { commands, failures } = await setup(page, "sent");
+  const delivery = { id: 73, purchaseOrderId: 17, status: "dead_letter", toEmail: "fictional@example.invalid",
+    lastErrorCode: "SMTP_OUTCOME_UNCERTAIN", createdAt: SAVED_AT };
+  await page.route("**/api/purchase-orders/17/email-deliveries", route => route.fulfill({ json: { deliveries: [delivery] } }));
+  await page.reload();
+  await expect(page.getByText("Provider outcome uncertain", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Email PO", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Email PO to Vendor" });
+  await expect(dialog).toContainText("Provider outcome uncertain");
+  await expect(dialog.getByRole("button", { name: "Replay delivery" })).toHaveCount(0);
+  expect(commands).toEqual([]);
+  expect(failures).toEqual([]);
+});
+
 test("external send requires a separate attestation bound to the displayed PO version", async ({ page }) => {
   const { failures, commands } = await setup(page, "sent");
   const dialog = await openConfirm(page);
@@ -70,7 +140,7 @@ test("external send requires a separate attestation bound to the displayed PO ve
   await dialog.getByRole("button", { name: "Confirm external send", exact: true }).click();
   await expect(dialog).toBeHidden();
   await expect(page.getByText("External send recorded", { exact: true })).toBeVisible();
-  expect(commands).toEqual([{ id: 17, body: { confirmedSentExternally: true, expectedUpdatedAt: REVIEWED_AT } }]);
+  expect(commands).toEqual([{ id: 17, body: { dispatchMethod: "external", confirmedSentExternally: true, expectedUpdatedAt: REVIEWED_AT } }]);
   expect(failures).toEqual([]);
 });
 
@@ -176,8 +246,9 @@ test("editor Save and Review prepares the saved PO without an automatic send cla
     return route.fallback();
   });
   await page.goto("/purchase-orders/17/edit");
-  await expect(page.getByRole("button", { name: "Save & Send PDF", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Save & Review", exact: true, includeHidden: true })).toHaveCount(2);
+  await expect(page.getByRole("button", { name: "Save & Send PDF", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /Save & (Mark )?Sent/, includeHidden: true })).toHaveCount(0);
   const save = page.getByRole("button", { name: "Save & Review", exact: true }).filter({ visible: true }).first();
   await expect(save).toBeEnabled();
   await save.click();

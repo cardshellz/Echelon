@@ -20,7 +20,7 @@ export function costGraphAndPoInvoiceHistoryExecute(history = { hasInvoiceLinks:
   return vi.fn(async (query: SQL) => {
     const statement = new PgDialect().sqlToQuery(query).sql;
     if (statement.includes('AS "hasInvoiceLinks"') && statement.includes('AS "hasInvoiceLines"')) {
-      return { rows: [history] };
+      return { rows: [{ hasAdvanceLinks: false, ...history }] };
     }
     return lock(query);
   });

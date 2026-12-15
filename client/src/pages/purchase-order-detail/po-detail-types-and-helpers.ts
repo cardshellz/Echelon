@@ -332,21 +332,6 @@ export function genPoEmailIdempotencyKey(): string {
   return `po-email-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-export type PoEmailDelivery = {
-  id: number;
-  documentHoldReason: string | null;
-  documentHeldAt: string | null;
-  status: "queued" | "processing" | "sent" | "partially_sent" | "dead_letter";
-  toEmail: string;
-  ccEmail: string | null;
-  attemptCount: number;
-  maxAttempts: number;
-  nextAttemptAt: string;
-  sentAt: string | null;
-  lastErrorMessage: string | null;
-  replayOfId: number | null;
-  createdAt: string;
-};
 
 export type PoLineHttpCommand<TBody> = {
   idempotencyKey: string;

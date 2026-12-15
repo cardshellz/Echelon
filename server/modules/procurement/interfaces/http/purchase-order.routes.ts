@@ -1,3 +1,4 @@
+import { supplierDispatchConfirmationSchema } from "@shared/procurement/supplier-dispatch";
 import { registerPurchaseOrderEntryRoutes } from "./purchase-order-entry.routes";
 import { registerPoLandedCostRoutes } from "./po-landed-cost.routes";
 import { registerPoDepositRoutes } from "./po-deposit.routes";
@@ -56,6 +57,8 @@ import {
   PoEmailOutboxError,
   replayDeadLetterPurchaseOrderEmail,
 } from "../../application/po-email-outbox.service";
+
+const externalDispatchRequest = supplierDispatchConfirmationSchema.extend({ dispatchMethod: z.literal("external") });
 
 const poEmailRequestSchema = z.object({
   toEmail: z.string().trim().email().max(320),
@@ -659,6 +662,14 @@ export function registerPurchaseOrderRoutes(app: Express, financialEvidence: Pic
   });
 
   app.post("/api/purchase-orders/:id/send", requirePermission("purchasing", "create"), async (req, res) => {
+    // Old queue and editor callbacks forged the same confirmation boolean
+    // as an operator. Only accept the explicit external-send request shape.
+    if (!externalDispatchRequest.safeParse(req.body).success) {
+      return res.status(400).json({
+        error: "Reload the purchase order and confirm a completed external supplier send.",
+        details: { code: "PO_EXTERNAL_DISPATCH_CONFIRMATION_REQUIRED" },
+      });
+    }
     await handleLifecycleCommand(req, res, "send");
   });
 

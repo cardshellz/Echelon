@@ -5,7 +5,10 @@ import { recordReceivingEntryAudit, type ReceivingEntryTransaction } from "../in
 import { assertReceivingEntryAuthority } from "../domain/receiving-entry";
 import type { ReceivingEntryCommand } from "@shared/procurement/receiving-entry-command";
 import { receivingEntryLineFields } from "@shared/procurement/receiving-entry-command";
-import { enqueueReceiptCostRequests, processReceiptCostRequests } from "./receipt-cost-queue.service";
+import { createHash } from "node:crypto";
+import { readPurchaseAssignments } from "../infrastructure/purchase-receipt-assignments.repository";
+import { reviewReceiptCounts } from "../domain/receipt-admission";
+import { enqueueReceiptCostRequests, processReceiptCostRequests, readReceiptCostOutcome } from "./receipt-cost-queue.service";
 import { RECEIPT_COST_RECOVERY_ACTOR } from "../domain/receipt-cost-recovery.domain";
 import { lockInventoryCostGraph } from "../../inventory/cost-evidence.repository.api";
 import {
@@ -13,6 +16,7 @@ import {
   readPrimaryReceivingLocations,
   readReceivingLocationTypes,
   readReceivingSourceResolution,
+  readReceivingCloseSources,
   validateReceivingLocations,
   type ReceivingIntegrityTransaction,
 } from "../infrastructure/receiving-close-integrity.repository";
@@ -1412,7 +1416,12 @@ export class ReceivingService {
       const next = { ...line, ...updates };
       if ("putawayLocationId" in updates && next.putawayLocationId) await this.validateLocations(tx, order, [next]);
       if (changesUnits && next.unitsPerVariantSnapshot != null) this.validateReceiptBaseCounts(next, next.unitsPerVariantSnapshot);
-      if ("receivedQty" in updates || "expectedQty" in updates) updates.status = this.receivingLineStatus(Number(next.receivedQty), Number(next.expectedQty));
+      if ("receivedQty" in updates || "expectedQty" in updates) {
+        // The database defaults untouched counts to zero. Preserve the operator's
+        // explicit zero across bulk completion and unit-only changes.
+        const savedZero = next.receivedQty === 0 && ("receivedQty" in fields || line.status === "counted_zero");
+        updates.status = savedZero ? "counted_zero" : this.receivingLineStatus(Number(next.receivedQty), Number(next.expectedQty));
+      }
       const now = this.clock();
       const changesCost = ["unitCost", "unitCostMills"].some((field) => field in updates && updates[field] !== line[field]);
       if (changesCost) {
@@ -1714,7 +1723,7 @@ export class ReceivingService {
           costSourceEvidence: line.costSourceEvidence ?? null,
           putawayLocationId: resolvedRemainderLocationId,
           putawayComplete: 0,
-          status: this.receivingLineStatus(remainderReceivedQty, remainderExpectedQty),
+          status: input.remainderReceivedQty === 0 ? "counted_zero" : this.receivingLineStatus(remainderReceivedQty, remainderExpectedQty),
           notes: line.notes
             ? `${line.notes} (Split remainder from line #${lineId})`
             : `Split remainder from line #${lineId}`,
@@ -1760,19 +1769,20 @@ export class ReceivingService {
 
   // ─── Close ────────────────────────────────────────────────────
 
-  async close(orderId: number, userId: string | null, options: { allowOverReceipt?: boolean } = {}) {
+  private async replayClosedReceipt(order: { id: number }) {
+    const lines = await this.storage.getReceivingLines(order.id);
+    const costReconciliation = await readReceiptCostOutcome(this.db, order.id);
+    return { ...this.buildCloseResult(order, lines), replayed: true, costReconciliation };
+  }
+
+  async close(orderId: number, userId: string | null, options: { allowOverReceipt?: boolean; reviewVersion?: string } = {}) {
     let order = await this.storage.getReceivingOrderById(orderId);
     if (!order) throw new ReceivingError("Receiving order not found", 404);
     if (order.status === "cancelled") {
       throw new ReceivingError("Order already cancelled");
     }
 
-    if (order.status === "closed") {
-      const closedLines = await this.storage.getReceivingLines(orderId);
-      const poReconciliation = await this.reconcileLinkedPurchaseOrder(orderId, order, closedLines, userId);
-      const costReconciliation = await this.retryCosts(orderId, userId);
-      return { ...this.buildCloseResult(order, closedLines, undefined, poReconciliation), costReconciliation };
-    }
+    if (order.status === "closed") return this.replayClosedReceipt(order);
 
     const orderSnapshot = canonicalJson(order);
     let lines = await this.storage.getReceivingLines(orderId);
@@ -1785,7 +1795,6 @@ export class ReceivingService {
     }
     if (
       order.sourceType === "shipment" &&
-      lines.length > 0 &&
       lines.every((line: any) => (Number(line.receivedQty) || 0) <= 0) &&
       !await readReceiptCustodyPresence(this.db, orderId)
     ) {
@@ -1799,72 +1808,6 @@ export class ReceivingService {
           expectedTotalUnits: lines.reduce((sum: number, line: any) => sum + (Number(line.expectedQty) || 0), 0),
         },
       );
-    }
-
-    // Over-receipt guard (shipment receipts): receiving more than a shipment
-    // line expects usually means the overage belongs to ANOTHER PO on the same
-    // shipment, or the PO quantity itself was entered wrong. Warn-with-override:
-    // the client shows the discrepancy and retries with allowOverReceipt once
-    // the operator confirms. Blind/PO-direct receipts are exempt — their
-    // expected quantities are advisory. When a shipment line was split across
-    // Case + Loose Remainder receipt lines, compare summed base pieces across
-    // the shared inboundShipmentLineId so exact splits never false-positive.
-    if (order.sourceType === "shipment" && !options.allowOverReceipt) {
-      const sharedShipmentCounts = new Map<number, number>();
-      for (const line of lines) {
-        if (line.inboundShipmentLineId != null) {
-          sharedShipmentCounts.set(
-            Number(line.inboundShipmentLineId),
-            (sharedShipmentCounts.get(Number(line.inboundShipmentLineId)) ?? 0) + 1,
-          );
-        }
-      }
-      const overLines: Array<{ lineId: number; sku: string | null; expectedQty: number; receivedQty: number }> = [];
-      const checkedSharedIds = new Set<number>();
-      for (const line of lines) {
-        const shipLineId = line.inboundShipmentLineId != null ? Number(line.inboundShipmentLineId) : null;
-        if (shipLineId !== null && (sharedShipmentCounts.get(shipLineId) ?? 0) > 1) {
-          if (checkedSharedIds.has(shipLineId)) continue;
-          checkedSharedIds.add(shipLineId);
-          const group = lines.filter((candidate: any) => Number(candidate.inboundShipmentLineId) === shipLineId);
-          const expectedBase = group.reduce(
-            (sum: number, candidate: any) =>
-              sum + (Number(candidate.expectedQty) || 0) * (Number(candidate.unitsPerVariantSnapshot) || 1),
-            0,
-          );
-          const receivedBase = group.reduce(
-            (sum: number, candidate: any) =>
-              sum + (Number(candidate.receivedQty) || 0) * (Number(candidate.unitsPerVariantSnapshot) || 1),
-            0,
-          );
-          if (receivedBase > expectedBase) {
-            overLines.push({
-              lineId: line.id,
-              sku: line.sku ?? null,
-              expectedQty: expectedBase,
-              receivedQty: receivedBase,
-            });
-          }
-        } else if ((Number(line.receivedQty) || 0) > (Number(line.expectedQty) || 0)) {
-          overLines.push({
-            lineId: line.id,
-            sku: line.sku ?? null,
-            expectedQty: Number(line.expectedQty) || 0,
-            receivedQty: Number(line.receivedQty) || 0,
-          });
-        }
-      }
-      if (overLines.length > 0) {
-        throw new ReceivingError(
-          "Received quantity exceeds what this shipment expects for this PO. The overage may belong to another PO on this shipment, or the PO quantity is wrong. Confirm to close anyway.",
-          409,
-          {
-            code: "SHIPMENT_OVER_RECEIPT_CONFIRMATION_REQUIRED",
-            receivingOrderId: orderId,
-            overLines,
-          },
-        );
-      }
     }
 
     // Resolve default receiving dock (`RCV-DOCK`) if any counted line omitted putawayLocationId
@@ -1911,12 +1854,7 @@ export class ReceivingService {
       if (lockedOrder.status === "cancelled") {
         throw new ReceivingError("Order already cancelled");
       }
-      if (lockedOrder.status === "closed") {
-        const currentLines = await this.storage.getReceivingLines(orderId, tx);
-        const reconciliation = await this.reconcileLinkedPurchaseOrder(orderId, lockedOrder, currentLines, userId,
-          { executor: tx, recordedAt: closeAt });
-        return { updated: lockedOrder, replayed: true, poReconciliation: reconciliation };
-      }
+      if (lockedOrder.status === "closed") return { updated: lockedOrder, replayed: true as const };
       if (orderSnapshot !== canonicalJson(lockedOrder)) {
         throw new ReceivingError(
           "Receiving order changed while close was starting. Review the current receipt and retry.",
@@ -1995,7 +1933,7 @@ export class ReceivingService {
           .map((row: any) => Number(row.receiving_line_id))
           .filter((val: number) => Number.isInteger(val) && val > 0),
       );
-      const sources = await readReceivingSourceResolution(tx, {
+      const { sources, purchaseLines } = await readReceivingCloseSources(tx, {
         receivingOrderId: orderId, purchaseOrderId: order.purchaseOrderId ?? null, inboundShipmentId: order.inboundShipmentId ?? null,
         lines: lines.map((line: any) => ({ id: line.id, productId: receiveVariants.get(line.productVariantId)?.productId ?? line.productId ?? null,
           purchaseOrderLineId: line.purchaseOrderLineId ?? null, inboundShipmentLineId: line.inboundShipmentLineId ?? null,
@@ -2036,6 +1974,38 @@ export class ReceivingService {
           logger.warn("procurement.receiving.custody_admission_rejected", { event: "procurement.receiving.custody_admission_rejected", command: "close_receipt", actorId: userId ?? null, receivingOrderId: orderId, purchaseOrderId: order.purchaseOrderId ?? null, inboundShipmentId: order.inboundShipmentId ?? null, code: error.details.code });
         }
         throw error;
+      }
+
+      if (order.purchaseOrderId) {
+        const assignments = await readPurchaseAssignments(tx, order.purchaseOrderId, true);
+        const overLines = reviewReceiptCounts({
+          receivingOrderId: orderId, inboundShipmentId: order.inboundShipmentId ?? null,
+          balances: purchaseLines, lines, assignments, acceptanceLineIds: quarantineAcceptanceLineIds,
+        });
+        // Bind the operator's decision to the locked, pre-write lines as well
+        // as their resolved sources. A rolled-back inference can have a new
+        // updated_at on the second attempt even though the input is identical.
+        const reviewVersion = createHash("sha256").update(canonicalJson({
+          orderSnapshot, lineSnapshot, actor: userId, assignments, purchaseLines, sources,
+          destinations: lines.map((line: { id: number; putawayLocationId: number | null }) =>
+            ({ id: line.id, locationId: line.putawayLocationId })).sort((a: { id: number }, b: { id: number }) => a.id - b.id),
+          overLines,
+        })).digest("hex");
+        if (overLines.length > 0) {
+          if (!userId?.trim() || !options.allowOverReceipt || options.reviewVersion !== reviewVersion) {
+            throw new ReceivingError("Review the extra pieces on this delivery before closing.", 409, {
+              code: "SHIPMENT_OVER_RECEIPT_CONFIRMATION_REQUIRED", receivingOrderId: orderId, reviewVersion, overLines,
+            });
+          }
+          await insertAuditEventSql(tx, {
+            timestamp: closeAt, actor: userId, action: "procurement.receiving.excess_confirmed", target: `receiving:${orderId}`,
+            changesJson: JSON.stringify({ before: { confirmed: false }, after: { confirmed: true, overLines } }),
+            contextJson: JSON.stringify({ reviewVersion, purchaseOrderId: order.purchaseOrderId, inboundShipmentId: order.inboundShipmentId }),
+          });
+        } else if (options.reviewVersion !== undefined) {
+          throw new ReceivingError("This delivery changed after review. Reload and check the saved counts before closing.", 409,
+            { code: "RECEIVING_CLOSE_SNAPSHOT_CHANGED", receivingOrderId: orderId });
+        }
       }
 
       for (const line of lines) {
@@ -2226,9 +2196,10 @@ export class ReceivingService {
     await completeReceivingQuarantineAcceptances(tx, {
       receivingOrderId: orderId, actorId: userId || "system:receiving", recordedAt: closeAt,
     });
-    return { updated, replayed: false, poReconciliation };
+    return { updated, replayed: false as const, poReconciliation };
     });
 
+    if (closeResult.replayed) return this.replayClosedReceipt(closeResult.updated);
     const updated = closeResult.updated;
 
     for (const effect of postCommitInventoryEffects) {
@@ -2268,6 +2239,7 @@ export class ReceivingService {
 
     const costReconciliation = await this.retryCosts(orderId, userId);
     return {
+      replayed: false,
       ...this.buildCloseResult(updated, closedLines, Array.from(putawayLocationIds), poReconciliation, {
         dockStagedCount,
         expressPutawayVariantIds: Array.from(expressPutawayVariantIds),
@@ -2331,6 +2303,7 @@ export class ReceivingService {
         const variant = variants.get(line.productVariantId)!;
         if (variant.unitsPerVariant !== line.unitsPerVariantSnapshot || (line.productId != null && variant.productId !== line.productId)) throw new ReceivingError("A catalog pack changed. Review its recorded receive unit before completing counts.", 409, { code: "RECEIVING_UNIT_SOURCE_CHANGED", receivingLineId: line.id });
         await this.assertReceiptSourceProduct(tx, line, order, variant.productId);
+        if (line.receivedQty === 0 && line.status === "counted_zero") continue;
         const receivedQty = line.receivedQty > 0 ? line.receivedQty : line.expectedQty;
         const status = this.receivingLineStatus(receivedQty, line.expectedQty);
         if (line.receivedQty !== receivedQty || line.status !== status) {

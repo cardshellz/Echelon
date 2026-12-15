@@ -14,6 +14,9 @@ export type TransferStockResult = Awaited<ReturnType<InventoryUseCases["transfer
 
 export { ManualInventoryTransferService } from "./application/manual-inventory-transfer.service";
 export { FreezeViolationError } from "./application/inventory.use-cases";
+export {
+  putawayReceiptEvidence, readPutawayPrimaryPick, readPutawayConsolidation, readPutawayEmptyReserve,
+} from "./infrastructure/putaway-receipt.repository";
 
 export async function transferStock(
   owner: Pick<InventoryUseCases, "transfer">,

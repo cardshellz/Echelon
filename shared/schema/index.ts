@@ -16,6 +16,7 @@ export * from "./membership.schema";
 export * from "./dropship.schema";
 export * from "./shopify.schema";
 export * from "./audit.schema";
+export * from "./putaway.schema";
 export * from "./fulfillment.schema";
 export * from "./shipping.schema";
 export * from "./shipping-configuration.schema";

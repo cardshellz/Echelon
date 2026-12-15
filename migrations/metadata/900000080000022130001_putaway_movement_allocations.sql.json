@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "migration": "900000080000022130001_putaway_movement_allocations.sql",
+  "generation": 80,
+  "pr": 2213,
+  "ordinal": 1,
+  "after": [
+    "900000079000022060001_availability_claim_pooled_shares.sql"
+  ]
+}

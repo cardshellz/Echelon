@@ -126,6 +126,7 @@ export interface ReceiptUnitLine {
   receivedQty: number;
   damagedQty: number;
   updatedAt?: Date | string;
+  status?: string;
 }
 
 export function receivingUnitVersion(line: ReceiptUnitLine): string {
@@ -135,6 +136,9 @@ export function receivingUnitVersion(line: ReceiptUnitLine): string {
     purchaseOrderLineId: line.purchaseOrderLineId ?? null, inboundShipmentLineId: line.inboundShipmentLineId ?? null,
     unitsPerVariantSnapshot: line.unitsPerVariantSnapshot ?? null,
     expectedQty: line.expectedQty, receivedQty: line.receivedQty, damagedQty: line.damagedQty,
+    // Keep previous versions for untouched rows while distinguishing a
+    // deliberately saved zero even if the clock returned the same instant.
+    countedZero: line.status === "counted_zero" ? true : undefined,
     updatedAt: line.updatedAt ?? null,
   })).digest("hex");
 }

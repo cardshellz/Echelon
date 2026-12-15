@@ -27,6 +27,10 @@ export async function installConnectedNavigationFixture(pool: Pool): Promise<voi
     ...supplierReturnReadFixtureTables.filter(table => table !== schema.supplierReturnLines)];
   for (const table of tables) await pool.query(fixtureTable(table));
   for (const statement of fixtureForeignKeys(tables)) await pool.query(statement);
+  // Purchase detail reads supplier email history independently of dispatch
+  // permissions. Use the production outbox and document gate even when empty.
+  await pool.query(migration("138_po_email_outbox.sql"));
+  await pool.query(migration("261_po_email_document_gate.sql"));
   await pool.query(migration("900000074000021690001_po_deposits.sql"));
   for (const table of ["inventory.lot_cost_follow_up_attempts", "inventory.lot_cost_follow_ups", "inventory.cost_applications",
     "inventory.cost_application_lots", "inventory.cost_reporting_events"]) {
