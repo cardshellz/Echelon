@@ -515,9 +515,16 @@ test("bank vendor, end to end: intro, bank source, minimum with guidance and a t
     "Earns 1% in rewards points once it lands.",
     "A business bank account can qualify to pay for orders while a transfer is still on the way; a personal account pays only once the money lands.",
     "While it is on the way, an order it cannot pay for is charged to Visa ending in 4242 for the shortfall plus 3%.",
+    "If your account closes with unused cash refunded through Stripe, any non-refundable Stripe processing fees on the refunded balance are deducted from your refund.",
   ]);
   await radio(page, "Pay with", "Card (3% fee)").click();
-  await expect(deposit.getByTestId("wallet-rail-notes").getByRole("listitem")).toHaveText(["Card fee: 3% on top of the amount.", "Deposits of $100 or more.", "Available at once.", "Earns no rewards points."]);
+  await expect(deposit.getByTestId("wallet-rail-notes").getByRole("listitem")).toHaveText([
+    "Card fee: 3% on top of the amount.",
+    "Deposits of $100 or more.",
+    "Available at once.",
+    "Earns no rewards points.",
+    "If your account closes with unused cash refunded through Stripe, any non-refundable Stripe processing fees on the refunded balance are deducted from your refund.",
+  ]);
   await radio(page, "Pay with", "Bank account (no fee)").click();
   await expect(deposit).not.toContainText(/autopay|daily check|first top-up/i);
   await expect(deposit.getByTestId("wallet-impact")).toHaveCount(0);
