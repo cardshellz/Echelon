@@ -24368,6 +24368,59 @@ ALTER TABLE inventory.availability_claim_pick_movements ALTER COLUMN id ADD GENE
 
 
 --
+-- Name: availability_claim_pooled_shares; Type: TABLE; Schema: inventory; Owner: -
+--
+
+CREATE TABLE inventory.availability_claim_pooled_shares (
+    id bigint NOT NULL,
+    follower_claim_id bigint NOT NULL,
+    follower_claim_line_id bigint NOT NULL,
+    line_key character varying(200) NOT NULL,
+    donor_claim_id bigint NOT NULL,
+    donor_operation_key character varying(300) NOT NULL,
+    warehouse_id integer NOT NULL,
+    operation_type character varying(30) NOT NULL,
+    authority_id integer NOT NULL,
+    source_variant_id integer NOT NULL,
+    destination_variant_id integer NOT NULL,
+    output_location_id integer,
+    shared_output_qty bigint NOT NULL,
+    materialized_qty bigint DEFAULT 0 NOT NULL,
+    released_qty bigint DEFAULT 0 NOT NULL,
+    status character varying(30) DEFAULT 'active'::character varying NOT NULL,
+    promoted_operation_key character varying(300),
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT availability_claim_pooled_shares_authority_chk CHECK ((authority_id > 0)),
+    CONSTRAINT availability_claim_pooled_shares_no_self_pool_chk CHECK ((follower_claim_id <> donor_claim_id)),
+    CONSTRAINT availability_claim_pooled_shares_quantity_chk CHECK (((shared_output_qty > 0) AND (materialized_qty >= 0) AND (released_qty >= 0) AND ((materialized_qty + released_qty) <= shared_output_qty) AND ((((status)::text = 'active'::text) AND ((materialized_qty + released_qty) < shared_output_qty) AND (promoted_operation_key IS NULL)) OR (((status)::text = 'materialized'::text) AND ((materialized_qty + released_qty) = shared_output_qty) AND (materialized_qty > 0) AND (promoted_operation_key IS NULL)) OR (((status)::text = 'promoted'::text) AND ((materialized_qty + released_qty) = shared_output_qty) AND (materialized_qty > 0) AND (promoted_operation_key IS NOT NULL)) OR (((status)::text = 'released'::text) AND ((materialized_qty + released_qty) = shared_output_qty) AND (released_qty > 0))))),
+    CONSTRAINT availability_claim_pooled_shares_status_chk CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'materialized'::character varying, 'promoted'::character varying, 'released'::character varying])::text[]))),
+    CONSTRAINT availability_claim_pooled_shares_type_chk CHECK (((operation_type)::text = ANY ((ARRAY['break_pack'::character varying, 'assemble_pack'::character varying, 'directed_conversion'::character varying])::text[])))
+);
+
+
+--
+-- Name: TABLE availability_claim_pooled_shares; Type: COMMENT; Schema: inventory; Owner: -
+--
+
+COMMENT ON TABLE inventory.availability_claim_pooled_shares IS 'First-class relational tracking of multi-order pooled package-conversion shares between follower claim lines and donor claim operations.';
+
+
+--
+-- Name: availability_claim_pooled_shares_id_seq; Type: SEQUENCE; Schema: inventory; Owner: -
+--
+
+ALTER TABLE inventory.availability_claim_pooled_shares ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME inventory.availability_claim_pooled_shares_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: availability_claim_resources; Type: TABLE; Schema: inventory; Owner: -
 --
 
@@ -49096,6 +49149,22 @@ ALTER TABLE ONLY inventory.availability_claim_pick_movements
 
 
 --
+-- Name: availability_claim_pooled_shares availability_claim_pooled_shares_identity_uq; Type: CONSTRAINT; Schema: inventory; Owner: -
+--
+
+ALTER TABLE ONLY inventory.availability_claim_pooled_shares
+    ADD CONSTRAINT availability_claim_pooled_shares_identity_uq UNIQUE (follower_claim_id, follower_claim_line_id, donor_claim_id, donor_operation_key);
+
+
+--
+-- Name: availability_claim_pooled_shares availability_claim_pooled_shares_pkey; Type: CONSTRAINT; Schema: inventory; Owner: -
+--
+
+ALTER TABLE ONLY inventory.availability_claim_pooled_shares
+    ADD CONSTRAINT availability_claim_pooled_shares_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: availability_claim_resources availability_claim_resources_id_claim_uq; Type: CONSTRAINT; Schema: inventory; Owner: -
 --
 
@@ -59196,6 +59265,20 @@ CREATE INDEX availability_claim_pick_movements_reverse_idx ON inventory.availabi
 
 
 --
+-- Name: availability_claim_pooled_shares_donor_active_idx; Type: INDEX; Schema: inventory; Owner: -
+--
+
+CREATE INDEX availability_claim_pooled_shares_donor_active_idx ON inventory.availability_claim_pooled_shares USING btree (donor_claim_id, donor_operation_key, follower_claim_id) WHERE ((status)::text = 'active'::text);
+
+
+--
+-- Name: availability_claim_pooled_shares_follower_active_idx; Type: INDEX; Schema: inventory; Owner: -
+--
+
+CREATE INDEX availability_claim_pooled_shares_follower_active_idx ON inventory.availability_claim_pooled_shares USING btree (follower_claim_id, follower_claim_line_id) WHERE ((status)::text = 'active'::text);
+
+
+--
 -- Name: availability_claim_resources_identity_uq; Type: INDEX; Schema: inventory; Owner: -
 --
 
@@ -66772,6 +66855,13 @@ CREATE TRIGGER aa_cutover_writer_admission BEFORE INSERT OR DELETE OR UPDATE OR 
 --
 
 CREATE TRIGGER aa_cutover_writer_admission BEFORE INSERT OR DELETE OR UPDATE OR TRUNCATE ON inventory.availability_claim_pick_movements FOR EACH STATEMENT EXECUTE FUNCTION inventory.pin_cutover_writer_admission();
+
+
+--
+-- Name: availability_claim_pooled_shares aa_cutover_writer_admission; Type: TRIGGER; Schema: inventory; Owner: -
+--
+
+CREATE TRIGGER aa_cutover_writer_admission BEFORE INSERT OR DELETE OR UPDATE OR TRUNCATE ON inventory.availability_claim_pooled_shares FOR EACH STATEMENT EXECUTE FUNCTION inventory.pin_cutover_writer_admission();
 
 
 --
@@ -75972,6 +76062,78 @@ ALTER TABLE ONLY inventory.availability_claim_pick_movements
 
 ALTER TABLE ONLY inventory.availability_claim_pick_movements
     ADD CONSTRAINT availability_claim_pick_movements_reverse_fk FOREIGN KEY (reverses_pick_movement_id, claim_id, claim_line_id) REFERENCES inventory.availability_claim_pick_movements(id, claim_id, claim_line_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: availability_claim_pooled_shares availability_claim_pooled_shares_destination_variant_id_fkey; Type: FK CONSTRAINT; Schema: inventory; Owner: -
+--
+
+ALTER TABLE ONLY inventory.availability_claim_pooled_shares
+    ADD CONSTRAINT availability_claim_pooled_shares_destination_variant_id_fkey FOREIGN KEY (destination_variant_id) REFERENCES catalog.product_variants(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: availability_claim_pooled_shares availability_claim_pooled_shares_donor_claim_id_fkey; Type: FK CONSTRAINT; Schema: inventory; Owner: -
+--
+
+ALTER TABLE ONLY inventory.availability_claim_pooled_shares
+    ADD CONSTRAINT availability_claim_pooled_shares_donor_claim_id_fkey FOREIGN KEY (donor_claim_id) REFERENCES inventory.availability_claims(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: availability_claim_pooled_shares availability_claim_pooled_shares_donor_op_fk; Type: FK CONSTRAINT; Schema: inventory; Owner: -
+--
+
+ALTER TABLE ONLY inventory.availability_claim_pooled_shares
+    ADD CONSTRAINT availability_claim_pooled_shares_donor_op_fk FOREIGN KEY (donor_claim_id, donor_operation_key) REFERENCES inventory.availability_claim_operations(claim_id, operation_key) ON DELETE RESTRICT;
+
+
+--
+-- Name: availability_claim_pooled_shares availability_claim_pooled_shares_follower_claim_id_fkey; Type: FK CONSTRAINT; Schema: inventory; Owner: -
+--
+
+ALTER TABLE ONLY inventory.availability_claim_pooled_shares
+    ADD CONSTRAINT availability_claim_pooled_shares_follower_claim_id_fkey FOREIGN KEY (follower_claim_id) REFERENCES inventory.availability_claims(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: availability_claim_pooled_shares availability_claim_pooled_shares_follower_line_fk; Type: FK CONSTRAINT; Schema: inventory; Owner: -
+--
+
+ALTER TABLE ONLY inventory.availability_claim_pooled_shares
+    ADD CONSTRAINT availability_claim_pooled_shares_follower_line_fk FOREIGN KEY (follower_claim_line_id, follower_claim_id) REFERENCES inventory.availability_claim_lines(id, claim_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: availability_claim_pooled_shares availability_claim_pooled_shares_output_location_id_fkey; Type: FK CONSTRAINT; Schema: inventory; Owner: -
+--
+
+ALTER TABLE ONLY inventory.availability_claim_pooled_shares
+    ADD CONSTRAINT availability_claim_pooled_shares_output_location_id_fkey FOREIGN KEY (output_location_id) REFERENCES warehouse.warehouse_locations(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: availability_claim_pooled_shares availability_claim_pooled_shares_promoted_op_fk; Type: FK CONSTRAINT; Schema: inventory; Owner: -
+--
+
+ALTER TABLE ONLY inventory.availability_claim_pooled_shares
+    ADD CONSTRAINT availability_claim_pooled_shares_promoted_op_fk FOREIGN KEY (follower_claim_id, promoted_operation_key) REFERENCES inventory.availability_claim_operations(claim_id, operation_key) DEFERRABLE INITIALLY DEFERRED;
+
+
+--
+-- Name: availability_claim_pooled_shares availability_claim_pooled_shares_source_variant_id_fkey; Type: FK CONSTRAINT; Schema: inventory; Owner: -
+--
+
+ALTER TABLE ONLY inventory.availability_claim_pooled_shares
+    ADD CONSTRAINT availability_claim_pooled_shares_source_variant_id_fkey FOREIGN KEY (source_variant_id) REFERENCES catalog.product_variants(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: availability_claim_pooled_shares availability_claim_pooled_shares_warehouse_id_fkey; Type: FK CONSTRAINT; Schema: inventory; Owner: -
+--
+
+ALTER TABLE ONLY inventory.availability_claim_pooled_shares
+    ADD CONSTRAINT availability_claim_pooled_shares_warehouse_id_fkey FOREIGN KEY (warehouse_id) REFERENCES warehouse.warehouses(id) ON DELETE RESTRICT;
 
 
 --
