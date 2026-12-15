@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   AUTO_RELOAD_OFF_ALLOWED_STATUSES,
   EMPTY_DRAFT,
+  WALLET_CLOSURE_REFUND_FEE_SENTENCE,
   acknowledgementForSave,
   buildAuthorizeInput,
   buildAutoReloadDisableInput,
@@ -488,6 +489,7 @@ describe("copy", () => {
     expect(lines[5]).toContain("autopay stays on; the source, reserve, top-up amount and backup card can be changed at any time in Wallet");
     expect(lines[5]).toContain("for automatic top-ups and covers");
     expect(lines[5]).toContain("shows the current fee on Stripe's page");
+    expect(lines[5]).toContain(WALLET_CLOSURE_REFUND_FEE_SENTENCE);
     const joined = lines.join(" ");
     expect(joined).not.toMatch(/refill|has been notified|single top-up limit|floor|auto-reload/);
     expect(describeMandate({ ...terms, holdExpiryWarningMinutes: 90 })[2]).toContain("1 hour 30 minutes");
@@ -523,7 +525,7 @@ describe("copy", () => {
       "Orders while a transfer lands, and your backup card.",
       "If a payment fails or is taken back.",
     ]);
-    expect(intro.topics[0].detail).toBe("A prepaid deposit Card Shellz holds for your store. Every order you accept is paid from it: the product cost plus shipping, with nothing added on top. A return fee comes out of it too, and so does a payment your bank takes back after it landed; either can take the balance below zero.");
+    expect(intro.topics[0].detail).toBe(`A prepaid deposit Card Shellz holds for your store. Every order you accept is paid from it: the product cost plus shipping, with nothing added on top. A return fee comes out of it too, and so does a payment your bank takes back after it landed; either can take the balance below zero. ${WALLET_CLOSURE_REFUND_FEE_SENTENCE}`);
     expect(intro.topics[1].detail).toBe("Your reserve decides your tier: $50 for the Pack tier (singles, packs and inner packs), or $500 for the Case tier, which adds cases. A tier turns on once your balance also reaches its amount; bank transfers on their way count. After that it stays on while your reserve covers it, even if an order briefly takes your balance lower, because autopay tops it back up. If Card Shellz raises a tier's amount, vendors already in the tier keep it for 14 days after the notice; raise your reserve before then to keep it.");
     expect(intro.topics[2].detail).toBe("You choose the reserve you keep — at least $50, or $500 for the Case tier. Whenever an order takes your balance below it, and at a daily check, autopay pulls a top-up from your bank account or card: your top-up amount, which is your reserve unless you set another, or more if that alone would not reach your reserve. Money already on its way counts, so the same gap is never pulled twice. Routine top-ups never take more than the larger of your reserve and your top-up amount in one charge. You can also add money yourself at any time.");
     expect(intro.topics[3].detail).toBe("A bank account costs nothing and takes up to 5 business days to land (our estimate). A card lands at once and costs 3% on top of the amount, whether autopay charged it, you added money yourself, or it covered an order. USDC costs nothing." + REWARDS_RULE);
@@ -1029,11 +1031,11 @@ describe("the add-money step's terms per way to pay", () => {
   const bank = { rail: "stripe_ach" as const, cardFundingFeeBps: 300, backupLabel: "Visa ending in 4242", cardMinimumCents: 10_000, bankFundingMethodId: 30, advance: null, rewardsRates: rates };
 
   it("lists a card's fee and that the money is available at once; a zero fee reads as none", () => {
-    expect(describeDepositRail({ ...bank, rail: "stripe_card" })).toEqual(["Card fee: 3% on top of the amount.", "Deposits of $100 or more.", "Available at once.", "Earns no rewards points."]);
-    expect(describeDepositRail({ ...bank, rail: "stripe_card", cardFundingFeeBps: 0 })).toEqual(["No fee.", "Deposits of $100 or more.", "Available at once.", "Earns no rewards points."]);
+    expect(describeDepositRail({ ...bank, rail: "stripe_card" })).toEqual(["Card fee: 3% on top of the amount.", "Deposits of $100 or more.", "Available at once.", "Earns no rewards points.", WALLET_CLOSURE_REFUND_FEE_SENTENCE]);
+    expect(describeDepositRail({ ...bank, rail: "stripe_card", cardFundingFeeBps: 0 })).toEqual(["No fee.", "Deposits of $100 or more.", "Available at once.", "Earns no rewards points.", WALLET_CLOSURE_REFUND_FEE_SENTENCE]);
     // A card rate says what a card earns; with the program off, no bullet mentions rewards at all.
     expect(describeDepositRail({ ...bank, rail: "stripe_card", rewardsRates: { ...rates, rewardsRateCardBps: 50 } })[3]).toBe("Earns 0.5% in rewards points, at once.");
-    expect(describeDepositRail({ ...bank, rail: "stripe_card", rewardsRates: { rewardsRateBankBps: 0, rewardsRateUsdcBps: 0, rewardsRateCardBps: 0 } })).toHaveLength(3);
+    expect(describeDepositRail({ ...bank, rail: "stripe_card", rewardsRates: { rewardsRateBankBps: 0, rewardsRateUsdcBps: 0, rewardsRateCardBps: 0 } })).toHaveLength(4);
   });
 
   it("lists a bank transfer's fee, landing time, credit and backup-card terms without an advance position", () => {
@@ -1043,12 +1045,13 @@ describe("the add-money step's terms per way to pay", () => {
       "Earns 1% in rewards points once it lands.",
       "A business bank account can qualify to pay for orders while a transfer is still on the way; a personal account pays only once the money lands.",
       "While it is on the way, an order it cannot pay for is charged to Visa ending in 4242 for the shortfall plus 3%.",
+      WALLET_CLOSURE_REFUND_FEE_SENTENCE,
     ]);
     // A zero card fee drops the fee clause rather than promising "plus 0%".
     expect(describeDepositRail({ ...bank, advance: null, cardFundingFeeBps: 0 })[4]).toBe("While it is on the way, an order it cannot pay for is charged to Visa ending in 4242 for the shortfall.");
     // A bank rate of zero while the card earns: the bullet says so; the program off: no bullet.
     expect(describeDepositRail({ ...bank, advance: null, rewardsRates: { rewardsRateBankBps: 0, rewardsRateUsdcBps: 0, rewardsRateCardBps: 100 } })[2]).toBe("Earns no rewards points.");
-    expect(describeDepositRail({ ...bank, advance: null, rewardsRates: { rewardsRateBankBps: 0, rewardsRateUsdcBps: 0, rewardsRateCardBps: 0 } })).toHaveLength(4);
+    expect(describeDepositRail({ ...bank, advance: null, rewardsRates: { rewardsRateBankBps: 0, rewardsRateUsdcBps: 0, rewardsRateCardBps: 0 } })).toHaveLength(5);
   });
 
   it("words the credit sentence from the account's three facts, not from the eligibility flag", () => {

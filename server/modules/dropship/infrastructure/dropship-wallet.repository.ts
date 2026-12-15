@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import type { DropshipVendorStatus } from "../../../../shared/schema/dropship.schema";
+import { roundHalfUp } from "../../../../shared/utils/money";
 import { pool as defaultPool } from "../../../db";
 import { DropshipError } from "../domain/errors";
 import {
@@ -4544,8 +4545,13 @@ export type WalletClosureSettlementMethod =
 export interface WalletClosureStripeRefundSlice {
   paymentIntentId: string;
   fundingLedgerEntryId: number;
+  /** Net cash sent back to the vendor over Stripe (`grossBalanceSettledCents - deductedProcessingFeeCents`). */
   amountCents: number;
-  refundId: string;
+  /** Gross wallet balance settled against this deposit (`amountCents + deductedProcessingFeeCents`). */
+  grossBalanceSettledCents: number;
+  /** Unrecovered Stripe deposit processing fee deducted from the vendor's refund payout. */
+  deductedProcessingFeeCents: number;
+  refundId: string | null;
   status: string | null;
 }
 
@@ -4566,6 +4572,8 @@ export type InspectStripePaymentIntentForSettlementFn = (input: {
   capturedCents: number;
   alreadyRefundedCents: number;
   stripeRemainingCents: number;
+  stripeProcessingFeeCents?: number;
+  unrecoveredDepositFeeCents?: number;
   detail: string | null;
 }>;
 
@@ -4583,9 +4591,13 @@ export interface WalletClosureDepositPreflightSlice {
   createdAt: string | null;
   settledAt: string | null;
   ageDays: number | null;
+  creditedCents: number;
   ledgerCapacityCents: number;
   stripeEligibleCents: number;
+  unrecoveredDepositFeeCents: number;
   plannedStripeRefundCents: number;
+  plannedDeductedFeeCents: number;
+  plannedNetStripeRefundCents: number;
   eligibility:
     | "eligible"
     | "expired_ach_180d"
@@ -4604,6 +4616,12 @@ export interface WalletClosureSettlementPreflightPlan {
   rewardsBalanceCents: number;
   stripeEligibleCashCents: number;
   externalRequiredCashCents: number;
+  totalDeductedFeeCents: number;
+  netPayoutToVendorCents: number;
+  stripeDeductedFeeCents: number;
+  netStripeRefundCents: number;
+  externalDeductedFeeCents: number;
+  netExternalPayoutCents: number;
   plannedAchRefundCents: number;
   plannedCardRefundCents: number;
   stripeAvailableUsdCents: number | null;
@@ -4620,6 +4638,7 @@ export interface SettleVendorWalletForClosureInput {
   method: WalletClosureSettlementMethod;
   externalReference?: string | null;
   allowPartialStripeOnly?: boolean;
+  waiveProcessingFee?: boolean;
   waiveAchCoolingHold?: boolean;
   reason: string;
   idempotencyKey: string;
@@ -4637,8 +4656,12 @@ export interface SettleVendorWalletForClosureInput {
 
 export interface SettleVendorWalletForClosureOutcome {
   refundedCashCents: number;
+  netPayoutToVendorCents: number;
+  deductedProcessingFeeCents: number;
   refundedViaStripeCents: number;
+  netStripeRefundCents: number;
   refundedViaExternalCents: number;
+  netExternalPayoutCents: number;
   remainingCashBalanceCents: number;
   forfeitedRewardsCents: number;
   cashRefundLedgerEntryId: number | null;
@@ -4784,10 +4807,37 @@ function parseOptionalDate(raw: Date | string | null | undefined): Date | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
+function prorateUnrecoveredDepositFeeCents(input: {
+  unrecoveredDepositFeeCents: number;
+  grossRefundSliceCents: number;
+  creditedCents: number;
+  waiveProcessingFee?: boolean;
+}): number {
+  if (
+    input.waiveProcessingFee
+    || input.unrecoveredDepositFeeCents <= 0
+    || input.grossRefundSliceCents <= 0
+    || input.creditedCents <= 0
+  ) {
+    return 0;
+  }
+  const scaled = input.unrecoveredDepositFeeCents * input.grossRefundSliceCents;
+  if (!Number.isSafeInteger(scaled)) {
+    throw new DropshipError(
+      "DROPSHIP_WALLET_INTEGER_RANGE_ERROR",
+      "Refund fee proration overflowed safe integer range.",
+      { retryable: false },
+    );
+  }
+  const prorated = roundHalfUp(scaled, input.creditedCents);
+  return Math.min(input.grossRefundSliceCents, Math.max(0, prorated));
+}
+
 /**
  * Preflights all settled wallet funding deposits LIFO against live Stripe state,
- * the 180-day NACHA/Stripe ACH refund cutoff, Card Shellz's current Stripe USD
- * available balance, and the 14-day newly-settled ACH cooling window.
+ * the 180-day NACHA/Stripe ACH refund cutoff, unrecovered Stripe deposit
+ * processing fees, Card Shellz's current Stripe USD available balance, and the
+ * 14-day newly-settled ACH cooling window.
  */
 export async function planVendorWalletClosureSettlementWithClient(
   client: PoolClient,
@@ -4795,6 +4845,7 @@ export async function planVendorWalletClosureSettlementWithClient(
     vendorId: number;
     now: Date;
     lockAccount?: boolean;
+    waiveProcessingFee?: boolean;
     inspectStripePaymentIntent?: InspectStripePaymentIntentForSettlementFn;
     getStripeUsdBalance?: GetStripeUsdBalanceForSettlementFn;
   },
@@ -4816,6 +4867,12 @@ export async function planVendorWalletClosureSettlementWithClient(
         rewardsBalanceCents: 0,
         stripeEligibleCashCents: 0,
         externalRequiredCashCents: 0,
+        totalDeductedFeeCents: 0,
+        netPayoutToVendorCents: 0,
+        stripeDeductedFeeCents: 0,
+        netStripeRefundCents: 0,
+        externalDeductedFeeCents: 0,
+        netExternalPayoutCents: 0,
         plannedAchRefundCents: 0,
         plannedCardRefundCents: 0,
         stripeAvailableUsdCents: null,
@@ -4851,7 +4908,10 @@ export async function planVendorWalletClosureSettlementWithClient(
          AND (r.reference_id = l.id::text OR r.metadata->>'providerPaymentIntentId' = l.reference_id)
      ) rev ON true
      LEFT JOIN LATERAL (
-       SELECT COALESCE(SUM((elem->>'amountCents')::bigint), 0) AS refunded_cents
+       SELECT COALESCE(
+                SUM(COALESCE((elem->>'grossBalanceSettledCents')::bigint, (elem->>'amountCents')::bigint)),
+                0
+              ) AS refunded_cents
        FROM dropship.dropship_wallet_ledger cr,
             jsonb_array_elements(COALESCE(cr.metadata->'stripeRefunds', '[]'::jsonb)) elem
        WHERE cr.vendor_id = l.vendor_id
@@ -4868,7 +4928,11 @@ export async function planVendorWalletClosureSettlementWithClient(
   );
 
   let remainingToAllocate = cashToSettleCents;
+  let remainingExternalToMatch = 0;
   let stripeEligibleCashCents = 0;
+  let stripeDeductedFeeCents = 0;
+  let netStripeRefundCents = 0;
+  let externalDeductedFeeCents = 0;
   let plannedAchRefundCents = 0;
   let plannedCardRefundCents = 0;
   let achCoolingHoldDaysRemaining = 0;
@@ -4891,6 +4955,7 @@ export async function planVendorWalletClosureSettlementWithClient(
     let effectiveCreatedAt = ledgerCreatedAt;
     let eligibility: WalletClosureDepositPreflightSlice["eligibility"] = "eligible";
     let stripeEligibleCents = 0;
+    let unrecoveredDepositFeeCents = 0;
     let detail: string | null = null;
 
     if (referenceType !== "stripe_payment_intent" || !paymentIntentId) {
@@ -4901,6 +4966,10 @@ export async function planVendorWalletClosureSettlementWithClient(
       rail = inspected.rail ?? rail;
       displayLabel = inspected.displayLabel;
       effectiveCreatedAt = inspected.createdAt ?? ledgerCreatedAt;
+      unrecoveredDepositFeeCents = Math.max(
+        0,
+        inspected.unrecoveredDepositFeeCents ?? inspected.stripeProcessingFeeCents ?? 0,
+      );
       if (inspected.status === "already_refunded") {
         eligibility = "already_refunded_in_stripe";
         detail = inspected.detail ?? "Already refunded in Stripe Dashboard.";
@@ -4935,7 +5004,7 @@ export async function planVendorWalletClosureSettlementWithClient(
     ) {
       eligibility = "expired_ach_180d";
       stripeEligibleCents = 0;
-      detail = `ACH deposit is ${ageDays} days old (past Stripe/NACHA ${DROPSHIP_STRIPE_ACH_REFUND_WINDOW_DAYS}-day refund window); safe to send via External ACH Payout (all dispute clawback windows expired).`;
+      detail = `ACH deposit is ${ageDays} days old (past Stripe/NACHA ${DROPSHIP_STRIPE_ACH_REFUND_WINDOW_DAYS}-day refund window); send via External Payout.`;
     }
 
     if (rail === "stripe_ach" && ledgerSettledAt) {
@@ -4956,11 +5025,22 @@ export async function planVendorWalletClosureSettlementWithClient(
         : 0;
     remainingToAllocate -= plannedStripeRefundCents;
     stripeEligibleCashCents += plannedStripeRefundCents;
-    if (plannedStripeRefundCents > 0) {
+
+    const plannedDeductedFeeCents = prorateUnrecoveredDepositFeeCents({
+      unrecoveredDepositFeeCents,
+      grossRefundSliceCents: plannedStripeRefundCents,
+      creditedCents: credited,
+      waiveProcessingFee: input.waiveProcessingFee,
+    });
+    const plannedNetStripeRefundCents = plannedStripeRefundCents - plannedDeductedFeeCents;
+    stripeDeductedFeeCents += plannedDeductedFeeCents;
+    netStripeRefundCents += plannedNetStripeRefundCents;
+
+    if (plannedNetStripeRefundCents > 0) {
       if (rail === "stripe_ach") {
-        plannedAchRefundCents += plannedStripeRefundCents;
+        plannedAchRefundCents += plannedNetStripeRefundCents;
       } else {
-        plannedCardRefundCents += plannedStripeRefundCents;
+        plannedCardRefundCents += plannedNetStripeRefundCents;
       }
     }
 
@@ -4973,15 +5053,40 @@ export async function planVendorWalletClosureSettlementWithClient(
       createdAt: effectiveCreatedAt ? effectiveCreatedAt.toISOString() : null,
       settledAt: ledgerSettledAt ? ledgerSettledAt.toISOString() : null,
       ageDays,
+      creditedCents: credited,
       ledgerCapacityCents,
       stripeEligibleCents,
+      unrecoveredDepositFeeCents,
       plannedStripeRefundCents,
+      plannedDeductedFeeCents,
+      plannedNetStripeRefundCents,
       eligibility,
       detail,
     });
   }
 
   const externalRequiredCashCents = Math.max(0, cashToSettleCents - stripeEligibleCashCents);
+  remainingExternalToMatch = externalRequiredCashCents;
+  for (const slice of slices) {
+    if (remainingExternalToMatch <= 0) break;
+    const unusedOnSlice = Math.max(0, slice.ledgerCapacityCents - slice.plannedStripeRefundCents);
+    if (unusedOnSlice <= 0) continue;
+    const externalMatched = Math.min(remainingExternalToMatch, unusedOnSlice);
+    remainingExternalToMatch -= externalMatched;
+    if (slice.referenceType === "stripe_payment_intent" && slice.eligibility !== "already_refunded_in_stripe") {
+      externalDeductedFeeCents += prorateUnrecoveredDepositFeeCents({
+        unrecoveredDepositFeeCents: slice.unrecoveredDepositFeeCents,
+        grossRefundSliceCents: externalMatched,
+        creditedCents: slice.creditedCents,
+        waiveProcessingFee: input.waiveProcessingFee,
+      });
+    }
+  }
+
+  const netExternalPayoutCents = Math.max(0, externalRequiredCashCents - externalDeductedFeeCents);
+  const totalDeductedFeeCents = stripeDeductedFeeCents + externalDeductedFeeCents;
+  const netPayoutToVendorCents = netStripeRefundCents + netExternalPayoutCents;
+
   const stripeBalance =
     plannedAchRefundCents > 0 && input.getStripeUsdBalance
       ? await input.getStripeUsdBalance()
@@ -5007,6 +5112,12 @@ export async function planVendorWalletClosureSettlementWithClient(
       rewardsBalanceCents: account.rewardsBalanceCents,
       stripeEligibleCashCents,
       externalRequiredCashCents,
+      totalDeductedFeeCents,
+      netPayoutToVendorCents,
+      stripeDeductedFeeCents,
+      netStripeRefundCents,
+      externalDeductedFeeCents,
+      netExternalPayoutCents,
       plannedAchRefundCents,
       plannedCardRefundCents,
       stripeAvailableUsdCents: stripeBalance?.availableUsdCents ?? null,
@@ -5055,6 +5166,7 @@ export async function settleVendorWalletForClosureWithClient(
     vendorId: input.vendorId,
     now: input.now,
     lockAccount: true,
+    waiveProcessingFee: input.waiveProcessingFee,
     inspectStripePaymentIntent: input.inspectStripePaymentIntent,
     getStripeUsdBalance: input.getStripeUsdBalance,
   });
@@ -5062,8 +5174,12 @@ export async function settleVendorWalletForClosureWithClient(
   if (!account) {
     return {
       refundedCashCents: 0,
+      netPayoutToVendorCents: 0,
+      deductedProcessingFeeCents: 0,
       refundedViaStripeCents: 0,
+      netStripeRefundCents: 0,
       refundedViaExternalCents: 0,
+      netExternalPayoutCents: 0,
       remainingCashBalanceCents: 0,
       forfeitedRewardsCents: 0,
       cashRefundLedgerEntryId: null,
@@ -5102,7 +5218,11 @@ export async function settleVendorWalletForClosureWithClient(
   let cashRefundLedgerEntryId: number | null = null;
   let externalCashRefundLedgerEntryId: number | null = null;
   let refundedViaStripeCents = 0;
+  let netStripeRefundCents = 0;
+  let stripeFeeDeductedCents = 0;
   let refundedViaExternalCents = 0;
+  let netExternalPayoutCents = 0;
+  let externalFeeDeductedCents = 0;
   let partialStripeFailureMessage: string | null = null;
   let currentAvailableBalanceCents = account.availableBalanceCents;
 
@@ -5130,6 +5250,8 @@ export async function settleVendorWalletForClosureWithClient(
           { vendorId: input.vendorId, retryable: false },
         );
       }
+      externalFeeDeductedCents = plan.totalDeductedFeeCents;
+      netExternalPayoutCents = Math.max(0, cashToRefundCents - externalFeeDeductedCents);
       const nextAvailable = 0;
       const payoutEntry = await insertLedgerEntryWithClient(client, {
         walletAccountId: account.walletAccountId,
@@ -5149,6 +5271,10 @@ export async function settleVendorWalletForClosureWithClient(
         metadata: {
           method: "external_payout",
           externalReference: trimmedExternalRef,
+          grossBalanceSettledCents: cashToRefundCents,
+          deductedProcessingFeeCents: externalFeeDeductedCents,
+          netPayoutToVendorCents: netExternalPayoutCents,
+          waivedProcessingFee: Boolean(input.waiveProcessingFee),
           stripeRefunds: [],
           reason: input.reason,
         },
@@ -5178,6 +5304,9 @@ export async function settleVendorWalletForClosureWithClient(
           ...serializeLedgerForAudit(payoutEntry),
           method: "external_payout",
           externalReference: trimmedExternalRef,
+          grossBalanceSettledCents: cashToRefundCents,
+          deductedProcessingFeeCents: externalFeeDeductedCents,
+          netPayoutToVendorCents: netExternalPayoutCents,
           stripeRefunds: [],
           reason: input.reason,
           before: { availableBalanceCents: account.availableBalanceCents },
@@ -5248,21 +5377,37 @@ export async function settleVendorWalletForClosureWithClient(
 
       for (const slice of plannedSlices) {
         try {
-          const refunded = await input.refundStripePaymentIntent({
-            paymentIntentId: slice.paymentIntentId,
-            amountCents: slice.plannedStripeRefundCents,
-            vendorId: input.vendorId,
-            reason: input.reason,
-            idempotencyKey: `wallet-closure:${input.idempotencyKey}:pi:${slice.paymentIntentId}`,
-          });
-          stripeRefunds.push({
-            paymentIntentId: slice.paymentIntentId,
-            fundingLedgerEntryId: slice.fundingLedgerEntryId,
-            amountCents: slice.plannedStripeRefundCents,
-            refundId: refunded.refundId,
-            status: refunded.status,
-          });
+          if (slice.plannedNetStripeRefundCents > 0) {
+            const refunded = await input.refundStripePaymentIntent({
+              paymentIntentId: slice.paymentIntentId,
+              amountCents: slice.plannedNetStripeRefundCents,
+              vendorId: input.vendorId,
+              reason: input.reason,
+              idempotencyKey: `wallet-closure:${input.idempotencyKey}:pi:${slice.paymentIntentId}`,
+            });
+            stripeRefunds.push({
+              paymentIntentId: slice.paymentIntentId,
+              fundingLedgerEntryId: slice.fundingLedgerEntryId,
+              amountCents: slice.plannedNetStripeRefundCents,
+              grossBalanceSettledCents: slice.plannedStripeRefundCents,
+              deductedProcessingFeeCents: slice.plannedDeductedFeeCents,
+              refundId: refunded.refundId,
+              status: refunded.status,
+            });
+          } else {
+            stripeRefunds.push({
+              paymentIntentId: slice.paymentIntentId,
+              fundingLedgerEntryId: slice.fundingLedgerEntryId,
+              amountCents: 0,
+              grossBalanceSettledCents: slice.plannedStripeRefundCents,
+              deductedProcessingFeeCents: slice.plannedDeductedFeeCents,
+              refundId: null,
+              status: "fee_retained_only",
+            });
+          }
           refundedViaStripeCents += slice.plannedStripeRefundCents;
+          netStripeRefundCents += slice.plannedNetStripeRefundCents;
+          stripeFeeDeductedCents += slice.plannedDeductedFeeCents;
         } catch (error) {
           if (stripeRefunds.length === 0) {
             throw error;
@@ -5294,12 +5439,16 @@ export async function settleVendorWalletForClosureWithClient(
           referenceId: `${account.vendorId}:${stripeIdempSuffix}`,
           idempotencyKey: `wallet-closure-refund:${stripeIdempSuffix}`,
           fundingMethodId: null,
-          externalTransactionId: stripeRefunds[0]?.refundId ?? null,
+          externalTransactionId: stripeRefunds.find((s) => s.refundId)?.refundId ?? null,
           metadata: {
             method: "stripe_refund",
             splitSettlement: input.method === "split_stripe_and_external" || Boolean(input.allowPartialStripeOnly),
             partialStripeFailureMessage,
             externalReference: null,
+            grossBalanceSettledCents: refundedViaStripeCents,
+            deductedProcessingFeeCents: stripeFeeDeductedCents,
+            netPayoutToVendorCents: netStripeRefundCents,
+            waivedProcessingFee: Boolean(input.waiveProcessingFee),
             stripeRefunds,
             reason: input.reason,
           },
@@ -5326,6 +5475,9 @@ export async function settleVendorWalletForClosureWithClient(
           payload: {
             ...serializeLedgerForAudit(stripeEntry),
             method: "stripe_refund",
+            grossBalanceSettledCents: refundedViaStripeCents,
+            deductedProcessingFeeCents: stripeFeeDeductedCents,
+            netPayoutToVendorCents: netStripeRefundCents,
             stripeRefunds,
             partialStripeFailureMessage,
             reason: input.reason,
@@ -5343,6 +5495,8 @@ export async function settleVendorWalletForClosureWithClient(
         && trimmedExternalRef
       ) {
         const balanceBeforeExternal = currentAvailableBalanceCents;
+        externalFeeDeductedCents = plan.externalDeductedFeeCents;
+        netExternalPayoutCents = Math.max(0, balanceBeforeExternal - externalFeeDeductedCents);
         const extSuffix = `${input.idempotencyKey}:external`;
         const externalEntry = await insertLedgerEntryWithClient(client, {
           walletAccountId: account.walletAccountId,
@@ -5363,6 +5517,10 @@ export async function settleVendorWalletForClosureWithClient(
             method: "external_payout",
             splitSettlement: true,
             externalReference: trimmedExternalRef,
+            grossBalanceSettledCents: balanceBeforeExternal,
+            deductedProcessingFeeCents: externalFeeDeductedCents,
+            netPayoutToVendorCents: netExternalPayoutCents,
+            waivedProcessingFee: Boolean(input.waiveProcessingFee),
             stripeRefunds: [],
             reason: input.reason,
           },
@@ -5392,6 +5550,9 @@ export async function settleVendorWalletForClosureWithClient(
             method: "external_payout",
             splitSettlement: true,
             externalReference: trimmedExternalRef,
+            grossBalanceSettledCents: balanceBeforeExternal,
+            deductedProcessingFeeCents: externalFeeDeductedCents,
+            netPayoutToVendorCents: netExternalPayoutCents,
             stripeRefunds: [],
             reason: input.reason,
             before: { availableBalanceCents: balanceBeforeExternal },
@@ -5412,10 +5573,17 @@ export async function settleVendorWalletForClosureWithClient(
         })
       : { forfeitedRewardsCents: 0 };
 
+  const totalDeductedFee = stripeFeeDeductedCents + externalFeeDeductedCents;
+  const totalNetPayout = netStripeRefundCents + netExternalPayoutCents;
+
   return {
     refundedCashCents: refundedViaStripeCents + refundedViaExternalCents,
+    netPayoutToVendorCents: totalNetPayout,
+    deductedProcessingFeeCents: totalDeductedFee,
     refundedViaStripeCents,
+    netStripeRefundCents,
     refundedViaExternalCents,
+    netExternalPayoutCents,
     remainingCashBalanceCents: currentAvailableBalanceCents,
     forfeitedRewardsCents: forfeited.forfeitedRewardsCents,
     cashRefundLedgerEntryId,

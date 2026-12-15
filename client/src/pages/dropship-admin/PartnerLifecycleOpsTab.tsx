@@ -100,9 +100,13 @@ interface AdminWalletSettlementPreviewSlice {
   createdAt: string | null;
   settledAt: string | null;
   ageDays: number | null;
+  creditedCents: number;
   ledgerCapacityCents: number;
   stripeEligibleCents: number;
+  unrecoveredDepositFeeCents: number;
   plannedStripeRefundCents: number;
+  plannedDeductedFeeCents: number;
+  plannedNetStripeRefundCents: number;
   eligibility:
     | "eligible"
     | "expired_ach_180d"
@@ -121,6 +125,12 @@ interface AdminWalletSettlementPreviewResponse {
   rewardsBalanceCents: number;
   stripeEligibleCashCents: number;
   externalRequiredCashCents: number;
+  totalDeductedFeeCents: number;
+  netPayoutToVendorCents: number;
+  stripeDeductedFeeCents: number;
+  netStripeRefundCents: number;
+  externalDeductedFeeCents: number;
+  netExternalPayoutCents: number;
   plannedAchRefundCents: number;
   plannedCardRefundCents: number;
   stripeAvailableUsdCents: number | null;
@@ -227,6 +237,7 @@ export default function PartnerLifecycleOpsTab() {
   const [settlementMethod, setSettlementMethod] = useState<SettlementMethodOption>("stripe_refund");
   const [userPickedMethod, setUserPickedMethod] = useState(false);
   const [allowPartialStripeOnly, setAllowPartialStripeOnly] = useState(false);
+  const [waiveProcessingFee, setWaiveProcessingFee] = useState(false);
   const [externalReference, setExternalReference] = useState("");
   const [waiveReturnWindowHold, setWaiveReturnWindowHold] = useState(false);
   const [waiveAchCoolingHold, setWaiveAchCoolingHold] = useState(false);
@@ -252,10 +263,10 @@ export default function PartnerLifecycleOpsTab() {
   const settlePreviewVendorId =
     dialogTarget?.action === "settle_wallet" ? dialogTarget.vendor.vendorId : null;
   const settlementPreviewQuery = useQuery({
-    queryKey: ["/api/dropship/admin/vendors/wallet-settlement-preview", settlePreviewVendorId],
+    queryKey: ["/api/dropship/admin/vendors/wallet-settlement-preview", settlePreviewVendorId, waiveProcessingFee],
     queryFn: () =>
       fetchJson<AdminWalletSettlementPreviewResponse>(
-        `/api/dropship/admin/vendors/${settlePreviewVendorId}/wallet-settlement-preview`,
+        `/api/dropship/admin/vendors/${settlePreviewVendorId}/wallet-settlement-preview?waiveProcessingFee=${waiveProcessingFee ? "true" : "false"}`,
       ),
     enabled: settlePreviewVendorId !== null,
   });
@@ -301,6 +312,7 @@ export default function PartnerLifecycleOpsTab() {
     setSettlementMethod("stripe_refund");
     setUserPickedMethod(false);
     setAllowPartialStripeOnly(false);
+    setWaiveProcessingFee(false);
     setExternalReference("");
     setWaiveReturnWindowHold(false);
     setWaiveAchCoolingHold(false);
@@ -393,6 +405,7 @@ export default function PartnerLifecycleOpsTab() {
         if (settlementMethod === "stripe_refund" && allowPartialStripeOnly) {
           body.allowPartialStripeOnly = true;
         }
+        body.waiveProcessingFee = waiveProcessingFee;
         body.waiveReturnWindowHold = waiveReturnWindowHold;
         body.waiveAchCoolingHold = waiveAchCoolingHold;
       } else if (dialogTarget.action === "close") {
@@ -807,24 +820,41 @@ export default function PartnerLifecycleOpsTab() {
 
             {dialogTarget?.action === "settle_wallet" && (
               <div className="space-y-3 rounded-md border bg-muted/30 p-3 text-xs">
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-3 gap-2">
                   <div>
-                    <div className="text-muted-foreground">Refundable Net Cash</div>
+                    <div className="text-muted-foreground">Wallet Cash Balance</div>
                     <div className="text-sm font-semibold">
                       {formatMoney(dialogTarget.vendor.refundableCashBalanceCents)}
                     </div>
                   </div>
                   <div>
-                    <div className="text-muted-foreground">Non-Cash Rewards (Forfeited)</div>
-                    <div className="text-sm font-semibold text-muted-foreground">
-                      {formatMoney(dialogTarget.vendor.rewardsBalanceCents)}
+                    <div className="text-muted-foreground">Less Stripe Fee</div>
+                    <div className="text-sm font-semibold text-amber-800">
+                      {settlementPreview
+                        ? `-${formatMoney(settlementPreview.totalDeductedFeeCents)}`
+                        : "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">Net Refund to Vendor</div>
+                    <div className="text-sm font-semibold text-emerald-700">
+                      {settlementPreview
+                        ? formatMoney(settlementPreview.netPayoutToVendorCents)
+                        : formatMoney(dialogTarget.vendor.refundableCashBalanceCents)}
                     </div>
                   </div>
                 </div>
 
+                {dialogTarget.vendor.rewardsBalanceCents > 0 && (
+                  <div className="text-[11px] text-muted-foreground">
+                    Non-cash promotional rewards forfeited at closure:{" "}
+                    <strong>{formatMoney(dialogTarget.vendor.rewardsBalanceCents)}</strong>
+                  </div>
+                )}
+
                 {settlementPreviewQuery.isLoading && (
                   <div className="rounded border bg-background p-2 text-muted-foreground">
-                    Checking live Stripe deposits, 180-day ACH windows, and Stripe balance...
+                    Checking Stripe deposits, processing fees, and Stripe balance...
                   </div>
                 )}
 
@@ -832,17 +862,24 @@ export default function PartnerLifecycleOpsTab() {
                   <div className="space-y-2 rounded border bg-background p-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 font-medium">
                       <span>
-                        Stripe-eligible (&lt;180d):{" "}
+                        Sendable via Stripe:&nbsp;
                         <strong className="text-emerald-700">
-                          {formatMoney(settlementPreview.stripeEligibleCashCents)}
+                          {formatMoney(settlementPreview.netStripeRefundCents)}
                         </strong>
+                        {settlementPreview.stripeDeductedFeeCents > 0 && (
+                          <span className="text-[11px] font-normal text-muted-foreground">
+                            {" "}({formatMoney(settlementPreview.stripeDeductedFeeCents)} fee deducted)
+                          </span>
+                        )}
                       </span>
-                      <span>
-                        External payout needed:{" "}
-                        <strong className={settlementPreview.externalRequiredCashCents > 0 ? "text-amber-800" : ""}>
-                          {formatMoney(settlementPreview.externalRequiredCashCents)}
-                        </strong>
-                      </span>
+                      {settlementPreview.externalRequiredCashCents > 0 && (
+                        <span>
+                          External payout:&nbsp;
+                          <strong className="text-amber-800">
+                            {formatMoney(settlementPreview.netExternalPayoutCents)}
+                          </strong>
+                        </span>
+                      )}
                     </div>
 
                     {settlementPreview.slices.length > 0 && (
@@ -857,12 +894,14 @@ export default function PartnerLifecycleOpsTab() {
                               </span>
                               <span className={s.eligibility === "eligible" ? "text-emerald-700" : "text-amber-800"}>
                                 {s.eligibility === "eligible"
-                                  ? `${formatMoney(s.plannedStripeRefundCents)} eligible`
+                                  ? s.plannedDeductedFeeCents > 0
+                                    ? `${formatMoney(s.plannedNetStripeRefundCents)} net (-${formatMoney(s.plannedDeductedFeeCents)} fee)`
+                                    : `${formatMoney(s.plannedNetStripeRefundCents)} net`
                                   : s.eligibility === "expired_ach_180d"
-                                    ? ">=180d ACH (External)"
+                                    ? "Over 180d (External payout)"
                                     : s.eligibility === "already_refunded_in_stripe"
                                       ? "Already refunded in Stripe"
-                                      : "External required"}
+                                      : "External payout"}
                               </span>
                             </div>
                             {s.detail && <div className="text-[10px] text-muted-foreground">{s.detail}</div>}
@@ -871,43 +910,46 @@ export default function PartnerLifecycleOpsTab() {
                       </div>
                     )}
 
-                    {settlementPreview.plannedAchRefundCents > 0 && settlementPreview.stripeAvailableUsdCents !== null && (
-                      <div
-                        className={`rounded border p-2 text-[11px] ${
-                          settlementPreview.achBalanceShortfallCents > 0
-                            ? "border-amber-300 bg-amber-50 text-amber-950"
-                            : "border-emerald-200 bg-emerald-50 text-emerald-900"
-                        }`}
-                      >
-                        <div>
-                          Card Shellz Stripe Available Balance:{" "}
-                          <strong>{formatMoney(settlementPreview.stripeAvailableUsdCents)}</strong> · Planned ACH refund:{" "}
-                          <strong>{formatMoney(settlementPreview.plannedAchRefundCents)}</strong>
-                        </div>
-                        {settlementPreview.achBalanceShortfallCents > 0 && (
-                          <div className="mt-1 space-y-1.5">
-                            <div>
-                              Stripe sits {formatMoney(settlementPreview.achBalanceShortfallCents)} below this ACH refund. If{" "}
-                              <strong>Automatic Bank Debits</strong> are enabled on Card Shellz&apos;s Stripe payout bank, clicking{" "}
-                              <strong>Settle &amp; Refund Wallet</strong> queues the refund and auto-pulls{" "}
-                              {formatMoney(settlementPreview.achBalanceShortfallCents)} from Card Shellz&apos;s bank. Otherwise, pull an exact shortfall top-up first or use External Payout:
-                            </div>
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              disabled={topupSubmitting || submitting}
-                              onClick={submitStripeShortfallTopup}
-                              className="h-7 border-amber-400 bg-white text-[11px] text-amber-950 hover:bg-amber-100"
-                            >
-                              {topupSubmitting
-                                ? "Initiating Stripe Top-Up..."
-                                : `Pull Exact ${formatMoney(settlementPreview.achBalanceShortfallCents)} Top-Up into Stripe`}
-                            </Button>
-                          </div>
-                        )}
+                    {(settlementPreview.totalDeductedFeeCents > 0 || waiveProcessingFee) && (
+                      <div className="flex items-start gap-2 rounded border border-zinc-200 bg-zinc-50 p-2 text-[11px]">
+                        <Checkbox
+                          id="waive-processing-fee"
+                          checked={waiveProcessingFee}
+                          onCheckedChange={(checked) => setWaiveProcessingFee(checked === true)}
+                        />
+                        <label htmlFor="waive-processing-fee" className="cursor-pointer leading-snug">
+                          Waive Stripe processing fee deduction (Card Shellz absorbs the fee instead of deducting it from the vendor&apos;s balance)
+                        </label>
                       </div>
                     )}
+
+                    {settlementPreview.plannedAchRefundCents > 0
+                      && settlementPreview.stripeAvailableUsdCents !== null
+                      && settlementPreview.achBalanceShortfallCents > 0 && (
+                        <div className="space-y-2 rounded border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-950">
+                          <div className="font-semibold">
+                            Your Stripe balance is {formatMoney(settlementPreview.stripeAvailableUsdCents)} (
+                            {formatMoney(settlementPreview.plannedAchRefundCents)} needed to send this bank refund).
+                          </div>
+                          <div>
+                            Transfer {formatMoney(settlementPreview.achBalanceShortfallCents)} from Card Shellz&apos;s bank into Stripe first, or pay the vendor{" "}
+                            <strong>{formatMoney(settlementPreview.netPayoutToVendorCents)}</strong> directly from your bank and select{" "}
+                            <strong>Record external payout</strong> below.
+                          </div>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={topupSubmitting || submitting}
+                            onClick={submitStripeShortfallTopup}
+                            className="h-7 border-amber-400 bg-white text-[11px] text-amber-950 hover:bg-amber-100"
+                          >
+                            {topupSubmitting
+                              ? "Starting transfer..."
+                              : `Transfer ${formatMoney(settlementPreview.achBalanceShortfallCents)} from Bank to Stripe`}
+                          </Button>
+                        </div>
+                      )}
 
                     {topupMessage && (
                       <div className="rounded border border-emerald-300 bg-emerald-50 p-2 text-[11px] text-emerald-950">
@@ -920,7 +962,7 @@ export default function PartnerLifecycleOpsTab() {
                 {dialogTarget.vendor.refundableCashBalanceCents > 0 && (
                   <div className="space-y-2 pt-1">
                     <label className="text-xs font-medium" htmlFor="wallet-settlement-method">
-                      Cash payout rail
+                      How to pay the vendor
                     </label>
                     <Select
                       value={settlementMethod}
@@ -934,17 +976,17 @@ export default function PartnerLifecycleOpsTab() {
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="stripe_refund">
-                          Refund to original Stripe deposits (LIFO)
+                          Refund through Stripe to original payment method
                         </SelectItem>
                         {(settlementPreview?.stripeEligibleCashCents ?? 0) > 0
                           && (settlementPreview?.externalRequiredCashCents ?? 0) > 0 && (
                             <SelectItem value="split_stripe_and_external">
-                              Split: {formatMoney(settlementPreview!.stripeEligibleCashCents)} via Stripe +{" "}
-                              {formatMoney(settlementPreview!.externalRequiredCashCents)} External Payout
+                              Split: {formatMoney(settlementPreview!.netStripeRefundCents)} via Stripe +{" "}
+                              {formatMoney(settlementPreview!.netExternalPayoutCents)} External Payout
                             </SelectItem>
                           )}
                         <SelectItem value="external_payout">
-                          Record external payout (ACH / Wire / Check / USDC)
+                          Record external payout (paid from Card Shellz bank / check / USDC)
                         </SelectItem>
                       </SelectContent>
                     </Select>
@@ -960,9 +1002,9 @@ export default function PartnerLifecycleOpsTab() {
                           />
                           <label htmlFor="allow-partial-stripe-only" className="cursor-pointer leading-snug">
                             <strong>
-                              Refund eligible {formatMoney(settlementPreview!.stripeEligibleCashCents)} via Stripe right now
+                              Send {formatMoney(settlementPreview!.netStripeRefundCents)} via Stripe right now
                             </strong>{" "}
-                            and leave {formatMoney(settlementPreview!.externalRequiredCashCents)} (&gt;180d ACH / non-Stripe) in the wallet until you send the external payout.
+                            and leave {formatMoney(settlementPreview!.externalRequiredCashCents)} in the wallet until you send the external payout.
                           </label>
                         </div>
                       )}
@@ -971,8 +1013,12 @@ export default function PartnerLifecycleOpsTab() {
                       <div className="space-y-1">
                         <label className="text-xs font-medium" htmlFor="wallet-external-ref">
                           External payout reference *
-                          {settlementMethod === "split_stripe_and_external" && settlementPreview
-                            ? ` (for ${formatMoney(settlementPreview.externalRequiredCashCents)} non-Stripe / >=180d portion)`
+                          {settlementPreview
+                            ? ` (pay vendor ${formatMoney(
+                                settlementMethod === "split_stripe_and_external"
+                                  ? settlementPreview.netExternalPayoutCents
+                                  : settlementPreview.netPayoutToVendorCents,
+                              )})`
                             : ""}
                         </label>
                         <Input
@@ -1154,11 +1200,11 @@ function describeActionDialog(
       return {
         title: `Settle & Refund Prepaid Wallet — ${label}`,
         description:
-          "Refunds 100% of remaining net prepaid cash after all warehouse orders, RMAs, and the 30-day post-shipment buyer return window have cleared, and forfeits any remaining non-cash promotional rewards points so the wallet closes cleanly at $0.00.",
+          "Settles 100% of remaining wallet cash after all warehouse orders, RMAs, and the 30-day post-shipment buyer return window have cleared, deducting any non-refundable Stripe processing fees from the refund payout so the wallet closes cleanly at $0.00.",
         warning:
           blockers.length > 0
             ? `Settlement currently blocked until cleared: ${blockers.join(", ")}.`
-            : "Card processing fees paid on top of deposits are non-refundable; only net wallet cash is refunded.",
+            : "Non-refundable Stripe processing fees on refunded deposits are automatically deducted from the vendor's refund payout.",
         confirmLabel: "Settle & Refund Wallet",
         destructive: false,
       };

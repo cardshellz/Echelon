@@ -1206,6 +1206,10 @@ export interface WalletIntroCopy {
  * head — and nothing more. Without the watcher only the fee is stated, since
  * a staff member credits the transfer by hand.
  */
+/** Disclosed on the rules page, the standing mandate, and the add-money step so vendors know upfront how unused closure balances handle unreturned Stripe processing fees. */
+export const WALLET_CLOSURE_REFUND_FEE_SENTENCE =
+  "If your account closes with unused cash refunded through Stripe, any non-refundable Stripe processing fees on the refunded balance are deducted from your refund.";
+
 export function describeIntro(input: {
   cardFundingFeeBps: number;
   usdcOffered: boolean;
@@ -1229,7 +1233,7 @@ export function describeIntro(input: {
     topics: [
       {
         lead: "What your wallet is.",
-        detail: "A prepaid deposit Card Shellz holds for your store. Every order you accept is paid from it: the product cost plus shipping, with nothing added on top. A return fee comes out of it too, and so does a payment your bank takes back after it landed; either can take the balance below zero.",
+        detail: `A prepaid deposit Card Shellz holds for your store. Every order you accept is paid from it: the product cost plus shipping, with nothing added on top. A return fee comes out of it too, and so does a payment your bank takes back after it landed; either can take the balance below zero. ${WALLET_CLOSURE_REFUND_FEE_SENTENCE}`,
       },
       {
         lead: "What you can sell: your listing tier.",
@@ -1280,7 +1284,7 @@ export function describeMandate(terms: WalletTerms): string[] {
   const exampleText = `a ${formatWholeDollars(EXAMPLE_SHORTFALL.orderCents)} order with ${formatWholeDollars(EXAMPLE_SHORTFALL.availableCents)} available charges ${formatWholeDollars(example.shortfallCents)}${terms.cardFundingFeeBps > 0 ? ` + ${formatWholeDollars(example.feeCents)}` : ""}`;
   const belowZero = "If a return fee has taken your balance below zero, the shortfall includes that amount.";
   const boundLine = `Routine top-ups never take more than ${bound} in one charge — the larger of your reserve and your top-up amount. A held order is different: your backup card is charged its whole shortfall, up to ${ceiling}, the most any single payment may be. An order short by more than ${ceiling} is not charged: it waits for you to add money and is cancelled if still unpaid after ${hold}. We email you ${warning} before that.`;
-  const termsLine = `While your account is active, autopay stays on; the source, reserve, top-up amount and backup card can be changed at any time in Wallet. ${terms.cardFundingFeeBps > 0 ? `The ${fee} card fee is the rate you agree to today for automatic top-ups and covers; if Card Shellz ever raises it, we ask you to confirm before charging those at the higher rate.` : "Card charges carry no fee today, and that is the rate you agree to for automatic top-ups and covers; if Card Shellz ever adds a fee, we ask you to confirm before charging one."} Money you add yourself shows the current fee on Stripe's page before you pay.`;
+  const termsLine = `While your account is active, autopay stays on; the source, reserve, top-up amount and backup card can be changed at any time in Wallet. ${terms.cardFundingFeeBps > 0 ? `The ${fee} card fee is the rate you agree to today for automatic top-ups and covers; if Card Shellz ever raises it, we ask you to confirm before charging those at the higher rate.` : "Card charges carry no fee today, and that is the rate you agree to for automatic top-ups and covers; if Card Shellz ever adds a fee, we ask you to confirm before charging one."} Money you add yourself shows the current fee on Stripe's page before you pay. ${WALLET_CLOSURE_REFUND_FEE_SENTENCE}`;
 
   if (terms.sourceRail === "stripe_card") {
     const fill = firstFillFeeCents(topUp.cents, terms.cardFundingFeeBps);
@@ -1531,6 +1535,7 @@ export function describeDepositRail(input: DepositRailNotesInput): string[] {
       `Deposits of ${formatWholeDollars(input.cardMinimumCents)} or more.`,
       "Available at once.",
       ...rewardsNotes,
+      WALLET_CLOSURE_REFUND_FEE_SENTENCE,
     ];
   }
   const feeClause = input.cardFundingFeeBps > 0 ? ` plus ${fee}` : "";
@@ -1540,6 +1545,7 @@ export function describeDepositRail(input: DepositRailNotesInput): string[] {
     ...rewardsNotes,
     describeDepositCredit(input),
     `While it is on the way, an order it cannot pay for is charged to ${input.backupLabel} for the shortfall${feeClause}.`,
+    WALLET_CLOSURE_REFUND_FEE_SENTENCE,
   ];
 }
 

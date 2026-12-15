@@ -102,6 +102,7 @@ export function registerDropshipAdminVendorLifecycleRoutes(
       try {
         const result = await service.previewVendorWalletSettlement({
           vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
+          waiveProcessingFee: req.query.waiveProcessingFee === "true",
         });
         return res.json(result);
       } catch (error) {
@@ -123,6 +124,7 @@ export function registerDropshipAdminVendorLifecycleRoutes(
               ? req.body.externalReference.trim()
               : undefined,
           allowPartialStripeOnly: req.body?.allowPartialStripeOnly === true,
+          waiveProcessingFee: req.body?.waiveProcessingFee === true,
           waiveReturnWindowHold: req.body?.waiveReturnWindowHold === true,
           waiveAchCoolingHold: req.body?.waiveAchCoolingHold === true,
           reason: req.body?.reason,

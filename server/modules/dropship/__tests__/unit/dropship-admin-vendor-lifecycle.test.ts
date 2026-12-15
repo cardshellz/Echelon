@@ -1351,4 +1351,81 @@ describe("DropshipAdminVendorLifecycleService & Repository", () => {
     );
     expect(settled.vendor.availableBalanceCents).toBe(0);
   });
+
+  it("deducts pro-rated unrecovered Stripe processing fees from the vendor's refund payout by default, and allows explicit goodwill waiver", async () => {
+    const seventyEightDaysAgo = new Date(FIXED_NOW.getTime() - 78 * 24 * 60 * 60 * 1000);
+    // $200.00 ACH deposit (20000 cents) where Stripe charged Card Shellz $1.60 (160 cents = 0.8% ACH fee).
+    // Vendor spent $14.24 on orders -> $185.76 (18576 cents) unused balance left.
+    // Pro-rated fee on unused portion: roundHalfUp(160 * 18576, 20000) = 149 cents ($1.49).
+    // Net refund sent to vendor via Stripe: 18576 - 149 = 18427 cents ($184.27).
+    const { service, refundMock } = createServiceWithMockPool(
+      {
+        status: "onboarding",
+        available_balance_cents: 18576,
+      },
+      {
+        getStripeUsdBalance: async () => ({ availableUsdCents: 0, pendingUsdCents: 0 }),
+        inspectStripePaymentIntent: async ({ paymentIntentId }) => ({
+          paymentIntentId,
+          status: "eligible",
+          rail: "stripe_ach",
+          displayLabel: "JPMORGAN CHASE BANK, NA ending in 5990",
+          createdAt: seventyEightDaysAgo,
+          capturedCents: 20000,
+          alreadyRefundedCents: 0,
+          stripeRemainingCents: 20000,
+          stripeProcessingFeeCents: 160,
+          unrecoveredDepositFeeCents: 160,
+          detail: null,
+        }),
+        stripeFundingRows: [
+          {
+            funding_ledger_id: 801,
+            payment_intent_id: "pi_chase_ach_fee_test",
+            rail: "stripe_ach",
+            created_at: seventyEightDaysAgo,
+            settled_at: seventyEightDaysAgo,
+            credited_cents: 20000,
+            reversed_cents: 0,
+            previously_refunded_cents: 0,
+          },
+        ],
+      },
+    );
+
+    const previewDefault = await service.previewVendorWalletSettlement({ vendorId: 1 });
+    expect(previewDefault.availableBalanceCents).toBe(18576);
+    expect(previewDefault.totalDeductedFeeCents).toBe(149);
+    expect(previewDefault.netPayoutToVendorCents).toBe(18427);
+    expect(previewDefault.netStripeRefundCents).toBe(18427);
+    expect(previewDefault.achBalanceShortfallCents).toBe(18427);
+
+    const previewWaived = await service.previewVendorWalletSettlement({
+      vendorId: 1,
+      waiveProcessingFee: true,
+    });
+    expect(previewWaived.totalDeductedFeeCents).toBe(0);
+    expect(previewWaived.netPayoutToVendorCents).toBe(18576);
+
+    const settled = await service.settleVendorWallet({
+      vendorId: 1,
+      method: "stripe_refund",
+      waiveProcessingFee: false,
+      reason: "Close account deducting unrecovered Stripe processing fee",
+      idempotencyKey: "settle-deduct-fee-18576",
+      actor: { actorType: "admin", actorId: "admin-1" },
+    });
+
+    // Stripe refund sends $184.27 (18427 cents) while vendor wallet zeroes out cleanly from $185.76 -> $0.00!
+    expect(refundMock).toHaveBeenCalledTimes(1);
+    expect(refundMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        paymentIntentId: "pi_chase_ach_fee_test",
+        amountCents: 18427,
+      }),
+    );
+    expect(settled.vendor.availableBalanceCents).toBe(0);
+    expect(settled.summary).toContain("$184.27 sent via 1 Stripe refund(s)");
+    expect(settled.summary).toContain("after deducting $1.49 Stripe processing fee");
+  });
 });
