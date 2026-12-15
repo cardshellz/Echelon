@@ -117,6 +117,16 @@ export class PgShellzClubMembershipReader {
        FROM membership.member_subscriptions ms
        LEFT JOIN membership.plans p ON p.id::text = ms.plan_id::text
        WHERE ms.member_id::text = $1
+       ORDER BY
+         CASE
+           WHEN COALESCE(LOWER(to_jsonb(ms)->>'status'), 'active') IN ('active', 'pending_downgrade', 'pending_cancellation') THEN 0
+           ELSE 1
+         END,
+         CASE
+           WHEN COALESCE(LOWER(to_jsonb(p)->>'includes_dropship'), 'false') = 'true' THEN 0
+           ELSE 1
+         END,
+         COALESCE((NULLIF(to_jsonb(ms)->>'created_at', ''))::timestamptz, to_timestamp(0)) DESC
        LIMIT $2`,
       [resolvedMemberId, MAX_MEMBER_SUBSCRIPTIONS],
     );
