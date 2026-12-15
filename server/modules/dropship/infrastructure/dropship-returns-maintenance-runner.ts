@@ -7,6 +7,8 @@ import { createDropshipVendorStandingServiceFromEnv } from "./dropship-vendor-st
 import { createDropshipListingTierServiceFromEnv } from "./dropship-listing-tier.factory";
 import { createDropshipRewardsExpiryServiceFromEnv } from "./dropship-wallet-rewards-expiry.factory";
 import { createDropshipLifecycleReconciliationServiceFromEnv } from "./dropship-lifecycle-reconciliation.factory";
+import { createDropshipAdminVendorLifecycleServiceFromEnv } from "../interfaces/http/dropship-admin-vendor-lifecycle.routes";
+import type { DropshipQueuedWalletSettlementReconcileResult } from "../application/dropship-admin-vendor-lifecycle-service";
 import type {
   DropshipLifecycleReconciliationResult,
   ReconcileDropshipLifecycleInput,
@@ -80,12 +82,17 @@ interface LifecycleReconciliationRunnerService {
   reconcileLifecycle(input: ReconcileDropshipLifecycleInput): Promise<DropshipLifecycleReconciliationResult>;
 }
 
+interface QueuedWalletSettlementRunnerService {
+  reconcileQueuedWalletSettlements(input: unknown): Promise<DropshipQueuedWalletSettlementReconcileResult>;
+}
+
 const DROPSHIP_RETURNS_MAINTENANCE_LOCK_ID = 736211;
 const DEFAULT_INTERVAL_MS = 60 * 60 * 1000; // hourly tick; wallet maintenance is once-per-day per vendor, retries ride the tick
 const DEFAULT_BATCH_SIZE = 100;
 
 export async function runDropshipReturnsMaintenanceSweep(input: {
   lifecycleReconciliationService?: LifecycleReconciliationRunnerService;
+  queuedWalletSettlementService?: QueuedWalletSettlementRunnerService;
   walletMaintenanceService?: WalletMaintenanceRunnerService;
   vendorStandingService?: VendorStandingRunnerService;
   listingTierService?: ListingTierRunnerService;
@@ -95,6 +102,7 @@ export async function runDropshipReturnsMaintenanceSweep(input: {
   workerId?: string;
 } = {}): Promise<{
   lifecycleReconciliation?: DropshipLifecycleReconciliationResult;
+  queuedWalletSettlements?: DropshipQueuedWalletSettlementReconcileResult;
   walletMaintenance: DropshipWalletMaintenanceResult;
   vendorStanding: DropshipVendorStandingReconcileResult;
   listingTiers: DropshipListingTierReconcileResult;
@@ -112,6 +120,8 @@ export async function runDropshipReturnsMaintenanceSweep(input: {
     && !input.rewardsExpiryService;
   const lifecycleReconciliationService = input.lifecycleReconciliationService
     ?? (usesEnvDefaults ? createDropshipLifecycleReconciliationServiceFromEnv() : undefined);
+  const queuedWalletSettlementService = input.queuedWalletSettlementService
+    ?? (usesEnvDefaults ? createDropshipAdminVendorLifecycleServiceFromEnv() : undefined);
   const walletMaintenanceService = input.walletMaintenanceService
     ?? createDropshipWalletMaintenanceServiceFromEnv();
   const vendorStandingService = input.vendorStandingService
@@ -152,8 +162,16 @@ export async function runDropshipReturnsMaintenanceSweep(input: {
     workerId,
     limit: batchSize,
   });
+  const queuedWalletSettlements = queuedWalletSettlementService
+    ? await queuedWalletSettlementService.reconcileQueuedWalletSettlements({
+        limit: batchSize,
+        includePreExpiryInactiveAchSweep: true,
+        actor: { actorType: "system", actorId: workerId },
+      })
+    : undefined;
   return {
     ...(lifecycleReconciliation ? { lifecycleReconciliation } : {}),
+    ...(queuedWalletSettlements ? { queuedWalletSettlements } : {}),
     walletMaintenance,
     vendorStanding,
     listingTiers,

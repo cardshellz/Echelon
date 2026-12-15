@@ -16,6 +16,8 @@ import {
 import { requireDropshipAuth, requireDropshipSensitiveActionProof } from "./dropship-auth.routes";
 import { dropshipVendorWalletResponseSchema } from "../../../../../shared/dropship/vendor-portal-redaction";
 import { createDropshipUsdcDepositServiceFromEnv } from "../../infrastructure/dropship-usdc-deposit.factory";
+import { createDropshipAdminVendorLifecycleServiceFromEnv } from "./dropship-admin-vendor-lifecycle.routes";
+import type { DropshipAdminVendorLifecycleService } from "../../application/dropship-admin-vendor-lifecycle-service";
 import type {
   DropshipUsdcCustodyReport,
   DropshipUsdcDepositAddressRecord,
@@ -41,6 +43,7 @@ export function registerDropshipWalletRoutes(
   stripeFundingProvider: StripeDropshipFundingProvider = createStripeDropshipFundingProviderFromEnv(),
   listingTierService: Pick<DropshipListingTierService, "resolveForVendor"> = createDropshipListingTierServiceFromEnv(),
   usdcDepositService: UsdcDepositRouteService = createDropshipUsdcDepositServiceFromEnv(),
+  vendorLifecycleReconciler?: Pick<DropshipAdminVendorLifecycleService, "reconcileQueuedWalletSettlements">,
 ): void {
   app.get(
     "/api/dropship/admin/wallet/vendors/:vendorId",
@@ -176,6 +179,18 @@ export function registerDropshipWalletRoutes(
               providerAccountId: event.providerAccountId,
               snapshot: event.snapshot,
               providerEventId: event.providerEventId,
+            });
+          } else if (event.kind === "platform_topup_updated") {
+            const reconciler =
+              vendorLifecycleReconciler ?? createDropshipAdminVendorLifecycleServiceFromEnv();
+            await reconciler.reconcileQueuedWalletSettlements({
+              topupId: event.topupId,
+              ...(event.vendorId ? { vendorId: event.vendorId } : {}),
+              includePreExpiryInactiveAchSweep: false,
+              actor: {
+                actorType: "system",
+                actorId: `stripe-webhook:${event.providerEventId}`,
+              },
             });
           }
           await service.markStripeWebhookProcessed?.({ providerEventId: event.providerEventId });

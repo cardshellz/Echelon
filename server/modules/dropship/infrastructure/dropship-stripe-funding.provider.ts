@@ -70,10 +70,17 @@ export interface DropshipAdminStripeBalanceSnapshot {
   pendingUsdCents: number;
 }
 
+export interface DropshipAdminStripeMandateAcceptance {
+  ipAddress: string;
+  userAgent: string;
+}
+
 export interface DropshipAdminStripeTopupResult {
   topupId: string;
   amountCents: number;
   status: string;
+  failureCode?: string | null;
+  failureMessage?: string | null;
   expectedAvailabilityAt: Date | null;
 }
 
@@ -118,6 +125,18 @@ export type DropshipStripeFundingWebhookEvent =
       eventType: string;
       providerAccountId: string;
       snapshot: DropshipBankBalanceSnapshot;
+    }
+  | {
+      /** Platform balance top-up changed state (`topup.succeeded`, `topup.failed`, `topup.canceled`, `topup.reversed`). */
+      kind: "platform_topup_updated";
+      providerEventId: string;
+      eventType: string;
+      topupId: string;
+      status: Stripe.Topup.Status;
+      amountCents: number;
+      vendorId: number | null;
+      failureCode: string | null;
+      failureMessage: string | null;
     }
   | {
       kind: "ignored";
@@ -218,7 +237,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
           || lowerMsg.includes("insufficient funds")
           || lowerMsg.includes("available balance");
         const guidance = isInsufficientBalance
-          ? " Card Shellz's Stripe balance is currently $0.00 — transfer funds from Card Shellz's bank into Stripe first, or pay the vendor directly from your bank and choose 'Record external payout'."
+          ? " Card Shellz's settled Stripe balance is currently below this refund amount."
           : "";
         throw new DropshipError(
           "DROPSHIP_STRIPE_REFUND_REJECTED",
@@ -447,12 +466,19 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
    * Initiate an exact-shortfall USD balance Top-Up from Card Shellz's linked
    * Stripe bank account when an ACH refund exceeds the current Stripe balance
    * and negative-balance allowance.
+   *
+   * If Stripe reports that Card Shellz's default payout `BankAccount` (`ba_...`)
+   * does not yet have an active ACH debit mandate, this automatically discovers
+   * any existing account-attached inbound `us_bank_account` PaymentMethod or
+   * records the online ACH debit mandate via `SetupIntents` (`attach_to_self: true`,
+   * `flow_directions: ["inbound"]`) and retries the top-up in the same call.
    */
   async createAdminBalanceTopup(input: {
     amountCents: number;
     vendorId: number;
     reason: string;
     idempotencyKey: string;
+    mandateAcceptance?: DropshipAdminStripeMandateAcceptance;
   }): Promise<DropshipAdminStripeTopupResult> {
     if (!Number.isSafeInteger(input.amountCents) || input.amountCents <= 0) {
       throw new DropshipError(
@@ -461,46 +487,222 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
         { vendorId: input.vendorId, amountCents: input.amountCents, retryable: false },
       );
     }
+    const stripe = this.getStripe();
+    const configuredPmId = process.env.DROPSHIP_STRIPE_TOPUP_PAYMENT_METHOD_ID?.trim() || null;
+    const configuredSourceId = process.env.DROPSHIP_STRIPE_TOPUP_SOURCE_ID?.trim() || null;
+    const baseParams: Stripe.TopupCreateParams = {
+      amount: input.amountCents,
+      currency: "usd",
+      description: `Dropship wallet settlement shortfall for Partner #${input.vendorId}: ${input.reason}`.slice(0, 250),
+      metadata: {
+        type: "dropship_wallet_settlement_shortfall_topup",
+        dropship_vendor_id: String(input.vendorId),
+      },
+      ...(configuredSourceId ? { source: configuredSourceId } : {}),
+    };
+
     try {
-      const topup = await this.getStripe().topups.create(
-        {
-          amount: input.amountCents,
-          currency: "usd",
-          description: `Dropship wallet settlement shortfall for Partner #${input.vendorId}: ${input.reason}`.slice(0, 250),
-          metadata: {
-            type: "dropship_wallet_settlement_shortfall_topup",
-            dropship_vendor_id: String(input.vendorId),
-          },
-        },
-        { idempotencyKey: input.idempotencyKey },
-      );
-      return {
-        topupId: topup.id,
-        amountCents: topup.amount,
-        status: topup.status,
-        expectedAvailabilityAt:
-          typeof topup.expected_availability_date === "number" && topup.expected_availability_date > 0
-            ? new Date(topup.expected_availability_date * 1000)
-            : null,
-      };
-    } catch (error) {
-      logStripeCallFailure(this.logger, "topups.create", error);
-      if (error instanceof Stripe.errors.StripeError) {
-        const codeTag = error.code ? ` (${error.code})` : "";
-        throw new DropshipError(
-          "DROPSHIP_STRIPE_TOPUP_REJECTED",
-          `Stripe could not initiate a $${(input.amountCents / 100).toFixed(2)} balance top-up${codeTag}: ${error.message.trim()} (Ensure Automatic Bank Debits / Top-ups are enabled on Card Shellz's payout bank account in Stripe Dashboard -> Balances -> Add funds).`,
-          {
-            operation: "topups.create",
-            vendorId: input.vendorId,
-            amountCents: input.amountCents,
-            stripeType: error.type,
-            stripeCode: error.code ?? null,
-            retryable: false,
-          },
-        );
+      const initialParams = configuredPmId
+        ? ({ ...baseParams, payment_method: configuredPmId } as Stripe.TopupCreateParams)
+        : baseParams;
+      const topup = await stripe.topups.create(initialParams, {
+        idempotencyKey: input.idempotencyKey,
+      });
+      return mapAdminTopupResult(topup);
+    } catch (firstError) {
+      if (firstError instanceof Stripe.errors.StripeError && isMissingBankAccountMandateError(firstError)) {
+        const discoveredPmId = await this.discoverExistingInboundTopupPaymentMethod(stripe);
+        if (discoveredPmId) {
+          try {
+            const topupViaExistingPm = await stripe.topups.create(
+              { ...baseParams, payment_method: discoveredPmId } as Stripe.TopupCreateParams,
+              { idempotencyKey: `${input.idempotencyKey}:existing-pm` },
+            );
+            return mapAdminTopupResult(topupViaExistingPm);
+          } catch (pmErr) {
+            logStripeCallFailure(this.logger, "topups.create.existing_pm", pmErr);
+          }
+        }
+
+        if (input.mandateAcceptance) {
+          const bankAccountId =
+            extractBankAccountIdFromMessage(firstError.message)
+            ?? (await this.resolveDefaultUsdPayoutBankAccountId(stripe));
+          if (bankAccountId) {
+            try {
+              const mandatedPmId = await this.authorizePlatformBankAccountMandate(stripe, {
+                bankAccountId,
+                mandateAcceptance: input.mandateAcceptance,
+                idempotencyKey: `${input.idempotencyKey}:mandate`,
+              });
+              try {
+                const topupAfterMandate = await stripe.topups.create(baseParams, {
+                  idempotencyKey: `${input.idempotencyKey}:after-mandate`,
+                });
+                return mapAdminTopupResult(topupAfterMandate);
+              } catch (retryDefaultErr) {
+                if (mandatedPmId && mandatedPmId.startsWith("pm_")) {
+                  const topupWithMandatedPm = await stripe.topups.create(
+                    { ...baseParams, payment_method: mandatedPmId } as Stripe.TopupCreateParams,
+                    { idempotencyKey: `${input.idempotencyKey}:after-mandate-pm` },
+                  );
+                  return mapAdminTopupResult(topupWithMandatedPm);
+                }
+                throw retryDefaultErr;
+              }
+            } catch (mandateOrRetryErr) {
+              logStripeCallFailure(this.logger, "topups.create.after_mandate", mandateOrRetryErr);
+              return this.throwFormattedTopupError(input, mandateOrRetryErr);
+            }
+          }
+        }
       }
-      throw toDropshipStripeError("topups.create", error);
+      logStripeCallFailure(this.logger, "topups.create", firstError);
+      return this.throwFormattedTopupError(input, firstError);
+    }
+  }
+
+  async retrieveAdminBalanceTopup(input: {
+    topupId: string;
+  }): Promise<DropshipAdminStripeTopupResult> {
+    try {
+      const topup = await this.getStripe().topups.retrieve(input.topupId);
+      return mapAdminTopupResult(topup);
+    } catch (error) {
+      logStripeCallFailure(this.logger, "topups.retrieve", error);
+      throw toDropshipStripeError("topups.retrieve", error);
+    }
+  }
+
+  private throwFormattedTopupError(
+    input: { amountCents: number; vendorId: number },
+    error: unknown,
+  ): never {
+    if (error instanceof Stripe.errors.StripeError) {
+      const codeTag = error.code ? ` (${error.code})` : "";
+      throw new DropshipError(
+        "DROPSHIP_STRIPE_TOPUP_REJECTED",
+        `Stripe could not initiate a $${(input.amountCents / 100).toFixed(2)} bank transfer into Stripe${codeTag}: ${error.message.trim()}`,
+        {
+          operation: "topups.create",
+          vendorId: input.vendorId,
+          amountCents: input.amountCents,
+          stripeType: error.type,
+          stripeCode: error.code ?? null,
+          retryable: false,
+        },
+      );
+    }
+    throw toDropshipStripeError("topups.create", error);
+  }
+
+  private async discoverExistingInboundTopupPaymentMethod(stripe: Stripe): Promise<string | null> {
+    try {
+      const recentTopups = await stripe.topups.list({ limit: 5 });
+      for (const tu of recentTopups.data ?? []) {
+        if (tu.status !== "pending" && tu.status !== "succeeded") continue;
+        const rawPm = (tu as unknown as { payment_method?: unknown }).payment_method;
+        const pmId =
+          typeof rawPm === "string"
+            ? rawPm
+            : rawPm && typeof rawPm === "object" && "id" in rawPm && typeof (rawPm as { id?: unknown }).id === "string"
+              ? (rawPm as { id: string }).id
+              : null;
+        if (pmId && pmId.startsWith("pm_")) {
+          return pmId;
+        }
+      }
+    } catch (error) {
+      logStripeCallFailure(this.logger, "topups.list", error);
+    }
+
+    try {
+      const recentSetupIntents = await stripe.setupIntents.list({ limit: 10 });
+      for (const si of recentSetupIntents.data ?? []) {
+        if (si.status !== "succeeded" || si.customer) continue;
+        const isSelfInbound =
+          si.attach_to_self === true || Boolean(si.flow_directions?.includes("inbound"));
+        if (!isSelfInbound) continue;
+        const pmId = idFromExpandable(si.payment_method);
+        if (pmId && pmId.startsWith("pm_")) {
+          return pmId;
+        }
+      }
+    } catch (error) {
+      logStripeCallFailure(this.logger, "setupIntents.list", error);
+    }
+
+    return null;
+  }
+
+  private async resolveDefaultUsdPayoutBankAccountId(stripe: Stripe): Promise<string | null> {
+    try {
+      const account = await stripe.accounts.retrieve({ expand: ["external_accounts"] });
+      const externalAccounts = account.external_accounts?.data ?? [];
+      const defaultUsdBank = externalAccounts.find(
+        (ext) =>
+          ext.object === "bank_account"
+          && ext.currency?.toLowerCase() === "usd"
+          && Boolean(ext.default_for_currency),
+      );
+      if (defaultUsdBank) return defaultUsdBank.id;
+      const anyUsdBank = externalAccounts.find(
+        (ext) => ext.object === "bank_account" && ext.currency?.toLowerCase() === "usd",
+      );
+      return anyUsdBank?.id ?? null;
+    } catch (error) {
+      logStripeCallFailure(this.logger, "accounts.retrieve", error);
+      return null;
+    }
+  }
+
+  private async authorizePlatformBankAccountMandate(
+    stripe: Stripe,
+    input: {
+      bankAccountId: string;
+      mandateAcceptance: DropshipAdminStripeMandateAcceptance;
+      idempotencyKey: string;
+    },
+  ): Promise<string | null> {
+    const mandateData: Stripe.SetupIntentCreateParams.MandateData = {
+      customer_acceptance: {
+        type: "online",
+        online: {
+          ip_address: input.mandateAcceptance.ipAddress,
+          user_agent: input.mandateAcceptance.userAgent,
+        },
+      },
+    };
+    try {
+      const si = await stripe.setupIntents.create(
+        {
+          confirm: true,
+          payment_method: input.bankAccountId,
+          payment_method_types: ["us_bank_account"],
+          attach_to_self: true,
+          flow_directions: ["inbound"],
+          mandate_data: mandateData,
+        },
+        { idempotencyKey: `${input.idempotencyKey}:self` },
+      );
+      return idFromExpandable(si.payment_method);
+    } catch (selfErr) {
+      if (
+        selfErr instanceof Stripe.errors.StripeError
+        && /attach_to_self|flow_directions|customer/i.test(selfErr.message)
+      ) {
+        const siFallback = await stripe.setupIntents.create(
+          {
+            confirm: true,
+            payment_method: input.bankAccountId,
+            payment_method_types: ["us_bank_account"],
+            mandate_data: mandateData,
+          },
+          { idempotencyKey: `${input.idempotencyKey}:direct` },
+        );
+        return idFromExpandable(siFallback.payment_method);
+      }
+      throw selfErr;
     }
   }
 
@@ -801,6 +1003,27 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
         eventType: event.type,
         providerAccountId: account.id,
         snapshot: bankBalanceSnapshotFromAccount(account),
+      };
+    }
+    if (
+      event.type === "topup.succeeded"
+      || event.type === "topup.failed"
+      || event.type === "topup.canceled"
+      || event.type === "topup.reversed"
+    ) {
+      const topup = event.data.object as Stripe.Topup;
+      const rawVendorId = topup.metadata?.dropship_vendor_id?.trim() ?? "";
+      const parsedVendorId = /^\d+$/.test(rawVendorId) ? Number(rawVendorId) : null;
+      return {
+        kind: "platform_topup_updated",
+        providerEventId: event.id,
+        eventType: event.type,
+        topupId: topup.id,
+        status: topup.status,
+        amountCents: Number.isSafeInteger(topup.amount) && topup.amount > 0 ? topup.amount : 0,
+        vendorId: parsedVendorId && Number.isSafeInteger(parsedVendorId) && parsedVendorId > 0 ? parsedVendorId : null,
+        failureCode: topup.failure_code ?? null,
+        failureMessage: topup.failure_message ?? null,
       };
     }
 
@@ -1520,4 +1743,32 @@ function titleCase(value: string): string {
     .filter(Boolean)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
     .join(" ");
+}
+
+function mapAdminTopupResult(topup: Stripe.Topup): DropshipAdminStripeTopupResult {
+  return {
+    topupId: topup.id,
+    amountCents: topup.amount,
+    status: topup.status,
+    failureCode: topup.failure_code ?? null,
+    failureMessage: topup.failure_message ?? null,
+    expectedAvailabilityAt:
+      typeof topup.expected_availability_date === "number" && topup.expected_availability_date > 0
+        ? new Date(topup.expected_availability_date * 1000)
+        : null,
+  };
+}
+
+function isMissingBankAccountMandateError(error: Stripe.errors.StripeError): boolean {
+  const msg = error.message || "";
+  return (
+    error.code === "mandate_invalid"
+    || /must have an active mandate/i.test(msg)
+    || /associate a mandate with this BankAccount/i.test(msg)
+  );
+}
+
+function extractBankAccountIdFromMessage(message: string): string | null {
+  const match = message.match(/\b(ba_[A-Za-z0-9]+)\b/);
+  return match?.[1] ?? null;
 }
