@@ -21,6 +21,7 @@ run.sequential("real receiving custody commands and normal inventory recognition
   beforeAll(async () => {
     harness = await createFlowCostHarness(url!);
     await seedFlowMasterData(harness);
+    await harness.pool.query("UPDATE warehouse.warehouse_locations SET location_type='reserve' WHERE id=99");
     // The FLOW harness owns Identity DDL and cleanup. Custody grants use IDs
     // 10-12 so they remain separate from its RFQ editor role/permission (ID 1).
     await harness.pool.query(`INSERT INTO identity.users(id,username,password,role,active) VALUES
@@ -62,8 +63,19 @@ run.sequential("real receiving custody commands and normal inventory recognition
   const unknownBody = (quantity = 5) => ({ kind: "unidentified", quantity, unitLabel: "sealed bag",
     description: "Unidentified delivery", observedSku: null, condition: "unexpected", holdingLocationId: 100,
     reason: REFERENCE, evidenceReference: "photo-42" });
-  async function unknown() {
+  async function linkPurchase(source: Awaited<ReturnType<typeof receipt>>, orderQty: number) {
+    const purchase = (await harness.pool.query(`INSERT INTO procurement.purchase_orders(po_number,vendor_id,status,warehouse_id)
+      VALUES($1,5,'sent',1) RETURNING id`, [`HOLD-${source.order.id}`])).rows[0];
+    const line = (await harness.pool.query(`INSERT INTO procurement.purchase_order_lines
+      (purchase_order_id,line_number,product_id,product_variant_id,sku,order_qty,unit_cost_cents,unit_cost_mills,status)
+      VALUES($1,1,100,201,'PROC-UAT-FLOW-A-EACH',$2,123,12340,'open') RETURNING id`, [purchase.id, orderQty])).rows[0];
+    await harness.pool.query("UPDATE procurement.receiving_orders SET source_type='po',purchase_order_id=$1 WHERE id=$2", [purchase.id, source.order.id]);
+    await harness.pool.query("UPDATE procurement.receiving_lines SET purchase_order_line_id=$1 WHERE id=$2", [line.id, source.line.id]);
+    return { purchaseOrderId: Number(purchase.id), purchaseOrderLineId: Number(line.id) };
+  }
+  async function unknown(assigned = true) {
     const source = await receipt();
+    if (assigned) await linkPurchase(source, 100);
     const result = await success("intake", source.order.id, unknownBody());
     return { ...source, result };
   }
@@ -127,6 +139,145 @@ run.sequential("real receiving custody commands and normal inventory recognition
     await expect(execute("intake", source.order.id, body, key, "custody-inventory")).rejects.toMatchObject({ code: "RECEIVING_CUSTODY_LEGACY_RECOVERY_REQUIRED" });
     expect((await harness.pool.query("SELECT count(*)::int AS n FROM procurement.receiving_quarantine_observations WHERE receiving_order_id=$1", [source.order.id])).rows[0].n).toBe(1);
   });
+  it("requires an exact PO assignment for unexpected goods and never creates one or a payable", async () => {
+    const source = await unknown(false);
+    const before = await stock();
+    const result = await execute("prepare-acceptance", source.result.observation.id, await acceptanceBody(source.order.id));
+    expect(result).toMatchObject({ httpStatus: 409, body: { code: "RECEIVING_CUSTODY_PURCHASE_SOURCE_REQUIRED" } });
+    const body = { expectedVersion: 0, observationQty: 5, outcomeReviewed: true, reason: "Unordered package", evidenceReference: "Carrier-12" };
+    for (const kind of ["return_replacement", "return_credit", "scrap_credit", "scrap_loss"]) {
+      expect(await execute("disposition", source.result.observation.id, { ...body, kind }))
+        .toMatchObject({ httpStatus: 409, body: { code: "RECEIVING_CUSTODY_PURCHASE_SOURCE_REQUIRED" } });
+    }
+    const returned = await success("disposition", source.result.observation.id, { ...body, kind: "unexpected_return" });
+    expect(returned.observation).toMatchObject({ physicalHeldQty: 0, returnedQty: 5, version: 1, purchaseOrderLineId: null });
+    expect(await stock()).toEqual(before);
+  });
+
+  async function damagedOrder(acceptedQty: number, heldQty: number, costMills = 12340) {
+    const source = await receipt();
+    const order = await linkPurchase(source, acceptedQty + heldQty);
+    if (costMills !== 12340) {
+      await harness.pool.query("UPDATE procurement.purchase_order_lines SET unit_cost_mills=$1,unit_cost_cents=1 WHERE id=$2",
+        [costMills, order.purchaseOrderLineId]);
+    }
+    const [line] = await harness.storage.getReceivingLines(source.order.id, harness.database);
+    const held = await success("intake", source.order.id, { kind: "receipt_line", receivingLineId: line.id,
+      expectedUnitVersion: receivingUnitVersion(line), acceptedQty, heldQty, countsReviewed: true, condition: "damaged",
+      holdingLocationId: 100, reason: REFERENCE, evidenceReference: "INSPECTION-09" });
+    await harness.receiving.close(source.order.id, ACTOR);
+    return { ...order, receiptId: source.order.id, observationId: held.observation.id };
+  }
+  const departure = (kind: string, expectedVersion: number, observationQty: number) => ({
+    kind, expectedVersion, observationQty, outcomeReviewed: true,
+    evidenceReference: `DOC-${kind}-${expectedVersion}`, reason: "Reviewed with supplier",
+  });
+  async function obligation(id: number) {
+    return (await harness.pool.query(`SELECT order_qty, received_qty, cancelled_qty,
+      (SELECT count(*)::int FROM procurement.vendor_invoices) AS invoices,
+      (SELECT count(*)::int FROM procurement.ap_payments) AS payments
+      FROM procurement.purchase_order_lines WHERE id=$1`, [id])).rows[0];
+  }
+
+  it("splits 20 held pieces across five outcomes without billing, paying, or releasing stock twice", async () => {
+    const { receiptId, observationId, purchaseOrderLineId, purchaseOrderId } = await damagedOrder(980, 20);
+    const before = await stock();
+    const opening = await obligation(purchaseOrderLineId);
+    expect(opening).toMatchObject({ order_qty: 1000, received_qty: 980 });
+    const legacy = { expectedVersion: 0, observationQty: 1, evidenceReference: "carrier", reason: "Damaged" };
+    expect(await execute("return", observationId, legacy)).toMatchObject({ httpStatus: 409, body: { code: "RECEIVING_CUSTODY_DISPOSITION_REQUIRED" } });
+    for (const actor of ["custody-inventory", "custody-scoped", "custody-inactive"]) {
+      expect(await execute("disposition", observationId, departure("scrap_loss", 0, 1), randomUUID(), actor))
+        .toMatchObject({ httpStatus: 403 });
+    }
+    const ids: number[] = [];
+    const kinds = ["return_replacement", "return_credit", "scrap_credit", "scrap_loss"];
+    for (const [version, kind] of kinds.entries()) {
+      const key = randomUUID();
+      const request = departure(kind, version, 4);
+      const first = await success("disposition", observationId, request, key);
+      expect(await execute("disposition", observationId, request, key)).toMatchObject({ replayed: true, body: first });
+      await expect(execute("disposition", observationId, { ...request, observationQty: 3 }, key))
+        .rejects.toMatchObject({ code: "FINANCIAL_COMMAND_IDEMPOTENCY_KEY_REUSED" });
+      const event = first.observation.dispositions.at(-1)!;
+      ids.push(event.id);
+      expect(event).toMatchObject({ kind, actorId: ACTOR, observationQty: 4, reason: request.reason,
+        settlement: version === 0 ? null : { purchaseOrderId, closedPieces: 4, unitCostMills: 12340,
+          lossCents: kind === "scrap_loss" ? 494 : null, currency: "USD" } });
+      expect(await stock()).toEqual(before);
+    }
+    const { readSupplierCreditReturns } = await import("../../infrastructure/supplier-credit-source.repository");
+    const eligible = await harness.database.transaction(tx => readSupplierCreditReturns(tx,
+      { purchase_order_line_id: purchaseOrderLineId, vendor_id: 5 }, false));
+    expect(eligible.map(row => row.id)).toEqual([ids[1], ids[2]]);
+    const inventoryView = await harness.database.transaction(tx => readView(tx, receiptId, "custody-inventory"));
+    expect(inventoryView.observations[0].dispositions.map(event => event.settlement)).toEqual([null, null, null, null]);
+    expect(await obligation(purchaseOrderLineId)).toEqual({ ...opening, cancelled_qty: 12 });
+    const prepared = await success("prepare-acceptance", observationId, await acceptanceBody(receiptId, 4, 4, 4));
+    expect(prepared.observation).toMatchObject({ physicalHeldQty: 4, unallocatedQty: 0, awaitingReceiptQty: 4 });
+    await harness.receiving.close(prepared.acceptance!.receivingOrderId, ACTOR);
+    await harness.receiving.close(prepared.acceptance!.receivingOrderId, ACTOR);
+    expect(await obligation(purchaseOrderLineId)).toEqual({ ...opening, received_qty: 984, cancelled_qty: 12 });
+    expect((await harness.database.transaction(tx => readView(tx, receiptId, ACTOR))).observations[0])
+      .toMatchObject({ physicalHeldQty: 0, returnedQty: 16, receivedQty: 4, version: 6 });
+  });
+
+  it("rounds cumulative scrap losses once and serializes competing approvals on the same version", async () => {
+    const { observationId, purchaseOrderLineId } = await damagedOrder(0, 2, 50);
+    const simultaneous = await Promise.all([execute("disposition", observationId, departure("scrap_loss", 0, 1)),
+      execute("disposition", observationId, departure("scrap_loss", 0, 1))]);
+    expect(simultaneous.map(r => r.httpStatus).sort()).toEqual([200, 409]);
+    expect(simultaneous.find(r => r.httpStatus === 409)?.body).toMatchObject({ code: "RECEIVING_CUSTODY_STALE" });
+    const result = await success("disposition", observationId, departure("scrap_loss", 1, 1));
+    expect(result.observation.dispositions.map(event => event.settlement?.lossCents)).toEqual([1, 0]);
+    expect(await obligation(purchaseOrderLineId)).toMatchObject({ cancelled_qty: 2, received_qty: 0 });
+  });
+
+  it("rechecks the original operator against live grants before returning disposition evidence", async () => {
+    const { authorizeCustodyReplay } = await import("../../application/receiving-quarantine.service");
+    const authorize = () => harness.database.transaction(tx => authorizeCustodyReplay(tx, ACTOR, "disposition"));
+    await expect(authorize()).resolves.toBeUndefined();
+    await harness.pool.query("DELETE FROM identity.auth_role_permissions WHERE role_id=10 AND permission_id=11");
+    try {
+      await expect(authorize()).rejects.toMatchObject({ statusCode: 403, code: "RECEIVING_CUSTODY_FORBIDDEN" });
+    } finally {
+      await harness.pool.query("INSERT INTO identity.auth_role_permissions(role_id,permission_id) VALUES(10,11)");
+    }
+  });
+
+  it("rejects and replays a purchase conflict without releasing custody", async () => {
+    const { observationId, purchaseOrderId, receiptId } = await damagedOrder(8, 2);
+    await harness.pool.query("UPDATE procurement.purchase_orders SET physical_status='short_closed' WHERE id=$1", [purchaseOrderId]);
+    const key = randomUUID();
+    const request = departure("return_credit", 0, 1);
+    const result = await execute("disposition", observationId, request, key);
+    expect(result).toMatchObject({ httpStatus: 409, terminalState: "rejected", body: { code: "QUARANTINE_PURCHASE_CONFLICT" } });
+    expect(await execute("disposition", observationId, request, key)).toMatchObject({ replayed: true, body: result.body });
+    expect((await harness.database.transaction(tx => readView(tx, receiptId, ACTOR))).observations[0])
+      .toMatchObject({ version: 0, physicalHeldQty: 2, dispositions: [] });
+  });
+
+  it("rolls back PO closure when immutable custody evidence fails and recovers on the same key", async () => {
+    const { observationId, purchaseOrderLineId, receiptId } = await damagedOrder(8, 2);
+    const before = await obligation(purchaseOrderLineId);
+    const key = randomUUID();
+    const body = departure("scrap_credit", 0, 1);
+    await harness.pool.query("ALTER TABLE procurement.receiving_quarantine_dispositions ADD CONSTRAINT test_custody_failure CHECK (kind <> 'scrap_credit') NOT VALID");
+    try {
+      await expect(execute("disposition", observationId, body, key)).rejects.toThrow();
+      expect(await obligation(purchaseOrderLineId)).toEqual(before);
+      expect((await harness.database.transaction(tx => readView(tx, receiptId, ACTOR))).observations[0])
+        .toMatchObject({ version: 0, physicalHeldQty: 2 });
+    } finally {
+      await harness.pool.query("ALTER TABLE procurement.receiving_quarantine_dispositions DROP CONSTRAINT test_custody_failure");
+    }
+    await expect.poll(async () => (await harness.pool.query(
+      "SELECT next_attempt_at <= transaction_timestamp() AS due FROM public.financial_command_results WHERE idempotency_key=$1 AND status='retryable'",
+      [key])).rows[0]?.due, { timeout: 6_000 }).toBe(true);
+    await success("disposition", observationId, body, key);
+    expect(await obligation(purchaseOrderLineId)).toEqual({ ...before, cancelled_qty: 1 });
+  });
+
   it("prepares partial unidentified acceptance without stock, then cancels it without deleting its source", async () => {
     const source = await unknown(); const before = await stock();
     const result = await success("prepare-acceptance", source.result.observation.id, await acceptanceBody(source.order.id));
@@ -138,7 +289,7 @@ run.sequential("real receiving custody commands and normal inventory recognition
       .toEqual([{ received_qty: 0, expected_qty: 0 }]);
     await expect(harness.receiving.deleteLine(result.acceptance!.receivingLineId)).rejects.toThrow(/custody history/);
   });
-  it("moves pending custody to received only with normal close and preserves reviewed manual cost", async () => {
+  it("moves pending custody to received only with normal close and preserves reviewed purchase cost", async () => {
     const source = await unknown();
     const prepared = await success("prepare-acceptance", source.result.observation.id, await acceptanceBody(source.order.id));
     await harness.receiving.close(source.order.id, ACTOR);

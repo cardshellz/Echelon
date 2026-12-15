@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "migration": "900000082000022170001_receiving_quarantine_dispositions.sql",
+  "generation": 82,
+  "pr": 2217,
+  "ordinal": 1,
+  "after": [
+    "900000004000017890001_receiving_quarantine.sql",
+    "900000081000022160001_financial_command_operators.sql"
+  ]
+}

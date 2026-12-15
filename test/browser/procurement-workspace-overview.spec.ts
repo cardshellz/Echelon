@@ -34,7 +34,7 @@ function fixture(): ProcurementWorkspace {
     exceptions: [],
     primaryActionId: "receive",
     actions: [
-      { id: "receive", owner: "receiving", label: "Review receipts", href: "/purchase-orders/17?tab=receipts" },
+      { id: "receive", owner: "receiving", label: "Find delivery", href: "/receiving?purchaseOrderId=17" },
       { id: "putaway", owner: "inventory", label: "Open putaway", href: "/receiving?tab=putaway" },
       { id: "review", owner: "purchasing", label: "Order details", href: "/purchase-orders/17?tab=lifecycle" },
       { id: "history", owner: "purchasing", label: "History", href: "/purchase-orders/17?tab=history" },
@@ -53,6 +53,10 @@ async function prepare(page: Page, permissions?: string[]) {
   await page.route("**/api/purchase-orders?*", route => route.request().method() === "GET"
     ? route.fulfill({ json: { purchaseOrders: [{ ...po(17), createdAt: "2026-01-03T16:00:00Z" }], total: 1 } })
     : route.fallback());
+  await page.route("**/api/purchase-orders/17/receive-options", route => route.fulfill({ json: {
+    purchaseOrderId: 17, poNumber: "TEST-PO-17", shipmentOptions: [],
+    poDirect: { allowed: true, warning: "Direct receipt available." },
+  } }));
   return { state, failures };
 }
 
@@ -73,7 +77,7 @@ test("overview keeps the list search, filters and keyboard focus through shipmen
   await expect(workspace.getByRole("heading", { level: 1 })).toHaveText("Northstar Packaging");
   await expect(workspace.getByLabel("Order balances")).toContainText("$2,000.00");
   await expect(workspace.getByLabel("Order balances").getByText("400", { exact: true })).toBeVisible();
-  await expect(workspace.getByRole("link", { name: "Review receipts" })).toHaveCount(1);
+  await expect(workspace.getByRole("link", { name: "Find delivery" })).toHaveCount(1);
   await expect(workspace.locator("form")).toHaveCount(0);
   await page.evaluate(() => document.fonts.ready);
   await expect(page.getByRole("navigation", { name: "Order navigation" })).toBeInViewport();
@@ -98,10 +102,13 @@ test("overview keeps the list search, filters and keyboard focus through shipmen
 test("reads lead to the original receiving, putaway and payment screens with no commands", async ({ page }) => {
   const { failures } = await prepare(page);
   await page.goto(overview);
-  await link(page, "Review receipts").click();
-  await expect(page.getByRole("tab", { name: /^Receipts/ })).toHaveAttribute("data-state", "active");
+  await link(page, "Find delivery").click();
+  await expect(page).toHaveURL(/receiving\?purchaseOrderId=17/);
+  await expect(page.getByRole("dialog")).toContainText("TEST-PO-17");
+  await page.reload();
+  await expect(page.getByRole("dialog")).toContainText("TEST-PO-17");
   await page.goBack();
-  await expect(link(page, "Review receipts")).toBeFocused();
+  await expect(link(page, "Find delivery")).toBeFocused();
   await link(page, "TEST-RECEIPT-31").click();
   await expect(page.getByRole("dialog").getByRole("heading", { name: /^Receipt TEST-RECEIPT-31/ })).toBeVisible();
   await page.keyboard.press("Escape");
@@ -137,7 +144,7 @@ test("zero, unknown and restricted values stay distinct, including a narrow dark
   await expect(area.getByLabel("Order balances").getByText("Unavailable")).toBeVisible();
   await expect(link(page, "TEST-RECEIPT-31")).toHaveCount(0);
   await expect(area.getByText("TEST-RECEIPT-31")).toBeVisible();
-  await expect(link(page, "Review receipts")).toHaveCount(0);
+  await expect(link(page, "Find delivery")).toHaveCount(0);
   await area.getByText("Balance details").click();
   await expect(area.getByText("$0.00", { exact: true }).first()).toBeVisible();
   await expect(area.getByText("$600.00", { exact: true }).first()).toBeVisible();

@@ -1,3 +1,4 @@
+import { registerReceiptAdmissionCases } from "./receipt-admission.cases";
 import { registerReceivingEntryRecoveryCases } from "./receiving-entry-recovery.cases";
 import { registerPutawayCases } from "./putaway.cases";
 import { registerReceivingEntryHttpRecoveryCases } from "./receiving-entry-http.cases";
@@ -562,6 +563,7 @@ run.sequential("Receipt integrity with the activated quantity ledger", () => {
     await expect(service.close(50, ACTOR)).rejects.toThrow(/receipt integrity injected PO history failure/);
     expect(await state()).toEqual(before);
   });
+  registerReceiptAdmissionCases({ context: () => context, service: () => service, actorId: ACTOR, linkReceiptToMatchingPO, executeReversal });
   registerReceivingEntryRecoveryCases({ context: () => context, service: () => service, actorId: ACTOR, now: NOW });
   registerPutawayCases({ context: () => context, service: () => service, actorId: ACTOR, now: NOW, executeReversal });
   registerReceivingEntryHttpRecoveryCases({ context: () => context, service: () => service, actorId: ACTOR });

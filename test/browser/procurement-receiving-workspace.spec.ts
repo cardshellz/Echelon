@@ -1,3 +1,4 @@
+import { postReviewedReceipt, respondToDockRequest } from "./procurement-receiving-helpers";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { installFixtures, receipt } from "./procurement-fixtures";
 import { openReceivingLineOptions, openReceivingMoreActions, openReceivingPackSelector, openReceivingSetup } from "./procurement-receiving-helpers";
@@ -56,6 +57,11 @@ async function setupWorkspace(page: Page, status: "draft" | "open" = "draft", pe
       }
       if (path === "/api/receiving/31") return route.fulfill({ json: state.order });
       if (path === "/api/receiving") return route.fulfill({ json: [state.order] });
+      if (path === "/api/v1/receiving/orders/31/review") return respondToDockRequest(route, state.order.lines);
+      if (path === "/api/v1/receiving/orders/31/destinations") return route.fulfill({ json: {
+        receivingOrderId: 31, defaultDock: { id: 5, code: "FLOOR" },
+        destinations: [{ id: 5, code: "FLOOR", locationType: "receiving", primaryForLineIds: [] }],
+      } });
       if (path === "/api/warehouses") return route.fulfill({ json: [{ id: 1, code: "LEON", name: "Leonberg" }] });
       if (path === "/api/warehouse/locations") return route.fulfill({ json: [
         { id: 5, code: "FLOOR", name: "Receiving floor", warehouseId: 1, isActive: 1, locationType: "receiving" },
@@ -68,12 +74,10 @@ async function setupWorkspace(page: Page, status: "draft" | "open" = "draft", pe
       state.order.status = "open";
       return route.fulfill({ json: state.order });
     }
-    if (path === "/api/receiving/31/close" && request.method() === "POST") {
+    if (path === "/api/v1/receiving/orders/31/post" && request.method() === "POST") {
       state.writes.push({ path, body: request.postDataJSON() as Record<string, unknown> });
       state.order.status = "closed";
-      return route.fulfill({ json: { success: true, order: { id: 31, status: "closed" },
-        linesProcessed: state.order.lines.length, unitsReceived: state.order.lines.reduce((sum, line) => sum + line.receivedQty, 0),
-        costReconciliation: { state: "applied" } } });
+      return respondToDockRequest(route, state.order.lines);
     }
     if (/^\/api\/receiving\/lines\/\d+$/.test(path) && request.method() === "PATCH") {
       const body = request.postDataJSON() as Record<string, unknown>;
@@ -258,11 +262,11 @@ test("a saved multi-pack receipt finalizes without obsolete PO pack warnings", a
   await expect(page.getByTestId("receive-validation-warnings")).toHaveCount(0);
   await expect(count(page)).toHaveValue("160");
   await expect(row(page)).toContainText("800,000 pieces saved");
-  await page.getByTestId("btn-close-receipt").click();
+  await postReviewedReceipt(page);
   await expect(page.getByText("Receipt closed — inventory updated", { exact: true })).toBeVisible();
   expect(state.order.status).toBe("closed");
   expect(state.order.lines.map(line => ({ id: line.id, count: line.receivedQty, factor: line.unitsPerVariantSnapshot }))).toEqual(saved);
-  expect(state.writes.filter(write => write.path.endsWith("/close"))).toHaveLength(1);
+  expect(state.writes.filter(write => write.path.endsWith("/post"))).toHaveLength(1);
   expect(failures).toEqual([]);
 });
 

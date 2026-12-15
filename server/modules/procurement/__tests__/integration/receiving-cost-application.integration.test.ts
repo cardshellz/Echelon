@@ -320,6 +320,48 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
   });
 
   describe("receipt source admission", () => {
+    it("creates one consolidated delivery under concurrent starts, then posts each supplier and cost origin once", async () => {
+      await pool.query(`
+        INSERT INTO procurement.vendors(id,code,name) VALUES(6,'SECOND-VENDOR','Second vendor');
+        INSERT INTO procurement.purchase_orders(id,po_number,vendor_id,status,warehouse_id)
+          VALUES(12,'SECOND-PO',6,'sent',1);
+        INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,product_id,product_variant_id,expected_receive_variant_id,expected_receive_units_per_variant,sku,
+          order_qty,unit_cost_cents,unit_cost_mills,total_product_cost_cents,packaging_cost_cents,line_total_cents,status)
+          VALUES(22,12,1,100,200,200,50,'AUDIT-PRODUCT',50,200,20000,10000,0,10000,'open');
+        INSERT INTO procurement.inbound_shipment_lines(id,inbound_shipment_id,purchase_order_id,purchase_order_line_id,product_variant_id,sku,qty_shipped,carton_count,allocated_cost_cents)
+          VALUES(12,1,12,22,200,'AUDIT-PRODUCT',50,1,0);
+        INSERT INTO warehouse.warehouse_locations(id,warehouse_id,code,location_type) VALUES(100,1,'RCV-DOCK','receiving');
+        INSERT INTO warehouse.product_locations(product_variant_id,warehouse_location_id,name,location,zone,is_primary,status)
+          VALUES(200,99,'Primary','AUDIT-DOCK','SHELF',1,'active')`);
+      await expect(purchasing.createReceiptFromShipment(1, actorId)).rejects.toMatchObject({ statusCode: 409 });
+      const [receipt, other] = await Promise.all([[12, 10], [10, 12]].map(purchaseOrderIds =>
+        purchasing.createReceiptFromShipment(1, actorId, { purchaseOrderIds })));
+      expect(receipt).toMatchObject({ id: other.id, purchaseOrderId: null, vendorId: null, warehouseId: 1 });
+      const resumed = await purchasing.createReceiptFromShipment(1, actorId, { purchaseOrderId: 12 });
+      expect(resumed).toMatchObject({ id: receipt.id, reusedExisting: true });
+      const lines = await storage.getReceivingLines(receipt.id);
+      expect(lines).toHaveLength(2);
+      await receiving.open(receipt.id, actorId);
+      for (const line of lines) {
+        expect(line.putawayLocationId).toBeNull();
+        await receiving.updateLine(line.id, {
+          receivedQty: line.expectedQty, expectedUnitVersion: receivingUnitVersion(line),
+        }, actorId);
+      }
+      const result = await receiving.close(receipt.id, actorId);
+      expect(result).toMatchObject({ dockStagedCount: 2, poReconciliation: {
+        appliedLines: 2, purchaseOrders: [{ purchaseOrderId: 10 }, { purchaseOrderId: 12 }],
+      } });
+      await receiving.close(receipt.id, actorId);
+      expect((await pool.query(`SELECT r.purchase_order_id, r.qty_received, l.inbound_shipment_line_id,
+        o.purchase_order_line_id, l.putaway_location_id, l.putaway_complete
+        FROM procurement.po_receipts r JOIN procurement.receiving_lines l ON l.id=r.receiving_line_id
+        JOIN inventory.lot_cost_origins o ON o.receiving_line_id=l.id ORDER BY r.purchase_order_id`)).rows).toEqual([
+        { purchase_order_id: 10, qty_received: 100, inbound_shipment_line_id: 11, purchase_order_line_id: 21, putaway_location_id: 100, putaway_complete: 0 },
+        { purchase_order_id: 12, qty_received: 50, inbound_shipment_line_id: 12, purchase_order_line_id: 22, putaway_location_id: 100, putaway_complete: 0 },
+      ]);
+    });
+
     async function directCount(packs: number) {
       const draft = await purchasing.createReceiptFromPO(10, actorId);
       const [line] = await storage.getReceivingLines(draft.id);
@@ -373,6 +415,36 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
       expect(await posted()).toEqual({ received_qty: 1100, credited: 1100, packs: 22 });
       expect((await pool.query("SELECT qty_shipped FROM procurement.inbound_shipment_lines ORDER BY id")).rows)
         .toEqual([{ qty_shipped: 600 }, { qty_shipped: 400 }]);
+    });
+
+    it("keeps an in-flight assignment outstanding even when another delivery meets the gross order quantity", async () => {
+      await pool.query(`
+        UPDATE procurement.purchase_order_lines SET order_qty=200 WHERE id=21;
+        INSERT INTO procurement.inbound_shipments(id,shipment_number,status,allocation_method_default)
+          VALUES(2,'SHIP-INFLIGHT','in_transit','by_line_count');
+        INSERT INTO procurement.inbound_shipment_lines(id,inbound_shipment_id,purchase_order_id,purchase_order_line_id,product_variant_id,
+          sku,qty_shipped,carton_count,allocated_cost_cents) VALUES(12,2,10,21,200,'AUDIT-PRODUCT',100,2,0)`);
+      const receipt = await purchasing.createReceiptFromShipment(1, actorId, { purchaseOrderId: 10 });
+      const [line] = await storage.getReceivingLines(receipt.id);
+      await receiving.open(receipt.id, actorId);
+      await receiving.updateLine(line.id, { receivedQty: 4, putawayLocationId: 99, expectedUnitVersion: receivingUnitVersion(line) }, actorId);
+      await receiving.close(receipt.id, actorId, { allowOverReceipt: true, reviewVersion: await review(receipt.id) });
+      const snapshot = async () => (await pool.query(`
+        SELECT po.status, po.physical_status, po.financial_status, pol.status AS line_status, pol.order_qty, pol.received_qty,
+          (SELECT count(*)::int FROM procurement.vendor_invoices) AS invoices,
+          (SELECT count(*)::int FROM procurement.ap_payments) AS payments
+        FROM procurement.purchase_orders po JOIN procurement.purchase_order_lines pol ON pol.purchase_order_id=po.id
+        WHERE pol.id=21`)).rows[0];
+      const before = await snapshot();
+      expect(before).toMatchObject({ status: "partially_received", physical_status: "receiving",
+        line_status: "partially_received", order_qty: 200, received_qty: 200, payments: 0 });
+      await expect(purchasing.closeShort(10, "Supplier short-shipped", actorId)).rejects.toMatchObject({
+        statusCode: 409, details: { code: "PO_CLOSE_SHORT_SHIPMENT_PENDING", shipmentIds: [2] },
+      });
+      expect(await snapshot()).toEqual(before);
+      await pool.query("UPDATE procurement.inbound_shipments SET status='delivered' WHERE id=2");
+      await purchasing.closeShort(10, "Supplier short-shipped", actorId);
+      expect(await snapshot()).toEqual({ ...before, status: "closed", physical_status: "short_closed", line_status: "closed" });
     });
 
     it("excludes a saved draft assignment from direct intake and releases it on cancellation", async () => {

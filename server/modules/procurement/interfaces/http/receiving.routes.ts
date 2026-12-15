@@ -6,7 +6,8 @@ import { ReceivingError } from "../../application/receiving.service";
 import { registerReceiptReversalRoutes } from "./receipt-reversal.routes";
 import { registerReceivingQuarantineRoutes } from "./receiving-quarantine.routes";
 import { withReceivingUnitVersion } from "../../application/receiving-unit-contract";
-import type { Express } from "express";
+import type { Express, Request } from "express";
+import { registerDockPostingRoutes, type PostedDelivery } from "./dock-posting.routes";
 import { procurementStorage } from "../..";
 import { catalogStorage } from "../../../catalog";
 import { warehouseStorage } from "../../../warehouse";
@@ -77,7 +78,48 @@ function resolveUnitCostPair(
   return { cents: cents as number, mills: centsToMills(cents as number) };
 }
 
+function notifyPosted(req: Request, id: number, result: PostedDelivery) {
+  notificationService.notify("po_received", {
+    title: `Receiving Complete: ${result.order?.receiptNumber || `#${id}`}`,
+    message: result.unitsReceived ? `${result.unitsReceived} units received` : undefined,
+    data: { receivingOrderId: id },
+  }).catch((error: unknown) => logger.warn("procurement.receiving_routes", {
+    message: "Receipt notification failed", receivingOrderId: id, error,
+  }));
+  const { replenishment: rcvReplen, picking: rcvPicking } = req.app.locals.services;
+  if (rcvReplen && result.putawayLocationIds?.length && typeof rcvReplen.checkReplenForLocation === "function") {
+    for (const locId of result.putawayLocationIds) {
+      rcvReplen.checkReplenForLocation(locId).catch((err: unknown) =>
+        logger.warn("procurement.receiving_routes", { message: `[Replen] Post-receiving check failed for loc ${locId}:`, error: err }),
+      );
+    }
+  }
+  if (
+    rcvReplen &&
+    typeof rcvReplen.reevaluateReplenForProduct === "function" &&
+    Array.isArray(result.expressPutawayProductIds)
+  ) {
+    for (const productId of result.expressPutawayProductIds) {
+      rcvReplen.reevaluateReplenForProduct(productId).catch((err: unknown) =>
+        logger.warn("procurement.receiving_routes", { message: `[Replen] Post-receiving reevaluate failed for product ${productId}:`, error: err }),
+      );
+    }
+  }
+  if (
+    rcvPicking &&
+    typeof rcvPicking.wakeShortedExceptionOrdersForVariant === "function" &&
+    Array.isArray(result.expressPutawayVariantIds)
+  ) {
+    for (const variantId of result.expressPutawayVariantIds) {
+      rcvPicking.wakeShortedExceptionOrdersForVariant(variantId, "receive_express").catch((err: unknown) =>
+        logger.warn("procurement.receiving_routes", { message: `[Picking] Post-receiving order wakeup failed for variant ${variantId}:`, error: err }),
+      );
+    }
+  }
+}
+
 export function registerReceivingRoutes(app: Express) {
+  registerDockPostingRoutes(app, notifyPosted);
   const requireReceivingRead = requireAnyPermission(...RECEIVING_READ_GRANTS);
   registerReceivingEntryRoutes(app);
   registerReceivingQuarantineRoutes(app);
@@ -164,6 +206,8 @@ export function registerReceivingRoutes(app: Express) {
       }
 
       const lines = await storage.getReceivingLines(id);
+      const owners = order.inboundShipmentId && order.purchaseOrderId == null
+        ? await req.app.locals.services.receiving.receiptLineOwners(lines) : null;
       logger.info("procurement.receiving_routes", { message: "[RECEIVING] Lines count:", detail: lines.length });
 
       const vendor = order.vendorId ? await storage.getVendorById(order.vendorId) : null;
@@ -173,7 +217,10 @@ export function registerReceivingRoutes(app: Express) {
       const enrichedLines = lines.map(line => {
         const reversalCapability = capabilities.lines.get(line.id);
         if (!reversalCapability) throw new Error("Receipt lines changed while loading return history; reload the receipt");
-        return { ...withReceivingUnitVersion(line), reversalCapability };
+        const owner = line.purchaseOrderLineId == null ? undefined : owners?.get(line.purchaseOrderLineId);
+        return { ...withReceivingUnitVersion(line), reversalCapability,
+          purchaseOrderId: owner?.purchaseOrderId ?? order.purchaseOrderId ?? null,
+          poNumber: owner?.poNumber ?? order.poNumber ?? null };
       });
       res.json({ ...order, lines: enrichedLines, vendor, reversalCapability: capabilities.order });
     } catch (error: any) {
@@ -250,43 +297,7 @@ export function registerReceivingRoutes(app: Express) {
       }
       const result = await rcvService.close(id, req.session.user?.id || null, options.data);
       if (result.replayed) return res.json(result);
-      notificationService.notify("po_received", {
-        title: `Receiving Complete: ${(result.order as any)?.orderNumber || `#${req.params.id}`}`,
-        message: result.unitsReceived ? `${result.unitsReceived} units received` : undefined,
-        data: { receivingOrderId: id },
-      }).catch((error: unknown) => logger.warn("procurement.receiving_routes", {
-        message: "Receipt notification failed", receivingOrderId: id, error,
-      }));
-      const { replenishment: rcvReplen, picking: rcvPicking } = req.app.locals.services;
-      if (rcvReplen && result.putawayLocationIds?.length && typeof rcvReplen.checkReplenForLocation === "function") {
-        for (const locId of result.putawayLocationIds) {
-          rcvReplen.checkReplenForLocation(locId).catch((err: any) =>
-            logger.warn("procurement.receiving_routes", { message: `[Replen] Post-receiving check failed for loc ${locId}:`, error: err }),
-          );
-        }
-      }
-      if (
-        rcvReplen &&
-        typeof rcvReplen.reevaluateReplenForProduct === "function" &&
-        Array.isArray((result as any).expressPutawayProductIds)
-      ) {
-        for (const productId of (result as any).expressPutawayProductIds as number[]) {
-          rcvReplen.reevaluateReplenForProduct(productId).catch((err: any) =>
-            logger.warn("procurement.receiving_routes", { message: `[Replen] Post-receiving reevaluate failed for product ${productId}:`, error: err }),
-          );
-        }
-      }
-      if (
-        rcvPicking &&
-        typeof rcvPicking.wakeShortedExceptionOrdersForVariant === "function" &&
-        Array.isArray((result as any).expressPutawayVariantIds)
-      ) {
-        for (const variantId of (result as any).expressPutawayVariantIds as number[]) {
-          rcvPicking.wakeShortedExceptionOrdersForVariant(variantId, "receive_express").catch((err: any) =>
-            logger.warn("procurement.receiving_routes", { message: `[Picking] Post-receiving order wakeup failed for variant ${variantId}:`, error: err }),
-          );
-        }
-      }
+      notifyPosted(req, id, result);
       res.json(result);
     } catch (error: any) {
       if (error.statusCode) return res.status(error.statusCode).json({ error: error.message, ...error.details });

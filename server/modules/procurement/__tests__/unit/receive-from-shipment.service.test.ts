@@ -72,7 +72,7 @@ function build(overrides: Record<string, any> = {}, dbOverrides: Record<string, 
       { id: 2, inboundShipmentId: 84, purchaseOrderLineId: 229, purchaseOrderId: 140, productVariantId: null, sku: "COGS-TEST-002", qtyShipped: 150 },
     ]),
     getPurchaseOrderById: vi.fn().mockResolvedValue({
-      id: 140, poNumber: "PO-20260617-002", vendorId: 101, warehouseId: 1,
+      id: 140, poNumber: "PO-20260617-002", vendorId: 101, warehouseId: 1, status: "sent",
       expectedDeliveryDate: null, confirmedDeliveryDate: null,
     }),
     getReceivingOrdersForPurchaseOrder: vi.fn().mockResolvedValue([]),
@@ -243,6 +243,7 @@ describe("createReceiptFromShipment", () => {
       getPurchaseOrderById: vi.fn().mockResolvedValue({
         id: 141,
         poNumber: "PO-20260617-003",
+        status: "sent",
         vendorId: 101,
         warehouseId: 1,
         expectedDeliveryDate: null,

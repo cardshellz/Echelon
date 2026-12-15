@@ -20,7 +20,7 @@ async function setup(page: Page, options: { noCatalogPermission?: boolean; unava
     const request = route.request(), path = new URL(request.url()).pathname;
     if (path === "/api/auth/me") return route.fulfill({ json: staffAuthorityFixture({
       user: { id: "test-user", username: "admin", role: "admin" }, systemRoles: ["admin"],
-      permissions: ["purchasing:view", "purchasing:create", "purchasing:edit", "purchasing:approve", "inventory:receive",
+      permissions: ["purchasing:view", "purchasing:create", "purchasing:edit", "purchasing:approve", "inventory:receive", "inventory:adjust",
         ...(options.noCatalogPermission ? [] : ["inventory:create"])],
     }) });
     if (path === "/api/vendors") return route.fulfill({ json: [{ id: 2, name: "Test vendor", code: "TEST" }] });
@@ -83,7 +83,7 @@ async function setup(page: Page, options: { noCatalogPermission?: boolean; unava
         matchedVariant: state.variants[0], receivePlan: { productVariantId: state.variantId, unitsPerVariant: state.factor,
           expectedQty: 1000 / state.factor!, countsAsPieces: false, preferredVariantId: state.variantId, preferredUnitsPerVariant: state.factor } }],
     } });
-    if (path === "/api/inbound-shipments/42/create-receipt") { state.receipts.push(request.postDataJSON()); return route.fulfill({ json: receipt(31) }); }
+    if (path === "/api/inbound-shipments/42/create-receipt") { state.receipts.push(request.postDataJSON()); return route.fulfill({ json: { ...receipt(31), purchaseOrderId: 17 } }); }
     return route.fallback();
   });
   return { state, failures };

@@ -8,6 +8,7 @@ import type { SourceLineInput } from "@shared/procurement/supplier-credit";
 import { approveSupplierCreditSources, voidSupplierCreditSources, validateSupplierCreditSourceLines, readSupplierCreditCostStatus } from "../../application/supplier-credit-source.service";
 import { readPoShipmentCosts } from "../../infrastructure/po-shipment-cost-summary.repository";
 import { readPurchaseCostStatus } from "../../infrastructure/purchase-cost-status.repository";
+import { readCustodyObservation, recordCustodyDisposition } from "../../infrastructure/receiving-quarantine.repository";
 import { executeReceivingCustodyCommand } from "../../application/receiving-quarantine.service";
 import type { ReceivingService } from "../../application/receiving.service";
 import { receivingUnitVersion, type ReceiptUnitLine } from "../../application/receiving-unit-contract";
@@ -148,6 +149,18 @@ export function registerSupplierCreditCostCases(fixture: {
     expect(result.proposals[0].input).toMatchObject({ totalMills: 400000, evidence: "review_required", issue: { code: "LANDED_ALLOCATION_STALE" } });
   });
 
+  // These are historical supplier claims against legacy collection
+  // records. The live command now requires an explicit PO outcome.
+  async function seedLegacyCollection(observationId: number, quantity: number, reason: string, evidenceReference: string) {
+    await fixture.database().transaction(async tx => {
+      const observation = await readCustodyObservation(tx, observationId, true);
+      await recordCustodyDisposition(tx, observation, {
+        kind: "return", acceptanceId: null, quantity, actorId: "admin-user", at: fixture.at, commandKey: randomUUID(),
+        reason, evidenceReference, requestEvidence: { expectedVersion: 0, observationQty: quantity, reason, evidenceReference },
+      });
+    });
+  }
+
   it("quarantine return credits prove partial posting, full-return completion and custody caps without another physical movement", async () => {
     await query(`UPDATE procurement.purchase_order_lines SET order_qty=100,total_product_cost_cents=10000,packaging_cost_cents=1000,line_total_cents=11000 WHERE id=21;
       UPDATE procurement.vendor_invoice_lines SET qty_invoiced=100,line_total_cents=13000,cost_component_evidence='{"contractVersion":1,"packagingTreatment":"separate","productMills":1200000,"packagingMills":100000,"adjustmentMills":0,"source":"operator_review"}' WHERE id=72;
@@ -162,10 +175,7 @@ export function registerSupplierCreditCostCases(fixture: {
         acceptedQty: 1, heldQty: 1, countsReviewed: true, holdingLocationId: 100, condition: "damaged", reason: "Damaged outer case", evidenceReference: "INSPECT-1" },
     }));
     const observationId = intake.observation.id;
-    await fixture.database().transaction(tx => executeReceivingCustodyCommand(tx, fixture.receiving(), {
-      command: "return", resourceId: observationId, actorId: "admin-user", at: fixture.at, commandKey: randomUUID(),
-      body: { expectedVersion: 0, observationQty: 1, reason: "Collected by supplier", evidenceReference: "COLLECT-1" },
-    }));
+    await seedLegacyCollection(observationId, 1, "Collected by supplier", "COLLECT-1");
     await fixture.receiving().close(receipt.receiptId, fixture.actorId);
     await fixture.closeShort();
     const source = (await query("SELECT id FROM procurement.receiving_quarantine_dispositions WHERE kind='return'")).rows[0];
@@ -242,10 +252,7 @@ export function registerSupplierCreditCostCases(fixture: {
       body: { kind: "receipt_line", receivingLineId: Number(fullReceipt.line.id), expectedUnitVersion: refreshedVersion,
         acceptedQty: 0, heldQty: 2, countsReviewed: true, holdingLocationId: 100, condition: "damaged", reason: "All cases damaged", evidenceReference: "INSPECT-FULL" },
     }));
-    await fixture.database().transaction(tx => executeReceivingCustodyCommand(tx, fixture.receiving(), {
-      command: "return", resourceId: fullIntake.observation.id, actorId: "admin-user", at: fixture.at, commandKey: randomUUID(),
-      body: { expectedVersion: 0, observationQty: 2, reason: "Supplier collected every case", evidenceReference: "COLLECT-FULL" },
-    }));
+    await seedLegacyCollection(fullIntake.observation.id, 2, "Supplier collected every case", "COLLECT-FULL");
     const fullDisposition = (await query("SELECT id FROM procurement.receiving_quarantine_dispositions WHERE observation_id=$1 AND kind='return'", [fullIntake.observation.id])).rows[0];
     const soldCosts = (await query("SELECT * FROM oms.order_item_costs ORDER BY id")).rows;
     const fullLine: SourceLineInput = { invoiceLineId: 76, amountCents: 13000,

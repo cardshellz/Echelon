@@ -10,7 +10,7 @@ const tables: Record<string, readonly string[]> = {
   receiving: [
     "procurement.receiving_orders", "procurement.receiving_lines", "procurement.po_receipts",
     "procurement.receipt_reversals", "procurement.receiving_quarantine_acceptances",
-    "procurement.receiving_quarantine_observations", "procurement.putaway_movement_allocations", "public.audit_events",
+    "procurement.receiving_quarantine_observations", "procurement.receiving_quarantine_dispositions", "procurement.putaway_movement_allocations", "public.audit_events",
   ],
   costing: ["procurement.receipt_cost_requests", "procurement.receipt_cost_attempts"],
   ap: ["procurement.vendor_invoices", "procurement.ap_payments", "procurement.ap_payment_allocations", "procurement.po_deposits"],

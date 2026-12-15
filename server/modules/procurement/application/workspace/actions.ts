@@ -34,8 +34,8 @@ export function orderActions(
     add("putaway", "Open putaway queue");
   }
   if (!terminal && ["sent", "acknowledged", "partially_received"].includes(status)
-      && balances.openPieces !== null && balances.openPieces > 0 && permissions.has("inventory:receive")) {
-    add("receive", "Review receiving");
+      && balances.openPieces !== null && balances.openPieces > 0 && permissions.has("inventory:receive") && permissions.has("inventory:adjust")) {
+    add("receive", "Receive delivery");
   }
   if (["awaiting_approval", "payment_due", "review_required"].includes(order.financialStatus)) {
     add("invoices", "Review bills");

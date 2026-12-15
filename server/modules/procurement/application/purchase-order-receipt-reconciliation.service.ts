@@ -5,6 +5,8 @@ import { isOpenReceiptProductSource } from "../domain/receiving-close-integrity.
 
 export type ReceivingReconciliationLine = {
   receivingLineId: number;
+  /** Computed from locked sources in this posting transaction. */
+  openObligationPieces?: number;
   purchaseOrderLineId?: number;
   receivedQty: number;
   damagedQty?: number;
@@ -52,8 +54,8 @@ export type ReceiptReconciliationResult = {
   autoMatchedLines: number;
   issues: ReceiptReconciliationIssue[];
   poStatusUpdate?: {
-    legacyStatus: "partially_received" | "received";
-    physicalStatus: "receiving" | "received";
+    legacyStatus: "partially_received" | "received" | "closed";
+    physicalStatus: "receiving" | "received" | "short_closed";
   } | null;
 };
 
@@ -237,7 +239,7 @@ export async function reconcilePurchaseOrderReceipt(params: {
 
     const newReceivedQty = currentReceivedQty + poLineUnitsReceived;
     const newDamagedQty = currentDamagedQty + poLineDamagedReceived;
-    const remaining = orderQty - newReceivedQty - cancelledQty;
+    const remaining = receivingLine.openObligationPieces ?? (orderQty - newReceivedQty - cancelledQty);
     if (!Number.isSafeInteger(newReceivedQty) || !Number.isSafeInteger(newDamagedQty) || !Number.isSafeInteger(remaining)) {
       skippedLines++;
       issues.push({
@@ -264,6 +266,7 @@ export async function reconcilePurchaseOrderReceipt(params: {
       lineUpdates.fullyReceivedDate = reconciledAt;
     } else if (newReceivedQty > 0) {
       lineUpdates.status = "partially_received";
+      if (poLine.fullyReceivedDate) lineUpdates.fullyReceivedDate = null;
     }
 
     const unitCosts = resolveReceiptUnitCosts(receivingLine, poLine);
@@ -377,7 +380,7 @@ async function resolvePurchaseOrderId(
   return receivingOrder?.purchaseOrderId ?? null;
 }
 
-async function updatePurchaseOrderReceiptStatus(
+export async function updatePurchaseOrderReceiptStatus(
   storage: PoReceiptReconciliationStorage,
   poId: number,
   po: any,
@@ -395,6 +398,18 @@ async function updatePurchaseOrderReceiptStatus(
     line.status === "received" || line.status === "partially_received",
   );
   const physicalStatus = po.physicalStatus ?? null;
+  const allResolved = activeLines.length > 0 && activeLines.every((line: any) =>
+    line.status === "received" || line.status === "closed");
+  if (physicalStatus === "short_closed" || po.status === "cancelled") return null;
+  if (allResolved && !allReceived && po.status !== "closed") {
+    await storage.updatePurchaseOrderStatusWithHistory(poId, {
+      status: "closed", physicalStatus: "short_closed", actualDeliveryDate: reconciledAt,
+    }, {
+      fromStatus: po.status, toStatus: "closed", changedBy,
+      notes: "Remaining goods received. Prior short closures retained.",
+    }, executor);
+    return { legacyStatus: "closed", physicalStatus: "short_closed" };
+  }
 
   if (
     activeLines.length > 0 &&

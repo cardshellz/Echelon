@@ -96,7 +96,7 @@ export async function readSupplierCreditReturns(tx: CostEvidenceTransaction, inv
     JOIN procurement.receiving_quarantine_observations observation ON observation.id=disposition.observation_id
     JOIN procurement.purchase_order_lines po_line ON po_line.id=observation.purchase_order_line_id
     JOIN procurement.purchase_orders po ON po.id=po_line.purchase_order_id
-    WHERE disposition.kind='return' AND disposition.acceptance_id IS NULL
+    WHERE disposition.kind IN ('return','return_credit','scrap_credit') AND disposition.acceptance_id IS NULL
       AND observation.receiving_line_id IS NOT NULL
       AND observation.purchase_order_line_id=${costInteger(invoice.purchase_order_line_id, "purchaseOrderLineId", 1)}
       AND po.vendor_id=${costInteger(invoice.vendor_id, "vendorId", 1)}

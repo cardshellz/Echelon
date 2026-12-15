@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { assertPoDirectCustodyAdmission, inspectPoDirectCustodyEvidence, PoDirectCustodySourceError,
+import { directCustodyAvailability, assertPoDirectCustodyAdmission, inspectPoDirectCustodyEvidence, PoDirectCustodySourceError,
   type PoDirectCustodyObservation, type PoDirectCustodyAcceptance, type PoDirectCustodyEvidence,
   type PoDirectReceiptLine, type PoDirectUnidentifiedAcceptance } from "../../domain/po-direct-receipt-custody";
 import { assertPoDirectReceiptCustodyAdmission, readPoDirectCustodySources } from "../../infrastructure/po-direct-receipt-custody.repository";
@@ -9,7 +9,7 @@ function observation(changes: Partial<PoDirectCustodyObservation> = {}): PoDirec
   return { id: 90, receivingOrderId: 60, receivingLineId: 70, purchaseOrderId: 10, inboundShipmentId: null,
     receiptStatus: "closed", purchaseOrderLineId: 20, inboundShipmentLineId: null, productId: 100,
     productVariantId: 200, unitsPerVariant: 100, observedQty: 2, awaitingReceiptQty: 0, receivedQty: 0,
-    returnedQty: 0, version: 0, sourceReceivingOrderId: 60, sourcePurchaseOrderLineId: 20, sourceShipmentLineId: null,
+    returnedQty: 0, replacementQty: 0, closedQty: 0, version: 0, sourceReceivingOrderId: 60, sourcePurchaseOrderLineId: 20, sourceShipmentLineId: null,
     sourceProductId: 100, sourceProductVariantId: 200, sourceUnitsPerVariant: 100, sourceReceivedQty: 8,
     purchaseLineOrderId: 10, purchaseProductId: 100, shipmentLineOrderId: null,
     shipmentLinePurchaseOrderId: null, shipmentLinePurchaseLineId: null, ...changes };
@@ -49,6 +49,17 @@ function shipmentObservation() {
 }
 
 describe("PO-direct custody source admission", () => {
+  it("allows exactly the released replacement pieces beside a still-held direct package", () => {
+    const input = evidence({ observations: [observation({ replacementQty: 1, returnedQty: 1, version: 1 })] });
+    expect(directCustodyAvailability(input).held).toEqual(new Map([[20, 100]]));
+    const directAllowance = new Map([[20, 100]]);
+    const piece = line({ receivedQty: 1 });
+    expect(() => assertPoDirectCustodyAdmission(input, { receivingOrderId: 62, directAllowance, lines: [piece] })).not.toThrow();
+    expect(() => assertPoDirectCustodyAdmission(input, { receivingOrderId: 62, directAllowance, lines: [piece, { ...piece, id: 73 }] }))
+      .toThrow(PoDirectCustodySourceError);
+    expect(directCustodyAvailability(evidence({ observations: [shipmentObservation()] })).held).toEqual(new Map());
+  });
+
   it("blocks an ordinary PO-direct row from replacing held shipment goods", () => {
     const input = evidence({ observations: [shipmentObservation()] });
     expect(() => admit(input)).toThrow(PoDirectCustodySourceError);

@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 const id = z.number().int().positive().safe();
-const optionsSchema = z.object({
+export const shipmentOptionsSchema = z.object({
   shipmentId: id,
   shipmentNumber: z.string().nullable(),
   unlinkedLineCount: z.number().int().nonnegative().safe(),
@@ -31,7 +31,7 @@ const unknown: Extract<ReceiptNextStep, { kind: "review" }> = {
 // A missing create action can also mean an open receipt, a repair or a
 // coverage issue. Only the shipment service can determine receivability.
 export function receiptNextStep(shipmentId: number, closedReceiptId: number, summary: unknown): ReceiptNextStep {
-  const result = optionsSchema.safeParse(summary);
+  const result = shipmentOptionsSchema.safeParse(summary);
   if (!result.success || result.data.shipmentId !== shipmentId) return unknown;
   const options = result.data.purchaseOrders;
   if (options.some(option => option.shipmentId !== shipmentId)) return unknown;

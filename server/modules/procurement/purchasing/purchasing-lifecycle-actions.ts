@@ -1,4 +1,7 @@
 import { and, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
+import { lockReceivingCustodyFence } from "../application/receiving-custody-public";
+import { pendingShortCloseShipments } from "../domain/receipt-admission";
+import { readOpenReceivingWork, readPurchaseAssignments } from "../infrastructure/purchase-receipt-assignments.repository";
 import { readIntegerCents } from "@shared/money-read";
 import { purchaseApprovalInputSchema } from "@shared/procurement/purchase-approval-command";
 import { supplierDispatchConfirmationSchema } from "@shared/procurement/supplier-dispatch";
@@ -1033,6 +1036,7 @@ export function createPurchasingLifecycleActions(
 
     return db.transaction(async (tx: any) => {
       await lockInventoryCostGraph(tx);
+      await lockReceivingCustodyFence(tx, "read");
       const po = await lockLifecycleHeader(tx, id, expectation);
       const lines = await tx
         .select()
@@ -1040,6 +1044,16 @@ export function createPurchasingLifecycleActions(
         .where(eq(purchaseOrderLinesTable.purchaseOrderId, id))
         .orderBy(purchaseOrderLinesTable.id)
         .for("update");
+      const pending = await readOpenReceivingWork(tx, id);
+      if (pending.activeReceiptId || pending.observationId) {
+        throw new PurchasingError("Finish the open receipt or resolve held goods before closing this purchase short.", 409,
+          { code: "PO_CLOSE_SHORT_RECEIVING_PENDING", purchaseOrderId: id, ...pending });
+      }
+      const shipments = pendingShortCloseShipments(await readPurchaseAssignments(tx, id, true));
+      if (shipments.length) {
+        throw new PurchasingError("Shipment quantities are still in progress. Review the pending deliveries before closing short.", 409,
+          { code: "PO_CLOSE_SHORT_SHIPMENT_PENDING", purchaseOrderId: id, shipmentIds: shipments });
+      }
       const change = (() => {
         try {
           return buildPoCloseShortChange({ po, reason, userId, now: now() });

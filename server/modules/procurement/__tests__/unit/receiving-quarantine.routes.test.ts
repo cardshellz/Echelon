@@ -8,7 +8,7 @@ import { z } from "zod";
 import type { ServiceRegistry } from "../../../../services";
 
 const mocks = vi.hoisted(() => ({
-  transaction: vi.fn(), view: vi.fn(), options: vi.fn(), run: vi.fn(), log: vi.fn(), execute: vi.fn(),
+  transaction: vi.fn(), view: vi.fn(), options: vi.fn(), run: vi.fn(), log: vi.fn(), execute: vi.fn(), authorize: vi.fn(),
 }));
 vi.mock("../../../../db", () => ({ db: { transaction: mocks.transaction } }));
 // Keep the real requireAuth middleware, but do not initialize identity storage.
@@ -28,6 +28,7 @@ vi.mock("../../application/receiving-quarantine.service", async (original) => ({
   ...await original<typeof import("../../application/receiving-quarantine.service")>(),
   readReceivingQuarantineView: mocks.view,
   executeReceivingCustodyCommand: mocks.execute,
+  authorizeCustodyReplay: mocks.authorize,
 }));
 vi.mock("../../infrastructure/receiving-quarantine-options.repository", async (original) => ({
   ...await original<typeof import("../../infrastructure/receiving-quarantine-options.repository")>(),
@@ -51,6 +52,8 @@ const commands = [
   { command: "prepare-acceptance", path: "/api/receiving/quarantine/41/prepare-acceptance", route: "/api/receiving/quarantine/:observationId/prepare-acceptance", resource: "receiving_custody:41", body: prepare },
   { command: "return", path: "/api/receiving/quarantine/41/return", route: "/api/receiving/quarantine/:observationId/return", resource: "receiving_custody:41", body: physicalReturn },
   { command: "cancel-acceptance", path: "/api/receiving/quarantine/41/cancel-acceptance", route: "/api/receiving/quarantine/:observationId/cancel-acceptance", resource: "receiving_custody:41", body: cancel },
+  { command: "disposition", path: "/api/receiving/quarantine/41/disposition", route: "/api/receiving/quarantine/:observationId/disposition", resource: "receiving_custody:41",
+    body: { ...physicalReturn, kind: "scrap_loss", outcomeReviewed: true } },
 ] as const;
 const key = "custody-http-command-001";
 
@@ -180,6 +183,26 @@ describe("receiving quarantine HTTP boundary", () => {
     const response = await post(commands[2].path, physicalReturn);
     expect(response.status).toBe(status); expect(response.headers.get("Idempotency-Replayed")).toBe("true");
     expect(await response.json()).toEqual(body);
+  });
+
+  it("checks current permission before returning a successful replay", async () => {
+    const body = { ...custodyTestResult("return", 41, physicalReturn, "custody-operator"),
+      command: "return", resourceId: 41, actorId: "custody-operator", idempotencyKey: key, request: physicalReturn };
+    mocks.run.mockResolvedValueOnce({ commandId: 90, replayed: true, httpStatus: 200, terminalState: "succeeded", body });
+    mocks.authorize.mockRejectedValueOnce(new ReceivingQuarantineError("RECEIVING_CUSTODY_FORBIDDEN", "Revoked", 403));
+    const response = await post(commands[2].path, physicalReturn);
+    expect(mocks.authorize).toHaveBeenCalledWith(tx, "custody-operator", "return");
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ code: "RECEIVING_CUSTODY_FORBIDDEN" });
+  });
+
+  it("rejects client attempts to supply a loss amount, spoof the actor or omit review", async () => {
+    for (const changes of [{ lossCents: 1 }, { actorId: "other" }, { outcomeReviewed: false }, { observationQty: 0 }]) {
+      const response = await post("/api/receiving/quarantine/41/disposition",
+        { ...physicalReturn, kind: "scrap_loss", outcomeReviewed: true, ...changes });
+      expect(response.status).toBe(400);
+    }
+    expect(mocks.run).not.toHaveBeenCalled();
   });
 
   it("preserves in-progress status, retry headers and machine-readable details", async () => {

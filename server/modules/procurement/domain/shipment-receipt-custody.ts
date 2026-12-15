@@ -1,8 +1,8 @@
-import { custodyQuantities } from "./receiving-quarantine";
+import { custodyCoverage, type CustodyDepartureTotals } from "./receiving-quarantine";
 import { computeClosedShipmentReceivedBaseQtyByLine, ShipmentReceiptCoverageError,
   type ShipmentReceiptCoverageEvidence } from "../application/receiving-shipment-coverage";
 
-export interface ShipmentCustodyObservationEvidence {
+export interface ShipmentCustodyObservationEvidence extends CustodyDepartureTotals {
   id: number; receivingOrderId: number; receivingLineId: number | null;
   purchaseOrderId: number | null; inboundShipmentId: number | null; receiptStatus: string;
   purchaseOrderLineId: number | null; inboundShipmentLineId: number | null;
@@ -28,8 +28,10 @@ export interface ShipmentReceiptCustodyEvidence extends ShipmentReceiptCoverageE
 
 export interface ShipmentLineReceiptCoverage {
   receivedBaseQty: number;
-  /** Already physically observed, but not posted by an acceptance receipt. */
+  /** Physical holds plus historical generic returns that consumed assignment. */
   custodyBaseQty: number;
+  releasedBaseQty: number;
+  replacementBaseQty: number;
   heldBaseQty: number;
   returnedBaseQty: number;
   custodyReceiptIds: number[];
@@ -78,7 +80,7 @@ export function computeShipmentReceiptCustodyCoverage(input: ShipmentReceiptCust
   }
   const sourceById = new Map(input.shipmentLines.map(line => [line.id, line]));
   const lines = new Map<number, ShipmentLineReceiptCoverage>(input.shipmentLines.map(line => [line.id, {
-    receivedBaseQty: posted.get(line.id) ?? 0, custodyBaseQty: 0, heldBaseQty: 0, returnedBaseQty: 0, custodyReceiptIds: [],
+    receivedBaseQty: posted.get(line.id) ?? 0, custodyBaseQty: 0, releasedBaseQty: 0, replacementBaseQty: 0, heldBaseQty: 0, returnedBaseQty: 0, custodyReceiptIds: [],
   }]));
   const observationById = new Map<number, ShipmentCustodyObservationEvidence>();
   const custodySourceLineIds = new Set<number>();
@@ -108,16 +110,19 @@ export function computeShipmentReceiptCustodyCoverage(input: ShipmentReceiptCust
     }
     if (seenSourceLines.has(observation.receivingLineId)) invalid("custody observations duplicate an original receiving line", rowContext);
     seenSourceLines.add(observation.receivingLineId);
-    let quantities: ReturnType<typeof custodyQuantities>;
-    try { quantities = custodyQuantities(observation); }
+    let quantities: ReturnType<typeof custodyCoverage>;
+    try { quantities = custodyCoverage(observation); }
     catch { invalid("custody quantities or dispositions do not reconcile", rowContext); }
     const line = lines.get(source.id)!;
     custodySourceLineIds.add(source.id);
-    const custodyBaseQty = exactPieces(observation.observedQty - observation.receivedQty, observation.unitsPerVariant, rowContext);
+    const custodyBaseQty = exactPieces(quantities.reservedQty, observation.unitsPerVariant, rowContext);
+    const released = exactPieces(quantities.closedQty, observation.unitsPerVariant, rowContext);
+    line.releasedBaseQty = addExact(line.releasedBaseQty, released, rowContext);
+    line.replacementBaseQty = addExact(line.replacementBaseQty, exactPieces(observation.replacementQty ?? 0, observation.unitsPerVariant, rowContext), rowContext);
     line.custodyBaseQty = addExact(line.custodyBaseQty, custodyBaseQty, rowContext);
     line.heldBaseQty = addExact(line.heldBaseQty, exactPieces(quantities.physicalHeldQty, observation.unitsPerVariant, rowContext), rowContext);
     line.returnedBaseQty = addExact(line.returnedBaseQty, exactPieces(observation.returnedQty, observation.unitsPerVariant, rowContext), rowContext);
-    if (custodyBaseQty > 0 && !line.custodyReceiptIds.includes(observation.receivingOrderId)) line.custodyReceiptIds.push(observation.receivingOrderId);
+    if ((custodyBaseQty > 0 || observation.returnedQty > 0) && !line.custodyReceiptIds.includes(observation.receivingOrderId)) line.custodyReceiptIds.push(observation.receivingOrderId);
     if (observation.receiptStatus !== "closed") {
       unpostedSourceLines.push({ receivingLineId: observation.receivingLineId, receivingOrderId: observation.receivingOrderId,
         shipmentLineId: source.id, baseQty: exactPieces(observation.sourceReceivedQty, observation.unitsPerVariant, rowContext) });
@@ -190,7 +195,7 @@ export function assertShipmentCustodyAdmission(input: {
     // Preserve ordinary, explicitly reviewed over-receipt when the source has
     // no custody history. That flag can never release held or returned goods.
     if (!input.coverage.custodySourceLineIds.has(source.id)) continue;
-    const available = Math.max(0, source.qtyShipped - coverage.receivedBaseQty - coverage.custodyBaseQty - otherPending);
+    const available = Math.max(0, source.qtyShipped - coverage.receivedBaseQty - coverage.custodyBaseQty - coverage.releasedBaseQty - otherPending);
     if ((proposed.get(source.id) ?? 0) > available) {
       throw new ShipmentReceiptCoverageError("this receipt would re-admit goods already recorded in quarantine; resolve their custody explicitly", {
         receivingOrderId: input.receivingOrderId, inboundShipmentLineId: source.id, availableBaseQty: available,
@@ -208,6 +213,8 @@ export function summarizeShipmentReceiptCustodyCoverage(
   let totalCustodyBaseQty = 0;
   let totalHeldBaseQty = 0;
   let totalReturnedBaseQty = 0;
+  let totalReleasedBaseQty = 0;
+  let totalReplacementBaseQty = 0;
   let totalRemainingBaseQty = 0;
   let totalExcessBaseQty = 0;
   const custodyReceiptIds = new Set<number>();
@@ -221,7 +228,9 @@ export function summarizeShipmentReceiptCustodyCoverage(
     totalCustodyBaseQty = addExact(totalCustodyBaseQty, line.custodyBaseQty, context);
     totalHeldBaseQty = addExact(totalHeldBaseQty, line.heldBaseQty, context);
     totalReturnedBaseQty = addExact(totalReturnedBaseQty, line.returnedBaseQty, context);
-    const accounted = addExact(line.receivedBaseQty, line.custodyBaseQty, context);
+    totalReleasedBaseQty = addExact(totalReleasedBaseQty, line.releasedBaseQty, context);
+    totalReplacementBaseQty = addExact(totalReplacementBaseQty, line.replacementBaseQty, context);
+    const accounted = addExact(addExact(line.receivedBaseQty, line.custodyBaseQty, context), line.releasedBaseQty, context);
     const remaining = Math.max(0, source.qtyShipped - accounted);
     const excess = Math.max(0, accounted - source.qtyShipped);
     remainingBaseQtyByLine.set(source.id, remaining);
@@ -230,5 +239,5 @@ export function summarizeShipmentReceiptCustodyCoverage(
     for (const receiptId of line.custodyReceiptIds) custodyReceiptIds.add(receiptId);
   }
   return { totalExpectedBaseQty, totalReceivedBaseQty, totalCustodyBaseQty, totalHeldBaseQty, totalReturnedBaseQty,
-    totalRemainingBaseQty, totalExcessBaseQty, custodyReceiptIds: [...custodyReceiptIds].sort((left, right) => left - right), remainingBaseQtyByLine };
+    totalReleasedBaseQty, totalReplacementBaseQty, totalRemainingBaseQty, totalExcessBaseQty, custodyReceiptIds: [...custodyReceiptIds].sort((left, right) => left - right), remainingBaseQtyByLine };
 }

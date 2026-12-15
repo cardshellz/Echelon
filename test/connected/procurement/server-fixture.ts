@@ -121,11 +121,14 @@ export async function createConnectedReceivingDatabase(database: InventoryCutove
     if (custody.rows[0].count !== 0) throw new Error("Connected fixture custody prerequisite was not empty");
     await pool.query("DROP TABLE procurement.receiving_quarantine_observations, procurement.receiving_custody_fence");
     await pool.query(migration("900000004000017890001_receiving_quarantine.sql"));
+    await pool.query(migration("900000082000022170001_receiving_quarantine_dispositions.sql"));
     await pool.query(`CREATE UNIQUE INDEX connected_warehouse_settings_code ON inventory.warehouse_settings(warehouse_code);
       INSERT INTO inventory.warehouse_settings(warehouse_code,use_new_po_editor) VALUES('DEFAULT',true);
       CREATE UNIQUE INDEX connected_po_receipt_identity ON procurement.po_receipts(purchase_order_line_id,receiving_line_id);
       CREATE UNIQUE INDEX connected_receipt_reversal_identity ON procurement.receipt_reversals(idempotency_key);
       ALTER TABLE procurement.receiving_lines ADD CHECK(reversed_qty >= 0 AND reversed_qty <= received_qty);
+      INSERT INTO warehouse.warehouse_locations(id,warehouse_id,code,location_type,is_active,is_pickable)
+        VALUES(106,1,'RCV-DOCK','receiving',1,0),(107,1,'HOLD','quarantine',1,0),(108,1,'OLD','pick',0,0);
       INSERT INTO procurement.receiving_orders(id,receipt_number,source_type,status,warehouse_id,created_by)
       VALUES(50,'CONNECTED-RECEIPT','blind','open',1,'connected-receiver');
       UPDATE catalog.products SET name='Connected five-piece case' WHERE id=20;

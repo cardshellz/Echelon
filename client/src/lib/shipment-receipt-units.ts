@@ -32,6 +32,8 @@ export const shipmentReceiptResolutionSchema = z.object({
   custodyBaseQty: z.number().int().nonnegative().safe().nullable().optional(),
   heldBaseQty: z.number().int().nonnegative().safe().nullable().optional(),
   returnedBaseQty: z.number().int().nonnegative().safe().nullable().optional(),
+  releasedBaseQty: z.number().int().nonnegative().safe().nullable().optional(),
+  replacementBaseQty: z.number().int().nonnegative().safe().nullable().optional(),
   excessBaseQty: z.number().int().nonnegative().safe().nullable().optional(),
   custodyReceiptIds: z.array(id).optional(),
   lines: z.array(z.object({
@@ -114,6 +116,8 @@ export interface ShipmentReceiveCoverage {
   custodyBaseQty?: number | null;
   heldBaseQty?: number | null;
   returnedBaseQty?: number | null;
+  releasedBaseQty?: number | null;
+  replacementBaseQty?: number | null;
   excessBaseQty?: number | null;
   custodyReceiptIds?: number[];
 }
@@ -127,15 +131,19 @@ export function shipmentCustodyReceiptIds(option: ShipmentReceiveCoverage): numb
  * Older payloads can prove full receipt only with an exact accepted/shipped match. */
 export function shipmentReceiveCoverageLabel(option: ShipmentReceiveCoverage): { fullyReceived: boolean; text: string } {
   const valid = (value: number | null | undefined): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-  const hasCustodyEvidence = [option.custodyBaseQty, option.heldBaseQty, option.returnedBaseQty].some(value => value !== undefined);
+  const hasDecisions = option.releasedBaseQty !== undefined || option.replacementBaseQty !== undefined;
+  const released = hasDecisions ? option.releasedBaseQty : 0;
+  const replacement = hasDecisions ? option.replacementBaseQty : 0;
+  const hasCustodyEvidence = hasDecisions || [option.custodyBaseQty, option.heldBaseQty, option.returnedBaseQty].some(value => value !== undefined);
   const custody = hasCustodyEvidence ? option.custodyBaseQty : 0;
   const custodyKnown = !hasCustodyEvidence || valid(custody) && valid(option.heldBaseQty) && valid(option.returnedBaseQty)
-    && BigInt(option.heldBaseQty) + BigInt(option.returnedBaseQty) === BigInt(custody);
+    && valid(released) && valid(replacement) && custody >= option.heldBaseQty
+    && BigInt(option.heldBaseQty) + BigInt(option.returnedBaseQty) === BigInt(custody) + BigInt(released) + BigInt(replacement);
   const review = { fullyReceived: false, text: "Receipt coverage needs review" };
   if (!valid(option.receivedBaseQty) || !valid(option.remainingBaseQty) || !valid(option.qtyShipped)
-    || !custodyKnown || !valid(custody)
+    || !custodyKnown || !valid(custody) || !valid(released) || !valid(replacement)
     || option.excessBaseQty !== undefined && !valid(option.excessBaseQty)) return review;
-  const coveredBaseQty = BigInt(option.receivedBaseQty) + BigInt(custody);
+  const coveredBaseQty = BigInt(option.receivedBaseQty) + BigInt(custody) + BigInt(released);
   const shippedBaseQty = BigInt(option.qtyShipped);
   // Only the source owner can prove excess on one line alongside a fresh remainder on another.
   // Legacy payloads prove an exact total or net overage with zero remainder, never mixed-line excess.
@@ -146,13 +154,16 @@ export function shipmentReceiveCoverageLabel(option: ShipmentReceiveCoverage): {
   const fullyReceived = option.action !== "open_existing_receipt" && !option.receivable
     && option.remainingBaseQty === 0 && custody === 0 && aboveShippedQty === BigInt(0)
     && option.qtyShipped > 0 && option.receivedBaseQty === option.qtyShipped;
-  if (custody > 0 || aboveShippedQty > BigInt(0)) {
+  if (custody > 0 || released > 0 || replacement > 0 || aboveShippedQty > BigInt(0)) {
     const parts = [`${option.receivedBaseQty.toLocaleString("en-US")} pieces received into inventory`];
     if (option.heldBaseQty! > 0) parts.push(`${option.heldBaseQty!.toLocaleString("en-US")} held in quarantine`);
-    if (option.returnedBaseQty! > 0) parts.push(`${option.returnedBaseQty!.toLocaleString("en-US")} returned to supplier`);
+    const legacy = custody - option.heldBaseQty!;
+    if (legacy > 0) parts.push(`${legacy.toLocaleString("en-US")} returned to supplier`);
+    if (released > 0) parts.push(`${released.toLocaleString("en-US")} closed by return or scrap`);
+    if (replacement > 0) parts.push(`${replacement.toLocaleString("en-US")} returned for replacement`);
     parts.push(`${option.remainingBaseQty.toLocaleString("en-US")} pieces remaining to receive`);
     if (aboveShippedQty > BigInt(0)) parts.push(`${aboveShippedQty.toLocaleString("en-US")} pieces above shipped quantity`);
-    return { fullyReceived: false, text: parts.join(" · ") };
+    return { fullyReceived, text: parts.join(" · ") };
   }
   const text = option.remainingBaseQty > 0
     ? option.remainingBaseQty.toLocaleString("en-US") + " of " + option.qtyShipped.toLocaleString("en-US") + " pieces remaining"

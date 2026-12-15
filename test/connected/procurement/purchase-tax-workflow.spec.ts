@@ -1,3 +1,4 @@
+import { selectFixtureReceivingLocation } from "./receiving-workflow";
 import type { Page } from "@playwright/test";
 import { test, expect, login, type Backend } from "./fixtures";
 
@@ -33,15 +34,13 @@ async function receivePurchase(page: Page, backend: Backend, purchaseOrderId: nu
   expect(Number(line.expected_qty)).toBe(expectedPacks);
   expect(Number(line.units_per_variant_snapshot)).toBe(5);
   await page.getByRole("button", { name: "Start receiving", exact: true }).click();
-  const warehouse = page.getByRole("combobox", { name: "Receiving warehouse", exact: true });
-  if (await warehouse.isVisible()) { await warehouse.click(); await page.getByRole("option", { name: /MAIN/ }).click(); }
-  await page.getByRole("combobox", { name: "Default receiving location", exact: true }).click();
-  await page.getByRole("option", { name: /PICK/ }).click();
+  await selectFixtureReceivingLocation(page);
   await expect.poll(async () => (await state(backend)).receivingLines.find(row => Number(row.id) === id)?.putaway_location_id).toBe(100);
   await page.getByLabel("Received count for line " + id, { exact: true }).filter({ visible: true }).fill(String(expectedPacks));
   await page.getByTestId("btn-complete-line-" + id).filter({ visible: true }).click();
   await expect(page.getByLabel("Received count confirmed for line " + id, { exact: true }).filter({ visible: true })).toBeVisible();
   await page.getByTestId("btn-close-receipt").click();
+  await page.getByTestId("btn-post-receipt").click();
   await expect.poll(async () => (await state(backend)).receipts.find(row => Number(row.id) === receiptId)?.status).toBe("closed");
   return receiptId;
 }

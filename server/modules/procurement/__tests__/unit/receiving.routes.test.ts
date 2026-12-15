@@ -178,7 +178,7 @@ describe("receiving routes", () => {
         success: true,
         unitsReceived: 12,
         putawayLocationIds: [44, 55],
-        order: { orderNumber: "RCV-20" },
+        order: { receiptNumber: "RCV-20" },
       }),
     };
     const replenishment = {

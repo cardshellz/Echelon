@@ -1,6 +1,8 @@
 import { sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
-import { assertPoDirectCustodyAdmission, inspectPoDirectCustodyEvidence, MAX_PO_DIRECT_CUSTODY_ROWS,
+import { purchaseReceiptCapacity, type ReceiptAssignment } from "../domain/receipt-admission";
+import { readPurchaseAssignments } from "./purchase-receipt-assignments.repository";
+import { assertPoDirectCustodyAdmission, directCustodyAvailability, inspectPoDirectCustodyEvidence, MAX_PO_DIRECT_CUSTODY_ROWS,
   PoDirectCustodySourceError, type PoDirectCustodyEvidence, type PoDirectReceiptLine } from "../domain/po-direct-receipt-custody";
 
 interface CustodyExecutor { execute(query: SQL): Promise<{ rows: unknown[] }> }
@@ -12,6 +14,7 @@ const observation = z.object({
   receiptStatus: z.string().nullable(), purchaseOrderLineId: nullableId, inboundShipmentLineId: nullableId,
   productId: nullableId, productVariantId: nullableId, unitsPerVariant: nullableId,
   observedQty: id, awaitingReceiptQty: count, receivedQty: count, returnedQty: count, version: count,
+  replacementQty: count, closedQty: count,
   sourceReceivingOrderId: nullableId, sourcePurchaseOrderLineId: nullableId, sourceShipmentLineId: nullableId,
   sourceProductId: nullableId, sourceProductVariantId: nullableId, sourceUnitsPerVariant: nullableId, sourceReceivedQty: count.nullable(),
   purchaseLineOrderId: nullableId, purchaseProductId: nullableId,
@@ -48,11 +51,16 @@ async function readEvidence(executor: CustodyExecutor, purchaseOrderId: number, 
       SELECT id FROM procurement.purchase_order_lines WHERE purchase_order_id=${purchaseOrderId}
     ), observations AS MATERIALIZED (
       SELECT q.id,q.receiving_order_id AS "receivingOrderId",q.receiving_line_id AS "receivingLineId",
-        ro.purchase_order_id AS "purchaseOrderId",ro.inbound_shipment_id AS "inboundShipmentId",ro.status AS "receiptStatus",
+        COALESCE(ro.purchase_order_id, CASE WHEN ro.inbound_shipment_id IS NOT NULL
+          AND rl.inbound_shipment_line_id IS NOT NULL THEN pol.purchase_order_id END) AS "purchaseOrderId",ro.inbound_shipment_id AS "inboundShipmentId",ro.status AS "receiptStatus",
         q.purchase_order_line_id AS "purchaseOrderLineId",q.inbound_shipment_line_id AS "inboundShipmentLineId",
         q.product_id AS "productId",q.product_variant_id AS "productVariantId",q.units_per_variant_snapshot AS "unitsPerVariant",
         q.observed_qty AS "observedQty",q.awaiting_receipt_qty AS "awaitingReceiptQty",q.received_qty AS "receivedQty",
         q.returned_qty AS "returnedQty",q.version,
+        (SELECT coalesce(sum(d.observation_qty),0) FROM procurement.receiving_quarantine_dispositions d
+          WHERE d.observation_id=q.id AND d.kind IN ('return_replacement','unexpected_return')) AS "replacementQty",
+        (SELECT coalesce(sum(d.observation_qty),0) FROM procurement.receiving_quarantine_dispositions d
+          WHERE d.observation_id=q.id AND d.kind IN ('return_credit','scrap_credit','scrap_loss')) AS "closedQty",
         rl.receiving_order_id AS "sourceReceivingOrderId",rl.purchase_order_line_id AS "sourcePurchaseOrderLineId",
         rl.inbound_shipment_line_id AS "sourceShipmentLineId",rl.product_id AS "sourceProductId",
         rl.product_variant_id AS "sourceProductVariantId",rl.units_per_variant_snapshot AS "sourceUnitsPerVariant",
@@ -73,7 +81,8 @@ async function readEvidence(executor: CustodyExecutor, purchaseOrderId: number, 
         a.receiving_order_id AS "receivingOrderId",a.receiving_line_id AS "receivingLineId",a.product_id AS "productId",
         a.product_variant_id AS "productVariantId",a.units_per_variant_snapshot AS "unitsPerVariant",
         a.accepted_variant_qty AS "acceptedVariantQty",a.status,ro.status AS "receiptStatus",
-        ro.purchase_order_id AS "receiptPurchaseOrderId",ro.inbound_shipment_id AS "receiptShipmentId",
+        COALESCE(ro.purchase_order_id, CASE WHEN ro.inbound_shipment_id IS NOT NULL
+          AND rl.inbound_shipment_line_id IS NOT NULL THEN pol.purchase_order_id END) AS "receiptPurchaseOrderId",ro.inbound_shipment_id AS "receiptShipmentId",
         rl.receiving_order_id AS "lineReceivingOrderId",rl.purchase_order_line_id AS "linePurchaseOrderLineId",
         rl.inbound_shipment_line_id AS "lineShipmentLineId",rl.product_id AS "lineProductId",
         rl.product_variant_id AS "lineProductVariantId",rl.units_per_variant_snapshot AS "lineUnitsPerVariant",
@@ -81,6 +90,7 @@ async function readEvidence(executor: CustodyExecutor, purchaseOrderId: number, 
       FROM procurement.receiving_quarantine_acceptances a
       LEFT JOIN procurement.receiving_orders ro ON ro.id=a.receiving_order_id
       LEFT JOIN procurement.receiving_lines rl ON rl.id=a.receiving_line_id
+      LEFT JOIN procurement.purchase_order_lines pol ON pol.id=rl.purchase_order_line_id
       WHERE a.observation_id IN(SELECT id FROM observations)
       ORDER BY a.id LIMIT ${MAX_PO_DIRECT_CUSTODY_ROWS + 1}
     ), unidentified_acceptances AS MATERIALIZED (
@@ -88,7 +98,8 @@ async function readEvidence(executor: CustodyExecutor, purchaseOrderId: number, 
         a.receiving_order_id AS "receivingOrderId",a.receiving_line_id AS "receivingLineId",a.product_id AS "productId",
         a.product_variant_id AS "productVariantId",a.units_per_variant_snapshot AS "unitsPerVariant",
         a.accepted_variant_qty AS "acceptedVariantQty",a.status,ro.status AS "receiptStatus",
-        ro.purchase_order_id AS "receiptPurchaseOrderId",ro.inbound_shipment_id AS "receiptShipmentId",
+        COALESCE(ro.purchase_order_id, CASE WHEN ro.inbound_shipment_id IS NOT NULL
+          AND rl.inbound_shipment_line_id IS NOT NULL THEN pol.purchase_order_id END) AS "receiptPurchaseOrderId",ro.inbound_shipment_id AS "receiptShipmentId",
         rl.receiving_order_id AS "lineReceivingOrderId",rl.purchase_order_line_id AS "linePurchaseOrderLineId",
         rl.inbound_shipment_line_id AS "lineShipmentLineId",rl.product_id AS "lineProductId",
         rl.product_variant_id AS "lineProductVariantId",rl.units_per_variant_snapshot AS "lineUnitsPerVariant",
@@ -119,6 +130,14 @@ async function readEvidence(executor: CustodyExecutor, purchaseOrderId: number, 
   return { purchaseOrderId, ...parsed.data[0] };
 }
 
+export async function readPoDirectAvailability(executor: CustodyExecutor, purchaseOrderId: number) {
+  return directCustodyAvailability(await readEvidence(executor, purchaseOrderId));
+}
+
+export async function readPoDirectHeldPieces(executor: CustodyExecutor, purchaseOrderId: number): Promise<Map<number, number>> {
+  return (await readPoDirectAvailability(executor, purchaseOrderId)).held;
+}
+
 export async function readPoDirectCustodySources(executor: CustodyExecutor, purchaseOrderId: number): Promise<Map<number, number[]>> {
   return inspectPoDirectCustodyEvidence(await readEvidence(executor, purchaseOrderId)).sources;
 }
@@ -127,6 +146,25 @@ export async function readPoDirectCustodySources(executor: CustodyExecutor, purc
  * transaction's graph/custody fence. This does not assign a shipment identity. */
 export async function assertPoDirectReceiptCustodyAdmission(executor: CustodyExecutor, input: {
   receivingOrderId: number; purchaseOrderId: number; lines: readonly PoDirectReceiptLine[];
+  assignments?: readonly ReceiptAssignment[];
+  heldByPurchaseLine?: ReadonlyMap<number, number>;
 }): Promise<void> {
-  assertPoDirectCustodyAdmission(await readEvidence(executor, input.purchaseOrderId, input.receivingOrderId), input);
+  const evidence = await readEvidence(executor, input.purchaseOrderId, input.receivingOrderId);
+  const allowance = new Map<number, number>();
+  const prepared = new Set([...evidence.acceptances, ...(evidence.unidentifiedAcceptances ?? [])]
+    .filter(row => row.status === "awaiting_receipt").map(row => row.receivingLineId));
+  if (evidence.observations.length > 0 && input.lines.some(line => line.receivedQty > 0 && !prepared.has(line.id))) {
+    const assignments = input.assignments ?? await readPurchaseAssignments(executor, input.purchaseOrderId, true);
+    const held = input.heldByPurchaseLine ?? directCustodyAvailability(evidence).held;
+    const balances = z.array(z.object({ id, orderQty: count, receivedQty: count.nullable(), cancelledQty: count.nullable() }))
+      .max(MAX_PO_DIRECT_CUSTODY_ROWS).parse((await executor.execute(sql`
+        SELECT id,order_qty AS "orderQty",received_qty AS "receivedQty",cancelled_qty AS "cancelledQty"
+        FROM procurement.purchase_order_lines WHERE purchase_order_id=${input.purchaseOrderId}
+        ORDER BY id LIMIT ${MAX_PO_DIRECT_CUSTODY_ROWS + 1}`)).rows);
+    for (const balance of balances) {
+      const capacity = purchaseReceiptCapacity(balance, assignments);
+      if (!capacity.conflictingCredits) allowance.set(balance.id, Math.max(0, capacity.directPieces - (held.get(balance.id) ?? 0)));
+    }
+  }
+  assertPoDirectCustodyAdmission(evidence, { ...input, directAllowance: allowance });
 }

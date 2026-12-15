@@ -1,3 +1,6 @@
+import { useDeliverySource } from "@/hooks/use-delivery-source";
+import { shipmentSource } from "@/lib/delivery-source";
+import { procurementListChildHref } from "@/lib/procurement-navigation";
 import { DocumentRelationships } from "@/features/purchasing/DocumentRelationships";
 import { computeShipmentDeliverySteps } from "@/features/purchasing/po-linear-workspace-helpers";
 import { PurchaseTaxReview } from "@/features/purchasing/PurchaseTaxReview";
@@ -346,6 +349,7 @@ function formatDate(val: string | Date | null | undefined): string {
 export default function InboundShipmentDetail() {
   const { toast } = useToast();
   const { user, hasPermission } = useAuth();
+  const delivery = useDeliverySource();
   const queryClient = useQueryClient();
   const [location, navigate] = useLocation();
   const searchStr = useProcurementSearch();
@@ -645,21 +649,7 @@ export default function InboundShipmentDetail() {
   ) {
     if (navigation.isCurrent()) setCreatingShipmentReceipt(true);
     try {
-      const idempotencyKey = (
-        typeof crypto !== "undefined" && "randomUUID" in crypto
-          ? (crypto as any).randomUUID()
-          : `shipment-receipt-${params.shipmentId}-${params.purchaseOrderId}-${Date.now()}-${Math.random().toString(36).slice(2)}`
-      ) as string;
-      const res = await fetch(`/api/inbound-shipments/${params.shipmentId}/create-receipt`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Idempotency-Key": idempotencyKey,
-        },
-        body: JSON.stringify({ purchaseOrderId: params.purchaseOrderId, ...(receiptUnitSelections.length ? { receiptUnitSelections } : {}) }),
-      });
-      const body = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(body?.error || "Failed to create receipt");
+      const body = await delivery.start(shipmentSource(params.shipmentId, [params.purchaseOrderId], receiptUnitSelections));
       clearReceiptUnitDraft(params);
       toast({ title: "Receipt created", description: `${body.receiptNumber} created from shipment` });
       invalidatePoViews();
@@ -700,15 +690,18 @@ export default function InboundShipmentDetail() {
   async function checkAndCreateReceiptForShipment(
     params: { shipmentId: number; purchaseOrderId: number },
     navigation: NavigationSnapshot = captureNavigation(),
+    reviewOnly = false,
   ) {
+    if (!delivery.allowed) return;
     if (navigation.isCurrent()) {
       setCheckingShipmentReceiptPacks(true);
       setPendingShipmentReceipt(params);
     }
     try {
       const resolution = await fetchShipmentReceiptPackResolution(params);
-      if (requiresReceiptUnitReview(resolution)) {
-        if (navigation.isCurrent()) setShipmentReceiptPackResolution(resolution);
+      if (!navigation.isCurrent()) return;
+      if (reviewOnly || requiresReceiptUnitReview(resolution)) {
+        setShipmentReceiptPackResolution(resolution);
         return;
       }
       await createReceiptForShipment(params, navigation);
@@ -792,7 +785,7 @@ export default function InboundShipmentDetail() {
     if (resumeShipmentReceiptHandled.current === resumeKey) return;
     resumeShipmentReceiptHandled.current = resumeKey;
     navigate(returnHref, { replace: true });
-    void checkAndCreateReceiptForShipment({ shipmentId, purchaseOrderId });
+    void checkAndCreateReceiptForShipment({ shipmentId, purchaseOrderId }, captureNavigation(), true);
   }, [shipmentId, searchStr]);
 
   function createTransitionMutation(endpoint: string) {
@@ -1590,7 +1583,7 @@ export default function InboundShipmentDetail() {
                 <Button
                   variant="outline"
                   onClick={() => void triggerShipmentReceiptCreation()}
-                  disabled={checkingShipmentReceiptPacks || creatingShipmentReceipt}
+                  disabled={!delivery.allowed || checkingShipmentReceiptPacks || creatingShipmentReceipt}
                   className="flex-1 sm:flex-none min-h-[40px]"
                 >
                   <Truck className="h-4 w-4 mr-2" />
@@ -1872,7 +1865,7 @@ export default function InboundShipmentDetail() {
                       size="sm"
                       variant={rcv?.state === "partially_received" ? "outline" : "default"}
                       className="w-full text-xs"
-                      disabled={checkingShipmentReceiptPacks || creatingShipmentReceipt}
+                      disabled={!delivery.allowed || checkingShipmentReceiptPacks || creatingShipmentReceipt}
                       onClick={() => void triggerShipmentReceiptCreation()}
                     >
                       <Truck className="h-3.5 w-3.5 mr-1.5" />
@@ -2117,7 +2110,7 @@ export default function InboundShipmentDetail() {
                   ) : opState.capabilities.canCreateReceipt ? (
                     <Button
                       size="sm"
-                      disabled={checkingShipmentReceiptPacks || creatingShipmentReceipt}
+                      disabled={!delivery.allowed || checkingShipmentReceiptPacks || creatingShipmentReceipt}
                       onClick={() => void triggerShipmentReceiptCreation()}
                     >
                       <Truck className="h-3.5 w-3.5 mr-1.5" />
@@ -3657,7 +3650,7 @@ export default function InboundShipmentDetail() {
       {useAuditedMeasurementCorrection && <ShipmentMeasurementCorrection key={`measurements-${shipment.id}`} shipmentId={shipment.id}
         hideTrigger open={showMeasurementCorrection} onOpenChange={setShowMeasurementCorrection} />}
       <ShipmentReceiptPackResolutionDialog
-        open={!!shipmentReceiptPackResolution}
+        open={delivery.allowed && !!shipmentReceiptPackResolution}
         onOpenChange={(open) => {
           if (!open) setShipmentReceiptPackResolution(null);
         }}
@@ -3669,17 +3662,19 @@ export default function InboundShipmentDetail() {
         onOpenCatalog={openReceiptVariantSetup}
       />
 
-      {/* Multi-PO shipment: pick which PO to receive next. Each PO gets its own
-          receiving order against this shipment; receive them one at a time. */}
+
       <Dialog open={poPickerOpen} onOpenChange={setPoPickerOpen}>
         <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle>Receive shipment — choose a PO</DialogTitle>
             <DialogDescription>
-              This shipment has lines from multiple purchase orders. Each PO is received
-              as its own receipt; receive them one after another.
+              Choose one purchase order or combine orders that arrived on the same delivery.
             </DialogDescription>
           </DialogHeader>
+          {delivery.allowed && <Button className="min-h-11" onClick={() =>
+            navigate(procurementListChildHref(`/shipments/${shipmentId}`, searchStr, `/receiving?shipmentId=${shipmentId}`))}>
+            Combine orders in one receipt
+          </Button>}
           {loadingShipmentPoReceiveOptions ? (
             <div className="py-6 text-center text-sm text-muted-foreground">Loading PO breakdown…</div>
           ) : (
@@ -3719,7 +3714,7 @@ export default function InboundShipmentDetail() {
                       <Button
                         size="sm"
                         className="shrink-0"
-                        disabled={!option.receivable || checkingShipmentReceiptPacks || creatingShipmentReceipt}
+                        disabled={!delivery.allowed || !option.receivable || checkingShipmentReceiptPacks || creatingShipmentReceipt}
                         onClick={async () => {
                           setPoPickerOpen(false);
                           await checkAndCreateReceiptForShipment({

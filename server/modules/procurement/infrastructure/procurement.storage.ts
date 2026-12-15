@@ -307,7 +307,12 @@ export const procurementMethods: IProcurementStorage = {
 
   async getReceivingOrdersForPurchaseOrder(purchaseOrderId: number, executor: any = db): Promise<ReceivingOrder[]> {
     return await executor.select().from(receivingOrders)
-      .where(eq(receivingOrders.purchaseOrderId, purchaseOrderId))
+      .where(or(eq(receivingOrders.purchaseOrderId, purchaseOrderId),
+        sql`${receivingOrders.purchaseOrderId} IS NULL AND ${receivingOrders.inboundShipmentId} IS NOT NULL AND EXISTS (
+          SELECT 1 FROM procurement.receiving_lines rl
+          JOIN procurement.purchase_order_lines pol ON pol.id=rl.purchase_order_line_id
+          WHERE rl.receiving_order_id=${receivingOrders.id} AND pol.purchase_order_id=${purchaseOrderId}
+        )`))
       .orderBy(desc(receivingOrders.createdAt));
   },
 

@@ -45,7 +45,7 @@ export function projectReceipts(
   const reversals = groupById(evidence.reversals, row => row.receivingLineId);
   const lineIds = new Set(evidence.lines.map(line => line.id));
   const credits = new Map<number, number>();
-  const sources = new Map(assignments.map(row => [row.id, { ...row, receivedPieces: 0, custodyPieces: 0 }]));
+  const sources = new Map(assignments.map(row => [row.id, { ...row, receivedPieces: 0, custodyPieces: 0, releasedPieces: 0 }]));
   const byShipment = new Map<string, Assignment[]>();
   for (const row of assignments) {
     const key = `${row.inboundShipmentId}:${row.purchaseOrderLineId}`;
@@ -127,9 +127,16 @@ export function projectReceipts(
       continue;
     }
     // Custody protects against duplicate intake. It is never posted PO credit.
-    const custody = quantity.safeParse(source.custodyPieces + (row.observedQty - row.receivedQty) * row.units);
-    if (custody.success) source.custodyPieces = custody.data;
-    else invalid(receipt.id);
+    // Legacy unclassified returns continue to reserve their assignment.
+    const custody = quantity.safeParse(source.custodyPieces +
+      (row.observedQty - row.receivedQty - row.replacementQty - row.releasedQty) * row.units);
+    const released = quantity.safeParse(source.releasedPieces + row.releasedQty * row.units);
+    if (!custody.success || !released.success || row.releasedQty + row.replacementQty > row.returnedQty) {
+      invalid(receipt.id);
+      continue;
+    }
+    source.custodyPieces = custody.data;
+    source.releasedPieces = released.data;
   }
   const conflict = exceptions.length > 0;
   for (const id of held) exceptions.push(issue("receiving", "CUSTODY_REVIEW", "Resolve the remaining quarantined goods.", id));

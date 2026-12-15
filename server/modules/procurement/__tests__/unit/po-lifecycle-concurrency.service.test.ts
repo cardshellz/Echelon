@@ -1,3 +1,4 @@
+import { withShortCloseReads } from "./short-close.fixture";
 import { costGraphLockExecute } from "./cost-graph.fixture";
 import { costGraphAndProcurementSettingsExecute } from "./procurement-settings.fixture";
 import type { SQL } from "drizzle-orm";
@@ -103,7 +104,7 @@ function lifecycleDb(input: {
     return [];
   };
 
-  const commandExecute = costGraphAndProcurementSettingsExecute(input.settings?.[0] ?? {});
+  const commandExecute = withShortCloseReads(costGraphAndProcurementSettingsExecute(input.settings?.[0] ?? {}));
   const tx: any = {
     select: vi.fn(() => {
       let table: unknown;

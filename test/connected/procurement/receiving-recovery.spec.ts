@@ -40,6 +40,7 @@ test("committed case receipt survives lost response, reload, retry and close wit
   expect(attempts[0].key).toBeTruthy();
   await expect(page.getByTestId("btn-close-receipt")).toBeEnabled();
   await page.getByTestId("btn-close-receipt").click();
+  await page.getByTestId("btn-post-receipt").click();
   await expect.poll(async () => (await backend.state()).receiptStatus).toBe("closed");
   const final = await backend.state();
   expect(final).toMatchObject({ entryAudits: 1, receiptTransactions: 1, stockReceivedBasePieces: 25,
@@ -64,14 +65,14 @@ test("committed case receipt survives lost response, reload, retry and close wit
 
 
 
-test("lost finalization response retries against the committed receipt without a second stock posting", async ({ page, backend }, info) => {
+test("lost posting response recovers the committed result after reload without a second POST", async ({ page, backend }, info) => {
   await login(page, backend);
   await prepareCaseReceipt(page, backend);
   await page.getByTestId("btn-confirm-add-line").click();
   await expect(page.getByRole("dialog", { name: "Add Line", exact: true })).toBeHidden();
   const closeAttempts: string[] = [];
   let loseFirst = true;
-  await page.route("**/api/receiving/*/close", async route => {
+  await page.route("**/api/v1/receiving/orders/*/post", async route => {
     if (route.request().method() !== "POST") { await route.continue(); return; }
     closeAttempts.push(route.request().headers()["idempotency-key"]);
     if (!loseFirst) { await route.continue(); return; }
@@ -81,15 +82,24 @@ test("lost finalization response retries against the committed receipt without a
     await route.abort("connectionreset");
   });
   await page.getByTestId("btn-close-receipt").click();
+  await page.getByTestId("btn-post-receipt").click();
   await expect.poll(async () => (await backend.state()).receiptStatus).toBe("closed");
   const committed = await backend.state();
   expect(committed).toMatchObject({ entryAudits: 1, receiptTransactions: 1, stockReceivedBasePieces: 25,
     onHandBasePieces: 125, quantityReceiptCommands: 1 });
-  await expect(page.getByTestId("btn-close-receipt")).toBeEnabled();
-  await page.getByTestId("btn-close-receipt").click();
-  await expect(page.getByTestId("btn-close-receipt")).toBeHidden();
-  expect(closeAttempts).toHaveLength(2);
-  expect(closeAttempts[1]).not.toBe(closeAttempts[0]);
+  const check = page.getByRole("button", { name: "Check posting status", exact: true });
+  await expect(check).toBeEnabled();
+  await page.reload();
+  await expect(check).toBeEnabled();
+  const [lookup] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === "GET" &&
+      new URL(response.url()).pathname === "/api/v1/receiving/commands/" + closeAttempts[0]),
+    check.click(),
+  ]);
+  expect(lookup.status(), await lookup.text()).toBe(200);
+  await expect(check).toBeHidden();
+  expect(closeAttempts).toHaveLength(1);
+  expect(closeAttempts[0]).toBeTruthy();
   await page.goto(backend.url + "/receiving?open=" + backend.receivingOrderId);
   await expect(page.getByRole("heading", { name: /Receipt CONNECTED-RECEIPT/ })).toBeVisible();
   await expect(page.getByTestId("btn-close-receipt")).toHaveCount(0);

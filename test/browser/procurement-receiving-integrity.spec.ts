@@ -1,3 +1,4 @@
+import { postReviewedReceipt, respondToDockRequest } from "./procurement-receiving-helpers";
 import { expect, test, type Page } from "@playwright/test";
 import { installFixtures, receipt } from "./procurement-fixtures";
 import { openReceivingLineOptions, openReceivingSetup } from "./procurement-receiving-helpers";
@@ -45,6 +46,11 @@ async function setup(page: Page, options: Options = {}) {
         if (state.reads === 2 && options.defaultRead === "failed") return route.fulfill({ status: 503, json: { error: "Unavailable" } });
         return route.fulfill({ json: state.order });
       }
+      if (path === "/api/v1/receiving/orders/31/review") return respondToDockRequest(route, state.order.lines, options.close);
+      if (path === "/api/v1/receiving/orders/31/destinations") return route.fulfill({ json: {
+        receivingOrderId: 31, defaultDock: null, destinations: locations.filter(item => item.warehouseId === state.order.warehouseId)
+          .map(({ id, code, locationType }) => ({ id, code, locationType, primaryForLineIds: [] })),
+      } });
       if (path === "/api/warehouse/locations") return route.fulfill({ json: locations });
       if (path === "/api/warehouses") return route.fulfill({ json: [
         { id: 1, code: "W1", name: "Main" }, { id: 2, code: "W2", name: "Other" },
@@ -78,15 +84,9 @@ async function setup(page: Page, options: Options = {}) {
       state.order.lines[1] = confirmed;
       return route.fulfill({ json: confirmed });
     }
-    if (path === "/api/receiving/31/close") {
+    if (path === "/api/v1/receiving/orders/31/post") {
       state.writes.push({ path, body: request.postDataJSON() as Record<string, unknown> });
-      if (options.close === "source") return route.fulfill({ status: 409, json: {
-        error: "Receipt source requires review.", code: "RECEIVING_CLOSE_INTEGRITY_REVIEW_REQUIRED",
-        issues: [{ receivingLineId: 7, code: "RECEIVING_SOURCE_UNMATCHED", message: "This product has no matching purchase order line." }],
-      } });
-      if (options.close === "cached_error") return route.fulfill({ status: 200, json: { error: "Source still needs review" } });
-      return route.fulfill({ json: { success: true, order: { id: 31, status: "closed" }, unitsReceived: 4, linesProcessed: 2,
-        costReconciliation: { state: "retry_required", requests: [] } } });
+      return respondToDockRequest(route, state.order.lines, options.close);
     }
     return route.fallback();
   });
@@ -167,17 +167,20 @@ test("source rejection remains on the receipt with a persistent actionable expla
 
 test("an HTTP success containing an error cannot show receipt completion", async ({ page }) => {
   const { failures } = await setup(page, { close: "cached_error" });
-  await page.getByTestId("btn-close-receipt").click();
-  await expect(page.getByRole("alert").filter({ hasText: "close outcome could not be verified" })).toBeVisible();
+  await postReviewedReceipt(page);
+  await expect(page.getByRole("alert").filter({ hasText: "posting result could not be verified" })).toBeVisible();
   await expect(page).toHaveURL(/receiving\?open=31$/);
   await expect(page.getByText("Receipt closed — inventory updated", { exact: true })).toHaveCount(0);
   expect(failures).toEqual([]);
 });
 
-test("physical close with pending costs says what remains unfinished", async ({ page }) => {
+test("physical posting keeps cost work separate and offers directed putaway", async ({ page }) => {
   const { failures } = await setup(page, { close: "cost_pending" });
-  await page.getByTestId("btn-close-receipt").click();
-  await expect(page.getByText("Inventory received — costs unfinished", { exact: true })).toBeVisible();
+  await postReviewedReceipt(page);
+  await expect(page.getByText(/Costs are reviewed separately/)).toBeVisible();
+  await page.getByRole("button", { name: "Directed putaway" }).click();
+  await expect(page.getByTestId("tab-putaway-queue")).toHaveAttribute("data-state", "active");
+  await expect(page).toHaveURL(/tab=putaway&receiptId=31/);
   expect(failures).toEqual([]);
 });
 
@@ -201,7 +204,7 @@ for (const mode of ["unavailable", "existing", "blocked", "complete", "new"] as 
       return route.fulfill({ status: 503, json: { error: "Unexpected cost write" } });
     });
     await page.route("**/api/receiving/32", route => route.fulfill({ json: { ...state.order, id: 32, receiptNumber: "TEST-RECEIPT-32", purchaseOrderId: 17 } }));
-    await page.getByTestId("btn-close-receipt").click();
+    await postReviewedReceipt(page);
     const modal = page.getByRole("alertdialog");
     await expect(modal).toBeVisible();
     if (mode === "existing") {
@@ -223,7 +226,7 @@ for (const mode of ["unavailable", "existing", "blocked", "complete", "new"] as 
       await expect(page.getByText("TEST-SHIP-42", { exact: true }).first()).toBeVisible();
     }
     expect(writes).toEqual([]);
-    expect(state.writes.map(write => write.path)).toEqual(["/api/receiving/31/close"]);
+    expect(state.writes.map(write => write.path)).toEqual(["/api/v1/receiving/orders/31/post"]);
     expect(failures).toEqual([]);
   });
 }
@@ -259,7 +262,7 @@ test("default location keeps counts locked until the refreshed line versions are
     release();
   }
   await expect(count).toBeEnabled();
-  await expect(count).toHaveValue("0");
+  await expect(count).toHaveValue("");
   await expect(savedLineLocation(page, 8)).toContainText("RCV-02");
   await count.fill("2");
   await page.getByTestId("btn-complete-line-8").click();

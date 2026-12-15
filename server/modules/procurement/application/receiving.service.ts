@@ -1,3 +1,4 @@
+import type { ReceivingLine, ReceivingOrder } from "@shared/schema";
 import { readIntegerCents } from "@shared/money-read";
 import { captureDocumentNumberTime } from "../../../platform/document-numbering/document-number";
 import { readCommandAuthorityActor } from "../../identity";
@@ -7,16 +8,17 @@ import type { ReceivingEntryCommand } from "@shared/procurement/receiving-entry-
 import { receivingEntryLineFields } from "@shared/procurement/receiving-entry-command";
 import { createHash } from "node:crypto";
 import { readPurchaseAssignments } from "../infrastructure/purchase-receipt-assignments.repository";
-import { reviewReceiptCounts } from "../domain/receipt-admission";
+import { outstandingAfterReceipt, reviewReceiptCounts } from "../domain/receipt-admission";
 import { enqueueReceiptCostRequests, processReceiptCostRequests, readReceiptCostOutcome } from "./receipt-cost-queue.service";
 import { RECEIPT_COST_RECOVERY_ACTOR } from "../domain/receipt-cost-recovery.domain";
 import { lockInventoryCostGraph } from "../../inventory/cost-evidence.repository.api";
 import {
   readDefaultWarehouseReceivingDock,
-  readPrimaryReceivingLocations,
   readReceivingLocationTypes,
   readReceivingSourceResolution,
   readReceivingCloseSources,
+  readReceiptLineOwners,
+  readCloseCustodyEvidence,
   validateReceivingLocations,
   type ReceivingIntegrityTransaction,
 } from "../infrastructure/receiving-close-integrity.repository";
@@ -26,7 +28,7 @@ import {
 } from "../infrastructure/receiving-quarantine.repository";
 import { lockReceivingCustodyFence } from "./receiving-custody-public";
 import { assertShipmentReceiptCustodyAdmission } from "../infrastructure/shipment-receipt-custody.repository";
-import { assertPoDirectReceiptCustodyAdmission } from "../infrastructure/po-direct-receipt-custody.repository";
+import { assertPoDirectReceiptCustodyAdmission, readPoDirectHeldPieces } from "../infrastructure/po-direct-receipt-custody.repository";
 import { PoDirectCustodySourceError } from "../domain/po-direct-receipt-custody";
 import { ShipmentReceiptCoverageError } from "./receiving-shipment-coverage";
 import { insertAuditEventSql } from "../../../infrastructure/transactional-audit";
@@ -73,6 +75,7 @@ import {
   type ReceivingReconciliationFailureReporter,
   type ReceivingOrchestrationPurchasing,
   reconcileLinkedPurchaseOrder,
+  summarizePurchaseReconciliation,
 } from "./receiving-orchestration.service";
 import { logger } from "../../../platform/observability/logger";
 
@@ -204,18 +207,16 @@ interface Storage {
   getSetting(key: string): Promise<string | null>;
 }
 
-// ── Error class ─────────────────────────────────────────────────────
+import { ReceivingError } from "../domain/receiving-error";
+import { createDockPostingService } from "./dock-posting.service";
+export { ReceivingError };
 
-export class ReceivingError extends Error {
-  constructor(
-    message: string,
-    public statusCode: number = 400,
-    public details?: any,
-  ) {
-    super(message);
-    this.name = "ReceivingError";
-  }
-}
+type CloseOptions = {
+  allowOverReceipt?: boolean;
+  reviewVersion?: string;
+  expectedReviewVersion?: string;
+  verifyLockedReview?: (review: Awaited<ReturnType<ReceivingService["reviewClose"]>>) => Promise<string>;
+};
 
 export class ReceivingReconciliationError extends ReceivingError {
   constructor(message: string, details?: any) {
@@ -468,6 +469,8 @@ function normalizeLocationCode(input: string): string[] {
 // ── Service class ───────────────────────────────────────────────────
 
 export class ReceivingService {
+  get dockPosting() { return createDockPostingService(this.db, this); }
+
   constructor(
     private db: DrizzleDb,
     private inventoryCore: InventoryCore,
@@ -578,7 +581,7 @@ export class ReceivingService {
     tx: ReceivingIntegrityTransaction,
     order: { id: number; warehouseId?: number | null; receivingLocationId?: number | null },
     lines: readonly { id?: number; putawayLocationId?: number | null }[],
-    options?: { allowQuarantine?: boolean; includeOrderReceivingLocation?: boolean },
+    options?: { allowQuarantine?: boolean; includeOrderReceivingLocation?: boolean; lock?: boolean },
   ): Promise<void> {
     const references = lines.filter((line) => line.putawayLocationId != null)
       .map((line) => ({ receivingLineId: line.id, locationId: line.putawayLocationId! }));
@@ -591,7 +594,7 @@ export class ReceivingService {
         ...(includeOrderLoc && order.receivingLocationId ? [{ locationId: order.receivingLocationId }] : []),
       ],
       allowQuarantine: options?.allowQuarantine,
-    });
+    }, options?.lock);
   }
 
   private buildCloseResult(
@@ -631,9 +634,10 @@ export class ReceivingService {
     };
   }
 
-  private getClosedReceivingLineStatus(line: any): "complete" | "overage" | "short" {
+  private getClosedReceivingLineStatus(line: any): "complete" | "overage" | "short" | "counted_zero" {
     const expectedQty = Number(line.expectedQty) || 0;
     const receivedQty = Number(line.receivedQty) || 0;
+    if (receivedQty === 0 && line.status === "counted_zero") return "counted_zero";
 
     if (expectedQty > 0 && receivedQty < expectedQty) return "short";
     if (expectedQty > 0 && receivedQty > expectedQty) return "overage";
@@ -904,10 +908,7 @@ export class ReceivingService {
       "Confirm the recorded receive unit before separating accepted and held goods.");
     // Resolve legacy source links before making the observation immutable.
     // Held goods are physical evidence even when acceptedQty is zero.
-    if (order.purchaseOrderId) {
-      await tx.execute(sql`SELECT id FROM procurement.purchase_orders WHERE id=${order.purchaseOrderId} FOR UPDATE`);
-      await tx.execute(sql`SELECT id FROM procurement.purchase_order_lines WHERE purchase_order_id=${order.purchaseOrderId} ORDER BY id FOR UPDATE`);
-    }
+    const { owners } = await this.resolveReceiptOwners(tx, order, [line], true);
     const variant = await this.loadReceiveVariant(tx, line.productVariantId, line.productId);
     if (variant.unitsPerVariant !== line.unitsPerVariantSnapshot) throw new ReceivingQuarantineError("RECEIVING_CUSTODY_UNIT_CHANGED",
       "The catalog pack changed. Review the receive unit before recording quarantine.");
@@ -920,7 +921,7 @@ export class ReceivingService {
     );
     await this.assertReceiptSourceProduct(tx, line, order, variant.productId);
     const sources = await readReceivingSourceResolution(tx, { receivingOrderId: order.id,
-      purchaseOrderId: order.purchaseOrderId ?? null, inboundShipmentId: order.inboundShipmentId ?? null,
+      purchaseOrderId: owners.get(line.id) ?? null, inboundShipmentId: order.inboundShipmentId ?? null,
       lines: [{ id: line.id, productId: variant.productId, purchaseOrderLineId: line.purchaseOrderLineId ?? null,
         inboundShipmentLineId: line.inboundShipmentLineId ?? null, receivedQty: input.acceptedQty, damagedQty: input.heldQty }] });
     const resolved = sources.find(source => source.receivingLineId === line.id);
@@ -989,31 +990,33 @@ export class ReceivingService {
       "Accept quarantined goods into a receipt in their recorded warehouse. A warehouse transfer is a separate action.");
     if (target.purchaseOrderId && input.purchaseOrderLineId === null) throw new ReceivingQuarantineError("RECEIVING_CUSTODY_PURCHASE_SOURCE_REQUIRED",
       "Select the exact purchase line before accepting quarantined goods into this receipt.");
-    if ((!target.purchaseOrderId && input.purchaseOrderLineId !== null) ||
+    if ((!target.purchaseOrderId && !target.inboundShipmentId && input.purchaseOrderLineId !== null) ||
       (!target.inboundShipmentId && input.inboundShipmentLineId !== null) ||
       (target.inboundShipmentId && input.inboundShipmentLineId === null)) {
       throw new ReceivingQuarantineError("RECEIVING_CUSTODY_SOURCE_MISMATCH",
         "Select a receipt and exact purchase/shipment lines that belong to the same source.");
     }
-    if (target.purchaseOrderId) {
-      await tx.execute(sql`SELECT id FROM procurement.purchase_orders WHERE id=${target.purchaseOrderId} FOR UPDATE`);
-      await tx.execute(sql`SELECT id FROM procurement.purchase_order_lines WHERE purchase_order_id=${target.purchaseOrderId} ORDER BY id FOR UPDATE`);
-    }
+    const { owners } = await this.resolveReceiptOwners(tx, target, [templateLine], true);
+    const ownerId = owners.get(templateLine.id) ?? null;
     const variant = await this.loadReceiveVariant(tx, input.productVariantId);
     if (variant.unitsPerVariant !== input.expectedUnitsPerVariant) throw new ReceivingQuarantineError("RECEIVING_CUSTODY_UNIT_CHANGED",
       "The selected catalog pack changed. Review the acceptance conversion again.");
     const counts = { expectedQty: input.acceptedVariantQty, receivedQty: input.acceptedVariantQty, damagedQty: 0 };
     this.validateReceiptBaseCounts(counts, variant.unitsPerVariant);
     await this.validateLocations(tx, target, [{ putawayLocationId: input.putawayLocationId }]);
+    this.assertQuarantineDestination((await readReceivingLocationTypes(tx, [input.putawayLocationId])).get(input.putawayLocationId));
     const sourceLine = { id: 0, productId: variant.productId, purchaseOrderLineId: input.purchaseOrderLineId,
       inboundShipmentLineId: input.inboundShipmentLineId, ...counts };
     await this.assertReceiptSourceProduct(tx, sourceLine, target, variant.productId);
-    await readReceivingSourceResolution(tx, { receivingOrderId: target.id, purchaseOrderId: target.purchaseOrderId ?? null,
+    await readReceivingSourceResolution(tx, { receivingOrderId: target.id, purchaseOrderId: ownerId,
       inboundShipmentId: target.inboundShipmentId ?? null, lines: [sourceLine] });
     if (createsReceipt) {
-      if (target.inboundShipmentId && target.purchaseOrderId) {
-        const active = await tx.execute(sql`SELECT id FROM procurement.receiving_orders
-          WHERE inbound_shipment_id=${target.inboundShipmentId} AND purchase_order_id=${target.purchaseOrderId}
+      if (target.inboundShipmentId && ownerId) {
+        const active = await tx.execute(sql`SELECT id FROM procurement.receiving_orders ro
+          WHERE inbound_shipment_id=${target.inboundShipmentId} AND (purchase_order_id=${ownerId}
+            OR (purchase_order_id IS NULL AND EXISTS (
+              SELECT 1 FROM procurement.receiving_lines l JOIN procurement.purchase_order_lines pol ON pol.id=l.purchase_order_line_id
+              WHERE l.receiving_order_id=ro.id AND pol.purchase_order_id=${ownerId})))
             AND status IN ('draft','open','receiving','verified') ORDER BY id`);
         if (active.rows.length > 0) throw new ReceivingQuarantineError("RECEIVING_CUSTODY_TARGET_REQUIRED",
           "An active receipt already exists for this shipment. Select that receipt before preparing acceptance.", 409,
@@ -1302,11 +1305,11 @@ export class ReceivingService {
     return { order: updatedOrder, lines, line, before: order };
   }
 
-  private async loadReceiveVariant(tx: any, variantId: number, expectedProductId?: unknown): Promise<{ id: number; productId: number; unitsPerVariant: number; sku: string | null }> {
+  private async loadReceiveVariant(tx: any, variantId: number, expectedProductId?: unknown, lock = true): Promise<{ id: number; productId: number; unitsPerVariant: number; sku: string | null }> {
     receiptInteger(variantId, "Receive variant ID", true);
     const rows = await tx.execute(sql`
       SELECT id, product_id, units_per_variant, is_active, sku
-      FROM catalog.product_variants WHERE id = ${variantId} FOR SHARE
+      FROM catalog.product_variants WHERE id = ${variantId} ${lock ? sql`FOR SHARE` : sql``}
     `);
     const variant = rows.rows?.[0];
     if (!variant || variant.is_active === false) {
@@ -1329,7 +1332,8 @@ export class ReceivingService {
   }
 
   private async assertReceiptSourceProduct(tx: any, line: any, order: any, productId: number): Promise<void> {
-    if (line.inboundShipmentLineId != null && (!line.purchaseOrderLineId || !order.purchaseOrderId || !order.inboundShipmentId)) {
+    if (line.inboundShipmentLineId != null && (!line.purchaseOrderLineId || !order.inboundShipmentId ||
+        (!order.purchaseOrderId && order.sourceType !== "shipment"))) {
       throw new ReceivingError("An exact shipment-line receipt needs its purchase line, purchase order and shipment header. Review the original source before posting.", 409, {
         code: "RECEIVING_SHIPMENT_SOURCE_MISMATCH", receivingLineId: line.id,
       });
@@ -1660,18 +1664,14 @@ export class ReceivingService {
         remainderVariant.unitsPerVariant,
       );
 
-      const primaryLocations = await readPrimaryReceivingLocations(tx, order.warehouseId, [
-        packVariant.id,
-        remainderVariant.id,
-      ]);
       const resolvedPackLocationId =
         input.packPutawayLocationId !== undefined
           ? normalizeOptionalPositiveId(input.packPutawayLocationId, "packPutawayLocationId")
-          : (line.putawayLocationId ?? primaryLocations.get(packVariant.id) ?? order.receivingLocationId ?? null);
+          : (line.putawayLocationId ?? order.receivingLocationId ?? null);
       const resolvedRemainderLocationId =
         input.remainderPutawayLocationId !== undefined
           ? normalizeOptionalPositiveId(input.remainderPutawayLocationId, "remainderPutawayLocationId")
-          : (primaryLocations.get(remainderVariant.id) ?? line.putawayLocationId ?? order.receivingLocationId ?? null);
+          : (line.putawayLocationId ?? order.receivingLocationId ?? null);
 
       const locationsToValidate = [resolvedPackLocationId, resolvedRemainderLocationId]
         .filter((locId): locId is number => typeof locId === "number" && locId > 0)
@@ -1775,67 +1775,250 @@ export class ReceivingService {
     return { ...this.buildCloseResult(order, lines), replayed: true, costReconciliation };
   }
 
-  async close(orderId: number, userId: string | null, options: { allowOverReceipt?: boolean; reviewVersion?: string } = {}) {
-    let order = await this.storage.getReceivingOrderById(orderId);
-    if (!order) throw new ReceivingError("Receiving order not found", 404);
-    if (order.status === "cancelled") {
-      throw new ReceivingError("Order already cancelled");
-    }
+  private assertQuarantineDestination(type: string | null | undefined) {
+    if (type !== "pick" && type !== "reserve") throw new ReceivingQuarantineError("RECEIVING_CUSTODY_SOURCE_MISMATCH",
+      "Choose an active pick or reserve bin for accepted quarantine goods.");
+  }
 
-    if (order.status === "closed") return this.replayClosedReceipt(order);
-
-    const orderSnapshot = canonicalJson(order);
-    let lines = await this.storage.getReceivingLines(orderId);
-    const lineSnapshot = receivingLinesSnapshot(lines);
-    // Historical damage counts do not prove whether those units were included
-    // in receivedQty. Require an explicit accepted/held recount before posting.
-    if (lines.some((line: any) => Number(line.damagedQty) > 0)) {
+  private assertCloseHasGoods(order: ReceivingOrder, lines: readonly ReceivingLine[], hasObservation: boolean) {
+    if (lines.some(line => line.damagedQty > 0)) {
       throw new ReceivingQuarantineError("RECEIVING_DAMAGE_CUSTODY_REQUIRED",
         "Review accepted and held quantities in quarantine before closing a receipt with damaged goods.");
     }
-    if (
-      order.sourceType === "shipment" &&
-      lines.every((line: any) => (Number(line.receivedQty) || 0) <= 0) &&
-      !await readReceiptCustodyPresence(this.db, orderId)
-    ) {
-      throw new ReceivingError(
-        "Shipment receipts cannot be finalized with zero received quantity. Enter received quantities or void the zero-post receipt.",
-        409,
-        {
-          code: "ZERO_SHIPMENT_RECEIPT_NOT_CLOSABLE",
-          receivingOrderId: orderId,
-          expectedLineCount: lines.length,
-          expectedTotalUnits: lines.reduce((sum: number, line: any) => sum + (Number(line.expectedQty) || 0), 0),
-        },
-      );
-    }
+    for (const line of lines) receiptInteger(line.receivedQty, "Received quantity");
+    if (hasObservation || lines.some(line => line.receivedQty > 0)) return;
+    throw new ReceivingError("Enter received quantities or record goods in quarantine before closing this receipt.", 409, {
+      code: order.sourceType === "shipment" ? "ZERO_SHIPMENT_RECEIPT_NOT_CLOSABLE" : "EMPTY_RECEIPT_NOT_CLOSABLE",
+      receivingOrderId: order.id, expectedLineCount: lines.length,
+      expectedTotalUnits: lines.reduce((sum, line) => sum + (line.expectedQty ?? 0), 0),
+    });
+  }
 
-    // Resolve default receiving dock (`RCV-DOCK`) if any counted line omitted putawayLocationId
-    const needsDockFallback = lines.some((l: any) => l.receivedQty > 0 && !l.putawayLocationId);
-    const preCloseDockFallbackId = needsDockFallback
-      ? (order.receivingLocationId ?? await readDefaultWarehouseReceivingDock(this.db, order.warehouseId))
+  receiptLineOwners(lines: readonly Pick<ReceivingLine, "purchaseOrderLineId">[]) {
+    return readReceiptLineOwners(this.db, lines.flatMap(line => line.purchaseOrderLineId ? [line.purchaseOrderLineId] : []));
+  }
+
+  private async resolveReceiptOwners(
+    tx: ReceivingIntegrityTransaction, order: ReceivingOrder, lines: readonly ReceivingLine[], lock: boolean,
+  ) {
+    const owners = new Map<number, number>();
+    if (order.purchaseOrderId) {
+      for (const line of lines) owners.set(line.id, order.purchaseOrderId);
+    } else if (order.inboundShipmentId) {
+      const links = await readReceiptLineOwners(tx, lines.flatMap(line => line.purchaseOrderLineId ? [line.purchaseOrderLineId] : []));
+      for (const line of lines) {
+        const owner = line.purchaseOrderLineId && links.get(line.purchaseOrderLineId);
+        if (order.sourceType !== "shipment" || !owner || !line.inboundShipmentLineId) {
+          throw new ReceivingError("Choose the exact shipment and purchase line for each item in this consolidated delivery.", 409,
+            { code: "RECEIVING_SHIPMENT_SOURCE_MISMATCH", receivingLineId: line.id });
+        }
+        owners.set(line.id, owner.purchaseOrderId);
+      }
+    }
+    const ids = [...new Set(order.purchaseOrderId ? [order.purchaseOrderId] : owners.values())].sort((a, b) => a - b);
+    if (lock) {
+      for (const id of ids) {
+        await tx.execute(sql`SELECT id FROM procurement.purchase_orders WHERE id = ${id} FOR UPDATE`);
+        await tx.execute(sql`SELECT id FROM procurement.purchase_order_lines WHERE purchase_order_id = ${id} ORDER BY id FOR UPDATE`);
+      }
+    }
+    return { ids, owners };
+  }
+
+  /** Read-only preview and locked post share the same admission decisions.
+   * No resolved source or destination is persisted until review is verified. */
+  private async prepareReceiptClose(
+    tx: ReceivingIntegrityTransaction, order: ReceivingOrder, saved: readonly ReceivingLine[], actor: string | null, lock: boolean,
+  ) {
+    const orderId = order.id;
+    const custody = await readCloseCustodyEvidence(tx, orderId);
+    this.assertCloseHasGoods(order, saved, custody.observations.length > 0);
+    const quarantineAcceptanceLineIds = new Set(custody.acceptances.map(row => row.receiving_line_id));
+    const { ids, owners } = await this.resolveReceiptOwners(tx, order, saved, lock);
+    const counted = saved.filter(line => line.receivedQty > 0);
+    const dock = counted.some(line => !line.putawayLocationId)
+      ? order.receivingLocationId ?? await readDefaultWarehouseReceivingDock(tx, order.warehouseId, lock)
       : null;
-
-    // Block close if any received lines are still missing required data
-    const unresolvable = lines.filter(
-      (l: any) => l.receivedQty > 0 && (!l.productVariantId || (!l.putawayLocationId && !preCloseDockFallbackId)),
-    );
-    if (unresolvable.length > 0) {
-      const issues = unresolvable.map((l: any) => ({
-        lineId: l.id,
-        sku: l.sku || "(no SKU)",
-        missingVariant: !l.productVariantId,
-        missingLocation: !l.putawayLocationId && !preCloseDockFallbackId,
-      }));
-      throw new ReceivingError(
-        `${unresolvable.length} received line(s) cannot be processed`,
-        400,
-        { issues, hint: "Link SKUs to product variants and assign putaway locations (or configure a warehouse receiving dock) before closing." },
-      );
+    const missing = counted.filter(line => !line.productVariantId || (!line.putawayLocationId && !dock));
+    if (missing.length) {
+      throw new ReceivingError(`${missing.length} received line(s) cannot be processed`, 400, {
+        issues: missing.map(line => ({ lineId: line.id, sku: line.sku || "(no SKU)",
+          missingVariant: !line.productVariantId, missingLocation: !line.putawayLocationId && !dock })),
+        hint: "Link SKUs to product variants and assign putaway locations (or configure a warehouse receiving dock) before closing.",
+      });
     }
+    const variants = new Map<number, Awaited<ReturnType<ReceivingService["loadReceiveVariant"]>>>();
+    for (const id of [...new Set(counted.map(line => line.productVariantId!))].sort((a, b) => a - b)) {
+      variants.set(id, await this.loadReceiveVariant(tx, id, undefined, lock));
+    }
+    for (const line of counted) {
+      const variant = variants.get(line.productVariantId!)!;
+      if (line.unitsPerVariantSnapshot == null) {
+        throw new ReceivingError("Confirm the receive unit on each legacy line before closing this receipt.", 409,
+          { code: "RECEIVING_UNIT_CONFIRMATION_REQUIRED", receivingLineId: line.id });
+      }
+      if (line.unitsPerVariantSnapshot !== variant.unitsPerVariant || (line.productId != null && line.productId !== variant.productId)) {
+        throw new ReceivingError("The selected catalog pack differs from the recorded receipt unit. Review and convert the receive unit before closing.", 409,
+          { code: "RECEIVING_UNIT_SOURCE_CHANGED", receivingLineId: line.id });
+      }
+      this.validateReceiptBaseCounts(line, line.unitsPerVariantSnapshot);
+      await this.assertReceiptSourceProduct(tx, line, order, variant.productId);
+    }
+    const lines = [...saved].sort((a, b) => a.id - b.id).map(line => ({
+      ...line, putawayLocationId: line.receivedQty > 0 ? line.putawayLocationId ?? dock : line.putawayLocationId,
+    }));
+    await this.validateLocations(tx, order, lines, { lock });
+    const locationTypes = await readReceivingLocationTypes(tx, lines.flatMap(line =>
+      line.receivedQty > 0 && line.putawayLocationId ? [line.putawayLocationId] : []));
+    for (const line of lines) {
+      if (quarantineAcceptanceLineIds.has(line.id) && line.putawayLocationId) {
+        this.assertQuarantineDestination(locationTypes.get(line.putawayLocationId));
+      }
+    }
+    const groups = [];
+    for (const purchaseOrderId of ids.length ? ids : [null]) {
+      const subset = lines.filter(line => (owners.get(line.id) ?? null) === purchaseOrderId);
+      const input = { receivingOrderId: orderId, purchaseOrderId, inboundShipmentId: order.inboundShipmentId ?? null };
+      const evidence = await readReceivingCloseSources(tx, {
+        ...input, lines: subset.map(line => ({ id: line.id,
+          productId: variants.get(line.productVariantId!)?.productId ?? line.productId ?? null,
+          purchaseOrderLineId: line.purchaseOrderLineId ?? null, inboundShipmentLineId: line.inboundShipmentLineId ?? null,
+          receivedQty: line.receivedQty, damagedQty: line.damagedQty })),
+      }, lock);
+      const sources = new Map(evidence.sources.map(source => [source.receivingLineId, source]));
+      const resolved = subset.map(line => {
+        const source = sources.get(line.id);
+        return source ? { ...line, purchaseOrderLineId: source.purchaseOrderLineId, inboundShipmentLineId: source.inboundShipmentLineId } : line;
+      });
+      const assignments = purchaseOrderId ? await readPurchaseAssignments(tx, purchaseOrderId, lock) : [];
+      const heldByPurchaseLine = purchaseOrderId && !order.inboundShipmentId
+        ? await readPoDirectHeldPieces(tx, purchaseOrderId) : new Map<number, number>();
+      try {
+        await assertShipmentReceiptCustodyAdmission(tx, { ...input, lines: resolved });
+        if (purchaseOrderId && !order.inboundShipmentId) {
+          await assertPoDirectReceiptCustodyAdmission(tx, { receivingOrderId: orderId, purchaseOrderId,
+            lines: resolved, assignments, heldByPurchaseLine });
+        }
+      } catch (error) {
+        if (error instanceof ShipmentReceiptCoverageError || error instanceof PoDirectCustodySourceError) {
+          logger.warn("procurement.receiving.custody_admission_rejected", {
+            event: "procurement.receiving.custody_admission_rejected", command: lock ? "close_receipt" : "review_receipt",
+            actorId: actor, ...input, code: error.details.code });
+        }
+        throw error;
+      }
+      const overLines = purchaseOrderId ? reviewReceiptCounts({ ...input, lines: resolved, balances: evidence.purchaseLines,
+        assignments, acceptanceLineIds: quarantineAcceptanceLineIds, heldByPurchaseLine }) : [];
+      groups.push({ purchaseOrderId, lines: resolved, overLines, ...evidence,
+        held: [...heldByPurchaseLine.entries()].sort(([a], [b]) => a - b), assignments });
+    }
+    const overLines = groups.flatMap(group => group.overLines);
+    const reviewLines = groups.flatMap(group => group.lines.map(line => ({
+      lineId: line.id, purchaseOrderId: group.purchaseOrderId,
+      purchaseOrderLineId: line.purchaseOrderLineId ?? null, inboundShipmentLineId: line.inboundShipmentLineId ?? null,
+      sku: line.sku ?? null, destinationId: line.putawayLocationId ?? null,
+      acceptedPieces: line.receivedQty ? line.receivedQty * line.unitsPerVariantSnapshot! : 0,
+      expectedPieces: line.unitsPerVariantSnapshot ? receiptInteger(line.expectedQty * line.unitsPerVariantSnapshot, "Expected pieces") : null,
+    }))).sort((a, b) => a.lineId - b.lineId);
+    const reviewVersion = createHash("sha256").update(canonicalJson({
+      actor, order, saved: receivingLinesSnapshot(saved), groups, custody, lines: reviewLines,
+      variants: [...variants.values()], locations: [...locationTypes.entries()].sort(([a], [b]) => a - b),
+    })).digest("hex");
+    return { review: { reviewVersion, overLines, lines: reviewLines }, groups, owners, locationTypes, receiveVariants: variants };
+  }
 
-    // Process each line using inventoryCore (atomic, transaction-wrapped)
+  async reviewClose(tx: ReceivingIntegrityTransaction, orderId: number, userId: string | null) {
+    const order = await this.storage.getReceivingOrderById(orderId, tx);
+    if (!order) throw new ReceivingError("Receiving order not found", 404);
+    this.assertReceivingOrderMutable(order);
+    const lines = await this.storage.getReceivingLines(orderId, tx);
+    return (await this.prepareReceiptClose(tx, order, lines, userId, false)).review;
+  }
+
+  async close(orderId: number, userId: string | null, options: { allowOverReceipt?: boolean; reviewVersion?: string } = {}) {
+    const order = await this.storage.getReceivingOrderById(orderId);
+    if (!order) throw new ReceivingError("Receiving order not found", 404);
+    if (order.status === "cancelled") throw new ReceivingError("Order already cancelled");
+    if (order.status === "closed") return this.replayClosedReceipt(order);
+    const lines: ReceivingLine[] = await this.storage.getReceivingLines(orderId);
+    this.assertCloseHasGoods(order, lines, !lines.some(line => line.receivedQty > 0) && await readReceiptCustodyPresence(this.db, orderId));
+    const snapshot = { order: canonicalJson(order), lines: receivingLinesSnapshot(lines) };
+    const commit = await this.db.transaction(async tx => {
+      await lockInventoryCostGraph(tx);
+      await lockReceivingCustodyFence(tx, "write");
+      const current = await this.lockReceivingOrder(tx, orderId);
+      if (current.status === "closed") return { afterCommit: () => this.replayClosedReceipt(current) };
+      return this.postLockedReceipt(tx, current, userId, options, snapshot);
+    });
+    return commit.afterCommit();
+  }
+
+  async closeInTransaction(
+    tx: ReceivingIntegrityTransaction, orderId: number, userId: string | null,
+    options: CloseOptions = {},
+  ) {
+    await lockInventoryCostGraph(tx);
+    await lockReceivingCustodyFence(tx, "write");
+    return this.postLockedReceipt(tx, await this.lockReceivingOrder(tx, orderId), userId, options);
+  }
+
+  private async postLockedReceipt(
+    tx: ReceivingIntegrityTransaction, order: ReceivingOrder, userId: string | null,
+    options: CloseOptions,
+    snapshot?: { order: string; lines: string },
+  ) {
+    this.assertReceivingOrderMutable(order);
+    const orderId = order.id;
+    const changed = () => new ReceivingError("This delivery changed after review. Reload and check the saved counts before closing.", 409,
+      { code: "RECEIVING_CLOSE_SNAPSHOT_CHANGED", receivingOrderId: orderId });
+    await tx.execute(sql`SELECT id FROM procurement.receiving_lines WHERE receiving_order_id=${orderId} ORDER BY id FOR UPDATE`);
+    const saved: ReceivingLine[] = await this.storage.getReceivingLines(orderId, tx);
+    if (snapshot && (snapshot.order !== canonicalJson(order) || snapshot.lines !== receivingLinesSnapshot(saved))) throw changed();
+    const { review, groups, owners, locationTypes, receiveVariants } = await this.prepareReceiptClose(tx, order, saved, userId, true);
+    const { reviewVersion, overLines } = review;
+    // Validate the public ETag against the locked admission decision before
+    // any inventory, purchase, audit or durable cost writes.
+    const confirmedVersion = options.verifyLockedReview ? await options.verifyLockedReview(review) : options.reviewVersion;
+    if (options.expectedReviewVersion !== undefined && options.expectedReviewVersion !== reviewVersion) throw changed();
+    if (!overLines.length && options.reviewVersion !== undefined && options.reviewVersion !== reviewVersion) throw changed();
     const closeAt = this.clock();
+    if (overLines.length) {
+      if (!userId?.trim() || !options.allowOverReceipt || confirmedVersion !== reviewVersion) {
+        throw new ReceivingError("Review the extra pieces on this delivery before closing.", 409, {
+          code: "SHIPMENT_OVER_RECEIPT_CONFIRMATION_REQUIRED", receivingOrderId: orderId, reviewVersion, overLines,
+        });
+      }
+      await insertAuditEventSql(tx, {
+        timestamp: closeAt, actor: userId, action: "procurement.receiving.excess_confirmed", target: `receiving:${orderId}`,
+        changesJson: JSON.stringify({ before: { confirmed: false }, after: { confirmed: true, overLines } }),
+        contextJson: JSON.stringify({ reviewVersion, purchaseOrderId: order.purchaseOrderId, inboundShipmentId: order.inboundShipmentId }),
+      });
+    }
+    const original = new Map(saved.map(line => [line.id, line]));
+    for (const line of review.lines) {
+      const savedLine = original.get(line.lineId)!;
+      if (line.destinationId && !savedLine.putawayLocationId) {
+        await this.storage.updateReceivingLine(line.lineId, { putawayLocationId: line.destinationId }, tx);
+      }
+      const before = { purchaseOrderLineId: savedLine.purchaseOrderLineId ?? null, inboundShipmentLineId: savedLine.inboundShipmentLineId ?? null };
+      const after = { purchaseOrderLineId: line.purchaseOrderLineId, inboundShipmentLineId: line.inboundShipmentLineId };
+      if (before.purchaseOrderLineId === after.purchaseOrderLineId && before.inboundShipmentLineId === after.inboundShipmentLineId) continue;
+      await this.storage.updateReceivingLine(line.lineId, after, tx);
+      await insertAuditEventSql(tx, {
+        timestamp: closeAt, actor: userId || "system:receiving", action: "procurement.receiving.source_resolved",
+        target: `receiving-line:${line.lineId}`, changesJson: JSON.stringify({ before, after }),
+        contextJson: JSON.stringify({ receivingOrderId: orderId }),
+      });
+    }
+    const lines = await this.storage.getReceivingLines(orderId, tx);
+    const verified = new Map(review.lines.map(line => [line.lineId, line]));
+    for (const line of lines) {
+      const selected = verified.get(line.id);
+      if (!selected || selected.purchaseOrderLineId !== (line.purchaseOrderLineId ?? null)
+          || selected.inboundShipmentLineId !== (line.inboundShipmentLineId ?? null)
+          || selected.destinationId !== (line.putawayLocationId ?? null)) throw changed();
+      if (line.receivedQty > 0) await this.assertReceiptSourceProduct(tx, line, order, receiveVariants.get(line.productVariantId)!.productId);
+    }
     const batchId = `RCV-${orderId}-${closeAt.getTime()}`;
     let totalReceived = 0;
     let linesReceived = 0;
@@ -1847,170 +2030,10 @@ export class ReceivingService {
     const postCommitInventoryEffects: Array<() => Promise<void>> = [];
     const receivedPurchaseOrderLineIds = new Set<number>();
 
-    const closeResult = await this.db.transaction(async (tx) => {
-      await lockInventoryCostGraph(tx);
-      await lockReceivingCustodyFence(tx, "write");
-      const lockedOrder = await this.lockReceivingOrder(tx, orderId);
-      if (lockedOrder.status === "cancelled") {
-        throw new ReceivingError("Order already cancelled");
-      }
-      if (lockedOrder.status === "closed") return { updated: lockedOrder, replayed: true as const };
-      if (orderSnapshot !== canonicalJson(lockedOrder)) {
-        throw new ReceivingError(
-          "Receiving order changed while close was starting. Review the current receipt and retry.",
-          409,
-          { code: "RECEIVING_CLOSE_SNAPSHOT_CHANGED", receivingOrderId: orderId },
-        );
-      }
-      order = lockedOrder;
-
-      await tx.execute(sql`SELECT id FROM procurement.receiving_lines WHERE receiving_order_id=${orderId} ORDER BY id FOR UPDATE`);
-      const lockedLines = await this.storage.getReceivingLines(orderId, tx);
-      if (lineSnapshot !== receivingLinesSnapshot(lockedLines)) {
-        throw new ReceivingError(
-          "Receiving lines changed while close was starting. Review the current receipt and retry.",
-          409,
-          { code: "RECEIVING_CLOSE_SNAPSHOT_CHANGED", receivingOrderId: orderId },
-        );
-      }
-      lines = lockedLines;
-      // Assign verified warehouse receiving dock (`RCV-DOCK`) to any counted line without putawayLocationId
-      if (lines.some((line: any) => (Number(line.receivedQty) || 0) > 0 && !line.putawayLocationId)) {
-        const txDockFallbackId =
-          order.receivingLocationId ?? await readDefaultWarehouseReceivingDock(tx, order.warehouseId, true);
-        if (!txDockFallbackId) {
-          throw new ReceivingError(
-            "Received line(s) require a putaway location or an active warehouse receiving dock.",
-            400,
-            { code: "RECEIVING_LOCATION_REQUIRED", receivingOrderId: orderId },
-          );
-        }
-        for (const line of lines) {
-          if ((Number(line.receivedQty) || 0) > 0 && !line.putawayLocationId) {
-            await this.storage.updateReceivingLine(line.id, { putawayLocationId: txDockFallbackId }, tx);
-            line.putawayLocationId = txDockFallbackId;
-          }
-        }
-      }
-      // Match the receiving/reversal order before taking inventory locks.
-      // Source evidence and physical receipt links use these PO rows.
-      if (order.purchaseOrderId) {
-        await tx.execute(sql`SELECT id FROM procurement.purchase_orders WHERE id = ${order.purchaseOrderId} FOR UPDATE`);
-        await tx.execute(sql`SELECT id FROM procurement.purchase_order_lines WHERE purchase_order_id = ${order.purchaseOrderId} ORDER BY id FOR UPDATE`);
-      }
-      // Keep catalog factors stable through inventory posting. A changed pack
-      // needs an explicit, exact conversion; never reinterpret old counts.
-      const receiveVariants = new Map<number, { id: number; productId: number; unitsPerVariant: number }>();
-      for (const variantId of [...new Set<number>(lines.filter((line: any) => line.receivedQty > 0).map((line: any) => Number(line.productVariantId)))].sort((a, b) => a - b)) {
-        receiveVariants.set(variantId, await this.loadReceiveVariant(tx, variantId));
-      }
-      // Preserve the established frozen-unit and explicit-source errors. In
-      // particular, a corrupt exact shipment link must never be repaired by
-      // inference from another PO or shipment line.
-      for (const line of lines.filter((line: any) => line.receivedQty > 0)) {
-        const variant = receiveVariants.get(line.productVariantId)!;
-        if (line.unitsPerVariantSnapshot == null) {
-          throw new ReceivingError("Confirm the receive unit on each legacy line before closing this receipt.", 409, { code: "RECEIVING_UNIT_CONFIRMATION_REQUIRED", receivingLineId: line.id });
-        }
-        if (line.unitsPerVariantSnapshot !== variant.unitsPerVariant || (line.productId != null && line.productId !== variant.productId)) {
-          throw new ReceivingError("The selected catalog pack differs from the recorded receipt unit. Review and convert the receive unit before closing.", 409, { code: "RECEIVING_UNIT_SOURCE_CHANGED", receivingLineId: line.id });
-        }
-        this.validateReceiptBaseCounts(line, line.unitsPerVariantSnapshot);
-        await this.assertReceiptSourceProduct(tx, line, order, variant.productId);
-      }
-      await this.validateLocations(tx, order, lines);
-      const locationTypes = await readReceivingLocationTypes(
-        tx,
-        lines
-          .filter((line: any) => (Number(line.receivedQty) || 0) > 0 && line.putawayLocationId)
-          .map((line: any) => Number(line.putawayLocationId)),
-      );
-      const acceptanceRows = await tx.execute(
-        sql`SELECT receiving_line_id FROM procurement.receiving_quarantine_acceptances WHERE receiving_order_id = ${orderId}`,
-      );
-      const quarantineAcceptanceLineIds = new Set<number>(
-        (acceptanceRows.rows ?? [])
-          .map((row: any) => Number(row.receiving_line_id))
-          .filter((val: number) => Number.isInteger(val) && val > 0),
-      );
-      const { sources, purchaseLines } = await readReceivingCloseSources(tx, {
-        receivingOrderId: orderId, purchaseOrderId: order.purchaseOrderId ?? null, inboundShipmentId: order.inboundShipmentId ?? null,
-        lines: lines.map((line: any) => ({ id: line.id, productId: receiveVariants.get(line.productVariantId)?.productId ?? line.productId ?? null,
-          purchaseOrderLineId: line.purchaseOrderLineId ?? null, inboundShipmentLineId: line.inboundShipmentLineId ?? null,
-          receivedQty: line.receivedQty, damagedQty: line.damagedQty })),
-      });
-      const sourceByLine = new Map(sources.map((source) => [source.receivingLineId, source]));
-      for (const line of lines) {
-        const source = sourceByLine.get(line.id);
-        if (!source || (line.purchaseOrderLineId === source.purchaseOrderLineId &&
-          (line.inboundShipmentLineId ?? null) === source.inboundShipmentLineId)) continue;
-        const before = { purchaseOrderLineId: line.purchaseOrderLineId ?? null, inboundShipmentLineId: line.inboundShipmentLineId ?? null };
-        const after = { purchaseOrderLineId: source.purchaseOrderLineId, inboundShipmentLineId: source.inboundShipmentLineId };
-        await this.storage.updateReceivingLine(line.id, after, tx);
-        await insertAuditEventSql(tx, {
-          timestamp: closeAt,
-          actor: userId || "system:receiving",
-          action: "procurement.receiving.source_resolved",
-          target: `receiving-line:${line.id}`,
-          changesJson: JSON.stringify({ before, after }),
-          contextJson: JSON.stringify({ receivingOrderId: orderId }),
-        });
-      }
-      // Re-read our persisted source assignments before cost origin and inventory
-      // posting. No temporary DTO-only source can reach the physical owner.
-      lines = await this.storage.getReceivingLines(orderId, tx);
-      for (const line of lines.filter((line: any) => line.receivedQty > 0)) {
-        await this.assertReceiptSourceProduct(tx, line, order, receiveVariants.get(line.productVariantId)!.productId);
-      }
-      try {
-        await assertShipmentReceiptCustodyAdmission(tx, { receivingOrderId: orderId,
-          purchaseOrderId: order.purchaseOrderId ?? null, inboundShipmentId: order.inboundShipmentId ?? null, lines });
-        if (order.purchaseOrderId && !order.inboundShipmentId) {
-          await assertPoDirectReceiptCustodyAdmission(tx, { receivingOrderId: orderId,
-            purchaseOrderId: order.purchaseOrderId, lines });
-        }
-      } catch (error) {
-        if (error instanceof ShipmentReceiptCoverageError || error instanceof PoDirectCustodySourceError) {
-          logger.warn("procurement.receiving.custody_admission_rejected", { event: "procurement.receiving.custody_admission_rejected", command: "close_receipt", actorId: userId ?? null, receivingOrderId: orderId, purchaseOrderId: order.purchaseOrderId ?? null, inboundShipmentId: order.inboundShipmentId ?? null, code: error.details.code });
-        }
-        throw error;
-      }
-
-      if (order.purchaseOrderId) {
-        const assignments = await readPurchaseAssignments(tx, order.purchaseOrderId, true);
-        const overLines = reviewReceiptCounts({
-          receivingOrderId: orderId, inboundShipmentId: order.inboundShipmentId ?? null,
-          balances: purchaseLines, lines, assignments, acceptanceLineIds: quarantineAcceptanceLineIds,
-        });
-        // Bind the operator's decision to the locked, pre-write lines as well
-        // as their resolved sources. A rolled-back inference can have a new
-        // updated_at on the second attempt even though the input is identical.
-        const reviewVersion = createHash("sha256").update(canonicalJson({
-          orderSnapshot, lineSnapshot, actor: userId, assignments, purchaseLines, sources,
-          destinations: lines.map((line: { id: number; putawayLocationId: number | null }) =>
-            ({ id: line.id, locationId: line.putawayLocationId })).sort((a: { id: number }, b: { id: number }) => a.id - b.id),
-          overLines,
-        })).digest("hex");
-        if (overLines.length > 0) {
-          if (!userId?.trim() || !options.allowOverReceipt || options.reviewVersion !== reviewVersion) {
-            throw new ReceivingError("Review the extra pieces on this delivery before closing.", 409, {
-              code: "SHIPMENT_OVER_RECEIPT_CONFIRMATION_REQUIRED", receivingOrderId: orderId, reviewVersion, overLines,
-            });
-          }
-          await insertAuditEventSql(tx, {
-            timestamp: closeAt, actor: userId, action: "procurement.receiving.excess_confirmed", target: `receiving:${orderId}`,
-            changesJson: JSON.stringify({ before: { confirmed: false }, after: { confirmed: true, overLines } }),
-            contextJson: JSON.stringify({ reviewVersion, purchaseOrderId: order.purchaseOrderId, inboundShipmentId: order.inboundShipmentId }),
-          });
-        } else if (options.reviewVersion !== undefined) {
-          throw new ReceivingError("This delivery changed after review. Reload and check the saved counts before closing.", 409,
-            { code: "RECEIVING_CLOSE_SNAPSHOT_CHANGED", receivingOrderId: orderId });
-        }
-      }
-
-      for (const line of lines) {
+    for (const line of lines) {
       if (line.receivedQty > 0 && line.productVariantId && line.putawayLocationId) {
         const qtyToAdd = line.receivedQty;
+        const purchaseOrderId = owners.get(line.id);
 
         const inboundShipmentId = order.inboundShipmentId == null ? undefined : Number(order.inboundShipmentId);
         const unitsPerVariant = line.unitsPerVariantSnapshot;
@@ -2020,10 +2043,10 @@ export class ReceivingService {
         let unitCostMills: number | undefined;
         let unitCostCents: number | undefined;
         let costProvisional = 1;
-        if (line.purchaseOrderLineId && order.purchaseOrderId && line.costSourceKind === "purchase_order_line") {
+        if (line.purchaseOrderLineId && purchaseOrderId && line.costSourceKind === "purchase_order_line") {
           const evidence = await resolveReceiptCostEvidence(tx, {
             receivingLineId: line.id, purchaseOrderLineId: line.purchaseOrderLineId,
-            purchaseOrderId: order.purchaseOrderId, inboundShipmentId: inboundShipmentId ?? null,
+            purchaseOrderId, inboundShipmentId: inboundShipmentId ?? null,
             inboundShipmentLineId: line.inboundShipmentLineId ?? null,
             unitsPerVariantSnapshot: unitsPerVariant, costSourceKind: line.costSourceKind,
           }, userId || "system:receiving", this.clock());
@@ -2113,7 +2136,7 @@ export class ReceivingService {
           inboundShipmentLineId: line.inboundShipmentLineId ?? undefined,
           receivingOrderId: orderId,
           receivingLineId: line.id,
-          purchaseOrderId: order.purchaseOrderId || undefined,
+          purchaseOrderId: purchaseOrderId || undefined,
           purchaseOrderLineId: line.purchaseOrderLineId || undefined,
           inboundShipmentId,
           costProvisional,
@@ -2124,12 +2147,10 @@ export class ReceivingService {
         }
 
         // Mark line as put away only when posted directly to a non-receiving bin
-        // (1-step express shortcut) or when governed by a quarantine acceptance.
+        // (1-step express shortcut). Quarantine requires such a bin.
         // Lines posted to a `receiving` dock bin (`RCV-DOCK`) stay `putawayComplete = 0`
         // so they populate the Directed Putaway Queue until physically transferred.
-        const isDockStaging =
-          locationTypes.get(Number(line.putawayLocationId)) === "receiving" &&
-          !quarantineAcceptanceLineIds.has(Number(line.id));
+        const isDockStaging = locationTypes.get(Number(line.putawayLocationId)) === "receiving";
         const lineUpdates: Record<string, unknown> = {
           putawayComplete: isDockStaging ? 0 : 1,
           status: this.getClosedReceivingLineStatus(line),
@@ -2189,64 +2210,62 @@ export class ReceivingService {
       receivedTotalUnits: totalReceived,
     }, tx);
     const reconciledLines = await this.storage.getReceivingLines(orderId, tx);
-    const poReconciliation = await this.reconcileLinkedPurchaseOrder(orderId, updated, reconciledLines, userId,
-      { executor: tx, recordedAt: closeAt });
-    // The stock, PO acceptance and pending-custody completion share one commit.
-    // Preparation alone never removes physical goods from quarantine custody.
+    const reconciliations: ReceivingCloseReconciliation[] = [];
+    for (const group of groups) {
+      const open = outstandingAfterReceipt(group.purchaseLines, group.assignments, group.lines);
+      const groupLines = reconciledLines
+        .filter((line: ReceivingLine) => (owners.get(line.id) ?? null) === group.purchaseOrderId)
+        .map((line: ReceivingLine) => ({ ...line, openObligationPieces: open.get(line.purchaseOrderLineId!) }));
+      reconciliations.push(await this.reconcileLinkedPurchaseOrder(
+        orderId, { ...updated, purchaseOrderId: group.purchaseOrderId }, groupLines, userId, { executor: tx, recordedAt: closeAt },
+      ));
+    }
     await completeReceivingQuarantineAcceptances(tx, {
       receivingOrderId: orderId, actorId: userId || "system:receiving", recordedAt: closeAt,
     });
-    return { updated, replayed: false as const, poReconciliation };
-    });
-
-    if (closeResult.replayed) return this.replayClosedReceipt(closeResult.updated);
-    const updated = closeResult.updated;
-
-    for (const effect of postCommitInventoryEffects) {
-      await effect();
-    }
-
-    // Queue channel publication only after the inventory/receiving transaction
-    // commits. The durable inventory ledger remains authoritative if a channel
-    // enqueue fails and the operator-visible sync monitor can retry it.
-    for (const variantId of Array.from(receivedVariantIds)) {
-      this.channelSync.queueSyncAfterInventoryChange(variantId).catch((err: any) =>
-        logger.warn("procurement.receiving_service", { message: `[ChannelSync] Post-receive sync failed for variant ${variantId}:`, error: err }),
-      );
-    }
-
-    const closedLines = await this.storage.getReceivingLines(orderId);
-    const poReconciliation = closeResult.poReconciliation;
-    if (poReconciliation.required) await this.purchasing?.afterReceivingOrderClosed?.(poReconciliation);
-
-    // Spec D, Part 2: receive-time validation warnings. Advisory only —
-    // evaluation or persistence failures must never fail the close.
-    if (this.receiveWarningEvaluator && this.receiveWarningReporter) {
-      try {
-        const warnings = await this.receiveWarningEvaluator.evaluateOrder(orderId);
-        if (warnings.length > 0) {
-          await this.receiveWarningReporter({
-            receivingOrderId: orderId,
-            purchaseOrderId: updated.purchaseOrderId ?? null,
-            warnings,
-            userId,
-          });
-        }
-      } catch (warningError) {
-        logger.warn("procurement.receiving_service", { message: `[Receiving] Validation warning evaluation failed for receiving order ${orderId}:`, detail: warningError });
-      }
-    }
-
-    const costReconciliation = await this.retryCosts(orderId, userId);
-    return {
-      replayed: false,
-      ...this.buildCloseResult(updated, closedLines, Array.from(putawayLocationIds), poReconciliation, {
+    const result = this.buildCloseResult(updated, reconciledLines, Array.from(putawayLocationIds),
+      summarizePurchaseReconciliation(reconciliations), {
         dockStagedCount,
         expressPutawayVariantIds: Array.from(expressPutawayVariantIds),
         expressPutawayProductIds: Array.from(expressPutawayProductIds),
-      }),
-      costReconciliation,
+      });
+    const afterCommit = async () => {
+      for (const effect of postCommitInventoryEffects) {
+        await effect();
+      }
+
+      // Queue channel publication only after the inventory/receiving transaction
+      // commits. The durable inventory ledger remains authoritative if a channel
+      // enqueue fails and the operator-visible sync monitor can retry it.
+      for (const variantId of Array.from(receivedVariantIds)) {
+        this.channelSync.queueSyncAfterInventoryChange(variantId).catch((err: any) =>
+          logger.warn("procurement.receiving_service", { message: `[ChannelSync] Post-receive sync failed for variant ${variantId}:`, error: err }),
+        );
+      }
+
+      for (const entry of reconciliations) {
+        if (entry.required) await this.purchasing?.afterReceivingOrderClosed?.(entry);
+      }
+      // Spec D, Part 2: receive-time validation warnings. Advisory only —
+      // evaluation or persistence failures must never fail the close.
+      if (this.receiveWarningEvaluator && this.receiveWarningReporter) {
+        try {
+          const warnings = await this.receiveWarningEvaluator.evaluateOrder(orderId);
+          if (warnings.length > 0) {
+            await this.receiveWarningReporter({
+              receivingOrderId: orderId,
+              purchaseOrderId: updated.purchaseOrderId ?? null,
+              warnings,
+              userId,
+            });
+          }
+        } catch (warningError) {
+          logger.warn("procurement.receiving_service", { message: `[Receiving] Validation warning evaluation failed for receiving order ${orderId}:`, detail: warningError });
+        }
+      }
+      return { replayed: false, ...result, costReconciliation: await this.retryCosts(orderId, userId) };
     };
+    return { review, result, afterCommit };
   }
 
   async retryCosts(orderId: number, userId: string | null) {

@@ -13,7 +13,7 @@ async function setup(page: Page, options: { empty?: boolean; drift?: boolean; co
     const request = route.request(), path = new URL(request.url()).pathname;
     if (path === "/api/auth/me") return route.fulfill({ json: staffAuthorityFixture({
       user: { id: "receiver", username: "receiver", role: "lead" }, systemRoles: [], assignedRoles: [{ id: 101, name: "Receiver", isSystem: false }],
-      permissions: ["purchasing:view", "inventory:receive", ...(options.catalogPermission === false ? [] : ["inventory:create"])],
+      permissions: ["purchasing:view", "inventory:receive", "inventory:adjust", ...(options.catalogPermission === false ? [] : ["inventory:create"])],
     }) });
     if (path === "/api/purchase-orders/17" && request.method() === "GET") return route.fulfill({ json: po(17) });
     if (path === "/api/purchase-orders/17/receive-options") return route.fulfill({ json: {
@@ -59,7 +59,7 @@ async function setup(page: Page, options: { empty?: boolean; drift?: boolean; co
     }
     if (path === "/api/inbound-shipments/42/create-receipt" && request.method() === "POST") {
       state.receipts.push(request.postDataJSON());
-      return route.fulfill({ json: receipt(31) });
+      return route.fulfill({ json: { ...receipt(31), purchaseOrderId: 17 } });
     }
     return route.fallback();
   });

@@ -34,7 +34,7 @@ describe("order workspace quantities", () => {
     const before = structuredClone(input);
     const receipts = projectReceipts(1, [product], assignments, input);
     expect(projectObligations([product], receipts.credits, receipts.assignments).balances).toEqual({
-      orderedPieces: 1000, receivedPieces: 500, cancelledPieces: 0, openPieces: 500,
+      orderedPieces: 1000, receivedPieces: 500, cancelledPieces: 0, openPieces: 600,
       assignedPieces: 600, unassignedPieces: 0,
     });
     expect(input).toEqual(before);
@@ -52,12 +52,19 @@ describe("order workspace quantities", () => {
   it("tracks quarantined custody separately and rejects disposition counters without matching acceptances", () => {
     const input = evidence();
     const held = { id: 804, receivingOrderId: 20, purchaseOrderLineId: 10, inboundShipmentLineId: 2,
-      observedQty: 4, awaitingReceiptQty: 1, returnedQty: 1, receivedQty: 0, version: 2, units: 5,
+      observedQty: 4, releasedQty: 0, replacementQty: 0, awaitingReceiptQty: 1, returnedQty: 1, receivedQty: 0, version: 2, units: 5,
       receivedEvidence: 0, awaitingEvidence: 1 };
     input.observations.push(held);
     const view = projectReceipts(1, [product], assignments, input);
     expect(view.credits?.get(10)).toBe(500);
     expect(view.assignments?.find(row => row.id === 2)?.custodyPieces).toBe(20);
+    held.replacementQty = 1;
+    expect(projectReceipts(1, [product], assignments, input).assignments?.find(row => row.id === 2))
+      .toMatchObject({ custodyPieces: 15, releasedPieces: 0 });
+    held.replacementQty = 0;
+    held.releasedQty = 1;
+    expect(projectReceipts(1, [product], assignments, input).assignments?.find(row => row.id === 2))
+      .toMatchObject({ custodyPieces: 15, releasedPieces: 5 });
     expect(view.exceptions.map(row => row.code)).toEqual(["CUSTODY_REVIEW"]);
     held.awaitingEvidence = 0;
     expect(projectReceipts(1, [product], assignments, input).credits).toBeNull();

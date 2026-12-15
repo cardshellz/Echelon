@@ -52,6 +52,24 @@ test("unknown goods record physical custody without a product or inventory recei
   expect(failures).toEqual([]);
 });
 
+test("record damage opens the selected line, protects an unsaved recount and blocks review", async ({ page }) => {
+  const { state, failures } = await installQuarantineFixtures(page);
+  await ready(page);
+  const options = page.getByTestId("receipt-line-options-7");
+  await options.locator("summary").click();
+  const action = options.getByRole("button", { name: "Record damage", exact: true });
+  await action.click();
+  await expect(page.getByLabel("Receipt line", { exact: true })).toHaveValue("7");
+  await expect(page.getByLabel("Condition", { exact: true })).toHaveValue("damaged");
+  await page.getByLabel("Held receive units").fill("1");
+  await expect(action).toBeDisabled();
+  await expect(page.getByTestId("btn-close-receipt")).toBeDisabled();
+  await page.getByRole("form", { name: "Record quarantine" }).getByRole("button", { name: "Cancel" }).click();
+  await expect(action).toBeEnabled();
+  expect(state.commands).toHaveLength(0);
+  expect(failures).toEqual([]);
+});
+
 test("known goods require an explicit accepted and held recount and frozen source version", async ({ page }) => {
   const { state, failures } = await installQuarantineFixtures(page);
   await ready(page);
@@ -200,10 +218,35 @@ test("cancel pending acceptance restores unresolved custody then physical return
   await returnForm.getByLabel("Observed quantity to return (sealed cartons)", { exact: true }).fill("1");
   await returnForm.getByLabel("Physical return evidence reference", { exact: true }).fill("RETURN-DOCKET-56");
   await returnForm.getByLabel("Resolution reason", { exact: true }).fill("Collected by the supplier carrier");
+  await returnForm.getByRole("checkbox", { name: /I confirm 1 sealed cartons/ }).check();
   await returnForm.getByRole("button", { name: "Record physical return", exact: true }).click();
   await expect(page.getByText("Physical return recorded. This does not record a supplier credit or payment recovery.", { exact: true })).toBeVisible();
-  expect(state.commands[2].body).toMatchObject({ expectedVersion: 2, observationQty: 1, evidenceReference: "RETURN-DOCKET-56" });
+  expect(state.commands[2].body).toMatchObject({ kind: "unexpected_return", outcomeReviewed: true, expectedVersion: 2, observationQty: 1, evidenceReference: "RETURN-DOCKET-56" });
   expect(state.view.observations[0].physicalHeldQty).toBe(2);
+  expect(failures).toEqual([]);
+});
+
+test("splits damaged goods into replacement, supplier credit and loss with an explicit review for each", async ({ page }) => {
+  const { state, failures } = await installQuarantineFixtures(page, { damaged: true });
+  await ready(page);
+  const outcomes = [["Return for replacement", "return_replacement"], ["Scrap for credit", "scrap_credit"], ["Scrap without credit", "scrap_loss"]];
+  for (const [version, [label, kind]] of outcomes.entries()) {
+    await page.getByRole("button", { name: "Return or scrap", exact: true }).click();
+    const form = page.getByRole("form", { name: "Return or scrap" });
+    await form.getByRole("button", { name: label, exact: true }).click();
+    await form.getByLabel(/Observed quantity to/).fill("1");
+    await form.getByLabel(/evidence reference/).fill("DOC-123");
+    await form.getByLabel("Resolution reason").fill("Damaged on arrival");
+    const confirm = form.getByRole("button", { name: "Confirm outcome" });
+    await expect(confirm).toBeDisabled();
+    await form.getByRole("checkbox").check();
+    await confirm.click();
+    await expect(form).toHaveCount(0);
+    expect(state.commands[version].body).toMatchObject({ kind, observationQty: 1, expectedVersion: version, outcomeReviewed: true });
+  }
+  await expect(page.getByText(/Loss USD 2.50 recorded/)).toBeVisible();
+  await expect(page.getByText(/Review supplier credit for disposition/)).toHaveCount(1);
+  expect(state.view.observations[0].physicalHeldQty).toBe(0);
   expect(failures).toEqual([]);
 });
 

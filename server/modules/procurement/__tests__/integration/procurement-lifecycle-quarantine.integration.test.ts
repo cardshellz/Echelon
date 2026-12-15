@@ -45,6 +45,7 @@ suite.sequential("RFQ-origin shipment quarantine lifecycle preserves physical cu
     harness = await createFlowCostHarness(databaseUrl!);
     disposeHarness = harness.dispose;
     await seedFlowMasterData(harness);
+    await harness.pool.query("UPDATE warehouse.warehouse_locations SET location_type='pick' WHERE id=$1", [FLOW_IDS.locationX]);
     await harness.pool.query(readFileSync(resolve(process.cwd(), "migrations/114_receiving_order_shipment_po_active_predicate.sql"), "utf8"));
     // Identity DDL belongs to FLOW. Only add the exact authority needed for
     // custody to its existing actor; ID 1 remains the RFQ purchasing edit grant.
@@ -121,7 +122,7 @@ suite.sequential("RFQ-origin shipment quarantine lifecycle preserves physical cu
     return { ...purchase, unrelatedLine };
   }
 
-  async function sourceWithHeldGoods(acceptedPieces: number, heldPieces = ORDERED_PIECES - acceptedPieces, includeUnrelatedLine = false) {
+  async function deliveredShipment(includeUnrelatedLine = false) {
     const purchase = await createSourcePurchase(includeUnrelatedLine);
     const body = { shipmentNumber: "PROC-UAT-CUSTODY-LIFECYCLE", mode: "sea_lcl", warehouseId: FLOW_IDS.warehouse,
       purchaseOrder: { purchaseOrderId: purchase.purchaseOrderId, lineSelections: [{
@@ -145,6 +146,11 @@ suite.sequential("RFQ-origin shipment quarantine lifecycle preserves physical cu
     await harness.shipment.markAtPort(shipment.id, FLOW_ACTOR);
     await harness.shipment.markCustomsClearance(shipment.id, FLOW_ACTOR);
     await harness.shipment.markDelivered(shipment.id, FLOW_ACTOR);
+    return { purchase, shipment, shipmentLine };
+  }
+
+  async function sourceWithHeldGoods(acceptedPieces: number, heldPieces = ORDERED_PIECES - acceptedPieces, includeUnrelatedLine = false) {
+    const { purchase, shipment, shipmentLine } = await deliveredShipment(includeUnrelatedLine);
 
     const receipt = await harness.purchasing.createReceiptFromShipment(shipment.id, FLOW_ACTOR, { purchaseOrderId: purchase.purchaseOrderId });
     await harness.receiving.open(receipt.id, FLOW_ACTOR);
@@ -460,14 +466,102 @@ suite.sequential("RFQ-origin shipment quarantine lifecycle preserves physical cu
     expect(observations.find(row => row.id === unknown.observation.id)).toMatchObject({ physicalHeldQty: 0, receivedQty: 1, productId: null });
   }, 90_000);
 
+  it("keeps a mixed shipment hold, cancellation and credit on the exact supplier line", async () => {
+    const { purchase, shipment, shipmentLine } = await deliveredShipment();
+    await harness.pool.query("UPDATE procurement.purchase_orders SET warehouse_id=$1 WHERE id=$2",
+      [FLOW_IDS.warehouse, purchase.purchaseOrderId]);
+    // Same SKU, different supplier and obligation. The receipt header has no
+    // PO or vendor, so neither can be used as a default for these decisions.
+    await harness.pool.query(`
+      INSERT INTO procurement.purchase_orders(id,po_number,vendor_id,status,warehouse_id)
+        VALUES(12,'HELD-MIX-PO',6,'sent',1);
+      INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,product_id,product_variant_id,
+        expected_receive_variant_id,expected_receive_units_per_variant,sku,order_qty,unit_cost_cents,unit_cost_mills,
+        total_product_cost_cents,packaging_cost_cents,line_total_cents,status)
+        VALUES(22,12,1,100,200,200,100,'PROC-UAT-FLOW-A-C100',100,200,20000,20000,0,20000,'open')`);
+    await harness.pool.query(`INSERT INTO procurement.inbound_shipment_lines(id,inbound_shipment_id,purchase_order_id,
+      purchase_order_line_id,product_variant_id,sku,qty_shipped,carton_count,allocated_cost_cents)
+      VALUES(12,$1,12,22,200,'PROC-UAT-FLOW-A-C100',100,1,0)`, [shipment.id]);
+    const receipt = await harness.purchasing.createReceiptFromShipment(shipment.id, FLOW_ACTOR,
+      { purchaseOrderIds: [purchase.purchaseOrderId, 12] });
+    expect(receipt).toMatchObject({ purchaseOrderId: null, vendorId: null });
+    await harness.receiving.open(receipt.id, FLOW_ACTOR);
+    const initial = await harness.storage.getReceivingLines(receipt.id);
+    for (const row of initial) {
+      await harness.receiving.updateLine(row.id, { putawayLocationId: FLOW_IDS.locationX,
+        ...(row.purchaseOrderLineId === 22 ? { receivedQty: 1, expectedUnitVersion: receivingUnitVersion(row) } : {}) }, FLOW_ACTOR);
+    }
+    const lines = await harness.storage.getReceivingLines(receipt.id);
+    const line = lines.find(row => row.inboundShipmentLineId === shipmentLine.id)!;
+    const held = await custody("intake", receipt.id, { kind: "receipt_line", receivingLineId: line.id,
+      expectedUnitVersion: receivingUnitVersion(line), acceptedQty: 8, heldQty: 2, countsReviewed: true,
+      condition: "damaged", holdingLocationId: HOLDING_LOCATION_ID, reason: CUSTODY_REASON,
+      evidenceReference: "inspection-mix" }, "mixed-custody-intake");
+    const prepared = await prepareAcceptance({ held, receipt, line, heldCases: 1 }, "mixed-custody-prepare");
+    expect(prepared.acceptance?.receivingOrderId).toBe(receipt.id);
+    await custody("cancel-acceptance", held.observation.id, { expectedVersion: 1, acceptanceId: prepared.acceptance!.id,
+      reason: "Further inspection needed" }, "mixed-custody-cancel");
+    await harness.receiving.close(receipt.id, FLOW_ACTOR);
+    const decision = await custody("disposition", held.observation.id, { expectedVersion: 2, observationQty: 1,
+      kind: "return_credit", outcomeReviewed: true, reason: "Collected", evidenceReference: "collection-mix" }, "mixed-custody-credit");
+    expect(decision.observation).toMatchObject({ physicalHeldQty: 1, inboundShipmentLineId: shipmentLine.id });
+    expect(decision.observation.dispositions.at(-1)?.settlement)
+      .toMatchObject({ purchaseOrderId: purchase.purchaseOrderId, closedPieces: PIECES_PER_CASE });
+    const balance = await harness.pool.query("SELECT purchase_order_id,received_qty,cancelled_qty FROM procurement.purchase_order_lines ORDER BY purchase_order_id");
+    expect(balance.rows).toEqual([
+      { purchase_order_id: purchase.purchaseOrderId, received_qty: 800, cancelled_qty: 100 },
+      { purchase_order_id: 12, received_qty: 100, cancelled_qty: 0 },
+    ]);
+  }, 90_000);
+
+  it("receives a direct replacement while protecting the remaining held case", async () => {
+    const source = await poDirectSourceWithHeldGoods();
+    await custody("disposition", source.held.observation.id, { expectedVersion: 0, observationQty: 1,
+      kind: "return_replacement", outcomeReviewed: true, reason: "Supplier agreed to replace", evidenceReference: "pickup-911" },
+    "controlled-custody-direct-replacement");
+    const receipt = await harness.purchasing.createReceiptFromPO(source.purchase.purchaseOrderId, FLOW_ACTOR);
+    await harness.receiving.open(receipt.id, FLOW_ACTOR);
+    await harness.receiving.updateOrderDetails(receipt.id, { warehouseId: FLOW_IDS.warehouse }, FLOW_ACTOR);
+    const [line] = await harness.storage.getReceivingLines(receipt.id);
+    expect(line.expectedQty).toBe(1);
+    await harness.receiving.updateLine(line.id, { receivedQty: 2, putawayLocationId: FLOW_IDS.locationX,
+      expectedUnitVersion: receivingUnitVersion(line) }, FLOW_ACTOR);
+    await expect(harness.receiving.close(receipt.id, FLOW_ACTOR, { allowOverReceipt: true }))
+      .rejects.toMatchObject({ statusCode: 409, details: { code: "PO_DIRECT_CUSTODY_SOURCE_REQUIRED" } });
+    const [current] = await harness.storage.getReceivingLines(receipt.id);
+    await harness.receiving.updateLine(line.id, { receivedQty: 1, expectedUnitVersion: receivingUnitVersion(current) }, FLOW_ACTOR);
+    await harness.receiving.close(receipt.id, FLOW_ACTOR);
+    expect(await physicalState()).toMatchObject({ stock_pieces: "900", po_received_pieces: "900" });
+    expect((await harness.purchasing.getPurchaseOrderReceiveOptions(source.purchase.purchaseOrderId)).poDirect.allowed).toBe(false);
+  }, 90_000);
+
+  it("reopens only a replacement on the original assignment and leaves the rest unavailable", async () => {
+    const source = await sourceWithHeldGoods(800);
+    await custody("disposition", source.held.observation.id, { expectedVersion: 0, observationQty: 1,
+      kind: "return_replacement", outcomeReviewed: true, reason: "Replacement requested", evidenceReference: "pickup-12" }, "controlled-custody-replacement");
+    expect((await harness.purchasing.getShipmentPoReceiveOptions(source.shipment.id)).purchaseOrders)
+      .toMatchObject([{ receivedBaseQty: 800, heldBaseQty: 100, returnedBaseQty: 100, remainingBaseQty: 100, receivable: true }]);
+    const receipt = await harness.purchasing.createReceiptFromShipment(source.shipment.id, FLOW_ACTOR,
+      { purchaseOrderId: source.purchase.purchaseOrderId });
+    await harness.receiving.updateOrderDetails(receipt.id, { warehouseId: FLOW_IDS.warehouse }, FLOW_ACTOR);
+    const [line] = await harness.storage.getReceivingLines(receipt.id);
+    expect(line.expectedQty).toBe(1);
+    await harness.receiving.updateLine(line.id, { receivedQty: 1, putawayLocationId: FLOW_IDS.locationX,
+      expectedUnitVersion: receivingUnitVersion(line) }, FLOW_ACTOR);
+    await harness.receiving.close(receipt.id, FLOW_ACTOR);
+    expect(await physicalState()).toMatchObject({ stock_pieces: "900", po_received_pieces: "900" });
+    expect((await harness.purchasing.getShipmentPoReceiveOptions(source.shipment.id)).purchaseOrders)
+      .toMatchObject([{ receivedBaseQty: 900, heldBaseQty: 100, remainingBaseQty: 0, receivable: false }]);
+  }, 90_000);
+
   it("does not present returned quarantine as a new arrival or accepted inventory", async () => {
     const source = await sourceWithHeldGoods(800);
     const before = await physicalState();
-    await custody("return", source.held.observation.id, { expectedVersion: 0, observationQty: 2,
+    await custody("disposition", source.held.observation.id, { expectedVersion: 0, observationQty: 2, kind: "return_credit", outcomeReviewed: true,
       reason: "Carrier collected the held cases for the supplier", evidenceReference: "controlled-return-collection" }, "controlled-custody-return");
     expect(await physicalState()).toEqual(before);
     expect((await harness.purchasing.getShipmentPoReceiveOptions(source.shipment.id)).purchaseOrders)
-      .toMatchObject([{ receivedBaseQty: 800, custodyBaseQty: 200, heldBaseQty: 0, returnedBaseQty: 200,
+      .toMatchObject([{ receivedBaseQty: 800, custodyBaseQty: 0, heldBaseQty: 0, returnedBaseQty: 200,
         remainingBaseQty: 0, receivable: false, custodyReceiptIds: [source.receipt.id] }]);
     await expect(harness.purchasing.createReceiptFromShipment(source.shipment.id, FLOW_ACTOR,
       { purchaseOrderId: source.purchase.purchaseOrderId })).rejects.toMatchObject({ statusCode: 409 });

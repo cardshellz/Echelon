@@ -34,10 +34,11 @@ export function ReceivingCountControl({
         inputMode="numeric"
         aria-label={`Received count for line ${lineId}`}
         aria-describedby={[unitDescription ? unitDescriptionId : null, hasDraft ? draftDescriptionId : null].filter(Boolean).join(" ") || undefined}
+        placeholder="Uncounted"
         value={value}
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key !== "Enter" || event.repeat || disabled) return;
+          if (event.key !== "Enter" || event.repeat || disabled || !value.trim()) return;
           event.preventDefault();
           onSave();
         }}
@@ -50,9 +51,9 @@ export function ReceivingCountControl({
       {showSave && (
         <Button
           size="sm"
-          className="h-auto min-h-[44px] w-full whitespace-normal border-green-700 bg-green-700 text-sm font-semibold text-white hover:bg-green-800 focus-visible:ring-green-600"
+          className="h-auto min-h-[44px] w-full whitespace-normal text-sm font-semibold"
           onClick={onSave}
-          disabled={disabled}
+          disabled={disabled || !value.trim()}
           aria-label={`Confirm received count for line ${lineId}`}
           data-testid={saveTestId}
         >

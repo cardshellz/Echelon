@@ -61,6 +61,7 @@ function harness(options: {
       if (rendered.sql.includes("procurement.receiving_quarantine_")) return { rows: [] };
       if (rendered.sql.includes("inventory.cost_graph")) return { rows: [] };
       queries.push(rendered);
+      if (rendered.sql.includes('p.po_number AS "poNumber"')) return { rows: [] };
       if (rendered.sql.includes("FROM warehouse.warehouses")) return { rows: [{ isActive: 1 }] };
       if (rendered.sql.includes("FROM warehouse.warehouse_locations")) return { rows: [{ id: 99, warehouseId: 1, isActive: 1 }] };
       if (rendered.sql.includes("FROM catalog.product_variants")) {

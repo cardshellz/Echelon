@@ -128,6 +128,19 @@ describe("PO receive option routes", () => {
     expect(purchasing.createReceiptFromShipment).toHaveBeenCalledWith(84, "test-user", { purchaseOrderId: 140 });
   });
 
+  it("accepts an explicit group and rejects duplicate, ambiguous or invalid purchase choices", async () => {
+    const path = "/api/inbound-shipments/84/create-receipt";
+    for (const input of [
+      { purchaseOrderIds: [] }, { purchaseOrderIds: [140] }, { purchaseOrderIds: [140, 140] },
+      { purchaseOrderIds: [140, -1] }, { purchaseOrderIds: [140, 141], purchaseOrderId: 140 },
+    ]) expect((await requestJson(server.url, "POST", path, input)).status).toBe(400);
+    expect(purchasing.createReceiptFromShipment).not.toHaveBeenCalled();
+    const group = { purchaseOrderIds: [140, 141] };
+    purchasing.createReceiptFromShipment.mockResolvedValue({ id: 23 });
+    expect((await requestJson(server.url, "POST", path, group)).status).toBe(201);
+    expect(purchasing.createReceiptFromShipment).toHaveBeenCalledWith(84, "test-user", group);
+  });
+
   it("returns shipment receipt pack resolution for a scoped PO", async () => {
     const resolution = {
       shipmentId: 84,

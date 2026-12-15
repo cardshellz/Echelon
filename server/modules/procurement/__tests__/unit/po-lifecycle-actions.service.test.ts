@@ -1,3 +1,4 @@
+import { withShortCloseReads } from "./short-close.fixture";
 import { costGraphAndProcurementSettingsExecute } from "./procurement-settings.fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -32,7 +33,7 @@ function buildMockDb(txSelectResults: any[][] = []) {
     return chain;
   });
   const db: any = {
-      execute: costGraphAndProcurementSettingsExecute(),
+      execute: withShortCloseReads(costGraphAndProcurementSettingsExecute()),
     insertedRows,
     updateCalls,
     insert: vi.fn(() => ({

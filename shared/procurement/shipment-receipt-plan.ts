@@ -22,3 +22,11 @@ export const shipmentReceiptPlanRequestSchema = z.object({
 
 export type ShipmentReceiptUnitSelection = z.infer<typeof shipmentReceiptUnitSelectionSchema>;
 export type ShipmentReceiptPlanRequest = z.infer<typeof shipmentReceiptPlanRequestSchema>;
+
+/** Packing previews remain scoped to a single order. A consolidated
+ * receipt must explicitly select a unique set of orders on this shipment. */
+export const shipmentReceiptCreateRequestSchema = shipmentReceiptPlanRequestSchema.extend({
+  purchaseOrderIds: z.array(quantity).min(2).max(MAX_SHIPMENT_RECEIPT_UNIT_SELECTIONS)
+    .refine(ids => new Set(ids).size === ids.length, "Choose each purchase once.").optional(),
+}).refine(input => !(input.purchaseOrderId && input.purchaseOrderIds), "Choose one purchase or a group.");
+export type ShipmentReceiptCreateRequest = z.infer<typeof shipmentReceiptCreateRequestSchema>;

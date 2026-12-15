@@ -39,7 +39,7 @@ import { getShippablePurchaseOrderLines, ShipmentSourceCapacityError } from "../
 import { shipmentLineResourceIdSchema } from "@shared/procurement/shipment-line-command";
 import { createPurchaseWorkspaceService, PurchaseWorkspaceError } from "../../application/purchase-workspace.service";
 import { z } from "zod";
-import { shipmentReceiptPlanRequestSchema } from "@shared/procurement/shipment-receipt-plan";
+import { shipmentReceiptCreateRequestSchema, shipmentReceiptPlanRequestSchema } from "@shared/procurement/shipment-receipt-plan";
 import { users as identityUsers } from "../../../../storage/base";
 import {
   buildPoAutoDraftActionPlan,
@@ -792,7 +792,9 @@ export function registerPurchaseOrderRoutes(app: Express, financialEvidence: Pic
         return res.status(400).json({ error: "Invalid purchase order id" });
       }
       const userId = (req as any).session?.user?.id;
-      const input = shipmentReceiptPlanRequestSchema.safeParse({ purchaseOrderId, receiptUnitSelections: req.body?.receiptUnitSelections });
+      const input = shipmentReceiptCreateRequestSchema.safeParse({
+        purchaseOrderId, purchaseOrderIds: req.body?.purchaseOrderIds, receiptUnitSelections: req.body?.receiptUnitSelections,
+      });
       if (!input.success) return res.status(400).json({ error: "Invalid shipment receiving configuration request", code: "SHIPMENT_RECEIPT_INPUT_INVALID" });
       const receipt = await purchasing.createReceiptFromShipment(shipmentId, userId, input.data);
       res.status(201).json(receipt);

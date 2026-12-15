@@ -3,6 +3,21 @@ import { expect, type Backend } from "./fixtures";
 type Row = Record<string, unknown>;
 const state = (backend: Backend) => backend.control<{ receipts: Row[]; receivingLines: Row[] }>("workflow-state");
 
+export async function selectFixtureReceivingLocation(page: Page) {
+  await expect(page.getByTestId("btn-close-receipt")).toBeVisible();
+  const setup = page.locator('summary[aria-label="Receiving setup"]');
+  if (await setup.locator("..").getAttribute("open") === null) await setup.click();
+  const warehouse = page.getByRole("combobox", { name: "Receiving warehouse", exact: true });
+  if (!(await warehouse.textContent())?.includes("MAIN")) {
+    await warehouse.click();
+    await page.getByRole("option", { name: /MAIN/ }).click();
+  }
+  const location = page.getByRole("combobox", { name: "Default receiving location", exact: true });
+  if (!await location.isVisible()) await setup.click();
+  await location.click();
+  await page.getByRole("option", { name: /PICK/ }).click();
+}
+
 export async function receiveShipmentPurchase(page: Page, backend: Backend, shipmentId: number, options: { purchaseOrderId?: number; expectedPacks?: number } = {}) {
   await page.goto(`${backend.url}/shipments/${shipmentId}`);
   const delivered = page.getByRole("button", { name: "Delivered", exact: true });
@@ -42,18 +57,7 @@ export async function receiveShipmentPurchase(page: Page, backend: Backend, ship
   await page
     .getByRole("button", { name: "Start receiving", exact: true })
     .click();
-  const warehouse = page.getByRole("combobox", {
-    name: "Receiving warehouse",
-    exact: true,
-  });
-  if (await warehouse.isVisible()) {
-    await warehouse.click();
-    await page.getByRole("option", { name: /MAIN/ }).click();
-  }
-  await page
-    .getByRole("combobox", { name: "Default receiving location", exact: true })
-    .click();
-  await page.getByRole("option", { name: /PICK/ }).click();
+  await selectFixtureReceivingLocation(page);
   await expect
     .poll(
       async () =>
@@ -76,15 +80,14 @@ export async function receiveShipmentPurchase(page: Page, backend: Backend, ship
       })
       .filter({ visible: true }),
   ).toBeVisible();
-  // A closed row is visible once stock commits. Wait for the same close
-  // command to finish its cost reconciliation before a dependent preview.
+  await page.getByTestId("btn-close-receipt").click();
   const [closed] = await Promise.all([
     page.waitForResponse(response => response.request().method() === "POST" &&
-      new URL(response.url()).pathname === `/api/receiving/${receiptId}/close`),
-    page.getByTestId("btn-close-receipt").click(),
+      new URL(response.url()).pathname === `/api/v1/receiving/orders/${receiptId}/post`),
+    page.getByTestId("btn-post-receipt").click(),
   ]);
-  expect(closed.status()).toBe(200);
-  expect(await closed.json()).toMatchObject({ success: true, order: { id: receiptId, status: "closed" } });
+  expect(closed.status(), await closed.text()).toBe(201);
+  expect(await closed.json()).toMatchObject({ outcome: "succeeded", receivingOrderId: receiptId, status: "closed" });
   await expect
     .poll(
       async () =>

@@ -1,3 +1,4 @@
+import { withShortCloseReads } from "./short-close.fixture";
 import { costGraphLockExecute } from "./cost-graph.fixture";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
@@ -63,7 +64,7 @@ function buildMockDb() {
     return [];
   };
   const tx: any = {
-    execute: costGraphLockExecute(),
+    execute: withShortCloseReads(costGraphLockExecute()),
     select: vi.fn(() => {
       let table: unknown;
       const chain: any = {

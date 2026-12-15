@@ -1,6 +1,13 @@
 /** Canonical shipment policy shared by readiness, creation and close. */
 export const RECEIVABLE_SHIPMENT_STATUSES: ReadonlySet<string> = new Set(["at_port", "customs_clearance", "delivered", "costing", "closed"]);
 
+/** A linked delivery may outlive the PO's legacy header. The exact open
+ * assignment still has to prove any remaining amount at posting time. */
+export function receivablePurchaseStatus(status: string, hasShipment: boolean): boolean {
+  return ["sent", "acknowledged", "partially_received"].includes(status)
+    || (hasShipment && ["received", "closed"].includes(status));
+}
+
 export interface ReceivingIntegrityIssue {
   code: string;
   message: string;
@@ -76,8 +83,8 @@ export function resolveReceivingSources(input: {
     if (input.inboundShipmentId || counted.some((line) => line.purchaseOrderLineId || line.inboundShipmentLineId)) {
       issues.push({ code: "RECEIVING_SOURCE_MISMATCH", message: "The receipt source is incomplete. Review its purchase and shipment links before closing." });
     }
-  } else if (!input.purchaseStatus || input.purchaseStatus === "cancelled") {
-    issues.push({ code: "RECEIVING_SOURCE_TERMINAL", message: "The purchase is missing or cancelled. Resolve its source before closing." });
+  } else if (!input.purchaseStatus || !receivablePurchaseStatus(input.purchaseStatus, input.inboundShipmentId != null)) {
+    issues.push({ code: "RECEIVING_SOURCE_TERMINAL", message: "The purchase is missing or cancelled, or its status prevents receiving. Resolve its source before closing." });
   }
   if (input.inboundShipmentId && (!input.shipmentStatus || !RECEIVABLE_SHIPMENT_STATUSES.has(input.shipmentStatus))) {
     issues.push({ code: "RECEIVING_SOURCE_TERMINAL", message: "The shipment is unavailable or not yet physically receivable. Review its current status before closing." });
