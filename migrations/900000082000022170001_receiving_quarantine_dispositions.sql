@@ -170,6 +170,10 @@ DECLARE
   protected_actions CONSTANT text[] := ARRAY[
     'procurement.receiving.posted',
     'procurement.receiving.excess_confirmed',
+    'procurement.receiving.quarantine_recount',
+    'procurement.receiving.quarantine_acceptance_prepared',
+    'procurement.receiving.quarantine_acceptance_cancelled',
+    'procurement.receiving.quarantine_receipt_cancelled',
     'procurement.purchasing.quarantine_closure'
   ];
 BEGIN

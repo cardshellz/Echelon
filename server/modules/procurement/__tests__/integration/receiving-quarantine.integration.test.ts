@@ -428,9 +428,13 @@ run.sequential("real receiving custody commands and normal inventory recognition
       FROM procurement.receiving_orders r JOIN procurement.receiving_lines l ON l.receiving_order_id=r.id
       JOIN procurement.receiving_quarantine_acceptances a ON a.receiving_line_id=l.id WHERE r.id=$1`, [targetId])).rows)
       .toEqual([{ status: "cancelled", received_qty: 0, expected_qty: 0, acceptance: "cancelled" }]);
-    expect((await db.query(`SELECT id FROM public.audit_events
-      WHERE action='procurement.receiving.quarantine_receipt_cancelled' AND target=$1`, ["receiving-order:" + targetId])).rows)
-      .toHaveLength(1);
+    const history = await db.query(`SELECT id FROM public.audit_events
+      WHERE action='procurement.receiving.quarantine_receipt_cancelled' AND target=$1`, ["receiving-order:" + targetId]);
+    expect(history.rows).toHaveLength(1);
+    await expect(db.query("UPDATE public.audit_events SET action='other' WHERE id=$1", [history.rows[0].id]))
+      .rejects.toMatchObject({ code: "23514" });
+    await expect(db.query("DELETE FROM public.audit_events WHERE id=$1", [history.rows[0].id]))
+      .rejects.toMatchObject({ code: "23514" });
     const replacement = await success("prepare-acceptance", id, await acceptanceBody(source.order.id, 2, 2, 2));
     expect(replacement.acceptance!.receivingOrderId).not.toBe(targetId);
     await harness.receiving.close(replacement.acceptance!.receivingOrderId, ACTOR);
