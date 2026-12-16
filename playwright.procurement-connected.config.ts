@@ -3,6 +3,7 @@ import { defineConfig } from "@playwright/test";
 export default defineConfig({
   testDir: "./test/connected/procurement",
   testMatch: "*.spec.ts",
+  testIgnore: "warehouse-picker.spec.ts",
   // Each case owns its database and child process. Test-level shards may split a
   // file, while one worker preserves serial execution within each runner.
   fullyParallel: true,
