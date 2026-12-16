@@ -186,4 +186,17 @@ suite("confirmed missing pick uses the real atomic inventory and FIFO owners", (
     expect(await answer()).toMatchObject({ state: "resolved", pickedQuantity: 2 });
     expect(await balances()).toMatchObject({ picks: 1, costs: 1, shipments: 0, progress: 2 });
   });
+  it("discards the first committed confirmation reply, then replays without a second movement", async () => {
+    const request = command();
+    const before = await balances();
+    await expect((async () => {
+      await answer(request);
+      // The operation has returned from its transaction, but the scanner never receives the response.
+      throw new Error("synthetic scanner reply dropped after commit");
+    })()).rejects.toThrow("synthetic scanner reply dropped after commit");
+    const committed = await balances();
+    expect(committed).toMatchObject({ picks: before.picks + 1, costs: before.costs + 1, progress: 2 });
+    expect(await answer(request)).toMatchObject({ state: "resolved", pickedQuantity: 2 });
+    expect(await balances()).toEqual(committed);
+  });
 });
