@@ -1,3 +1,5 @@
+import { useDeliverySource } from "@/hooks/use-delivery-source";
+import { shipmentSource } from "@/lib/delivery-source";
 import React, { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "wouter";
@@ -60,6 +62,7 @@ export function usePoShipmentsAndReceipts(params: {
   captureNavigation: () => NavigationSnapshot;
 }) {
   const { poId, activeTab, searchStr, navigate, captureNavigation } = params;
+  const delivery = useDeliverySource();
   const shipmentCreation = useShipmentCreation();
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -132,17 +135,8 @@ export function usePoShipmentsAndReceipts(params: {
   const createReceiptMutation = useMutation({
     onMutate: captureNavigation,
     mutationFn: async () => {
-      const idempotencyKey = (
-        typeof crypto !== "undefined" && "randomUUID" in crypto
-          ? (crypto as any).randomUUID()
-          : `po-receipt-${poId}-${Date.now()}-${Math.random().toString(36).slice(2)}`
-      ) as string;
-      const res = await fetch(`/api/purchase-orders/${poId}/create-receipt`, {
-        method: "POST",
-        headers: { "Idempotency-Key": idempotencyKey },
-      });
-      if (!res.ok) { const err = await res.json(); throw new Error(err.error || "Failed to create receipt"); }
-      return res.json();
+      if (!poId) throw new Error("Select a purchase order before starting a delivery.");
+      return delivery.start({ kind: "purchase", purchaseOrderId: poId });
     },
     onSuccess: (receipt, _variables, context) => {
       const originatingPoId = context?.poId;
@@ -193,21 +187,7 @@ export function usePoShipmentsAndReceipts(params: {
     onMutate: (variables: { shipmentId: number; purchaseOrderId: number; navigation?: NavigationSnapshot; receiptUnitSelections?: ShipmentReceiptUnitSelection[] }) =>
       variables.navigation ?? captureNavigation(),
     mutationFn: async ({ shipmentId, purchaseOrderId, receiptUnitSelections = [] }: { shipmentId: number; purchaseOrderId: number; navigation?: NavigationSnapshot; receiptUnitSelections?: ShipmentReceiptUnitSelection[] }) => {
-      const idempotencyKey = (
-        typeof crypto !== "undefined" && "randomUUID" in crypto
-          ? (crypto as any).randomUUID()
-          : `shp-receipt-${shipmentId}-${purchaseOrderId}-${Date.now()}-${Math.random().toString(36).slice(2)}`
-      ) as string;
-      const res = await fetch(`/api/inbound-shipments/${shipmentId}/create-receipt`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Idempotency-Key": idempotencyKey,
-        },
-        body: JSON.stringify({ purchaseOrderId, ...(receiptUnitSelections.length ? { receiptUnitSelections } : {}) }),
-      });
-      if (!res.ok) { const err = await res.json(); throw new Error(err.error || "Failed to create receipt"); }
-      return res.json();
+      return delivery.start(shipmentSource(shipmentId, [purchaseOrderId], receiptUnitSelections));
     },
     onSuccess: (receipt, variables, context) => {
       clearReceiptUnitDraft(variables);
@@ -233,18 +213,21 @@ export function usePoShipmentsAndReceipts(params: {
   async function checkAndReceiveShipment(
     paramsToReceive: { shipmentId: number; purchaseOrderId: number },
     navigation: NavigationSnapshot = captureNavigation(),
+    reviewOnly = false,
   ) {
+    if (!delivery.allowed) return;
     if (navigation.isCurrent()) {
       setCheckingShipmentReceiptPacks(true);
       setPendingShipmentReceipt(paramsToReceive);
     }
     try {
       const resolution = await fetchShipmentReceiptPackResolution(paramsToReceive);
-      if (requiresReceiptUnitReview(resolution)) {
-        if (navigation.isCurrent()) setShipmentReceiptPackResolution(resolution);
+      if (!navigation.isCurrent()) return;
+      if (reviewOnly || requiresReceiptUnitReview(resolution)) {
+        setShipmentReceiptPackResolution(resolution);
         return;
       }
-      if (navigation.isCurrent()) setShipmentReceiptPackResolution(null);
+      setShipmentReceiptPackResolution(null);
       createReceiptFromShipmentMutation.mutate({ ...paramsToReceive, navigation });
     } catch (err: any) {
       toast({ title: "Error", description: err.message, variant: "destructive" });
@@ -398,7 +381,7 @@ export function usePoShipmentsAndReceipts(params: {
     if (resumeShipmentReceiptHandled.current === resumeKey) return;
     resumeShipmentReceiptHandled.current = resumeKey;
     navigate(returnHref, { replace: true });
-    void checkAndReceiveShipment({ shipmentId, purchaseOrderId });
+    void checkAndReceiveShipment({ shipmentId, purchaseOrderId }, captureNavigation(), true);
   }, [poId, searchStr]);
 
   type ShipmentCreateSubmission = {
@@ -472,6 +455,7 @@ export function usePoShipmentsAndReceipts(params: {
   };
 
   return {
+    canStartDelivery: delivery.allowed,
     shipmentCreation,
     showCreateShipmentDialog,
     setShowCreateShipmentDialog,
@@ -649,6 +633,7 @@ export function PoReceiveAndShipmentDialogs(props: {
               Choose where these goods are coming from. Receiving against a shipment carries its freight onto the received lots.
             </DialogDescription>
           </DialogHeader>
+          {!sc.canStartDelivery && <p role="status" className="text-sm text-muted-foreground">Receiving and inventory adjustment access are required to start a receipt.</p>}
           {(() => {
             if (sc.receiveOptionsLoading) {
               return <div className="py-6 text-center text-sm text-muted-foreground">Checking receive options...</div>;
@@ -687,7 +672,7 @@ export function PoReceiveAndShipmentDialogs(props: {
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={busy}
+                        disabled={!sc.canStartDelivery || busy}
                         onClick={() => sc.cleanupEmptyShipmentReceiptMutation.mutate({
                           receiptId: s.existingReceiptId,
                           shipmentId: s.shipmentId,
@@ -700,7 +685,7 @@ export function PoReceiveAndShipmentDialogs(props: {
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={busy}
+                        disabled={!sc.canStartDelivery || busy}
                         onClick={() => sc.voidZeroPostShipmentReceiptMutation.mutate({
                           receiptId: s.existingReceiptId,
                           shipmentId: s.shipmentId,
@@ -737,7 +722,7 @@ export function PoReceiveAndShipmentDialogs(props: {
                         </div>
                         <Button
                           size="sm"
-                          disabled={busy}
+                          disabled={(!sc.canStartDelivery && s.action !== "open_existing_receipt") || busy}
                           onClick={() => {
                             if (s.action === "open_existing_receipt" && s.existingReceiptId) {
                               sc.setShowReceivePicker(false);
@@ -765,7 +750,7 @@ export function PoReceiveAndShipmentDialogs(props: {
                         <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" /> {poDirect.warning}
                       </div>
                       <ShipmentCustodyReceiptLinks coverage={poDirect} />
-                      <Button size="sm" variant="outline" className="mt-2" disabled={busy || !poDirect.allowed} onClick={() => sc.createReceiptMutation.mutate()}>
+                      <Button size="sm" variant="outline" className="mt-2" disabled={!sc.canStartDelivery || busy || !poDirect.allowed} onClick={() => sc.createReceiptMutation.mutate()}>
                         {poDirect.allowed && poDirect.blockedPurchaseOrderLineIds?.length ? "Receive eligible PO lines" : "Receive against PO anyway"}
                       </Button>
                       {!poDirect.allowed && poDirect.reason && (
@@ -782,7 +767,7 @@ export function PoReceiveAndShipmentDialogs(props: {
                         {poDirect.warning}
                       </div>
                       <ShipmentCustodyReceiptLinks coverage={poDirect} />
-                      <Button size="sm" className="mt-2" disabled={busy || !poDirect.allowed} onClick={() => sc.createReceiptMutation.mutate()}>
+                      <Button size="sm" className="mt-2" disabled={!sc.canStartDelivery || busy || !poDirect.allowed} onClick={() => sc.createReceiptMutation.mutate()}>
                         {poDirect.allowed && poDirect.blockedPurchaseOrderLineIds?.length ? "Receive eligible PO lines" : "Receive against PO"}
                       </Button>
                       {!poDirect.allowed && poDirect.reason && (
@@ -1066,7 +1051,7 @@ export function PoReceiveAndShipmentDialogs(props: {
       </Dialog>
 
       <ShipmentReceiptPackResolutionDialog
-        open={!!sc.shipmentReceiptPackResolution}
+        open={sc.canStartDelivery && !!sc.shipmentReceiptPackResolution}
         onOpenChange={(open) => {
           if (!open) sc.setShipmentReceiptPackResolution(null);
         }}

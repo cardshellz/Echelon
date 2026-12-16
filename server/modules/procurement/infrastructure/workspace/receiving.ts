@@ -27,7 +27,7 @@ const reversal = z.object({
 const observation = z.object({
   id: databaseId, receivingOrderId: databaseId, purchaseOrderLineId: databaseId.nullable(),
   inboundShipmentLineId: databaseId.nullable(), units: databaseId.nullable(), observedQty: databaseId,
-  awaitingReceiptQty: quantity, receivedQty: quantity, returnedQty: quantity, version: quantity,
+  awaitingReceiptQty: quantity, receivedQty: quantity, returnedQty: quantity, releasedQty: quantity, replacementQty: quantity, version: quantity,
   awaitingEvidence: quantity, receivedEvidence: quantity,
 });
 
@@ -87,6 +87,10 @@ async function readReceiptEvidence(reader: WorkspaceReader, scope: OrderScope, a
       q.inbound_shipment_line_id AS "inboundShipmentLineId", q.units_per_variant_snapshot AS units, q.version,
       q.observed_qty AS "observedQty", q.awaiting_receipt_qty AS "awaitingReceiptQty",
       q.received_qty AS "receivedQty", q.returned_qty AS "returnedQty",
+      COALESCE((SELECT sum(d.observation_qty) FROM procurement.receiving_quarantine_dispositions d
+        WHERE d.observation_id=q.id AND d.kind IN ('return_credit','scrap_credit','scrap_loss')),0)::int AS "releasedQty",
+      COALESCE((SELECT sum(d.observation_qty) FROM procurement.receiving_quarantine_dispositions d
+        WHERE d.observation_id=q.id AND d.kind='return_replacement'),0)::int AS "replacementQty",
       COALESCE((SELECT sum(a.observation_qty) FROM procurement.receiving_quarantine_acceptances a
         WHERE a.observation_id = q.id AND a.status = 'received'), 0)::int AS "receivedEvidence",
       COALESCE((SELECT sum(a.observation_qty) FROM procurement.receiving_quarantine_acceptances a

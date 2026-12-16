@@ -1,6 +1,6 @@
-import { custodyQuantities } from "./receiving-quarantine";
+import { custodyCoverage, custodyQuantities, type CustodyDepartureTotals } from "./receiving-quarantine";
 
-export interface PoDirectCustodyObservation {
+export interface PoDirectCustodyObservation extends CustodyDepartureTotals {
   id: number; receivingOrderId: number; receivingLineId: number | null;
   purchaseOrderId: number | null; inboundShipmentId: number | null; receiptStatus: string | null;
   purchaseOrderLineId: number | null; inboundShipmentLineId: number | null;
@@ -66,8 +66,8 @@ function integer(value: unknown, positive = false): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= (positive ? 1 : 0) && value <= MAX_INTEGER;
 }
 
-/** Exact purchase-line identities only. Custody history remains a source
- * restriction after acceptance or return; neither event proves a new arrival. */
+/** Exact purchase-line identities only. Keep the complete source history to
+ * distinguish legacy returns, replacement eligibility and retired pieces. */
 export function inspectPoDirectCustodyEvidence(evidence: PoDirectCustodyEvidence): {
   sources: Map<number, number[]>;
   observationsByLine: Map<number, PoDirectCustodyObservation[]>;
@@ -106,7 +106,7 @@ export function inspectPoDirectCustodyEvidence(evidence: PoDirectCustodyEvidence
         || row.shipmentLinePurchaseLineId !== row.purchaseOrderLineId) {
       fail("Custody shipment identity disagrees with its original purchase source.");
     }
-    try { custodyQuantities(row); } catch { fail("Custody quantities or dispositions do not reconcile."); }
+    try { custodyCoverage(row); } catch { fail("Custody quantities or dispositions do not reconcile."); }
     observations.set(row.id, row);
     sourceLines.add(row.receivingLineId);
     observationsByLine.set(row.purchaseOrderLineId, [...(observationsByLine.get(row.purchaseOrderLineId) ?? []), row]);
@@ -189,8 +189,30 @@ export function inspectPoDirectCustodyEvidence(evidence: PoDirectCustodyEvidence
   return { sources, observationsByLine, pendingAcceptances };
 }
 
+/** Include pending acceptances until normal receipt close. Shipment holds
+ * are already reserved by their assignment and cannot be deducted twice. */
+export function directCustodyAvailability(evidence: PoDirectCustodyEvidence) {
+  const { observationsByLine, sources } = inspectPoDirectCustodyEvidence(evidence);
+  const blocked = new Set<number>();
+  const held = new Map<number, number>();
+  for (const [purchaseLineId, observations] of observationsByLine) {
+    let pieces = BigInt(0);
+    for (const row of observations) {
+      if (row.receiptStatus !== "closed") blocked.add(purchaseLineId);
+      if (row.inboundShipmentId !== null) continue;
+      pieces += BigInt(custodyCoverage(row).reservedQty) * BigInt(row.unitsPerVariant!);
+    }
+    if (pieces > BigInt(MAX_INTEGER)) {
+      throw new PoDirectCustodySourceError(evidence.purchaseOrderId, sources, "Held pieces exceed the supported purchase quantity.");
+    }
+    if (pieces > BigInt(0)) held.set(purchaseLineId, Number(pieces));
+  }
+  return { sources, held, blocked };
+}
+
 export function assertPoDirectCustodyAdmission(evidence: PoDirectCustodyEvidence, input: {
   receivingOrderId: number; lines: readonly PoDirectReceiptLine[];
+  directAllowance?: ReadonlyMap<number, number>;
 }): void {
   const { sources, observationsByLine, pendingAcceptances } = inspectPoDirectCustodyEvidence(evidence);
   function fail(reason: string, purchaseLineId?: number): never {
@@ -201,6 +223,7 @@ export function assertPoDirectCustodyAdmission(evidence: PoDirectCustodyEvidence
     fail("Receipt identity or counted lines are invalid.");
   }
   const seen = new Set<number>();
+  const proposed = new Map<number, bigint>();
   for (const line of input.lines) {
     if (!integer(line.id, true) || seen.has(line.id) || !integer(line.receivedQty)) fail("Receipt count identities are invalid or duplicated.");
     seen.add(line.id);
@@ -224,6 +247,20 @@ export function assertPoDirectCustodyAdmission(evidence: PoDirectCustodyEvidence
       && MUTABLE_RECEIPTS.has(original.receiptStatus ?? "") && original.productId === line.productId
       && original.productVariantId === line.productVariantId && original.unitsPerVariant === line.unitsPerVariantSnapshot
       && original.sourceReceivedQty === line.receivedQty) continue;
+    // Ordinary receipts may use only unreserved purchase capacity. A
+    // replacement frees its exact pieces after the source receipt posts.
+    // Never let a new draft relabel another draft's frozen original counts.
+    const available = input.directAllowance?.get(line.purchaseOrderLineId);
+    if (integer(available) && observed.every(row => row.productId === line.productId
+      && (row.receiptStatus === "closed" || (row.receivingOrderId === input.receivingOrderId
+        && row.receivingLineId === line.id && row.sourceReceivedQty === line.receivedQty)))) {
+      const total = (proposed.get(line.purchaseOrderLineId) ?? BigInt(0))
+        + BigInt(line.receivedQty) * BigInt(line.unitsPerVariantSnapshot);
+      if (total <= BigInt(available)) {
+        proposed.set(line.purchaseOrderLineId, total);
+        continue;
+      }
+    }
     fail("This counted line has no unambiguous original custody count or reviewed acceptance.", line.purchaseOrderLineId);
   }
 }

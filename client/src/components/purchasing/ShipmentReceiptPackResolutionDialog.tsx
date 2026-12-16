@@ -34,7 +34,8 @@ type Props = {
   refreshing?: boolean;
   onCreateReceipt: (selections: ShipmentReceiptUnitSelection[]) => void;
   onRefresh: (selections?: ShipmentReceiptUnitSelection[]) => Promise<void>;
-  onOpenCatalog: (line?: ShipmentReceiptPackResolutionLine) => void;
+  confirmLabel?: string;
+  onOpenCatalog?: (line?: ShipmentReceiptPackResolutionLine) => void;
 };
 
 export function ShipmentReceiptPackResolutionDialog(props: Props) {
@@ -50,6 +51,7 @@ function ReceiptSetupDialog({
   creating = false,
   refreshing = false,
   onCreateReceipt,
+  confirmLabel,
   onRefresh,
   onOpenCatalog,
 }: Props & { resolution: ShipmentReceiptPackResolution }) {
@@ -132,7 +134,7 @@ function ReceiptSetupDialog({
             {resolution.issue}
           </div>
         )}
-        {resolution && ((resolution.custodyBaseQty ?? 0) > 0 || (resolution.excessBaseQty ?? 0) > 0) && (
+        {resolution && ((resolution.custodyBaseQty ?? 0) > 0 || (resolution.returnedBaseQty ?? 0) > 0 || (resolution.excessBaseQty ?? 0) > 0) && (
           <div className="rounded-md border p-3 text-sm">
             <p>{shipmentReceiveCoverageLabel(resolution).text}</p>
             <ShipmentCustodyReceiptLinks coverage={resolution} />
@@ -197,7 +199,7 @@ function ReceiptSetupDialog({
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <p className="text-xs text-muted-foreground">The selected configurations set this receipt's expected counts. Stock and costs are posted when receiving is completed.</p>
         <DialogFooter className="gap-2 sm:space-x-0 flex-wrap">
-          {(resolution?.lines.length ?? 0) > 0 && <Button variant="outline" disabled={busy || !!addingFor} onClick={() => onOpenCatalog(primaryBlockingLine)}>
+          {onOpenCatalog && (resolution?.lines.length ?? 0) > 0 && <Button variant="outline" disabled={busy || !!addingFor} onClick={() => onOpenCatalog(primaryBlockingLine)}>
             <ExternalLink className="mr-2 h-4 w-4" />
             Manage product configurations
           </Button>}
@@ -206,7 +208,7 @@ function ReceiptSetupDialog({
             {dirty ? "Review receiving counts" : "Refresh configurations"}
           </Button>
           <Button onClick={() => onCreateReceipt(resolution.receiptUnitSelections ?? [])} disabled={!canCreate || busy || !!addingFor}>
-            {creating ? "Creating..." : "Create receipt"}
+            {creating ? "Creating..." : confirmLabel ?? "Create receipt"}
           </Button>
         </DialogFooter>
       </DialogContent>

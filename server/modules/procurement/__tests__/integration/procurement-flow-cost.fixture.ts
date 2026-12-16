@@ -133,7 +133,8 @@ export async function createFlowCostHarness(url: string) {
       "900000007000018030001_shipment_cost_exception_decisions.sql",
       "900000008000018110001_shipment_cost_reconciliation.sql",
       "900000009000018290001_historical_cost_origin_repairs.sql",
-      "0703_corrective_picking.sql", "900000004000017890001_receiving_quarantine.sql"]) {
+      "0703_corrective_picking.sql", "900000004000017890001_receiving_quarantine.sql",
+      "900000082000022170001_receiving_quarantine_dispositions.sql"]) {
       await pool.query(readFileSync(resolve(process.cwd(), "migrations", migration), "utf8"));
       if (migration === "136_financial_command_results.sql") {
         ownedPublicTables.push("financial_command_results");

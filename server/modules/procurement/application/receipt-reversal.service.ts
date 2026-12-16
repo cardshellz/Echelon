@@ -1,4 +1,6 @@
 import { readIntegerMills } from "@shared/money-read";
+import { purchaseReceiptCapacity } from "../domain/receipt-admission";
+import { readPurchaseAssignments } from "../infrastructure/purchase-receipt-assignments.repository";
 /**
  * Receipt Reversal service (Spec D, 2026-08-07).
  *
@@ -110,10 +112,11 @@ export function reevaluatePoLineStatusAfterReversal(params: {
   receivedQty: number;
   cancelledQty: number;
   currentStatus: string;
+  openObligationPieces?: number;
 }): string {
   const { orderQty, receivedQty, cancelledQty, currentStatus } = params;
   if (currentStatus === "cancelled" || currentStatus === "closed") return currentStatus;
-  const remaining = orderQty - receivedQty - cancelledQty;
+  const remaining = params.openObligationPieces ?? (orderQty - receivedQty - cancelledQty);
   if (remaining <= 0 && receivedQty > 0) return "received";
   if (receivedQty > 0) return "partially_received";
   return "open";
@@ -619,10 +622,22 @@ export class ReceiptReversalService {
       purchaseOrderId = Number(poLine.purchase_order_id);
       const currentReceived = Number(poLine.received_qty) || 0;
       const newReceivedQty = currentReceived - baseUnits;
+      const orderQty = Number(poLine.order_qty);
+      const cancelledQty = Number(poLine.cancelled_qty ?? 0);
+      // A reversal can reopen an assignment even when gross receipts still
+      // cover the order. Coverage now includes the compensation inserted above.
+      let openObligationPieces: number | undefined;
+      if (newReceivedQty > 0 && orderQty <= newReceivedQty + cancelledQty &&
+          !["closed", "cancelled"].includes(poLine.status)) {
+        const assignments = await readPurchaseAssignments(tx, purchaseOrderId, true);
+        const capacity = purchaseReceiptCapacity({ id: poLineId, orderQty, receivedQty: newReceivedQty, cancelledQty }, assignments);
+        openObligationPieces = capacity.directPieces + capacity.outstandingAssignments;
+      }
       const newStatus = reevaluatePoLineStatusAfterReversal({
-        orderQty: Number(poLine.order_qty) || 0,
+        orderQty,
         receivedQty: newReceivedQty,
-        cancelledQty: Number(poLine.cancelled_qty) || 0,
+        cancelledQty,
+        openObligationPieces,
         currentStatus: String(poLine.status),
       });
       await tx.execute(sql`

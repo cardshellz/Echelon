@@ -32,11 +32,13 @@ export async function readShipmentReceiptCustodyCoverage(executor: CoverageExecu
     : sql``;
   const result = await executor.execute(sql`
     WITH receipt_rows AS MATERIALIZED (
-      SELECT rl.id,rl.receiving_order_id AS "receivingOrderId",ro.purchase_order_id AS "purchaseOrderId",
+      SELECT rl.id,rl.receiving_order_id AS "receivingOrderId",COALESCE(ro.purchase_order_id, CASE WHEN ro.inbound_shipment_id IS NOT NULL
+          AND rl.inbound_shipment_line_id IS NOT NULL THEN pol.purchase_order_id END) AS "purchaseOrderId",
         ro.inbound_shipment_id AS "inboundShipmentId",ro.status AS "receiptStatus",
         rl.purchase_order_line_id AS "purchaseOrderLineId",rl.inbound_shipment_line_id AS "inboundShipmentLineId",
         rl.units_per_variant_snapshot AS "unitsPerVariantSnapshot",rl.received_qty AS "receivedQty",rl.reversed_qty AS "reversedQty"
       FROM procurement.receiving_lines rl JOIN procurement.receiving_orders ro ON ro.id=rl.receiving_order_id
+      LEFT JOIN procurement.purchase_order_lines pol ON pol.id=rl.purchase_order_line_id
       WHERE ro.status='closed' AND ((ro.inbound_shipment_id=${scope.inboundShipmentId}
         AND (ro.purchase_order_id=${scope.purchaseOrderId} ${receiptPoLineClause}))
         OR rl.inbound_shipment_line_id=ANY(ARRAY[${sourceIds}]::integer[]))
@@ -52,10 +54,15 @@ export async function readShipmentReceiptCustodyCoverage(executor: CoverageExecu
       ORDER BY id LIMIT ${MAX_EVIDENCE_ROWS + 1}
     ), custody_rows AS MATERIALIZED (
       SELECT q.id,q.receiving_order_id AS "receivingOrderId",q.receiving_line_id AS "receivingLineId",
-        ro.purchase_order_id AS "purchaseOrderId",ro.inbound_shipment_id AS "inboundShipmentId",ro.status AS "receiptStatus",
+        COALESCE(ro.purchase_order_id, CASE WHEN ro.inbound_shipment_id IS NOT NULL
+          AND rl.inbound_shipment_line_id IS NOT NULL THEN pol.purchase_order_id END) AS "purchaseOrderId",ro.inbound_shipment_id AS "inboundShipmentId",ro.status AS "receiptStatus",
         q.purchase_order_line_id AS "purchaseOrderLineId",q.inbound_shipment_line_id AS "inboundShipmentLineId",
         q.product_id AS "productId",q.units_per_variant_snapshot AS "unitsPerVariant",q.observed_qty AS "observedQty",
         q.awaiting_receipt_qty AS "awaitingReceiptQty",q.received_qty AS "receivedQty",q.returned_qty AS "returnedQty",q.version,
+        (SELECT coalesce(sum(d.observation_qty),0) FROM procurement.receiving_quarantine_dispositions d
+          WHERE d.observation_id=q.id AND d.kind IN ('return_replacement','unexpected_return')) AS "replacementQty",
+        (SELECT coalesce(sum(d.observation_qty),0) FROM procurement.receiving_quarantine_dispositions d
+          WHERE d.observation_id=q.id AND d.kind IN ('return_credit','scrap_credit','scrap_loss')) AS "closedQty",
         rl.receiving_order_id AS "sourceReceivingOrderId",rl.purchase_order_line_id AS "sourcePurchaseOrderLineId",
         rl.inbound_shipment_line_id AS "sourceShipmentLineId",rl.product_id AS "sourceProductId",
         rl.units_per_variant_snapshot AS "sourceUnitsPerVariant",rl.received_qty AS "sourceReceivedQty",pol.product_id AS "purchaseProductId"
@@ -70,12 +77,14 @@ export async function readShipmentReceiptCustodyCoverage(executor: CoverageExecu
     ), acceptance_rows AS MATERIALIZED (
       SELECT a.id,a.observation_id AS "observationId",a.observation_qty AS "observationQty",a.receiving_order_id AS "receivingOrderId",
         a.receiving_line_id AS "receivingLineId",a.accepted_variant_qty AS "acceptedVariantQty",a.units_per_variant_snapshot AS "unitsPerVariant",a.status,
-        ro.status AS "receiptStatus",ro.purchase_order_id AS "receiptPurchaseOrderId",ro.inbound_shipment_id AS "receiptShipmentId",
+        ro.status AS "receiptStatus",COALESCE(ro.purchase_order_id, CASE WHEN ro.inbound_shipment_id IS NOT NULL
+          AND rl.inbound_shipment_line_id IS NOT NULL THEN pol.purchase_order_id END) AS "receiptPurchaseOrderId",ro.inbound_shipment_id AS "receiptShipmentId",
         rl.receiving_order_id AS "lineReceivingOrderId",rl.purchase_order_line_id AS "linePurchaseOrderLineId",
         rl.inbound_shipment_line_id AS "lineShipmentLineId",rl.units_per_variant_snapshot AS "lineUnitsPerVariant",rl.received_qty AS "lineReceivedQty"
       FROM procurement.receiving_quarantine_acceptances a
       LEFT JOIN procurement.receiving_orders ro ON ro.id=a.receiving_order_id
       LEFT JOIN procurement.receiving_lines rl ON rl.id=a.receiving_line_id
+      LEFT JOIN procurement.purchase_order_lines pol ON pol.id=rl.purchase_order_line_id
       WHERE a.observation_id IN(SELECT id FROM custody_rows)
       ORDER BY a.id LIMIT ${MAX_EVIDENCE_ROWS + 1}
     ) SELECT

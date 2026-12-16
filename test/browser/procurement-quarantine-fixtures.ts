@@ -1,4 +1,5 @@
 import { staffAuthorityFixture } from "./fixtures/staff-authority.fixture";
+import { custodyDepartureKindSchema, closesPurchaseObligation } from "../../shared/procurement/receiving-quarantine";
 import type { VerifiedCustodyResult, CustodyAction } from "../../shared/procurement/receiving-quarantine-command";
 import type { Page } from "@playwright/test";
 import type { ReceivingQuarantineCommandResult, ReceivingQuarantineObservation, ReceivingQuarantineView } from "../../shared/procurement/receiving-quarantine";
@@ -8,8 +9,8 @@ const allowed = { allowed: true, reason: null };
 const denied = { allowed: false, reason: "This action requires purchasing approval." };
 const timestamp = "2026-10-14T12:00:00.000Z";
 export const quarantineLocations = [
-  { id: 5, code: "RCV-01", name: "Receiving", warehouseId: 1, isActive: 1 },
-  { id: 6, code: "HOLD-01", name: "Held goods", warehouseId: 1, isActive: 1 },
+  { id: 5, code: "RCV-01", name: "Reserve", locationType: "reserve", warehouseId: 1, isActive: 1 },
+  { id: 6, code: "HOLD-01", name: "Held goods", locationType: "quarantine", warehouseId: 1, isActive: 1 },
   { id: 8, code: "OTHER-01", name: "Other warehouse", warehouseId: 2, isActive: 1 },
   { id: 9, code: "CLOSED-01", name: "Inactive", warehouseId: 1, isActive: 0 },
   { id: 10, code: "EXTERNAL-01", name: "External availability", warehouseId: 1, isActive: 1, locationType: "3pl_virtual" },
@@ -25,7 +26,7 @@ export function custodyObservation(): ReceivingQuarantineObservation {
     canPrepareAcceptance: allowed, canReturn: allowed, acceptances: [], dispositions: [] };
 }
 
-export interface QuarantineFixtureOptions { existing?: boolean; closed?: boolean; lostOnce?: boolean; invalidOnce?: boolean; rejected?: boolean; delayed?: boolean; denied?: boolean; optionsInvalid?: boolean; }
+export interface QuarantineFixtureOptions { existing?: boolean; damaged?: boolean; closed?: boolean; lostOnce?: boolean; invalidOnce?: boolean; rejected?: boolean; delayed?: boolean; denied?: boolean; optionsInvalid?: boolean; }
 
 export async function installQuarantineFixtures(page: Page, options: QuarantineFixtureOptions = {}) {
   const failures = await installFixtures(page);
@@ -39,6 +40,10 @@ export async function installQuarantineFixtures(page: Page, options: QuarantineF
     commands: [] as Array<{ path: string; key: string | undefined; body: Record<string, unknown> }>,
     reads: 0, optionReads: [] as string[], actorId: "test-user", detailFailure: 0, failureStatuses: [] as number[],
   };
+  if (options.damaged) {
+    state.view.observations = [{ ...custodyObservation(), productId: 10, productVariantId: 2,
+      purchaseOrderLineId: 9, receivingLineId: 7, unitsPerVariant: 10, condition: "damaged" }];
+  }
   if (options.denied && state.view.observations[0]) {
     state.view.canRecord = denied;
     state.view.observations[0].canPrepareAcceptance = denied;
@@ -106,14 +111,17 @@ export async function installQuarantineFixtures(page: Page, options: QuarantineF
         current.status = "cancelled"; current.canCancel = { allowed: false, reason: "Already cancelled." };
         observation.unallocatedQty += current.observationQty; observation.awaitingReceiptQty -= current.observationQty; observation.version++;
         acceptance = current;
-      } else if (path.endsWith("/return")) {
+      } else if (path.endsWith("/return") || path.endsWith("/disposition")) {
         const qty = Number(body.observationQty);
         observation.unallocatedQty -= qty; observation.physicalHeldQty -= qty; observation.returnedQty += qty; observation.version++;
       }
+      const outcome = command === "disposition" ? custodyDepartureKindSchema.parse(body.kind) : null;
       if (command !== "intake") observation.dispositions.push({ id: observation.dispositions.length + 1,
-        kind: command === "prepare-acceptance" ? "prepare_acceptance" : command === "cancel-acceptance" ? "cancel_acceptance" : "return",
+        kind: outcome ?? (command === "prepare-acceptance" ? "prepare_acceptance" : command === "cancel-acceptance" ? "cancel_acceptance" : "return"),
+        settlement: outcome && closesPurchaseObligation(outcome) ? { currency: "USD", purchaseOrderId: 5,
+          unitCostMills: 2500, closedPieces: 10 * Number(body.observationQty), lossCents: outcome === "scrap_loss" ? 250 : null } : null,
         observationQty: Number(body.observationQty ?? acceptance?.observationQty), actorId: state.actorId, recordedAt: timestamp,
-        reason: String(body.reason), evidenceReference: command === "return" ? String(body.evidenceReference) : null, acceptanceId: acceptance?.id ?? null });
+        reason: String(body.reason), evidenceReference: command === "return" || outcome ? String(body.evidenceReference) : null, acceptanceId: acceptance?.id ?? null });
       result = structuredClone({ observation, acceptance, ...identity, request: body });
       if (key) saved.set(key, result);
     }

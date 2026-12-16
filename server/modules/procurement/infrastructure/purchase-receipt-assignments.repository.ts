@@ -43,9 +43,34 @@ export async function readPurchaseAssignments(
     for (const row of shipmentLines) {
       const posted = coverage.lines.get(row.id);
       if (!posted) throw new ShipmentReceiptCoverageError("missing assignment coverage", { purchaseOrderId, inboundShipmentId });
-      result.push({ id: row.id, inboundShipmentId, purchaseOrderLineId: row.purchaseOrderLineId, qtyShipped: row.qtyShipped,
-        receivedPieces: posted.receivedBaseQty, custodyPieces: posted.custodyBaseQty });
+      result.push({ id: row.id, inboundShipmentId, shipmentStatus: row.status, purchaseOrderLineId: row.purchaseOrderLineId, qtyShipped: row.qtyShipped,
+        receivedPieces: posted.receivedBaseQty, custodyPieces: posted.custodyBaseQty, releasedPieces: posted.releasedBaseQty });
     }
   }
   return result;
+}
+
+/** The graph and custody fence hold all receipt and disposition writers
+ * through close. Scope consolidated receipts by their exact child lines. */
+export async function readOpenReceivingWork(tx: ReceivingIntegrityTransaction, purchaseOrderId: number) {
+  const receiptRows = await tx.execute(sql`
+    SELECT ro.id AS "activeReceiptId" FROM procurement.receiving_orders ro
+    WHERE ro.status NOT IN ('closed','cancelled') AND (
+      ro.purchase_order_id=${purchaseOrderId} OR EXISTS (
+        SELECT 1 FROM procurement.receiving_lines rl
+        JOIN procurement.purchase_order_lines pol ON pol.id=rl.purchase_order_line_id
+        WHERE rl.receiving_order_id=ro.id AND pol.purchase_order_id=${purchaseOrderId}
+      )
+    ) ORDER BY ro.id LIMIT 1`);
+  const observationRows = await tx.execute(sql`
+    SELECT q.id AS "unresolvedObservationId" FROM procurement.receiving_quarantine_observations q
+    LEFT JOIN procurement.purchase_order_lines pol ON pol.id=q.purchase_order_line_id
+    JOIN procurement.receiving_orders ro ON ro.id=q.receiving_order_id
+    WHERE (pol.purchase_order_id=${purchaseOrderId} OR ro.purchase_order_id=${purchaseOrderId})
+      AND q.observed_qty::bigint > q.received_qty::bigint + q.returned_qty::bigint
+    ORDER BY q.id LIMIT 1`);
+  return {
+    activeReceiptId: z.array(z.object({ activeReceiptId: id })).max(1).parse(receiptRows.rows)[0]?.activeReceiptId ?? null,
+    observationId: z.array(z.object({ unresolvedObservationId: id })).max(1).parse(observationRows.rows)[0]?.unresolvedObservationId ?? null,
+  };
 }

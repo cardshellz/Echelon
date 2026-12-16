@@ -5,7 +5,7 @@ import { installFixtures, receipt } from "./procurement-fixtures";
 const STORAGE_KEY = "echelon:receiving-entry:v1:test-user";
 type Action = "create" | "add-line";
 type EntryRequest = { path: string; key: string; body: Record<string, unknown> };
-type Options = { lost?: boolean; malformed?: boolean; delayed?: boolean; rejected?: boolean; unconfirmed?: boolean };
+type Options = { receive?: boolean; lost?: boolean; malformed?: boolean; delayed?: boolean; rejected?: boolean; unconfirmed?: boolean };
 type EntryLine = { id: number; receivingOrderId: number; sku: string; productName: string; productId: number;
   productVariantId: number; unitsPerVariantSnapshot: number; unitVersion: string; expectedQty: number;
   receivedQty: number; damagedQty: number; status: string; putawayLocationId: number; putawayComplete: number;
@@ -31,7 +31,7 @@ async function setup(page: Page, options: Options = {}) {
   await page.route("**/api/**", async route => {
     const request = route.request(), path = new URL(request.url()).pathname;
     if (request.method() === "GET") {
-      if (path === "/api/auth/me") return route.fulfill({ json: staffAuthorityFixture({ user: { id: state.actorId, username: "test", role: "admin" }, systemRoles: ["admin"], permissions: ["inventory:view", "purchasing:view", ...(state.permitted ? ["inventory:adjust", "purchasing:approve"] : [])] }) });
+      if (path === "/api/auth/me") return route.fulfill({ json: staffAuthorityFixture({ user: { id: state.actorId, username: "test", role: "admin" }, systemRoles: ["admin"], permissions: ["inventory:view", ...(options.receive ? ["inventory:receive"] : []), "purchasing:view", ...(state.permitted ? ["inventory:adjust", "purchasing:approve"] : [])] }) });
       if (path === "/api/receiving") return route.fulfill({ json: [...state.lines.keys()].map(order) });
       if (/^\/api\/receiving\/\d+$/.test(path)) {
         state.reads++;
@@ -85,22 +85,47 @@ async function setup(page: Page, options: Options = {}) {
   return { state, failures, release };
 }
 
+test("blind entry adopts the verified warehouse dock without an extra location selection", async ({ page }) => {
+  const { state, failures } = await setup(page);
+  await page.route("**/api/receiving/31", async route => {
+    const order = { ...receipt(31), sourceType: "blind", purchaseOrderId: null, inboundShipmentId: null,
+      warehouseId: 1, receivingLocationId: null, vendorId: null, poNumber: null, status: "open",
+      expectedLineCount: 0, receivedLineCount: 0, expectedTotalUnits: 0, receivedTotalUnits: 0, lines: state.lines.get(31) };
+    return route.fulfill({ json: order });
+  });
+  await page.goto("/receiving?open=31");
+  await page.getByTestId("btn-add-line").click();
+  const dialog = page.getByRole("dialog", { name: "Add Line", exact: true });
+  await dialog.getByTestId("input-add-line-sku").fill("CASE-5");
+  await dialog.getByTestId("sku-option-CASE-5").click();
+  await expect(dialog.getByRole("combobox", { name: "Put-away location" })).toContainText("RCV-01");
+  expect(state.requests).toEqual([]);
+  await dialog.getByTestId("btn-confirm-add-line").click();
+  await expect(dialog).toBeHidden();
+  expect(state.requests).toHaveLength(1);
+  expect(state.requests[0]).toMatchObject({ path: "/api/receiving/31/lines",
+    body: { sku: "CASE-5", putawayLocationId: 5, expectedQty: 1, receivedQty: 1 } });
+  expect(failures).toEqual([]);
+});
+
 test("a direct receipt conflict keeps the selection and offers the assigned shipment", async ({ page }) => {
-  await setup(page, {});
+  await setup(page, { receive: true });
   await page.route("**/api/purchase-orders?status=*", route => route.fulfill({ json: {
-    purchaseOrders: [{ id: 10, poNumber: "PO-ASSIGNED", status: "sent", lineCount: 1, vendorId: 5, totalCents: 0 }],
+    total: 1, purchaseOrders: [{ id: 10, poNumber: "PO-ASSIGNED", status: "sent", lineCount: 1, vendorId: 5, totalCents: 0 }],
+  } }));
+  await page.route("**/api/purchase-orders/10/receive-options", route => route.fulfill({ json: {
+    purchaseOrderId: 10, poNumber: "PO-ASSIGNED", shipmentOptions: [], poDirect: { allowed: true, warning: "Direct receipt available." },
   } }));
   await page.route("**/api/purchase-orders/10/create-receipt", route => route.fulfill({ status: 409, json: {
     details: { code: "PO_RECEIPT_ASSIGNED_TO_SHIPMENT", purchaseOrderId: 10, shipmentIds: [31] },
   } }));
-  const { dialog, submit } = await prepare(page, "create");
-  await dialog.getByTestId("select-receipt-type").click();
-  await page.getByRole("option", { name: "Purchase Order", exact: true }).click();
-  await dialog.getByTestId("select-purchase-order").click();
-  await page.getByRole("option", { name: /PO-ASSIGNED/ }).click();
-  await submit.click();
+  await page.goto("/receiving");
+  await page.getByTestId("btn-new-receipt").click();
+  const dialog = page.getByRole("dialog", { name: "Find delivery" });
+  await dialog.getByRole("button", { name: /PO-ASSIGNED/ }).click();
+  await dialog.getByTestId("btn-create-receipt").click();
   await expect(dialog.getByRole("link", { name: "Open shipment #31" })).toHaveAttribute("href", /^\/shipments\/31(?:\?|$)/);
-  await expect(dialog.getByTestId("select-purchase-order")).toContainText("PO-ASSIGNED");
+  await expect(dialog).toContainText("PO-ASSIGNED");
 });
 
 async function saved(page: Page) {

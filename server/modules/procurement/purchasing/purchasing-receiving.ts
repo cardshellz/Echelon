@@ -1,6 +1,8 @@
 import { sql } from "drizzle-orm";
-import type { PurchaseOrderLine } from "@shared/schema/procurement.schema";
+import type { InboundShipmentLine, PurchaseOrderLine, ReceivingOrder } from "@shared/schema/procurement.schema";
 import {
+  shipmentReceiptCreateRequestSchema,
+  type ShipmentReceiptCreateRequest,
   shipmentReceiptPlanRequestSchema,
   type ShipmentReceiptPlanRequest,
   type ShipmentReceiptUnitSelection,
@@ -16,7 +18,7 @@ import {
   summarizeShipmentReceiptCustodyCoverage,
   type ShipmentReceiptCustodyCoverage,
 } from "../domain/shipment-receipt-custody";
-import { readPoDirectCustodySources } from "../infrastructure/po-direct-receipt-custody.repository";
+import { readPoDirectAvailability } from "../infrastructure/po-direct-receipt-custody.repository";
 import { detectQtyVariance } from "../application/po-exceptions.service";
 import {
   findOpenPoLineByProduct as findOpenPoLineByProductWithStorage,
@@ -24,9 +26,9 @@ import {
   type ReceiptReconciliationResult,
   type ReceivingReconciliationLine,
 } from "../application/purchase-order-receipt-reconciliation.service";
-import { RECEIVABLE_SHIPMENT_STATUSES } from "../domain/receiving-close-integrity.domain";
+import { RECEIVABLE_SHIPMENT_STATUSES, receivablePurchaseStatus } from "../domain/receiving-close-integrity.domain";
 import {
-  readPrimaryReceivingLocations,
+  readPrimaryReceivingLocations, readDefaultWarehouseReceivingDock,
   type ReceivingIntegrityTransaction,
 } from "../infrastructure/receiving-close-integrity.repository";
 import { readReceiptCustodyPresence } from "../infrastructure/receiving-quarantine.repository";
@@ -68,6 +70,8 @@ export type ShipmentReceiveOption = {
   excessBaseQty: number | null;
   heldBaseQty: number | null;
   returnedBaseQty: number | null;
+  releasedBaseQty: number | null;
+  replacementBaseQty: number | null;
   custodyReceiptIds: number[];
   remainingBaseQty: number | null;
   missingPurchaseOrderLineCount: number;
@@ -99,6 +103,8 @@ export type ShipmentReceiptCoverageSummary = {
   totalExcessBaseQty: number;
   totalHeldBaseQty: number;
   totalReturnedBaseQty: number;
+  totalReleasedBaseQty: number;
+  totalReplacementBaseQty: number;
   custodyReceiptIds: number[];
   totalRemainingBaseQty: number;
   remainingLines: any[];
@@ -183,16 +189,28 @@ export function createPurchasingReceiving(
   function isReceivablePurchaseProductLine(line: Pick<PurchaseOrderLine, "status" | "orderQty" | "receivedQty" | "cancelledQty">
     & { lineType?: PurchaseOrderLine["lineType"] }): boolean {
     return (line.lineType ?? "product") === "product"
-      && (line.status === "open" || line.status === "partially_received")
-      && line.orderQty - (line.receivedQty || 0) - (line.cancelledQty || 0) > 0;
+      && (line.status === "open" || line.status === "partially_received");
+  }
+
+  /** Leave lines unassigned for the server's active receiving dock. An
+   * explicit bin is retained on edit. Primary storage is only a fallback. */
+  async function receiptDestinations(executor: ReceivingIntegrityTransaction, warehouseId: number | null, variants: number[]) {
+    if (await readDefaultWarehouseReceivingDock(executor, warehouseId, true)) return new Map<number, number>();
+    return readPrimaryReceivingLocations(executor, warehouseId, variants);
+  }
+
+  function availableDirectPieces(line: PurchaseOrderLine, assignments: ReceiptAssignment[],
+    availability: Awaited<ReturnType<typeof readPoDirectAvailability>>) {
+    if (availability.blocked.has(line.id)) return 0;
+    const direct = purchaseReceiptCapacity(line, assignments).directPieces;
+    return Math.max(0, direct - (availability.held.get(line.id) ?? 0));
   }
 
   async function createReceiptFromPOUnlocked(purchaseOrderId: number, userId: string | undefined, executor: any) {
     const po = await storage.getPurchaseOrderById(purchaseOrderId, executor);
     if (!po) throw new PurchasingError("Purchase order not found", 404);
 
-    const openStatuses = ["sent", "acknowledged", "partially_received"];
-    if (!openStatuses.includes(po.status)) {
+    if (!receivablePurchaseStatus(po.status, false, po.physicalStatus)) {
       throw new PurchasingError(`Cannot create receipt for PO in '${po.status}' status`, 400);
     }
 
@@ -204,10 +222,11 @@ export function createPurchasingReceiving(
     await executor.execute(sql`SELECT id FROM procurement.purchase_order_lines WHERE purchase_order_id = ${purchaseOrderId} ORDER BY id FOR UPDATE`);
     const lines = await storage.getPurchaseOrderLines(purchaseOrderId, executor);
     const candidateLines = lines.filter(isReceivablePurchaseProductLine);
-    const custodySources = await readPoDirectCustodySources(executor, purchaseOrderId);
+    const availability = await readPoDirectAvailability(executor, purchaseOrderId);
+    const custodySources = availability.sources;
     const assignments = await readPurchaseAssignments(executor, purchaseOrderId, true);
     const receivableLines = candidateLines.filter((line: PurchaseOrderLine) =>
-      !custodySources.has(line.id) && purchaseReceiptCapacity(line, assignments).directPieces > 0);
+      availableDirectPieces(line, assignments, availability) > 0);
 
     if (receivableLines.length === 0) {
       const blocked = new Map<number, readonly number[]>(candidateLines.filter((line: any) => custodySources.has(line.id))
@@ -227,7 +246,7 @@ export function createPurchasingReceiving(
     }
     for (const poLine of receivableLines) {
       receiptPlans.set(poLine.id, await resolveReceiptPlan(poLine,
-        purchaseReceiptCapacity(poLine, assignments).directPieces, null, executor));
+        availableDirectPieces(poLine, assignments, availability), null, executor));
     }
 
     // Create receiving order
@@ -246,7 +265,7 @@ export function createPurchasingReceiving(
       createdBy: userId,
     }, executor);
 
-    const productLocationMap = await readPrimaryReceivingLocations(executor, po.warehouseId, [...receiptPlans.values()].map((plan) => plan.productVariantId));
+    const productLocationMap = await receiptDestinations(executor, po.warehouseId, [...receiptPlans.values()].map((plan) => plan.productVariantId));
 
     // Create receiving lines from PO lines.
     //
@@ -403,7 +422,7 @@ export function createPurchasingReceiving(
   function shipmentCustodyCoverageMessage(coverage: ShipmentReceiptCoverageSummary): string {
     return coverage.totalHeldBaseQty > 0
       ? "All remaining shipped pieces are already in quarantine. Resolve held goods from their original receipt."
-      : "All shipped pieces are already received or recorded as returned. Returned goods do not become a new arrival on this shipment.";
+      : "These pieces have already been received, returned or scrapped. Review the original receipt for details.";
   }
 
   function variantIsActive(variant: any): boolean {
@@ -508,6 +527,7 @@ export function createPurchasingReceiving(
     existing: ShipmentReceiptExistingState;
     coverage: ShipmentReceiptCoverageSummary | null;
     coverageIssue?: string | null;
+    purchaseAvailable: boolean;
   }): ShipmentReceiveOption {
     const { shipment, purchaseOrderId, inboundShipmentId, shipmentLines, existing, coverage, coverageIssue } = params;
     const status = shipment?.status ?? null;
@@ -535,6 +555,10 @@ export function createPurchasingReceiving(
       receivable = false;
       action = "blocked";
       reason = `Shipment ${inboundShipmentId} was referenced by PO lines but no shipment row was found.`;
+    } else if (!params.purchaseAvailable) {
+      receivable = false;
+      action = "blocked";
+      reason = "The linked purchase status prevents receiving.";
     } else if (!shipmentIsReceivable) {
       receivable = false;
       action = "blocked";
@@ -554,11 +578,11 @@ export function createPurchasingReceiving(
     } else if (coverage.totalRemainingBaseQty <= 0) {
       receivable = false;
       action = "blocked";
-      reason = coverage.totalCustodyBaseQty > 0 ? shipmentCustodyCoverageMessage(coverage)
+      reason = coverage.totalCustodyBaseQty + coverage.totalReleasedBaseQty > 0 ? shipmentCustodyCoverageMessage(coverage)
         : "This shipment has already been received for this PO.";
     } else if (existing.kind === "closed") {
-      reason = coverage.totalCustodyBaseQty > 0
-        ? `${coverage.totalReceivedBaseQty} pieces were accepted; ${coverage.totalCustodyBaseQty} are recorded in quarantine custody or returns. ${coverage.totalRemainingBaseQty} shipped pieces remain to receive.`
+      reason = coverage.totalCustodyBaseQty + coverage.totalReleasedBaseQty > 0
+        ? `${coverage.totalReceivedBaseQty} pieces were accepted. ${coverage.totalCustodyBaseQty + coverage.totalReleasedBaseQty} are held, returned or scrapped. ${coverage.totalRemainingBaseQty} shipped pieces remain to receive.`
         : `A prior shipment receipt was short; ${coverage.totalRemainingBaseQty} of ${coverage.totalExpectedBaseQty} shipped base units remain to receive.`;
     }
 
@@ -579,6 +603,8 @@ export function createPurchasingReceiving(
       excessBaseQty: coverage?.totalExcessBaseQty ?? null,
       heldBaseQty: coverage?.totalHeldBaseQty ?? null,
       returnedBaseQty: coverage?.totalReturnedBaseQty ?? null,
+      releasedBaseQty: coverage?.totalReleasedBaseQty ?? null,
+      replacementBaseQty: coverage?.totalReplacementBaseQty ?? null,
       custodyReceiptIds: coverage?.custodyReceiptIds ?? [],
       remainingBaseQty: coverage?.totalRemainingBaseQty ?? null,
       missingPurchaseOrderLineCount,
@@ -624,6 +650,7 @@ export function createPurchasingReceiving(
         existing,
         coverage,
         coverageIssue,
+        purchaseAvailable: !!po && receivablePurchaseStatus(po.status, true, po.physicalStatus),
       }));
     }
 
@@ -633,17 +660,18 @@ export function createPurchasingReceiving(
       return b.shipmentId - a.shipmentId;
     });
 
-    const poDirectStatusAllowed = ["sent", "acknowledged", "partially_received"].includes(po.status);
-    let directCustodySources = new Map<number, number[]>();
+    const poDirectStatusAllowed = receivablePurchaseStatus(po.status, false, po.physicalStatus);
+    let availability: Awaited<ReturnType<typeof readPoDirectAvailability>> = { sources: new Map(), held: new Map(), blocked: new Set() };
     let directEvidenceIssue: PoDirectCustodySourceError | null = null;
     try {
-      directCustodySources = await readPoDirectCustodySources(db, purchaseOrderId);
+      availability = await readPoDirectAvailability(db, purchaseOrderId);
     } catch (error) {
       if (!(error instanceof PoDirectCustodySourceError)) throw error;
       // Unprovable direct-source history blocks that creation path; it must not
       // hide independently actionable shipment or existing-receipt navigation.
       directEvidenceIssue = error;
     }
+    const directCustodySources = availability.sources;
     let assignments: ReceiptAssignment[] = [];
     let assignmentIssue: string | null = null;
     if (positiveShipmentLines.length > 0 && !directEvidenceIssue) {
@@ -654,16 +682,15 @@ export function createPurchasingReceiving(
         assignmentIssue = error.message;
       }
     }
-    const directPurchaseLines = directCustodySources.size || assignments.length ? await storage.getPurchaseOrderLines(purchaseOrderId) : [];
-    const blockedDirectLines = directPurchaseLines.filter((line: any) => isReceivablePurchaseProductLine(line) && directCustodySources.has(line.id));
+    const directPurchaseLines = await storage.getPurchaseOrderLines(purchaseOrderId);
+    const blockedDirectLines = directPurchaseLines.filter((line: any) => isReceivablePurchaseProductLine(line) && directCustodySources.has(line.id) && availableDirectPieces(line, assignments, availability) === 0);
     const blockedDirectLineLabels = blockedDirectLines.map((line: any) => line.sku
       ? `${line.sku} (line ${line.lineNumber ?? line.id})` : `purchase line ${line.lineNumber ?? line.id}`);
     const blockedDirectSources = new Map<number, readonly number[]>(blockedDirectLines.map((line: any) => [line.id, directCustodySources.get(line.id)!]));
     const directSourceIssue = directEvidenceIssue ?? (blockedDirectSources.size > 0 ? new PoDirectCustodySourceError(purchaseOrderId, blockedDirectSources) : null);
     const poDirectAllowed = poDirectStatusAllowed && directEvidenceIssue === null && assignmentIssue === null &&
-      ((directCustodySources.size === 0 && assignments.length === 0) ||
-        directPurchaseLines.some((line: PurchaseOrderLine) => isReceivablePurchaseProductLine(line) &&
-          !directCustodySources.has(line.id) && purchaseReceiptCapacity(line, assignments).directPieces > 0));
+      directPurchaseLines.some((line: PurchaseOrderLine) => isReceivablePurchaseProductLine(line) &&
+        availableDirectPieces(line, assignments, availability) > 0);
     const linkedShipmentCount = shipmentOptions.length;
     return {
       purchaseOrderId,
@@ -726,6 +753,7 @@ export function createPurchasingReceiving(
         existing,
         coverage,
         coverageIssue,
+        purchaseAvailable: !!po && receivablePurchaseStatus(po.status, true, po.physicalStatus),
       });
       purchaseOrders.push({
         ...option,
@@ -812,7 +840,10 @@ export function createPurchasingReceiving(
       let receivePlan: ReceiptUnitPlan | null = null;
       let status: ShipmentReceiptPackResolutionLine["status"] = "resolved";
       let issue: string | null = null;
-      if (!poLine) { status = "invalid_po_line"; issue = "Shipment source PO line was not found."; }
+      if (!poLine || poLine.purchaseOrderId !== purchaseOrderId || ["closed", "cancelled"].includes(poLine.status)) {
+        status = "invalid_po_line";
+        issue = "Shipment source PO line is unavailable.";
+      }
       else if (!productId) { status = "missing_product"; issue = "The source PO line needs a product before receiving."; }
       else {
         try {
@@ -841,6 +872,7 @@ export function createPurchasingReceiving(
     });
 
     const blockingLines = lines.filter((line) => line.blocking);
+    const purchaseAvailable = receivablePurchaseStatus(po.status, true, po.physicalStatus);
     const shipmentIsReceivable = RECEIVABLE_SHIPMENT_STATUSES.has((shipment as any).status);
     return {
       shipmentId: inboundShipmentId,
@@ -856,12 +888,14 @@ export function createPurchasingReceiving(
       excessBaseQty: coverage.totalExcessBaseQty,
       heldBaseQty: coverage.totalHeldBaseQty,
       returnedBaseQty: coverage.totalReturnedBaseQty,
+      releasedBaseQty: coverage.totalReleasedBaseQty,
+      replacementBaseQty: coverage.totalReplacementBaseQty,
       custodyReceiptIds: coverage.custodyReceiptIds,
-      canCreateReceipt: shipmentIsReceivable && lines.length > 0 && blockingLines.length === 0,
+      canCreateReceipt: purchaseAvailable && shipmentIsReceivable && lines.length > 0 && blockingLines.length === 0,
       unresolvedCount: blockingLines.length,
       lineCount: lines.length,
-      issue: shipmentIsReceivable
-        ? (lines.length === 0 ? coverage.totalCustodyBaseQty > 0 ? shipmentCustodyCoverageMessage(coverage)
+      issue: !purchaseAvailable ? "The linked purchase status prevents receiving." : shipmentIsReceivable
+        ? (lines.length === 0 ? coverage.totalCustodyBaseQty + coverage.totalReleasedBaseQty > 0 ? shipmentCustodyCoverageMessage(coverage)
           : "Shipment has no remaining quantity linked to this PO." : null)
         : `Cannot receive a shipment in '${(shipment as any).status}' status.`,
       lines,
@@ -881,49 +915,11 @@ export function createPurchasingReceiving(
    * NOTE: cost stamping mirrors createReceiptFromPO. Shipment lines already
    * carry the resolved receive variant.
    */
-  async function createReceiptFromShipment(
+  async function prepareShipmentScope(
     inboundShipmentId: number,
-    userId?: string,
-    options: ShipmentReceiptPlanRequest = {},
+    purchaseOrderId: number,
+    linkedShipmentLines: readonly InboundShipmentLine[],
   ) {
-    options = shipmentReceiptPlanRequestSchema.parse(options);
-    const shipment = await storage.getInboundShipmentById(inboundShipmentId);
-    if (!shipment) throw new PurchasingError("Inbound shipment not found", 404);
-
-    // Goods must be physically here (or being costed/closed) to receive them.
-    if (!RECEIVABLE_SHIPMENT_STATUSES.has((shipment as any).status)) {
-      throw new PurchasingError(`Cannot receive a shipment in '${(shipment as any).status}' status`, 400);
-    }
-
-    const shipmentLines = await storage.getInboundShipmentLines(inboundShipmentId);
-    const preparedShipmentVersion = shipmentReceiptSourceVersion(shipment, shipmentLines);
-    const linkedShipmentLines = shipmentLines.filter(
-      (sl: any) => Number(sl.qtyShipped) > 0 && sl.purchaseOrderId && sl.purchaseOrderLineId,
-    );
-    if (linkedShipmentLines.length === 0) {
-      throw new PurchasingError("Shipment has no receivable lines", 400);
-    }
-
-    const poIds = Array.from(
-      new Set(linkedShipmentLines.map((sl: any) => Number(sl.purchaseOrderId)).filter((id: number) => Number.isInteger(id) && id > 0)),
-    ).sort((a, b) => a - b);
-    const requestedPoId = parsePositiveInteger(options.purchaseOrderId);
-    if (!requestedPoId && poIds.length !== 1) {
-      throw new PurchasingError(
-        "This shipment's lines span multiple POs; choose which PO to receive.",
-        409,
-        { purchaseOrderIds: poIds },
-      );
-    }
-    const purchaseOrderId = requestedPoId ?? (poIds[0] as number);
-    if (!poIds.includes(purchaseOrderId)) {
-      throw new PurchasingError(
-        `Shipment ${inboundShipmentId} has no receivable lines for PO ${purchaseOrderId}.`,
-        404,
-        { purchaseOrderIds: poIds },
-      );
-    }
-
     const receivableShipmentLines = linkedShipmentLines.filter(
       (sl: any) => Number(sl.purchaseOrderId) === purchaseOrderId,
     );
@@ -931,7 +927,7 @@ export function createPurchasingReceiving(
     if (!po) throw new PurchasingError("Linked purchase order not found", 404);
 
     const existingReceipt = await getReceiptForShipmentPo(purchaseOrderId, inboundShipmentId);
-    if (existingReceipt.kind === "active") return { ...existingReceipt.receipt, reusedExisting: true };
+    if (existingReceipt.kind === "active") return { existing: existingReceipt.receipt } as const;
     if (existingReceipt.kind === "empty_active") {
       throw emptyShipmentReceiptError(existingReceipt.receipt, purchaseOrderId, inboundShipmentId);
     }
@@ -947,6 +943,11 @@ export function createPurchasingReceiving(
         },
       );
     }
+    if (!receivablePurchaseStatus(po.status, true, po.physicalStatus)) {
+      throw new PurchasingError("The linked purchase status prevents receiving.", 409, {
+        code: "RECEIVING_PO_SOURCE_UNAVAILABLE", purchaseOrderId,
+      });
+    }
     const receivedBaseQtyByLine = await getShipmentReceiptCoverage(
       purchaseOrderId,
       inboundShipmentId,
@@ -956,10 +957,10 @@ export function createPurchasingReceiving(
     const receiptShipmentLines = coverage.remainingLines;
     if (existingReceipt.kind === "closed" && coverage.totalRemainingBaseQty <= 0) {
       throw new PurchasingError(
-        coverage.totalCustodyBaseQty > 0 ? shipmentCustodyCoverageMessage(coverage) : "This shipment has already been received for this PO.",
+        coverage.totalCustodyBaseQty + coverage.totalReleasedBaseQty > 0 ? shipmentCustodyCoverageMessage(coverage) : "This shipment has already been received for this PO.",
         409,
         { receivingOrderId: existingReceipt.receipt.id, purchaseOrderId, inboundShipmentId,
-          ...(coverage.totalCustodyBaseQty > 0 ? { code: "SHIPMENT_RECEIPT_CUSTODY_ACCOUNTED",
+          ...(coverage.totalCustodyBaseQty + coverage.totalReleasedBaseQty > 0 ? { code: "SHIPMENT_RECEIPT_CUSTODY_ACCOUNTED",
             custodyBaseQty: coverage.totalCustodyBaseQty, custodyReceiptIds: coverage.custodyReceiptIds } : {}) },
       );
     }
@@ -982,7 +983,7 @@ export function createPurchasingReceiving(
     const invalidLinkedLine = receivableShipmentLines.find((sl: any) => {
       const poLine = poLineById.get(sl.purchaseOrderLineId);
       const linePurchaseOrderId = parsePositiveInteger(poLine?.purchaseOrderId);
-      return !poLine || (linePurchaseOrderId !== null && linePurchaseOrderId !== purchaseOrderId);
+      return !poLine || linePurchaseOrderId !== purchaseOrderId || ["cancelled", "closed"].includes(poLine.status);
     });
     if (invalidLinkedLine) {
       throw new PurchasingError(
@@ -996,6 +997,88 @@ export function createPurchasingReceiving(
         },
       );
     }
+    return { prepared: { purchaseOrderId, po, poLines, receiptShipmentLines, coverage } } as const;
+  }
+
+  async function resumeShipmentReceipt(
+    receipt: ReceivingOrder, selected: readonly number[], shipmentLines: readonly InboundShipmentLine[], executor?: ReceivingIntegrityTransaction,
+  ) {
+    if (selected.length > 1) {
+      if (!storage.getReceivingLines) throw new PurchasingError("Active receipt sources unavailable.", 503);
+      const lines = await storage.getReceivingLines(receipt.id, executor);
+      const source = new Map(shipmentLines.map(line => [line.id, line]));
+      const linked = new Set<number>();
+      for (const line of lines) {
+        const assignment = line.inboundShipmentLineId && source.get(line.inboundShipmentLineId);
+        if (!assignment || !assignment.purchaseOrderId || assignment.purchaseOrderLineId !== line.purchaseOrderLineId) {
+          throw new PurchasingError("An active receipt has inconsistent source links. Review it before receiving.", 409,
+            { code: "SHIPMENT_RECEIPT_SOURCE_CONFLICT", receivingOrderId: receipt.id });
+        }
+        linked.add(assignment.purchaseOrderId);
+      }
+      if (linked.size !== selected.length || selected.some(id => !linked.has(id))) {
+        throw new PurchasingError("Some selected orders already have an open receipt. Finish it before combining these orders.", 409,
+          { code: "SHIPMENT_RECEIPT_SCOPE_CONFLICT", receivingOrderId: receipt.id });
+      }
+    }
+    return { ...receipt, reusedExisting: true };
+  }
+
+  async function createReceiptFromShipment(
+    inboundShipmentId: number,
+    userId?: string,
+    options: ShipmentReceiptCreateRequest = {},
+  ) {
+    options = shipmentReceiptCreateRequestSchema.parse(options);
+    const shipment = await storage.getInboundShipmentById(inboundShipmentId);
+    if (!shipment) throw new PurchasingError("Inbound shipment not found", 404);
+
+    // Goods must be physically here (or being costed/closed) to receive them.
+    if (!RECEIVABLE_SHIPMENT_STATUSES.has((shipment as any).status)) {
+      throw new PurchasingError(`Cannot receive a shipment in '${(shipment as any).status}' status`, 400);
+    }
+
+    const shipmentLines = await storage.getInboundShipmentLines(inboundShipmentId);
+    const preparedShipmentVersion = shipmentReceiptSourceVersion(shipment, shipmentLines);
+    const linkedShipmentLines = shipmentLines.filter(
+      (sl: any) => Number(sl.qtyShipped) > 0 && sl.purchaseOrderId && sl.purchaseOrderLineId,
+    );
+    if (linkedShipmentLines.length === 0) {
+      throw new PurchasingError("Shipment has no receivable lines", 400);
+    }
+
+    const poIds = Array.from(
+      new Set(linkedShipmentLines.map((sl: any) => Number(sl.purchaseOrderId)).filter((id: number) => Number.isInteger(id) && id > 0)),
+    ).sort((a, b) => a - b);
+    const requestedPoId = parsePositiveInteger(options.purchaseOrderId);
+    if (!options.purchaseOrderIds && !requestedPoId && poIds.length !== 1) {
+      throw new PurchasingError(
+        "This shipment's lines span multiple POs; choose which PO to receive.",
+        409,
+        { purchaseOrderIds: poIds },
+      );
+    }
+    const selected = options.purchaseOrderIds ? [...options.purchaseOrderIds].sort((a, b) => a - b) : [requestedPoId ?? poIds[0]];
+    const prepared: NonNullable<Awaited<ReturnType<typeof prepareShipmentScope>>["prepared"]>[] = [];
+    for (const purchaseOrderId of selected) {
+      if (!poIds.includes(purchaseOrderId)) {
+        throw new PurchasingError(`Shipment ${inboundShipmentId} has no receivable lines for PO ${purchaseOrderId}.`, 404, { purchaseOrderIds: poIds });
+      }
+      const scope = await prepareShipmentScope(inboundShipmentId, purchaseOrderId, linkedShipmentLines);
+      if (!scope.prepared) return resumeShipmentReceipt(scope.existing, selected, shipmentLines);
+      prepared.push(scope.prepared);
+    }
+    const mixed = prepared.length > 1;
+    const po = prepared[0].po;
+    const purchaseOrderId = mixed ? null : po.id;
+    if (mixed && (!po.warehouseId || prepared.some(scope => scope.po.warehouseId !== po.warehouseId))) {
+      throw new PurchasingError("Select orders for the same receiving warehouse.", 409, {
+        code: "SHIPMENT_RECEIPT_WAREHOUSE_MISMATCH", purchaseOrderIds: selected,
+      });
+    }
+    const receivableShipmentLines = linkedShipmentLines.filter(line => selected.includes(line.purchaseOrderId!));
+    const receiptShipmentLines = prepared.flatMap(scope => scope.receiptShipmentLines);
+    const poLineById = new Map(prepared.flatMap(scope => scope.poLines).map(line => [line.id, line]));
 
     const receiptPlans = new Map<number, ReceiptUnitPlan>();
     const selections = scopedReceiptUnitSelections(options.receiptUnitSelections ?? [], receiptShipmentLines);
@@ -1058,7 +1141,7 @@ export function createPurchasingReceiving(
 
     try {
       return await db.transaction(async (tx: any) => {
-      await lockInventoryCostGraph(tx);
+        await lockInventoryCostGraph(tx);
         // Shipment line commands and close take this same parent lock first.
         // Preparation above may have raced an edit; compare its raw source
         // snapshot under the lock before writing any receiving records.
@@ -1098,49 +1181,51 @@ export function createPurchasingReceiving(
         // legacy header whose PO is proven by its child line and posting.
         await tx.execute(sql`
           SELECT ro.id FROM procurement.receiving_orders ro
-          WHERE (ro.inbound_shipment_id = ${inboundShipmentId} AND (ro.purchase_order_id = ${purchaseOrderId}
+          WHERE (ro.inbound_shipment_id = ${inboundShipmentId} AND (ro.purchase_order_id = ANY(${sql.param(selected)}::int[])
             OR EXISTS (SELECT 1 FROM procurement.receiving_lines rl WHERE rl.receiving_order_id = ro.id AND rl.purchase_order_line_id = ANY(ARRAY[${sourceReceiptPoLineIds}]::integer[]))))
             OR EXISTS (SELECT 1 FROM procurement.receiving_lines rl WHERE rl.receiving_order_id = ro.id AND rl.inbound_shipment_line_id = ANY(ARRAY[${sourceReceiptLineIds}]::integer[]))
           ORDER BY ro.id FOR UPDATE OF ro
         `);
-        await tx.execute(sql`SELECT id FROM procurement.purchase_orders WHERE id = ${purchaseOrderId} FOR UPDATE`);
-        await tx.execute(sql`SELECT id FROM procurement.purchase_order_lines WHERE purchase_order_id = ${purchaseOrderId} ORDER BY id FOR UPDATE`);
-        const lockedExistingReceipt = await getReceiptForShipmentPo(purchaseOrderId, inboundShipmentId, tx);
-        if (lockedExistingReceipt.kind === "active") {
-          return { ...lockedExistingReceipt.receipt, reusedExisting: true };
-        }
-        if (lockedExistingReceipt.kind === "empty_active") {
-          throw emptyShipmentReceiptError(lockedExistingReceipt.receipt, purchaseOrderId, inboundShipmentId);
-        }
-        if (lockedExistingReceipt.kind === "zero_post_closed") {
-          throw new PurchasingError(
-            "A closed zero-post receipt already exists for this shipment and PO. Void that receipt, then receive the shipment again.",
-            409,
-            {
-              code: "ZERO_POST_SHIPMENT_RECEIPT",
-              receivingOrderId: lockedExistingReceipt.receipt.id,
-              purchaseOrderId,
-              inboundShipmentId,
-            },
-          );
-        }
+        for (const { purchaseOrderId, coverage, po, poLines } of prepared) {
+          await tx.execute(sql`SELECT id FROM procurement.purchase_orders WHERE id = ${purchaseOrderId} FOR UPDATE`);
+          await tx.execute(sql`SELECT id FROM procurement.purchase_order_lines WHERE purchase_order_id = ${purchaseOrderId} ORDER BY id FOR UPDATE`);
+          const lockedExistingReceipt = await getReceiptForShipmentPo(purchaseOrderId, inboundShipmentId, tx);
+          if (lockedExistingReceipt.kind === "active") {
+            return resumeShipmentReceipt(lockedExistingReceipt.receipt, selected, lockedShipmentLines, tx);
+          }
+          if (lockedExistingReceipt.kind === "empty_active") {
+            throw emptyShipmentReceiptError(lockedExistingReceipt.receipt, purchaseOrderId, inboundShipmentId);
+          }
+          if (lockedExistingReceipt.kind === "zero_post_closed") {
+            throw new PurchasingError(
+              "A closed zero-post receipt already exists for this shipment and PO. Void that receipt, then receive the shipment again.",
+              409,
+              {
+                code: "ZERO_POST_SHIPMENT_RECEIPT",
+                receivingOrderId: lockedExistingReceipt.receipt.id,
+                purchaseOrderId,
+                inboundShipmentId,
+              },
+            );
+          }
 
-        const lockedScope = lockedShipmentLines.filter((line: any) => Number(line.purchaseOrderId) === purchaseOrderId && line.qtyShipped > 0 && line.purchaseOrderLineId);
-        const lockedReceived = await getShipmentReceiptCoverage(purchaseOrderId, inboundShipmentId, lockedScope, tx);
-        const lockedCoverage = summarizeShipmentReceiptCoverage(lockedScope, lockedReceived);
-        const coverageVersion = (value: ShipmentReceiptCoverageSummary) => canonicalJson({ ...value, remainingLines: [...value.remainingLines].sort((a, b) => a.id - b.id) });
-        if (coverageVersion(lockedCoverage) !== coverageVersion(coverage)) {
-          throw new PurchasingError("Receipt coverage changed during preparation. Refresh and review the remaining quantities.", 409, { code: "SHIPMENT_RECEIPT_COVERAGE_CHANGED", inboundShipmentId, purchaseOrderId });
-        }
-        const lockedPo = await storage.getPurchaseOrderById(purchaseOrderId, tx);
-        if (!lockedPo || canonicalJson(lockedPo) !== canonicalJson(po)) {
-          throw new PurchasingError("The purchase header changed during receipt preparation. Review the current supplier and destination.", 409, { code: "RECEIVING_PO_SOURCE_CHANGED", purchaseOrderId });
-        }
-        const lockedPoLines = await storage.getPurchaseOrderLines(purchaseOrderId, tx);
-        const sourceLineIds = new Set(receiptShipmentLines.map((line: any) => line.purchaseOrderLineId));
-        const sourceVersion = (sourceLines: any[]) => canonicalJson(sourceLines.filter((line: any) => sourceLineIds.has(line.id)).sort((a: any, b: any) => a.id - b.id));
-        if (sourceVersion(lockedPoLines) !== sourceVersion(poLines)) {
-          throw new PurchasingError("The purchase source changed during receipt preparation. Refresh and review the source.", 409, { code: "RECEIVING_PO_SOURCE_CHANGED", purchaseOrderId });
+          const lockedScope = lockedShipmentLines.filter((line: any) => Number(line.purchaseOrderId) === purchaseOrderId && line.qtyShipped > 0 && line.purchaseOrderLineId);
+          const lockedReceived = await getShipmentReceiptCoverage(purchaseOrderId, inboundShipmentId, lockedScope, tx);
+          const lockedCoverage = summarizeShipmentReceiptCoverage(lockedScope, lockedReceived);
+          const coverageVersion = (value: ShipmentReceiptCoverageSummary) => canonicalJson({ ...value, remainingLines: [...value.remainingLines].sort((a, b) => a.id - b.id) });
+          if (coverageVersion(lockedCoverage) !== coverageVersion(coverage)) {
+            throw new PurchasingError("Receipt coverage changed during preparation. Refresh and review the remaining quantities.", 409, { code: "SHIPMENT_RECEIPT_COVERAGE_CHANGED", inboundShipmentId, purchaseOrderId });
+          }
+          const lockedPo = await storage.getPurchaseOrderById(purchaseOrderId, tx);
+          if (!lockedPo || canonicalJson(lockedPo) !== canonicalJson(po)) {
+            throw new PurchasingError("The purchase header changed during receipt preparation. Review the current supplier and destination.", 409, { code: "RECEIVING_PO_SOURCE_CHANGED", purchaseOrderId });
+          }
+          const lockedPoLines = await storage.getPurchaseOrderLines(purchaseOrderId, tx);
+          const sourceLineIds = new Set(receiptShipmentLines.map((line: any) => line.purchaseOrderLineId));
+          const sourceVersion = (sourceLines: any[]) => canonicalJson(sourceLines.filter((line: any) => sourceLineIds.has(line.id)).sort((a: any, b: any) => a.id - b.id));
+          if (sourceVersion(lockedPoLines) !== sourceVersion(poLines)) {
+            throw new PurchasingError("The purchase source changed during receipt preparation. Refresh and review the source.", 409, { code: "RECEIVING_PO_SOURCE_CHANGED", purchaseOrderId });
+          }
         }
         const productIdsToLock = [...new Set(receiptShipmentLines.map((line: any) => poLineById.get(line.purchaseOrderLineId).productId))].sort((a: any, b: any) => a - b);
         for (const productId of productIdsToLock) {
@@ -1157,20 +1242,20 @@ export function createPurchasingReceiving(
         const receiptNumber = await storage.generateReceiptNumber(tx, receiptCreatedAt);
         const receivingOrder = await storage.createReceivingOrder({
           receiptNumber,
-          poNumber: po.poNumber,
-          purchaseOrderId: po.id,
+          poNumber: mixed ? null : po.poNumber,
+          purchaseOrderId,
           inboundShipmentId,
           sourceType: "shipment",
-          vendorId: po.vendorId,
+          vendorId: mixed ? null : po.vendorId,
           warehouseId: po.warehouseId,
           status: "draft",
-          expectedDate: po.expectedDeliveryDate || po.confirmedDeliveryDate,
+          expectedDate: mixed ? null : po.expectedDeliveryDate || po.confirmedDeliveryDate,
           expectedLineCount,
           expectedTotalUnits,
           createdBy: userId,
         }, tx);
 
-        const lockedLocations = await readPrimaryReceivingLocations(tx, po.warehouseId, [...receiptPlans.values()].map((plan) => plan.productVariantId));
+        const lockedLocations = await receiptDestinations(tx, po.warehouseId, [...receiptPlans.values()].map((plan) => plan.productVariantId));
         const receivingLinesToCreate = receivingLineData.map((line: any) => ({
           ...line,
           receivingOrderId: receivingOrder.id,
@@ -1187,14 +1272,15 @@ export function createPurchasingReceiving(
               after: receivingLinesToCreate.map((line: any) => ({ shipmentLineId: line.inboundShipmentLineId,
                 productVariantId: line.productVariantId, unitsPerVariant: line.unitsPerVariantSnapshot, expectedQty: line.expectedQty,
                 expectedBaseQty: line.expectedQty * line.unitsPerVariantSnapshot })) },
-            context: { inboundShipmentId, purchaseOrderId, receivingOrderId: receivingOrder.id } });
+            context: { inboundShipmentId, purchaseOrderId, purchaseOrderIds: selected, receivingOrderId: receivingOrder.id } });
         }
         return receivingOrder;
       });
     } catch (error: any) {
       if (error?.code === "23505" || error?.cause?.code === "23505") {
+        const purchaseOrderId = selected[0];
         const conflict = await getReceiptForShipmentPo(purchaseOrderId, inboundShipmentId);
-        if (conflict.kind === "active") return { ...conflict.receipt, reusedExisting: true };
+        if (conflict.kind === "active") return resumeShipmentReceipt(conflict.receipt, selected, shipmentLines);
         if (conflict.kind === "empty_active") {
           throw emptyShipmentReceiptError(conflict.receipt, purchaseOrderId, inboundShipmentId);
         }

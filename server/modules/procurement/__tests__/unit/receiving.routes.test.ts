@@ -98,6 +98,18 @@ describe("receiving routes", () => {
     if (server) await server.close();
   });
 
+  it("refuses a partial or invalid line identifier before requesting deletion", async () => {
+    const deleteLine = vi.fn().mockResolvedValue(true);
+    server = await startServer(buildApp({ receiving: { deleteLine } }));
+    for (const id of ["12wrong", "12.1", "0", "2147483648"]) {
+      const result = await requestJson(server.url, "DELETE", "/api/receiving/lines/" + id);
+      expect(result).toMatchObject({ status: 400, body: { code: "RECEIVING_LINE_ID_INVALID" } });
+    }
+    expect(deleteLine).not.toHaveBeenCalled();
+    expect((await requestJson(server.url, "DELETE", "/api/receiving/lines/12")).status).toBe(200);
+    expect(deleteLine).toHaveBeenCalledExactlyOnceWith(12);
+  });
+
   it("retires the unversioned putaway writer even for requests that contain a complete command", async () => {
     const executeLinePutaway = vi.fn();
     server = await startServer(buildApp({ putaway: { executeLinePutaway } }));
@@ -178,7 +190,7 @@ describe("receiving routes", () => {
         success: true,
         unitsReceived: 12,
         putawayLocationIds: [44, 55],
-        order: { orderNumber: "RCV-20" },
+        order: { receiptNumber: "RCV-20" },
       }),
     };
     const replenishment = {

@@ -51,6 +51,15 @@ describe("shipment receipt custody coverage", () => {
     expect(() => admit(input, 2)).not.toThrow();
     expect(() => admit(input, 3)).toThrow(ShipmentReceiptCoverageError);
   });
+  it("reopens exactly the replacement portion, keeping settled pieces covered", () => {
+    const input = evidence({ custodyObservations: [observation({ returnedQty: 2, replacementQty: 1, closedQty: 1, version: 2 })] });
+    expect(summarize(input)).toMatchObject({ totalReceivedBaseQty: 800, totalCustodyBaseQty: 0, totalReleasedBaseQty: 100, totalReplacementBaseQty: 100, totalRemainingBaseQty: 100 });
+    expect(() => admit(input, 1)).not.toThrow();
+    expect(() => admit(input, 2)).toThrow(ShipmentReceiptCoverageError);
+    expect(() => summarize(evidence({ custodyObservations: [observation({ returnedQty: 1, closedQty: 2 })] })))
+      .toThrow(ShipmentReceiptCoverageError);
+  });
+
   it("keeps physically returned goods accounted against the original shipment", () => {
     expect(summarize(evidence({ custodyObservations: [observation({ returnedQty: 2, version: 1 })] })))
       .toMatchObject({ totalReceivedBaseQty: 800, totalCustodyBaseQty: 200, totalHeldBaseQty: 0, totalReturnedBaseQty: 200, totalRemainingBaseQty: 0 });
@@ -101,7 +110,7 @@ describe("shipment receipt custody coverage", () => {
       custodyAcceptances: [acceptance({ status: "received", receiptStatus: "closed" })],
       reversals: [{ id: 80, receivingLineId: 71, receivingOrderId: 61, qty: 1, baseUnitsReversed: 100 }] });
     input.receivingLines = [...input.receivingLines, { ...input.receivingLines[0], id: 71, receivingOrderId: 61, receivedQty: 2, reversedQty: 1 }];
-    expect(summarize(input)).toMatchObject({ totalReceivedBaseQty: 900, totalCustodyBaseQty: 0, totalRemainingBaseQty: 100 });
+    expect(summarize(input)).toMatchObject({ totalReceivedBaseQty: 900, totalCustodyBaseQty: 0, totalReleasedBaseQty: 0, totalReplacementBaseQty: 0, totalRemainingBaseQty: 100 });
   });
   it("guards old drafts while the original accepted source count is still unposted", () => {
     const input = evidence({ receivingLines: [], custodyObservations: [observation({ receiptStatus: "open" })] });
@@ -152,7 +161,7 @@ describe("single-snapshot custody coverage loader", () => {
   it("reads bounded posted and custody evidence in one statement without live catalog units", async () => {
     const execute = vi.fn().mockResolvedValue({ rows: [snapshot] });
     expect((await readShipmentReceiptCustodyCoverage({ execute }, scope)).lines.get(30))
-      .toEqual({ receivedBaseQty: 800, custodyBaseQty: 200, heldBaseQty: 200, returnedBaseQty: 0, custodyReceiptIds: [60] });
+      .toEqual({ receivedBaseQty: 800, custodyBaseQty: 200, releasedBaseQty: 0, replacementBaseQty: 0, heldBaseQty: 200, returnedBaseQty: 0, custodyReceiptIds: [60] });
     expect(execute).toHaveBeenCalledOnce();
     const query = new PgDialect().sqlToQuery(execute.mock.calls[0][0]);
     expect(query.sql).toContain("procurement.receiving_quarantine_acceptances");

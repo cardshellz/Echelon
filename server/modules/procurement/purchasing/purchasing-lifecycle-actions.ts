@@ -1,4 +1,8 @@
 import { and, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
+import { lockReceivingCustodyFence } from "../application/receiving-custody-public";
+import { pendingShortCloseShipments } from "../domain/receipt-admission";
+import { readOpenReceivingWork, readPurchaseAssignments } from "../infrastructure/purchase-receipt-assignments.repository";
+import type { ReceivingIntegrityTransaction } from "../infrastructure/receiving-close-integrity.repository";
 import { readIntegerCents } from "@shared/money-read";
 import { purchaseApprovalInputSchema } from "@shared/procurement/purchase-approval-command";
 import { supplierDispatchConfirmationSchema } from "@shared/procurement/supplier-dispatch";
@@ -753,6 +757,18 @@ export function createPurchasingLifecycleActions(
     return result;
   }
 
+  /** A hold-only receipt can leave a PO in sent/acknowledged. Check physical
+   * evidence under the graph, custody and PO locks before retiring any lines. */
+  async function assertNoPendingReceiving(tx: ReceivingIntegrityTransaction, id: number, operation: "cancel" | "close_short") {
+    const pending = await readOpenReceivingWork(tx, id);
+    if (!pending.activeReceiptId && !pending.observationId) return;
+    const action = operation === "cancel" ? "cancelling this purchase" : "closing this purchase short";
+    throw new PurchasingError(`Finish the open receipt or resolve held goods before ${action}.`, 409, {
+      code: operation === "cancel" ? "PO_CANCEL_RECEIVING_PENDING" : "PO_CLOSE_SHORT_RECEIVING_PENDING",
+      purchaseOrderId: id, ...pending,
+    });
+  }
+
   async function cancel(id: number, reason: string, userId?: string) {
     if (typeof reason !== "string" || !reason.trim()) throw new PurchasingError("Cancel reason is required", 400);
     if (!userId?.trim()) {
@@ -764,6 +780,7 @@ export function createPurchasingLifecycleActions(
 
     const result = await db.transaction(async (tx: any) => {
       await lockInventoryCostGraph(tx);
+      await lockReceivingCustodyFence(tx, "read");
       const actor = await readCommandActor(tx, userId);
       const po = await lockLifecycleHeader(tx, id, expectation);
       try {
@@ -784,6 +801,7 @@ export function createPurchasingLifecycleActions(
         .where(eq(purchaseOrderLinesTable.purchaseOrderId, id))
         .orderBy(purchaseOrderLinesTable.id)
         .for("update");
+      await assertNoPendingReceiving(tx, id, "cancel");
       const clockValue = now();
       if (!(clockValue instanceof Date) || !Number.isFinite(clockValue.getTime())) {
         throw new PurchasingError("Cancellation could not obtain a valid command timestamp", 500, { code: "PO_CANCEL_CLOCK_INVALID" });
@@ -1033,6 +1051,7 @@ export function createPurchasingLifecycleActions(
 
     return db.transaction(async (tx: any) => {
       await lockInventoryCostGraph(tx);
+      await lockReceivingCustodyFence(tx, "read");
       const po = await lockLifecycleHeader(tx, id, expectation);
       const lines = await tx
         .select()
@@ -1040,6 +1059,12 @@ export function createPurchasingLifecycleActions(
         .where(eq(purchaseOrderLinesTable.purchaseOrderId, id))
         .orderBy(purchaseOrderLinesTable.id)
         .for("update");
+      await assertNoPendingReceiving(tx, id, "close_short");
+      const shipments = pendingShortCloseShipments(await readPurchaseAssignments(tx, id, true));
+      if (shipments.length) {
+        throw new PurchasingError("Shipment quantities are still in progress. Review the pending deliveries before closing short.", 409,
+          { code: "PO_CLOSE_SHORT_SHIPMENT_PENDING", purchaseOrderId: id, shipmentIds: shipments });
+      }
       const change = (() => {
         try {
           return buildPoCloseShortChange({ po, reason, userId, now: now() });

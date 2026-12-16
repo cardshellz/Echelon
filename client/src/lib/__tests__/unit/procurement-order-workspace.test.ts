@@ -127,7 +127,7 @@ describe("order workspace journeys", () => {
 
   it.each([
     "/purchase-orders/17/edit", "/purchase-orders/17?tab=lifecycle",
-    "/shipments/42?tab=lines", "/receiving?open=31", "/receiving?tab=putaway",
+    "/shipments/42?tab=lines", "/receiving?open=31", "/receiving?tab=putaway", "/receiving?purchaseOrderId=17",
     "/ap-invoices/71?tab=lines", "/ap-payments?paymentId=8",
   ])("returns from %s to the selected control and original PO filters", destination => {
     const href = workspaceLink(path, list, destination, "action-review");

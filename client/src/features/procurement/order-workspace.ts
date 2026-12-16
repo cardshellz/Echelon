@@ -33,7 +33,7 @@ export function workspaceLink(path: string, search: string, href: string, focus:
   const params = new URLSearchParams(search);
   params.set("focus", focus);
   const context = params.toString();
-  const isList = href.startsWith("/ap-payments?") || href === "/receiving?tab=putaway" || href.endsWith("/edit");
+  const isList = href.startsWith("/ap-payments?") || href === "/receiving?tab=putaway" || href.startsWith("/receiving?purchaseOrderId=") || href.endsWith("/edit");
   return {
     origin: `${path}?${context}`,
     destination: isList

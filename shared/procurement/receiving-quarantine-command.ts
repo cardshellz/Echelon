@@ -3,14 +3,15 @@ import { canonicalJson } from "@shared/utils/canonical-json";
 import {
   receivingQuarantineIntakeSchema, prepareQuarantineAcceptanceSchema, returnQuarantineCustodySchema,
   cancelQuarantineAcceptanceSchema, receivingQuarantineCommandResultSchema,
+  quarantineDispositionRequestSchema, closesPurchaseObligation,
 } from "./receiving-quarantine";
 
 const id = z.number().int().positive().max(2_147_483_647);
-export const custodyActionSchema = z.enum(["intake", "prepare-acceptance", "return", "cancel-acceptance"]);
+export const custodyActionSchema = z.enum(["intake", "prepare-acceptance", "return", "disposition", "cancel-acceptance"]);
 export type CustodyAction = z.infer<typeof custodyActionSchema>;
 export const custodyRequestSchemas = { intake: receivingQuarantineIntakeSchema,
   "prepare-acceptance": prepareQuarantineAcceptanceSchema, return: returnQuarantineCustodySchema,
-  "cancel-acceptance": cancelQuarantineAcceptanceSchema } as const;
+  disposition: quarantineDispositionRequestSchema, "cancel-acceptance": cancelQuarantineAcceptanceSchema } as const;
 export const custodyCommandIdentitySchema = z.object({ command: custodyActionSchema, resourceId: id,
   actorId: z.string().trim().min(1).max(100), idempotencyKey: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{7,199}$/),
 }).strict();
@@ -47,11 +48,30 @@ export function verifyCustodyCommandResult(raw: unknown, identity: CustodyComman
   } else {
     const resolution = input as z.infer<typeof prepareQuarantineAcceptanceSchema> | z.infer<typeof returnQuarantineCustodySchema> | z.infer<typeof cancelQuarantineAcceptanceSchema>;
     if (observation.id !== identity.resourceId || observation.version !== resolution.expectedVersion + 1) throw new Error("Quarantine resolution version does not match.");
-    const kind = identity.command === "prepare-acceptance" ? "prepare_acceptance" : identity.command === "cancel-acceptance" ? "cancel_acceptance" : "return";
+    const departure = identity.command === "disposition" ? quarantineDispositionRequestSchema.parse(input) : null;
+    const kind = departure?.kind ?? (identity.command === "prepare-acceptance" ? "prepare_acceptance"
+      : identity.command === "cancel-acceptance" ? "cancel_acceptance" : "return");
     const disposition = observation.dispositions.at(-1);
     if (!disposition || disposition.kind !== kind || disposition.actorId !== identity.actorId || disposition.reason !== resolution.reason) throw new Error("Quarantine disposition does not match.");
-    if (identity.command === "return") {
-      const value = returnQuarantineCustodySchema.parse(input);
+    if (identity.command === "return" || departure) {
+      const value = departure ?? returnQuarantineCustodySchema.parse(input);
+      if (departure) {
+        const totalDeparted = observation.dispositions.filter(event => event.acceptanceId === null)
+          .reduce((sum, event) => sum + BigInt(event.observationQty), BigInt(0));
+        if (observation.version !== observation.dispositions.length || totalDeparted !== BigInt(observation.returnedQty)) {
+          throw new Error("The recorded quarantine departures do not reconcile with the saved result.");
+        }
+      }
+      if (departure && closesPurchaseObligation(departure.kind)) {
+        const settlement = disposition.settlement;
+        if (!settlement || !observation.purchaseOrderLineId || !observation.unitsPerVariant
+          || BigInt(settlement.closedPieces) !== BigInt(value.observationQty) * BigInt(observation.unitsPerVariant)
+          || (settlement.lossCents !== null) !== (departure.kind === "scrap_loss")) {
+          throw new Error("Quarantine disposition lacks its exact purchase closure evidence.");
+        }
+      } else if (disposition.settlement != null) {
+        throw new Error("This quarantine action cannot close an obligation.");
+      }
       if (result.acceptance !== null || disposition.acceptanceId !== null || disposition.observationQty !== value.observationQty || disposition.evidenceReference !== value.evidenceReference) throw new Error("Quarantine return evidence does not match.");
     } else {
       const acceptance = result.acceptance;

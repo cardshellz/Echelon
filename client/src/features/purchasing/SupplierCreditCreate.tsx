@@ -8,6 +8,7 @@ import { formatPaymentAmount, parsePaymentAmount, sumPaymentCents } from "@/lib/
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import type { SupplierCreditCommands } from "./use-supplier-credit-commands";
 import { receiptCreditAttributionKey } from "@shared/procurement/receipt-credit-attribution";
@@ -27,7 +28,6 @@ function acceptedReturnChoices(line: CreditSourceLine) {
     ]);
   });
 }
-const selectClass = "w-full rounded border bg-background p-2 text-sm";
 export function SupplierCreditCreate({ commands, initialInvoiceId, returnDispositionId, supplierReturnLineId = null, replacesCreditId, onCancel }: {
   commands: SupplierCreditCommands; initialInvoiceId: number | null; returnDispositionId: number | null; supplierReturnLineId?: number | null; replacesCreditId: number | null; onCancel: () => void;
 }) {
@@ -92,7 +92,7 @@ export function SupplierCreditCreate({ commands, initialInvoiceId, returnDisposi
         }
         const returned = line.returnDispositions.find(item => `return:${item.returnDispositionId}` === draft.disposition);
         if (returned) {
-          if (!/^[1-9]\d*$/.test(draft.quantity) || !Number.isSafeInteger(Number(draft.quantity)) || Number(draft.quantity) > returned.quantityAvailable) throw new Error(`${line.label}: enter a valid returned quantity within the available physical return.`);
+          if (!/^[1-9]\d*$/.test(draft.quantity) || !Number.isSafeInteger(Number(draft.quantity)) || Number(draft.quantity) > returned.quantityAvailable) throw new Error(`${line.label}: enter a valid credit quantity within the recorded return or scrap quantity.`);
           return { invoiceLineId: line.invoiceLineId, amountCents, disposition: { kind: "quarantine_return" as const, returnDispositionId: returned.returnDispositionId, quantity: Number(draft.quantity), evidenceReference: draft.reference.trim(), ...(line.receiptCosting ? { invoiceStartPiece: Number(draft.invoiceStart) - 1 } : {}) } };
         }
         const component = line.components.find(value => `price:${value}` === draft.disposition);
@@ -136,7 +136,7 @@ export function SupplierCreditCreate({ commands, initialInvoiceId, returnDisposi
       <p>Replacing voided supplier credit #{replacesCreditId}. The original document stays in history and its supplier reference is retained.</p>{replacementBlocked && <p role="alert">{replacement.data?.capabilities.replace.reason ?? "The original credit must be verified before its replacement can be saved."}
       </p>}<Button variant="outline" onClick={() => void replacement.refetch()}>Reload replacement source</Button>
     </div>}
-    {returnDispositionId !== null && <p className="rounded border p-2 text-sm">Physical return #{returnDispositionId}: choose the supplier invoice that owns those goods. Only verified return choices can be used below.</p>}
+    {returnDispositionId !== null && <p className="rounded border p-2 text-sm">Choose the original supplier invoice for quarantine disposition #{returnDispositionId}. Verify the returned or scrapped goods against the invoice before recording a credit.</p>}
     {supplierReturnLineId !== null && <p className="rounded border p-2 text-sm">Accepted-stock return line #{supplierReturnLineId}: select a verified original invoice and the explicit returned-stock treatment. This credit will not remove inventory again or reprice retained goods.</p>}
     {!commands.canCreate && <p role="alert">Purchasing edit permission is required to record a credit draft.</p>}
     {invoiceId === null ? <div className="space-y-3">
@@ -190,20 +190,52 @@ export function SupplierCreditCreate({ commands, initialInvoiceId, returnDisposi
                 </div>
                 <div>
                   <Label htmlFor={`credit-disposition-${key}`}>Credit reason and cost treatment</Label>
-                  <select id={`credit-disposition-${key}`} className={selectClass} value={draft.disposition} onChange={event => { const option = line.returnDispositions.find(item => `return:${item.returnDispositionId}` === event.target.value); const accepted = acceptedChoices.find(item => item.key === event.target.value); update(key, { disposition: event.target.value, quantity: accepted?.entitlement ? String(accepted.entitlement.quantity) : "", reference: accepted?.source.evidenceReference ?? option?.evidenceReference ?? "" }); }}>
-                    <option value="">Choose verified source treatment</option>{line.components.map(component => <option key={component} value={`price:${component}`}>Price reduction · {component === "product" && line.combinedGoods ? "Combined goods amount" : component}
-                    </option>)}{line.taxSources?.map(tax => <option key={tax.key} value={`tax:${tax.key}`}>Tax refund · {tax.label ?? `Tax #${tax.taxTypeId}`} · {tax.treatment === "inventory" ? "Inventory cost" : "Recoverable tax"}</option>)}{line.returnDispositions.map(item => <option key={item.returnDispositionId} value={`return:${item.returnDispositionId}`}>Physical return #{item.returnDispositionId} · {item.label}
-                    </option>)}{acceptedChoices.map(item => <option key={item.key} value={item.key}>Accepted-stock return #{item.source.supplierReturnId} / line #{item.source.supplierReturnLineId} · {item.tax ? `Tax refund: ${item.tax.label ?? `Tax #${item.tax.taxTypeId}`}` : item.component === "unassigned" ? "Component requires review" : item.component} · {item.entitlement ? `Existing matched quantity #${item.entitlement.id}` : "New returned quantity"}</option>)}
-                  </select>
+                  <NativeSelect id={`credit-disposition-${key}`} value={draft.disposition} placeholder="Choose verified source treatment"
+                    onValueChange={value => {
+                      const option = line.returnDispositions.find(item => `return:${item.returnDispositionId}` === value);
+                      const accepted = acceptedChoices.find(item => item.key === value);
+                      update(key, { disposition: value, quantity: accepted?.entitlement ? String(accepted.entitlement.quantity) : "",
+                        reference: accepted?.source.evidenceReference ?? option?.evidenceReference ?? "" });
+                    }}
+                    options={[
+                      ...line.components.map(component => ({
+                        value: `price:${component}`,
+                        label: `Price reduction · ${component === "product" && line.combinedGoods ? "Combined goods amount" : component}`,
+                      })),
+                      ...(line.taxSources ?? []).map(tax => ({
+                        value: `tax:${tax.key}`,
+                        label: `Tax refund · ${tax.label ?? `Tax #${tax.taxTypeId}`} · ${tax.treatment === "inventory" ? "Inventory cost" : "Recoverable tax"}`,
+                      })),
+                      ...line.returnDispositions.map(item => ({
+                        value: `return:${item.returnDispositionId}`, label: `Return or scrap #${item.returnDispositionId} · ${item.label}`,
+                      })),
+                      ...acceptedChoices.map(item => {
+                        const treatment = item.tax ? `Tax refund · ${item.tax.label ?? `Tax #${item.tax.taxTypeId}`}`
+                          : item.component === "unassigned" ? "Component requires review" : item.component;
+                        const quantity = item.entitlement ? `Existing matched quantity #${item.entitlement.id}` : "New returned quantity";
+                        return { value: item.key,
+                          label: `Accepted-stock return #${item.source.supplierReturnId} / line #${item.source.supplierReturnLineId} · ${treatment} · ${quantity}` };
+                      }),
+                    ]} />
                 </div>
               </div>
               {line.receiptCosting && (draft.disposition.startsWith("price:") || draft.disposition.startsWith("tax:")) && <div><Label htmlFor={`credit-receipt-${key}`}>Which receipt does this credit belong to?</Label>
-                <select id={`credit-receipt-${key}`} className={selectClass} value={draft.receipt} onChange={event => { const returned = line.returnDispositions.find(row => `return:${row.returnDispositionId}` === event.target.value); update(key, { receipt: event.target.value, reference: returned?.evidenceReference ?? "", quantity: "", invoiceStart: "" }); }}>
-                  <option value="">Choose the billed receipt</option>{line.receiptAllocations?.map(row => <option key={receiptCreditAttributionKey(row)} value={receiptCreditAttributionKey(row)}>{row.receiptNumber} · {row.pieces.toLocaleString()} pieces · receipt line #{row.receivingLineId}{row.receiptStartPiece > 0 ? ` · from piece ${row.receiptStartPiece + 1}` : ""}</option>)}
-                  {draft.disposition.startsWith("tax:") && line.returnDispositions.map(row => <option key={`return:${row.returnDispositionId}`} value={`return:${row.returnDispositionId}`}>Returned before acceptance · {row.label}</option>)}
-                </select><p className="text-xs text-muted-foreground">Only this receipt's assigned cost changes. Other receipts, quantities and the original invoice remain unchanged.</p>
+                <NativeSelect id={`credit-receipt-${key}`} value={draft.receipt} placeholder="Choose the billed receipt"
+                  onValueChange={value => {
+                    const returned = line.returnDispositions.find(row => `return:${row.returnDispositionId}` === value);
+                    update(key, { receipt: value, reference: returned?.evidenceReference ?? "", quantity: "", invoiceStart: "" });
+                  }}
+                  options={[
+                    ...(line.receiptAllocations ?? []).map(row => ({
+                      value: receiptCreditAttributionKey(row),
+                      label: `${row.receiptNumber} · ${row.pieces.toLocaleString()} pieces · receipt line #${row.receivingLineId}${row.receiptStartPiece > 0 ? ` · from piece ${row.receiptStartPiece + 1}` : ""}`,
+                    })),
+                    ...(draft.disposition.startsWith("tax:") ? line.returnDispositions.map(row => ({
+                      value: `return:${row.returnDispositionId}`, label: `Returned or scrapped before acceptance · ${row.label}`,
+                    })) : []),
+                  ]} /><p className="text-xs text-muted-foreground">Only this receipt's assigned cost changes. Other receipts, quantities and the original invoice remain unchanged.</p>
               </div>}
-              {returned && line.receiptCosting && <label className="block text-sm">First returned piece on the original invoice (counting from 1)<Input inputMode="numeric" value={draft.invoiceStart} onChange={event => update(key, { invoiceStart: event.target.value })} /><span className="text-xs text-muted-foreground">Identify the billed interval returned before stock acceptance. Accepted receipt prices stay unchanged.</span></label>}
+              {returned && line.receiptCosting && <Label className="block text-sm">First affected piece on the original invoice (counting from 1)<Input inputMode="numeric" value={draft.invoiceStart} onChange={event => update(key, { invoiceStart: event.target.value })} /><span className="text-xs text-muted-foreground">Identify the billed pieces returned or scrapped before stock acceptance. Accepted receipt prices stay unchanged.</span></Label>}
               {accepted && <div className="space-y-2 text-sm">
                 <p>{accepted.entitlement ? "This additional credit uses an existing matched physical quantity; the stock return is not repeated." : "Match part or all of the recorded physical return. Components on this document share the same selected returned quantity. This does not change retained inventory or record cash."}</p>
                 <div className="grid gap-2 sm:grid-cols-2"><div><Label htmlFor={`credit-accepted-qty-${key}`}>Accepted-stock returned quantity ({accepted.source.unitsPerVariant} pieces per recorded unit; available {accepted.entitlement?.quantity ?? accepted.source.quantityAvailable})</Label><Input id={`credit-accepted-qty-${key}`} inputMode="numeric" value={draft.quantity} disabled={accepted.entitlement !== null} onChange={event => update(key, { quantity: event.target.value })} /></div>
@@ -212,11 +244,11 @@ export function SupplierCreditCreate({ commands, initialInvoiceId, returnDisposi
               </div>}
               {returned && <div className="grid gap-2 sm:grid-cols-2">
                 <div>
-                  <Label htmlFor={`credit-return-qty-${key}`}>Returned quantity ({returned.unitLabel}; available {returned.quantityAvailable})</Label>
+                  <Label htmlFor={`credit-return-qty-${key}`}>Credit quantity ({returned.unitLabel}, available {returned.quantityAvailable})</Label>
                   <Input id={`credit-return-qty-${key}`} inputMode="numeric" value={draft.quantity} onChange={event => update(key, { quantity: event.target.value })} />
                 </div>
                 <div>
-                  <Label htmlFor={`credit-return-ref-${key}`}>Physical return evidence reference</Label>
+                  <Label htmlFor={`credit-return-ref-${key}`}>Return or scrap evidence reference</Label>
                   <Input id={`credit-return-ref-${key}`} value={draft.reference} onChange={event => update(key, { reference: event.target.value })} maxLength={200} />
                 </div>
               </div>}

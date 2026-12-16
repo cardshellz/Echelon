@@ -39,7 +39,7 @@ import { getShippablePurchaseOrderLines, ShipmentSourceCapacityError } from "../
 import { shipmentLineResourceIdSchema } from "@shared/procurement/shipment-line-command";
 import { createPurchaseWorkspaceService, PurchaseWorkspaceError } from "../../application/purchase-workspace.service";
 import { z } from "zod";
-import { shipmentReceiptPlanRequestSchema } from "@shared/procurement/shipment-receipt-plan";
+import { shipmentReceiptCreateRequestSchema, shipmentReceiptPlanRequestSchema } from "@shared/procurement/shipment-receipt-plan";
 import { users as identityUsers } from "../../../../storage/base";
 import {
   buildPoAutoDraftActionPlan,
@@ -786,13 +786,23 @@ export function registerPurchaseOrderRoutes(app: Express, financialEvidence: Pic
       if (!shipmentLineResourceIdSchema.safeParse(shipmentId).success) {
         return res.status(400).json({ error: "Invalid shipment id" });
       }
-      const rawPurchaseOrderId = req.body?.purchaseOrderId ?? req.body?.purchase_order_id ?? req.query.purchaseOrderId;
-      const purchaseOrderId = rawPurchaseOrderId === undefined ? undefined : Number(rawPurchaseOrderId);
-      if (purchaseOrderId !== undefined && !shipmentLineResourceIdSchema.safeParse(purchaseOrderId).success) {
-        return res.status(400).json({ error: "Invalid purchase order id" });
+      // Legacy scalar aliases remain valid. Never coerce arrays, booleans
+      // or conflicting selections into an unintended purchase identity.
+      const candidates: unknown[] = [req.body?.purchaseOrderId, req.body?.purchase_order_id, req.query.purchaseOrderId];
+      let purchaseOrderId: number | undefined;
+      for (const candidate of candidates) {
+        if (candidate === undefined) continue;
+        const parsed = shipmentLineResourceIdSchema.safeParse(
+          typeof candidate === "string" && /^[1-9]\d*$/.test(candidate) ? Number(candidate) : candidate);
+        if (!parsed.success || (purchaseOrderId !== undefined && parsed.data !== purchaseOrderId)) {
+          return res.status(400).json({ error: "Invalid purchase order id" });
+        }
+        purchaseOrderId = parsed.data;
       }
       const userId = (req as any).session?.user?.id;
-      const input = shipmentReceiptPlanRequestSchema.safeParse({ purchaseOrderId, receiptUnitSelections: req.body?.receiptUnitSelections });
+      const input = shipmentReceiptCreateRequestSchema.safeParse({
+        purchaseOrderId, purchaseOrderIds: req.body?.purchaseOrderIds, receiptUnitSelections: req.body?.receiptUnitSelections,
+      });
       if (!input.success) return res.status(400).json({ error: "Invalid shipment receiving configuration request", code: "SHIPMENT_RECEIPT_INPUT_INVALID" });
       const receipt = await purchasing.createReceiptFromShipment(shipmentId, userId, input.data);
       res.status(201).json(receipt);

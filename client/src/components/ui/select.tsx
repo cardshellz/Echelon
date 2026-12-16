@@ -6,6 +6,24 @@ import { Check, ChevronDown, ChevronUp } from "lucide-react"
 
 import { cn } from "@/lib/utils"
 
+/** A single controlled choice using the operating system's option picker.
+ * Long invoice references remain selectable on small screens. */
+export function NativeSelect({ options, placeholder, value, onValueChange, className, ...props }:
+  Omit<React.ComponentPropsWithoutRef<"select">, "multiple" | "children" | "value" | "defaultValue" | "onChange"> & {
+    options: readonly { value: string; label: string }[]
+    placeholder: string
+    value: string
+    onValueChange: (value: string) => void
+  }) {
+  return (
+    <select {...props} value={value} onChange={event => onValueChange(event.currentTarget.value)}
+      className={cn("ec-field ec-field-row ec-select-trigger w-full min-w-0 rounded-md border px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-50", className)}>
+      <option value="">{placeholder}</option>
+      {options.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
+    </select>
+  )
+}
+
 const Select = SelectPrimitive.Root
 
 const SelectGroup = SelectPrimitive.Group

@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { canonicalJson } from "@shared/utils/canonical-json";
-import { receivingQuarantineObservationSchema, type ReceivingQuarantineObservation } from "@shared/procurement/receiving-quarantine";
+import { receivingQuarantineObservationSchema, type ReceivingQuarantineObservation, type CustodyDepartureKind } from "@shared/procurement/receiving-quarantine";
 import type { ReceivingIntegrityTransaction } from "./receiving-close-integrity.repository";
 import { custodyQuantities, ReceivingQuarantineError } from "../domain/receiving-quarantine";
 import type { CommandAuthorityActor } from "../../identity/authority-contracts.api";
@@ -72,7 +72,7 @@ export async function projectCustodyObservation(tx: CustodyTransaction, row: Cus
     status: z.enum(["awaiting_receipt","received","cancelled"]), createdAt: timestamp, receiptStatus: z.string() })).parse(acceptances);
   const dispositions = z.array(receivingQuarantineObservationSchema.shape.dispositions.element.extend({ recordedAt: timestamp })).parse((await tx.execute(sql`
     SELECT id,kind,observation_qty AS "observationQty",actor_id AS "actorId",recorded_at AS "recordedAt",reason,
-    evidence_reference AS "evidenceReference",acceptance_id AS "acceptanceId"
+    evidence_reference AS "evidenceReference",acceptance_id AS "acceptanceId",request_evidence->'settlement' AS settlement
     FROM procurement.receiving_quarantine_dispositions WHERE observation_id=${row.id} ORDER BY version_after`)).rows);
   const resolve = canResolveCustody(actor) && quantities.unallocatedQty > 0;
   return receivingQuarantineObservationSchema.parse({ ...row, ...quantities, holdingLocationLabel: location.label,
@@ -81,7 +81,9 @@ export async function projectCustodyObservation(tx: CustodyTransaction, row: Cus
     acceptances: acceptanceRows.map(({ receiptStatus, ...acceptance }) => ({ ...acceptance,
       canCancel: custodyCapability(canResolveCustody(actor) && acceptance.status === "awaiting_receipt"
         && ["draft","open","receiving","verified"].includes(receiptStatus), "Only a pending acceptance on a mutable receipt can be cancelled by a purchasing approver.") })),
-    dispositions });
+    // Inventory staff need custody history, but only authorized approvers
+    // should see the historical purchase valuation attached to an event.
+    dispositions: canResolveCustody(actor) ? dispositions : dispositions.map(row => ({ ...row, settlement: null })) });
 }
 
 export async function insertCustodyObservation(tx: CustodyTransaction, row: Omit<CustodyObservation, "id" | "awaitingReceiptQty" | "receivedQty" | "returnedQty" | "version">,
@@ -106,6 +108,27 @@ export async function readCustodyAcceptance(tx: CustodyTransaction, acceptanceId
   if (!rows.length) throw new ReceivingQuarantineError("RECEIVING_CUSTODY_ACCEPTANCE_NOT_FOUND", "Acceptance not found.", 404);
   return custodyAcceptanceRecordSchema.parse(rows[0]);
 }
+const acceptanceOrigin = z.object({
+  sourceReceiptId: id,
+  // An absent historical field cannot prove that a target was auto-created.
+  evidence: z.object({ targetReceivingOrderId: id.nullable().optional() }),
+});
+
+export async function lockPendingAcceptanceOrigin(tx: CustodyTransaction, input: {
+  acceptanceId: number; receivingOrderId: number; receivingLineId: number;
+}) {
+  const result = await tx.execute(sql`
+    SELECT q.receiving_order_id AS "sourceReceiptId", a.source_evidence AS evidence
+    FROM procurement.receiving_quarantine_acceptances a
+    JOIN procurement.receiving_quarantine_observations q ON q.id=a.observation_id
+    WHERE a.id=${input.acceptanceId} AND a.receiving_order_id=${input.receivingOrderId}
+      AND a.receiving_line_id=${input.receivingLineId} AND a.status='awaiting_receipt'
+    FOR UPDATE OF a`);
+  if (result.rows.length !== 1) throw new ReceivingQuarantineError("RECEIVING_CUSTODY_ACCEPTANCE_CHANGED",
+    "The prepared acceptance changed. Refresh quarantine before cancelling it.");
+  return acceptanceOrigin.parse(result.rows[0]);
+}
+
 export async function insertCustodyAcceptance(tx: CustodyTransaction, input: Omit<CustodyAcceptance,"id"|"status">,
   actorId: string, at: Date, reason: string, sourceEvidence: Readonly<Record<string, unknown>>): Promise<number> {
   return z.object({ id }).parse((await tx.execute(sql`INSERT INTO procurement.receiving_quarantine_acceptances
@@ -114,14 +137,23 @@ export async function insertCustodyAcceptance(tx: CustodyTransaction, input: Omi
     ${input.unitsPerVariant},${input.acceptedVariantQty},'awaiting_receipt',${actorId},${at},${reason},${canonicalJson(sourceEvidence)}::jsonb) RETURNING id`)).rows[0]).id;
 }
 
+/** Reserve the event identity for Purchasing's audit reference in this same
+ * transaction. Sequence gaps on rollback are expected. No placeholder rows. */
+export async function reserveCustodyDispositionId(tx: CustodyTransaction): Promise<number> {
+  const result = await tx.execute(sql`SELECT nextval(pg_get_serial_sequence(
+    'procurement.receiving_quarantine_dispositions','id'))::integer AS id`);
+  return z.object({ id }).parse(result.rows[0]).id;
+}
+
 export async function recordCustodyDisposition(tx: CustodyTransaction, row: CustodyObservation, input: {
-  kind: "prepare_acceptance" | "cancel_acceptance" | "receive" | "return"; quantity: number; acceptanceId: number | null;
+  kind: "prepare_acceptance" | "cancel_acceptance" | "receive" | "return" | CustodyDepartureKind;
+  dispositionId?: number; quantity: number; acceptanceId: number | null;
   actorId: string; at: Date; reason: string; evidenceReference: string | null; commandKey: string; requestEvidence: Readonly<Record<string, unknown>>;
 }): Promise<void> {
   const awaiting = row.awaitingReceiptQty + (input.kind === "prepare_acceptance" ? input.quantity
     : ["cancel_acceptance","receive"].includes(input.kind) ? -input.quantity : 0);
   const received = row.receivedQty + (input.kind === "receive" ? input.quantity : 0);
-  const returned = row.returnedQty + (input.kind === "return" ? input.quantity : 0);
+  const returned = row.returnedQty + (input.acceptanceId === null ? input.quantity : 0);
   custodyQuantities({ observedQty: row.observedQty, awaitingReceiptQty: awaiting, receivedQty: received, returnedQty: returned, version: row.version + 1 });
   const updated = await tx.execute(sql`UPDATE procurement.receiving_quarantine_observations SET awaiting_receipt_qty=${awaiting},
     received_qty=${received},returned_qty=${returned},version=version+1 WHERE id=${row.id} AND version=${row.version} RETURNING id`);
@@ -131,10 +163,14 @@ export async function recordCustodyDisposition(tx: CustodyTransaction, row: Cust
       WHERE id=${input.acceptanceId} AND observation_id=${row.id} AND status='awaiting_receipt' RETURNING id`);
     if (result.rows.length !== 1) throw new ReceivingQuarantineError("RECEIVING_CUSTODY_ACCEPTANCE_STALE", "The acceptance was already resolved.");
   }
+  const evidence = { ...input.requestEvidence,
+    beforeCustody: { awaitingReceiptQty: row.awaitingReceiptQty, receivedQty: row.receivedQty, returnedQty: row.returnedQty },
+    afterCustody: { awaitingReceiptQty: awaiting, receivedQty: received, returnedQty: returned } };
   await tx.execute(sql`INSERT INTO procurement.receiving_quarantine_dispositions
-    (observation_id,acceptance_id,kind,observation_qty,actor_id,recorded_at,reason,evidence_reference,version_before,version_after,command_key,request_evidence)
-    VALUES(${row.id},${input.acceptanceId},${input.kind},${input.quantity},${input.actorId},${input.at},${input.reason},
-    ${input.evidenceReference},${row.version},${row.version + 1},${input.commandKey},${canonicalJson(input.requestEvidence)}::jsonb)`);
+    (id,observation_id,acceptance_id,kind,observation_qty,actor_id,recorded_at,reason,evidence_reference,version_before,version_after,command_key,request_evidence)
+    OVERRIDING SYSTEM VALUE
+    VALUES(${input.dispositionId ?? sql`DEFAULT`},${row.id},${input.acceptanceId},${input.kind},${input.quantity},${input.actorId},${input.at},${input.reason},
+    ${input.evidenceReference},${row.version},${row.version + 1},${input.commandKey},${canonicalJson(evidence)}::jsonb)`);
 }
 
 export async function readReceiptCustodyPresence(tx: CustodyTransaction, receiptId: number): Promise<boolean> {

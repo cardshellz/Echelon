@@ -24,6 +24,7 @@ export type ReceivingOrchestrationPurchasing = {
 export type ReceivingCloseReconciliationResult = ReceiptReconciliationResult & {
   required: true;
   expectedReceiptLines: number;
+  purchaseOrders?: ReceivingCloseReconciliationResult[];
 };
 
 export type ReceivingCloseReconciliationSkipped = {
@@ -34,6 +35,21 @@ export type ReceivingCloseReconciliationSkipped = {
 export type ReceivingCloseReconciliation =
   | ReceivingCloseReconciliationResult
   | ReceivingCloseReconciliationSkipped;
+
+/** Aggregate only after each owner has reconciled its own exact sources. */
+export function summarizePurchaseReconciliation(results: ReceivingCloseReconciliation[]): ReceivingCloseReconciliation {
+  if (results.length === 1) return results[0];
+  const purchaseOrders = results.filter((result): result is ReceivingCloseReconciliationResult => result.required);
+  if (!purchaseOrders.length) return { required: false, reason: "no_received_lines" };
+  return {
+    required: true, purchaseOrderId: null, purchaseOrders, issues: [],
+    expectedReceiptLines: purchaseOrders.reduce((sum, row) => sum + row.expectedReceiptLines, 0),
+    appliedLines: purchaseOrders.reduce((sum, row) => sum + row.appliedLines, 0),
+    existingReceiptLines: purchaseOrders.reduce((sum, row) => sum + row.existingReceiptLines, 0),
+    skippedLines: 0,
+    autoMatchedLines: purchaseOrders.reduce((sum, row) => sum + row.autoMatchedLines, 0),
+  };
+}
 
 export type ReceivingReconciliationFailureInput = {
   purchaseOrderId: number;
@@ -59,6 +75,7 @@ export class ReceivingOrchestrationError extends Error {
 export function buildPoReconciliationLines(lines: any[]): ReceivingReconciliationLine[] {
   return lines.map((line: any) => ({
     receivingLineId: line.id,
+    ...(line.openObligationPieces == null ? {} : { openObligationPieces: line.openObligationPieces }),
     purchaseOrderLineId: line.purchaseOrderLineId || undefined,
     receivedQty: line.receivedQty || 0,
     damagedQty: line.damagedQty || 0,

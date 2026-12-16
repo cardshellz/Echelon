@@ -1,3 +1,4 @@
+import { selectFixtureReceivingLocation } from "./receiving-workflow";
 import { test, expect, login, type Backend } from "./fixtures";
 import { receiveShipmentPurchase } from "./receiving-workflow";
 
@@ -51,27 +52,34 @@ test("accepting extra pieces requires a new review after another count save", as
   const detail = backend.url + "/api/receiving/" + id;
   await page.goto(backend.url + "/receiving?open=" + id);
   await page.getByRole("button", { name: "Start receiving", exact: true }).click();
-  const location = page.getByRole("combobox", { name: "Default receiving location", exact: true });
-  if (!await location.isVisible()) await page.locator('summary[aria-label="Receiving setup"]').click();
-  await location.click();
-  await page.getByRole("option", { name: /PICK/ }).click();
+  await selectFixtureReceivingLocation(page);
   const [line] = (await (await page.request.get(detail)).json()).lines;
   const count = page.getByLabel("Received count for line " + line.id, { exact: true }).filter({ visible: true });
   await count.fill("21");
   await page.getByTestId("btn-complete-line-" + line.id).filter({ visible: true }).click();
   await expect.poll(async () => (await (await page.request.get(detail)).json()).lines[0].receivedQty).toBe(21);
   await page.getByTestId("btn-close-receipt").click();
-  const dialog = page.getByRole("alertdialog", { name: "Review extra pieces" });
-  await expect(dialog).toContainText("Counted 105 pieces");
+  const dialog = page.getByTestId("dock-review");
+  await expect(dialog).toContainText("105 received");
   const [saved] = (await (await page.request.get(detail)).json()).lines;
   const edit = await page.request.patch(backend.url + "/api/receiving/lines/" + saved.id, {
     data: { receivedQty: 22, expectedUnitVersion: saved.unitVersion },
   });
   expect(edit.ok()).toBe(true);
-  const confirm = dialog.getByRole("button", { name: "Confirm extra pieces and close" });
-  await confirm.click();
-  await expect(dialog).toContainText("Counted 110 pieces");
+  const confirm = dialog.getByTestId("btn-post-receipt");
+  await expect(confirm).toBeDisabled();
+  await dialog.getByRole("checkbox").check();
+  const [stale] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1/receiving/orders/" + id + "/post"),
+    confirm.click(),
+  ]);
+  expect(stale.status()).toBe(412);
+  await expect(dialog).toBeHidden();
+  await page.getByTestId("btn-close-receipt").click();
+  await expect(dialog).toContainText("110 received");
+  await expect(confirm).toBeDisabled();
   expect((await read(backend)).purchaseLines.find(line => line.id === 23)?.received_qty).toBe(0);
+  await dialog.getByRole("checkbox").check();
   await confirm.click();
   await expect.poll(async () => (await read(backend)).purchaseLines.find(line => line.id === 23)?.received_qty).toBe(110);
   expect((await read(backend)).transactions.filter(row => row.receiving_order_id === id)).toEqual([

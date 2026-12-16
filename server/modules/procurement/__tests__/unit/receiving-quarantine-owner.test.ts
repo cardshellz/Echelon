@@ -9,7 +9,8 @@ import { receivingQuarantineSourceVersion } from "../../application/receiving-qu
 const guards = vi.hoisted(() => ({
   history: vi.fn(), editable: vi.fn(), presence: vi.fn(), complete: vi.fn(),
 }));
-vi.mock("../../infrastructure/receiving-quarantine.repository", () => ({
+vi.mock("../../infrastructure/receiving-quarantine.repository", async original => ({
+  ...await original<typeof import("../../infrastructure/receiving-quarantine.repository")>(),
   assertNoReceivingCustodyHistory: guards.history,
   assertReceivingQuarantineLineEditable: guards.editable,
   readReceiptCustodyPresence: guards.presence,
@@ -48,7 +49,7 @@ function harness() {
   const orders: TestOrder[] = [order()];
   const lines: TestLine[] = [line()];
   const events: string[] = [];
-  const state = { catalogFactor: 10, acceptanceExists: true, templateAcceptanceHistory: false, activeShipmentReceipt: false };
+  const state = { catalogFactor: 10, acceptanceExists: true, templateAcceptanceHistory: false, activeShipmentReceipt: false, locationType: "reserve" };
   let nextOrderId = 20;
   let nextLineId = 30;
   const tx = { execute: vi.fn(async (query: Parameters<PgDialect["sqlToQuery"]>[0]) => {
@@ -56,15 +57,21 @@ function harness() {
     if (sql.includes("inventory.cost_graph")) return { rows: [] };
     if (sql.includes("INSERT INTO public.audit_events")) { events.push("audit"); return { rows: [] }; }
     if (sql.includes("FROM warehouse.warehouses")) return { rows: [{ isActive: 1 }] };
-    if (sql.includes("FROM warehouse.warehouse_locations")) return { rows: [{ id: 99, warehouseId: 1, isActive: 1 }] };
+    if (sql.includes("FROM warehouse.warehouse_locations")) return { rows: [{ id: 99, warehouseId: 1, isActive: 1, locationType: state.locationType }] };
+    if (sql.includes("FROM procurement.receiving_quarantine_observations")) return { rows: [{
+      id: 9, receiving_line_id: 11, observed_qty: 2, awaiting_receipt_qty: 0, received_qty: 0, returned_qty: 0, version: 0,
+    }] };
+    if (sql.includes("SELECT receiving_line_id, id, observation_id")) return { rows: [] };
     if (sql.includes("FROM catalog.product_variants")) return { rows: [{ id: 100, product_id: 1, units_per_variant: state.catalogFactor, is_active: true }] };
+    if (sql.includes('AS "sourceReceiptId"')) return { rows: state.acceptanceExists
+      ? [{ sourceReceiptId: 10, evidence: { targetReceivingOrderId: null } }] : [] };
     if (sql.includes("FROM procurement.receiving_quarantine_acceptances")) return { rows:
       (sql.includes("WHERE receiving_line_id=") ? state.templateAcceptanceHistory : state.acceptanceExists) ? [{ id: 7 }] : [] };
     if (sql.includes("SELECT receiving_order_id")) return { rows: lines.filter(item => item.id === params[0]).map(item => ({ receiving_order_id: item.receivingOrderId })) };
     if (sql.includes("FROM procurement.receiving_orders") && sql.includes("AND status IN")) return { rows: state.activeShipmentReceipt ? [{ id: 88 }] : [] };
     if (sql.includes("FROM procurement.receiving_orders")) return { rows: orders.filter(item => item.id === params[0]).map(item => ({ id: item.id })) };
     if (sql.includes("FROM procurement.receiving_lines")) return { rows: lines.map(item => ({ id: item.id })) };
-    if (sql.includes("SELECT status FROM procurement.purchase_orders")) return { rows: [{ status: "sent" }] };
+    if (sql.includes('physical_status AS "physicalStatus" FROM procurement.purchase_orders')) return { rows: [{ status: "sent", physicalStatus: "sent" }] };
     if (sql.includes("FROM procurement.purchase_order_lines") && sql.includes('AS "purchaseOrderId"')) return { rows: [{ id: 5, purchaseOrderId: 4,
       productId: 1, lineType: "product", status: "open", orderQty: 100, receivedQty: 0, cancelledQty: 0 }] };
     if (sql.includes("FROM procurement.purchase_orders") || sql.includes("FROM procurement.purchase_order_lines")) return { rows: [{ id: 4 }] };
@@ -193,6 +200,14 @@ describe("quarantine intake through receiving owner", () => {
 });
 
 describe("quarantine acceptance preparation", () => {
+  it("does not mark staged goods as already put away when accepting from quarantine", async () => {
+    const test = harness();
+    test.state.locationType = "receiving";
+    await expect(test.service.prepareQuarantineAcceptanceInTransaction(test.tx, acceptance(), ACTOR, NOW))
+      .rejects.toThrow(/pick or reserve/);
+    expect(test.lines).toHaveLength(1);
+  });
+
   it("appends a dedicated protected line to the still-open source receipt without recognition", async () => {
     const test = harness(); const result = await test.service.prepareQuarantineAcceptanceInTransaction(test.tx, acceptance(), ACTOR, NOW);
     expect(result).toMatchObject({ receivingOrderId: 10, receivingLineId: 30, productId: 1, acceptedVariantQty: 2 });

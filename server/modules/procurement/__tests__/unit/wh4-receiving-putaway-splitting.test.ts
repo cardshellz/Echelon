@@ -266,7 +266,10 @@ describe("WH-4: Two-Step Receive-to-Dock, Directed Putaway & Uneven Case+Remaind
     expect(transaction).not.toHaveBeenCalled();
   });
 
-  it("splits an uneven 99-piece shipment/PO line into 3 × Case-25 + 24 × Each while preserving exact lineage and costs", async () => {
+  it.each([
+    { destination: "inherited dock", override: {}, expectedLocation: 5 },
+    { destination: "explicit pick bin", override: { remainderPutawayLocationId: 20 }, expectedLocation: 20 },
+  ])("splits 99 pieces into 3 cases and 24 loose units at the $destination with exact lineage and costs", async ({ override, expectedLocation }) => {
     const updatedAt = new Date("2026-11-24T17:30:00.000Z");
     const order: any = {
       id: 90,
@@ -383,6 +386,7 @@ describe("WH-4: Two-Step Receive-to-Dock, Directed Putaway & Uneven Case+Remaind
         packCount: 3,
         remainderVariantId: 202,
         remainderReceivedQty: 24,
+        ...override,
         expectedUnitVersion: receivingUnitVersion(originalLine),
       },
       "receiver-1",
@@ -395,6 +399,7 @@ describe("WH-4: Two-Step Receive-to-Dock, Directed Putaway & Uneven Case+Remaind
       unitsPerVariantSnapshot: 25,
       expectedQty: 3,
       receivedQty: 3,
+      putawayLocationId: 5,
       purchaseOrderLineId: 301,
       inboundShipmentLineId: 401,
       unitCostMills: 1200,
@@ -409,7 +414,7 @@ describe("WH-4: Two-Step Receive-to-Dock, Directed Putaway & Uneven Case+Remaind
       purchaseOrderLineId: 301,
       inboundShipmentLineId: 401,
       unitCostMills: 1200,
-      putawayLocationId: 20, // Primary Pick Bin auto-selected for loose Each!
+      putawayLocationId: expectedLocation,
     });
   });
 });

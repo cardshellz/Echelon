@@ -93,6 +93,10 @@ export async function installFixtures(page: Page, options: { permissions?: reado
     };
     else if (path === "/api/vendor-invoices/71") json = invoice;
     else if (/^\/api\/vendor-invoices\/\d+\/transition-history$/.test(path)) json = [];
+    else if (/^\/api\/v1\/receiving\/orders\/\d+\/destinations$/.test(path)) json = {
+      receivingOrderId: Number(path.split("/")[5]), defaultDock: { id: 5, code: "RCV-01" },
+      destinations: [{ id: 5, code: "RCV-01", locationType: "receiving", primaryForLineIds: [] }],
+    };
     else if (/^\/api\/receiving\/\d+\/quarantine$/.test(path)) json = {
       receivingOrderId: Number(path.split("/")[3]), warehouseId: 1,
       canRecord: { allowed: true, reason: null }, canAcceptAll: { allowed: true, reason: null }, observations: [],

@@ -99,7 +99,8 @@ export function projectObligations(
     }
     // Open obligations and outstanding shipments are independent. An accepted
     // overage from B must never reduce what shipment A still owes.
-    return { ...quantities, assignedPieces: capacity.outstandingAssignments, unassignedPieces: closed ? 0 : capacity.directPieces };
+    return { ...quantities, openPieces: closed ? 0 : capacity.outstandingAssignments + capacity.directPieces,
+      assignedPieces: closed ? 0 : capacity.outstandingAssignments, unassignedPieces: closed ? 0 : capacity.directPieces };
   });
   function total(key: Exclude<keyof QuantityLine, "id" | "sku" | "productName">): number | null {
     let value = 0;

@@ -162,6 +162,8 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
       ALTER TABLE procurement.purchase_order_lines ADD FOREIGN KEY(purchase_order_id) REFERENCES procurement.purchase_orders(id) ON DELETE CASCADE;
     `);
     await installWorkspaceTables(pool);
+    await pool.query(`CREATE TABLE procurement.receiving_custody_fence(singleton boolean PRIMARY KEY);
+      INSERT INTO procurement.receiving_custody_fence VALUES (true)`);
     for (const file of ["138_po_email_outbox.sql", "261_po_email_document_gate.sql"]) {
       await pool.query(await readFile(resolve(process.cwd(), "migrations", file), "utf8"));
     }
@@ -902,6 +904,31 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
     expect(await evidence()).toEqual(before);
   });
 
+  it("blocks short close against an open consolidated receipt or unresolved custody before any financial changes", async () => {
+    await seedReceiptState("partially_received", "receiving", 5);
+    const before = await evidence();
+    requestActor = "lead-user";
+    await pool.query(`INSERT INTO procurement.receiving_orders(id,receipt_number,status,source_type) VALUES(90,'TEST-HOLD','open','shipment');
+      INSERT INTO procurement.receiving_lines(id,receiving_order_id,purchase_order_line_id) VALUES(91,90,11)`);
+    try {
+      expect(await postClose("close-short", { reason: "Vendor short" })).toMatchObject({
+        status: 409, body: { details: { code: "PO_CLOSE_SHORT_RECEIVING_PENDING", activeReceiptId: 90 } },
+      });
+      await pool.query(`UPDATE procurement.receiving_orders SET status='closed' WHERE id=90;
+        INSERT INTO procurement.receiving_quarantine_observations(
+          id,receiving_order_id,purchase_order_line_id,observed_qty,received_qty,returned_qty,awaiting_receipt_qty)
+          VALUES(92,90,11,4,1,2,1)`);
+      expect(await postClose("close-short", { reason: "Vendor short" })).toMatchObject({
+        status: 409, body: { details: { code: "PO_CLOSE_SHORT_RECEIVING_PENDING", observationId: 92 } },
+      });
+      expect(await evidence()).toEqual(before);
+    } finally {
+      await pool.query(`DELETE FROM procurement.receiving_quarantine_observations WHERE id=92;
+        DELETE FROM procurement.receiving_lines WHERE id=91;
+        DELETE FROM procurement.receiving_orders WHERE id=90`);
+    }
+  });
+
   it("retains the approved close-short path and its normalized reason", async () => {
     await seedReceiptState("partially_received", "receiving", 5);
     requestActor = "lead-user";
@@ -965,6 +992,37 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
     const before = await evidence();
     expect(await postCancellation(endpoint)).toMatchObject({ status: 403, body: { details: { code: "PO_CANCEL_PERMISSION_REQUIRED", requiredPermission: "purchasing:approve" } } });
     expect(await evidence()).toEqual(before);
+  });
+
+  it.each([
+    { endpoint: "cancel", status: "sent", active: true },
+    { endpoint: "void", status: "acknowledged", active: false },
+  ] as const)("blocks /$endpoint while purchase receiving remains unresolved", async ({ endpoint, status, active }) => {
+    requestActor = "lead-user";
+    await pool.query("UPDATE procurement.purchase_orders SET status=$1,physical_status=$1 WHERE id=1", [status]);
+    const before = await evidence();
+    try {
+      // A mixed receipt has no header PO. A posted hold-only receipt has
+      // no PO credit, so both purchases still have a voidable status.
+      await pool.query(`INSERT INTO procurement.receiving_orders(id,receipt_number,status,source_type,purchase_order_id)
+        VALUES(94,'CANCEL-TEST',$1,$2,$3)`, [active ? "open" : "closed", active ? "shipment" : "po", active ? null : 1]);
+      await pool.query("INSERT INTO procurement.receiving_lines(id,receiving_order_id,purchase_order_line_id) VALUES(95,94,11)");
+      if (!active) await pool.query(`INSERT INTO procurement.receiving_quarantine_observations(
+        id,receiving_order_id,purchase_order_line_id,observed_qty,received_qty,returned_qty,awaiting_receipt_qty)
+        VALUES(96,94,11,1,0,0,0)`);
+      expect(await postCancellation(endpoint)).toMatchObject({
+        status: 409, body: { details: { code: "PO_CANCEL_RECEIVING_PENDING", purchaseOrderId: 1,
+          activeReceiptId: active ? 94 : null, observationId: active ? null : 96 } },
+      });
+      expect(await evidence()).toEqual(before);
+      if (active) await pool.query("UPDATE procurement.receiving_orders SET status='cancelled' WHERE id=94");
+      else await pool.query("UPDATE procurement.receiving_quarantine_observations SET returned_qty=1 WHERE id=96");
+      expect((await postCancellation(endpoint)).status).toBe(200);
+    } finally {
+      await pool.query(`DELETE FROM procurement.receiving_quarantine_observations WHERE id=96;
+        DELETE FROM procurement.receiving_lines WHERE id=95;
+        DELETE FROM procurement.receiving_orders WHERE id=94`);
+    }
   });
 
   it.each(["cancel", "void"] as const)("accepts current approval-only authority for an issued PO through /%s", async (endpoint) => {

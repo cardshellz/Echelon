@@ -59,6 +59,12 @@ integration.sequential("supplier document from real saved purchase orders", () =
       await pool.query(`CREATE SCHEMA ${name}`); ownedSchemas.push(name);
     }
     for (const table of TABLES) await pool.query(fixtureTable(table));
+    // Read-only receiving prerequisites for the real cancellation owner.
+    await pool.query(`CREATE TABLE procurement.receiving_custody_fence(singleton boolean PRIMARY KEY);
+      INSERT INTO procurement.receiving_custody_fence VALUES (true);
+      CREATE TABLE procurement.receiving_quarantine_observations (
+        id int PRIMARY KEY, receiving_order_id int, purchase_order_line_id int,
+        observed_qty int, received_qty int, returned_qty int)`);
     await pool.query("CREATE UNIQUE INDEX supplier_document_po_line_identity ON procurement.purchase_order_lines(purchase_order_id,id)");
     await pool.query("CREATE UNIQUE INDEX purchase_orders_po_number_unique ON procurement.purchase_orders(po_number)");
     for (const ddl of fixtureForeignKeys(TABLES)) await pool.query(ddl);

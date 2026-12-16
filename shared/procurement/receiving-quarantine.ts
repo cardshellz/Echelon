@@ -63,6 +63,28 @@ export const returnQuarantineCustodySchema = z.object({
 }).strict();
 export type ReturnQuarantineCustody = z.infer<typeof returnQuarantineCustodySchema>;
 
+export const custodyDepartureKindSchema = z.enum([
+  "return_replacement", "return_credit", "scrap_credit", "scrap_loss", "unexpected_return",
+]);
+export type CustodyDepartureKind = z.infer<typeof custodyDepartureKindSchema>;
+export const quarantineDispositionRequestSchema = returnQuarantineCustodySchema.extend({
+  kind: custodyDepartureKindSchema,
+  outcomeReviewed: z.literal(true),
+}).strict();
+export type QuarantineDispositionRequest = z.infer<typeof quarantineDispositionRequestSchema>;
+
+export const quarantineSettlementSchema = z.object({
+  purchaseOrderId: positiveInteger,
+  closedPieces: positiveInteger,
+  unitCostMills: z.number().int().safe().nonnegative(),
+  lossCents: z.number().int().safe().nonnegative().nullable(),
+  currency: z.literal("USD"),
+}).strict();
+
+export function closesPurchaseObligation(kind: CustodyDepartureKind): kind is "return_credit" | "scrap_credit" | "scrap_loss" {
+  return kind === "return_credit" || kind === "scrap_credit" || kind === "scrap_loss";
+}
+
 export const cancelQuarantineAcceptanceSchema = z.object({
   expectedVersion: nonnegativeInteger,
   acceptanceId: positiveInteger,
@@ -91,7 +113,9 @@ export const receivingQuarantineAcceptanceSchema = z.object({
 
 export const receivingQuarantineDispositionSchema = z.object({
   id: positiveInteger,
-  kind: z.enum(["prepare_acceptance", "cancel_acceptance", "receive", "return"]),
+  kind: z.enum(["prepare_acceptance", "cancel_acceptance", "receive", "return", ...custodyDepartureKindSchema.options]),
+  // Absent in saved command results that predate split dispositions.
+  settlement: quarantineSettlementSchema.nullish(),
   observationQty: positiveInteger,
   actorId: z.string(),
   recordedAt: z.string().datetime(),
@@ -120,6 +144,8 @@ export const receivingQuarantineObservationSchema = z.object({
   unallocatedQty: nonnegativeInteger,
   awaitingReceiptQty: nonnegativeInteger,
   receivedQty: nonnegativeInteger,
+  // Legacy counter of physical departures without receipt. The disposition
+  // history distinguishes supplier collections from on-site destruction.
   returnedQty: nonnegativeInteger,
   physicalHeldQty: nonnegativeInteger,
   version: nonnegativeInteger,

@@ -1,3 +1,4 @@
+import { registerReceiptAdmissionCases } from "./receipt-admission.cases";
 import { registerReceivingEntryRecoveryCases } from "./receiving-entry-recovery.cases";
 import { registerPutawayCases } from "./putaway.cases";
 import { registerReceivingEntryHttpRecoveryCases } from "./receiving-entry-http.cases";
@@ -39,7 +40,7 @@ const ACTOR = "receiving-integrity-operator";
 const NOW = new Date("2026-10-13T12:00:00Z");
 const tables = [schema.vendors, schema.purchaseOrders, schema.purchaseOrderLines, schema.inboundShipments,
   schema.inboundShipmentLines, schema.receivingOrders, schema.receivingLines, schema.poReceipts,
-  schema.poStatusHistory, schema.vendorInvoices, schema.supplierCredits, schema.supplierCreditLines,
+  schema.poStatusHistory, schema.poExceptions, schema.vendorInvoices, schema.supplierCredits, schema.supplierCreditLines,
   schema.supplierCreditApplications, schema.supplierCreditApplicationReversals, schema.purchaseTaxTypes, schema.vendorInvoiceLineTaxes, schema.vendorInvoiceLines, schema.supplierReturnLines, schema.receiptReversals] as const;
 
 run.sequential("Receipt integrity with the activated quantity ledger", () => {
@@ -562,6 +563,7 @@ run.sequential("Receipt integrity with the activated quantity ledger", () => {
     await expect(service.close(50, ACTOR)).rejects.toThrow(/receipt integrity injected PO history failure/);
     expect(await state()).toEqual(before);
   });
+  registerReceiptAdmissionCases({ context: () => context, service: () => service, actorId: ACTOR, linkReceiptToMatchingPO, executeReversal });
   registerReceivingEntryRecoveryCases({ context: () => context, service: () => service, actorId: ACTOR, now: NOW });
   registerPutawayCases({ context: () => context, service: () => service, actorId: ACTOR, now: NOW, executeReversal });
   registerReceivingEntryHttpRecoveryCases({ context: () => context, service: () => service, actorId: ACTOR });

@@ -61,6 +61,7 @@ function harness(options: {
       if (rendered.sql.includes("procurement.receiving_quarantine_")) return { rows: [] };
       if (rendered.sql.includes("inventory.cost_graph")) return { rows: [] };
       queries.push(rendered);
+      if (rendered.sql.includes('p.po_number AS "poNumber"')) return { rows: [] };
       if (rendered.sql.includes("FROM warehouse.warehouses")) return { rows: [{ isActive: 1 }] };
       if (rendered.sql.includes("FROM warehouse.warehouse_locations")) return { rows: [{ id: 99, warehouseId: 1, isActive: 1 }] };
       if (rendered.sql.includes("FROM catalog.product_variants")) {
@@ -143,6 +144,15 @@ function expectNoWrites(test: ReturnType<typeof harness>) {
 }
 
 describe("ReceivingService manual add unit evidence", () => {
+  it.each([{ purchaseOrderId: 3 }, { inboundShipmentId: 7, sourceType: "shipment" }])(
+    "keeps unexpected goods off a sourced receipt %j for both add and CSV", async order => {
+      const test = harness({ order });
+      const error = { statusCode: 409, details: { code: "RECEIVING_UNASSIGNED_GOODS_REQUIRE_HOLD" } };
+      await expect(test.service.addLine(10, { sku: "UNKNOWN", receivedQty: 1 })).rejects.toMatchObject(error);
+      await expect(test.service.bulkImportLines(10, [{ sku: "UNKNOWN", qty: "2" }], ACTOR)).rejects.toMatchObject(error);
+      expectNoWrites(test);
+    },
+  );
   it("keeps an unresolved SKU's unit snapshot unknown instead of inventing one piece", async () => {
     const test = harness();
     const input = { sku: "UNRESOLVED", expectedQty: 3, receivedQty: 0, damagedQty: 0 };

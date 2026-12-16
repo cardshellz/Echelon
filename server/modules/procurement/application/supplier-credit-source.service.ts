@@ -87,12 +87,12 @@ export async function validateSupplierCreditSourceLines(tx: CostEvidenceTransact
       const disposition = returnAttribution;
       const returns = await readSupplierCreditReturns(tx, invoice, true);
       const source = returns.find(row => Number(row.id) === disposition.returnDispositionId);
-      if (!source || source.evidence_reference !== disposition.evidenceReference) throw new CostEvidenceError("CREDIT_RETURN_SOURCE_MISMATCH", "The return must be an immutable quarantine return for this invoice's vendor and PO line, with its recorded collection evidence.");
+      if (!source || source.evidence_reference !== disposition.evidenceReference) throw new CostEvidenceError("CREDIT_RETURN_SOURCE_MISMATCH", "Choose a recorded return or scrap for credit matching this invoice’s supplier, PO line and evidence reference.");
       const used = await readCreditedReturnQuantities(tx, [disposition.returnDispositionId], input.creditId);
       const requested = (requestedReturns.get(disposition.returnDispositionId) ?? BigInt(0)) + BigInt(disposition.quantity);
       if (line.disposition.kind === "quarantine_return") requestedReturns.set(disposition.returnDispositionId, requested);
       if ((line.disposition.kind === "quarantine_return" ? requested + (used.get(disposition.returnDispositionId) ?? BigInt(0)) : BigInt(disposition.quantity)) > BigInt(costInteger(source.observation_qty, "returnedQuantity", 1))) {
-        throw new CostEvidenceError("CREDIT_RETURN_QUANTITY_EXCEEDED", "Credits already use this physical return quantity. Review the current return and active credits.");
+        throw new CostEvidenceError("CREDIT_RETURN_QUANTITY_EXCEEDED", "Credits already use this quantity. Review the recorded return or scrap and the active credits.");
       }
       returnSource = { dispositionId: disposition.returnDispositionId, observationId: costInteger(source.observation_id, "observationId", 1),
         receivingLineId: costInteger(source.receiving_line_id, "receivingLineId", 1), purchaseOrderLineId: costInteger(source.purchase_order_line_id, "purchaseOrderLineId", 1),

@@ -26,6 +26,8 @@ export async function installWorkspaceTables(pool: Pick<pg.Pool, "query">): Prom
   await pool.query(costMigration.slice(start, end));
   // Only the fields consumed by the custody, lot and movement read APIs.
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS procurement.receiving_quarantine_dispositions (
+      observation_id integer, kind text, observation_qty integer);
     CREATE TABLE IF NOT EXISTS procurement.receiving_quarantine_observations (
       id int PRIMARY KEY, receiving_order_id int, purchase_order_line_id int, inbound_shipment_line_id int,
       observed_qty int, received_qty int, returned_qty int, awaiting_receipt_qty int, version int, units_per_variant_snapshot int

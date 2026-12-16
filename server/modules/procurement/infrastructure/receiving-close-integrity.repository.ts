@@ -19,29 +19,67 @@ export async function readReceivingSourceResolution(tx: ReceivingIntegrityTransa
 
 export async function readReceivingCloseSources(tx: ReceivingIntegrityTransaction, input: {
   receivingOrderId: number; purchaseOrderId: number | null; inboundShipmentId: number | null; lines: readonly ReceivingSourceLine[];
-}) {
-  const po = input.purchaseOrderId ? (await tx.execute(sql`SELECT status FROM procurement.purchase_orders WHERE id=${input.purchaseOrderId} FOR SHARE`)).rows : [];
+}, lock = true) {
+  const pin = lock ? sql`FOR SHARE` : sql``;
+  const po = input.purchaseOrderId ? (await tx.execute(sql`
+    SELECT status, physical_status AS "physicalStatus" FROM procurement.purchase_orders WHERE id=${input.purchaseOrderId} ${pin}`)).rows : [];
   const purchaseLines = input.purchaseOrderId ? z.array(purchaseLine).parse((await tx.execute(sql`
     SELECT id,purchase_order_id AS "purchaseOrderId",product_id AS "productId",line_type AS "lineType",status,
       order_qty AS "orderQty",received_qty AS "receivedQty",cancelled_qty AS "cancelledQty"
-    FROM procurement.purchase_order_lines WHERE purchase_order_id=${input.purchaseOrderId} ORDER BY id FOR SHARE`)).rows) : [];
-  const shipment = input.inboundShipmentId ? (await tx.execute(sql`SELECT status FROM procurement.inbound_shipments WHERE id=${input.inboundShipmentId} FOR SHARE`)).rows : [];
+    FROM procurement.purchase_order_lines WHERE purchase_order_id=${input.purchaseOrderId} ORDER BY id ${pin}`)).rows) : [];
+  const shipment = input.inboundShipmentId ? (await tx.execute(sql`SELECT status FROM procurement.inbound_shipments WHERE id=${input.inboundShipmentId} ${pin}`)).rows : [];
   const shipmentLines = input.inboundShipmentId ? z.array(shipmentLine).parse((await tx.execute(sql`
     SELECT id,inbound_shipment_id AS "inboundShipmentId",purchase_order_id AS "purchaseOrderId",purchase_order_line_id AS "purchaseOrderLineId"
-    FROM procurement.inbound_shipment_lines WHERE inbound_shipment_id=${input.inboundShipmentId} ORDER BY id FOR SHARE`)).rows) : [];
+    FROM procurement.inbound_shipment_lines WHERE inbound_shipment_id=${input.inboundShipmentId} ORDER BY id ${pin}`)).rows) : [];
   const status = z.array(z.object({ status: z.string() })).max(1);
-  const sources = resolveReceivingSources({ ...input, purchaseStatus: status.parse(po)[0]?.status ?? null,
-    shipmentStatus: status.parse(shipment)[0]?.status ?? null, purchaseLines, shipmentLines });
-  return { sources, purchaseLines };
+  const purchase = z.array(z.object({ status: z.string(), physicalStatus: z.string().nullish() })).max(1).parse(po)[0];
+  const purchaseStatus = purchase?.status ?? null;
+  const purchasePhysicalStatus = purchase?.physicalStatus ?? null;
+  const shipmentStatus = status.parse(shipment)[0]?.status ?? null;
+  const sources = resolveReceivingSources({ ...input, purchaseStatus, purchasePhysicalStatus, shipmentStatus, purchaseLines, shipmentLines });
+  return { sources, purchaseLines, purchaseStatus, purchasePhysicalStatus, shipmentStatus };
+}
+
+const lineOwner = z.object({ id, purchaseOrderId: id, vendorId: id, poNumber: z.string(), lineNumber: id });
+
+/** For consolidated deliveries ownership comes from exact lines, never the
+ * first matching SKU, vendor or shipment header. Callers revalidate the
+ * source rows under the selected PO locks before posting. */
+export async function readReceiptLineOwners(tx: ReceivingIntegrityTransaction, purchaseLineIds: readonly number[]) {
+  const ids = [...new Set(purchaseLineIds)].sort((a, b) => a - b);
+  if (!ids.length) return new Map<number, z.infer<typeof lineOwner>>();
+  const result = await tx.execute(sql`
+    SELECT l.id, l.purchase_order_id AS "purchaseOrderId", p.po_number AS "poNumber", p.vendor_id AS "vendorId", l.line_number AS "lineNumber"
+    FROM procurement.purchase_order_lines l JOIN procurement.purchase_orders p ON p.id=l.purchase_order_id
+    WHERE l.id = ANY(${sql.param(ids)}::int[]) ORDER BY l.id`);
+  return new Map(z.array(lineOwner).parse(result.rows).map(row => [row.id, row]));
+}
+
+/** Read observations as well as acceptances. An empty or cancelled acceptance
+ * is never evidence that goods were held on the receipt. */
+export async function readCloseCustodyEvidence(tx: ReceivingIntegrityTransaction, receivingOrderId: number) {
+  const observations = await tx.execute(sql`
+    SELECT id, receiving_line_id, observed_qty, awaiting_receipt_qty, received_qty, returned_qty, version
+    FROM procurement.receiving_quarantine_observations WHERE receiving_order_id=${receivingOrderId} ORDER BY id`);
+  const acceptances = await tx.execute(sql`
+    SELECT receiving_line_id, id, observation_id, observation_qty, accepted_variant_qty, status
+    FROM procurement.receiving_quarantine_acceptances WHERE receiving_order_id=${receivingOrderId} ORDER BY id`);
+  return {
+    observations: z.array(z.object({ id, receiving_line_id: id.nullable(), observed_qty: id, awaiting_receipt_qty: quantity,
+      received_qty: quantity, returned_qty: quantity, version: quantity })).parse(observations.rows),
+    acceptances: z.array(z.object({ id, receiving_line_id: id, observation_id: id, observation_qty: id,
+      accepted_variant_qty: id, status: z.string() })).parse(acceptances.rows),
+  };
 }
 
 export async function validateReceivingLocations(tx: ReceivingIntegrityTransaction, input: {
   receivingOrderId: number; warehouseId: number | null;
   references: readonly { receivingLineId?: number; locationId: number }[];
   allowQuarantine?: boolean;
-}): Promise<void> {
+}, lock = true): Promise<void> {
+  const pin = lock ? sql`FOR SHARE` : sql``;
   const warehouses = input.warehouseId ? z.array(z.object({ isActive: z.number().int() })).max(1).parse((await tx.execute(sql`
-    SELECT is_active AS "isActive" FROM warehouse.warehouses WHERE id=${input.warehouseId} FOR SHARE`)).rows) : [];
+    SELECT is_active AS "isActive" FROM warehouse.warehouses WHERE id=${input.warehouseId} ${pin}`)).rows) : [];
   const ids = [...new Set(input.references.map((reference) => reference.locationId))].sort((a, b) => a-b);
   const locations = ids.length ? z.array(z.object({
     id,
@@ -50,7 +88,7 @@ export async function validateReceivingLocations(tx: ReceivingIntegrityTransacti
     locationType: z.string().nullable().optional(),
   })).parse((await tx.execute(sql`
     SELECT id,warehouse_id AS "warehouseId",is_active AS "isActive",location_type AS "locationType" FROM warehouse.warehouse_locations
-    WHERE id IN (${sql.join(ids.map((value) => sql`${value}`), sql`,`)}) ORDER BY id FOR SHARE`)).rows) : [];
+    WHERE id IN (${sql.join(ids.map((value) => sql`${value}`), sql`,`)}) ORDER BY id ${pin}`)).rows) : [];
   assertReceivingLocations({ ...input, warehouseActive: warehouses[0]?.isActive ?? null, locations });
 }
 
@@ -124,7 +162,7 @@ export async function readReceivingLocationTypes(
  * pinned to the same receipt-creation transaction. Select a stable primary when
  * legacy data contains multiple primary slots in the requested warehouse. */
 export async function readPrimaryReceivingLocations(tx: ReceivingIntegrityTransaction,
-  warehouseId: number | null | undefined, variantIds: readonly number[]): Promise<Map<number, number>> {
+  warehouseId: number | null | undefined, variantIds: readonly number[], lock = true): Promise<Map<number, number>> {
   const ids = [...new Set(variantIds)].sort((a,b) => a-b);
   if (!warehouseId || ids.length === 0) return new Map();
   const rows = z.array(z.object({ productVariantId: id, warehouseLocationId: id })).parse((await tx.execute(sql`
@@ -135,7 +173,9 @@ export async function readPrimaryReceivingLocations(tx: ReceivingIntegrityTransa
     WHERE assignment.product_variant_id IN (${sql.join(ids.map((value) => sql`${value}`), sql`,`)})
       AND assignment.status='active' AND assignment.is_primary=1
       AND location.warehouse_id=${warehouseId} AND location.is_active=1 AND warehouse.is_active=1
-    ORDER BY assignment.product_variant_id,location.id,assignment.id FOR SHARE OF assignment,location,warehouse`)).rows);
+      AND COALESCE(location.location_type, '') NOT IN ('quarantine','in_transit','3pl_virtual','receiving')
+    ORDER BY assignment.product_variant_id,location.id,assignment.id
+    ${lock ? sql`FOR SHARE OF assignment,location,warehouse` : sql``}`)).rows);
   const result = new Map<number, number>();
   for (const row of rows) if (!result.has(row.productVariantId)) result.set(row.productVariantId, row.warehouseLocationId);
   return result;

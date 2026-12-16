@@ -7,7 +7,7 @@ import { FinancialCommandError } from "../../../../platform/commands/transaction
 import { logger } from "../../../../platform/observability";
 import { ReceivingQuarantineError } from "../../domain/receiving-quarantine";
 import { createReceivingCustodyCommands, custodyCommandScope, custodyCommandRoute, CUSTODY_COMMAND_PRINCIPAL, hashCustodyCommandIdentity } from "../../application/receiving-quarantine.commands";
-import { readReceivingQuarantineView, type ReceivingCustodyCommand } from "../../application/receiving-quarantine.service";
+import { authorizeCustodyReplay, readReceivingQuarantineView, type ReceivingCustodyCommand } from "../../application/receiving-quarantine.service";
 import { custodyOptionsQuerySchema, readQuarantineAcceptanceOptions } from "../../infrastructure/receiving-quarantine-options.repository";
 
 const resourceIdSchema = z.string().regex(/^[1-9][0-9]*$/).transform(Number).pipe(z.number().int().positive().max(2_147_483_647));
@@ -54,7 +54,7 @@ export function registerReceivingQuarantineRoutes(app: Express): void {
       return res.json(await db.transaction(tx => readQuarantineAcceptanceOptions(tx, id, actorId, query.data), { isolationLevel: "repeatable read" }));
     } catch (error) { return sendCustodyError(res, error); }
   });
-  for (const command of ["intake", "prepare-acceptance", "return", "cancel-acceptance"] as const satisfies readonly ReceivingCustodyCommand[]) {
+  for (const command of ["intake", "prepare-acceptance", "return", "disposition", "cancel-acceptance"] as const satisfies readonly ReceivingCustodyCommand[]) {
     const route = custodyCommandRoute(command);
     app.post(route, requireAuth, async (req, res) => {
       try {
@@ -65,6 +65,9 @@ export function registerReceivingQuarantineRoutes(app: Express): void {
         const descriptor = { ...original, requestHash: hashCustodyCommandIdentity({ command, resourceId: id, body: req.body, actorId }) };
         const commands = createReceivingCustodyCommands(req.app.locals.services.receiving);
         const result = await commands.execute(command, id, req.body, actorId, descriptor);
+        if (result.replayed && result.terminalState === "succeeded") {
+          await db.transaction(tx => authorizeCustodyReplay(tx, actorId, command));
+        }
         res.setHeader("Idempotency-Replayed", result.replayed ? "true" : "false");
         return res.status(result.httpStatus).json(result.body);
       } catch (error) { return sendCustodyError(res, error); }

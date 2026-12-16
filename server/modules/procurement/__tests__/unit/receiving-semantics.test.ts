@@ -6,7 +6,7 @@ import { PgDialect } from "drizzle-orm/pg-core";
 function sqlToStr(query: any): string {
   if (Array.isArray(query?.queryChunks)) {
     return query.queryChunks
-      .map((chunk: any) => (Array.isArray(chunk.value) ? chunk.value.join("") : ""))
+      .map((chunk: any) => (Array.isArray(chunk?.value) ? chunk.value.join("") : ""))
       .join(" ")
       .toLowerCase();
   }

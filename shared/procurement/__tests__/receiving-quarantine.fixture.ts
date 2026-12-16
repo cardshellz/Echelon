@@ -1,4 +1,4 @@
-import type { ReceivingQuarantineCommandResult, ReceivingQuarantineObservation } from "../receiving-quarantine";
+import { custodyDepartureKindSchema, closesPurchaseObligation, type ReceivingQuarantineCommandResult, type ReceivingQuarantineObservation } from "../receiving-quarantine";
 import type { CustodyAction } from "../receiving-quarantine-command";
 export const custodyTestIntake = { kind: "unidentified", quantity: 2, unitLabel: "box", description: "Unexpected cartons", observedSku: null,
   condition: "unexpected", holdingLocationId: 3, reason: "Inspected delivery", evidenceReference: "photo:42" } as const;
@@ -17,6 +17,19 @@ export function custodyTestResult(command: CustodyAction, resourceId: number, in
   if (command === "intake") return { observation, acceptance: null };
   observation.version = Number(input.expectedVersion) + 1;
   const quantity = Number(input.observationQty ?? 2);
+  if (command === "disposition") {
+    const kind = custodyDepartureKindSchema.parse(input.kind);
+    if (kind !== "unexpected_return") Object.assign(observation, { receivingLineId: 10, purchaseOrderLineId: 11,
+      productId: 12, productVariantId: 13, unitsPerVariant: 10, condition: "damaged" });
+    observation.returnedQty = quantity;
+    observation.physicalHeldQty -= quantity;
+    observation.unallocatedQty -= quantity;
+    observation.dispositions.push({ id: 1, kind, observationQty: quantity, actorId, recordedAt: at, reason: String(input.reason),
+      evidenceReference: String(input.evidenceReference), acceptanceId: null,
+      settlement: closesPurchaseObligation(kind) ? { currency: "USD", purchaseOrderId: 3, closedPieces: quantity * 10,
+        unitCostMills: 100, lossCents: kind === "scrap_loss" ? quantity * 10 : null } : null });
+    return { observation, acceptance: null };
+  }
   const kind = command === "prepare-acceptance" ? "prepare_acceptance" : command === "cancel-acceptance" ? "cancel_acceptance" : "return";
   const acceptance = command === "return" ? null : { id: Number(input.acceptanceId ?? 61), observationQty: quantity, receivingOrderId: Number(input.targetReceivingOrderId ?? 7), receiptNumber: "RCV-7", receivingLineId: 70,
     productVariantId: Number(input.productVariantId ?? 2), unitsPerVariant: Number(input.expectedUnitsPerVariant ?? 10), acceptedVariantQty: Number(input.acceptedVariantQty ?? 2),

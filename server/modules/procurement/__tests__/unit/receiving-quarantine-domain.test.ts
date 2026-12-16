@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assertCustodyResolution, assertReviewedCustodyConversion, custodyQuantities } from "../../domain/receiving-quarantine";
+import { reviewCustodyDeparture, assertCustodyResolution, assertReviewedCustodyConversion, custodyQuantities } from "../../domain/receiving-quarantine";
 import { receivingQuarantineIntakeSchema, prepareQuarantineAcceptanceSchema } from "@shared/procurement/receiving-quarantine";
 
 const balance = { observedQty: 10, awaitingReceiptQty: 3, receivedQty: 2, returnedQty: 1, version: 4 };
@@ -27,6 +27,22 @@ describe("pending receiving custody conservation", () => {
     { ...balance, receivedQty: 2.5 }, { ...balance, version: Number.NaN },
   ])("rejects corrupt stored balance %j", value => expect(() => custodyQuantities(value)).toThrow());
 });
+describe("quarantine departure review", () => {
+  const source = { ...balance, purchaseOrderLineId: 3, productId: 4, condition: "damaged", unitsPerVariant: 12 };
+  const request = { kind: "return_credit", expectedVersion: 4, observationQty: 2, reason: "Defect",
+    evidenceReference: "Carrier-2", outcomeReviewed: true } as const;
+  it("uses frozen pieces and cannot bypass the purchase decision", () => {
+    expect(reviewCustodyDeparture(source, request)).toEqual({ purchaseOrderLineId: 3, pieces: 24 });
+    expect(() => reviewCustodyDeparture(source, { ...request, kind: "unexpected_return" })).toThrow(/replaced or credited/);
+    expect(() => reviewCustodyDeparture({ ...source, condition: "unexpected" }, request)).toThrow(/original purchase line/);
+  });
+  it("rejects overflow and preserves the maximal supported quantity", () => {
+    const maximum = { ...source, unitsPerVariant: 2_147_483_647 };
+    expect(reviewCustodyDeparture(maximum, { ...request, observationQty: 1 })?.pieces).toBe(2_147_483_647);
+    expect(() => reviewCustodyDeparture(maximum, request)).toThrow(/supported piece count/);
+  });
+});
+
 describe("reviewed quarantine unit conversion", () => {
   const conversion = { observedProductId: 10, observedUnitsPerVariant: 12, observationQty: 2,
     targetProductId: 10, targetUnitsPerVariant: 1, acceptedVariantQty: 24 };

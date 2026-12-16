@@ -48,10 +48,12 @@ const SUGGESTION_LABELS: Record<PutawayQueueItemDto["suggestionReason"], string>
 
 export function PutawayQueuePanel({
   warehouses,
+  receiptId,
   locations,
   canPutaway,
   onOpenReceipt,
 }: {
+  receiptId?: number | null;
   warehouses: PutawayWarehouseOption[];
   locations: PutawayLocationOption[];
   canPutaway: boolean;
@@ -69,7 +71,7 @@ export function PutawayQueuePanel({
 
   const queueQuery = useQuery(putawayQueueQuery(warehouseFilter));
 
-  const items = queueQuery.data ?? [];
+  const items = (queueQuery.data ?? []).filter(item => !receiptId || item.receivingOrderId === receiptId);
 
   // Serialize scanner and pointer submissions in this tab, including the
   // interval before React commits the pending state after a double scan.
@@ -198,7 +200,7 @@ export function PutawayQueuePanel({
       <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-center justify-between">
         <div className="flex items-center gap-2">
           <Select value={warehouseFilter} onValueChange={value => { setWarehouseFilter(value); setSelectedVersion(null); setScanInput(""); }}>
-            <SelectTrigger className="w-48 h-10" data-testid="select-putaway-warehouse">
+            <SelectTrigger className="min-h-11 min-w-0 flex-1 sm:w-48" data-testid="select-putaway-warehouse">
               <SelectValue placeholder="All Warehouses" />
             </SelectTrigger>
             <SelectContent>
@@ -229,14 +231,14 @@ export function PutawayQueuePanel({
               value={scanInput}
               onChange={(e) => setScanInput(e.target.value)}
               aria-label="Scan SKU or destination bin"
-              placeholder="Scan SKU, then scan a bin to move stock"
-              className="pl-9 h-10 text-sm"
+              placeholder="Scan SKU, then bin"
+              className="h-11 pl-9 text-base"
               autoComplete="off"
               disabled={disabled}
               data-testid="input-putaway-scan"
             />
           </div>
-          <Button type="submit" variant="outline" className="h-10" disabled={disabled || !scanInput.trim()}>
+          <Button type="submit" variant="outline" className="min-h-11" disabled={disabled || !scanInput.trim()}>
             Scan
           </Button>
         </form>
@@ -279,9 +281,9 @@ export function PutawayQueuePanel({
         <Card>
           <CardContent className="p-8 text-center space-y-2">
             <CheckCircle2 className="h-8 w-8 text-primary mx-auto" />
-            <p className="font-medium">Receiving dock is clear</p>
+            <p className="font-medium">{receiptId ? "No open tasks for this receipt" : "Receiving dock is clear"}</p>
             <p className="text-xs text-muted-foreground">
-              All closed receipt lines have been put away into Pick or Reserve bins.
+              {receiptId ? "Check the warehouse filter or choose All receipts to see other deliveries." : "No dock movements are waiting in this view."}
             </p>
           </CardContent>
         </Card>

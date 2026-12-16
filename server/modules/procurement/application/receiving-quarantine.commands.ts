@@ -7,6 +7,7 @@ import { financialCommandRepository } from "../../../platform/commands/command-r
 import { FinancialCommandError, runTransactionalFinancialCommand, type FinancialCommandDescriptor,
   type FinancialCommandFailureDisposition, type FinancialCommandRepository } from "../../../platform/commands/transactional-command.service";
 import { logger } from "../../../platform/observability";
+import { PurchasingError } from "../purchasing/purchasing.types";
 import { ReceivingQuarantineError } from "../domain/receiving-quarantine";
 import { executeReceivingCustodyCommand, validateCustodyCommandInput, type ReceivingCustodyCommand } from "./receiving-quarantine.service";
 import type { CustodyTransaction } from "../infrastructure/receiving-quarantine.repository";
@@ -27,6 +28,10 @@ function classifyFailure(error: unknown): FinancialCommandFailureDisposition {
   if (error instanceof DocumentNumberError) {
     return { kind: "rejected", httpStatus: error.statusCode, body: { error: error.message, code: error.code },
       errorCode: error.code, errorMessage: error.message };
+  }
+  if (error instanceof PurchasingError && error.statusCode === 409 && error.details?.code === "QUARANTINE_PURCHASE_CONFLICT") {
+    return { kind: "rejected", httpStatus: error.statusCode, errorCode: error.details.code, errorMessage: error.message,
+      body: { error: error.message, code: error.details.code, details: error.details } };
   }
   if (error instanceof ReceivingQuarantineError) {
     // Availability failures must not become permanent responses for a command

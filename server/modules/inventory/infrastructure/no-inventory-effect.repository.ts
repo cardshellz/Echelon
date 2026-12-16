@@ -64,7 +64,7 @@ export async function readNoInventoryEffectEvidence(
       observation.units_per_variant_snapshot AS live_units,observation.observed_qty AS live_observed_qty,
       observation.returned_qty AS live_returned_qty,observation.received_qty AS live_received_qty,observation.awaiting_receipt_qty AS live_pending_qty,
       receipt.status AS live_receipt_status,
-      (disposition.kind='return' AND disposition.acceptance_id IS NULL
+      (disposition.kind IN ('return','return_credit','scrap_credit') AND disposition.acceptance_id IS NULL
         AND observation.product_id=po_line.product_id AND po.vendor_id=invoice.vendor_id
         AND observation.purchase_order_line_id=invoice_line.purchase_order_line_id
         AND observation.receiving_line_id=receiving_line.id AND receiving_line.purchase_order_line_id=po_line.id

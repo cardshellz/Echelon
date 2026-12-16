@@ -193,6 +193,15 @@ describe("receipt coverage read labels", () => {
       heldBaseQty: held, returnedBaseQty: returned, remainingBaseQty: remaining }))
       .toEqual({ fullyReceived: false, text });
   });
+  it("shows closed pieces and replacements separately while validating the assignment balance", () => {
+    const current = { action: "create_receipt", receivable: true, qtyShipped: 100, receivedBaseQty: 60, heldBaseQty: 10,
+      custodyBaseQty: 10, releasedBaseQty: 20, replacementBaseQty: 10, returnedBaseQty: 30, remainingBaseQty: 10 };
+    expect(shipmentReceiveCoverageLabel(current)).toEqual({ fullyReceived: false,
+      text: "60 pieces received into inventory · 10 held in quarantine · 20 closed by return or scrap · 10 returned for replacement · 10 pieces remaining to receive" });
+    for (const change of [{ replacementBaseQty: undefined }, { releasedBaseQty: 10 }, { remainingBaseQty: 20 }]) {
+      expect(shipmentReceiveCoverageLabel({ ...current, ...change }).text).toBe("Receipt coverage needs review");
+    }
+  });
   it("fails closed on incomplete or inconsistent custody instead of treating zero remainder as receipt proof", () => {
     const complete = { action: "blocked", receivable: false, qtyShipped: 100, receivedBaseQty: 60,
       custodyBaseQty: 40, heldBaseQty: 40, returnedBaseQty: 0, remainingBaseQty: 0 };

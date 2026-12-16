@@ -1,4 +1,4 @@
-import { MAX_RECEIVING_CUSTODY_QUANTITY } from "@shared/procurement/receiving-quarantine";
+import { MAX_RECEIVING_CUSTODY_QUANTITY, type QuarantineDispositionRequest } from "@shared/procurement/receiving-quarantine";
 
 export class ReceivingQuarantineError extends Error {
   readonly details: Readonly<Record<string, unknown>>;
@@ -46,6 +46,49 @@ export function assertCustodyResolution(balance: ReceivingCustodyBalance, expect
   if (!Number.isSafeInteger(quantity) || quantity <= 0 || quantity > unallocatedQty) {
     throw new ReceivingQuarantineError("RECEIVING_CUSTODY_QUANTITY_UNAVAILABLE", "Resolve only the quantity still available in quarantine. Cancel a pending acceptance before returning those goods.", 409, { unallocatedQty });
   }
+}
+
+export interface CustodyDepartureTotals {
+  replacementQty?: number;
+  closedQty?: number;
+}
+
+/** Existing generic returns are historical custody coverage. Only an
+ * explicit replacement or return of unexpected goods reopens assignment
+ * space. Credited/scrapped pieces were settled through Purchasing. */
+export function custodyCoverage(balance: ReceivingCustodyBalance & CustodyDepartureTotals) {
+  const { physicalHeldQty } = custodyQuantities(balance);
+  const { replacementQty = 0, closedQty = 0 } = balance;
+  if (![replacementQty, closedQty].every(value => Number.isSafeInteger(value) && value >= 0)
+    || replacementQty + closedQty > balance.returnedQty) {
+    throw new ReceivingQuarantineError("RECEIVING_CUSTODY_EVIDENCE_INVALID", "Quarantine departures exceed the recorded released quantity.");
+  }
+  const legacyReturns = balance.returnedQty - replacementQty - closedQty;
+  return { physicalHeldQty, reservedQty: physicalHeldQty + legacyReturns, closedQty };
+}
+
+type CustodySource = ReceivingCustodyBalance & {
+  purchaseOrderLineId: number | null; productId: number | null; unitsPerVariant: number | null; condition: string;
+};
+
+export function reviewCustodyDeparture(row: CustodySource, request: QuarantineDispositionRequest) {
+  assertCustodyResolution(row, request.expectedVersion, request.observationQty);
+  if (request.kind === "unexpected_return") {
+    if (row.purchaseOrderLineId !== null && row.condition !== "unexpected") {
+      throw new ReceivingQuarantineError("RECEIVING_CUSTODY_DISPOSITION_REQUIRED",
+        "Choose whether these purchase goods will be replaced or credited.");
+    }
+    return null;
+  }
+  if (!row.purchaseOrderLineId || !row.productId || !row.unitsPerVariant || row.condition === "unexpected") {
+    throw new ReceivingQuarantineError("RECEIVING_CUSTODY_PURCHASE_SOURCE_REQUIRED",
+      "Only identified goods on the original purchase line can be replaced, credited or scrapped.");
+  }
+  const pieces = BigInt(row.unitsPerVariant) * BigInt(request.observationQty);
+  if (pieces <= BigInt(0) || pieces > BigInt(MAX_RECEIVING_CUSTODY_QUANTITY)) {
+    throw new ReceivingQuarantineError("RECEIVING_CUSTODY_UNIT_OVERFLOW", "The disposition exceeds the supported piece count.", 400);
+  }
+  return { purchaseOrderLineId: row.purchaseOrderLineId, pieces: Number(pieces) };
 }
 
 export function assertReviewedCustodyConversion(input: {

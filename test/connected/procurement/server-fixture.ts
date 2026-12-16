@@ -5,6 +5,7 @@ import type { Pool } from "pg";
 import { getTableConfig } from "drizzle-orm/pg-core";
 import * as schema from "../../../shared/schema";
 import { createQuantityLedgerTestContextInDatabase, prepareQuantityLotCreationMetadata } from "../../../server/modules/inventory/__tests__/fixtures/quantity-ledger-database";
+import { installWarehouseOperationMigration } from "../../../server/modules/orders/__tests__/fixtures/install-warehouse-operation-migration";
 import type { InventoryCutoverTestDatabase } from "../../../server/modules/inventory/__tests__/fixtures/inventory-cutover-database";
 import { fixtureColumnDefinitions, fixtureForeignKeys, fixtureTable, qualifiedTable } from "../../../server/modules/procurement/__tests__/integration/shipment-line-fixture";
 import { installQuantityAmendmentFixture } from "../../../server/modules/procurement/__tests__/integration/quantity-amendment-fixture";
@@ -121,11 +122,14 @@ export async function createConnectedReceivingDatabase(database: InventoryCutove
     if (custody.rows[0].count !== 0) throw new Error("Connected fixture custody prerequisite was not empty");
     await pool.query("DROP TABLE procurement.receiving_quarantine_observations, procurement.receiving_custody_fence");
     await pool.query(migration("900000004000017890001_receiving_quarantine.sql"));
+    await pool.query(migration("900000082000022170001_receiving_quarantine_dispositions.sql"));
     await pool.query(`CREATE UNIQUE INDEX connected_warehouse_settings_code ON inventory.warehouse_settings(warehouse_code);
       INSERT INTO inventory.warehouse_settings(warehouse_code,use_new_po_editor) VALUES('DEFAULT',true);
       CREATE UNIQUE INDEX connected_po_receipt_identity ON procurement.po_receipts(purchase_order_line_id,receiving_line_id);
       CREATE UNIQUE INDEX connected_receipt_reversal_identity ON procurement.receipt_reversals(idempotency_key);
       ALTER TABLE procurement.receiving_lines ADD CHECK(reversed_qty >= 0 AND reversed_qty <= received_qty);
+      INSERT INTO warehouse.warehouse_locations(id,warehouse_id,code,location_type,is_active,is_pickable)
+        VALUES(106,1,'RCV-DOCK','receiving',1,0),(107,1,'HOLD','quarantine',1,0),(108,1,'OLD','pick',0,0);
       INSERT INTO procurement.receiving_orders(id,receipt_number,source_type,status,warehouse_id,created_by)
       VALUES(50,'CONNECTED-RECEIPT','blind','open',1,'connected-receiver');
       UPDATE catalog.products SET name='Connected five-piece case' WHERE id=20;
@@ -152,7 +156,16 @@ export async function createConnectedReceivingDatabase(database: InventoryCutove
           AND activation.activated_at >= activation_freeze.acquired_at`, [runs[0].id]);
       if (released.rowCount !== 1) throw new Error("Connected fixture failed to release its activation freeze on the persisted clock");
     });
-    for (const name of ["0085_idempotency_keys.sql", "136_financial_command_results.sql", "140_financial_command_operations.sql",
+    await pool.query(migration("0085_idempotency_keys.sql"));
+    // The shared operation fixture also installs command-ledger migrations
+    // 136 and 140. Install the operator guard only after those tables exist.
+    await installWarehouseOperationMigration(pool);
+    await pool.query(migration("900000080000022130001_putaway_movement_allocations.sql"));
+    await pool.query(fixtureTable(schema.replenRules));
+    await pool.query(`INSERT INTO warehouse.product_locations
+      (id,product_variant_id,warehouse_location_id,name,location,zone,is_primary,status)
+      VALUES(101,101,100,'Primary pick','PICK','PICK',1,'active')`);
+    for (const name of [
       "900000081000022160001_financial_command_operators.sql",
       "900000001000017770001_receiving_integrity_audit_guard.sql", "900000010000018200001_receiving_discard_audit_guard.sql",
       "900000027000019030001_receiving_entry_audit_guard.sql"]) await pool.query(migration(name));
@@ -182,6 +195,12 @@ export async function readConnectedReceivingState(pool: Pool) {
       JOIN catalog.product_variants v ON v.id=t.product_variant_id WHERE t.receiving_order_id=50 AND t.transaction_type='receipt') AS "stockReceivedBasePieces",
     (SELECT l.variant_qty * v.units_per_variant FROM inventory.inventory_levels l JOIN catalog.product_variants v ON v.id=l.product_variant_id
       WHERE l.product_variant_id=101 AND l.warehouse_location_id=100) AS "onHandBasePieces",
+    COALESCE((SELECT variant_qty FROM inventory.inventory_levels
+      WHERE product_variant_id=101 AND warehouse_location_id=106),0) AS "dockOnHandQty",
+    COALESCE((SELECT variant_qty FROM inventory.inventory_levels
+      WHERE product_variant_id=101 AND warehouse_location_id=100),0) AS "pickOnHandQty",
+    (SELECT count(*)::int FROM procurement.putaway_movement_allocations) AS "putawayAllocations",
+    (SELECT COALESCE(sum(variant_quantity),0)::int FROM procurement.putaway_movement_allocations) AS "putawayAllocatedQty",
     (SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY idempotency_key),'[]'::jsonb) FROM public.financial_command_results c) AS commands,
     (SELECT count(*)::int FROM public.audit_events WHERE action='procurement.receiving.entry.add-line') AS "entryAudits",
     (SELECT coalesce(jsonb_agg(to_jsonb(e) ORDER BY id),'[]'::jsonb) FROM public.audit_events e WHERE action LIKE 'procurement.receiving.%') AS "receivingAudits",

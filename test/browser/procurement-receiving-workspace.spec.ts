@@ -1,3 +1,4 @@
+import { postReviewedReceipt, respondToDockRequest } from "./procurement-receiving-helpers";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { installFixtures, receipt } from "./procurement-fixtures";
 import { openReceivingLineOptions, openReceivingMoreActions, openReceivingPackSelector, openReceivingSetup } from "./procurement-receiving-helpers";
@@ -19,7 +20,7 @@ const products = [
   ["GLV-TOP-260PT", "Glove-Fit Toploader 260PT", 500, 10],
 ] as const;
 
-async function setupWorkspace(page: Page, status: "draft" | "open" = "draft", permissions?: readonly string[]) {
+async function setupWorkspace(page: Page, status: "draft" | "open" = "draft", permissions?: readonly string[], manual = false) {
   const failures = await installFixtures(page, { permissions });
   const variants = products.flatMap(([sku, name, factor], index) => [
     { id: 100 + index, sku: `${sku}-C${factor}`, name: `${name} case`, productId: 1000 + index, unitsPerVariant: factor },
@@ -28,11 +29,12 @@ async function setupWorkspace(page: Page, status: "draft" | "open" = "draft", pe
   const state = {
     order: {
       ...receipt(31), sourceType: "shipment", poNumber: "PO-20991231-099", status: status as string,
+      ...(manual ? { sourceType: "blind", purchaseOrderId: null, inboundShipmentId: null, poNumber: null } : {}),
       warehouseId: 1, receivingLocationId: 5, vendor: { name: "Fixture supplier" },
       lines: products.map(([sku, productName, factor, expectedQty], index) => ({
         id: 7 + index, receivingOrderId: 31, sku: `${sku}-C${factor}`, productName,
         productId: 1000 + index, productVariantId: 100 + index,
-        unitsPerVariantSnapshot: Number(factor), unitVersion: initialVersion, inboundShipmentLineId: 157 + index,
+        unitsPerVariantSnapshot: Number(factor), unitVersion: initialVersion, inboundShipmentLineId: manual ? null : 157 + index,
         expectedQty: Number(expectedQty), receivedQty: 0, damagedQty: 0, status: "pending",
         putawayLocationId: 5, putawayComplete: 0, unitCost: null, unitCostMills: null as number | null,
         notes: null, purchaseOrderLineId: 9 + index,
@@ -56,6 +58,11 @@ async function setupWorkspace(page: Page, status: "draft" | "open" = "draft", pe
       }
       if (path === "/api/receiving/31") return route.fulfill({ json: state.order });
       if (path === "/api/receiving") return route.fulfill({ json: [state.order] });
+      if (path === "/api/v1/receiving/orders/31/review") return respondToDockRequest(route, state.order.lines);
+      if (path === "/api/v1/receiving/orders/31/destinations") return route.fulfill({ json: {
+        receivingOrderId: 31, defaultDock: { id: 5, code: "FLOOR" },
+        destinations: [{ id: 5, code: "FLOOR", locationType: "receiving", primaryForLineIds: [] }],
+      } });
       if (path === "/api/warehouses") return route.fulfill({ json: [{ id: 1, code: "LEON", name: "Leonberg" }] });
       if (path === "/api/warehouse/locations") return route.fulfill({ json: [
         { id: 5, code: "FLOOR", name: "Receiving floor", warehouseId: 1, isActive: 1, locationType: "receiving" },
@@ -68,12 +75,10 @@ async function setupWorkspace(page: Page, status: "draft" | "open" = "draft", pe
       state.order.status = "open";
       return route.fulfill({ json: state.order });
     }
-    if (path === "/api/receiving/31/close" && request.method() === "POST") {
+    if (path === "/api/v1/receiving/orders/31/post" && request.method() === "POST") {
       state.writes.push({ path, body: request.postDataJSON() as Record<string, unknown> });
       state.order.status = "closed";
-      return route.fulfill({ json: { success: true, order: { id: 31, status: "closed" },
-        linesProcessed: state.order.lines.length, unitsReceived: state.order.lines.reduce((sum, line) => sum + line.receivedQty, 0),
-        costReconciliation: { state: "applied" } } });
+      return respondToDockRequest(route, state.order.lines);
     }
     if (/^\/api\/receiving\/lines\/\d+$/.test(path) && request.method() === "PATCH") {
       const body = request.postDataJSON() as Record<string, unknown>;
@@ -208,7 +213,7 @@ test("changing a pack preserves the actual pieces and uses the saved receipt ver
 });
 
 test("warehouse settings and import tools remain reachable without crowding the count list", async ({ page }) => {
-  const { state, failures } = await setupWorkspace(page);
+  const { state, failures } = await setupWorkspace(page, "draft", undefined, true);
   await expect(page.getByTestId("btn-import-csv")).not.toBeVisible();
   await openReceivingSetup(page);
   await expect(page.getByRole("combobox", { name: "Receiving warehouse", exact: true })).toContainText("Leonberg");
@@ -258,11 +263,11 @@ test("a saved multi-pack receipt finalizes without obsolete PO pack warnings", a
   await expect(page.getByTestId("receive-validation-warnings")).toHaveCount(0);
   await expect(count(page)).toHaveValue("160");
   await expect(row(page)).toContainText("800,000 pieces saved");
-  await page.getByTestId("btn-close-receipt").click();
+  await postReviewedReceipt(page);
   await expect(page.getByText("Receipt closed — inventory updated", { exact: true })).toBeVisible();
   expect(state.order.status).toBe("closed");
   expect(state.order.lines.map(line => ({ id: line.id, count: line.receivedQty, factor: line.unitsPerVariantSnapshot }))).toEqual(saved);
-  expect(state.writes.filter(write => write.path.endsWith("/close"))).toHaveLength(1);
+  expect(state.writes.filter(write => write.path.endsWith("/post"))).toHaveLength(1);
   expect(failures).toEqual([]);
 });
 
@@ -283,11 +288,12 @@ for (const status of ["draft", "open"] as const) {
     const { state, failures } = await setupWorkspace(page, status, ["inventory:view"]);
     const workspace = page.getByTestId("receipt-workspace");
     await expect(workspace.getByRole("status").filter({ hasText: "Receiving is read-only" })).toBeVisible();
-    await expect(page.getByTestId("btn-add-line")).toBeDisabled();
+    await expect(page.getByTestId("btn-add-line")).toHaveCount(0);
+    await expect(page.getByTestId("btn-record-unexpected")).toBeDisabled();
     if (status === "draft") {
       await expect(page.getByTestId("btn-open-receipt")).toBeDisabled();
       await openReceivingMoreActions(page);
-      await expect(page.getByTestId("btn-import-csv")).toBeDisabled();
+      await expect(page.getByTestId("btn-import-csv")).toHaveCount(0);
       await expect(page.getByTestId("btn-discard-receipt")).toBeDisabled();
       await workspace.locator("summary").filter({ hasText: /^More actions$/ }).click();
     } else {
@@ -306,3 +312,24 @@ for (const status of ["draft", "open"] as const) {
     expect(failures).toEqual([]);
   });
 }
+
+test("discarding a locally invalid count restores the saved count and allows review without another save", async ({ page }) => {
+  const { state, failures } = await setupWorkspace(page, "open");
+  await count(page).fill("80");
+  await confirm(page).click();
+  const saved = page.getByRole("status", { name: "Received count confirmed for line 7" });
+  await expect(saved).toBeVisible();
+  await count(page).fill("-1");
+  await confirm(page).click();
+  await expect(row(page).getByRole("alert")).toContainText("Enter a whole received quantity");
+  await expect(page.getByTestId("btn-close-receipt")).toBeDisabled();
+  await row(page).getByRole("button", { name: "Discard count draft" }).click();
+  await expect(count(page)).toHaveValue("80");
+  await expect(row(page).getByRole("alert")).toHaveCount(0);
+  await expect(saved).toBeVisible();
+  await expect(page.getByTestId("btn-close-receipt")).toBeEnabled();
+  expect(state.writes).toEqual([
+    { path: "/api/receiving/lines/7", body: { receivedQty: 80, expectedUnitVersion: initialVersion } },
+  ]);
+  expect(failures).toEqual([]);
+});

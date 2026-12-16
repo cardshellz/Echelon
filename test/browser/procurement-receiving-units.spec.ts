@@ -1,3 +1,4 @@
+import { postReviewedReceipt, respondToDockRequest } from "./procurement-receiving-helpers";
 import { staffAuthorityFixture } from "./fixtures/staff-authority.fixture";
 import { expect, test, type Page, type Locator } from "@playwright/test";
 import { installFixtures, po, receipt } from "./procurement-fixtures";
@@ -36,10 +37,13 @@ async function setup(page: Page, options: { catalogCreate?: boolean; catalogSku?
   const gate = new Promise<void>((resolve) => { release = resolve; });
   await page.route("**/api/**", async (route) => {
     const req = route.request(), path = new URL(req.url()).pathname;
-    const order = (id: number) => receiptWithLines(id,
+    const order = (id: number) => ({ ...receiptWithLines(id,
       [{ ...state.line, ...(id === 32 ? { id: 8, receivingOrderId: 32, sku: "OTHER-RECEIPT", receivedQty: 12 } : {}) }, ...(id === 31 ? state.addedLines : [])],
-      options.draft ? (state.opened ? "open" : "draft") : "receiving");
+      options.draft ? (state.opened ? "open" : "draft") : "receiving"),
+      ...(options.manualConflict ? { sourceType: "initial_load", purchaseOrderId: null, inboundShipmentId: null, poNumber: null } : {}),
+    });
     if (req.method() === "GET") {
+      if (path === "/api/v1/receiving/orders/31/review") return respondToDockRequest(route, [state.line]);
       if (path === "/api/auth/me") return route.fulfill({ json: staffAuthorityFixture({ user: { id: "test-user", username: "test", role: "admin" }, systemRoles: ["admin"], permissions: ["inventory:adjust", ...(options.catalogCreate ? ["inventory:create"] : [])] }) });
       if (path === "/api/product-variants") return route.fulfill({ json: catalog });
       if (path === "/api/warehouse/locations") return route.fulfill({ json: [{ id: 5, code: "RCV-01", name: "Receiving", warehouseId: 1, isActive: 1, locationType: "receiving" }] });
@@ -57,9 +61,9 @@ async function setup(page: Page, options: { catalogCreate?: boolean; catalogSku?
       const current = order(31);
       return route.fulfill({ json: { ...current, lines: options.unversionedOpen ? [{ ...state.line, unitVersion: undefined }] : current.lines } });
     }
-    if (path === "/api/receiving/31/close") {
+    if (path === "/api/v1/receiving/orders/31/post") {
       state.commands.push({ path, body: req.postDataJSON() });
-      return route.fulfill({ json: { success: true, linesProcessed: 1, unitsReceived: state.line.receivedQty } });
+      return respondToDockRequest(route, [state.line]);
     }
     if (path === "/api/receiving/31/lines") {
       const body = req.postDataJSON(); state.commands.push({ path, body });
@@ -108,7 +112,7 @@ async function setup(page: Page, options: { catalogCreate?: boolean; catalogSku?
     }
     if ("receivedQty" in body) {
       state.line.receivedQty = body.receivedQty;
-      state.line.status = body.receivedQty === 0 ? "pending"
+      state.line.status = body.receivedQty === 0 ? "counted_zero"
         : body.receivedQty < state.line.expectedQty ? "partial"
         : body.receivedQty === state.line.expectedQty ? "complete" : "overage";
     }
@@ -245,9 +249,9 @@ test("starting a shipment receipt retains its version and saves 525 cases before
   ]);
   await expect(control(page)).toContainText("Received: 525,000 pieces");
   await expect(page.getByTestId("btn-close-receipt")).toBeEnabled();
-  await page.getByTestId("btn-close-receipt").click();
+  await postReviewedReceipt(page);
   await expect(page.getByText("Receipt closed — inventory updated", { exact: true })).toBeVisible();
-  expect(state.commands.at(-1)?.path).toBe("/api/receiving/31/close");
+  expect(state.commands.at(-1)?.path).toBe("/api/v1/receiving/orders/31/post");
   expect(failures).toEqual([]);
 });
 
@@ -262,7 +266,7 @@ test("an unversioned open response offers a verified reload without sending an u
   await page.screenshot({ path: testInfo.outputPath("missing-version-recovery.png"), fullPage: true, animations: "disabled" });
   await refreshLine(page).click();
   await expect(refreshLine(page)).toHaveCount(0);
-  await expect(count(page)).toHaveValue("0");
+  await expect(count(page)).toHaveValue("");
   expect(state.commands).toHaveLength(1);
   await count(page).fill("525"); await done(page).click();
   await expectCountSaved(page);
@@ -336,9 +340,9 @@ test("opening a receipt does not mutate units; Confirm count preserves partial c
   expect(state.commands[1].body).toEqual({ receivedQty: 0, expectedUnitVersion: nextVersion });
   await expect(control(page)).toContainText("Received: 0 pieces");
   await expect(count(page)).toHaveValue("0");
-  await done(page).click(); await expect.poll(() => state.commands.length).toBe(3);
-  expect(state.commands[2].body).toEqual({ receivedQty: 0, expectedUnitVersion: nextVersion });
-  await expect(count(page)).toHaveValue("0");
+  await expect(confirmedCount(page)).toBeVisible();
+  await expect(done(page)).toHaveCount(0);
+  expect(state.commands).toHaveLength(2);
   const dialog = page.getByRole("dialog", { name: /Receipt TEST-RECEIPT-31/ });
   await expectModalFits(page, dialog);
   await page.screenshot({ path: testInfo.outputPath("receiving-unit-counts.png"), fullPage: true, animations: "disabled" });
@@ -423,6 +427,8 @@ test("late A response cannot overwrite a later A visit or the intervening receip
   await expect(page.getByRole("heading", { name: /Receipt TEST-RECEIPT-32/ })).toBeVisible();
   await page.evaluate(() => { history.pushState(null, "", "/receiving?open=31"); dispatchEvent(new PopStateEvent("popstate")); });
   await expect(page.getByRole("heading", { name: /Receipt TEST-RECEIPT-31/ })).toBeVisible();
+  await expect(count(page)).toHaveValue("399");
+  await page.getByRole("button", { name: "Discard count draft", exact: true }).click();
   await expect(count(page)).toHaveValue("401"); release();
   await expect.poll(() => state.committed).toBe(true);
   await expect(count(page)).toHaveValue("401"); expect(failures).toEqual([]);
@@ -484,7 +490,7 @@ test("partial-carton shipment preflight shows the exact piece receipt before cre
     } });
     if (req.method() === "POST" && path === "/api/inbound-shipments/42/create-receipt") {
       commands.push({ path, body: req.postDataJSON() });
-      return route.fulfill({ json: receipt(31) });
+      return route.fulfill({ json: { ...receipt(31), purchaseOrderId: 17 } });
     }
     return route.fallback();
   });
@@ -703,7 +709,7 @@ for (const scenario of [
       if (path === "/api/inbound-shipments/42/create-receipt" && request.method() === "POST") {
         state.writes.push({ path, body: request.postDataJSON() });
         if (scenario.remaining === 0) return route.fulfill({ status: 409, json: { error: "Custody source is already covered." } });
-        return route.fulfill({ json: receipt(32) });
+        return route.fulfill({ json: { ...receipt(32), purchaseOrderId: 17 } });
       }
       return route.fallback();
     });
@@ -796,6 +802,8 @@ test("a delayed receipt A reload cannot block receipt B or clear B's newer reloa
   // receipt ID stays the same; it must not inherit an obsolete reload lock.
   await page.evaluate(() => { history.pushState(null, "", "/receiving?open=31&purchase=purchase%3A17%3Alifecycle"); dispatchEvent(new PopStateEvent("popstate")); });
   await expect(count(page)).toBeEnabled();
+  await expect(count(page)).toHaveValue("399");
+  await page.getByRole("button", { name: "Discard count draft", exact: true }).click();
   await expect(count(page)).toHaveValue("401");
   await page.evaluate(() => { history.pushState(null, "", "/receiving?open=32"); dispatchEvent(new PopStateEvent("popstate")); });
   await expect(page.getByRole("heading", { name: /Receipt TEST-RECEIPT-32/ })).toBeVisible();
