@@ -18,6 +18,8 @@ import { dropshipVendorWalletResponseSchema } from "../../../../../shared/dropsh
 import { createDropshipUsdcDepositServiceFromEnv } from "../../infrastructure/dropship-usdc-deposit.factory";
 import { createDropshipAdminVendorLifecycleServiceFromEnv } from "./dropship-admin-vendor-lifecycle.routes";
 import type { DropshipAdminVendorLifecycleService } from "../../application/dropship-admin-vendor-lifecycle-service";
+import type { DropshipDirectSubscriptionService } from "../../application/dropship-direct-subscription-service";
+import { createDropshipDirectSubscriptionServiceFromEnv } from "../../infrastructure/dropship-direct-subscription.factory";
 import {
   createDropshipFinanceStepUpMiddleware,
   type DropshipFinanceStepUpDependencies,
@@ -49,6 +51,7 @@ export function registerDropshipWalletRoutes(
   usdcDepositService: UsdcDepositRouteService = createDropshipUsdcDepositServiceFromEnv(),
   vendorLifecycleReconciler?: Pick<DropshipAdminVendorLifecycleService, "reconcileQueuedWalletSettlements">,
   financeStepUpDeps?: DropshipFinanceStepUpDependencies,
+  directSubscriptionWebhookHandler?: Pick<DropshipDirectSubscriptionService, "handleVerifiedStripeWebhook">,
 ): void {
   app.get(
     "/api/dropship/admin/wallet/vendors/:vendorId",
@@ -162,6 +165,7 @@ export function registerDropshipWalletRoutes(
             action: event.kind,
           });
         }
+        let effectiveAction: string = event.kind;
         try {
           if (event.kind === "funding_method_setup_completed") {
             const registered = await service.registerFundingMethod(event.fundingMethod);
@@ -196,6 +200,19 @@ export function registerDropshipWalletRoutes(
                 actorId: `stripe-webhook:${event.providerEventId}`,
               },
             });
+          } else if (
+            event.kind === "ignored" &&
+            (directSubscriptionWebhookHandler || Boolean(process.env.STRIPE_SECRET_KEY))
+          ) {
+            const subHandler =
+              directSubscriptionWebhookHandler ?? createDropshipDirectSubscriptionServiceFromEnv();
+            const subResult = await subHandler.handleVerifiedStripeWebhook({
+              rawBody,
+              signature,
+            });
+            if (subResult.handled) {
+              effectiveAction = subResult.action;
+            }
           }
           await service.markStripeWebhookProcessed?.({ providerEventId: event.providerEventId });
         } catch (processingError) {
@@ -208,7 +225,7 @@ export function registerDropshipWalletRoutes(
         return res.json({
           received: true,
           eventType: event.eventType,
-          action: event.kind,
+          action: effectiveAction,
         });
       } catch (error) {
         return sendDropshipWalletError(res, error);

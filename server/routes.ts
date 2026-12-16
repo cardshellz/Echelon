@@ -77,6 +77,7 @@ import { registerDropshipAdminWorkerOpsRoutes } from "./modules/dropship/interfa
 import { registerDropshipAdminEbayOAuthBrandingRoutes } from "./modules/dropship/interfaces/http/dropship-admin-ebay-oauth-branding.routes";
 import { registerDropshipVendorCatalogRoutes } from "./modules/dropship/interfaces/http/dropship-vendor-catalog.routes";
 import { registerDropshipOnboardingRoutes } from "./modules/dropship/interfaces/http/dropship-onboarding.routes";
+import { registerDropshipDirectSubscriptionRoutes } from "./modules/dropship/interfaces/http/dropship-direct-subscription.routes";
 import { registerDropshipStoreConnectionRoutes } from "./modules/dropship/interfaces/http/dropship-store-connection.routes";
 import { registerDropshipShippingRoutes } from "./modules/dropship/interfaces/http/dropship-shipping.routes";
 import { registerDropshipListingShippingEstimateRoutes } from "./modules/dropship/interfaces/http/dropship-listing-shipping-estimate.routes";
@@ -162,6 +163,7 @@ export async function registerRoutes(
 
   registerAuthRoutes(app);
   registerDropshipAuthRoutes(app);
+  registerDropshipDirectSubscriptionRoutes(app);
   registerDropshipAdminCatalogRoutes(app);
   registerDropshipAdminStoreConnectionRoutes(app);
   registerDropshipAdminVendorLifecycleRoutes(app);

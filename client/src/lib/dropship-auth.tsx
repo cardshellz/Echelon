@@ -43,6 +43,26 @@ export interface DropshipAuthEmailStatus {
   hasPasskey: boolean;
 }
 
+export interface DropshipPurchasableBillingOption {
+  billingOptionId: string;
+  planId: string;
+  planName: string;
+  displayName: string;
+  billingInterval: "monthly" | "yearly";
+  currency: string;
+  retailPriceCents: number;
+  effectivePriceCents: number;
+  discountSourcePlanName: string | null;
+  isDefault: boolean;
+}
+
+export interface DropshipSubscriptionOptionsResponse {
+  emailVerified: boolean;
+  verifiedEmail: string | null;
+  activeStorefrontPlanName: string | null;
+  options: DropshipPurchasableBillingOption[];
+}
+
 export interface DropshipSensitiveProof {
   method: "email_mfa" | "passkey";
   verifiedAt: string;
@@ -113,6 +133,18 @@ interface DropshipAuthContextValue {
   }) => Promise<DropshipSensitiveProof>;
   registerPasskey: () => Promise<DropshipSessionPrincipal>;
   verifyPasskeyStepUp: (action: DropshipSensitiveAction) => Promise<DropshipSensitiveProof>;
+  getSubscriptionOptions: (email?: string) => Promise<DropshipSubscriptionOptionsResponse>;
+  startSubscriptionEmailVerification: (email: string) => Promise<void>;
+  completeSubscriptionEmailVerification: (input: {
+    email: string;
+    verificationCode: string;
+  }) => Promise<DropshipSubscriptionOptionsResponse>;
+  startSubscriptionCheckout: (input: {
+    email: string;
+    billingOptionId: string;
+    returnPath?: string;
+  }) => Promise<{ checkoutUrl: string; sessionId: string }>;
+  confirmSubscriptionCheckout: (sessionId: string) => Promise<DropshipSessionPrincipal>;
 }
 
 const DropshipAuthContext = createContext<DropshipAuthContextValue | null>(null);
@@ -321,6 +353,49 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
         [proof.action]: proof,
       }));
       return proof;
+    },
+    getSubscriptionOptions: async (email?: string) => {
+      const qs = email?.trim() ? `?email=${encodeURIComponent(email.trim())}` : "";
+      return await dropshipJson<DropshipSubscriptionOptionsResponse>(
+        `/api/dropship/subscription/options${qs}`,
+        { method: "GET" },
+      );
+    },
+    startSubscriptionEmailVerification: async (email: string) => {
+      await dropshipJson("/api/dropship/subscription/verify/start", {
+        method: "POST",
+        body: { email },
+      });
+    },
+    completeSubscriptionEmailVerification: async (input) => {
+      return await dropshipJson<DropshipSubscriptionOptionsResponse>(
+        "/api/dropship/subscription/verify/complete",
+        {
+          method: "POST",
+          body: input,
+        },
+      );
+    },
+    startSubscriptionCheckout: async (input) => {
+      return await dropshipJson<{ checkoutUrl: string; sessionId: string }>(
+        "/api/dropship/subscription/checkout/start",
+        {
+          method: "POST",
+          body: input,
+        },
+      );
+    },
+    confirmSubscriptionCheckout: async (sessionId: string) => {
+      const data = await dropshipJson<{
+        principal: DropshipSessionPrincipal;
+        sensitiveProofs?: Partial<Record<DropshipSensitiveAction, DropshipSensitiveProof>>;
+      }>("/api/dropship/subscription/checkout/confirm", {
+        method: "POST",
+        body: { sessionId },
+      });
+      setPrincipal(data.principal);
+      setSensitiveProofs(data.sensitiveProofs ?? {});
+      return data.principal;
     },
   }), [
     isLoading,

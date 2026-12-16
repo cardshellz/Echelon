@@ -590,6 +590,13 @@ export const VENDOR_ERROR_WORDS: Labels = Object.freeze({
   DROPSHIP_ORDER_SHIPPING_ADDRESS_REQUIRED: "This order has no shipping address yet.",
   DROPSHIP_RETURN_WINDOW_EXPIRED: "The return window for this order has closed.",
   DROPSHIP_RETURN_CREATE_INVALID_INPUT: "Check the order and quantities, then try again.",
+  DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE: "You already have an active .ops membership on this email. Click 'Check again' below to sign in.",
+  DROPSHIP_SUBSCRIPTION_OPTION_NOT_FOUND: "That .ops billing option isn't available right now. Reload the page and try again.",
+  DROPSHIP_SUBSCRIPTION_EMAIL_VERIFICATION_REQUIRED: "Verify your email with the 6-digit code first, then continue to checkout.",
+  DROPSHIP_SUBSCRIPTION_SESSION_EMAIL_MISMATCH: "That checkout belongs to a different email. Enter your email below to sign in.",
+  DROPSHIP_SUBSCRIPTION_CHECKOUT_INCOMPLETE: "Your Stripe checkout hasn't finished yet. Wait a few seconds and check again.",
+  DROPSHIP_SUBSCRIPTION_NOT_ACTIVE: "Your .ops subscription is still activating. Wait a few seconds and check again.",
+  DROPSHIP_STRIPE_SECRET_NOT_CONFIGURED: "Direct checkout isn't available right now. Use the cardshellz.com option below instead.",
 });
 
 export const VENDOR_PASSKEY_CANCELLED = "The passkey check was cancelled or timed out. Try again.";

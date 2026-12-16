@@ -4,6 +4,8 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  Check,
+  CreditCard,
   ExternalLink,
   Fingerprint,
   KeyRound,
@@ -12,6 +14,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
@@ -19,6 +22,7 @@ import { Label } from "@/components/ui/label";
 import {
   dropshipPortalPath,
   type DropshipAuthEmailStatus,
+  type DropshipSubscriptionOptionsResponse,
   useDropshipAuth,
 } from "@/lib/dropship-auth";
 import { OPS_MEMBERSHIP_URL } from "@/lib/dropship-listing-access";
@@ -28,6 +32,11 @@ type AuthStep = "email" | "returning" | "code" | "password" | "reset-password" |
 type PendingAction =
   | "lookup"
   | "sso-handoff"
+  | "subscription-confirm"
+  | "sub-options"
+  | "sub-verify-start"
+  | "sub-verify-complete"
+  | "sub-checkout"
   | "code-start"
   | "code-complete"
   | "password"
@@ -41,7 +50,10 @@ export default function DropshipPortalAuth() {
   const {
     completeBootstrap,
     completePasswordReset,
+    completeSubscriptionEmailVerification,
+    confirmSubscriptionCheckout,
     exchangeSsoHandoff,
+    getSubscriptionOptions,
     isAuthenticated,
     loginWithPasskey,
     loginWithPassword,
@@ -50,6 +62,8 @@ export default function DropshipPortalAuth() {
     platformPasskeyAvailable,
     startBootstrap,
     startPasswordReset,
+    startSubscriptionCheckout,
+    startSubscriptionEmailVerification,
   } = useDropshipAuth();
   const [step, setStep] = useState<AuthStep>("email");
   const [email, setEmail] = useState("");
@@ -62,7 +76,13 @@ export default function DropshipPortalAuth() {
   const [pendingAction, setPendingAction] = useState<PendingAction>(null);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [subscriptionOptions, setSubscriptionOptions] =
+    useState<DropshipSubscriptionOptionsResponse | null>(null);
+  const [selectedBillingOptionId, setSelectedBillingOptionId] = useState<string>("");
+  const [subCodeSent, setSubCodeSent] = useState(false);
+  const [subVerificationCode, setSubVerificationCode] = useState("");
   const ssoHandledRef = useRef(false);
+  const subscriptionReturnHandledRef = useRef(false);
 
   useEffect(() => {
     if (isAuthenticated) {
@@ -100,12 +120,76 @@ export default function DropshipPortalAuth() {
       });
   }, [exchangeSsoHandoff, setLocation]);
 
+  useEffect(() => {
+    if (subscriptionReturnHandledRef.current || typeof window === "undefined") {
+      return;
+    }
+    const url = new URL(window.location.href);
+    const sessionId = url.searchParams.get("subscription_session_id")?.trim();
+    if (!sessionId) {
+      return;
+    }
+    subscriptionReturnHandledRef.current = true;
+    url.searchParams.delete("subscription_session_id");
+    window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+
+    setPendingAction("subscription-confirm");
+    setError("");
+    setMessage("Activating your .ops subscription...");
+    confirmSubscriptionCheckout(sessionId)
+      .then(() => {
+        setMessage("");
+        setLocation(dropshipPortalPath("/onboarding"));
+      })
+      .catch((caught) => {
+        setMessage("");
+        setError(vendorErrorMessage(caught));
+      })
+      .finally(() => {
+        setPendingAction(null);
+      });
+  }, [confirmSubscriptionCheckout, setLocation]);
+
+  const normalizedEmail = emailValue(email);
+
+  useEffect(() => {
+    if (step !== "ineligible") {
+      return;
+    }
+    let cancelled = false;
+    setPendingAction("sub-options");
+    getSubscriptionOptions(normalizedEmail)
+      .then((res) => {
+        if (cancelled) return;
+        setSubscriptionOptions(res);
+        setSelectedBillingOptionId((prev) => {
+          if (prev && res.options.some((o) => o.billingOptionId === prev)) {
+            return prev;
+          }
+          const defaultOpt = res.options.find((o) => o.isDefault) ?? res.options[0];
+          return defaultOpt?.billingOptionId ?? "";
+        });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSubscriptionOptions(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setPendingAction((current) => (current === "sub-options" ? null : current));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [getSubscriptionOptions, normalizedEmail, step]);
+
   const canUsePasskey = passkeysSupported && emailStatus?.hasPasskey;
   const passkeyLabel = useMemo(
     () => platformPasskeyAvailable ? "Continue with passkey" : "Continue with security key",
     [platformPasskeyAvailable],
   );
-  const normalizedEmail = emailValue(email);
 
   async function run(action: PendingAction, task: () => Promise<void>) {
     setPendingAction(action);
@@ -137,6 +221,10 @@ export default function DropshipPortalAuth() {
     setPassword("");
     setResetPassword("");
     setResetPasswordConfirm("");
+    setSubscriptionOptions(null);
+    setSelectedBillingOptionId("");
+    setSubCodeSent(false);
+    setSubVerificationCode("");
     setMessage("");
     setError("");
   }
@@ -483,19 +571,190 @@ export default function DropshipPortalAuth() {
             )}
 
             {step === "ineligible" && (
-              <div className="mt-6 space-y-3">
-                <div className="rounded-md border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
-                  This email is not currently authorized for `.ops` dropship access. If you just subscribed, wait a few seconds and check again.
-                </div>
-                <Button asChild className="h-11 w-full gap-2 bg-[#C060E0] text-white hover:bg-[#a94bc9]">
+              <div className="mt-6 space-y-4">
+                <Alert>
+                  <AlertCircle className="h-4 w-4" />
+                  <AlertDescription>
+                    No active `.ops` subscription was found for {normalizedEmail}. Subscribe directly below or bundle on cardshellz.com.
+                  </AlertDescription>
+                </Alert>
+
+                {subscriptionOptions && subscriptionOptions.options.length > 0 && (
+                  <div className="space-y-3 rounded-md border border-border bg-card p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-foreground">Choose your .ops plan</span>
+                      {subscriptionOptions.activeStorefrontPlanName && (
+                        <Badge variant="secondary">
+                          {subscriptionOptions.activeStorefrontPlanName} pricing
+                        </Badge>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2">
+                      {subscriptionOptions.options.map((option) => {
+                        const isSelected = option.billingOptionId === selectedBillingOptionId;
+                        const hasDiscount = option.effectivePriceCents < option.retailPriceCents;
+                        const intervalShort = option.billingInterval === "monthly" ? "mo" : "yr";
+                        return (
+                          <Button
+                            key={option.billingOptionId}
+                            type="button"
+                            variant={isSelected ? "default" : "outline"}
+                            data-testid={`ops-plan-option-${option.billingInterval}`}
+                            onClick={() => setSelectedBillingOptionId(option.billingOptionId)}
+                            className="h-auto w-full justify-between px-3 py-3 text-left"
+                          >
+                            <span className="flex items-center gap-2">
+                              {isSelected && <Check className="h-4 w-4 shrink-0" />}
+                              <span className="font-medium">{option.displayName}</span>
+                              {option.discountSourcePlanName && (
+                                <Badge variant="secondary" className="ml-1">
+                                  {option.discountSourcePlanName} rate
+                                </Badge>
+                              )}
+                            </span>
+                            <span className="flex items-baseline gap-1.5">
+                              {hasDiscount && (
+                                <span className="text-xs line-through opacity-75">
+                                  {formatSubscriptionMoney(option.retailPriceCents, option.currency)}
+                                </span>
+                              )}
+                              <span className="font-semibold">
+                                {formatSubscriptionMoney(option.effectivePriceCents, option.currency)}/{intervalShort}
+                              </span>
+                            </span>
+                          </Button>
+                        );
+                      })}
+                    </div>
+
+                    {!subscriptionOptions.emailVerified ? (
+                      <div className="space-y-3 pt-1">
+                        <p className="text-xs text-muted-foreground">
+                          Verify {normalizedEmail} to check for .club member pricing and continue to checkout.
+                        </p>
+                        {!subCodeSent ? (
+                          <Button
+                            type="button"
+                            disabled={!normalizedEmail || pendingAction === "sub-verify-start"}
+                            data-testid="ops-subscribe-send-code"
+                            onClick={() =>
+                              run("sub-verify-start", async () => {
+                                await startSubscriptionEmailVerification(normalizedEmail);
+                                setSubCodeSent(true);
+                                setSubVerificationCode("");
+                                setMessage("Verification code sent.");
+                              })
+                            }
+                            className="h-11 w-full gap-2"
+                          >
+                            <Mail className="h-4 w-4" />
+                            {pendingAction === "sub-verify-start"
+                              ? "Sending verification code"
+                              : "Email 6-digit code to subscribe"}
+                          </Button>
+                        ) : (
+                          <div className="space-y-3">
+                            <div className="space-y-2">
+                              <Label>Verification code</Label>
+                              <InputOTP
+                                maxLength={6}
+                                value={subVerificationCode}
+                                onChange={setSubVerificationCode}
+                                containerClassName="justify-between"
+                              >
+                                <InputOTPGroup>
+                                  {Array.from({ length: 6 }).map((_, index) => (
+                                    <InputOTPSlot key={index} index={index} className="h-10 w-10 text-base" />
+                                  ))}
+                                </InputOTPGroup>
+                              </InputOTP>
+                            </div>
+                            <Button
+                              type="button"
+                              disabled={
+                                subVerificationCode.length !== 6 ||
+                                pendingAction === "sub-verify-complete"
+                              }
+                              data-testid="ops-subscribe-verify-code"
+                              onClick={() =>
+                                run("sub-verify-complete", async () => {
+                                  const verifiedOptions = await completeSubscriptionEmailVerification({
+                                    email: normalizedEmail,
+                                    verificationCode: subVerificationCode,
+                                  });
+                                  setSubscriptionOptions(verifiedOptions);
+                                  setMessage(
+                                    verifiedOptions.activeStorefrontPlanName
+                                      ? `Email verified — ${verifiedOptions.activeStorefrontPlanName} member pricing applied.`
+                                      : "Email verified. Ready to continue to checkout.",
+                                  );
+                                })
+                              }
+                              className="h-11 w-full gap-2"
+                            >
+                              {pendingAction === "sub-verify-complete"
+                                ? "Verifying code"
+                                : "Verify & check member pricing"}
+                              <ArrowRight className="h-4 w-4" />
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              disabled={pendingAction === "sub-verify-start"}
+                              onClick={() =>
+                                run("sub-verify-start", async () => {
+                                  await startSubscriptionEmailVerification(normalizedEmail);
+                                  setSubVerificationCode("");
+                                  setMessage("Sent a new verification code.");
+                                })
+                              }
+                              className="h-9 w-full gap-2"
+                            >
+                              <Mail className="h-4 w-4" />
+                              Send another code
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="space-y-2 pt-1">
+                        <Button
+                          type="button"
+                          disabled={!selectedBillingOptionId || pendingAction === "sub-checkout"}
+                          data-testid="ops-subscribe-checkout"
+                          onClick={() =>
+                            run("sub-checkout", async () => {
+                              const checkout = await startSubscriptionCheckout({
+                                email: normalizedEmail,
+                                billingOptionId: selectedBillingOptionId,
+                                returnPath: dropshipPortalPath("/login"),
+                              });
+                              window.location.assign(checkout.checkoutUrl);
+                            })
+                          }
+                          className="h-11 w-full gap-2"
+                        >
+                          <CreditCard className="h-4 w-4" />
+                          {pendingAction === "sub-checkout"
+                            ? "Opening Stripe Checkout"
+                            : "Continue to Stripe Checkout"}
+                          <ArrowRight className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <Button asChild variant="outline" className="h-11 w-full gap-2">
                   <a href={OPS_MEMBERSHIP_URL} target="_blank" rel="noreferrer">
-                    Sign up for .ops
+                    Purchase or bundle with .club on cardshellz.com
                     <ExternalLink className="h-4 w-4" />
                   </a>
                 </Button>
                 <Button
                   type="button"
-                  variant="outline"
+                  variant="ghost"
                   disabled={!normalizedEmail || pendingAction === "lookup"}
                   data-testid="auth-recheck-access"
                   onClick={() => run("lookup", async () => {
@@ -508,7 +767,7 @@ export default function DropshipPortalAuth() {
                     }
                     await sendVerificationCode();
                   })}
-                  className="h-11 w-full gap-2"
+                  className="h-10 w-full gap-2"
                 >
                   {pendingAction === "lookup" ? "Checking access" : "Just subscribed? Check again"}
                 </Button>
@@ -566,4 +825,13 @@ function descriptionForStep(step: AuthStep, email: string): string {
 
 function emailValue(email: string): string {
   return email.trim().toLowerCase();
+}
+
+function formatSubscriptionMoney(cents: number, currency = "USD"): string {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: currency.toUpperCase(),
+    minimumFractionDigits: cents % 100 === 0 ? 0 : 2,
+    maximumFractionDigits: 2,
+  }).format(cents / 100);
 }
