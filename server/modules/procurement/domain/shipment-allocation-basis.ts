@@ -1,3 +1,4 @@
+import { fixedChargeMethods } from "@shared/procurement/charge-allocation-policy";
 import { Decimal } from "decimal.js";
 import { canonicalJson } from "@shared/utils/canonical-json";
 import { shipmentPhysicalAllocationValue, type ShipmentPhysicalSource } from "@shared/procurement/shipment-physical-values";
@@ -12,7 +13,7 @@ import {
 
 const BasisDecimal = Decimal.clone({ precision: 40 });
 const METHODS = new Set(["by_volume", "by_weight", "by_chargeable_weight", "by_value", "by_quantity", "by_line_count"]);
-const TYPE_OVERRIDES: Record<string, string> = { duty: "by_value", tax: "by_value", brokerage: "by_line_count", inspection: "by_line_count", platform_fee: "by_line_count" };
+
 export const DIMENSIONAL_ALLOCATION_METHODS = new Set(["by_volume", "by_weight", "by_chargeable_weight"]);
 type Ratio = { numerator: bigint; denominator: bigint };
 const ZERO: Ratio = { numerator: BigInt(0), denominator: BigInt(1) };
@@ -157,9 +158,10 @@ export function projectShipmentProductValue(evidence: ShipmentAllocationEvidence
 }
 
 export function resolveShipmentAllocationMethod(costType: string, allocationMethod: string | null, shipmentDefault: string | null) {
-  const method = TYPE_OVERRIDES[costType] ?? allocationMethod ?? shipmentDefault ?? "by_volume";
+  const fixed = fixedChargeMethods[costType];
+  const method = fixed ?? allocationMethod ?? shipmentDefault ?? "by_volume";
   if (!METHODS.has(method)) throw new Error(`Unsupported shipment allocation method: ${method}`);
-  return { method, source: TYPE_OVERRIDES[costType] ? "cost_type_override" : allocationMethod ? "cost_row" : shipmentDefault ? "shipment_default" : "fallback_default" };
+  return { method, source: fixed ? "cost_type_override" : allocationMethod ? "cost_row" : shipmentDefault ? "shipment_default" : "fallback_default" };
 }
 
 function dimensionRatio(raw: string | number | null, lineId: number): { ratio: Ratio; normalized: string | null } {
