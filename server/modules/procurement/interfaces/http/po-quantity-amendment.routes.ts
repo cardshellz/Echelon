@@ -1,3 +1,4 @@
+import { PurchasingError } from "../../purchasing/purchasing.types";
 import type { Express, Request, Response } from "express";
 import { z } from "zod";
 import { db } from "../../../../db";
@@ -23,7 +24,7 @@ export function registerPoQuantityAmendmentRoutes(app: Express, service = create
   function failure(error: unknown, req: Request, res: Response) {
     if (error instanceof FinancialCommandError) return res.status(error.statusCode).set(error.responseHeaders ?? {}).json({ error: error.message, code: error.code, details: error.details });
     if (error instanceof PoQuantityAmendmentError) return res.status(error.statusCode).json({ error: error.message, code: error.code });
-    if (error instanceof PurchaseApprovalAuthorityError) return res.status(error.statusCode).json({ error: error.message, details: error.details });
+    if (error instanceof PurchaseApprovalAuthorityError || error instanceof PurchasingError) return res.status(error.statusCode).json({ error: error.message, details: error.details });
     if (error instanceof CostEvidenceError || error instanceof ShipmentTrackingError) return res.status(409).json({ error: error.message, code: "PO_AMENDMENT_COST_REVIEW" });
     if (error instanceof z.ZodError) return res.status(409).json({ error: "Recorded PO evidence is invalid. Review the source records.", code: "PO_AMENDMENT_SOURCE_INVALID" });
     logger.error("po_quantity_amendment_failed", { event: "po_quantity_amendment_failed", purchaseOrderId: req.params.id, actorId: req.session.user?.id, message: error instanceof Error ? error.message : "Unknown failure" });

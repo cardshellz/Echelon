@@ -1313,6 +1313,12 @@
   "procurement.po_deposits": [
     "modules/procurement"
   ],
+  "procurement.po_dispatch_actions": [
+    "modules/procurement"
+  ],
+  "procurement.po_dispatch_documents": [
+    "modules/procurement"
+  ],
   "procurement.po_email_outbox": [
     "modules/procurement"
   ],

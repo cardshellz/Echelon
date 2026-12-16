@@ -8,7 +8,7 @@ import { supplierDocumentSource } from "../fixtures/supplier-po-document.fixture
 import { SupplierPoDocumentError } from "../../application/supplier-po-document";
 const sourceReader = vi.hoisted(() => vi.fn());
 vi.mock("../../infrastructure/supplier-po-document.repository", () => ({ loadSupplierPoDocumentSource: sourceReader }));
-vi.mock("../../../../db", () => ({ db: {} }));
+vi.mock("../../../../db", () => ({ db: { transaction: (read: (tx: object) => unknown) => read({}) } }));
 vi.mock("../../../catalog", () => ({ catalogStorage: {} }));
 vi.mock("../../../warehouse", () => ({ warehouseStorage: {} }));
 vi.mock("../../../inventory", () => ({ inventoryStorage: {} }));

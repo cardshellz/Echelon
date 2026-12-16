@@ -13,7 +13,7 @@ const receipt = z.object({
 const line = z.object({
   id: databaseId, receivingOrderId: databaseId, purchaseOrderLineId: databaseId.nullable(),
   inboundShipmentLineId: databaseId.nullable(), productId: databaseId.nullable(), productVariantId: databaseId.nullable(),
-  receivedQty: quantity, reversedQty: quantity, unitsPerVariantSnapshot: databaseId.nullable(), revision: label,
+  receivedQty: quantity, reversedQty: quantity, replacementPieces: quantity, unitsPerVariantSnapshot: databaseId.nullable(), revision: label,
   putawayComplete: z.union([z.literal(0), z.literal(1)]), putawayLocationId: databaseId.nullable(),
   moved: quantity, unmatchedAudit: z.boolean(), custodyAcceptance: z.boolean(), acceptanceValid: z.boolean(),
 });
@@ -52,7 +52,7 @@ async function readReceiptEvidence(reader: WorkspaceReader, scope: OrderScope, a
     SELECT rl.id, rl.receiving_order_id AS "receivingOrderId", rl.purchase_order_line_id AS "purchaseOrderLineId",
       rl.inbound_shipment_line_id AS "inboundShipmentLineId", rl.product_id AS "productId",
       rl.product_variant_id AS "productVariantId", rl.units_per_variant_snapshot AS "unitsPerVariantSnapshot",
-      rl.received_qty AS "receivedQty", rl.reversed_qty AS "reversedQty", rl.updated_at::text AS revision,
+      rl.received_qty AS "receivedQty", rl.reversed_qty AS "reversedQty", rl.replacement_pieces AS "replacementPieces", rl.updated_at::text AS revision,
       rl.putaway_location_id AS "putawayLocationId", rl.putaway_complete AS "putawayComplete",
       COALESCE((SELECT sum(a.variant_quantity) FROM procurement.putaway_movement_allocations a
         WHERE a.receiving_line_id = rl.id), 0)::int AS moved,

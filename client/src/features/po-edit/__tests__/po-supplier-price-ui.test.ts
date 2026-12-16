@@ -34,10 +34,12 @@ describe("PO supplier-price capture UI", () => {
     }
   });
 
-  it("replaces the save-time new-product-only modal with persistent line intent", () => {
+  it("requires explicit line intent to update supplier prices on a new product", () => {
     expect(fullEditor).not.toContain("<AddToCatalogDialog");
     expect(fullEditor).not.toContain("catalogOriginallyAbsent");
-    expect(fullEditor).toContain("catalogWrite: vendorId ? { mode: \"upsert\" } : undefined");
+    expect(fullEditor).not.toContain('catalogWrite: vendorId ? { mode: "upsert" }');
+    expect(detail).toContain("const [saveToVendorCatalog, setSaveToVendorCatalog] = useState(false)");
+    expect(detail).not.toContain("setSaveToVendorCatalog(true)");
     expect(fullEditor).toContain("...(l.catalogWrite ? { catalogWrite: l.catalogWrite } : {})");
   });
 
@@ -48,9 +50,10 @@ describe("PO supplier-price capture UI", () => {
     expect(detail).toContain('queryKey: ["/api/vendor-products"]');
   });
 
-  it("keeps quick-create capture opt-in for existing catalog rows and suggested for new mappings", () => {
+  it("keeps quick-create supplier price capture opt-in for existing and new mappings", () => {
+    expect(quickCreate).toContain("const [inlineSaveToVendorCatalog, setInlineSaveToVendorCatalog] = useState(false)");
     expect(quickCreate).toContain("setInlineSaveToVendorCatalog(false)");
-    expect(quickCreate).toContain("setInlineSaveToVendorCatalog(true)");
+    expect(quickCreate).not.toContain("setInlineSaveToVendorCatalog(true)");
     expect(quickCreate).toContain('line.pricingSource === "manual"');
     expect(quickCreate).toContain('line.pricing.basis !== "extended_total"');
   });

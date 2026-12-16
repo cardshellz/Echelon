@@ -1,3 +1,4 @@
+import { formatPurchaseCents as formatCents } from "@/features/purchasing/purchase-workspace-format";
 import {
   formatMills,
   centsToMills,
@@ -244,15 +245,7 @@ export function formatActor(
   return `user:${actorId.slice(0, 7)}`;
 }
 
-export function formatCents(cents: number | null | undefined, opts?: { unitCost?: boolean }): string {
-  if (!cents && cents !== 0) return "$0.00";
-  const n = Number(cents) / 100;
-  if (opts?.unitCost && n > 0 && n !== parseFloat(n.toFixed(2))) {
-    // Sub-cent precision: show up to 4 decimal places
-    return `$${n.toFixed(4).replace(/0+$/, "")}`;
-  }
-  return `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
+export { formatCents };
 
 // Format per-unit cost at 4 decimals. Prefers unit_cost_mills when the line
 // carries it; falls back to centsToMills for legacy NULL-mills rows so the
@@ -290,7 +283,7 @@ export function formatStoredLineQuote(line: {
     line.pricingBasis === "extended_total" &&
     line.quotedTotalCents != null
   ) {
-    return `${formatCents(Number(line.quotedTotalCents))} quoted total`;
+    return `${formatCents(line.quotedTotalCents)} quoted total`;
   }
   if (
     line.pricingBasis === "per_piece" ||
@@ -324,14 +317,6 @@ export function genPoLineIdempotencyKey(): string {
   }
   return `po-line-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
-
-export function genPoEmailIdempotencyKey(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return (crypto as any).randomUUID();
-  }
-  return `po-email-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
 
 export type PoLineHttpCommand<TBody> = {
   idempotencyKey: string;
@@ -373,12 +358,6 @@ export type NavigationSnapshot = {
   poId: number | null;
   childHref: (destination: string) => string;
   isCurrent: () => boolean;
-};
-
-export type ExternalSendReview = NavigationSnapshot & {
-  poId: number;
-  poNumber: string;
-  expectedUpdatedAt: string;
 };
 
 export type VendorOption = {

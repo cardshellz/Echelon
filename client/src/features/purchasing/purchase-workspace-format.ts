@@ -1,4 +1,20 @@
 import { format, parseISO } from "date-fns";
+import { MoneyInputError, readIntegerCents, sumCents } from "@shared/money-read";
+
+/** A missing purchase amount cannot be counted as zero when aggregating drafts
+ * or open orders. Keep the display usable if a legacy integer is unreadable. */
+export function purchaseTotalCents(values: readonly unknown[]): number | null {
+  try {
+    return sumCents(values.map(value => readIntegerCents(value, "purchase amount", true)), "purchase total", true);
+  } catch (error) {
+    if (error instanceof MoneyInputError) return null;
+    throw error;
+  }
+}
+
+export function formatPurchaseCents(value: unknown): string {
+  return formatWorkspaceMoney(purchaseTotalCents([value]), "USD");
+}
 
 /** Keep null distinct from a recorded zero and preserve signed credit amounts. */
 export function formatWorkspaceMoney(cents: number | null, currency: string | null): string {

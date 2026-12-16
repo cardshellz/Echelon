@@ -30,6 +30,7 @@ import { createPurchasingCatalog } from "../purchasing/purchasing-catalog";
 import { createPurchasingCosting } from "../purchasing/purchasing-costing";
 import { createPurchasingEntryCommands } from "../purchasing/purchasing-entry-commands";
 import { createPurchasingEntryValidation } from "../purchasing/purchasing-entry-validation";
+import { createPoRevisionService } from "./po-revision.service";
 import { createPurchasingHeaderMutations } from "../purchasing/purchasing-header-mutations";
 import { createPurchasingLifecycleActions } from "../purchasing/purchasing-lifecycle-actions";
 import { createPurchasingLifecycleLocks } from "../purchasing/purchasing-lifecycle-locks";
@@ -168,6 +169,7 @@ export function createPurchasingService(
 
   return {
     // PO CRUD
+    revisions: createPoRevisionService(db, ctx.now, headerMutations),
     createPO: headerMutations.createPO,
     updatePO: headerMutations.updatePO,
     updateDeliverySchedule: headerMutations.updateDeliverySchedule,
@@ -200,6 +202,7 @@ export function createPurchasingService(
     workspaceApproval: lifecycleActions.workspaceApproval,
     readWorkspaceOrder: createWorkspaceReader(db),
     send: lifecycleActions.send,
+    supplierDispatch: lifecycleActions.supplierDispatch,
     authorizeEmailDispatch: lifecycleActions.authorizeEmailDispatch,
     recordEmailDispatch: lifecycleActions.recordEmailDispatch,
     sendToVendor: lifecycleActions.sendToVendor,

@@ -5,7 +5,7 @@ import { openReceivingLineOptions } from "./procurement-receiving-helpers";
 
 const STORAGE_KEY = "echelon:receipt-reversal:v1:test-user";
 type Request = { path: string; key: string; body: { qty?: number; reason: string; allowNegative: boolean } };
-type Options = { lost?: boolean; malformed?: boolean; rejected?: boolean; unconfirmed?: boolean; delayed?: boolean; permitted?: boolean; returnHistory?: boolean; missingReturnHistory?: boolean };
+type Options = { consumed?: boolean; lost?: boolean; malformed?: boolean; rejected?: boolean; unconfirmed?: boolean; delayed?: boolean; permitted?: boolean; returnHistory?: boolean; missingReturnHistory?: boolean };
 async function setup(page: Page, options: Options = {}) {
   const failures = await installFixtures(page);
   const state = { requests: [] as Request[], postings: 0, offline: false, detailUnavailable: false, actorId: "test-user", reads: 0, lineParentId: 31, historyFailure: false, historyPayload: [] as unknown };
@@ -19,7 +19,19 @@ async function setup(page: Page, options: Options = {}) {
   await page.route("**/api/**", async route => {
     const req = route.request(), path = new URL(req.url()).pathname;
     if (req.method() === "GET") {
-      if (path === "/api/auth/me") return route.fulfill({ json: staffAuthorityFixture({ user: { id: state.actorId, username: "test", role: "admin" }, systemRoles: ["admin"], permissions: ["purchasing:view", ...(options.permitted === false ? [] : ["purchasing:approve"])] }) });
+      if (path === "/api/auth/me") return route.fulfill({ json: staffAuthorityFixture({ user: { id: state.actorId, username: "test", role: "admin" }, systemRoles: ["admin"], permissions: ["purchasing:view", ...(options.permitted === false ? [] : ["purchasing:approve", "purchasing:correct_receipts", "purchasing:review_consumed_receipts"])] }) });
+      const review = path.match(/^\/api\/procurement\/receiving-(lines|orders)\/(\d+)\/reverse\/review$/);
+      if (review) {
+        const action = review[1] === "lines" ? "line" : "order";
+        const targetId = Number(review[2]);
+        return route.fulfill({ json: {
+          action, targetId, receivingOrderId: 31, reviewVersion: "f".repeat(64),
+          requiresConsumptionReview: options.consumed ?? false, canReviewConsumption: true,
+          lines: lines.filter(line => action === "order" || line.id === targetId)
+            .map(line => ({ lineId: line.id, remainingQty: 5, availableQty: options.consumed ? 3 : 5,
+              consumedQty: options.consumed ? 2 : 0, unitsPerVariant: 10, linkedInvoiceCount: 1 })),
+        } });
+      }
       if (path === "/api/receiving/31") {
         state.reads++;
         if (state.detailUnavailable) return route.fulfill({ status: 503, json: { error: "Detail unavailable" } });
@@ -103,9 +115,30 @@ test("durable rejection permits an explicitly reviewed correction with a new key
   await page.getByTestId("btn-reverse-confirm").click();
   await expect(page.getByText("Goods have already been consumed. Review the correction.", { exact: true })).toBeVisible();
   expect(await saved(page)).toBeNull(); expect(state.postings).toBe(0);
-  await page.getByTestId("input-reverse-qty").fill("1"); await page.getByTestId("input-reverse-allow-negative").check();
+  await page.getByTestId("input-reverse-qty").fill("1");
   await page.getByTestId("btn-reverse-confirm").click(); await expect(page.getByText("Receipt reversal confirmed", { exact: true })).toBeVisible();
-  expect(state.requests[1].key).not.toBe(state.requests[0].key); expect(state.requests[1].body).toMatchObject({ qty: 1, allowNegative: true }); expect(failures).toEqual([]);
+  expect(state.requests[1].key).not.toBe(state.requests[0].key); expect(state.requests[1].body).toMatchObject({ qty: 1, allowNegative: false, reviewVersion: "f".repeat(64) }); expect(failures).toEqual([]);
+});
+test("a correction after a sale requires a reviewed count and cannot consume unavailable inventory", async ({ page }) => {
+  const { state, failures } = await setup(page, { consumed: true }); await open(page);
+  const submit = page.getByTestId("btn-reverse-confirm");
+  await expect(submit).toBeDisabled();
+  await page.getByLabel("Recount or sale reference").fill("Recount 327");
+  const confirm = page.getByRole("checkbox", { name: /I verified the prior use/ });
+  await confirm.check();
+  await expect(submit).toBeEnabled();
+  await page.getByTestId("input-reverse-qty").fill("4");
+  await expect(submit).toBeDisabled();
+  await expect(page.getByText(/Only free stock/)).toBeVisible();
+  expect(state.requests).toEqual([]);
+  await page.getByTestId("input-reverse-qty").fill("1");
+  await expect(confirm).not.toBeChecked();
+  await confirm.check();
+  await submit.click();
+  await expect(page.getByText("Receipt reversal confirmed", { exact: true })).toBeVisible();
+  expect(state.requests[0].body).toMatchObject({ qty: 1, allowNegative: false, reviewVersion: "f".repeat(64),
+    consumptionReview: { confirmed: true, evidenceReference: "Recount 327" } });
+  expect(failures).toEqual([]);
 });
 test("a rejection without durable identity retains the original request", async ({ page }) => {
   const { state, failures } = await setup(page, { unconfirmed: true }); await open(page);

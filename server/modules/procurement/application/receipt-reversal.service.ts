@@ -1,4 +1,10 @@
 import { readIntegerMills } from "@shared/money-read";
+import { ValidationError } from "@shared/errors";
+import type { ReceiptReversalAction, ReceiptReversalOrderInput } from "@shared/procurement/receipt-reversal-command";
+import { ReceiptReversalError } from "../domain/receipt-reversal-error";
+export { ReceiptReversalError } from "../domain/receipt-reversal-error";
+import { assertReceiptCorrectionReplay, checkReceiptCorrection, receiptCorrectionAuthority, receiptCorrectionSnapshot } from "./receipt-correction-review";
+import { flagInvoicesForReceiptChange } from "./ap-receipt-rematch";
 import { purchaseReceiptCapacity } from "../domain/receipt-admission";
 import { readPurchaseAssignments } from "../infrastructure/purchase-receipt-assignments.repository";
 /**
@@ -13,16 +19,14 @@ import { readPurchaseAssignments } from "../infrastructure/purchase-receipt-assi
  *   1. Inserts uniquely identified reversal evidence. The HTTP command owner
  *      saves its exact response in this transaction; old groups need review.
  *   2. Decrements the lot(s) created by that receiving line at the ORIGINAL
- *      lot cost (exact mills round-trip — never re-costed). Insufficient
- *      on-hand blocks with REVERSAL_INSUFFICIENT_ON_HAND unless the caller
- *      passes allowNegative where inventory policy permits it (audited;
- *      unavailable after quantity-ledger activation).
+ *      lot cost (integer mills). Additional review never allows the
+ *      removal of reserved or missing stock.
  *   3. Decrements purchase_order_lines.received_qty by qty × units_per_variant
  *      from the frozen receipt or exact original PO posting, and re-evaluates the
  *      PO line status + PO header status (received → partially_received when
  *      warranted).
- *   4. Re-opens AP invoice matching on the PO line when invoice lines were
- *      already matched (match_status → 'pending') and flags the reversal row.
+ *   4. Flags live AP invoice lines for quantity review. Existing exceptions
+ *      and financial facts remain intact.
  *   5. Writes inventory_transactions audit rows (transaction_type
  *      'receipt_reversal') referencing the original receipt + reversal id.
  *
@@ -65,17 +69,6 @@ export interface ReversalInventoryCore {
     userId?: string | null;
     allowNegative?: boolean;
   }, tx?: any): Promise<{ lotUnitCostMills: number | null }>;
-}
-
-export class ReceiptReversalError extends Error {
-  constructor(
-    message: string,
-    public statusCode: number = 400,
-    public details?: any,
-  ) {
-    super(message);
-    this.name = "ReceiptReversalError";
-  }
 }
 
 export type ReversalLineResult = {
@@ -174,8 +167,8 @@ export const __testing__ = {
 
 // ── Service ─────────────────────────────────────────────────────────────────
 
-export interface ReverseOrderParams {
-  receivingOrderId: number; reason: string; idempotencyKey: string; allowNegative?: boolean; userId?: string | null;
+export interface ReverseOrderParams extends ReceiptReversalOrderInput {
+  receivingOrderId: number; idempotencyKey: string; userId?: string | null;
 }
 export interface ReverseLineParams extends Omit<ReverseOrderParams, "receivingOrderId"> { receivingLineId: number; qty: number; }
 
@@ -188,6 +181,10 @@ function validateReversalParams(params: Omit<ReverseOrderParams, "receivingOrder
   if (params.allowNegative !== undefined && typeof params.allowNegative !== "boolean") throw new ReceiptReversalError("allowNegative must be boolean", 400, { code: "INVALID_REVERSAL_OVERRIDE" });
 }
 
+function rejectNegativeOverride(input: ReceiptReversalOrderInput): void {
+  if (input.allowNegative) throw new ValidationError("Negative stock cannot be used for a receipt correction.");
+}
+
 export function reversalEvidenceReviewRequired(): ReceiptReversalError {
   return new ReceiptReversalError("This reversal key has historical posting evidence without a matching saved command response. Review reversal history before starting another correction.", 409, { code: "RECEIPT_REVERSAL_EVIDENCE_REVIEW_REQUIRED" });
 }
@@ -196,7 +193,16 @@ export class ReceiptReversalService {
   constructor(
     private db: DrizzleDb,
     private inventoryCore: ReversalInventoryCore | null = null,
+    private clock: () => Date = () => new Date(),
   ) {}
+
+  async reviewCorrection(action: ReceiptReversalAction, targetId: number, actorId: string) {
+    return this.db.transaction(async tx => {
+      await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`);
+      const authority = await receiptCorrectionAuthority(tx, actorId, false);
+      return (await receiptCorrectionSnapshot(tx, action, targetId, authority, false)).review;
+    });
+  }
 
   /**
    * Reverse a single receiving line (partial qty allowed).
@@ -206,19 +212,9 @@ export class ReceiptReversalService {
    *   <= received_qty - reversed_qty.
    * @param params.idempotencyKey Required. Unique across all reversals; a
    *   retry must match the original operator, scope, target and intent.
-   * @param params.allowNegative Elevated-permission override: when the lot's
-   *   on-hand is insufficient (qty already consumed/sold), post the decrement
-   *   only before quantity-ledger activation and flag the reversal row. The
-   *   inventory owner rejects negative overrides after activation. Default: block.
+   * @param params.allowNegative Legacy field. A negative override is rejected.
    */
-  async reverseReceivingLine(params: {
-    receivingLineId: number;
-    qty: number;
-    reason: string;
-    idempotencyKey: string;
-    allowNegative?: boolean;
-    userId?: string | null;
-  }): Promise<ReversalLineResult> {
+  async reverseReceivingLine(params: ReverseLineParams): Promise<ReversalLineResult> {
     validateReversalParams(params, params.receivingLineId, "line", params.qty);
     return this.db.transaction((tx) => this.reverseReceivingLineInTransaction(tx, params));
   }
@@ -226,6 +222,7 @@ export class ReceiptReversalService {
   async reverseReceivingLineInTransaction(tx: ReceiptReversalTransaction, params: ReverseLineParams): Promise<ReversalLineResult> {
     validateReversalParams(params, params.receivingLineId, "line", params.qty);
     await lockInventoryCostGraph(tx);
+    const authority = await receiptCorrectionAuthority(tx, params.userId, true);
     const existing = await readReversalKeyEvidence(tx, params.idempotencyKey);
     if (existing.length > 0) {
       const row = existing[0];
@@ -240,14 +237,19 @@ export class ReceiptReversalService {
         apReconciliationReopened: Number(row.ap_reconciliation_reopened) === 1, idempotentReplay: true,
       });
       if (!parsed.success || row.ap_reconciliation_reopened === null || ![0, 1].includes(Number(row.ap_reconciliation_reopened))) throw reversalEvidenceReviewRequired();
+      await assertReceiptCorrectionReplay(tx, parsed.data, params, authority);
       return parsed.data;
     }
+    rejectNegativeOverride(params);
+    const receivingOrderId = await this.lockLineSource(tx, params.receivingLineId);
+    const recordReview = await checkReceiptCorrection(tx, "line", params.receivingLineId, params, authority);
     const result = await this.applyLineReversal(tx, {
-      ...params, reason: params.reason.trim(), allowNegative: params.allowNegative === true,
+      ...params, receivingOrderId, reason: params.reason.trim(), allowNegative: false,
       userId: params.userId ?? null, reversalScope: "line", orderReversalId: null,
     });
     if (result.purchaseOrderId) await this.reevaluatePo(tx, result.purchaseOrderId, params.userId ?? null, params.reason.trim());
     const { purchaseOrderId: _poId, ...lineResult } = result;
+    await recordReview([lineResult], this.clock());
     return lineResult;
   }
 
@@ -256,13 +258,7 @@ export class ReceiptReversalService {
    * reversible qty, each for its full remaining amount. One transaction;
    * one order_reversal_id group linking the per-line reversal rows.
    */
-  async reverseReceivingOrder(params: {
-    receivingOrderId: number;
-    reason: string;
-    idempotencyKey: string;
-    allowNegative?: boolean;
-    userId?: string | null;
-  }): Promise<ReversalResult> {
+  async reverseReceivingOrder(params: ReverseOrderParams): Promise<ReversalResult> {
     validateReversalParams(params, params.receivingOrderId, "order");
     return this.db.transaction((tx) => this.reverseReceivingOrderInTransaction(tx, params));
   }
@@ -270,11 +266,13 @@ export class ReceiptReversalService {
   async reverseReceivingOrderInTransaction(tx: ReceiptReversalTransaction, params: ReverseOrderParams): Promise<ReversalResult> {
     validateReversalParams(params, params.receivingOrderId, "order");
     await lockInventoryCostGraph(tx);
+    const authority = await receiptCorrectionAuthority(tx, params.userId, true);
     // Old groups cannot prove their original PO response or complete membership.
     if ((await readReversalKeyEvidence(tx, params.idempotencyKey)).length > 0) throw reversalEvidenceReviewRequired();
+    rejectNegativeOverride(params);
     const { receivingOrderId, idempotencyKey, userId } = params;
     const normalizedReason = params.reason.trim();
-    const allowNegative = params.allowNegative === true;
+    const allowNegative = false;
     // Lock the order; must be closed.
     const orderRows = await tx.execute(sql`
       SELECT id, status, purchase_order_id
@@ -312,6 +310,7 @@ export class ReceiptReversalService {
 
     const capability = (await readReceiptReturnCapabilities(tx, receivingOrderId)).order;
     if (!capability.allowed) throw new ReceiptReversalError(capability.reason, 409, { code: capability.code, receivingOrderId });
+    const recordReview = await checkReceiptCorrection(tx, "order", receivingOrderId, params, authority);
 
     const reversals: ReversalLineResult[] = [];
     let orderReversalGroupId: number | null = null;
@@ -322,7 +321,7 @@ export class ReceiptReversalService {
       const remaining = (Number(row.received_qty) || 0) - (Number(row.reversed_qty) || 0);
       if (`${idempotencyKey}:line:${lineId}`.length > 100) throw new ReceiptReversalError("Reversal audit key is too long", 400, { code: "INVALID_IDEMPOTENCY_KEY" });
       const result = await this.applyLineReversal(tx, {
-        receivingLineId: lineId,
+        receivingOrderId, receivingLineId: lineId,
         qty: remaining,
         reason: normalizedReason,
         idempotencyKey: `${idempotencyKey}:line:${lineId}`,
@@ -352,6 +351,7 @@ export class ReceiptReversalService {
       if (update) poStatusUpdate = update;
     }
 
+    await recordReview(reversals, this.clock());
     return { receivingOrderId, reversals, poStatusUpdate };
   }
 
@@ -414,27 +414,7 @@ export class ReceiptReversalService {
     `);
   }
 
-  /**
-   * Apply one line reversal inside an existing transaction. Returns the
-   * reversal row plus the touched PO id (for header re-evaluation by the
-   * caller).
-   */
-
-  private async applyLineReversal(
-    tx: any,
-    params: {
-      receivingLineId: number;
-      qty: number;
-      reason: string;
-      idempotencyKey: string;
-      allowNegative: boolean;
-      userId: string | null;
-      reversalScope: "line" | "order";
-      orderReversalId: number | null;
-    },
-  ): Promise<ReversalLineResult & { purchaseOrderId: number | null }> {
-    const { receivingLineId, qty, reason, idempotencyKey, allowNegative, userId } = params;
-
+  private async lockLineSource(tx: ReceiptReversalTransaction, receivingLineId: number): Promise<number> {
     // Identify without a lock, then take the parent before any child/source lock.
     const identity = await tx.execute(sql`
       SELECT receiving_order_id FROM procurement.receiving_lines WHERE id = ${receivingLineId}
@@ -448,6 +428,30 @@ export class ReceiptReversalService {
       code: "RECEIPT_NOT_CLOSED", receivingOrderId,
     });
     await this.lockReceiptPurchaseSources(tx, receivingOrderId, receivingLineId);
+    return receivingOrderId;
+  }
+
+  /**
+   * Apply one line reversal inside an existing transaction. Returns the
+   * reversal row plus the touched PO id (for header re-evaluation by the
+   * caller).
+   */
+
+  private async applyLineReversal(
+    tx: any,
+    params: {
+      receivingOrderId: number;
+      receivingLineId: number;
+      qty: number;
+      reason: string;
+      idempotencyKey: string;
+      allowNegative: boolean;
+      userId: string | null;
+      reversalScope: "line" | "order";
+      orderReversalId: number | null;
+    },
+  ): Promise<ReversalLineResult & { purchaseOrderId: number | null }> {
+    const { receivingOrderId, receivingLineId, qty, reason, idempotencyKey, allowNegative, userId } = params;
 
     // 1. Lock and re-read the line after the parent and purchase source locks.
     const lineRows = await tx.execute(sql`
@@ -571,8 +575,8 @@ export class ReceiptReversalService {
     // 5. Inventory: decrement lot(s) at the ORIGINAL cost + location level +
     //    ledger row — via the inventory module's public API (writer-ratchet:
     //    procurement never writes inventory.* tables directly). Throws
-    //    InsufficientOnHandForReversalError when consumed/sold, unless
-    //    allowNegative. The whole transaction rolls back on failure.
+    //    InsufficientOnHandForReversalError if stock has become unavailable.
+    //    The whole transaction rolls back on failure.
     if (!this.inventoryCore) {
       throw new ReceiptReversalError("Inventory reversal service is unavailable", 500, {
         code: "REVERSAL_INVENTORY_UNAVAILABLE",
@@ -649,18 +653,7 @@ export class ReceiptReversalService {
         WHERE id = ${poLineId}
       `);
 
-      // 7. AP reconciliation: if any vendor invoice lines linked to this PO
-      //    line are already matched, re-open them (match_status → pending)
-      //    and flag the reversal row.
-      const apRows = await tx.execute(sql`
-        UPDATE procurement.vendor_invoice_lines
-        SET match_status = 'pending',
-            updated_at = NOW()
-        WHERE purchase_order_line_id = ${poLineId}
-          AND match_status = 'matched'
-        RETURNING id
-      `);
-      apReopened = (apRows.rows?.length ?? 0) > 0;
+      apReopened = await flagInvoicesForReceiptChange(tx, poLineId, newReceivedQty, this.clock());
     }
 
     // 8. Backfill the reversal row with the lot cost snapshot + AP flag.

@@ -86,7 +86,11 @@ export function projectReceipts(
       invalid(receivingOrderId);
       continue;
     }
-    const net = (line.receivedQty - line.reversedQty) * units;
+    const net = (line.receivedQty - line.reversedQty) * units - line.replacementPieces;
+    if (net < 0) {
+      invalid(receivingOrderId);
+      continue;
+    }
     credits.set(owner, (credits.get(owner) ?? 0) + net);
     costs.push({ receiptId: receivingOrderId, purchaseOrderLineId: owner });
     if (line.putawayComplete === 0 && net > 0) dock.push({ ...line, units });

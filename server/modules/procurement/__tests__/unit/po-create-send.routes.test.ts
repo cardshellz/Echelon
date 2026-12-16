@@ -375,43 +375,36 @@ describe("Settings endpoints", () => {
 });
 
 describe("purchase-order email outbox routes", () => {
+  const execute = vi.fn();
   let server: { url: string; close: () => Promise<void> };
 
   beforeEach(async () => {
     poEmailOutboxMocks.enqueue.mockReset();
     poEmailOutboxMocks.list.mockReset();
     poEmailOutboxMocks.replay.mockReset();
-    server = await startServer(buildApp(buildPurchasingMock()));
+    execute.mockReset();
+    server = await startServer(buildApp(buildPurchasingMock({ supplierDispatch: { execute } })));
   });
 
   afterEach(async () => {
     await server.close();
   });
 
-  it("queues an immutable delivery intent and returns 202", async () => {
-    poEmailOutboxMocks.enqueue.mockResolvedValue({
-      delivery: { id: 91, status: "queued", toEmail: "vendor@example.com" },
-      replayed: false,
-    });
-    const { status, body, headers } = await jsonRequest(
-      server.url,
-      "POST",
-      "/api/purchase-orders/42/send-email",
-      { toEmail: "vendor@example.com", message: "Please confirm" },
-      "po-email-intent-91",
-    );
-
+  it("queues only a reviewed document as the authenticated operator", async () => {
+    execute.mockResolvedValue({ receipt: { id: 91 }, replayed: false });
+    const command = { kind: "email", intent: "initial", reviewVersion: "a".repeat(64), confirmed: true,
+      documentId: 31, toEmail: "vendor@example.com", message: "Please confirm" };
+    const url = "/api/purchase-orders/42/dispatches";
+    const { status, body, headers } = await jsonRequest(server.url, "POST", url, command, "po-email-intent-91");
     expect(status).toBe(202);
-    expect(body.delivery).toMatchObject({ id: 91, status: "queued" });
+    expect(body.receipt).toEqual({ id: 91 });
     expect(headers.get("idempotency-replayed")).toBe("false");
-    expect(poEmailOutboxMocks.enqueue).toHaveBeenCalledWith({
-      purchaseOrderId: 42,
-      toEmail: "vendor@example.com",
-      ccEmail: undefined,
-      message: "Please confirm",
-      idempotencyKey: "po-email-intent-91",
-      createdBy: "test-user",
-    });
+    expect(execute).toHaveBeenCalledWith(42, "test-user", "po-email-intent-91", command);
+    for (const override of [{ actorId: "another-user" }, { confirmed: false }, { documentId: 0 }, { intent: "new" }]) {
+      expect((await jsonRequest(server.url, "POST", url, { ...command, ...override }, "po-email-intent-92")).status).toBe(400);
+    }
+    expect((await jsonRequest(server.url, "POST", url, command, null)).status).toBe(400);
+    expect(execute).toHaveBeenCalledTimes(1);
   });
 
   it("requires a valid idempotency key and strict email input", async () => {
@@ -449,26 +442,14 @@ describe("purchase-order email outbox routes", () => {
     expect(poEmailOutboxMocks.list).toHaveBeenCalledWith(42);
   });
 
-  it("replays a dead letter through a separate idempotent operator intent", async () => {
-    poEmailOutboxMocks.replay.mockResolvedValue({
-      delivery: { id: 92, status: "queued", replayOfId: 91 },
-      replayed: true,
-    });
-    const { status, headers } = await jsonRequest(
-      server.url,
-      "POST",
-      "/api/purchase-orders/42/email-deliveries/91/replay",
-      {},
-      "po-email-replay-91",
-    );
-    expect(status).toBe(202);
-    expect(headers.get("idempotency-replayed")).toBe("true");
-    expect(poEmailOutboxMocks.replay).toHaveBeenCalledWith({
-      purchaseOrderId: 42,
-      deliveryId: 91,
-      idempotencyKey: "po-email-replay-91",
-      createdBy: "test-user",
-    });
+  it.each(["send-email", "email-deliveries/91/replay"])("prevents %s bypassing approval and intent", async path => {
+    const { status, body } = await jsonRequest(server.url, "POST", "/api/purchase-orders/42/" + path,
+      { toEmail: "vendor@example.com" }, "po-email-intent-92");
+    expect(status).toBe(409);
+    expect(body.details.code).toBe("PO_DISPATCH_REVIEW_REQUIRED");
+    expect(poEmailOutboxMocks.enqueue).not.toHaveBeenCalled();
+    expect(poEmailOutboxMocks.replay).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
   });
 });
 
@@ -617,4 +598,3 @@ describe("purchase-order line transactional idempotency routes", () => {
     expect(headers.get("retry-after")).toBe("7");
   });
 });
-

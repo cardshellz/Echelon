@@ -191,11 +191,20 @@ databaseTests.sequential("receiving frozen units PostgreSQL guarantees", () => {
     }
     pool = new pg.Pool({ connectionString: DATABASE_URL, max: 8,
       ssl: /localhost|127\.0\.0\.1/.test(DATABASE_URL!) ? false : { rejectUnauthorized: false } });
-    for (const name of ["catalog", "procurement", "warehouse", "inventory"]) {
+    for (const name of ["catalog", "procurement", "warehouse", "inventory", "identity"]) {
       await pool.query(`CREATE SCHEMA ${name}`);
       ownedSchemas.push(name);
     }
     for (const table of TABLES) await pool.query(fixtureTable(table));
+    for (const table of [schema.users, schema.authRoles, schema.authPermissions, schema.authRolePermissions, schema.authUserRoles]) {
+      await pool.query(fixtureTable(table));
+    }
+    await pool.query("INSERT INTO identity.users(id,username,password,active) VALUES($1,'reversal-operator','unused-test-password',1)", [actorId]);
+    await pool.query(`INSERT INTO identity.auth_roles(id,name) VALUES(1,'reversal-role');
+      INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(1,'purchasing','approve','purchasing'),
+        (2,'purchasing','correct_receipts','purchasing');
+      INSERT INTO identity.auth_role_permissions(role_id,permission_id) VALUES(1,1),(1,2)`);
+    await pool.query("INSERT INTO identity.auth_user_roles(user_id,role_id) VALUES($1,1)", [actorId]);
     await installPreOpeningQuantityAuthorityFixture(pool);
     // Start from real pre-221 column shape and preserve a historical line. No
     // application backfill is run, and replay uses the same migration text.
@@ -270,7 +279,7 @@ databaseTests.sequential("receiving frozen units PostgreSQL guarantees", () => {
   });
 
   beforeEach(async () => {
-    if (ownedSchemas.length !== 4) throw new Error("Receiving fixture schema ownership not established");
+    if (ownedSchemas.length !== 5) throw new Error("Receiving fixture schema ownership not established");
     await resetFixtureWithEmptyReceivingCustody(pool, `TRUNCATE ${TABLES.map(qualifiedTable).join(",")} RESTART IDENTITY CASCADE`);
     await pool.query("DELETE FROM public.audit_events WHERE actor=$1", [actorId]);
     await clearCommands();
@@ -583,7 +592,7 @@ databaseTests.sequential("receiving frozen units PostgreSQL guarantees", () => {
       expect((await pool.query("SELECT received_qty,status FROM procurement.purchase_order_lines WHERE id=21")).rows)
         .toEqual([{ received_qty: 250, status: "partially_received" }]);
       expect((await pool.query("SELECT match_status FROM procurement.vendor_invoice_lines WHERE id=71")).rows)
-        .toEqual([{ match_status: "pending" }]);
+        .toEqual([{ match_status: "qty_discrepancy" }]);
       expect((await pool.query("SELECT qty_on_hand,unit_cost_mills FROM inventory.inventory_lots")).rows)
         .toEqual([{ qty_on_hand: 1, unit_cost_mills: "93750" }]);
       await executeReversal("later-reversal");

@@ -14,6 +14,7 @@ import { useProcurementNavigation, useProcurementSearch } from "@/hooks/use-proc
 import { parseProcurementRecord, procurementListChildHref } from "@/lib/procurement-navigation";
 import { createReceivingNavigationSession, type ReceivingNavigationVisit } from "@/lib/receiving-navigation-session";
 import { useReceiptReversal } from "@/hooks/use-receipt-reversal";
+import { useCorrectionReview } from "@/features/purchasing/ReceiptCorrectionReview";
 import { useReceivingEntry } from "@/hooks/use-receiving-entry";
 import { useAuth } from "@/lib/auth";
 import { ReceivingEntryRecoveryNotice } from "@/components/purchasing/ReceivingEntryRecoveryNotice";
@@ -503,9 +504,10 @@ DEF-456,25,,,5.00,,Location TBD`;
   } | null>(null);
   const [reverseQty, setReverseQty] = useState<string>("");
   const [reverseReason, setReverseReason] = useState("");
-  const [reverseAllowNegative, setReverseAllowNegative] = useState(false);
   const [reverseError, setReverseError] = useState<string | null>(null);
   const reversal = useReceiptReversal();
+  const correction = useCorrectionReview(reverseTarget, selectedReceipt?.id, reverseQty,
+    !reversal.ready || !reversal.allowed || !!reversal.recovery || !!reversal.error);
 
   const reversalsQuery = useQuery({
     queryKey: ["/api/procurement/receiving-orders", selectedReceipt?.id, "reversals"],
@@ -557,7 +559,7 @@ DEF-456,25,,,5.00,,Location TBD`;
       setReverseTarget(null);
       setReverseQty("");
       setReverseReason("");
-      setReverseAllowNegative(false);
+      correction.reset();
       toast({ title: "Receipt reversal confirmed", description: `Receipt #${result.receivingOrderId}: the saved reversal result was verified.` });
     },
     onError: (error: Error, submission) => {
@@ -1121,7 +1123,7 @@ DEF-456,25,,,5.00,,Location TBD`;
     setReverseTarget({ scope: "line", lineId: line.id, lineLabel: line.sku || `Line #${line.id}`, maxQty: remaining });
     setReverseQty(String(remaining));
     setReverseReason("");
-    setReverseAllowNegative(false);
+    correction.reset();
   }
 
   function renderReceivedCount(line: ReceivingLine) {
@@ -2319,7 +2321,7 @@ DEF-456,25,,,5.00,,Location TBD`;
                         setReverseTarget({ scope: "order" });
                         setReverseQty("");
                         setReverseReason("");
-                        setReverseAllowNegative(false);
+                        correction.reset();
                       }}
                       data-testid="btn-reverse-order"
                       disabled={entryBlocked || entryMutation.isPending || quarantineCommandPending || reversalBlocked || !receiptReversalCapability.allowed}
@@ -2331,7 +2333,7 @@ DEF-456,25,,,5.00,,Location TBD`;
                 </div>
 
                 {selectedReceipt.status === "closed" && !receiptReversalCapability.allowed && <div className="space-y-2 text-sm"><p>{receiptReversalCapability.reason}</p><Button variant="outline" size="sm" onClick={() => setReceiptLoadAttempt(attempt => attempt + 1)}>Reload receipt return history</Button></div>}
-                {selectedReceipt.status === "closed" && !reversal.allowed && <p className="text-sm text-muted-foreground">Purchasing approval permission is required to reverse a receipt.</p>}
+                {selectedReceipt.status === "closed" && !reversal.allowed && <p className="text-sm text-muted-foreground">Purchasing approval and receipt correction permissions are required.</p>}
                 {!quarantineAcceptAll.allowed && quarantineAcceptAll.reason && (selectedReceipt.status === "open" || selectedReceipt.status === "receiving") && <p className="text-sm text-muted-foreground">Accept all: {quarantineAcceptAll.reason}</p>}
                 {holdDraft && <p role="status" className="text-sm">Finish or discard the quarantine details before reviewing this receipt.</p>}
 
@@ -2747,8 +2749,8 @@ DEF-456,25,,,5.00,,Location TBD`;
               {reverseTarget?.scope === "order" ? "Reverse entire receipt" : `Reverse ${reverseTarget?.lineLabel ?? "line"}`}
             </DialogTitle>
             <DialogDescription className="text-xs">
-              Posts a compensating reversal: inventory lots are decremented at their original cost and the
-              linked PO line's received quantity is reduced. The original receipt quantities remain recorded.
+              This removes available stock at its recorded cost and reduces the quantity credited to the purchase.
+              The original receipt stays in history.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
@@ -2787,22 +2789,7 @@ DEF-456,25,,,5.00,,Location TBD`;
                 data-testid="input-reverse-reason"
               />
             </div>
-            <label className="flex items-start gap-2 text-sm">
-              <input
-                type="checkbox"
-                checked={reverseAllowNegative}
-                onChange={(e) => setReverseAllowNegative(e.target.checked)}
-                className="mt-1"
-                disabled={reversalBlocked}
-                data-testid="input-reverse-allow-negative"
-              />
-              <span>
-                Allow negative inventory override{" "}
-                <span className="text-xs text-muted-foreground">
-                  (audited; inventory safeguards may block this override)
-                </span>
-              </span>
-            </label>
+            {correction.panel}
             <div className="flex gap-2 justify-end">
               <Button variant="outline" onClick={() => setReverseTarget(null)} data-testid="btn-reverse-cancel">
                 {reversal.recovery ? "Close" : "Cancel"}
@@ -2812,6 +2799,7 @@ DEF-456,25,,,5.00,,Location TBD`;
                 disabled={
                   quarantineCommandPending ||
                   reversalBlocked ||
+                  correction.blocked ||
                   reverseReason.trim().length === 0 ||
                   (reverseTarget?.scope === "line" &&
                     (!Number.isInteger(Number(reverseQty)) ||
@@ -2822,7 +2810,8 @@ DEF-456,25,,,5.00,,Location TBD`;
                   if (!reverseTarget || !selectedReceipt || reversalBlocked) return;
                   try {
                     if (reverseTarget.scope === "line") assertReceiptReversalLineTarget(selectedReceipt.id, reverseTarget.lineId!, selectedReceipt.lines ?? []);
-                    const payload = { reason: reverseReason.trim(), allowNegative: reverseAllowNegative };
+                    if (!correction.payload) return;
+                    const payload = { reason: reverseReason.trim(), allowNegative: false, ...correction.payload };
                     submitReversal(reverseTarget.scope === "line"
                       ? { action: "line", receivingOrderId: selectedReceipt.id, targetId: reverseTarget.lineId!, payload: { ...payload, qty: Number(reverseQty) } }
                       : { action: "order", receivingOrderId: selectedReceipt.id, targetId: selectedReceipt.id, payload });

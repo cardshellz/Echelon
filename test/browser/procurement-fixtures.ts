@@ -73,7 +73,9 @@ export async function installFixtures(page: Page, options: { permissions?: reado
     else if (/\/purchase-orders\/\d+\/exceptions$/.test(path)) json = { exceptions: [] };
     else if (/\/purchase-orders\/\d+\/quantity-amendment\/history$/.test(path)) json = { entries: [], nextCursor: null };
     else if (/\/purchase-orders\/\d+\/history$/.test(path)) json = { history: [] };
-    else if (/\/purchase-orders\/\d+\/email-deliveries$/.test(path)) json = { deliveries: [] };
+    else if (/\/purchase-orders\/\d+\/dispatches\/history$/.test(path)) {
+      json = { purchaseOrderId: Number(path.split("/")[3]), entries: [] };
+    }
     else if (path === "/api/purchase-orders") json = { purchaseOrders: [], total: 0 };
     else if (["/api/purchase-orders/work-list", "/api/ap-payments/work-list", "/api/vendor-invoices/work-list"].includes(path)) json = { items: [], total: 0, limit: Number(new URL(request.url()).searchParams.get("limit") ?? 50), offset: Number(new URL(request.url()).searchParams.get("offset") ?? 0), nextOffset: null };
     else if (path === "/api/inbound-shipments/42") json = shipment;

@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useInfiniteQuery, useQuery, type InfiniteData } from "@tanstack/react-query";
-import { format } from "date-fns";
 import { SUPPLIER_RETURN_MAX_REASON_LENGTH, supplierReturnOptionsSchema, supplierReturnPreviewInputSchema, supplierReturnRecordInputSchema, type SupplierReturnStockPreview, type SupplierReturnStockOptions } from "@shared/procurement/supplier-return";
 
 import { apVendorOptionsQuery } from "./ap-work-list-query";
@@ -9,6 +8,7 @@ import { type ShipmentQuantityDraft } from "@/lib/shipment-unit-entry";
 import { verifySupplierReturnPreview } from "@/lib/supplier-return-command";
 import { financialCommandFetchJson, FinancialCommandRequestError } from "@/lib/financial-command";
 import { ShipmentQuantityControl } from "@/components/purchasing/ShipmentQuantityControl";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -17,17 +17,19 @@ import { SupplierReturnValue } from "./SupplierReturnValue";
 import type { SupplierReturnCommands } from "./use-supplier-return-commands";
 
 type Selected = { option: SupplierReturnOption; draft: ShipmentQuantityDraft };
-export function SupplierReturnCreate({ commands, initialVendorId, purchaseOrderId, receivingOrderId, onCancel }: {
+export function SupplierReturnCreate({ commands, initialVendorId, purchaseOrderId, receivingOrderId, onCancel, clock = () => new Date() }: {
   commands: SupplierReturnCommands; initialVendorId: number | null; purchaseOrderId: number | null; receivingOrderId: number | null; onCancel: () => void;
+  clock?: () => Date;
 }) {
   const [vendorId, setVendorId] = useState(initialVendorId);
   const [selected, setSelected] = useState<Record<number, Selected>>({});
   const [reviewed, setReviewed] = useState<SupplierReturnStockPreview | null>(null);
-  const [date, setDate] = useState(() => format(new Date(), "yyyy-MM-dd"));
+  const [date, setDate] = useState(() => clock().toISOString().slice(0, 10));
   const [reference, setReference] = useState("");
   const [supplierReference, setSupplierReference] = useState("");
   const [reason, setReason] = useState("");
   const [confirmed, setConfirmed] = useState(false);
+  const [resolution, setResolution] = useState<"credit" | "replacement">("credit");
   const [previewPending, setPreviewPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const generation = useRef(0);
@@ -73,6 +75,7 @@ export function SupplierReturnCreate({ commands, initialVendorId, purchaseOrderI
     const actor = commands.userId;
     try {
       const payload = supplierReturnRecordInputSchema.parse({ vendorId: reviewed.vendorId, lines: reviewed.lines.map(({ inventoryLotId, quantity }) => ({ inventoryLotId, quantity })), expectedSourceFingerprint: reviewed.sourceFingerprint,
+        ...(resolution === "replacement" ? { resolution } : {}),
         returnCalendarDate: date, evidenceReference: reference, reason, ...(supplierReference.trim() ? { supplierReference } : {}) });
       setError(null); await commands.execute({ command: "record", payload, reviewed });
     } catch (failure) {
@@ -83,7 +86,7 @@ export function SupplierReturnCreate({ commands, initialVendorId, purchaseOrderI
     }
   }
   return <section aria-label="Record accepted stock return" className="space-y-5">
-    <p className="text-sm text-muted-foreground">Record goods collected from accepted inventory. Original receipts and purchase quantities remain in history. Supplier credit documents are recorded separately.</p>
+    <p className="text-sm text-muted-foreground">Record goods collected from accepted inventory at dispatch. The original receipt stays in history. Supplier credit documents are recorded separately.</p>
     <div className="space-y-1"><Label htmlFor="return-vendor">Supplier</Label><select id="return-vendor" className="w-full rounded border bg-background p-2" disabled={blocked || vendors.isPending || vendors.isError} value={vendorId ?? ""} onChange={event => { invalidateReview(); setVendorId(event.target.value ? Number(event.target.value) : null); }}><option value="">Choose supplier</option>{vendors.data?.map(vendor => <option key={vendor.id} value={vendor.id}>{vendor.name}</option>)}</select>
       {vendors.isError && <div role="alert">Suppliers are unavailable. <Button variant="outline" onClick={() => void vendors.refetch()}>Retry suppliers</Button></div>}
     </div>
@@ -106,6 +109,18 @@ export function SupplierReturnCreate({ commands, initialVendorId, purchaseOrderI
       <h2 className="text-lg font-semibold">Review the collection</h2>
       {reviewed.lines.map(line => <div key={line.inventoryLotId} className="space-y-2 border-b pb-3"><p className="font-medium">{line.lotNumber} · {line.locationCode}</p><p>{line.quantity.toLocaleString()} recorded units × {line.unitsPerVariant.toLocaleString()} pieces = {line.basePieces.toLocaleString()} pieces to return</p><p className="text-xs text-muted-foreground">Receipt #{line.sourceProof.origin.receivingOrderId}, purchase #{line.sourceProof.origin.purchaseOrderId}{line.sourceProof.transfers.length ? `, ${line.sourceProof.transfers.length} verified transfer(s)` : ""}</p><SupplierReturnValue value={line.costs} label={`Lot ${line.lotNumber} value`} /></div>)}
       <SupplierReturnValue value={reviewed.totals} label="Total inventory value to remove" />
+      <fieldset disabled={blocked} className="space-y-2">
+        <legend className="font-medium">What did the supplier agree to?</legend>
+        <RadioGroup value={resolution} disabled={blocked} onValueChange={value => {
+          if (value !== "credit" && value !== "replacement") return;
+          setResolution(value);
+          setConfirmed(false);
+        }}>
+          <Label className="flex items-start gap-3"><RadioGroupItem value="credit" />Credit. Accounts payable tracks the supplier’s credit separately.</Label>
+          <Label className="flex items-start gap-3"><RadioGroupItem value="replacement" />Replacement. Reopen the returned pieces on the original purchase and any linked shipment.</Label>
+        </RadioGroup>
+        <p className="text-sm text-muted-foreground">Record only after the goods leave. Use the UTC collection date. This removes inventory once for all selected lines.</p>
+      </fieldset>
       {reviewed.costProvisional && <p className="text-sm rounded border border-amber-400 p-3">This value includes provisional costs. Later verified cost updates remain in the return value history; this does not establish the supplier's credit amount.</p>}
       <fieldset disabled={blocked} className="space-y-3"><div className="grid sm:grid-cols-2 gap-3"><div><Label htmlFor="return-date">Collection date</Label><Input id="return-date" type="date" value={date} onChange={event => { setDate(event.target.value); setConfirmed(false); }} /></div><div><Label htmlFor="return-reference">Collection evidence reference</Label><Input id="return-reference" value={reference} maxLength={1000} onChange={event => { setReference(event.target.value); setConfirmed(false); }} /></div></div>
       <div><Label htmlFor="return-supplier-reference">Supplier return reference (optional)</Label><Input id="return-supplier-reference" value={supplierReference} maxLength={200} onChange={event => { setSupplierReference(event.target.value); setConfirmed(false); }} /></div>

@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import { readAp } from "./workspace/ap";
+import { computePayloadHash } from "../application/po-exceptions.service";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
-  poApprovalTiers, poEvents, poExceptions, poReceipts, poRevisions, poStatusHistory,
+  poApprovalTiers, poEvents, poExceptions, poReceipts, poRevisions, poStatusHistory, receivingOrders,
   purchaseOrders, purchaseOrderLines, purchasingRecommendationPoHandoffs,
   vendorInvoiceLines, vendorInvoicePoLinks, vendorInvoices,
 } from "@shared/schema/procurement.schema";
@@ -22,7 +24,7 @@ import { costInteger } from "../../inventory/cost-evidence-values.api";
 import { readPoLineProductChangeBlocks, readPoLineRemovalBlocks } from "./po-line-composition.repository";
 
 // Changes to reviewed behavior invalidate uncommitted previews; committed receipts still replay.
-const PO_LINE_REVIEW_VERSION = 5;
+const PO_LINE_REVIEW_VERSION = 6;
 /** Same event type the catalog product merge writes, so one query returns every
  * product-identity correction on a PO, whichever owner made it. */
 const PRODUCT_IDENTITY_EVENT = "product_identity_corrected";
@@ -66,7 +68,18 @@ export async function readQuantityAmendmentSource(tx: AmendmentTransaction, purc
   const allInvoiceLines = activeIds.length ? await tx.select().from(vendorInvoiceLines).where(inArray(vendorInvoiceLines.vendorInvoiceId, activeIds)).orderBy(asc(vendorInvoiceLines.id)).for("update") : [];
   const lineIds = new Set(lines.map((line) => line.id));
   const invoiceLines = allInvoiceLines.filter((line) => line.purchaseOrderLineId === null || lineIds.has(line.purchaseOrderLineId));
-  const receipts = await tx.select().from(poReceipts).where(eq(poReceipts.purchaseOrderId, purchaseOrderId)).orderBy(asc(poReceipts.id));
+  const receipts = await tx.select({ posting: poReceipts, receiptNumber: receivingOrders.receiptNumber, status: receivingOrders.status })
+    .from(poReceipts).leftJoin(receivingOrders, eq(receivingOrders.id, poReceipts.receivingOrderId))
+    .where(eq(poReceipts.purchaseOrderId, purchaseOrderId)).orderBy(asc(poReceipts.id));
+  const receiptImpact = receipts.map(({ posting, receiptNumber, status }) => {
+    if (!receiptNumber || !status || !lineIds.has(posting.purchaseOrderLineId)) {
+      throw new PoQuantityAmendmentError("Review missing receipt ownership before amending this order.", "PO_AMENDMENT_RECEIPT_INVALID");
+    }
+    return { receiptId: posting.receivingOrderId, receiptNumber, status,
+      lineId: posting.purchaseOrderLineId, acceptedPieces: posting.qtyReceived };
+  });
+  const ap = await readAp(tx, { orderId: purchaseOrderId, vendorId: header.vendorId,
+    currency: header.currency, lineIds: [...lineIds] });
   const exceptions = await tx.select().from(poExceptions).where(and(eq(poExceptions.poId, purchaseOrderId), inArray(poExceptions.kind, ["match_mismatch", "qty_short", "qty_over"]))).orderBy(asc(poExceptions.id)).for("update");
   const dependencies = await readPoAmendmentDependencies(tx, lines.filter(line => line.lineType === "product").map(line => line.id));
   // Row locks do not cover newly inserted tiers or a new DEFAULT settings row.
@@ -80,8 +93,8 @@ export async function readQuantityAmendmentSource(tx: AmendmentTransaction, purc
   const facts = { header, lines, invoices, invoiceLines, recommendationOwned: handoffs.length > 0, removalBlocks, productChangeBlocks };
   // Full row versions cover price metadata, counters, invoice void/payment changes,
   // receipt evidence and variance approvals. No client amount is authoritative.
-  const sourceVersion = createHash("sha256").update(canonicalJson({ reviewVersion: PO_LINE_REVIEW_VERSION, facts, actor, links, handoffs, receipts, exceptions, dependencies, requireApproval, procurementPolicyRevision: policy.revision, approvalTiers })).digest("hex");
-  return { facts, actor, sourceVersion, exceptions, dependencies, requireApproval, approvalTiers };
+  const sourceVersion = createHash("sha256").update(canonicalJson({ reviewVersion: PO_LINE_REVIEW_VERSION, facts, actor, links, handoffs, receipts, ap: ap.evidence, exceptions, dependencies, requireApproval, procurementPolicyRevision: policy.revision, approvalTiers })).digest("hex");
+  return { facts, actor, sourceVersion, exceptions, dependencies, requireApproval, approvalTiers, ap, receiptImpact };
 }
 
 export async function persistQuantityAmendment(
@@ -184,15 +197,28 @@ export async function persistQuantityAmendment(
 export async function recordQuantityAmendmentResult(tx: AmendmentTransaction,
   source: Awaited<ReturnType<typeof readQuantityAmendmentSource>>, plan: AmendmentPlan,
   saved: Awaited<ReturnType<typeof persistQuantityAmendment>>, actorId: string, commandKey: string,
-  approvedAt: Date, approvalEvidence: PurchaseApprovalSnapshot) {
+  approvedAt: Date, approvalEvidence: PurchaseApprovalSnapshot,
+  decision: ReturnType<typeof import("../application/workspace/approval-decision").legacyApprovalDecision>) {
   const { header, lines } = source.facts;
   const { revisionNumber, afterHeader, afterLines } = saved;
+  const settlement = plan.preview.impact?.settlement;
+  if (settlement?.overpaymentCents && settlement.overpaymentCents > 0) {
+    // Record a review, never a supplier credit, refund or cash mutation.
+    const kind = "credit_memo_pending";
+    const payload = { source: "po_amendment", revisionNumber, settlement, totalCents: plan.preview.afterTotalCents };
+    await tx.insert(poExceptions).values({
+      poId: header.id, kind, severity: "warn", status: "open", payload,
+      payloadHash: computePayloadHash(header.id, kind, payload), title: "Review supplier credit or refund",
+      message: "The revised order is below the recorded payment. Check AP before applying a credit or refund.",
+      detectedAt: approvedAt, detectedBy: "system", updatedAt: approvedAt,
+    });
+  }
   const lineEdit = isLineEdit(plan);
   const [event] = await tx.insert(poEvents).values({
     poId: header.id, eventType: lineEdit ? "line_amendment_approved" : "quantity_amendment_approved", actorType: "user", actorId, createdAt: approvedAt,
     payloadJson: {
       contractVersion: 1, commandKey, revisionNumber, reason: plan.preview.reason, approvedAt: approvedAt.toISOString(),
-      approvalEvidence: source.actor, approval_authority: approvalEvidence, reviewedSourceVersion: source.sourceVersion,
+      approvalEvidence: source.actor, approval_authority: approvalEvidence, decision, reviewedSourceVersion: source.sourceVersion,
       closedPurchaseOrderConfirmed: plan.preview.closedPurchaseOrder === true,
       preview: plan.preview, before: { header, lines }, after: { header: afterHeader, lines: afterLines },
       supersededMatchExceptions: saved.superseded, quantityExceptions: saved.quantityExceptions, resultingMatchSourceFingerprint: saved.resultingMatchSourceFingerprint,

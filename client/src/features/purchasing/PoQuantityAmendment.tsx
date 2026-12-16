@@ -167,7 +167,11 @@ function Editor({ context: loadedContext, storageKey, setBusy, onSaved, onReload
     mutationFn: async (request: PoQuantityPreviewRequest) => {
       const raw = await financialCommandFetchJson<unknown>(`${root}/preview`, { method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) });
       const result = poQuantityAmendmentPreviewSchema.parse(raw);
-      if (result.purchaseOrderId !== context.purchaseOrderId || result.sourceVersion !== request.sourceVersion || !result.previewVersion || !result.impact) throw new Error("The complete quantity and cost preview could not be loaded. Reload the PO before approving.");
+      if (
+        result.purchaseOrderId !== context.purchaseOrderId || result.sourceVersion !== request.sourceVersion ||
+        result.currency !== context.currency || result.reason !== request.reason ||
+        !result.previewVersion || !result.impact?.settlement || !result.impact.receipts
+      ) throw new Error("The complete quantity and cost preview could not be loaded. Reload the PO before approving.");
       return { request, preview: result };
     },
     onMutate: () => setBusy(true),
@@ -312,7 +316,7 @@ export function PoQuantityAmendment({ purchaseOrderId, status }: { purchaseOrder
   }
   const storageKey = `po-quantity-amendment:${user?.id}:${purchaseOrderId}`;
   const root = `/api/purchase-orders/${purchaseOrderId}/quantity-amendment`;
-  const context = useQuery({ queryKey: [root, editorKey], enabled: open, staleTime: 0, refetchOnWindowFocus: false,
+  const context = useQuery({ queryKey: [root, user?.id, editorKey], enabled: open && !!user?.id, staleTime: 0, refetchOnWindowFocus: false,
     queryFn: async () => {
       const loaded = poQuantityAmendmentContextSchema.parse(await financialCommandFetchJson(root, { credentials: "include" }));
       if (loaded.purchaseOrderId !== purchaseOrderId) throw new Error("The loaded editor does not match this PO. Reload the purchase order.");
@@ -335,7 +339,7 @@ export function PoQuantityAmendment({ purchaseOrderId, status }: { purchaseOrder
         <DialogHeader><DialogTitle>Edit purchase order</DialogTitle><DialogDescription>Add or remove line items, change a line's product, edit quantities and prices, then review all changes before administrator approval.</DialogDescription></DialogHeader>
         {context.isPending && <p>Loading current PO evidence…</p>}
         {context.error && <p role="alert" className="text-sm text-destructive">Could not load correction evidence. {context.error.message}</p>}
-        {context.data && <Editor key={editorKey} context={context.data} storageKey={storageKey} setBusy={setBusy} onSaved={refresh} onReload={() => { changeOpen(false); refresh(); }} />}
+        {context.data && <Editor key={`${storageKey}:${editorKey}`} context={context.data} storageKey={storageKey} setBusy={setBusy} onSaved={refresh} onReload={() => { changeOpen(false); refresh(); }} />}
       </DialogContent>
     </Dialog>
   </>;

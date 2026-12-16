@@ -29,6 +29,8 @@ run.sequential("real receiving custody commands and normal inventory recognition
       ('custody-inactive','custody-inactive','unused','admin',0),('custody-scoped','custody-scoped','unused','admin',1);
       INSERT INTO identity.auth_roles(id,name,is_system) VALUES(10,'Approver',0),(11,'Inventory',0),(12,'Scoped',0);
       INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(10,'inventory','adjust','inventory'),(11,'purchasing','approve','purchasing');
+      INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(12,'purchasing','correct_receipts','purchasing');
+      INSERT INTO identity.auth_role_permissions(role_id,permission_id) VALUES(10,12);
       INSERT INTO identity.auth_user_roles(user_id,role_id) VALUES('custody-approver',10),('custody-inventory',11),('custody-inactive',10),('custody-scoped',12);
       INSERT INTO identity.auth_role_permissions(role_id,permission_id,constraints) VALUES(10,10,NULL),(10,11,NULL),(11,10,NULL),(12,10,'{"warehouseId":1}'),(12,11,'{"warehouseId":1}')`);
     const commandModule = await import("../../application/receiving-quarantine.commands");

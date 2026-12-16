@@ -55,6 +55,23 @@ async function review(page: Page) { await page.getByRole("button", { name: "Revi
 async function fillCollection(page: Page) { await page.getByLabel("Collection date", { exact: true }).fill("2026-10-20"); await page.getByLabel("Collection evidence reference", { exact: true }).fill("COLLECT-17"); await page.getByLabel("Supplier return reference (optional)", { exact: true }).fill("RMA-17"); await page.getByLabel("Reason for return", { exact: true }).fill("Supplier collected damaged packaging"); await page.getByRole("checkbox", { name: /I verified the collected goods/ }).check(); }
 async function record(page: Page) { await fillCollection(page); await page.getByRole("button", { name: "Record collected supplier return", exact: true }).click(); }
 
+test("dispatching a replacement requires fresh confirmation and offers no credit action", async ({ page }) => {
+  const { state, failures } = await setup(page);
+  await selectStock(page); await review(page); await fillCollection(page);
+  const submit = page.getByRole("button", { name: "Record collected supplier return", exact: true });
+  await expect(submit).toBeEnabled();
+  await page.getByRole("radio", { name: /Replacement/ }).click();
+  await expect(submit).toBeDisabled();
+  await page.getByRole("checkbox", { name: /I verified the collected goods/ }).check();
+  await submit.click();
+  await expect(page).toHaveURL(/supplier-returns\/9/);
+  await expect(page.getByRole("heading", { name: /Replacement requested/ })).toBeVisible();
+  await expect(page.getByRole("link", { name: /Record supplier credit/ })).toHaveCount(0);
+  expect(state.requests).toHaveLength(1);
+  expect(state.requests[0].body.resolution).toBe("replacement");
+  expect(failures).toEqual([]);
+});
+
 test("reviews frozen receive units, records exact component values and retains source history", async ({ page }, info) => {
   const { state, failures } = await setup(page); await selectStock(page); await expect(page.getByText("20 pieces to return", { exact: false })).toBeVisible();
   await expect(page.getByRole("checkbox", { name: "Return lot LOT-502", exact: true })).toBeDisabled(); await expect(page.getByText(/mixed source history/)).toBeVisible();

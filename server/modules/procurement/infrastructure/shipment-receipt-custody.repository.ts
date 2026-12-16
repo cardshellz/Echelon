@@ -36,7 +36,8 @@ export async function readShipmentReceiptCustodyCoverage(executor: CoverageExecu
           AND rl.inbound_shipment_line_id IS NOT NULL THEN pol.purchase_order_id END) AS "purchaseOrderId",
         ro.inbound_shipment_id AS "inboundShipmentId",ro.status AS "receiptStatus",
         rl.purchase_order_line_id AS "purchaseOrderLineId",rl.inbound_shipment_line_id AS "inboundShipmentLineId",
-        rl.units_per_variant_snapshot AS "unitsPerVariantSnapshot",rl.received_qty AS "receivedQty",rl.reversed_qty AS "reversedQty"
+        rl.units_per_variant_snapshot AS "unitsPerVariantSnapshot",rl.received_qty AS "receivedQty",rl.reversed_qty AS "reversedQty",
+        rl.replacement_pieces AS "replacementPieces"
       FROM procurement.receiving_lines rl JOIN procurement.receiving_orders ro ON ro.id=rl.receiving_order_id
       LEFT JOIN procurement.purchase_order_lines pol ON pol.id=rl.purchase_order_line_id
       WHERE ro.status='closed' AND ((ro.inbound_shipment_id=${scope.inboundShipmentId}

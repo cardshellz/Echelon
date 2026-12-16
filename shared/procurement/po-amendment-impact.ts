@@ -21,6 +21,16 @@ export type PoAmendmentReturnedCost = z.infer<typeof poAmendmentReturnedCostSche
 
 export const poAmendmentImpactSchema = z
   .object({
+    // Older immutable previews predate the AP and receipt breakdown.
+    settlement: z.object({
+      invoiceCount: quantity, paymentCount: quantity, creditCount: quantity,
+      invoiceCents: money.nullable(), paidCents: money.nullable(), creditCents: money.nullable(),
+      overpaymentCents: money.nonnegative().nullable(), openCents: money.nonnegative().nullable(),
+      reviewRequired: z.boolean(),
+    }).strict().optional(),
+    receipts: z.array(z.object({
+      receiptId: id, receiptNumber: z.string(), status: z.string(), lineId: id, acceptedPieces: quantity,
+    }).strict()).optional(),
     quantities: z.array(
       z
         .object({

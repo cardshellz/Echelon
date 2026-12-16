@@ -19,7 +19,7 @@ function evidence(): ReceiptEvidence {
     receipts: [{ id: 20, purchaseOrderId: 1, inboundShipmentId: 200, number: "R", status: "closed", revision: "1" }],
     lines: [{
       id: 30, receivingOrderId: 20, purchaseOrderLineId: 10, inboundShipmentLineId: 2, productId: 21,
-      productVariantId: 111, receivedQty: 51, reversedQty: 1, unitsPerVariantSnapshot: 10, revision: "1",
+      productVariantId: 111, receivedQty: 51, reversedQty: 1, replacementPieces: 0, unitsPerVariantSnapshot: 10, revision: "1",
       putawayComplete: 0, putawayLocationId: 1, moved: 10, unmatchedAudit: false, custodyAcceptance: false, acceptanceValid: false,
     }],
     postings: [{ id: 40, receivingOrderId: 20, receivingLineId: 30, purchaseOrderId: 1, purchaseOrderLineId: 10, qtyReceived: 510 }],
@@ -38,6 +38,17 @@ describe("order workspace quantities", () => {
       assignedPieces: 600, unassignedPieces: 0,
     });
     expect(input).toEqual(before);
+  });
+
+  it("reopens the exact assignment only for the returned replacement pieces", () => {
+    const input = evidence();
+    input.lines[0].replacementPieces = 150;
+    const adjusted = { ...product, receivedQty: 350 };
+    const receipts = projectReceipts(1, [adjusted], assignments, input);
+    expect(receipts.credits?.get(10)).toBe(350);
+    expect(projectObligations([adjusted], receipts.credits, receipts.assignments).balances).toMatchObject({
+      receivedPieces: 350, openPieces: 650, assignedPieces: 650, unassignedPieces: 0,
+    });
   });
 
   it("resolves an exact historic posting only for a single possible assignment", () => {

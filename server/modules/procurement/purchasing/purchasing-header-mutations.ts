@@ -1,6 +1,10 @@
 import { and, eq, ne } from "drizzle-orm";
+import type { DeliveryScheduleCommand } from "@shared/procurement/po-delivery-schedule";
+import { assertNoPendingSupplierDispatch, pinApprovedSupplierDocument } from "../application/po-dispatch.service";
+import { approveRequestedDeliveryChange } from "../application/po-delivery-revision";
 import { readIntegerCents } from "@shared/money-read";
 import {
+  poRevisions,
   poStatusHistory as poStatusHistoryTable,
   purchaseOrderLines as purchaseOrderLinesTable,
   purchaseOrders as purchaseOrdersTable,
@@ -50,6 +54,14 @@ import {
   TERMINAL_DELIVERY_SCHEDULE_STATUSES,
   type PurchasingBaseContext,
 } from "./purchasing.types";
+
+type HeaderReview = { tx: import("../infrastructure/po-quantity-amendment.repository").AmendmentTransaction; expectedUpdatedAt: string };
+
+function assertHeaderVersion(updatedAt: Date, review?: HeaderReview) {
+  if (review && updatedAt.getTime() !== Date.parse(review.expectedUpdatedAt)) {
+    throw new PurchasingError("This order changed. Reload the latest draft before saving.", 409, { code: "PO_DRAFT_EDIT_STALE" });
+  }
+}
 
 export function createPurchasingHeaderMutations(
   ctx: PurchasingBaseContext,
@@ -292,6 +304,7 @@ export function createPurchasingHeaderMutations(
     id: number,
     requested: unknown,
     userId?: string,
+    review?: HeaderReview,
   ) {
     if (!Number.isInteger(id) || id <= 0) {
       throw new PurchasingError("Purchase order id must be a positive integer", 400, {
@@ -306,10 +319,11 @@ export function createPurchasingHeaderMutations(
       });
     }
 
-    return db.transaction(async (tx: any) => {
+    return (review?.tx ?? db).transaction(async (tx: any) => {
       await lockInventoryCostGraph(tx);
       const po = await lockCleanDraftHeaderForMutation(tx, id);
 
+      assertHeaderVersion(po.updatedAt, review);
       const change = buildPurchaseOrderDraftHeaderChange(po, parsed.data);
       if (change.changedFields.length === 0) return po;
 
@@ -342,8 +356,9 @@ export function createPurchasingHeaderMutations(
 
   async function updateDeliverySchedule(
     id: number,
-    input: DeliverySchedulePatch & { notes?: string },
-    userId?: string,
+    input: DeliverySchedulePatch & Pick<DeliveryScheduleCommand, "expectedUpdatedAt" | "notes" | "approval">,
+    userId: string,
+    transaction?: HeaderReview["tx"],
   ) {
     if (!Number.isSafeInteger(id) || id <= 0 || id > PG_INTEGER_MAX) {
       throw new PurchasingError("Purchase order id must be a positive integer", 400, {
@@ -363,8 +378,12 @@ export function createPurchasingHeaderMutations(
       });
     }
 
-    return db.transaction(async (tx: any) => {
+    return (transaction ?? db).transaction(async (tx: any) => {
       await lockInventoryCostGraph(tx);
+      const editor = await ctx.readCommandActor(tx, userId);
+      if (!editor.active || !editor.permissions.includes("purchasing:edit")) {
+        throw new PurchasingError("Current purchasing edit access is required.", 403, { code: "PO_REVISION_FORBIDDEN" });
+      }
       const locked = await tx
         .select()
         .from(purchaseOrdersTable)
@@ -386,6 +405,11 @@ export function createPurchasingHeaderMutations(
         });
       }
 
+      if (!po.updatedAt || po.updatedAt.getTime() !== Date.parse(input.expectedUpdatedAt)) {
+        throw new PurchasingError("The purchase order changed. Reload and review the new dates.", 409, {
+          code: "PO_DELIVERY_SCHEDULE_CONFLICT",
+        });
+      }
       const issues = validateDeliverySchedulePatch(po, input);
       if (issues.length > 0) {
         const issue = issues[0];
@@ -402,7 +426,17 @@ export function createPurchasingHeaderMutations(
         patch.confirmedDeliveryDate = input.confirmedDeliveryDate ?? null;
         changes.push("vendor confirmed delivery date");
       }
+      const requestedChange = patch.expectedDeliveryDate !== undefined;
+      const approvedTerms = !["draft", "pending_approval"].includes(po.status);
+      if (input.approval && (!requestedChange || !approvedTerms)) {
+        throw new PurchasingError("Only a new requested date on an approved order needs approval.", 409, {
+          code: "PO_DELIVERY_SCHEDULE_CONFLICT",
+        });
+      }
       if (changes.length === 0) return po;
+      if (requestedChange) await assertNoPendingSupplierDispatch(tx, id);
+      const amendment = requestedChange && approvedTerms
+        ? await approveRequestedDeliveryChange(ctx, tx, po, userId, input) : null;
 
       const before = {
         expected_delivery_date: deliveryDateIso(po.expectedDeliveryDate),
@@ -427,14 +461,17 @@ export function createPurchasingHeaderMutations(
       if (po.updatedAt != null) {
         conditions.push(purchaseOrderUpdatedAtMatchesApplicationVersion(po.updatedAt));
       }
+      const version = nextPurchaseOrderUpdatedAt(po.updatedAt);
       const updatedRows = await tx
         .update(purchaseOrdersTable)
         .set({
           ...patch,
-          ...(userId ? { updatedBy: userId } : {}),
-          updatedAt: po.updatedAt == null
-            ? millisecondTransactionTimestamp()
-            : nextPurchaseOrderUpdatedAt(po.updatedAt),
+          ...(amendment ? {
+            revisionNumber: amendment.revisionNumber, approvedBy: userId, approvedAt: version, approvalNotes: notes,
+            approvalTierId: amendment.approval.tier?.id ?? null,
+          } : {}),
+          updatedBy: userId,
+          updatedAt: version,
         })
         .where(and(...conditions))
         .returning();
@@ -454,11 +491,20 @@ export function createPurchasingHeaderMutations(
         changedBy: userId,
         notes,
       });
-      await emitPoEventTx(tx, id, "delivery_schedule_updated", userId, {
-        before,
-        after,
-        notes,
-      });
+      await emitPoEventTx(tx, id, "delivery_schedule_updated", userId, { before, after, notes });
+      if (amendment) {
+        await tx.insert(poRevisions).values({
+          purchaseOrderId: id, revisionNumber: amendment.revisionNumber, changedBy: userId, changeType: "date_changed",
+          fieldChanged: "expected_delivery_date", oldValue: before.expected_delivery_date, newValue: after.expected_delivery_date,
+          notes, createdAt: updated.updatedAt,
+        });
+        await emitPoEventTx(tx, id, "delivery_amendment_approved", userId, {
+          before, after, notes, previous_document_id: amendment.previousCopyId, revision_number: amendment.revisionNumber,
+          decision: amendment.decision, approval_authority: amendment.approval,
+          reviewed_lines_fingerprint: amendment.reviewedLinesFingerprint, reviewed_updated_at: input.expectedUpdatedAt,
+        }, updated.updatedAt);
+        await pinApprovedSupplierDocument(tx, id, userId);
+      }
       return updated;
     });
   }
@@ -515,6 +561,7 @@ export function createPurchasingHeaderMutations(
         overReceiptTolerancePct?: number;
       },
       userId?: string,
+      review?: HeaderReview,
     ) {
       if (!Number.isSafeInteger(id) || id <= 0 || id > PG_INTEGER_MAX) {
         throw new PurchasingError("Purchase order id must be a positive integer", 400, {
@@ -587,9 +634,10 @@ export function createPurchasingHeaderMutations(
         );
       }
 
-      return db.transaction(async (tx: any) => {
-      await lockInventoryCostGraph(tx);
+      return (review?.tx ?? db).transaction(async (tx: any) => {
+        await lockInventoryCostGraph(tx);
         const po = await lockCleanDraftHeaderForMutation(tx, id);
+        assertHeaderVersion(po.updatedAt, review);
         const patch: Record<string, unknown> = {};
         const changedFields: string[] = [];
         const before: Record<string, unknown> = {};

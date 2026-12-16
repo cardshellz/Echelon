@@ -1,4 +1,5 @@
 import { supplierDispatchConfirmationSchema } from "@shared/procurement/supplier-dispatch";
+import { registerSupplierDispatchRoutes } from "./po-dispatch.routes";
 import { registerProcurementWorkspace } from "./procurement-workspace.routes";
 import { registerPurchaseOrderEntryRoutes } from "./purchase-order-entry.routes";
 import { registerPoLandedCostRoutes } from "./po-landed-cost.routes";
@@ -26,9 +27,8 @@ import { DocumentNumberError } from "../../../../platform/document-numbering/doc
 import * as poExceptionsService from "../../application/po-exceptions.service";
 import { PoExceptionError } from "../../application/po-exceptions.service";
 import * as apLedger from "../../application/ap-ledger.service";
-import { renderPoHtml } from "../../application/po-document";
-import { buildSupplierPoDocument, SupplierPoDocumentError } from "../../application/supplier-po-document";
-import { loadSupplierPoDocumentSource } from "../../infrastructure/supplier-po-document.repository";
+import { printableSupplierDocument } from "../../application/po-dispatch.service";
+import { SupplierPoDocumentError } from "../../application/supplier-po-document";
 import { inArray } from "drizzle-orm";
 import { db } from "../../../../db";
 import { createPurchaseWorkspaceRepository } from "../../infrastructure/purchase-workspace.repository";
@@ -46,17 +46,15 @@ import {
   buildPoLifecycleSummary,
   type PoLifecycleCommand,
 } from "../../application/purchase-order-lifecycle.service";
-import { purchaseOrderDraftHeaderPatchSchema } from "../../application/purchase-order-draft-header";
+import { registerPoRevisionRoutes } from "./po-revision.routes";
 import { financialCommandFromRequest } from "../../../../platform/commands/http-command";
 import {
   FinancialCommandError,
   type FinancialCommandResult,
 } from "../../../../platform/commands/transactional-command.service";
 import {
-  enqueuePurchaseOrderEmail,
   listPurchaseOrderEmailDeliveries,
   PoEmailOutboxError,
-  replayDeadLetterPurchaseOrderEmail,
 } from "../../application/po-email-outbox.service";
 
 const externalDispatchRequest = supplierDispatchConfirmationSchema.extend({ dispatchMethod: z.literal("external") });
@@ -103,8 +101,8 @@ function sendPoEmailOutboxError(res: Response, error: unknown): Response {
       details: { code: error.code, ...(error instanceof SupplierPoDocumentError ? { context: error.context } : {}) },
     });
   }
-  const message = error instanceof Error ? error.message : "Email delivery request failed";
-  return res.status(500).json({ error: message });
+  logger.error("procurement.supplier_document.failed", { errorType: error instanceof Error ? error.name : "unknown" });
+  return res.status(500).json({ error: "The supplier document or email history could not be verified." });
 }
 
 function sendFinancialCommandResult(res: any, result: FinancialCommandResult): any {
@@ -130,6 +128,8 @@ export function registerPurchaseOrderRoutes(app: Express, financialEvidence: Pic
   registerPoVarianceApprovalRoutes(app);
   const { purchasing, shipmentTracking } = app.locals.services;
   registerProcurementWorkspace(app, purchasing);
+  registerSupplierDispatchRoutes(app, purchasing);
+  registerPoRevisionRoutes(app, () => purchasing.revisions);
   const purchaseWorkspace = createPurchaseWorkspaceService(createPurchaseWorkspaceRepository(db));
 
   const withLifecycle = (po: any) => ({
@@ -426,86 +426,6 @@ export function registerPurchaseOrderRoutes(app: Express, financialEvidence: Pic
       }
     },
   );
-
-  app.patch("/api/purchase-orders/:id/delivery-schedule", requirePermission("purchasing", "edit"), async (req, res) => {
-    try {
-      const hasExpectedCamel = Object.prototype.hasOwnProperty.call(req.body ?? {}, "expectedDeliveryDate");
-      const hasExpectedSnake = Object.prototype.hasOwnProperty.call(req.body ?? {}, "expected_delivery_date");
-      const hasConfirmedCamel = Object.prototype.hasOwnProperty.call(req.body ?? {}, "confirmedDeliveryDate");
-      const hasConfirmedSnake = Object.prototype.hasOwnProperty.call(req.body ?? {}, "confirmed_delivery_date");
-      const expectedRaw = hasExpectedCamel
-        ? req.body.expectedDeliveryDate
-        : hasExpectedSnake
-          ? req.body.expected_delivery_date
-          : undefined;
-      const confirmedRaw = hasConfirmedCamel
-        ? req.body.confirmedDeliveryDate
-        : hasConfirmedSnake
-          ? req.body.confirmed_delivery_date
-          : undefined;
-      const po = await purchasing.updateDeliverySchedule(
-        Number(req.params.id),
-        {
-          expectedDeliveryDate: parseNullableDateInput(expectedRaw, "expectedDeliveryDate"),
-          confirmedDeliveryDate: parseNullableDateInput(confirmedRaw, "confirmedDeliveryDate"),
-          notes: typeof req.body?.notes === "string" ? req.body.notes : undefined,
-        },
-        req.session.user?.id,
-      );
-      res.json(po);
-    } catch (error: any) {
-      if (error instanceof PurchasingError) {
-        return res.status(error.statusCode).json({ error: error.message, details: error.details });
-      }
-      res.status(500).json({ error: error.message });
-    }
-  });
-
-  app.patch("/api/purchase-orders/:id", requirePermission("purchasing", "edit"), async (req, res) => {
-    try {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        throw new PurchasingError("Purchase order id must be a positive integer", 400, {
-          code: "INVALID_PURCHASE_ORDER_ID",
-        });
-      }
-
-      const parsed = purchaseOrderDraftHeaderPatchSchema.safeParse(req.body);
-      if (!parsed.success) {
-        throw new PurchasingError("Invalid draft purchase order header update", 400, {
-          code: "INVALID_PO_DRAFT_HEADER_PATCH",
-          issues: parsed.error.issues,
-        });
-      }
-
-      const po = await purchasing.updatePO(id, parsed.data, req.session.user?.id);
-      res.json(po);
-    } catch (error: any) {
-      if (error instanceof PurchasingError) {
-        return res.status(error.statusCode).json({ error: error.message, details: error.details });
-      }
-      res.status(500).json({ error: error.message });
-    }
-  });
-
-  // Incoterms, tolerance, and header charges are approval inputs and are
-  // therefore editable only while the PO is a financially clean draft.
-  app.patch("/api/purchase-orders/:id/incoterms-charges", requirePermission("purchasing", "edit"), async (req, res) => {
-    try {
-      const { incoterms, discountCents, taxCents, shippingCostCents, overReceiptTolerancePct } = req.body;
-      const po = await purchasing.updateIncotermsAndCharges(
-        Number(req.params.id),
-        { incoterms, discountCents, taxCents, shippingCostCents, overReceiptTolerancePct },
-        req.session.user?.id,
-      );
-      res.json(po);
-    } catch (error: any) {
-      if (error instanceof PurchasingError) {
-        return res.status(error.statusCode).json({ error: error.message, details: error.details });
-      }
-      res.status(500).json({ error: error.message });
-    }
-  });
 
   app.delete("/api/purchase-orders/:id", requirePermission("purchasing", "edit"), async (req, res) => {
     try {
@@ -955,9 +875,12 @@ export function registerPurchaseOrderRoutes(app: Express, financialEvidence: Pic
   app.get("/api/purchase-orders/:id/document", requirePermission("purchasing", "view"), async (req, res) => {
     try {
       const poId = parsePositivePoEmailId(req.params.id, "Purchase order id");
-      const document = buildSupplierPoDocument(await loadSupplierPoDocumentSource(db, poId));
-      res.json({ html: renderPoHtml(document), purpose: document.purpose, sourceRevision: document.sourceRevision });
+      res.setHeader("Cache-Control", "private, no-store");
+      res.json(await printableSupplierDocument(db, poId));
     } catch (error) {
+      if (error instanceof PurchasingError) {
+        return res.status(error.statusCode).json({ error: error.message, details: { code: error.details?.code } });
+      }
       if (error instanceof SupplierPoDocumentError) {
         logger.warn("supplier_po_document_rejected", { event: "supplier_po_document_rejected", code: error.code, purchaseOrderId: req.params.id, actorId: req.session.user?.id ?? null, context: error.context });
       }
@@ -984,7 +907,7 @@ export function registerPurchaseOrderRoutes(app: Express, financialEvidence: Pic
     requirePermission("purchasing", "edit"),
     async (req, res) => {
       try {
-        const poId = parsePositivePoEmailId(req.params.id, "Purchase order id");
+        parsePositivePoEmailId(req.params.id, "Purchase order id");
         const parsed = poEmailRequestSchema.safeParse(req.body);
         if (!parsed.success) {
           return res.status(400).json({
@@ -995,19 +918,10 @@ export function registerPurchaseOrderRoutes(app: Express, financialEvidence: Pic
             },
           });
         }
-        const result = await enqueuePurchaseOrderEmail({
-          purchaseOrderId: poId,
-          toEmail: parsed.data.toEmail,
-          ccEmail: parsed.data.ccEmail,
-          message: parsed.data.message,
-          idempotencyKey: getRequiredIdempotencyKey(req),
-          createdBy: req.session.user?.id ?? null,
-        });
-        res.setHeader("Idempotency-Replayed", result.replayed ? "true" : "false");
-        res.status(202).json({
-          ok: true,
-          delivery: result.delivery,
-          replayed: result.replayed,
+        getRequiredIdempotencyKey(req);
+        return res.status(409).json({
+          error: "Reload this order and review the approved supplier copy before sending.",
+          details: { code: "PO_DISPATCH_REVIEW_REQUIRED" },
         });
       } catch (error) {
         sendPoEmailOutboxError(res, error);
@@ -1020,19 +934,12 @@ export function registerPurchaseOrderRoutes(app: Express, financialEvidence: Pic
     requirePermission("purchasing", "edit"),
     async (req, res) => {
       try {
-        const poId = parsePositivePoEmailId(req.params.id, "Purchase order id");
-        const deliveryId = parsePositivePoEmailId(req.params.deliveryId, "Delivery id");
-        const result = await replayDeadLetterPurchaseOrderEmail({
-          purchaseOrderId: poId,
-          deliveryId,
-          idempotencyKey: getRequiredIdempotencyKey(req),
-          createdBy: req.session.user?.id ?? null,
-        });
-        res.setHeader("Idempotency-Replayed", result.replayed ? "true" : "false");
-        res.status(202).json({
-          ok: true,
-          delivery: result.delivery,
-          replayed: result.replayed,
+        parsePositivePoEmailId(req.params.id, "Purchase order id");
+        parsePositivePoEmailId(req.params.deliveryId, "Delivery id");
+        getRequiredIdempotencyKey(req);
+        return res.status(409).json({
+          error: "Reload this order and review the approved supplier copy before sending.",
+          details: { code: "PO_DISPATCH_REVIEW_REQUIRED" },
         });
       } catch (error) {
         sendPoEmailOutboxError(res, error);

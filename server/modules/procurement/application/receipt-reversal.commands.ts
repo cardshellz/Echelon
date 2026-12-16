@@ -72,9 +72,11 @@ export function createReceiptReversalCommands(service: ReceiptReversalOwner, rep
           if ((await readReversalKeyEvidence(tx, descriptor.idempotencyKey)).length > 0
             || (await readReversalKeyEvidence(tx, storageKey)).length > 0) throw reversalEvidenceReviewRequired();
           const common = { reason: requested.reason, allowNegative: requested.allowNegative, userId: actorId, idempotencyKey: storageKey };
+          const confirmation = { ...common, ...(requested.reviewVersion ? { reviewVersion: requested.reviewVersion } : {}),
+            ...(requested.consumptionReview ? { consumptionReview: requested.consumptionReview } : {}) };
           const result = action === "line"
-            ? await service.reverseReceivingLineInTransaction(tx, { ...common, receivingLineId: targetId, qty: receiptReversalLineBodySchema.parse(body).qty })
-            : await service.reverseReceivingOrderInTransaction(tx, { ...common, receivingOrderId: targetId });
+            ? await service.reverseReceivingLineInTransaction(tx, { ...confirmation, receivingLineId: targetId, qty: receiptReversalLineBodySchema.parse(body).qty })
+            : await service.reverseReceivingOrderInTransaction(tx, { ...confirmation, receivingOrderId: targetId });
           const response = receiptReversalCommandResultSchema.safeParse({ ...result, action, targetId, actorId, idempotencyKey: descriptor.idempotencyKey });
           if (!response.success || (response.data.action === "line" && response.data.qty !== receiptReversalLineBodySchema.parse(body).qty)) throw new ReceiptReversalError("Receipt reversal returned an invalid recovery identity", 500, { code: "RECEIPT_REVERSAL_RESULT_INVALID" });
           return { httpStatus: 200, body: response.data, resultType: "receipt_reversal", resultId: response.data.action === "line" ? response.data.reversalId : response.data.reversals[0].reversalId };
