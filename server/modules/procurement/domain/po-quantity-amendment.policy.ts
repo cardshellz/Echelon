@@ -30,6 +30,7 @@ export type AmendmentFacts = {
   invoices: AmendmentInvoice[];
   invoiceLines: AmendmentInvoiceLine[];
   recommendationOwned: boolean;
+  verifiedClosed?: boolean;
   removalBlocks?: Record<number, string>;
   /** Shipment, receipt and inventory documents that name the line's current product. */
   productChangeBlocks?: Record<number, string>;
@@ -81,7 +82,7 @@ export function assertQuantityAmendmentAuthority(actor: PurchaseApprovalActor): 
   if (!hasQuantityAmendmentAuthority(actor)) throw new PoQuantityAmendmentError("A current Administrator with purchasing approval permission must approve this correction.", "PO_AMENDMENT_ADMIN_REQUIRED", 403);
 }
 function closedPurchaseOrder(facts: AmendmentFacts): boolean {
-  return !!facts.header.closedAt || facts.header.status === "closed" || facts.header.physicalStatus === "closed";
+  return facts.verifiedClosed === true || !!facts.header.closedAt || facts.header.status === "closed" || facts.header.physicalStatus === "closed";
 }
 export function quantityAmendmentBlockedReason(facts: AmendmentFacts, allowClosedEdit = false): string | null {
   if (facts.recommendationOwned) return "This PO belongs to an accepted purchasing recommendation. Its accepted quantities and prices are immutable.";

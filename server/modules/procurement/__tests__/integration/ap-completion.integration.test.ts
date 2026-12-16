@@ -145,6 +145,11 @@ run.sequential("AP completion from independent financial records", () => {
       INSERT INTO procurement.ap_payment_allocations(ap_payment_id,vendor_invoice_id,applied_amount_cents) VALUES(93,74,5000);
       UPDATE procurement.vendor_invoices SET paid_amount_cents=5000,balance_cents=0,status='paid' WHERE id=74`);
     expect(await order()).toMatchObject({ state: "complete", invoiceIds: [71, 74], workflow: { evidence: { paidAmountCents: 20000 } } });
+    // Legacy cash can point to an unrelated PO's deposit even when this
+    // shipment bill is otherwise paid exactly. There is no approved PO share.
+    await query("INSERT INTO procurement.po_deposits(purchase_order_id,ap_payment_id) VALUES(20,93)");
+    expect(await codes()).toContain("AP_ADVANCE_SOURCE_INVALID");
+    await query("DELETE FROM procurement.po_deposits WHERE ap_payment_id=93");
     await query("UPDATE procurement.inbound_freight_costs SET actual_cents=4999");
     expect(await codes()).toContain("AP_CHARGE_DIFFERENCE");
     await query("INSERT INTO procurement.po_landed_costs(purchase_order_id,vendor_id,cost_type,amount_cents) VALUES(10,6,'freight',100)");

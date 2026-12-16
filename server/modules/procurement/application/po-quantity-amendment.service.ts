@@ -1,3 +1,5 @@
+import { readValuationHead } from "../infrastructure/valuation-approval.repository";
+import { checkpointCompletion, inspectCompletion, saveObservation } from "./completion-checkpoint";
 import { assertNoPendingSupplierDispatch, pinApprovedSupplierDocument } from "./po-dispatch.service";
 import { readPurchaseAssignments } from "../infrastructure/purchase-receipt-assignments.repository";
 import { purchaseReceiptCapacity } from "../domain/receipt-admission";
@@ -31,9 +33,24 @@ function input<T>(schema: z.ZodType<T>, value: unknown): T {
 function assertVersion(actual: string, expected: string) {
   if (actual !== expected) throw new PoQuantityAmendmentError("The PO, receipts, invoice evidence or approval permissions changed. Reload and review the correction again.", "PO_AMENDMENT_STALE", 409);
 }
+// A PO may have reached verified completion between pilot runs. Protect that
+// interval too. Never infer a past decision from a legacy closed header.
+async function readReviewedSource(tx: AmendmentTransaction, poId: number, actorId: string) {
+  const source = await readQuantityAmendmentSource(tx, poId, actorId);
+  const { header } = source.facts;
+  const hasFinalization = ["received", "closed"].includes(header.status) && await readValuationHead(tx, poId);
+  const decision = hasFinalization ? await inspectCompletion(tx, poId) : null;
+  if (!decision) return { ...source, decision };
+  return {
+    ...source, decision,
+    facts: { ...source.facts, verifiedClosed: decision.completion.state === "closed" },
+    sourceVersion: costFingerprint({ amendment: source.sourceVersion, completion: decision.version }),
+  };
+}
+
 export function createPoQuantityAmendmentService(database: AmendmentDatabase, now: () => Date, shipments: PoAmendmentShipmentOwner) {
   const repository = createDrizzleFinancialCommandRepository(database);
-  async function prepare(tx: AmendmentTransaction, source: Awaited<ReturnType<typeof readQuantityAmendmentSource>>, request: PoQuantityPreviewRequest) {
+  async function prepare(tx: AmendmentTransaction, source: Awaited<ReturnType<typeof readReviewedSource>>, request: PoQuantityPreviewRequest) {
     const additions = await preparePoAdditions(tx, source.facts.header, Math.max(0, ...source.facts.lines.map(line => line.lineNumber)) + 1, request);
     const productChanges = await preparePoProductChanges(tx, source.facts.header, source.facts.lines, request);
     const plan = planQuantityAmendment(source.facts, request, additions, productChanges);
@@ -62,12 +79,16 @@ export function createPoQuantityAmendmentService(database: AmendmentDatabase, no
     const approval = buildCurrentPurchaseApprovalSnapshot({ ...source, totalCents: plan.preview.afterTotalCents });
     return { plan, approval };
   }
-  async function execute(tx: AmendmentTransaction, source: Awaited<ReturnType<typeof readQuantityAmendmentSource>>,
+  async function execute(tx: AmendmentTransaction, source: Awaited<ReturnType<typeof readReviewedSource>>,
     request: PoQuantityPreviewRequest, actorId: string, commandKey: string, prepared?: Awaited<ReturnType<typeof prepare>>) {
     const { plan, approval } = prepared ?? await prepare(tx, source, request);
     await assertNoPendingSupplierDispatch(tx, source.facts.header.id);
     const at = quantityAmendmentTimestamp(source.facts, now());
     const decision = legacyApprovalDecision(actorId, source.facts.header.createdBy, plan.preview.afterTotalCents, at);
+    const observation = { actorId, at, purchaseOrderId: source.facts.header.id, kind: "amendment" as const };
+    // Preview rolls back to its savepoint. Only an approved amendment can
+    // commit the original decision and its new outcome alongside the audit.
+    if (source.decision) await saveObservation(tx, observation, source.decision);
     const saved = await persistQuantityAmendment(tx, source, plan, actorId, at, approval);
     const costs = await refreshPoAmendmentCosts(tx, source, plan, shipments, actorId, at);
     const settlement = amendmentSettlement(source.ap, plan.preview.afterTotalCents);
@@ -84,6 +105,7 @@ export function createPoQuantityAmendmentService(database: AmendmentDatabase, no
       if (error instanceof SupplierPoDocumentError) throw new PoQuantityAmendmentError(error.message, error.code, 409);
       throw error;
     }
+    if (source.decision) await checkpointCompletion(tx, observation, false);
     return result;
   }
   return {
@@ -95,7 +117,7 @@ export function createPoQuantityAmendmentService(database: AmendmentDatabase, no
     async context(id: number, actorId: string) {
       const poId = input(poAmendmentIdSchema, id);
       return database.transaction(async (tx) => {
-        const source = await readQuantityAmendmentSource(tx, poId, actorId);
+        const source = await readReviewedSource(tx, poId, actorId);
         return buildQuantityAmendmentContext(source.facts, source.actor, source.sourceVersion);
       });
     },
@@ -103,7 +125,7 @@ export function createPoQuantityAmendmentService(database: AmendmentDatabase, no
       const poId = input(poAmendmentIdSchema, id);
       const request = input(poQuantityPreviewRequestSchema, rawRequest);
       return database.transaction(async (tx) => {
-        const source = await readQuantityAmendmentSource(tx, poId, actorId);
+        const source = await readReviewedSource(tx, poId, actorId);
         assertQuantityAmendmentAuthority(source.actor);
         assertVersion(source.sourceVersion, request.sourceVersion);
         // Execute the same financial owners as approval, then roll back all
@@ -135,7 +157,7 @@ export function createPoQuantityAmendmentService(database: AmendmentDatabase, no
         } : { kind: "retryable", errorCode: "PO_AMENDMENT_FAILED", errorMessage: "The quantity correction could not be completed. Retry the saved request." },
         work: async (tx) => {
           const request = input(poQuantityApprovalRequestSchema, rawRequest);
-          const source = await readQuantityAmendmentSource(tx, poId, actorId);
+          const source = await readReviewedSource(tx, poId, actorId);
           assertQuantityAmendmentAuthority(source.actor);
           assertVersion(source.sourceVersion, request.sourceVersion);
           // Preserve specific authority/line failures even for a direct approval

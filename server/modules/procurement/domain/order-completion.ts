@@ -12,8 +12,22 @@ export type CompletionEvidence = {
   valuation?: { complete: boolean; notApplicable: boolean; approvalId: number | null; sourceVersion: string | null; reason: string | null; detail?: string };
 };
 
+// The exceptions screen is owned by Purchasing, including alerts raised by
+// AP and Costing. A disputed invoice must not suggest counting goods again.
+function exceptionStage(issue: WorkspaceSnapshot["exceptions"][number]): "financial" | "physical" | "costing" {
+  if (issue.owner === "ap") return "financial";
+  if (issue.owner === "costing") return "costing";
+  if (issue.owner === "purchasing") {
+    const kind = issue.code.replace(/^PO_(OPEN|ACKNOWLEDGED)_/, "");
+    if (["MATCH_MISMATCH", "INVOICE_DISPUTED", "CREDIT_MEMO_PENDING", "PAYMENT_FAILED",
+      "OVERPAID", "PAST_DUE", "VENDOR_REISSUED_INVOICE"].includes(kind)) return "financial";
+    if (["RECEIVE_COST_VARIANCE_SOFT", "RECEIVE_COST_VARIANCE_HARD"].includes(kind)) return "costing";
+  }
+  return "physical";
+}
+
 function physicalStage({ order, balances, sources, exceptions }: WorkspaceSnapshot): Stage {
-  const discrepancy = exceptions.find(row => ["purchasing", "shipping", "receiving", "inventory"].includes(row.owner));
+  const discrepancy = exceptions.find(row => exceptionStage(row) === "physical");
   if (discrepancy || balances.openPieces === null || balances.assignedPieces === null ||
       balances.receivedPieces === null || balances.cancelledPieces === null || !order.lines.length) {
     return { state: "review_required", label: "Check quantities",
@@ -38,7 +52,7 @@ function physicalStage({ order, balances, sources, exceptions }: WorkspaceSnapsh
 }
 
 function financialStage({ snapshot, ap, mismatch }: CompletionEvidence): Stage {
-  const issue = snapshot.exceptions.find(row => row.owner === "ap");
+  const issue = snapshot.exceptions.find(row => exceptionStage(row) === "financial");
   if (!ap || issue || mismatch || ap.state === "review_required" || (ap.state === "complete" && ap.issues.length > 0)) {
     return { state: "review_required", label: "Check bills",
       detail: issue?.message ?? ap?.issues[0]?.message ?? "Reconcile the supplier balance.", actionId: "invoices" };
@@ -53,7 +67,7 @@ function financialStage({ snapshot, ap, mismatch }: CompletionEvidence): Stage {
 }
 
 function costingStage({ snapshot, valuation }: CompletionEvidence): Stage {
-  const issue = snapshot.exceptions.find(row => row.owner === "costing");
+  const issue = snapshot.exceptions.find(row => exceptionStage(row) === "costing");
   if (!valuation || issue || snapshot.costing.status === "review_required" || snapshot.costing.pendingCount === null) {
     return { state: "review_required", label: "Check costs",
       detail: issue?.message ?? "Review the receipt and cost evidence.", actionId: "costing" };

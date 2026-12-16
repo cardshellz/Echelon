@@ -12,7 +12,7 @@ import { workspaceId, workspaceVersion } from "@shared/procurement/workspace";
 import { DATABASE_SESSION_OPTIONS, resolvePostgresPoolSslConfig } from "../../server/database-pool-config";
 import { CostEvidenceError } from "../../server/modules/inventory/cost-evidence-values.api";
 import {
-  readWorkspaceSnapshot, readOrderCompletion, PurchaseWorkspaceError, PoFinancialEvidenceSourceError,
+  readWorkspaceWithCompletion, PurchaseWorkspaceError, PoFinancialEvidenceSourceError,
   SupplierCreditEvidenceError, type CompletionReader,
 } from "../../server/modules/procurement/completion-report.api";
 
@@ -44,9 +44,9 @@ function reportConnection(raw: string) {
 }
 
 async function project(tx: CompletionReader, purchaseOrderId: number) {
-  const snapshot = await readWorkspaceSnapshot(tx, purchaseOrderId);
-  if (!snapshot) return { purchaseOrderId, error: "PO_NOT_FOUND" } as const;
-  const decision = await readOrderCompletion(tx, snapshot);
+  const workspace = await readWorkspaceWithCompletion(tx, purchaseOrderId);
+  if (!workspace) return { purchaseOrderId, error: "PO_NOT_FOUND" } as const;
+  const { snapshot, decision } = workspace;
   if (decision.purchaseOrderId !== purchaseOrderId || decision.evidence.workspaceVersion !== snapshot.version)
     throw new Error("REPORT_SCOPE_MISMATCH");
   const { completion, evidence } = decision;
@@ -105,16 +105,39 @@ export async function readPhaseFiveReport(rawIds: readonly string[], connection:
   }
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+const connectionFailures = new Set([
+  "ERR_INVALID_URL", "ENOENT", "EACCES", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH",
+  "ECONNRESET", "ECONNABORTED", "ECONNREFUSED", "ETIMEDOUT", "EPIPE",
+  "CERT_HAS_EXPIRED", "CERT_NOT_YET_VALID", "CERT_REVOKED", "CERT_UNTRUSTED",
+  "SELF_SIGNED_CERT_IN_CHAIN", "DEPTH_ZERO_SELF_SIGNED_CERT", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "ERR_TLS_CERT_ALTNAME_INVALID",
+  "ERR_TLS_HANDSHAKE_TIMEOUT", "ERR_SSL_WRONG_VERSION_NUMBER",
+]);
+
+export function reportFailure(error: unknown) {
+  const failure = { code: "PHASE_FIVE_REPORT_FAILED" };
+  // Drizzle may wrap a driver exception. Never log the wrapper's statement,
+  // params, detail, message, host, or stack.
+  for (const cause of [error, error instanceof Error ? error.cause : undefined]) {
+    if (!(cause instanceof Error) || !("code" in cause) || typeof cause.code !== "string") continue;
+    if (connectionFailures.has(cause.code)) return { ...failure, reason: cause.code };
+    if (cause instanceof pg.DatabaseError && /^[A-Z0-9]{5}$/.test(cause.code))
+      return { ...failure, sqlstate: cause.code };
+  }
+  return failure;
+}
+
+async function main() {
   try {
     const connection = process.env.ECHELON_READONLY_DATABASE_URL;
     if (!connection) throw new Error("MISSING_REPORT_CONNECTION");
     const report = await readPhaseFiveReport(process.argv.slice(2), connection);
     process.stdout.write(JSON.stringify(report) + "\n");
     if (report.isolated) process.exitCode = 2;
-  } catch {
-    // Driver exception objects and invalid URL messages can contain credentials.
-    process.stderr.write('{"code":"PHASE_FIVE_REPORT_FAILED"}\n');
+  } catch (error) {
+    process.stderr.write(JSON.stringify(reportFailure(error)) + "\n");
     process.exitCode = 1;
   }
 }
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) void main();

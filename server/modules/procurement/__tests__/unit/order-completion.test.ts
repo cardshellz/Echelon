@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { orderCompletionSchema, workspaceSnapshotSchema } from "@shared/procurement/workspace";
+import { projectObligations } from "../../infrastructure/workspace/purchasing";
 import { deriveOrderCompletion, type CompletionEvidence } from "../../domain/order-completion";
 
 const quantities = { orderedPieces: 600, receivedPieces: 600, cancelledPieces: 0, openPieces: 0, assignedPieces: 0 };
@@ -18,6 +19,23 @@ function order(): CompletionEvidence {
     valuation: { complete: true, notApplicable: false, approvalId: 21, sourceVersion: "a".repeat(64), reason: null } };
 }
 describe("overall completion", () => {
+  it("keeps PO exception ownership separate from the affected stage", () => {
+    const input = order();
+    input.snapshot.exceptions = [{ code: "PO_OPEN_MATCH_MISMATCH", owner: "purchasing", message: "Review AP.", sourceId: "7" }];
+    expect(deriveOrderCompletion(input)).toMatchObject({ state: "review_required", physical: { state: "complete" },
+      financial: { state: "review_required" }, costing: { state: "complete" } });
+    input.snapshot.exceptions[0].code = "PO_ACKNOWLEDGED_RECEIVE_COST_VARIANCE_HARD";
+    expect(deriveOrderCompletion(input)).toMatchObject({ physical: { state: "complete" }, costing: { state: "review_required" } });
+  });
+  it("never erases another shipment’s open commitment on a closed line", () => {
+    const result = projectObligations([{ id: 1, orderQty: 1000, cancelledQty: 0, productId: 2, receivedQty: 1000,
+      sku: "PART", productName: null, status: "closed", closeShortReason: null }], new Map([[1, 1000]]), [
+      { id: 2, purchaseOrderLineId: 1, inboundShipmentId: 2, qtyShipped: 600, receivedPieces: 500, custodyPieces: 0 },
+      { id: 3, purchaseOrderLineId: 1, inboundShipmentId: 3, qtyShipped: 400, receivedPieces: 500, custodyPieces: 0 },
+    ]);
+    expect(result.exceptions).toMatchObject([{ code: "COMMITMENT_REVIEW" }]);
+    expect(result.balances.assignedPieces).toBeNull();
+  });
   it("counts goods at the dock, leaves putaway separate, and never mutates its input", () => {
     const input = order();
     expect(deriveOrderCompletion(input)).toMatchObject({ state: "closed", physical: { state: "complete" } });

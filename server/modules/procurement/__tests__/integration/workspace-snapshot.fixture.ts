@@ -33,6 +33,7 @@ export async function installWorkspaceTables(pool: Pick<pg.Pool, "query">): Prom
       id integer, observation_id integer, kind text, observation_qty integer, evidence_reference text, acceptance_id integer);
     CREATE TABLE IF NOT EXISTS procurement.receiving_quarantine_observations (
       id int PRIMARY KEY, receiving_order_id int, purchase_order_line_id int, inbound_shipment_line_id int,
+      receiving_line_id int, product_id int, product_variant_id int,
       observed_qty int, received_qty int, returned_qty int, awaiting_receipt_qty int, version int, units_per_variant_snapshot int
     );
     CREATE TABLE IF NOT EXISTS procurement.receiving_quarantine_acceptances (

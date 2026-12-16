@@ -1,4 +1,5 @@
 import type { Page, TestInfo } from "@playwright/test";
+import { procurementWorkspaceSchema } from "../../../shared/procurement/workspace";
 import { test, expect, login, type Backend } from "./fixtures";
 
 interface NavigationReadback {
@@ -295,9 +296,38 @@ test("a non-lead read-only purchaser keeps draft detail and cannot enter or muta
     await expect(page.getByRole("heading", { name: "CONNECTED-DRAFT-PO", exact: true, level: 1 })).toBeVisible();
     await expect(page).toHaveURL(backend.url + "/purchase-orders/" + draftId);
     await page.goto(backend.url + "/purchase-orders");
-    await page.getByText("CONNECTED-DRAFT-PO", { exact: true }).filter({ visible: true }).click();
+    const writes: string[] = [];
+    page.on("request", request => {
+      const url = new URL(request.url());
+      if (url.origin === backend.url && url.pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method())) {
+        writes.push(request.method() + " " + url.pathname);
+      }
+    });
+    const draft = page.getByRole("link", { name: "Overview for CONNECTED-DRAFT-PO", exact: true });
+    await expect(draft).toHaveText("CONNECTED-DRAFT-PO");
+    await expect(page.getByRole("button", { name: "Delete draft CONNECTED-DRAFT-PO" })).toHaveCount(0);
+    const read = page.waitForResponse(backend.url + "/api/v1/procurement/orders/" + draftId);
+    await draft.click();
+    const response = await read;
+    expect(response.status()).toBe(200);
+    const workspace = procurementWorkspaceSchema.parse(await response.json());
+    expect(workspace.order).toMatchObject({ id: String(draftId), poNumber: "CONNECTED-DRAFT-PO", status: "draft" });
+    expect(workspace.actions.map(action => action.id)).not.toContain("edit");
+    const overview = page.getByTestId("procurement-order-workspace");
+    await expect(overview.getByRole("heading", { level: 1 })).toHaveText("Connected goods supplier");
+    await expect(overview).toContainText("CONNECTED-DRAFT-PO");
+    await expect(overview.getByRole("link", { name: "Edit order", exact: true })).toHaveCount(0);
+    await overview.getByRole("link", { name: "Open purchase order", exact: true }).click();
     await expect(page.getByRole("heading", { name: "CONNECTED-DRAFT-PO", exact: true, level: 1 })).toBeVisible();
-    await expect(page).toHaveURL(backend.url + "/purchase-orders/" + draftId);
+    await expect(page).toHaveURL(url => url.origin === backend.url && url.pathname === "/purchase-orders/" + draftId &&
+      url.searchParams.get("tab") === "lifecycle");
+    await expect(page.getByRole("button", { name: "Add Line", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Save draft", exact: true })).toHaveCount(0);
+    await page.getByRole("link", { name: "Back to order overview #" + draftId, exact: true }).click();
+    await expect(overview.getByRole("link", { name: "Open purchase order", exact: true })).toBeFocused();
+    await page.getByRole("navigation", { name: "Order navigation" }).getByRole("link").click();
+    await expect(draft).toBeFocused();
+    expect(writes).toEqual([]);
     for (const [method, path] of [["PATCH", "/api/purchase-orders/" + draftId], ["PUT", "/api/purchase-orders/" + draftId + "/draft"], ["POST", "/api/purchase-orders/" + draftId + "/lines"]]) {
       const denied = await page.request.fetch(backend.url + path, { method, headers: { "Idempotency-Key": "connected-reader-draft-denied-" + method }, data: {} });
       expect(denied.status(), path + ": " + await denied.text()).toBe(403);

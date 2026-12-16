@@ -103,7 +103,7 @@ describe("purchase-order-close.service", () => {
   });
 
   it.each([undefined, null, "draft"])(
-    "retains the legacy received-header fallback for physical status %s",
+    "retains legacy physical status %s for verification without offering a manual close",
     (physicalStatus) => {
       const po = { ...RECEIVED_PO, physicalStatus };
       expect(
@@ -112,7 +112,7 @@ describe("purchase-order-close.service", () => {
       ).toBe("closed");
       expect(
         buildPoLifecycleSummary(po).nextActions.map((action) => action.id),
-      ).toContain("close");
+      ).not.toContain("close");
     },
   );
 

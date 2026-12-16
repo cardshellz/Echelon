@@ -1,28 +1,10 @@
 import { isPoLineType } from "@shared/procurement/po-line-type";
-import { costFingerprint, costInteger } from "../../inventory/cost-evidence-values.api";
+import { costFingerprint } from "../../inventory/cost-evidence-values.api";
+import { attributedPoFinancialEvidence } from "./po-reviewed-financial-evidence";
 import { buildPoFinancialWorkflow } from "./po-financial-workflow";
 import { apCompletionSchema, sortedIds, type ApCompletion, type ApCompletionEvidence, type Report } from "./ap-completion-evidence";
 import { assessCompletionCredits, type ReturnedCredit } from "./ap-completion-credits";
 import { assessSettlement } from "./ap-completion-settlement";
-
-/** The match owner includes only current, approved supplier header shares.
- * Pass those exact line extensions to the PO attribution policy. Never derive
- * a cash split from the PO total or an invoice header percentage. */
-function attributedWorkflow(input: ApCompletionEvidence) {
-  const documents = new Map(input.invoices.map(invoice => [invoice.id, invoice]));
-  const invoices = input.source.invoices.map(invoice => {
-    const current = documents.get(invoice.id);
-    if (!current || current.match.sourceIssue || current.status === "voided") return invoice;
-    const lines = new Map(current.match.lines.map(line => [line.invoiceLineId, line]));
-    return { ...invoice, lines: invoice.lines.map(line => {
-      const match = lines.get(line.id);
-      if (!match) return line;
-      const extension = BigInt(match.approvedCents) + BigInt(match.heldCents);
-      return { ...line, lineTotalCents: costInteger(extension.toString(), "invoice extension", -Number.MAX_SAFE_INTEGER) };
-    }) };
-  });
-  return buildPoFinancialWorkflow({ ...input.source, invoices });
-}
 
 function assessCoverage(input: ApCompletionEvidence, returned: Map<number, ReturnedCredit>, report: Report) {
   const covered = new Map<number, bigint>();
@@ -72,7 +54,8 @@ function assessCoverage(input: ApCompletionEvidence, returned: Map<number, Retur
 
 export function assessApCompletion(input: ApCompletionEvidence): ApCompletion {
   const purchaseOrderId = input.source.purchaseOrderId;
-  const workflow = attributedWorkflow(input);
+  const matches = new Map(input.invoices.map(invoice => [invoice.id, invoice.match]));
+  const workflow = buildPoFinancialWorkflow(attributedPoFinancialEvidence(input.source, matches));
   const issues = new Map<string, ApCompletion["issues"][number]>();
   let review = false;
   const report: Report = (state, code, message, invoiceId = null) => {

@@ -39,10 +39,14 @@ export function assessCompletionCredits(input: ApCompletionEvidence, report: Rep
       if (departureId === undefined || !source || !input.lines.some(row => row.id === source.purchaseOrderLineId)) continue;
       const departure = departures.get(departureId);
       const evidence = supplierCreditSourceEvidenceSchema.safeParse(line.sourceEvidence);
-      if (!departure || !evidence.success || evidence.data.issues.length || evidence.data.invoiceLineId !== line.invoiceLineId
+      const retained = evidence.data?.returnSource;
+      if (!departure || !evidence.success || !retained || evidence.data.issues.length || evidence.data.invoiceLineId !== line.invoiceLineId
         || evidence.data.invoiceId !== invoiceId || departure.lineId !== source.purchaseOrderLineId
-        || departure.unitsPerVariant !== evidence.data.returnSource?.unitsPerVariant
-        || departure.reference !== evidence.data.returnSource?.evidenceReference
+        || departure.lineId !== evidence.data.purchaseOrderLineId || departure.lineId !== retained.purchaseOrderLineId
+        || departure.observationId !== retained.observationId || departure.receivingLineId !== retained.receivingLineId
+        || departure.productId !== departure.orderedProductId || departure.productId !== retained.productId
+        || departure.productVariantId !== retained.productVariantId || departure.unitsPerVariant !== retained.unitsPerVariant
+        || departure.reference !== retained.evidenceReference
         || !supplierCreditDispositionMatches({
           id: line.id, supplier_credit_id: credit.id, invoice_line_id: line.invoiceLineId, amount_cents: line.amountCents,
           disposition, source_evidence: line.sourceEvidence, status: credit.status,

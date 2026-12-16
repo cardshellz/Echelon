@@ -78,7 +78,10 @@ export type ApCompletionEvidence = {
   payments: CompletionPayment[];
   credits: CompletionCredit[];
   returns: Array<{ id: number; resolution: string; creditState: string | null; creditIds: number[] }>;
-  departures: Array<{ id: number; lineId: number; quantity: number; unitsPerVariant: number; reference: string }>;
+  departures: Array<{
+    id: number; lineId: number; quantity: number; unitsPerVariant: number; reference: string;
+    observationId: number; receivingLineId: number; productId: number; productVariantId: number; orderedProductId: number;
+  }>;
 };
 
 export const sortedIds = (values: readonly number[]) => [...new Set(values)].sort((left, right) => left - right);

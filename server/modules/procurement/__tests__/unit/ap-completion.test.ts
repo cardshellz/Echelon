@@ -3,6 +3,7 @@ import { assessApCompletion, unresolvedApCompletion } from "../../domain/ap-comp
 import type { ApCompletionEvidence } from "../../domain/ap-completion-evidence";
 import { matchInvoiceSettlements } from "../../domain/ap-invoice-settlement";
 import { projectPaymentBalance } from "../../domain/ap-payment-balance";
+import { attributedPoFinancialEvidence, headerSettlementTargets } from "../../domain/po-reviewed-financial-evidence";
 
 function fixture(amount = 20000, qty = 100, accepted = 100): ApCompletionEvidence {
   const invoice = { id: 71, status: "paid", vendorId: 5, currency: "USD", invoicedAmountCents: amount,
@@ -35,6 +36,24 @@ function fixture(amount = 20000, qty = 100, accepted = 100): ApCompletionEvidenc
 const codes = (input: ApCompletionEvidence) => assessApCompletion(input).issues.map(row => row.code);
 
 describe("AP completion requires complete retained settlement evidence", () => {
+  it("deduplicates shared bills, holds stale shares and attributes only current whole cents", () => {
+    const { source, invoices } = fixture(20001);
+    const raw = source.invoices[0];
+    const differences = { ...source, invoices: [{ ...raw, lines: [{ ...raw.lines[0], lineTotalCents: 20000 }] }] };
+    const before = structuredClone(differences);
+    const targets = headerSettlementTargets([differences, { ...differences, purchaseOrderId: 20 }]);
+    expect(targets).toEqual([{ id: 71, status: "paid", invoicedAmountCents: 20001, paidAmountCents: 20001, creditedAmountCents: 0 }]);
+    expect(headerSettlementTargets([source])).toEqual([]);
+    for (const lineTotalCents of [null, "1.5", Number.MAX_SAFE_INTEGER + 1]) {
+      const broken = { ...source, invoices: [{ ...raw, lines: [{ ...raw.lines[0], lineTotalCents }] }] };
+      expect(headerSettlementTargets([broken])).toEqual([]);
+    }
+    const stale = { ...invoices[0].match, sourceIssue: "unverified_header" as const };
+    expect(attributedPoFinancialEvidence(differences, new Map([[71, stale]]))).toEqual(before);
+    expect(attributedPoFinancialEvidence(differences, new Map([[71, invoices[0].match]]))).toEqual(source);
+    expect(differences).toEqual(before);
+  });
+
   it.each([0, 1, Number.MAX_SAFE_INTEGER])("conserves exact approved minor units including %s", amount => {
     const input = fixture(amount);
     const before = structuredClone(input);
@@ -68,7 +87,8 @@ describe("AP completion requires complete retained settlement evidence", () => {
   });
   it("ties an approved quarantine credit to the exact units and cents still on hold", () => {
     const input = fixture(20000, 100, 98);
-    input.departures.push({ id: 14, lineId: 21, quantity: 1, unitsPerVariant: 2, reference: "RETURN-14" });
+    input.departures.push({ id: 14, lineId: 21, quantity: 1, unitsPerVariant: 2, reference: "RETURN-14",
+      observationId: 6, receivingLineId: 8, productId: 100, productVariantId: 200, orderedProductId: 100 });
     expect(codes(input)).toContain("AP_QUARANTINE_CREDIT_PENDING");
     const doc = { id: 71, vendorId: 5, currency: "USD", status: "paid" };
     const disposition = { kind: "quarantine_return", returnDispositionId: 14, quantity: 1, evidenceReference: "RETURN-14" };
@@ -82,8 +102,11 @@ describe("AP completion requires complete retained settlement evidence", () => {
             productId: 100, productVariantId: 200, unitsPerVariant: 2, observationQuantity: 1, evidenceReference: "RETURN-14" },
         } } }] });
     expect(assessApCompletion(input).state).toBe("complete");
-    input.departures[0].unitsPerVariant = 3;
-    expect(codes(input)).toContain("AP_RETURN_CREDIT_UNVERIFIED");
+    for (const field of ["unitsPerVariant", "observationId", "receivingLineId", "productId", "orderedProductId", "productVariantId"] as const) {
+      const changed = structuredClone(input);
+      changed.departures[0][field] += 1;
+      expect(codes(changed)).toContain("AP_RETURN_CREDIT_UNVERIFIED");
+    }
   });
   it("distinguishes unbilled goods, a documented short close without goods and malformed legacy history", () => {
     const input = fixture(0, 0, 0);

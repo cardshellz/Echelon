@@ -65,7 +65,8 @@ async function readReturnObligations(tx: ApLedgerDbClient, orderIds: number[]) {
   // Its credit entitlement is the retained disposition, in observation units.
   const departures = await tx.execute(sql`
     SELECT d.id, d.observation_qty, d.evidence_reference, o.units_per_variant_snapshot,
-           l.purchase_order_id, l.id AS purchase_order_line_id
+           o.id AS observation_id, o.receiving_line_id, o.product_id, o.product_variant_id,
+           l.purchase_order_id, l.id AS purchase_order_line_id, l.product_id AS ordered_product_id
     FROM procurement.receiving_quarantine_dispositions d
     JOIN procurement.receiving_quarantine_observations o ON o.id=d.observation_id
     JOIN procurement.purchase_order_lines l ON l.id=o.purchase_order_line_id
@@ -75,6 +76,11 @@ async function readReturnObligations(tx: ApLedgerDbClient, orderIds: number[]) {
   const obligations = departures.rows.map(row => ({
     id: costInteger(row.id, "departure ID", 1), orderId: costInteger(row.purchase_order_id, "order ID", 1),
     lineId: costInteger(row.purchase_order_line_id, "order line ID", 1), quantity: costInteger(row.observation_qty, "returned quantity", 1),
+    observationId: costInteger(row.observation_id, "return observation", 1),
+    receivingLineId: costInteger(row.receiving_line_id, "return receipt line", 1),
+    productId: costInteger(row.product_id, "returned product", 1),
+    productVariantId: costInteger(row.product_variant_id, "returned variant", 1),
+    orderedProductId: costInteger(row.ordered_product_id, "ordered product", 1),
     unitsPerVariant: costInteger(row.units_per_variant_snapshot, "returned units", 1), reference: String(row.evidence_reference ?? ""),
   }));
   return { byOrder: rowsById(returns, row => row.orderId), departures: rowsById(obligations, row => row.orderId),
