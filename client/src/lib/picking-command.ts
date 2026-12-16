@@ -122,9 +122,13 @@ export async function sendPickingCommand<T>(
     if (resolution !== "release") {
       throw new PendingPickingCommandConflictError(action, itemId, command);
     }
-    if (storage.getItem(key) === existing?.raw) {
-      storage.removeItem(key);
+    // Receipt checks are asynchronous. A newer action may have reserved the
+    // same local slot while this response was in flight.
+    const current = readStoredCommand(storage, key);
+    if (current && current.raw !== existing?.raw) {
+      throw new PendingPickingCommandConflictError(action, itemId, current.command);
     }
+    if (current) storage.removeItem(key);
     existing = null;
     command = storedCommandSchema.parse({
       commandId: newId(),

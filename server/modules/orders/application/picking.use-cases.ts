@@ -1999,6 +1999,7 @@ export class PickingUseCases {
       return {
         claimId: latest.claimId,
         plan: latest.plan,
+        revision: latest.revision,
         pickMovementCursor: await context.getClaimLinePickMovementCursor(latest.claimId, input.itemId),
       };
     };
@@ -2182,7 +2183,12 @@ export class PickingUseCases {
     const reason = input.pickMethod === "missed_pick_confirmation"
       ? `Missed-pick confirmation recorded order item ${input.itemId} as picked to ${input.effectivePickedQuantity} from ${target.locationCode} after shipment`
       : `Picker advanced order item ${input.itemId} to ${input.effectivePickedQuantity} from ${target.locationCode}`;
+    const canRecoverScanClaim = Boolean(input.commandKey && input.pickMethod === "scan"
+      && !input.pickCorrectionId && input.confirmFoundOnShelf !== true
+      && input.confirmCaseBreak == null && input.replenSourceLocationId == null && !prePickReplen
+      && locationIsPickerSafe && (input.status === "in_progress" || input.status === "completed"));
     const wmsProgress = {
+      ...(canRecoverScanClaim ? { expectedLineQuantity: input.beforeItem.quantity } : {}),
       expectedStatus: input.beforeItem.status as "pending" | "in_progress" | "short",
       expectedPickedQuantity: alreadyPickedQuantity,
       expectedFulfilledQuantity: alreadyFulfilledQuantity,
@@ -2242,11 +2248,39 @@ export class PickingUseCases {
 
     // A line claimed short (no stock at order time) stays short until something
     // re-plans it. Re-reserve from current stock once, then retry the same pick.
+    let retriedStaleScan = false;
     const runStrict = async () => {
       try {
         return await run("strict");
       } catch (overageError) {
-        if (structuredErrorCode(overageError) !== "CLAIM_LINE_PICK_OVERAGE") throw overageError;
+        const code = structuredErrorCode(overageError);
+        if (canRecoverScanClaim && (code === "ACTIVE_CLAIM_NOT_FOUND" || code === "ACTIVE_CLAIM_CHANGED")) {
+          const original = claim;
+          const commandRecord = await readPickingCommand(this.db, input.commandKey!);
+          const frozen = commandRecord?.canonical_request;
+          const latest = await context.getLatestClaim(input.beforeItem.orderId);
+          const lineKey = "order-item:" + input.itemId;
+          const oldLine = original.plan.lines.find(line => line.lineKey === lineKey);
+          const newLine = latest?.plan.lines.find(line => line.lineKey === lineKey);
+          const sameDirectBin = latest?.plan.resourceClaims.some(resource =>
+            resource.lineKey === lineKey && resource.consumerOperationKey == null
+            && resource.sourceVariantId === target.productVariantId && resource.warehouseLocationId === target.locationId);
+          if (!frozen || commandRecord?.physical_receipt || frozen.claimId !== original.claimId
+            || !latest || latest.status !== "active" || latest.revision !== original.revision + 1 || latest.supersedesClaimId !== original.claimId
+            || !oldLine || !newLine || oldLine.requestedQty !== newLine.requestedQty
+            || oldLine.targetVariantId !== target.productVariantId || newLine.targetVariantId !== target.productVariantId
+            || !sameDirectBin || latest.plan.operations.some(op => op.lineKey === lineKey)
+            || latest.plan.pooledOperations?.some(op => op.lineKey === lineKey)) {
+            throw new IntegrityError("The reservation changed. Refresh this order and verify the bin and quantity before scanning again.",
+              { reason: "scan_reservation_changed", orderId: input.beforeItem.orderId, orderItemId: input.itemId });
+          }
+          // Rebind audit verifies every frozen field apart from the claim id;
+          // the strict writer still checks locked custody and exact WMS quantity.
+          claim = { ...claim, claimId: latest.claimId, revision: latest.revision, plan: latest.plan };
+          retriedStaleScan = true;
+          return run("strict", { fromClaimId: original.claimId, toClaimId: latest.claimId, occurredAt: this.clock() });
+        }
+        if (code !== "CLAIM_LINE_PICK_OVERAGE") throw overageError;
         const refresh = await refreshCanonicalClaimSupply(context, {
           orderId: input.beforeItem.orderId,
           claimId: claim.claimId,
@@ -2294,7 +2328,7 @@ export class PickingUseCases {
       try {
         canonicalResult = await runStrict();
       } catch (strictError) {
-        if (structuredErrorCode(strictError) !== "CLAIM_PICK_LOCATION_SHORTFALL") throw strictError;
+        if (retriedStaleScan || structuredErrorCode(strictError) !== "CLAIM_PICK_LOCATION_SHORTFALL") throw strictError;
         try {
           canonicalResult = await run("reconcile_recorded_stock");
         } catch (recordedError) {
@@ -3982,8 +4016,19 @@ export class PickingUseCases {
     action: "pick" | "unpick";
     itemId: number;
     commandId: string;
+    checkOnly?: boolean;
+    userId?: string;
   }): Promise<PickingCommandReconciliationResult> {
     const key = pickingCommandKey(params.action, params.commandId);
+    if (params.checkOnly) {
+      if (!params.userId?.trim()) return { status: "missing", canRelease: false, completed: false };
+      const command = await readPickingCommand(this.db, key);
+      if (!command || command.order_item_id !== params.itemId || command.request_payload.actor !== canonicalPickerActor(params.userId)) {
+        return { status: "missing", canRelease: false, completed: false };
+      }
+      return { status: command.physical_receipt ? "committed" : "uncommitted", canRelease: false,
+        completed: Boolean(command.completed_at) };
+    }
     return reconcileUncommittedPickingCommand(this.db, key, params.itemId);
   }
 

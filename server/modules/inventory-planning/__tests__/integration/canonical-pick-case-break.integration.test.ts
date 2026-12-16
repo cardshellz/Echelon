@@ -18,7 +18,7 @@ import { observeMissingPick } from "../../../wms/infrastructure/pick-correction.
 import { PostgresCanonicalClaimDispatchRepository } from "../../infrastructure/inventory-availability-dispatch.repository";
 import { WmsCanonicalClaimDispatchSourceOwner } from "../../../wms/infrastructure/canonical-claim-dispatch-source";
 import { installWarehouseOperationMigration } from "../../../orders/__tests__/fixtures/install-warehouse-operation-migration";
-import { preparePickingCommand, pickingCommandKey, readPickingCommand } from "../../../wms/infrastructure/picking-command.repository";
+import { freezeCanonicalPickingRequest, preparePickingCommand, pickingCommandKey, readPickingCommand } from "../../../wms/infrastructure/picking-command.repository";
 
 vi.mock("../../../../db", () => ({ pool: {}, db: {} }));
 const url = process.env.ECHELON_TEST_DATABASE_URL;
@@ -1101,6 +1101,120 @@ suite.sequential("canonical pooled conversion in-place promotion, transitive cas
       .toEqual({ picked_quantity: 6, status: "completed" });
     expect((await context.pool.query("SELECT variant_qty FROM inventory.inventory_levels WHERE id = 20")).rows[0].variant_qty)
       .toBe(2);
+  });
+
+  it.each(["donor first", "follower first", "follower uses a prepared claim after donor commits"] as const)(
+    "shares one physical case across competing order claims and replays a lost scan without more custody writes (%s)", async launchOrder => {
+    await installWarehouseOperationMigration(context.pool);
+    await context.pool.query(
+      "UPDATE wms.order_items SET unit_price_cents=100,paid_price_cents=100,total_price_cents=200,zone='P' WHERE id=21",
+    );
+    await context.pool.query(`
+      INSERT INTO wms.orders(id,order_number,warehouse_id,warehouse_status,on_hold)
+      VALUES (3,'#SHARED-CASE-FOLLOWER',1,'ready',0),(4,'#PROTECTED-CASE',1,'ready',0);
+      INSERT INTO wms.order_items(id,order_id,sku,name,location,product_id,catalog_product_id,inventory_tracking,
+        quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping,unit_price_cents,paid_price_cents,total_price_cents,zone)
+      VALUES (31,3,'P5','Pooled pack','PICK',101,20,true,3,0,0,'pending',false,1,100,100,300,'P'),
+             (41,4,'C200','Protected case','CASE',102,20,true,1,0,0,'pending',false,1,4000,4000,4000,'P');
+    `);
+    const follower = await owner.claimOrder({ orderId: 3, idempotencyKey: "shared-case-follower", actor: "oms", reason: "Reserve shared output" });
+    const protectedCase = await owner.claimOrder({ orderId: 4, idempotencyKey: "protected-case", actor: "oms", reason: "Reserve intact case" });
+    if (follower.outcome !== "claimed" || protectedCase.outcome !== "claimed") throw new Error("Both synthetic orders must be claimed");
+    expect(follower.plan.pooledOperations).toEqual([
+      expect.objectContaining({ donorClaimId, sourceVariantId: 102, destinationVariantId: 101, committedOutputQty: "3" }),
+    ]);
+    expect(protectedCase.plan.resourceClaims).toEqual([
+      expect.objectContaining({ sourceVariantId: 102, claimedQty: "1", consumerOperationKey: null }),
+    ]);
+
+    const protectedEvidence = async () => (await context.pool.query(`
+      SELECT r.id::text, r.claimed_qty::text, r.picked_qty::text, r.released_qty::text,
+             a.inventory_lot_id, a.claimed_qty::text AS lot_claimed, a.picked_qty::text AS lot_picked,
+             a.released_qty::text AS lot_released
+      FROM inventory.availability_claim_resources r
+      JOIN inventory.availability_claim_lot_allocations a ON a.claim_resource_id=r.id
+      WHERE r.claim_id=$1 ORDER BY r.id,a.inventory_lot_id
+    `, [protectedCase.claimId])).rows;
+    const read = async () => ({
+      stock: (await context.pool.query("SELECT id,variant_qty,reserved_qty,picked_qty FROM inventory.inventory_levels WHERE id IN (10,20) ORDER BY id")).rows,
+      protected: await protectedEvidence(),
+      originals: (await context.pool.query("SELECT qty_on_hand,qty_reserved,qty_picked FROM inventory.inventory_lots WHERE id=4")).rows,
+      operations: (await context.pool.query("SELECT op.claim_id::text,op.operation_type,op.executed_executions::text FROM inventory.availability_claim_operations op JOIN inventory.availability_claims c ON c.id=op.claim_id WHERE c.order_id IN (2,3) ORDER BY op.id")).rows,
+      items: (await context.pool.query("SELECT id,picked_quantity FROM wms.order_items WHERE id IN (21,31,41) ORDER BY id")).rows,
+      movements: (await context.pool.query("SELECT l.order_item_id,m.quantity::text AS qty FROM inventory.availability_claim_pick_movements m JOIN inventory.availability_claim_lines l ON l.id=m.claim_line_id WHERE l.order_item_id IN (21,31,41) ORDER BY l.order_item_id,m.id")).rows,
+      costs: (await context.pool.query("SELECT order_item_id,qty,total_cost_mills::text FROM oms.order_item_costs WHERE order_item_id IN (21,31,41) ORDER BY order_item_id,id")).rows,
+    });
+    const before = await read();
+    expect(before.stock).toMatchObject([{ id: 10, variant_qty: 20, reserved_qty: 20 }, { id: 20, variant_qty: 3, reserved_qty: 2 }]);
+    expect(before.protected).toEqual([expect.objectContaining({ claimed_qty: "1", picked_qty: "0", released_qty: "0" })]);
+
+    const orm = drizzle(context.pool);
+    const inputs = [{ id: 21, claimId: donorClaimId }, { id: 31, claimId: follower.claimId }];
+    const scans = await Promise.all(inputs.map(async ({ id, claimId }) => {
+      const actor = "picker:" + id;
+      const key = pickingCommandKey("pick", randomUUID());
+      await preparePickingCommand(orm as any, key, { action: "pick", itemId: id, actor,
+        params: { pickedQuantity: 1, status: "in_progress" } }, () => now);
+      return await freezeCanonicalPickingRequest(orm as any, key, command({ orderItemId: id, claimId, actor, idempotencyKey: key })) as CanonicalAvailabilityClaimPickCommand;
+    }));
+    // Start two scanner commands for two actual order-bound claims. Do not depend on which transaction wins.
+    // Treat the first command's response as lost once both writes have settled.
+    const launches = launchOrder === "follower first" ? [1, 0] : [0, 1];
+    const staleFollower = launchOrder === "follower uses a prepared claim after donor commits";
+    const settled = staleFollower
+      ? [...await Promise.allSettled([owner.pickClaimLine(scans[0])]),
+        ...await Promise.allSettled([owner.pickClaimLine(scans[1])])]
+      : await Promise.allSettled(launches.map(i => owner.pickClaimLine(scans[i])));
+    const attempts = launchOrder === "follower first" ? settled.reverse() : settled;
+    expect(attempts.filter(attempt => attempt.status === "rejected").length).toBeLessThanOrEqual(1);
+    if (staleFollower) expect(attempts[1]).toMatchObject({ status: "rejected",
+      reason: { code: "ACTIVE_CLAIM_NOT_FOUND" } });
+    for (let i = 0; i < attempts.length; i++) {
+      const attempt = attempts[i];
+      if (attempt.status !== "rejected") continue;
+      expect(attempt.reason).toMatchObject({ code: "ACTIVE_CLAIM_NOT_FOUND" });
+      const stale = scans[i];
+      expect((await readPickingCommand(orm as any, stale.idempotencyKey))?.physical_receipt).toBeNull();
+      const rejectedState = await read();
+      expect(rejectedState.items[i].picked_quantity).toBe(0);
+      expect(rejectedState.movements.some(m => m.order_item_id === stale.orderItemId)).toBe(false);
+      expect(rejectedState.costs.some(c => c.order_item_id === stale.orderItemId)).toBe(false);
+      // Exercise the existing audited strict rebind primitive, not a second
+      // scan or a new command. The WMS caller must opt into this recovery.
+      const active = (await context.pool.query("SELECT id::text FROM inventory.availability_claims WHERE order_id=$1 AND status='active'", [i+2])).rows[0];
+      expect(active.id).not.toBe(stale.claimId);
+      const next = await freezeCanonicalPickingRequest(orm as any, stale.idempotencyKey,
+        { ...stale, claimId: active.id }, { fromClaimId: stale.claimId, toClaimId: active.id, occurredAt: now });
+      scans[i] = next as CanonicalAvailabilityClaimPickCommand;
+      attempts[i] = { status: "fulfilled", value: await owner.pickClaimLine(scans[i]) };
+    }
+    expect(attempts).toEqual([2, 3].map((orderId, i) => ({ status: "fulfilled",
+      value: expect.objectContaining({ quantity: "1", outcome: "picked", orderId, orderItemId: scans[i].orderItemId }) })));
+    // Consuming pooled output can advance a claim revision. Check ownership on
+    // the committed claim, not that the obsolete plan id survived the race.
+    const committedClaims = attempts.map(attempt => attempt.status === "fulfilled" ? attempt.value.claimId : null);
+    expect((await context.pool.query("SELECT id::text,order_id FROM inventory.availability_claims WHERE id=ANY($1::bigint[]) ORDER BY order_id",
+      [committedClaims])).rows).toEqual([{ id: committedClaims[0], order_id: 2 }, { id: committedClaims[1], order_id: 3 }]);
+    const after = await read();
+    expect(after.stock).toMatchObject([{ id: 10, variant_qty: 58, picked_qty: before.stock[0].picked_qty + 2 },
+      { id: 20, variant_qty: 2, reserved_qty: 1 }]);
+    expect(after.protected).toEqual(before.protected);
+    expect(after.originals).toEqual(before.originals);
+    expect(after.operations.reduce((sum, op) => sum + Number(op.executed_executions), 0)).toBe(1);
+    expect(after.items).toEqual([{ id: 21, picked_quantity: 1 }, { id: 31, picked_quantity: 1 }, { id: 41, picked_quantity: 0 }]);
+    expect(after.movements).toEqual([{ order_item_id: 21, qty: "1" }, { order_item_id: 31, qty: "1" }]);
+    expect(after.costs).toEqual([{ order_item_id: 21, qty: 1, total_cost_mills: "100" },
+      { order_item_id: 31, qty: 1, total_cost_mills: "100" }]);
+
+    const receipts = await Promise.all(scans.map(scan => readPickingCommand(orm as any, scan.idempotencyKey)));
+    expect(receipts.map(receipt => receipt?.physical_receipt?.canonicalResult)).toEqual([
+      expect.objectContaining({ orderId: 2, orderItemId: 21, quantity: "1" }),
+      expect.objectContaining({ orderId: 3, orderItemId: 31, quantity: "1" }),
+    ]);
+    const discarded = launches[0];
+    await expect(owner.pickClaimLine(scans[discarded])).resolves.toMatchObject({ idempotentReplay: true, quantity: "1" });
+    expect(await read()).toEqual(after);
+    expect(await readPickingCommand(orm as any, scans[discarded].idempotencyKey)).toEqual(receipts[discarded]);
   });
 
   it("transitively cascades pooled follower replanning when a superseded follower is itself a donor on another line (#66614) and heals stranded claims via repairStrandedPooledClaims", async () => {

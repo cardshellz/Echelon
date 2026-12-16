@@ -45,6 +45,7 @@ const reconcilePendingPickingCommandSchema = z.object({
   action: z.enum(["pick", "unpick"]),
   itemId: z.number().int().positive(),
   commandId: z.string().uuid(),
+  checkOnly: z.literal(true).optional(),
 }).strict();
 
 export function resolvePickingRouteErrorResponse(
@@ -328,7 +329,7 @@ export function registerPickingRoutes(app: Express) {
         });
       }
       const { picking } = req.app.locals.services;
-      const result = await picking.reconcilePendingCommand(parsed.data);
+      const result = await picking.reconcilePendingCommand({ ...parsed.data, userId: req.session.user?.id });
       res.json(result);
     } catch (error: any) {
       logger.error("orders.picking_routes", { message: "Error reconciling picking command:", error });

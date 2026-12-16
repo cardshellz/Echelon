@@ -32,6 +32,8 @@ import {
   resolveAllocationBin,
   unpickItem,
   updateOrderItem,
+  hasPendingPickReceipt,
+  retryRetainedPick,
   type OrderItemWithReplen,
   type OrderWithItems,
   type PickBatch,
@@ -166,7 +168,8 @@ function PickingWorkspace() {
 
   useSyncCompletedOrders({ pickingMode, ordersFromApi, setLocalSingleQueue });
 
-  // Reconcile any retained client pick commands whose server state has already advanced
+  // Progress suggests which receipts to look up, but never identifies the command.
+  const pendingReceiptChecks = useRef(new Set<string>());
   useEffect(() => {
     for (const order of ordersFromApi) {
       for (const item of order.items) {
@@ -174,13 +177,19 @@ function PickingWorkspace() {
         if (!pending) continue;
         const pendingQty = Number(pending.payload.pickedQuantity);
         const pendingStatus = String(pending.payload.status ?? "");
-        const serverCommitted =
+        const progressMatches =
           (Number.isFinite(pendingQty) && item.picked >= pendingQty) ||
           (pendingStatus === "completed" && item.status === "completed") ||
           (pendingStatus === "short" && item.status === "short");
-        if (serverCommitted) {
-          clearPendingPickingCommand("pick", item.id);
-        }
+        if (!progressMatches || pendingReceiptChecks.current.has(pending.commandId)) continue;
+        const commandId = pending.commandId;
+        pendingReceiptChecks.current.add(commandId);
+        void hasPendingPickReceipt(item.id, commandId).then(committed => {
+          if (committed && getPendingPickingCommand("pick", item.id)?.commandId === commandId) {
+            clearPendingPickingCommand("pick", item.id);
+          }
+        }).catch(() => { /* Keep the exact intent if its outcome is still unknown. */ })
+          .finally(() => pendingReceiptChecks.current.delete(commandId));
       }
     }
   }, [ordersFromApi]);
@@ -357,6 +366,27 @@ function PickingWorkspace() {
   };
 
   const handlePendingCommandConflict = (conflictError: PendingPickingCommandConflictError) => {
+    if (conflictError.action === "pick") {
+      toast({
+        title: "Previous pick not confirmed",
+        description: "The count can include another picker’s work. Check the previous pick before scanning again.",
+        variant: "destructive",
+        action: <ToastAction altText="Retry previous pick" onClick={async () => {
+          try {
+            const result = await retryRetainedPick(conflictError.itemId, conflictError.pendingCommand.commandId);
+            if (result) toast({ title: "Previous pick confirmed" });
+          } catch (error) {
+            toast({ title: "Could not confirm the previous pick",
+              description: error instanceof Error ? error.message : "Check picking progress before continuing.", variant: "destructive" });
+          } finally {
+            void queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
+          }
+        }}>Retry previous pick</ToastAction>,
+      });
+      playSound("error");
+      void queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
+      return;
+    }
     toast({
       title: "Previous action pending",
       description: conflictError.message,

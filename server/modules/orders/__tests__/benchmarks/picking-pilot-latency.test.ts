@@ -142,6 +142,22 @@ it.skipIf(!enabled)("baselines scanner short-pick and lost-reply replay on dispo
     for (let start = 0; start < n; start += 4) {
       replay.push(...await Promise.all(Array.from({ length: 4 }, () => measure(73, replayKey))));
     }
+
+    const exactReceiptRead: number[] = [];
+    for (let start = 0; start < n; start += 4) {
+      exactReceiptRead.push(...await Promise.all(Array.from({ length: 4 }, async () => {
+        const beforeCheck = performance.now();
+        const check = await fetch(`http://127.0.0.1:${address.port}/api/picking/commands/reconcile`, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action: "pick", itemId: 73, commandId: replayKey.commandId, checkOnly: true }),
+        });
+        const result = await check.json();
+        const elapsed = performance.now() - beforeCheck;
+        expect(check.status).toBe(200);
+        expect(result).toMatchObject({ status: "committed", canRelease: false });
+        return elapsed;
+      })));
+    }
     const result = await context.pool.query(`SELECT picked_quantity, status,
       (SELECT count(*)::int FROM wms.picking_commands WHERE order_item_id=73 AND physical_receipt IS NOT NULL) AS receipts,
       (SELECT count(*)::int FROM wms.picking_logs WHERE order_item_id=73 AND action_type='item_shorted') AS short_logs
@@ -150,6 +166,7 @@ it.skipIf(!enabled)("baselines scanner short-pick and lost-reply replay on dispo
     process.stdout.write("WAREHOUSE_PILOT_BENCHMARK " + JSON.stringify({
       boundary: "loopback scanner HTTP route + PickingUseCases + PostgreSQL (non-stock, fixture auth)",
       freshSerial: summary(serial), freshFourAtATime: summary(parallel), replayFourAtATime: summary(replay),
+      exactReceiptReadFourAtATime: summary(exactReceiptRead),
     }) + "\n");
   } finally {
     server?.closeAllConnections();
