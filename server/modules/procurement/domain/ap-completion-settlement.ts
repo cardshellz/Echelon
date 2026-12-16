@@ -3,6 +3,7 @@ import type { ApCompletionEvidence, CompletionInvoice, Report } from "./ap-compl
 
 function assessPayments(input: ApCompletionEvidence, report: Report) {
   const invoiceIds = new Set(input.source.invoices.map(invoice => invoice.id));
+  const standaloneBills = new Set(input.invoices.filter(invoice => !invoiceIds.has(invoice.id)).map(invoice => invoice.id));
   const cash = new Map<number, bigint>();
   for (const payment of input.payments) {
     const advance = payment.advanceOrderId === input.source.purchaseOrderId;
@@ -11,8 +12,14 @@ function assessPayments(input: ApCompletionEvidence, report: Report) {
       continue;
     }
     if (payment.balance.state === "voided") continue;
-    if (advance && (payment.vendorId !== input.source.vendorId || payment.currency !== input.source.currency
-      || payment.applications.some(row => !invoiceIds.has(row.invoiceId)))) {
+    // A PO advance may settle only a verified share of that PO's bill.
+    // Shipment and direct-charge links alone never establish such a share,
+    // including when the deposit originated on another order.
+    const unlinkedCharge = payment.advanceOrderId !== null
+      && payment.applications.some(row => standaloneBills.has(row.invoiceId));
+    const invalidAdvance = advance && (payment.vendorId !== input.source.vendorId || payment.currency !== input.source.currency
+      || payment.applications.some(row => !invoiceIds.has(row.invoiceId)));
+    if (unlinkedCharge || invalidAdvance) {
       report("review_required", "AP_ADVANCE_SOURCE_INVALID", "Verify the supplier and purchase order for this advance.");
     }
     if (payment.balance.state === "available" && (advance || payment.advanceOrderId === null)) {
