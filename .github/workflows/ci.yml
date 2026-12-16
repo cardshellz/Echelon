@@ -389,7 +389,8 @@ jobs:
     services:
       postgres:
         # Production's major version: the baseline is a PostgreSQL 17 dump.
-        image: postgres:17
+        # Same Docker Official Image, pinned across PR jobs to avoid Docker Hub pull throttling.
+        image: mirror.gcr.io/library/postgres:17@sha256:2c8b5bd9fc09bfde001dd6a6f7cd19294a20be098d555b64c945a1de8a233a49
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -445,7 +446,8 @@ jobs:
     # some legacy suites leave schemas behind even when files execute serially.
     services:
       postgres:
-        image: postgres:17
+        # Same Docker Official Image, pinned across PR jobs to avoid Docker Hub pull throttling.
+        image: mirror.gcr.io/library/postgres:17@sha256:2c8b5bd9fc09bfde001dd6a6f7cd19294a20be098d555b64c945a1de8a233a49
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
