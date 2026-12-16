@@ -39,7 +39,15 @@ function ReviewedTerms({ review }: { review: Review }) {
         <p className="tabular-nums">{money(line.oldTotalCents)} → {money(line.newTotalCents)}</p>
       </li>)}
     </ol>
+    {preview.adjustments?.length ? <section className="space-y-1">
+      <h4 className="font-medium">Check these unchanged charges and discounts</h4>
+      {preview.adjustments.map(row => <p key={row.lineId} className="flex justify-between gap-2">
+        <span className="min-w-0 break-words">Line {row.lineNumber} · {row.description}</span>
+        <span className="tabular-nums">{money(row.amountCents)}</span>
+      </p>)}
+    </section> : null}
     <p className="break-words text-muted-foreground">{review.reason}</p>
+    <p>This replaces payment terms and the ship-from address with the new supplier defaults. Check contacts, references and confirmed delivery again.</p>
     {preview.requiresReapproval && <p><StatusPill tone="attention">New approval required</StatusPill> This order will return to draft. Approve it again before sending.</p>}
   </section>;
 }
@@ -80,9 +88,11 @@ function SupplierForm({ order, revision, disabled, onClose }: Props & { onClose(
     retry: false, networkMode: "always",
   });
   const failure = apply.error ?? preview.error;
-  const blocked = failure instanceof FinancialCommandRequestError && failure.code === "PO_SUPPLIER_HISTORY_EXISTS";
+  const blocked = failure instanceof FinancialCommandRequestError &&
+    ["PO_SUPPLIER_HISTORY_EXISTS", "PO_SUPPLIER_CHARGE_REVIEW"].includes(failure.code ?? "");
   const stale = !previous && !apply.isSuccess && (order.updatedAt !== source.updatedAt || order.vendorId !== source.vendorId);
   const working = preview.isPending || apply.isPending || revision.pending;
+  const rejectedReview = !!apply.error && !previous;
   const locked = working || disabled || stale || revision.blocked;
   if (apply.data) return <div className="space-y-4">
     <p role="status">Supplier changed. Revision {apply.data.revisionNumber} is a draft. Review the new terms before approval.</p>
@@ -120,12 +130,13 @@ function SupplierForm({ order, revision, disabled, onClose }: Props & { onClose(
       <Button disabled={working || disabled} className="min-h-11" onClick={() => apply.mutate()}>Retry saved supplier change</Button>
     </div> : change ? <>
       <Label className="flex min-h-11 items-center gap-3">
-        <Checkbox checked={confirmed} disabled={locked} onCheckedChange={value => setConfirmed(value === true)} />
+        <Checkbox checked={confirmed} disabled={locked || rejectedReview} onCheckedChange={value => setConfirmed(value === true)} />
         I verified the supplier, mapped items and revised prices.
+        {change.preview.adjustments?.length ? " I also verified the unchanged charges and discounts." : null}
       </Label>
       <ActionFooter className="sticky bottom-0"
         secondaryAction={<Button variant="outline" disabled={working} onClick={() => { setReview(null); setConfirmed(false); apply.reset(); }}>Keep editing</Button>}
-        primaryAction={<Button className="min-h-11 h-auto whitespace-normal" disabled={locked || !confirmed} onClick={() => apply.mutate()}>
+        primaryAction={<Button className="min-h-11 h-auto whitespace-normal" disabled={locked || rejectedReview || !confirmed} onClick={() => apply.mutate()}>
           {change.preview.requiresReapproval ? "Change supplier and return to draft" : "Apply supplier change"}
         </Button>} />
     </> : <ActionFooter

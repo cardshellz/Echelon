@@ -1,4 +1,5 @@
 import { readPoCommitments } from "../infrastructure/po-commitment-history.repository";
+import { z } from "zod";
 import { cancellationBlock } from "../domain/po-commitment.policy";
 import { and, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import { lockReceivingCustodyFence } from "../application/receiving-custody-public";
@@ -77,6 +78,11 @@ import {
   type PurchasingBaseContext,
 } from "./purchasing.types";
 import { logger } from "../../../platform/observability/logger";
+
+const reviewedCancellation = z.object({
+  expectedUpdatedAt: z.string().datetime({ offset: true }),
+  reason: z.string().trim().min(1).max(1000),
+}).strict();
 
 export function createPurchasingLifecycleActions(
   ctx: PurchasingBaseContext,
@@ -326,7 +332,7 @@ export function createPurchasingLifecycleActions(
         }
         const approvalEvents = await tx.select({ payloadJson: poEventsTable.payloadJson })
           .from(poEventsTable)
-          .where(and(eq(poEventsTable.poId, poId), inArray(poEventsTable.eventType, ["approved", "quantity_amendment_approved", "line_amendment_approved"])))
+          .where(and(eq(poEventsTable.poId, poId), inArray(poEventsTable.eventType, ["approved", "quantity_amendment_approved", "line_amendment_approved", "delivery_amendment_approved"])))
           .orderBy(desc(poEventsTable.id)).limit(1).for("share");
         const authorityStillCovers = purchaseApprovalSnapshotCovers({
           snapshot: approvalEvents[0]?.payloadJson?.approval_authority, tier,
@@ -1166,6 +1172,9 @@ export function createPurchasingLifecycleActions(
       case "create_receipt":
         return createReceiptFromPO(id, userId);
       case "cancel":
+        if (!reviewedCancellation.safeParse(input).success) {
+          throw new PurchasingError("Review the current PO and give a cancellation reason.", 400, { code: "PO_CANCEL_REVIEW_REQUIRED" });
+        }
         return cancel(id, input.reason ?? "", userId, input.expectedUpdatedAt);
       case "close":
         return close(id, userId, input.notes);

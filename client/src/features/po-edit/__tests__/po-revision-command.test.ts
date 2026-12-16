@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { exactMoneyAsInput } from "@/lib/exact-money-input";
+import { formatPurchaseCents, purchaseTotalCents } from "../../purchasing/purchase-workspace-format";
 import { captureDraftVersion, draftLineMetadata, deliveryDateForSave, isCurrentDraftVersion, readPurchaseDraft } from "../draft-review";
 import { draftLineCents, draftTotals } from "../draft-totals";
 import { cancellationReview, cancelReviewedOrder, sameCancellation } from "../po-cancellation";
@@ -25,6 +27,18 @@ function storage() {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("purchase draft read and save", () => {
+  it("keeps exact cent inputs and signed totals up to the supported integer limit", () => {
+    const maximum = Number.MAX_SAFE_INTEGER;
+    expect(exactMoneyAsInput(maximum - 1, 2)).toBe("90071992547409.90");
+    expect(formatPurchaseCents(maximum - 1)).toBe("$90,071,992,547,409.90");
+    expect(formatPurchaseCents("9007199254740991")).toBe("$90,071,992,547,409.91");
+    expect(formatPurchaseCents(-7)).toBe("-$0.07");
+    expect(formatPurchaseCents(0)).toBe("$0.00");
+    expect(formatPurchaseCents(null)).toBe("Not recorded");
+    expect(purchaseTotalCents([maximum, 1])).toBeNull();
+    expect(purchaseTotalCents([maximum, null])).toBeNull();
+    expect(purchaseTotalCents([maximum, -1])).toBe(maximum - 1);
+  });
   it("binds a draft or line edit to the version originally reviewed", () => {
     const review = captureDraftVersion(source, 17);
     expect(isCurrentDraftVersion(review, captureDraftVersion(source, 17))).toBe(true);

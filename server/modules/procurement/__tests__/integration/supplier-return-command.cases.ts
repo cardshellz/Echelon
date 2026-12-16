@@ -66,6 +66,17 @@ export function registerSupplierReturnCommandCases(fixture: SupplierReturnStockF
     expect(replenished).toMatchObject([{ id: 11, qtyShipped: 100, receivedPieces: 100 }]);
     expect((await query("SELECT sum(qty_on_hand)::int AS qty FROM inventory.inventory_lots")).rows).toEqual([{ qty: 2 }]);
   });
+  it("never removes accepted stock for a future collection", async () => {
+    const raw = { ...await request(), returnCalendarDate: "2026-09-07" };
+    const before = await counts();
+    const identity = descriptor(raw);
+    const first = await commands().record(raw, identity);
+    expect(first).toMatchObject({ terminalState: "rejected", httpStatus: 422,
+      body: { details: { code: "SUPPLIER_RETURN_DISPATCH_IN_FUTURE" } } });
+    expect(await commands().record(raw, identity)).toMatchObject({ replayed: true, body: first.body });
+    expect(await counts()).toEqual(before);
+  });
+
   it("cannot leave a replacement or stock change when Purchasing rejects the dispatch", async () => {
     const raw = { ...await request(), resolution: "replacement" };
     const before = await counts();

@@ -4,6 +4,7 @@ import { purchaseReceiptCapacity } from "../domain/receipt-admission";
 import { ShipmentReceiptCoverageError } from "./receiving-shipment-coverage";
 import { SupplierPoDocumentError } from "./supplier-po-document";
 import { PurchasingError } from "../purchasing/purchasing.types";
+import { legacyApprovalDecision } from "./workspace/approval-decision";
 import { z } from "zod";
 import { amendmentSettlement } from "../domain/po-amendment-settlement";
 import { poAmendmentImpactSchema } from "@shared/procurement/po-amendment-impact";
@@ -66,6 +67,7 @@ export function createPoQuantityAmendmentService(database: AmendmentDatabase, no
     const { plan, approval } = prepared ?? await prepare(tx, source, request);
     await assertNoPendingSupplierDispatch(tx, source.facts.header.id);
     const at = quantityAmendmentTimestamp(source.facts, now());
+    const decision = legacyApprovalDecision(actorId, source.facts.header.createdBy, plan.preview.afterTotalCents, at);
     const saved = await persistQuantityAmendment(tx, source, plan, actorId, at, approval);
     const costs = await refreshPoAmendmentCosts(tx, source, plan, shipments, actorId, at);
     const settlement = amendmentSettlement(source.ap, plan.preview.afterTotalCents);
@@ -74,8 +76,8 @@ export function createPoQuantityAmendmentService(database: AmendmentDatabase, no
       ? [...plan.preview.warnings, "Review payments and supplier credits in AP. This amendment does not adjust posted amounts."]
       : plan.preview.warnings;
     const preview = { ...plan.preview, warnings, impact };
-    const reviewed = { ...plan, preview: { ...preview, previewVersion: costFingerprint(preview) } };
-    const result = await recordQuantityAmendmentResult(tx, source, reviewed, saved, actorId, commandKey, at, approval);
+    const reviewed = { ...plan, preview: { ...preview, previewVersion: costFingerprint({ preview, policyVersion: decision.policyVersion }) } };
+    const result = await recordQuantityAmendmentResult(tx, source, reviewed, saved, actorId, commandKey, at, approval, decision);
     try {
       await pinApprovedSupplierDocument(tx, source.facts.header.id, actorId);
     } catch (error) {
@@ -123,7 +125,7 @@ export function createPoQuantityAmendmentService(database: AmendmentDatabase, no
         repository, descriptor,
         classifyFailure: (error) => error instanceof PoQuantityAmendmentError ? {
           kind: "rejected", httpStatus: error.statusCode, errorCode: error.code, errorMessage: error.message, body: { error: error.message, code: error.code },
-        } : error instanceof PurchaseApprovalAuthorityError || error instanceof PurchasingError ? {
+        } : error instanceof PurchaseApprovalAuthorityError || (error instanceof PurchasingError && error.statusCode < 500) ? {
           kind: "rejected", httpStatus: error.statusCode, errorCode: String(error.details?.code ?? 'PO_AMENDMENT_CONFLICT'), errorMessage: error.message, body: { error: error.message, details: error.details },
         } : error instanceof CostEvidenceError || error instanceof ShipmentTrackingError ? {
           kind: "rejected", httpStatus: 409, errorCode: "PO_AMENDMENT_COST_REVIEW", errorMessage: error.message,

@@ -27,9 +27,9 @@ const TEST_URL = process.env.ECHELON_TEST_DATABASE_URL;
 const integration = TEST_URL && process.env.ECHELON_TEST_DATABASE_DISPOSABLE === "true" ? describe : describe.skip;
 const TABLES = [schema.products, schema.productVariants, schema.vendors, schema.vendorProducts, schema.warehouses, schema.echelonSettings,
   schema.users, schema.authRoles, schema.authPermissions, schema.authUserRoles, schema.authRolePermissions,
-  schema.purchaseOrders, schema.purchaseOrderLines, schema.poStatusHistory, schema.poEvents, schema.purchasingRecommendationPoHandoffs,
+  schema.purchaseOrders, schema.purchaseOrderLines, schema.poStatusHistory, schema.poEvents, schema.poExceptions, schema.purchasingRecommendationPoHandoffs,
   schema.inboundShipments, schema.inboundShipmentLines, schema.receivingOrders, schema.receivingLines, schema.poReceipts,
-  schema.vendorInvoices, schema.apPayments, schema.poDeposits, schema.supplierCredits, schema.supplierCreditLines,
+  schema.vendorInvoices, schema.apPayments, schema.apPaymentAllocations, schema.poDeposits, schema.supplierCredits, schema.supplierCreditLines,
   ...supplierReturnReadFixtureTables, schema.supplierCreditApplications, schema.supplierCreditApplicationReversals, schema.purchaseTaxTypes, schema.vendorInvoiceLineTaxes, schema.vendorInvoiceLines, schema.vendorInvoicePoLinks, schema.landedCostSnapshots, schema.landedCostAdjustments, schema.inventoryLots];
 
 integration.sequential("supplier document from real saved purchase orders", () => {

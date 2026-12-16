@@ -1,6 +1,7 @@
 import type { Express, Request, Response } from "express";
 import { z } from "zod";
 import { poAmendmentIdSchema } from "@shared/procurement/po-quantity-amendment";
+import { deliveryScheduleCommand } from "@shared/procurement/po-delivery-schedule";
 import { financialCommandFromRequest } from "../../../../platform/commands/http-command";
 import { FinancialCommandError } from "../../../../platform/commands/transactional-command.service";
 import { requirePermission } from "../../../../routes/middleware";
@@ -35,6 +36,11 @@ export function registerPoRevisionRoutes(app: Express, resolve: () => ReturnType
       try {
         const id = orderId(req.params.id);
         const actorId = req.session.user!.id;
+        if (action === "schedule" && !deliveryScheduleCommand.safeParse(req.body).success) {
+          throw new PurchasingError("Enter a valid date and review the current purchase order before saving.", 400, {
+            code: "PO_DELIVERY_SCHEDULE_INVALID",
+          });
+        }
         if (action === "header") {
           const { expectedUpdatedAt, ...patch } = req.body ?? {};
           const parsed = purchaseOrderDraftHeaderPatchSchema.safeParse(patch);
@@ -53,5 +59,6 @@ export function registerPoRevisionRoutes(app: Express, resolve: () => ReturnType
   }
   app.post(revisionCommands.supplier.routeTemplate, edit, apply("supplier"));
   app.patch(revisionCommands.charges.routeTemplate, edit, apply("charges"));
+  app.patch(revisionCommands.schedule.routeTemplate, edit, apply("schedule"));
   app.patch(revisionCommands.header.routeTemplate, edit, apply("header"));
 }

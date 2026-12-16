@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { deliveryScheduleCommand, deliveryScheduleResult } from "@shared/procurement/po-delivery-schedule";
 import {
   poSupplierChangeApplySchema, poSupplierChangePreviewSchema, poSupplierChangeRequestSchema, poSupplierChangeResultSchema,
   type PoSupplierChangeRequest,
@@ -65,6 +66,7 @@ const headerPatch = z.object({
 }).strict().refine(value => Object.values(value).filter(field => field !== undefined).length === 1);
 export type HeaderPatch = z.infer<typeof headerPatch>;
 const changeBody = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("schedule"), purchaseOrderId: id, change: deliveryScheduleCommand }).strict(),
   z.object({ kind: z.literal("supplier"), purchaseOrderId: id, change: supplierChange }).strict(),
   z.object({ kind: z.literal("charges"), purchaseOrderId: id, expectedUpdatedAt: timestamp, patch: headerPatch }).strict(),
 ]);
@@ -80,7 +82,7 @@ export function revisionStore(storage: () => Persistence, userId: string, purcha
   return createPersistentFinancialIntentStore<ChangeReceipt["body"], ChangeReceipt>({
     userId, storage, storageKey: `echelon:po-revision:v1:${encodeURIComponent(userId)}:${purchaseOrderId}`,
     parse: raw => savedChange.refine(item => item.body.purchaseOrderId === purchaseOrderId &&
-      (item.body.kind === "charges" || item.body.change.preview.purchaseOrderId === purchaseOrderId)).parse(raw),
+      (item.body.kind !== "supplier" || item.body.change.preview.purchaseOrderId === purchaseOrderId)).parse(raw),
     messages: {
       read: "Restore session storage to check the saved order change.",
       corrupt: "The saved change cannot be verified. Restore it before changing this order.",
@@ -101,6 +103,22 @@ async function postRevision({ body, key }: ChangeReceipt) {
     if (!result.success || result.data.purchaseOrderId !== body.purchaseOrderId ||
         result.data.vendorId !== vendorId || result.data.previewVersion !== previewVersion) throw new Error(unconfirmed);
     return result.data;
+  }
+  if (body.kind === "schedule") {
+    const change = body.change;
+    const response = await financialCommandFetchJson<unknown>(base + "/delivery-schedule", {
+      method: "PATCH", credentials: "include", cache: "no-store", redirect: "error",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+      body: JSON.stringify(change),
+    });
+    const saved = deliveryScheduleResult.safeParse(response);
+    if (!saved.success || saved.data.id !== body.purchaseOrderId ||
+        (change.expectedDeliveryDate !== undefined && saved.data.expectedDeliveryDate !== change.expectedDeliveryDate) ||
+        (change.confirmedDeliveryDate !== undefined && saved.data.confirmedDeliveryDate !== change.confirmedDeliveryDate) ||
+        (change.approval && (saved.data.revisionNumber < 1 || saved.data.updatedAt === change.expectedUpdatedAt))) {
+      throw new Error(unconfirmed);
+    }
+    return null;
   }
   const response = await financialCommandFetchJson<unknown>(base + "/incoterms-charges", {
     method: "PATCH", credentials: "include", cache: "no-store", redirect: "error",
@@ -127,7 +145,7 @@ export async function executeRevision(store: ReturnType<typeof revisionStore>, s
     return result;
   } catch (error) {
     if (error instanceof FinancialCommandRequestError && !financialCommandNeedsRecovery(error) &&
-        error.code?.startsWith("PO_") && [400, 409, 422].includes(error.status ?? 0)) {
+          (error.idempotencyReplayed !== null || (error.code?.startsWith("PO_") && [400, 409, 422].includes(error.status ?? 0)))) {
       store.complete(current.key);
     }
     throw error;

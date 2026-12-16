@@ -41,10 +41,10 @@ function SettlementReview({ impact, currency }: { impact: Impact; currency: stri
       {receipts.length > 0 && (
         <details>
           <summary className="cursor-pointer py-2 font-medium">Original receipt postings ({receipts.length})</summary>
-          <p className="text-muted-foreground">Quantities below the postings include later corrections.</p>
+          <p className="text-muted-foreground">These are the original counts. Current balances include later corrections.</p>
           <ul className="space-y-1 py-2">
-            {receipts.map(receipt => (
-              <li key={`${receipt.receiptId}-${receipt.lineId}`}>
+            {receipts.map((receipt, postingIndex) => (
+              <li key={`${receipt.receiptId}-${receipt.lineId}-${postingIndex}`}>
                 <a className="underline" href={navigation.childHref(`/receiving?open=${receipt.receiptId}`)}>{receipt.receiptNumber}</a>
                 {" · "}{receipt.status} · {impact.quantities.find(line => line.lineId === receipt.lineId)?.name ?? `Line ${receipt.lineId}`} · {receipt.acceptedPieces.toLocaleString()} pieces accepted
               </li>

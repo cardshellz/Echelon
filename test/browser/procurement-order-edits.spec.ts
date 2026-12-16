@@ -21,11 +21,16 @@ const product = {
 type Scenario = "success" | "stale" | "history" | "lost" | "invalid" | "noGrant";
 async function setup(page: Page, status: "draft" | "approved" | "sent", scenario: Scenario) {
   const failures = await installFixtures(page);
+  const includeFee = status === "approved";
+  const beforeTotalCents = includeFee ? 203200 : 201200;
+  const afterTotalCents = includeFee ? 220373 : 218373;
+  const fee = { id: 9, purchaseOrderId: 17, lineNumber: 2, lineType: "fee", description: "Pallet handling",
+    lineTotalCents: 2000, orderQty: 1, unitCostMills: 200000, updatedAt: reviewed, status: "open" };
   const order = {
     ...po(17), status, physicalStatus: status === "sent" ? "sent" : "draft", currency: "USD", source: "manual",
     vendor: current, updatedAt: reviewed, paymentTermsDays: 45, paymentTermsType: "net", incoterms: "FOB",
-    shippingCostCents: 1200, taxCents: 250, discountCents: 262, totalCents: 201200, subtotalCents: 200012,
-    lineCount: 1, lines: [product], internalNotes: "Move to rack 3", vendorNotes: "Call before shipping",
+    shippingCostCents: 1200, taxCents: 250, discountCents: 262, totalCents: beforeTotalCents, subtotalCents: includeFee ? 202012 : 200012,
+    lineCount: includeFee ? 2 : 1, lines: includeFee ? [product, fee] : [product], internalNotes: "Move to rack 3", vendorNotes: "Call before shipping",
     expectedDeliveryDate: "2027-01-10T15:34:48.000Z",
   };
   const commands: Array<{ path: string; key: string | undefined; body: Record<string, unknown> }> = [];
@@ -71,13 +76,14 @@ async function setup(page: Page, status: "draft" | "approved" | "sent", scenario
       } });
       const preview: PoSupplierChangePreview = {
         purchaseOrderId: 17, currentVendorId: 2, vendorId: 3, expectedUpdatedAt: reviewed, previewVersion,
-        beforeTotalCents: 201200, afterTotalCents: 218373, currency: "USD", requiresReapproval: status !== "draft",
+        beforeTotalCents, afterTotalCents, currency: "USD", requiresReapproval: status !== "draft",
+        adjustments: includeFee ? [{ lineId: 9, lineNumber: 2, description: fee.description, amountCents: 2000 }] : [],
         lines: [{ lineId: 8, lineNumber: 1, name: product.productName, vendorSku: "CS-008", orderQty: 1000, oldTotalCents: 200012, newTotalCents: 217185 }],
       };
       return route.fulfill({ json: preview });
     }
     if (path === "/api/purchase-orders/17/supplier-change/apply") {
-      Object.assign(order, { status: "draft", vendor: proposed, vendorId: 3, totalCents: 218373, updatedAt: saved });
+      Object.assign(order, { status: "draft", vendor: proposed, vendorId: 3, totalCents: afterTotalCents, updatedAt: saved });
       if (commands.length === 2 && scenario === "lost") return route.abort("failed");
       const purchaseOrderId = commands.length === 2 && scenario === "invalid" ? 18 : 17;
       return route.fulfill({ json: { purchaseOrderId, previewVersion, vendorId: 3, updatedAt: saved, status: "draft", revisionNumber: 2 } });
@@ -129,6 +135,54 @@ for (const scenario of ["success", "stale"] as const) {
   });
 }
 
+test("an unsaved order never carries a prior supplier quote into the new supplier catalog", async ({ page }) => {
+  const { commands, failures } = await setup(page, "draft", "success");
+  await page.route("**/api/purchase-orders/new-preload?duplicate_from=17", route => route.fulfill({
+    json: { vendor: current, lines: [{ ...product, suggestedQty: 1000, catalogSource: "manual" }] },
+  }));
+  await page.goto("/purchase-orders/new?duplicate_from=17");
+  const save = page.getByRole("button", { name: "Save draft", exact: true }).filter({ visible: true }).first();
+  await expect(save).toBeEnabled();
+  await page.getByRole("combobox", { name: "Vendor *" }).click();
+  await page.getByRole("option", { name: /Coastal supply/ }).click();
+  await expect(save).toBeDisabled();
+  const price = page.getByLabel("Line 1 unit price");
+  await expect(price).toHaveValue("");
+  await price.fill("3.1250");
+  await price.blur();
+  await expect(save).toBeEnabled();
+  expect(commands).toEqual([]);
+  expect(failures).toEqual([]);
+});
+
+test("lost charge response requires an explicit same-key retry after reload", async ({ page }) => {
+  const { failures } = await setup(page, "draft", "success");
+  const requests: Array<{ key: string; body: unknown }> = [];
+  await page.route("**/api/purchase-orders/17/incoterms-charges", route => {
+    requests.push({ key: route.request().headers()["idempotency-key"], body: route.request().postDataJSON() });
+    if (requests.length === 1) return route.abort("failed");
+    return route.fulfill({ json: { id: 17, updatedAt: saved, status: "draft", discountCents: 1357 } });
+  });
+  await page.goto("/purchase-orders/17?tab=lines");
+  await expect(page.getByTestId("po-freight-summary-card")).toContainText("Saved freight $12.00");
+  await expect(page.getByTestId("po-duty-summary-card")).toContainText("Saved tax $2.50");
+  await page.getByRole("button", { name: "Edit discount" }).click();
+  await page.getByLabel("Discount", { exact: true }).fill("13.57");
+  await page.getByRole("button", { name: "Save discount" }).click();
+  const retry = page.getByRole("button", { name: "Retry saved header change" });
+  await expect(retry).toBeVisible();
+  await page.reload();
+  await expect(retry).toBeVisible();
+  await expect(page.getByRole("button", { name: "Edit discount" })).toHaveCount(0);
+  expect(requests).toEqual([{ key: expect.any(String), body: { discountCents: 1357, expectedUpdatedAt: reviewed } }]);
+  await retry.click();
+  await expect(retry).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Edit discount" })).toBeVisible();
+  expect(requests).toHaveLength(2);
+  expect(requests[1]).toEqual(requests[0]);
+  expect(failures).toEqual([]);
+});
+
 async function reviewSupplier(page: Page) {
   await page.getByRole("button", { name: "Change supplier", exact: true }).click();
   const form = page.getByRole("dialog", { name: "Change supplier" });
@@ -149,7 +203,11 @@ for (const status of ["draft", "approved"] as const) for (const scenario of ["su
     const apply = form.getByRole("button", { name: status === "draft" ? "Apply supplier change" : "Change supplier and return to draft" });
     await expect(apply).toBeDisabled();
     await expect(form).toContainText("CS-008");
-    await expect(form).toContainText("$2,183.73");
+    await expect(form).toContainText(status === "approved" ? "$2,203.73" : "$2,183.73");
+    if (status === "approved") {
+      await expect(form).toContainText("Pallet handling");
+      await expect(form).toContainText("$20.00");
+    }
     await expect(form.getByText("New approval required")).toHaveCount(status === "draft" ? 0 : 1);
     expect(commands).toEqual([{ path: "/api/purchase-orders/17/supplier-change/preview", key: undefined,
       body: { reason, vendorId: 3, expectedUpdatedAt: reviewed } }]);

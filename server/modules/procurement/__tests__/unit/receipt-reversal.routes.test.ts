@@ -94,6 +94,22 @@ describe("receipt reversal HTTP command boundary", () => {
     expect(mocks.execute).not.toHaveBeenCalled();
   });
 
+  it.each(commands)("enforces separate correction and consumption review grants for $action including recovery", async command => {
+    mocks.permission.mockImplementation(async (_actor: string, _resource: string, action: string) => action !== "correct_receipts");
+    expect((await post(command.path, command.body)).status).toBe(403);
+    mocks.permission.mockImplementation(async (_actor: string, _resource: string, action: string) => action !== "review_consumed_receipts");
+    const reviewed = { ...command.body, reviewVersion: "a".repeat(64),
+      consumptionReview: { confirmed: true, evidenceReference: "Warehouse recount 41" } };
+    expect((await post(command.path, reviewed)).status).toBe(403);
+    expect(mocks.execute).not.toHaveBeenCalled();
+    mocks.permission.mockResolvedValue(true);
+    expect((await post(command.path, reviewed)).status).toBe(200);
+    expect(mocks.execute).toHaveBeenCalledWith(command.action, command.targetId, reviewed, "operator-1", expect.anything());
+    mocks.permission.mockImplementation(async (_actor: string, _resource: string, action: string) => action !== "review_consumed_receipts");
+    expect((await post(command.path, reviewed)).status).toBe(403);
+    expect(mocks.execute).toHaveBeenCalledTimes(1);
+  });
+
   it.each(commands)("passes exact $action intent and authenticated identity to the durable owner", async command => {
     const response = await post(command.path, command.body);
     expect(response.status).toBe(200); expect(response.headers["idempotency-replayed"]).toBe("false");

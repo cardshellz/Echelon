@@ -762,6 +762,11 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
         ORDER BY g.role_id,p.action`)).rows).toEqual([
         { role_id: 1, action: "correct_receipts" }, { role_id: 1, action: "review_consumed_receipts" },
       ]);
+      await client.query(`DELETE FROM identity.auth_role_permissions WHERE permission_id IN
+        (SELECT id FROM identity.auth_permissions WHERE action='review_consumed_receipts')`);
+      await client.query(migration);
+      expect((await client.query(`SELECT g.role_id FROM identity.auth_role_permissions g
+        JOIN identity.auth_permissions p ON p.id=g.permission_id WHERE p.action='review_consumed_receipts'`)).rows).toEqual([]);
       await client.query(`INSERT INTO public.audit_events(timestamp,level,actor,action,target)
         VALUES($1,'AUDIT',$2,'procurement.receiving.receipt_corrected','receiving-order:1')`, [NOW, actorId]);
       await expect(client.query("DELETE FROM public.audit_events WHERE actor=$1",[actorId])).rejects.toMatchObject({ code: "23514" });

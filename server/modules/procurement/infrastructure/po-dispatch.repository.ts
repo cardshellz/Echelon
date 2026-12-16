@@ -12,7 +12,7 @@ const timestamp = z.union([z.date(), z.string().regex(/^\d{4}-\d\d-\d\d[ T]\d\d:
   .transform(value => new Date(value)).pipe(z.date())]);
 const instant = timestamp.transform(value => value.toISOString());
 const id = z.number().int().positive();
-const approvalEvents = sql`('approved','quantity_amendment_approved','line_amendment_approved')`;
+const approvalEvents = sql`('approved','quantity_amendment_approved','line_amendment_approved','delivery_amendment_approved')`;
 
 export async function storeDispatchDocument(tx: Tx, document: SupplierPoDocument, html: string, actorId: string) {
   const result = await tx.execute(sql`INSERT INTO procurement.po_dispatch_documents

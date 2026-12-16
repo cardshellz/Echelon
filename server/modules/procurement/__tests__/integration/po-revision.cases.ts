@@ -60,6 +60,21 @@ export function purchaseRevisionCases(fixture: () => { pool: Pool; url: string }
       await pool.query("DELETE FROM identity.auth_role_permissions WHERE permission_id=3");
       expect((await send(apply, request, key)).status).toBe(403);
     });
+    it("shows and retains signed adjustments and never revives retired draft lines", async () => {
+      await pool.query(`UPDATE procurement.purchase_orders SET subtotal_cents=975,total_cents=1075,line_count=2 WHERE id=2;
+        INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,line_type,description,order_qty,status,
+          unit_cost_cents,unit_cost_mills,line_total_cents,pricing_basis) VALUES
+          (13,2,2,'discount','Volume allowance',1,'open',-25,-2500,-25,'not_applicable'),
+          (14,2,3,'fee','Removed tooling',1,'cancelled',100,10000,100,'not_applicable')`);
+      const response = await send(preview, change);
+      expect(response).toMatchObject({ status: 200, body: { afterTotalCents: 2085,
+        adjustments: [{ lineId: 13, amountCents: -25, description: "Volume allowance" }] } });
+      const { previewVersion } = poSupplierChangePreviewSchema.parse(response.body);
+      expect(await send(apply, { ...change, previewVersion })).toMatchObject({ status: 200 });
+      expect((await pool.query("SELECT id,status,line_total_cents FROM procurement.purchase_order_lines WHERE id IN (13,14) ORDER BY id")).rows)
+        .toEqual([{ id: 13, status: "open", line_total_cents: "-25" }, { id: 14, status: "cancelled", line_total_cents: "100" }]);
+    });
+
     it("invalidates a preview on a changed quote or user reason and rejects competing applications", async () => {
       const request = await review();
       expect((await send(apply, { ...request, reason: "A different change reason" })).status).toBe(409);

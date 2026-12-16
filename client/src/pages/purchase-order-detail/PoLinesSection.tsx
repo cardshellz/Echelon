@@ -53,7 +53,7 @@ import {
 const activeVariants = z.object({
   id: z.number().int().positive(),
   variants: z.array(z.object({
-    id: z.number().int().positive(), sku: z.string(), name: z.string().nullable(),
+    id: z.number().int().positive(), sku: z.string().nullable(), name: z.string(),
     unitsPerVariant: z.number().int().positive(), isActive: z.boolean(),
   })),
 });
@@ -349,7 +349,7 @@ export function usePoLineEditing(params: {
       const data = activeVariants.parse(await res.json());
       const variants = data.variants.filter(variant => variant.isActive);
       if (data.id !== line.productId || !variants.length) throw new Error("Active variants unavailable");
-      if (generation === variantRequest.current) setSkuVariants(variants.map(variant => ({ ...variant, name: variant.name ?? variant.sku })));
+      if (generation === variantRequest.current) setSkuVariants(variants.map(variant => ({ ...variant, sku: variant.sku ?? "SKU not recorded" })));
     } catch {
       if (generation !== variantRequest.current) return;
       cancelLineEdit();

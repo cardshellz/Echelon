@@ -280,11 +280,6 @@ export function createPurchasingEntryCommands(
         );
       }
 
-      if (Number(currentPo.vendorId) !== input.vendorId) {
-        throw new PurchasingError("Use Change supplier to review new mappings and prices before saving.", 409, {
-          code: "PO_SUPPLIER_REVIEW_REQUIRED",
-        });
-      }
       const physicalStatus = currentPo.physicalStatus ?? currentPo.status;
       if (
         currentPo.status !== "draft" ||
@@ -302,6 +297,11 @@ export function createPurchasingEntryCommands(
         });
       }
 
+      if (Number(currentPo.vendorId) !== input.vendorId) {
+        throw new PurchasingError("Use Change supplier to review new mappings and prices before saving.", 409, {
+          code: "PO_SUPPLIER_REVIEW_REQUIRED",
+        });
+      }
       const currentUpdatedAt = new Date(currentPo.updatedAt);
       if (
         Number.isNaN(currentUpdatedAt.getTime()) ||

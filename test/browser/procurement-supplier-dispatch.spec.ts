@@ -20,10 +20,10 @@ const result = (purchaseOrderId: number, commandKey: string, kind: string) => ({
     emailId: kind === "email" ? queued.id : null, documentId: 21 }, replayed: false,
 });
 type Mode = "sent" | "pending" | "malformed" | "stale" | "delayed" | "prepare" | "prepare_delayed" | "approved_prepare" | "approved_send";
-async function setup(page: Page, mode: Mode, grant?: "view" | "edit" | "create") {
+async function setup(page: Page, mode: Mode, grant?: "view" | "edit" | "create" | "approver") {
   const authority = grant ? staffAuthorityFixture({
     user: { id: "test-user", username: "test", role: "picker" },
-    permissions: grant === "view" ? ["purchasing:view"] : ["purchasing:view", `purchasing:${grant}`],
+    permissions: grant === "approver" ? ["purchasing:view", "purchasing:edit", "purchasing:approve"] : grant === "view" ? ["purchasing:view"] : ["purchasing:view", `purchasing:${grant}`],
     systemRoles: ["picker"],
   }) : purchasingAuthFixture;
   const failures = await installFixtures(page);
@@ -201,6 +201,46 @@ test("after a lost reply the retry submits only the original key and evidence", 
   expect(attempts).toHaveLength(2);
   expect(attempts[0].key).toBeTruthy();
   expect(attempts[1]).toEqual(attempts[0]);
+  expect(failures).toEqual([]);
+});
+
+test("a requested date needs a separate reviewed revision and recovery keeps the original date and key", async ({ page }) => {
+  const { failures, commands } = await setup(page, "sent", "approver");
+  const attempts: { key: string; body: unknown }[] = [];
+  await page.route("**/api/purchase-orders/17/delivery-schedule", async route => {
+    const request = route.request();
+    attempts.push({ key: request.headers()["idempotency-key"], body: request.postDataJSON() });
+    if (attempts.length === 1) return route.fulfill({ status: 502, json: { error: "Lost reply" } });
+    await route.fulfill({ json: { id: 17, updatedAt: SAVED_AT, status: "approved", revisionNumber: 2,
+      expectedDeliveryDate: "2099-01-02", confirmedDeliveryDate: null } });
+  });
+  await page.getByRole("button", { name: "Edit delivery schedule" }).click();
+  const dialog = page.getByRole("dialog", { name: "Delivery Schedule" });
+  await expect(dialog.getByLabel("Vendor Confirmed Delivery Date")).toBeDisabled();
+  await dialog.getByLabel("Requested Delivery Date").fill("2099-01-02");
+  const approve = dialog.getByRole("button", { name: "Approve revised date" });
+  await expect(approve).toBeDisabled();
+  await dialog.getByLabel("Reason for changing the requested date").fill("Supplier changed the window");
+  await approve.click();
+  await page.getByRole("button", { name: "Retry saved schedule" }).click();
+  await expect(page.getByText("Schedule updated", { exact: true })).toBeVisible();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[0].key).toBeTruthy();
+  expect(attempts[0].body).toEqual({ expectedUpdatedAt: REVIEWED_AT, expectedDeliveryDate: "2099-01-02",
+    approval: { approveRequestedDate: true, expectedTotalCents: 10000 }, notes: "Supplier changed the window" });
+  expect(attempts[1]).toEqual(attempts[0]);
+  expect(commands).toEqual([]);
+  expect(failures).toEqual([]);
+});
+
+test("an editor cannot approve a change to the requested date", async ({ page }) => {
+  const { failures, commands } = await setup(page, "sent", "edit");
+  await page.getByRole("button", { name: "Edit delivery schedule" }).click();
+  const dialog = page.getByRole("dialog", { name: "Delivery Schedule" });
+  await expect(dialog.getByLabel("Requested Delivery Date")).toBeDisabled();
+  await expect(dialog.getByText("A purchasing approver can change the requested date.")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Save Schedule" })).toBeDisabled();
+  expect(commands).toEqual([]);
   expect(failures).toEqual([]);
 });
 

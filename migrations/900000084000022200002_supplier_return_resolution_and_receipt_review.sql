@@ -55,15 +55,19 @@ DROP TRIGGER IF EXISTS supplier_credit_no_replacement ON procurement.supplier_re
 CREATE TRIGGER supplier_credit_no_replacement BEFORE INSERT ON procurement.supplier_return_credit_entitlements
   FOR EACH ROW EXECUTE FUNCTION procurement.guard_replacement_credit();
 
-INSERT INTO identity.auth_permissions(resource,action,description,category) VALUES
-  ('purchasing','correct_receipts','Correct a posted receipt with inventory and purchasing evidence','purchasing'),
-  ('purchasing','review_consumed_receipts','Confirm a correction after stock has been sold or consumed','purchasing')
-ON CONFLICT(resource,action) DO NOTHING;
+-- Initial grants apply only to definitions first introduced by this migration.
+-- Rerunning it cannot restore an administrator's revoked correction access.
+WITH installed_receipt_permissions AS (
+  INSERT INTO identity.auth_permissions(resource,action,description,category) VALUES
+    ('purchasing','correct_receipts','Correct a posted receipt with inventory and purchasing evidence','purchasing'),
+    ('purchasing','review_consumed_receipts','Confirm a correction after stock has been sold or consumed','purchasing')
+  ON CONFLICT(resource,action) DO NOTHING
+  RETURNING id
+)
 -- Never grant a power to a similarly named custom role or upgrade scoped grants.
 INSERT INTO identity.auth_role_permissions(role_id,permission_id)
-SELECT role.id,permission.id FROM identity.auth_roles role CROSS JOIN identity.auth_permissions permission
-WHERE role.name='Administrator' AND role.is_system=1 AND permission.resource='purchasing'
-  AND permission.action IN ('correct_receipts','review_consumed_receipts')
+SELECT role.id,permission.id FROM identity.auth_roles role CROSS JOIN installed_receipt_permissions permission
+WHERE role.name='Administrator' AND role.is_system=1
   AND 2=(SELECT count(DISTINCT (p.resource,p.action)) FROM identity.auth_role_permissions g
     JOIN identity.auth_permissions p ON p.id=g.permission_id WHERE g.role_id=role.id AND g.constraints IS NULL
     AND (p.resource,p.action) IN (('purchasing','approve'),('inventory','adjust')))

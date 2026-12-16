@@ -15,7 +15,7 @@ export async function readSupplierSource(tx: Tx, poId: number, vendorId: number)
   const handoffs = await tx.select({ id: purchasingRecommendationPoHandoffs.id }).from(purchasingRecommendationPoHandoffs)
     .where(eq(purchasingRecommendationPoHandoffs.purchaseOrderId, poId)).limit(1);
   const sent = await tx.execute(sql`SELECT 1 FROM procurement.po_events
-    WHERE po_id=${poId} AND event_type IN ('sent','acknowledged')
+    WHERE po_id=${poId} AND event_type IN ('sent','sent_to_vendor','acknowledged')
     UNION ALL SELECT 1 FROM procurement.po_email_outbox WHERE purchase_order_id=${poId} AND status IN ('sent','partially_sent')
     UNION ALL SELECT 1 FROM procurement.po_dispatch_actions WHERE purchase_order_id=${poId} AND kind IN ('external','resolve_sent')
     LIMIT 1`);
@@ -62,9 +62,11 @@ export async function writeSupplierRevision(tx: Tx, source: SupplierSource, chan
   await tx.insert(poStatusHistory).values({ purchaseOrderId, revisionNumber, changedBy: actorId, changedAt: updatedAt,
     fromStatus: source.header.status, toStatus: after.status, notes: reason });
   // Retain the complete approved terms and all superseded line mappings in the immutable event.
+  const changed = new Map(afterLines.map(line => [line.id, line]));
+  const retained = source.lines.map(line => changed.get(line.id) ?? line);
   const [event] = await tx.insert(poEvents).values({ poId: purchaseOrderId, eventType: "supplier_changed", actorType: "user",
     actorId, createdAt: updatedAt, payloadJson: JSON.parse(canonicalJson({ contractVersion: 1, revisionNumber, reason, previewVersion,
-      before: { header: source.header, lines: source.lines }, after: { header: after, lines: afterLines } })) }).returning({ id: poEvents.id });
+      before: { header: source.header, lines: source.lines }, after: { header: after, lines: retained } })) }).returning({ id: poEvents.id });
   if (!event) throw new PurchasingError("The supplier revision could not be recorded.", 500, { code: "PO_SUPPLIER_AUDIT_FAILED" });
   return { eventId: event.id, order: after };
 }

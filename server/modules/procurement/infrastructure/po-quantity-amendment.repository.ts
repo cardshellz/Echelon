@@ -197,7 +197,8 @@ export async function persistQuantityAmendment(
 export async function recordQuantityAmendmentResult(tx: AmendmentTransaction,
   source: Awaited<ReturnType<typeof readQuantityAmendmentSource>>, plan: AmendmentPlan,
   saved: Awaited<ReturnType<typeof persistQuantityAmendment>>, actorId: string, commandKey: string,
-  approvedAt: Date, approvalEvidence: PurchaseApprovalSnapshot) {
+  approvedAt: Date, approvalEvidence: PurchaseApprovalSnapshot,
+  decision: ReturnType<typeof import("../application/workspace/approval-decision").legacyApprovalDecision>) {
   const { header, lines } = source.facts;
   const { revisionNumber, afterHeader, afterLines } = saved;
   const settlement = plan.preview.impact?.settlement;
@@ -217,7 +218,7 @@ export async function recordQuantityAmendmentResult(tx: AmendmentTransaction,
     poId: header.id, eventType: lineEdit ? "line_amendment_approved" : "quantity_amendment_approved", actorType: "user", actorId, createdAt: approvedAt,
     payloadJson: {
       contractVersion: 1, commandKey, revisionNumber, reason: plan.preview.reason, approvedAt: approvedAt.toISOString(),
-      approvalEvidence: source.actor, approval_authority: approvalEvidence, reviewedSourceVersion: source.sourceVersion,
+      approvalEvidence: source.actor, approval_authority: approvalEvidence, decision, reviewedSourceVersion: source.sourceVersion,
       closedPurchaseOrderConfirmed: plan.preview.closedPurchaseOrder === true,
       preview: plan.preview, before: { header, lines }, after: { header: afterHeader, lines: afterLines },
       supersededMatchExceptions: saved.superseded, quantityExceptions: saved.quantityExceptions, resultingMatchSourceFingerprint: saved.resultingMatchSourceFingerprint,

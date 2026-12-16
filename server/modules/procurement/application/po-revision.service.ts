@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { deliveryScheduleCommand, deliveryScheduleResult } from "@shared/procurement/po-delivery-schedule";
 import { poSupplierChangeApplySchema, poSupplierChangeRequestSchema, poSupplierChangeResultSchema } from "@shared/procurement/po-supplier-change";
 import { poAmendmentIdSchema } from "@shared/procurement/po-quantity-amendment";
 import { createDrizzleFinancialCommandRepository } from "../../../platform/commands/command-results.repository";
@@ -15,12 +16,13 @@ import { assertNoPendingSupplierDispatch } from "./po-dispatch.service";
 import { purchaseOrderDraftHeaderPatchSchema } from "./purchase-order-draft-header";
 
 export const revisionCommands = {
+  schedule: { method: "PATCH", routeTemplate: "/api/purchase-orders/:id/delivery-schedule", commandName: "purchase_order.delivery_schedule" },
   supplier: { method: "POST", routeTemplate: "/api/purchase-orders/:id/supplier-change/apply", commandName: "purchase_order.supplier_change" },
   charges: { method: "PATCH", routeTemplate: "/api/purchase-orders/:id/incoterms-charges", commandName: "purchase_order.charges" },
   header: { method: "PATCH", routeTemplate: "/api/purchase-orders/:id", commandName: "purchase_order.header" },
 } as const;
 type Action = keyof typeof revisionCommands;
-type Owners = Pick<ReturnType<typeof createPurchasingHeaderMutations>, "updatePO" | "updateIncotermsAndCharges">;
+type Owners = Pick<ReturnType<typeof createPurchasingHeaderMutations>, "updatePO" | "updateIncotermsAndCharges" | "updateDeliverySchedule">;
 const cents = z.number().int().safe().nonnegative().optional();
 const charges = z.object({
   incoterms: z.string().max(10).nullable().optional(), discountCents: cents, taxCents: cents, shippingCostCents: cents,
@@ -74,7 +76,11 @@ export function createPoRevisionService(db: AmendmentDatabase, now: () => Date, 
       }
       // Replays must still pass the current account check. New mutations
       // repeat the check with locks in the business transaction.
-      await db.transaction(tx => requireEditor(tx, actorId, false));
+      const editor = await db.transaction(tx => requireEditor(tx, actorId, false));
+      const schedule = action === "schedule" ? parse(deliveryScheduleCommand, raw) : null;
+      if (schedule?.approval && !editor.permissions.includes("purchasing:approve")) {
+        throw new PurchasingError("A current purchase approval grant is required.", 403, { code: "PO_APPROVAL_PERMISSION_REQUIRED" });
+      }
       return runTransactionalFinancialCommand<Tx, unknown>({
         repository, descriptor,
         classifyFailure(error) {
@@ -101,6 +107,21 @@ export function createPoRevisionService(db: AmendmentDatabase, now: () => Date, 
             const body = poSupplierChangeResultSchema.parse({ purchaseOrderId: poId, vendorId: order.vendorId, previewVersion,
               status: order.status, updatedAt: order.updatedAt.toISOString(), revisionNumber: order.revisionNumber });
             return { httpStatus: 200, resultType: "po_supplier_revision", resultId: eventId, body };
+          }
+          if (schedule) {
+            // The schedule owner takes the graph and live authority locks.
+            const change = schedule;
+            const day = (value: string | null | undefined) => value == null ? value : new Date(value + "T00:00:00.000Z");
+            const saved = await owners.updateDeliverySchedule(poId, {
+              ...change, expectedDeliveryDate: day(change.expectedDeliveryDate), confirmedDeliveryDate: day(change.confirmedDeliveryDate),
+            }, actorId, tx);
+            if (saved.id !== poId) throw new Error("Unexpected purchase order returned by schedule owner");
+            const body = deliveryScheduleResult.parse({
+              id: poId, status: saved.status, updatedAt: saved.updatedAt.toISOString(), revisionNumber: saved.revisionNumber ?? 0,
+              expectedDeliveryDate: saved.expectedDeliveryDate?.toISOString().slice(0, 10) ?? null,
+              confirmedDeliveryDate: saved.confirmedDeliveryDate?.toISOString().slice(0, 10) ?? null,
+            });
+            return { httpStatus: 200, resultType: "po_delivery_schedule", resultId: poId, body };
           }
           const { expectedUpdatedAt, ...patch } = parse(z.object({ expectedUpdatedAt: reviewedAt }).passthrough(), raw);
           await lockInventoryCostGraph(tx);

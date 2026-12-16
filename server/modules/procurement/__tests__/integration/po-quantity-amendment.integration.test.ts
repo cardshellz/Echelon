@@ -29,6 +29,8 @@ vi.mock("../../../../db", () => ({ db: new Proxy({}, { get(_target, property) {
 import { registerPoRevisionRoutes } from "../../interfaces/http/po-revision.routes";
 import { createPurchasingService } from "../../application/purchasing.service";
 import { purchaseRevisionCases } from "./po-revision.cases";
+import * as workspaceAuthority from "../../application/workspace/authority";
+import { configuration } from "../workspace-authority.fixture";
 import { createPoQuantityAmendmentService } from "../../application/po-quantity-amendment.service";
 import { registerPoQuantityAmendmentRoutes } from "../../interfaces/http/po-quantity-amendment.routes";
 import { createInvoiceQuantityCorrectionService } from "../../application/invoice-quantity-correction.service";
@@ -259,6 +261,19 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
     expect((await pool.query("SELECT * FROM procurement.po_dispatch_documents")).rows).toHaveLength(1);
     expect((await pool.query("SELECT * FROM procurement.po_exceptions WHERE kind='credit_memo_pending'")).rows).toHaveLength(1);
     expect(await protectedRecords()).toEqual(original);
+  });
+
+  it("enforces independent review at the revised value before writing and before replaying stale evidence", async () => {
+    await pool.query("UPDATE procurement.purchase_orders SET created_by='admin-user' WHERE id=1");
+    const request = await body();
+    await reviewBeforeApproval(request, "admin-user");
+    const before = await evidence();
+    const policy = workspaceAuthority.createWorkspaceAuthority(configuration({ independentApprovalFromCents: 1100 }));
+    const check = vi.spyOn(workspaceAuthority, "authorizeLegacyApproval").mockImplementation(policy.authorizeLegacyApproval);
+    try {
+      expect(await post(request)).toMatchObject({ status: 403, body: { details: { code: "WORKSPACE_INDEPENDENT_APPROVER_REQUIRED" } } });
+      expect(await evidence()).toEqual(before);
+    } finally { check.mockRestore(); }
   });
 
   it("invalidates the review when AP changes a payment before approval", async () => {

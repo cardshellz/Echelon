@@ -11,7 +11,10 @@ export function SupplierReturnRecovery({ commands }: { commands: SupplierReturnC
     {saved.command === "record" ? <><p>Supplier #{saved.payload.vendorId}; collection {saved.payload.evidenceReference}; dated {saved.payload.returnCalendarDate}.</p>
       <ul className="list-disc pl-5">{saved.reviewed.lines.map(line => <li key={line.inventoryLotId}>{line.lotNumber} at {line.locationCode}: {line.quantity.toLocaleString()} recorded units / {line.basePieces.toLocaleString()} pieces</li>)}</ul>
       <SupplierReturnValue value={saved.reviewed.totals} label="Reviewed return value" /></> : <><p>Return #{saved.reviewed.returnId}, matched quantity #{saved.entitlementId}; evidence {saved.payload.evidenceReference}.</p><SupplierReturnValue value={saved.reviewed.currentCosts} label="Reviewed matched return value" /><p>This review attributes existing supplier credit or records follow-up evidence. It does not remove inventory, record a refund or write off a difference.</p></>}
-    <p>Reason: {saved.payload.reason}</p><p>Recovery verifies this same request. It does not create a replacement return or supplier credit.</p>
+    <p>Reason: {saved.payload.reason}</p>
+    {saved.command === "record" && <p>{saved.payload.resolution === "replacement"
+      ? "Replacement requested from the supplier." : "Supplier credit to be tracked by accounts payable."}</p>}
+    <p>Recovery verifies this same request. It does not create a replacement return or supplier credit.</p>
     {commands.error && <p role="alert" className="text-destructive">{commands.error}</p>}
     {!commands.recoverAllowed && <p>The original operator needs current purchasing approval permission to recover this request.</p>}
     <Button disabled={!commands.recoverAllowed || commands.pending} onClick={commands.recover}>{commands.pending ? "Confirming return outcome…" : "Recover saved return request"}</Button>

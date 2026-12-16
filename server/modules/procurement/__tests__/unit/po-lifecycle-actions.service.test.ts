@@ -382,22 +382,24 @@ describe("PO lifecycle actions", () => {
   it("updates a nonterminal delivery schedule with history and event audit", async () => {
     const po = {
       id: 36,
+      updatedAt: new Date("2026-05-10T18:00:00.000Z"),
       status: "acknowledged",
       physicalStatus: "acknowledged",
       sentToVendorAt: new Date("2026-05-10T18:00:00.000Z"),
       orderDate: new Date("2026-05-10T18:00:00.000Z"),
-      expectedDeliveryDate: null,
+      expectedDeliveryDate: new Date("2026-06-15T00:00:00.000Z"),
       confirmedDeliveryDate: new Date("2026-05-01T00:00:00.000Z"),
     };
     const db = buildMockDb([[po]]);
     const storage = buildMockStorage({
       getPurchaseOrderById: vi.fn().mockResolvedValue(po),
     });
-    const svc = createPurchasingService(db, storage);
-    const expectedDeliveryDate = new Date("2026-06-15T00:00:00.000Z");
+    const svc = createPurchasingService(db, storage, { readCommandActor: async () => ({
+      userId: "user-36", active: true, permissions: ["purchasing:edit"], scopedPermissions: [],
+    }) });
 
     await svc.updateDeliverySchedule(36, {
-      expectedDeliveryDate,
+      expectedUpdatedAt: po.updatedAt.toISOString(),
       confirmedDeliveryDate: null,
       notes: "Correct vendor schedule",
     }, "user-36");
@@ -405,7 +407,6 @@ describe("PO lifecycle actions", () => {
     expect(db.transaction).toHaveBeenCalledTimes(1);
     expect(db.updateCalls).toContainEqual(expect.objectContaining({
       patch: expect.objectContaining({
-        expectedDeliveryDate,
         confirmedDeliveryDate: null,
         updatedBy: "user-36",
       }),

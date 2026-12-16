@@ -67,7 +67,6 @@ function buildPurchasingMock(overrides: Record<string, any> = {}): any {
     getProcurementSettings: vi.fn(),
     updateProcurementSetting: vi.fn(),
     revisions: { apply: vi.fn() },
-    updateDeliverySchedule: vi.fn(),
     acknowledge: vi.fn(),
     cancel: vi.fn(),
     voidPO: vi.fn(),
@@ -286,25 +285,15 @@ describe("PATCH /api/purchase-orders/:id/delivery-schedule", () => {
 
   afterEach(async () => { await server.close(); });
 
-  it("parses nullable schedule dates and forwards the audited update", async () => {
-    purchasing.updateDeliverySchedule.mockResolvedValue({ id: 15, status: "acknowledged" });
-
-    const { status } = await patch(server.url, "/api/purchase-orders/15/delivery-schedule", {
-      expectedDeliveryDate: "2026-08-20",
-      confirmedDeliveryDate: null,
-      notes: "Correct vendor schedule",
-    });
-
+  it("binds the reviewed schedule to the version, signed-in operator and command key", async () => {
+    purchasing.revisions.apply.mockResolvedValue({ httpStatus: 200, replayed: false, body: { id: 15, status: "acknowledged" } });
+    const input = { expectedDeliveryDate: "2026-08-20", confirmedDeliveryDate: null, notes: "Correct vendor schedule",
+      expectedUpdatedAt: "2026-08-01T12:00:00.000Z", approval: { approveRequestedDate: true, expectedTotalCents: 1200 } };
+    const { status } = await patch(server.url, "/api/purchase-orders/15/delivery-schedule", input);
     expect(status).toBe(200);
-    expect(purchasing.updateDeliverySchedule).toHaveBeenCalledWith(
-      15,
-      {
-        expectedDeliveryDate: new Date("2026-08-20"),
-        confirmedDeliveryDate: null,
-        notes: "Correct vendor schedule",
-      },
-      "test-user",
-    );
+    expect(purchasing.revisions.apply).toHaveBeenCalledWith("schedule", 15, input, "test-user",
+      expect.objectContaining({ commandName: "purchase_order.delivery_schedule", resourceKey: "purchase_order:15",
+        idempotencyKey: "fixture-header-review" }));
   });
 
   it("rejects malformed dates before calling the service", async () => {
@@ -314,7 +303,7 @@ describe("PATCH /api/purchase-orders/:id/delivery-schedule", () => {
 
     expect(status).toBe(400);
     expect(body.error).toMatch(/valid date/i);
-    expect(purchasing.updateDeliverySchedule).not.toHaveBeenCalled();
+    expect(purchasing.revisions.apply).not.toHaveBeenCalled();
   });
 });
 

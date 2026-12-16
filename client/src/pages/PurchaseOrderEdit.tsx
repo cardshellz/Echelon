@@ -1,6 +1,7 @@
 import { usePurchaseOrderEntry } from "@/hooks/use-purchase-order-entry";
 import { deliveryDateForSave, draftLineMetadata, readPurchaseDraft } from "@/features/po-edit/draft-review";
 import { formatWorkspaceMoney } from "@/features/purchasing/purchase-workspace-format";
+import { exactMoneyAsInput } from "@/lib/exact-money-input";
 import { draftLineCents, draftTotals, retainedCharges, type RetainedCharges } from "@/features/po-edit/draft-totals";
 import { MetricStrip } from "@/components/ui/workspace";
 import { FinancialCommandRequestError } from "@/lib/financial-command";
@@ -451,13 +452,13 @@ function DollarInput({
   className?: string;
 }) {
   const [buffer, setBuffer] = useState<string>(() =>
-    cents > 0 ? (cents / 100).toFixed(2) : "",
+    cents > 0 ? exactMoneyAsInput(cents, 2) : "",
   );
   const [focused, setFocused] = useState(false);
 
   useEffect(() => {
     if (!focused) {
-      setBuffer(cents > 0 ? (cents / 100).toFixed(2) : "");
+      setBuffer(cents > 0 ? exactMoneyAsInput(cents, 2) : "");
     }
   }, [cents, focused]);
 
@@ -478,10 +479,10 @@ function DollarInput({
         setFocused(false);
         try {
           const nextCents = dollarsToCents(buffer);
-          setBuffer(nextCents > 0 ? (nextCents / 100).toFixed(2) : "");
+          setBuffer(nextCents > 0 ? exactMoneyAsInput(nextCents, 2) : "");
           if (nextCents !== cents) onChangeCents(nextCents);
         } catch {
-          setBuffer(cents > 0 ? (cents / 100).toFixed(2) : "");
+          setBuffer(cents > 0 ? exactMoneyAsInput(cents, 2) : "");
         }
       }}
       onKeyDown={(e) => {
@@ -559,10 +560,7 @@ function newClientId(): string {
 }
 
 function centsToExactDollarString(cents: number): string {
-  const safeCents = Number.isSafeInteger(cents) && cents >= 0 ? cents : 0;
-  const whole = Math.floor(safeCents / 100);
-  const fraction = safeCents % 100;
-  return `${whole}.${String(fraction).padStart(2, "0")}`;
+  return exactMoneyAsInput(cents, 2);
 }
 
 function optionalPositiveIntegerString(value: unknown): string {
@@ -2188,10 +2186,11 @@ function PurchaseOrderEditor() {
               Change supplier
             </Button>
           </div> : <>
-          <Label>Vendor *</Label>
+          <Label htmlFor="new-po-supplier">Vendor *</Label>
           <Popover open={vendorOpen} onOpenChange={setVendorOpen}>
             <PopoverTrigger asChild>
               <Button
+                id="new-po-supplier"
                 variant="outline"
                 role="combobox"
                 className="w-full justify-between h-11 font-normal"

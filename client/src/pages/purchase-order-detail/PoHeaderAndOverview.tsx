@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { PoSupplierChange } from "@/features/purchasing/PoSupplierChange";
 import { usePoRevision } from "@/features/po-edit/use-po-revision";
+import { useAuth } from "@/lib/auth";
 import type { HeaderPatch } from "@/features/po-edit/po-revision-command";
 import { Link } from "wouter";
 import {
@@ -357,7 +358,9 @@ export function usePoHeaderCharges(params: {
   const { poId, po, hasPermission } = params;
   const { toast } = useToast();
   const revision = usePoRevision(poId);
+  const { user } = useAuth();
   const [editing, setEditing] = useState<{ field: keyof HeaderPatch; orderId: number; version: string } | null>(null);
+  React.useEffect(() => { setEditing(null); }, [poId, user?.id]);
   const [incotermsEdit, setIncotermsEdit] = useState("");
   const [discountDollars, setDiscountDollars] = useState("");
   const [shippingDollars, setShippingDollars] = useState("");
@@ -383,7 +386,7 @@ export function usePoHeaderCharges(params: {
         if (!saved) throw new Error("Check the saved change again before retrying.");
         return revision.submit(saved.body, saved);
       }
-      if (!current || !(current.field in patch) || po.id !== current.orderId || current.version !== po.updatedAt) {
+      if (revision.blocked || !current || !(current.field in patch) || po.id !== current.orderId || current.version !== po.updatedAt) {
         throw new Error("The order changed. Cancel this edit and review the latest values.");
       }
       return revision.submit({ kind: "charges", purchaseOrderId: current.orderId, expectedUpdatedAt: current.version, patch });
@@ -1053,7 +1056,11 @@ export function PoStatusBannersAndSummary(props: {
               </div>
             )}
             {!charges.taxApplicable && charges.poIncoterms && (
-              <div className="text-xs text-muted-foreground mt-0.5">Supplier charge N/A — {charges.poIncoterms}</div>
+              <div className="text-xs text-muted-foreground mt-0.5">
+                {po.taxCents
+                  ? <>Saved tax {formatIntegerCents(po.taxCents, po.currency)}. Review this charge under {charges.poIncoterms}.</>
+                  : <>Supplier charge N/A — {charges.poIncoterms}</>}
+              </div>
             )}
           </CardContent>
         </Card>
@@ -1115,13 +1122,11 @@ export function PoStatusBannersAndSummary(props: {
             )}
             {!charges.shippingApplicable && charges.poIncoterms && (
               <div className="text-xs text-muted-foreground mt-0.5">
-                Supplier charge N/A — {charges.poIncoterms}
-                <button
-                  className="ml-1 text-primary underline"
-                  onClick={() => setActiveTab("shipments")}
-                >
-                  Log on shipment
-                </button>
+                {po.shippingCostCents
+                  ? <>Saved freight {formatIntegerCents(po.shippingCostCents, po.currency)}. Review this charge under {charges.poIncoterms} before adding shipment costs.</>
+                  : <>Supplier charge N/A — {charges.poIncoterms}
+                    <Button variant="link" className="ml-1 p-0 text-xs" onClick={() => setActiveTab("shipments")}>Log on shipment</Button>
+                  </>}
               </div>
             )}
           </CardContent>

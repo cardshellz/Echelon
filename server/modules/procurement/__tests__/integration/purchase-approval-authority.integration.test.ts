@@ -464,8 +464,9 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
   });
 
   const postCancellation = async (endpoint: "cancel" | "void") => {
+    const expectedUpdatedAt = (await storage.getPurchaseOrderById(1)).updatedAt.toISOString();
     const response = await requestLocalHttp(`${url}/api/purchase-orders/1/${endpoint}`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason: "Supplier order withdrawn" }),
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expectedUpdatedAt, reason: "Supplier order withdrawn" }),
     });
     return { status: response.status, body: await response.json() as any };
   };
@@ -753,6 +754,74 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
     await processMail(deliver);
     expect(deliver).toHaveBeenCalledTimes(1);
     expect((await read()).entries[0]).toMatchObject({ state: "sent", documentId: pinned.document!.id });
+  });
+
+  const schedule = async (body: unknown, key: string) => {
+    const response = await requestLocalHttp(`${url}/api/purchase-orders/1/delivery-schedule`, {
+      method: "PATCH", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json(), replayed: response.headers.get("Idempotency-Replayed") };
+  };
+  const newRequestedDate = async () => ({
+    expectedUpdatedAt: (await approvalReview()).expectedUpdatedAt, expectedDeliveryDate: "2099-01-02",
+    notes: "Supplier moved the window", approval: { approveRequestedDate: true, expectedTotalCents: 10000 },
+  });
+  it("requires explicit approval, live tier and current date review before replacing the approved supplier copy", async () => {
+    await approveCurrent("admin-user");
+    const before = await evidence();
+    const body = await newRequestedDate();
+    expect(await schedule({ ...body, approval: undefined }, "date-no-approval"))
+      .toMatchObject({ status: 409, body: { details: { code: "PO_DELIVERY_APPROVAL_REQUIRED" } } });
+    expect(await schedule({ ...body, expectedUpdatedAt: "2025-01-01T00:00:00Z" }, "date-stale"))
+      .toMatchObject({ status: 409, body: { details: { code: "PO_DELIVERY_SCHEDULE_CONFLICT" } } });
+    await pool.query("UPDATE procurement.po_approval_tiers SET approver_role='lead'");
+    expect(await schedule(body, "date-wrong-tier")).toMatchObject({ status: 403, body: { details: { code: "PO_APPROVAL_ROLE_REQUIRED" } } });
+    expect(await evidence()).toEqual(before);
+    await pool.query("UPDATE procurement.po_approval_tiers SET approver_role='admin'");
+    const saved = await schedule(body, "date-approved");
+    expect(saved).toMatchObject({ status: 200, body: { revisionNumber: 1, status: "approved", expectedDeliveryDate: "2099-01-02" } });
+    expect(await schedule(body, "date-approved")).toEqual({ ...saved, replayed: "true" });
+    expect(await schedule({ ...body, expectedDeliveryDate: "2099-01-03" }, "date-approved")).toMatchObject({ status: 422 });
+    expect((await evidence()).revisions).toMatchObject([{ revision_number: 1, change_type: "date_changed" }]);
+    expect((await service.send(1, "admin-user", await dispatchConfirmation())).status).toBe("sent");
+    expect((await evidence()).events.filter(row => row.event_type === "delivery_amendment_approved")).toHaveLength(1);
+  });
+
+  it("guards the delivery schedule during transport then dispatches the amended date without repeating the PO transition", async () => {
+    const { delivery } = await queueApproved();
+    expect(await schedule(await newRequestedDate(), "date-while-queued")).toMatchObject({
+      status: 409, body: { details: { code: "PO_DISPATCH_PENDING" } },
+    });
+    const deliver = vi.fn().mockResolvedValue(accepted);
+    await processMail(deliver);
+    const dispatch = service.supplierDispatch;
+    const original = await dispatch.document(1, "admin-user", "email", delivery.id);
+    const change = await newRequestedDate();
+    expect(await schedule(change, "date-after-issue")).toMatchObject({
+      status: 200, body: { revisionNumber: 2, status: "sent", expectedDeliveryDate: "2099-01-02" },
+    });
+    const revised = await dispatch.review(1, "admin-user");
+    expect(revised.intent).toBe("amended");
+    expect(revised.document?.sourceRevision).not.toBe(original.revision);
+    expect(revised.document?.html).not.toBe(original.html);
+    await dispatch.execute(1, "admin-user", "email-amended-date", {
+      kind: "email", intent: "amended", confirmed: true, toEmail: "supplier@example.invalid",
+      reviewVersion: revised.reviewVersion, documentId: revised.document!.id,
+    });
+    await processMail(deliver);
+    expect(deliver).toHaveBeenCalledTimes(2);
+    expect((await dispatch.review(1, "admin-user")).entries[0]).toMatchObject({ state: "sent", intent: "amended" });
+    expect(await dispatch.document(1, "admin-user", "email", delivery.id)).toEqual(original);
+    await pool.query("DELETE FROM identity.auth_role_permissions WHERE id=1");
+    expect(await schedule(change, "date-after-issue")).toMatchObject({
+      status: 403, body: { details: { code: "PO_APPROVAL_PERMISSION_REQUIRED" } },
+    });
+    expect(await schedule({ expectedUpdatedAt: (await approvalReview()).expectedUpdatedAt,
+      confirmedDeliveryDate: "2099-01-03" }, "date-confirmed-only")).toMatchObject({
+      status: 200, body: { revisionNumber: 2, confirmedDeliveryDate: "2099-01-03" },
+    });
+    expect((await dispatch.review(1, "admin-user")).document?.id).toEqual(revised.document!.id);
+    expect((await evidence()).events.filter(row => row.event_type === "sent_to_vendor")).toHaveLength(1);
   });
 
   it("records dispatch once only after supplier provider acceptance of the current approved revision", async () => {
@@ -1123,6 +1192,19 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
     expect(after.header[0].status).toBe("closed");
     expect(after.history).toHaveLength(1);
     expect(after.events).toHaveLength(1);
+  });
+
+  it.each(["cancel", "void"])("rejects a missing or stale review on /%s", async endpoint => {
+    requestActor = "cancel-user";
+    await pool.query("UPDATE procurement.purchase_orders SET status='approved' WHERE id=1");
+    const before = await evidence();
+    for (const expectedUpdatedAt of [undefined, "2026-01-01T00:00:00.000Z"]) {
+      const response = await requestLocalHttp(`${url}/api/purchase-orders/1/${endpoint}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason: "Supplier withdrew order", expectedUpdatedAt }),
+      });
+      expect(response.status).toBe(expectedUpdatedAt ? 409 : 400);
+    }
+    expect(await evidence()).toEqual(before);
   });
 
   it("requires resolution by shipping and AP before cancellation, including indirect bill and payment links", async () => {

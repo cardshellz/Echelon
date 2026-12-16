@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useInfiniteQuery, useQuery, type InfiniteData } from "@tanstack/react-query";
-import { format } from "date-fns";
 import { SUPPLIER_RETURN_MAX_REASON_LENGTH, supplierReturnOptionsSchema, supplierReturnPreviewInputSchema, supplierReturnRecordInputSchema, type SupplierReturnStockPreview, type SupplierReturnStockOptions } from "@shared/procurement/supplier-return";
 
 import { apVendorOptionsQuery } from "./ap-work-list-query";
@@ -18,13 +17,14 @@ import { SupplierReturnValue } from "./SupplierReturnValue";
 import type { SupplierReturnCommands } from "./use-supplier-return-commands";
 
 type Selected = { option: SupplierReturnOption; draft: ShipmentQuantityDraft };
-export function SupplierReturnCreate({ commands, initialVendorId, purchaseOrderId, receivingOrderId, onCancel }: {
+export function SupplierReturnCreate({ commands, initialVendorId, purchaseOrderId, receivingOrderId, onCancel, clock = () => new Date() }: {
   commands: SupplierReturnCommands; initialVendorId: number | null; purchaseOrderId: number | null; receivingOrderId: number | null; onCancel: () => void;
+  clock?: () => Date;
 }) {
   const [vendorId, setVendorId] = useState(initialVendorId);
   const [selected, setSelected] = useState<Record<number, Selected>>({});
   const [reviewed, setReviewed] = useState<SupplierReturnStockPreview | null>(null);
-  const [date, setDate] = useState(() => format(new Date(), "yyyy-MM-dd"));
+  const [date, setDate] = useState(() => clock().toISOString().slice(0, 10));
   const [reference, setReference] = useState("");
   const [supplierReference, setSupplierReference] = useState("");
   const [reason, setReason] = useState("");
@@ -117,9 +117,9 @@ export function SupplierReturnCreate({ commands, initialVendorId, purchaseOrderI
           setConfirmed(false);
         }}>
           <Label className="flex items-start gap-3"><RadioGroupItem value="credit" />Credit. Accounts payable tracks the supplier’s credit separately.</Label>
-          <Label className="flex items-start gap-3"><RadioGroupItem value="replacement" />Replacement. Reopen the returned pieces on the original purchase and shipment.</Label>
+          <Label className="flex items-start gap-3"><RadioGroupItem value="replacement" />Replacement. Reopen the returned pieces on the original purchase and any linked shipment.</Label>
         </RadioGroup>
-        <p className="text-sm text-muted-foreground">Record only after the goods leave. This removes inventory once for all selected lines.</p>
+        <p className="text-sm text-muted-foreground">Record only after the goods leave. Use the UTC collection date. This removes inventory once for all selected lines.</p>
       </fieldset>
       {reviewed.costProvisional && <p className="text-sm rounded border border-amber-400 p-3">This value includes provisional costs. Later verified cost updates remain in the return value history; this does not establish the supplier's credit amount.</p>}
       <fieldset disabled={blocked} className="space-y-3"><div className="grid sm:grid-cols-2 gap-3"><div><Label htmlFor="return-date">Collection date</Label><Input id="return-date" type="date" value={date} onChange={event => { setDate(event.target.value); setConfirmed(false); }} /></div><div><Label htmlFor="return-reference">Collection evidence reference</Label><Input id="return-reference" value={reference} maxLength={1000} onChange={event => { setReference(event.target.value); setConfirmed(false); }} /></div></div>

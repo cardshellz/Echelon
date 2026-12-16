@@ -48,7 +48,7 @@ export function useCorrectionReview(target: Target, receiptId: number | undefine
         : <>
           {review.lines.map(line => <p key={line.lineId}>Line #{line.lineId} · {line.availableQty.toLocaleString()} free of {line.remainingQty.toLocaleString()} recorded units
             {line.unitsPerVariant ? ` · ${line.unitsPerVariant} pieces per unit` : ""}
-            {line.linkedInvoiceCount ? ` · ${line.linkedInvoiceCount} invoice(s) flagged for review` : ""}</p>)}
+            {line.linkedInvoiceCount ? ` · ${line.linkedInvoiceCount} invoice(s) will be flagged for AP review` : ""}</p>)}
           {insufficient && <p role="alert">Only free stock from the original receipt can be corrected. Choose fewer units or reconcile the unavailable stock first.</p>}
           {review.requiresConsumptionReview && <>
             <p>Some stock was sold or used. Confirm the remaining physical count and check the original sale or use.</p>

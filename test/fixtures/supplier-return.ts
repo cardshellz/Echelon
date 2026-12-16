@@ -30,7 +30,9 @@ export function returnResult(request = returnRequest(), preview = returnPreview(
   const detail = supplierReturnDetailSchema.parse({ id: 9, vendorId: 2, vendorName: "Test supplier", status: "recorded", supplierReference: request.supplierReference ?? null,
     returnCalendarDate: request.returnCalendarDate, evidenceReference: request.evidenceReference, reason: request.reason, sourceFingerprint: preview.sourceFingerprint, recordedBy: actorId, recordedAt: at,
     inventoryReceipt: { returnId: 9, commandKey: key, sourceFingerprint: preview.sourceFingerprint, actorId, occurredAt: at, lines: receiptLines, replayed: false },
-    lines: preview.lines.map((source, index) => ({ id: receiptLines[index].returnLineId, source, currentCosts: source.costs, creditState: "unmatched", creditIssues: [], creditLinks: [], sourceInvoices: [{ sourceInvoiceId: 71, invoiceLineId: 701, invoiceNumber: "INV-71", components: ["product", "packaging"] }],
+    lines: preview.lines.map((source, index) => ({ id: receiptLines[index].returnLineId, source, currentCosts: source.costs,
+      creditState: request.resolution === "replacement" ? "replacement" : "unmatched", creditIssues: [], creditLinks: [],
+      sourceInvoices: request.resolution === "replacement" ? [] : [{ sourceInvoiceId: 71, invoiceLineId: 701, invoiceNumber: "INV-71", components: ["product", "packaging"] }],
       costEntries: (["product", "packaging", "landed"] as const).map(component => ({ id: receiptLines[index].initialCostEntryIds[component], returnAllocationId: receiptLines[index].returnAllocationId, component,
         previousMills: 0, nextMills: source.costs[`${component}Mills`], deltaMills: source.costs[`${component}Mills`], postingKey: `return:9:${index}:${component}`, reason: request.reason, sourceRevisionId: null, applicationId: null, recordedBy: actorId, recordedAt: at })) })) });
   return { command: "record", actorId, idempotencyKey: key, request, returnId: 9, return: detail };

@@ -6,7 +6,7 @@ import { executeRevision, revisionStore, type ChangeReceipt } from "./po-revisio
 type Store = ReturnType<typeof revisionStore>;
 interface Snapshot { store: Store; saved: ChangeReceipt | null; error: string | null }
 
-/** Charge edits and supplier reviews on this order share a single pending
+/** Charges, delivery changes and supplier reviews share a single pending
  * intent. Resolving a lost response is a deliberate, same-key operation. */
 export function usePoRevision(purchaseOrderId: number | null) {
   const { user, hasPermission } = useAuth();
@@ -43,7 +43,8 @@ export function usePoRevision(purchaseOrderId: number | null) {
     blocked: !canEdit || !current || !!current.error || !!current.saved || pending,
     async submit(body: ChangeReceipt["body"], retry?: ChangeReceipt) {
       if (!canEdit || !current || !store || active.current !== store || running.current.has(store) ||
-          body.purchaseOrderId !== purchaseOrderId || (body.kind === "supplier" && body.change.preview.requiresReapproval &&
+          body.purchaseOrderId !== purchaseOrderId || ((body.kind === "supplier" && body.change.preview.requiresReapproval ||
+          body.kind === "schedule" && body.change.approval) &&
           !hasPermission("purchasing", "approve"))) throw new Error("Verify this order and your purchasing access.");
       if (!retry && store.read()) throw new Error("Confirm the saved change first.");
       const saved = retry ?? store.acquire(body, () => crypto.randomUUID());

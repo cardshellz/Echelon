@@ -237,11 +237,13 @@ describe("PO header mutation safety", () => {
       confirmedDeliveryDate: null,
     });
     const harness = buildDb([[po]]);
-    const service = createPurchasingService(harness.db, {} as any);
+    const service = createPurchasingService(harness.db, {} as any, { readCommandActor: async () => ({
+      userId: "buyer-1", active: true, permissions: ["purchasing:edit"], scopedPermissions: [],
+    }) });
     const confirmedDeliveryDate = new Date("2026-07-20T00:00:00.000Z");
 
     await service.updateDeliverySchedule(70, {
-      confirmedDeliveryDate,
+      expectedUpdatedAt: po.updatedAt.toISOString(), confirmedDeliveryDate,
       notes: "Vendor confirmed",
     }, "buyer-1");
 
@@ -270,10 +272,12 @@ describe("PO header mutation safety", () => {
       confirmedDeliveryDate: null,
     });
     const harness = buildDb([[po]], { updateResult: [] });
-    const service = createPurchasingService(harness.db, {} as any);
+    const service = createPurchasingService(harness.db, {} as any, { readCommandActor: async () => ({
+      userId: "buyer-1", active: true, permissions: ["purchasing:edit"], scopedPermissions: [],
+    }) });
 
     await expect(service.updateDeliverySchedule(70, {
-      expectedDeliveryDate: new Date("2026-07-20T00:00:00.000Z"),
+      expectedUpdatedAt: po.updatedAt.toISOString(), confirmedDeliveryDate: new Date("2026-07-20T00:00:00.000Z"),
     }, "buyer-1")).rejects.toMatchObject({
       statusCode: 409,
       details: { code: "PO_DELIVERY_SCHEDULE_CONFLICT" },

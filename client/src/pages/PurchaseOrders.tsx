@@ -30,6 +30,7 @@ import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Textarea } from "@/components/ui/textarea";
@@ -71,10 +72,8 @@ import {
   Trash2,
 } from "lucide-react";
 
-function formatCents(cents: number | null | undefined): string {
-  if (!cents) return "$0.00";
-  return `$${(Number(cents) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
+import { formatPurchaseCents as formatCents, purchaseTotalCents } from "@/features/purchasing/purchase-workspace-format";
+
 
 type Vendor = { id: number; name: string; code: string; defaultIncoterms?: string | null; email?: string | null; country?: string | null; };
 type PurchaseOrder = {
@@ -194,10 +193,6 @@ type InlineLineItem = {
   quoteMetadata: PoLineQuoteMetadataPayload;
 };
 
-function formatCentsShort(cents: number | null | undefined): string {
-  if (!cents) return "$0.00";
-  return `$${(Number(cents) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
 
 export default function PurchaseOrders() {
   const { toast } = useToast();
@@ -273,6 +268,7 @@ export default function PurchaseOrders() {
   // Create dialog
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [vendorOpen, setVendorOpen] = useState(false);
+  const [replacementVendor, setReplacementVendor] = useState<Vendor | null>(null);
   const [vendorSearch, setVendorSearch] = useState("");
 
   // New vendor dialog
@@ -307,7 +303,7 @@ export default function PurchaseOrders() {
   const [inlineCatalogSearch, setInlineCatalogSearch] = useState("");
   const [inlineSelectedCatalogEntry, setInlineSelectedCatalogEntry] = useState<any>(null);
   const [inlineCatalogPricingUntouched, setInlineCatalogPricingUntouched] = useState(false);
-  const [inlineSaveToVendorCatalog, setInlineSaveToVendorCatalog] = useState(true);
+  const [inlineSaveToVendorCatalog, setInlineSaveToVendorCatalog] = useState(false);
 
   // Queries
   const { data: poData, isPending: poListLoading, isFetching: poListRefreshing, isError: poListError, refetch: refetchPoList } = useQuery<{ purchaseOrders: PurchaseOrder[]; total: number }>({
@@ -399,9 +395,9 @@ export default function PurchaseOrders() {
   // Stats
   const stats = {
     total: poData?.total ?? 0,
-    openValue: purchaseOrders
+    openValue: purchaseTotalCents(purchaseOrders
       .filter(po => !["closed", "cancelled"].includes(po.status))
-      .reduce((sum, po) => sum + (Number(po.totalCents) || 0), 0),
+      .map(po => po.totalCents)),
     pendingApproval: purchaseOrders.filter(po => po.status === "pending_approval").length,
     awaitingReceipt: purchaseOrders.filter(po => ["sent", "acknowledged"].includes(po.status)).length,
   };
@@ -509,10 +505,10 @@ export default function PurchaseOrders() {
     },
     onSuccess: (vendor) => {
       queryClient.invalidateQueries({ queryKey: ["/api/vendors"] });
-      setNewPO(prev => ({ ...prev, vendorId: vendor.id }));
+      requestSupplier(vendor);
       setShowNewVendorDialog(false);
       setNewVendor({ code: "", name: "", contactName: "", email: "", phone: "", address: "", notes: "" });
-      toast({ title: "Supplier created", description: `${vendor.code} — ${vendor.name} added and selected.` });
+      toast({ title: "Supplier created", description: `${vendor.code} — ${vendor.name} added.` });
     },
     onError: (err: Error) => {
       toast({ title: "Error", description: err.message, variant: "destructive" });
@@ -545,7 +541,7 @@ export default function PurchaseOrders() {
   // Inline line item helpers
   const inlinePricingEvaluation = evaluatePoLinePricingDraft(inlinePricing);
   const inlineQuoteMetadataEvaluation = evaluatePoLineQuoteMetadataDraft(inlineQuoteMetadata);
-  const inlineLinesTotal = inlineLines.reduce((sum, line) => sum + line.lineTotalCents, 0);
+  const inlineLinesTotal = purchaseTotalCents(inlineLines.map(line => line.lineTotalCents));
   const filteredInlineProducts = products
     .filter((p: any) =>
       !inlineProductSearch ||
@@ -567,6 +563,23 @@ export default function PurchaseOrders() {
     );
   });
 
+  function selectSupplier(vendor: Vendor) {
+    setNewPO(prev => ({ ...prev, vendorId: vendor.id, incoterms: vendor.defaultIncoterms ?? "" }));
+    setInlineLines([]);
+    resetInlineLineForm();
+  }
+
+  function requestSupplier(vendor: Vendor) {
+    setVendorOpen(false);
+    setVendorSearch("");
+    if (!showCreateDialog || newPO.vendorId === vendor.id) return;
+    if (inlineLines.length || inlineSelectedProduct || inlineSelectedCatalogEntry) {
+      setReplacementVendor(vendor);
+      return;
+    }
+    selectSupplier(vendor);
+  }
+
   function resetInlineLineForm() {
     setInlineSelectedProduct(null);
     setInlineSelectedVariant(null);
@@ -577,7 +590,7 @@ export default function PurchaseOrders() {
     setInlineCatalogSearch("");
     setInlineSelectedCatalogEntry(null);
     setInlineCatalogPricingUntouched(false);
-    setInlineSaveToVendorCatalog(true);
+    setInlineSaveToVendorCatalog(false);
     setAddingLine(false);
   }
 
@@ -903,6 +916,20 @@ export default function PurchaseOrders() {
       </Card>}
 
       {/* Create PO Dialog — Full page style with inline line items */}
+      <AlertDialog open={!!replacementVendor} onOpenChange={open => { if (!open) setReplacementVendor(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Start new lines for {replacementVendor?.name}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Switching suppliers clears the current items and quotes. Keep this supplier to finish your draft.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Keep current supplier</AlertDialogCancel>
+            <AlertDialogAction onClick={() => { if (replacementVendor) selectSupplier(replacementVendor); }}>Switch supplier and clear items</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <Dialog open={showCreateDialog} onOpenChange={(open) => {
         if (purchaseEntry.pending) return;
         setShowCreateDialog(open);
@@ -949,13 +976,7 @@ export default function PurchaseOrders() {
                           <CommandItem
                             key={v.id}
                             value={String(v.id)}
-                            onSelect={() => {
-                              setNewPO(prev => ({ ...prev, vendorId: v.id, incoterms: v.defaultIncoterms || prev.incoterms }));
-                              setVendorOpen(false);
-                              setVendorSearch("");
-                              setInlineLines([]); // reset lines when vendor changes
-                              resetInlineLineForm();
-                            }}
+                            onSelect={() => requestSupplier(v)}
                           >
                             <Check className={`mr-2 h-4 w-4 ${newPO.vendorId === v.id ? "opacity-100" : "opacity-0"}`} />
                             <span className="font-mono text-xs mr-2">{v.code}</span>
@@ -1053,8 +1074,10 @@ export default function PurchaseOrders() {
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <Label className="text-sm font-medium">Line Items ({inlineLines.length})</Label>
-                  {inlineLinesTotal > 0 && (
-                    <span className="text-sm font-mono font-medium">{formatCentsShort(inlineLinesTotal)}</span>
+                  {inlineLinesTotal === null ? (
+                    <span className="text-sm text-destructive" role="alert">Check line amounts before saving.</span>
+                  ) : inlineLines.length > 0 && (
+                    <span className="text-sm font-mono font-medium">{formatCents(inlineLinesTotal)}</span>
                   )}
                 </div>
 
@@ -1068,7 +1091,7 @@ export default function PurchaseOrders() {
                           <div className="text-xs text-muted-foreground flex gap-2">
                             <span className="font-mono">{line.sku}</span>
                             <span>Qty: {line.orderQty.toLocaleString()}</span>
-                            <span className="font-mono">{formatCentsShort(line.lineTotalCents)}</span>
+                            <span className="font-mono">{formatCents(line.lineTotalCents)}</span>
                           </div>
                         </div>
                         <Button variant="ghost" size="sm" className="min-h-[44px] min-w-[44px] p-0 shrink-0" onClick={() => removeInlineLine(line.id)}>
@@ -1257,7 +1280,7 @@ export default function PurchaseOrders() {
                                         setInlinePricing(createEmptyPoLinePricingDraft());
                                         setInlineQuoteMetadata(createEmptyPoLineQuoteMetadataDraft());
                                         setInlineVendorSku("");
-                                        setInlineSaveToVendorCatalog(true);
+                                        setInlineSaveToVendorCatalog(false);
                                         setInlineProductOpen(false);
                                         setInlineProductSearch("");
                                         // Auto-select if only one variant
@@ -1419,7 +1442,7 @@ export default function PurchaseOrders() {
                   variant="outline"
                   className="min-h-[44px]"
                   onClick={() => createMutation.mutate({ poData: newPO, lines: inlineLines, prepareForSupplier: false })}
-                  disabled={entryBlocked || !newPO.vendorId || inlineLines.length === 0 || createMutation.isPending}
+                  disabled={inlineLinesTotal === null || entryBlocked || !newPO.vendorId || inlineLines.length === 0 || createMutation.isPending}
                 >
                   {createMutation.isPending ? "Creating..." : "Save Draft"}
                 </Button>
@@ -1427,7 +1450,7 @@ export default function PurchaseOrders() {
               <Button
                 className="min-h-[44px]"
                 onClick={() => createMutation.mutate({ poData: newPO, lines: inlineLines, prepareForSupplier: isSoloMode && inlineLines.length > 0 })}
-                disabled={entryBlocked || !newPO.vendorId || inlineLines.length === 0 || createMutation.isPending}
+                disabled={inlineLinesTotal === null || entryBlocked || !newPO.vendorId || inlineLines.length === 0 || createMutation.isPending}
               >
                 {createMutation.isPending ? "Creating..." : (
                   isSoloMode && inlineLines.length > 0 ? "Create & Review" : "Create Draft"

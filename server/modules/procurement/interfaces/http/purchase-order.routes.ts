@@ -427,40 +427,6 @@ export function registerPurchaseOrderRoutes(app: Express, financialEvidence: Pic
     },
   );
 
-  app.patch("/api/purchase-orders/:id/delivery-schedule", requirePermission("purchasing", "edit"), async (req, res) => {
-    try {
-      const hasExpectedCamel = Object.prototype.hasOwnProperty.call(req.body ?? {}, "expectedDeliveryDate");
-      const hasExpectedSnake = Object.prototype.hasOwnProperty.call(req.body ?? {}, "expected_delivery_date");
-      const hasConfirmedCamel = Object.prototype.hasOwnProperty.call(req.body ?? {}, "confirmedDeliveryDate");
-      const hasConfirmedSnake = Object.prototype.hasOwnProperty.call(req.body ?? {}, "confirmed_delivery_date");
-      const expectedRaw = hasExpectedCamel
-        ? req.body.expectedDeliveryDate
-        : hasExpectedSnake
-          ? req.body.expected_delivery_date
-          : undefined;
-      const confirmedRaw = hasConfirmedCamel
-        ? req.body.confirmedDeliveryDate
-        : hasConfirmedSnake
-          ? req.body.confirmed_delivery_date
-          : undefined;
-      const po = await purchasing.updateDeliverySchedule(
-        Number(req.params.id),
-        {
-          expectedDeliveryDate: parseNullableDateInput(expectedRaw, "expectedDeliveryDate"),
-          confirmedDeliveryDate: parseNullableDateInput(confirmedRaw, "confirmedDeliveryDate"),
-          notes: typeof req.body?.notes === "string" ? req.body.notes : undefined,
-        },
-        req.session.user?.id,
-      );
-      res.json(po);
-    } catch (error: any) {
-      if (error instanceof PurchasingError) {
-        return res.status(error.statusCode).json({ error: error.message, details: error.details });
-      }
-      res.status(500).json({ error: error.message });
-    }
-  });
-
   app.delete("/api/purchase-orders/:id", requirePermission("purchasing", "edit"), async (req, res) => {
     try {
       await purchasing.deletePO(Number(req.params.id));

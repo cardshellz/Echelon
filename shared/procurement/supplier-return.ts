@@ -257,7 +257,12 @@ export const supplierReturnDetailSchema = z.object({
         || new Set(value.lines.map(line => line.id)).size !== value.lines.length) {
         context.addIssue({ code: "custom", message: "Supplier return header and immutable stock receipt disagree." });
     }
+    const replacement = value.lines[0]?.creditState === "replacement";
     for (const line of value.lines) {
+        if ((line.creditState === "replacement") !== replacement ||
+            (replacement && (line.creditLinks?.length || line.sourceInvoices?.length || line.creditIssues.length))) {
+            context.addIssue({ code: "custom", message: "A replacement cannot include supplier credit evidence." });
+        }
         const recorded = receipt.lines.find(row => row.returnLineId === line.id);
         if (!recorded || line.source.sourceProof.origin.vendorId !== value.vendorId
             || recorded.inventoryLotId !== line.source.inventoryLotId || recorded.productVariantId !== line.source.productVariantId

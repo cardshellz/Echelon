@@ -23,7 +23,7 @@ async function setup(page: Page, mode: Mode) {
     if (request.method() === "GET") {
       if (path === "/api/settings/procurement") return route.fulfill({ json: { useNewPoEditor: false } });
       if (path === "/api/purchasing/approval-tiers") return route.fulfill({ json: { tiers: [] } });
-      if (path === "/api/vendors") return route.fulfill({ json: [vendor] });
+      if (path === "/api/vendors") return route.fulfill({ json: [vendor, { ...vendor, id: 3, code: "NEXT", name: "Next supplier" }] });
       if (path === "/api/products") return route.fulfill({ json: [product] });
       if (path === "/api/vendor-products") return route.fulfill({ json: [{
         id: 30, vendorId: 2, productId: 10, productVariantId: 20, vendorSku: "SUP-10",
@@ -59,6 +59,26 @@ async function setup(page: Page, mode: Mode) {
   await expect(dialog.getByRole("button", { name: "Create & Send", exact: true })).toHaveCount(0);
   return { dialog, commands, failures };
 }
+
+test("quick create keeps quote lines until the buyer expressly changes supplier", async ({ page }) => {
+  const { dialog, commands, failures } = await setup(page, "draft");
+  async function choose(label: string) {
+    await dialog.getByRole("combobox", { name: "Vendor", exact: true }).click();
+    await page.getByRole("option", { name: label }).click();
+  }
+  await choose("TEST Test vendor");
+  await expect(dialog).toContainText("TEST-EACH");
+  await choose("NEXT Next supplier");
+  const confirmation = page.getByRole("alertdialog");
+  await confirmation.getByRole("button", { name: "Keep current supplier" }).click();
+  await expect(dialog).toContainText("TEST-EACH");
+  await choose("NEXT Next supplier");
+  await confirmation.getByRole("button", { name: "Switch supplier and clear items" }).click();
+  await expect(dialog).not.toContainText("TEST-EACH");
+  await expect(dialog.getByRole("combobox", { name: "Vendor" })).toContainText("Next supplier");
+  expect(commands).toEqual([]);
+  expect(failures).toEqual([]);
+});
 
 for (const mode of ["approved", "pending_approval", "preparation_failed"] as const) {
   test(`legacy create ${mode} reports saved preparation truthfully with the editor flag off`, async ({ page }, testInfo) => {

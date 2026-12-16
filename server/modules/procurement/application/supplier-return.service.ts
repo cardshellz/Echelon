@@ -85,6 +85,12 @@ export async function recordSupplierReturn(tx: SupplierReturnTransaction, input:
   if (!parsed.success) throw new SupplierReturnError("SUPPLIER_RETURN_INPUT_INVALID", "Review the return source, quantities, date and collection evidence.", 422);
   if (!(input.at instanceof Date) || !Number.isFinite(input.at.getTime())) throw new Error("Supplier return requires a valid injected clock");
   const request = parsed.data;
+  // The collection day follows Procurement's UTC business-date convention.
+  // This command records a completed dispatch and moves stock immediately.
+  if (request.returnCalendarDate > input.at.toISOString().slice(0, 10)) {
+    throw new SupplierReturnError("SUPPLIER_RETURN_DISPATCH_IN_FUTURE",
+      "Record the return only after collection. The collection date cannot be in the future (UTC).", 422);
+  }
   let inserted = false;
   const receipt = await executeSupplierReturnStock(tx, {
     vendorId: request.vendorId, lines: request.lines, expectedSourceFingerprint: request.expectedSourceFingerprint,

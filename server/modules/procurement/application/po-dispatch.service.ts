@@ -64,6 +64,12 @@ async function currentApproval(tx: Tx, current: SupplierPoDocument, sent: boolea
   return { ...saved, document };
 }
 
+export async function requireApprovedSupplierCopy(tx: Tx, poId: number, previouslySent: boolean) {
+  const saved = await currentApproval(tx, await supplierCopy(tx, poId), previouslySent);
+  if (!saved) conflict("Open supplier dispatch history and approve the existing copy before changing its date.", "PO_DISPATCH_COPY_REQUIRED");
+  return saved.id;
+}
+
 /** Draft previews are disposable. Print the exact stored HTML for approved
  * orders, including after sending changes orderDate or the renderer changes. */
 export async function printableSupplierDocument(db: Pick<Tx, "transaction">, poId: number) {

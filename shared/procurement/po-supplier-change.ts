@@ -14,6 +14,9 @@ export const poSupplierChangePreviewSchema = z.object({
   purchaseOrderId: id, expectedUpdatedAt: timestamp, previewVersion: version,
   currentVendorId: id, vendorId: id, currency: z.literal("USD"),
   beforeTotalCents: cents, afterTotalCents: cents, requiresReapproval: z.boolean(),
+  adjustments: z.array(z.object({
+    lineId: id, lineNumber: id, description: z.string().trim().min(1), amountCents: z.number().int().safe(),
+  }).strict()).optional(),
   lines: z.array(z.object({
     lineId: id, lineNumber: id, name: z.string(), vendorSku: z.string().nullable(),
     orderQty: id, oldTotalCents: cents, newTotalCents: cents,

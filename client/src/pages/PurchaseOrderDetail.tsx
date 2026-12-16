@@ -20,6 +20,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/lib/auth";
 import { cancellationReview, cancelReviewedOrder, sameCancellation, staleCancellation, type CancellationReview } from "@/features/po-edit/po-cancellation";
 import { parseProcurementJourney, procurementRecordHref } from "@/lib/procurement-navigation";
+import { useDeliverySchedule } from "./purchase-order-detail/use-delivery-schedule";
 import { procurementScheduleDateInput } from "@/lib/procurement-schedule-date";
 import { PurchaseApprovalRetryAvailable, type PurchaseApprovalIntent, type PurchaseApprovalRecovery } from "@/lib/purchase-approval-command";
 import { reviewedApproval } from "@/features/procurement/approval-review";
@@ -118,12 +119,6 @@ export default function PurchaseOrderDetail() {
   const [closeShortReason, setCloseShortReason] = useState("");
   const [showAckDialog, setShowAckDialog] = useState(false);
   const [ackData, setAckData] = useState({ vendorRefNumber: "", confirmedDeliveryDate: "" });
-  const [showScheduleDialog, setShowScheduleDialog] = useState(false);
-  const [scheduleData, setScheduleData] = useState({
-    expectedDeliveryDate: "",
-    confirmedDeliveryDate: "",
-    notes: "",
-  });
 
   // Core PO query & financial / shipment cost projections
   const { data: po, isLoading, isFetching: isPoRefreshing, error: poError, refetch: refetchPo } = useQuery<any>({
@@ -350,23 +345,8 @@ export default function PurchaseOrderDetail() {
     closeShortAction.requiredPermission &&
     hasPermission(closeShortAction.requiredPermission.resource, closeShortAction.requiredPermission.action),
   );
-  const scheduleStatus = po?.physicalStatus ?? po?.status;
-  const canEditSchedule = Boolean(
-    po && !["received", "closed", "cancelled", "short_closed"].includes(scheduleStatus),
-  );
-  const canSetConfirmedDelivery = Boolean(
-    po && !["draft", "pending_approval", "approved"].includes(scheduleStatus),
-  );
+  const schedule = useDeliverySchedule(po, charges.revision, captureNavigation);
   const scheduleMinimumDate = procurementScheduleDateInput(po?.sentToVendorAt ?? po?.orderDate ?? po?.createdAt);
-
-  const openScheduleEditor = () => {
-    setScheduleData({
-      expectedDeliveryDate: procurementScheduleDateInput(po?.expectedDeliveryDate),
-      confirmedDeliveryDate: procurementScheduleDateInput(po?.confirmedDeliveryDate),
-      notes: "",
-    });
-    setShowScheduleDialog(true);
-  };
 
   // Lifecycle transition mutations
   function createTransitionMutation(endpoint: string, method = "POST") {
@@ -605,31 +585,6 @@ export default function PurchaseOrderDetail() {
     },
   });
 
-  const updateScheduleMutation = useMutation({
-    mutationFn: async (data: typeof scheduleData) => {
-      const res = await fetch(`/api/purchase-orders/${poId}/delivery-schedule`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          expectedDeliveryDate: data.expectedDeliveryDate || null,
-          confirmedDeliveryDate: data.confirmedDeliveryDate || null,
-          notes: data.notes.trim() || undefined,
-        }),
-      });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || "Failed to update delivery schedule");
-      return body;
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${poId}`] });
-      queryClient.invalidateQueries({ queryKey: ["/api/procurement/health"] });
-      setShowScheduleDialog(false);
-      toast({ title: "Schedule updated", description: "Delivery dates and audit history were updated." });
-    },
-    onError: (err: Error) => {
-      toast({ title: "Schedule update failed", description: err.message, variant: "destructive" });
-    },
-  });
 
   const markShippedMutation = useMutation({
     mutationFn: async () => {
@@ -1011,8 +966,8 @@ export default function PurchaseOrderDetail() {
         procurementNavigation={procurementNavigation}
         charges={charges}
         canEditHeader={canEditHeader}
-        canEditSchedule={canEditSchedule}
-        openScheduleEditor={openScheduleEditor}
+        canEditSchedule={schedule.canEdit}
+        openScheduleEditor={schedule.open}
         canSendPoToVendor={canSendPoToVendor}
         isSoloMode={isSoloMode}
         entryBlocked={entryBlocked}
@@ -1053,6 +1008,12 @@ export default function PurchaseOrderDetail() {
         onOpenCreateInvoiceDialog={docAndEmail.openCreateInvoiceDialogFromPo}
       />
 
+      {schedule.retry && (
+        <div role="alert" className="flex flex-wrap items-center gap-2">
+          <p>The delivery change is unconfirmed. Check the saved request before editing.</p>
+          <Button variant="outline" onClick={schedule.retry}>Retry saved schedule</Button>
+        </div>
+      )}
       {po.status !== "draft" && hasPermission("purchasing", "view") && (
         <div className="flex flex-wrap items-center gap-2">
           {docAndEmail.deliveryReadFailed ? (
@@ -1326,14 +1287,8 @@ export default function PurchaseOrderDetail() {
             cancelMutation.mutate({ review: reviewedCancellation, reason });
           }
         }}
-        showScheduleDialog={showScheduleDialog}
-        setShowScheduleDialog={setShowScheduleDialog}
         scheduleMinimumDate={scheduleMinimumDate}
-        canSetConfirmedDelivery={canSetConfirmedDelivery}
-        scheduleData={scheduleData}
-        setScheduleData={setScheduleData}
-        updateSchedulePending={updateScheduleMutation.isPending}
-        onSaveSchedule={() => updateScheduleMutation.mutate(scheduleData)}
+        {...schedule.dialog}
         showAckDialog={showAckDialog}
         setShowAckDialog={setShowAckDialog}
         ackData={ackData}

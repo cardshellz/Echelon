@@ -125,8 +125,8 @@ export async function checkReceiptCorrection(tx: ReceiptReversalTransaction, act
     await insertAuditEventSql(tx, { timestamp, actor: authority.actorId, action: "procurement.receiving.receipt_corrected",
       target: "receiving-order:" + review.receivingOrderId,
       changesJson: canonicalJson({ before, after: { reversals } }),
-       contextJson: canonicalJson({ authority, version: input.reviewVersion ?? null, checkedVersion: review.reviewVersion,
-         evidence: input.consumptionReview ?? null, reason: input.reason }),
+      contextJson: canonicalJson({ authority, version: input.reviewVersion ?? null, checkedVersion: review.reviewVersion,
+        evidence: input.consumptionReview ?? null, reason: input.reason }),
     });
   };
 }
