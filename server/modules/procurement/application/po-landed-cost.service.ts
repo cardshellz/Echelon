@@ -1,4 +1,5 @@
 import { insertAuditEventSql } from "../../../infrastructure/transactional-audit";
+import { recordShipmentCostRevisions } from "./shipment-cost-revisions";
 import { chargeIdentityConflicts } from "../domain/charge-identity";
 import { costFingerprint } from "../../inventory/cost-evidence-values.api";
 import {
@@ -31,6 +32,7 @@ import {
   hasActiveInboundShipmentForPo,
   hasPoLandedCostsTable,
   insertPoLandedCostRecord,
+  linkedFreightShipments,
   lockPurchaseOrderForLandedCosts,
   readPoIdForPurchaseOrderLine,
   readPoLandedCostRecords,
@@ -102,6 +104,7 @@ async function applyAllPoLandedCostRevisionsInTx(
   purchaseOrderId: number,
   actorId: string,
   now: Date,
+  linkedShipments: readonly number[] = [],
 ): Promise<{
   lotsUpdated: number;
   cogsRowsUpdated: number;
@@ -126,6 +129,14 @@ async function applyAllPoLandedCostRevisionsInTx(
     );
     const application = await applyCostRevision(tx, revision, writer, actorId, now);
     costApplications.push(application);
+  }
+  // A direct bill is owned by the PO even after assignment. Recompute only
+  // that order's shipment roots. Other orders sharing the load remain untouched.
+  for (const shipmentId of linkedShipments) {
+    const { revisions } = await recordShipmentCostRevisions(tx, shipmentId, actorId, now, { purchaseOrderId });
+    for (const revision of revisions) {
+      costApplications.push(await applyCostRevision(tx, revision, writer, actorId, now));
+    }
   }
   return {
     lotsUpdated: costApplications.reduce((sum, r) => sum + r.lotsUpdated, 0),
@@ -305,58 +316,68 @@ export function createPoLandedCostService(
     });
   }
 
+  async function planPoLandedChange(tx: CostEvidenceTransaction, purchaseOrderId: number, chargeId: number, rawBody: unknown) {
+    const patch = poLandedCostPatchSchema.safeParse(rawBody);
+    if (!patch.success) throw new PoLandedCostError("Review the charge fields.", 400, "PO_LANDED_COST_INPUT_INVALID");
+    const po = await lockPurchaseOrderForLandedCosts(tx, purchaseOrderId);
+    if (!po) throw new PoLandedCostError("Purchase order not found.", 404, "PO_NOT_FOUND");
+    if (po.status === "cancelled" || po.currency !== "USD") {
+      throw new PoLandedCostError("Review the purchase order status and currency.", 409, "PO_UNAVAILABLE");
+    }
+    const shipments = await linkedFreightShipments(tx, purchaseOrderId);
+    if (shipments.length && Object.keys(patch.data).some(key => key !== "allocationMethod")) {
+      throw new PoLandedCostError("Only the allocation method can change on a linked direct charge.", 409, "PO_HAS_ACTIVE_SHIPMENT");
+    }
+    const charges = await readPoLandedCostRecords(tx, purchaseOrderId);
+    const before = editableCharge(charges, chargeId);
+    const candidate = { ...before, ...patch.data };
+    checkIdentity(charges, candidate, chargeId);
+    const lines = await readPoProductLinesForLandedCosts(tx, purchaseOrderId);
+    if (!lines.length) throw new PoLandedCostError("Add a product line first.", 409, "PO_NO_PRODUCT_LINES");
+    const allocated = allocatePoLandedCostsAcrossLines(purchaseOrderId, lines, [candidate]);
+    return { before, patch: patch.data, shipments, preview: {
+      version: costFingerprint({ chargeId, lines, charges, patch: patch.data, shipments }),
+      pending: allocated.pendingChargeIds.length > 0,
+      lines: allocated.lineAllocations.map(line => ({ lineId: line.purchaseOrderLineId, sku: line.sku, cents: line.totalAllocatedCents })),
+    } };
+  }
+
+  async function previewPoLandedChange(purchaseOrderId: number, chargeId: number, rawBody: unknown) {
+    return db.transaction(async tx => {
+      await lockInventoryCostGraph(tx);
+      return (await planPoLandedChange(tx, purchaseOrderId, chargeId, rawBody)).preview;
+    });
+  }
+
   async function updatePoLandedCost(
     purchaseOrderId: number,
     chargeId: number,
     rawBody: unknown,
     actorId: string,
+    previewVersion?: string,
   ): Promise<PoLandedCostsResponse & { revaluation: { lotsUpdated: number; cogsRowsUpdated: number; totalCogsDeltaCents: number } }> {
     costInteger(purchaseOrderId, "purchaseOrderId", 1);
     costInteger(chargeId, "chargeId", 1);
     if (!actorId || !actorId.trim()) {
       throw new PoLandedCostError("An authenticated user is required.", 401, "ACTOR_REQUIRED");
     }
-    const parsedPatch = poLandedCostPatchSchema.safeParse(rawBody);
-    if (!parsedPatch.success) {
-      throw new PoLandedCostError(
-        parsedPatch.error.issues[0]?.message ?? "Invalid landed cost input.",
-        400,
-        "PO_LANDED_COST_INPUT_INVALID",
-        { issues: parsedPatch.error.issues },
-      );
-    }
-    const patch = parsedPatch.data;
     const now = clock();
-
     return db.transaction(async (tx) => {
       await lockInventoryCostGraph(tx);
-      const po = await lockPurchaseOrderForLandedCosts(tx, purchaseOrderId);
-      if (!po) {
-        throw new PoLandedCostError("Purchase order not found.", 404, "PO_NOT_FOUND");
+      const { before, patch, shipments, preview } = await planPoLandedChange(tx, purchaseOrderId, chargeId, rawBody);
+      if (previewVersion !== preview.version) {
+        throw new PoLandedCostError("The bill or product data changed. Review the split again.", 409, "CHARGE_PREVIEW_STALE");
       }
-      if (po.status === "cancelled") {
-        throw new PoLandedCostError("Cannot edit landed costs on a cancelled purchase order.", 409, "PO_CANCELLED");
+      if (patch.allocationMethod && preview.pending) {
+        throw new PoLandedCostError("Supply the missing data or choose another method.", 409, "ALLOCATION_BASIS_MISSING");
       }
-      const shipmentInfo = await hasActiveInboundShipmentForPo(tx, purchaseOrderId);
-      if (shipmentInfo.hasShipment) {
-        throw new PoLandedCostError(
-          `This PO is linked to Inbound Shipment ${shipmentInfo.firstShipmentNumber || `#${shipmentInfo.firstShipmentId}`}. Manage freight and duty charges on that shipment.`,
-          409,
-          "PO_HAS_ACTIVE_SHIPMENT",
-          { shipmentId: shipmentInfo.firstShipmentId },
-        );
-      }
-
-      const existing = await readPoLandedCostRecords(tx, purchaseOrderId);
-      const before = editableCharge(existing, chargeId);
-      checkIdentity(existing, { ...before, ...patch }, chargeId);
       const updated = await updatePoLandedCostRecord(tx, purchaseOrderId, chargeId, patch, now);
       if (!updated) {
         throw new PoLandedCostError("PO landed cost charge not found.", 404, "CHARGE_NOT_FOUND");
       }
       await auditCharge(tx, actorId, now, before, updated);
 
-      const revaluation = await applyAllPoLandedCostRevisionsInTx(tx, purchaseOrderId, actorId, now);
+      const revaluation = await applyAllPoLandedCostRevisionsInTx(tx, purchaseOrderId, actorId, now, shipments);
       const lines = await readPoProductLinesForLandedCosts(tx, purchaseOrderId);
       const charges = await readPoLandedCostRecords(tx, purchaseOrderId);
       const allocated = allocatePoLandedCostsAcrossLines(purchaseOrderId, lines, charges);
@@ -365,7 +386,7 @@ export function createPoLandedCostService(
         ...poLandedCostsResponseSchema.parse({
           purchaseOrderId,
           currency: "USD",
-          hasActiveInboundShipment: false,
+          hasActiveInboundShipment: shipments.length > 0,
           totalCents: allocated.totalCents,
           freightCents: allocated.freightCents,
           dutyCents: allocated.dutyCents,
@@ -449,6 +470,7 @@ export function createPoLandedCostService(
   return {
     getPoLandedCosts,
     previewPoLandedCost,
+    previewPoLandedChange,
     addPoLandedCost,
     updatePoLandedCost,
     removePoLandedCost,

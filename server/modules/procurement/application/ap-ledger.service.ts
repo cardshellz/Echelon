@@ -8,7 +8,8 @@ import { canPayPoBill } from "@shared/procurement/po-deposit";
 import { findOverlappingPayment, insertPoDepositLink, lockPaymentSourceOrders, type PaymentSourceScope } from "../infrastructure/po-deposit.repository";
 import { readPaymentBalances } from "../infrastructure/ap-payment-balance.repository";
 import { readCommandAuthorityActor } from "../../identity/command-authority.api";
-import { readShipmentBillingOwnership, readInvoiceSourceCapabilities } from "../infrastructure/shipment-billing-ownership.repository";
+import { readShipmentBillingOwnership, readInvoiceFreightCosts, readInvoiceSourceCapabilities } from "../infrastructure/shipment-billing-ownership.repository";
+import { holdShipmentValuation } from "./shipment-cost-application.service";
 import { readPoFinancialEvidenceSourcesWithClient } from "../infrastructure/po-financial-evidence.repository";
 import { buildPoFinancialWorkflow } from "../domain/po-financial-workflow";
 import { buildPoFinancialMilestonePatch } from "../domain/po-financial-milestones";
@@ -25,7 +26,7 @@ import { getInvoiceLinesWithPoQuantities } from "../infrastructure/invoice-po-qu
 import { readInvoiceSettlements } from "../infrastructure/ap-invoice-settlement.repository";
 import { confirmedVariance } from "../domain/procurement-variance-policy";
 import { currentInvoiceLineStatus } from "../domain/ap-invoice-settlement";
-import { readInvoiceSettlementInTransaction, validateDisputedPayment, type DisputeOverrideEvidence } from "./ap-invoice-settlement";
+import { readDisputeOverrideHistory, readInvoiceSettlementInTransaction, validateDisputedPayment, type DisputeOverrideEvidence } from "./ap-invoice-settlement";
 /**
  * AP Ledger Service
  * Handles vendor invoice lifecycle, payment recording, and invoice balance tracking.
@@ -1172,7 +1173,7 @@ export async function createInvoice(data: {
   return invoice;
 }
 
-export async function getInvoiceById(id: number) {
+export async function getInvoiceById(id: number, actorId?: string) {
   return db.transaction(async tx => {
     const [invoice] = await tx
       .select()
@@ -1214,6 +1215,7 @@ export async function getInvoiceById(id: number) {
       .where(eq(apPaymentAllocations.vendorInvoiceId, id))
       .orderBy(desc(apPayments.paymentDate));
 
+    const overrideHistory = await readDisputeOverrideHistory(tx, actorId, invoice.id, payments);
     const lines = await getInvoiceLinesWithPoQuantities(invoice.id, tx);
 
     const attachments = await tx
@@ -1230,7 +1232,8 @@ export async function getInvoiceById(id: number) {
     const currentLines = new Map(match.lines.map(row => [row.invoiceLineId, row]));
     return { ...invoice, ...settlement, ...replacementDetail, match, sourceCapabilities, hasSupplierCreditHistory, capabilities: { edit: invoiceEditCapability({ ...invoice, hasPaymentHistory: payments.length > 0 }) },
       paymentReviewRequired: payments.some((payment) => classifyApPaymentState(payment.paymentStatus) === "review_required"),
-      poLinks, payments, lines: lines.map((line) => ({ ...line, costReviewVersion: invoiceCostReviewVersion(line),
+      poLinks, payments, ...(overrideHistory?.length ? { overrideHistory } : {}),
+      lines: lines.map((line) => ({ ...line, costReviewVersion: invoiceCostReviewVersion(line),
         currentMatchStatus: invoice.status === "voided" ? line.matchStatus : currentInvoiceLineStatus(currentLines.get(line.id)) })), attachments };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
@@ -1609,6 +1612,14 @@ export async function approveInvoice(id: number, userId?: string) {
   return mutation.value;
 }
 
+/** A freight bill can have no purchase lines. Withdrawing AP authority
+ * invalidates each affected shipment once, preserving its posted amounts. */
+async function withdrawFreightInvoiceAuthority(tx: ApLedgerDbClient, invoiceId: number, actorId: string | undefined, at: Date) {
+  const costs = await readInvoiceFreightCosts(tx, invoiceId);
+  const shipmentIds = uniqueNumbers(costs.map(cost => cost.inboundShipmentId)).sort((a, b) => a - b);
+  for (const shipmentId of shipmentIds) await holdShipmentValuation(tx, shipmentId, actorId ?? "system", at);
+}
+
 async function disputeInvoiceInTransaction(
   tx: ApLedgerDbClient,
   id: number,
@@ -1641,6 +1652,7 @@ async function disputeInvoiceInTransaction(
     reason: `Vendor invoice ${id} disputed.`,
     now: at,
   });
+  await withdrawFreightInvoiceAuthority(tx, id, userId, at);
   const costReconciliations = await reconcileApprovedInvoiceVariance(id, tx, userId, at);
   return { value: invoice, affectedPoIds, changed: true, costReconciliations };
 }
@@ -1694,6 +1706,7 @@ async function voidInvoiceInTransaction(
     resolveDispute: true,
     now: at,
   });
+  await withdrawFreightInvoiceAuthority(tx, id, userId, at);
   const costReconciliations = await reconcileApprovedInvoiceVariance(id, tx, userId, at);
   return { value: invoice, affectedPoIds, changed: true, costReconciliations };
 }
@@ -4075,6 +4088,7 @@ export async function createInvoiceFromShipmentCostsInTransaction(tx: ApLedgerDb
       WHERE id = ANY(ARRAY[${sql.join(costIds, sql`, `)}]::integer[])
     `);
 
+    await holdShipmentValuation(tx, normalizedShipmentId, actorId ?? "system", now);
     await appendApMutationAudit(
       "shipment_cost_invoice_created",
       `invoice:${invoiceRow.id}`,
@@ -4451,6 +4465,7 @@ export async function linkCostToInvoice(costId: number, vendorInvoiceId: number,
       invoiceDate: invoice.invoiceDate, dueDate: invoice.dueDate, costStatus: "invoiced", updatedAt: now }).where(eq(inboundFreightCosts.id, cost.id));
     if (invoice.inboundShipmentId === null) await tx.update(vendorInvoices).set({ inboundShipmentId: cost.inboundShipmentId,
       updatedBy: actorId, updatedAt: now }).where(eq(vendorInvoices.id, invoice.id));
+    await holdShipmentValuation(tx, cost.inboundShipmentId, actorId ?? "system", now);
     await appendApMutationAudit("shipment_cost_invoice_linked", `shipment_cost:${cost.id}`, actorId,
       { costId: cost.id, vendorInvoiceId: invoice.id, invoiceLineId: line.id, inboundShipmentId: cost.inboundShipmentId,
         before: { vendorInvoiceId: cost.vendorInvoiceId, freightCostId: line.freightCostId },

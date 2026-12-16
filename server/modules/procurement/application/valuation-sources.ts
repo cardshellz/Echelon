@@ -23,7 +23,8 @@ export async function prepareValuationSources(tx: AmendmentTransaction, orderId:
   await requireApprovedChargeInvoices(tx, [
     ...directCharges.map(charge => charge.vendorInvoiceId),
     ...before.costs.map(charge => charge.vendor_invoice_id),
-  ].flatMap(id => id == null ? [] : [costInteger(id, "invoice ID", 1)]));
+  ].flatMap(id => id == null ? [] : [costInteger(id, "invoice ID", 1)]),
+  before.costs.map(charge => costInteger(charge.id, "charge ID", 1)));
   assertQuantityAmendmentAuthority(await readPurchaseApprovalActor(tx, actorId));
   const head = await readValuationHead(tx, orderId);
   const revisions: RecordedCostRevision[] = [];

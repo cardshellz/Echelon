@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { PO_LINE_TYPES } from "@shared/procurement/po-line-type";
 import { invoiceSettlementSchema, type InvoiceSettlement, type InvoiceSettlementLine } from "@shared/procurement/ap-invoice-settlement";
-import { costFingerprint } from "../../inventory/cost-evidence-values.api";
+import { costFingerprint, costInteger } from "../../inventory/cost-evidence-values.api";
 
 const signed = z.number().int().safe();
 const count = signed.nonnegative();
@@ -65,9 +65,9 @@ function matchLine(row: MatchSource, consumed: Map<number, bigint>): InvoiceSett
   const approvedCents = row.lineCents <= 0 ? row.lineCents
     : basis === "missing_link" || row.voided ? 0
     : row.invoicedQty === 0 ? (basis === "accepted" ? 0 : row.lineCents)
-    : Number(BigInt(row.lineCents) * BigInt(matchedQty) / BigInt(row.invoicedQty));
+    : costInteger((BigInt(row.lineCents) * BigInt(matchedQty) / BigInt(row.invoicedQty)).toString(), "approvedCents", -Number.MAX_SAFE_INTEGER);
   const differenceMills = row.orderUnitMills === null ? null
-    : signed.parse(Number(BigInt(row.invoiceUnitMills) - BigInt(row.orderUnitMills)));
+    : costInteger((BigInt(row.invoiceUnitMills) - BigInt(row.orderUnitMills)).toString(), "differenceMills", -Number.MAX_SAFE_INTEGER);
   return {
     invoiceLineId: row.invoiceLineId, lineNumber: row.lineNumber,
     purchaseOrderId: row.purchaseOrderId, purchaseOrderLineId: row.purchaseOrderLineId,
@@ -101,7 +101,9 @@ export function matchInvoiceSettlements(documents: readonly SettlementInvoice[],
     const payable = ["approved", "partially_paid"].includes(invoice.status) && approved > settled ? approved - settled : BigInt(0);
     const heldCents = blocked ? balance : held < balance ? held : balance;
     output.set(invoice.id, invoiceSettlementSchema.parse({
-      lines, approvedCents: Number(approved), heldCents: Number(heldCents), payableCents: Number(payable),
+      lines, approvedCents: costInteger(approved.toString(), "approvedCents"),
+      heldCents: costInteger(heldCents.toString(), "heldCents"),
+      payableCents: costInteger(payable.toString(), "payableCents"),
       hasPriceVariance: lines.some(line => line.differenceMills !== null && line.differenceMills !== 0),
       version: costFingerprint({ contract: 1, invoice, lines }),
     }));

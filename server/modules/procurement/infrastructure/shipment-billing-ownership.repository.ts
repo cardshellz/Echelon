@@ -57,7 +57,9 @@ export async function readShipmentBillingOwnership(client: ApLedgerDbClient, cos
   }));
 }
 
-export async function readInvoiceSourceCapabilities(client: ApLedgerDbClient, invoiceId: number): Promise<InvoiceSourceCapabilities> {
+/** Both directions are authoritative for finding impacted shipments, including
+ * older records where one of the two links is missing. */
+export async function readInvoiceFreightCosts(client: ApLedgerDbClient, invoiceId: number): Promise<BillingCostRow[]> {
   const result = await client.execute(sql`
     SELECT cost.id,cost.inbound_shipment_id AS "inboundShipmentId",cost.vendor_id AS "vendorId",
       cost.vendor_invoice_id AS "vendorInvoiceId",cost.currency
@@ -66,6 +68,11 @@ export async function readInvoiceSourceCapabilities(client: ApLedgerDbClient, in
       WHERE line.vendor_invoice_id=${invoiceId} AND line.freight_cost_id=cost.id)
     ORDER BY cost.id
   `);
+  return result.rows as BillingCostRow[];
+}
+
+export async function readInvoiceSourceCapabilities(client: ApLedgerDbClient, invoiceId: number): Promise<InvoiceSourceCapabilities> {
+  const costs = await readInvoiceFreightCosts(client, invoiceId);
   const footprint = await client.execute(sql`
     SELECT invoice.inbound_shipment_id AS "shipmentId",line.id AS "lineId",line.freight_cost_id AS "freightCostId",
       line.purchase_order_line_id AS "purchaseOrderLineId",line.product_variant_id AS "productVariantId"
@@ -74,7 +81,6 @@ export async function readInvoiceSourceCapabilities(client: ApLedgerDbClient, in
   `);
   const rows = footprint.rows as Array<{ shipmentId: number | null; lineId: number | null; freightCostId: number | null; purchaseOrderLineId: number | null; productVariantId: number | null }>;
   const freightSourceLineIds = rows.filter(row => row.freightCostId !== null && row.lineId !== null).map(row => row.lineId!);
-  const costs = result.rows as BillingCostRow[];
   const ownership = await readShipmentBillingOwnership(client, costs);
   const shipmentOwned = costs.length > 0 || freightSourceLineIds.length > 0 || rows.some(row => row.shipmentId !== null);
   const mixedProductSources = shipmentOwned && rows.some(row => row.purchaseOrderLineId !== null || row.productVariantId !== null);

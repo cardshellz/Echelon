@@ -33,6 +33,13 @@ function stale(): never {
 
 type Approval = { sourceVersion: string; input: ValuationApprovalInput; commandKey: string };
 
+function hasProvisionalReceipts(data: Awaited<ReturnType<typeof readValuationDependencies>>): boolean {
+  const lines = new Set(data.evidence.map(row => row.id));
+  const roots = new Set(data.evidence.flatMap(row => row.graph.origins)
+    .filter(origin => lines.has(Number(origin.purchase_order_line_id))).map(origin => Number(origin.inventory_lot_id)));
+  return data.evidence.some(row => row.graph.lots.some(lot => roots.has(Number(lot.id)) && lot.cost_provisional !== 0));
+}
+
 /** The approved set, exact Inventory writer and after-state proof share one
  * transaction. A preview stages the same approval inside a rolled-back savepoint.
  * Sequence IDs for newly written evidence never enter the preview fingerprint. */
@@ -41,7 +48,7 @@ async function execute(tx: AmendmentTransaction, orderId: number, actorId: strin
   const { before, revisions, sources, charges, sourceVersion, head, lineIds } =
     await prepareValuationSources(tx, orderId, actorId, at);
   const confirmation = charges.length ? "all_confirmed" : "no_charges";
-  const finalized = head?.sourceVersion === sourceVersion;
+  const finalized = head?.sourceVersion === sourceVersion && !hasProvisionalReceipts(before);
   if (approval && (approval.input.chargeConfirmation !== confirmation || finalized || approval.sourceVersion !== sourceVersion)) stale();
   const priorValues = await readInvoiceCorrectionInventoryValues(tx, before);
   const applications: CostRevisionApplicationResult[] = [];
@@ -69,6 +76,8 @@ async function execute(tx: AmendmentTransaction, orderId: number, actorId: strin
     }
   }
   const after = finalized ? before : await readValuationDependencies(tx, lineIds);
+  if (hasProvisionalReceipts(after)) throw new CostEvidenceError("VALUATION_RECEIPT_UNCONFIRMED",
+    "Verify supplier and shipment coverage for all received units before finalizing costs.");
   const afterValues = new Map((await readInvoiceCorrectionInventoryValues(tx, after)).map(row => [row.lotId, row]));
   if (afterValues.size !== priorValues.length) throw new Error("Valuation changed inventory membership.");
   const inventory = priorValues.map(row => {

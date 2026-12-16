@@ -29,6 +29,8 @@ import type { SupplierCreditCommand, SupplierCreditDetail } from "@shared/procur
 import { createInvoiceCostReviewPreviewService } from "../../application/invoice-cost-review-preview.service";
 import { createInvoiceCostReviewCommands } from "../../application/invoice-cost-review.service";
 import { invoiceCostReviewVersion } from "../../application/ap-ledger.service";
+import { createInvoiceTransitionPreview } from "../../application/ap-invoice-transition.service";
+import { createApInvoiceCommands } from "../../application/ap-invoice-commands";
 
 export function registerReceiptInvoiceCostCases(fixture: {
   shipments: () => ShipmentTrackingService;
@@ -492,13 +494,26 @@ export function registerReceiptInvoiceCostCases(fixture: {
           "SELECT order_qty,total_product_cost_cents,packaging_cost_cents FROM procurement.purchase_order_lines WHERE id=21",
         )
       ).rows;
-      const { approveInvoice } = await import("../../application/ap-ledger.service");
-      await approveInvoice(71, fixture.actorId);
+      const preview = createInvoiceTransitionPreview(fixture.database(), () => fixture.at);
+      const commands = createApInvoiceCommands(createDrizzleFinancialCommandRepository(fixture.database()), () => fixture.at);
+      const approve = async (id: number) => {
+        const reason = "Confirm the supplier price for the assigned receipts";
+        const review = await preview(id, "approve", { reason }, fixture.actorId);
+        expect(review.match?.hasPriceVariance).toBe(true);
+        const body = { reason, previewVersion: review.previewVersion, acceptPriceVariance: true };
+        const scope = { method: "POST", routeTemplate: "/api/vendor-invoices/:id/approve", resourceKey: `vendor_invoice:${id}` };
+        const approved = await commands.approveInvoice(id, { userId: fixture.actorId, transitionReview: body }, {
+          ...scope, commandName: "ap.invoice.approve", actorId: fixture.actorId, actorType: "user", idempotencyKey: randomUUID(),
+          contractVersion: 1, requestHash: hashHttpFinancialCommand({ ...scope, body }),
+        });
+        expect(approved).toMatchObject({ httpStatus: 200, body: { status: "approved" } });
+      };
+      await approve(71);
       const first = await review([rows[0]]);
       expect((await post("", first.body, randomUUID())).status).toBe(200);
       const assigned = (await totals())[0],
         approvals = (await context()).approvals;
-      await approveInvoice(81, fixture.actorId);
+      await approve(81);
       expect((await totals())[0]).toEqual(assigned);
       expect((await totals())[1]).toMatchObject({
         product: "1000000",

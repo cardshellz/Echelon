@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import { canonicalJson } from "@shared/utils/canonical-json";
+import { isApprovedCostInvoiceStatus } from "@shared/procurement/purchase-cost-authority";
 import type { ValuationApprovalInput, ValuationPreview } from "@shared/procurement/valuation-approval";
 import { insertAuditEventSql } from "../../../infrastructure/transactional-audit";
 import { costInteger, CostEvidenceError } from "../../inventory/cost-evidence-values.api";
@@ -40,12 +41,20 @@ export async function readPriorDirectLineIds(tx: AmendmentTransaction, lineIds: 
   return new Set(result.rows.map(row => costInteger(row.purchase_order_line_id, "direct line", 1)));
 }
 
-export async function requireApprovedChargeInvoices(tx: AmendmentTransaction, ids: number[]) {
-  if (!ids.length) return;
-  const result = await tx.execute(sql`SELECT id,status FROM procurement.vendor_invoices
-    WHERE id=ANY(${sql.param(ids)}::int[]) ORDER BY id FOR UPDATE`);
-  if (result.rows.length !== new Set(ids).size ||
-    result.rows.some(row => !["approved", "partially_paid", "paid"].includes(String(row.status)))) {
+export async function requireApprovedChargeInvoices(tx: AmendmentTransaction, ids: number[], freightIds: number[]) {
+  if (!ids.length && !freightIds.length) return;
+  // A live line can point at a charge before its header pointer is populated.
+  // Voided predecessors remain in the ledger. The shipment evidence resolver
+  // separately verifies the entire replacement chain before approval.
+  const result = await tx.execute(sql`SELECT invoice.id,invoice.status FROM procurement.vendor_invoices invoice
+    WHERE invoice.id=ANY(${sql.param(ids)}::int[]) OR EXISTS (
+      SELECT 1 FROM procurement.vendor_invoice_lines line
+      JOIN procurement.inbound_freight_costs charge ON charge.id=line.freight_cost_id
+      WHERE line.vendor_invoice_id=invoice.id AND line.freight_cost_id=ANY(${sql.param(freightIds)}::int[])
+        AND (invoice.status IS DISTINCT FROM 'voided' OR charge.vendor_invoice_id IS NULL))
+    ORDER BY invoice.id FOR UPDATE`);
+  const present = new Set(result.rows.map(row => costInteger(row.id, "invoice ID", 1)));
+  if (ids.some(id => !present.has(id)) || result.rows.some(row => !isApprovedCostInvoiceStatus(row.status))) {
     throw new CostEvidenceError("VALUATION_CHARGE_INVOICE_PENDING", "Approve or reconcile the linked charge invoices before finalizing costs.");
   }
 }

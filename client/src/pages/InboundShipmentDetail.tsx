@@ -45,7 +45,7 @@ import { Separator } from "@/components/ui/separator";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
-import { financialCommandFetchJson, FinancialCommandRequestError } from "@/lib/financial-command";
+import { createFinancialCommandIntentStore, financialCommandFetchJson, FinancialCommandRequestError, financialCommandNeedsRecovery } from "@/lib/financial-command";
 import { ChargeAllocationReview, useChargePreview } from "@/features/purchasing/ChargeAllocationReview";
 import { defaultChargeMethod, fixedChargeMethods, shipmentDefaultAllocation } from "@shared/procurement/charge-allocation-policy";
 import { useAuth } from "@/lib/auth";
@@ -1122,12 +1122,24 @@ export default function InboundShipmentDetail() {
     },
   });
 
+  const [splitIntents] = useState(() => createFinancialCommandIntentStore(() => crypto.randomUUID()));
   const switchAllocationMethodMutation = useMutation({
     mutationFn: async (method: "by_value" | "by_quantity") => {
       if (!splitReview.result || splitReview.result.pending) throw new Error("Review the charge split first.");
-      const res = await apiRequest("POST", `/api/inbound-shipments/${shipmentId}/switch-allocation-method`,
-        { method, expectedVersion: splitReview.result.version });
-      return res.json();
+      const body = { method, expectedVersion: splitReview.result.version };
+      const key = splitIntents.acquire({ shipmentId, body });
+      try {
+        const result = await financialCommandFetchJson<{ costSync: { synced: boolean; lotsUpdated: number } }>(
+          `/api/inbound-shipments/${shipmentId}/switch-allocation-method`, {
+            method: "POST", credentials: "include", body: JSON.stringify(body),
+            headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+          });
+        splitIntents.complete(key);
+        return result;
+      } catch (error) {
+        splitIntents.fail(key, error);
+        throw error;
+      }
     },
     onSuccess: async (data, method) => {
       splitReview.clear();
@@ -1146,7 +1158,7 @@ export default function InboundShipmentDetail() {
       });
     },
     onError: (err: Error) => {
-      splitReview.clear();
+      if (!financialCommandNeedsRecovery(err)) splitReview.clear();
       toast({ title: "Could not switch allocation basis", description: err.message, variant: "destructive" });
     },
   });
@@ -2766,7 +2778,7 @@ export default function InboundShipmentDetail() {
                   <p className="text-sm">Updating shipment costs recalculates this split. Changes to approved costs require a new purchase order review.</p>
                   <ShipmentCostUpdateAction key={shipment.id} shipmentId={shipment.id} disabled={allocationStatusError || lines.length === 0} onMeasurementsNeeded={() => setShowMeasurementCorrection(true)} />
                 </div> : shipment.status !== "cancelled" && <div className="space-y-2">
-                  <p className="text-sm text-muted-foreground">The charge split updates when charges change. Stock and sold-order costs are updated when the shipment closes.</p>
+                  <p className="text-sm text-muted-foreground">Changing charges recalculates the split when measurements are available. Review and approve final costs on the purchase order.</p>
                   {hasPermission("purchasing", "edit") && <Button variant="outline" className="min-h-[44px]" disabled={runAllocationMutation.isPending || lines.length === 0 || allocationStatusError} onClick={() => runAllocationMutation.mutate()}>
                     {runAllocationMutation.isPending ? "Recalculating…" : "Recalculate charge split"}
                   </Button>}

@@ -12,6 +12,15 @@ export const disputedPaymentOverrideSchema = z.object({
 }).strict();
 export type DisputedPaymentOverride = z.infer<typeof disputedPaymentOverrideSchema>;
 
+export const disputeOverrideHistorySchema = z.array(z.object({
+  paymentId: id,
+  paymentNumber: z.string().min(1),
+  amountCents: disputedPaymentOverrideSchema.shape.amountCents,
+  reason: disputedPaymentOverrideSchema.shape.reason,
+  actorId: z.string().min(1),
+  recordedAt: z.string().datetime(),
+}).strict());
+
 export const invoicePayableSchema = z.object({
   approvedCents: cents,
   heldCents: cents,

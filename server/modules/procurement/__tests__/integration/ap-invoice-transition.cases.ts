@@ -7,6 +7,8 @@ import type pg from "pg";
 import { apInvoiceTransitionPreviewSchema, type ApInvoiceTransitionAction } from "@shared/procurement/ap-invoice-transition";
 import { createInvoiceTransitionPreview, createInvoiceTransitionHistory } from "../../application/ap-invoice-transition.service";
 import { registerInvoiceAdvanceCases } from "./ap-invoice-advance.cases";
+import { valuationAction } from "./valuation-approval.cases";
+import { createInvoiceFromShipmentCostsInTransaction } from "../../application/ap-ledger.service";
 import { createApInvoiceCommands } from "../../application/ap-invoice-commands";
 import { createDrizzleFinancialCommandRepository } from "../../../../platform/commands/command-results.repository";
 import { hashHttpFinancialCommand } from "../../../../platform/commands/http-command";
@@ -47,22 +49,64 @@ export function registerApInvoiceTransitionCases(fixture: {
       "SELECT * FROM procurement.ap_payment_allocations ORDER BY id"].map(async text => (await query(text)).rows));
   }
   const reason = "Supplier document and the recorded receipt checked";
-  function save(action: ApInvoiceTransitionAction, body: unknown, options: { key?: string; actor?: string; at?: Date } = {}) {
+  function save(action: ApInvoiceTransitionAction, body: unknown, options: { key?: string; actor?: string; at?: Date; invoiceId?: number } = {}) {
     const actor = options.actor ?? fixture.actorId;
-    const scope = { method: "POST", routeTemplate: `/api/vendor-invoices/:id/${action}`, resourceKey: "vendor_invoice:71" };
+    const invoiceId = options.invoiceId ?? 71;
+    const scope = { method: "POST", routeTemplate: `/api/vendor-invoices/:id/${action}`, resourceKey: `vendor_invoice:${invoiceId}` };
     const descriptor = { ...scope, commandName: `ap.invoice.${action}`, actorId: actor, actorType: "user" as const,
       idempotencyKey: options.key ?? randomUUID(), contractVersion: 1, requestHash: hashHttpFinancialCommand({ ...scope, body }) };
     const method = action === "approve" ? "approveInvoice" : action === "dispute" ? "disputeInvoice" : "voidInvoice";
-    return commands(options.at)[method](71, { userId: actor, transitionReview: body }, descriptor);
+    return commands(options.at)[method](invoiceId, { userId: actor, transitionReview: body }, descriptor);
   }
-  async function review(action: ApInvoiceTransitionAction, actor = fixture.actorId) {
-    const result = apInvoiceTransitionPreviewSchema.parse(await preview()(71, action, { reason }, actor));
+  async function review(action: ApInvoiceTransitionAction, actor = fixture.actorId, invoiceId = 71) {
+    const result = apInvoiceTransitionPreviewSchema.parse(await preview()(invoiceId, action, { reason }, actor));
     return { preview: result, body: { reason, previewVersion: result.previewVersion,
       ...(result.match?.hasPriceVariance ? { acceptPriceVariance: true } : {}) } };
   }
   async function approve() { const reviewed = await review("approve"); return save("approve", reviewed.body); }
 
   describe("reviewed AP invoice authority transitions", () => {
+    it.each(["dispute", "void"] as const)("holds finalized stock and sales on freight invoice %s without reversing posted value", async action => {
+      await prepare();
+      await query("UPDATE procurement.inbound_freight_costs SET vendor_id=5 WHERE id=31");
+      expect(await approve()).toMatchObject({ httpStatus: 200 });
+      await fixture.finalizeFreight();
+      await fixture.consume();
+      const valuation = valuationAction(fixture.database(), fixture.at);
+      const amounts = async () => (await query(`SELECT lot.cost_provisional,lot.qty_on_hand,lot.landed_total_cost_mills,
+        sale.total_cost_mills FROM inventory.inventory_lots lot JOIN oms.order_item_costs sale ON sale.inventory_lot_id=lot.id`)).rows;
+      const first = await valuation.preview();
+      expect(await valuation.approve(first)).toMatchObject({ httpStatus: 200 });
+      const finalized = await amounts();
+      expect(finalized).toMatchObject([{ cost_provisional: 0, qty_on_hand: 1 }]);
+      const provisional = [{ ...finalized[0], cost_provisional: 1 }];
+      const freight = await fixture.database().transaction(tx => createInvoiceFromShipmentCostsInTransaction(tx, 1, {
+        vendorId: 5, invoiceNumber: "LATE-SHIPMENT-BILL", costRowIds: [31],
+      }, fixture.actorId, fixture.at));
+      const invoiceId = freight.id;
+      const freightReview = (transition: ApInvoiceTransitionAction) => review(transition, fixture.actorId, invoiceId);
+      const approveFreight = async () => {
+        const reviewed = await freightReview("approve");
+        expect(await save("approve", reviewed.body, { invoiceId })).toMatchObject({ httpStatus: 200 });
+        expect(await amounts()).toEqual(provisional);
+        const latest = await valuation.preview();
+        expect(latest.state).toBe("ready");
+        expect(await valuation.approve(latest)).toMatchObject({ httpStatus: 200 });
+        expect(await amounts()).toEqual(finalized);
+        return latest;
+      };
+      expect(await amounts()).toEqual(provisional);
+      await expect(valuation.preview()).rejects.toMatchObject({ code: "VALUATION_CHARGE_INVOICE_PENDING" });
+      const approved = await approveFreight();
+      const withdrawal = await freightReview(action);
+      expect(await amounts()).toEqual(finalized);
+      const key = randomUUID();
+      expect(await save(action, withdrawal.body, { invoiceId, key })).toMatchObject({ httpStatus: 200 });
+      expect(await save(action, withdrawal.body, { invoiceId, key })).toMatchObject({ httpStatus: 200, replayed: true });
+      expect(await amounts()).toEqual(provisional);
+      await expect(valuation.preview()).rejects.toMatchObject({ code: "VALUATION_CHARGE_INVOICE_PENDING" });
+      if (action === "dispute") expect((await approveFreight()).sourceVersion).not.toBe(approved.sourceVersion);
+    });
     it("runs the real approval preview without committing any document, inventory, source or history writes", async () => {
       await prepare(); const before = await snapshot();
       const reviewed = await review("approve");

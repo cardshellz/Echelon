@@ -72,7 +72,7 @@ export async function executePoCharge(command: ChargeCommand, descriptor: Financ
       }
       if (chargeId === null) throw new PoLandedCostError("Select a charge.", 400, "CHARGE_REQUIRED");
       return { httpStatus: 200, body: operation === "update"
-        ? await service.updatePoLandedCost(poId, chargeId, body, actorId)
+        ? await service.updatePoLandedCost(poId, chargeId, body, actorId, command.previewVersion)
         : await service.removePoLandedCost(poId, chargeId, actorId, body) };
     },
   });

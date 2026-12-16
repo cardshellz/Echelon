@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import { isApprovedCostInvoiceStatus } from "@shared/procurement/purchase-cost-authority";
 import { costInteger, type CostEvidenceTransaction } from "../../inventory/cost-evidence.repository.api";
 
 /** The approval set is published atomically with its applications and audit.
@@ -27,7 +28,7 @@ export async function readApprovedValuationLines(tx: CostEvidenceTransaction, li
       WHERE purchase_order_line_id=ANY(${sql.param(ids)}::int[])
       ORDER BY purchase_order_line_id, inbound_shipment_line_id, component, revision DESC
     )
-    SELECT current_sources.purchase_order_line_id AS approved_line
+    SELECT current_sources.purchase_order_line_id AS approved_line, array_agg(current_sources.id) AS source_ids
     FROM current_sources
     JOIN procurement.purchase_order_lines l ON l.id=current_sources.purchase_order_line_id
     JOIN LATERAL (
@@ -40,7 +41,24 @@ export async function readApprovedValuationLines(tx: CostEvidenceTransaction, li
     HAVING bool_and(member.source_revision_id IS NOT NULL AND contract->>'evidence'='confirmed'
       AND contract->>'currency'='USD' AND contract->>'issue' IS NULL)
       AND count(*) FILTER (WHERE component IN ('product','packaging'))=2`);
-  return result.rows.map(row => costInteger(row.approved_line, "approved line", 1));
+  if (!result.rows.length) return [];
+  // Revision membership is historical evidence. A disputed, voided or missing
+  // AP document cannot support a current approval, even during a queued retry.
+  const sourceIds = result.rows.flatMap(row => {
+    if (!Array.isArray(row.source_ids)) throw new Error("Missing valuation source identities.");
+    return row.source_ids.map(id => costInteger(id, "source ID", 1));
+  });
+  const documents = await tx.execute(sql`
+    SELECT DISTINCT revision.purchase_order_line_id,invoice.status
+    FROM procurement.cost_source_revisions revision
+    CROSS JOIN LATERAL jsonb_array_elements(revision.contract->'sources') reference
+    LEFT JOIN procurement.vendor_invoice_lines line ON line.id=(reference->>'lineId')::int
+      AND line.vendor_invoice_id=(reference->>'documentId')::int
+    LEFT JOIN procurement.vendor_invoices invoice ON invoice.id=line.vendor_invoice_id
+    WHERE revision.id=ANY(${sql.param(sourceIds)}::bigint[]) AND reference->>'kind'='vendor_invoice_line'`);
+  const blocked = new Set(documents.rows.filter(row => !isApprovedCostInvoiceStatus(row.status))
+    .map(row => costInteger(row.purchase_order_line_id, "unapproved invoice line", 1)));
+  return result.rows.map(row => costInteger(row.approved_line, "approved line", 1)).filter(id => !blocked.has(id));
 }
 
 export interface ReceivingLineCostProvenance {

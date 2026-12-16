@@ -92,6 +92,10 @@ export function registerChargeControlCases(fixture: {
         } finally {
           await query("ALTER TABLE public.audit_events DROP CONSTRAINT reject_direct_audit");
         }
+        // Retry only when the real command lease permits the next attempt.
+        const retry = await query(`SELECT status, pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM next_attempt_at-clock_timestamp())) + 0.01)
+          FROM public.financial_command_results WHERE idempotency_key='charge-rollback'`);
+        expect(retry.rows[0].status).toBe("retryable");
         expect(await send("charge-rollback", bill)).toMatchObject({ status: 201, body: { totalCents: 750 } });
         expect((await service().getPoLandedCosts(10)).charges).toHaveLength(1);
       });
@@ -149,6 +153,56 @@ export function registerChargeControlCases(fixture: {
       expect(recorded.pendingChargeIds).toEqual([recorded.charges[0].id]);
       expect((await revisions())?.contract).toMatchObject({ totalMills: null, evidence: "review_required",
         issue: { code: "DIRECT_FREIGHT_BASIS_MISSING" } });
+    });
+
+    it("reviews a direct method change under lock and rejects changed evidence after linking a shipment", async () => {
+      await startDirect();
+      await service().addPoLandedCost(10, { ...bill, allocationMethod: "by_volume" }, fixture.actorId);
+      const { charges: [charge] } = await service().getPoLandedCosts(10);
+      const change = { allocationMethod: "by_quantity" };
+      const stale = await service().previewPoLandedChange(10, charge.id, change);
+      await linkShipment();
+      await expect(service().updatePoLandedCost(10, charge.id, change, fixture.actorId, stale.version))
+        .rejects.toMatchObject({ code: "CHARGE_PREVIEW_STALE" });
+      const preview = await service().previewPoLandedChange(10, charge.id, change);
+      expect(preview.lines).toMatchObject([{ lineId: 21, cents: 750 }]);
+      const updated = await service().updatePoLandedCost(10, charge.id, change, fixture.actorId, preview.version);
+      expect(updated).toMatchObject({ hasActiveInboundShipment: true, pendingChargeIds: [], totalCents: 750,
+        charges: [{ id: charge.id, allocationMethod: "by_quantity" }] });
+      const source = await query("SELECT contract FROM procurement.cost_source_revisions WHERE inbound_shipment_line_id=11 ORDER BY id DESC LIMIT 1");
+      expect(source.rows[0].contract.directLanded).toMatchObject({ totalMills: 75000, basePieces: 100 });
+    });
+
+    it("returns the saved allocation on a lost response and applies the method once", async () => {
+      const { allocationSwitchScope, executeAllocationSwitch } = await import("../../application/allocation-switch.command");
+      const { hashHttpFinancialCommand } = await import("../../../../platform/commands/http-command");
+      await query("UPDATE procurement.inbound_shipments SET allocation_method_default='by_volume' WHERE id=1");
+      await query("UPDATE procurement.inbound_freight_costs SET allocation_method='by_volume' WHERE id=31");
+      const shipment = fixture.shipment();
+      const scope = allocationSwitchScope(1);
+      const preview = await shipment.previewAllocationMethod(1, "by_quantity");
+      const body = { method: "by_quantity", expectedVersion: preview.version };
+      const descriptor = { ...scope, actorType: "user" as const, actorId: fixture.actorId,
+        idempotencyKey: "charge-switch-retry", requestHash: hashHttpFinancialCommand({ ...scope, body }), contractVersion: 1 };
+      const apply = () => executeAllocationSwitch(shipment, 1, body, fixture.actorId, descriptor);
+      const first = await apply();
+      expect(first).toMatchObject({ httpStatus: 200, replayed: false, body: { clearedChargeIds: [31] } });
+      expect(await apply()).toMatchObject({ httpStatus: 200, replayed: true, body: first.body });
+      expect((await query("SELECT actor FROM public.audit_events WHERE action='procurement.shipment.allocation_method_switched'")).rows)
+        .toEqual([{ actor: fixture.actorId }]);
+    });
+
+    it("rejects stale allocation previews before changing charges and prevents implicit AP changes via transport mode", async () => {
+      await query("UPDATE procurement.inbound_shipments SET allocation_method_default='by_volume',mode='sea_fcl' WHERE id=1");
+      await query("UPDATE procurement.inbound_freight_costs SET allocation_method=NULL WHERE id=31");
+      const shipment = fixture.shipment();
+      const preview = await shipment.previewAllocationMethod(1, "by_quantity");
+      await query("UPDATE procurement.inbound_freight_costs SET actual_cents=755 WHERE id=31");
+      await expect(shipment.switchAllocationMethod(1, "by_quantity", fixture.actorId, preview.version))
+        .rejects.toMatchObject({ details: { code: "CHARGE_PREVIEW_STALE" } });
+      await query("UPDATE procurement.vendor_invoice_lines SET freight_cost_id=31 WHERE id=72");
+      await expect(shipment.updateShipment(1, { mode: "air" })).rejects.toMatchObject({ details: { code: "SHIPMENT_COST_AP_OWNED" } });
+      expect((await query("SELECT mode FROM procurement.inbound_shipments WHERE id=1")).rows[0].mode).toBe("sea_fcl");
     });
 
     it("keeps direct freight evidence when a draft shipment is added", async () => {

@@ -89,6 +89,16 @@ export async function hasActiveInboundShipmentForPo(
   };
 }
 
+export async function linkedFreightShipments(tx: CostEvidenceTransaction, purchaseOrderId: number): Promise<number[]> {
+  const result = await tx.execute(sql`
+    SELECT DISTINCT shipment.id FROM procurement.inbound_shipment_lines line
+      JOIN procurement.inbound_shipments shipment ON shipment.id = line.inbound_shipment_id
+    WHERE line.purchase_order_id = ${purchaseOrderId} AND shipment.status <> 'cancelled'
+    ORDER BY shipment.id
+  `);
+  return result.rows.map(row => costInteger(row.id, "linked shipment", 1));
+}
+
 export async function readPoProductLinesForLandedCosts(
   tx: CostEvidenceTransaction,
   purchaseOrderId: number,

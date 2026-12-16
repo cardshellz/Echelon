@@ -799,8 +799,9 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
             )}
             {direct && direct.charges.length > 0 && (
               <PoDirectCharges key={poId} costs={direct}
-                canRemove={hasPurchasingEdit && canApprovePurchasing && po.status !== "cancelled"
-                  && !poDirectLanded.isFetching && activeShipments.length === 0} />
+                linked={activeShipments.length > 0}
+                canManage={hasPurchasingEdit && canApprovePurchasing && po.status !== "cancelled"
+                  && !poDirectLanded.isFetching && !poDirectLanded.isError} />
             )}
             {activeShipments.length === 0 ? (
               <p className="text-sm text-muted-foreground">Receive directly on this order or create a shipment to track delivery.</p>

@@ -159,6 +159,59 @@ describe("PO line landed costs from recorded allocations", () => {
   });
 });
 
+describe("PO-owned charges alongside shipment evidence", () => {
+  function withDirect() {
+    const base = input();
+    const direct = {
+      purchaseOrderId: 4, currency: "USD", hasActiveInboundShipment: true, pendingChargeIds: [] as number[],
+      totalCents: 5000, freightCents: 5000, dutyCents: 0, otherCents: 0,
+      charges: [{
+        id: 1, purchaseOrderId: 4, currency: "USD", costType: "freight", amountCents: 5000,
+        description: null, allocationMethod: "by_quantity", vendorId: 2, vendorName: null,
+        vendorInvoiceId: null, invoiceNumber: "DELIVERY-1", costDate: null, notes: null,
+        createdBy: "test", createdAt: "2026-03-21T00:00:00.000Z", updatedAt: "2026-03-21T00:00:00.000Z",
+      }],
+      lineAllocations: [
+        { purchaseOrderLineId: 10, sku: null, productName: null, basePieces: 100, freightCents: 5000,
+          dutyCents: 0, otherCents: 0, totalAllocatedCents: 5000, allocatedUnitMills: 5000 },
+        { purchaseOrderLineId: 11, sku: null, productName: null, basePieces: 180, freightCents: 0,
+          dutyCents: 0, otherCents: 0, totalAllocatedCents: 0, allocatedUnitMills: 0 },
+      ],
+    };
+    return { ...base, poHeader: { ...base.poHeader, id: 4 }, direct };
+  }
+
+  it("adds a direct bill once and preserves actual coverage even with a zero share", () => {
+    const data = withDirect();
+    expect(projectPoLineLandedCosts(data)).toMatchObject({
+      status: "complete",
+      lines: [
+        { totalCents: 20500, supplierCents: 12000, shipmentCents: 3500, directCents: 5000, pieces: 100 },
+        { totalCents: 24500, pieces: 180 },
+      ],
+    });
+    expect(projectPoLineLandedCosts({ ...data, direct: null }).status).toBe("unavailable");
+  });
+
+  it.each(["pending", "order", "charge", "line", "duplicate", "total", "category", "missing line"])(
+    "withholds the entire landed amount for inconsistent direct evidence (%s)", problem => {
+      const data = withDirect();
+      const direct = data.direct;
+      switch (problem) {
+        case "pending": direct.pendingChargeIds = [1]; break;
+        case "order": data.poHeader.id = 5; break;
+        case "charge": direct.charges[0].purchaseOrderId = 5; break;
+        case "line": direct.lineAllocations[0].purchaseOrderLineId = 99; break;
+        case "duplicate": direct.lineAllocations.push(direct.lineAllocations[1]); break;
+        case "total": direct.lineAllocations[0].totalAllocatedCents -= 1; break;
+        case "category": direct.dutyCents = 5000; direct.freightCents = 0; break;
+        case "missing line": direct.lineAllocations.shift(); break;
+      }
+      expect(projectPoLineLandedCosts(data).status).toBe("unavailable");
+    },
+  );
+});
+
 describe("display-only per-piece rates", () => {
   it.each([
     [15500, 100, "$1.550000"],

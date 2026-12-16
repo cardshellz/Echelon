@@ -50,6 +50,8 @@ async function installFinancialFixtures(page: Page, evidence: unknown, options: 
   await page.route("**/api/vendor-invoices/71", route => route.fulfill({ json: {
     hasSupplierCreditHistory: false, creditedAmountCents: 0, sourceCapabilities: invoiceSourceFixture(), id: 71, invoiceNumber: "TEST-SHARED-71", vendorId: 2, vendorName: "Test vendor", status: options.invoiceStatus ?? "partially_paid", currency: "USD",
     invoicedAmountCents: 30000, paidAmountCents: 10000, balanceCents: 20000, paymentReviewRequired: false,
+    match: { approvedCents: 30000, heldCents: 0, payableCents: options.invoiceStatus === "received" ? 0 : 20000,
+      hasPriceVariance: false, version: "a".repeat(64), lines: [] },
     lines: [], poLinks: [{ id: 1, purchaseOrderId: 17, poNumber: "TEST-PO-17" }], attachments: [], payments: [],
   } }));
   await page.route("**/api/purchase-orders/17/payments", route => route.fulfill({ json: { payments: [{
@@ -191,8 +193,8 @@ test("shared invoice payment remains available from its invoice owner with the w
   await page.getByRole("region", { name: "Purchase order actions", exact: true }).getByRole("button", { name: "Review linked invoices", exact: true }).click();
   await expect(page.getByRole("tab", { name: "Invoices", exact: true })).toHaveAttribute("data-state", "active");
   const dialog = await openInvoicePayment(page);
-  await expect(dialog).toContainText("Balance due: $200.00");
-  await expect(dialog.locator('input[type="number"]')).toHaveValue("200.00");
+  await expect(dialog).toContainText("$200.00 payable");
+  await expect(dialog.getByRole("spinbutton", { name: "Amount ($) *" })).toHaveValue("200.00");
   expect(failures).toEqual([]);
 });
 

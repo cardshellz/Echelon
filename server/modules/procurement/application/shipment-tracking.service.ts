@@ -14,7 +14,7 @@ import { buildShipmentAllocationBasis, resolveShipmentAllocationMethod, shipment
   type ShipmentAllocationBasis, type ShipmentAllocationBasisLine } from "../domain/shipment-allocation-basis";
 import { lockInventoryCostGraph } from "../../inventory/cost-evidence.repository.api";
 import { deriveShipmentCostAdjustment } from "../domain/shipment-cost-adjustment";
-import { recordShipmentCostRevisions, applyShipmentCostRevisions } from "./shipment-cost-application.service";
+import { recordShipmentCostRevisions, applyShipmentCostRevisions, holdShipmentValuation } from "./shipment-cost-application.service";
 import { COGSService } from "../../inventory/cogs.service.api";
 import type { CostApplicationOptions } from "../../inventory/apply-cost-revision.api";
 /**
@@ -354,6 +354,10 @@ export function createShipmentTrackingService(
     catch (error) { throw new ShipmentTrackingError(error instanceof Error ? error.message : "Invalid allocation policy", 409, { code: "INVALID_ALLOCATION_METHOD" }); }
   }
 
+  function needsProductLink(lines: readonly InboundShipmentLine[], method: string) {
+    return method === "by_value" && lines.some(line => !line.purchaseOrderLineId || !line.purchaseOrderId);
+  }
+
   async function buildAllocationBasis(lines: InboundShipmentLine[], method: string, executor?: any,
     sourceEvidence?: Pick<ShipmentAllocationReadEvidence, "purchaseLinesById" | "purchaseOrdersById">) {
     const inputs: ShipmentAllocationBasisLine[] = [];
@@ -518,6 +522,11 @@ export function createShipmentTrackingService(
       const allocations = await storage.getInboundFreightCostAllocations(cost.id);
       const category = getCostCategory(cost.costType);
       const { method } = resolveAllocationMethod(cost, shipment);
+      if ((cost.actualCents ?? cost.estimatedCents ?? 0) !== 0 && method === "by_value"
+        && (needsProductLink(lines, method) || !allocations.length)) {
+        pendingCategories.add(category);
+        continue;
+      }
       if ((cost.actualCents ?? cost.estimatedCents ?? 0) !== 0 && DIMENSIONAL_METHODS.has(method)) {
         let incomplete = allocations.some(allocation => isUnresolvedPhysicalAllocation(allocation.basisEvidence));
         try { incomplete ||= (await buildAllocationBasis(lines, method)).missingDimensionLineIds.length > 0; }
@@ -1037,11 +1046,11 @@ export function createShipmentTrackingService(
     const method = fixedChargeMethods[input.costType] ?? input.allocationMethod ?? chargeDefaults[input.costType]
       ?? shipment.allocationMethodDefault ?? shipmentDefaultAllocation(shipment.mode);
     const lines = await storage.getInboundShipmentLines(shipment.id, tx);
-    const basis = await buildAllocationBasis(lines, method, tx);
+    const basis = needsProductLink(lines, method) ? null : await buildAllocationBasis(lines, method, tx);
     const amount = readIntegerCents(input.actualCents ?? input.estimatedCents ?? 0, "charge amount", true);
     if (amount < 0) costError("Review the freight credit first.", 409, "SIGNED_LANDED_CREDIT_REVIEW");
-    const pending = amount > 0 && (!lines.length || basis.missingDimensionLineIds.length > 0 || basis.usedFallback);
-    const shares = pending || !amount ? [] : allocateShipmentCents(amount, basis);
+    const pending = amount > 0 && (!basis || !lines.length || basis.missingDimensionLineIds.length > 0 || basis.usedFallback);
+    const shares = pending || !amount || !basis ? [] : allocateShipmentCents(amount, basis);
     const byLine = new Map(shares.map(row => [row.lineId, row.allocatedCents]));
     return chargePreviewSchema.parse({ pending,
       version: costFingerprint({ shipmentId: shipment.id, method, amount, basis, type: input.costType,
@@ -1174,6 +1183,11 @@ export function createShipmentTrackingService(
     if (affectsEconomics) {
       await recomputeShipmentTotals(shipmentId, tx);
       await refreshAllocationsForShipmentInTransaction(tx, shipmentId, shipment, now, actorId);
+      // The charge command owns this transaction. A retry replays its result,
+      // never a separate post-commit inventory write. Missing measurements
+      // leave the charge and a provisional hold, while posting failures roll back.
+      const sync = await syncReceivedShipmentLandedCostsInTransaction(tx, shipmentId, actorId, now, { advanceToCosting: true });
+      if (sync.hasClosedReceipts && !sync.synced) await holdShipmentValuation(tx, shipmentId, actorId, now);
     }
     const targetId = after?.id ?? before!.id;
     await insertAuditEventDrizzle(tx, {
@@ -1239,6 +1253,12 @@ export function createShipmentTrackingService(
       if (effectiveAmount === 0) continue;
 
       const { method } = resolveAllocationMethod(cost, shipment);
+      // Unlinked historical lines have no product denominator. Retain the
+      // complete bill without inventing shares or blocking physical receipt.
+      if (needsProductLink(lines, method)) {
+        pendingCostIds.push(cost.id);
+        continue;
+      }
       const basisSummary = await buildAllocationBasis(lines, method, tx);
       if (basisSummary.missingDimensionLineIds.length > 0 || basisSummary.usedFallback) {
         pendingCostIds.push(cost.id);
@@ -2215,7 +2235,7 @@ export function createShipmentTrackingService(
     if (
       ["costing", "closed"].includes(shipment.status) &&
       readyForInitialAllocation &&
-      allocationStatus.allocatableCostCount > 0
+      allocationStatus.costCount > 0
     ) {
       await finalizeAllocationsInTransaction(tx, shipment, auditActorId, at);
       const application = await applyShipmentCostRevisions(
@@ -2293,7 +2313,9 @@ export function createShipmentTrackingService(
       const amount = readIntegerCents(cost.actualCents ?? cost.estimatedCents ?? 0, "charge amount", true);
       if (amount < 0) costError("Review the freight credit first.", 409, "SIGNED_LANDED_CREDIT_REVIEW");
       if (!amount) continue;
-      const basis = await buildAllocationBasis(lines, resolveAllocationMethod(cost, proposedShipment).method, tx);
+      const method = resolveAllocationMethod(cost, proposedShipment).method;
+      if (needsProductLink(lines, method)) { pending = true; continue; }
+      const basis = await buildAllocationBasis(lines, method, tx);
       bases.push(basis);
       if (basis.missingDimensionLineIds.length || basis.usedFallback || !lines.length) { pending = true; continue; }
       for (const share of allocateShipmentCents(amount, basis)) {
@@ -2319,6 +2341,7 @@ export function createShipmentTrackingService(
     method: "by_value" | "by_quantity" | "by_line_count" | "by_weight" | "by_volume" | "by_chargeable_weight",
     actorId?: string,
     expectedVersion?: string,
+    ownerTransaction?: Parameters<typeof lockInventoryCostGraph>[0],
   ) {
     const allowedMethods = new Set([
       "by_value",
@@ -2332,7 +2355,7 @@ export function createShipmentTrackingService(
       throw new ShipmentTrackingError("Unsupported allocation method", 400, { code: "INVALID_ALLOCATION_METHOD" });
     }
 
-    return runInTransaction(async (tx) => {
+    const apply = async (tx: Parameters<typeof lockInventoryCostGraph>[0]) => {
       const now = finalizationTime();
       const shipment = await lockShipment(tx, shipmentId);
       if (shipment.status === "closed" || shipment.status === "cancelled") {
@@ -2389,7 +2412,8 @@ export function createShipmentTrackingService(
         allocation,
         costSync,
       };
-    });
+    };
+    return ownerTransaction ? apply(ownerTransaction) : runInTransaction(apply);
   }
 
   /**

@@ -3,7 +3,7 @@ import { ReceiptInvoiceCosts } from "@/features/purchasing/ReceiptInvoiceCosts";
 import { FreightInvoiceCosts } from "@/features/purchasing/FreightInvoiceCosts";
 import { InvoiceTransitionHistory, InvoiceTransitionReview } from "@/features/purchasing/InvoiceTransitionReview";
 import { InvoiceSettlementReview } from "@/features/purchasing/InvoiceSettlementReview";
-import { invoiceSettlementSchema } from "@shared/procurement/ap-invoice-settlement";
+import { disputeOverrideHistorySchema, invoiceSettlementSchema } from "@shared/procurement/ap-invoice-settlement";
 import { VoidVendorBillDialog } from "@/features/purchasing/VoidVendorBillDialog";
 import type { ApInvoiceTransitionAction } from "@shared/procurement/ap-invoice-transition";
 import { createFinancialCommandIntentStore, financialCommandFetchJson } from "@/lib/financial-command";
@@ -220,7 +220,10 @@ export default function APInvoiceDetail() {
   const matchResult = invoiceSettlementSchema.safeParse(invoice?.match);
   const settlement = matchResult.success ? matchResult.data : undefined;
   const payable = settlement?.payableCents ?? invoice?.balanceCents;
-  const canOverride = hasPermission("purchasing", "override_disputed_payment") && settlement
+  const overrideAuthorized = hasPermission("purchasing", "approve") && hasPermission("purchasing", "override_disputed_payment");
+  const overrideHistory = overrideAuthorized && !invoiceError && !invoiceRefreshing && invoice?.id === invoiceId && invoice?.overrideHistory !== undefined
+    ? disputeOverrideHistorySchema.safeParse(invoice.overrideHistory) : undefined;
+  const canOverride = overrideAuthorized && settlement
     && settlement.heldCents > 0 && !settlement.lines.some(line => line.basis === "missing_link");
   const amountInput = recordableAmount(payment.amountDollars);
   const overrideAmount = amountInput !== null && amountInput > payable ? amountInput - payable : 0;
@@ -964,6 +967,13 @@ export default function APInvoiceDetail() {
           )}
         </CardHeader>
         <CardContent className="p-0">
+          {overrideHistory && (overrideHistory.success ? overrideHistory.data.map(entry => (
+            <section key={entry.paymentId} aria-label={`Held payment approval ${entry.paymentNumber}`} className="border-b px-6 py-3 text-sm">
+              <p className="font-medium">{entry.paymentNumber} · {formatPaymentAmount(entry.amountCents)} approved from hold</p>
+              <p className="break-words">{entry.reason}</p>
+              <p className="text-xs text-muted-foreground">Approved by {entry.actorId} · {formatDate(entry.recordedAt)}</p>
+            </section>
+          )) : <p role="alert" className="px-6 py-3 text-sm">Payment approval history could not be verified. Reload this invoice.</p>)}
           {invoice.payments?.length === 0 ? (
             <p className="px-6 py-4 text-sm text-muted-foreground">No payments recorded yet.</p>
           ) : (

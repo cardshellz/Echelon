@@ -13,7 +13,7 @@ const match: InvoiceSettlement = {
     invoiceUnitMills: 21000, orderUnitMills: 20000, differenceMills: 1000 }],
 };
 
-async function setup(page: Page, status: "received" | "approved", override = false) {
+async function setup(page: Page, status: "received" | "approved", override = false, history = false) {
   const failures = await installFixtures(page, { permissions: ["purchasing:view", "purchasing:approve",
     ...(override ? ["purchasing:override_disputed_payment"] : [])] });
   await page.route("**/api/vendor-invoices/71", route => route.fulfill({ json: {
@@ -21,6 +21,10 @@ async function setup(page: Page, status: "received" | "approved", override = fal
     invoicedAmountCents: 210000, paidAmountCents: 0, creditedAmountCents: 0, balanceCents: 210000,
     match: { ...match, payableCents: status === "approved" ? 205800 : 0 },
     sourceCapabilities: invoiceSourceFixture("ordinary"), lines: [], poLinks: [], payments: [], attachments: [],
+    ...(history ? { payments: [{ id: 1, apPaymentId: 5, paymentNumber: "PAY-5", appliedAmountCents: 4200,
+      paymentDate: "2026-12-01T12:00:00.000Z", paymentStatus: "voided", paymentMethod: "wire" }],
+      overrideHistory: [{ paymentId: 5, paymentNumber: "PAY-5", amountCents: 4200, actorId: "test-user",
+        reason: "Supplier authorized early payment", recordedAt: "2026-12-01T12:00:00.000Z" }] } : {}),
   } }));
   await page.goto("/ap-invoices/71?tab=lines");
   await expect(page.getByRole("region", { name: "Invoice matching" })).toContainText("980 of 1,000 matched");
@@ -66,6 +70,19 @@ test("invoice approval requires an explicit supplier price decision", async ({ p
 });
 
 for (const override of [false, true]) {
+  test(`held payment history requires current override permission (${override})`, async ({ page }) => {
+    const failures = await setup(page, "approved", override, true);
+    const review = page.getByRole("region", { name: "Held payment approval PAY-5" });
+    if (override) {
+      await expect(review).toContainText("$42.00 approved from hold");
+      await expect(review).toContainText("Supplier authorized early payment");
+    } else {
+      await expect(review).toHaveCount(0);
+      await expect(page.getByText("Supplier authorized early payment")).toHaveCount(0);
+    }
+    expect(failures).toEqual([]);
+  });
+
   test(`invoice payments default to matched units and enforce override permission (${override})`, async ({ page }) => {
     const failures = await setup(page, "approved", override);
     const requests: unknown[] = [];

@@ -67,7 +67,8 @@ suite.sequential("physical return and cost-only recovery ownership on PostgreSQL
     // Empty prerequisites for unrelated document/portal owners. This suite
     // proves the real return cost/stock and financial application SQL, not
     // portal authorization, receipt close or active quantity-journal admission.
-    await pool.query(`CREATE TABLE procurement.inbound_shipment_lines(id integer PRIMARY KEY,inbound_shipment_id integer);
+    await pool.query(`CREATE TABLE procurement.purchase_orders(id integer PRIMARY KEY);
+      CREATE TABLE procurement.inbound_shipment_lines(id integer PRIMARY KEY,inbound_shipment_id integer);
       CREATE TABLE procurement.vendor_invoice_lines(id integer PRIMARY KEY);
       CREATE TABLE procurement.receipt_reversals(receiving_line_id integer);
       CREATE TABLE oms.oms_order_lines(id integer PRIMARY KEY,product_variant_id integer);

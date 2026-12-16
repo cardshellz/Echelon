@@ -68,12 +68,17 @@ function safeCents(amount: bigint): number | null {
 function directIssue(direct: PoLandedCostsResponse | undefined | null): string | null {
   if (!direct) return "Direct charge history is unavailable. Reload costs before using the landed amount.";
   if (direct.pendingChargeIds?.length) return "Direct charges need allocation. Review the missing measurements or allocation method.";
+  const buckets = ["freightCents", "dutyCents", "otherCents"] as const;
+  const lineAmountsMatch = direct.lineAllocations.every(row =>
+    BigInt(row.freightCents) + BigInt(row.dutyCents) + BigInt(row.otherCents) === BigInt(row.totalAllocatedCents));
+  const categoryAmountsMatch = buckets.every(bucket =>
+    direct.lineAllocations.reduce((sum, row) => sum + BigInt(row[bucket]), BigInt(0)) === BigInt(direct[bucket]));
   if (new Set(direct.charges.map(row => row.id)).size !== direct.charges.length
     || direct.charges.some(row => row.purchaseOrderId !== direct.purchaseOrderId)
     || new Set(direct.lineAllocations.map(row => row.purchaseOrderLineId)).size !== direct.lineAllocations.length
     || direct.charges.reduce((sum, row) => sum + BigInt(row.amountCents), BigInt(0)) !== BigInt(direct.totalCents)
     || BigInt(direct.freightCents) + BigInt(direct.dutyCents) + BigInt(direct.otherCents) !== BigInt(direct.totalCents)
-    || direct.lineAllocations.reduce((sum, row) => sum + BigInt(row.totalAllocatedCents), BigInt(0)) !== BigInt(direct.totalCents))
+    || !lineAmountsMatch || !categoryAmountsMatch)
     return "Direct charges do not reconcile to their saved line allocations.";
   return null;
 }
@@ -106,7 +111,6 @@ export function projectPoLineLandedCosts(input: unknown): PoLineLandedCosts {
   if (!direct || issue) return { status: "unavailable", reason: issue ?? "Direct costs are unavailable." };
   if (poHeader.id !== direct.purchaseOrderId)
     return { status: "unavailable", reason: "Direct charges belong to another order." };
-  if (!direct.totalCents) return base;
   const lineIds = new Set(base.lines.map(line => line.purchaseOrderLineId));
   if (direct.lineAllocations.some(row => row.totalAllocatedCents && !lineIds.has(row.purchaseOrderLineId)))
     return { status: "unavailable", reason: "Direct charges are missing a purchase order line." };
@@ -114,8 +118,14 @@ export function projectPoLineLandedCosts(input: unknown): PoLineLandedCosts {
   const lines: PoLandedCostLine[] = [];
   for (const line of base.lines) {
     const row = allocations.get(line.purchaseOrderLineId);
-    if (!row?.totalAllocatedCents) {
+    if (!row) {
       lines.push(line);
+      continue;
+    }
+    // The cost owner uses actual coverage on a closed short line. Its
+    // denominator must not change just because this line earned a zero share.
+    if (!row.totalAllocatedCents) {
+      lines.push({ ...line, pieces: row.basePieces });
       continue;
     }
     const totalCents = safeCents(BigInt(line.totalCents) + BigInt(row.totalAllocatedCents));

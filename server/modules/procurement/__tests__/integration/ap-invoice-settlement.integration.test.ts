@@ -68,6 +68,34 @@ run.sequential("Invoice matching and disputed payment authority over HTTP", () =
     expect((await fixture.graph()).allocations).toHaveLength(1);
   });
 
+  it("cannot reuse accepted pieces billed on a paid invoice, even when the second bill spans two orders", async () => {
+    await fixture.pool.query(`
+      UPDATE procurement.vendor_invoice_lines SET qty_invoiced=600,line_total_cents=120000 WHERE vendor_invoice_id=71;
+      UPDATE procurement.vendor_invoices SET invoiced_amount_cents=120000,balance_cents=120000 WHERE id=71;
+      UPDATE procurement.vendor_invoice_po_links SET allocated_amount_cents=120000 WHERE vendor_invoice_id=71`);
+    expect((await pay(120000)).status).toBe(201);
+    await fixture.pool.query(`
+      INSERT INTO procurement.vendor_invoice_po_links(vendor_invoice_id,purchase_order_id,allocated_amount_cents) VALUES(72,11,80000);
+      INSERT INTO procurement.vendor_invoice_lines(vendor_invoice_id,purchase_order_line_id,line_number,qty_invoiced,
+        unit_cost_cents,unit_cost_mills,line_total_cents) VALUES(72,51,2,400,200,20000,80000);
+      UPDATE procurement.vendor_invoices SET invoiced_amount_cents=290000,balance_cents=290000,
+        approved_at=(SELECT approved_at + interval '1 minute' FROM procurement.vendor_invoices WHERE id=71) WHERE id=72`);
+    const second = await fixture.request("/api/vendor-invoices/72");
+    expect(second.body.match).toMatchObject({ payableCents: 286000, heldCents: 4000,
+      lines: [{ purchaseOrderId: 12, matchedQty: 500 }, { purchaseOrderId: 11, matchedQty: 380, heldQty: 20 }] });
+    const attempted = await fixture.request("/api/ap-payments", { key: randomUUID(), body: flowPayment(286001, 72) });
+    expect(attempted).toMatchObject({ status: 409, body: { details: { code: "AP_PAYMENT_DISPUTED_AMOUNT" } } });
+    expect((await fixture.graph()).payments).toHaveLength(1);
+  });
+
+  it("cannot use an override to pay a bill after the order supplier changes", async () => {
+    const settlementVersion = (await match()).version;
+    await fixture.pool.query("UPDATE procurement.purchase_orders SET vendor_id=6 WHERE id=11");
+    expect(await pay(200000, { amountCents: 4000, reason: "Supplier accommodation", settlementVersion }))
+      .toMatchObject({ status: 409, body: { details: { code: "AP_PAYMENT_SOURCE_PO_MISMATCH" } } });
+    expect((await fixture.graph()).payments).toHaveLength(0);
+  });
+
   it("enforces the same ceiling on previously recorded money", async () => {
     const payment = await fixture.request<{ id: number; paymentBalance: { version: string } }>("/api/ap-payments", {
       key: randomUUID(), body: { ...flowPayment(200000), allocations: [] },
@@ -112,6 +140,17 @@ run.sequential("Invoice matching and disputed payment authority over HTTP", () =
     const saved = await pay(199800, current, key);
     expect(saved.status, JSON.stringify(saved.body)).toBe(201);
     expect(await pay(199800, current, key)).toMatchObject({ status: 201, replayed: "true", body: saved.body });
+    const history = await fixture.request("/api/vendor-invoices/71");
+    expect(history.body.overrideHistory).toEqual([{ amountCents: 4000, actorId: PAYMENT_ACTORS.owner,
+      paymentId: saved.body.id, paymentNumber: saved.body.paymentNumber, reason: current.reason, recordedAt: expect.any(String) }]);
+    for (const actor of [PAYMENT_ACTORS.delegate, PAYMENT_ACTORS.viewer]) {
+      const restricted = await fixture.request("/api/vendor-invoices/71", { actor });
+      expect(restricted.status).toBe(200);
+      expect(restricted.body).not.toHaveProperty("overrideHistory");
+      expect(JSON.stringify(restricted.body)).not.toContain(current.reason);
+    }
+    await fixture.pool.query("DELETE FROM identity.auth_role_permissions WHERE permission_id IN (SELECT id FROM identity.auth_permissions WHERE action='override_disputed_payment')");
+    expect((await fixture.request("/api/vendor-invoices/71")).body).not.toHaveProperty("overrideHistory");
     const events = (await fixture.pool.query("SELECT actor, context FROM public.audit_events WHERE action='ap_ledger.disputed_payment_override'")).rows;
     expect(events).toMatchObject([{ actor: PAYMENT_ACTORS.owner, context: { invoiceId: 71, approvedOverrideCents: 4000,
       paymentId: saved.body.id, reason: current.reason, before: { heldCents: 4200 }, after: { heldCents: 200, payableCents: 0 } } }]);

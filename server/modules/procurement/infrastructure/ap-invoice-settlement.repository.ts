@@ -3,6 +3,18 @@ import { costInteger } from "../../inventory/cost-evidence-values.api";
 import { matchInvoiceSettlements, type MatchSource, type SettlementInvoice } from "../domain/ap-invoice-settlement";
 import type { ApLedgerDbClient } from "../application/ap-ledger.service";
 
+/** Return only the invoice-specific decision. Before/after snapshots and
+ * audit context can contain other documents and stay in the audit store. */
+export async function readDisputeOverrideEvents(tx: ApLedgerDbClient, invoiceId: number, paymentIds: number[]) {
+  const targets = paymentIds.map(id => `payment:${costInteger(id, "payment ID", 1)}`);
+  const result = await tx.execute(sql`SELECT actor,timestamp,target,context->'paymentId' AS payment_id,
+    context->'approvedOverrideCents' AS amount_cents,context->>'reason' AS reason
+    FROM public.audit_events WHERE action='ap_ledger.disputed_payment_override'
+      AND target=ANY(${sql.param(targets)}::text[]) AND context->>'invoiceId'=${String(invoiceId)}
+    ORDER BY id DESC`);
+  return result.rows;
+}
+
 const signed = (value: unknown, field: string) => costInteger(value, field, -Number.MAX_SAFE_INTEGER);
 function unitMills(mills: unknown, cents: unknown): number {
   return mills == null ? signed((BigInt(signed(cents, "unit price")) * BigInt(100)).toString(), "unit price mills")

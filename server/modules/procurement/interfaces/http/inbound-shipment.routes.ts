@@ -23,7 +23,8 @@ import { FinancialCommandError } from "../../../../platform/commands/transaction
 import { z } from "zod";
 import { hasPermission } from "../../../identity";
 import { fixedChargeMethods, chargeDefaults } from "@shared/procurement/charge-allocation-policy";
-import { shipmentCostResourceIdSchema, shipmentCostVersionSchema } from "@shared/procurement/shipment-cost-command";
+import { allocationSwitchSchema, allocationSwitchScope, executeAllocationSwitch } from "../../application/allocation-switch.command";
+import { shipmentCostResourceIdSchema } from "@shared/procurement/shipment-cost-command";
 import { requireAuth, requirePermission } from "../../../../routes/middleware";
 import { requireIdempotency } from "../../../../middleware/idempotency";
 import { ShipmentTrackingError } from "../../application/shipment-tracking.service";
@@ -74,31 +75,7 @@ export function registerInboundShipmentRoutes(app: Express) {
         actorType: "service", actorId: SHIPMENT_COST_COMMAND_PRINCIPAL,
         ...shipmentCostCommandScope({ operation, resourceId }),
       });
-      const preDeleteCost =
-        operation === "delete" && typeof shipmentTracking.getCost === "function"
-          ? await shipmentTracking.getCost(resourceId).catch(() => undefined)
-          : undefined;
       const result = await shipmentCostCommands.execute({ operation, resourceId, body: req.body }, actorId, descriptor);
-      if (
-        !result.replayed && result.httpStatus < 400 &&
-        typeof shipmentTracking.syncReceivedShipmentLandedCosts === "function"
-      ) {
-        const targetShipmentId =
-          operation === "create"
-            ? resourceId
-            : Number((result.body as any)?.inboundShipmentId ?? preDeleteCost?.inboundShipmentId ?? 0);
-        if (Number.isInteger(targetShipmentId) && targetShipmentId > 0) {
-          await shipmentTracking.syncReceivedShipmentLandedCosts(targetShipmentId, actorId).catch((syncErr: unknown) => {
-            logger.warn("procurement.shipment_cost.auto_sync_failed", {
-              event: "procurement.shipment_cost.auto_sync_failed",
-              shipmentId: targetShipmentId,
-              operation,
-              actorId,
-              errorType: syncErr instanceof Error ? syncErr.name : typeof syncErr,
-            });
-          });
-        }
-      }
       res.setHeader("Idempotency-Replayed", result.replayed ? "true" : "false");
       return res.status(result.httpStatus).json(result.body);
     } catch (error) {
@@ -375,18 +352,7 @@ export function registerInboundShipmentRoutes(app: Express) {
     }
   });
 
-  const switchAllocationMethodSchema = z
-    .object({
-      method: z.enum([
-        "by_value",
-        "by_quantity",
-        "by_line_count",
-        "by_weight",
-        "by_volume",
-        "by_chargeable_weight",
-      ]),
-    })
-    .strict();
+  const switchAllocationMethodSchema = allocationSwitchSchema.pick({ method: true });
 
   for (const target of ["allocation", "costs"] as const) {
     app.post("/api/inbound-shipments/:id/" + target + "/preview", requirePermission("purchasing", "view"), async (req, res) => {
@@ -410,10 +376,15 @@ export function registerInboundShipmentRoutes(app: Express) {
       const shipmentId = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(shipmentCostWorkflowIdSchema).parse(req.params.id);
       const actorId = getActorId(req);
       if (!actorId) return res.status(401).json({ code: "SHIPMENT_ALLOCATION_ACTOR_REQUIRED", error: "Sign in before changing the allocation method." });
-      const { method, expectedVersion } = switchAllocationMethodSchema.extend({ expectedVersion: shipmentCostVersionSchema }).parse(req.body);
-      const result = await shipmentTracking.switchAllocationMethod(shipmentId, method, actorId, expectedVersion);
-      return res.json(result);
+      const descriptor = financialCommandFromRequest(req, { ...allocationSwitchScope(shipmentId), actorId, actorType: "user" });
+      const result = await executeAllocationSwitch(shipmentTracking, shipmentId, req.body, actorId, descriptor);
+      res.setHeader("Idempotency-Replayed", String(result.replayed));
+      return res.status(result.httpStatus).json(result.body);
     } catch (error: unknown) {
+      if (error instanceof FinancialCommandError) {
+        for (const [header, value] of Object.entries(error.responseHeaders ?? {})) res.setHeader(header, value);
+        return res.status(error.statusCode).json({ code: error.code, error: error.message });
+      }
       if (error instanceof z.ZodError) return res.status(400).json({ code: "SHIPMENT_ALLOCATION_INPUT_INVALID", error: "Choose a valid shipment and allocation method." });
       if (error instanceof ShipmentTrackingError) return res.status(error.statusCode).json({ code: error.details?.code, error: error.message, details: error.details });
       logger.error("procurement.shipment.switch_allocation_method_failed", { event: "procurement.shipment.switch_allocation_method_failed", shipmentId: req.params.id, actorId: getActorId(req) ?? null, errorType: error instanceof Error ? error.name : typeof error });

@@ -85,6 +85,16 @@ export function registerPoLandedCostRoutes(
     }
   });
 
+  app.post("/api/purchase-orders/:id/landed-costs/:chargeId/preview", requirePermission("purchasing", "approve"), async (req, res) => {
+    try {
+      const id = parsePositiveIdParam(req.params.id, "purchase order id");
+      const chargeId = parsePositiveIdParam(req.params.chargeId, "charge id");
+      return res.json(chargePreviewSchema.parse(await service.previewPoLandedChange(id, chargeId, req.body)));
+    } catch (error) {
+      return sendPoLandedCostError(res, error, { poId: req.params.id, op: "preview_change" });
+    }
+  });
+
   async function handleCharge(req: Request, res: Response, operation: "create" | "update" | "delete") {
     try {
       const poId = parsePositiveIdParam(req.params.id, "purchase order id");
