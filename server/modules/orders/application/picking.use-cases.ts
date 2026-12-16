@@ -4016,8 +4016,19 @@ export class PickingUseCases {
     action: "pick" | "unpick";
     itemId: number;
     commandId: string;
+    checkOnly?: boolean;
+    userId?: string;
   }): Promise<PickingCommandReconciliationResult> {
     const key = pickingCommandKey(params.action, params.commandId);
+    if (params.checkOnly) {
+      if (!params.userId?.trim()) return { status: "missing", canRelease: false, completed: false };
+      const command = await readPickingCommand(this.db, key);
+      if (!command || command.order_item_id !== params.itemId || command.request_payload.actor !== canonicalPickerActor(params.userId)) {
+        return { status: "missing", canRelease: false, completed: false };
+      }
+      return { status: command.physical_receipt ? "committed" : "uncommitted", canRelease: false,
+        completed: Boolean(command.completed_at) };
+    }
     return reconcileUncommittedPickingCommand(this.db, key, params.itemId);
   }
 

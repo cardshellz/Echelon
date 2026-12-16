@@ -87,3 +87,28 @@ release/re-claim without lineage, and a quantity edit after rebind. The fixture
 does not run production claim acquisition, touch live data, or measure handheld
 latency. The shared-donor database tests above separately exercise real claim
 acquisition and the competing case break.
+
+## Exact receipts, not just matching line counts
+
+`PickerReceiptEvidence` models two distinct scanner commands targeting the
+same absolute count, where only one can commit. The queue may show the current
+line count even while an earlier command is unconfirmed. In the bounded model,
+receipt lookup or definitive rejection can settle that command; queue progress
+alone cannot.
+
+| Configuration | Observed with TLC revision `5e4bb0c` |
+| --- | --- |
+| `PickerReceiptEvidence.cfg` | Pass; 16 generated, 9 distinct, 0 remaining, depth 4 |
+| `picker-receipt-trust-count.cfg` | `ExactConfirmation` fails; B commits and the queue falsely confirms A (exit 12) |
+
+The connected negative prepares scan A at 2/6, interrupts it before any
+physical commit, and has command B commit 3/6. The deployed-base control
+discards A on refresh. The revised client shows 3/6 but retains A after a
+read-only command receipt check. A new scan cannot replace A silently:
+the retry action submits A's original command key, and the server rejects its
+stale progress. B remains the only committed receipt, stock movement and FIFO
+cost. The companion positive loses A's response after A really commits;
+it clears local uncertainty when that exact receipt is found and accepts
+a later fresh scan. A PostgreSQL lock test also verifies that read-only status
+does not wait for the command writer's row lock, does not modify the command,
+and does not reveal a receipt to another picker.

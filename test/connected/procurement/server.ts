@@ -242,7 +242,7 @@ async function main(): Promise<void> {
       });
 
       type Race = import("./warehouse-picker-fixture").PickerClaimRace;
-      let armedRace: Race | null = null;
+      let armedRace: Race | "abort-before-pick" | null = null;
       let replayGuard: { scenario: Race; previous: string; successor: string } | null = null;
       const attempts: Array<{ claim: string; key: string }> = [];
       const claimService = pickerServices.inventoryAvailabilityClaims;
@@ -257,6 +257,7 @@ async function main(): Promise<void> {
           if (frozen?.canonical_request?.claimId !== command.claimId || frozen.physical_receipt) {
             throw new Error("The test race must begin after intent freeze and before physical commit");
           }
+          if (scenario === "abort-before-pick") throw new Error("Synthetic interruption before physical pick");
           const successor = await pickerHarness.replaceConnectedPickerClaim(context.pool, command.claimId, scenario);
           replayGuard = { scenario, previous: command.claimId, successor };
         } else if (replayGuard?.scenario === "changed-after-rebind" && replayGuard.successor === command.claimId) {
@@ -268,13 +269,16 @@ async function main(): Promise<void> {
         return pick(rawInput);
       };
       app.post("/__test/arm-picker-claim-race", (req, res) => {
-        const parsed = z.object({ scenario: z.enum(["same-work", "changed-demand", "changed-after-rebind", "released-then-reclaimed"]) }).strict().safeParse(req.body);
+        const parsed = z.object({ scenario: z.enum(["same-work", "changed-demand", "changed-after-rebind", "released-then-reclaimed", "abort-before-pick"]) }).strict().safeParse(req.body);
         if (!parsed.success || armedRace || replayGuard) return res.status(400).json({ error: "Expected one synthetic scenario" });
         armedRace = parsed.data.scenario;
         res.json({ armed: true });
       });
       app.get("/__test/picker-claim-race", async (_req, res, next) => {
-        try { res.json({ replacement: replayGuard, attempts, command: await pickerHarness.readConnectedPickerCommand(context.pool) }); }
+        try {
+          const commands = (await context.pool.query("SELECT command_key, physical_receipt IS NOT NULL AS committed, last_error FROM wms.picking_commands WHERE order_item_id=11 ORDER BY created_at")).rows;
+          res.json({ replacement: replayGuard, attempts, commands, command: await pickerHarness.readConnectedPickerCommand(context.pool) });
+        }
         catch (error) { next(error); }
       });
       registerPickingRoutes(app);

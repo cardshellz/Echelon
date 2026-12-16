@@ -144,3 +144,73 @@ for (const scenario of ["same-work", "changed-demand", "changed-after-rebind", "
     expect(race.command.canonical_request.claimId).toBe(claims.at(-1));
   });
 }
+
+test("matching queue progress does not settle another scanner command", async ({ page, backend }) => {
+  await backend.control("seed-picker", {});
+  const before = await backend.control<PickerEvidence>("picker-state");
+  const actor = backend.actors.find(candidate => candidate.id === "connected-picker")!;
+  await login(page, backend, actor);
+  await page.goto(backend.url + "/picking");
+  await page.getByTestId("card-order-1").click();
+  await page.getByRole("button", { name: "List View", exact: true }).click();
+  const scan = page.getByTestId("input-scan-sku-list");
+  const pendingKey = "echelon.picking.pending.v1:pick:11";
+  await expect(page.getByTestId("list-item-11")).toContainText("2/6");
+
+  await backend.control("arm-picker-claim-race", { scenario: "abort-before-pick" });
+  const save = page.waitForResponse(r => r.request().method() === "PATCH" && new URL(r.url()).pathname === "/api/picking/items/11");
+  await scan.evaluate((input: HTMLInputElement) => input.focus());
+  await page.keyboard.insertText("901234567891");
+  await page.keyboard.press("Enter");
+  const a = await save;
+  expect(a.status()).toBe(500);
+  const intent = a.request().postDataJSON();
+  const pending = () => page.evaluate(key => JSON.parse(localStorage.getItem(key) ?? "null"), pendingKey);
+  await expect.poll(pending).toMatchObject({ commandId: intent.commandId });
+  expect(await backend.control<PickerEvidence>("picker-state")).toEqual(before);
+
+  // B records the exact same line count, but under a different command key.
+  const bId = await page.evaluate(() => crypto.randomUUID());
+  const deviceType = await a.request().headerValue("x-device-type");
+  const b = await page.request.patch(a.url(), { data: { ...intent, commandId: bId },
+    headers: deviceType ? { "x-device-type": deviceType } : {} });
+  expect(b.status(), await b.text()).toBe(200);
+
+  const receiptCheck = page.waitForResponse(r => new URL(r.url()).pathname === "/api/picking/commands/reconcile"
+    && r.request().postDataJSON()?.checkOnly === true && r.request().postDataJSON()?.commandId === intent.commandId);
+  await page.reload();
+  await page.getByTestId("card-order-1").click();
+  await expect(page.getByTestId("list-item-11")).toContainText("3/6");
+  expect(await (await receiptCheck).json()).toMatchObject({ status: "uncommitted", canRelease: false });
+  expect(await pending()).toMatchObject({ commandId: intent.commandId });
+
+  const evidence = await backend.control<PickerEvidence>("picker-state");
+  expect(evidence).toMatchObject({ picked: 3, onhand: before.onhand - 1, reserved: before.reserved - 1,
+    canonicalReceipts: before.canonicalReceipts + 1, receipts: before.receipts + 1,
+    movements: before.movements + 1, costs: before.costs + 1 });
+  const { commands } = await backend.control<{ commands: Array<{ command_key: string; committed: boolean; last_error: string | null }> }>("picker-claim-race");
+  expect(commands).toEqual([
+    { command_key: "wms-pick:" + intent.commandId, committed: false, last_error: null },
+    { command_key: "wms-pick:" + bId, committed: true, last_error: null },
+  ]);
+
+  const retried: string[] = [];
+  page.on("request", request => {
+    if (request.method() === "PATCH" && new URL(request.url()).pathname === "/api/picking/items/11") {
+      retried.push(request.postDataJSON().commandId);
+    }
+  });
+  await scan.evaluate((input: HTMLInputElement) => input.focus());
+  await page.keyboard.insertText("901234567891");
+  await page.keyboard.press("Enter");
+  const retry = page.getByRole("button", { name: "Retry previous pick" });
+  await expect(retry).toBeVisible();
+  expect(retried).toEqual([]);
+  expect(await pending()).toMatchObject({ commandId: intent.commandId });
+  const definitive = page.waitForResponse(r => r.request().method() === "PATCH" && new URL(r.url()).pathname === "/api/picking/items/11");
+  await retry.click();
+  expect((await definitive).status()).toBe(409);
+  expect(retried).toEqual([intent.commandId]);
+  await expect.poll(pending).toBeNull();
+  expect(await backend.control<PickerEvidence>("picker-state")).toEqual(evidence);
+});
