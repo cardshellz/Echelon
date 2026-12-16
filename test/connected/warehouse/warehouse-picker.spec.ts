@@ -85,3 +85,62 @@ test("stocked picker restores the durable count after a committed reply is lost"
   expect(next.pickedQuantity).toBe(4);
   expect(next.commandId).not.toBe(first.commandId);
 });
+
+type ClaimRaceEvidence = {
+  replacement: { previous: string; successor: string };
+  attempts: Array<{ claim: string; key: string }>;
+  command: { command_key: string; canonical_request: { claimId: string }; physical_receipt: unknown | null };
+};
+
+for (const scenario of ["same-work", "changed-demand", "changed-after-rebind", "released-then-reclaimed"] as const) {
+  test("scanner reservation replacement: " + scenario, async ({ page, backend }) => {
+    const evidence = () => backend.control<PickerEvidence>("picker-state");
+    await backend.control("seed-picker", {});
+    const before = await evidence();
+    const actor = backend.actors.find(candidate => candidate.id === "connected-picker")!;
+    await login(page, backend, actor);
+    await page.goto(backend.url + "/picking");
+    await page.getByTestId("card-order-1").click();
+    await page.getByRole("button", { name: "List View", exact: true }).click();
+    const scan = page.getByTestId("input-scan-sku-list");
+    const row = page.getByTestId("list-item-11");
+    await expect(row).toContainText("2/6");
+    await backend.control("arm-picker-claim-race", { scenario });
+    const saved = page.waitForResponse(r => r.request().method() === "PATCH" && new URL(r.url()).pathname === "/api/picking/items/11");
+    await scan.evaluate((input: HTMLInputElement) => input.focus());
+    await page.keyboard.insertText("901234567891");
+    await page.keyboard.press("Enter");
+    const response = await saved;
+    const body = await response.text();
+    const race = await backend.control<ClaimRaceEvidence>("picker-claim-race");
+    if (scenario === "same-work") {
+      expect(response.status(), body).toBe(200);
+      await expect(row).toContainText("3/6");
+      expect(await evidence()).toMatchObject({ picked: 3, onhand: before.onhand - 1, reserved: before.reserved - 1,
+        receipts: before.receipts + 1, canonicalReceipts: before.canonicalReceipts + 1,
+        movements: before.movements + 1, costs: before.costs + 1 });
+      expect(race.command.physical_receipt).toMatchObject({
+        canonicalResult: { claimId: race.replacement.successor, quantity: "1" },
+      });
+      const committed = await evidence();
+      const request = response.request();
+      const deviceType = await request.headerValue("x-device-type");
+      const replay = await page.request.patch(response.url(), { data: request.postDataJSON(),
+        headers: deviceType ? { "x-device-type": deviceType } : {} });
+      expect(replay.status(), await replay.text()).toBe(200);
+      expect(await evidence()).toEqual(committed);
+      expect(await backend.control<ClaimRaceEvidence>("picker-claim-race")).toEqual(race);
+    } else {
+      expect(response.status(), body).toBe(409);
+      expect(JSON.parse(body)).toMatchObject({ commandRejected: true });
+      if (scenario !== "changed-after-rebind") expect(JSON.parse(body)).toMatchObject({ reason: "scan_reservation_changed" });
+      expect(await evidence()).toMatchObject({ picked: before.picked, onhand: before.onhand, reserved: before.reserved,
+        receipts: before.receipts, canonicalReceipts: before.canonicalReceipts, movements: before.movements, costs: before.costs });
+      expect(race.command.physical_receipt).toBeNull();
+    }
+    const claims = scenario === "changed-demand" || scenario === "released-then-reclaimed"
+      ? [race.replacement.previous] : [race.replacement.previous, race.replacement.successor];
+    expect(race.attempts).toEqual(claims.map(claim => ({ claim, key: race.command.command_key })));
+    expect(race.command.canonical_request.claimId).toBe(claims.at(-1));
+  });
+}

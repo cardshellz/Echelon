@@ -34,6 +34,7 @@ export type CanonicalClaimStatus = "active" | "released" | "cancelled" | "supers
 export interface CanonicalClaimCursor {
   claimId: string;
   revision: number;
+  supersedesClaimId?: string;
   status: CanonicalClaimStatus;
   plan: ClaimPlanDto;
 }

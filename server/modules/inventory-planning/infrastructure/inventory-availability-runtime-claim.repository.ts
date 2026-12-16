@@ -39,6 +39,7 @@ interface ClaimCursorRow {
   revision: number;
   status: string;
   plan_payload: unknown;
+  supersedes_claim_id?: string | null;
 }
 
 interface ValidatedRuntimeAuthority {
@@ -473,7 +474,7 @@ async function getLatestClaim(
 ): Promise<CanonicalClaimCursor | null> {
   const result = await client.query<ClaimCursorRow>(
     // Qualified: unqualified "id" is the text alias, which sorts "99" above "100".
-    `SELECT id::text AS id, revision, status, plan_payload
+    `SELECT id::text AS id, revision, status, plan_payload, supersedes_claim_id::text
      FROM inventory.availability_claims claim
      WHERE claim.order_id = $1
      ORDER BY claim.revision DESC, claim.id DESC
@@ -562,7 +563,8 @@ function parseClaimCursor(row: ClaimCursorRow, orderId: number): CanonicalClaimC
       { orderId, claimId, issues: parsedPlan.error.issues.map((issue) => issue.message) },
     );
   }
-  return { claimId, revision, status, plan: parsedPlan.data };
+  return { claimId, revision, status, plan: parsedPlan.data,
+    ...(row.supersedes_claim_id == null ? {} : { supersedesClaimId: row.supersedes_claim_id }) };
 }
 
 async function getVariantMetadata(

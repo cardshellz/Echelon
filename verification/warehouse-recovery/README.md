@@ -59,3 +59,31 @@ pick face. It advances delayed autofocus while a barcode is partially entered,
 then drops the first **committed** scan response at the browser edge. The screen
 must recover the durable count without repeating the write and accept a fresh
 scan. No handheld or live warehouse timing was measured.
+
+## Scanner retry after reservation replacement
+
+`ScannerReservationRetry` separates the frozen scan, the replacement
+reservation, and the atomic pick commit. The bounded model covers one scan
+key and one replacement, a possible order-quantity change after rebind, and
+replay after a lost committed response. It checks that only unchanged work
+can commit and that a rejection or replay cannot add a movement. It does not
+prove application behavior or an unlimited retry sequence.
+
+| Configuration | Observed with TLC revision `5e4bb0c` |
+| --- | --- |
+| `ScannerReservationRetry.cfg` | Pass; 18 generated, 16 distinct, 0 remaining, depth 6 |
+| `scan-retry-ignore-lineage.cfg` | `UnchangedWork` fails; a released and re-created reservation is treated as its predecessor's replacement (exit 12) |
+| `scan-retry-ignore-commit-quantity.cfg` | `UnchangedWork` fails; a post-rebind quantity edit is allowed through (exit 12) |
+
+The WMS API may retry the original strict scan once in the same request if there
+is an immediate same-order successor with a direct reservation for the same
+item and bin and unchanged requested demand. It reuses the command key and
+checks the locked WMS quantity and custody before accepting the pick. If those
+conditions fail, it does not fall back to relocation, conversion, or observed
+stock on that retry. The connected browser fixture stages a synthetic successor
+after the WMS freeze and before the first real pick attempt. It checks exact
+stock, cost, receipt and visible progress, and rejects changed demand, a
+release/re-claim without lineage, and a quantity edit after rebind. The fixture
+does not run production claim acquisition, touch live data, or measure handheld
+latency. The shared-donor database tests above separately exercise real claim
+acquisition and the competing case break.

@@ -79,3 +79,69 @@ export async function readConnectedPicker(pool: Pool) {
     (SELECT count(*)::int FROM wms.picking_commands WHERE order_item_id=11 AND physical_receipt IS NOT NULL) AS receipts,
     (SELECT count(*)::int FROM wms.picking_commands WHERE order_item_id=11 AND jsonb_typeof(physical_receipt->'canonicalRequest')='object') AS "canonicalReceipts"`)).rows[0];
 }
+
+export type PickerClaimRace = "same-work" | "changed-demand" | "changed-after-rebind" | "released-then-reclaimed";
+
+// Test-only fixture successor: no physical stock is moved. The scanner and
+// transactional pick owner remain real. This stages the same reservation custody
+// under a new claim id immediately after WMS has durably frozen the scan.
+export async function replaceConnectedPickerClaim(pool: Pool, claimId: string, scenario: PickerClaimRace) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const seed = (await client.query(
+      "SELECT id, plan_payload FROM inventory.availability_claims WHERE id=$1 AND order_id=1 AND status='active' FOR UPDATE",
+      [claimId],
+    )).rows[0];
+    if (!seed) throw new Error("Expected the synthetic picker's active predecessor");
+    const newPlan = claimPlanSchema.parse({
+      ...seed.plan_payload,
+      requestKey: "connected-stocked-pick-successor",
+      lines: seed.plan_payload.lines.map((line: { requestedQty: string; plannedQty: string; shortfallQty: string }) =>
+        scenario === "changed-demand" ? { ...line, requestedQty: "6", plannedQty: "5", shortfallQty: "1" } : line),
+      status: scenario === "changed-demand" ? "partial" : "satisfied",
+    });
+    const plan = JSON.stringify(newPlan);
+    const hash = createHash("sha256").update(canonicalJson(newPlan)).digest("hex");
+    // New rows carry the original fixture's already-picked custody. No active
+    // reader sees the predecessor and successor as owners simultaneously.
+    const replaces = scenario !== "released-then-reclaimed";
+    await client.query(replaces
+      ? "UPDATE inventory.availability_claims SET status='superseded', superseded_at=now() WHERE id=$1"
+      : "UPDATE inventory.availability_claims SET status='released', released_at=now() WHERE id=$1", [claimId]);
+    const successor = (await client.query(`
+      INSERT INTO inventory.availability_claims(claim_key,order_id,revision,status,plan_status,scope_kind,scope_warehouse_id,
+        activation_run_id,runtime_authority_revision,request_hash,plan_hash,snapshot_fingerprint,request_payload,plan_payload,model_evidence,requested_by,reason,reserved_at,supersedes_claim_id)
+      SELECT $2,order_id,revision+1,'active',$3,scope_kind,scope_warehouse_id,activation_run_id,runtime_authority_revision,
+        $4,$4,snapshot_fingerprint,$5,$5,model_evidence,'connected-picker','Synthetic concurrent successor',now(),$6
+      FROM inventory.availability_claims WHERE id=$1 RETURNING id::text
+    `, [claimId, newPlan.requestKey, newPlan.status, hash, plan, replaces ? claimId : null])).rows[0].id as string;
+    const line = (await client.query(`
+      INSERT INTO inventory.availability_claim_lines(claim_id,line_key,order_item_id,target_variant_id,requested_qty,planned_qty,shortfall_qty,picked_target_qty)
+      SELECT $2,line_key,order_item_id,target_variant_id,$3,planned_qty,$4,picked_target_qty
+      FROM inventory.availability_claim_lines WHERE claim_id=$1 AND order_item_id=11 RETURNING id::text
+    `, [claimId, successor, newPlan.lines[0].requestedQty, newPlan.lines[0].shortfallQty])).rows[0].id;
+    const resource = (await client.query(`
+      INSERT INTO inventory.availability_claim_resources(claim_id,claim_line_id,consumer_operation_key,warehouse_id,warehouse_location_id,
+        inventory_level_id,source_variant_id,claimed_qty,picked_qty)
+      SELECT $2,$3,NULL,warehouse_id,warehouse_location_id,inventory_level_id,source_variant_id,claimed_qty,picked_qty
+      FROM inventory.availability_claim_resources WHERE claim_id=$1 RETURNING id::text
+    `, [claimId, successor, line])).rows[0].id;
+    await client.query(`
+      INSERT INTO inventory.availability_claim_lot_allocations(claim_id,claim_resource_id,inventory_lot_id,claimed_qty,picked_qty,
+        unit_cost_mills,po_unit_cost_mills,packaging_unit_cost_mills,landed_unit_cost_mills)
+      SELECT $2,$3,inventory_lot_id,claimed_qty,picked_qty,unit_cost_mills,po_unit_cost_mills,packaging_unit_cost_mills,landed_unit_cost_mills
+      FROM inventory.availability_claim_lot_allocations WHERE claim_id=$1
+    `, [claimId, successor, resource]);
+    await client.query("COMMIT");
+    return successor;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally { client.release(); }
+}
+
+export async function readConnectedPickerCommand(pool: Pool) {
+  return (await pool.query(`SELECT command_key, canonical_request, physical_receipt
+    FROM wms.picking_commands WHERE order_item_id=11 ORDER BY created_at DESC LIMIT 1`)).rows[0] ?? null;
+}
