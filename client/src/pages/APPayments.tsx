@@ -355,10 +355,11 @@ export default function APPayments() {
                     <div key={inv.id} className="flex items-center gap-3 px-3 py-2">
                       <div className="flex-1 min-w-0">
                         <p className="text-sm font-medium truncate">#{inv.invoiceNumber}</p>
-                        <p className="text-xs text-muted-foreground">Balance: {formatCents(inv.balanceCents)}</p>
+                        <p className="text-xs text-muted-foreground">Payable {formatCents(inv.match?.payableCents ?? inv.balanceCents)}{inv.match?.heldCents > 0 && ` · Held ${formatCents(inv.match.heldCents)}`}</p>
                       </div>
                       <Input
                         aria-label={`Apply to invoice ${inv.invoiceNumber}`}
+                        disabled={inv.match?.payableCents === 0}
                         type="number"
                         step="0.01"
                         min="0"

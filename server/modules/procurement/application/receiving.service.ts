@@ -9,7 +9,8 @@ import { receivingEntryLineFields } from "@shared/procurement/receiving-entry-co
 import { createHash } from "node:crypto";
 import { readPurchaseAssignments } from "../infrastructure/purchase-receipt-assignments.repository";
 import { outstandingAfterReceipt, reviewReceiptCounts } from "../domain/receipt-admission";
-import { enqueueReceiptCostRequests, processReceiptCostRequests, readReceiptCostOutcome } from "./receipt-cost-queue.service";
+import { confirmedVariance, procurementVariancePolicy } from "../domain/procurement-variance-policy";
+import { enqueueReceiptCostRequests, processReceiptCostRequests, readReceiptCostOutcome, type ReceiptCostReconciler } from "./receipt-cost-queue.service";
 import { RECEIPT_COST_RECOVERY_ACTOR } from "../domain/receipt-cost-recovery.domain";
 import { lockInventoryCostGraph } from "../../inventory/cost-evidence.repository.api";
 import {
@@ -132,14 +133,6 @@ interface ShipmentTracking {
     lotsUpdated: number;
     issues: Array<{ severity: "blocker" | "warning"; code: string; message: string }>;
   }>;
-}
-
-interface ApprovedInvoiceCostReconciler {
-  reconcilePurchaseOrderLine(
-    purchaseOrderLineId: number,
-    tx: any,
-    actorId?: string,
-  ): Promise<unknown>;
 }
 
 // Spec D, Part 2: receive-time validation warnings. Evaluated after a
@@ -479,7 +472,7 @@ export class ReceivingService {
     private purchasing: Purchasing | null = null,
     private shipmentTracking: ShipmentTracking | null = null,
     private reconciliationFailureReporter: ReceivingReconciliationFailureReporter | null = null,
-    private approvedInvoiceCostReconciler: ApprovedInvoiceCostReconciler | null = null,
+    private receiptCostReconciler: ReceiptCostReconciler | null = null,
     private receiveWarningEvaluator: ReceiveWarningEvaluator | null = null,
     private receiveWarningReporter: ReceiveWarningReporter | null = null,
     private readonly clock: () => Date = () => new Date(),
@@ -1985,6 +1978,7 @@ export class ReceivingService {
     }))).sort((a, b) => a.lineId - b.lineId);
     const reviewVersion = createHash("sha256").update(canonicalJson({
       actor, order, saved: receivingLinesSnapshot(saved), groups, custody, lines: reviewLines,
+      variancePolicy: procurementVariancePolicy,
       variants: [...variants.values()], locations: [...locationTypes.entries()].sort(([a], [b]) => a - b),
     })).digest("hex");
     return { review: { status: order.status, reviewVersion, overLines, lines: reviewLines }, groups, owners, locationTypes, receiveVariants: variants };
@@ -2046,7 +2040,7 @@ export class ReceivingService {
     if (!overLines.length && options.reviewVersion !== undefined && options.reviewVersion !== reviewVersion) throw changed();
     const closeAt = this.clock();
     if (overLines.length) {
-      if (!userId?.trim() || !options.allowOverReceipt || confirmedVersion !== reviewVersion) {
+      if (!userId?.trim() || !confirmedVariance("excessReceipt", options.allowOverReceipt) || confirmedVersion !== reviewVersion) {
         throw new ReceivingError("Review the extra pieces on this delivery before closing.", 409, {
           code: "SHIPMENT_OVER_RECEIPT_CONFIRMATION_REQUIRED", receivingOrderId: orderId, reviewVersion, overLines,
         });
@@ -2336,7 +2330,7 @@ export class ReceivingService {
     const receipt = await this.storage.getReceivingOrderById(orderId);
     if (!receipt) throw new ReceivingError("Receiving order not found", 404);
     if (receipt.status !== "closed") throw new ReceivingError("Cost retry requires a completed physical receipt", 409);
-    return processReceiptCostRequests(this.db, orderId, this.approvedInvoiceCostReconciler, userId || "system:receiving", this.clock);
+    return processReceiptCostRequests(this.db, orderId, this.receiptCostReconciler, userId || "system:receiving", this.clock);
   }
 
   /** Scheduler-only entry point: one durable request, no stock/source override.
@@ -2345,7 +2339,7 @@ export class ReceivingService {
     if (!Number.isSafeInteger(orderId) || orderId <= 0 || !Number.isSafeInteger(requestId) || requestId <= 0) {
       throw new ReceivingError("Automatic receipt cost identifiers are invalid", 400);
     }
-    return processReceiptCostRequests(this.db, orderId, this.approvedInvoiceCostReconciler, RECEIPT_COST_RECOVERY_ACTOR, this.clock, requestId);
+    return processReceiptCostRequests(this.db, orderId, this.receiptCostReconciler, RECEIPT_COST_RECOVERY_ACTOR, this.clock, requestId);
   }
 
   async completeAllLines(orderId: number, input: unknown, actorId?: string | null) {
@@ -2804,7 +2798,7 @@ export function createReceivingService(
   purchasing?: Purchasing | null,
   shipmentTracking?: ShipmentTracking | null,
   reconciliationFailureReporter?: ReceivingReconciliationFailureReporter | null,
-  approvedInvoiceCostReconciler?: ApprovedInvoiceCostReconciler | null,
+  receiptCostReconciler?: ReceiptCostReconciler | null,
   receiveWarningEvaluator?: ReceiveWarningEvaluator | null,
   receiveWarningReporter?: ReceiveWarningReporter | null,
 ) {
@@ -2816,7 +2810,7 @@ export function createReceivingService(
     purchasing ?? null,
     shipmentTracking ?? null,
     reconciliationFailureReporter ?? null,
-    approvedInvoiceCostReconciler ?? null,
+    receiptCostReconciler ?? null,
     receiveWarningEvaluator ?? null,
     receiveWarningReporter ?? null,
   );

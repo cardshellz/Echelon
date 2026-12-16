@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { disputedPaymentOverrideSchema } from "./ap-invoice-settlement";
 
 const id = z.number().int().positive().max(2_147_483_647);
 const cents = z.number().int().nonnegative().safe();
@@ -29,9 +30,12 @@ export const paymentBalanceSchema = z.object({
   if (invalid) context.addIssue({ code: z.ZodIssueCode.custom, message: "Inconsistent payment balance evidence." });
 });
 export type PaymentBalance = z.infer<typeof paymentBalanceSchema>;
+export const paymentAllocationSchema = z.object({
+  vendorInvoiceId: id, appliedAmountCents: cents.positive(), disputeOverride: disputedPaymentOverrideSchema.optional(),
+}).strict();
 export const paymentApplicationInputSchema = z.object({
   expectedVersion: z.string().regex(/^[a-f0-9]{64}$/),
-  allocations: z.array(z.object({ vendorInvoiceId: id, appliedAmountCents: cents.positive() }).strict()).min(1).max(100),
+  allocations: z.array(paymentAllocationSchema).min(1).max(100),
   reason: z.string().trim().min(1).max(2000),
 }).strict().superRefine((value, context) => {
   if (new Set(value.allocations.map(row => row.vendorInvoiceId)).size !== value.allocations.length)

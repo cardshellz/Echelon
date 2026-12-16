@@ -50,7 +50,17 @@ for (const kind of ["invoices", "payments"] as const) {
 
 test("payment selection scopes the vendor before paging, preserves page allocations and refreshes after record and void", async ({ page }) => {
   const failures = await setup(page); let paid = false; let recorded = false; const requests: URLSearchParams[] = []; let body: any;
-  const invoices = () => Array.from({ length: 25 }, (_, index) => invoiceListItem({ id: index + 201, invoiceNumber: `OLD-${index + 201}`, status: "approved", balanceCents: paid ? 5000 : 10000 }));
+  const invoices = () => Array.from({ length: 25 }, (_, index) => {
+    const id = index + 201;
+    const paidAmountCents = paid && (id === 201 || id === 225) ? 2500 : 0;
+    const approvedCents = id === 202 ? 0 : 7500;
+    return {
+      ...invoiceListItem({ id, invoiceNumber: `OLD-${id}`, status: paidAmountCents ? "partially_paid" : "approved",
+        paidAmountCents, balanceCents: 10000 - paidAmountCents }),
+      match: { approvedCents, heldCents: 10000 - approvedCents, payableCents: approvedCents - paidAmountCents,
+        hasPriceVariance: false, version: (paidAmountCents ? "b" : "a").repeat(64) },
+    };
+  });
   await page.route("**/api/vendor-invoices/work-list?*", route => {
     const params = new URL(route.request().url()).searchParams; requests.push(params);
     return route.fulfill({ json: workListPage(params.get("vendorId") === "2" ? invoices() : [], route.request().url()) });
@@ -61,6 +71,7 @@ test("payment selection scopes the vendor before paging, preserves page allocati
   await page.goto("/ap-payments"); await page.getByRole("button", { name: "Record Payment", exact: true }).click();
   let dialog = page.getByRole("dialog"); await dialog.getByRole("combobox", { name: "Payment vendor" }).selectOption("2");
   await expect(dialog.getByText("#OLD-201", { exact: true })).toBeVisible();
+  await expect(dialog.getByRole("spinbutton", { name: "Apply to invoice OLD-202" })).toBeDisabled();
   await dialog.getByRole("spinbutton", { name: "Apply to invoice OLD-201" }).fill("25.00");
   await dialog.getByRole("navigation", { name: "vendor invoices pages" }).getByRole("button", { name: "Next", exact: true }).click();
   await dialog.getByRole("spinbutton", { name: "Apply to invoice OLD-225" }).fill("25.00");
@@ -70,13 +81,14 @@ test("payment selection scopes the vendor before paging, preserves page allocati
   expect(body.allocations).toEqual([{ vendorInvoiceId: 201, appliedAmountCents: 2500 }, { vendorInvoiceId: 225, appliedAmountCents: 2500 }]);
   await page.getByRole("button", { name: "Record Payment", exact: true }).click(); dialog = page.getByRole("dialog");
   await dialog.getByRole("combobox", { name: "Payment vendor" }).selectOption("2");
-  await expect(dialog.getByText("Balance: $50.00", { exact: true }).first()).toBeVisible();
+  await expect(dialog.getByText("Payable $50.00 · Held $25.00", { exact: true })).toHaveCount(1);
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await page.getByRole("button", { name: "Void payment PAY-90", exact: true }).click();
   await page.getByPlaceholder("Void reason...").fill("Test reversal"); await page.getByRole("button", { name: "Void Payment", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.getByRole("button", { name: "Record Payment", exact: true }).click(); dialog = page.getByRole("dialog");
-  await expect(dialog.getByText("Balance: $100.00", { exact: true }).first()).toBeVisible();
+  await expect(dialog.getByText("Payable $75.00 · Held $25.00", { exact: true }).first()).toBeVisible();
+  await expect(dialog.getByText("Payable $50.00 · Held $25.00", { exact: true })).toHaveCount(0);
   expect(requests.every(params => params.get("vendorId") === "2")).toBe(true); expect(failures).toEqual([]);
 });
 

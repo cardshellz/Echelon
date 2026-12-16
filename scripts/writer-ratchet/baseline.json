@@ -1484,6 +1484,15 @@
   "procurement.supplier_sourcing_revisions": [
     "modules/procurement"
   ],
+  "procurement.valuation_approval_impacts": [
+    "modules/procurement"
+  ],
+  "procurement.valuation_approval_sources": [
+    "modules/procurement"
+  ],
+  "procurement.valuation_approvals": [
+    "modules/procurement"
+  ],
   "procurement.vendor_invoice_attachments": [
     "modules/procurement"
   ],

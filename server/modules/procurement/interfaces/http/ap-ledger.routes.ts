@@ -147,7 +147,7 @@ export function registerApLedgerRoutes(app: Express) {
 
   app.get("/api/vendor-invoices/:id", requirePermission("purchasing", "view"), async (req, res) => {
     try {
-      const invoice = await apLedger.getInvoiceById(Number(req.params.id));
+      const invoice = await apLedger.getInvoiceById(Number(req.params.id), getUserId(req));
       if (!invoice) return res.status(404).json({ error: "Invoice not found" });
       res.json(invoice);
     } catch (err: any) {

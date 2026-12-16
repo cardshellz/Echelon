@@ -44,6 +44,8 @@ const editableSchema = z.object(editableShape).partial();
 
 export const shipmentCostCreateSchema = editableSchema.extend({
   costType: editableShape.costType,
+  sourceReference: z.string().trim().min(1).max(100).optional(),
+  allocationVersion: shipmentCostVersionSchema.optional(),
   reason,
 }).strict().superRefine((value, context) => {
   if (value.costType === "tax" && value.taxTypeId == null) context.addIssue({ code: "custom", path: ["taxTypeId"], message: "Choose a configured tax type." });

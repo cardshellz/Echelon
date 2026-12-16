@@ -163,7 +163,14 @@ vi.mock("drizzle-orm", () => ({
   inArray: vi.fn((a: any, b: any) => ({ type: "inArray", left: a, right: b })),
 }));
 
+// The AP unit owns the handoff to valuation. PostgreSQL integration cases
+// exercise actual revisions and provisional balances with full source rows.
+vi.mock("../../application/shipment-cost-application.service", () => ({
+  holdShipmentValuation: vi.fn(),
+}));
+
 // ── Import after mocks ──
+import { holdShipmentValuation } from "../../application/shipment-cost-application.service";
 import {
   createInvoiceFromShipmentCosts,
   ApLedgerError,
@@ -172,6 +179,7 @@ import {
 // ── Reset helper ──
 function resetMocks() {
   mockTxExecute.mockReset();
+  vi.mocked(holdShipmentValuation).mockReset();
   mockTxInsertCallCount.value = 0;
   mockTxInsertValues.values = [];
   mockDbTransactionCallCount.value = 0;
@@ -223,8 +231,11 @@ describe("createInvoiceFromShipmentCosts", () => {
       vendorId: 42,
       invoiceNumber: "INV-001",
       invoiceDate: new Date("2026-05-01"),
-    });
+    }, "ap-clerk");
 
+    expect(holdShipmentValuation).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ execute: expect.any(Function) }), 1, "ap-clerk", expect.any(Date),
+    );
     // Transaction was used
     expect(mockDbTransactionCallCount.value).toBe(1);
 
@@ -343,6 +354,9 @@ describe("createInvoiceFromShipmentCosts", () => {
     expect(lineInserts[0].unitCostCents).toBe(48000);
     expect(lineInserts[0].lineTotalCents).toBe(48000);
     expect(lineInserts[0].description).toBe("Freight: negotiated rate");
+    expect(holdShipmentValuation).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(), 1, "system", expect.any(Date),
+    );
   });
 
   it("defense-in-depth: rejects with 409 when cost row already invoiced", async () => {

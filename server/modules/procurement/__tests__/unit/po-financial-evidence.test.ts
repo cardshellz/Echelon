@@ -186,6 +186,22 @@ describe("PO financial evidence", () => {
       20000,
     );
   });
+  it("attributes repeated advance applications to only their own order on a shared invoice", () => {
+    const source = input([{ ...withPayment(13000), payments: [
+      payment({ allocationId: 1, advancePurchaseOrderId: 1, appliedAmountCents: 4000 }),
+      payment({ allocationId: 2, advancePurchaseOrderId: 1, appliedAmountCents: 1000 }),
+      payment({ allocationId: 3, paymentId: 81, advancePurchaseOrderId: 2, appliedAmountCents: 8000 }),
+    ] }]);
+    expect(buildPoFinancialEvidence(source)).toMatchObject({ state: "complete", paidAmountCents: 5000, outstandingAmountCents: 5000 });
+    expect(buildPoFinancialEvidence({ ...source, purchaseOrderId: 2 }))
+      .toMatchObject({ state: "complete", paidAmountCents: 8000, outstandingAmountCents: 12000 });
+  });
+  it.each([1, 3])("flags a payment outside order %i's share instead of reducing a different order", orderId => {
+    const source = input([{ ...withPayment(12000), payments: [
+      payment({ advancePurchaseOrderId: orderId, appliedAmountCents: 12000 }),
+    ] }]);
+    expectReview(source, "PO_ADVANCE_OWNERSHIP_INVALID", 10000);
+  });
   it("derives a partial settlement when the complete invoice has one owner", () => {
     expect(
       buildPoFinancialEvidence(input([withPayment(4000, soleOwner())])),

@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import { supplierCreditOptionsSchema } from "../../../shared/procurement/supplier-credit";
 import { test, expect, login, type Backend } from "./fixtures";
+import { receiveShipmentPurchase } from "./receiving-workflow";
 
 type Row = Record<string, unknown>;
 interface FinancialState { payments: Row[]; paymentAllocations: Row[]; credits: Row[]; creditApplications: Row[];
@@ -37,6 +38,9 @@ test("non-admin cash receipt survives committed response loss, revoked authority
   // what this case checks.
   await page.routeWebSocket("**/ws", () => {});
   await login(page, backend, actor);
+  // The shared supplier invoice is $75. Receiving just PO A releases $25
+  // and leaves the other PO's $50 on hold throughout the recovery flow.
+  await receiveShipmentPurchase(page, backend, 31, { purchaseOrderId: 11, expectedPacks: 5 });
   const initial = await state(backend);
   const attempts = await loseCommittedResponse(page, "**/api/ap-payments");
   await page.goto(backend.url + "/ap-payments");
@@ -72,6 +76,7 @@ test("non-admin cash receipt survives committed response loss, revoked authority
   const paymentId = Number(recovered.payments[0].id);
   await page.goto(backend.url + "/ap-payments?paymentId=" + paymentId);
   const detail = page.getByRole("dialog");
+  await expect(detail).toContainText("Payable $25.00 · Held $50.00");
   await detail.getByLabel("Apply existing payment to CONNECTED-GOODS-INVOICE", { exact: true }).fill("10.00");
   await detail.getByLabel("Application reason", { exact: true }).fill("Apply the connected supplier advance to its recorded invoice");
   await detail.getByRole("button", { name: "Apply existing payment", exact: true }).click();
@@ -87,6 +92,7 @@ test("non-admin cash receipt survives committed response loss, revoked authority
 
 test("supplier credit creates and approves through the UI, then recovers one committed application and retains its reversal", async ({ page, backend }, info) => {
   await login(page, backend, financialOperator(backend));
+  await receiveShipmentPurchase(page, backend, 31, { purchaseOrderId: 11, expectedPacks: 5 });
   const initial = await state(backend);
   const sourceResponse = await page.request.get(backend.url + "/api/vendor-invoices/71/supplier-credit-options");
   expect(sourceResponse.ok(), await sourceResponse.text()).toBe(true);
@@ -105,6 +111,7 @@ test("supplier credit creates and approves through the UI, then recovers one com
   await approval.getByRole("button", { name: "Approve credit", exact: true }).click();
   await expect(approval).toHaveCount(0);
   const attempts = await loseCommittedResponse(page, /\/api\/supplier-credits\/\d+\/applications$/);
+  await expect(page.getByText("Remaining payable $25.00 · Held $50.00", { exact: true })).toBeVisible();
   await page.getByLabel("Apply credit to CONNECTED-GOODS-INVOICE", { exact: true }).fill("5.00");
   await page.getByLabel("Credit application reason", { exact: true }).fill("Apply the reviewed credit to the original payable");
   await page.getByRole("button", { name: "Apply supplier credit", exact: true }).click();

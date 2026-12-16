@@ -29,11 +29,4 @@ export function nextShipmentNumber(prefix: string, largestSuffix: string | null)
   return number;
 }
 
-const MODE_DEFAULT_ALLOCATION: Readonly<Record<string, string>> = Object.freeze({
-  sea_fcl: "by_volume", sea_lcl: "by_volume", air: "by_chargeable_weight",
-  ground: "by_weight", ltl: "by_weight", ftl: "by_weight", parcel: "by_weight", courier: "by_weight",
-});
-
-export function shipmentDefaultAllocation(mode: string | null | undefined): string {
-  return mode ? MODE_DEFAULT_ALLOCATION[mode] ?? "by_volume" : "by_volume";
-}
+export { shipmentDefaultAllocation } from "@shared/procurement/charge-allocation-policy";

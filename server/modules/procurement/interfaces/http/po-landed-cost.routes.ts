@@ -1,5 +1,10 @@
 import type { Express, Request, Response } from "express";
 import { z } from "zod";
+import { hasPermission } from "../../../identity";
+import { financialCommandFromRequest } from "../../../../platform/commands/http-command";
+import { FinancialCommandError } from "../../../../platform/commands/transactional-command.service";
+import { chargePreviewSchema } from "@shared/procurement/charge-preview";
+import { executePoCharge, poChargeScope, requiresChargeApproval } from "../../application/po-landed-cost.commands";
 import { db } from "../../../../db";
 import { requirePermission } from "../../../../routes/middleware";
 import { logger } from "../../../../platform/observability/logger";
@@ -29,6 +34,10 @@ function parsePositiveIdParam(raw: string, label: string): number {
 }
 
 function sendPoLandedCostError(res: Response, error: unknown, context: Record<string, unknown>) {
+  if (error instanceof FinancialCommandError) {
+    for (const [header, value] of Object.entries(error.responseHeaders ?? {})) res.setHeader(header, value);
+    return res.status(error.statusCode).json({ code: error.code, error: error.message, details: error.details });
+  }
   if (error instanceof PoLandedCostError) {
     return res.status(error.statusCode).json({
       code: error.code,
@@ -66,58 +75,48 @@ export function registerPoLandedCostRoutes(
     },
   );
 
-  app.post(
-    "/api/purchase-orders/:id/landed-costs",
-    requirePermission("purchasing", "edit"),
-    async (req, res) => {
-      try {
-        const poId = parsePositiveIdParam(req.params.id, "purchase order id");
-        const actorId = getActorId(req);
-        const result = await service.addPoLandedCost(poId, req.body, actorId);
-        return res.status(201).json(result);
-      } catch (error) {
-        return sendPoLandedCostError(res, error, { poId: req.params.id, op: "create" });
-      }
-    },
-  );
+  app.post("/api/purchase-orders/:id/landed-costs/preview", requirePermission("purchasing", "view"), async (req, res) => {
+    try {
+      const poId = parsePositiveIdParam(req.params.id, "purchase order id");
+      const result = await service.previewPoLandedCost(poId, req.body);
+      return res.json(chargePreviewSchema.parse(result));
+    } catch (error) {
+      return sendPoLandedCostError(res, error, { poId: req.params.id, op: "preview" });
+    }
+  });
 
-  app.patch(
-    "/api/purchase-orders/:id/landed-costs/:chargeId",
-    requirePermission("purchasing", "edit"),
-    async (req, res) => {
-      try {
-        const poId = parsePositiveIdParam(req.params.id, "purchase order id");
-        const chargeId = parsePositiveIdParam(req.params.chargeId, "landed cost charge id");
-        const actorId = getActorId(req);
-        const result = await service.updatePoLandedCost(poId, chargeId, req.body, actorId);
-        return res.json(result);
-      } catch (error) {
-        return sendPoLandedCostError(res, error, {
-          poId: req.params.id,
-          chargeId: req.params.chargeId,
-          op: "update",
-        });
-      }
-    },
-  );
+  app.post("/api/purchase-orders/:id/landed-costs/:chargeId/preview", requirePermission("purchasing", "approve"), async (req, res) => {
+    try {
+      const id = parsePositiveIdParam(req.params.id, "purchase order id");
+      const chargeId = parsePositiveIdParam(req.params.chargeId, "charge id");
+      return res.json(chargePreviewSchema.parse(await service.previewPoLandedChange(id, chargeId, req.body)));
+    } catch (error) {
+      return sendPoLandedCostError(res, error, { poId: req.params.id, op: "preview_change" });
+    }
+  });
 
-  app.delete(
-    "/api/purchase-orders/:id/landed-costs/:chargeId",
-    requirePermission("purchasing", "edit"),
-    async (req, res) => {
-      try {
-        const poId = parsePositiveIdParam(req.params.id, "purchase order id");
-        const chargeId = parsePositiveIdParam(req.params.chargeId, "landed cost charge id");
-        const actorId = getActorId(req);
-        const result = await service.removePoLandedCost(poId, chargeId, actorId);
-        return res.json(result);
-      } catch (error) {
-        return sendPoLandedCostError(res, error, {
-          poId: req.params.id,
-          chargeId: req.params.chargeId,
-          op: "delete",
-        });
+  async function handleCharge(req: Request, res: Response, operation: "create" | "update" | "delete") {
+    try {
+      const poId = parsePositiveIdParam(req.params.id, "purchase order id");
+      const chargeId = operation === "create" ? null : parsePositiveIdParam(req.params.chargeId, "charge id");
+      const actorId = getActorId(req);
+      if (!actorId) throw new PoLandedCostError("Sign in before saving.", 401, "ACTOR_REQUIRED");
+      const previewVersion = req.get("X-Allocation-Version");
+      if (previewVersion !== undefined && !chargePreviewSchema.shape.version.safeParse(previewVersion).success) {
+        throw new PoLandedCostError("Invalid allocation review.", 400, "CHARGE_PREVIEW_INVALID");
       }
-    },
-  );
+      const command = { operation, poId, chargeId, actorId, body: req.body, previewVersion };
+      if (requiresChargeApproval(command) && !await hasPermission(actorId, "purchasing", "approve")) {
+        throw new PoLandedCostError("Purchasing approval is required to override or change a charge.", 403, "CHARGE_APPROVAL_REQUIRED");
+      }
+      const result = await executePoCharge(command, financialCommandFromRequest(req, poChargeScope(command)));
+      res.setHeader("Idempotency-Replayed", String(result.replayed));
+      return res.status(result.httpStatus).json(result.body);
+    } catch (error) {
+      return sendPoLandedCostError(res, error, { poId: req.params.id, chargeId: req.params.chargeId, op: operation });
+    }
+  }
+  app.post("/api/purchase-orders/:id/landed-costs", requirePermission("purchasing", "edit"), (req, res) => handleCharge(req, res, "create"));
+  app.patch("/api/purchase-orders/:id/landed-costs/:chargeId", requirePermission("purchasing", "edit"), (req, res) => handleCharge(req, res, "update"));
+  app.delete("/api/purchase-orders/:id/landed-costs/:chargeId", requirePermission("purchasing", "edit"), (req, res) => handleCharge(req, res, "delete"));
 }

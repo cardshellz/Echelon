@@ -37,6 +37,7 @@ const recordedCostSchema = z.object({
 
 export type ShipmentCostRecord = z.infer<typeof recordedCostSchema>;
 export type ShipmentCostForm = {
+  sourceReference?: string;
   costType: string;
   taxTypeId?: string;
   description: string;
@@ -163,13 +164,14 @@ function economicPayload(form: ShipmentCostForm) {
 export function createShipmentCostPayload(form: ShipmentCostForm) {
   if (form.costType === "tax" && !form.taxTypeId) throw new Error("Choose a configured tax type. Add missing types in Settings → Procurement.");
   const includeTaxType = ["tax", "duty"].includes(form.costType) && Boolean(form.taxTypeId);
-  return shipmentCostCreateSchema.parse({ ...economicPayload(form), ...(includeTaxType ? { taxTypeId: Number(form.taxTypeId) } : {}), reason: "Added shipment charge from shipment detail" });
+  return shipmentCostCreateSchema.parse({ ...economicPayload(form), ...(form.sourceReference?.trim() ? { sourceReference: form.sourceReference.trim() } : {}), ...(includeTaxType ? { taxTypeId: Number(form.taxTypeId) } : {}), reason: "Added shipment charge from shipment detail" });
 }
 
 export function shipmentCostFormFromCreate(body: ReturnType<typeof createShipmentCostPayload>): ShipmentCostForm {
   const date = body.invoiceDate ? new Date(body.invoiceDate) : null;
   return {
     costType: body.costType, description: body.description ?? "",
+    ...(body.sourceReference ? { sourceReference: body.sourceReference } : {}),
     ...(body.taxTypeId ? { taxTypeId: String(body.taxTypeId) } : {}),
     amount: centsAsInput(body.actualCents ?? body.estimatedCents ?? null),
     allocationMethod: body.allocationMethod ?? "default", vendorId: body.vendorId ?? null,

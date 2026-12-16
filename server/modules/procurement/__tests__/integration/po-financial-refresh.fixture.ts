@@ -72,6 +72,8 @@ export class PoFinancialRefreshFixture {
         VALUES(21,10,1,'REFRESH-A',1,1000,0,1000,100000,1000,'open'),
           (22,20,1,'REFRESH-B',1,2000,0,2000,200000,2000,'open'),
           (23,30,1,'REFRESH-C',1,3000,0,3000,300000,3000,'open');
+      -- Financial refresh tests settle actual accepted product pieces.
+      UPDATE procurement.purchase_order_lines SET received_qty = order_qty;
     `);
   }
 

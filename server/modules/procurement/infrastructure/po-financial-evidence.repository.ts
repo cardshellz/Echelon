@@ -4,6 +4,7 @@ import { poFinancialEvidenceIdSchema } from "@shared/procurement/po-financial-ev
 import {
   apPaymentAllocations,
   apPayments,
+  poDeposits,
   purchaseOrderLines,
   purchaseOrders,
   vendorInvoiceLines,
@@ -179,6 +180,7 @@ export async function readPoFinancialEvidenceSourcesWithClient(
       vendorInvoiceId: apPaymentAllocations.vendorInvoiceId,
       allocationId: apPaymentAllocations.id,
       paymentId: apPaymentAllocations.apPaymentId,
+      advancePurchaseOrderId: poDeposits.purchaseOrderId,
       paymentVendorId: apPayments.vendorId,
       paymentCurrency: apPayments.currency,
       paymentStatus: apPayments.status,
@@ -186,6 +188,7 @@ export async function readPoFinancialEvidenceSourcesWithClient(
     })
     .from(apPaymentAllocations)
     .leftJoin(apPayments, eq(apPaymentAllocations.apPaymentId, apPayments.id))
+    .leftJoin(poDeposits, eq(apPaymentAllocations.apPaymentId, poDeposits.apPaymentId))
     .where(inArray(apPaymentAllocations.vendorInvoiceId, linkedInvoiceIds))
     .orderBy(asc(apPaymentAllocations.id));
   const creditsByInvoice = await readInvoiceCreditEvidence(client, linkedInvoiceIds);

@@ -23,7 +23,8 @@ export interface PoLandedProductLineInput {
   orderQty: number;
   receivedQty: number;
   status: string;
-  totalProductCostCents: number;
+  totalProductCostCents: number | null;
+  measurements?: Pick<NonNullable<ShipmentAllocationBasisLine["physicalSource"]>, "lengthCm" | "widthCm" | "heightCm" | "weightKg">;
   currency: string;
 }
 
@@ -49,7 +50,7 @@ export function resolvePoLineCoveragePieces(line: Pick<PoLandedProductLineInput,
 export function allocatePoLandedCostsAcrossLines(
   purchaseOrderId: number,
   lines: readonly PoLandedProductLineInput[],
-  charges: readonly PoLandedCostRecord[],
+  charges: readonly Pick<PoLandedCostRecord, "id" | "costType" | "allocationMethod" | "amountCents">[],
 ): {
   totalCents: number;
   freightCents: number;
@@ -57,6 +58,7 @@ export function allocatePoLandedCostsAcrossLines(
   otherCents: number;
   lineAllocations: PoLandedCostLineAllocation[];
   allocationsByChargeAndLine: Map<string, number>;
+  pendingChargeIds: number[];
 } {
   costInteger(purchaseOrderId, "purchaseOrderId", 1);
   const accumulators = new Map<
@@ -75,6 +77,7 @@ export function allocatePoLandedCostsAcrossLines(
   }
 
   const allocationsByChargeAndLine = new Map<string, number>();
+  const pendingChargeIds: number[] = [];
   let totalFreight = BigInt(0);
   let totalDuty = BigInt(0);
   let totalOther = BigInt(0);
@@ -94,6 +97,7 @@ export function allocatePoLandedCostsAcrossLines(
       dutyCents: costInteger(totalDuty.toString(), "dutyCents", 0),
       otherCents: costInteger(totalOther.toString(), "otherCents", 0),
       lineAllocations: [],
+      pendingChargeIds: charges.filter(c => c.amountCents > 0).map(c => c.id),
       allocationsByChargeAndLine,
     };
   }
@@ -103,6 +107,7 @@ export function allocatePoLandedCostsAcrossLines(
     return {
       lineId: line.id,
       qtyShipped: basePieces,
+      ...(line.measurements ? { physicalSource: { ...line.measurements, qtyShipped: basePieces, dimensionBasis: "piece" } } : {}),
       totalVolumeCbm: null,
       totalWeightKg: null,
       chargeableWeightKg: null,
@@ -128,7 +133,15 @@ export function allocatePoLandedCostsAcrossLines(
     }
 
     const method: PoLandedCostAllocationMethod = charge.allocationMethod;
+    if (method === "by_value" && lines.some(line => line.totalProductCostCents === null)) {
+      pendingChargeIds.push(charge.id);
+      continue;
+    }
     const basis = buildShipmentAllocationBasis(basisInputs, method);
+    if (basis.missingDimensionLineIds.length > 0 || basis.usedFallback) {
+      pendingChargeIds.push(charge.id);
+      continue;
+    }
     const distributed = allocateShipmentCents(effectiveCents, basis);
     for (const share of distributed) {
       allocationsByChargeAndLine.set(`${charge.id}:${share.lineId}`, share.allocatedCents);
@@ -165,6 +178,7 @@ export function allocatePoLandedCostsAcrossLines(
     dutyCents: costInteger(totalDuty.toString(), "dutyCents", 0),
     otherCents: costInteger(totalOther.toString(), "otherCents", 0),
     lineAllocations,
+    pendingChargeIds,
     allocationsByChargeAndLine,
   };
 }
@@ -242,11 +256,12 @@ export function buildPoLandedCostRevisionInputs(
       },
       sources,
       currency: "USD",
-      totalMills,
+      totalMills: allocated.pendingChargeIds.length ? null : totalMills,
       basePieces: lineShare.basePieces,
-      evidence: "confirmed",
+      evidence: allocated.pendingChargeIds.length ? "review_required" : "confirmed",
       packagingTreatment: "not_applicable",
-      issue: null,
+      issue: allocated.pendingChargeIds.length ? { code: "DIRECT_FREIGHT_BASIS_MISSING",
+        message: "Supply the missing product measurements or values, or review another allocation method." } : null,
       manualOverride: null,
     };
 
@@ -259,6 +274,9 @@ export function buildPoLandedCostRevisionInputs(
         purchaseOrderLineId: line.id,
         basePieces: lineShare.basePieces,
         charges: chargeSnapshot,
+        ...(allocated.pendingChargeIds.length ? { pendingChargeIds: allocated.pendingChargeIds } : {}),
+        ...(charges.some(c => ["by_weight", "by_volume", "by_chargeable_weight"].includes(c.allocationMethod))
+          ? { measurements: lines.map(item => ({ lineId: item.id, measurements: item.measurements ?? null })) } : {}),
       },
     };
   });

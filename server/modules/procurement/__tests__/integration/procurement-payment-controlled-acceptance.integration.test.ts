@@ -27,8 +27,10 @@ acceptance.sequential("procurement payment controlled acceptance", () => {
 
   registerApPaymentClockAndNumberCases(fixture);
 
+  // Each synthetic transfer gets a distinct source reference. Retries of a
+  // given transfer preserve its source as well as the original request key.
   const pay = (amount: number, key = randomUUID(), actor: string | null = PAYMENT_ACTORS.owner) =>
-    fixture.request("/api/ap-payments", { body: flowPayment(amount), key, actor });
+    fixture.request("/api/ap-payments", { body: { ...flowPayment(amount), referenceNumber: "WIRE-" + key }, key, actor });
 
   async function command(key: string) {
     const result = await fixture.pool.query("SELECT * FROM public.financial_command_results WHERE idempotency_key=$1", [key]);
@@ -65,7 +67,7 @@ acceptance.sequential("procurement payment controlled acceptance", () => {
 
   async function advance(total: number, allocated = 0): Promise<number> {
     return paymentId(await fixture.request("/api/ap-payments", { key: randomUUID(), body: {
-      ...flowPayment(total), paymentDate: "2026-10-01",
+      ...flowPayment(total), paymentDate: "2026-10-01", referenceNumber: "ADVANCE-" + randomUUID(),
       allocations: allocated ? [{ vendorInvoiceId: PAYMENT_FLOW.invoiceA, appliedAmountCents: allocated }] : [],
     } }));
   }
@@ -302,7 +304,8 @@ acceptance.sequential("procurement payment controlled acceptance", () => {
     // covered by Identity's real-PG suite. Retain this actual session cookie.
     await fixture.pool.query("UPDATE identity.users SET active=0 WHERE id=$1", [PAYMENT_ACTORS.delegate]);
     const nextKey = randomUUID(), voidKey = randomUUID();
-    expect(await fixture.request("/api/ap-payments", { body: flowPayment(110_000), key: nextKey, cookie }))
+    const finalPayment = { ...flowPayment(110_000), referenceNumber: "SYNTHETIC-FINAL-WIRE" };
+    expect(await fixture.request("/api/ap-payments", { body: finalPayment, key: nextKey, cookie }))
       .toMatchObject({ status: 403 });
     expect(await fixture.request("/api/ap-payments", { body, key, cookie })).toMatchObject({ status: 403 });
     expect(await fixture.request(`/api/ap-payments/${id}/void`, { body: { reason: "Synthetic retained-cookie attempt" }, key: voidKey, cookie }))
@@ -317,7 +320,7 @@ acceptance.sequential("procurement payment controlled acceptance", () => {
 
     await fixture.pool.query("UPDATE identity.users SET active=1 WHERE id=$1", [PAYMENT_ACTORS.delegate]);
     expect(await fixture.request("/api/ap-payments", { body, key, cookie })).toEqual({ ...accepted, replayed: "true" });
-    paymentId(await fixture.request("/api/ap-payments", { body: flowPayment(110_000), key: nextKey, cookie }));
+    paymentId(await fixture.request("/api/ap-payments", { body: finalPayment, key: nextKey, cookie }));
     await expectBalances(210_000, 0, "paid", "paid");
   });
 

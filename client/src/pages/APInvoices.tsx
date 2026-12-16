@@ -253,6 +253,7 @@ export default function APInvoices() {
                       </TableCell>
                       <TableCell className="text-right font-mono">{formatCents(inv.invoicedAmountCents)}</TableCell>
                       <TableCell className="text-right font-mono font-medium">
+                        {inv.match?.heldCents > 0 && <div className="text-xs">Payable {formatPaymentAmount(inv.match.payableCents)} · Held {formatPaymentAmount(inv.match.heldCents)}</div>}
                         {formatCents(inv.balanceCents)}<div className="text-xs text-muted-foreground">Cash {formatPaymentAmount(inv.paidAmountCents)} · Credits {formatPaymentAmount(inv.creditedAmountCents)}</div>{inv.settlementReviewRequired && <div className="text-xs text-amber-700">{inv.overpaidAmountCents > 0 ? `Review overpayment: ${formatPaymentAmount(inv.overpaidAmountCents)}` : "Historical settlement requires review"}</div>}
                       </TableCell>
                       <TableCell>

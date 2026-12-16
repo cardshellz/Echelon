@@ -126,6 +126,15 @@ databaseTests.sequential("AP financial safeguards with actual0620 and status con
   it("keeps completed settlement and dashboard totals consistent", async () => {
     await pool.query(`INSERT INTO procurement.purchase_orders(id,po_number,vendor_id,status,total_cents) VALUES(10,'PO-A',5,'received',10000);
       INSERT INTO procurement.vendor_invoice_po_links(vendor_invoice_id,purchase_order_id) VALUES(71,10)`);
+    // A header link alone does not establish a payable goods balance.
+    await expect(pay(8000)).rejects.toMatchObject({ statusCode: 409, details: { code: "AP_PAYMENT_INVOICE_SOURCE_REQUIRED" } });
+    expect(await invoice()).toMatchObject({ paid_amount_cents: "0", balance_cents: "10000" });
+    await pool.query(`INSERT INTO procurement.purchase_order_lines
+        (id,purchase_order_id,line_number,line_type,order_qty,received_qty,unit_cost_cents,unit_cost_mills,line_total_cents)
+        VALUES(21,10,1,'product',10,10,1000,100000,10000);
+      INSERT INTO procurement.vendor_invoice_lines
+        (id,vendor_invoice_id,purchase_order_line_id,line_number,qty_invoiced,unit_cost_cents,unit_cost_mills,line_total_cents)
+        VALUES(72,71,21,1,10,1000,100000,10000)`);
     await pay(8000);
     expect(await invoice()).toMatchObject({ status: "partially_paid", paid_amount_cents: "8000", balance_cents: "2000" });
     expect(await service.getApSummary({ now: new Date("2026-10-13T12:00:00Z") })).toMatchObject({ paidAllTimeCents: 8000, paidThisMonthCents: 8000, totalOutstandingCents: 2000 });

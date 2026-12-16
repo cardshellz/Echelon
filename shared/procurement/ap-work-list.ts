@@ -1,3 +1,4 @@
+import { invoicePayableSchema } from "./ap-invoice-settlement";
 import { paymentBalanceSchema, paymentCalendarDateSchema, paymentDateSourceSchema } from "./ap-payment-contract";
 import { z } from "zod";
 
@@ -29,6 +30,7 @@ export const invoiceWorkListItemSchema = z.object({
   invoiceDate: z.string().datetime().nullable(), dueDate: z.string().datetime().nullable(),
   invoicedAmountCents: cents, paidAmountCents: cents, creditedAmountCents:cents.nonnegative().optional(), settledAmountCents:cents.nonnegative().optional(), balanceCents: cents,
   overpaidAmountCents: cents.nonnegative().optional(), settlementReviewRequired: z.boolean().optional(),
+  match: invoicePayableSchema.optional(),
   inboundShipmentId: id.nullable(), currency: z.string(), poNumbers: z.array(z.string()),
 }).strict();
 export const paymentWorkListItemSchema = z.object({

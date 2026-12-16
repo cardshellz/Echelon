@@ -171,6 +171,7 @@ databaseTests.sequential("shipment cost command PostgreSQL guarantees", () => {
     }
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/0722_shipment_cost_performer_vendor.sql"), "utf8"));
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/222_procurement_cost_evidence.sql"), "utf8"));
+    await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000087000022220003_procurement_valuation_approvals.sql"), "utf8"));
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000017000018590001_receipt_shipment_quantity_amendments.sql"), "utf8"));
     commandTablesReady = true;
     database = drizzle(pool, { schema });
@@ -374,7 +375,7 @@ databaseTests.sequential("shipment cost command PostgreSQL guarantees", () => {
   });
 
   it("creates, allocates and audits one charge with a versioned result", async () => {
-    const result = await execute({ operation: "create", resourceId: 1, body: { costType: "insurance", actualCents: 125, vendorId: 5, reason: "Insurance quote" } });
+    const result = await execute({ operation: "create", resourceId: 1, body: { costType: "insurance", allocationMethod: "by_line_count", actualCents: 125, vendorId: 5, reason: "Insurance quote" } });
     expect(result).toMatchObject({ inboundShipmentId: 1, actualCents: 125, estimatedCents: null, currency: "USD", costStatus: "finalized", createdAt: NOW, updatedAt: NOW, version: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect((await pool.query("SELECT actual_total_cost_cents FROM procurement.inbound_shipments WHERE id=1")).rows[0]).toEqual({ actual_total_cost_cents: "625" });
     expect((await pool.query("SELECT SUM(allocated_cents)::text AS total FROM procurement.inbound_freight_allocations")).rows[0].total).toBe("625");
@@ -386,6 +387,15 @@ databaseTests.sequential("shipment cost command PostgreSQL guarantees", () => {
     } });
     const audit = audits[1];
     expect(audit).toMatchObject({ action: "procurement.shipment_cost.created", actor: actorId, timestamp: NOW, changes: { before: null, after: expect.objectContaining({ actualCents: 125, createdAt: NOW.toISOString(), updatedAt: NOW.toISOString() }) }, context: { shipmentId: 1, reason: "Insurance quote" } });
+  });
+
+  it("keeps insurance unallocated until an unlinked shipment has a purchase value", async () => {
+    const result = await execute({ operation: "create", resourceId: 1, body: { costType: "insurance", actualCents: 125, vendorId: 5, reason: "Insurance quote" } });
+    expect(result).toMatchObject({ allocationMethod: "by_value", actualCents: 125 });
+    const shipment = (await pool.query("SELECT actual_total_cost_cents FROM procurement.inbound_shipments WHERE id=1")).rows[0];
+    expect(shipment.actual_total_cost_cents).toBe("625");
+    const allocations = await pool.query("SELECT shipment_cost_id,allocated_cents FROM procurement.inbound_freight_allocations");
+    expect(allocations.rows).toEqual([{ shipment_cost_id: 31, allocated_cents: "500" }]);
   });
 
   it("rejects overflow in mixed actual/estimate effective totals even when each separate total is safe", async () => {

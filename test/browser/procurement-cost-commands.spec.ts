@@ -123,6 +123,32 @@ for (const protectedBy of ["header", "source"] as const) {
   });
 }
 
+test("previewing a bill does not post it and saving preserves the reviewed split and reference", async ({ page }) => {
+  const { state, failures } = await setup(page);
+  await page.route("**/api/inbound-shipments/42/costs/preview", route => route.fulfill({ json: {
+    version: nextVersion, pending: false, lines: [{ lineId: 77, sku: "SKU-A", cents: 450 }, { lineId: 78, sku: "SKU-B", cents: 300 }],
+  } }));
+  await page.getByRole("button", { name: "Add Cost", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Add Shipment Cost", exact: true });
+  await dialog.getByRole("spinbutton").fill("7.50");
+  await dialog.getByLabel("Bill or line reference").fill("F-1042");
+  const preview = dialog.getByRole("region", { name: "Allocation preview" });
+  await dialog.getByRole("button", { name: "Preview split" }).click();
+  await expect(preview).toContainText("$4.50");
+  await expect(preview).toContainText("$3.00");
+  await dialog.getByRole("spinbutton").fill("7.51");
+  await expect(preview).toHaveCount(0);
+  await dialog.getByRole("spinbutton").fill("7.50");
+  await dialog.getByRole("button", { name: "Preview split" }).click();
+  await expect(preview).toBeVisible();
+  expect(state.commands).toHaveLength(0);
+  await dialog.getByRole("button", { name: "Add Cost", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(state.commands).toHaveLength(1);
+  expect(state.commands[0].body).toMatchObject({ sourceReference: "F-1042", actualCents: 750, allocationVersion: nextVersion });
+  expect(failures).toEqual([]);
+});
+
 test("lost create response retries the original key and creates one cost", async ({ page }) => {
   const { state, failures } = await setup(page, { lostCreateResponse: true });
   await page.getByRole("button", { name: "Add Cost", exact: true }).click();
