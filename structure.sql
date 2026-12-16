@@ -4287,6 +4287,23 @@ $$;
 
 
 --
+-- Name: guard_directed_putaway_credit(); Type: FUNCTION; Schema: inventory; Owner: -
+--
+
+CREATE FUNCTION inventory.guard_directed_putaway_credit() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM inventory.inventory_transactions
+      WHERE id = NEW.transfer_id AND reference_type = 'receiving_putaway') THEN
+    RAISE EXCEPTION 'Directed putaway cannot also earn manual replenishment credit' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: guard_ebay_automatic_publication_recovery(); Type: FUNCTION; Schema: inventory; Owner: -
 --
 
@@ -8792,6 +8809,24 @@ $$;
 
 
 --
+-- Name: propagate_plan_exclusivity_group(); Type: FUNCTION; Schema: membership; Owner: -
+--
+
+CREATE FUNCTION membership.propagate_plan_exclusivity_group() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF NEW.exclusivity_group IS DISTINCT FROM OLD.exclusivity_group THEN
+    UPDATE membership.member_subscriptions
+       SET exclusivity_group = COALESCE(NULLIF(TRIM(NEW.exclusivity_group), ''), 'storefront_membership')
+     WHERE plan_id = NEW.id;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: reject_marketing_signup_config_audit_mutation(); Type: FUNCTION; Schema: membership; Owner: -
 --
 
@@ -8813,6 +8848,27 @@ CREATE FUNCTION membership.reject_portal_config_audit_mutation() RETURNS trigger
     AS $$
 BEGIN
   RAISE EXCEPTION 'membership.portal_config_audit_events is append-only';
+END;
+$$;
+
+
+--
+-- Name: sync_member_subscription_exclusivity_group(); Type: FUNCTION; Schema: membership; Owner: -
+--
+
+CREATE FUNCTION membership.sync_member_subscription_exclusivity_group() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  plan_group text;
+BEGIN
+  SELECT COALESCE(NULLIF(TRIM(p.exclusivity_group), ''), 'storefront_membership')
+    INTO plan_group
+    FROM membership.plans p
+   WHERE p.id = NEW.plan_id;
+
+  NEW.exclusivity_group := COALESCE(plan_group, NULLIF(TRIM(NEW.exclusivity_group), ''), 'storefront_membership');
+  RETURN NEW;
 END;
 $$;
 
@@ -11317,6 +11373,72 @@ END $$;
 
 
 --
+-- Name: guard_putaway_allocation(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.guard_putaway_allocation() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF TG_OP <> 'INSERT' THEN
+    RAISE EXCEPTION 'Putaway allocations are immutable' USING ERRCODE = '23514';
+  END IF;
+  -- The referenced movement, original receipt lot, line and audit must agree.
+  -- A different transfer (even for the same SKU and quantity) is not credit.
+  IF NOT EXISTS (
+    SELECT 1 FROM inventory.inventory_transactions t
+    JOIN procurement.receiving_lines l ON l.id = NEW.receiving_line_id
+    JOIN inventory.inventory_transactions r ON r.receiving_line_id = l.id
+      AND r.transaction_type = 'receipt' AND r.voided_at IS NULL
+      AND r.to_location_id = l.putaway_location_id AND r.product_variant_id = l.product_variant_id
+      AND r.inventory_lot_id = t.inventory_lot_id
+    JOIN public.audit_events e ON e.id = NEW.audit_id
+      AND e.actor = NEW.actor AND e.action = 'procurement.receiving.putaway_moved'
+      AND e.target = ('receiving-line:' || l.id::text)
+      AND e.context->>'commandKey' = NEW.command_key
+      AND e.changes->>'transferReceiptId' = t.id::text
+      AND e.changes->>'movedQty' = NEW.variant_quantity::text
+    WHERE t.id = NEW.transfer_id AND t.transaction_type = 'transfer' AND t.voided_at IS NULL
+      AND t.reference_type = 'receiving_putaway' AND t.reference_id = NEW.request_hash
+      AND t.user_id = NEW.actor AND t.variant_qty_delta = NEW.variant_quantity
+      AND t.product_variant_id = l.product_variant_id AND t.units_per_variant_snapshot = l.units_per_variant_snapshot
+      AND t.from_location_id = l.putaway_location_id AND t.to_location_id <> t.from_location_id
+      AND l.putaway_complete = 0
+      AND NEW.result @> jsonb_build_object('transferReceiptId', t.id, 'commandKey', NEW.command_key,
+        'taskVersion', NEW.task_version, 'receivingLineId', l.id, 'receivingOrderId', l.receiving_order_id,
+        'fromLocationId', t.from_location_id, 'toLocationId', t.to_location_id, 'movedQty', NEW.variant_quantity)
+  ) THEN
+    RAISE EXCEPTION 'Putaway allocation lacks matching movement evidence' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: guard_putaway_audit(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.guard_putaway_audit() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  protected_actions CONSTANT text[] := ARRAY[
+    'procurement.receiving.putaway_moved',
+    'procurement.receiving.putaway_resolved_by_reversal'
+  ];
+BEGIN
+  IF OLD.action = ANY(protected_actions)
+    OR (TG_OP = 'UPDATE' AND NEW.action = ANY(protected_actions)) THEN
+    RAISE EXCEPTION 'Putaway audit records are immutable' USING ERRCODE = '23514';
+  END IF;
+  IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: guard_receiving_quarantine_history(); Type: FUNCTION; Schema: procurement; Owner: -
 --
 
@@ -12574,6 +12696,19 @@ BEGIN
   RETURN NEW;
 END;
 $_$;
+
+
+--
+-- Name: guard_financial_command_operator(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.guard_financial_command_operator() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  RAISE EXCEPTION 'Command operator bindings are immutable' USING ERRCODE = '23514';
+END;
+$$;
 
 
 --
@@ -29458,6 +29593,7 @@ CREATE TABLE inventory.transfer_followups (
     created_at timestamp with time zone NOT NULL,
     completed_at timestamp with time zone,
     last_error text,
+    putaway_claimed_until timestamp with time zone,
     CONSTRAINT transfer_followups_actor_check CHECK ((btrim(actor) <> ''::text))
 );
 
@@ -31605,7 +31741,232 @@ CREATE TABLE membership.member_subscriptions (
     payment_method_id character varying(100),
     revision_id character varying(50),
     plan_billing_option_id character varying,
-    subscription_group_id character varying
+    subscription_group_id character varying,
+    exclusivity_group text DEFAULT 'storefront_membership'::text NOT NULL
+);
+
+
+--
+-- Name: plan_benefit_assignments; Type: TABLE; Schema: membership; Owner: -
+--
+
+CREATE TABLE membership.plan_benefit_assignments (
+    id character varying DEFAULT gen_random_uuid() NOT NULL,
+    plan_id character varying NOT NULL,
+    benefit_id character varying NOT NULL,
+    label_override text,
+    value text,
+    display_order integer DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now(),
+    updated_at timestamp with time zone DEFAULT now(),
+    show_on_homepage boolean DEFAULT false NOT NULL,
+    highlight_upgrade boolean DEFAULT false NOT NULL,
+    comparison_value text,
+    show_on_home_override boolean,
+    show_on_landing_override boolean,
+    show_on_flyin_override boolean,
+    detail_text_override text,
+    home_condensed_text_override text,
+    enabled boolean DEFAULT false NOT NULL,
+    numeric_value_cents integer,
+    percentage_bp integer,
+    home_short_text_override text,
+    cart_progress_text_template_override text,
+    show_on_pdp_override boolean,
+    show_on_cart_override boolean,
+    show_on_portal_override boolean,
+    shipping_group_id integer,
+    destination_policy jsonb,
+    destination_policy_version integer DEFAULT 0 NOT NULL,
+    CONSTRAINT plan_benefit_assignments_destination_policy_shape CHECK (((destination_policy IS NULL) OR (jsonb_typeof(destination_policy) = 'object'::text)))
+);
+
+
+--
+-- Name: plan_benefit_channel_policies; Type: TABLE; Schema: membership; Owner: -
+--
+
+CREATE TABLE membership.plan_benefit_channel_policies (
+    id character varying DEFAULT gen_random_uuid() NOT NULL,
+    plan_benefit_assignment_id character varying NOT NULL,
+    channel_key text NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    channel_id integer NOT NULL,
+    mode text DEFAULT 'enabled'::text NOT NULL,
+    numeric_value_cents_override integer,
+    percentage_bp_override integer,
+    value_override text,
+    label_override text,
+    home_condensed_text_override text,
+    detail_text_override text,
+    cart_progress_text_template_override text,
+    CONSTRAINT plan_benefit_channel_policies_mode_chk CHECK ((mode = ANY (ARRAY['inherit'::text, 'enabled'::text, 'disabled'::text, 'override'::text])))
+);
+
+
+--
+-- Name: plan_benefits; Type: TABLE; Schema: membership; Owner: -
+--
+
+CREATE TABLE membership.plan_benefits (
+    id character varying DEFAULT gen_random_uuid() NOT NULL,
+    label text NOT NULL,
+    icon text,
+    display_order integer DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now(),
+    updated_at timestamp with time zone DEFAULT now(),
+    show_on_home boolean DEFAULT true NOT NULL,
+    show_on_landing boolean DEFAULT true NOT NULL,
+    show_on_flyin boolean DEFAULT true NOT NULL,
+    home_condensed_text text,
+    detail_text text,
+    kind text DEFAULT 'display_only'::text NOT NULL,
+    home_short_text text,
+    cart_progress_text_template text,
+    show_on_pdp boolean DEFAULT false NOT NULL,
+    show_on_cart boolean DEFAULT false NOT NULL,
+    show_on_portal boolean DEFAULT false NOT NULL,
+    effect_key text
+);
+
+
+--
+-- Name: plans; Type: TABLE; Schema: membership; Owner: -
+--
+
+CREATE TABLE membership.plans (
+    id character varying DEFAULT gen_random_uuid() NOT NULL,
+    name text NOT NULL,
+    billing_interval text NOT NULL,
+    description text,
+    features text[],
+    free_shipping_threshold numeric(10,2),
+    rewards_multiplier numeric(5,2),
+    shopify_product_id text,
+    shopify_variant_id text,
+    is_active boolean DEFAULT true NOT NULL,
+    trial_days integer DEFAULT 0,
+    intro_price numeric(10,2),
+    intro_period_days integer,
+    pricing_mode text DEFAULT 'flat'::text NOT NULL,
+    flat_discount_percent numeric(5,2) DEFAULT '0'::numeric,
+    customer_tag text,
+    shopify_price_rule_id text,
+    trial_cancellation_allowed boolean DEFAULT true NOT NULL,
+    trial_refund_mode text DEFAULT 'full'::text NOT NULL,
+    post_trial_cancellation_allowed boolean DEFAULT false NOT NULL,
+    post_trial_refund_mode text DEFAULT 'none'::text NOT NULL,
+    is_free_tier boolean DEFAULT false NOT NULL,
+    promotional_period_mode text DEFAULT 'sequential'::text NOT NULL,
+    points_expiry_mode text DEFAULT 'never'::text NOT NULL,
+    points_expiry_days integer,
+    display_order integer DEFAULT 0 NOT NULL,
+    icon text,
+    icon_url text,
+    storefront_badge_text text,
+    savings_badge_template text,
+    klaviyo_list_id text,
+    auto_renew_enabled boolean DEFAULT false NOT NULL,
+    show_in_portal_upsell boolean DEFAULT false,
+    collection_badge_style text DEFAULT 'ribbon'::text,
+    product_badge_style text DEFAULT 'supply_drop'::text,
+    ribbon_variant text DEFAULT 'orange_on_black'::text,
+    collection_badge_text text,
+    product_badge_text text,
+    promo_auto_convert_enabled boolean DEFAULT true NOT NULL,
+    pill_verb text DEFAULT 'SAVED'::text,
+    pill_left_bg text DEFAULT '#059669'::text,
+    pill_left_text_color text DEFAULT '#ffffff'::text,
+    pill_right_bg text DEFAULT '#1a1a2e'::text,
+    pill_right_text_color text DEFAULT '#fbc926'::text,
+    pill_shimmer_style text DEFAULT 'metallic_sweep'::text,
+    pill_border_radius text DEFAULT '0'::text,
+    pill_upsell_verb text DEFAULT 'SAVE'::text,
+    pill_scale integer DEFAULT 100,
+    member_price_color text,
+    pill_border_color text,
+    pill_border_width numeric(5,2) DEFAULT '0'::numeric,
+    pill_border_opacity integer DEFAULT 35,
+    shopify_selling_plan_id character varying(100),
+    includes_dropship boolean DEFAULT false,
+    sku character varying(100),
+    shopify_product_handle character varying(200),
+    upgrade_to_plan_id text,
+    shopify_selling_plan_gid character varying(100),
+    billing_interval_count integer DEFAULT 1,
+    price_cents integer,
+    priority_modifier integer DEFAULT 0 NOT NULL,
+    rewards_bar_bg text,
+    rewards_bar_text_color text,
+    rewards_bar_value_color text,
+    storefront_name text,
+    primary_color text,
+    flat_discount_bp integer,
+    free_shipping_threshold_cents integer,
+    rewards_combines_product boolean DEFAULT true NOT NULL,
+    rewards_combines_order boolean DEFAULT true NOT NULL,
+    rewards_combines_shipping boolean DEFAULT true NOT NULL,
+    rewards_code_expiry_days integer DEFAULT 2 NOT NULL,
+    tier_level integer DEFAULT 0 NOT NULL,
+    is_available_for_purchase boolean DEFAULT false NOT NULL,
+    points_expiry_notice_days integer DEFAULT 30 NOT NULL,
+    exclusivity_group text DEFAULT 'storefront_membership'::text NOT NULL,
+    CONSTRAINT plans_purchase_availability_check CHECK (((is_available_for_purchase = false) OR ((is_active = true) AND (is_free_tier = false))))
+);
+
+
+--
+-- Name: COLUMN plans.upgrade_to_plan_id; Type: COMMENT; Schema: membership; Owner: -
+--
+
+COMMENT ON COLUMN membership.plans.upgrade_to_plan_id IS 'The plan this one upgrades to (defines upgrade path in member portal)';
+
+
+--
+-- Name: app_settings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.app_settings (
+    id character varying DEFAULT gen_random_uuid() NOT NULL,
+    shopify_shop_domain text,
+    shopify_access_token text,
+    content_gating_enabled boolean DEFAULT false NOT NULL,
+    upsell_widget_enabled boolean DEFAULT false NOT NULL,
+    notifications_enabled boolean DEFAULT true NOT NULL,
+    email_provider text,
+    email_api_key text,
+    from_email text,
+    from_name text,
+    blockchain_rewards_enabled boolean DEFAULT false NOT NULL,
+    blockchain_network text,
+    token_contract_address text,
+    token_symbol text,
+    token_decimals integer DEFAULT 8,
+    redemption_rate numeric(10,2) DEFAULT 100,
+    wallet_provider_api_key text,
+    treasury_wallet_address text,
+    klaviyo_api_key text,
+    klaviyo_list_id text,
+    klaviyo_all_members_list_id text,
+    klaviyo_back_in_stock_list_id text,
+    klaviyo_sync_on_signup boolean DEFAULT true NOT NULL,
+    rewards_currency_name text DEFAULT 'SHELL'::text,
+    rewards_currency_name_plural text DEFAULT 'SHELL Points'::text,
+    collection_badge_style text DEFAULT 'ribbon'::text,
+    product_badge_style text DEFAULT 'supply_drop'::text,
+    ribbon_variant text DEFAULT 'orange_on_black'::text,
+    product_badge_icon text DEFAULT 'cart'::text,
+    product_badge_subtitle text DEFAULT 'Earn rewards with every purchase'::text,
+    collection_badge_text text,
+    product_badge_text text,
+    portal_hmac_secret text,
+    updated_at timestamp without time zone DEFAULT now(),
+    min_redemption_points integer DEFAULT 100 NOT NULL,
+    rewards_combinability_enabled boolean DEFAULT false NOT NULL,
+    storefront_benefit_channel_id integer,
+    dropship_channel_id integer
 );
 
 
@@ -31614,17 +31975,61 @@ CREATE TABLE membership.member_subscriptions (
 --
 
 CREATE VIEW membership.member_current_membership AS
- SELECT DISTINCT ON (member_id) member_id,
-    id AS subscription_id,
-    plan_id,
-    status,
-    billing_interval,
-    cycle_ends_at,
-    scheduled_plan_id,
-    created_at AS updated_at
-   FROM membership.member_subscriptions ms
-  WHERE (status = ANY (ARRAY['active'::text, 'pending_downgrade'::text, 'pending_cancellation'::text]))
-  ORDER BY member_id, created_at DESC;
+ WITH storefront_channel AS (
+         SELECT app_settings.storefront_benefit_channel_id AS channel_id
+           FROM public.app_settings
+         LIMIT 1
+        ), plan_storefront_capabilities AS (
+         SELECT p.id AS plan_id,
+            p.tier_level,
+            p.is_free_tier,
+            p.exclusivity_group,
+                CASE
+                    WHEN (EXISTS ( SELECT 1
+                       FROM (membership.plan_benefit_assignments pba
+                         JOIN membership.plan_benefits pb ON (((pb.id)::text = (pba.benefit_id)::text)))
+                      WHERE (((pba.plan_id)::text = (p.id)::text) AND (pb.kind = ANY (ARRAY['wholesale_percent'::text, 'free_shipping_threshold'::text])) AND (pba.shipping_group_id IS NULL)))) THEN (EXISTS ( SELECT 1
+                       FROM (((membership.plan_benefit_assignments pba
+                         JOIN membership.plan_benefits pb ON (((pb.id)::text = (pba.benefit_id)::text)))
+                         LEFT JOIN storefront_channel sc ON (true))
+                         LEFT JOIN membership.plan_benefit_channel_policies pbcp ON ((((pbcp.plan_benefit_assignment_id)::text = (pba.id)::text) AND (sc.channel_id IS NOT NULL) AND (pbcp.channel_id = sc.channel_id))))
+                      WHERE (((pba.plan_id)::text = (p.id)::text) AND (pb.kind = ANY (ARRAY['wholesale_percent'::text, 'free_shipping_threshold'::text])) AND (pba.shipping_group_id IS NULL) AND (pba.enabled = true) AND ((pbcp.id IS NULL) OR (COALESCE(pbcp.mode,
+                            CASE
+                                WHEN pbcp.enabled THEN 'enabled'::text
+                                ELSE 'disabled'::text
+                            END) = 'inherit'::text) OR ((COALESCE(pbcp.mode, ''::text) <> 'disabled'::text) AND (pbcp.enabled = true))))))
+                    ELSE ((COALESCE(p.flat_discount_bp, 0) > 0) OR (COALESCE(p.free_shipping_threshold_cents, 0) > 0))
+                END AS has_pricing_or_shipping_benefit,
+                CASE
+                    WHEN (EXISTS ( SELECT 1
+                       FROM (membership.plan_benefit_assignments pba
+                         JOIN membership.plan_benefits pb ON (((pb.id)::text = (pba.benefit_id)::text)))
+                      WHERE (((pba.plan_id)::text = (p.id)::text) AND (pb.kind = ANY (ARRAY['wholesale_percent'::text, 'free_shipping_threshold'::text, 'rewards_percent'::text])) AND (pba.shipping_group_id IS NULL)))) THEN (EXISTS ( SELECT 1
+                       FROM (((membership.plan_benefit_assignments pba
+                         JOIN membership.plan_benefits pb ON (((pb.id)::text = (pba.benefit_id)::text)))
+                         LEFT JOIN storefront_channel sc ON (true))
+                         LEFT JOIN membership.plan_benefit_channel_policies pbcp ON ((((pbcp.plan_benefit_assignment_id)::text = (pba.id)::text) AND (sc.channel_id IS NOT NULL) AND (pbcp.channel_id = sc.channel_id))))
+                      WHERE (((pba.plan_id)::text = (p.id)::text) AND (pb.kind = ANY (ARRAY['wholesale_percent'::text, 'free_shipping_threshold'::text, 'rewards_percent'::text])) AND (pba.shipping_group_id IS NULL) AND (pba.enabled = true) AND ((pbcp.id IS NULL) OR (COALESCE(pbcp.mode,
+                            CASE
+                                WHEN pbcp.enabled THEN 'enabled'::text
+                                ELSE 'disabled'::text
+                            END) = 'inherit'::text) OR ((COALESCE(pbcp.mode, ''::text) <> 'disabled'::text) AND (pbcp.enabled = true))))))
+                    ELSE ((p.exclusivity_group = 'storefront_membership'::text) OR (p.is_free_tier = true) OR (COALESCE(p.flat_discount_bp, 0) > 0) OR (COALESCE(p.free_shipping_threshold_cents, 0) > 0))
+                END AS has_any_storefront_benefit
+           FROM membership.plans p
+        )
+ SELECT DISTINCT ON (ms.member_id) ms.member_id,
+    ms.id AS subscription_id,
+    ms.plan_id,
+    ms.status,
+    ms.billing_interval,
+    ms.cycle_ends_at,
+    ms.scheduled_plan_id,
+    ms.created_at AS updated_at
+   FROM (membership.member_subscriptions ms
+     JOIN plan_storefront_capabilities cap ON (((cap.plan_id)::text = (ms.plan_id)::text)))
+  WHERE ((ms.status = ANY (ARRAY['active'::text, 'pending_downgrade'::text, 'pending_cancellation'::text])) AND (cap.has_any_storefront_benefit = true))
+  ORDER BY ms.member_id, cap.has_pricing_or_shipping_benefit DESC, COALESCE(cap.tier_level, 0) DESC, cap.is_free_tier, ms.amount_paid_cents DESC, ms.created_at DESC;
 
 
 --
@@ -31865,92 +32270,6 @@ CREATE TABLE membership.order_item_plan_savings_snapshots (
 
 
 --
--- Name: plan_benefit_assignments; Type: TABLE; Schema: membership; Owner: -
---
-
-CREATE TABLE membership.plan_benefit_assignments (
-    id character varying DEFAULT gen_random_uuid() NOT NULL,
-    plan_id character varying NOT NULL,
-    benefit_id character varying NOT NULL,
-    label_override text,
-    value text,
-    display_order integer DEFAULT 0 NOT NULL,
-    created_at timestamp with time zone DEFAULT now(),
-    updated_at timestamp with time zone DEFAULT now(),
-    show_on_homepage boolean DEFAULT false NOT NULL,
-    highlight_upgrade boolean DEFAULT false NOT NULL,
-    comparison_value text,
-    show_on_home_override boolean,
-    show_on_landing_override boolean,
-    show_on_flyin_override boolean,
-    detail_text_override text,
-    home_condensed_text_override text,
-    enabled boolean DEFAULT false NOT NULL,
-    numeric_value_cents integer,
-    percentage_bp integer,
-    home_short_text_override text,
-    cart_progress_text_template_override text,
-    show_on_pdp_override boolean,
-    show_on_cart_override boolean,
-    show_on_portal_override boolean,
-    shipping_group_id integer,
-    destination_policy jsonb,
-    destination_policy_version integer DEFAULT 0 NOT NULL,
-    CONSTRAINT plan_benefit_assignments_destination_policy_shape CHECK (((destination_policy IS NULL) OR (jsonb_typeof(destination_policy) = 'object'::text)))
-);
-
-
---
--- Name: plan_benefit_channel_policies; Type: TABLE; Schema: membership; Owner: -
---
-
-CREATE TABLE membership.plan_benefit_channel_policies (
-    id character varying DEFAULT gen_random_uuid() NOT NULL,
-    plan_benefit_assignment_id character varying NOT NULL,
-    channel_key text NOT NULL,
-    enabled boolean DEFAULT true NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    channel_id integer NOT NULL,
-    mode text DEFAULT 'enabled'::text NOT NULL,
-    numeric_value_cents_override integer,
-    percentage_bp_override integer,
-    value_override text,
-    label_override text,
-    home_condensed_text_override text,
-    detail_text_override text,
-    cart_progress_text_template_override text,
-    CONSTRAINT plan_benefit_channel_policies_mode_chk CHECK ((mode = ANY (ARRAY['inherit'::text, 'enabled'::text, 'disabled'::text, 'override'::text])))
-);
-
-
---
--- Name: plan_benefits; Type: TABLE; Schema: membership; Owner: -
---
-
-CREATE TABLE membership.plan_benefits (
-    id character varying DEFAULT gen_random_uuid() NOT NULL,
-    label text NOT NULL,
-    icon text,
-    display_order integer DEFAULT 0 NOT NULL,
-    created_at timestamp with time zone DEFAULT now(),
-    updated_at timestamp with time zone DEFAULT now(),
-    show_on_home boolean DEFAULT true NOT NULL,
-    show_on_landing boolean DEFAULT true NOT NULL,
-    show_on_flyin boolean DEFAULT true NOT NULL,
-    home_condensed_text text,
-    detail_text text,
-    kind text DEFAULT 'display_only'::text NOT NULL,
-    home_short_text text,
-    cart_progress_text_template text,
-    show_on_pdp boolean DEFAULT false NOT NULL,
-    show_on_cart boolean DEFAULT false NOT NULL,
-    show_on_portal boolean DEFAULT false NOT NULL,
-    effect_key text
-);
-
-
---
 -- Name: plan_billing_options; Type: TABLE; Schema: membership; Owner: -
 --
 
@@ -32122,97 +32441,6 @@ CREATE TABLE membership.plan_variant_overrides (
     fixed_price numeric(10,2),
     is_active boolean DEFAULT true NOT NULL
 );
-
-
---
--- Name: plans; Type: TABLE; Schema: membership; Owner: -
---
-
-CREATE TABLE membership.plans (
-    id character varying DEFAULT gen_random_uuid() NOT NULL,
-    name text NOT NULL,
-    billing_interval text NOT NULL,
-    description text,
-    features text[],
-    free_shipping_threshold numeric(10,2),
-    rewards_multiplier numeric(5,2),
-    shopify_product_id text,
-    shopify_variant_id text,
-    is_active boolean DEFAULT true NOT NULL,
-    trial_days integer DEFAULT 0,
-    intro_price numeric(10,2),
-    intro_period_days integer,
-    pricing_mode text DEFAULT 'flat'::text NOT NULL,
-    flat_discount_percent numeric(5,2) DEFAULT '0'::numeric,
-    customer_tag text,
-    shopify_price_rule_id text,
-    trial_cancellation_allowed boolean DEFAULT true NOT NULL,
-    trial_refund_mode text DEFAULT 'full'::text NOT NULL,
-    post_trial_cancellation_allowed boolean DEFAULT false NOT NULL,
-    post_trial_refund_mode text DEFAULT 'none'::text NOT NULL,
-    is_free_tier boolean DEFAULT false NOT NULL,
-    promotional_period_mode text DEFAULT 'sequential'::text NOT NULL,
-    points_expiry_mode text DEFAULT 'never'::text NOT NULL,
-    points_expiry_days integer,
-    display_order integer DEFAULT 0 NOT NULL,
-    icon text,
-    icon_url text,
-    storefront_badge_text text,
-    savings_badge_template text,
-    klaviyo_list_id text,
-    auto_renew_enabled boolean DEFAULT false NOT NULL,
-    show_in_portal_upsell boolean DEFAULT false,
-    collection_badge_style text DEFAULT 'ribbon'::text,
-    product_badge_style text DEFAULT 'supply_drop'::text,
-    ribbon_variant text DEFAULT 'orange_on_black'::text,
-    collection_badge_text text,
-    product_badge_text text,
-    promo_auto_convert_enabled boolean DEFAULT true NOT NULL,
-    pill_verb text DEFAULT 'SAVED'::text,
-    pill_left_bg text DEFAULT '#059669'::text,
-    pill_left_text_color text DEFAULT '#ffffff'::text,
-    pill_right_bg text DEFAULT '#1a1a2e'::text,
-    pill_right_text_color text DEFAULT '#fbc926'::text,
-    pill_shimmer_style text DEFAULT 'metallic_sweep'::text,
-    pill_border_radius text DEFAULT '0'::text,
-    pill_upsell_verb text DEFAULT 'SAVE'::text,
-    pill_scale integer DEFAULT 100,
-    member_price_color text,
-    pill_border_color text,
-    pill_border_width numeric(5,2) DEFAULT '0'::numeric,
-    pill_border_opacity integer DEFAULT 35,
-    shopify_selling_plan_id character varying(100),
-    includes_dropship boolean DEFAULT false,
-    sku character varying(100),
-    shopify_product_handle character varying(200),
-    upgrade_to_plan_id text,
-    shopify_selling_plan_gid character varying(100),
-    billing_interval_count integer DEFAULT 1,
-    price_cents integer,
-    priority_modifier integer DEFAULT 0 NOT NULL,
-    rewards_bar_bg text,
-    rewards_bar_text_color text,
-    rewards_bar_value_color text,
-    storefront_name text,
-    primary_color text,
-    flat_discount_bp integer,
-    free_shipping_threshold_cents integer,
-    rewards_combines_product boolean DEFAULT true NOT NULL,
-    rewards_combines_order boolean DEFAULT true NOT NULL,
-    rewards_combines_shipping boolean DEFAULT true NOT NULL,
-    rewards_code_expiry_days integer DEFAULT 2 NOT NULL,
-    tier_level integer DEFAULT 0 NOT NULL,
-    is_available_for_purchase boolean DEFAULT false NOT NULL,
-    points_expiry_notice_days integer DEFAULT 30 NOT NULL,
-    CONSTRAINT plans_purchase_availability_check CHECK (((is_available_for_purchase = false) OR ((is_active = true) AND (is_free_tier = false))))
-);
-
-
---
--- Name: COLUMN plans.upgrade_to_plan_id; Type: COMMENT; Schema: membership; Owner: -
---
-
-COMMENT ON COLUMN membership.plans.upgrade_to_plan_id IS 'The plan this one upgrades to (defines upgrade path in member portal)';
 
 
 --
@@ -36698,6 +36926,28 @@ ALTER TABLE procurement.purchasing_recommendation_po_handoffs ALTER COLUMN id AD
 
 
 --
+-- Name: putaway_movement_allocations; Type: TABLE; Schema: procurement; Owner: -
+--
+
+CREATE TABLE procurement.putaway_movement_allocations (
+    transfer_id integer NOT NULL,
+    audit_id bigint NOT NULL,
+    receiving_line_id integer NOT NULL,
+    command_key text NOT NULL,
+    task_version text NOT NULL,
+    request_hash text NOT NULL,
+    variant_quantity integer NOT NULL,
+    actor text NOT NULL,
+    occurred_at timestamp with time zone NOT NULL,
+    result jsonb NOT NULL,
+    CONSTRAINT putaway_positive_quantity CHECK ((variant_quantity > 0)),
+    CONSTRAINT putaway_valid_actor CHECK ((btrim(actor) <> ''::text)),
+    CONSTRAINT putaway_valid_command_key CHECK ((command_key ~ '^[A-Za-z0-9][A-Za-z0-9._:/-]{7,199}$'::text)),
+    CONSTRAINT putaway_valid_versions CHECK (((task_version ~ '^[a-f0-9]{64}$'::text) AND (request_hash ~ '^[a-f0-9]{64}$'::text)))
+);
+
+
+--
 -- Name: receipt_cost_attempts; Type: TABLE; Schema: procurement; Owner: -
 --
 
@@ -38472,52 +38722,6 @@ ALTER TABLE public.adjustment_reasons ALTER COLUMN id ADD GENERATED ALWAYS AS ID
 
 
 --
--- Name: app_settings; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.app_settings (
-    id character varying DEFAULT gen_random_uuid() NOT NULL,
-    shopify_shop_domain text,
-    shopify_access_token text,
-    content_gating_enabled boolean DEFAULT false NOT NULL,
-    upsell_widget_enabled boolean DEFAULT false NOT NULL,
-    notifications_enabled boolean DEFAULT true NOT NULL,
-    email_provider text,
-    email_api_key text,
-    from_email text,
-    from_name text,
-    blockchain_rewards_enabled boolean DEFAULT false NOT NULL,
-    blockchain_network text,
-    token_contract_address text,
-    token_symbol text,
-    token_decimals integer DEFAULT 8,
-    redemption_rate numeric(10,2) DEFAULT 100,
-    wallet_provider_api_key text,
-    treasury_wallet_address text,
-    klaviyo_api_key text,
-    klaviyo_list_id text,
-    klaviyo_all_members_list_id text,
-    klaviyo_back_in_stock_list_id text,
-    klaviyo_sync_on_signup boolean DEFAULT true NOT NULL,
-    rewards_currency_name text DEFAULT 'SHELL'::text,
-    rewards_currency_name_plural text DEFAULT 'SHELL Points'::text,
-    collection_badge_style text DEFAULT 'ribbon'::text,
-    product_badge_style text DEFAULT 'supply_drop'::text,
-    ribbon_variant text DEFAULT 'orange_on_black'::text,
-    product_badge_icon text DEFAULT 'cart'::text,
-    product_badge_subtitle text DEFAULT 'Earn rewards with every purchase'::text,
-    collection_badge_text text,
-    product_badge_text text,
-    portal_hmac_secret text,
-    updated_at timestamp without time zone DEFAULT now(),
-    min_redemption_points integer DEFAULT 100 NOT NULL,
-    rewards_combinability_enabled boolean DEFAULT false NOT NULL,
-    storefront_benefit_channel_id integer,
-    dropship_channel_id integer
-);
-
-
---
 -- Name: audit_events; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -38940,6 +39144,19 @@ CREATE SEQUENCE public.dropship_vendors_id_seq
 --
 
 ALTER SEQUENCE public.dropship_vendors_id_seq OWNED BY public.dropship_vendors.id;
+
+
+--
+-- Name: financial_command_operators; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.financial_command_operators (
+    command_result_id bigint NOT NULL,
+    actor_binding_hash text NOT NULL,
+    intent_scope_hash text NOT NULL,
+    CONSTRAINT financial_command_operators_hash_chk CHECK ((actor_binding_hash ~ '^[a-f0-9]{64}$'::text)),
+    CONSTRAINT financial_command_operators_scope_chk CHECK ((intent_scope_hash ~ '^[a-f0-9]{64}$'::text))
+);
 
 
 --
@@ -53676,6 +53893,30 @@ ALTER TABLE ONLY procurement.purchasing_recommendation_po_handoffs
 
 
 --
+-- Name: putaway_movement_allocations putaway_movement_allocations_audit_id_key; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.putaway_movement_allocations
+    ADD CONSTRAINT putaway_movement_allocations_audit_id_key UNIQUE (audit_id);
+
+
+--
+-- Name: putaway_movement_allocations putaway_movement_allocations_command_key_key; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.putaway_movement_allocations
+    ADD CONSTRAINT putaway_movement_allocations_command_key_key UNIQUE (command_key);
+
+
+--
+-- Name: putaway_movement_allocations putaway_movement_allocations_pkey; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.putaway_movement_allocations
+    ADD CONSTRAINT putaway_movement_allocations_pkey PRIMARY KEY (transfer_id);
+
+
+--
 -- Name: receipt_cost_attempts receipt_cost_attempts_pkey; Type: CONSTRAINT; Schema: procurement; Owner: -
 --
 
@@ -54441,6 +54682,14 @@ ALTER TABLE ONLY public.dropship_vendors
 
 ALTER TABLE ONLY public.dropship_vendors
     ADD CONSTRAINT dropship_vendors_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: financial_command_operators financial_command_operators_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.financial_command_operators
+    ADD CONSTRAINT financial_command_operators_pkey PRIMARY KEY (command_result_id);
 
 
 --
@@ -61281,10 +61530,10 @@ CREATE UNIQUE INDEX uq_back_in_stock_subscriptions_shop_email_variant ON members
 
 
 --
--- Name: uq_member_subscriptions_one_active_per_member; Type: INDEX; Schema: membership; Owner: -
+-- Name: uq_member_subscriptions_one_active_per_group; Type: INDEX; Schema: membership; Owner: -
 --
 
-CREATE UNIQUE INDEX uq_member_subscriptions_one_active_per_member ON membership.member_subscriptions USING btree (member_id) WHERE (status = ANY (ARRAY['active'::text, 'pending_downgrade'::text, 'pending_cancellation'::text]));
+CREATE UNIQUE INDEX uq_member_subscriptions_one_active_per_group ON membership.member_subscriptions USING btree (member_id, exclusivity_group) WHERE (status = ANY (ARRAY['active'::text, 'pending_downgrade'::text, 'pending_cancellation'::text]));
 
 
 --
@@ -62660,6 +62909,13 @@ CREATE UNIQUE INDEX purchase_recommendation_runs_source_key_uidx ON procurement.
 
 
 --
+-- Name: putaway_movement_line_version; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE UNIQUE INDEX putaway_movement_line_version ON procurement.putaway_movement_allocations USING btree (receiving_line_id, task_version);
+
+
+--
 -- Name: receipt_cost_attempts_request_idx; Type: INDEX; Schema: procurement; Owner: -
 --
 
@@ -63098,6 +63354,13 @@ CREATE UNIQUE INDEX auth_role_permissions_role_perm_idx ON public.auth_role_perm
 --
 
 CREATE UNIQUE INDEX auto_draft_runs_single_running_uidx ON public.auto_draft_runs USING btree (status) WHERE ((status)::text = 'running'::text);
+
+
+--
+-- Name: financial_command_operators_scope_uidx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX financial_command_operators_scope_uidx ON public.financial_command_operators USING btree (intent_scope_hash);
 
 
 --
@@ -68062,6 +68325,13 @@ CREATE TRIGGER ebay_publication_reconciliation_watches_no_truncate BEFORE TRUNCA
 
 
 --
+-- Name: replen_transfer_credits guard_directed_putaway_credit; Type: TRIGGER; Schema: inventory; Owner: -
+--
+
+CREATE TRIGGER guard_directed_putaway_credit BEFORE INSERT OR UPDATE ON inventory.replen_transfer_credits FOR EACH ROW EXECUTE FUNCTION inventory.guard_directed_putaway_credit();
+
+
+--
 -- Name: publication_initial_scope_receipts initial_scope_mapping_imports_complete; Type: TRIGGER; Schema: inventory; Owner: -
 --
 
@@ -69532,6 +69802,20 @@ CREATE TRIGGER portal_config_audit_events_append_only BEFORE DELETE OR UPDATE ON
 
 
 --
+-- Name: plans trg_propagate_plan_exclusivity_group; Type: TRIGGER; Schema: membership; Owner: -
+--
+
+CREATE TRIGGER trg_propagate_plan_exclusivity_group AFTER UPDATE OF exclusivity_group ON membership.plans FOR EACH ROW EXECUTE FUNCTION membership.propagate_plan_exclusivity_group();
+
+
+--
+-- Name: member_subscriptions trg_sync_member_subscription_exclusivity_group; Type: TRIGGER; Schema: membership; Owner: -
+--
+
+CREATE TRIGGER trg_sync_member_subscription_exclusivity_group BEFORE INSERT OR UPDATE OF plan_id, exclusivity_group ON membership.member_subscriptions FOR EACH ROW EXECUTE FUNCTION membership.sync_member_subscription_exclusivity_group();
+
+
+--
 -- Name: channel_fulfillment_receipt_attempts aa_cutover_writer_admission; Type: TRIGGER; Schema: oms; Owner: -
 --
 
@@ -70103,6 +70387,20 @@ CREATE TRIGGER credited_invoice_line_source_guard BEFORE DELETE OR UPDATE ON pro
 --
 
 CREATE TRIGGER forecast_register_identity BEFORE INSERT ON procurement.purchase_forecast_observations FOR EACH ROW EXECUTE FUNCTION procurement.register_current_forecast_identity();
+
+
+--
+-- Name: putaway_movement_allocations guard_putaway_allocation; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER guard_putaway_allocation BEFORE INSERT OR DELETE OR UPDATE ON procurement.putaway_movement_allocations FOR EACH ROW EXECUTE FUNCTION procurement.guard_putaway_allocation();
+
+
+--
+-- Name: putaway_movement_allocations guard_putaway_truncate; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER guard_putaway_truncate BEFORE TRUNCATE ON procurement.putaway_movement_allocations FOR EACH STATEMENT EXECUTE FUNCTION procurement.guard_putaway_allocation();
 
 
 --
@@ -70943,6 +71241,20 @@ CREATE TRIGGER financial_command_ap_payment_identity_guard BEFORE INSERT ON publ
 --
 
 CREATE TRIGGER financial_command_results_update_guard BEFORE UPDATE ON public.financial_command_results FOR EACH ROW EXECUTE FUNCTION public.guard_financial_command_result_update();
+
+
+--
+-- Name: financial_command_operators guard_financial_command_operator; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER guard_financial_command_operator BEFORE DELETE OR UPDATE OR TRUNCATE ON public.financial_command_operators FOR EACH STATEMENT EXECUTE FUNCTION public.guard_financial_command_operator();
+
+
+--
+-- Name: audit_events guard_putaway_audit; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER guard_putaway_audit BEFORE DELETE OR UPDATE ON public.audit_events FOR EACH ROW EXECUTE FUNCTION procurement.guard_putaway_audit();
 
 
 --
@@ -81257,6 +81569,30 @@ ALTER TABLE ONLY procurement.purchasing_recommendation_decisions
 
 
 --
+-- Name: putaway_movement_allocations putaway_movement_allocations_audit_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.putaway_movement_allocations
+    ADD CONSTRAINT putaway_movement_allocations_audit_id_fkey FOREIGN KEY (audit_id) REFERENCES public.audit_events(id);
+
+
+--
+-- Name: putaway_movement_allocations putaway_movement_allocations_receiving_line_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.putaway_movement_allocations
+    ADD CONSTRAINT putaway_movement_allocations_receiving_line_id_fkey FOREIGN KEY (receiving_line_id) REFERENCES procurement.receiving_lines(id);
+
+
+--
+-- Name: putaway_movement_allocations putaway_movement_allocations_transfer_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.putaway_movement_allocations
+    ADD CONSTRAINT putaway_movement_allocations_transfer_id_fkey FOREIGN KEY (transfer_id) REFERENCES inventory.inventory_transactions(id);
+
+
+--
 -- Name: receipt_cost_attempts receipt_cost_attempts_request_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
 --
 
@@ -82366,6 +82702,14 @@ ALTER TABLE ONLY public.dropship_vendor_products
 
 ALTER TABLE ONLY public.dropship_vendor_products
     ADD CONSTRAINT dropship_vendor_products_vendor_id_fkey FOREIGN KEY (vendor_id) REFERENCES public.dropship_vendors(id);
+
+
+--
+-- Name: financial_command_operators financial_command_operators_command_result_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.financial_command_operators
+    ADD CONSTRAINT financial_command_operators_command_result_id_fkey FOREIGN KEY (command_result_id) REFERENCES public.financial_command_results(id) ON DELETE RESTRICT;
 
 
 --

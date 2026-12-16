@@ -614,6 +614,8 @@
   "900000077000021750003_dropship_batch3_sso_and_entitlement.sql",
   "900000078000021750004_dropship_batch4_immutability_and_ledger_fences.sql",
   "900000079000022060001_availability_claim_pooled_shares.sql",
+  "900000080000022130001_putaway_movement_allocations.sql",
+  "900000081000022160001_financial_command_operators.sql",
   "backfill-order-lines.sql",
   "backfill-stub-lines.sql"
 ]
