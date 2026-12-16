@@ -6,6 +6,6 @@ import { defineConfig } from "@playwright/test";
 export default defineConfig({
   ...procurementConfig,
   testMatch: "warehouse-picker.spec.ts",
-  testIgnore: [],
+  testDir: "./test/connected/warehouse",
   outputDir: "test-results/warehouse-connected",
 });

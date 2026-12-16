@@ -1,4 +1,4 @@
-import { test, expect, login } from "./fixtures";
+import { test, expect, login } from "../procurement/fixtures";
 
 test.use({ connectedProfile: "warehouse" });
 
