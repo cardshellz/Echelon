@@ -12,6 +12,7 @@ import * as schema from "@shared/schema";
 import { purchaseOrderEntryCommandResultSchema } from "@shared/procurement/purchase-order-entry-command";
 import { validatePostgresTestEnvironment } from "../../../../../scripts/ci/postgres-tests";
 import { fixtureForeignKeys, fixtureTable } from "./shipment-line-fixture";
+import { installSupplierDispatchFixture } from "./supplier-dispatch-fixture";
 import { supplierReturnReadFixtureTables } from "./supplier-return-fixture";
 
 // Only the connection and session establishment are adapted. HTTP permissions,
@@ -119,6 +120,7 @@ integration.sequential("purchase order entry HTTP and PostgreSQL recovery", () =
       await pool.query(`CREATE SCHEMA ${name}`); ownedSchemas.push(name);
     }
     for (const table of TABLES) await pool.query(fixtureTable(table));
+    await installSupplierDispatchFixture(pool);
     await pool.query("CREATE UNIQUE INDEX po_entry_line_identity ON procurement.purchase_order_lines(purchase_order_id,id)");
     await pool.query("CREATE UNIQUE INDEX purchase_orders_po_number_unique ON procurement.purchase_orders(po_number)");
     for (const ddl of fixtureForeignKeys(TABLES)) await pool.query(ddl);

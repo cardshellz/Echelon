@@ -325,14 +325,6 @@ export function genPoLineIdempotencyKey(): string {
   return `po-line-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-export function genPoEmailIdempotencyKey(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return (crypto as any).randomUUID();
-  }
-  return `po-email-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
-
 export type PoLineHttpCommand<TBody> = {
   idempotencyKey: string;
   requestUrl: string;
@@ -373,12 +365,6 @@ export type NavigationSnapshot = {
   poId: number | null;
   childHref: (destination: string) => string;
   isCurrent: () => boolean;
-};
-
-export type ExternalSendReview = NavigationSnapshot & {
-  poId: number;
-  poNumber: string;
-  expectedUpdatedAt: string;
 };
 
 export type VendorOption = {

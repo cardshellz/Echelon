@@ -78,6 +78,8 @@ const selections = z.array(supplierReturnSelectionSchema).min(1).max(100).superR
 export const supplierReturnPreviewInputSchema = z.object({ vendorId: inputId, lines: selections }).strict();
 export type SupplierReturnPreviewInput = z.infer<typeof supplierReturnPreviewInputSchema>;
 export const supplierReturnRecordInputSchema = supplierReturnPreviewInputSchema.extend({
+    // Omitted by earlier commands that can only dispatch for credit.
+    resolution: z.enum(["credit", "replacement"]).optional(),
     expectedSourceFingerprint: hash, returnCalendarDate: paymentCalendarDateSchema,
     evidenceReference: z.string().trim().min(1).max(1000), reason,
     supplierReference: z.string().trim().min(1).max(200).optional(),
@@ -226,7 +228,7 @@ export const supplierReturnInventoryEvidenceSchema = z.object({
     }
 });
 export type SupplierReturnInventoryEvidence = z.infer<typeof supplierReturnInventoryEvidenceSchema>;
-export const supplierReturnCreditStateSchema = z.enum(["unmatched", "partially_matched", "matched", "review_required"]);
+export const supplierReturnCreditStateSchema = z.enum(["unmatched", "partially_matched", "matched", "review_required", "replacement"]);
 export const supplierReturnCreditLinkSchema = z.object({
     creditId: id, creditLineId: id, sourceInvoiceId: id, supplierReference: z.string(),
     status: z.enum(["approved", "voided"]), entitlementId: id, quantity,
@@ -284,6 +286,7 @@ export const supplierReturnCommandResultSchema = z.object({
     request: supplierReturnRecordInputSchema, returnId: id, return: supplierReturnDetailSchema,
 }).strict().superRefine((value, context) => {
     if (value.returnId !== value.return.id || value.actorId !== value.return.recordedBy
+        || value.return.lines.some(line => (line.creditState === "replacement") !== (value.request.resolution === "replacement"))
         || value.idempotencyKey !== value.return.inventoryReceipt.commandKey) {
         context.addIssue({ code: "custom", message: "Recorded supplier return response identity conflicts." });
     }

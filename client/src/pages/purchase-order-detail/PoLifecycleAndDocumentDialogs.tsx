@@ -2,24 +2,22 @@ import React, { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "wouter";
 import { format } from "date-fns";
-import { AlertTriangle, Mail, Printer, RotateCcw } from "lucide-react";
+import { AlertTriangle, Mail, Printer } from "lucide-react";
 import { readIntegerCents } from "@shared/money-read";
 import { formatPaymentAmount } from "@/lib/ap-payment-command";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
-import { parsePoEmailDeliveries, parsePoEmailCommandResult, poEmailDeliveryPresentation } from "@/lib/po-email-delivery";
+import { dispatchUrl, readDispatchHistory, type DispatchMode } from "@/lib/supplier-dispatch-command";
+import { SupplierDispatchDialog } from "./SupplierDispatchDialog";
 import {
   buildInvoiceSchedulePresetNote,
   type InvoiceSchedulePreset,
 } from "@/features/purchasing/po-linear-workspace-helpers";
 import {
-  type ExternalSendReview,
-  genPoEmailIdempotencyKey,
   type NavigationSnapshot,
 } from "./po-detail-types-and-helpers";
 
@@ -35,7 +33,7 @@ export function usePoDocumentAndEmail(params: {
   const queryClient = useQueryClient();
 
   const [showDocDialog, setShowDocDialog] = useState(false);
-  const [showEmailDialog, setShowEmailDialog] = useState(false);
+  const [dispatch, setDispatch] = useState<{ mode: DispatchMode; visit: NavigationSnapshot } | null>(null);
   const [showCreateInvoiceDialog, setShowCreateInvoiceDialog] = useState(false);
   const [invoiceForm, setInvoiceForm] = useState({
     invoiceNumber: "",
@@ -87,141 +85,30 @@ export function usePoDocumentAndEmail(params: {
     }
   };
 
-  const [emailForm, setEmailForm] = useState({ toEmail: "", ccEmail: "", message: "" });
-  const [emailSending, setEmailSending] = useState(false);
-  const [emailIdempotencyKey, setEmailIdempotencyKey] = useState(genPoEmailIdempotencyKey);
-  const [emailReplayKeys, setEmailReplayKeys] = useState<Record<number, string>>({});
-  const [emailReplayingId, setEmailReplayingId] = useState<number | null>(null);
-
-  useEffect(() => {
-    setShowEmailDialog(false);
-    setEmailForm({ toEmail: "", ccEmail: "", message: "" });
-    setEmailIdempotencyKey(genPoEmailIdempotencyKey());
-    setEmailReplayKeys({});
-    setEmailSending(false);
-    setEmailReplayingId(null);
-  }, [poId]);
-
-  const deliveryUrl = `/api/purchase-orders/${poId}/email-deliveries`;
-  const { data: emailDeliveriesData, isError: deliveryReadFailed } = useQuery({
-    queryKey: [deliveryUrl],
+  const openDispatch = (mode: DispatchMode) => {
+    if (!poId || po?.id !== poId) return;
+    setShowDocDialog(false);
+    setDispatch({ mode, visit: captureNavigation() });
+  };
+  const canEmail = hasPermission("purchasing", "edit")
+    && ["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po?.status);
+  const { data, isError: deliveryReadFailed } = useQuery({
+    queryKey: [poId && dispatchUrl(poId) + "/history"],
     enabled: !!poId && po?.id === poId && hasPermission("purchasing", "view") && po.status !== "draft",
     queryFn: async ({ signal }) => {
       if (!poId) throw new Error("No purchase order selected");
-      const response = await fetch(deliveryUrl, { signal, cache: "no-store" });
-      if (!response.ok) throw new Error("Email history unavailable");
-      return parsePoEmailDeliveries(await response.json(), poId);
+      return readDispatchHistory(poId, signal);
     },
-    refetchInterval: query => query.state.data?.deliveries.some(delivery =>
-      !delivery.documentHoldReason && ["queued", "processing"].includes(delivery.status),
-    ) ? 5_000 : false,
+    refetchInterval: query => query.state.data?.some(item => item.state === "queued") ? 5_000 : false,
   });
-  const latestDelivery = emailDeliveriesData?.deliveries[0];
-  const emailStatus = latestDelivery ? poEmailDeliveryPresentation(latestDelivery) : null;
-  const canEmail = !!emailDeliveriesData && !deliveryReadFailed && hasPermission("purchasing", "edit")
-    && ["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po?.status);
-  const emailInFlight = emailDeliveriesData?.deliveries.some(delivery =>
-    !delivery.documentHoldReason && ["queued", "processing"].includes(delivery.status),
-  );
-
-  // Email transport and PO lifecycle are independent reads, including when
-  // reapproval is required while a queued message is waiting for a worker.
+  const latestDispatch = data?.[0];
   useEffect(() => {
-    if (latestDelivery && !emailInFlight) {
+    if (latestDispatch && latestDispatch.state !== "queued") {
       void queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${poId}`] });
       void queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${poId}/history`] });
       void queryClient.invalidateQueries({ queryKey: ["/api/purchase-orders"] });
     }
-  }, [poId, latestDelivery?.id, latestDelivery?.status, emailInFlight, queryClient]);
-
-  const replayEmailDelivery = async (deliveryId: number) => {
-    if (!poId || !canEmail || emailInFlight || emailSending || emailReplayingId !== null) return;
-    const visit = captureNavigation();
-    const idempotencyKey = emailReplayKeys[deliveryId] ?? genPoEmailIdempotencyKey();
-    setEmailReplayKeys((keys) => ({ ...keys, [deliveryId]: idempotencyKey }));
-    setEmailReplayingId(deliveryId);
-    try {
-      const res = await fetch(
-        `/api/purchase-orders/${poId}/email-deliveries/${deliveryId}/replay`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Idempotency-Key": idempotencyKey,
-          },
-          body: "{}",
-        },
-      );
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to replay email delivery");
-      const presentation = poEmailDeliveryPresentation(parsePoEmailCommandResult(data, poId, deliveryId));
-      void queryClient.invalidateQueries({ queryKey: [deliveryUrl] });
-      if (!visit.isCurrent()) return;
-      setEmailReplayKeys((keys) => {
-        const next = { ...keys };
-        delete next[deliveryId];
-        return next;
-      });
-      toast({
-        title: presentation.label,
-        description: presentation.description,
-        variant: presentation.needsAttention ? "destructive" : "default",
-      });
-    } catch (error) {
-      void queryClient.invalidateQueries({ queryKey: [deliveryUrl] });
-      if (!visit.isCurrent()) return;
-      toast({
-        title: "Failed to replay delivery",
-        description: error instanceof Error ? error.message : String(error),
-        variant: "destructive",
-      });
-    } finally {
-      if (visit.isCurrent()) setEmailReplayingId(null);
-    }
-  };
-
-  const queueEmailToVendor = async () => {
-    if (!poId || !canEmail || emailInFlight || emailSending || emailReplayingId !== null) return;
-    const visit = captureNavigation();
-    setEmailSending(true);
-    try {
-      const res = await fetch(`/api/purchase-orders/${poId}/send-email`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Idempotency-Key": emailIdempotencyKey,
-        },
-        body: JSON.stringify({
-          toEmail: emailForm.toEmail,
-          ccEmail: emailForm.ccEmail || undefined,
-          message: emailForm.message || undefined,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Email request failed");
-      const presentation = poEmailDeliveryPresentation(parsePoEmailCommandResult(data, poId));
-      void queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${poId}`] });
-      void queryClient.invalidateQueries({ queryKey: [deliveryUrl] });
-      if (!visit.isCurrent()) return;
-      toast({
-        title: presentation.label,
-        description: presentation.description,
-        variant: presentation.needsAttention ? "destructive" : "default",
-      });
-      setEmailIdempotencyKey(genPoEmailIdempotencyKey());
-      if (!presentation.needsAttention) setShowEmailDialog(false);
-    } catch (error) {
-      void queryClient.invalidateQueries({ queryKey: [deliveryUrl] });
-      if (!visit.isCurrent()) return;
-      toast({
-        title: "Email request needs review",
-        description: error instanceof Error ? error.message : "Review email history before retrying.",
-        variant: "destructive",
-      });
-    } finally {
-      if (visit.isCurrent()) setEmailSending(false);
-    }
-  };
+  }, [poId, latestDispatch?.id, latestDispatch?.state, latestDispatch?.channel, queryClient]);
 
   const createInvoiceMutation = useMutation({
     onMutate: captureNavigation,
@@ -294,20 +181,12 @@ export function usePoDocumentAndEmail(params: {
     docLoading,
     docError,
     loadDocumentPreview,
-    showEmailDialog,
-    setShowEmailDialog,
-    emailForm,
-    setEmailForm,
-    emailSending,
-    setEmailIdempotencyKey,
-    emailDeliveriesData,
-    deliveryReadFailed,
-    emailStatus,
     canEmail,
-    emailInFlight,
-    emailReplayingId,
-    replayEmailDelivery,
-    queueEmailToVendor,
+    dispatch: dispatch?.visit.isCurrent() ? dispatch : null,
+    openDispatch,
+    closeDispatch: () => setDispatch(null),
+    deliveryReadFailed,
+    latestDispatch,
     showCreateInvoiceDialog,
     setShowCreateInvoiceDialog,
     invoiceForm,
@@ -342,6 +221,7 @@ export function PoLifecycleDialogs(props: {
   cancelReason: string;
   setCancelReason: (reason: string) => void;
   cancelPending: boolean;
+  cancelError: string | null;
   onConfirmCancel: (reason: string) => void;
   // Delivery Schedule
   showScheduleDialog: boolean;
@@ -352,12 +232,6 @@ export function PoLifecycleDialogs(props: {
   setScheduleData: React.Dispatch<React.SetStateAction<{ expectedDeliveryDate: string; confirmedDeliveryDate: string; notes: string }>>;
   updateSchedulePending: boolean;
   onSaveSchedule: () => void;
-  // External Send
-  externalSendReview: ExternalSendReview | null;
-  setExternalSendReview: (review: ExternalSendReview | null) => void;
-  sendPending: boolean;
-  sendError: Error | null;
-  onConfirmExternalSend: (review: ExternalSendReview) => void;
   // Vendor Acknowledgment
   showAckDialog: boolean;
   setShowAckDialog: (open: boolean) => void;
@@ -391,6 +265,7 @@ export function PoLifecycleDialogs(props: {
     cancelReason,
     setCancelReason,
     cancelPending,
+    cancelError,
     onConfirmCancel,
     showScheduleDialog,
     setShowScheduleDialog,
@@ -400,11 +275,6 @@ export function PoLifecycleDialogs(props: {
     setScheduleData,
     updateSchedulePending,
     onSaveSchedule,
-    externalSendReview,
-    setExternalSendReview,
-    sendPending,
-    sendError,
-    onConfirmExternalSend,
     showAckDialog,
     setShowAckDialog,
     ackData,
@@ -465,7 +335,7 @@ export function PoLifecycleDialogs(props: {
             </DialogTitle>
             <DialogDescription>
               {canCancelPo
-                ? "This action cannot be undone. Please provide a reason."
+                ? `This permanently cancels ${po.poNumber}. Give a reason before confirming.`
                 : po.status === "cancelled"
                   ? "The saved purchase order is already cancelled. Close this dialog to review its current state."
                   : "Cancellation is unavailable for the current purchase order or your current permissions."}
@@ -473,20 +343,23 @@ export function PoLifecycleDialogs(props: {
           </DialogHeader>
           <div className="space-y-4">
             <div className="space-y-2">
-              <Label>Reason *</Label>
+              <Label htmlFor="po-cancel-reason">Reason *</Label>
               <Textarea
+                id="po-cancel-reason"
+                disabled={cancelPending}
                 value={cancelReason}
                 onChange={e => setCancelReason(e.target.value)}
                 placeholder="Why is this PO being cancelled?"
                 rows={3}
               />
             </div>
+            {cancelError && po.status !== "cancelled" && <p role="alert" className="text-sm text-destructive">{cancelError}</p>}
             <div className="flex gap-2 justify-end">
-              <Button variant="outline" onClick={() => setShowCancelDialog(false)}>Back</Button>
+              <Button variant="outline" disabled={cancelPending} onClick={() => setShowCancelDialog(false)}>Back</Button>
               <Button
                 variant="destructive"
                 onClick={() => onConfirmCancel(cancelReason)}
-                disabled={!canCancelPo || !cancelReason.trim() || cancelPending}
+                disabled={!canCancelPo || !cancelReason.trim() || cancelPending || !!cancelError}
               >
                 {cancelPending ? "Saving..." : `Confirm ${cancellationLabel}`}
               </Button>
@@ -550,25 +423,6 @@ export function PoLifecycleDialogs(props: {
         </DialogContent>
       </Dialog>
 
-      {/* Explicit operator attestation for an external supplier send. */}
-      <Dialog open={externalSendReview !== null} onOpenChange={(open) => { if (!open && !sendPending) setExternalSendReview(null); }}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Record an external supplier send</DialogTitle>
-            <DialogDescription>
-              Continue only after you have sent the reviewed {externalSendReview?.poNumber} to the supplier outside Echelon. This records your confirmation; it does not send an email or document, or record supplier acknowledgement.
-            </DialogDescription>
-          </DialogHeader>
-          {sendError && <p role="alert" className="text-sm text-destructive">{sendError.message} Reload the PO to verify its current state before trying again.</p>}
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" disabled={sendPending} onClick={() => setExternalSendReview(null)}>Cancel</Button>
-            <Button disabled={sendPending} onClick={() => { if (externalSendReview) onConfirmExternalSend(externalSendReview); }}>
-              {sendPending ? "Recording..." : "Confirm external send"}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-
       <Dialog open={showAckDialog} onOpenChange={setShowAckDialog}>
         <DialogContent className="max-w-md">
           <DialogHeader>
@@ -620,10 +474,7 @@ export function PoLifecycleDialogs(props: {
                 size="sm"
                 variant="outline"
                 disabled={!docAndEmail.canEmail || docAndEmail.docLoading || !docAndEmail.docHtml || !!docAndEmail.docError}
-                onClick={() => {
-                  docAndEmail.setEmailForm(f => ({ ...f, toEmail: po?.vendor?.email || po?.vendorContactEmail || "" }));
-                  docAndEmail.setShowEmailDialog(true);
-                }}
+                onClick={() => docAndEmail.openDispatch("email")}
               >
                 <Mail className="h-4 w-4 mr-2" />
                 Email to Vendor
@@ -655,6 +506,8 @@ export function PoLifecycleDialogs(props: {
             ) : docAndEmail.docHtml ? (
               <iframe
                 id="po-doc-iframe"
+                sandbox="allow-same-origin allow-modals"
+                referrerPolicy="no-referrer"
                 srcDoc={docAndEmail.docHtml}
                 className="w-full h-full border-0"
                 title="PO Document"
@@ -664,118 +517,12 @@ export function PoLifecycleDialogs(props: {
         </DialogContent>
       </Dialog>
 
-      {/* ── Email to Vendor Dialog ── */}
-      <Dialog open={docAndEmail.showEmailDialog} onOpenChange={docAndEmail.setShowEmailDialog}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle>Email PO to Vendor</DialogTitle>
-            <DialogDescription>
-              Queue the current document for <span className="font-mono font-medium">{po?.poNumber}</span>. We will show when the email provider accepts it.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-4">
-            <div className="space-y-2">
-              <Label>To *</Label>
-              <Input
-                type="email"
-                placeholder="vendor@example.com"
-                value={docAndEmail.emailForm.toEmail}
-                onChange={(e) => {
-                  docAndEmail.setEmailForm(f => ({ ...f, toEmail: e.target.value }));
-                  docAndEmail.setEmailIdempotencyKey(genPoEmailIdempotencyKey());
-                }}
-              />
-            </div>
-            <div className="space-y-2">
-              <Label>CC <span className="text-muted-foreground text-xs">(optional)</span></Label>
-              <Input
-                type="email"
-                placeholder="cc@example.com"
-                value={docAndEmail.emailForm.ccEmail}
-                onChange={(e) => {
-                  docAndEmail.setEmailForm(f => ({ ...f, ccEmail: e.target.value }));
-                  docAndEmail.setEmailIdempotencyKey(genPoEmailIdempotencyKey());
-                }}
-              />
-            </div>
-            <div className="space-y-2">
-              <Label>Message <span className="text-muted-foreground text-xs">(optional)</span></Label>
-              <Textarea
-                placeholder="Add a personal note to the vendor..."
-                rows={3}
-                value={docAndEmail.emailForm.message}
-                onChange={(e) => {
-                  docAndEmail.setEmailForm(f => ({ ...f, message: e.target.value }));
-                  docAndEmail.setEmailIdempotencyKey(genPoEmailIdempotencyKey());
-                }}
-              />
-            </div>
-            {docAndEmail.deliveryReadFailed && <p role="alert">Email history is unavailable. Refresh before requesting another email.</p>}
-            {(docAndEmail.emailDeliveriesData?.deliveries?.length ?? 0) > 0 && (
-              <div className="space-y-2 border-t pt-3">
-                <Label>Recent deliveries</Label>
-                <div className="max-h-36 space-y-2 overflow-y-auto">
-                  {docAndEmail.emailDeliveriesData!.deliveries.slice(0, 5).map((delivery) => {
-                    const presentation = poEmailDeliveryPresentation(delivery);
-                    const hasActiveReplay = docAndEmail.emailDeliveriesData!.deliveries.some(
-                      (candidate) => candidate.replayOfId === delivery.id
-                        && ["queued", "processing", "sent", "partially_sent"].includes(candidate.status),
-                    );
-                    return (
-                      <div key={delivery.id} className="rounded-md border p-2 text-xs">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate font-medium">{delivery.toEmail}</span>
-                          <Badge
-                            variant={presentation.needsAttention ? "destructive" : delivery.status === "sent" ? "default" : "secondary"}
-                            className={`shrink-0 text-[10px] ${delivery.status === "partially_sent" ? "border-amber-300 bg-amber-50 text-amber-800" : ""}`}
-                          >
-                            {presentation.label}
-                          </Badge>
-                        </div>
-                        <div className="mt-1 text-muted-foreground">
-                          {format(new Date(delivery.sentAt || delivery.createdAt), "MMM d, h:mm a")}
-                          {delivery.attemptCount > 0 ? ` · attempt ${delivery.attemptCount}/${delivery.maxAttempts}` : ""}
-                        </div>
-                        {presentation.needsAttention ? (
-                          <div className="mt-1 text-destructive" role="status">{presentation.description}</div>
-                        ) : null}
-                        {delivery.status === "dead_letter" && delivery.lastErrorMessage ? (
-                          <div className="mt-1 text-destructive">{delivery.lastErrorMessage}</div>
-                        ) : null}
-                        {delivery.status === "partially_sent" && delivery.lastErrorMessage ? (
-                          <div className="mt-1 text-amber-700">{delivery.lastErrorMessage}</div>
-                        ) : null}
-                        {docAndEmail.canEmail && presentation.canReplay && !hasActiveReplay ? (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            className="mt-2 h-7 text-xs"
-                            disabled={docAndEmail.emailReplayingId !== null || docAndEmail.emailSending || docAndEmail.emailInFlight}
-                            onClick={() => void docAndEmail.replayEmailDelivery(delivery.id)}
-                          >
-                            <RotateCcw className="mr-1 h-3 w-3" />
-                            {docAndEmail.emailReplayingId === delivery.id ? "Queueing replay..." : "Replay delivery"}
-                          </Button>
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-            <div className="flex gap-2 justify-end">
-              <Button variant="outline" onClick={() => docAndEmail.setShowEmailDialog(false)}>Cancel</Button>
-              <Button
-                disabled={!docAndEmail.canEmail || docAndEmail.emailInFlight || docAndEmail.emailReplayingId !== null || !docAndEmail.emailForm.toEmail || docAndEmail.emailSending}
-                onClick={() => void docAndEmail.queueEmailToVendor()}
-              >
-                {docAndEmail.emailSending ? "Queueing..." : "Queue Email"}
-              </Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
+      {poId && docAndEmail.dispatch && docAndEmail.dispatch.visit.poId === poId && (
+        <SupplierDispatchDialog poId={poId} poNumber={po.poNumber}
+          defaultEmail={po.vendor?.email || po.vendorContactEmail || ""}
+          initialMode={docAndEmail.dispatch.mode} isCurrent={docAndEmail.dispatch.visit.isCurrent}
+          close={docAndEmail.closeDispatch} />
+      )}
 
       {/* ── Create Invoice from PO Dialog ── */}
       {(() => {

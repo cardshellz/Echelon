@@ -1,5 +1,8 @@
 import React, { useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation } from "@tanstack/react-query";
+import { PoSupplierChange } from "@/features/purchasing/PoSupplierChange";
+import { usePoRevision } from "@/features/po-edit/use-po-revision";
+import type { HeaderPatch } from "@/features/po-edit/po-revision-command";
 import { Link } from "wouter";
 import {
   AlertTriangle,
@@ -39,7 +42,7 @@ import type { usePoShipmentCosts } from "@/features/purchasing/use-po-shipment-c
 import { PoQuantityAmendment } from "@/features/purchasing/PoQuantityAmendment";
 import type { useProcurementNavigation } from "@/hooks/use-procurement-navigation";
 import { useToast } from "@/hooks/use-toast";
-import { evaluateDollarInput } from "@/lib/exact-money-input";
+import { exactMoneyAsInput, parseExactMoneyInput } from "@/lib/exact-money-input";
 import { formatProcurementScheduleDate } from "@/lib/procurement-schedule-date";
 import { resolveCurrentPhysicalStatus } from "@shared/procurement/purchase-order-status";
 import { formatIntegerCents } from "@shared/utils/format-integer-cents";
@@ -353,86 +356,81 @@ export function usePoHeaderCharges(params: {
 }) {
   const { poId, po, hasPermission } = params;
   const { toast } = useToast();
-  const queryClient = useQueryClient();
-
-  const [editingIncoterms, setEditingIncoterms] = useState(false);
+  const revision = usePoRevision(poId);
+  const [editing, setEditing] = useState<{ field: keyof HeaderPatch; orderId: number; version: string } | null>(null);
   const [incotermsEdit, setIncotermsEdit] = useState("");
-  const [editingDiscount, setEditingDiscount] = useState(false);
   const [discountDollars, setDiscountDollars] = useState("");
-  const [editingShipping, setEditingShipping] = useState(false);
   const [shippingDollars, setShippingDollars] = useState("");
-  const [editingTax, setEditingTax] = useState(false);
   const [taxDollars, setTaxDollars] = useState("");
-  const [editingTolerance, setEditingTolerance] = useState(false);
   const [toleranceVal, setToleranceVal] = useState("");
+  const current = editing?.orderId === poId && po?.status === "draft" ? editing : null;
+  const saved = revision.saved?.body.kind === "charges" ? revision.saved : null;
+  function startEditing(field: keyof HeaderPatch, active: boolean) {
+    if (!active) { setEditing(null); return; }
+    if (current || revision.blocked || !poId || po?.id !== poId || !po.updatedAt) return;
+    setEditing({ field, orderId: poId, version: po.updatedAt });
+  }
 
   const poIncoterms = po?.incoterms as string | null | undefined;
   const chargeRules = poIncoterms ? INCOTERMS_CHARGES[poIncoterms] : null;
   const shippingApplicable = !chargeRules || chargeRules.shipping;
   const taxApplicable = !chargeRules || chargeRules.tax;
-
   const updateChargesMutation = useMutation({
-    mutationFn: async (data: {
-      incoterms?: string;
-      discountCents?: number;
-      taxCents?: number;
-      shippingCostCents?: number;
-      overReceiptTolerancePct?: number;
-    }) => {
-      if (!hasPermission("purchasing", "edit")) throw new Error("Purchasing edit permission is required to update purchase order charges.");
-      const res = await fetch(`/api/purchase-orders/${poId}/incoterms-charges`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
-      });
-      if (!res.ok) { const err = await res.json(); throw new Error(err.error); }
-      return res.json();
+    networkMode: "always", retry: false,
+    mutationFn: async (patch: HeaderPatch | "retry") => {
+      if (!hasPermission("purchasing", "edit")) throw new Error("Purchasing edit permission is required.");
+      if (patch === "retry") {
+        if (!saved) throw new Error("Check the saved change again before retrying.");
+        return revision.submit(saved.body, saved);
+      }
+      if (!current || !(current.field in patch) || po.id !== current.orderId || current.version !== po.updatedAt) {
+        throw new Error("The order changed. Cancel this edit and review the latest values.");
+      }
+      return revision.submit({ kind: "charges", purchaseOrderId: current.orderId, expectedUpdatedAt: current.version, patch });
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${poId}`] });
-      queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${poId}/history`] });
-      setEditingIncoterms(false);
-      setEditingDiscount(false);
-      setEditingShipping(false);
-      setEditingTax(false);
-      setEditingTolerance(false);
-      toast({ title: "Updated" });
+      setEditing(null);
+      toast({ title: "Order updated" });
     },
     onError: (err: Error) => {
-      toast({ title: "Error", description: err.message, variant: "destructive" });
+      toast({ title: "Could not confirm this change", description: err.message, variant: "destructive" });
     },
   });
 
-  function submitDollarCharge(field: "discountCents" | "taxCents" | "shippingCostCents", raw: string, label: string) {
-    const amount = evaluateDollarInput(raw || "0");
-    if (!amount.valid) {
-      toast({ title: "Invalid " + label.toLowerCase(), description: amount.message, variant: "destructive" });
+  function submitTolerance() {
+    if (!/^\d+(?:\.\d{1,2})?$/.test(toleranceVal) || Number(toleranceVal) > 100) {
+      toast({ title: "Enter a tolerance from 0 to 100 with up to two decimal places.", variant: "destructive" });
       return;
     }
-    updateChargesMutation.mutate({ [field]: amount.cents });
+    updateChargesMutation.mutate({ overReceiptTolerancePct: Number(toleranceVal) });
+  }
+
+  function submitDollarCharge(field: "discountCents" | "taxCents" | "shippingCostCents", raw: string, label: string) {
+    try {
+      if (!/^([0-9]+|[0-9]*\.[0-9]{1,2})$/.test(raw.trim())) throw new Error("Enter a valid dollar amount.");
+      updateChargesMutation.mutate({ [field]: parseExactMoneyInput(raw, 2) });
+    } catch (error) {
+      toast({ title: "Invalid " + label.toLowerCase(), description: error instanceof Error ? error.message : "Enter a valid dollar amount.", variant: "destructive" });
+    }
   }
 
   return {
-    editingIncoterms,
-    setEditingIncoterms,
-    incotermsEdit,
-    setIncotermsEdit,
-    editingDiscount,
-    setEditingDiscount,
-    discountDollars,
-    setDiscountDollars,
-    editingShipping,
-    setEditingShipping,
-    shippingDollars,
-    setShippingDollars,
-    editingTax,
-    setEditingTax,
-    taxDollars,
-    setTaxDollars,
-    editingTolerance,
-    setEditingTolerance,
-    toleranceVal,
-    setToleranceVal,
+    revision, submitTolerance, editing: !!current, saved,
+    editingIncoterms: current?.field === "incoterms",
+    setEditingIncoterms: (active: boolean) => startEditing("incoterms", active),
+    incotermsEdit, setIncotermsEdit,
+    editingDiscount: current?.field === "discountCents",
+    setEditingDiscount: (active: boolean) => startEditing("discountCents", active),
+    discountDollars, setDiscountDollars,
+    editingShipping: current?.field === "shippingCostCents",
+    setEditingShipping: (active: boolean) => startEditing("shippingCostCents", active),
+    shippingDollars, setShippingDollars,
+    editingTax: current?.field === "taxCents",
+    setEditingTax: (active: boolean) => startEditing("taxCents", active),
+    taxDollars, setTaxDollars,
+    editingTolerance: current?.field === "overReceiptTolerancePct",
+    setEditingTolerance: (active: boolean) => startEditing("overReceiptTolerancePct", active),
+    toleranceVal, setToleranceVal,
     poIncoterms,
     shippingApplicable,
     taxApplicable,
@@ -556,6 +554,14 @@ export function PoDetailHeaderBar(props: {
         </div>
         <div className="text-sm text-muted-foreground mt-1 flex items-center gap-x-2 flex-wrap">
           <span>{po.vendor?.name || `Vendor #${po.vendorId}`}</span>
+          {poId !== null && <PoSupplierChange key={poId} order={po} revision={charges.revision} disabled={entryBlocked || charges.editing} />}
+          {charges.revision.error && <p role="alert" className="w-full text-destructive">{charges.revision.error}
+            <Button variant="outline" onClick={charges.revision.refresh}>Check recovery</Button></p>}
+          {charges.saved && !charges.revision.pending && <div role="alert" className="flex w-full flex-wrap items-center gap-2 text-foreground">
+            <p>A draft charge or term change is unconfirmed. Check the original request before another edit.</p>
+            <Button variant="outline" disabled={charges.updateChargesMutation.isPending}
+              onClick={() => charges.updateChargesMutation.mutate("retry")}>Retry saved header change</Button>
+          </div>}
           {po.poType !== "standard" && <span>• {po.poType}</span>}
           <span>•</span>
           {!charges.editingIncoterms ? (
@@ -563,7 +569,7 @@ export function PoDetailHeaderBar(props: {
               {charges.poIncoterms
                 ? <span className="font-medium text-foreground">{charges.poIncoterms}</span>
                 : <span className="italic text-amber-600">No incoterms set</span>}
-              {canEditHeader && (
+              {canEditHeader && !charges.editing && (
                 <Button
                   variant="ghost" size="icon" className="h-5 w-5 ml-0.5"
                   onClick={() => { charges.setIncotermsEdit(charges.poIncoterms || ""); charges.setEditingIncoterms(true); }}
@@ -584,7 +590,7 @@ export function PoDetailHeaderBar(props: {
               </Select>
               <Button
                 size="sm" className="h-7 px-2"
-                disabled={!charges.incotermsEdit || charges.updateChargesMutation.isPending}
+                disabled={charges.revision.blocked || !charges.incotermsEdit || charges.updateChargesMutation.isPending}
                 onClick={() => charges.updateChargesMutation.mutate({ incoterms: charges.incotermsEdit })}
               >
                 <Check className="h-3 w-3" />
@@ -882,7 +888,7 @@ export function PoStatusBannersAndSummary(props: {
           <CardContent className="p-3">
             <div className="flex items-center justify-between">
               <div className="text-xs text-muted-foreground" title="Over-Receipt Tolerance %">Tolerance</div>
-              {canEditHeader && !charges.editingTolerance && (
+              {canEditHeader && !charges.editing && (
                 <Button
                   variant="ghost"
                   size="icon"
@@ -905,15 +911,15 @@ export function PoStatusBannersAndSummary(props: {
                   className="h-7 text-sm font-mono w-16 px-1"
                   autoFocus
                   onKeyDown={e => {
-                    if (e.key === "Enter") charges.updateChargesMutation.mutate({ overReceiptTolerancePct: parseFloat(charges.toleranceVal || "0") });
+                    if (e.key === "Enter") charges.submitTolerance();
                     if (e.key === "Escape") charges.setEditingTolerance(false);
                   }}
                 />
                 <Button
                   size="sm"
                   className="h-7 px-1"
-                  disabled={charges.updateChargesMutation.isPending}
-                  onClick={() => charges.updateChargesMutation.mutate({ overReceiptTolerancePct: parseFloat(charges.toleranceVal || "0") })}
+                  disabled={charges.revision.blocked || charges.updateChargesMutation.isPending}
+                  onClick={() => charges.submitTolerance()}
                 >
                   <Check className="h-3 w-3" />
                 </Button>
@@ -940,13 +946,13 @@ export function PoStatusBannersAndSummary(props: {
           <CardContent className="p-3">
             <div className="flex items-center justify-between">
               <div className="text-xs text-muted-foreground">Discount</div>
-              {canEditLines && !charges.editingDiscount && (
+              {canEditHeader && !charges.editing && (
                 <Button
                   variant="ghost"
                   size="icon"
                   className="h-5 w-5"
                   aria-label="Edit discount"
-                  onClick={() => { charges.setDiscountDollars(((Number(po.discountCents) || 0) / 100).toFixed(2)); charges.setEditingDiscount(true); }}
+                  onClick={() => { charges.setDiscountDollars(exactMoneyAsInput(po.discountCents ?? 0, 2)); charges.setEditingDiscount(true); }}
                 >
                   <Pencil className="h-3 w-3" />
                 </Button>
@@ -971,7 +977,7 @@ export function PoStatusBannersAndSummary(props: {
                 <Button
                   size="sm"
                   className="h-7 px-2"
-                  disabled={charges.updateChargesMutation.isPending}
+                  disabled={charges.revision.blocked || charges.updateChargesMutation.isPending}
                   aria-label="Save discount"
                   onClick={() => charges.submitDollarCharge("discountCents", charges.discountDollars, "Discount")}
                 >
@@ -992,13 +998,13 @@ export function PoStatusBannersAndSummary(props: {
           <CardContent className="p-3">
             <div className="flex items-center justify-between">
               <div className="text-xs text-muted-foreground">{charges.editingTax ? "Edit supplier tax / duties" : "Tax / Duties"}</div>
-              {charges.taxApplicable && canEditHeader && !charges.editingTax && (
+              {charges.taxApplicable && canEditHeader && !charges.editing && (
                 <Button
                   variant="ghost"
                   size="icon"
                   className="h-5 w-5"
                   aria-label="Edit supplier tax / duties"
-                  onClick={() => { charges.setTaxDollars(((Number(po.taxCents) || 0) / 100).toFixed(2)); charges.setEditingTax(true); }}
+                  onClick={() => { charges.setTaxDollars(exactMoneyAsInput(po.taxCents ?? 0, 2)); charges.setEditingTax(true); }}
                 >
                   <Pencil className="h-3 w-3" />
                 </Button>
@@ -1023,7 +1029,7 @@ export function PoStatusBannersAndSummary(props: {
                 <Button
                   size="sm"
                   className="h-7 px-2"
-                  disabled={charges.updateChargesMutation.isPending}
+                  disabled={charges.revision.blocked || charges.updateChargesMutation.isPending}
                   aria-label="Save supplier tax / duties"
                   onClick={() => charges.submitDollarCharge("taxCents", charges.taxDollars, "Supplier tax / duties")}
                 >
@@ -1053,13 +1059,13 @@ export function PoStatusBannersAndSummary(props: {
           <CardContent className="p-3">
             <div className="flex items-center justify-between">
               <div className="text-xs text-muted-foreground">{charges.editingShipping ? "Edit supplier freight" : "Freight"}</div>
-              {charges.shippingApplicable && canEditHeader && !charges.editingShipping && (
+              {charges.shippingApplicable && canEditHeader && !charges.editing && (
                 <Button
                   variant="ghost"
                   size="icon"
                   className="h-5 w-5"
                   aria-label="Edit supplier freight"
-                  onClick={() => { charges.setShippingDollars(((Number(po.shippingCostCents) || 0) / 100).toFixed(2)); charges.setEditingShipping(true); }}
+                  onClick={() => { charges.setShippingDollars(exactMoneyAsInput(po.shippingCostCents ?? 0, 2)); charges.setEditingShipping(true); }}
                 >
                   <Pencil className="h-3 w-3" />
                 </Button>
@@ -1084,7 +1090,7 @@ export function PoStatusBannersAndSummary(props: {
                 <Button
                   size="sm"
                   className="h-7 px-2"
-                  disabled={charges.updateChargesMutation.isPending}
+                  disabled={charges.revision.blocked || charges.updateChargesMutation.isPending}
                   aria-label="Save supplier freight"
                   onClick={() => charges.submitDollarCharge("shippingCostCents", charges.shippingDollars, "Supplier freight")}
                 >

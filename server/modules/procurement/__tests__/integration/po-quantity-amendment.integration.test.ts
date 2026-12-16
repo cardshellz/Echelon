@@ -9,6 +9,7 @@ import express from "express";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { getTableConfig, PgDialect } from "drizzle-orm/pg-core";
 import pg from "pg";
+import { dropSupplierDispatchFixture, installSupplierDispatchFixture } from "./supplier-dispatch-fixture";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import * as schema from "@shared/schema";
@@ -25,6 +26,9 @@ vi.mock("../../../../db", () => ({ db: new Proxy({}, { get(_target, property) {
   const value = Reflect.get(connection.database, property);
   return typeof value === "function" ? value.bind(connection.database) : value;
 } }) }));
+import { registerPoRevisionRoutes } from "../../interfaces/http/po-revision.routes";
+import { createPurchasingService } from "../../application/purchasing.service";
+import { purchaseRevisionCases } from "./po-revision.cases";
 import { createPoQuantityAmendmentService } from "../../application/po-quantity-amendment.service";
 import { registerPoQuantityAmendmentRoutes } from "../../interfaces/http/po-quantity-amendment.routes";
 import { createInvoiceQuantityCorrectionService } from "../../application/invoice-quantity-correction.service";
@@ -71,7 +75,7 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
     schema.purchaseTaxTypes, schema.purchaseOrders, schema.purchaseOrderLines, schema.poApprovalTiers, schema.poStatusHistory, schema.poRevisions, schema.poEvents, schema.poExceptions,
     schema.purchasingRecommendationPoHandoffs, schema.vendorInvoices, schema.supplierCredits, schema.supplierCreditLines,
   ...supplierReturnReadFixtureTables, schema.supplierCreditApplications, schema.supplierCreditApplicationReversals, schema.vendorInvoiceLines, schema.vendorInvoiceLineTaxes, schema.vendorInvoicePoLinks, schema.poReceipts,
-    schema.warehouseSettings, schema.apPayments, schema.apPaymentAllocations, schema.receivingOrders, schema.receivingLines, schema.inventoryLots, schema.auditEvents];
+    schema.warehouses, schema.echelonSettings, schema.warehouseSettings, schema.apPayments, schema.poDeposits, schema.apPaymentAllocations, schema.receivingOrders, schema.receivingLines, schema.inventoryLots, schema.auditEvents];
   tables.push(schema.inboundShipments, schema.inboundShipmentLines, schema.inboundFreightCosts, schema.inboundFreightAllocations,
     schema.landedCostSnapshots, schema.landedCostAdjustments, schema.receiptReversals, schema.inventoryTransactions, schema.orderItemCosts, schema.orderLineCosts);
   const migrations = ["136_financial_command_results.sql", "140_financial_command_operations.sql", "227_purchase_order_history_retention.sql"];
@@ -126,7 +130,7 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
     validatePostgresTestEnvironment(process.env);
     if ([process.env.DATABASE_URL, process.env.EXTERNAL_DATABASE_URL].includes(TEST_URL)) throw new Error("Requires a separate disposable database.");
     pool = new pg.Pool({ connectionString: TEST_URL, max: 8, ssl: false });
-    for (const name of ["identity", "catalog", "procurement", "inventory", "oms"]) {
+    for (const name of ["identity", "catalog", "procurement", "inventory", "oms", "warehouse"]) {
       await pool.query(`CREATE SCHEMA ${name}`);
       ownedSchemas.push(name);
     }
@@ -160,6 +164,8 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
     const app = express(); app.use(express.json());
     app.use((req, _res, next) => { (req as unknown as { session: unknown }).session = { user: requestActor ? { id: requestActor, role: "admin" } : undefined }; next(); });
     registerPoQuantityAmendmentRoutes(app, service);
+    const revisions = createPurchasingService(database, {} as Parameters<typeof createPurchasingService>[1], { now: () => NOW }).revisions;
+    registerPoRevisionRoutes(app, () => revisions);
     registerInvoiceQuantityCorrectionRoutes(app, invoiceService);
     registerPoVarianceApprovalRoutes(app, varianceService);
     server = createServer(app); await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
@@ -167,6 +173,7 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
   });
   beforeEach(async () => {
     requestActor = "admin-user";
+    await dropSupplierDispatchFixture(pool);
     await pool.query(`ALTER TABLE inventory.cost_reconciliation_approvals DISABLE TRIGGER cost_reconciliation_approval_no_truncate;
       ALTER TABLE inventory.cost_reconciliation_postings DISABLE TRIGGER cost_reconciliation_posting_no_truncate;
       ALTER TABLE inventory.cost_origin_repairs DISABLE TRIGGER cost_origin_repair_no_truncate;
@@ -181,7 +188,7 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
       TRUNCATE catalog.products,catalog.product_variants,procurement.vendors,procurement.vendor_products,identity.users,identity.auth_roles,identity.auth_permissions,identity.auth_user_roles,identity.auth_role_permissions,
       procurement.purchase_orders,procurement.purchase_order_lines,procurement.po_approval_tiers,procurement.po_status_history,procurement.po_revisions,procurement.po_events,procurement.po_exceptions,
       procurement.purchasing_recommendation_po_handoffs,procurement.vendor_invoices,procurement.vendor_invoice_lines,procurement.vendor_invoice_po_links,procurement.po_receipts,
-      inventory.warehouse_settings,procurement.ap_payments,procurement.ap_payment_allocations,procurement.receiving_orders,procurement.receiving_lines,inventory.inventory_lots,public.audit_events,public.financial_command_results RESTART IDENTITY CASCADE;
+      inventory.warehouse_settings,procurement.po_deposits,procurement.ap_payments,procurement.ap_payment_allocations,procurement.receiving_orders,procurement.receiving_lines,inventory.inventory_lots,public.audit_events,public.financial_command_results RESTART IDENTITY CASCADE;
       INSERT INTO catalog.products(id,sku,name) VALUES(1,'TEST-ORIGINAL','Original product'),(2,'TEST-NEW','New product');
       INSERT INTO catalog.product_variants(id,product_id,sku,name,units_per_variant,uom_type,is_base_unit) VALUES(1,1,'TEST-ORIGINAL-PIECE','Piece',1,'piece',true),(2,2,'TEST-NEW-PIECE','Piece',1,'piece',true);
       INSERT INTO procurement.vendors(id,code,name) VALUES(2,'TEST-SUPPLIER','Test supplier');
@@ -205,6 +212,7 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
       INSERT INTO procurement.po_exceptions(po_id,kind,severity,status,payload,payload_hash,title) VALUES(1,'match_mismatch','warn','resolved','{"invoiceId":71,"sourceVersion":1,"sourceFingerprint":"old"}','old-evidence','Old approved variance');
     `);
     await pool.query(readFileSync(resolve(process.cwd(), "migrations", migrations[2]), "utf8"));
+    await installSupplierDispatchFixture(pool);
     await pool.query(`ALTER TABLE inventory.cost_reconciliation_approvals ENABLE TRIGGER cost_reconciliation_approval_no_truncate;
       ALTER TABLE inventory.cost_reconciliation_postings ENABLE TRIGGER cost_reconciliation_posting_no_truncate;
       ALTER TABLE inventory.cost_origin_repairs ENABLE TRIGGER cost_origin_repair_no_truncate;
@@ -220,6 +228,46 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
       await pool.end();
     }
   });
+  purchaseRevisionCases(() => ({ pool, url }));
+
+  it("revises 1000 pieces to 800 after receiving 400, flags $400 for AP and preserves posted facts on replay", async () => {
+    await pool.query(`
+      UPDATE procurement.purchase_orders SET status='partially_received',physical_status='receiving',subtotal_cents=200000,total_cents=200000,received_line_count=0;
+      UPDATE procurement.purchase_order_lines SET order_qty=1000,received_qty=400,status='partially_received',unit_cost_cents=200,unit_cost_mills=20000,
+        quoted_unit_cost_mills=20000,total_product_cost_cents=200000,packaging_cost_cents=0,line_total_cents=200000;
+      UPDATE procurement.vendor_invoices SET invoiced_amount_cents=200000,paid_amount_cents=200000;
+      UPDATE procurement.vendor_invoice_po_links SET allocated_amount_cents=200000;
+      UPDATE procurement.vendor_invoice_lines SET qty_invoiced=1000,unit_cost_cents=200,unit_cost_mills=20000,line_total_cents=200000;
+      UPDATE procurement.ap_payments SET total_amount_cents=200000;
+      UPDATE procurement.ap_payment_allocations SET applied_amount_cents=200000;
+      UPDATE procurement.receiving_lines SET expected_qty=1000,received_qty=400;
+      UPDATE procurement.po_receipts SET qty_received=400,po_unit_cost_mills=20000,actual_unit_cost_mills=20000;
+      UPDATE inventory.inventory_lots SET unit_cost_cents=200,unit_cost_mills=20000,qty_on_hand=400,qty_received=400`);
+    const original = await protectedRecords();
+    const { approvalConfirmed, ...request } = await body(800);
+    request.changes[0].priceTreatment = "keep_quoted_rate";
+    const preview = await service.preview(1, request, "admin-user");
+    expect(preview).toMatchObject({ afterTotalCents: 160000, impact: {
+      quantities: [{ remainingToReceive: { before: 600, after: 400 } }],
+      settlement: { paidCents: 200000, overpaymentCents: 40000, reviewRequired: true },
+    } });
+    expect((await pool.query("SELECT * FROM procurement.po_dispatch_documents")).rows).toHaveLength(0);
+    const approval = { ...request, approvalConfirmed, previewVersion: preview.previewVersion };
+    const key = randomUUID();
+    expect(await post(approval, key)).toMatchObject({ status: 200, body: { preview } });
+    expect(await post(approval, key)).toMatchObject({ status: 200, replayed: "true" });
+    expect((await pool.query("SELECT * FROM procurement.po_dispatch_documents")).rows).toHaveLength(1);
+    expect((await pool.query("SELECT * FROM procurement.po_exceptions WHERE kind='credit_memo_pending'")).rows).toHaveLength(1);
+    expect(await protectedRecords()).toEqual(original);
+  });
+
+  it("invalidates the review when AP changes a payment before approval", async () => {
+    const request = await body();
+    await reviewBeforeApproval(request, "admin-user");
+    await pool.query("UPDATE procurement.ap_payments SET status='voided' WHERE id=91");
+    expect(await post(request, randomUUID())).toMatchObject({ status: 409, body: { code: "PO_AMENDMENT_STALE" } });
+  });
+
   async function compositionRequest() {
     await pool.query(`INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,product_id,product_name,order_qty,status,unit_cost_cents,unit_cost_mills,total_product_cost_cents,line_total_cents,pricing_basis,pricing_source,quoted_unit_cost_mills)
       VALUES(12,1,2,1,'Unused product line',5,'open',100,10000,500,500,'per_piece','manual',10000);
@@ -632,7 +680,7 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
     it.each(["fee", "tax", "discount", "rebate", "adjustment"])("edits a %s amount and recomputes linked matching without a goods receipt", async (lineType) => {
       const oldAmount = ["discount", "rebate"].includes(lineType) ? -50 : 50;
       const newAmount = oldAmount < 0 ? -75 : 75;
-      await pool.query("INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,product_name,line_type,order_qty,received_qty,status,unit_cost_cents,unit_cost_mills,line_total_cents,pricing_basis,pricing_source) VALUES(12,1,2,'Document charge',$1,1,0,'open',$2,$3,$2,'not_applicable','manual')", [lineType, oldAmount, Number(BigInt(oldAmount) * BigInt(100))]);
+      await pool.query("INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,description,line_type,order_qty,received_qty,status,unit_cost_cents,unit_cost_mills,line_total_cents,pricing_basis,pricing_source) VALUES(12,1,2,'Document charge',$1,1,0,'open',$2,$3,$2,'not_applicable','manual')", [lineType, oldAmount, Number(BigInt(oldAmount) * BigInt(100))]);
       await pool.query("UPDATE procurement.purchase_orders SET subtotal_cents=$1,total_cents=$1 WHERE id=1", [1100 + oldAmount]);
       await pool.query("INSERT INTO procurement.vendor_invoice_lines(id,vendor_invoice_id,line_number,purchase_order_line_id,description,qty_invoiced,unit_cost_cents,unit_cost_mills,line_total_cents,match_status) VALUES(82,71,2,12,'Document charge',1,$1,$2,$1,'matched')", [oldAmount, Number(BigInt(oldAmount) * BigInt(100))]);
       const request = await editRequest(); request.changes = [{ lineId: 12, quantityPieces: 1, priceTreatment: "edit_charge", chargeTotalCents: newAmount }];
@@ -643,7 +691,7 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
       expect(await protectedRecords()).toEqual(protectedBefore);
     });
     it("rolls back a complete multi-line edit if audit insertion fails", async () => {
-      await pool.query("INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,product_name,line_type,order_qty,status,unit_cost_cents,unit_cost_mills,line_total_cents,pricing_basis) VALUES(12,1,2,'Fee','fee',1,'open',50,5000,50,'not_applicable'); UPDATE procurement.purchase_orders SET subtotal_cents=1150,total_cents=1150 WHERE id=1");
+      await pool.query("INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,description,line_type,order_qty,status,unit_cost_cents,unit_cost_mills,line_total_cents,pricing_basis) VALUES(12,1,2,'Fee','fee',1,'open',50,5000,50,'not_applicable'); UPDATE procurement.purchase_orders SET subtotal_cents=1150,total_cents=1150 WHERE id=1");
       const request = await editRequest(); request.changes.push({ lineId: 12, quantityPieces: 1, priceTreatment: "edit_charge", chargeTotalCents: 75 });
       await reviewBeforeApproval(request, "admin-user");
       await pool.query("CREATE OR REPLACE FUNCTION public.amendment_test_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Simulated immutable audit failure'; END $$; CREATE TRIGGER amendment_test_failure BEFORE INSERT ON procurement.po_events FOR EACH ROW EXECUTE FUNCTION public.amendment_test_failure()");

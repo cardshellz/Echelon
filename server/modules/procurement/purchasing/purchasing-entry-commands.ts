@@ -30,10 +30,7 @@ import {
   millisecondTransactionTimestamp,
   purchaseOrderUpdatedAtMatchesApplicationVersion,
 } from "../application/purchase-order-lifecycle-version";
-import {
-  vendorCatalogPricingMatches,
-  vendorCatalogQuoteUsability,
-} from "../application/purchase-order-line-commands";
+import { catalogPricingForQuantity } from "../application/po-catalog-pricing";
 import type { PurchasingCatalog } from "./purchasing-catalog";
 import type { PurchasingEntryValidation } from "./purchasing-entry-validation";
 import type { PurchasingLifecycleActions } from "./purchasing-lifecycle-actions";
@@ -254,13 +251,7 @@ export function createPurchasingEntryCommands(
     const vendor = await storage.getVendorById(input.vendorId, transaction);
     if (!vendor) throw new PurchasingError("Vendor not found", 404);
     const resolvedLines = await resolvePurchaseOrderLines(input, transaction);
-    const subtotalCents = safeIntegerMoney(
-      resolvedLines.reduce(
-        (sum, resolved) => sum + BigInt(resolved.costs.lineTotalCents),
-        BigInt(0),
-      ),
-      "subtotal_cents",
-    );
+
 
     return (transaction ?? db).transaction(async (tx: any) => {
       await lockInventoryCostGraph(tx);
@@ -289,6 +280,11 @@ export function createPurchasingEntryCommands(
         );
       }
 
+      if (Number(currentPo.vendorId) !== input.vendorId) {
+        throw new PurchasingError("Use Change supplier to review new mappings and prices before saving.", 409, {
+          code: "PO_SUPPLIER_REVIEW_REQUIRED",
+        });
+      }
       const physicalStatus = currentPo.physicalStatus ?? currentPo.status;
       if (
         currentPo.status !== "draft" ||
@@ -364,7 +360,7 @@ export function createPurchasingEntryCommands(
         resolvedLines.map((resolved) => resolved.line),
         userId,
       );
-      const lockedVendor = await lockAndValidatePurchaseOrderReferences(
+      await lockAndValidatePurchaseOrderReferences(
         tx,
         input.vendorId,
         resolvedLines,
@@ -441,6 +437,23 @@ export function createPurchasingEntryCommands(
         const values = buildPurchaseOrderLineValues(id, resolved, index + 1);
         let persisted: any;
         if (resolved.line.lineId !== undefined) {
+          const previous = activeById.get(resolved.line.lineId);
+          if (!previous) throw new PurchasingError("This line is no longer editable.", 409, { code: "PO_DRAFT_EDIT_CONFLICT" });
+          // Header-only saves must not reset charges the full editor cannot edit.
+          // Apply them only to the same retained product or service.
+          if (values.productId === previous.productId && values.lineType === previous.lineType) {
+            const discount = storedMoneyAsBigInt(previous.discountCents, "discount_cents");
+            const tax = storedMoneyAsBigInt(previous.taxCents, "tax_cents");
+            values.discountCents = safeIntegerMoney(discount, "discount_cents");
+            values.taxCents = safeIntegerMoney(tax, "tax_cents");
+            values.lineTotalCents = safeIntegerMoney(
+              storedMoneyAsBigInt(values.lineTotalCents, "line_total_cents") - discount + tax, "line_total_cents",
+            );
+            if (values.vendorProductId === previous.vendorProductId) {
+              values.vendorSku = resolved.line.vendorSku ?? previous.vendorSku ?? values.vendorSku;
+            }
+            values.notes = resolved.line.notes === undefined ? previous.notes : values.notes;
+          }
           const updatedRows = await tx
             .update(purchaseOrderLinesTable)
             .set({ ...values, updatedAt: changedAt })
@@ -476,6 +489,9 @@ export function createPurchasingEntryCommands(
 
       await applyPurchaseOrderParentLineLinks(tx, resolvedLines, persistedLines, changedAt);
 
+      const subtotalCents = safeIntegerMoney(persistedLines.reduce(
+        (sum: bigint, line) => sum + storedMoneyAsBigInt(line.lineTotalCents, "line_total_cents"), BigInt(0),
+      ), "subtotal_cents");
       const discountCents = storedMoneyAsBigInt(currentPo.discountCents, "discount_cents");
       const taxCents = storedMoneyAsBigInt(currentPo.taxCents, "tax_cents");
       const shippingCostCents = storedMoneyAsBigInt(
@@ -486,9 +502,7 @@ export function createPurchasingEntryCommands(
         BigInt(subtotalCents) - discountCents + taxCents + shippingCostCents,
         "total_cents",
       );
-      const vendorChanged = Number(currentPo.vendorId) !== input.vendorId;
       const headerPatch = {
-        vendorId: input.vendorId,
         warehouseId: input.warehouseId === undefined ? currentPo.warehouseId : input.warehouseId,
         poType: input.poType ?? currentPo.poType ?? "standard",
         priority: input.priority ?? currentPo.priority ?? "normal",
@@ -496,12 +510,7 @@ export function createPurchasingEntryCommands(
         incoterms: input.incoterms ?? null,
         vendorNotes: input.vendorNotes ?? null,
         internalNotes: input.internalNotes ?? null,
-        currency: requireUsdPurchaseOrderCurrency(
-          vendorChanged ? lockedVendor.currency : currentPo.currency,
-        ),
-        paymentTermsDays: vendorChanged ? lockedVendor.paymentTermsDays : currentPo.paymentTermsDays,
-        paymentTermsType: vendorChanged ? lockedVendor.paymentTermsType : currentPo.paymentTermsType,
-        shipFromAddress: vendorChanged ? lockedVendor.shipFromAddress : currentPo.shipFromAddress,
+        currency: requireUsdPurchaseOrderCurrency(currentPo.currency),
         subtotalCents,
         totalCents,
         lineCount: persistedLines.length,
@@ -694,53 +703,6 @@ export function createPurchasingEntryCommands(
     return dateOnly;
   }
 
-  function duplicateCatalogPricing(
-    vendorProduct: any,
-    orderQty: number,
-  ): PoLinePricingInput | null {
-    if (Number(vendorProduct?.isActive) !== 1) return null;
-    if (!vendorCatalogQuoteUsability(vendorProduct, now()).usable) return null;
-
-    let pricing: PoLinePricingInput | null = null;
-    if (vendorProduct.pricingBasis === "per_piece") {
-      if (vendorProduct.quotedUnitCostMills == null) return null;
-      pricing = {
-        basis: "per_piece",
-        quantityPieces: orderQty,
-        unitCostMills: readIntegerMills(vendorProduct.quotedUnitCostMills, "unit cost", true),
-      };
-    } else if (vendorProduct.pricingBasis === "per_purchase_uom") {
-      if (vendorProduct.quotedUnitCostMills == null) return null;
-      const piecesPerUom = Number(vendorProduct.piecesPerPurchaseUom);
-      if (
-        !Number.isSafeInteger(piecesPerUom) ||
-        piecesPerUom <= 0 ||
-        orderQty % piecesPerUom !== 0
-      ) {
-        return null;
-      }
-      pricing = {
-        basis: "per_purchase_uom",
-        purchaseUom: String(vendorProduct.purchaseUom ?? ""),
-        uomQuantity: orderQty / piecesPerUom,
-        piecesPerUom,
-        quotedCostMillsPerUom: readIntegerMills(vendorProduct.quotedUnitCostMills, "quoted cost mills per uom", true),
-      };
-    } else {
-      return null;
-    }
-
-    try {
-      const normalized = normalizePoLinePricing(pricing);
-      return normalized.orderQty === orderQty &&
-        vendorCatalogPricingMatches(vendorProduct, pricing)
-        ? pricing
-        : null;
-    } catch {
-      return null;
-    }
-  }
-
   async function findDuplicateCatalogQuote(
     targetVendorId: number,
     src: any,
@@ -774,7 +736,7 @@ export function createPurchasingEntryCommands(
       });
 
     for (const vendorProduct of candidates) {
-      const pricing = duplicateCatalogPricing(vendorProduct, Number(src.orderQty));
+      const pricing = catalogPricingForQuantity(vendorProduct, Number(src.orderQty), now());
       if (pricing) return { vendorProduct, pricing };
     }
     return null;

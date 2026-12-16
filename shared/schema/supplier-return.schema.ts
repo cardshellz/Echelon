@@ -42,6 +42,7 @@ export const supplierReturnLines = procurement.table("supplier_return_lines", {
     originLotId: integer("origin_lot_id").notNull().references(() => inventoryLots.id, { onDelete: "restrict" }),
     quantity: integer("quantity").notNull(), unitsPerVariant: integer("units_per_variant").notNull(),
     basePieces: bigint("base_pieces", { mode: "number" }).notNull(),
+    resolution: text("resolution").$type<"credit" | "replacement">().notNull().default("credit"),
     sourceSnapshot: jsonb("source_snapshot").$type<SupplierReturnStockPreviewLine>().notNull(),
 }, table => [
     uniqueIndex("supplier_return_lines_document_lot_idx").on(table.supplierReturnId, table.inventoryLotId),

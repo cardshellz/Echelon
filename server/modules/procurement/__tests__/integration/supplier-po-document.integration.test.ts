@@ -84,7 +84,10 @@ integration.sequential("supplier document from real saved purchase orders", () =
   });
   beforeEach(async () => {
     if (ownedSchemas.length !== 5) throw new Error("Missing fixture ownership");
+    const dispatch = await import("./supplier-dispatch-fixture");
+    await dispatch.dropSupplierDispatchFixture(pool);
     await pool.query(`TRUNCATE ${TABLES.map(qualifiedTable).join(",")} RESTART IDENTITY CASCADE`);
+    await dispatch.installSupplierDispatchFixture(pool);
     await pool.query(`
       INSERT INTO identity.users(id,username,password,role,active) VALUES ('document-test','document-test','unused','purchaser',1);
       INSERT INTO identity.users(id,username,password,role,active) VALUES ('concurrent-document-editor','concurrent-document-editor','unused','purchaser',1);

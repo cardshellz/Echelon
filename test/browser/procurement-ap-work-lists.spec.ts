@@ -209,14 +209,16 @@ test("manual invoice amount validation retains the draft without requests and ac
 test("PO charge amount validation prevents unsafe or malformed requests and keeps each charge editable for correction", async ({ page }) => {
   const failures = await setup(page);
   const submitted: Array<Record<string, unknown>> = [];
-  const order = { id: 17, poNumber: "TEST-PO-17", vendorId: 2, vendor: { name: "Test vendor" },
+  const version = (index: number) => `2026-12-10T12:00:0${index}.000Z`;
+  const order = { id: 17, updatedAt: version(0), poNumber: "TEST-PO-17", vendorId: 2, vendor: { name: "Test vendor" },
     status: "draft", physicalStatus: "draft", financialStatus: "unpaid", lines: [],
     subtotalCents: 10000, totalCents: 10000, discountCents: 0, taxCents: 0, shippingCostCents: 0 };
   await page.route("**/api/purchase-orders/17", route => route.fulfill({ json: order }));
   await page.route("**/api/purchase-orders/17/incoterms-charges", route => {
     const body = route.request().postDataJSON();
+    expect(route.request().headers()["idempotency-key"]).toBeTruthy();
     submitted.push(body);
-    Object.assign(order, body);
+    Object.assign(order, body, { updatedAt: version(submitted.length) });
     return route.fulfill({ json: order });
   });
   // An explicit lifecycle tab intentionally keeps a draft on its supported
@@ -244,7 +246,7 @@ test("PO charge amount validation prevents unsafe or malformed requests and keep
     await amount.fill(field.corrected);
     await page.getByRole("button", { name: field.save, exact: true }).click();
     await expect(amount).toHaveCount(0);
-    expect(submitted[index]).toEqual({ [field.field]: field.cents });
+    expect(submitted[index]).toEqual({ expectedUpdatedAt: version(index), [field.field]: field.cents });
   }
   expect(submitted).toHaveLength(3);
   expect(failures).toEqual([]);

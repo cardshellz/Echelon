@@ -41,7 +41,7 @@ function previewFor(body: PoQuantityPreviewRequest, lines: PoQuantityAmendmentCo
       remainingToReceive: {before: Math.max(0,before.orderQty-before.receivedQty),after: Math.max(0,after.orderQty-before.receivedQty)},
       remainingToShip: {before: Math.max(0,before.orderQty-before.receivedQty),after: Math.max(0,after.orderQty-before.receivedQty)},
       remainingToInvoice: {before: Math.max(0,before.orderQty-before.invoicedQty),after: Math.max(0,after.orderQty-before.invoicedQty)} })),
-      shipments: [], lots: [], orderCosts: [], historicalCosts: [], applications: [] },
+      receipts: [], settlement: { invoiceCount: 0, paymentCount: 0, creditCount: 0, invoiceCents: 0, paidCents: 0, creditCents: 0, overpaymentCents: 0, openCents: 0, reviewRequired: false }, shipments: [], lots: [], orderCosts: [], historicalCosts: [], applications: [] },
     beforeStatus: "received", afterStatus: "received", warnings: ["Invoice amounts, invoice quantities and payments stay unchanged."], invoiceMatches: [] };
 }
 async function setup(page: Page, options: { admin?: boolean; stale?: boolean; loseAllResponses?: boolean; closeAfterLost?: boolean; lines?: PoQuantityAmendmentContext["lines"]; request?: string; openModal?: boolean; wrongContext?: boolean; measuredCosts?: boolean; returnedValue?: "increase" | "decrease" } = {}) {
@@ -112,6 +112,45 @@ async function setup(page: Page, options: { admin?: boolean; stale?: boolean; lo
   }
   return { failures, approvals, previews, reads, recover: () => { lose = false; }, deny: (value: boolean) => { denied = value; } };
 }
+for (const evidence of ["available", "shared", "missing"] as const) {
+  test(`reduced commitment after receipt shows owner payment evidence (${evidence})`, async ({ page }) => {
+    const source = { ...line, name: "Shipment cartons", orderQty: 1000, receivedQty: 400, invoicedQty: 1000,
+      unitCostMills: 20000, totalProductCostCents: 200000, componentTotalCents: 200000, lineTotalCents: 200000,
+      pricing: { ...line.pricing, quantityPieces: 1000, unitCostMills: 20000 } };
+    const { approvals, failures } = await setup(page, { lines: [source] });
+    await page.route("**/api/purchase-orders/17/quantity-amendment/preview", route => {
+      const result = previewFor(route.request().postDataJSON(), [source]);
+      expect(result.afterTotalCents).toBe(160000);
+      result.impact!.receipts = [{ receiptId: 71, receiptNumber: "REC-71", status: "closed", lineId: 11, acceptedPieces: 400 }];
+      const shared = evidence === "shared";
+      result.impact!.settlement = {
+        invoiceCount: 1, paymentCount: 1, creditCount: 0, invoiceCents: 200000, creditCents: 0,
+        paidCents: shared ? null : 200000, openCents: shared ? null : 0, overpaymentCents: shared ? null : 40000,
+        reviewRequired: true,
+      };
+      if (evidence === "missing") delete result.impact!.settlement;
+      return route.fulfill({ json: result });
+    });
+    const modal = page.getByRole("dialog");
+    await modal.getByLabel("Quantity (pieces)").fill("800");
+    await modal.getByLabel("Reason for editing / supplier reference").fill("Supplier accepted lower order quantity");
+    await modal.getByRole("button", { name: "Review changes", exact: true }).click();
+    if (evidence === "missing") {
+      await expect(modal).toContainText("complete quantity and cost preview could not be loaded");
+      await expect(modal.getByRole("button", { name: saveAction })).toHaveCount(0);
+    } else {
+      const settlement = modal.getByRole("region", { name: "Payment and receipt impact" });
+      await expect(settlement).toContainText(evidence === "shared" ? "Needs AP review" : "Review $400.00 with Accounts Payable");
+      await settlement.getByText("Original receipt postings", { exact: false }).click();
+      await expect(settlement.getByRole("link", { name: "REC-71" })).toHaveAttribute("href", /receiving\?open=71/);
+      await expect(settlement).toContainText("400 pieces accepted");
+      await expect(modal.getByRole("button", { name: saveAction })).toBeDisabled();
+    }
+    expect(approvals).toEqual([]);
+    expect(failures).toEqual([]);
+  });
+}
+
 async function review(page: Page, keepProductTotal = false) {
   const modal = page.getByRole("dialog"); await modal.getByLabel("Quantity (pieces)").fill("25000");
   if (keepProductTotal) { await modal.getByRole("button", { name: "Pricing options for line 1" }).click(); await page.getByLabel("Price entered as").click(); await page.getByRole("option", { name: "Product total", exact: true }).click(); await page.keyboard.press("Escape"); }

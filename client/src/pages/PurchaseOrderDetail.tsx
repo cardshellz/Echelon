@@ -18,18 +18,19 @@ import { usePurchaseApproval } from "@/hooks/use-purchase-approval";
 import { usePurchaseOrderEntry } from "@/hooks/use-purchase-order-entry";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/lib/auth";
+import { cancellationReview, cancelReviewedOrder, sameCancellation, staleCancellation, type CancellationReview } from "@/features/po-edit/po-cancellation";
 import { parseProcurementJourney, procurementRecordHref } from "@/lib/procurement-navigation";
 import { procurementScheduleDateInput } from "@/lib/procurement-schedule-date";
 import { PurchaseApprovalRetryAvailable, type PurchaseApprovalIntent, type PurchaseApprovalRecovery } from "@/lib/purchase-approval-command";
 import { reviewedApproval } from "@/features/procurement/approval-review";
 import { loadOrderWorkspace } from "@/features/procurement/order-workspace";
-import { parseSupplierDispatchResult, parseSupplierPreparationResult, supplierDispatchReviewedVersion } from "@/lib/supplier-dispatch";
+import { parseSupplierPreparationResult } from "@/lib/supplier-dispatch";
+import { dispatchLabels } from "@/lib/supplier-dispatch-command";
 import { poFinancialWorkflowSchema } from "@shared/procurement/po-financial-workflow";
 import { projectPurchaseLineShipping, type PurchaseLineShipping } from "@shared/procurement/purchase-line-shipping";
 import { canonicalJson } from "@shared/utils/canonical-json";
 import {
   type AutoDraftActionPlan,
-  type ExternalSendReview,
   formatActor,
   type NavigationSnapshot,
   type PoLifecycleActionId,
@@ -111,13 +112,12 @@ export default function PurchaseOrderDetail() {
   const requestedTabs = new URLSearchParams(searchStr).getAll("tab");
   const hasExplicitLifecycleTab = requestedTabs.length === 1 && requestedTabs[0] === activeTab;
 
-  const [showCancelDialog, setShowCancelDialog] = useState(false);
+  const [reviewedCancellation, setReviewedCancellation] = useState<CancellationReview | null>(null);
   const [cancelReason, setCancelReason] = useState("");
   const [showCloseShortDialog, setShowCloseShortDialog] = useState(false);
   const [closeShortReason, setCloseShortReason] = useState("");
   const [showAckDialog, setShowAckDialog] = useState(false);
   const [ackData, setAckData] = useState({ vendorRefNumber: "", confirmedDeliveryDate: "" });
-  const [externalSendReview, setExternalSendReview] = useState<ExternalSendReview | null>(null);
   const [showScheduleDialog, setShowScheduleDialog] = useState(false);
   const [scheduleData, setScheduleData] = useState({
     expectedDeliveryDate: "",
@@ -142,11 +142,10 @@ export default function PurchaseOrderDetail() {
     (line.status ?? "open") === "open" &&
     [line.receivedQty, line.damagedQty, line.returnedQty, line.cancelledQty]
       .every((quantity) => Number(quantity ?? 0) === 0);
-  const isNotCancelled = po && !["cancelled"].includes(po.status);
-  const canEditHeader = Boolean(hasPermission("purchasing", "edit") && isNotCancelled && !immutableRecommendationPo);
 
   // Feature section controllers
   const charges = usePoHeaderCharges({ poId, po, hasPermission });
+  const canEditHeader = canEditLines && !charges.revision.blocked && !!po?.updatedAt;
   const lineEditing = usePoLineEditing({ poId, po, canEditLine });
   const shipmentsController = usePoShipmentsAndReceipts({
     poId,
@@ -333,8 +332,9 @@ export default function PurchaseOrderDetail() {
     ["sent", "acknowledged", "partially_received"].includes(po?.status),
   );
   const cancellationAction = lifecycle?.nextActions?.find((action) => action.id === "cancel");
+  const currentCancellation = cancellationReview(po, poId, shipmentCommandUser?.id);
   const canCancelPo = Boolean(
-    cancellationAction?.endpoint &&
+    currentCancellation && !poError && cancellationAction?.endpoint === `/api/purchase-orders/${poId}/cancel` &&
     cancellationAction.requiredPermission &&
     hasPermission(cancellationAction.requiredPermission.resource, cancellationAction.requiredPermission.action),
   );
@@ -446,62 +446,9 @@ export default function PurchaseOrderDetail() {
     });
   }
 
-  const sendMutation = useMutation({
-    mutationFn: async (review: ExternalSendReview) => {
-      if (!review.isCurrent()) throw new Error("The selected PO changed. Review the current PO before recording an external send.");
-      if (!canRecordExternalSend) throw new Error("Purchasing create permission is required to record an external send.");
-      const res = await fetch(`/api/purchase-orders/${review.poId}/send`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dispatchMethod: "external", confirmedSentExternally: true, expectedUpdatedAt: review.expectedUpdatedAt }),
-      });
-      const body: unknown = await res.json().catch(() => null);
-      if (!res.ok) {
-        const message = body && typeof body === "object" && "error" in body && typeof body.error === "string"
-          ? body.error
-          : "Supplier dispatch was not confirmed.";
-        throw new Error(message);
-      }
-      return parseSupplierDispatchResult(body, review.poId);
-    },
-    onSuccess: (outcome, review) => {
-      queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${review.poId}`] });
-      queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${review.poId}/history`] });
-      queryClient.invalidateQueries({ queryKey: ["/api/purchase-orders"] });
-      if (!review.isCurrent()) return;
-      setExternalSendReview(null);
-      if (outcome === "recorded") {
-        toast({ title: "External send recorded", description: "The operator confirmation is saved in PO history." });
-      } else {
-        toast({
-          title: "Approval required",
-          description: "Supplier dispatch was not recorded. Review the current approval requirements before continuing.",
-          variant: "destructive",
-        });
-      }
-    },
-    onError: (error: Error, review) => {
-      if (review.isCurrent()) toast({ title: "External send was not confirmed", description: error.message, variant: "destructive" });
-    },
-  });
-  useEffect(() => {
-    setExternalSendReview(null);
-    sendMutation.reset();
-  }, [navigationIdentity, canRecordExternalSend]);
-
+  const reviewingDispatch = docAndEmail.dispatch !== null;
   function openExternalSendConfirmation() {
-    if (!canRecordExternalSend || !poId || !po || po.id !== poId || po.status !== "approved") return;
-    try {
-      const expectedUpdatedAt = supplierDispatchReviewedVersion(po.updatedAt);
-      sendMutation.reset();
-      setExternalSendReview({ ...captureNavigation(), poId, poNumber: po.poNumber, expectedUpdatedAt });
-    } catch (error) {
-      toast({
-        title: "PO review required",
-        description: error instanceof Error ? error.message : "Reload the PO before recording supplier dispatch.",
-        variant: "destructive",
-      });
-    }
+    if (canRecordExternalSend && po?.status === "approved") docAndEmail.openDispatch("external");
   }
 
   const closeMutation = createTransitionMutation("close");
@@ -735,39 +682,42 @@ export default function PurchaseOrderDetail() {
   });
 
   const cancelMutation = useMutation({
-    mutationFn: async (reason: string) => {
-      if (!canCancelPo || !cancellationAction?.endpoint) {
-        throw new Error("Cancellation is unavailable. Refresh the purchase order and review your current permissions.");
-      }
-      const res = await fetch(cancellationAction.endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reason }),
-      });
-      if (!res.ok) { const err = await res.json(); throw new Error(err.error); }
-      return res.json();
+    onMutate: captureNavigation,
+    retry: false,
+    mutationFn: async ({ review, reason }: { review: CancellationReview; reason: string }) => {
+      if (!canCancelPo || !sameCancellation(review, currentCancellation)) throw new Error(staleCancellation);
+      return cancelReviewedOrder(review, reason);
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${poId}`] });
-      queryClient.invalidateQueries({ queryKey: ["/api/purchase-orders"] });
-      setShowCancelDialog(false);
+    onSuccess: async (_result, { review }, context) => {
+      await refreshOrderState(review.purchaseOrderId);
+      if (!context?.isCurrent()) return;
+      setReviewedCancellation(null);
       setCancelReason("");
       toast({ title: "Cancelled", description: "Purchase order cancelled" });
     },
-    onError: async (err: Error) => {
-      toast({ title: "Error", description: err.message, variant: "destructive" });
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${poId}`] }),
-        queryClient.invalidateQueries({ queryKey: ["/api/purchase-orders"] }),
-      ]);
+    onError: async (_error: Error, { review }) => {
+      await refreshOrderState(review.purchaseOrderId);
     },
   });
+  const cancelError = cancelMutation.error?.message ??
+    (reviewedCancellation && !sameCancellation(reviewedCancellation, currentCancellation) ? staleCancellation : null);
+  function setShowCancelDialog(open: boolean) {
+    if (cancelMutation.isPending) return;
+    cancelMutation.reset();
+    setReviewedCancellation(open && canCancelPo ? currentCancellation : null);
+  }
+  useEffect(() => {
+    setReviewedCancellation(null);
+    setCancelReason("");
+    cancelMutation.reset();
+  }, [poId, shipmentCommandUser?.id]);
 
-  const refreshCloseShortState = async (purchaseOrderId: number) => {
+  const refreshOrderState = async (purchaseOrderId: number) => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${purchaseOrderId}`] }),
       queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${purchaseOrderId}/history`] }),
       queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${purchaseOrderId}/workspace`] }),
+      queryClient.invalidateQueries({ queryKey: ["/api/v1/procurement/orders", purchaseOrderId] }),
       queryClient.invalidateQueries({ queryKey: ["/api/purchase-orders"] }),
     ]);
   };
@@ -792,14 +742,14 @@ export default function PurchaseOrderDetail() {
       return body;
     },
     onSuccess: async (_result, command, context) => {
-      await refreshCloseShortState(command.purchaseOrderId);
+      await refreshOrderState(command.purchaseOrderId);
       if (!context?.isCurrent()) return;
       setShowCloseShortDialog(false);
       setCloseShortReason("");
       toast({ title: "PO closed short", description: "The reason was saved with the remaining receipt work." });
     },
     onError: async (_error: Error, command) => {
-      await refreshCloseShortState(command.purchaseOrderId);
+      await refreshOrderState(command.purchaseOrderId);
     },
   });
   useEffect(() => {
@@ -892,10 +842,10 @@ export default function PurchaseOrderDetail() {
       case "approve":
         return approvalBlocked;
       case "send":
-        return sendMutation.isPending;
+        return reviewingDispatch;
       case "send_to_vendor":
         return po?.status === "approved"
-          ? sendMutation.isPending
+          ? reviewingDispatch
           : entryBlocked || (isSoloMode && !purchaseEntry.allowed("prepare")) || sendToVendorMutation.isPending || submitMutation.isPending;
       case "mark_shipped":
         return markShippedMutation.isPending;
@@ -1078,7 +1028,7 @@ export default function PurchaseOrderDetail() {
         returnToDraftPending={returnToDraftMutation.isPending}
         onReturnPoToDraft={() => returnToDraftMutation.mutate()}
         canSendPo={canRecordExternalSend}
-        sendPending={sendMutation.isPending}
+        sendPending={reviewingDispatch}
         onOpenExternalSendConfirmation={openExternalSendConfirmation}
         canAcknowledgePo={canAcknowledgePo}
         requireAcknowledgment={requireAcknowledgment}
@@ -1102,14 +1052,22 @@ export default function PurchaseOrderDetail() {
         onOpenCreateInvoiceDialog={docAndEmail.openCreateInvoiceDialogFromPo}
       />
 
-      {docAndEmail.deliveryReadFailed ? (
-        <p role="alert" className="text-sm text-destructive">Email history unavailable. Check delivery before requesting another email.</p>
-      ) : docAndEmail.emailStatus ? (
-        <p role="status" className="text-sm">
-          Latest supplier email · <strong>{docAndEmail.emailStatus.label}</strong>{" "}
-          {docAndEmail.emailStatus.description}
-        </p>
-      ) : null}
+      {po.status !== "draft" && hasPermission("purchasing", "view") && (
+        <div className="flex flex-wrap items-center gap-2">
+          {docAndEmail.deliveryReadFailed ? (
+            <p role="alert">Supplier dispatch history unavailable. Verify the outcome before trying again.</p>
+          ) : docAndEmail.latestDispatch && (
+            <p role="status" className="text-sm">
+              Latest supplier {docAndEmail.latestDispatch.channel === "email" ? "email" : "dispatch"} ·{" "}
+              <strong>{dispatchLabels[docAndEmail.latestDispatch.state]}</strong>
+              {docAndEmail.latestDispatch.state === "sent" && " · Recipient delivery unconfirmed"}
+            </p>
+          )}
+          <Button variant="outline" size="sm" onClick={() => docAndEmail.openDispatch("history")}>
+            Supplier dispatch history
+          </Button>
+        </div>
+      )}
 
       <PoStatusBannersAndSummary
         po={po}
@@ -1196,13 +1154,7 @@ export default function PurchaseOrderDetail() {
                     sendToVendorPending={sendToVendorMutation.isPending}
                     onSendToVendor={() => sendToVendorMutation.mutate()}
                     canSendPo={dispatchAvailable}
-                    onOpenEmailDialog={() => {
-                      docAndEmail.setEmailForm((f) => ({
-                        ...f,
-                        toEmail: po?.vendor?.email || po?.vendorContactEmail || "",
-                      }));
-                      docAndEmail.setShowEmailDialog(true);
-                    }}
+                    onOpenEmailDialog={() => docAndEmail.openDispatch("email")}
                     canAcknowledgePo={canAcknowledgePo}
                     onOpenAckDialog={() => setShowAckDialog(true)}
                     canMarkPoShipped={canMarkPoShipped}
@@ -1361,14 +1313,19 @@ export default function PurchaseOrderDetail() {
         closeShortPending={closeShortMutation.isPending}
         closeShortError={closeShortMutation.error}
         onConfirmCloseShort={(command) => closeShortMutation.mutate(command)}
-        showCancelDialog={showCancelDialog}
+        showCancelDialog={reviewedCancellation !== null}
+        cancelError={cancelError}
         setShowCancelDialog={setShowCancelDialog}
         canCancelPo={canCancelPo}
         cancellationLabel={cancellationLabel}
         cancelReason={cancelReason}
         setCancelReason={setCancelReason}
         cancelPending={cancelMutation.isPending}
-        onConfirmCancel={(reason) => cancelMutation.mutate(reason)}
+        onConfirmCancel={(reason) => {
+          if (reviewedCancellation && !cancelError && !cancelMutation.isPending) {
+            cancelMutation.mutate({ review: reviewedCancellation, reason });
+          }
+        }}
         showScheduleDialog={showScheduleDialog}
         setShowScheduleDialog={setShowScheduleDialog}
         scheduleMinimumDate={scheduleMinimumDate}
@@ -1377,11 +1334,6 @@ export default function PurchaseOrderDetail() {
         setScheduleData={setScheduleData}
         updateSchedulePending={updateScheduleMutation.isPending}
         onSaveSchedule={() => updateScheduleMutation.mutate(scheduleData)}
-        externalSendReview={canRecordExternalSend ? externalSendReview : null}
-        setExternalSendReview={setExternalSendReview}
-        sendPending={sendMutation.isPending}
-        sendError={sendMutation.error}
-        onConfirmExternalSend={(review) => sendMutation.mutate(review)}
         showAckDialog={showAckDialog}
         setShowAckDialog={setShowAckDialog}
         ackData={ackData}

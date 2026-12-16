@@ -36,9 +36,14 @@ export async function buildPurchaseOrderEmail(opts: {
       "This PO is a draft preview. Complete the purchasing approval workflow before emailing a supplier copy.",
     );
   }
-  let html = renderPoHtml(document);
+  return composeApprovedEmail(document, renderPoHtml(document), parsed.data.message);
+}
 
-  const personalMessage = parsed.data.message ?? "";
+/** The approved HTML is immutable even across renderer deployments. */
+export function composeApprovedEmail(document: ReturnType<typeof buildSupplierPoDocument>,
+  approvedHtml: string, message?: string): PurchaseOrderEmailSnapshot {
+  let html = approvedHtml;
+  const personalMessage = message ?? "";
   if (personalMessage) {
     const msgHtml = `<div style="font-family:-apple-system,Arial,sans-serif;font-size:14px;color:#111;margin-bottom:24px;padding:16px;background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;">
       <p style="white-space:pre-wrap;">${escHtml(personalMessage)}</p>

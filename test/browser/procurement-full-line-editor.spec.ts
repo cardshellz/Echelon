@@ -32,7 +32,7 @@ test("PO editor adds and removes lines in one review and retains protected recei
           expectedReceiveVariantId: 20, expectedReceiveUnitsPerVariant: 1, orderQty: 20, unitCostMills: 25000, totalProductCostCents: 5000,
           packagingCostCents: 0, discountCents: 0, taxCents: 0, lineTotalCents: 5000, sourceFingerprint: version }],
         beforeTotalCents: 2000, afterTotalCents: 6000, beforeStatus: "partially_received", afterStatus: "partially_received", warnings: [], invoiceMatches: [],
-        impact: { quantities: [], shipments: [], lots: [], orderCosts: [], historicalCosts: [], applications: [] } };
+        impact: { quantities: [], receipts: [], settlement: { invoiceCount: 0, paymentCount: 0, creditCount: 0, invoiceCents: 0, paidCents: 0, creditCents: 0, overpaymentCents: 0, openCents: 0, reviewRequired: false }, shipments: [], lots: [], orderCosts: [], historicalCosts: [], applications: [] } };
       return route.fulfill({ json: preview });
     }
     if (path === "/api/purchase-orders/17/quantity-amendment" && request.method() === "POST") {
@@ -104,7 +104,7 @@ test("PO editor changes an untouched line's product, receiving unit and supplier
           invoiceLines: [{ invoiceId: 71, invoiceNumber: "TEST-INV-71", invoiceLineId: 82, description: "Archived toploader" }] }],
         beforeTotalCents: 5100, afterTotalCents: 5100, beforeStatus: "partially_received", afterStatus: "partially_received", invoiceMatches: [],
         warnings: ["Line 1: invoice TEST-INV-71 keeps its recorded supplier description and stays matched to this line."],
-        impact: { quantities: [], shipments: [], lots: [], orderCosts: [], historicalCosts: [], applications: [] } };
+        impact: { quantities: [], receipts: [], settlement: { invoiceCount: 0, paymentCount: 0, creditCount: 0, invoiceCents: 0, paidCents: 0, creditCents: 0, overpaymentCents: 0, openCents: 0, reviewRequired: false }, shipments: [], lots: [], orderCosts: [], historicalCosts: [], applications: [] } };
       return route.fulfill({ json: preview });
     }
     if (path === "/api/purchase-orders/17/quantity-amendment" && request.method() === "POST") {

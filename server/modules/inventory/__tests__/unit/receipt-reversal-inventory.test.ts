@@ -35,7 +35,7 @@ function makeHarness(opts: {
     const t = text.replace(/\s+/g, " ").trim();
 
     // Freeze check (drizzle select builder is mocked separately — see below).
-    if (t.includes("FROM inventory.inventory_lots l") && t.includes("inventory_transactions t")) {
+    if (t.includes("FROM inventory.inventory_lots l") && t.includes("FROM traced_lots")) {
       return { rows: state.lots.map((l) => ({ id: l.id, qty_on_hand: l.qty_on_hand, unit_cost_mills: l.unit_cost_mills })) };
     }
     if (t.startsWith("UPDATE inventory.inventory_lots")) {

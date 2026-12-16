@@ -395,6 +395,9 @@ export const receivingLines = procurementSchema.table("receiving_lines", {
   // enforced in DB: 0 <= reversed_qty <= received_qty. Closed rows stay
   // immutable; corrections are compensating rows in receipt_reversals.
   reversedQty: integer("reversed_qty").notNull().default(0),
+  // Only dispatches for replacement reopen purchase credit. The original
+  // received quantity and reversal history remain independent.
+  replacementPieces: integer("replacement_pieces").notNull().default(0),
 
   // PO line linkage
   purchaseOrderLineId: integer("purchase_order_line_id"), // FK to purchase_order_lines (added post-definition)

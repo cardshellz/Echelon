@@ -30,6 +30,7 @@ import { registerShipmentReconciliationCases } from "./shipment-cost-reconciliat
 import { registerOriginRepairCases } from "./cost-origin-repair.cases";
 import { registerSupplierCreditCostCases } from "./supplier-credit-cost.cases";
 import { installSupplierReturnCompletionFixture, withSupplierReturnFixtureReset } from "./supplier-return-fixture";
+import { dropSupplierDispatchFixture, installSupplierDispatchFixture } from "./supplier-dispatch-fixture";
 import { registerSupplierReturnStockCases } from "./supplier-return-stock.cases";
 import { registerSupplierReturnCommandCases } from "./supplier-return-command.cases";
 import { registerSupplierReturnCreditCases } from "./supplier-return-credit.cases";
@@ -230,11 +231,13 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
     await pool.query(`ALTER TABLE inventory.cost_reconciliation_approvals DISABLE TRIGGER cost_reconciliation_approval_no_truncate;
       ALTER TABLE inventory.cost_reconciliation_postings DISABLE TRIGGER cost_reconciliation_posting_no_truncate;
       ALTER TABLE inventory.cost_origin_repairs DISABLE TRIGGER cost_origin_repair_no_truncate`);
+    await dropSupplierDispatchFixture(pool);
     try { await withSupplierReturnFixtureReset(pool, () => resetFixtureWithEmptyReceivingCustody(pool,
       `TRUNCATE ${TABLES.map(qualifiedTable).join(",")},inventory.cost_adjustment_log RESTART IDENTITY CASCADE`)); }
     finally { await pool.query(`ALTER TABLE inventory.cost_reconciliation_approvals ENABLE TRIGGER cost_reconciliation_approval_no_truncate;
       ALTER TABLE inventory.cost_reconciliation_postings ENABLE TRIGGER cost_reconciliation_posting_no_truncate;
       ALTER TABLE inventory.cost_origin_repairs ENABLE TRIGGER cost_origin_repair_no_truncate`); }
+    await installSupplierDispatchFixture(pool);
     await pool.query("DELETE FROM public.audit_events WHERE actor=$1", [actorId]);
     await pool.query("ALTER TABLE procurement.supplier_header_cost_reviews ENABLE TRIGGER supplier_header_cost_reviews_truncate_guard");
     await pool.query("ALTER TABLE procurement.ap_invoice_transition_reviews ENABLE TRIGGER ap_invoice_transition_history_no_truncate");
@@ -249,6 +252,9 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
         ('custom-user','custom','unused','admin',1),('scoped-user','scoped','unused','admin',1);
       INSERT INTO identity.auth_roles(id,name,is_system) VALUES(1,'Administrator',1),(2,'Team Lead',1),(3,'Administrator',0),(4,'Administrator',1);
       INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(1,'purchasing','approve','purchasing'),(2,'purchasing','view','purchasing');
+      INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES
+        (901,'purchasing','correct_receipts','purchasing'),(902,'purchasing','review_consumed_receipts','purchasing');
+      INSERT INTO identity.auth_role_permissions(role_id,permission_id) VALUES(1,901),(1,902);
       INSERT INTO identity.auth_user_roles(user_id,role_id) VALUES('admin-user',1),('lead-user',2),('custom-user',3),('scoped-user',4);
       INSERT INTO identity.auth_role_permissions(role_id,permission_id,constraints) VALUES(1,1,NULL),(2,1,NULL),(3,1,NULL),(4,1,'{"warehouseId":1}');
       INSERT INTO identity.auth_role_permissions(role_id,permission_id,constraints) VALUES(1,2,NULL);
@@ -693,6 +699,78 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
       landed_cost_mills::text AS freight,total_unit_cost_mills::text AS total,cost_provisional,cost_source
       FROM inventory.inventory_lots ORDER BY id`)).rows[0];
   }
+  it.each(["paid", "approved"])("corrects only traceable stock after consumption and flags %s invoices for AP", async status => {
+    const { ReceiptReversalService } = await import("../../application/receipt-reversal.service");
+    const service = new ReceiptReversalService(database, inventory, () => NOW);
+    const { lineId } = await receive();
+    const beforeUse = await service.reviewCorrection("line", lineId, actorId);
+    expect(beforeUse.requiresConsumptionReview).toBe(false);
+    await seedConsumedCost();
+    await pool.query("UPDATE procurement.vendor_invoices SET status=$1 WHERE id=71", [status]);
+    await pool.query("UPDATE procurement.vendor_invoice_lines SET match_status=$1 WHERE id=72", [status === "paid" ? "matched" : "pending"]);
+    const request = { receivingLineId: lineId, userId: actorId, qty: 1, reason: "Supplier recount after sale",
+      idempotencyKey: "sold-receipt-review-" + status };
+    await expect(service.reverseReceivingLine({ ...request, reviewVersion: beforeUse.reviewVersion }))
+      .rejects.toMatchObject({ statusCode: 412 });
+    const review = await service.reviewCorrection("line", lineId, actorId);
+    expect(review).toMatchObject({ requiresConsumptionReview: true, lines: [{ remainingQty: 2, availableQty: 1, linkedInvoiceCount: 1 }] });
+    await expect(service.reverseReceivingLine(request)).rejects.toMatchObject({ details: { code: "RECEIPT_CONSUMPTION_REVIEW_REQUIRED" } });
+    const approved = { ...request, reviewVersion: review.reviewVersion,
+      consumptionReview: { confirmed: true as const, evidenceReference: "Recount signed by warehouse, SALE-1" } };
+    await expect(service.reverseReceivingLine({ ...approved, qty: 2 })).rejects.toMatchObject({ details: { code: "REVERSAL_INSUFFICIENT_ON_HAND" } });
+    await pool.query("DELETE FROM identity.auth_role_permissions WHERE role_id=1 AND permission_id=902");
+    await expect(service.reverseReceivingLine({ ...approved, reviewVersion: (await service.reviewCorrection("line", lineId, actorId)).reviewVersion }))
+      .rejects.toMatchObject({ statusCode: 403 });
+    await pool.query("INSERT INTO identity.auth_role_permissions(role_id,permission_id) VALUES(1,902)");
+    expect((await pool.query("SELECT id FROM procurement.receipt_reversals")).rows).toEqual([]);
+    const result = await service.reverseReceivingLine(approved);
+    expect(result).toMatchObject({ qty: 1, baseUnitsReversed: 50, apReconciliationReopened: true });
+    expect(await service.reverseReceivingLine(approved)).toMatchObject({ reversalId: result.reversalId, idempotentReplay: true });
+    await expect(service.reverseReceivingLine({ ...approved, consumptionReview: { ...approved.consumptionReview,
+      evidenceReference: "A different sale" } })).rejects.toMatchObject({ statusCode: 409 });
+    expect((await pool.query("SELECT qty_received,qty_on_hand FROM inventory.inventory_lots")).rows)
+      .toEqual([{ qty_received: 2, qty_on_hand: 0 }]);
+    expect((await pool.query("SELECT received_qty FROM procurement.purchase_order_lines WHERE id=21")).rows)
+      .toEqual([{ received_qty: 50 }]);
+    expect((await pool.query("SELECT received_qty,reversed_qty FROM procurement.receiving_lines WHERE id=$1",[lineId])).rows)
+      .toEqual([{ received_qty: 2, reversed_qty: 1 }]);
+    expect((await pool.query("SELECT sum(quantity)::int AS qty FROM inventory.lot_cost_quantity_allocations")).rows)
+      .toEqual([{ qty: 2 }]);
+    expect((await pool.query(`SELECT i.status,i.invoiced_amount_cents::int AS amount,l.match_status FROM procurement.vendor_invoices i
+      JOIN procurement.vendor_invoice_lines l ON l.vendor_invoice_id=i.id WHERE i.id=71`)).rows)
+      .toEqual([{ status, amount: 26000, match_status: "qty_discrepancy" }]);
+    expect((await pool.query("SELECT id FROM public.audit_events WHERE action='procurement.receiving.receipt_corrected' AND actor=$1",[actorId])).rows).toHaveLength(1);
+  });
+
+  it("seeds only fully empowered system administrators and protects the correction audit on migration replay", async () => {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS auth_permissions_resource_action_idx ON identity.auth_permissions(resource,action);
+        CREATE UNIQUE INDEX IF NOT EXISTS auth_role_permissions_role_perm_idx ON identity.auth_role_permissions(role_id,permission_id);
+        DELETE FROM identity.auth_role_permissions WHERE permission_id IN (901,902);
+        DELETE FROM identity.auth_permissions WHERE id IN (901,902);
+        ALTER TABLE identity.auth_permissions ALTER COLUMN id RESTART WITH 2000;
+        INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(3,'inventory','adjust','inventory');
+        INSERT INTO identity.auth_role_permissions(role_id,permission_id) VALUES(1,3),(2,3),(3,3),(4,3)`);
+      const migration = readFileSync(resolve(process.cwd(),
+        "migrations/900000084000022200002_supplier_return_resolution_and_receipt_review.sql"), "utf8");
+      await client.query(migration);
+      await client.query(migration);
+      expect((await client.query(`SELECT g.role_id,p.action FROM identity.auth_role_permissions g
+        JOIN identity.auth_permissions p ON p.id=g.permission_id WHERE p.action IN ('correct_receipts','review_consumed_receipts')
+        ORDER BY g.role_id,p.action`)).rows).toEqual([
+        { role_id: 1, action: "correct_receipts" }, { role_id: 1, action: "review_consumed_receipts" },
+      ]);
+      await client.query(`INSERT INTO public.audit_events(timestamp,level,actor,action,target)
+        VALUES($1,'AUDIT',$2,'procurement.receiving.receipt_corrected','receiving-order:1')`, [NOW, actorId]);
+      await expect(client.query("DELETE FROM public.audit_events WHERE actor=$1",[actorId])).rejects.toMatchObject({ code: "23514" });
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  });
+
   async function seedConsumedCost() {
     const { InventoryLotService }=await import("../../../inventory/application/lots.service");
     const source=(await pool.query("SELECT product_variant_id,warehouse_location_id FROM inventory.inventory_lots ORDER BY id LIMIT 1")).rows[0];
@@ -1892,7 +1970,7 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
   registerSupplierReturnStockCases({ pool: () => pool, database: () => database, at: NOW, actorId,
     receive, approveInvoice: approveEvidence, inventory: () => inventory, receiving: () => receiving, shipments: () => shipment,
     updateFreight: async () => { await shipment.finalizeAllocations(1, actorId); return shipment.pushLandedCostsToLots(1, actorId); } });
-  registerSupplierReturnCommandCases({ pool: () => pool, database: () => database, at: NOW, actorId,
+  registerSupplierReturnCommandCases({ pool: () => pool, database: () => database, at: NOW, actorId, prepareReceipt,
     receive, approveInvoice: approveEvidence, inventory: () => inventory, receiving: () => receiving, shipments: () => shipment,
     updateFreight: async () => { await shipment.finalizeAllocations(1, actorId); return shipment.pushLandedCostsToLots(1, actorId); } });
   registerSupplierReturnCreditCases({ pool: () => pool, database: () => database, at: NOW, actorId,

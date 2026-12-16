@@ -4,7 +4,7 @@ import { createReceiptReversalClient, createReceiptReversalRecoveryStore, type R
 
 export function useReceiptReversal() {
   const { user, hasPermission } = useAuth();
-  const allowed = hasPermission("purchasing", "approve");
+  const allowed = hasPermission("purchasing", "approve") && hasPermission("purchasing", "correct_receipts");
   const context = useMemo(() => {
     if (!user?.id) return null;
     const store = createReceiptReversalRecoveryStore(() => window.sessionStorage, user.id);
@@ -33,7 +33,7 @@ export function useReceiptReversal() {
     refresh,
     async execute(command: ReceiptReversalCommand, pinned?: ReceiptReversalRecovery) {
       if (!context || !mounted.current || active.current !== context) throw new Error("This reversal view changed. Review the current operator and saved request before sending.");
-      if (!context.allowed) throw new Error("Purchasing approval permission is required to reverse a receipt.");
+      if (!context.allowed) throw new Error("Purchasing approval and receipt correction permissions are required.");
       try { return await context.client.execute(command, pinned); }
       finally { refresh(); }
     },

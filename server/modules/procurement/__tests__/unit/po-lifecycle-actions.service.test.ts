@@ -2,6 +2,12 @@ import { withShortCloseReads } from "./short-close.fixture";
 import { costGraphAndProcurementSettingsExecute } from "./procurement-settings.fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+// Storage of the approval copy is covered by purchase-approval-authority.integration.
+vi.mock("../../application/po-dispatch.service", async importOriginal => ({
+  ...await importOriginal<typeof import("../../application/po-dispatch.service")>(),
+  pinApprovedSupplierDocument: vi.fn(async () => 1),
+}));
+
 const mockDetectQtyVariance = vi.fn().mockResolvedValue(undefined);
 const mockDetectPastDue = vi.fn().mockResolvedValue(undefined);
 const mockDetectMatchMismatch = vi.fn().mockResolvedValue(undefined);
@@ -446,7 +452,7 @@ describe("PO lifecycle actions", () => {
     };
     const lines = [
       { id: 50, status: "open", orderQty: 12, cancelledQty: 0 },
-      { id: 51, status: "received", orderQty: 2 },
+      { id: 51, status: "cancelled", orderQty: 2, cancelledQty: 2 },
     ];
     const db = buildMockDb([[po], lines]);
     const storage = buildMockStorage({

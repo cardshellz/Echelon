@@ -58,6 +58,7 @@ export interface ShipmentCapacityReceipt {
   receiptLineAllocationCount: number;
   receivedVariantQty: number;
   reversedVariantQty: number;
+  replacementPieces?: number;
   receiptPurchaseOrderId: number | null;
   inboundShipmentId: number | null;
   receiptStatus: string | null;
@@ -195,7 +196,9 @@ export function computeShipmentSourceCapacity(input: {
     }
     const reversed = reversalsByLine.get(row.receivingLineId) ?? 0;
     if (reversed > posted) review("Receipt reversals exceed their recorded base-piece posting.", context);
-    const net = posted - reversed;
+    const replacement = quantity(row.replacementPieces ?? 0, "dispatched replacements", context);
+    if (replacement > posted - reversed) review("Replacement dispatches exceed posted pieces.", context);
+    const net = posted - reversed - replacement;
     recordedReceived = sum(recordedReceived, net, context);
     if (row.inboundShipmentId === null) {
       directReceived = sum(directReceived, net, context);
@@ -275,7 +278,7 @@ async function loadShipmentSourceCapacities(tx: any, input: ShipmentSourceCapaci
            pr.receiving_order_id AS "receivingOrderId", pr.receiving_line_id AS "receivingLineId", pr.qty_received AS "qtyReceived",
            (ro.id IS NOT NULL) AS "receiptExists", (rl.id IS NOT NULL AND rl.receiving_order_id = pr.receiving_order_id) AS "receivingLineExists",
            (SELECT COUNT(*)::int FROM procurement.po_receipts other_pr WHERE other_pr.receiving_line_id = pr.receiving_line_id) AS "receiptLineAllocationCount",
-           rl.received_qty AS "receivedVariantQty", rl.reversed_qty AS "reversedVariantQty",
+           rl.received_qty AS "receivedVariantQty", rl.reversed_qty AS "reversedVariantQty", rl.replacement_pieces AS "replacementPieces",
            rl.purchase_order_line_id AS "receivingLinePurchaseOrderLineId", ro.purchase_order_id AS "receiptPurchaseOrderId",
            ro.inbound_shipment_id AS "inboundShipmentId", ro.status AS "receiptStatus"
     FROM procurement.po_receipts pr

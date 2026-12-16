@@ -51,6 +51,14 @@ import {
   type PurchasingBaseContext,
 } from "./purchasing.types";
 
+type HeaderReview = { tx: import("../infrastructure/po-quantity-amendment.repository").AmendmentTransaction; expectedUpdatedAt: string };
+
+function assertHeaderVersion(updatedAt: Date, review?: HeaderReview) {
+  if (review && updatedAt.getTime() !== Date.parse(review.expectedUpdatedAt)) {
+    throw new PurchasingError("This order changed. Reload the latest draft before saving.", 409, { code: "PO_DRAFT_EDIT_STALE" });
+  }
+}
+
 export function createPurchasingHeaderMutations(
   ctx: PurchasingBaseContext,
   deps: {
@@ -292,6 +300,7 @@ export function createPurchasingHeaderMutations(
     id: number,
     requested: unknown,
     userId?: string,
+    review?: HeaderReview,
   ) {
     if (!Number.isInteger(id) || id <= 0) {
       throw new PurchasingError("Purchase order id must be a positive integer", 400, {
@@ -306,10 +315,11 @@ export function createPurchasingHeaderMutations(
       });
     }
 
-    return db.transaction(async (tx: any) => {
+    return (review?.tx ?? db).transaction(async (tx: any) => {
       await lockInventoryCostGraph(tx);
       const po = await lockCleanDraftHeaderForMutation(tx, id);
 
+      assertHeaderVersion(po.updatedAt, review);
       const change = buildPurchaseOrderDraftHeaderChange(po, parsed.data);
       if (change.changedFields.length === 0) return po;
 
@@ -515,6 +525,7 @@ export function createPurchasingHeaderMutations(
         overReceiptTolerancePct?: number;
       },
       userId?: string,
+      review?: HeaderReview,
     ) {
       if (!Number.isSafeInteger(id) || id <= 0 || id > PG_INTEGER_MAX) {
         throw new PurchasingError("Purchase order id must be a positive integer", 400, {
@@ -587,9 +598,10 @@ export function createPurchasingHeaderMutations(
         );
       }
 
-      return db.transaction(async (tx: any) => {
-      await lockInventoryCostGraph(tx);
+      return (review?.tx ?? db).transaction(async (tx: any) => {
+        await lockInventoryCostGraph(tx);
         const po = await lockCleanDraftHeaderForMutation(tx, id);
+        assertHeaderVersion(po.updatedAt, review);
         const patch: Record<string, unknown> = {};
         const changedFields: string[] = [];
         const before: Record<string, unknown> = {};

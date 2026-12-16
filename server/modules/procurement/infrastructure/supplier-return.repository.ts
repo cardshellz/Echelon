@@ -14,6 +14,7 @@ const headerSchema = z.object({
   command_key: z.string().min(1), recorded_by: z.string().min(1), recorded_at: z.coerce.date(),
 });
 const lineSchema = z.object({
+  resolution: z.enum(["credit", "replacement"]),
   id, supplier_return_id: id, inventory_lot_id: id, inventory_level_id: id, warehouse_location_id: id, warehouse_id: id,
   product_id: id, product_variant_id: id, purchase_order_id: id, purchase_order_line_id: id,
   receiving_order_id: id, receiving_line_id: id, origin_lot_id: id,
@@ -58,11 +59,11 @@ export async function insertSupplierReturnDocument(tx: SupplierReturnTransaction
     const origin = source.sourceProof.origin;
     return sql`(${returnId},${source.inventoryLotId},${source.inventoryLevelId},${source.warehouseLocationId},${source.warehouseId},
       ${source.productId},${source.productVariantId},${origin.purchaseOrderId},${origin.purchaseOrderLineId},${origin.receivingOrderId},
-      ${origin.receivingLineId},${origin.inventoryLotId},${source.quantity},${source.unitsPerVariant},${source.basePieces},${canonicalJson(source)}::jsonb)`;
+      ${origin.receivingLineId},${origin.inventoryLotId},${source.quantity},${source.unitsPerVariant},${source.basePieces},${canonicalJson(source)}::jsonb,${request.resolution ?? "credit"})`;
   });
   const lines = await tx.execute(sql`INSERT INTO procurement.supplier_return_lines
     (supplier_return_id,inventory_lot_id,inventory_level_id,warehouse_location_id,warehouse_id,product_id,product_variant_id,
-      purchase_order_id,purchase_order_line_id,receiving_order_id,receiving_line_id,origin_lot_id,quantity,units_per_variant,base_pieces,source_snapshot)
+      purchase_order_id,purchase_order_line_id,receiving_order_id,receiving_line_id,origin_lot_id,quantity,units_per_variant,base_pieces,source_snapshot,resolution)
     VALUES ${sql.join(values, sql`, `)} RETURNING id,inventory_lot_id,quantity`);
   return { returnId, returnLines: lines.rows.map(row => ({ id: id.parse(row.id), inventoryLotId: id.parse(row.inventory_lot_id), quantity: id.parse(row.quantity) })) };
 }

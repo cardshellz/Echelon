@@ -66,7 +66,7 @@ function buildPurchasingMock(overrides: Record<string, any> = {}): any {
     getNewPoPreload: vi.fn(),
     getProcurementSettings: vi.fn(),
     updateProcurementSetting: vi.fn(),
-    updatePO: vi.fn(),
+    revisions: { apply: vi.fn() },
     updateDeliverySchedule: vi.fn(),
     acknowledge: vi.fn(),
     cancel: vi.fn(),
@@ -138,6 +138,7 @@ async function requestJson(baseUrl: string, method: string, path: string, body?:
       headers: payload === undefined ? undefined : {
         "content-type": "application/json",
         "content-length": Buffer.byteLength(payload),
+        "Idempotency-Key": "fixture-header-review",
       },
     }, (response) => {
       let text = "";
@@ -329,24 +330,13 @@ describe("PATCH /api/purchase-orders/:id", () => {
   afterEach(async () => { await server.close(); });
 
   it("forwards only validated draft metadata", async () => {
-    purchasing.updatePO.mockResolvedValue({ id: 16, status: "draft", priority: "high" });
-
-    const { status } = await patch(server.url, "/api/purchase-orders/16", {
-      priority: "high",
-      internalNotes: "Expedite after vendor confirmation",
-      cancelDate: "2026-09-30",
-    });
-
+    purchasing.revisions.apply.mockResolvedValue({ httpStatus: 200, replayed: false, body: { id: 16, status: "draft", priority: "high" } });
+    const input = { priority: "high", internalNotes: "Expedite after vendor confirmation",
+      cancelDate: "2026-09-30", expectedUpdatedAt: "2026-09-01T12:00:00.000Z" };
+    const { status } = await patch(server.url, "/api/purchase-orders/16", input);
     expect(status).toBe(200);
-    expect(purchasing.updatePO).toHaveBeenCalledWith(
-      16,
-      {
-        priority: "high",
-        internalNotes: "Expedite after vendor confirmation",
-        cancelDate: new Date("2026-09-30"),
-      },
-      "test-user",
-    );
+    expect(purchasing.revisions.apply).toHaveBeenCalledWith("header", 16, input, "test-user",
+      expect.objectContaining({ commandName: "purchase_order.header", resourceKey: "purchase_order:16" }));
   });
 
   it("rejects protected lifecycle and financial fields as one atomic request", async () => {
@@ -370,7 +360,7 @@ describe("PATCH /api/purchase-orders/:id", () => {
     expect(JSON.stringify(body.details.issues)).toContain("expectedDeliveryDate");
     expect(JSON.stringify(body.details.issues)).toContain("incoterms");
     expect(JSON.stringify(body.details.issues)).toContain("overReceiptTolerancePct");
-    expect(purchasing.updatePO).not.toHaveBeenCalled();
+    expect(purchasing.revisions.apply).not.toHaveBeenCalled();
   });
 
   it("rejects locale-dependent date strings", async () => {
@@ -381,7 +371,7 @@ describe("PATCH /api/purchase-orders/:id", () => {
     expect(status).toBe(400);
     expect(body.details.code).toBe("INVALID_PO_DRAFT_HEADER_PATCH");
     expect(JSON.stringify(body.details.issues)).toContain("ISO date");
-    expect(purchasing.updatePO).not.toHaveBeenCalled();
+    expect(purchasing.revisions.apply).not.toHaveBeenCalled();
   });
 
   it("rejects empty edits and invalid ids before calling the service", async () => {
@@ -394,7 +384,7 @@ describe("PATCH /api/purchase-orders/:id", () => {
     expect(empty.body.details.code).toBe("INVALID_PO_DRAFT_HEADER_PATCH");
     expect(invalidId.status).toBe(400);
     expect(invalidId.body.details.code).toBe("INVALID_PURCHASE_ORDER_ID");
-    expect(purchasing.updatePO).not.toHaveBeenCalled();
+    expect(purchasing.revisions.apply).not.toHaveBeenCalled();
   });
 });
 

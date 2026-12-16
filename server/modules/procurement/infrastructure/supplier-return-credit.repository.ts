@@ -243,7 +243,7 @@ export async function readSupplierReturnCreditStates(tx: CostEvidenceTransaction
 export async function readAcceptedReturnCreditOptions(tx: CostEvidenceTransaction, invoice: Record<string, unknown>) {
     const rows = (await tx.execute(sql `SELECT returned.id FROM procurement.supplier_return_lines returned
     JOIN procurement.supplier_returns header ON header.id=returned.supplier_return_id
-    WHERE header.vendor_id=${costInteger(invoice.vendor_id, "vendorId", 1)} AND (
+    WHERE returned.resolution='credit' AND header.vendor_id=${costInteger(invoice.vendor_id, "vendorId", 1)} AND (
       returned.purchase_order_line_id=${invoice.purchase_order_line_id ?? null}
       OR EXISTS(SELECT 1 FROM procurement.inbound_freight_allocations allocation WHERE allocation.shipment_cost_id=${invoice.freight_cost_id ?? null}
         AND allocation.inbound_shipment_line_id=(returned.source_snapshot->'sourceProof'->'origin'->>'inboundShipmentLineId')::int))
@@ -283,6 +283,8 @@ export async function reviewAcceptedReturnCreditSource(tx: CostEvidenceTransacti
         throw new CostEvidenceError("RETURN_CREDIT_KIND_REQUIRED", "Choose an accepted-stock return source.");
     const evidence = await loadReturnCreditEvidence(tx, [disposition.supplierReturnLineId]);
     const row = evidence.rows[0], source = supplierReturnStockPreviewLineSchema.parse(row.source_snapshot);
+    if (row.resolution !== "credit")
+        throw new CostEvidenceError("SUPPLIER_RETURN_REPLACEMENT", "This return reopens delivery for replacement and cannot be credited.");
     const choice = evidence.choices.find(item => Number(item.invoice_line_id) === Number(input.invoice.id));
     const attribution = evidence.invoiceAttributions.get(`${row.id}:${input.invoice.id}`);
     if (!choice || Number(row.vendor_id) !== Number(input.invoice.vendor_id) || row.evidence_reference !== disposition.evidenceReference

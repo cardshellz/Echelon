@@ -6,7 +6,26 @@ export const receiptReversalIdSchema = z.number().int().min(1).max(RECEIPT_REVER
 // existing reversal/receipt audit prefix (receipt number <=50, numeric ID <=10).
 export const RECEIPT_REVERSAL_MAX_REASON_LENGTH = 900;
 const reason = z.string().trim().min(1).max(RECEIPT_REVERSAL_MAX_REASON_LENGTH);
-export const receiptReversalOrderBodySchema = z.object({ reason, allowNegative: z.boolean().optional() }).strict();
+const reviewVersion = z.string().regex(/^[0-9a-f]{64}$/);
+const quantity = z.number().int().nonnegative().safe();
+export const receiptCorrectionReviewSchema = z.object({
+  action: z.enum(["line", "order"]), targetId: receiptReversalIdSchema,
+  receivingOrderId: receiptReversalIdSchema, reviewVersion,
+  requiresConsumptionReview: z.boolean(), canReviewConsumption: z.boolean(),
+  lines: z.array(z.object({
+    lineId: receiptReversalIdSchema, remainingQty: receiptReversalIdSchema, availableQty: quantity,
+    consumedQty: quantity, unitsPerVariant: receiptReversalIdSchema.nullable(),
+    linkedInvoiceCount: quantity,
+  }).strict()).min(1),
+}).strict();
+export type ReceiptCorrectionReview = z.infer<typeof receiptCorrectionReviewSchema>;
+export const consumptionReviewSchema = z.object({
+  confirmed: z.literal(true), evidenceReference: z.string().trim().min(3).max(500),
+}).strict();
+export const receiptReversalOrderBodySchema = z.object({
+  reason, allowNegative: z.boolean().optional(),
+  reviewVersion: reviewVersion.optional(), consumptionReview: consumptionReviewSchema.optional(),
+}).strict();
 export const receiptReversalLineBodySchema = receiptReversalOrderBodySchema.extend({ qty: receiptReversalIdSchema }).strict();
 /** Additional supplier-return history guard; existing permissions, available
  * stock and receipt state remain independently required at execution. */

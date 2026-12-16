@@ -103,7 +103,7 @@ async function setup(page: Page, options: { canApprove?: boolean; stale?: boolea
           remainingToInvoice: { before: Math.max(0, before.orderQty - before.invoicedQty), after: Math.max(0, after.orderQty - before.invoicedQty) },
           shipmentCapacityReview: null,
         }],
-        shipments: [], lots: [], orderCosts: [], historicalCosts: [], applications: [],
+        receipts: [], settlement: { invoiceCount: 0, paymentCount: 0, creditCount: 0, invoiceCents: 0, paidCents: 0, creditCents: 0, overpaymentCents: 0, openCents: 0, reviewRequired: false }, shipments: [], lots: [], orderCosts: [], historicalCosts: [], applications: [],
       },
       beforeTotalCents: before.lineTotalCents, afterTotalCents: lineTotalCents, beforeStatus: options.closedPo ? "closed" : "received", afterStatus: options.closedPo ? "closed" : "received", closedPurchaseOrder: options.closedPo === true,
       lines: [{ before, after, priceTreatment: change.priceTreatment }], warnings: [], invoiceMatches: [] };
