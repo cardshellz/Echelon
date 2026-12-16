@@ -12,7 +12,8 @@ import {
 } from "lucide-react";
 import { INFINITE_DAYS_OF_SUPPLY, formatMoneyCents } from "./reorderEngine";
 import { Button } from "@/components/ui/button";
-import { isImmutableRecommendationPurchaseOrder } from "@/features/po-edit/purchase-order-editability";
+import { buyingDeskContext, orderOverviewHref } from "@/lib/procurement-order-list";
+import { useProcurementSearch } from "@/hooks/use-procurement-navigation";
 
 const count = z.number().int().nonnegative().safe();
 const product = z.object({
@@ -41,14 +42,9 @@ const reviewSchema = z.object({
 });
 
 /** The overview presents owner-provided priorities; it does not create buying decisions. */
-export function DailyBuyingReview({
-  data,
-  useNewPoEditor,
-}: {
-  data: unknown;
-  useNewPoEditor: boolean;
-}) {
+export function DailyBuyingReview({ data }: { data: unknown }) {
   const [, navigate] = useLocation();
+  const desk = buyingDeskContext(useProcurementSearch());
   const { hasPermission } = useAuth();
   const result = useMemo(() => reviewSchema.safeParse(data), [data]);
   if (!result.success)
@@ -232,15 +228,8 @@ export function DailyBuyingReview({
                   size="sm"
                   variant="outline"
                   aria-label={`Review ${po.poNumber}`}
-                  onClick={() =>
-                    navigate(
-                      useNewPoEditor &&
-                        hasPermission("purchasing", "edit") &&
-                        !isImmutableRecommendationPurchaseOrder(po)
-                        ? `/purchase-orders/${po.id}/edit`
-                        : `/purchase-orders/${po.id}?tab=lifecycle`,
-                    )
-                  }
+                  autoFocus={desk.from === "buying" && desk.focus === String(po.id)}
+                  onClick={() => navigate(orderOverviewHref(po.id, "from=buying"))}
                 >
                   Review
                 </Button>

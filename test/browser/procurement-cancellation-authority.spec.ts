@@ -196,18 +196,18 @@ test("a lost cancellation response refreshes committed state and prevents anothe
 });
 
 for (const scenario of [
-  { name: "partial receipts", state: { status: "partially_received", physicalStatus: "receiving" }, showClose: false },
-  { name: "conflicting physical receipt state", state: { status: "received", physicalStatus: "receiving" }, showClose: false },
-  { name: "fully received goods", state: { status: "received", physicalStatus: "received" }, showClose: true },
-  { name: "legacy fully received goods", state: { status: "received", physicalStatus: "draft" }, showClose: true },
+  { name: "partial receipts", state: { status: "partially_received", physicalStatus: "receiving" } },
+  { name: "conflicting physical receipt state", state: { status: "received", physicalStatus: "receiving" } },
+  { name: "fully received goods", state: { status: "received", physicalStatus: "received" } },
+  { name: "legacy fully received goods", state: { status: "received", physicalStatus: "draft" } },
 ]) {
-  test(`ordinary close follows the server receipt gate for ${scenario.name}`, async ({ page }) => {
+  test(`ordinary closure has no manual action for ${scenario.name}`, async ({ page }) => {
     const fixture = await cancellationFixture(page, ["purchasing:create", "purchasing:approve"], scenario.state);
     await page.goto("/purchase-orders/17");
     await expect(page.getByRole("heading", { level: 1, name: "TEST-PO-17", exact: true })).toBeVisible();
     const close = page.getByRole("button", { name: "Close PO", exact: true });
-    if (scenario.showClose) await expect(close).toBeVisible();
-    else await expect(close).toHaveCount(0);
+    await expect(close).toHaveCount(0);
+    expect(fixture.calls).toEqual([]);
     expect(fixture.failures).toEqual([]);
   });
 }

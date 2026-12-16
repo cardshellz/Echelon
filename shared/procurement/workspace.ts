@@ -23,7 +23,7 @@ const quantities = {
 };
 const order = z.object({
   id: workspaceId, poNumber: label, vendorId: workspaceId.nullable(), vendorName: z.string().nullable(),
-  createdBy: label.nullable(), status: label, physicalStatus: label, financialStatus: label,
+  createdBy: label.nullable(), recommendationOwned: z.boolean(), status: label, physicalStatus: label, financialStatus: label,
   currency: z.string().regex(/^[A-Z]{3}$/), totalCents: metric,
   lines: z.array(z.object({
     id: workspaceId, sku: z.string().nullable(), productName: z.string().nullable(), ...quantities,
@@ -96,7 +96,7 @@ export type OrderCompletion = z.infer<typeof orderCompletionSchema>;
 
 export const procurementWorkspaceSchema = workspaceSnapshotSchema.extend({
   completion: orderCompletionSchema.optional(),
-  order: order.omit({ createdBy: true }),
+  order: order.omit({ createdBy: true, recommendationOwned: true }),
   sources: z.object({
     shipments: linkedSources("shipments"), receipts: linkedSources("receipts"),
     invoices: linkedSources("invoices"), payments: linkedSources("payments"),

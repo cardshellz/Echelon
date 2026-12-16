@@ -143,8 +143,9 @@ test("PO list uses canonical financial states and server filter despite conflict
   const failures = await installFixtures(page); const requests: URLSearchParams[] = [];
   await page.route("**/api/purchase-orders?*", route => { const params = new URL(route.request().url()).searchParams; requests.push(params); return route.fulfill({ json: { total: 1, purchaseOrders: [{ ...po(17), createdAt: "2026-10-19T00:00:00.000Z", financialStatus: "paid", financialWorkflow: financialWorkflowFixture(17, "review_required") }] } }); });
   await page.goto("/purchase-orders");
-  await expect(page.getByText("Review required", { exact: true }).filter({ visible: true })).toHaveCount(2);
-  await page.getByRole("button", { name: "Financial: Review required", exact: true }).click();
+  await expect(page.getByText("Review required", { exact: true }).filter({ visible: true })).toHaveCount(1);
+  await page.getByRole("combobox", { name: "Financial status", exact: true }).click();
+  await page.getByRole("option", { name: "Review required", exact: true }).click();
   await expect.poll(() => requests.at(-1)?.get("financial_workflow")).toBe("review_required"); expect(requests.at(-1)?.has("financial_status")).toBe(false);
   await expect(page.getByText("Financial evidence unavailable", { exact: true })).toHaveCount(0);
   await expect(page.getByText(/Linked invoices:/)).toHaveCount(0); expect(failures).toEqual([]);
@@ -153,7 +154,9 @@ test("PO list malformed workflow and read failures do not display cached settlem
   const failures = await installFixtures(page); let failed = false;
   await page.route("**/api/purchase-orders?*", route => route.fulfill(failed ? { status: 503, json: { error: "Unavailable" } } : { json: { total: 1, purchaseOrders: [{ ...po(17), createdAt: "2026-10-19T00:00:00.000Z", financialStatus: "paid", financialWorkflow: {} }] } }));
   await page.goto("/purchase-orders"); await expect(page.getByText("Financial evidence unavailable", { exact: true }).filter({ visible: true })).toBeVisible();
-  failed = true; await page.getByRole("button", { name: "Financial: Settled", exact: true }).click();
+  failed = true;
+  await page.getByRole("combobox", { name: "Financial status", exact: true }).click();
+  await page.getByRole("option", { name: "Settled", exact: true }).click();
   await expect(page.getByRole("alert").filter({ hasText: "Purchase orders and financial evidence could not be loaded" })).toBeVisible();
   await expect(page.getByText("No purchase orders found.", { exact: true })).toHaveCount(0); expect(failures).toEqual([]);
 });

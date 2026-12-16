@@ -14,6 +14,7 @@ import type { ReceiptCostingEvidence } from "../domain/receipt-invoice-costs";
 import { insertAuditEventSql } from "../../../infrastructure/transactional-audit";
 
 const MAX_RECEIPT_ROOTS = 10_000;
+const MAX_RECEIPT_ALLOCATIONS = 500;
 
 /** Procurement records its financial continuation; inventory owns the flag
  * calculation and writes. The caller retains one transaction for both. */
@@ -41,15 +42,52 @@ export async function readReceiptCostingEvidence(
   tx: CostEvidenceTransaction,
   lineId: number,
 ): Promise<ReceiptCostingEvidence> {
-  const roots = (
-    await tx.execute(sql`SELECT origin.*,receipt.id AS receipt_id,receipt.receipt_number,
-    line.units_per_variant_snapshot AS receive_units,line.received_qty,line.reversed_qty
-    FROM inventory.effective_lot_cost_origins origin
-    JOIN procurement.receiving_lines line ON line.id=origin.receiving_line_id
-    JOIN procurement.receiving_orders receipt ON receipt.id=line.receiving_order_id
-    WHERE origin.purchase_order_line_id=${lineId} AND line.purchase_order_line_id=${lineId} AND receipt.status='closed'
-    ORDER BY origin.purchase_start_base_piece,origin.inventory_lot_id LIMIT ${MAX_RECEIPT_ROOTS + 1}`)
-  ).rows;
+  return (await readReceiptCostingEvidenceBatch(tx, [lineId])).get(lineId)!;
+}
+
+type EvidenceRow = Record<string, unknown>;
+
+function rowsByLine(rows: EvidenceRow[]) {
+  const byLine = new Map<number, EvidenceRow[]>();
+  for (const { purchase_order_line_id, ...row } of rows) {
+    const id = costInteger(purchase_order_line_id, "purchase line", 1);
+    const list = byLine.get(id) ?? [];
+    list.push(row);
+    byLine.set(id, list);
+  }
+  return byLine;
+}
+
+/** Keep both limits local to each line. The outer ORDER BY preserves the
+ * evidence sequence of the single-line reader used in approval hashes. */
+export async function readReceiptCostingEvidenceBatch(
+  tx: CostEvidenceTransaction, lineIds: readonly number[],
+): Promise<Map<number, ReceiptCostingEvidence>> {
+  const ids = [...new Set(lineIds.map(id => costInteger(id, "purchase line", 1)))];
+  if (!ids.length) return new Map();
+  const roots = rowsByLine((await tx.execute(sql`
+    SELECT selected.* FROM unnest(${sql.param(ids)}::int[]) AS requested(line_id)
+    CROSS JOIN LATERAL (
+      SELECT origin.*,receipt.id AS receipt_id,receipt.receipt_number,
+        line.units_per_variant_snapshot AS receive_units,line.received_qty,line.reversed_qty
+      FROM inventory.effective_lot_cost_origins origin
+      JOIN procurement.receiving_lines line ON line.id=origin.receiving_line_id
+      JOIN procurement.receiving_orders receipt ON receipt.id=line.receiving_order_id
+      WHERE origin.purchase_order_line_id=requested.line_id AND line.purchase_order_line_id=requested.line_id AND receipt.status='closed'
+      ORDER BY origin.purchase_start_base_piece,origin.inventory_lot_id LIMIT ${MAX_RECEIPT_ROOTS + 1}
+    ) selected ORDER BY selected.purchase_order_line_id,selected.purchase_start_base_piece,selected.inventory_lot_id`)).rows);
+  const allocations = rowsByLine((await tx.execute(sql`
+    SELECT selected.* FROM unnest(${sql.param(ids)}::int[]) AS requested(line_id)
+    CROSS JOIN LATERAL (
+      SELECT purchase_order_line_id,receiving_line_id AS "receivingLineId",invoice_line_id AS "invoiceLineId",
+        receipt_start_piece AS "receiptStartPiece",invoice_start_piece AS "invoiceStartPiece",pieces
+      FROM procurement.receipt_invoice_cost_allocations WHERE purchase_order_line_id=requested.line_id
+      ORDER BY receiving_line_id,receipt_start_piece LIMIT ${MAX_RECEIPT_ALLOCATIONS + 1}
+    ) selected ORDER BY selected.purchase_order_line_id,selected."receivingLineId",selected."receiptStartPiece"`)).rows);
+  return new Map(ids.map(id => [id, receiptEvidence(roots.get(id) ?? [], allocations.get(id) ?? [])]));
+}
+
+function receiptEvidence(roots: EvidenceRow[], rows: EvidenceRow[]): ReceiptCostingEvidence {
   if (roots.length > MAX_RECEIPT_ROOTS)
     throw new CostEvidenceError(
       "RECEIPT_COST_LIMIT",
@@ -111,13 +149,7 @@ export async function readReceiptCostingEvidence(
       }),
     );
   }
-  const rows = (
-    await tx.execute(sql`SELECT receiving_line_id AS "receivingLineId",invoice_line_id AS "invoiceLineId",
-    receipt_start_piece AS "receiptStartPiece",invoice_start_piece AS "invoiceStartPiece",pieces
-    FROM procurement.receipt_invoice_cost_allocations WHERE purchase_order_line_id=${lineId}
-    ORDER BY receiving_line_id,receipt_start_piece LIMIT 501`)
-  ).rows;
-  if (rows.length > 500)
+  if (rows.length > MAX_RECEIPT_ALLOCATIONS)
     throw new CostEvidenceError(
       "RECEIPT_COST_LIMIT",
       "This purchase line exceeds the complete assignment limit.",

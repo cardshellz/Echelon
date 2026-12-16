@@ -60,6 +60,9 @@ describe("PostgreSQL CI coverage and isolation", () => {
     const addedSuites = [
       "server/modules/procurement/__tests__/integration/po-advance.integration.test.ts",
       "server/modules/procurement/__tests__/integration/ap-invoice-settlement.integration.test.ts",
+      "server/modules/procurement/__tests__/integration/ap-completion.integration.test.ts",
+      "server/modules/procurement/__tests__/integration/order-completion.integration.test.ts",
+      "server/modules/procurement/__tests__/integration/completion-history.integration.test.ts",
       "server/modules/catalog/__tests__/integration/catalog-image-originals.integration.test.ts",
       "server/modules/oms/__tests__/integration/shopify-paid-event-replay.integration.test.ts",
       "server/modules/catalog/__tests__/integration/shopify-product-connection.integration.test.ts",

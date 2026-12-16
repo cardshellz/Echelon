@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { workspaceSnapshotSchema, type WorkspaceSnapshot } from "@shared/procurement/workspace";
 import { canonicalJson } from "@shared/utils/canonical-json";
 import type { Transaction } from "../purchase-workspace-read";
+import { readWorkspaceApEvidence } from "../ap-completion";
 import { readAp } from "../../infrastructure/workspace/ap";
 import { readCosting } from "../../infrastructure/workspace/costing";
 import { readInventory } from "../../infrastructure/workspace/inventory";
@@ -12,6 +13,10 @@ import { readShipping } from "../../infrastructure/workspace/shipping";
 /** The authorized caller owns one read-only REPEATABLE READ transaction.
  * Each owner receives that reader; no pool, locks, caches or lazy repairs. */
 export async function readWorkspaceSnapshot(reader: Transaction, orderId: number): Promise<WorkspaceSnapshot | null> {
+  return (await readWorkspaceSettlement(reader, orderId))?.snapshot ?? null;
+}
+
+export async function readWorkspaceSettlement(reader: Transaction, orderId: number) {
   const purchase = await readPurchasing(reader, orderId);
   if (!purchase) return null;
   const { scope, products, approvalReview } = purchase;
@@ -20,7 +25,9 @@ export async function readWorkspaceSnapshot(reader: Transaction, orderId: number
   const obligations = projectObligations(products, receiving.credits, shipping.exceptions.length ? null : receiving.assignments);
   const inventory = await readInventory(reader, receiving.dock);
   const costs = await readCosting(reader, scope, receiving.costs);
-  const ap = await readAp(reader, scope);
+  const active = !["draft", "pending_approval", "cancelled"].includes(purchase.order.status);
+  const settlement = active ? await readWorkspaceApEvidence(reader, orderId) : undefined;
+  const ap = await readAp(reader, scope, settlement);
 
   const view = {
     order: { ...purchase.order, financialStatus: ap.financialStatus, lines: obligations.lines },
@@ -39,5 +46,5 @@ export async function readWorkspaceSnapshot(reader: Transaction, orderId: number
     contract: "procurement.order.v1", view, purchasing: purchase.evidence, shipping: shipping.evidence,
     receiving: receiving.evidence, inventory: inventory.evidence, costing: costs.evidence, ap: ap.evidence,
   })).digest("hex");
-  return workspaceSnapshotSchema.parse({ ...view, version });
+  return { snapshot: workspaceSnapshotSchema.parse({ ...view, version }), ap: settlement?.completion };
 }

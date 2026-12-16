@@ -3,6 +3,26 @@ import { SYSTEM_ROLES } from "../../server/modules/identity/domain/identity.doma
 import { relationshipFixture } from "../fixtures/document-relationships";
 import { invoiceSourceFixture, unbilledOwnershipFixture } from "../fixtures/invoice-source";
 import type { Page } from "@playwright/test";
+import type { ProcurementWorkspace } from "../../shared/procurement/workspace";
+
+export async function mockOrderOverview(page: Page, id: number, poNumber: string, status: string, totalCents = 12500) {
+  const version = "8".repeat(64);
+  await page.route("**/api/v1/procurement/orders/" + id, route => route.fulfill({
+    headers: { ETag: '"' + version + '"' },
+    json: {
+      version, approvalReview: null,
+      order: { id: String(id), poNumber, vendorId: "2", vendorName: "Test vendor", status,
+        physicalStatus: status, financialStatus: "unbilled", currency: "USD", totalCents, lines: [] },
+      balances: { orderedPieces: 0, receivedPieces: 0, cancelledPieces: 0, openPieces: 0, assignedPieces: 0,
+        unassignedPieces: 0, pendingPutawayPieces: 0, billedCents: 0, paidCents: 0, creditedCents: 0,
+        outstandingCents: 0, advanceCents: 0, unappliedAdvanceCents: 0 },
+      sources: { shipments: [], receipts: [], invoices: [], payments: [] },
+      costing: { status: "no_requests", pendingCount: 0 }, exceptions: [],
+      primaryActionId: "review",
+      actions: [{ id: "review", owner: "purchasing", label: "Open purchase order", href: "/purchase-orders/" + id + "?tab=lifecycle" }],
+    } satisfies ProcurementWorkspace,
+  }));
+}
 
 // Deliberately fictional documents. Empty receiving list proves detail loading
 // is independent of list pagination/filtering. Mutations fail every test.

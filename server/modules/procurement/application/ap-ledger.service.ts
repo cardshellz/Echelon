@@ -61,10 +61,9 @@ import {
   detectMatchMismatch,
   detectFinancialExceptions,
 } from "./po-exceptions.service";
-import {
-  computePurchaseOrderInvoiceMatchSourceFingerprint,
-  evaluatePurchaseOrderInvoiceMatches,
-} from "./purchase-order-invoice-match";
+import { evaluatePurchaseOrderInvoiceMatches } from "./purchase-order-invoice-match";
+import { loadPurchaseOrderInvoiceMatches, type PurchaseOrderInvoiceMatchTransactionResult } from "../infrastructure/purchase-order-invoice-match.repository";
+export type { PurchaseOrderInvoiceMatchTransactionResult } from "../infrastructure/purchase-order-invoice-match.repository";
 import { COGSService } from "../../inventory";
 import { logger } from "../../../platform/observability/logger";
 
@@ -3403,16 +3402,6 @@ async function persistInvoiceMatchResults(
   }
 }
 
-export type PurchaseOrderInvoiceMatchTransactionResult = {
-  purchaseOrderId: number;
-  purchaseOrderLineIds: number[];
-  activeInvoiceIds: number[];
-  invoiceNumbersById: Map<number, string>;
-  sourceFingerprint: string;
-  results: PersistedInvoiceMatchResult[];
-  invoicesWithoutMappedLines: number[];
-};
-
 /**
  * Recompute every non-voided invoice line linked to one PO. The caller must
  * already hold the purchase-order header lock. PO-line locks serialize the
@@ -3424,108 +3413,17 @@ export async function recomputePurchaseOrderInvoiceMatchesInTransaction(
   actorId?: string,
   evaluatedAt = new Date(),
 ): Promise<PurchaseOrderInvoiceMatchTransactionResult> {
-  const normalizedPoId = requireCommandId(purchaseOrderId, "purchaseOrderId");
-  const poLines = await client
-    .select()
-    .from(purchaseOrderLines)
-    .where(eq(purchaseOrderLines.purchaseOrderId, normalizedPoId))
-    .orderBy(asc(purchaseOrderLines.id))
-    .for("update");
-  const links = await client
-    .select({ vendorInvoiceId: vendorInvoicePoLinks.vendorInvoiceId })
-    .from(vendorInvoicePoLinks)
-    .where(eq(vendorInvoicePoLinks.purchaseOrderId, normalizedPoId))
-    .orderBy(asc(vendorInvoicePoLinks.vendorInvoiceId));
-  const linkedInvoiceIds = uniqueNumbers(
-    links.map((link: { vendorInvoiceId: number }) => link.vendorInvoiceId),
-  ).sort((left, right) => left - right);
-
-  if (linkedInvoiceIds.length === 0) {
-    return {
-      purchaseOrderId: normalizedPoId,
-      purchaseOrderLineIds: poLines.map((line) => Number(line.id)),
-      activeInvoiceIds: [],
-      invoiceNumbersById: new Map(),
-      sourceFingerprint: computePurchaseOrderInvoiceMatchSourceFingerprint({
-        purchaseOrderId: normalizedPoId,
-        purchaseOrderLines: poLines,
-        activeInvoices: [],
-        invoiceLines: [],
-      }),
-      results: [],
-      invoicesWithoutMappedLines: [],
-    };
-  }
-
-  const invoiceRows = await client
-    .select({
-      id: vendorInvoices.id,
-      invoiceNumber: vendorInvoices.invoiceNumber,
-      status: vendorInvoices.status,
-    })
-    .from(vendorInvoices)
-    .where(inArray(vendorInvoices.id, linkedInvoiceIds));
-  const activeInvoices = invoiceRows
-    .filter((invoice) => invoice.status !== "voided")
-    .sort((left, right) => left.id - right.id);
-  const activeInvoiceIds = activeInvoices.map((invoice) => invoice.id);
-  const invoiceNumbersById = new Map(
-    activeInvoices.map((invoice) => [invoice.id, invoice.invoiceNumber]),
-  );
-  if (activeInvoiceIds.length === 0) {
-    return {
-      purchaseOrderId: normalizedPoId,
-      purchaseOrderLineIds: poLines.map((line) => Number(line.id)),
-      activeInvoiceIds,
-      invoiceNumbersById,
-      sourceFingerprint: computePurchaseOrderInvoiceMatchSourceFingerprint({
-        purchaseOrderId: normalizedPoId,
-        purchaseOrderLines: poLines,
-        activeInvoices,
-        invoiceLines: [],
-      }),
-      results: [],
-      invoicesWithoutMappedLines: [],
-    };
-  }
-
-  const allLinkedInvoiceLines = await client
-    .select()
-    .from(vendorInvoiceLines)
-    .where(inArray(vendorInvoiceLines.vendorInvoiceId, activeInvoiceIds))
-    .orderBy(asc(vendorInvoiceLines.vendorInvoiceId), asc(vendorInvoiceLines.id))
-    .for("update");
-  const poLineIds = new Set(poLines.map((line) => Number(line.id)));
-  const scopedInvoiceLines = allLinkedInvoiceLines.filter((line) =>
-    line.purchaseOrderLineId == null || poLineIds.has(Number(line.purchaseOrderLineId)),
-  );
-  const mappedInvoiceIds = new Set(scopedInvoiceLines.map((line) => Number(line.vendorInvoiceId)));
-  const invoicesWithoutMappedLines = activeInvoiceIds.filter((id) => !mappedInvoiceIds.has(id));
-  const results = evaluatePurchaseOrderInvoiceMatches({
-    purchaseOrderLines: poLines,
-    invoiceLines: scopedInvoiceLines,
-  });
-  const sourceFingerprint = computePurchaseOrderInvoiceMatchSourceFingerprint({
-    purchaseOrderId: normalizedPoId,
-    purchaseOrderLines: poLines,
-    activeInvoices,
-    invoiceLines: scopedInvoiceLines,
-  });
-  await persistInvoiceMatchResults(client, results, actorId, {
-    purchaseOrderId: normalizedPoId,
-    sourceFingerprint,
+  const match = await loadPurchaseOrderInvoiceMatches(requireCommandId(purchaseOrderId, "purchaseOrderId"), client, true);
+  await persistInvoiceMatchResults(client, match.results, actorId, {
+    purchaseOrderId: match.purchaseOrderId,
+    sourceFingerprint: match.sourceFingerprint,
     source: "purchase_order",
   }, evaluatedAt);
+  return match;
+}
 
-  return {
-    purchaseOrderId: normalizedPoId,
-    purchaseOrderLineIds: poLines.map((line) => Number(line.id)),
-    activeInvoiceIds,
-    invoiceNumbersById,
-    sourceFingerprint,
-    results,
-    invoicesWithoutMappedLines,
-  };
+export async function inspectPurchaseOrderInvoiceMatches(purchaseOrderId: number, client: ApLedgerDbClient) {
+  return loadPurchaseOrderInvoiceMatches(requireCommandId(purchaseOrderId, "purchaseOrderId"), client, false);
 }
 
 export async function runInvoiceMatch(invoiceId: number, actorId?: string) {

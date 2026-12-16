@@ -14,7 +14,6 @@ import {
   apPayments as apPaymentsTable,
   poEvents as poEventsTable,
   poEmailOutbox,
-  poExceptions as poExceptionsTable,
   purchaseOrderLines as purchaseOrderLinesTable,
   purchaseOrders as purchaseOrdersTable,
   vendorInvoiceLines,
@@ -23,7 +22,6 @@ import type { PoFinancialStatus, PoPhysicalStatus } from "@shared/schema/procure
 import { createDrizzleFinancialCommandRepository } from "../../../platform/commands/command-results.repository";
 import {
   recomputePoFinancialAggregates,
-  recomputePurchaseOrderInvoiceMatchesInTransaction,
 } from "../application/ap-ledger.service";
 import {
   assertPurchaseOrderCancellationAuthority,
@@ -31,7 +29,6 @@ import {
   PurchaseOrderCancellationAuthorityError,
 } from "../domain/purchase-order-cancellation-authority";
 import {
-  detectMatchMismatch,
   detectPastDue,
   detectQtyVariance,
 } from "../application/po-exceptions.service";
@@ -65,7 +62,6 @@ import type { PurchasingCatalog } from "./purchasing-catalog";
 import type { PurchasingLifecycleLocks } from "./purchasing-lifecycle-locks";
 import type { PurchasingReceiving } from "./purchasing-receiving";
 import {
-  ACCEPTABLE_PO_MATCH_VARIANCE_STATUSES,
   ACTIVE_RECEIPT_STATUSES,
   CANCELLABLE_FROM,
   PHYSICAL_LIFECYCLE_EVENTS,
@@ -77,6 +73,11 @@ import {
   type PoLifecycleCommandInput,
   type PurchasingBaseContext,
 } from "./purchasing.types";
+import type { Transaction } from "../application/purchase-workspace-read";
+import { readCloseMatch, type CloseMatch } from "../application/order-close-match";
+import {
+  authorizeCompletion, checkpointCompletion, inspectCompletion, saveObservation, throwCompletionConflict,
+} from "../application/completion-checkpoint";
 import { logger } from "../../../platform/observability/logger";
 
 const reviewedCancellation = z.object({
@@ -900,144 +901,88 @@ export function createPurchasingLifecycleActions(
     return result;
   }
 
-  /** Ordinary close requires complete physical receipts and current invoice matching.
-   * Incomplete receipt disposition remains the separate close-short command. */
-  async function close(id: number, userId?: string, notes?: string) {
+  // Legacy POST /close and the pilot scheduler share this transaction. Only
+  // Purchasing changes the header. No AP, inventory or valuation repair here.
+  async function completeOrder(id: number, operatorId: string | undefined, automatic: boolean, notes?: string) {
+    if (!Number.isSafeInteger(id) || id <= 0 || id > 2147483647) {
+      throw new PurchasingError("Invalid purchase order.", 400, { code: "PO_COMPLETION_ID" });
+    }
     const expectation = await observeLifecycleState(
-      id,
-      ["partially_received", "received"],
+      id, ["received", "partially_received", "closed"],
       (status) => `Cannot close PO in '${status}' status`,
     );
-
-    const outcome = await db.transaction(async (tx: any) => {
+    return db.transaction(async (tx: Transaction) => {
       await lockInventoryCostGraph(tx);
+      const actorId = await authorizeCompletion(tx, operatorId, automatic);
       const po = await lockLifecycleHeader(tx, id, expectation);
-
+      const observedAt = now();
+      const observation = {
+        purchaseOrderId: id, actorId, at: observedAt,
+        kind: automatic ? "automatic" as const : "requested" as const,
+      };
+      if (automatic && !(await getProcurementSettingsTx(tx)).autoCloseOnReconcile) {
+        return { updated: po, checkpoint: null };
+      }
+      // An existing physical close (including short close) is never rewritten.
+      // Capture changes in the three independent outcomes without replaying
+      // supplier history, financial postings or the original status event.
+      if (po.status === "closed" || (automatic && po.status !== "received")) {
+        const checkpoint = await checkpointCompletion(tx, observation, !automatic);
+        return { updated: po, checkpoint };
+      }
       const lines = await tx.select().from(purchaseOrderLinesTable)
         .where(eq(purchaseOrderLinesTable.purchaseOrderId, id))
         .orderBy(purchaseOrderLinesTable.id).for("update");
-      // Check the locked physical state and quantities before match recomputation
-      // or approved-cost reconciliation can write any financial evidence.
+      const userId = automatic ? undefined : actorId;
       const change = (() => {
         try {
-          return buildPoCloseChange({ po, lines, userId, notes, now: now() });
+          return buildPoCloseChange({ po, lines, userId, notes, now: observedAt });
         } catch (error) {
           return toPurchasingError(error);
         }
       })();
-      const closedAt = change.patch.closedAt as Date;
-
-      // Receipts exist by close time, so derive the three-way match from the
-      // locked source rows instead of trusting previously persisted statuses.
-      const match = await recomputePurchaseOrderInvoiceMatchesInTransaction(
-        id,
-        tx,
-        userId,
-        closedAt,
-      );
-      const varianceInvoiceIds = [...new Set(
-        match.results
-          .filter((line) => ACCEPTABLE_PO_MATCH_VARIANCE_STATUSES.has(line.matchStatus))
-          .map((line) => Number(line.vendorInvoiceId)),
-      )].sort((left, right) => left - right);
-      const acceptedVarianceInvoiceIds = new Set<number>();
-      if (varianceInvoiceIds.length > 0) {
-        const resolvedExceptions = await tx
-          .select({ payload: poExceptionsTable.payload })
-          .from(poExceptionsTable)
-          .where(
-            and(
-              eq(poExceptionsTable.poId, id),
-              eq(poExceptionsTable.kind, "match_mismatch"),
-              eq(poExceptionsTable.status, "resolved"),
-            ),
-          );
-        for (const exception of resolvedExceptions) {
-          const payload = exception.payload as Record<string, unknown> | null;
-          const resolvedInvoiceId = Number(payload?.invoiceId);
-          if (
-            Number.isSafeInteger(resolvedInvoiceId) &&
-            varianceInvoiceIds.includes(resolvedInvoiceId) &&
-            payload?.sourceVersion === 1 &&
-            payload?.sourceFingerprint === match.sourceFingerprint
-          ) {
-            acceptedVarianceInvoiceIds.add(resolvedInvoiceId);
-          }
-        }
+      const match = await readCloseMatch(tx, id);
+      if (!automatic && match.kind === "blocked") throwMatchConflict(id, match);
+      const decision = await inspectCompletion(tx, id, match);
+      if (decision.completion.state !== "closed" || match.kind !== "verified") {
+        if (!automatic) throwCompletionConflict(decision);
+        const checkpoint = await saveObservation(tx, observation, decision);
+        return { updated: po, checkpoint };
       }
-      const unresolvedLines = match.results.filter((line) =>
-        line.matchStatus !== "matched" &&
-        !(
-          ACCEPTABLE_PO_MATCH_VARIANCE_STATUSES.has(line.matchStatus) &&
-          acceptedVarianceInvoiceIds.has(Number(line.vendorInvoiceId))
-        ),
-      );
-      if (unresolvedLines.length > 0 || match.invoicesWithoutMappedLines.length > 0) {
-        const blockedInvoiceIds = [...new Set([
-          ...unresolvedLines.map((line) => Number(line.vendorInvoiceId)),
-          ...match.invoicesWithoutMappedLines,
-        ])].sort((left, right) => left - right);
-        const statusCounts = unresolvedLines.reduce<Record<string, number>>((counts, line) => {
-          counts[line.matchStatus] = (counts[line.matchStatus] ?? 0) + 1;
-          return counts;
-        }, {});
-        if (match.invoicesWithoutMappedLines.length > 0) {
-          statusCounts.unmapped_invoice = match.invoicesWithoutMappedLines.length;
-        }
-        return {
-          kind: "blocked" as const,
-          poStatus: po.status,
-          blockedInvoiceIds,
-          invoiceLabels: blockedInvoiceIds.map(
-            (invoiceId) => match.invoiceNumbersById.get(invoiceId) ?? `#${invoiceId}`,
-          ),
-          lineIds: unresolvedLines.map((line) => Number(line.id)),
-          statusCounts,
-          unresolvedLineCount: unresolvedLines.length,
-          unmappedInvoiceCount: match.invoicesWithoutMappedLines.length,
-        };
-      }
-
-      if (reconcileApprovedInvoiceCost) {
-        for (const purchaseOrderLineId of match.purchaseOrderLineIds) {
-          await reconcileApprovedInvoiceCost(purchaseOrderLineId, tx, userId);
-        }
-      }
-
       const updated = await updatePurchaseOrderStatusWithHistoryTx(
-        tx,
-        id,
-        change.patch,
-        change.history,
-        closedAt,
+        tx, id, change.patch, change.history, observedAt,
       );
       await emitPoEventTx(tx, id, "closed", userId, {
-        from_status: change.history.fromStatus,
-        to_status: change.history.toStatus,
-        notes: notes ?? null,
-        accepted_match_variance_invoice_ids: [...acceptedVarianceInvoiceIds].sort(
-          (left, right) => left - right,
-        ),
-        match_source_fingerprint: match.sourceFingerprint,
-      }, closedAt);
-      await persistCompletedVendorPurchaseEvidenceTx(
-        tx,
-        id,
-        closedAt,
-        userId,
-      );
-      return { kind: "closed" as const, updated };
-    });
-
-    if (outcome.kind === "closed") return outcome.updated;
-
-    for (const invoiceId of outcome.blockedInvoiceIds) {
-      try {
-        await detectMatchMismatch(invoiceId);
-      } catch (detectionError) {
-        logger.error("procurement.purchasing_lifecycle_actions", { message: "[po-exceptions] close match detection failed:", error: detectionError });
+        from_status: change.history.fromStatus, to_status: change.history.toStatus,
+        notes: notes ?? null, trigger: observation.kind, operator_id: actorId,
+        accepted_match_variance_invoice_ids: match.acceptedInvoiceIds,
+        match_source_fingerprint: match.sourceFingerprint, completion_version: decision.version,
+      }, observedAt);
+      await persistCompletedVendorPurchaseEvidenceTx(tx, id, observedAt, userId);
+      // Hash the resulting header as well. If any owner no longer agrees, roll
+      // back the entire change. A retry observes this exact checkpoint.
+      const checkpoint = await checkpointCompletion(tx, observation, true, match);
+      return { updated, checkpoint };
+    }, { isolationLevel: "serializable" }).catch((error: unknown) => {
+      const conflict = z.object({ code: z.enum(["40001", "40P01"]) });
+      if (conflict.safeParse(error).success || z.object({ cause: conflict }).safeParse(error).success) {
+        throw new PurchasingError("Order evidence changed. Refresh the order before retrying.", 409, {
+          code: "PO_LIFECYCLE_CONFLICT", purchaseOrderId: id,
+        });
       }
-    }
+      throw error;
+    });
+  }
+
+  async function close(id: number, userId?: string, notes?: string) {
+    return (await completeOrder(id, userId, false, notes)).updated;
+  }
+
+  async function reconcileCompletion(id: number, operatorId: string) {
+    return (await completeOrder(id, operatorId, true)).checkpoint;
+  }
+
+  function throwMatchConflict(id: number, outcome: Extract<CloseMatch, { kind: "blocked" }>): never {
     const nextAction = "Correct missing mappings and resolve or accept current variances before closing the PO.";
     const unresolvedParts: string[] = [];
     if (outcome.unresolvedLineCount > 0) {
@@ -1207,6 +1152,7 @@ export function createPurchasingLifecycleActions(
     acknowledge,
     cancel,
     close,
+    reconcileCompletion,
     closeShort,
     executeLifecycleCommand,
   };

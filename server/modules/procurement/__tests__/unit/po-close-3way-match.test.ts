@@ -11,30 +11,24 @@ import {
 } from "@shared/schema";
 import { createPurchasingService, PurchasingError } from "../../application/purchasing.service";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Unit tests for PR 2 — 3-way match gate at PO close.
-//
-// Covers:
-//   1. close() succeeds when no invoices are linked to the PO.
-//   2. close() succeeds when linked invoices have all lines 'matched'.
-//   3. close() throws 409 while any linked invoice line remains 'pending'.
-//   4. close() throws 409 when any linked invoice line has a mismatch status
-//      (e.g. qty_discrepancy, price_discrepancy).
-//   5. close() calls detectMatchMismatch() on each blocked invoice after
-//      throwing, so exceptions are freshly raised on the PO.
-//   6. closeShort() still works regardless of match status (no gate).
-// ─────────────────────────────────────────────────────────────────────────────
-
-// Mock detectMatchMismatch from po-exceptions.service
+// These fixtures isolate historical status, matching and audit behavior.
+// order-completion.integration.test.ts exercises the full owner proof and writer.
+vi.mock("../../application/completion-checkpoint", () => ({
+  authorizeCompletion: async (_tx: unknown, id: string) => id,
+  inspectCompletion: async () => ({ completion: { state: "closed" }, version: "a".repeat(64) }),
+  checkpointCompletion: async () => ({ checkpointId: "1", state: "closed", version: "b".repeat(64) }),
+}));
 const mockDetectMatchMismatch = vi.fn().mockResolvedValue(undefined);
-const mockRecomputePurchaseOrderInvoiceMatches = vi.fn();
+const mockInspectPurchaseOrderInvoiceMatches = vi.fn();
 vi.mock("../../application/po-exceptions.service", () => ({
   detectMatchMismatch: (...args: any[]) => mockDetectMatchMismatch(...args),
 }));
 vi.mock("../../application/ap-ledger.service", () => ({
   recomputePoFinancialAggregates: vi.fn(),
-  recomputePurchaseOrderInvoiceMatchesInTransaction: (...args: any[]) =>
-    mockRecomputePurchaseOrderInvoiceMatches(...args),
+}));
+vi.mock("../../infrastructure/purchase-order-invoice-match.repository", () => ({
+  inspectPurchaseOrderInvoiceMatches: (...args: any[]) =>
+    mockInspectPurchaseOrderInvoiceMatches(...args),
 }));
 
 let allPoLinks: any[] = [];
@@ -168,8 +162,8 @@ describe("PR 2 — 3-way match gate at PO close", () => {
     lockedLines = [{ id: 100, lineType: "product", status: "received", orderQty: 10, receivedQty: 10, cancelledQty: 0 }];
     mockDetectMatchMismatch.mockClear();
     mockDetectMatchMismatch.mockResolvedValue(undefined);
-    mockRecomputePurchaseOrderInvoiceMatches.mockReset();
-    mockRecomputePurchaseOrderInvoiceMatches.mockImplementation(async () => {
+    mockInspectPurchaseOrderInvoiceMatches.mockReset();
+    mockInspectPurchaseOrderInvoiceMatches.mockImplementation(async () => {
       const activeInvoiceIds = [...new Set(
         allPoLinks.map((link) => Number(link.vendorInvoiceId)),
       )].sort((left, right) => left - right);
@@ -201,7 +195,7 @@ describe("PR 2 — 3-way match gate at PO close", () => {
     svc = createPurchasingService(mockDb, storage);
   });
 
-  it("closes cleanly when no invoices are linked to the PO", async () => {
+  it("accepts an empty legacy match when the owner proof is complete", async () => {
     storage.getPurchaseOrderById.mockResolvedValue(poReceived);
     allPoLinks = [];
 
@@ -222,7 +216,7 @@ describe("PR 2 — 3-way match gate at PO close", () => {
     const reconcileApprovedInvoiceCost = vi.fn();
     svc = createPurchasingService(mockDb, storage, { reconcileApprovedInvoiceCost });
     await expect(svc.close(1, "user-1")).rejects.toMatchObject({ statusCode: 409, details: { code: "PO_CLOSE_RECEIPT_INCOMPLETE" } });
-    expect(mockRecomputePurchaseOrderInvoiceMatches).not.toHaveBeenCalled();
+    expect(mockInspectPurchaseOrderInvoiceMatches).not.toHaveBeenCalled();
     expect(reconcileApprovedInvoiceCost).not.toHaveBeenCalled();
     expect(mockDb.updateCalls).toEqual([]);
     expect(mockDb.insertedRows).toEqual([]);
@@ -233,19 +227,19 @@ describe("PR 2 — 3-way match gate at PO close", () => {
     lockedLines[0].receivedQty = 6;
     await expect(svc.close(1, "user-1")).rejects.toMatchObject({ statusCode: 409, details: { code: "PO_CLOSE_RECEIPT_INCOMPLETE", lineIds: [100] } });
     expect(mockDb.lockCalls).toContainEqual({ table: purchaseOrderLines, mode: "update" });
-    expect(mockRecomputePurchaseOrderInvoiceMatches).not.toHaveBeenCalled();
+    expect(mockInspectPurchaseOrderInvoiceMatches).not.toHaveBeenCalled();
     expect(mockDb.updateCalls).toEqual([]);
     expect(mockDb.insertedRows).toEqual([]);
   });
 
-  it("uses one injected timestamp for match, close, history and event", async () => {
+  it("uses one injected timestamp for close, history and event", async () => {
     const at = new Date("2026-10-16T12:00:00Z");
     const clock = vi.fn(() => at);
     storage.getPurchaseOrderById.mockResolvedValue(poReceived);
     svc = createPurchasingService(mockDb, storage, { now: clock });
     await svc.close(1, "user-1");
     expect(clock).toHaveBeenCalledTimes(1);
-    expect(mockRecomputePurchaseOrderInvoiceMatches).toHaveBeenCalledWith(1, expect.anything(), "user-1", at);
+    expect(mockInspectPurchaseOrderInvoiceMatches).toHaveBeenCalledWith(1, expect.anything());
     expect(mockDb.updateCalls).toContainEqual({ table: purchaseOrders, patch: expect.objectContaining({ closedAt: at, updatedAt: at }) });
     expect(mockDb.insertedRows).toContainEqual(expect.objectContaining({ toStatus: "closed", changedAt: at }));
     expect(mockDb.insertedRows).toContainEqual(expect.objectContaining({ eventType: "closed", createdAt: at }));
@@ -270,7 +264,7 @@ describe("PR 2 — 3-way match gate at PO close", () => {
     expect(mockDetectMatchMismatch).not.toHaveBeenCalled();
   });
 
-  it("replays approved invoice cost for each locked PO line before close commits", async () => {
+  it("does not replay AP or inventory costing from close", async () => {
     const reconcileApprovedInvoiceCost = vi.fn().mockResolvedValue(undefined);
     svc = createPurchasingService(mockDb, storage, { reconcileApprovedInvoiceCost });
     storage.getPurchaseOrderById.mockResolvedValue(poReceived);
@@ -285,11 +279,7 @@ describe("PR 2 — 3-way match gate at PO close", () => {
 
     await svc.close(1, "user-1", "all matched");
 
-    expect(reconcileApprovedInvoiceCost).toHaveBeenCalledWith(
-      44,
-      expect.anything(),
-      "user-1",
-    );
+    expect(reconcileApprovedInvoiceCost).not.toHaveBeenCalled();
   });
 
   it("blocks close when a linked invoice line is still pending", async () => {
@@ -382,7 +372,7 @@ describe("PR 2 — 3-way match gate at PO close", () => {
         invoiceIds: [10],
       }),
     });
-    expect(mockDetectMatchMismatch).toHaveBeenCalledWith(10);
+    expect(mockDetectMatchMismatch).not.toHaveBeenCalled();
   });
 
   it("never accepts a missing PO-line mapping", async () => {
@@ -417,55 +407,10 @@ describe("PR 2 — 3-way match gate at PO close", () => {
       { invoiceId: 10, invoiceNumber: "INV-001", matchStatus: "price_discrepancy" },
     ];
 
-    try {
-      await svc.close(1, "user-1");
-      expect.unreachable("should have thrown");
-    } catch (err: any) {
-      expect(err).toBeInstanceOf(PurchasingError);
-      expect(err.statusCode).toBe(409);
-      expect(err.message).toContain("INV-001");
-      expect(err.message).toContain("2 unresolved invoice lines");
-      expect(err.message).toContain("resolve or accept current variances");
-    }
-  });
-
-  it("names multiple invoices in the error message", async () => {
-    storage.getPurchaseOrderById.mockResolvedValue(poReceived);
-    allPoLinks = [{ vendorInvoiceId: 10 }, { vendorInvoiceId: 11 }];
-    allInvoiceLines = [
-      { invoiceId: 10, invoiceNumber: "INV-001", matchStatus: "qty_discrepancy" },
-      { invoiceId: 11, invoiceNumber: "INV-002", matchStatus: "price_discrepancy" },
-    ];
-
-    try {
-      await svc.close(1, "user-1");
-      expect.unreachable("should have thrown");
-    } catch (err: any) {
-      expect(err).toBeInstanceOf(PurchasingError);
-      expect(err.statusCode).toBe(409);
-      expect(err.message).toContain("INV-001");
-      expect(err.message).toContain("INV-002");
-      expect(err.message).toContain("invoices");
-    }
-  });
-
-  it("calls detectMatchMismatch only for blocked invoices after rollback", async () => {
-    storage.getPurchaseOrderById.mockResolvedValue(poReceived);
-    allPoLinks = [{ vendorInvoiceId: 10 }, { vendorInvoiceId: 11 }];
-    allInvoiceLines = [
-      { invoiceId: 10, invoiceNumber: "INV-001", matchStatus: "qty_discrepancy" },
-      { invoiceId: 11, invoiceNumber: "INV-002", matchStatus: "matched" },
-    ];
-
-    try {
-      await svc.close(1, "user-1");
-      expect.unreachable("should have thrown");
-    } catch {
-      // expected
-    }
-
-    expect(mockDetectMatchMismatch).toHaveBeenCalledTimes(1);
-    expect(mockDetectMatchMismatch).toHaveBeenCalledWith(10);
+    await expect(svc.close(1, "user-1")).rejects.toMatchObject({
+      details: { code: "PO_CLOSE_3WAY_MATCH_BLOCKED", invoiceIds: [10] },
+    });
+    expect(mockDetectMatchMismatch).not.toHaveBeenCalled();
   });
 
   it("blocks close when a linked active invoice has no PO-mapped lines", async () => {

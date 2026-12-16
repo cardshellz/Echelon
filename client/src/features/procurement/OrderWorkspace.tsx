@@ -1,11 +1,12 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { Link, useLocation } from "wouter";
 import { useProcurementSearch } from "@/hooks/use-procurement-navigation";
+import { orderDetails, orderDetailSearch } from "@/lib/procurement-order-list";
 import { ArrowRight, ChevronDown, ChevronRight, ClipboardList, Package, PackageOpen, ReceiptText, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { MetricStrip, PageHeader, StatusPill, WorkspacePanel } from "@/components/ui/workspace";
 import { formatWorkspaceMoney, formatWorkspaceStatus } from "@/features/purchasing/purchase-workspace-format";
-import type { ProcurementWorkspace, WorkspaceAction, WorkspaceActionId, WorkspaceOwner } from "@shared/procurement/workspace";
+import type { OrderCompletion, ProcurementWorkspace, WorkspaceAction, WorkspaceActionId, WorkspaceOwner } from "@shared/procurement/workspace";
 import { workspaceLink } from "./order-workspace";
 
 const ownerNames: Record<WorkspaceOwner, string> = {
@@ -13,9 +14,16 @@ const ownerNames: Record<WorkspaceOwner, string> = {
   inventory: "Inventory", costing: "Costing", ap: "Bills and payments",
 };
 
-const costLabels: Record<ProcurementWorkspace["costing"]["status"], string> = {
-  no_requests: "No requests", pending: "Pending", attempted: "Attempt recorded", review_required: "Review required",
-};
+const sections = [
+  { key: "physical", title: "Physical" },
+  { key: "financial", title: "Financial" },
+  { key: "costing", title: "Costing" },
+] as const;
+
+const progressTone = {
+  open: "info", complete: "positive", closed: "positive", review_required: "attention",
+  not_applicable: "neutral", cancelled: "neutral",
+} as const;
 
 const quantity = (value: number | null) => value === null ? "Unavailable" : value.toLocaleString("en-US");
 const money = (cents: number | null, currency: string) => cents === null ? "Unavailable" : formatWorkspaceMoney(cents, currency);
@@ -29,7 +37,9 @@ function OwnerLink({ href, focus, primary, children }: {
   const { origin, destination } = workspaceLink(path, search, href, focus);
   const link = (
     <Link href={destination} data-order-focus={focus} className={primary ? undefined : linkStyle}
-      onClick={() => navigate(origin, { replace: true })}>
+      onClick={event => {
+        if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) navigate(origin, { replace: true });
+      }}>
       {children}
       {primary ? <ArrowRight aria-hidden="true" /> : <ChevronRight aria-hidden="true" className="size-4 shrink-0" />}
     </Link>
@@ -42,12 +52,55 @@ function ActionLink({ action, primary }: { action: WorkspaceAction; primary?: bo
 }
 
 function actionsFor(view: ProcurementWorkspace, ...ids: WorkspaceActionId[]) {
-  const actions = view.actions.filter(action => action.id !== view.primaryActionId && ids.includes(action.id));
+  const actions = view.actions.filter(action => action.id !== view.primaryActionId && ids.includes(action.id)
+    && !sections.some(({ key }) => view.completion?.[key].actionId === action.id));
   if (actions.length === 0) return undefined;
   return (
     <div className="flex flex-wrap items-center gap-x-4">
       {actions.map(action => <ActionLink action={action} key={action.id} />)}
     </div>
+  );
+}
+
+function ProgressSummary({ view, completion }: { view: ProcurementWorkspace; completion: OrderCompletion }) {
+  return (
+    <WorkspacePanel title="Order progress" action={actionsFor(view, "history")}>
+      <div className="grid gap-4 md:grid-cols-3">
+        {sections.map(({ key, title }, index) => {
+          const section = completion[key];
+          // The next step belongs in the header. A shared action appears once.
+          const showAction = section.actionId !== view.primaryActionId &&
+            sections.findIndex(item => completion[item.key].actionId === section.actionId) === index;
+          const action = showAction && view.actions.find(item => item.id === section.actionId);
+          return (
+            <section key={key} aria-label={title} className="flex min-w-0 flex-col gap-1 border-t pt-3 first:border-0 first:pt-0 md:border-l md:border-t-0 md:pl-4 md:pt-0 md:first:pl-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-semibold">{title}</h3>
+                <StatusPill tone={progressTone[section.state]}>{section.label}</StatusPill>
+              </div>
+              <p className="flex-1 text-sm text-muted-foreground">{section.detail}</p>
+              {action && <ActionLink action={action} />}
+            </section>
+          );
+        })}
+      </div>
+    </WorkspacePanel>
+  );
+}
+
+function OrderDetail({ id, children }: { id: string; children: ReactNode }) {
+  const [path, navigate] = useLocation();
+  const search = useProcurementSearch();
+  const expanded = orderDetails(new URLSearchParams(search)).includes(id);
+  return (
+    <details className="group" open={expanded} onToggle={event => {
+      const open = event.currentTarget.open;
+      if (open === expanded) return;
+      const next = orderDetailSearch(search, id, open);
+      navigate(path + (next ? "?" + next : ""), { replace: true });
+    }}>
+      {children}
+    </details>
   );
 }
 
@@ -97,7 +150,7 @@ function OrderLines({ view }: { view: ProcurementWorkspace }) {
       <ul className="max-h-96 divide-y overflow-y-auto">
         {lines.map(line => (
           <li key={line.id}>
-            <details className="group">
+            <OrderDetail id={line.id}>
               <summary className="flex min-h-11 cursor-pointer list-none items-center gap-3 rounded-sm py-3 focus-visible:outline-offset-2">
                 <span className="hidden size-11 shrink-0 items-center justify-center rounded-xl bg-muted sm:flex">
                   <Package aria-hidden="true" className="size-6 text-muted-foreground" />
@@ -117,7 +170,7 @@ function OrderLines({ view }: { view: ProcurementWorkspace }) {
                 <div><dt>Assigned</dt><dd>{quantity(line.assignedPieces)}</dd></div>
                 <div><dt>Cancelled</dt><dd>{quantity(line.cancelledPieces)}</dd></div>
               </dl>
-            </details>
+            </OrderDetail>
           </li>
         ))}
       </ul>
@@ -143,18 +196,15 @@ function ShipmentPanel({ view }: { view: ProcurementWorkspace }) {
   );
 }
 
-function ProgressRow({ title, icon, status, actions, children }: {
-  title: string; icon: ReactNode; status?: string; actions?: ReactNode; children: ReactNode;
+function DocumentRow({ title, icon, actions, children }: {
+  title: string; icon: ReactNode; actions?: ReactNode; children: ReactNode;
 }) {
   return (
     <section className="flex items-start gap-3 py-4 first:pt-0 last:pb-0">
       <span className="hidden size-10 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary sm:flex">{icon}</span>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="font-semibold">{title}</h3>
-            {status && <StatusPill>{status}</StatusPill>}
-          </div>
+          <h3 className="font-semibold">{title}</h3>
           {actions}
         </div>
         <div className="mt-1 space-y-2 text-sm">{children}</div>
@@ -163,20 +213,20 @@ function ProgressRow({ title, icon, status, actions, children }: {
   );
 }
 
-function OrderProgress({ view }: { view: ProcurementWorkspace }) {
+function RelatedDocuments({ view }: { view: ProcurementWorkspace }) {
   const { balances, order, costing } = view;
   return (
-    <WorkspacePanel title="Order progress" action={actionsFor(view, "history")}>
+    <WorkspacePanel title="Related documents" action={view.completion ? undefined : actionsFor(view, "history")}>
       <div className="divide-y">
-        <ProgressRow title="Receiving" icon={<PackageOpen aria-hidden="true" className="size-5" />}
+        <DocumentRow title="Receiving" icon={<PackageOpen aria-hidden="true" className="size-5" />}
           actions={actionsFor(view, "receive", "putaway")}>
           <p className="text-muted-foreground">Pieces awaiting putaway · {quantity(balances.pendingPutawayPieces)}</p>
           <SourceLinks view={view} kind="receipts" />
-        </ProgressRow>
-        <ProgressRow title="Bills and payments" icon={<ReceiptText aria-hidden="true" className="size-5" />}
-          status={formatWorkspaceStatus(order.financialStatus)} actions={actionsFor(view, "invoices", "payments")}>
+        </DocumentRow>
+        <DocumentRow title="Bills and payments" icon={<ReceiptText aria-hidden="true" className="size-5" />}
+          actions={actionsFor(view, "invoices", "payments")}>
           <p className="text-muted-foreground">Outstanding balance · <strong className="font-semibold text-foreground">{money(balances.outstandingCents, order.currency)}</strong></p>
-          <details className="group">
+          <OrderDetail id="balances">
             <summary className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-sm font-medium text-primary">
               Balance details <ChevronDown aria-hidden="true" className="size-4 group-open:rotate-180" />
             </summary>
@@ -187,14 +237,14 @@ function OrderProgress({ view }: { view: ProcurementWorkspace }) {
               <div><dt>Advances</dt><dd>{money(balances.advanceCents, order.currency)}</dd></div>
               <div><dt>Unapplied advances</dt><dd>{money(balances.unappliedAdvanceCents, order.currency)}</dd></div>
             </dl>
-          </details>
+          </OrderDetail>
           <SourceLinks view={view} kind="invoices" />
           <SourceLinks view={view} kind="payments" />
-        </ProgressRow>
-        <ProgressRow title="Receipt costing" icon={<ClipboardList aria-hidden="true" className="size-5" />}
-          status={costLabels[costing.status]}>
+        </DocumentRow>
+        <DocumentRow title="Receipt costing" icon={<ClipboardList aria-hidden="true" className="size-5" />}
+          actions={actionsFor(view, "costing")}>
           <p className="text-muted-foreground">Pending cost requests · {quantity(costing.pendingCount)}</p>
-        </ProgressRow>
+        </DocumentRow>
       </div>
     </WorkspacePanel>
   );
@@ -220,7 +270,7 @@ export function OrderWorkspace({ view }: { view: ProcurementWorkspace }) {
     <div ref={region} tabIndex={-1} className="space-y-6 outline-none [overflow-wrap:anywhere]" data-testid="procurement-order-workspace">
       <PageHeader title={order.vendorName || order.poNumber}
         description={order.vendorName ? order.poNumber : "Supplier unavailable"}
-        status={<StatusPill>{formatWorkspaceStatus(order.status)}</StatusPill>}
+        status={view.completion && <StatusPill tone={progressTone[view.completion.state]}>{view.completion.label}</StatusPill>}
         primaryAction={primary ? <ActionLink action={primary} primary /> : undefined} />
       <MetricStrip aria-label="Order balances" metrics={[
         { label: "Ordered pieces", value: quantity(balances.orderedPieces) },
@@ -229,11 +279,12 @@ export function OrderWorkspace({ view }: { view: ProcurementWorkspace }) {
         { label: "Order total", value: money(order.totalCents, order.currency) },
       ]} />
       <Exceptions view={view} />
+      {view.completion && <ProgressSummary view={view} completion={view.completion} />}
       <div className="grid items-start gap-5 lg:grid-cols-3">
         <div className="min-w-0 lg:col-span-2"><OrderLines view={view} /></div>
         <ShipmentPanel view={view} />
       </div>
-      <OrderProgress view={view} />
+      <RelatedDocuments view={view} />
     </div>
   );
 }

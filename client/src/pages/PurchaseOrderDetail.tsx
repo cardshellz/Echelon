@@ -112,6 +112,7 @@ export default function PurchaseOrderDetail() {
   const activeTab = procurementNavigation.tab;
   const setActiveTab = procurementNavigation.setTab;
   const requestedTabs = new URLSearchParams(searchStr).getAll("tab");
+  const requestedReview = new URLSearchParams(searchStr).getAll("review");
   const hasExplicitLifecycleTab = requestedTabs.length === 1 && requestedTabs[0] === activeTab;
 
   const [reviewedCancellation, setReviewedCancellation] = useState<CancellationReview | null>(null);
@@ -160,7 +161,9 @@ export default function PurchaseOrderDetail() {
   });
 
   const lifecycle = (po as any)?.lifecycle as PoLifecycleSummary | undefined;
-  const autoDraftActionPlan = (po as any)?.autoDraftActionPlan as AutoDraftActionPlan | null | undefined;
+  const draftPlan = (po as any)?.autoDraftActionPlan as AutoDraftActionPlan | null | undefined;
+  // An older response may still advertise ordinary closure. Completion is server-owned.
+  const autoDraftActionPlan = draftPlan?.primaryAction.id === "close" ? null : draftPlan;
   const financialEvidenceLoading = financialEvidence.isPending || financialEvidence.isFetching;
   const financialEvidenceAvailable = financialEvidence.isSuccess && !financialEvidenceLoading;
   const financialGuidanceLoading = financialEvidenceLoading || isPoRefreshing;
@@ -336,7 +339,6 @@ export default function PurchaseOrderDetail() {
     hasPermission(cancellationAction.requiredPermission.resource, cancellationAction.requiredPermission.action),
   );
   const cancellationLabel = cancellationAction?.label ?? "Cancel";
-  const canClosePo = canLifecycleAction("close", po?.status === "received");
   const closeShortAction = lifecycle?.nextActions?.find((action) => action.id === "close_short");
   const canCloseShortPo = Boolean(
     canLifecycleAction("close_short", false) &&
@@ -433,7 +435,6 @@ export default function PurchaseOrderDetail() {
     if (canRecordExternalSend && po?.status === "approved") docAndEmail.openDispatch("external");
   }
 
-  const closeMutation = createTransitionMutation("close");
 
   const { data: approvalTiersData } = useQuery<{ tiers: any[] }>({
     queryKey: ["/api/purchasing/approval-tiers"],
@@ -777,9 +778,6 @@ export default function PurchaseOrderDetail() {
       case "create_receipt":
         shipmentsController.createReceiptMutation.mutate();
         return;
-      case "close":
-        closeMutation.mutate();
-        return;
       case "return_to_draft":
         returnToDraftMutation.mutate();
         return;
@@ -814,8 +812,6 @@ export default function PurchaseOrderDetail() {
         return shipmentsController.createReceiptMutation.isPending;
       case "create_invoice":
         return docAndEmail.createInvoiceMutation.isPending;
-      case "close":
-        return closeMutation.isPending;
       case "close_short":
         return closeShortMutation.isPending;
       case "return_to_draft":
@@ -992,9 +988,6 @@ export default function PurchaseOrderDetail() {
         onOpenAckDialog={() => setShowAckDialog(true)}
         canCreateReceiptForPo={canCreateReceiptForPo}
         onOpenReceivePicker={() => shipmentsController.setShowReceivePicker(true)}
-        canClosePo={canClosePo}
-        closePending={closeMutation.isPending}
-        onClosePo={() => closeMutation.mutate()}
         canCloseShortPo={canCloseShortPo}
         closeShortPending={closeShortMutation.isPending}
         onOpenCloseShortDialog={() => setShowCloseShortDialog(true)}
@@ -1030,7 +1023,8 @@ export default function PurchaseOrderDetail() {
             Supplier dispatch history
           </Button>
           {shipmentCommandUser?.id && poId && po.status !== "cancelled" && hasPermission("purchasing", "approve") &&
-            <ValuationApproval key={`${shipmentCommandUser.id}:${poId}`} userId={shipmentCommandUser.id} orderId={poId} />}
+            <ValuationApproval key={`${shipmentCommandUser.id}:${poId}`} userId={shipmentCommandUser.id} orderId={poId}
+              focusOnArrival={hasExplicitLifecycleTab && activeTab === "lifecycle" && requestedReview.length === 1 && requestedReview[0] === "costing"} />}
         </div>
       )}
 

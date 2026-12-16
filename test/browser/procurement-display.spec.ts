@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { generatePurchasingRecommendations } from "../../server/modules/procurement/application/purchasing-recommendation.engine";
 import type { PurchaseWorkspace } from "../../shared/procurement/purchase-workspace";
-import { installFixtures, po } from "./procurement-fixtures";
+import { installFixtures, mockOrderOverview, po } from "./procurement-fixtures";
 
 function scheduleWorkspace(): PurchaseWorkspace {
   return {
@@ -20,6 +20,7 @@ for (const timezoneId of ["America/New_York", "Asia/Tokyo"]) {
     test("list, header, lifecycle and inspector retain the same scheduled calendar dates", async ({ page }, testInfo) => {
       const failures = await installFixtures(page);
       const workspace = scheduleWorkspace();
+      await mockOrderOverview(page, 17, "TEST-PO-17", "acknowledged", 10000);
       const purchase = { ...po(17), expectedDeliveryDate: workspace.purchase.expectedDeliveryDate, confirmedDeliveryDate: workspace.purchase.confirmedDeliveryDate, createdAt: "2026-06-01T12:00:00Z" };
       await page.route("**/api/purchase-orders?*", (route) => route.fulfill({ json: { purchaseOrders: [purchase], total: 1 } }));
       await page.route("**/api/purchase-orders/17", (route) => route.fulfill({ json: purchase }));
@@ -28,6 +29,7 @@ for (const timezoneId of ["America/New_York", "Asia/Tokyo"]) {
       if (testInfo.project.name === "mobile") await expect(page.getByText(/ETA Oct 31/).filter({ visible: true })).toBeVisible();
       else await expect(page.getByRole("cell", { name: "Oct 31, 2026", exact: true })).toBeVisible();
       await page.getByText("TEST-PO-17", { exact: true }).filter({ visible: true }).click();
+      await page.getByRole("link", { name: "Open purchase order", exact: true }).click();
       await expect(page.getByText("Requested: Oct 31, 2026", { exact: true })).toBeVisible();
       await expect(page.getByText("Vendor confirmed: Jun 2, 2026", { exact: true })).toBeVisible();
       const overview = page.getByTestId("purchase-workspace-records");

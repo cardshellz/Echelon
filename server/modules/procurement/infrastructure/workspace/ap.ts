@@ -4,6 +4,7 @@ import { readIntegerCents } from "@shared/money-read";
 import type { WorkspaceException, WorkspaceSource } from "@shared/procurement/workspace";
 import { projectPaymentBalance } from "../../domain/ap-payment-balance";
 import { buildPoFinancialWorkflow } from "../../domain/po-financial-workflow";
+import type { WorkspaceApEvidence } from "../../application/ap-completion";
 import { readPoFinancialEvidenceSourcesWithClient } from "../../infrastructure/po-financial-evidence.repository";
 import { databaseId, groupById, issue, label, readEvidence, type OrderScope, type WorkspaceReader } from "./read";
 
@@ -70,14 +71,17 @@ async function readCash(
   };
 }
 
-export async function readAp(reader: WorkspaceReader, scope: OrderScope) {
-  const input = (await readPoFinancialEvidenceSourcesWithClient(reader, [scope.orderId])).get(scope.orderId);
-  if (!input || input.currency !== scope.currency || input.vendorId !== scope.vendorId) {
+export async function readAp(reader: WorkspaceReader, scope: OrderScope, owner?: WorkspaceApEvidence) {
+  const input = owner?.source ?? (await readPoFinancialEvidenceSourcesWithClient(reader, [scope.orderId])).get(scope.orderId);
+  if (!input || input.purchaseOrderId !== scope.orderId || input.currency !== scope.currency || input.vendorId !== scope.vendorId
+    || (owner && owner.completion.purchaseOrderId !== scope.orderId)) {
     throw new Error("Order and payable identity differ");
   }
   // Reuse AP's complete line attribution, credit reversals and shared invoice
   // policy. Whole-document totals on the legacy PO cache are not evidence.
-  const workflow = buildPoFinancialWorkflow(input);
+  // A reviewed supplier header changes the attributed extension. Rebuilding
+  // from raw invoice lines would reject the exact shares already verified by AP.
+  const workflow = owner?.completion.workflow ?? buildPoFinancialWorkflow(input);
   const totals = workflow.evidence;
   const own = input.invoices.filter(row => row.vendorId === scope.vendorId && row.currency === scope.currency);
   const ids = [...new Set(own.map(row => row.id))];

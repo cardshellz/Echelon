@@ -1,4 +1,4 @@
-import { readReceiptCostingEvidence } from "./receipt-invoice-costs.repository";
+import { readReceiptCostingEvidenceBatch } from "./receipt-invoice-costs.repository";
 import type { ReceiptCostingEvidence } from "../domain/receipt-invoice-costs";
 import { sql } from "drizzle-orm";
 import {
@@ -155,6 +155,7 @@ export async function readPurchaseCostSources(
     const source = result.get(costInteger(row.purchase_order_line_id, "purchaseOrderLineId", 1));
     if (source) (source.supplierCredits ??= []).push(row);
   }
-  for (const id of receiptScoped) { const source = result.get(id); if (source) source.receiptCosting = await readReceiptCostingEvidence(tx, id); }
+  const receipts = await readReceiptCostingEvidenceBatch(tx, [...receiptScoped].filter(id => result.has(id)));
+  for (const [id, evidence] of receipts) result.get(id)!.receiptCosting = evidence;
   return result;
 }

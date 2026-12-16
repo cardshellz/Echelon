@@ -10,11 +10,6 @@ export const MAX_INLINE_PO_LINES = 2_000;
 export const MAX_BULK_CATALOG_ENTRIES = 2_000;
 export const MAX_QUOTE_CLOCK_SKEW_MS = 5 * 60 * 1_000;
 export const PO_NUMBER_ALLOCATION_ATTEMPTS = 5;
-export const ACCEPTABLE_PO_MATCH_VARIANCE_STATUSES = new Set([
-  "price_discrepancy",
-  "qty_discrepancy",
-  "over_billed",
-]);
 
 export function requireUsdPurchaseOrderCurrency(value: unknown): string {
   const currency = String(value ?? "USD").trim().toUpperCase();

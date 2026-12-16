@@ -5,11 +5,14 @@ import * as schema from "@shared/schema";
 import { fixtureTable } from "./shipment-line-fixture";
 
 const tables = [
+  schema.purchasingRecommendationPoHandoffs,
   schema.vendors, schema.purchaseOrders, schema.purchaseOrderLines, schema.poExceptions, schema.inboundShipments,
   schema.inboundShipmentLines, schema.receivingOrders, schema.receivingLines, schema.poReceipts, schema.receiptReversals,
   schema.auditEvents, schema.putawayMovementAllocations, schema.vendorInvoices, schema.vendorInvoicePoLinks,
   schema.vendorInvoiceLines, schema.apPayments, schema.apPaymentAllocations, schema.poDeposits,
   schema.supplierCredits, schema.supplierCreditLines, schema.supplierCreditApplications, schema.supplierCreditApplicationReversals,
+  schema.poLandedCosts, schema.inboundFreightCosts, schema.supplierReturnLines, schema.supplierHeaderCostReviews,
+  schema.vendorInvoiceLineTaxes, schema.purchaseTaxTypes,
 ] as const;
 
 /** Reuse an existing HTTP fixture or an empty disposable DB. Keep constraints
@@ -27,7 +30,7 @@ export async function installWorkspaceTables(pool: Pick<pg.Pool, "query">): Prom
   // Only the fields consumed by the custody, lot and movement read APIs.
   await pool.query(`
     CREATE TABLE IF NOT EXISTS procurement.receiving_quarantine_dispositions (
-      observation_id integer, kind text, observation_qty integer);
+      id integer, observation_id integer, kind text, observation_qty integer, evidence_reference text, acceptance_id integer);
     CREATE TABLE IF NOT EXISTS procurement.receiving_quarantine_observations (
       id int PRIMARY KEY, receiving_order_id int, purchase_order_line_id int, inbound_shipment_line_id int,
       observed_qty int, received_qty int, returned_qty int, awaiting_receipt_qty int, version int, units_per_variant_snapshot int

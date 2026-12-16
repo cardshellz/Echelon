@@ -98,6 +98,7 @@ import {
 import { startControlTowerProjectionScheduler } from "./modules/operations/projection-scheduler.api";
 import {
   createReceiptCostRecoveryRepository,
+  startCompletionPilot,
   startCostReportingWorker,
   startInboundTrackingScheduler,
   startPoEmailOutboxWorker,
@@ -851,6 +852,13 @@ app.use(createHttpRequestLogger());
 
       const receiptCostRecovery = startReceiptCostRecoveryWorker({ repository: createReceiptCostRecoveryRepository(dbPool), receiving: services.receiving });
       if (receiptCostRecovery) httpServer.once("close", () => receiptCostRecovery.stop());
+
+      const completionPilot = startCompletionPilot({ purchasing: services.purchasing });
+      if (completionPilot) httpServer.once("close", () => {
+        void completionPilot.stop().catch(() => {
+          logger.error("procurement.completion_pilot", { code: "PO_COMPLETION_SHUTDOWN_FAILED" });
+        });
+      });
 
       if (!schedulersDisabled("PROCUREMENT_TRACKING_DISABLED")) {
         const inboundTracking = startInboundTrackingScheduler();

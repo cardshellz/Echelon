@@ -1,4 +1,6 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { buyingDeskContext, MAX_FILTER_LENGTH, orderOverviewHref } from "@/lib/procurement-order-list";
+import { useProcurementSearch } from "@/hooks/use-procurement-navigation";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "wouter";
 import {
@@ -220,14 +222,22 @@ function PurchaseArrival({ rows }: { rows: PurchasePipelineRow[] }) {
 
 function PipelinePurchase({
   purchase,
+  overview,
+  restoreFocus,
   expanded,
   onToggle,
 }: {
   purchase: PipelinePurchaseGroup;
+  overview: string;
+  restoreFocus: boolean;
   expanded: boolean;
   onToggle: () => void;
 }) {
   const detailId = `pipeline-purchase-${purchase.id}-details`;
+  const link = useRef<HTMLAnchorElement>(null);
+  useEffect(() => {
+    if (restoreFocus) link.current?.focus();
+  }, [restoreFocus]);
   const shipments = new Set(
     purchase.rows.flatMap((row) =>
       row.shipmentId === null ? [] : [row.shipmentId],
@@ -248,7 +258,8 @@ function PipelinePurchase({
       <div className="grid min-w-0 gap-4 p-4 sm:grid-cols-2 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] lg:items-center">
         <div className="min-w-0 space-y-1">
           <Link
-            href={`/purchase-orders/${purchase.id}?tab=lifecycle`}
+            ref={link}
+            href={overview}
             className="inline-flex items-center gap-1.5 text-sm font-semibold text-primary hover:underline"
           >
             {purchase.poNumber}
@@ -331,14 +342,15 @@ export function PurchasePipelineView({
   onRefresh?: () => void;
   isRefreshing?: boolean;
 }) {
+  const desk = buyingDeskContext(useProcurementSearch());
   const [bucket, setBucket] = useState<
     "all" | PurchasePipelineRow["arrivalBucket"]
-  >("all");
+  >(desk.bucket);
   const [stageFilter, setStageFilter] = useState<
     "all" | PurchasePipelineRow["stage"]
-  >("all");
-  const [search, setSearch] = useState("");
-  const [page, setPage] = useState(0);
+  >(desk.stage);
+  const [search, setSearch] = useState(desk.search);
+  const [page, setPage] = useState(desk.page);
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
   const purchases = useMemo(
     () => groupPipelinePurchases(data.rows),
@@ -359,6 +371,9 @@ export function PurchasePipelineView({
     Math.ceil(filtered.length / PURCHASES_PER_PAGE),
   );
   const pageIndex = Math.min(page, pageCount - 1);
+  const returnContext = new URLSearchParams({
+    from: "pipeline", horizon: String(horizonDays), arrival: bucket, stage: stageFilter, search, page: String(pageIndex),
+  }).toString();
   const visible = filtered.slice(
     pageIndex * PURCHASES_PER_PAGE,
     (pageIndex + 1) * PURCHASES_PER_PAGE,
@@ -510,6 +525,7 @@ export function PurchasePipelineView({
               <Input
                 aria-label="Search purchases"
                 placeholder="Search PO, supplier, SKU or shipment"
+                maxLength={MAX_FILTER_LENGTH}
                 className="pl-9"
                 value={search}
                 onChange={(event) => {
@@ -589,6 +605,8 @@ export function PurchasePipelineView({
             <PipelinePurchase
               key={purchase.id}
               purchase={purchase}
+              overview={orderOverviewHref(purchase.id, returnContext)}
+              restoreFocus={desk.from === "pipeline" && desk.focus === String(purchase.id)}
               expanded={expanded.has(purchase.id)}
               onToggle={() =>
                 setExpanded((current) => {
@@ -660,7 +678,8 @@ export function PurchasePipelineView({
 }
 
 export function PurchasePipeline() {
-  const [horizonDays, setHorizonDays] = useState<30 | 90>(90);
+  const desk = buyingDeskContext(useProcurementSearch());
+  const [horizonDays, setHorizonDays] = useState<30 | 90>(desk.horizon);
   const query = useQuery({
     queryKey: ["purchase-pipeline", horizonDays],
     queryFn: async () =>

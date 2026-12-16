@@ -12,6 +12,14 @@ import {
 } from "@shared/schema";
 import { createPurchasingService } from "../../application/purchasing.service";
 
+// These fixtures isolate historical status, matching and audit behavior.
+// order-completion.integration.test.ts exercises the full owner proof and writer.
+vi.mock("../../application/completion-checkpoint", () => ({
+  authorizeCompletion: async (_tx: unknown, id: string) => id,
+  inspectCompletion: async () => ({ completion: { state: "closed" }, version: "a".repeat(64) }),
+  checkpointCompletion: async () => ({ checkpointId: "1", state: "closed", version: "b".repeat(64) }),
+}));
+
 describe("completed supplier purchase evidence", () => {
   it("records last purchase cost/date atomically without replacing the reusable quote", async () => {
     const inserted: Array<{ table: unknown; value: any }> = [];

@@ -1,20 +1,22 @@
 import { useAuth } from "@/lib/auth";
+import { z } from "zod";
 import { usePurchaseOrderEntry } from "@/hooks/use-purchase-order-entry";
 import { PurchaseOrderEntryRecoveryNotice } from "@/features/purchasing/PurchaseOrderEntryRecovery";
 import { PurchaseOrderStatusBadge } from "@/features/purchasing/PurchaseOrderStatusBadge";
-import { purchaseOrderStatus, resolveCurrentPhysicalStatus } from "@shared/procurement/purchase-order-status";
+import { canUseFullPurchaseOrderEditor } from "@/features/po-edit/purchase-order-editability";
+import { PageHeader, StatusPill } from "@/components/ui/workspace";
+import { WorkListPagination } from "@/features/purchasing/WorkListPagination";
+import { useDebounce } from "@/hooks/use-debounce";
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation } from "wouter";
 import { useProcurementSearch } from "@/hooks/use-procurement-navigation";
-import { ORDER_LIST_STAGES, orderListFilters, orderListReturnHref, orderListSearch, orderOverviewHref } from "@/lib/procurement-order-list";
+import { MAX_FILTER_LENGTH, ORDER_LIST_STAGES, ORDER_PAGE_SIZE, orderListFilters, orderListReturnHref, orderListSearch, orderOverviewHref } from "@/lib/procurement-order-list";
 import { formatProcurementScheduleDate } from "@/lib/procurement-schedule-date";
 import { purchaseOrderFinancialDisplay, PO_FINANCIAL_WORKFLOW_LABELS } from "@/lib/po-financial-display";
-import { poFinancialWorkflowStateSchema, type PoFinancialWorkflow } from "@shared/procurement/po-financial-workflow";
+import { poFinancialWorkflowStateSchema } from "@shared/procurement/po-financial-workflow";
 import { parseSupplierSaveResult } from "@/lib/supplier-dispatch";
-import {
-  PO_PHYSICAL_STATUSES,
-} from "@shared/schema/procurement.schema";
+import { poStatusEnum } from "@shared/schema/procurement.schema";
 import type { PoLinePricingInput } from "@shared/utils/po-line-pricing";
 
 // Spec A feature flag shape. Only `useNewPoEditor` matters on this page;
@@ -56,122 +58,59 @@ import {
   type PoLineQuoteMetadataPayload,
   type PoLineQuoteMetadataDraft,
 } from "@/features/po-edit/PoLineQuoteMetadataEditor";
-import { canUseFullPurchaseOrderEditor } from "@/features/po-edit/purchase-order-editability";
-import { format } from "date-fns";
 import {
-  ShoppingCart,
   Plus,
   Search,
   ChevronsUpDown,
   Check,
-  FileText,
-  DollarSign,
-  Clock,
-  Package,
   AlertCircle,
   Trash2,
 } from "lucide-react";
 
-import { formatPurchaseCents as formatCents, purchaseTotalCents } from "@/features/purchasing/purchase-workspace-format";
+import { formatPurchaseCents as formatCents, formatWorkspaceDate, formatWorkspaceMoney, formatWorkspaceStatus, purchaseTotalCents } from "@/features/purchasing/purchase-workspace-format";
 
 
 type Vendor = { id: number; name: string; code: string; defaultIncoterms?: string | null; email?: string | null; country?: string | null; };
-type PurchaseOrder = {
-  id: number;
-  poNumber: string;
-  vendorId: number;
-  status: string;
-  // Phase 2: dual-track fields
-  physicalStatus: string;
-  financialStatus: string;
-  financialWorkflow?: unknown;
-  invoicedTotalCents: number;
-  paidTotalCents: number;
-  outstandingCents: number;
-  firstInvoicedAt: string | null;
-  poType: string;
-  priority: string;
-  lineCount: number;
-  totalCents: number | null;
-  expectedDeliveryDate: string | null;
-  createdAt: string;
-  source?: string | null;
-  metadata?: Record<string, unknown> | null;
-  vendor?: Vendor;
-  // Exception counts (migration 0566)
-  openExceptionCount?: number;
-  maxOpenSeverity?: 'info' | 'warn' | 'error' | null;
-};
+// Validate identities and amounts before rendering links or controls. The
+// financial evidence reader validates its own payload independently per row.
+const recordId = z.number().int().positive().max(2_147_483_647);
+const count = z.number().int().safe().nonnegative();
+const purchaseListRow = z.object({
+  id: recordId, poNumber: z.string().trim().min(1), vendorId: recordId,
+  vendor: z.object({ name: z.string() }).nullish(),
+  status: z.string().min(1), physicalStatus: z.string().nullish(), financialWorkflow: z.unknown(),
+  poType: z.string().nullish(), priority: z.string().nullish(), lineCount: count.nullish(),
+  totalCents: z.number().int().safe().nullable(), currency: z.string().regex(/^[A-Z]{3}$/).nullish(),
+  expectedDeliveryDate: z.string().nullish(), createdAt: z.string().nullable(),
+  metadata: z.unknown(), openExceptionCount: count.optional(), maxOpenSeverity: z.string().nullish(),
+});
+const purchaseListPage = z.object({
+  purchaseOrders: z.array(purchaseListRow).max(ORDER_PAGE_SIZE),
+  total: count,
+}).refine(({ purchaseOrders, total }) => purchaseOrders.length <= total &&
+  new Set(purchaseOrders.map(item => item.id)).size === purchaseOrders.length);
+type PurchaseOrder = z.infer<typeof purchaseListRow>;
 
-// ── Dual-track segment display helpers ──────────────────────────────────────
+const SEARCH_DELAY_MS = 250;
+const ACTIVE_ORDER_STATUSES = poStatusEnum.filter(status => status !== "closed" && status !== "cancelled");
 
-// Physical stages shown as linear segments (cancelled/short_closed shown separately)
-const PHYSICAL_TRACK_STAGES = PO_PHYSICAL_STATUSES.filter(
-  (s) => s !== "cancelled" && s !== "short_closed",
-) as readonly string[];
-
-type SegmentState = "done" | "current" | "warn" | "future";
-
-function physicalSegments(physicalStatus: string): SegmentState[] {
-  // Convention (set 2026-05-01): the stage the PO currently is IN is
-  // rendered as 'done' (the action that put it there is complete). The
-  // NEXT-pending stage is rendered as 'current' (the action we're waiting
-  // on). Terminal stages (received) leave nothing as current.
-  const idx = PHYSICAL_TRACK_STAGES.indexOf(physicalStatus);
-  return PHYSICAL_TRACK_STAGES.map((_, i) => {
-    if (idx < 0) return "future"; // unknown status
-    if (i <= idx) return "done";
-    if (i === idx + 1) return "current";
-    return "future";
-  });
-}
-
-const SEG_CLASSES: Record<SegmentState, string> = {
-  done: "bg-green-600",
-  current: "bg-blue-600",
-  warn: "bg-amber-500",
-  future: "bg-border",
-};
-
-function MiniTrack({ segments }: { segments: SegmentState[] }) {
-  return (
-    <div className="flex gap-[2px] items-center">
-      {segments.map((state, i) => (
-        <span
-          key={i}
-          className={`inline-block w-3.5 h-1 rounded-sm ${SEG_CLASSES[state]}`}
-        />
-      ))}
-    </div>
-  );
-}
-
-function DualTrackCell({ po }: { po: PurchaseOrder }) {
+function OrderStatus({ po }: { po: PurchaseOrder }) {
   const financial = purchaseOrderFinancialDisplay(po.id, po.financialWorkflow);
   return (
-    <div className="space-y-1">
-      <div className="grid grid-cols-[50px_1fr] items-center gap-1.5">
-        <span className="text-[10px] uppercase tracking-wide text-muted-foreground">Phys</span>
-        {resolveCurrentPhysicalStatus(po) === "cancelled" ? <span className="text-xs text-red-700">Cancelled</span> : <MiniTrack segments={physicalSegments(resolveCurrentPhysicalStatus(po))} />}
-      </div>
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-[10px] uppercase tracking-wide text-muted-foreground">Financial</span>
-        <span className={`text-xs ${financial.state === "settled" ? "text-green-700" : financial.state === "review_required" || financial.state === null ? "text-amber-700" : "text-muted-foreground"}`}>{financial.label}</span>
-      </div>
-      {/* Exception pill — shown below the tracks when open exceptions exist (migration 0566) */}
-      {(po.openExceptionCount ?? 0) > 0 && (
-        <span
-          className={`mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-medium ${
-            po.maxOpenSeverity === 'error'
-              ? 'bg-red-50 border-red-300 text-red-700'
-              : 'bg-amber-50 border-amber-300 text-amber-700'
-          }`}
-        >
-          ⚠ {po.openExceptionCount} exception{(po.openExceptionCount ?? 0) > 1 ? 's' : ''}
-        </span>
+    <div className="flex flex-wrap items-center gap-2 text-sm">
+      <PurchaseOrderStatusBadge purchaseOrder={po} />
+      <span className="text-muted-foreground">{financial.label}</span>
+      {!!po.openExceptionCount && (
+        <StatusPill tone={po.maxOpenSeverity === "error" ? "error" : "attention"}>
+          {`${po.openExceptionCount} exception${po.openExceptionCount === 1 ? "" : "s"}`}
+        </StatusPill>
       )}
     </div>
   );
+}
+
+function orderAmount(po: PurchaseOrder) {
+  return formatWorkspaceMoney(purchaseTotalCents([po.totalCents]), po.currency ?? null);
 }
 
 type InlineLineItem = {
@@ -204,16 +143,14 @@ export default function PurchaseOrders() {
 
   // Filters
   const query = useProcurementSearch();
-  const [initial] = useState(() => orderListFilters(query));
-  const [statusFilter, setStatusFilter] = useState(initial.scope);
-  const [searchQuery, setSearchQuery] = useState(initial.search);
-  const [vendorFilter, setVendorFilter] = useState<number | null>(null);
-  // Phase 2: dual-track filter chips
-  const [physicalFilter, setPhysicalFilter] = useState(initial.physical);
-  const [financialFilter, setFinancialFilter] = useState<PoFinancialWorkflow["state"] | null>(initial.financial);
-  const listSearch = orderListSearch({
-    scope: statusFilter, search: searchQuery, physical: physicalFilter, financial: financialFilter,
-  });
+  const filters = orderListFilters(query);
+  const { scope, search, financial, physical, offset = 0 } = filters;
+  const settledSearch = useDebounce(search, SEARCH_DELAY_MS);
+  const listSearch = orderListSearch(filters);
+  function changeFilters(changes: Partial<typeof filters>) {
+    const next = orderListSearch({ ...filters, offset: 0, ...changes });
+    navigate(next ? "/purchase-orders?" + next : "/purchase-orders", { replace: true });
+  }
   const restoreFocus = useRef(new URLSearchParams(query).get("focusOrder"));
 
   function overviewLink(po: PurchaseOrder) {
@@ -223,9 +160,13 @@ export default function PurchaseOrders() {
         aria-label={`Overview for ${po.poNumber}`}
         data-order-overview={po.id}
         href={orderOverviewHref(po.id, listSearch)}
-        onClick={() => navigate(orderListReturnHref(po.id, listSearch), { replace: true })}
+        onClick={event => {
+          if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+            navigate(orderListReturnHref(po.id, listSearch), { replace: true });
+          }
+        }}
       >
-        Overview
+        {po.poNumber}
       </Link>
     );
   }
@@ -253,16 +194,9 @@ export default function PurchaseOrders() {
     setShowCreateDialog(true);
   }
 
-  // Choose the right destination for clicking a PO row or card.
-  // When the new editor flag is on, drafts open in the inline editor (same
-  // flow as creation). Everything else (sent, received, etc.) opens in the
-  // existing detail page where receipts/invoices/shipments/history tabs
-  // still live.
-  function poHref(po: PurchaseOrder): string {
-    if (useNewPoEditor && hasPermission("purchasing", "edit") && canUseFullPurchaseOrderEditor(po)) {
-      return `/purchase-orders/${po.id}/edit`;
-    }
-    return `/purchase-orders/${po.id}`;
+  function openOrder(id: number) {
+    navigate(orderListReturnHref(id, listSearch), { replace: true });
+    navigate(orderOverviewHref(id, listSearch));
   }
 
   // Create dialog
@@ -306,33 +240,27 @@ export default function PurchaseOrders() {
   const [inlineSaveToVendorCatalog, setInlineSaveToVendorCatalog] = useState(false);
 
   // Queries
-  const { data: poData, isPending: poListLoading, isFetching: poListRefreshing, isError: poListError, refetch: refetchPoList } = useQuery<{ purchaseOrders: PurchaseOrder[]; total: number }>({
-    queryKey: ["/api/purchase-orders", statusFilter, searchQuery, vendorFilter, physicalFilter, financialFilter],
-    queryFn: async () => {
-      const params = new URLSearchParams();
-      // Scope filter -> server-side `status` param.
-      // active   — no server filter, client filters out cancelled/closed below.
-      // all      — no server filter, show everything.
-      // archived — server filters status to {cancelled, closed} via comma list
-      //            (storage layer accepts comma-split lists already).
-      if (statusFilter === "archived") {
-        params.set("status", "cancelled,closed");
-      }
-      // 'active' and 'all' don't need a server param. Client-side scope
-      // narrowing happens below (see purchaseOrders memo).
-      if (searchQuery) params.set("search", searchQuery);
-      if (vendorFilter) params.set("vendorId", String(vendorFilter));
-      // Phase 2: dual-track filter chips
-      if (physicalFilter) params.set("physical_status", physicalFilter);
-      if (financialFilter) params.set("financial_workflow", financialFilter);
-      params.set("limit", "100");
-      const res = await fetch(`/api/purchase-orders?${params}`);
+  const { data: poData, isPending: poListLoading, isFetching, isError: poListError, refetch: refetchPoList } = useQuery<{ purchaseOrders: PurchaseOrder[]; total: number }>({
+    queryKey: ["/api/purchase-orders", scope, settledSearch, physical, financial, offset],
+    enabled: search === settledSearch,
+    refetchOnMount: "always",
+    queryFn: async ({ signal }) => {
+      const params = new URLSearchParams({ limit: String(ORDER_PAGE_SIZE), offset: String(offset) });
+      // Scope uses the recorded PO status only. The overview owns overall completion.
+      if (scope === "active") params.set("status", ACTIVE_ORDER_STATUSES.join(","));
+      if (scope === "draft") params.set("status", "draft");
+      if (scope === "archived") params.set("status", "cancelled,closed");
+      if (settledSearch) params.set("search", settledSearch);
+      if (physical) params.set("physical_status", physical);
+      if (financial) params.set("financial_workflow", financial);
+      const res = await fetch(`/api/purchase-orders?${params}`, { signal });
       if (!res.ok) throw new Error("Failed to fetch POs");
-      const result = await res.json();
-      if (!result || !Array.isArray(result.purchaseOrders) || !Number.isSafeInteger(result.total) || result.total < 0) throw new Error("Purchase order list could not be verified.");
-      return result;
+      const result = purchaseListPage.safeParse(await res.json());
+      if (!result.success) throw new Error("Purchase order list could not be verified.");
+      return result.data;
     },
   });
+  const poListRefreshing = isFetching || search !== settledSearch;
 
   useEffect(() => {
     if (!restoreFocus.current || poListLoading || poListRefreshing || poListError) return;
@@ -372,35 +300,7 @@ export default function PurchaseOrders() {
   });
   const isSoloMode = (approvalTiersData?.tiers?.length ?? 0) === 0;
 
-  // Scope toggle applied client-side as a final pass:
-  //   active   — hide cancelled + closed (live POs only).
-  //   all      — no narrowing.
-  //   archived — server-side status=cancelled,closed already narrowed it,
-  //              this is a defensive guard.
-  const purchaseOrders = (() => {
-    const rows = poData?.purchaseOrders ?? [];
-    if (statusFilter === "active") {
-      return rows.filter(
-        (po) => !["cancelled", "closed", "void"].includes(po.status),
-      );
-    }
-    if (statusFilter === "archived") {
-      return rows.filter((po) =>
-        ["cancelled", "closed"].includes(po.status),
-      );
-    }
-    return rows; // "all"
-  })();
-
-  // Stats
-  const stats = {
-    total: poData?.total ?? 0,
-    openValue: purchaseTotalCents(purchaseOrders
-      .filter(po => !["closed", "cancelled"].includes(po.status))
-      .map(po => po.totalCents)),
-    pendingApproval: purchaseOrders.filter(po => po.status === "pending_approval").length,
-    awaitingReceipt: purchaseOrders.filter(po => ["sent", "acknowledged"].includes(po.status)).length,
-  };
+  const purchaseOrders = poData?.purchaseOrders ?? [];
 
   // Create atomically, then optionally prepare the supplier document for review.
   const createMutation = useMutation({
@@ -637,138 +537,42 @@ export default function PurchaseOrders() {
   return (
     <div className="p-2 md:p-6 space-y-4 md:space-y-6">
       {!showCreateDialog && recoveryPanel}
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl md:text-2xl font-bold flex items-center gap-2">
-            <ShoppingCart className="h-5 w-5 md:h-6 md:w-6" />
-            Purchase Orders
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            Create and manage purchase orders
-          </p>
+      <PageHeader title="Purchase Orders" description="Open an order to review deliveries, bills and final costs."
+        primaryAction={<Button onClick={handleNewPoClick} disabled={entryBlocked} className="min-h-11">
+          <Plus aria-hidden="true" /> New Purchase Order
+        </Button>} />
+
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="relative min-w-0 flex-1 basis-64">
+          <Search aria-hidden="true" className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
+          <Input aria-label="Search purchase orders" placeholder="Search PO#, reference..." className="h-11 pl-9"
+            maxLength={MAX_FILTER_LENGTH} value={search} onChange={event => changeFilters({ search: event.target.value })} />
         </div>
-        <Button onClick={handleNewPoClick} disabled={entryBlocked} className="min-h-[44px] w-full sm:w-auto">
-          <Plus className="h-4 w-4 mr-2" />
-          New Purchase Order
-        </Button>
-      </div>
-
-      {/* Summary Bar */}
-      {!poListLoading && !poListRefreshing && !poListError && <div className="grid grid-cols-2 md:grid-cols-4 gap-2 md:gap-4">
-        <Card>
-          <CardContent className="p-3 md:p-4">
-            <div className="text-xl md:text-2xl font-bold">{stats.total}</div>
-            <div className="text-xs md:text-sm text-muted-foreground">Total POs</div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-3 md:p-4">
-            <div className="text-xl md:text-2xl font-bold text-green-600">{formatCents(stats.openValue)}</div>
-            <div className="text-xs md:text-sm text-muted-foreground">Open Value</div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-3 md:p-4">
-            <div className="text-xl md:text-2xl font-bold text-amber-600">{stats.pendingApproval}</div>
-            <div className="text-xs md:text-sm text-muted-foreground">Pending Approval</div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-3 md:p-4">
-            <div className="text-xl md:text-2xl font-bold text-blue-600">{stats.awaitingReceipt}</div>
-            <div className="text-xs md:text-sm text-muted-foreground">Awaiting Receipt</div>
-          </CardContent>
-        </Card>
-      </div>}
-
-      {/* Search + legacy status filter */}
-      <div className="flex flex-col sm:flex-row gap-2">
-        <div className="relative flex-1">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-          <Input
-            placeholder="Search PO#, reference..."
-            value={searchQuery}
-            onChange={e => setSearchQuery(e.target.value)}
-            className="pl-9 h-10"
-          />
+        <div className="grid w-full grid-cols-2 gap-2 sm:w-auto">
+          <Select value={physical ?? "all"} onValueChange={value => changeFilters({ physical: ORDER_LIST_STAGES.find(stage => stage === value) ?? null })}>
+            <SelectTrigger aria-label="Physical status" className="h-11 min-w-0 sm:w-44"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All deliveries</SelectItem>
+              {ORDER_LIST_STAGES.map(value => <SelectItem key={value} value={value}>{value === "short_closed" ? "Closed short" : formatWorkspaceStatus(value)}</SelectItem>)}
+            </SelectContent>
+          </Select>
+          <Select value={financial ?? "all"} onValueChange={value => changeFilters({ financial: poFinancialWorkflowStateSchema.safeParse(value).data ?? null })}>
+            <SelectTrigger aria-label="Financial status" className="h-11 min-w-0 sm:w-52"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All billing states</SelectItem>
+              {poFinancialWorkflowStateSchema.options.map(value => <SelectItem key={value} value={value}>{PO_FINANCIAL_WORKFLOW_LABELS[value]}</SelectItem>)}
+            </SelectContent>
+          </Select>
         </div>
-        {/*
-          Scope toggle (Active / All / Archived) replaces the legacy 11-option
-          status dropdown. Per-status filtering moves to the dual-track chips
-          below; this control only sets the broad scope:
-
-            active   — default. Hides cancelled and closed.
-            all      — show every PO regardless of state.
-            archived — only cancelled and closed POs (lookup / audit).
-
-          The chip filters AND with this scope so a user can ask "show me
-          received POs that are also archived (closed)" if they need to.
-          The legacy `statusFilter` state name is kept for diff continuity
-          even though its semantics are now scope-shaped.
-        */}
-        <div className="inline-flex h-10 rounded-md border border-input overflow-hidden">
-          {([
-            { value: "active", label: "Active" },
-            { value: "all", label: "All" },
-            { value: "archived", label: "Archived" },
-          ] as const).map((opt, i) => (
-            <button
-              key={opt.value}
-              onClick={() => setStatusFilter(opt.value)}
-              className={`px-4 text-sm font-medium transition-colors ${
-                statusFilter === opt.value
-                  ? "bg-blue-600 text-white"
-                  : "bg-background hover:bg-muted text-foreground"
-              } ${i > 0 ? "border-l border-input" : ""}`}
-              data-testid={`scope-${opt.value}`}
-              type="button"
-            >
-              {opt.label}
-            </button>
+        <div className="flex flex-wrap items-center gap-1 rounded-xl bg-muted p-1" role="group" aria-label="Purchase order status">
+          {(["all", "draft", "active", "archived"] as const).map(value => (
+            <Button key={value} type="button" size="sm" aria-pressed={scope === value}
+              onClick={() => changeFilters({ scope: value })} variant={scope === value ? "secondary" : "ghost"}
+              className={scope === value ? "bg-background shadow-sm" : undefined} data-testid={`scope-${value}`}>
+              {formatWorkspaceStatus(value)}
+            </Button>
           ))}
         </div>
-      </div>
-
-      {/* Dual-track filter chips. Physical chips are the canonical filter
-          for goods-movement state; financial chips for AP state. The chip
-          set covers every stage in the lifecycle so the user never has to
-          fall back to a hidden dropdown. Approval-tier states (pending
-          approval, approved) are gated behind isSoloMode. */}
-      <div className="flex flex-wrap gap-2 items-center">
-        <span className="text-xs text-muted-foreground">Physical:</span>
-        {(
-          [null, ...ORDER_LIST_STAGES]
-        ).map((val) => (
-          <button
-            key={val ?? "all-phys"}
-            onClick={() => setPhysicalFilter(val)}
-            className={`px-2.5 py-0.5 rounded-full border text-xs transition-colors ${
-              physicalFilter === val
-                ? "bg-blue-600 border-blue-600 text-white"
-                : "border-border bg-background hover:bg-muted"
-            }`}
-          >
-            {val === null ? "All" : val.charAt(0).toUpperCase() + val.slice(1).replace(/_/g, " ")}
-          </button>
-        ))}
-        <span className="w-px h-4 bg-border mx-1" />
-        <span className="text-xs text-muted-foreground">Financial:</span>
-        {([null, ...poFinancialWorkflowStateSchema.options] as (PoFinancialWorkflow["state"] | null)[]).map((val) => (
-          <button
-            key={val ?? "all-fin"}
-            aria-label={val === null ? "All financial states" : `Financial: ${PO_FINANCIAL_WORKFLOW_LABELS[val]}`}
-            aria-pressed={financialFilter === val}
-            onClick={() => setFinancialFilter(val)}
-            className={`px-2.5 py-0.5 rounded-full border text-xs transition-colors ${
-              financialFilter === val
-                ? "bg-blue-600 border-blue-600 text-white"
-                : "border-border bg-background hover:bg-muted"
-            }`}
-          >
-            {val === null ? "All" : PO_FINANCIAL_WORKFLOW_LABELS[val]}
-          </button>
-        ))}
       </div>
 
       {(poListLoading || poListRefreshing) && <p role="status">Loading current purchase orders and financial evidence…</p>}
@@ -787,32 +591,31 @@ export default function PurchaseOrders() {
               key={po.id}
               className="cursor-pointer active:bg-accent/50"
               onClick={event => {
-                if (!(event.target instanceof Element && event.target.closest("a"))) navigate(poHref(po));
+                if (!(event.target instanceof Element && event.target.closest("a,button"))) openOrder(po.id);
               }}
             >
               <CardContent className="p-3">
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-mono font-medium text-sm">{po.poNumber}</span>
-                      <PurchaseOrderStatusBadge purchaseOrder={po} />
                       {overviewLink(po)}
                       {po.priority === "rush" && <Badge variant="destructive" className="text-xs">Rush</Badge>}
                       {po.priority === "high" && <Badge variant="outline" className="text-xs text-orange-600 border-orange-300">High</Badge>}
                     </div>
                     <div className="text-sm mt-1">{po.vendor?.name || `Vendor #${po.vendorId}`}</div>
                     <div className="flex gap-4 mt-1 text-xs text-muted-foreground">
-                      <span>{po.lineCount || 0} lines</span>
-                      <span>{formatCents(po.totalCents)}</span>
+                      <span>{po.lineCount == null ? "Line count unavailable" : `${po.lineCount} ${po.lineCount === 1 ? "line" : "lines"}`}</span>
+                      <span>{orderAmount(po)}</span>
                     </div>
-                    <div className="mt-2"><DualTrackCell po={po} /></div>
+                    <div className="mt-2"><OrderStatus po={po} /></div>
                     <div className="text-xs text-muted-foreground mt-1">
-                      {format(new Date(po.createdAt), "MMM d, yyyy")}
+                      {formatWorkspaceDate(po.createdAt)}
                       {po.expectedDeliveryDate && ` • ETA ${formatProcurementScheduleDate(po.expectedDeliveryDate, { includeYear: false })}`}
                     </div>
                   </div>
-                  {po.status === "draft" && (
+                  {canUseFullPurchaseOrderEditor(po) && hasPermission("purchasing", "edit") && (
                     <Button
+                      aria-label={`Delete draft ${po.poNumber}`}
                       variant="ghost"
                       size="sm"
                       className="min-h-[44px] min-w-[44px] p-0 shrink-0"
@@ -823,7 +626,7 @@ export default function PurchaseOrders() {
                         }
                       }}
                     >
-                      <Trash2 className="h-4 w-4 text-red-500" />
+                      <Trash2 className="h-4 w-4 text-destructive" />
                     </Button>
                   )}
                 </div>
@@ -841,8 +644,7 @@ export default function PurchaseOrders() {
               <TableHead>PO #</TableHead>
               <TableHead>Vendor</TableHead>
               <TableHead>Type</TableHead>
-              <TableHead>Status</TableHead>
-              <TableHead className="w-44">Tracks</TableHead>
+              <TableHead>Order and billing</TableHead>
               <TableHead className="text-right">Lines</TableHead>
               <TableHead className="text-right">Total</TableHead>
               <TableHead>Expected</TableHead>
@@ -863,12 +665,11 @@ export default function PurchaseOrders() {
                   key={po.id}
                   className="cursor-pointer"
                   onClick={event => {
-                    if (!(event.target instanceof Element && event.target.closest("a"))) navigate(poHref(po));
+                    if (!(event.target instanceof Element && event.target.closest("a,button"))) openOrder(po.id);
                   }}
                 >
                   <TableCell className="font-mono font-medium">
                     <div className="flex items-center gap-2">
-                      <span>{po.poNumber}</span>
                       {overviewLink(po)}
                       {po.priority === "rush" && <Badge variant="destructive" className="text-xs">Rush</Badge>}
                       {po.priority === "high" && <Badge variant="outline" className="text-xs text-orange-600 border-orange-300">High</Badge>}
@@ -876,25 +677,17 @@ export default function PurchaseOrders() {
                   </TableCell>
                   <TableCell>{po.vendor?.name || `Vendor #${po.vendorId}`}</TableCell>
                   <TableCell className="capitalize">{po.poType}</TableCell>
-                  <TableCell className="w-44">
-                    <DualTrackCell po={po} />
-                    {/* Caption row: exact stage names underneath the visual
-                        segments so the column stands on its own without a
-                        separate Status column. Cancelled / closed POs are
-                        labeled explicitly. */}
-                    <div className="text-[10px] text-muted-foreground mt-1 leading-tight">
-                      {purchaseOrderStatus(po).label}
-                    </div>
-                  </TableCell>
-                  <TableCell className="text-right">{po.lineCount || 0}</TableCell>
-                  <TableCell className="text-right font-mono">{formatCents(po.totalCents)}</TableCell>
+                  <TableCell><OrderStatus po={po} /></TableCell>
+                  <TableCell className="text-right">{po.lineCount ?? "—"}</TableCell>
+                  <TableCell className="text-right tabular-nums">{orderAmount(po)}</TableCell>
                   <TableCell>
                     {formatProcurementScheduleDate(po.expectedDeliveryDate, { empty: "-" })}
                   </TableCell>
-                  <TableCell className="text-sm">{format(new Date(po.createdAt), "MMM d, yyyy")}</TableCell>
+                  <TableCell className="text-sm">{formatWorkspaceDate(po.createdAt)}</TableCell>
                   <TableCell onClick={e => e.stopPropagation()}>
-                    {po.status === "draft" && (
+                    {canUseFullPurchaseOrderEditor(po) && hasPermission("purchasing", "edit") && (
                       <Button
+                        aria-label={`Delete draft ${po.poNumber}`}
                         variant="ghost"
                         size="sm"
                         className="h-8 w-8 p-0"
@@ -904,7 +697,7 @@ export default function PurchaseOrders() {
                           }
                         }}
                       >
-                        <Trash2 className="h-4 w-4 text-red-500" />
+                        <Trash2 className="h-4 w-4 text-destructive" />
                       </Button>
                     )}
                   </TableCell>
@@ -914,6 +707,11 @@ export default function PurchaseOrders() {
           </TableBody>
         </Table>
       </Card>}
+
+      {!poListError && !poListRefreshing && poData && <WorkListPagination label="purchase orders" busy={false}
+        onOffset={next => changeFilters({ offset: next })}
+        page={{ total: poData.total, offset, limit: ORDER_PAGE_SIZE,
+          nextOffset: offset + ORDER_PAGE_SIZE < poData.total ? offset + ORDER_PAGE_SIZE : null }} />}
 
       {/* Create PO Dialog — Full page style with inline line items */}
       <AlertDialog open={!!replacementVendor} onOpenChange={open => { if (!open) setReplacementVendor(null); }}>

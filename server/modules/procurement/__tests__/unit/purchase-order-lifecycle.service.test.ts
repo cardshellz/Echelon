@@ -173,7 +173,7 @@ describe("purchase-order-lifecycle.service", () => {
     expect(lifecycle.allowedPhysicalTransitions).toEqual([]);
     expect(lifecycle.allowedFinancialTransitions).toEqual([]);
     expect(lifecycle.isTerminal).toBe(false);
-    expect(lifecycle.nextActions.map((action) => action.id)).toContain("close");
+    expect(lifecycle.nextActions.map((action) => action.id)).not.toContain("close");
   });
 
   it("builds read-only next-action guidance for auto-drafted POs", () => {
@@ -295,11 +295,11 @@ describe("purchase-order-lifecycle.service", () => {
     expect(plan?.checklist.find(step => step.id === "ap_closeout")?.status).toBe("current");
   });
 
-  it("keeps physical close authority separate while recommending financial review first", () => {
+  it("keeps ordinary close off the action list even after payment", () => {
     const po = { ...closedPo, status: "received" };
-    expect(buildPoLifecycleSummary(po).nextActions.map(action => action.id)).toContain("close");
+    expect(buildPoLifecycleSummary(po).nextActions.map(action => action.id)).not.toContain("close");
     expect(buildPoAutoDraftActionPlan(po, { lineCount: 1 })?.primaryAction.id).toBe("review_financial_evidence");
-    expect(buildPoAutoDraftActionPlan(po, { lineCount: 1, financialWorkflow: financialWorkflowFixture(19, "settled") })?.primaryAction.id).toBe("close");
+    expect(buildPoAutoDraftActionPlan(po, { lineCount: 1, financialWorkflow: financialWorkflowFixture(19, "settled") })?.primaryAction.id).toBe("done");
   });
 
   it("preserves receiving and exception priorities even when finance requires review", () => {

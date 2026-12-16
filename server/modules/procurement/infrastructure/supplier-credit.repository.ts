@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { supplierCreditBalance } from "../domain/supplier-credit-balance";
 import { asc, eq, sql } from "drizzle-orm";
 import { supplierCredits, supplierCreditLines, supplierCreditApplications, supplierCreditApplicationReversals, vendorInvoices, vendorInvoiceLines, vendors } from "@shared/schema";
 import { supplierCreditDetailSchema, supplierCreditDispositionSchema, supplierCreditOptionsSchema, supplierCreditLineRequiresCostReview, type SupplierCreditDetail, type SupplierCreditOptions } from "@shared/procurement/supplier-credit";
@@ -97,37 +98,7 @@ export async function readSupplierCreditDetail(tx: CreditTransaction, id: number
     reversal: supplierCreditApplicationReversals,
     invoice: vendorInvoices
   }).from(supplierCreditApplications).leftJoin(supplierCreditApplicationReversals, eq(supplierCreditApplicationReversals.applicationId, supplierCreditApplications.id)).leftJoin(vendorInvoices, eq(vendorInvoices.id, supplierCreditApplications.vendorInvoiceId)).where(eq(supplierCreditApplications.supplierCreditId, id)).orderBy(asc(supplierCreditApplications.id));
-  const issues: Array<{
-    code: string;
-    message: string;
-  }> = [];
-  const total = credit.totalAmountCents;
-  let lineTotal = BigInt(0),
-    applied = BigInt(0);
-  for (const row of lineRows) {
-    if (!Number.isSafeInteger(row.line.amountCents) || row.line.amountCents <= 0 || row.source?.vendorInvoiceId !== credit.sourceInvoiceId) issues.push({
-      code: "SUPPLIER_CREDIT_LINE_REVIEW",
-      message: "Original invoice line evidence is missing or invalid."
-    });else lineTotal += BigInt(row.line.amountCents);
-  }
-  if (!Number.isSafeInteger(total) || total <= 0 || lineTotal !== BigInt(total)) issues.push({
-    code: "SUPPLIER_CREDIT_TOTAL_REVIEW",
-    message: "Credit lines do not reconcile to the original document amount."
-  });
-  for (const {
-    application,
-    reversal,
-    invoice
-  } of applicationRows) {
-    if (!Number.isSafeInteger(application.appliedAmountCents) || application.appliedAmountCents <= 0 || !invoice || invoice.vendorId !== credit.vendorId || invoice.currency !== credit.currency || !reversal && credit.status !== "approved") issues.push({
-      code: "SUPPLIER_CREDIT_APPLICATION_REVIEW",
-      message: "A retained credit application has incompatible evidence."
-    });else if (!reversal) applied += BigInt(application.appliedAmountCents);
-  }
-  if (Number.isSafeInteger(total) && applied > BigInt(total) || applied > BigInt(Number.MAX_SAFE_INTEGER)) issues.push({
-    code: "SUPPLIER_CREDIT_OVERAPPLIED",
-    message: "Credit applications exceed the recorded supplier document."
-  });
+  const { total, applied, issues } = supplierCreditBalance(credit, lineRows, applicationRows);
   const cost = await readSupplierCreditCostStatus(tx, {
     creditId: id,
     cache

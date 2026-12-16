@@ -13,7 +13,7 @@ import {
   pipelineShipment,
   pipelineTime,
 } from "../fixtures/purchase-pipeline";
-import { installFixtures, po } from "./procurement-fixtures";
+import { installFixtures, mockOrderOverview } from "./procurement-fixtures";
 import { INFINITE_DAYS_OF_SUPPLY } from "../../client/src/features/purchasing/reorderEngine";
 
 function dashboardFixture() {
@@ -319,7 +319,7 @@ test("purchase summaries retain split quantities, currency separation and comple
       .locator('[data-purchase-order="1"]')
       .getByRole("link", { name: "TEST-PO-1", exact: true })
       .first(),
-  ).toHaveAttribute("href", "/purchase-orders/1?tab=lifecycle");
+  ).toHaveAttribute("href", "/procurement/orders/1?from=pipeline");
   const transit = page.locator('[data-pipeline-row="11:111:in_transit"]');
   const lineTable = pipeline
     .locator('[data-purchase-order="1"]')
@@ -1237,15 +1237,34 @@ for (const actor of [
   });
 }
 
-test("read-only dashboard draft review opens the purchase detail without entering edit", async ({ page }) => {
+test("read-only dashboard draft review opens the order overview without entering edit", async ({ page }) => {
   const { failures } = await setup(page, false, true);
-  await page.route("**/api/purchase-orders/701", route => route.fulfill({ json: {
-    ...po(701), poNumber: "DAILY-DRAFT-701", status: "draft", physicalStatus: "draft", source: "manual",
-  } }));
+  await mockOrderOverview(page, 701, "DAILY-DRAFT-701", "draft");
   await page.goto("/purchasing");
-  await page.getByTestId("daily-buying-review").getByRole("button", { name: "Review DAILY-DRAFT-701", exact: true }).click();
-  await expect(page).toHaveURL(/\/purchase-orders\/701\?tab=lifecycle$/);
+  const review = page.getByTestId("daily-buying-review").getByRole("button", { name: "Review DAILY-DRAFT-701", exact: true });
+  await review.click();
+  await expect(page).toHaveURL(/\/procurement\/orders\/701\?from=buying$/);
+  await expect(page.getByTestId("procurement-order-workspace")).toContainText("DAILY-DRAFT-701");
   await expect(page.getByRole("button", { name: "Add Line", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Edit order", exact: true })).toHaveCount(0);
+  await page.getByRole("navigation", { name: "Order navigation" }).getByRole("link", { name: "Buying Desk" }).click();
+  await expect(review).toBeFocused();
+  expect(failures).toEqual([]);
+});
+
+test("buying desk restores the selected pipeline purchase and search after an order reload", async ({ page }) => {
+  const { failures } = await setup(page, false, true);
+  await mockOrderOverview(page, 1, "TEST-PO-1", "sent");
+  await page.goto("/purchasing");
+  const search = page.getByPlaceholder("Search PO, supplier, SKU or shipment");
+  await search.fill("TEST-PO-1");
+  const purchase = page.locator('[data-purchase-order="1"]').getByRole("link", { name: "TEST-PO-1", exact: true }).first();
+  await purchase.click();
+  await expect(page.getByTestId("procurement-order-workspace")).toContainText("TEST-PO-1");
+  await page.reload();
+  await page.getByRole("navigation", { name: "Order navigation" }).getByRole("link", { name: "Buying Desk" }).click();
+  await expect(search).toHaveValue("TEST-PO-1");
+  await expect(purchase).toBeFocused();
   expect(failures).toEqual([]);
 });
 

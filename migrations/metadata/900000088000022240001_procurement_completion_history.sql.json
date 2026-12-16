@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "migration": "900000088000022240001_procurement_completion_history.sql",
+  "generation": 88,
+  "pr": 2224,
+  "ordinal": 1,
+  "after": [
+    "900000087000022220003_procurement_valuation_approvals.sql"
+  ]
+}
