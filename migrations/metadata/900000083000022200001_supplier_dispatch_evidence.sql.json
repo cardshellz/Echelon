@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "migration": "900000083000022200001_supplier_dispatch_evidence.sql",
+  "generation": 83,
+  "pr": 2220,
+  "ordinal": 1,
+  "after": [
+    "138_po_email_outbox.sql",
+    "261_po_email_document_gate.sql",
+    "900000082000022170001_receiving_quarantine_dispositions.sql"
+  ]
+}

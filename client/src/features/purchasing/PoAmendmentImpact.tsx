@@ -2,6 +2,8 @@ import React, { type ReactNode } from "react";
 import type { PoAmendmentImpact as Impact } from "@shared/procurement/po-amendment-impact";
 import { exactMoneyAsInput } from "@/lib/exact-money-input";
 import { CompactPoLineTable } from "@/features/po-edit/CompactPoLineTable";
+import { MetricStrip } from "@/components/ui/workspace";
+import { formatWorkspaceMoney } from "./purchase-workspace-format";
 import {
   TableBody,
   TableCell,
@@ -10,6 +12,49 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useProcurementNavigation } from "@/hooks/use-procurement-navigation";
+
+function SettlementReview({ impact, currency }: { impact: Impact; currency: string }) {
+  const navigation = useProcurementNavigation();
+  const { settlement, receipts } = impact;
+  // Historical approvals predate this evidence. Never infer a zero balance.
+  if (!settlement || !receipts) return null;
+  const money = (cents: number | null) =>
+    cents === null ? "Needs AP review" : formatWorkspaceMoney(cents, currency);
+  return (
+    <section className="space-y-2" aria-label="Payment and receipt impact">
+      <h3 className="font-semibold">Payments against the revised order</h3>
+      <MetricStrip aria-label="Supplier settlement" metrics={[
+        { label: `Invoices (${settlement.invoiceCount})`, value: money(settlement.invoiceCents) },
+        { label: `Paid including advances (${settlement.paymentCount})`, value: money(settlement.paidCents) },
+        { label: `Applied credits (${settlement.creditCount})`, value: money(settlement.creditCents) },
+        { label: "Order value above cash paid", value: money(settlement.openCents) },
+        { label: "Cash above revised total", value: money(settlement.overpaymentCents) },
+      ]} />
+      {settlement.reviewRequired && (
+        <p className="rounded-lg border bg-muted p-3">
+          {settlement.overpaymentCents !== null && settlement.overpaymentCents > 0
+            ? `Review ${money(settlement.overpaymentCents)} with Accounts Payable for a supplier credit or refund.`
+            : "Review the supplier balance with Accounts Payable."}{" "}
+          Changing this order does not issue a credit, refund cash or edit an invoice.
+        </p>
+      )}
+      {receipts.length > 0 && (
+        <details>
+          <summary className="cursor-pointer py-2 font-medium">Original receipt postings ({receipts.length})</summary>
+          <p className="text-muted-foreground">These are the original counts. Current balances include later corrections.</p>
+          <ul className="space-y-1 py-2">
+            {receipts.map((receipt, postingIndex) => (
+              <li key={`${receipt.receiptId}-${receipt.lineId}-${postingIndex}`}>
+                <a className="underline" href={navigation.childHref(`/receiving?open=${receipt.receiptId}`)}>{receipt.receiptNumber}</a>
+                {" · "}{receipt.status} · {impact.quantities.find(line => line.lineId === receipt.lineId)?.name ?? `Line ${receipt.lineId}`} · {receipt.acceptedPieces.toLocaleString()} pieces accepted
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </section>
+  );
+}
 
 function Comparison({
   label,
@@ -84,6 +129,7 @@ export function PoAmendmentImpact({
       aria-label="Dependent quantity and cost changes"
       className="space-y-3 border-t pt-3 text-sm"
     >
+      <SettlementReview impact={impact} currency={currency} />
       <h3 className="font-semibold">Quantity balances and downstream costs</h3>
       {impact.quantities.map((line) => (
         <div key={line.lineId} className="space-y-1">

@@ -8,7 +8,9 @@ import { hashHttpFinancialCommand } from "../../../../platform/commands/http-com
 import type { FinancialCommandDescriptor } from "../../../../platform/commands/transactional-command.service";
 import type { SupplierReturnStockFixture } from "./supplier-return-stock.cases";
 
-export function registerSupplierReturnCommandCases(fixture: SupplierReturnStockFixture) {
+export function registerSupplierReturnCommandCases(fixture: SupplierReturnStockFixture & {
+  prepareReceipt(quantity: number): Promise<{ receiptId: number }>;
+}) {
   const query = (text: string, values: unknown[] = []) => fixture.pool().query(text, values);
   const commands = () => createSupplierReturnCommands(createDrizzleFinancialCommandRepository(fixture.database()), () => fixture.at);
   async function request() {
@@ -32,6 +34,57 @@ export function registerSupplierReturnCommandCases(fixture: SupplierReturnStockF
       (SELECT count(*)::int FROM inventory.inventory_transactions WHERE transaction_type='supplier_return') AS movements,
       (SELECT sum(qty_on_hand)::int FROM inventory.inventory_lots) AS on_hand`)).rows[0];
   }
+  it("dispatches a replacement once, restores exactly its assignment and leaves the gross original receipt intact", async () => {
+    const raw = { ...await request(), resolution: "replacement" };
+    const identity = descriptor(raw);
+    const before = await counts();
+    expect(before.on_hand).toBe(2);
+    const first = await commands().record(raw, identity);
+    expect(first).toMatchObject({ terminalState: "succeeded", body: { return: {
+      lines: [{ creditState: "replacement", sourceInvoices: [], creditLinks: [] }],
+    } } });
+    expect(await commands().record(raw, identity)).toMatchObject({ replayed: true, body: first.body });
+    expect(await counts()).toMatchObject({ on_hand: 1, returns: 1, allocations: 1, movements: 1 });
+    expect((await query(`SELECT r.qty_received, l.received_qty, l.reversed_qty, l.replacement_pieces, pol.received_qty AS credited,
+      pol.status,po.status AS header,po.physical_status,rl.resolution
+      FROM procurement.receiving_lines l JOIN procurement.po_receipts r ON r.receiving_line_id=l.id
+      JOIN procurement.purchase_order_lines pol ON pol.id=r.purchase_order_line_id
+      JOIN procurement.purchase_orders po ON po.id=pol.purchase_order_id
+      JOIN procurement.supplier_return_lines rl ON rl.receiving_line_id=l.id`)).rows)
+      .toEqual([{ qty_received: 100, received_qty: 2, reversed_qty: 0, replacement_pieces: 50,
+        credited: 50, status: "partially_received", header: "partially_received", physical_status: "receiving", resolution: "replacement" }]);
+    const { readPurchaseAssignments } = await import("../../infrastructure/purchase-receipt-assignments.repository");
+    const assignments = await fixture.database().transaction(tx => readPurchaseAssignments(tx, 10, false));
+    expect(assignments).toMatchObject([{ id: 11, qtyShipped: 100, receivedPieces: 50 }]);
+    await expect(query("UPDATE procurement.receiving_lines SET replacement_pieces=49")).rejects.toMatchObject({ code: "23514" });
+    await expect(query("UPDATE procurement.receiving_lines SET replacement_pieces=51")).rejects.toMatchObject({ code: "23514" });
+    const { receiptId } = await fixture.prepareReceipt(1);
+    await fixture.receiving().close(receiptId, fixture.actorId);
+    expect((await query("SELECT received_qty FROM procurement.purchase_order_lines WHERE id=21")).rows)
+      .toEqual([{ received_qty: 100 }]);
+    const replenished = await fixture.database().transaction(tx => readPurchaseAssignments(tx, 10, false));
+    expect(replenished).toMatchObject([{ id: 11, qtyShipped: 100, receivedPieces: 100 }]);
+    expect((await query("SELECT sum(qty_on_hand)::int AS qty FROM inventory.inventory_lots")).rows).toEqual([{ qty: 2 }]);
+  });
+  it("never removes accepted stock for a future collection", async () => {
+    const raw = { ...await request(), returnCalendarDate: "2026-09-07" };
+    const before = await counts();
+    const identity = descriptor(raw);
+    const first = await commands().record(raw, identity);
+    expect(first).toMatchObject({ terminalState: "rejected", httpStatus: 422,
+      body: { details: { code: "SUPPLIER_RETURN_DISPATCH_IN_FUTURE" } } });
+    expect(await commands().record(raw, identity)).toMatchObject({ replayed: true, body: first.body });
+    expect(await counts()).toEqual(before);
+  });
+
+  it("cannot leave a replacement or stock change when Purchasing rejects the dispatch", async () => {
+    const raw = { ...await request(), resolution: "replacement" };
+    const before = await counts();
+    await query("UPDATE procurement.purchase_orders SET status='closed',physical_status='short_closed' WHERE id=10");
+    expect(await commands().record(raw, descriptor(raw))).toMatchObject({ terminalState: "rejected", httpStatus: 409 });
+    expect(await counts()).toEqual(before);
+    expect((await query("SELECT replacement_pieces FROM procurement.receiving_lines")).rows).toEqual([{ replacement_pieces: 0 }]);
+  });
   it("supplier return command recovers a lost response with one physical movement and rejects cross-actor key reuse", async () => {
     const raw = await request(), identity = descriptor(raw);
     const first = await commands().record(raw, identity);

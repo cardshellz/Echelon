@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { IInventoryStorage } from "../infrastructure/inventory.repository";
 import type { InventoryLotService } from "./lots.service";
+import { receiptLotLineage } from "../infrastructure/receipt-correction.repository";
 import type { COGSService } from "./cogs.service";
 import { productVariants } from "@shared/schema";
 import { warehouses, warehouseLocations, channelConnections } from "../../../storage/base";
@@ -54,7 +55,7 @@ export class InsufficientOnHandForReversalError extends IntegrityError {
     super(
       `Insufficient on-hand to reverse ${context.qty} unit(s) for receiving line ` +
         `${context.receivingLineId}: only ${context.available} available (quantity already ` +
-        `consumed or sold). Pass allowNegative to override.`,
+        `consumed or sold). Reconcile the remaining free stock first.`,
       { ...context, code: "REVERSAL_INSUFFICIENT_ON_HAND" },
     );
     this.code = "REVERSAL_INSUFFICIENT_ON_HAND";
@@ -552,21 +553,7 @@ export class InventoryUseCases {
       //    same-variant descendant lots created when putaway/transfer relocated
       //    the received stock before reversal.
       const lotRows = await tx.execute(sql`
-        WITH RECURSIVE traced_lots AS (
-          SELECT t.inventory_lot_id AS lot_id, 0 AS depth
-          FROM inventory.inventory_transactions t
-          WHERE t.receiving_line_id = ${params.receivingLineId}
-            AND t.transaction_type = 'receipt'
-            AND t.voided_at IS NULL
-            AND t.inventory_lot_id IS NOT NULL
-          UNION
-          SELECT c.output_lot_id AS lot_id, tl.depth + 1 AS depth
-          FROM traced_lots tl
-          JOIN inventory.lot_cost_contributions c
-            ON c.source_lot_id = tl.lot_id
-           AND c.operation_kind = 'transfer'
-          WHERE tl.depth < 8
-        )
+        ${receiptLotLineage([params.receivingLineId])}
         SELECT l.id, l.warehouse_location_id, l.qty_on_hand, l.qty_reserved, l.unit_cost_mills, l.cost_basis_qty
         FROM inventory.inventory_lots l
         WHERE l.product_variant_id = ${params.productVariantId}

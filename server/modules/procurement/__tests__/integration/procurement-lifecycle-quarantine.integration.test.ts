@@ -51,9 +51,9 @@ suite.sequential("RFQ-origin shipment quarantine lifecycle preserves physical cu
     // custody to its existing actor; ID 1 remains the RFQ purchasing edit grant.
     await harness.pool.query(`
       INSERT INTO identity.auth_permissions(id,resource,action,category) OVERRIDING SYSTEM VALUE
-        VALUES(10,'inventory','adjust','inventory'),(11,'purchasing','approve','purchasing');
+        VALUES(10,'inventory','adjust','inventory'),(11,'purchasing','approve','purchasing'),(12,'purchasing','correct_receipts','purchasing');
       INSERT INTO identity.auth_role_permissions(role_id,permission_id,constraints)
-        VALUES(1,10,NULL),(1,11,NULL)`);
+        VALUES(1,10,NULL),(1,11,NULL),(1,12,NULL)`);
     custodyModule = await import("../../application/receiving-quarantine.commands");
     shipmentModule = await import("../../application/shipment-create.commands");
     const repositoryModule = await import("../../../../platform/commands/command-results.repository");

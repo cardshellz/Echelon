@@ -14,6 +14,7 @@ export function sumSupplierReturnCosts(values: readonly SupplierReturnCostTotals
 }
 
 export function supplierReturnCreditState(lines: SupplierReturnDetail["lines"]): SupplierReturnDetail["lines"][number]["creditState"] {
+  if (lines.length > 0 && lines.every(line => line.creditState === "replacement")) return "replacement";
   if (lines.some(line => line.creditState === "review_required")) return "review_required";
   if (lines.length > 0 && lines.every(line => line.creditState === "matched")) return "matched";
   if (lines.some(line => line.creditState === "matched" || line.creditState === "partially_matched")) return "partially_matched";

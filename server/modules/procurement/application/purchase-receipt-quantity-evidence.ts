@@ -9,7 +9,8 @@ export const purchaseReceiptEvidenceSchema = z.object({
   shipments: z.array(z.object({ id, shipmentId: id, purchaseOrderId: id.nullable(), purchaseOrderLineId: id.nullable() })).max(PURCHASE_RECEIPT_EVIDENCE_LIMIT),
   receipts: z.array(z.object({
     id, receivingOrderId: id, purchaseOrderId: id.nullable(), purchaseOrderLineId: id.nullable(), shipmentId: id.nullable(), shipmentLineId: id.nullable(),
-    received: quantity, reversed: quantity, units: z.number().int().nullable(), status: z.literal("closed"),
+    received: quantity, reversed: quantity, replacementPieces: quantity.optional(),
+    units: z.number().int().nullable(), status: z.literal("closed"),
   })).max(PURCHASE_RECEIPT_EVIDENCE_LIMIT),
   postings: z.array(z.object({ receivingLineId: id, receivingOrderId: id, purchaseOrderId: id, purchaseOrderLineId: id, qtyReceived: quantity })).max(PURCHASE_RECEIPT_EVIDENCE_LIMIT),
   reversals: z.array(z.object({ id, receivingLineId: id, receivingOrderId: id, qty: quantity.positive(), baseUnitsReversed: quantity.positive().nullable() })).max(PURCHASE_RECEIPT_EVIDENCE_LIMIT),
@@ -18,7 +19,7 @@ export type PurchaseReceiptEvidence = z.infer<typeof purchaseReceiptEvidenceSche
 export type PurchaseReceiptQuantities = {
   byLine: Map<number, number>;
   grossByLine: Map<number, number>;
-  // Only exact original PO postings, net of their proven reversals, support the
+  // Only exact original postings, net of reversals and dispatched replacements, support the
   // mirrored PO counter. Newly closed unposted receipts never fill history gaps.
   postedNetByLine: Map<number, number>;
   byShipmentLine: Map<number, number>;
@@ -52,7 +53,7 @@ export function resolvePurchaseReceiptQuantities(input: PurchaseReceiptEvidence)
   for (const shipment of data.shipments) { const key = `${shipment.shipmentId}:${shipment.purchaseOrderLineId}`; const candidates = shipmentCandidates.get(key) ?? []; candidates.push(shipment); shipmentCandidates.set(key, candidates); }
   const postedNetByLine = new Map<number, number>(); const grossByLine = new Map<number, number>(); const byLine = new Map<number, number>(); const byShipmentLine = new Map<number, number>(); const issues = new Map<number, string[]>(); const unlinkedPurchaseIds = new Set<number>();
   for (const row of data.receipts) {
-    if (row.received === 0 && row.reversed === 0 && !postings.has(row.id) && !reversals.has(row.id)) continue;
+    if (row.received === 0 && row.reversed === 0 && !row.replacementPieces && !postings.has(row.id) && !reversals.has(row.id)) continue;
     if (row.purchaseOrderLineId === null) { if (row.purchaseOrderId !== null) unlinkedPurchaseIds.add(row.purchaseOrderId); continue; }
     const line = sourceLines.get(row.purchaseOrderLineId);
     if (!line) continue;
@@ -62,7 +63,14 @@ export function resolvePurchaseReceiptQuantities(input: PurchaseReceiptEvidence)
         receivedQty: row.received, unitsPerVariantSnapshot: row.units, receiptStatus: row.status, postedReceipts: (postings.get(row.id) ?? []) as PostedReceiptUnitEvidence[] });
       const changes = reversals.get(row.id) ?? [];
       if (row.reversed > row.received || exactSum(changes.map((change) => change.qty)) !== row.reversed || changes.some((change) => change.receivingOrderId !== row.receivingOrderId || change.baseUnitsReversed !== change.qty * factor)) throw new Error("Receipt reversal evidence is incomplete or conflicts with frozen units.");
-      const net = row.received * factor - exactSum(changes.map((change) => change.baseUnitsReversed!));
+      // Dispatched replacements are already in base pieces. The immutable PO
+      // posting and the original physical receipt remain gross evidence.
+      const replacement = row.replacementPieces ?? 0;
+      const net = row.received * factor - exactSum(changes.map((change) => change.baseUnitsReversed!)) - replacement;
+      if (net < 0 || (replacement > 0 && (row.reversed !== 0 || postings.get(row.id)?.length !== 1 ||
+          row.units === null || replacement % factor !== 0))) {
+        throw new Error("The replacement quantity conflicts with the posted receipt.");
+      }
       let shipment: PurchaseReceiptEvidence["shipments"][number] | undefined;
       if (row.shipmentLineId !== null) shipment = shipmentLines.get(row.shipmentLineId);
       else if (row.shipmentId !== null) {

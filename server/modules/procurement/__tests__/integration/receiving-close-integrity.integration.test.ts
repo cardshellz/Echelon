@@ -56,8 +56,9 @@ run.sequential("Receipt integrity with the activated quantity ledger", () => {
     for (const statement of fixtureForeignKeys(identityTables)) await pool.query(statement);
     await pool.query("INSERT INTO identity.users(id,username,password,active) VALUES($1,'receiving-entry-operator','unused-test-password',1),('another-receiver','another-receiver','unused-test-password',1)", [ACTOR]);
     await pool.query(`INSERT INTO identity.auth_roles(id,name) VALUES(1,'receiving-entry-role');
-      INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(1,'inventory','adjust','inventory');
-      INSERT INTO identity.auth_role_permissions(role_id,permission_id) VALUES(1,1)`);
+      INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(1,'inventory','adjust','inventory'),
+        (2,'purchasing','approve','purchasing'),(3,'purchasing','correct_receipts','purchasing');
+      INSERT INTO identity.auth_role_permissions(role_id,permission_id) VALUES(1,1),(1,2),(1,3)`);
     await pool.query("INSERT INTO identity.auth_user_roles(user_id,role_id) VALUES($1,1),('another-receiver',1)", [ACTOR]);
     await prepareQuantityLotCreationMetadata(pool);
     await pool.query(`ALTER TABLE inventory.inventory_lots ALTER COLUMN received_at TYPE timestamp USING received_at AT TIME ZONE 'UTC'`);

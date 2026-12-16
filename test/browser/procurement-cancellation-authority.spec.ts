@@ -8,7 +8,7 @@ async function cancellationFixture(
   { withAction = true, loseResponse = false }: { withAction?: boolean; loseResponse?: boolean } = {},
 ) {
   const failures = await installFixtures(page);
-  let purchase = { ...po(17), ...state, financialStatus: "unbilled", lifecycle: buildPoLifecycleSummary({ id: 17, ...state }) };
+  let purchase = { ...po(17), ...state, updatedAt: "2026-12-10T12:00:00.000Z", financialStatus: "unbilled", lifecycle: buildPoLifecycleSummary({ id: 17, ...state }) };
   if (!withAction) purchase.lifecycle.nextActions = [];
   const calls: Array<{ path: string; body: unknown }> = [];
   await page.route("**/api/auth/me", (route) => route.fulfill({ json: staffAuthorityFixture({
@@ -22,7 +22,7 @@ async function cancellationFixture(
   } }));
   await page.route("**/api/purchase-orders/17/cancel", async (route) => {
     calls.push({ path: new URL(route.request().url()).pathname, body: route.request().postDataJSON() });
-    purchase = { ...purchase, status: "cancelled", physicalStatus: "cancelled", lifecycle: buildPoLifecycleSummary({ status: "cancelled", physicalStatus: "cancelled" }) };
+    purchase = { ...purchase, updatedAt: "2026-12-10T12:00:01.000Z", status: "cancelled", physicalStatus: "cancelled", lifecycle: buildPoLifecycleSummary({ status: "cancelled", physicalStatus: "cancelled" }) };
     if (loseResponse) return route.abort("failed");
     await route.fulfill({ json: purchase });
   });
@@ -51,7 +51,7 @@ for (const scenario of [
     await dialog.locator("textarea").fill("Supplier order withdrawn");
     await confirm.click();
     await expect(dialog).toHaveCount(0);
-    expect(fixture.calls).toEqual([{ path: "/api/purchase-orders/17/cancel", body: { reason: "Supplier order withdrawn" } }]);
+    expect(fixture.calls).toEqual([{ path: "/api/purchase-orders/17/cancel", body: { expectedUpdatedAt: "2026-12-10T12:00:00.000Z", reason: "Supplier order withdrawn" } }]);
     expect(fixture.failures).toEqual([]);
   });
 }
@@ -126,6 +126,39 @@ for (const scenario of [
     await expect(page.getByRole("heading", { level: 1, name: "TEST-PO-17", exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: /^(Cancel|Void)( PO)?$/ })).toHaveCount(0);
     expect(fixture.calls).toEqual([]);
+    expect(fixture.failures).toEqual([]);
+  });
+}
+
+for (const [code, action] of [
+  ["PO_CANCEL_RECEIVING_PENDING", "Finish the open receiving work"],
+  ["PO_CANCEL_FULFILLED", "Use Close Short"],
+  ["PO_CANCEL_SHIPMENT_PENDING", "Review the active inbound shipment"],
+  ["PO_CANCEL_INVOICE_PENDING", "Review the supplier invoice"],
+  ["PO_CANCEL_PAYMENT_PENDING", "Review the payment or advance"],
+  ["PO_CANCEL_STALE", "Go back and review the updated purchase order"],
+]) {
+  test(`blocked cancellation keeps the reason and directs follow-up for ${code}`, async ({ page }) => {
+    const fixture = await cancellationFixture(page, ["purchasing:approve"], { status: "sent", physicalStatus: "sent" });
+    let requests = 0;
+    await page.route("**/api/purchase-orders/17/cancel", route => {
+      requests++;
+      expect(route.request().postDataJSON()).toEqual({
+        expectedUpdatedAt: "2026-12-10T12:00:00.000Z", reason: "Supplier order withdrawn",
+      });
+      return route.fulfill({ status: 409, json: { error: "Cancellation blocked.", details: { code } } });
+    });
+    await page.goto("/purchase-orders/17");
+    await page.getByRole("button", { name: "Void", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Void Purchase Order" });
+    const reason = dialog.getByLabel("Reason *");
+    await reason.fill("Supplier order withdrawn");
+    const confirm = dialog.getByRole("button", { name: "Confirm Void" });
+    await confirm.click();
+    await expect(dialog.getByRole("alert")).toContainText(action);
+    await expect(reason).toHaveValue("Supplier order withdrawn");
+    await expect(confirm).toBeDisabled();
+    expect(requests).toBe(1);
     expect(fixture.failures).toEqual([]);
   });
 }

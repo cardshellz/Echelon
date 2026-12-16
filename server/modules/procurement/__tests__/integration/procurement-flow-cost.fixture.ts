@@ -25,7 +25,7 @@ const TABLES = [
   schema.receivingOrders, schema.receivingLines, schema.poReceipts, schema.receiptReversals,
   schema.vendorInvoices, schema.supplierCredits, schema.supplierCreditLines,
   ...supplierReturnReadFixtureTables, schema.supplierCreditApplications, schema.supplierCreditApplicationReversals, schema.purchaseTaxTypes, schema.vendorInvoiceLineTaxes, schema.vendorInvoiceLines, schema.vendorInvoicePoLinks,
-  schema.apPayments, schema.apPaymentAllocations,
+  schema.apPayments, schema.apPaymentAllocations, schema.poDeposits,
   schema.receiptInvoiceCostAllocations,
   schema.inboundFreightCosts, schema.inboundFreightAllocations,
   schema.landedCostSnapshots, schema.landedCostAdjustments, schema.inboundShipmentStatusHistory,
@@ -97,6 +97,10 @@ export async function createFlowCostHarness(url: string) {
         ON procurement.purchase_order_lines(purchase_order_id,id)`);
     for (const foreignKey of fixtureForeignKeys(TABLES)) await pool.query(foreignKey);
     await seedRfqEditActor(pool, FLOW_ACTOR);
+    await pool.query(`INSERT INTO identity.auth_permissions(id,resource,action,category)
+      OVERRIDING SYSTEM VALUE VALUES(81,'purchasing','create','purchasing');
+      INSERT INTO identity.auth_role_permissions(role_id,permission_id,constraints) VALUES(1,81,NULL)`);
+    await (await import("./supplier-dispatch-fixture")).installSupplierDispatchFixture(pool);
     await installPreOpeningQuantityAuthorityFixture(pool);
     await pool.query(`
       CREATE TABLE inventory.availability_runtime_authority (

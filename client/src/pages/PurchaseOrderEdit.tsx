@@ -1,4 +1,11 @@
 import { usePurchaseOrderEntry } from "@/hooks/use-purchase-order-entry";
+import { deliveryDateForSave, draftLineMetadata, readPurchaseDraft } from "@/features/po-edit/draft-review";
+import { formatWorkspaceMoney } from "@/features/purchasing/purchase-workspace-format";
+import { exactMoneyAsInput } from "@/lib/exact-money-input";
+import { draftLineCents, draftTotals, retainedCharges, type RetainedCharges } from "@/features/po-edit/draft-totals";
+import { MetricStrip } from "@/components/ui/workspace";
+import { FinancialCommandRequestError } from "@/lib/financial-command";
+import { useAuth } from "@/lib/auth";
 import { PurchaseOrderEntryRecoveryNotice } from "@/features/purchasing/PurchaseOrderEntryRecovery";
 import { parseSupplierSaveResult } from "@/lib/supplier-dispatch";
 import { CompactPoLineTable } from "@/features/po-edit/CompactPoLineTable";
@@ -151,7 +158,7 @@ type ProductLite = {
 
 type PricingSource = "legacy" | "manual" | "vendor_catalog" | "recommendation";
 
-type LineDraft = {
+type LineDraft = RetainedCharges & {
   // Stable database identity for a line loaded from an existing draft.
   // New client-only lines remain null until the draft update returns their ids.
   serverLineId: number | null;
@@ -171,6 +178,8 @@ type LineDraft = {
   productId: number | null;
   productName: string;
   sku: string | null;
+  vendorSku?: string | null;
+  notes?: string | null;
   orderQty: number;
   // The vendor quote in the form in which it was issued. Product quantity,
   // normalized per-piece cost, and exact product total are all derived from
@@ -443,13 +452,13 @@ function DollarInput({
   className?: string;
 }) {
   const [buffer, setBuffer] = useState<string>(() =>
-    cents > 0 ? (cents / 100).toFixed(2) : "",
+    cents > 0 ? exactMoneyAsInput(cents, 2) : "",
   );
   const [focused, setFocused] = useState(false);
 
   useEffect(() => {
     if (!focused) {
-      setBuffer(cents > 0 ? (cents / 100).toFixed(2) : "");
+      setBuffer(cents > 0 ? exactMoneyAsInput(cents, 2) : "");
     }
   }, [cents, focused]);
 
@@ -470,10 +479,10 @@ function DollarInput({
         setFocused(false);
         try {
           const nextCents = dollarsToCents(buffer);
-          setBuffer(nextCents > 0 ? (nextCents / 100).toFixed(2) : "");
+          setBuffer(nextCents > 0 ? exactMoneyAsInput(nextCents, 2) : "");
           if (nextCents !== cents) onChangeCents(nextCents);
         } catch {
-          setBuffer(cents > 0 ? (cents / 100).toFixed(2) : "");
+          setBuffer(cents > 0 ? exactMoneyAsInput(cents, 2) : "");
         }
       }}
       onKeyDown={(e) => {
@@ -487,11 +496,7 @@ function DollarInput({
 }
 
 function formatCents(cents: number | null | undefined): string {
-  const n = Number(cents) || 0;
-  return `$${(n / 100).toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
+  return formatWorkspaceMoney(cents ?? null, "USD");
 }
 
 // ─── Signed money helpers ──────────────────────────────────────────────────
@@ -503,15 +508,11 @@ function formatCents(cents: number | null | undefined): string {
 // Compute per-unit mills from total cents and qty. Returns null when qty
 // is 0 or not yet entered (prevents divide-by-zero). Pure integer math.
 function perUnitMillsFromCents(totalCents: number, qty: number): number | null {
-  if (!qty || qty <= 0) return null;
-  const c = Number(totalCents) || 0;
-  // totalCents * 100 = mills for the total; divide by qty = per-unit mills.
-  // Use round-half-up at the mills level.
-  const totalMills = c * 100;
-  if (totalMills === 0) return 0;
-  const q = Math.floor(totalMills / qty);
-  const r = totalMills - q * qty;
-  return r * 2 >= qty ? q + 1 : q;
+  if (!Number.isSafeInteger(qty) || qty <= 0 || !Number.isSafeInteger(totalCents) || totalCents < 0) return null;
+  const totalMills = BigInt(totalCents) * BigInt(100);
+  const quantity = BigInt(qty);
+  const rounded = (totalMills + quantity / BigInt(2)) / quantity;
+  return rounded <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(rounded) : null;
 }
 
 // Full-precision per-unit dollar string (up to 6 decimal places).
@@ -551,32 +552,15 @@ function signedMillsToCents(mills: number): number {
   return millsToCents(mills);
 }
 
-function signedComputeLineTotalCents(mills: number, qty: number): number {
-  if (mills === 0 || qty === 0) return 0;
-  if (mills < 0) return -(computeLineTotalCentsFromMills(-mills, qty));
-  return computeLineTotalCentsFromMills(mills, qty);
-}
 
-function signedFormatCents(cents: number | null | undefined): string {
-  const n = Number(cents) || 0;
-  if (n < 0) {
-    return `-$${((-n) / 100).toLocaleString("en-US", {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    })}`;
-  }
-  return formatCents(n);
-}
+const signedFormatCents = formatCents;
 
 function newClientId(): string {
   return `ln-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function centsToExactDollarString(cents: number): string {
-  const safeCents = Number.isSafeInteger(cents) && cents >= 0 ? cents : 0;
-  const whole = Math.floor(safeCents / 100);
-  const fraction = safeCents % 100;
-  return `${whole}.${String(fraction).padStart(2, "0")}`;
+  return exactMoneyAsInput(cents, 2);
 }
 
 function optionalPositiveIntegerString(value: unknown): string {
@@ -1157,6 +1141,16 @@ function buildEditorSnapshot(input: EditorSnapshotInput): string {
 }
 
 export default function PurchaseOrderEdit() {
+  const { user } = useAuth();
+  const { id } = useParams<{ id?: string }>();
+  // Navigation must not put another operator's in-memory draft into a new order.
+  return <PurchaseOrderEditor key={JSON.stringify([user?.id, id])} />;
+}
+
+function PurchaseOrderEditor() {
+  const [draftStale, setDraftStale] = useState(false);
+  const [reloadingDraft, setReloadingDraft] = useState(false);
+  const [reloadCount, setReloadCount] = useState(0);
   const { toast } = useToast();
   const purchaseEntry = usePurchaseOrderEntry();
   const [readbackRequired, setReadbackRequired] = useState(false);
@@ -1434,25 +1428,37 @@ export default function PurchaseOrderEdit() {
   const { data: existingPo, error: existingPoError, refetch: refetchExistingPo } = useQuery<any>({
     queryKey: ["/api/purchase-orders", editId, "full", purchaseEntry.operatorId],
     queryFn: async () => {
-      const res = await fetch(`/api/purchase-orders/${editId}`);
+      const res = await fetch(`/api/purchase-orders/${editId}`, { cache: "no-store" });
       if (!res.ok) throw new Error("Failed to load PO");
-      return res.json();
+      return readPurchaseDraft(await res.json(), Number(editId));
     },
-    enabled: isEditMode && Boolean(editId),
+    // Preserve the original version and local entries until a deliberate readback.
+    enabled: isEditMode && Boolean(editId) && !!purchaseEntry.operatorId && !dirty,
+    retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false, gcTime: 0,
   });
-  const editorBlocked = entryBlocked || (isEditMode && (!existingPo || Boolean(existingPoError)));
+  const editorBlocked = entryBlocked || draftStale || reloadingDraft ||
+    (isEditMode && (!existingPo || Boolean(existingPoError) || existingPo.id !== editId));
   const immutableExistingPo = isEditMode &&
     isImmutableRecommendationPurchaseOrder(existingPo);
 
   useEffect(() => {
     if (!existingPo) return;
+    if (dirty && loadedVersionRef.current && !reloadingDraft && !readbackRequired) {
+      if (loadedVersionRef.current !== existingPo.updatedAt) setDraftStale(true);
+      return;
+    }
     if (!canUseFullPurchaseOrderEditor(existingPo)) {
       // Non-drafts and recommendation-owned economic snapshots are managed
       // from detail, where lifecycle actions do not require a replacement PUT.
       navigate(orderDetailHref(existingPo.id));
       return;
     }
-    const nextVendor = existingPo.vendor ?? null;
+    const nextVendor = existingPo.vendor ? {
+      ...existingPo.vendor,
+      // Negotiated order terms can differ from today's supplier defaults.
+      paymentTermsDays: existingPo.paymentTermsDays ?? null,
+      paymentTermsType: existingPo.paymentTermsType ?? null,
+    } : null;
     const nextPoType = existingPo.poType ?? "standard";
     const nextPriority = existingPo.priority ?? "normal";
     const nextExpectedDeliveryDate = existingPo.expectedDeliveryDate
@@ -1487,16 +1493,15 @@ export default function PurchaseOrderEdit() {
         // Fall back to cents→mills. Non-negative only (legacy rows).
         unitCostMills = centsToMills(Number(l.unitCostCents) || 0);
       }
-      // Spec F Phase 1: populate totals from server data.
-      // For old lines (totalProductCostCents = 0), back-compute from mills.
+      // Only missing legacy totals use unit price as a fallback. Zero is a saved price.
       const qty = Number(l.orderQty) || 0;
       const serverTotalProduct = Number(l.totalProductCostCents) || 0;
       const serverPackaging = Number(l.packagingCostCents) || 0;
       const totalProductCostCents =
-        serverTotalProduct > 0
+        l.totalProductCostCents != null
           ? serverTotalProduct
           : unitCostMills > 0 && qty > 0
-            ? Math.round((unitCostMills * qty) / 100)
+            ? computeLineTotalCentsFromMills(unitCostMills, qty)
             : 0;
       const pricingDraft =
         lineType === "product" ? pricingDraftFromStoredLine(l, qty, unitCostMills) : null;
@@ -1526,6 +1531,8 @@ export default function PurchaseOrderEdit() {
         productId: l.productId ?? null,
         productName: l.productName ?? "",
         sku: l.sku ?? null,
+        vendorSku: l.vendorSku ?? null,
+        notes: l.notes ?? null,
         orderQty: hasExplicitPricing ? (normalizedPricing?.orderQty ?? l.orderQty) : l.orderQty,
         pricingDraft: lineType === "product" ? pricingDraft : null,
         hasExplicitPricing,
@@ -1549,6 +1556,9 @@ export default function PurchaseOrderEdit() {
           ? (normalizedPricing?.totalProductCostCents ?? totalProductCostCents)
           : totalProductCostCents,
         packagingCostCents: serverPackaging,
+        savedProductId: l.productId ?? null,
+        discountCents: l.discountCents ?? 0,
+        taxCents: l.taxCents ?? 0,
         vendorProductId: l.vendorProductId ?? null,
       };
     });
@@ -1575,71 +1585,10 @@ export default function PurchaseOrderEdit() {
     setLines(nextLines);
     setDirty(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [existingPo]);
+  }, [existingPo, reloadCount]);
 
   // ── Totals ────────────────────────────────────────────────────────────
-  // Line total = round_half_up(unit_cost_mills * order_qty / 100) — integer
-  // math only. Subtotal is the sum of line totals in cents.
-  // Sign-aware totals breakdown by line_type. Mirrors server-side
-  // computePoTotalsFromLines so the displayed totals match exactly what
-  // the backend will record on save.
-  const totals = useMemo(() => {
-    let productSubtotal = 0;
-    let discountTotal = 0;
-    let feeTotal = 0;
-    let taxTotal = 0;
-    let adjustmentTotal = 0;
-    for (const l of lines) {
-      const qty = Number(l.orderQty) || 0;
-      const mills = Number(l.unitCostMills) || 0;
-      // Spec F Phase 1: product lines use totals as source of truth.
-      const totalProduct = Number(l.totalProductCostCents) || 0;
-      const packaging = Number(l.packagingCostCents) || 0;
-      let lineTotal: number;
-      if (l.lineType === "product") {
-        lineTotal = totalProduct + packaging;
-      } else {
-        if (qty === 0 || mills === 0) continue;
-        lineTotal = signedComputeLineTotalCents(mills, qty);
-      }
-      switch (l.lineType) {
-        case "product":
-          productSubtotal += lineTotal;
-          break;
-        case "discount":
-        case "rebate":
-          discountTotal += lineTotal;
-          break;
-        case "fee":
-          feeTotal += lineTotal;
-          break;
-        case "tax":
-          taxTotal += lineTotal;
-          break;
-        case "adjustment":
-          adjustmentTotal += lineTotal;
-          break;
-      }
-    }
-    return {
-      productSubtotalCents: productSubtotal,
-      discountTotalCents: discountTotal,
-      feeTotalCents: feeTotal,
-      taxTotalCents: taxTotal,
-      adjustmentTotalCents: adjustmentTotal,
-      totalCents:
-        productSubtotal +
-        discountTotal +
-        feeTotal +
-        taxTotal +
-        adjustmentTotal,
-      hasNonProductLines: lines.some((l) => l.lineType !== "product"),
-    };
-  }, [lines]);
-
-  // Back-compat alias — simple subtotal display when there are no non-
-  // product lines uses just productSubtotalCents (matches old behavior).
-  const subtotalCents = totals.productSubtotalCents;
+  const totals = useMemo(() => draftTotals(lines, existingPo), [lines, existingPo]);
 
   // ── Receive As options ───────────────────────────────────────
   //
@@ -1816,7 +1765,7 @@ export default function PurchaseOrderEdit() {
   const hasLineErrors = Object.keys(lineErrors).length > 0;
   const hasNoLines = lines.length === 0;
   const noVendor = !selectedVendor;
-  const canSave = !editorBlocked && !immutableExistingPo && !saving && !hasLineErrors && !hasNoLines && !noVendor;
+  const canSave = !!totals && !editorBlocked && !immutableExistingPo && !saving && !hasLineErrors && !hasNoLines && !noVendor;
   const canSaveDraft = canSave && (!isEditMode || dirty);
   const isSoloFastTrack = settings?.requireApproval !== true;
   const firstValidationHint = noVendor
@@ -1828,7 +1777,7 @@ export default function PurchaseOrderEdit() {
             const idx = lines.findIndex((l) => Boolean(lineErrors[l.clientId]));
             return idx >= 0 ? `Line ${idx + 1}: ${lineErrors[lines[idx].clientId]}` : "Fix line errors to continue";
           })()
-        : null;
+        : !totals ? "Check the amounts. The draft exceeds the supported range." : null;
 
   // ── Dirty nav prompt ──────────────────────────────────────────────────
   useEffect(() => {
@@ -1926,6 +1875,9 @@ export default function PurchaseOrderEdit() {
       linesToSave: LineDraft[];
     }) => {
       if (!selectedVendor) throw new Error("Vendor required");
+      if (isEditMode && (selectedVendor.id !== existingPo?.vendorId || existingPo?.updatedAt !== loadedVersionRef.current)) {
+        throw new Error("The supplier or draft version changed. Reload the saved order before editing.");
+      }
       if (isEditMode && (!editId || !loadedVersionRef.current)) {
         throw new Error("The draft version is unavailable. Reload the PO before saving.");
       }
@@ -1933,8 +1885,8 @@ export default function PurchaseOrderEdit() {
         vendor_id: selectedVendor.id,
         po_type: poType,
         priority,
-        expected_delivery_date: expectedDeliveryDate || null,
-        incoterms: showIncotermsField ? incoterms || null : null,
+        expected_delivery_date: deliveryDateForSave(expectedDeliveryDate, existingPo?.expectedDeliveryDate),
+        incoterms: showIncotermsField ? incoterms || null : existingPo?.incoterms ?? null,
         vendor_notes: vendorNotes || null,
         internal_notes: internalNotes || null,
         lines: linesToSave.map((l, index) => {
@@ -1949,6 +1901,7 @@ export default function PurchaseOrderEdit() {
             client_id: l.clientId,
             parent_client_id: l.parentClientId ?? null,
             description: l.description || null,
+            ...draftLineMetadata(l),
             vendor_product_id: catalogVariantMatchesReceive ? (l.vendorProductId ?? null) : null,
           };
 
@@ -2044,8 +1997,20 @@ export default function PurchaseOrderEdit() {
     setReadbackRequired(false);
   }
 
+  async function reloadStaleDraft() {
+    const visit = purchaseEntry.captureVisit();
+    setReloadingDraft(true);
+    const current = await refetchExistingPo();
+    if (!visit.isCurrent()) return;
+    setReloadingDraft(false);
+    if (current.error || !current.data || current.data.id !== editId) return;
+    loadedVersionRef.current = null;
+    setReloadCount(count => count + 1);
+    setDraftStale(false);
+  }
+
   async function handleSave(prepareForSupplier: boolean) {
-    if (editorBlocked || (isEditMode && !prepareForSupplier && !dirty)) return;
+    if (!totals || editorBlocked || (isEditMode && !prepareForSupplier && !dirty)) return;
     if (immutableExistingPo) {
       if (existingPo?.id) navigate(orderDetailHref(existingPo.id));
       return;
@@ -2074,6 +2039,8 @@ export default function PurchaseOrderEdit() {
         ? `/purchase-orders/${po.id}/edit` : `/purchase-orders/${po.id}`);
       else await refreshConfirmedDraft();
     } catch (error) {
+      if (visit.isCurrent() && error instanceof FinancialCommandRequestError &&
+          ["PO_DRAFT_EDIT_STALE", "PO_DRAFT_EDIT_CONFLICT"].includes(error.code ?? "")) setDraftStale(true);
       if (visit.isCurrent()) toast({ title: "Purchase request needs attention", description: error instanceof Error ? error.message : "Unable to confirm the purchase request.", variant: "destructive" });
     }
   }
@@ -2157,7 +2124,11 @@ export default function PurchaseOrderEdit() {
   return (
     <div className="p-4 md:p-6 space-y-4 max-w-5xl mx-auto">
       {recoveryPanel}
-      {existingPoError && !readbackRequired && <div role="alert" className="rounded-lg border p-4 space-y-2"><p>The current purchase order could not be loaded. Reload it before making a change.</p><Button variant="outline" onClick={() => void refetchExistingPo()}>Retry purchase load</Button></div>}
+      {draftStale && <div role="alert" className="space-y-2 rounded-lg border p-4">
+        <p>The saved order changed. Your entries are still here for comparison. Review the latest purchase before making a new edit.</p>
+        <Button variant="outline" disabled={reloadingDraft} onClick={() => void reloadStaleDraft()}>Discard edits and reload order</Button>
+      </div>}
+      {existingPoError && !readbackRequired && !draftStale && <div role="alert" className="rounded-lg border p-4 space-y-2"><p>The current purchase order could not be loaded. Reload it before making a change.</p><Button variant="outline" onClick={() => void refetchExistingPo()}>Retry purchase load</Button></div>}
       {readbackRequired && <div role="alert" className="rounded-lg border p-4 space-y-2"><p>The purchase request was confirmed. Load the current draft before making another change.</p><Button variant="outline" onClick={() => void refreshConfirmedDraft()}>Reload confirmed purchase</Button></div>}
       {/* Header */}
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
@@ -2173,7 +2144,7 @@ export default function PurchaseOrderEdit() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {firstValidationHint && !saving && (
-            <span className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs text-amber-800" data-testid="po-validation-hint">
+            <span className="inline-flex items-center gap-1 rounded-md border border-border bg-muted px-2.5 py-1 text-xs text-foreground" data-testid="po-validation-hint">
               <AlertCircle className="h-3.5 w-3.5 shrink-0" />
               {firstValidationHint}
             </span>
@@ -2201,10 +2172,25 @@ export default function PurchaseOrderEdit() {
       {/* Vendor card */}
       <Card>
         <CardContent className="p-4 space-y-3">
-          <Label>Vendor *</Label>
+          {isEditMode ? <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-sm text-muted-foreground">Supplier</p>
+              <p className="font-semibold">{selectedVendor?.name}</p>
+              {dirty && <p className="text-sm text-muted-foreground">Save these edits before changing supplier.</p>}
+            </div>
+            <Button type="button" className="min-h-11" variant="outline" disabled={dirty || !editId || editorBlocked}
+              onClick={() => {
+                const detail = procurementChildHref(location, editorSearch, `/purchase-orders/${editId}?tab=lifecycle`);
+                navigate(detail + (detail.includes("?") ? "&" : "?") + "changeSupplier=1");
+              }}>
+              Change supplier
+            </Button>
+          </div> : <>
+          <Label htmlFor="new-po-supplier">Vendor *</Label>
           <Popover open={vendorOpen} onOpenChange={setVendorOpen}>
             <PopoverTrigger asChild>
               <Button
+                id="new-po-supplier"
                 variant="outline"
                 role="combobox"
                 className="w-full justify-between h-11 font-normal"
@@ -2237,8 +2223,14 @@ export default function PurchaseOrderEdit() {
                               current.map((line) => ({
                                 ...line,
                                 vendorProductId: null,
+                                vendorSku: null,
+                                catalogWrite: undefined,
                                 ...(line.lineType === "product"
                                   ? {
+                                      pricingDraft: createEmptyPoLinePricingDraft({ quantityPieces: String(line.orderQty || 1) }),
+                                      unitCostMills: 0,
+                                      totalProductCostCents: 0,
+                                      hasExplicitPricing: false,
                                       pricingSource: "manual" as PricingSource,
                                       preserveLegacyPricing: false,
                                       quoteReference: null,
@@ -2248,6 +2240,9 @@ export default function PurchaseOrderEdit() {
                                   : {}),
                               })),
                             );
+                            if (selectedVendor && lines.some(line => line.lineType === "product")) {
+                              toast({ title: "Supplier changed", description: "Confirm new prices for the items and review packaging charges before saving." });
+                            }
                           }
                           setSelectedVendor(v);
                           setVendorOpen(false);
@@ -2270,6 +2265,7 @@ export default function PurchaseOrderEdit() {
               </Command>
             </PopoverContent>
           </Popover>
+          </>}
 
           {selectedVendor && (
             <div className="text-xs text-muted-foreground flex flex-wrap gap-3 pt-1">
@@ -2285,6 +2281,12 @@ export default function PurchaseOrderEdit() {
               {selectedVendor.country && <span>Country: {selectedVendor.country}</span>}
             </div>
           )}
+          {isEditMode && existingPo && <MetricStrip aria-label="Saved order amounts" metrics={[
+            { label: "Saved total", value: formatWorkspaceMoney(existingPo.totalCents, existingPo.currency) },
+            { label: "Shipping", value: formatWorkspaceMoney(existingPo.shippingCostCents ?? null, existingPo.currency) },
+            { label: "Tax", value: formatWorkspaceMoney(existingPo.taxCents ?? null, existingPo.currency) },
+            { label: "Discount", value: formatWorkspaceMoney(existingPo.discountCents ?? null, existingPo.currency) },
+          ]} />}
         </CardContent>
       </Card>
 
@@ -2292,10 +2294,10 @@ export default function PurchaseOrderEdit() {
       <Card className="overflow-hidden">
         <CardContent className="p-0">
           {/* Section header — matches Variant A mockup */}
-          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+          <div className="px-5 py-4 border-b border-border flex items-center justify-between">
             <div>
               <h3 className="font-semibold">Lines</h3>
-              <p className="text-xs text-slate-500 mt-0.5">Enter totals from the vendor invoice. Per-unit costs are computed.</p>
+              <p className="text-xs text-muted-foreground mt-0.5">Enter totals from the vendor invoice. Per-unit costs are computed.</p>
             </div>
             <div className="inline-flex items-stretch">
               <Button
@@ -2371,32 +2373,32 @@ export default function PurchaseOrderEdit() {
                     {productLines.length > 0 && (
                       <CompactPoLineTable>
                           <TableHeader>
-                            <TableRow className="bg-slate-50 border-b border-slate-200 hover:bg-slate-50">
-                              <TableHead className="text-xs uppercase tracking-wide text-slate-500 font-medium px-5 py-2.5">
+                            <TableRow className="bg-muted border-b border-border hover:bg-muted">
+                              <TableHead className="text-xs uppercase tracking-wide text-muted-foreground font-medium px-5 py-2.5">
                                 SKU
                               </TableHead>
-                              <TableHead className="text-xs uppercase tracking-wide text-slate-500 font-medium text-right w-32 px-3 py-2.5">
+                              <TableHead className="text-xs uppercase tracking-wide text-muted-foreground font-medium text-right w-32 px-3 py-2.5">
                                 Order Qty
                               </TableHead>
-                              <TableHead className="text-xs uppercase tracking-wide text-slate-500 font-medium w-48 px-3 py-2.5">
+                              <TableHead className="text-xs uppercase tracking-wide text-muted-foreground font-medium w-48 px-3 py-2.5">
                                 Receive As
                               </TableHead>
-                              <TableHead className="text-xs uppercase tracking-wide text-slate-500 font-medium text-right w-44 px-3 py-2.5">
+                              <TableHead className="text-xs uppercase tracking-wide text-muted-foreground font-medium text-right w-44 px-3 py-2.5">
                                 <div>Unit Price ($)</div>
-                                <div className="text-[10px] font-normal text-slate-400 normal-case">type inline or open quote</div>
+                                <div className="text-xs font-normal text-muted-foreground normal-case">type inline or open quote</div>
                               </TableHead>
-                              <TableHead className="text-xs uppercase tracking-wide text-slate-500 font-medium text-right w-36 px-3 py-2.5">
+                              <TableHead className="text-xs uppercase tracking-wide text-muted-foreground font-medium text-right w-36 px-3 py-2.5">
                                 <div>Packaging</div>
-                                <div className="text-[10px] font-normal text-slate-400 normal-case">$ per unit shown below</div>
+                                <div className="text-xs font-normal text-muted-foreground normal-case">$ per unit shown below</div>
                               </TableHead>
-                              <TableHead className="text-xs uppercase tracking-wide text-slate-500 font-medium text-right w-36 px-3 py-2.5">
+                              <TableHead className="text-xs uppercase tracking-wide text-muted-foreground font-medium text-right w-36 px-3 py-2.5">
                                 <div>Total Cost</div>
-                                <div className="text-[10px] font-normal text-slate-400 normal-case">$ per unit shown below</div>
+                                <div className="text-xs font-normal text-muted-foreground normal-case">$ per unit shown below</div>
                               </TableHead>
                               <TableHead className="w-10 px-2 py-2.5"></TableHead>
                             </TableRow>
                           </TableHeader>
-                          <TableBody className="divide-y divide-slate-100">
+                          <TableBody className="divide-y divide-border">
                             {productLines.map((line) => {
                               const lineIdx = lines.indexOf(line);
                               return (
@@ -2423,20 +2425,20 @@ export default function PurchaseOrderEdit() {
                               );
                             })}
                           </TableBody>
-                          <TableFooter className="bg-slate-50/50 border-t border-slate-200">
-                            <TableRow className="hover:bg-slate-50/50">
+                          <TableFooter className="bg-muted/50 border-t border-border">
+                            <TableRow className="hover:bg-muted/50">
                               <TableCell colSpan={5} className="px-5 py-3">
-                                <button
-                                  className="text-slate-700 hover:text-slate-900 inline-flex items-center gap-1.5 text-sm font-medium"
+                                <Button variant="ghost"
+                                  className="inline-flex items-center gap-1.5 text-sm font-medium"
                                   onClick={() => addLine("product")}
                                   disabled={!selectedVendor}
                                   type="button"
                                 >
                                   <span>+</span> Add product
-                                </button>
+                                </Button>
                               </TableCell>
-                              <TableCell className="px-3 py-3 text-right font-mono font-semibold text-slate-900 tabular-nums">
-                                {formatCents(totals.productSubtotalCents)}
+                              <TableCell className="px-3 py-3 text-right font-mono font-semibold text-foreground tabular-nums">
+                                {totals ? formatCents(totals.productSubtotalCents) : "Check amounts"}
                               </TableCell>
                               <TableCell></TableCell>
                             </TableRow>
@@ -2479,7 +2481,7 @@ export default function PurchaseOrderEdit() {
           )}
 
           <div className="pt-2 border-t text-right space-y-1">
-            {totals.hasNonProductLines ? (
+            {!totals ? <p role="alert">Check the draft amounts before saving.</p> : totals.hasNonProductLines ? (
               // Mixed-type PO: render the full breakdown so the user can
               // verify discount / fee / tax / adjustment math line by line.
               // Only non-zero rows render (avoids visual clutter).
@@ -2542,12 +2544,12 @@ export default function PurchaseOrderEdit() {
                   )}
                 </div>
                 <div className="grid grid-cols-[auto_auto] gap-x-4 pt-1 mt-1 border-t">
-                  <span className="font-semibold">Total</span>
+                  <span className="font-semibold">Line subtotal</span>
                   <span
                     className="font-bold tabular-nums text-right"
                     data-testid="totals-grand"
                   >
-                    {signedFormatCents(totals.totalCents)}
+                    {signedFormatCents(totals.subtotalCents)}
                   </span>
                 </div>
               </div>
@@ -2556,13 +2558,20 @@ export default function PurchaseOrderEdit() {
               <div className="text-sm">
                 <span className="text-muted-foreground mr-2">Subtotal</span>
                 <span className="font-semibold" data-testid="totals-subtotal">
-                  {formatCents(subtotalCents)}
+                  {formatCents(totals.subtotalCents)}
                 </span>
               </div>
             )}
-            <div className="text-xs text-muted-foreground">
-              Shipping &amp; tax are added at receive time.
-            </div>
+            {totals && existingPo && (
+              <div className="mt-2 space-y-1 border-t pt-2 text-sm" aria-label="Draft total with order charges">
+                <p className="text-xs text-muted-foreground">
+                  Includes saved shipping, tax and discount when calculating the order total.
+                </p>
+                <p className="font-semibold">Draft total{" "}
+                  <span data-testid="draft-total" className="tabular-nums">{formatWorkspaceMoney(totals.totalCents, existingPo.currency)}</span>
+                </p>
+              </div>
+            )}
           </div>
           </div>
         </CardContent>
@@ -2745,15 +2754,8 @@ function NonProductLineRow({
   const qtyEditable = lineType === "fee";
   const showAppliesTo = lineType === "discount" || lineType === "rebate";
 
-  const lineTotalCents =
-    Number(line.orderQty) !== 0 && Number(line.unitCostMills) !== 0
-      ? signedComputeLineTotalCents(
-          Number(line.unitCostMills),
-          Number(line.orderQty),
-        )
-      : 0;
-
-  const totalIsNegative = lineTotalCents < 0;
+  const lineTotalCents = draftLineCents(line);
+  const totalIsNegative = lineTotalCents !== null && lineTotalCents < 0;
 
   return (
     <div className="grid grid-cols-12 gap-2 items-start bg-muted/20 border border-dashed rounded-md p-2">
@@ -2855,7 +2857,7 @@ function NonProductLineRow({
           totalIsNegative ? "text-destructive" : ""
         }`}
       >
-        {signedFormatCents(lineTotalCents)}
+        {lineTotalCents === null ? "Check amounts" : signedFormatCents(lineTotalCents)}
       </div>
 
       {/* Remove */}
@@ -3003,14 +3005,15 @@ function ProductLineTableRow({
     activeNormalizedPricing?.totalProductCostCents ??
     (Number(line.totalProductCostCents) || 0);
   const packaging = Number(line.packagingCostCents) || 0;
-  const lineTotalCents = totalProduct + packaging;
+  const lineTotalCents = draftLineCents({ ...line, totalProductCostCents: totalProduct });
+  const { discountCents, taxCents } = retainedCharges(line);
 
   // Per-unit values (mills) for below-input microcopy.
   const qty = activeNormalizedPricing?.orderQty ?? (Number(line.orderQty) || 0);
   const productPerUnit =
     activeNormalizedPricing?.unitCostMills ?? perUnitMillsFromCents(totalProduct, qty);
   const packagingPerUnit = perUnitMillsFromCents(packaging, qty);
-  const totalPerUnit = perUnitMillsFromCents(totalProduct + packaging, qty);
+  const totalPerUnit = lineTotalCents === null ? null : perUnitMillsFromCents(lineTotalCents, qty);
   const expectedReceiveUnits = Math.max(
     1,
     Number(line.expectedReceiveUnitsPerVariant || 1),
@@ -3168,6 +3171,8 @@ function ProductLineTableRow({
                                 productName: row.productName,
                                 sku: row.sku ?? null,
                                 vendorProductId: row.vendorProductId,
+                                vendorSku: row.vendorSku ?? null,
+                                catalogWrite: undefined,
                                 quoteReference: row.quoteReference ?? null,
                                 quotedAt: row.quotedAt ?? null,
                                 quoteValidUntil: row.quoteValidUntil ?? null,
@@ -3218,13 +3223,14 @@ function ProductLineTableRow({
                                 productName: row.productName,
                                 sku: row.sku ?? null,
                                 vendorProductId: null,
-                                catalogWrite: vendorId ? { mode: "upsert" } : undefined,
+                                vendorSku: null,
+                                catalogWrite: undefined,
                                 pricingDraft: manualPricingDraft,
                                 hasExplicitPricing: false,
                                 preserveLegacyPricing: false,
                                 pricingSource: "manual",
                                 quoteReference: null,
-                                quotedAt: vendorId ? todayQuoteTimestampIso() : null,
+                                quotedAt: null,
                                 quoteValidUntil: null,
                                 unitCostMills: 0,
                                 totalProductCostCents: 0,
@@ -3265,6 +3271,11 @@ function ProductLineTableRow({
               {line.productName || line.sku || ""}
             </p>
           ) : null}
+          {line.vendorSku && <p className="mt-1 break-words text-xs text-muted-foreground">Supplier SKU {line.vendorSku}</p>}
+          {line.notes && <details className="text-xs text-muted-foreground">
+            <summary className="cursor-pointer py-2">Line notes</summary>
+            <p className="whitespace-pre-wrap break-words">{line.notes}</p>
+          </details>}
         </TableCell>
 
         {/* Inline Order Qty + 1-click Pack/Piece basis toggle */}
@@ -3632,8 +3643,10 @@ function ProductLineTableRow({
         {/* Total Cost cell — read-only */}
         <TableCell className="px-3 py-3">
           <div className="text-right font-mono font-semibold text-sm py-2" data-testid={`line-total-${idx}`}>
-            {formatCents(lineTotalCents)}
+            {lineTotalCents === null ? "Check amounts" : formatCents(lineTotalCents)}
           </div>
+          {discountCents !== 0 && <p className="text-right text-xs text-muted-foreground">Discount {formatCents(discountCents)}</p>}
+          {taxCents !== 0 && <p className="text-right text-xs text-muted-foreground">Tax {formatCents(taxCents)}</p>}
           <Tooltip>
             <TooltipTrigger asChild>
               <div className="text-xs text-slate-400 text-right mt-1 tabular-nums cursor-help">

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "migration": "900000084000022200002_supplier_return_resolution_and_receipt_review.sql",
+  "generation": 84,
+  "pr": 2220,
+  "ordinal": 2,
+  "after": [
+    "187_receipt_reversals.sql",
+    "900000019000018680001_supplier_return_completion.sql",
+    "900000082000022170001_receiving_quarantine_dispositions.sql",
+    "900000083000022200001_supplier_dispatch_evidence.sql"
+  ]
+}

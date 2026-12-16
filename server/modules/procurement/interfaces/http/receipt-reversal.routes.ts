@@ -4,6 +4,8 @@ import { requireAuth, requirePermission } from "../../../../routes/middleware";
 import { financialCommandFromRequest } from "../../../../platform/commands/http-command";
 import { FinancialCommandError } from "../../../../platform/commands/transactional-command.service";
 import { logger } from "../../../../platform/observability";
+import { ReceiptReversalError } from "../../domain/receipt-reversal-error";
+import { receiptCorrectionReviewSchema } from "@shared/procurement/receipt-reversal-command";
 import {
   createReceiptReversalCommands, hashReceiptReversalCommandIdentity,
   receiptReversalCommandScope, RECEIPT_REVERSAL_COMMAND_PRINCIPAL,
@@ -50,7 +52,27 @@ export function registerReceiptReversalRoutes(app: Express): void {
     { action: "order", path: "/api/procurement/receiving-orders/:id/reverse" },
   ] as const;
   for (const { action, path } of routes) {
-    app.post(path, requireAuth, requirePermission("purchasing", "approve"), async (req, res) => {
+    const grants = [requireAuth, requirePermission("purchasing", "approve"), requirePermission("purchasing", "correct_receipts")];
+    app.get(path + "/review", ...grants, async (req, res) => {
+      try {
+        const actorId = authenticatedActor(req);
+        const target = resourceIdSchema.safeParse(req.params.id);
+        if (!target.success || Object.keys(req.query).length) {
+          return res.status(400).json({ code: "RECEIPT_CORRECTION_INVALID", error: "Select an exact receipt or receipt line." });
+        }
+        const review = receiptCorrectionReviewSchema.parse(await req.app.locals.services.receiptReversal.reviewCorrection(action, target.data, actorId));
+        res.setHeader("Cache-Control", "no-store");
+        return res.json(review);
+      } catch (error) {
+        if (error instanceof ReceiptReversalError) return res.status(error.statusCode).json({ code: error.details?.code, error: error.message });
+        if (error instanceof FinancialCommandError) return res.status(error.statusCode).json({ code: error.code, error: error.message });
+        logger.error("procurement.receipt_correction.review_failed", { action, targetId: req.params.id,
+          errorType: error instanceof Error ? error.name : "unknown" });
+        return res.status(503).json({ code: "RECEIPT_CORRECTION_UNAVAILABLE", error: "Could not verify available inventory and invoice history." });
+      }
+    });
+    const checkConsumedGrant = requirePermission("purchasing", "review_consumed_receipts");
+    app.post(path, ...grants, (req, res, next) => req.body?.consumptionReview ? checkConsumedGrant(req, res, next) : next(), async (req, res) => {
       let actorId: string | null = null;
       try {
         actorId = authenticatedActor(req);

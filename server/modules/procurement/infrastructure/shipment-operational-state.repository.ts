@@ -120,6 +120,7 @@ export async function readShipmentReceivingEvidenceBatch(
             SUM(
               GREATEST(COALESCE(rl.received_qty, 0) - COALESCE(rl.reversed_qty, 0), 0)::bigint
               * GREATEST(COALESCE(rl.units_per_variant_snapshot, pv.units_per_variant, 1), 1)::bigint
+              - rl.replacement_pieces
             ),
             0
           )::text AS received_base_units,
@@ -182,6 +183,7 @@ export async function readShipmentReceivingEvidenceBatch(
             SUM(
               GREATEST(COALESCE(rl.received_qty, 0) - COALESCE(rl.reversed_qty, 0), 0)::bigint
               * GREATEST(COALESCE(rl.units_per_variant_snapshot, 1), 1)::bigint
+              - rl.replacement_pieces
             ),
             0
           )::text AS received_base_units,

@@ -34,6 +34,12 @@ export async function installSupplierReturnCompletionFixture(pool: {
     await pool.query(routine);
   }
   await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000019000018680001_supplier_return_completion.sql"), "utf8"));
+  const resolution = readFileSync(resolve(process.cwd(), "migrations/900000084000022200002_supplier_return_resolution_and_receipt_review.sql"), "utf8");
+  // Quantity fixtures own stock tables only. The cost integration suite
+  // separately exercises the complete authority and audit migration twice.
+  const permissionSeed = resolution.indexOf("WITH installed_receipt_permissions AS");
+  if (permissionSeed < 0) throw new Error("Supplier return migration permission boundary changed.");
+  await pool.query(resolution.slice(0, permissionSeed));
 }
 
 /** Only the owning disposable fixture uses this around its existing reset. */

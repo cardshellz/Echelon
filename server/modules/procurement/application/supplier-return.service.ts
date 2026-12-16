@@ -19,6 +19,7 @@ import {
 import { readSupplierReturnCreditStates } from "../infrastructure/supplier-return-credit.repository";
 import { projectSupplierReturnList } from "../domain/supplier-return-read.domain";
 import { SupplierReturnError } from "../domain/supplier-return.errors";
+import { reopenReplacementPieces } from "../purchasing/supplier-return-replacement";
 import { createSupplierReturnReport, supplierReturnReportSchema } from "@shared/procurement/supplier-return-report";
 export type { SupplierReturnTransaction } from "../infrastructure/supplier-return.repository";
 
@@ -40,8 +41,9 @@ async function readDetails(tx: SupplierReturnTransaction, ids: readonly number[]
   const credits: Awaited<ReturnType<typeof readSupplierReturnCreditStates>> = new Map();
   // A valid page may contain 100 documents with 100 lines each; honor the
   // credit reader's bounded 1,000-line batches without truncating the page.
-  for (let start = 0; start < records.lines.length; start += 1000) {
-    const batch = await readSupplierReturnCreditStates(tx, records.lines.slice(start, start + 1000).map(line => line.id));
+  const creditLines = records.lines.filter(line => line.resolution === "credit");
+  for (let start = 0; start < creditLines.length; start += 1000) {
+    const batch = await readSupplierReturnCreditStates(tx, creditLines.slice(start, start + 1000).map(line => line.id));
     for (const [lineId, evidence] of batch) credits.set(lineId, evidence);
   }
   return records.headers.map(header => {
@@ -54,7 +56,9 @@ async function readDetails(tx: SupplierReturnTransaction, ids: readonly number[]
       recordedBy: header.recorded_by, recordedAt: header.recorded_at.toISOString(), inventoryReceipt: value.receipt,
       lines: records.lines.filter(line => line.supplier_return_id === header.id).map(line => {
         const current = value.lines.find(item => item.returnLineId === line.id);
-        const credit = credits.get(line.id);
+        const credit = line.resolution === "replacement"
+          ? { creditState: "replacement", creditIssues: [], creditLinks: [], sourceInvoices: [] }
+          : credits.get(line.id);
         if (!current || !credit) throw new Error("Supplier return line lacks complete cost or credit evidence");
         return { id: line.id, source: line.source_snapshot, currentCosts: current.currentCosts, costEntries: current.costEntries,
           creditState: credit.creditState, creditIssues: credit.creditIssues, creditLinks: credit.creditLinks, sourceInvoices: credit.sourceInvoices };
@@ -81,6 +85,12 @@ export async function recordSupplierReturn(tx: SupplierReturnTransaction, input:
   if (!parsed.success) throw new SupplierReturnError("SUPPLIER_RETURN_INPUT_INVALID", "Review the return source, quantities, date and collection evidence.", 422);
   if (!(input.at instanceof Date) || !Number.isFinite(input.at.getTime())) throw new Error("Supplier return requires a valid injected clock");
   const request = parsed.data;
+  // The collection day follows Procurement's UTC business-date convention.
+  // This command records a completed dispatch and moves stock immediately.
+  if (request.returnCalendarDate > input.at.toISOString().slice(0, 10)) {
+    throw new SupplierReturnError("SUPPLIER_RETURN_DISPATCH_IN_FUTURE",
+      "Record the return only after collection. The collection date cannot be in the future (UTC).", 422);
+  }
   let inserted = false;
   const receipt = await executeSupplierReturnStock(tx, {
     vendorId: request.vendorId, lines: request.lines, expectedSourceFingerprint: request.expectedSourceFingerprint,
@@ -89,6 +99,11 @@ export async function recordSupplierReturn(tx: SupplierReturnTransaction, input:
     createDocument: async preview => {
       if (inserted) throw new Error("A supplier return command attempted to create more than one document");
       const document = await insertSupplierReturnDocument(tx, { ...input, request, preview });
+      if (request.resolution === "replacement") {
+        await reopenReplacementPieces(tx, preview, {
+          returnId: document.returnId, actorId: input.actorId, at: input.at, reason: request.reason,
+        });
+      }
       inserted = true;
       return document;
     },

@@ -43,7 +43,7 @@ suite.sequential("receipt-aware planning source PostgreSQL guarantees", () => {
         "CREATE TABLE procurement.purchase_order_lines(id integer PRIMARY KEY,purchase_order_id integer NOT NULL REFERENCES procurement.purchase_orders(id),product_id integer,line_type text NOT NULL DEFAULT 'product',status text NOT NULL DEFAULT 'open',order_qty integer NOT NULL,received_qty integer NOT NULL DEFAULT 0,cancelled_qty integer NOT NULL DEFAULT 0,promised_date date,expected_delivery_date date)",
         "CREATE TABLE procurement.inbound_shipment_lines(id integer PRIMARY KEY,inbound_shipment_id integer NOT NULL,purchase_order_id integer,purchase_order_line_id integer)",
         "CREATE TABLE procurement.receiving_orders(id integer PRIMARY KEY,purchase_order_id integer,inbound_shipment_id integer,status text NOT NULL)",
-        "CREATE TABLE procurement.receiving_lines(id integer PRIMARY KEY,receiving_order_id integer NOT NULL REFERENCES procurement.receiving_orders(id),purchase_order_line_id integer,inbound_shipment_line_id integer,received_qty integer NOT NULL,reversed_qty integer NOT NULL DEFAULT 0,units_per_variant_snapshot integer)",
+        "CREATE TABLE procurement.receiving_lines(id integer PRIMARY KEY,receiving_order_id integer NOT NULL REFERENCES procurement.receiving_orders(id),purchase_order_line_id integer,inbound_shipment_line_id integer,received_qty integer NOT NULL,reversed_qty integer NOT NULL DEFAULT 0,units_per_variant_snapshot integer,replacement_pieces integer NOT NULL DEFAULT 0)",
         "CREATE TABLE procurement.po_receipts(id integer PRIMARY KEY,receiving_line_id integer NOT NULL,receiving_order_id integer NOT NULL,purchase_order_id integer NOT NULL,purchase_order_line_id integer NOT NULL,qty_received integer NOT NULL)",
         "CREATE TABLE procurement.receipt_reversals(id integer PRIMARY KEY,receiving_line_id integer NOT NULL,receiving_order_id integer NOT NULL,qty integer NOT NULL,base_units_reversed integer)"
       ].join(";"));
@@ -117,6 +117,20 @@ suite.sequential("receipt-aware planning source PostgreSQL guarantees", () => {
       poReceivedPieces: 0, closedReceivedPieces: 20, remainingPieces: 80, reviewIssues: [],
     });
     expect((await pool.query("SELECT received_qty FROM procurement.purchase_order_lines WHERE id=11")).rows[0].received_qty).toBe(0);
+  });
+
+  it("moves replacement pieces from stock back to open commitments without losing physical history", async () => {
+    await physicalReceipt();
+    await pool.query(`INSERT INTO procurement.po_receipts VALUES(41,31,3,1,11,20);
+      UPDATE procurement.receiving_lines SET replacement_pieces=10 WHERE id=31;
+      UPDATE inventory.inventory_levels SET variant_qty=10 WHERE product_variant_id=101;
+      UPDATE procurement.purchase_order_lines SET received_qty=10 WHERE id=11`);
+    const row = await position();
+    expect(row.on_order_pieces).toBe(90);
+    expect(Number(row.total_pieces) + row.on_order_pieces).toBe(100);
+    expect(row.receipt_supply_evidence.lines[0]).toMatchObject({
+      poReceivedPieces: 10, closedGrossReceivedPieces: 20, closedReceivedPieces: 10, remainingPieces: 90, reviewIssues: [],
+    });
   });
 
   it("does not subtract the same receipt twice after exact PO posting", async () => {

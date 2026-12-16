@@ -17,6 +17,13 @@ import { createPurchasingService, PurchasingError } from "../../application/purc
 //   5. emitPoEvent resolves the actor correctly (user vs system:auto).
 // ─────────────────────────────────────────────────────────────────────────────
 
+// This unit harness models lifecycle locks, not document-storage SQL. The
+// PostgreSQL approval suite verifies the real immutable document transaction.
+vi.mock("../../application/po-dispatch.service", async importOriginal => ({
+  ...await importOriginal<typeof import("../../application/po-dispatch.service")>(),
+  pinApprovedSupplierDocument: vi.fn(async () => 1),
+}));
+
 function buildMockDb() {
   // Minimal db mock: every .insert/.update/.select returns a fluent chain that
   // resolves to an empty array. Only called from emitPoEvent + getSettings

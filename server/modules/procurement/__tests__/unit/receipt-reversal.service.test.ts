@@ -1,4 +1,11 @@
 import { describe, it, expect, vi } from "vitest";
+// These SQL doubles cover the compensation writer only. Live permissions,
+// stock lineage and review versions are exercised in PostgreSQL.
+vi.mock("../../application/receipt-correction-review", () => ({
+  receiptCorrectionAuthority: vi.fn(async () => ({})),
+  checkReceiptCorrection: vi.fn(async () => vi.fn()),
+  assertReceiptCorrectionReplay: vi.fn(async () => undefined),
+}));
 import {
   ReceiptReversalService,
   ReceiptReversalError,
@@ -12,7 +19,7 @@ import {
  *   - partial reversal (qty < remaining)
  *   - full reversal (qty == remaining)
  *   - double-reverse attempt (exceeds remaining → 409)
- *   - consumed-lot block (insufficient on-hand → 409; allowNegative override)
+ *   - consumed-lot block and refusal of the retired negative override
  *   - PO status re-evaluation (received → partially_received)
  *   - idempotent retry (same idempotency key → no double-apply)
  *   - dogfood case: 360 "cases" credited as 360 pieces, reversed, PO line
@@ -408,7 +415,7 @@ describe("ReceiptReversalService.reverseReceivingLine", () => {
     });
   });
 
-  it("blocks when lot on-hand is insufficient (consumed/sold), and allowNegative overrides", async () => {
+  it("blocks insufficient free stock and rejects legacy negative overrides before writing", async () => {
     const blocked = makeHarness({
       lots: [{ id: 9001, qty_on_hand: 50, unit_cost_mills: 375, warehouse_location_id: 7 }],
       level: { id: 301, variant_qty: 50 },
@@ -426,19 +433,18 @@ describe("ReceiptReversalService.reverseReceivingLine", () => {
       details: expect.objectContaining({ code: "REVERSAL_INSUFFICIENT_ON_HAND" }),
     });
 
-    const allowed = makeHarness({
+    const override = makeHarness({
       lots: [{ id: 9001, qty_on_hand: 50, unit_cost_mills: 375, warehouse_location_id: 7 }],
       level: { id: 301, variant_qty: 50 },
     });
-    const result = await allowed.service.reverseReceivingLine({
+    await expect(override.service.reverseReceivingLine({
       receivingLineId: 1001,
       qty: 360,
       reason: "Override — write off shrink",
       idempotencyKey: "rev-override",
       allowNegative: true,
-    });
-    expect(result.qty).toBe(360);
-    expect(allowed.state.insertedReversals[0].allow_negative).toBe(1);
+    })).rejects.toMatchObject({ statusCode: 400, code: "VALIDATION_ERROR" });
+    expect(override.state.insertedReversals).toEqual([]);
   });
 
   it("is idempotent: a retry with the same key returns the original reversal without re-applying", async () => {

@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from "crypto";
 import type { PoolClient } from "pg";
 import { pool } from "../../../db";
-import { buildPurchaseOrderEmail } from "./po-email-builder";
+import { sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+import type { PurchaseOrderEntryTransaction } from "../infrastructure/purchase-order-entry.repository";
+import { buildPurchaseOrderEmail, type PurchaseOrderEmailSnapshot } from "./po-email-builder";
 import { inspectPoEmailDocument, type PoEmailDocumentMetadata } from "./po-email-document-contract";
 import { logger } from "../../../platform/observability/logger";
 
@@ -85,6 +88,28 @@ const PUBLIC_COLUMNS = `
   document_held_at AS "documentHeldAt"
 `;
 
+function snapshotInsert(input: EnqueueInput, snapshot: PurchaseOrderEmailSnapshot, hash: string) {
+  assertVerifiedSnapshot(snapshot);
+  return sql`INSERT INTO procurement.po_email_outbox (
+    purchase_order_id,idempotency_key,request_hash,status,to_email,cc_email,subject,html_body,text_body,message_id,
+    created_by,document_contract_version,document_hash,document_source_revision,document_purpose
+  ) VALUES (${input.purchaseOrderId},${input.idempotencyKey},${hash},'queued',${input.toEmail.trim()},${input.ccEmail?.trim() || null},
+    ${snapshot.subject},${snapshot.html},${snapshot.text},${createMessageId(input.purchaseOrderId)},${input.createdBy ?? null},
+    ${snapshot.contractVersion},${snapshot.documentHash},${snapshot.sourceRevision},${snapshot.documentPurpose})
+    ON CONFLICT (purchase_order_id, idempotency_key) DO NOTHING RETURNING ${sql.raw(PUBLIC_COLUMNS)}`;
+}
+
+/** The command owner writes the immutable dispatch binding in this same transaction. */
+export async function queueApprovedSupplierEmail(tx: Pick<PurchaseOrderEntryTransaction,"execute">,
+  input: EnqueueInput, snapshot: PurchaseOrderEmailSnapshot, hash: string) {
+  const result = await tx.execute(snapshotInsert(input, snapshot, hash));
+  const id = result.rows[0]?.id;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) {
+    throw new PoEmailOutboxError("Review the earlier request before sending.", 409, "IDEMPOTENCY_KEY_REUSED");
+  }
+  return id;
+}
+
 export async function enqueuePurchaseOrderEmail(
   input: EnqueueInput,
   dependencies: {
@@ -124,33 +149,8 @@ export async function enqueuePurchaseOrderEmail(
     }
     throw error;
   }
-  const messageId = createMessageId(input.purchaseOrderId);
-  const inserted = await dbPool.query(
-    `INSERT INTO procurement.po_email_outbox (
-       purchase_order_id, idempotency_key, request_hash, status,
-       to_email, cc_email, subject, html_body, text_body, message_id,
-       created_by, document_contract_version, document_hash,
-       document_source_revision, document_purpose
-     ) VALUES ($1, $2, $3, 'queued', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-     ON CONFLICT (purchase_order_id, idempotency_key) DO NOTHING
-     RETURNING ${PUBLIC_COLUMNS}`,
-    [
-      input.purchaseOrderId,
-      input.idempotencyKey,
-      requestHash,
-      normalized.toEmail,
-      normalized.ccEmail,
-      snapshot.subject,
-      snapshot.html,
-      snapshot.text,
-      messageId,
-      input.createdBy ?? null,
-      snapshot.contractVersion,
-      snapshot.documentHash,
-      snapshot.sourceRevision,
-      snapshot.documentPurpose,
-    ],
-  );
+  const query = new PgDialect().sqlToQuery(snapshotInsert(input, snapshot, requestHash));
+  const inserted = await dbPool.query(query.sql, query.params);
   if (inserted.rows[0]) {
     return { delivery: inserted.rows[0] as PoEmailDelivery, replayed: false };
   }

@@ -5,11 +5,25 @@ import { installFixtures, po } from "./procurement-fixtures";
 
 const REVIEWED_AT = "2026-10-18T12:00:00.000Z";
 const SAVED_AT = "2026-10-18T12:01:00.000Z";
+const version = "a".repeat(64);
+const revision = "b".repeat(64);
+function review(id: number) {
+  return { purchaseOrderId: id, reviewVersion: version, intent: "initial", entries: [], blocked: null,
+    document: { id: 21, sourceRevision: revision, revisionNumber: 1, approvedBy: "buyer",
+      html: "<html><body>Approved supplier copy " + id + "</body></html>" } };
+}
+const queued = { id: 72, channel: "email", state: "queued", documentId: 21, sourceRevision: revision,
+  actorId: "buyer", destination: "fictional@example.invalid", intent: "initial", requestedAt: SAVED_AT,
+  sentAt: null, deliveredAt: null, reference: null, reason: null };
+const result = (purchaseOrderId: number, commandKey: string, kind: string) => ({
+  receipt: { id: 12, purchaseOrderId, commandKey, kind, recordedAt: SAVED_AT,
+    emailId: kind === "email" ? queued.id : null, documentId: 21 }, replayed: false,
+});
 type Mode = "sent" | "pending" | "malformed" | "stale" | "delayed" | "prepare" | "prepare_delayed" | "approved_prepare" | "approved_send";
-async function setup(page: Page, mode: Mode, grant?: "view" | "edit" | "create") {
+async function setup(page: Page, mode: Mode, grant?: "view" | "edit" | "create" | "approver") {
   const authority = grant ? staffAuthorityFixture({
     user: { id: "test-user", username: "test", role: "picker" },
-    permissions: grant === "view" ? ["purchasing:view"] : ["purchasing:view", `purchasing:${grant}`],
+    permissions: grant === "approver" ? ["purchasing:view", "purchasing:edit", "purchasing:approve"] : grant === "view" ? ["purchasing:view"] : ["purchasing:view", `purchasing:${grant}`],
     systemRoles: ["picker"],
   }) : purchasingAuthFixture;
   const failures = await installFixtures(page);
@@ -30,7 +44,7 @@ async function setup(page: Page, mode: Mode, grant?: "view" | "edit" | "create")
     const request = route.request(), path = new URL(request.url()).pathname;
     if (path === "/api/auth/me") return route.fulfill({ json: authority });
     if (mode.startsWith("prepare") && path === "/api/settings/procurement") return route.fulfill({ json: { useNewPoEditor: false } });
-    const match = /^\/api\/purchase-orders\/(17|99)(\/send|\/send-to-vendor|\/workspace)?$/.exec(path);
+    const match = /^\/api\/purchase-orders\/(17|99)(\/dispatches|\/send-to-vendor|\/workspace)?$/.exec(path);
     if (path === "/api/purchase-orders/17/document") return route.fulfill({ json: { html: "<html><body>Reviewed supplier PO TEST-PO-17</body></html>" } });
     if (!match) return route.fallback();
     const id = Number(match[1]), purchase = purchases.get(id)!;
@@ -39,7 +53,8 @@ async function setup(page: Page, mode: Mode, grant?: "view" | "edit" | "create")
         expectedDeliveryDate: null, confirmedDeliveryDate: null, actualDeliveryDate: null }, shipments: [], receipts: [], invoices: [], edges: [], limitations: [],
     } });
     if (request.method() === "GET" && !match[2]) return route.fulfill({ json: purchase });
-    if (request.method() !== "POST" || !["/send", "/send-to-vendor"].includes(match[2])) return route.fallback();
+    if (request.method() === "GET" && match[2] === "/dispatches") return route.fulfill({ json: review(id) });
+    if (request.method() !== "POST" || !["/dispatches", "/send-to-vendor"].includes(match[2])) return route.fallback();
     commands.push({ id, body: request.postData() ? request.postDataJSON() : null });
     if (mode === "delayed" || mode === "prepare_delayed") await gate;
     if (mode.startsWith("prepare")) {
@@ -50,9 +65,9 @@ async function setup(page: Page, mode: Mode, grant?: "view" | "edit" | "create")
     if (mode === "stale") return route.fulfill({ status: 409, json: {
       error: "The PO changed after it was reviewed. Reload and review the current document before recording supplier dispatch.", details: { code: "PO_DISPATCH_REVIEW_STALE" },
     } });
-    Object.assign(purchase, mode === "pending" ? { status: "pending_approval", physicalStatus: "draft", updatedAt: SAVED_AT }
-      : { status: "sent", physicalStatus: "sent", sentToVendorAt: SAVED_AT, updatedAt: SAVED_AT });
-    return route.fulfill({ json: purchase });
+    if (mode === "pending") return route.fulfill({ status: 409, json: { error: "Review the approval decision before dispatching this document." } });
+    Object.assign(purchase, { status: "sent", physicalStatus: "sent", sentToVendorAt: SAVED_AT, updatedAt: SAVED_AT });
+    return route.fulfill({ json: result(id, request.headers()["idempotency-key"], "external") });
   });
   await page.goto(mode === "approved_prepare" ? "/purchase-orders/17?tab=lines" : "/purchase-orders/17");
   await expect(page.getByRole("heading", { name: "TEST-PO-17", level: 1, exact: true })).toBeVisible();
@@ -63,6 +78,8 @@ async function openConfirm(page: Page) {
   const dialog = page.getByRole("dialog", { name: "Record an external supplier send" });
   await expect(dialog).toContainText("TEST-PO-17");
   await expect(dialog).toContainText("does not send an email");
+  await expect(dialog.getByRole("button", { name: "Confirm external send" })).toBeDisabled();
+  await dialog.getByLabel("Where did you send this copy?").fill("Portal receipt 217");
   return dialog;
 }
 async function navigate(page: Page, id: number) {
@@ -90,17 +107,19 @@ for (const grant of ["view", "edit", "create"] as const) {
 
 test("queue acceptance cannot attest external dispatch or turn pending approval into sent", async ({ page }) => {
   const { commands, failures } = await setup(page, "pending");
-  const delivery = { id: 72, purchaseOrderId: 17, status: "queued", toEmail: "fictional@example.invalid", createdAt: SAVED_AT };
-  await page.route("**/api/purchase-orders/17/email-deliveries", route => route.fulfill({ json: { deliveries: [] } }));
-  await page.route("**/api/purchase-orders/17/send-email", async route => {
+  await page.route("**/api/purchase-orders/17/dispatches", async route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: review(17) });
+    expect(route.request().postDataJSON()).toEqual({
+      kind: "email", confirmed: true, intent: "initial", documentId: 21, reviewVersion: version, toEmail: queued.destination,
+    });
     await page.route("**/api/purchase-orders/17", read => read.fulfill({ json: {
       ...po(17), status: "pending_approval", physicalStatus: "draft", updatedAt: SAVED_AT,
     } }));
-    await page.route("**/api/purchase-orders/17/email-deliveries", read => read.fulfill({ json: { deliveries: [delivery] } }));
-    await route.fulfill({ status: 202, json: { ok: true, replayed: false, delivery } });
+    await page.route("**/api/purchase-orders/17/dispatches/history", read => read.fulfill({ json: { purchaseOrderId: 17, entries: [queued] } }));
+    await route.fulfill({ status: 202, json: result(17, route.request().headers()["idempotency-key"], "email") });
   });
   await page.getByRole("button", { name: /^Email PO/ }).click();
-  await page.getByPlaceholder("vendor@example.com").fill(delivery.toEmail);
+  await page.getByPlaceholder("vendor@example.com").fill(queued.destination);
   await page.getByRole("button", { name: "Queue Email", exact: true }).click();
   await expect(page.getByRole("dialog", { name: "Email PO to Vendor" })).toHaveCount(0);
   expect(commands).toEqual([]);
@@ -117,15 +136,110 @@ test("queue acceptance cannot attest external dispatch or turn pending approval 
 
 test("uncertain supplier acceptance cannot be replayed or converted to dispatch", async ({ page }) => {
   const { commands, failures } = await setup(page, "sent");
-  const delivery = { id: 73, purchaseOrderId: 17, status: "dead_letter", toEmail: "fictional@example.invalid",
-    lastErrorCode: "SMTP_OUTCOME_UNCERTAIN", createdAt: SAVED_AT };
-  await page.route("**/api/purchase-orders/17/email-deliveries", route => route.fulfill({ json: { deliveries: [delivery] } }));
+  const entries = [{ ...queued, state: "unknown", reason: "SMTP_OUTCOME_UNCERTAIN" }];
+  await page.route("**/api/purchase-orders/17/dispatches/history", route => route.fulfill({ json: { purchaseOrderId: 17, entries } }));
+  await page.route("**/api/purchase-orders/17/dispatches", route => route.fulfill({ json: {
+    ...review(17), blocked: "Verify the earlier provider outcome first.", entries,
+  } }));
   await page.reload();
   await expect(page.getByText("Provider outcome uncertain", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Email PO", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Email PO to Vendor" });
   await expect(dialog).toContainText("Provider outcome uncertain");
   await expect(dialog.getByRole("button", { name: "Replay delivery" })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Queue Email" })).toHaveCount(0);
+  expect(commands).toEqual([]);
+  expect(failures).toEqual([]);
+});
+
+for (const intent of ["resend", "amended"] as const) {
+  test(`${intent} requires separate confirmation and preserves the previous copy`, async ({ page }) => {
+    const { failures } = await setup(page, "sent");
+    const entries = [{ ...queued, state: "sent", sentAt: SAVED_AT, documentId: intent === "amended" ? 20 : 21 }];
+    const requests: unknown[] = [];
+    await page.route("**/api/purchase-orders/17/dispatches/email/72/document", route => route.fulfill({
+      json: { revision, hash: version, html: "<html><body>Earlier copy</body></html>" },
+    }));
+    await page.route("**/api/purchase-orders/17/dispatches", async route => {
+      const request = route.request();
+      if (request.method() === "GET") return route.fulfill({ json: { ...review(17), intent, entries } });
+      requests.push(request.postDataJSON());
+      return route.fulfill({ status: 202, json: result(17, request.headers()["idempotency-key"], "email") });
+    });
+    await page.getByRole("button", { name: /^Email PO/ }).click();
+    const dialog = page.getByRole("dialog", { name: "Email PO to Vendor" });
+    await dialog.getByRole("button", { name: "View saved copy" }).click();
+    await expect(dialog.frameLocator("iframe[title='Saved email #72']").locator("body")).toContainText("Earlier copy");
+    await dialog.getByLabel("Supplier email").fill(queued.destination);
+    const submit = dialog.getByRole("button", { name: intent === "resend" ? "Queue resend" : "Queue amended order" });
+    await expect(submit).toBeDisabled();
+    await dialog.getByRole("checkbox").click();
+    await submit.click();
+    await expect(dialog).toBeHidden();
+    expect(requests).toEqual([{ kind: "email", intent, documentId: 21, confirmed: true, toEmail: queued.destination, reviewVersion: version }]);
+    expect(failures).toEqual([]);
+  });
+}
+
+test("after a lost reply the retry submits only the original key and evidence", async ({ page }) => {
+  const { failures } = await setup(page, "sent");
+  const attempts: { key: string; body: string | null }[] = [];
+  await page.route("**/api/purchase-orders/17/dispatches", async route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: review(17) });
+    const key = request.headers()["idempotency-key"];
+    attempts.push({ key, body: request.postData() });
+    if (attempts.length === 1) return route.fulfill({ status: 502, json: {} });
+    return route.fulfill({ json: { ...result(17, key, "external"), replayed: true } });
+  });
+  const dialog = await openConfirm(page);
+  await dialog.getByRole("button", { name: "Confirm external send" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("could not be verified");
+  await expect(dialog.getByRole("button", { name: "Confirm external send" })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Retry same request" }).click();
+  await expect(dialog).toBeHidden();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[0].key).toBeTruthy();
+  expect(attempts[1]).toEqual(attempts[0]);
+  expect(failures).toEqual([]);
+});
+
+test("a requested date needs a separate reviewed revision and recovery keeps the original date and key", async ({ page }) => {
+  const { failures, commands } = await setup(page, "sent", "approver");
+  const attempts: { key: string; body: unknown }[] = [];
+  await page.route("**/api/purchase-orders/17/delivery-schedule", async route => {
+    const request = route.request();
+    attempts.push({ key: request.headers()["idempotency-key"], body: request.postDataJSON() });
+    if (attempts.length === 1) return route.fulfill({ status: 502, json: { error: "Lost reply" } });
+    await route.fulfill({ json: { id: 17, updatedAt: SAVED_AT, status: "approved", revisionNumber: 2,
+      expectedDeliveryDate: "2099-01-02", confirmedDeliveryDate: null } });
+  });
+  await page.getByRole("button", { name: "Edit delivery schedule" }).click();
+  const dialog = page.getByRole("dialog", { name: "Delivery Schedule" });
+  await expect(dialog.getByLabel("Vendor Confirmed Delivery Date")).toBeDisabled();
+  await dialog.getByLabel("Requested Delivery Date").fill("2099-01-02");
+  const approve = dialog.getByRole("button", { name: "Approve revised date" });
+  await expect(approve).toBeDisabled();
+  await dialog.getByLabel("Reason for changing the requested date").fill("Supplier changed the window");
+  await approve.click();
+  await page.getByRole("button", { name: "Retry saved schedule" }).click();
+  await expect(page.getByText("Schedule updated", { exact: true })).toBeVisible();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[0].key).toBeTruthy();
+  expect(attempts[0].body).toEqual({ expectedUpdatedAt: REVIEWED_AT, expectedDeliveryDate: "2099-01-02",
+    approval: { approveRequestedDate: true, expectedTotalCents: 10000 }, notes: "Supplier changed the window" });
+  expect(attempts[1]).toEqual(attempts[0]);
+  expect(commands).toEqual([]);
+  expect(failures).toEqual([]);
+});
+
+test("an editor cannot approve a change to the requested date", async ({ page }) => {
+  const { failures, commands } = await setup(page, "sent", "edit");
+  await page.getByRole("button", { name: "Edit delivery schedule" }).click();
+  const dialog = page.getByRole("dialog", { name: "Delivery Schedule" });
+  await expect(dialog.getByLabel("Requested Delivery Date")).toBeDisabled();
+  await expect(dialog.getByText("A purchasing approver can change the requested date.")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Save Schedule" })).toBeDisabled();
   expect(commands).toEqual([]);
   expect(failures).toEqual([]);
 });
@@ -140,7 +254,8 @@ test("external send requires a separate attestation bound to the displayed PO ve
   await dialog.getByRole("button", { name: "Confirm external send", exact: true }).click();
   await expect(dialog).toBeHidden();
   await expect(page.getByText("External send recorded", { exact: true })).toBeVisible();
-  expect(commands).toEqual([{ id: 17, body: { dispatchMethod: "external", confirmedSentExternally: true, expectedUpdatedAt: REVIEWED_AT } }]);
+  expect(commands).toEqual([{ id: 17, body: { kind: "external", confirmed: true, intent: "initial",
+    documentId: 21, reviewVersion: version, evidenceReference: "Portal receipt 217" } }]);
   expect(failures).toEqual([]);
 });
 
@@ -148,8 +263,7 @@ test("renewed approval never reports supplier dispatch as recorded", async ({ pa
   const { failures } = await setup(page, "pending");
   const dialog = await openConfirm(page);
   await dialog.getByRole("button", { name: "Confirm external send", exact: true }).click();
-  await expect(dialog).toBeHidden();
-  await expect(page.getByText("Supplier dispatch was not recorded. Review the current approval requirements before continuing.", { exact: true })).toBeVisible();
+  await expect(dialog.getByRole("alert")).toContainText("Review the approval decision");
   await expect(page.getByText("External send recorded", { exact: true })).toHaveCount(0);
   expect(failures).toEqual([]);
 });
@@ -184,7 +298,7 @@ test("late external-send response cannot close or announce success on a differen
   await navigate(page, 99);
   await expect(dialog).toBeHidden();
   await page.getByRole("button", { name: "Record external send", exact: true }).first().click();
-  const response = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/purchase-orders/17/send");
+  const response = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/purchase-orders/17/dispatches");
   release(); await (await response).finished();
   await expect(dialog).toContainText("TEST-PO-99");
   await expect(page.getByText("External send recorded", { exact: true })).toHaveCount(0);

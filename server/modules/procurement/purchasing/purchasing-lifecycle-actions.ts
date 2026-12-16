@@ -1,3 +1,6 @@
+import { readPoCommitments } from "../infrastructure/po-commitment-history.repository";
+import { z } from "zod";
+import { cancellationBlock } from "../domain/po-commitment.policy";
 import { and, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import { lockReceivingCustodyFence } from "../application/receiving-custody-public";
 import { pendingShortCloseShipments } from "../domain/receipt-admission";
@@ -50,8 +53,9 @@ import {
 } from "../application/purchase-order-close.service";
 import { validateDeliverySchedulePatch } from "../application/purchase-order-delivery-schedule";
 import type { PurchaseOrderEntryTransaction } from "../infrastructure/purchase-order-entry.repository";
-import { buildSupplierPoDocument } from "../application/supplier-po-document";
-import { loadSupplierPoDocumentSource } from "../infrastructure/supplier-po-document.repository";
+import { assertEmailMatchesApproval, assertNoPendingSupplierDispatch, createSupplierDispatch,
+  pinApprovedSupplierDocument, recordInitialExternalDispatch } from "../application/po-dispatch.service";
+import { hasPendingDispatch } from "../infrastructure/po-dispatch.repository";
 import {
   buildPhysicalTransitionChange,
   type PoLifecycleCommand,
@@ -74,6 +78,11 @@ import {
   type PurchasingBaseContext,
 } from "./purchasing.types";
 import { logger } from "../../../platform/observability/logger";
+
+const reviewedCancellation = z.object({
+  expectedUpdatedAt: z.string().datetime({ offset: true }),
+  reason: z.string().trim().min(1).max(1000),
+}).strict();
 
 export function createPurchasingLifecycleActions(
   ctx: PurchasingBaseContext,
@@ -274,6 +283,7 @@ export function createPurchasingLifecycleActions(
       sentNotes: string;
       recordExternalSend: boolean;
       provider?: { deliveryId: number; messageId: string; sourceRevision: string };
+      evidence?: { actionId: number; sourceRevision: string };
     },
     transaction?: PurchaseOrderEntryTransaction,
   ): Promise<LockedSendResult> {
@@ -322,7 +332,7 @@ export function createPurchasingLifecycleActions(
         }
         const approvalEvents = await tx.select({ payloadJson: poEventsTable.payloadJson })
           .from(poEventsTable)
-          .where(and(eq(poEventsTable.poId, poId), inArray(poEventsTable.eventType, ["approved", "quantity_amendment_approved", "line_amendment_approved"])))
+          .where(and(eq(poEventsTable.poId, poId), inArray(poEventsTable.eventType, ["approved", "quantity_amendment_approved", "line_amendment_approved", "delivery_amendment_approved"])))
           .orderBy(desc(poEventsTable.id)).limit(1).for("share");
         const authorityStillCovers = purchaseApprovalSnapshotCovers({
           snapshot: approvalEvents[0]?.payloadJson?.approval_authority, tier,
@@ -353,6 +363,14 @@ export function createPurchasingLifecycleActions(
         const pendingPo = await moveLockedPoToPendingApproval(tx, economics, automatic, userId);
         return { po: pendingPo, status: "pending_approval", pendingApproval: true };
       }
+      if (options.recordExternalSend && !options.evidence) {
+        const actor = await readCommandActor(tx, userId!);
+        if (!actor.active || !actor.permissions.includes("purchasing:create")) {
+          throw new PurchasingError("Current purchasing create permission is required.", 403, { code: "PO_DISPATCH_FORBIDDEN" });
+        }
+      }
+      const dispatch = options.evidence ?? (options.recordExternalSend
+        ? await recordInitialExternalDispatch(tx, poId, userId!) : undefined);
       const approvalNotes = requireApproval
         ? "Auto-approved (no matching tier)"
         : options.soloModeOnly
@@ -402,7 +420,7 @@ export function createPurchasingLifecycleActions(
               email_delivery_id: options.provider.deliveryId,
               provider_message_id: options.provider.messageId,
               document_source_revision: options.provider.sourceRevision,
-            } : { method: "operator_recorded" }),
+            } : { method: "operator_recorded", dispatch_action_id: dispatch?.actionId, document_source_revision: dispatch?.sourceRevision }),
             delivery_verified: false,
             total_cents: economics.totalCents,
             source_updated_at: po.updatedAt,
@@ -410,6 +428,7 @@ export function createPurchasingLifecycleActions(
         });
       }
       await writeLifecycleAuditTx(tx, poId, histories, events, userId);
+      if (automatic) await pinApprovedSupplierDocument(tx, poId, userId!);
       return { po: updated, status: recordDispatch ? "sent" : "approved", pendingApproval: false };
     });
   }
@@ -440,21 +459,11 @@ export function createPurchasingLifecycleActions(
     }
 
     await lockInventoryCostGraph(tx);
-    if (stage.kind === "before_transport") {
-      // An intent queued before a different attempt became ambiguous must
-      // not implicitly retry it. Require a new, deliberate operator decision.
-      const [uncertain] = await tx.select({ id: poEmailOutbox.id }).from(poEmailOutbox).where(and(
-        eq(poEmailOutbox.purchaseOrderId, delivery.poId),
-        eq(poEmailOutbox.documentSourceRevision, delivery.sourceRevision),
-        sql`${poEmailOutbox.updatedAt} >= ${delivery.createdAt}`,
-        inArray(poEmailOutbox.lastErrorCode, [
-          "SMTP_OUTCOME_UNCERTAIN", "LEASE_EXHAUSTED", "LOCAL_FINALIZE_FAILED_AFTER_SMTP_ACCEPT", "PARTIAL_RECIPIENT_REJECTION",
-        ]),
-      )).limit(1);
-      if (uncertain) throw new PurchasingError("Verify the earlier provider outcome first.", 409, { code: "PO_EMAIL_OUTCOME_UNCERTAIN" });
+    if (stage.kind === "before_transport" && await hasPendingDispatch(tx, delivery.poId, deliveryId)) {
+      throw new PurchasingError("Verify the earlier provider outcome first.", 409, { code: "PO_EMAIL_OUTCOME_UNCERTAIN" });
     }
     const actor = await readCommandActor(tx, delivery.actor);
-    if (!actor.active || !actor.permissions.includes("purchasing:edit")) {
+    if (!actor.active || !actor.permissions.includes("purchasing:edit") || !actor.permissions.includes("purchasing:view")) {
       throw new PurchasingError("An active purchasing editor is required.", 403, { code: "PO_EMAIL_ACTOR_REQUIRED" });
     }
     const [po] = await tx.select({
@@ -463,10 +472,8 @@ export function createPurchasingLifecycleActions(
     if (!po?.updatedAt || !["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status)) {
       throw new PurchasingError("The purchase order requires review before sending.", 409, { code: "PO_EMAIL_APPROVAL_REQUIRED" });
     }
-    const document = buildSupplierPoDocument(await loadSupplierPoDocumentSource(tx, delivery.poId));
-    if (document.purpose !== "current_copy" || document.sourceRevision !== delivery.sourceRevision) {
-      throw new PurchasingError("The supplier document has changed.", 409, { code: "PO_EMAIL_REVISION_CHANGED" });
-    }
+    await assertEmailMatchesApproval(tx, { poId: delivery.poId, emailId: deliveryId, actorId: delivery.actor,
+      sourceRevision: delivery.sourceRevision, previouslySent: po.status !== "approved" });
     // A copy requested after dispatch must never repeat the lifecycle transition.
     if (po.status !== "approved") return true;
     const result = await sendWithLockedEconomics(delivery.poId, delivery.actor, {
@@ -494,6 +501,16 @@ export function createPurchasingLifecycleActions(
   async function recordEmailDispatch(tx: PurchaseOrderEntryTransaction, deliveryId: number): Promise<void> {
     await reviewEmailDispatch(tx, deliveryId, { kind: "provider_accepted" });
   }
+
+  const supplierDispatch = createSupplierDispatch(ctx, async (tx, id, actorId, updatedAt, actionId, sourceRevision) => {
+    const result = await sendWithLockedEconomics(id, actorId, { status: "approved", updatedAtMs: updatedAt.getTime() }, {
+      allowDraft: false, soloModeOnly: false, recordExternalSend: true,
+      sentNotes: `Supplier dispatch confirmed (evidence #${actionId})`,
+      evidence: { actionId, sourceRevision },
+    }, tx);
+    if (result.pendingApproval) throw new PurchasingError("Review the approval decision before dispatching this document.",
+      409, { code: "PO_EMAIL_APPROVAL_REQUIRED" });
+  });
 
   async function submit(id: number, userId?: string) {
     const expectation = await observeLifecycleState(
@@ -543,6 +560,7 @@ export function createPurchasingLifecycleActions(
         }],
         userId,
       );
+      await pinApprovedSupplierDocument(tx, id, userId!);
       return updated;
     });
   }
@@ -676,6 +694,7 @@ export function createPurchasingLifecycleActions(
         }],
         userId,
       );
+      await pinApprovedSupplierDocument(tx, id, userId);
       return { ...updated, reviewedUpdatedAt: expectedUpdatedAt, reviewedLinesFingerprint: expectedLinesFingerprint };
     } catch (error: unknown) {
       if (error instanceof PurchaseApprovalAuthorityError) {
@@ -769,7 +788,7 @@ export function createPurchasingLifecycleActions(
     });
   }
 
-  async function cancel(id: number, reason: string, userId?: string) {
+  async function cancel(id: number, reason: string, userId?: string, expectedUpdatedAt?: unknown) {
     if (typeof reason !== "string" || !reason.trim()) throw new PurchasingError("Cancel reason is required", 400);
     if (!userId?.trim()) {
       logger.warn("procurement.cancellation.denied", { event: "procurement.cancellation.denied", purchaseOrderId: id, code: "PO_CANCEL_ACTOR_REQUIRED" });
@@ -792,6 +811,7 @@ export function createPurchasingLifecycleActions(
         }
         throw error;
       }
+      await assertNoPendingSupplierDispatch(tx, id);
       if (!CANCELLABLE_FROM.has(po.status) && !VOIDABLE_FROM.has(po.status)) {
         throw new PurchasingError(`Cannot cancel/void PO in '${po.status}' status`, 400);
       }
@@ -802,6 +822,12 @@ export function createPurchasingLifecycleActions(
         .orderBy(purchaseOrderLinesTable.id)
         .for("update");
       await assertNoPendingReceiving(tx, id, "cancel");
+      if (expectedUpdatedAt !== undefined && (typeof expectedUpdatedAt !== "string" ||
+          Date.parse(expectedUpdatedAt) !== expectation.updatedAtMs)) {
+        throw new PurchasingError("This purchase order changed. Review the latest version before cancelling.", 409, { code: "PO_CANCEL_STALE" });
+      }
+      const block = cancellationBlock(lines, await readPoCommitments(tx, id));
+      if (block) throw new PurchasingError(block.message, 409, { ...block, purchaseOrderId: id });
       const clockValue = now();
       if (!(clockValue instanceof Date) || !Number.isFinite(clockValue.getTime())) {
         throw new PurchasingError("Cancellation could not obtain a valid command timestamp", 500, { code: "PO_CANCEL_CLOCK_INVALID" });
@@ -1059,6 +1085,7 @@ export function createPurchasingLifecycleActions(
         .where(eq(purchaseOrderLinesTable.purchaseOrderId, id))
         .orderBy(purchaseOrderLinesTable.id)
         .for("update");
+      await assertNoPendingSupplierDispatch(tx, id);
       await assertNoPendingReceiving(tx, id, "close_short");
       const shipments = pendingShortCloseShipments(await readPurchaseAssignments(tx, id, true));
       if (shipments.length) {
@@ -1145,7 +1172,10 @@ export function createPurchasingLifecycleActions(
       case "create_receipt":
         return createReceiptFromPO(id, userId);
       case "cancel":
-        return cancel(id, input.reason ?? "", userId);
+        if (!reviewedCancellation.safeParse(input).success) {
+          throw new PurchasingError("Review the current PO and give a cancellation reason.", 400, { code: "PO_CANCEL_REVIEW_REQUIRED" });
+        }
+        return cancel(id, input.reason ?? "", userId, input.expectedUpdatedAt);
       case "close":
         return close(id, userId, input.notes);
       case "close_short":
@@ -1163,6 +1193,7 @@ export function createPurchasingLifecycleActions(
     sendWithLockedEconomics,
     authorizeEmailDispatch,
     recordEmailDispatch,
+    supplierDispatch,
     transitionPhysical,
     transitionFinancial,
     recomputeFinancialAggregates,

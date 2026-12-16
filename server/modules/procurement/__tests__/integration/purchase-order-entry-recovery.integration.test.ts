@@ -12,6 +12,7 @@ import * as schema from "@shared/schema";
 import { purchaseOrderEntryCommandResultSchema } from "@shared/procurement/purchase-order-entry-command";
 import { validatePostgresTestEnvironment } from "../../../../../scripts/ci/postgres-tests";
 import { fixtureForeignKeys, fixtureTable } from "./shipment-line-fixture";
+import { installSupplierDispatchFixture } from "./supplier-dispatch-fixture";
 import { supplierReturnReadFixtureTables } from "./supplier-return-fixture";
 
 // Only the connection and session establishment are adapted. HTTP permissions,
@@ -119,6 +120,7 @@ integration.sequential("purchase order entry HTTP and PostgreSQL recovery", () =
       await pool.query(`CREATE SCHEMA ${name}`); ownedSchemas.push(name);
     }
     for (const table of TABLES) await pool.query(fixtureTable(table));
+    await installSupplierDispatchFixture(pool);
     await pool.query("CREATE UNIQUE INDEX po_entry_line_identity ON procurement.purchase_order_lines(purchase_order_id,id)");
     await pool.query("CREATE UNIQUE INDEX purchase_orders_po_number_unique ON procurement.purchase_orders(po_number)");
     for (const ddl of fixtureForeignKeys(TABLES)) await pool.query(ddl);
@@ -204,6 +206,32 @@ integration.sequential("purchase order entry HTTP and PostgreSQL recovery", () =
     expect(audit).toMatchObject({ actor_id: ACTOR, created_at: NOW, payload_json: { before: null, command_key: key, after: { po: { id: result.po.id } } } });
     await expect(pool.query("UPDATE procurement.po_events SET payload_json='{}' WHERE id=$1", [audit.id])).rejects.toMatchObject({ code: "23514" });
     await expect(pool.query("DELETE FROM procurement.po_events WHERE id=$1", [audit.id])).rejects.toMatchObject({ code: "23514" });
+  });
+
+  it("retains the reviewed supplier SKU, line notes, terms and all charges across an unchanged save", async () => {
+    const detail = { ...line(), vendor_sku: "ABC-9", notes: "Do not substitute", packaging_cost_cents: 50 };
+    const body = { ...input(), lines: [detail], incoterms: "FOB" };
+    const original = await create("retained-commercial-terms", body);
+    const id = original.po.id;
+    await pool.query("UPDATE procurement.purchase_order_lines SET discount_cents=20,tax_cents=10,line_total_cents=440 WHERE purchase_order_id=$1", [id]);
+    await pool.query(`UPDATE procurement.purchase_orders SET payment_terms_days=60,payment_terms_type='net',
+      discount_cents=10,tax_cents=20,shipping_cost_cents=125,subtotal_cents=440,total_cents=575 WHERE id=$1`, [id]);
+    const save = { ...body, expected_updated_at: original.po.updatedAt, lines: [{ ...detail, line_id: original.lines[0].id }] };
+    const path = `/api/purchase-orders/${id}/draft`;
+    const result = await http("PUT", path, "po-entry:unchanged", save);
+    expect(result).toMatchObject({ status: 200 });
+    const verified = await pool.query(`SELECT p.vendor_id,p.payment_terms_days,p.payment_terms_type,p.shipping_cost_cents,p.incoterms,p.vendor_notes,
+      p.subtotal_cents,p.total_cents,l.vendor_sku,l.notes,l.discount_cents,l.tax_cents,l.packaging_cost_cents,l.line_total_cents
+      FROM procurement.purchase_orders p JOIN procurement.purchase_order_lines l ON l.purchase_order_id=p.id WHERE p.id=$1`, [id]);
+    expect(verified.rows).toEqual([{ vendor_id: 2, payment_terms_days: 60, payment_terms_type: "net", shipping_cost_cents: "125",
+      incoterms: "FOB", vendor_notes: body.vendor_notes, subtotal_cents: "440", total_cents: "575", vendor_sku: "ABC-9",
+      notes: "Do not substitute", discount_cents: "20", tax_cents: "10", packaging_cost_cents: "50", line_total_cents: "440" }]);
+    expect(await http("PUT", path, "po-entry:stale", save)).toMatchObject({ status: 409 });
+    await pool.query("INSERT INTO procurement.vendors(id,code,name,currency) VALUES(55,'OTHER','Different supplier','USD')");
+    const changed = await http("PUT", path, "po-entry:changed-vendor", { ...save, vendor_id: 55,
+      expected_updated_at: purchaseOrderEntryCommandResultSchema.parse(result?.body).po.updatedAt });
+    expect(changed).toMatchObject({ status: 409 });
+    expect(JSON.stringify(changed?.body)).toContain("PO_SUPPLIER_REVIEW_REQUIRED");
   });
 
   it("recovers original draft save after a subsequent edit without overwriting newer state", async () => {

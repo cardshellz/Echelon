@@ -24,6 +24,7 @@ export interface ClosedShipmentReceivingLine {
   unitsPerVariantSnapshot: number | null;
   receivedQty: number;
   reversedQty: number;
+  replacementPieces?: number;
   receiptStatus: string;
 }
 
@@ -183,7 +184,11 @@ export function computeClosedShipmentReceivedBaseQtyByLine(input: ShipmentReceip
     }
     const receivedBase = line.receivedQty * factor;
     if (reversedUnits !== line.reversedQty || reversedBase > receivedBase) review("the reversal postings do not match the receipt's reversed quantity", lineContext);
-    const total = (receivedByShipmentLine.get(source.id) ?? 0) + receivedBase - reversedBase;
+    const replacement = line.replacementPieces ?? 0;
+    if (!databaseInteger(replacement, false) || replacement > receivedBase - reversedBase) {
+      review("replacement dispatches exceed the posted shipment quantity", lineContext);
+    }
+    const total = (receivedByShipmentLine.get(source.id) ?? 0) + receivedBase - reversedBase - replacement;
     if (!Number.isSafeInteger(total)) review("received base-piece totals exceed the supported exact range", lineContext);
     receivedByShipmentLine.set(source.id, total);
   }
@@ -215,7 +220,8 @@ export async function readClosedShipmentReceivedBaseQtyByLine(
     SELECT rl.id, rl.receiving_order_id AS "receivingOrderId", ro.purchase_order_id AS "purchaseOrderId",
            ro.inbound_shipment_id AS "inboundShipmentId", ro.status AS "receiptStatus",
            rl.purchase_order_line_id AS "purchaseOrderLineId", rl.inbound_shipment_line_id AS "inboundShipmentLineId",
-           rl.units_per_variant_snapshot AS "unitsPerVariantSnapshot", rl.received_qty AS "receivedQty", rl.reversed_qty AS "reversedQty"
+           rl.units_per_variant_snapshot AS "unitsPerVariantSnapshot", rl.received_qty AS "receivedQty", rl.reversed_qty AS "reversedQty",
+           rl.replacement_pieces AS "replacementPieces"
     FROM procurement.receiving_lines rl
     JOIN procurement.receiving_orders ro ON ro.id = rl.receiving_order_id
     WHERE ro.status = 'closed' AND (

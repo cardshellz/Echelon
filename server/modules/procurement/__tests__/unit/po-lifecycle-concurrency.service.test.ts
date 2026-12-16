@@ -17,6 +17,13 @@ import { createPurchasingService } from "../../application/purchasing.service";
 import * as authority from "../../application/workspace/authority";
 import { configuration } from "../workspace-authority.fixture";
 
+// This unit harness models lifecycle locks, not document-storage SQL. The
+// PostgreSQL approval suite verifies the real immutable document transaction.
+vi.mock("../../application/po-dispatch.service", async importOriginal => ({
+  ...await importOriginal<typeof import("../../application/po-dispatch.service")>(),
+  pinApprovedSupplierDocument: vi.fn(async () => 1),
+}));
+
 const readApprovalActor = async (_tx: unknown, userId: string) => ({
   userId, active: true, roles: [], approvalGrantIds: [12], hasScopedApprovalGrant: false,
 });

@@ -1,4 +1,13 @@
+import { assertNoPendingSupplierDispatch, pinApprovedSupplierDocument } from "./po-dispatch.service";
+import { readPurchaseAssignments } from "../infrastructure/purchase-receipt-assignments.repository";
+import { purchaseReceiptCapacity } from "../domain/receipt-admission";
+import { ShipmentReceiptCoverageError } from "./receiving-shipment-coverage";
+import { SupplierPoDocumentError } from "./supplier-po-document";
+import { PurchasingError } from "../purchasing/purchasing.types";
+import { legacyApprovalDecision } from "./workspace/approval-decision";
 import { z } from "zod";
+import { amendmentSettlement } from "../domain/po-amendment-settlement";
+import { poAmendmentImpactSchema } from "@shared/procurement/po-amendment-impact";
 import { sql } from "drizzle-orm";
 import {
   poAmendmentIdSchema, poQuantityPreviewRequestSchema, poQuantityApprovalRequestSchema, poQuantityAmendmentResultSchema,
@@ -28,18 +37,54 @@ export function createPoQuantityAmendmentService(database: AmendmentDatabase, no
     const additions = await preparePoAdditions(tx, source.facts.header, Math.max(0, ...source.facts.lines.map(line => line.lineNumber)) + 1, request);
     const productChanges = await preparePoProductChanges(tx, source.facts.header, source.facts.lines, request);
     const plan = planQuantityAmendment(source.facts, request, additions, productChanges);
+    // Preserve the same allocation boundary as receiving, even if a reduction
+    // would make a line appear fully received and hide its open shipment.
+    const reductions = plan.preview.lines.filter(({ before, after }) =>
+      before.lineType === "product" && after.orderQty < before.orderQty);
+    if (reductions.length) {
+      try {
+        const assignments = await readPurchaseAssignments(tx, source.facts.header.id, true);
+        for (const { before, after } of reductions) {
+          const capacity = purchaseReceiptCapacity({
+            id: before.id, orderQty: after.orderQty, receivedQty: before.receivedQty,
+            cancelledQty: 0, // lines with cancellations are ineligible in planQuantityAmendment
+          }, assignments);
+          if (capacity.conflictingCredits) throw new PoQuantityAmendmentError(
+            "The revised quantity conflicts with shipment assignments. Resolve them in Inbound before reducing this order.",
+            "PO_AMENDMENT_ASSIGNMENT_CONFLICT");
+        }
+      } catch (error) {
+        if (error instanceof ShipmentReceiptCoverageError) throw new PoQuantityAmendmentError(
+          "Review receipt and shipment assignments before reducing this order.", "PO_AMENDMENT_ASSIGNMENT_CONFLICT");
+        throw error;
+      }
+    }
     const approval = buildCurrentPurchaseApprovalSnapshot({ ...source, totalCents: plan.preview.afterTotalCents });
     return { plan, approval };
   }
   async function execute(tx: AmendmentTransaction, source: Awaited<ReturnType<typeof readQuantityAmendmentSource>>,
     request: PoQuantityPreviewRequest, actorId: string, commandKey: string, prepared?: Awaited<ReturnType<typeof prepare>>) {
     const { plan, approval } = prepared ?? await prepare(tx, source, request);
+    await assertNoPendingSupplierDispatch(tx, source.facts.header.id);
     const at = quantityAmendmentTimestamp(source.facts, now());
+    const decision = legacyApprovalDecision(actorId, source.facts.header.createdBy, plan.preview.afterTotalCents, at);
     const saved = await persistQuantityAmendment(tx, source, plan, actorId, at, approval);
-    const impact = await refreshPoAmendmentCosts(tx, source, plan, shipments, actorId, at);
-    const preview = { ...plan.preview, impact };
-    const reviewed = { ...plan, preview: { ...preview, previewVersion: costFingerprint(preview) } };
-    return recordQuantityAmendmentResult(tx, source, reviewed, saved, actorId, commandKey, at, approval);
+    const costs = await refreshPoAmendmentCosts(tx, source, plan, shipments, actorId, at);
+    const settlement = amendmentSettlement(source.ap, plan.preview.afterTotalCents);
+    const impact = poAmendmentImpactSchema.parse({ ...costs, settlement, receipts: source.receiptImpact });
+    const warnings = settlement.reviewRequired
+      ? [...plan.preview.warnings, "Review payments and supplier credits in AP. This amendment does not adjust posted amounts."]
+      : plan.preview.warnings;
+    const preview = { ...plan.preview, warnings, impact };
+    const reviewed = { ...plan, preview: { ...preview, previewVersion: costFingerprint({ preview, policyVersion: decision.policyVersion }) } };
+    const result = await recordQuantityAmendmentResult(tx, source, reviewed, saved, actorId, commandKey, at, approval, decision);
+    try {
+      await pinApprovedSupplierDocument(tx, source.facts.header.id, actorId);
+    } catch (error) {
+      if (error instanceof SupplierPoDocumentError) throw new PoQuantityAmendmentError(error.message, error.code, 409);
+      throw error;
+    }
+    return result;
   }
   return {
     async history(id: number, beforeId: number | null) {
@@ -80,8 +125,8 @@ export function createPoQuantityAmendmentService(database: AmendmentDatabase, no
         repository, descriptor,
         classifyFailure: (error) => error instanceof PoQuantityAmendmentError ? {
           kind: "rejected", httpStatus: error.statusCode, errorCode: error.code, errorMessage: error.message, body: { error: error.message, code: error.code },
-        } : error instanceof PurchaseApprovalAuthorityError ? {
-          kind: "rejected", httpStatus: error.statusCode, errorCode: String(error.details.code), errorMessage: error.message, body: { error: error.message, details: error.details },
+        } : error instanceof PurchaseApprovalAuthorityError || (error instanceof PurchasingError && error.statusCode < 500) ? {
+          kind: "rejected", httpStatus: error.statusCode, errorCode: String(error.details?.code ?? 'PO_AMENDMENT_CONFLICT'), errorMessage: error.message, body: { error: error.message, details: error.details },
         } : error instanceof CostEvidenceError || error instanceof ShipmentTrackingError ? {
           kind: "rejected", httpStatus: 409, errorCode: "PO_AMENDMENT_COST_REVIEW", errorMessage: error.message,
           body: { error: error.message, code: "PO_AMENDMENT_COST_REVIEW" },
