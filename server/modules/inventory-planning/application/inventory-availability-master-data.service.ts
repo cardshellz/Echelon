@@ -214,6 +214,7 @@ export class InventoryAvailabilityMasterDataService {
     const definition = buildTransformationDefinition({
       productId,
       inventoryBehavior: request.inventoryBehavior,
+      exclusivePackageOutputs: request.exclusivePackageOutputs,
       buildToPromiseEnabled: request.buildToPromiseEnabled,
       paths: request.paths,
       recipeBindings: request.recipeBindings,
@@ -325,6 +326,7 @@ function transformationCreateIntent(request: CreateTransformationModelDraftReque
   return {
     productId: request.productId,
     ...(request.inventoryBehavior === undefined ? {} : { inventoryBehavior: request.inventoryBehavior }),
+    ...(request.exclusivePackageOutputs === undefined ? {} : { exclusivePackageOutputs: request.exclusivePackageOutputs }),
     ...(request.expectedHeadRevision === undefined ? {} : { expectedHeadRevision: request.expectedHeadRevision }),
     buildToPromiseEnabled: request.buildToPromiseEnabled,
     paths: request.paths,
@@ -344,6 +346,7 @@ function transformationUpdateIntent(
     expectedDefinitionHash: request.expectedDefinitionHash,
     expectedHeadRevision: request.expectedHeadRevision,
     ...(request.inventoryBehavior === undefined ? {} : { inventoryBehavior: request.inventoryBehavior }),
+    ...(request.exclusivePackageOutputs === undefined ? {} : { exclusivePackageOutputs: request.exclusivePackageOutputs }),
     buildToPromiseEnabled: request.buildToPromiseEnabled,
     paths: request.paths,
     recipeBindings: request.recipeBindings,
@@ -457,6 +460,12 @@ function buildTransformationDefinition(
     };
   });
 
+  const limits = request.exclusivePackageOutputs
+    ?? context.draftModel?.exclusivePackageOutputs ?? context.activeModel?.exclusivePackageOutputs ?? [];
+  for (const [index, limit] of limits.entries()) {
+    requireProductVariant(variants, limit.sourceVariantId, context.product.id, `exclusivePackageOutputs.${index}.sourceVariantId`);
+    requireProductVariant(variants, limit.destinationVariantId, context.product.id, `exclusivePackageOutputs.${index}.destinationVariantId`);
+  }
   return parseInput(
     transformationModelDefinitionSchema,
     {
@@ -465,6 +474,7 @@ function buildTransformationDefinition(
         ?? context.draftModel?.inventoryBehavior
         ?? context.activeModel?.inventoryBehavior
         ?? describeInventoryBehavior({ paths, recipeBindings }),
+      exclusivePackageOutputs: limits,
       buildToPromiseEnabled: request.buildToPromiseEnabled,
       paths,
       recipeBindings,

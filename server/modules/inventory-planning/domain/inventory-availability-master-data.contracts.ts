@@ -1,3 +1,5 @@
+import { exclusivePackageOutputsSchema } from "@shared/types/inventory-availability-admin";
+import { exclusivePackageOutputConflicts } from "@shared/inventory/package-conversion-routes";
 import { createHash } from "node:crypto";
 
 import { canonicalJson } from "@shared/utils/canonical-json";
@@ -167,6 +169,7 @@ function pathIdentity(path: z.infer<typeof transformationPathDraftSchema>): stri
 
 export const transformationModelDefinitionSchema = z.object({
   productId: positiveInteger,
+  exclusivePackageOutputs: exclusivePackageOutputsSchema.optional(),
   inventoryBehavior: inventoryBehaviorSchema.optional(),
   buildToPromiseEnabled: z.boolean(),
   paths: z.array(transformationPathDraftSchema),
@@ -174,6 +177,20 @@ export const transformationModelDefinitionSchema = z.object({
 }).strict().superRefine((definition, context) => {
   for (const message of inventoryBehaviorDefinitionIssues(definition)) {
     context.addIssue({ code: z.ZodIssueCode.custom, path: ["inventoryBehavior"], message });
+  }
+  const limits = definition.exclusivePackageOutputs ?? [];
+  const sources = new Set<number>();
+  for (const limit of limits) {
+    if (definition.inventoryBehavior !== "package_hierarchy" || limit.sourceVariantId === limit.destinationVariantId
+      || sources.has(limit.sourceVariantId)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["exclusivePackageOutputs"],
+        message: "Exclusive outputs require Package conversions and one distinct destination per source." });
+    }
+    sources.add(limit.sourceVariantId);
+  }
+  for (const route of exclusivePackageOutputConflicts(definition.paths, limits)) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["exclusivePackageOutputs"],
+      message: `Conversion route ${route.join(" → ")} violates its source's exclusive output.` });
   }
   const bindingsByKey = new Map<string, z.infer<typeof transformationRecipeBindingDraftSchema>>();
   const bindingScopes = new Set<string>();
@@ -374,6 +391,10 @@ export function calculateTransformationModelDefinitionHash(
     productId: definition.productId,
     // Do not change hashes of previously sealed definitions with no explicit mode.
     ...(definition.inventoryBehavior === undefined ? {} : { inventoryBehavior: definition.inventoryBehavior }),
+    ...(!definition.exclusivePackageOutputs?.length ? {} : {
+      exclusivePackageOutputs: [...definition.exclusivePackageOutputs]
+        .sort((a, b) => a.sourceVariantId - b.sourceVariantId),
+    }),
     buildToPromiseEnabled: definition.buildToPromiseEnabled,
     paths: [...definition.paths]
       .sort(comparePaths)

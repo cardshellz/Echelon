@@ -62,8 +62,14 @@ export const transformationDraftPathInputSchema = z.object({
   transformationRecipeBindingKey: nonblank(120).nullable(),
 }).strict();
 
+export const exclusivePackageOutputsSchema = z.array(z.object({
+  sourceVariantId: positiveInteger,
+  destinationVariantId: positiveInteger,
+}).strict()).max(100);
+
 export const createTransformationModelDraftRequestSchema = z.object({
   productId: positiveInteger,
+  exclusivePackageOutputs: exclusivePackageOutputsSchema.optional(),
   inventoryBehavior: inventoryBehaviorSchema.optional(),
   expectedHeadRevision: postgresBigintStringSchema.optional(),
   buildToPromiseEnabled: z.boolean(),
@@ -74,6 +80,7 @@ export const createTransformationModelDraftRequestSchema = z.object({
 }).strict();
 
 export const updateTransformationModelDraftRequestSchema = z.object({
+  exclusivePackageOutputs: exclusivePackageOutputsSchema.optional(),
   inventoryBehavior: inventoryBehaviorSchema.optional(),
   expectedVersion: positiveInteger,
   expectedDefinitionHash: z.string().regex(/^[0-9a-f]{64}$/),
@@ -188,6 +195,7 @@ export const transformationAdminPathSchema = z.object({
 }).strict();
 
 export const transformationAdminModelSchema = z.object({
+  exclusivePackageOutputs: exclusivePackageOutputsSchema.optional(),
   inventoryBehavior: inventoryBehaviorSchema.optional(),
   id: positiveInteger,
   productId: positiveInteger,

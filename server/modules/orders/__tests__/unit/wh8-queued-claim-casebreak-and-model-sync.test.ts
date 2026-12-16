@@ -734,37 +734,10 @@ describe("WH-8: Queue-Mode Canonical Claim Case Breaks, Surplus Reuse & Packagin
 
       expect(plan.kind).toBe("sync_needed");
       if (plan.kind !== "sync_needed") throw new Error("expected sync_needed");
-      expect(plan.definition.inventoryBehavior).toBe("package_hierarchy");
-      expect(plan.definition.paths).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            sourceVariantId: 102,
-            destinationVariantId: 101,
-            inputQty: 1,
-            outputQty: 4,
-            operationType: "break_pack",
-            authorityState: "allowed",
-          }),
-          expect.objectContaining({
-            sourceVariantId: 103,
-            destinationVariantId: 102,
-            inputQty: 1,
-            outputQty: 5,
-            operationType: "break_pack",
-            authorityState: "allowed",
-          }),
-          expect.objectContaining({
-            sourceVariantId: 103,
-            destinationVariantId: 101,
-            inputQty: 1,
-            outputQty: 20,
-            operationType: "break_pack",
-            authorityState: "allowed",
-          }),
-        ]),
-      );
+      expect(plan.definition.inventoryBehavior).toBe("physical_only");
+      expect(plan.definition.paths).toEqual([]);
 
-      // Re-running against the sealed active model returns `up_to_date` (zero DB writes)
+      // Re-running leaves the sealed active model untouched.
       const secondPlan = buildAutoSyncedPackagingModelDefinition({
         product: { id: 42, isActive: true },
         variants,
@@ -778,14 +751,10 @@ describe("WH-8: Queue-Mode Canonical Claim Case Breaks, Surplus Reuse & Packagin
         },
         hasUnappliedDraft: false,
       });
-      expect(secondPlan).toEqual({
-        kind: "up_to_date",
-        definitionHash: plan.definitionHash,
-        pathCount: 3,
-      });
+      expect(secondPlan).toEqual({ kind: "skip", reason: "reviewed_model_exists" });
     });
 
-    it("preserves explicit blocked overrides and skips build_managed / unapplied-draft products", () => {
+    it("leaves reviewed blocks, build products and unpublished drafts untouched", () => {
       const variants = [
         {
           id: 101,
@@ -854,11 +823,7 @@ describe("WH-8: Queue-Mode Canonical Claim Case Breaks, Surplus Reuse & Packagin
         },
         hasUnappliedDraft: false,
       });
-      expect(withBlockedOverride.kind).toBe("sync_needed");
-      if (withBlockedOverride.kind === "sync_needed") {
-        expect(withBlockedOverride.definition.paths[0]?.authorityState).toBe("blocked");
-        expect(withBlockedOverride.definition.inventoryBehavior).toBe("physical_only");
-      }
+      expect(withBlockedOverride).toEqual({ kind: "skip", reason: "reviewed_model_exists" });
     });
 
     it("surfaces actionable setup diagnostic taskNotes when checkReplenNeeded skips on missing bin assignment", async () => {

@@ -444,6 +444,7 @@ export const transformationModelVersions = inventoryPlanningSchema.table(
     lifecycleStatus: varchar("lifecycle_status", { length: 20 }).notNull().default("draft"),
     buildToPromiseEnabled: boolean("build_to_promise_enabled").notNull().default(false),
     inventoryBehavior: varchar("inventory_behavior", { length: 30 }),
+    exclusivePackageOutputs: jsonb("exclusive_package_outputs").$type<Array<{ sourceVariantId: number; destinationVariantId: number }>>(),
     definitionHash: varchar("definition_hash", { length: 64 }).notNull(),
     validationState: varchar("validation_state", { length: 20 }).notNull(),
     validationErrors: jsonb("validation_errors").notNull().default(sql`'[]'::jsonb`),

@@ -998,7 +998,7 @@ const HAS_SHIPPABLE_VARIANT = sql`EXISTS (
       if (created?.id && Array.isArray(created.variants) && created.variants.length > 0) {
         await syncProductPackagingTransformationModelBestEffort(created.id, {
           actor: req.session?.user?.id ? `user:${req.session.user.id}` : undefined,
-          reason: `Auto-synced same-product package hierarchy after creating product #${created.id}.`,
+          reason: `Checked exact-SKU inventory initialization after creating product #${created.id}.`,
         });
       }
       res.json(created);
@@ -1788,7 +1788,7 @@ const HAS_SHIPPABLE_VARIANT = sql`EXISTS (
 
       await syncProductPackagingTransformationModelBestEffort(updateResult.variant.productId, {
         actor,
-        reason: `Auto-synced same-product package hierarchy after updating variant #${id}.`,
+        reason: `Checked exact-SKU inventory initialization after updating variant #${id}.`,
       });
 
       res.json(updateResult.variant);
@@ -2521,7 +2521,7 @@ const HAS_SHIPPABLE_VARIANT = sql`EXISTS (
         });
         await syncProductPackagingTransformationModelBestEffort(beforeArchive?.productId, {
           actor: req.session.user?.id ? `user:${req.session.user.id}` : undefined,
-          reason: `Auto-synced same-product package hierarchy after archiving variant #${id}.`,
+          reason: `Checked exact-SKU inventory initialization after archiving variant #${id}.`,
         });
         return res.json(archivedResponse);
       }

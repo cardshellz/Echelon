@@ -369,6 +369,7 @@ describeWithDisposableDb.sequential("inventory availability Slice 1 PostgreSQL g
       await migrationClient.query(readFileSync(resolve(process.cwd(), "migrations/0687_inventory_channel_definition_completion.sql"), "utf8"));
       await migrationClient.query(publicationMembershipMigrationSql);
       await migrationClient.query(readFileSync(resolve(process.cwd(), "migrations/0718_inventory_model_behavior.sql"), "utf8"));
+      await migrationClient.query(readFileSync(resolve(process.cwd(), "migrations/900000085000022210001_exclusive_package_conversion_outputs.sql"), "utf8"));
       await migrationClient.query("COMMIT");
     } catch (error) {
       await migrationClient.query("ROLLBACK");

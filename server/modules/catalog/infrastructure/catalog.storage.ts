@@ -238,7 +238,7 @@ export const productMethods: IProductStorage = {
     if (executor === db) {
       const created = await db.transaction(tx => productMethods.createProductVariant(variant, tx));
       await syncProductPackagingTransformationModelBestEffort(created?.productId, {
-        reason: "Auto-synced same-product package hierarchy after variant creation.",
+        reason: "Checked exact-SKU inventory initialization after variant creation.",
       });
       return created;
     }
@@ -256,7 +256,7 @@ export const productMethods: IProductStorage = {
         const updated = await db.transaction(tx => productMethods.updateProductVariant(id, updates, tx));
         if (updated?.productId) {
           await syncProductPackagingTransformationModelBestEffort(updated.productId, {
-            reason: "Auto-synced same-product package hierarchy after variant update.",
+            reason: "Checked exact-SKU inventory initialization after variant update.",
           });
         }
         return updated;
@@ -272,7 +272,7 @@ export const productMethods: IProductStorage = {
     const updated = result[0] || null;
     if (executor === db && updated?.productId) {
       await syncProductPackagingTransformationModelBestEffort(updated.productId, {
-        reason: "Auto-synced same-product package hierarchy after variant update.",
+        reason: "Checked exact-SKU inventory initialization after variant update.",
       });
     }
     return updated;
@@ -282,7 +282,7 @@ export const productMethods: IProductStorage = {
     const result = await executor.delete(productVariants).where(eq(productVariants.id, id)).returning();
     if (executor === db && result[0]?.productId) {
       await syncProductPackagingTransformationModelBestEffort(result[0].productId, {
-        reason: "Auto-synced same-product package hierarchy after variant deletion.",
+        reason: "Checked exact-SKU inventory initialization after variant deletion.",
       });
     }
     return result.length > 0;

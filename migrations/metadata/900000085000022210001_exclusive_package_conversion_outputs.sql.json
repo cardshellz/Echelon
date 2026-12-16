@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "migration": "900000085000022210001_exclusive_package_conversion_outputs.sql",
+  "generation": 85,
+  "pr": 2221,
+  "ordinal": 1,
+  "after": [
+    "0718_inventory_model_behavior.sql",
+    "900000084000022200002_supplier_return_resolution_and_receipt_review.sql"
+  ]
+}
