@@ -145,7 +145,6 @@ export function usePickingFocusAndRefs({
 }) {
   const manualInputRef = useRef<HTMLInputElement>(null);
   const hiddenScannerRef = useRef<HTMLInputElement>(null);
-  const focusTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const itemRefs = useRef<Map<number, HTMLDivElement>>(new Map());
 
   const anyDialogOpen =
@@ -165,19 +164,15 @@ export function usePickingFocusAndRefs({
   }, [view, anyDialogOpen]);
 
   useEffect(() => {
-    if (view === "picking") {
-      setTimeout(maintainFocus, 100);
-      return () => {
-        if (focusTimeoutRef.current) clearTimeout(focusTimeoutRef.current);
-      };
-    }
-  }, [view, maintainFocus]);
-
-  useEffect(() => {
-    if (!anyDialogOpen) {
-      setTimeout(maintainFocus, 100);
-    }
-  }, [anyDialogOpen, maintainFocus]);
+    if (view !== "picking" || anyDialogOpen) return;
+    const focusTimer = setTimeout(() => {
+      // If the picker focused the visible field during the delay, keep the
+      // whole barcode (and its Enter suffix) on that same input.
+      if (manualInputRef.current === document.activeElement) return;
+      maintainFocus();
+    }, 100);
+    return () => clearTimeout(focusTimer);
+  }, [view, anyDialogOpen, maintainFocus]);
 
   useEffect(() => {
     if (view === "picking") {

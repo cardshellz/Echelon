@@ -20,8 +20,12 @@ test("stocked picker restores the durable count after a committed reply is lost"
   const queueResponse = await queue;
   expect(queueResponse.status(), await queueResponse.text()).toBe(200);
 
-  await page.getByTestId("card-order-1").click();
-  await page.getByRole("button", { name: "List View", exact: true }).click();
+  // Freeze browser time before selecting work so the delayed autofocus can
+  // be fired on demand, while a manual barcode is already being entered.
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1_000));
+  await page.getByTestId("card-order-1").evaluate((card: HTMLElement) => card.click());
+  await page.getByRole("button", { name: "List View", exact: true }).evaluate((button: HTMLElement) => button.click());
   const scan = page.getByTestId("input-scan-sku-list");
   const row = page.getByTestId("list-item-11");
   await expect(row).toContainText("2/6");
@@ -44,8 +48,15 @@ test("stocked picker restores the durable count after a committed reply is lost"
     await route.abort("connectionreset");
   });
 
-  await scan.fill("901234567891");
-  await scan.press("Enter");
+  await scan.evaluate((input: HTMLInputElement) => input.focus());
+  await page.keyboard.insertText("901234");
+  await expect(scan).toHaveValue("901234");
+  await page.clock.runFor(125);
+  await expect(scan).toBeFocused();
+  await page.keyboard.insertText("567891");
+  await expect(scan).toHaveValue("901234567891");
+  await page.clock.resume();
+  await page.keyboard.press("Enter");
   await expect.poll(() => firstStatus).toBe(200);
   await expect.poll(() => retainedCommandId).toBeTruthy();
   const first = JSON.parse(attempts[0].body ?? "{}");
