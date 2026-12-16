@@ -20,3 +20,42 @@ Invariant violations exit 12 under TLC 1.8.0. The failing cases are negative con
 Two orders each have two stable command keys and two reserved units, with two unreserved units shared by both orders. Each physical pick moves one unit; stock changes and command receipts are atomic. The scanner may lose a committed response and replay the same order/key. A short marker can be set and reopened without moving stock. Replenishment moves one unreserved unit to a separate destination counter. The exhaustive state graph covers all reachable interleavings **within these bounds only**. The receipt count and physical progress are independent variables; the reservation and conservation invariants compare the resulting movements.
 
 The model does not show that the application uses one atomic commit, that it keeps and resends a stable key, that users can always recover or that any path meets a latency target. It omits restarts before a commit, incorrect keys, lock timing, multi-unit actions, rollback failures, bin identity and provider calls. Deadlock checking is intentionally disabled because all modeled work may terminate. Check the real TypeScript/PostgreSQL path separately using disposable fixtures before making implementation or release claims.
+
+## Shared donor case
+
+`SharedDonorRecovery` models two orders with separate intent keys, one shared case,
+one intact case reserved for a different order, and loose stock already reserved
+for somebody else. Either order may start the shared break. The model treats
+opening the case, accounting for both orders' entitlements, and committing the
+first scan receipt as atomic. Entitlements are an abstraction, not a claim that
+application tables always materialize both orders' pack reservations immediately.
+
+Run with the same TLC entry point as above, substituting the module and configs below.
+Use a separate metadata directory for each run. With TLC builds that support it,
+`-noGenerateSpecTE` avoids writing replay artifacts into the working tree.
+
+| Configuration | Observed with TLC revision `5e4bb0c` |
+| --- | --- |
+| `SharedDonorRecovery.cfg` | Pass; 841 generated, 196 distinct, 0 remaining, depth 5 |
+| `shared-donor-replay-splits.cfg` | `OneBreak` fails; the retry opens a second case (exit 12) |
+| `shared-donor-borrow-protected.cfg` | `ReservationsProtected` fails; another order's loose reservation changes (exit 12) |
+
+The companion `canonical-pick-case-break.integration.test.ts` cases create real
+claims on disposable PostgreSQL for the donor, follower, and a third order with
+an intact case reserved. They launch the two physical commands in both submission
+orders (plus a deterministic prepared-then-superseded claim), assert one case break and one movement, FIFO charge, and receipt per order,
+then replay the discarded result without a second write. They verify the original
+pick-face lot and the third order's resource and lot reservation remain intact.
+A claim may legitimately be superseded during the race. When a losing command
+references the superseded claim it must fail closed, with no receipt, pick or
+cost; the test uses the existing audited strict-rebind primitive to move **only**
+that claim reference before retrying the original key. This proves the recovery
+primitive and its custody effects, not that the normal scanner calls it
+automatically. Confirm that separately through WMS/browser, including a changed
+bin or changed quantity, before adding any automatic retry.
+
+The connected browser test is a different scenario with stock already at the
+pick face. It advances delayed autofocus while a barcode is partially entered,
+then drops the first **committed** scan response at the browser edge. The screen
+must recover the durable count without repeating the write and accept a fresh
+scan. No handheld or live warehouse timing was measured.
