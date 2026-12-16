@@ -95,6 +95,7 @@ export async function installCutoverCompositionMigrations(pool: Pool): Promise<v
     "0718_inventory_model_behavior.sql",
     "900000009000018120002_inventory_publication_quantity_consistency.sql",
     "900000079000022060001_availability_claim_pooled_shares.sql",
+    "900000085000022210001_exclusive_package_conversion_outputs.sql",
   ]) await pool.query(readFileSync(resolve(process.cwd(), "migrations", file), "utf8"));
 }
 

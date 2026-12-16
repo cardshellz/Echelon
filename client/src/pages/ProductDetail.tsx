@@ -885,7 +885,7 @@ export default function ProductDetail() {
                             : "Inventory behavior cannot be edited until live authority is confirmed."}
                         </p>
                         <p className="mt-1 text-xs text-muted-foreground">
-                          Choose Physical only, Package hierarchy or Build managed on Variants. Review and apply changes to update ATP and warehouse execution together.
+                          Choose Physical only, Package conversions or Build managed on Variants. Review and apply changes to update ATP and warehouse execution together.
                         </p>
                         <Button variant="outline" size="sm" className="mt-3" onClick={() => setActiveTab("variants")}>
                           Manage inventory behavior

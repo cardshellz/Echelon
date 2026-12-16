@@ -1,3 +1,4 @@
+import { exclusivePackageOutputConflicts, type ExclusivePackageOutput } from "@shared/inventory/package-conversion-routes";
 import {
   createTransformationModelDraftRequestSchema,
   createTransformationModelDraftResultSchema,
@@ -24,6 +25,7 @@ export type PackageConversionEdit = {
   baseline: SupplyTransformationsAdminView;
   paths: PathDraft[];
   nextRowId: number;
+  exclusivePackageOutputs: ExclusivePackageOutput[];
   inventoryBehavior: InventoryBehavior;
   buildToPromiseEnabled: boolean;
   recipeBindings: CreateTransformationModelDraftRequest["recipeBindings"];
@@ -68,6 +70,7 @@ export function beginPackageConversionEdit(view: SupplyTransformationsAdminView)
   const unitRefreshes = model && lifecycle && inventoryBehavior === "package_hierarchy"
     ? staleLadderUnitRefreshes(baseline.variants, { ...model, ...lifecycle.definition }) : [];
   return { baseline, paths: applyLadderUnitRefreshes(prefilled.paths, unitRefreshes), nextRowId: prefilled.nextRowId,
+    exclusivePackageOutputs: model?.exclusivePackageOutputs ?? [],
     inventoryBehavior, buildToPromiseEnabled: lifecycle?.definition.buildToPromiseEnabled ?? false,
     recipeBindings: (lifecycle?.definition.bindings ?? []).map(binding => ({ bindingKey: binding.bindingKey,
       recipeId: binding.recipeId, relationshipRole: binding.relationshipRole, warehouseId: binding.warehouseId })),
@@ -120,6 +123,7 @@ export function packageConversionHasChanges(edit: PackageConversionEdit): boolea
   const comparable = (paths: PathDraft[]) => JSON.stringify(paths.map(({ rowId: _rowId, ...path }) => path)
     .sort((a, b) => a.sourceVariantId - b.sourceVariantId || a.destinationVariantId - b.destinationVariantId));
   return comparable(original) !== comparable(edit.paths)
+    || JSON.stringify(model?.exclusivePackageOutputs ?? []) !== JSON.stringify(edit.exclusivePackageOutputs)
     || model?.inventoryBehavior !== edit.inventoryBehavior
     || (model?.buildToPromiseEnabled ?? false) !== edit.buildToPromiseEnabled
     || JSON.stringify((model?.bindings ?? []).map(binding => ({ bindingKey: binding.bindingKey, recipeId: binding.recipeId,
@@ -141,7 +145,14 @@ export function buildPackageConversionCommand(edit: PackageConversionEdit, idemp
         ? { ...model, ...lifecycle.definition } : null);
     if (ladderIssues.length) throw new Error(ladderIssues.join(" "));
   }
+  const conflicts = exclusivePackageOutputConflicts(edit.paths, edit.exclusivePackageOutputs);
+  if (conflicts.length) throw new Error("A conversion route violates an exclusive output. Review the conflicting routes before saving.");
+  if (edit.inventoryBehavior !== "package_hierarchy" && edit.exclusivePackageOutputs.length) {
+    throw new Error("Remove exclusive outputs explicitly before changing the inventory behavior.");
+  }
   const definition = {
+    ...((model?.exclusivePackageOutputs !== undefined || edit.exclusivePackageOutputs.length > 0)
+      ? { exclusivePackageOutputs: edit.exclusivePackageOutputs } : {}),
     inventoryBehavior: edit.inventoryBehavior,
     buildToPromiseEnabled: edit.buildToPromiseEnabled,
     paths: edit.paths.map(path => ({

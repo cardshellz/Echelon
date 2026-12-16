@@ -123,15 +123,15 @@ export function packageLadderModelEditIssues(
   variants: readonly TransformationAdminVariant[],
   model: TransformationAdminModel | null,
 ): string[] {
-  const issues = catalogIssues(variants);
+  const issues = catalogIssues(variants, false);
   if (model === null) return issues;
   const parsed = transformationAdminModelSchema.safeParse(model);
   if (!parsed.success) return [...issues, "The existing model has an invalid shape; review it in Supply & Transformations."];
   if (model.bindings.length > 0) {
-    issues.push("This model contains recipe bindings. The simplified ladder cannot save it without re-snapshotting recipe authority; use Supply & Transformations.");
+    issues.push("This model contains recipe bindings. The conversion editor cannot save it without re-snapshotting recipe authority; use Supply & Transformations.");
   }
   if (model.validationState !== "valid") issues.push("The existing model is invalid; resolve its validation blockers in Supply & Transformations.");
-  if (model.lifecycleStatus === "retired") issues.push("A retired model cannot be edited in the package ladder.");
+  if (model.lifecycleStatus === "retired") issues.push("A retired model cannot be edited here.");
   if (model.buildToPromiseEnabled && model.bindings.length === 0) {
     issues.push("Build-to-promise is enabled without recipe authority; review the existing model before editing.");
   }
@@ -159,7 +159,7 @@ export function packageLadderModelEditIssues(
     }
     if (!refreshable.has(identity) && (source.unitsPerVariant !== path.sourceUnitsPerVariant
       || destination.unitsPerVariant !== path.destinationUnitsPerVariant)) {
-      issues.push(`Path ${identity} has catalog unit snapshot drift; the ladder cannot silently refresh it.`);
+      issues.push(`Path ${identity} has catalog unit snapshot drift; this editor cannot silently refresh it.`);
     }
     if ((path.operationType === "break_pack" && source.unitsPerVariant <= destination.unitsPerVariant)
       || (path.operationType === "assemble_pack" && source.unitsPerVariant >= destination.unitsPerVariant)
@@ -169,7 +169,7 @@ export function packageLadderModelEditIssues(
     if (path.authorityState === "allowed"
       && BigInt(path.inputQty) * BigInt(path.sourceUnitsPerVariant)
         !== BigInt(path.outputQty) * BigInt(path.destinationUnitsPerVariant)) {
-      issues.push(`Path ${identity} does not conserve base units; the ladder cannot change its authority.`);
+      issues.push(`Path ${identity} does not conserve base units; this editor cannot change its authority.`);
     }
   }
   return issues;
@@ -199,7 +199,7 @@ export function staleLadderUnitRefreshes(
   variants: readonly TransformationAdminVariant[],
   model: TransformationAdminModel | null,
 ): LadderUnitRefresh[] {
-  if (model === null || catalogIssues(variants).length > 0) return [];
+  if (model === null || catalogIssues(variants, false).length > 0) return [];
   const byId = new Map(variants.map((variant) => [variant.id, variant]));
   const refreshes: LadderUnitRefresh[] = [];
   for (const path of model.paths) {
@@ -243,7 +243,7 @@ export function applyLadderUnitRefreshes(paths: readonly PathDraft[], refreshes:
   });
 }
 
-function catalogIssues(variants: readonly TransformationAdminVariant[]): string[] {
+function catalogIssues(variants: readonly TransformationAdminVariant[], requireDistinctSizes = true): string[] {
   if (variants.some((variant) => !transformationAdminVariantSchema.safeParse(variant).success)) {
     return ["Package variants require valid identifiers and positive exact integer unit counts within the supported database range."];
   }
@@ -254,7 +254,7 @@ function catalogIssues(variants: readonly TransformationAdminVariant[]): string[
     return ["A package ladder can contain variants from only one product."];
   }
   const active = variants.filter((variant) => variant.isActive);
-  if (new Set(active.map((variant) => variant.unitsPerVariant)).size !== active.length) {
+  if (requireDistinctSizes && new Set(active.map((variant) => variant.unitsPerVariant)).size !== active.length) {
     return ["Equal-size active variants make package adjacency ambiguous; use explicit directed paths in Supply & Transformations."];
   }
   return [];

@@ -74,6 +74,9 @@ describe("product overview active package sharing", () => {
   });
 
   it("collapses long path lists and preserves every named direction", () => {
+    state.data!.variants.push(...[3,4,5].map(id => ({
+      ...state.data!.variants[1]!, id, sku: `P5-${id}`, name: `Alternate pack ${id}`,
+    })));
     state.data!.activeModel!.paths = Array.from({ length: 4 }, (_, index) => ({
       ...model().paths[0]!, sourceVariantId: index + 2,
     }));
@@ -81,7 +84,7 @@ describe("product overview active package sharing", () => {
     expect(html).toContain("<details>");
     expect(html).toContain("4 allowed directions");
     expect(html).toContain("1 P5 → 5 EA");
-    expect(html).toContain("1 Variant #5 → 5 EA");
+    expect(html).toContain("1 P5-5 → 5 EA");
   });
 
   it("does not read or expose cached sharing without planning view permission", () => {
@@ -109,8 +112,8 @@ describe("product overview active package sharing", () => {
       ssrPath: "/products/10",
       children: createElement(ProductConversionCard, { productId: 10, enabled: true }),
     }));
-    expect(html).toContain("Inventory behavior");
-    expect(html).toContain("Package hierarchy");
+    expect(html).toContain("Active conversions");
+    expect(html).toContain("Package conversions");
     expect(html).toContain("Edit inventory behavior");
     expect(useQuery).toHaveBeenCalled();
   });

@@ -1,3 +1,9 @@
+import * as databaseSchema from "@shared/schema";
+import { PostgresInventoryQuantityLedger } from "../../../inventory/infrastructure/quantity-ledger.repository";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { InventoryAvailabilityMasterDataService } from "../../application/inventory-availability-master-data.service";
+import { PostgresTransformationExecutionAuthorityRepository } from "../../infrastructure/transformation-execution-authority.repository";
+import { syncProductPackagingTransformationModel } from "../../infrastructure/catalog-packaging-model-sync.repository";
 import type { PoolClient } from "pg";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -339,6 +345,148 @@ dbDescribe.sequential("cutover composition with actual snapshot, claim and recei
   it("applies a product draft after completed migration without altering custody or authority", async () => {
     await proveRoutineDefinitionApply(database);
   }, 20000);
+  it("keeps the two exact case outputs through draft, review, apply, stock planning and variant sync", async () => {
+    // The preceding safety test installs a business hold of one package.
+    // Disable it through the real reviewed owner so each one-case donor is visible.
+    const off = (await database.pool.query(`INSERT INTO inventory.promise_safety_policy_versions
+      (scope_key,scope_type,version,policy_mode,definition_hash,change_reason,idempotency_key,request_hash,created_by,supersedes_policy_id)
+      SELECT 'business','business',v.version+1,'off',repeat('7',64),'Isolate package routing','package-test-safety-off',repeat('7',64),'operator',v.id
+      FROM inventory.promise_safety_policy_heads h JOIN inventory.promise_safety_policy_versions v ON v.id=h.active_policy_id
+      WHERE h.scope_key='business' RETURNING id`)).rows[0];
+    const safetyHead = (await database.pool.query(`UPDATE inventory.promise_safety_policy_heads
+      SET draft_policy_id=$1,revision=revision+1 WHERE scope_key='business' RETURNING revision::text`, [off.id])).rows[0];
+    const safety = new SafetyDefinitionService(new PostgresSafetyDefinitionStore(database.pool));
+    const safetySelection = { scopeKey:"business",draftPolicyId:off.id,expectedHeadRevision:safetyHead.revision,expectedDefinitionHash:"7".repeat(64) };
+    const safetyReview = await safety.review(safetySelection);
+    await safety.apply({ ...safetySelection,expectedReviewHash:safetyReview.reviewHash,idempotencyKey:"package-test-safety-off-apply" },"operator");
+    await database.pool.query(`INSERT INTO catalog.products(id,sku) VALUES(21,'EG-SLV-3X7');
+      INSERT INTO catalog.product_variants(id,product_id,sku,units_per_variant,uom_type)
+      VALUES(214,21,'EG-SLV-3X7-P50',50,'pack'),(215,21,'EG-SLV-3X7-P100',100,'pack'),
+            (216,21,'EG-SLV-3X7-C2500',2500,'case'),(217,21,'EG-SLV-3X7-C5000',5000,'case');
+      INSERT INTO warehouse.product_locations(id,product_variant_id,warehouse_location_id)
+      VALUES(214,214,100),(215,215,100),(216,216,100),(217,217,100);
+      INSERT INTO inventory.inventory_levels(id,warehouse_location_id,product_variant_id,variant_qty,reserved_qty,picked_qty,packed_qty)
+      VALUES(216,100,216,0,0,0,0),(217,100,217,0,0,0,0);
+      INSERT INTO inventory.inventory_lots(id,warehouse_location_id,product_variant_id,qty_on_hand,qty_reserved,qty_picked,
+        status,received_at,unit_cost_mills,po_unit_cost_mills,packaging_cost_mills,landed_cost_mills,total_unit_cost_mills)
+      VALUES(216,100,216,0,0,0,'active',now(),100,100,0,0,100),
+            (217,100,217,0,0,0,'active',now(),100,100,0,0,100);`);
+    const ledger = new PostgresInventoryQuantityLedger();
+    const setDonor = async (variantId: number, previousVariantId?: number) => {
+      const client = await database.pool.connect();
+      try {
+        await client.query("BEGIN");
+        const movement = (id: number, onHand: number) => ({ inventoryLotId:id,inventoryLevelId:id,
+          productVariantId:id,warehouseLocationId:100,warehouseId:1,delta:{ onHand,reserved:0,picked:0,packed:0 } });
+        await ledger.postInsideTransaction(client, { contractVersion:"inventory_quantity_v1",kind:"adjust",actor:"operator",
+          reason:"Stage the donor in disposable acceptance",idempotencyKey:`exact-case-donor-${variantId}`,
+          reference:{type:"conversion_test",id:String(variantId)},occurredAt:new Date().toISOString(),reversesCommandId:null,
+          movements:previousVariantId ? [movement(previousVariantId,-1),movement(variantId,1)] : [movement(variantId,1)] });
+        await client.query("COMMIT");
+      } catch (error) { await client.query("ROLLBACK"); throw error; }
+      finally { client.release(); }
+    };
+    await setDonor(216);
+    const modelStore = new PostgresInventoryAvailabilityMasterDataStore(drizzle(database.pool, { schema:databaseSchema }));
+    const author = new InventoryAvailabilityMasterDataService(modelStore);
+    const path = (sourceVariantId: number, destinationVariantId: number, outputQty: number) => ({
+      sourceVariantId, destinationVariantId, inputQty: 1, outputQty, operationType: "break_pack" as const,
+      authorityState: "allowed" as const, transformationRecipeBindingKey: null,
+    });
+    const request = { productId: 21, inventoryBehavior: "package_hierarchy" as const, expectedHeadRevision: "0",
+      buildToPromiseEnabled: false, paths: [path(216,214,50),path(217,215,50)], recipeBindings: [],
+      exclusivePackageOutputs: [{ sourceVariantId: 216,destinationVariantId: 214 },{ sourceVariantId: 217,destinationVariantId: 215 }],
+      changeReason: "Review exact 3x7 sleeve case outputs", idempotencyKey: "exact-case-outputs-draft" };
+    await expect(author.createTransformationModelDraft({ ...request, paths: [...request.paths,path(215,214,2)],
+      idempotencyKey: "exclusive-indirect-invalid" },"operator")).rejects.toThrow(/transformation graph is invalid/i);
+    const draft = await author.createTransformationModelDraft(request,"operator");
+    const draftView = await author.getSupplyTransformationsAdminView(21);
+    expect(draftView.activeModel).toBeNull();
+    expect(draftView.draftModel?.exclusivePackageOutputs).toEqual(request.exclusivePackageOutputs);
+    const product = new ProductDefinitionService(new PostgresProductDefinitionStore(database.pool));
+    const selection = { productId: 21,draftModelId:draft.modelId,expectedHeadRevision:draftView.head!.revision,
+      expectedDefinitionHash:draft.definitionHash };
+    const review = await product.review(selection);
+    expect(review).toMatchObject({ ready:true, blockers:[] });
+    expect(review.atp.filter(r => r.warehouseId===1 && [214,215].includes(r.variantId)).map(r=>[r.variantId,r.proposed])).toEqual([[214,"50"],[215,"0"]]);
+    await product.apply({ ...selection,expectedReviewHash:review.reviewHash,idempotencyKey:"exclusive-apply" },"operator");
+    const authority = new PostgresTransformationExecutionAuthorityRepository(drizzle(database.pool));
+    const execute = (source:number,sourceUnits:number,dest:number,destUnits:number) => authority.authorizePackageConversion({
+      productId:21,operation:"break_pack",source:{ productId:21,variantId:source,unitsPerVariant:sourceUnits },
+      destination:{ productId:21,variantId:dest,unitsPerVariant:destUnits },
+    });
+    await expect(execute(216,2500,214,50)).resolves.toMatchObject({ inputQty:1, outputQty:50 });
+    await expect(execute(217,5000,215,100)).resolves.toMatchObject({ inputQty:1, outputQty:50 });
+    await expect(execute(216,2500,215,100)).rejects.toThrow();
+    await expect(execute(217,5000,214,50)).rejects.toThrow();
+    await database.pool.query("UPDATE catalog.product_variants SET name='Revised case label' WHERE id=216");
+    expect(await syncProductPackagingTransformationModel(21,{ connectionPool:database.pool })).toMatchObject({
+      status:"skipped", reason:"reviewed_model_exists",
+    });
+    const live = await author.getSupplyTransformationsAdminView(21);
+    expect(live.activeModel).toMatchObject({ id:draft.modelId,exclusivePackageOutputs:request.exclusivePackageOutputs });
+    expect(live.activeModel?.paths).toHaveLength(2);
+    await setDonor(217,216);
+    const { captureActiveSupplySnapshotInsideTransaction } = await import("../../infrastructure/inventory-availability-shadow.repository");
+    const { projectCanonicalAtp } = await import("../../domain/inventory-availability-planner");
+    const client = await database.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const snap = await captureActiveSupplySnapshotInsideTransaction(client,21);
+      for (const [id,expected] of [[214,"0"],[215,"50"]] as const) {
+        expect(projectCanonicalAtp(snap,{ targetVariantId:id,scope:{ kind:"warehouse",warehouseId:1 } }).atpUnits).toBe(expected);
+      }
+    } finally { await client.query("ROLLBACK"); client.release(); }
+
+    // A committed order arrives from another session after the operator reviews
+    // a draft that would retire its donor. Apply must leave that claim untouched.
+    const retired = await author.createTransformationModelDraft({
+      ...request,expectedHeadRevision:live.head!.revision,paths:[path(216,214,50)],idempotencyKey:"retire-c5000-draft",
+    },"operator");
+    const retiringView = await author.getSupplyTransformationsAdminView(21);
+    const retireSelection = { productId:21,draftModelId:retired.modelId,
+      expectedHeadRevision:retiringView.head!.revision,expectedDefinitionHash:retired.definitionHash };
+    const emptyReview = await product.review(retireSelection);
+    expect(emptyReview.ready).toBe(true);
+    await database.pool.query(`INSERT INTO oms.oms_orders(id,status) VALUES(222,'pending');
+      INSERT INTO oms.oms_order_lines(id,order_id,product_variant_id,sku,requires_shipping,quantity,authority_fulfillable_quantity,wms_materialized_quantity,authorization_status)
+      VALUES(222,222,215,'EG-SLV-3X7-P100',true,1,1,1,'authorized');
+      INSERT INTO wms.orders(id,warehouse_id,warehouse_status,on_hold,channel_id,source,external_order_id,oms_fulfillment_order_id,fulfillment_partition_key)
+      VALUES(222,1,'ready',0,36,'shopify','conversion-test-order','conversion-test-fo','default');
+      INSERT INTO wms.order_items(id,order_id,oms_order_line_id,source_item_id,sku,product_id,quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping)
+      VALUES(222,222,222,'conversion-test-line','EG-SLV-3X7-P100',215,1,0,0,'pending',false,1)`);
+    const claims = new PostgresInventoryAvailabilityClaimRepository(new PostgresCanonicalClaimInventoryRepository(),database.pool);
+    const claim = await claims.claimOrder({ orderId:222,idempotencyKey:"claim-while-review-open",actor:"operator",reason:"Synthetic accepted demand" });
+    expect(claim.outcome).toBe("claimed");
+    if (claim.outcome !== "claimed") throw new Error("Expected an open package claim.");
+    const state = async () => (await database.pool.query(`
+      SELECT head.active_model_id,head.draft_model_id,level.variant_qty,level.reserved_qty,
+        claim.status,(SELECT count(*)::int FROM inventory.inventory_publication_outbox) AS publications
+      FROM inventory.transformation_model_heads head
+      CROSS JOIN inventory.inventory_levels level
+      CROSS JOIN inventory.availability_claims claim
+      WHERE head.product_id=21 AND level.id=217 AND claim.id=$1`, [claim.claimId])).rows[0];
+    const before = await state();
+    expect(before).toMatchObject({ active_model_id:draft.modelId,draft_model_id:retired.modelId,variant_qty:1,reserved_qty:1,status:"active" });
+    await expect(product.apply({ ...retireSelection,expectedReviewHash:emptyReview.reviewHash,idempotencyKey:"stale-retire-apply" },"operator"))
+      .rejects.toMatchObject({ code:"DEFINITION_REVIEW_STALE" });
+    expect(await state()).toEqual(before);
+    const blockedReview = await product.review(retireSelection);
+    expect(blockedReview).toMatchObject({ ready:false,pendingConversionWork:1 });
+    await expect(product.apply({ ...retireSelection,expectedReviewHash:blockedReview.reviewHash,idempotencyKey:"blocked-retire-apply" },"operator"))
+      .rejects.toMatchObject({ code:"DEFINITION_REVIEW_BLOCKED" });
+    expect(await state()).toEqual(before);
+    await database.pool.query("UPDATE wms.orders SET warehouse_status='cancelled' WHERE id=222");
+    await claims.releaseOrderClaim({ orderId:222,expectedClaimId:claim.claimId,disposition:"cancel",
+      idempotencyKey:"resolve-test-claim",actor:"operator",reason:"Resolve synthetic order before retiring its rule" });
+    const freshReview = await product.review(retireSelection);
+    expect(freshReview.ready).toBe(true);
+    expect(freshReview.atp.find(row=>row.warehouseId===1 && row.variantId===215)?.proposed).toBe("0");
+    await product.apply({ ...retireSelection,expectedReviewHash:freshReview.reviewHash,idempotencyKey:"fresh-retire-apply" },"operator");
+    await expect(execute(217,5000,215,100)).rejects.toThrow();
+    await expect(execute(216,2500,214,50)).resolves.toMatchObject({ outputQty:50 });
+  }, 30000);
+
 });
 
 dbDescribe.sequential.each([

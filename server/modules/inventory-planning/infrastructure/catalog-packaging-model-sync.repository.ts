@@ -13,7 +13,6 @@ import {
 import { acquireInventoryCutoverFenceInsideTransaction } from "./inventory-cutover-admission-fence.repository";
 import { promoteInventoryCutoverDefinitionsInsideTransaction } from "./inventory-cutover-definitions.repository";
 import {
-  loadTransformationModel,
   PostgresInventoryAvailabilityMasterDataStore,
 } from "./inventory-availability-master-data.repository";
 import {
@@ -23,7 +22,7 @@ import {
 
 const TRANSFORMATION_MODEL_LOCK_NAMESPACE = 918422;
 const DEFAULT_SYNC_ACTOR = "system:catalog-packaging-sync";
-const DEFAULT_SYNC_REASON = "Auto-synced same-product package hierarchy break paths from catalog variants.";
+const DEFAULT_SYNC_REASON = "Initialized exact-SKU inventory without granting conversion paths.";
 
 export type CatalogPackagingModelSyncResult =
   | {
@@ -85,9 +84,8 @@ export async function syncProductPackagingTransformationModel(
       await client.query<{
         authority: string;
         activation_run_id: string | null;
-        active_configuration_run_id: string | null;
       }>(
-        `SELECT authority, activation_run_id::text, active_configuration_run_id::text
+        `SELECT authority, activation_run_id::text
          FROM inventory.availability_runtime_authority
          WHERE singleton_key = true`,
       )
@@ -95,11 +93,22 @@ export async function syncProductPackagingTransformationModel(
     if (
       !authorityCheck ||
       authorityCheck.authority !== "canonical" ||
-      !authorityCheck.activation_run_id ||
-      authorityCheck.active_configuration_run_id !== null
+      !authorityCheck.activation_run_id
     ) {
       await client.query("COMMIT");
       return { status: "skipped", productId, reason: "canonical_authority_not_active" };
+    }
+
+    // Ordinary edits do not need the exclusive admission fence. Recheck
+    // under the owner lock below before the only remaining write, bootstrap.
+    const existingHead = (await client.query<{ active_model_id: number | null; draft_model_id: number | null }>(
+      "SELECT active_model_id, draft_model_id FROM inventory.transformation_model_heads WHERE product_id=$1",
+      [productId],
+    )).rows[0];
+    if (existingHead?.draft_model_id != null || existingHead?.active_model_id != null) {
+      await client.query("COMMIT");
+      return { status: "skipped", productId,
+        reason: existingHead.draft_model_id != null ? "unapplied_draft_exists" : "reviewed_model_exists" };
     }
 
     // Lock order matches PostgresSafetyDefinitionStore.set and PostgresProductDefinitionStore.apply:
@@ -142,6 +151,11 @@ export async function syncProductPackagingTransformationModel(
       return { status: "skipped", productId, reason: "unapplied_draft_exists" };
     }
 
+    if (headRow?.active_model_id != null) {
+      await client.query("COMMIT");
+      return { status: "skipped", productId, reason: "reviewed_model_exists" };
+    }
+
     const variantRows = (
       await client.query<{
         id: number;
@@ -172,10 +186,6 @@ export async function syncProductPackagingTransformationModel(
     ).rows[0];
 
     const txDrizzle = drizzle(client);
-    const existingActiveModel = headRow?.active_model_id != null
-      ? await loadTransformationModel(txDrizzle, headRow.active_model_id)
-      : null;
-
     const variants: PackagingSyncVariantSnapshot[] = variantRows.map((row) => ({
       id: Number(row.id),
       productId: Number(row.product_id),
@@ -194,15 +204,7 @@ export async function syncProductPackagingTransformationModel(
       },
       variants,
       activeRecipeCount: Number(recipeCountRow?.cnt ?? 0),
-      existingActiveModel: existingActiveModel
-        ? {
-            definitionHash: existingActiveModel.definitionHash,
-            inventoryBehavior: existingActiveModel.inventoryBehavior ?? null,
-            buildToPromiseEnabled: existingActiveModel.buildToPromiseEnabled,
-            paths: existingActiveModel.paths,
-            recipeBindings: existingActiveModel.bindings,
-          }
-        : null,
+      existingActiveModel: null,
       hasUnappliedDraft: false,
     });
 

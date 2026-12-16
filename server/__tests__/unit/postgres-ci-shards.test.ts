@@ -168,6 +168,7 @@ describe("PostgreSQL CI coverage and isolation", () => {
       "server/modules/dropship/__tests__/integration/dropship-cost-schedule.integration.test.ts",
       "server/modules/inventory-planning/__tests__/integration/inventory-publication-failure-cleanup.integration.test.ts",
       "server/modules/inventory-planning/__tests__/integration/canonical-pick-case-break.integration.test.ts",
+      "server/modules/inventory-planning/__tests__/integration/exclusive-package-conversion.integration.test.ts",
       "server/modules/oms/__tests__/integration/oms-line-authority-grant.integration.test.ts",
       "server/modules/orders/__tests__/integration/picking-assignment-release.integration.test.ts",
       "server/modules/orders/__tests__/integration/picking-progress-owner.integration.test.ts",
