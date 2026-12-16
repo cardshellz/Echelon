@@ -2,6 +2,8 @@ import { SupplierHeaderCosts } from "@/features/purchasing/SupplierHeaderCosts";
 import { ReceiptInvoiceCosts } from "@/features/purchasing/ReceiptInvoiceCosts";
 import { FreightInvoiceCosts } from "@/features/purchasing/FreightInvoiceCosts";
 import { InvoiceTransitionHistory, InvoiceTransitionReview } from "@/features/purchasing/InvoiceTransitionReview";
+import { InvoiceSettlementReview } from "@/features/purchasing/InvoiceSettlementReview";
+import { disputeOverrideHistorySchema, invoiceSettlementSchema } from "@shared/procurement/ap-invoice-settlement";
 import { VoidVendorBillDialog } from "@/features/purchasing/VoidVendorBillDialog";
 import type { ApInvoiceTransitionAction } from "@shared/procurement/ap-invoice-transition";
 import { createFinancialCommandIntentStore, financialCommandFetchJson } from "@/lib/financial-command";
@@ -11,7 +13,7 @@ import { useApPaymentCommands } from "@/features/purchasing/use-ap-payment-comma
 import { formatPaymentAmount, parsePaymentAmount, recordPaymentInputSchema } from "@/lib/ap-payment-command";
 import { formatPaymentCalendarDate } from "@shared/procurement/ap-payment-contract";
 import { InvoicePurchaseOrderSelector } from "@/features/purchasing/InvoicePurchaseOrderSelector";
-import { invalidateApInvoiceQueries, invalidateApPaymentQueries } from "@/features/purchasing/ap-work-list-query";
+import { invalidateApPaymentQueries } from "@/features/purchasing/ap-work-list-query";
 import { InvoiceLineCostReview } from "@/features/purchasing/InvoiceLineCostReview";
 import { PurchaseTaxReview } from "@/features/purchasing/PurchaseTaxReview";
 import { invalidatePurchaseCosts } from "@/lib/invalidate-purchase-costs";
@@ -154,6 +156,14 @@ function LinkPoDialogContent({ invoice, linkPoId, setLinkPoId, linkPoMutation, o
 }
 
 // ── Main Component ──
+function recordableAmount(input: string): number | null {
+  try { return parsePaymentAmount(input); }
+  catch (error) {
+    if (!(error instanceof Error)) throw error;
+    return null;
+  }
+}
+
 export default function APInvoiceDetail() {
   const { hasPermission } = useAuth();
   const { toast } = useToast();
@@ -175,6 +185,7 @@ export default function APInvoiceDetail() {
   const [paymentVoidReason, setPaymentVoidReason] = useState("");
   const [showLinkPoDialog, setShowLinkPoDialog] = useState(false);
   const [showPaymentDialog, setShowPaymentDialog] = useState(false);
+  const [overrideReason, setOverrideReason] = useState("");
   const [showAddLineDialog, setShowAddLineDialog] = useState(false);
   const [linkPoId, setLinkPoId] = useState("");
 
@@ -206,6 +217,23 @@ export default function APInvoiceDetail() {
   });
 
   const sourceCapabilities = invoiceSourceCapabilitiesSchema.safeParse(!invoiceRefreshing && !invoiceError && invoice?.id === invoiceId ? invoice.sourceCapabilities : undefined);
+  const matchResult = invoiceSettlementSchema.safeParse(invoice?.match);
+  const settlement = matchResult.success ? matchResult.data : undefined;
+  const payable = settlement?.payableCents ?? invoice?.balanceCents;
+  const overrideAuthorized = hasPermission("purchasing", "approve") && hasPermission("purchasing", "override_disputed_payment");
+  const overrideHistory = overrideAuthorized && !invoiceError && !invoiceRefreshing && invoice?.id === invoiceId && invoice?.overrideHistory !== undefined
+    ? disputeOverrideHistorySchema.safeParse(invoice.overrideHistory) : undefined;
+  const canOverride = overrideAuthorized && settlement && !settlement.sourceIssue
+    && settlement.heldCents > 0 && !settlement.lines.some(line => line.basis === "missing_link");
+  const amountInput = recordableAmount(payment.amountDollars);
+  const overrideAmount = amountInput !== null && amountInput > payable ? amountInput - payable : 0;
+  const paymentLimitError = amountInput !== null && amountInput > invoice?.balanceCents ? "This exceeds the open balance."
+    : overrideAmount > 0 && !canOverride ? "Pay the matched amount or request a disputed payment override." : null;
+  function openPayment() {
+    setPayment(previous => ({ ...previous, amountDollars: centsToDollarString(payable) }));
+    setOverrideReason("");
+    setShowPaymentDialog(true);
+  }
   const sourceUnavailableReason = "Invoice source ownership could not be verified. Reload the invoice before changing its financial records.";
   const poLinkCapability = sourceCapabilities.success ? sourceCapabilities.data.purchaseOrderLinks : null;
   const editCapability = apInvoiceEditCapabilitySchema.safeParse(invoice?.capabilities?.edit);
@@ -234,7 +262,7 @@ export default function APInvoiceDetail() {
   const invalidate = () => {
     void invalidatePurchaseCosts(queryClient);
     queryClient.invalidateQueries({ queryKey: [`/api/vendor-invoices/${invoiceId}`] });
-    void invalidateApInvoiceQueries(queryClient);
+    void invalidateApPaymentQueries(queryClient);
     queryClient.invalidateQueries({ queryKey: ["/api/ap/summary"] });
     queryClient.invalidateQueries({ queryKey: ["/api/ap/command-events?limit=8"] });
     queryClient.invalidateQueries({ queryKey: [`/api/vendor-invoices/${invoiceId}/transition-history`] });
@@ -294,9 +322,13 @@ export default function APInvoiceDetail() {
       if (!canPay || !invoiceId) throw new Error("Payment recording is unavailable. Reload the invoice and verify approval permission before continuing.");
       if (!sourceCapabilities.success || !sourceCapabilities.data.payment.allowed) throw new Error(sourceCapabilities.success ? sourceCapabilities.data.payment.reason : sourceUnavailableReason);
       const amount = parsePaymentAmount(payment.amountDollars);
+      if (paymentLimitError) throw new Error(paymentLimitError);
+      const disputeOverride = overrideAmount > 0 && canOverride && settlement ? {
+        amountCents: overrideAmount, reason: overrideReason, settlementVersion: settlement.version,
+      } : undefined;
       const payload = recordPaymentInputSchema.parse({ vendorId: invoice.vendorId, paymentDate: payment.paymentDate, paymentMethod: payment.paymentMethod,
         referenceNumber: payment.referenceNumber || undefined, checkNumber: payment.checkNumber || undefined, bankAccountLabel: payment.bankAccountLabel || undefined,
-        totalAmountCents: amount, notes: payment.notes || undefined, allocations: [{ vendorInvoiceId: invoiceId, appliedAmountCents: amount }] });
+        totalAmountCents: amount, notes: payment.notes || undefined, allocations: [{ vendorInvoiceId: invoiceId, appliedAmountCents: amount, disputeOverride }] });
       return paymentCommands.execute({ operation: "record_payment", originInvoiceId: invoiceId, payload });
     },
     onError: (error: Error) => { invalidate(); toast({ title: "Payment request requires attention", description: error.message, variant: "destructive" }); },
@@ -468,7 +500,8 @@ export default function APInvoiceDetail() {
   const canDispute = hasPermission("purchasing", "edit") && ["received", "approved", "partially_paid"].includes(status);
   const canVoid = hasPermission("purchasing", "approve") && status !== "voided" && (invoice.creditedAmountCents ?? 0) === 0 && invoice.hasSupplierCreditHistory === false;
   const hasActivePaidAmount = Number(invoice.paidAmountCents ?? 0) > 0;
-  const canPay = !invoiceError && !invoiceRefreshing && hasPermission("purchasing", "approve") && sourceCapabilities.success && sourceCapabilities.data.payment.allowed && !invoice.paymentReviewRequired && !invoice.settlementReviewRequired && ["approved", "partially_paid"].includes(status);
+  const canPay = !invoiceError && !invoiceRefreshing && hasPermission("purchasing", "approve") && sourceCapabilities.success && sourceCapabilities.data.payment.allowed && !invoice.paymentReviewRequired && !invoice.settlementReviewRequired && ["approved", "partially_paid"].includes(status)
+    && (invoice.match === undefined || settlement) && !settlement?.sourceIssue && (payable > 0 || canOverride);
   // Evidence attachments and reviewed quantity corrections retain their own owners.
   const canManageAttachments = hasPermission("purchasing", "edit") && status !== "voided";
   const canRunMatch = hasPermission("purchasing", "edit") && status !== "voided";
@@ -554,10 +587,7 @@ export default function APInvoiceDetail() {
               </Button>
             )}
             {canPay && (
-              <Button size="sm" disabled={paymentCommands.blocked} onClick={() => {
-                setPayment(p => ({ ...p, amountDollars: centsToDollarString(invoice.balanceCents) }));
-                setShowPaymentDialog(true);
-              }}>
+              <Button size="sm" disabled={paymentCommands.blocked} onClick={openPayment}>
                 <CreditCard className="h-4 w-4 mr-1" />
                 Record Payment
               </Button>
@@ -615,6 +645,10 @@ export default function APInvoiceDetail() {
           </CardContent>
         </Card>
       </div>
+
+      {settlement && status !== "voided" && (settlement.sourceIssue || settlement.hasPriceVariance || settlement.heldCents > 0) &&
+        <InvoiceSettlementReview match={settlement} approved={status !== "received"} currency={invoice.currency} />}
+      {invoice.match !== undefined && !settlement && <p role="alert">Reload this invoice to verify its payable amount.</p>}
 
       {/* ── Tabs ── */}
       <div className="flex gap-1 border-b">
@@ -713,7 +747,8 @@ export default function APInvoiceDetail() {
                   </TableHeader>
                   <TableBody>
                     {lines.map((line: any) => {
-                      const match = MATCH_COLORS[line.matchStatus] ?? MATCH_COLORS.pending;
+                      const currentMatch = line.currentMatchStatus ?? line.matchStatus;
+                      const match = MATCH_COLORS[currentMatch] ?? MATCH_COLORS.pending;
                       const deletionUnavailableReason = lineDeletionUnavailableReason(line);
                       const isShipmentSource = line.freightCostId != null || (sourceCapabilities.success && sourceCapabilities.data.freightSourceLineIds.includes(line.id));
                       return (
@@ -738,7 +773,7 @@ export default function APInvoiceDetail() {
                           <TableCell className="text-right font-mono font-medium">{formatCents(line.lineTotalCents)}</TableCell>
                           <TableCell>
                             <span className={`text-xs px-1.5 py-0.5 rounded ${match.className}`}>{match.label}</span>
-                            <InvoiceQuantityCorrection lineId={line.id} lineNumber={line.lineNumber} needsCorrection={["qty_discrepancy", "over_billed", "price_discrepancy"].includes(line.matchStatus)} allowMatched={line.purchaseOrderLineId != null && invoice.status !== "voided"} onSaved={invalidate} />
+                            <InvoiceQuantityCorrection lineId={line.id} lineNumber={line.lineNumber} needsCorrection={["qty_discrepancy", "over_billed", "price_discrepancy"].includes(currentMatch)} allowMatched={line.purchaseOrderLineId != null && invoice.status !== "voided"} onSaved={invalidate} />
                           </TableCell>
                           <TableCell><div className="flex flex-wrap gap-2"><InvoiceLineCostReview line={line} invoiceId={invoice.id} currency={invoice.currency} invoiceStatus={invoice.status} onSaved={invalidate} />
                             {line.purchaseOrderLineId && <ReceiptInvoiceCosts purchaseOrderLineId={line.purchaseOrderLineId} />}
@@ -925,16 +960,20 @@ export default function APInvoiceDetail() {
         <CardHeader className="flex flex-row items-center justify-between py-3">
           <CardTitle className="text-sm">Payment History</CardTitle>
           {canPay && (
-            <Button size="sm" variant="outline" disabled={paymentCommands.blocked} onClick={() => {
-              setPayment(p => ({ ...p, amountDollars: centsToDollarString(invoice.balanceCents) }));
-              setShowPaymentDialog(true);
-            }}>
+            <Button size="sm" variant="outline" disabled={paymentCommands.blocked} onClick={openPayment}>
               <Plus className="h-4 w-4 mr-1" />
               Record Payment
             </Button>
           )}
         </CardHeader>
         <CardContent className="p-0">
+          {overrideHistory && (overrideHistory.success ? overrideHistory.data.map(entry => (
+            <section key={entry.paymentId} aria-label={`Held payment approval ${entry.paymentNumber}`} className="border-b px-6 py-3 text-sm">
+              <p className="font-medium">{entry.paymentNumber} · {formatPaymentAmount(entry.amountCents)} approved from hold</p>
+              <p className="break-words">{entry.reason}</p>
+              <p className="text-xs text-muted-foreground">Approved by {entry.actorId} · {formatDate(entry.recordedAt)}</p>
+            </section>
+          )) : <p role="alert" className="px-6 py-3 text-sm">Payment approval history could not be verified. Reload this invoice.</p>)}
           {invoice.payments?.length === 0 ? (
             <p className="px-6 py-4 text-sm text-muted-foreground">No payments recorded yet.</p>
           ) : (
@@ -1115,7 +1154,7 @@ export default function APInvoiceDetail() {
         <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Record Payment</DialogTitle>
-            <DialogDescription>Record cash already paid. Balance due: {formatCents(invoice.balanceCents)}. To use an existing payment, open AP Payments.</DialogDescription>
+            <DialogDescription>Record cash already paid. {formatCents(payable)} payable{settlement?.heldCents ? ` · ${formatCents(settlement.heldCents)} held` : ""}. To use an existing payment, open AP Payments.</DialogDescription>
           </DialogHeader>
           <ApPaymentRecovery commands={paymentCommands} />
           <fieldset disabled={paymentCommands.blocked} className="space-y-4">
@@ -1136,8 +1175,15 @@ export default function APInvoiceDetail() {
               </div>
             </div>
             <div className="space-y-2">
-              <Label>Amount ($) *</Label>
-              <Input type="number" step="0.01" min="0" value={payment.amountDollars} onChange={(e) => setPayment(p => ({ ...p, amountDollars: e.target.value }))} />
+              <Label htmlFor="invoice-payment-amount">Amount ($) *</Label>
+              <Input id="invoice-payment-amount" type="number" step="0.01" min="0" value={payment.amountDollars}
+                onChange={(e) => { setOverrideReason(""); setPayment(p => ({ ...p, amountDollars: e.target.value })); }} />
+              {paymentLimitError && <p role="alert" className="text-sm text-destructive">{paymentLimitError}</p>}
+              {payment.amountDollars && !amountInput && <p role="alert" className="text-sm text-destructive">Enter a positive amount with at most two decimal places.</p>}
+              {overrideAmount > 0 && !paymentLimitError && canOverride && <>
+                <Label htmlFor="invoice-payment-override">Reason for paying {formatCents(overrideAmount)} on hold</Label>
+                <Input id="invoice-payment-override" maxLength={2000} value={overrideReason} onChange={event => setOverrideReason(event.target.value)} />
+              </>}
             </div>
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
@@ -1162,8 +1208,8 @@ export default function APInvoiceDetail() {
           </fieldset>
             <div className="flex gap-2 justify-end">
               <Button variant="outline" onClick={() => setShowPaymentDialog(false)}>Cancel</Button>
-              <Button onClick={() => paymentMutation.mutate()} disabled={paymentCommands.blocked || !canPay || !payment.amountDollars || paymentMutation.isPending}>
-                {paymentMutation.isPending ? "Recording..." : "Record Payment"}
+              <Button onClick={() => paymentMutation.mutate()} disabled={paymentCommands.blocked || !canPay || !amountInput || !!paymentLimitError || (overrideAmount > 0 && !overrideReason.trim()) || paymentMutation.isPending}>
+                {paymentMutation.isPending ? "Recording..." : overrideAmount > 0 && canOverride ? "Override and record payment" : "Record Payment"}
               </Button>
             </div>
         </DialogContent>

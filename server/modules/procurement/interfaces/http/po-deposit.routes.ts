@@ -1,5 +1,6 @@
 import type { Express, Request, Response } from "express";
 import { z } from "zod";
+import { recordPoAdvanceRequestSchema } from "@shared/procurement/po-deposit";
 import { db } from "../../../../db";
 import { requirePermission } from "../../../../routes/middleware";
 import { logger } from "../../../../platform/observability/logger";
@@ -85,6 +86,27 @@ export function registerPoDepositRoutes(
         return res.json(result);
       } catch (error) {
         return sendPoDepositError(res, error, { poId: req.params.id, op: "get" });
+      }
+    },
+  );
+
+  app.post(
+    "/api/ap/advances",
+    requirePermission("purchasing", "approve"),
+    async (req, res) => {
+      try {
+        const { purchaseOrderId, ...request } = recordPoAdvanceRequestSchema.parse(req.body);
+        const actorId = getActorId(req);
+        const descriptor = financialCommandFromRequest(req, {
+          actorId,
+          routeTemplate: "/api/ap/advances",
+          resourceKey: `purchase_order:${purchaseOrderId}`,
+          commandName: "procurement.po.deposit.record",
+        });
+        const outcome = await service.recordPoDeposit(purchaseOrderId, request, actorId, descriptor);
+        return sendPoDepositCommandResponse(res, outcome.commandResult);
+      } catch (error) {
+        return sendPoDepositError(res, error, { op: "record_advance" });
       }
     },
   );

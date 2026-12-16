@@ -42,6 +42,13 @@ export const recordPoDepositRequestSchema = z
   .strict();
 export type RecordPoDepositRequest = z.infer<typeof recordPoDepositRequestSchema>;
 
+/** The nested legacy URL must continue parsing historic recovery requests. */
+export const recordPoAdvanceRequestSchema = recordPoDepositRequestSchema.omit({ settleAgainstPo: true }).extend({
+  purchaseOrderId: z.number().int().positive().max(2_147_483_647),
+  expectedVendorId: recordPoDepositRequestSchema.shape.expectedVendorId.unwrap(),
+  referenceNumber: z.string().trim().min(1).max(100),
+}).strict();
+
 export const applyPoDepositAllocationSchema = z
   .object({
     vendorInvoiceId: z.number().int().positive().max(2_147_483_647),

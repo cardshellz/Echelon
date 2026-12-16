@@ -3,12 +3,13 @@ import { invoiceCostComponentEvidenceSchema, type InvoiceCostComponentEvidence }
 import { insertAuditEventDrizzle } from "../../../infrastructure/transactional-audit";
 import { hasInvoiceCreditHistory, SupplierCreditEvidenceError, assertInvoiceHasNoCreditHistory, assertInvoiceSettlementEvidence, readInvoiceCreditAmount, readVerifiedInvoiceSettlementProjections } from "../infrastructure/supplier-credit-settlement.repository";
 import { paymentApplicationInputSchema, paymentCalendarDateSchema, type PaymentApplicationInput } from "@shared/procurement/ap-payment-contract";
-import { preparePoAdvance, assertAdvanceApplication, type PoAdvance } from "./po-advance";
+import { preparePoAdvance, assertAdvanceApplication, assertAdvanceShares, type PoAdvance } from "./po-advance";
 import { canPayPoBill } from "@shared/procurement/po-deposit";
 import { findOverlappingPayment, insertPoDepositLink, lockPaymentSourceOrders, type PaymentSourceScope } from "../infrastructure/po-deposit.repository";
 import { readPaymentBalances } from "../infrastructure/ap-payment-balance.repository";
 import { readCommandAuthorityActor } from "../../identity/command-authority.api";
-import { readShipmentBillingOwnership, readInvoiceSourceCapabilities } from "../infrastructure/shipment-billing-ownership.repository";
+import { readShipmentBillingOwnership, readInvoiceFreightCosts, readInvoiceSourceCapabilities } from "../infrastructure/shipment-billing-ownership.repository";
+import { holdShipmentValuation } from "./shipment-cost-application.service";
 import { readPoFinancialEvidenceSourcesWithClient } from "../infrastructure/po-financial-evidence.repository";
 import { buildPoFinancialWorkflow } from "../domain/po-financial-workflow";
 import { buildPoFinancialMilestonePatch } from "../domain/po-financial-milestones";
@@ -22,6 +23,10 @@ import { summarizeInvoiceCostReconciliation } from "../domain/invoice-cost-recon
 import { costFingerprint, costInteger, lockInventoryCostGraph } from "../../inventory/cost-evidence.repository.api";
 import { reconcilePurchaseCostEvidence } from "./purchase-cost-application.service";
 import { getInvoiceLinesWithPoQuantities } from "../infrastructure/invoice-po-quantities.repository";
+import { readInvoiceSettlements } from "../infrastructure/ap-invoice-settlement.repository";
+import { confirmedVariance } from "../domain/procurement-variance-policy";
+import { currentInvoiceLineStatus } from "../domain/ap-invoice-settlement";
+import { readDisputeOverrideHistory, readInvoiceSettlementInTransaction, validateDisputedPayment, type DisputeOverrideEvidence } from "./ap-invoice-settlement";
 /**
  * AP Ledger Service
  * Handles vendor invoice lifecycle, payment recording, and invoice balance tracking.
@@ -407,7 +412,7 @@ export type RecordApPaymentInput = {
   currency?: string;
   notes?: string;
   status?: string;
-  allocations: Array<{ vendorInvoiceId: number; appliedAmountCents: number; notes?: string }>;
+  allocations: Array<PaymentApplicationInput["allocations"][number] & { notes?: string }>;
   createdBy?: string;
 };
 
@@ -422,6 +427,7 @@ export type ApLedgerCommandInput = {
   application?: PaymentApplicationInput;
   now?: Date;
   transitionReview?: unknown;
+  acceptPriceVariance?: boolean;
 };
 
 export type ApPaymentCommandInput = ApLedgerCommandInput & { now: Date };
@@ -1159,14 +1165,15 @@ export async function createInvoice(data: {
         invoiceId: inserted.id,
       });
     }
-    return final;
+    const match = (await readInvoiceSettlements(tx, [final], true)).get(final.id)!;
+    return { ...final, match };
   });
 
   await runPoFinancialDetectionHooksForMany(poIds);
   return invoice;
 }
 
-export async function getInvoiceById(id: number) {
+export async function getInvoiceById(id: number, actorId?: string) {
   return db.transaction(async tx => {
     const [invoice] = await tx
       .select()
@@ -1208,6 +1215,7 @@ export async function getInvoiceById(id: number) {
       .where(eq(apPaymentAllocations.vendorInvoiceId, id))
       .orderBy(desc(apPayments.paymentDate));
 
+    const overrideHistory = await readDisputeOverrideHistory(tx, actorId, invoice.id, payments);
     const lines = await getInvoiceLinesWithPoQuantities(invoice.id, tx);
 
     const attachments = await tx
@@ -1220,9 +1228,13 @@ export async function getInvoiceById(id: number) {
     const replacementDetail = await readInvoiceReplacementDetail(tx, id);
     const sourceCapabilities = await readInvoiceSourceCapabilities(tx, id);
     const hasSupplierCreditHistory = await hasInvoiceCreditHistory(tx, id);
-    return { ...invoice, ...settlement, ...replacementDetail, sourceCapabilities, hasSupplierCreditHistory, capabilities: { edit: invoiceEditCapability({ ...invoice, hasPaymentHistory: payments.length > 0 }) },
+    const match = (await readInvoiceSettlements(tx, [invoice])).get(id)!;
+    const currentLines = new Map(match.lines.map(row => [row.invoiceLineId, row]));
+    return { ...invoice, ...settlement, ...replacementDetail, match, sourceCapabilities, hasSupplierCreditHistory, capabilities: { edit: invoiceEditCapability({ ...invoice, hasPaymentHistory: payments.length > 0 }) },
       paymentReviewRequired: payments.some((payment) => classifyApPaymentState(payment.paymentStatus) === "review_required"),
-      poLinks, payments, lines: lines.map((line) => ({ ...line, costReviewVersion: invoiceCostReviewVersion(line) })), attachments };
+      poLinks, payments, ...(overrideHistory?.length ? { overrideHistory } : {}),
+      lines: lines.map((line) => ({ ...line, costReviewVersion: invoiceCostReviewVersion(line),
+        currentMatchStatus: invoice.status === "voided" ? line.matchStatus : currentInvoiceLineStatus(currentLines.get(line.id)) })), attachments };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
@@ -1443,6 +1455,7 @@ async function approveInvoiceInTransaction(
   id: number,
   userId?: string,
   approvedAt: Date = new Date(),
+  acceptPriceVariance = false,
 ): Promise<InvoiceMutationResult> {
   if (!(approvedAt instanceof Date) || !Number.isFinite(approvedAt.getTime())) {
     throw new ApLedgerError("A valid invoice approval clock is required", 500, { code: "AP_INVOICE_APPROVAL_CLOCK_INVALID" });
@@ -1471,6 +1484,11 @@ async function approveInvoiceInTransaction(
     });
   }
 
+  const match = (await readInvoiceSettlements(tx, [inv], true)).get(id)!;
+  if (match.hasPriceVariance && !confirmedVariance("invoicePrice", acceptPriceVariance)) {
+    throw new ApLedgerError("Review and explicitly accept the supplier price differences before approval.", 409,
+      { code: "AP_INVOICE_PRICE_ACCEPTANCE_REQUIRED" });
+  }
   const financialState = deriveInvoiceFinancialState({ status: "approved", invoiceAmountCents: inv.invoicedAmountCents,
     paidAmountCents: inv.paidAmountCents, creditedAmountCents: inv.creditedAmountCents ?? 0 });
   const [invoice] = await tx
@@ -1594,6 +1612,14 @@ export async function approveInvoice(id: number, userId?: string) {
   return mutation.value;
 }
 
+/** A freight bill can have no purchase lines. Withdrawing AP authority
+ * invalidates each affected shipment once, preserving its posted amounts. */
+async function withdrawFreightInvoiceAuthority(tx: ApLedgerDbClient, invoiceId: number, actorId: string | undefined, at: Date) {
+  const costs = await readInvoiceFreightCosts(tx, invoiceId);
+  const shipmentIds = uniqueNumbers(costs.map(cost => cost.inboundShipmentId)).sort((a, b) => a - b);
+  for (const shipmentId of shipmentIds) await holdShipmentValuation(tx, shipmentId, actorId ?? "system", at);
+}
+
 async function disputeInvoiceInTransaction(
   tx: ApLedgerDbClient,
   id: number,
@@ -1626,6 +1652,7 @@ async function disputeInvoiceInTransaction(
     reason: `Vendor invoice ${id} disputed.`,
     now: at,
   });
+  await withdrawFreightInvoiceAuthority(tx, id, userId, at);
   const costReconciliations = await reconcileApprovedInvoiceVariance(id, tx, userId, at);
   return { value: invoice, affectedPoIds, changed: true, costReconciliations };
 }
@@ -1679,6 +1706,7 @@ async function voidInvoiceInTransaction(
     resolveDispute: true,
     now: at,
   });
+  await withdrawFreightInvoiceAuthority(tx, id, userId, at);
   const costReconciliations = await reconcileApprovedInvoiceVariance(id, tx, userId, at);
   return { value: invoice, affectedPoIds, changed: true, costReconciliations };
 }
@@ -1952,7 +1980,7 @@ function validateRecordPaymentInput(data: RecordApPaymentInput): void {
   const seenInvoiceIds = new Set<number>();
   for (const allocation of data.allocations) {
     if (!allocation || typeof allocation !== "object") throw new ApLedgerError("Every allocation must identify an invoice and amount", 400, { code: "AP_PAYMENT_ALLOCATION_INVALID" });
-    rejectUnexpectedFields(allocation, new Set(["vendorInvoiceId", "appliedAmountCents", "notes"]), "payment allocation");
+    rejectUnexpectedFields(allocation, new Set(["vendorInvoiceId", "appliedAmountCents", "notes", "disputeOverride"]), "payment allocation");
     if (allocation.notes != null && typeof allocation.notes !== "string") throw new ApLedgerError("Allocation notes must be text", 400, { code: "AP_PAYMENT_METADATA_INVALID", field: "allocations.notes" });
     if (!Number.isSafeInteger(allocation.vendorInvoiceId) || allocation.vendorInvoiceId <= 0) {
       throw new ApLedgerError("Each allocation must reference a valid vendor invoice", 400, {
@@ -1987,8 +2015,9 @@ async function lockAndValidatePaymentInvoices(
   tx: ApLedgerDbClient,
   data: Pick<RecordApPaymentInput, "vendorId" | "allocations">,
   paymentCurrency: string,
-): Promise<void> {
-  if (data.allocations.length === 0) return;
+  actorId: string | undefined,
+): Promise<DisputeOverrideEvidence[]> {
+  if (data.allocations.length === 0) return [];
   const invoiceIds = data.allocations.map((allocation) => allocation.vendorInvoiceId);
   const invoices = await tx
     .select({
@@ -2048,20 +2077,41 @@ async function lockAndValidatePaymentInvoices(
   }
   // Bill approval alone cannot authorize cash on an unapproved source order.
   const orders = await lockPaymentSourceOrders(tx, invoiceIds);
+  const mismatch = orders.find(order => order.vendorId !== data.vendorId || order.currency !== paymentCurrency);
+  if (mismatch) {
+    throw new ApLedgerError("The supplier or currency no longer matches the purchase order. Review this bill before paying.", 409,
+      { code: "AP_PAYMENT_SOURCE_PO_MISMATCH", purchaseOrderId: mismatch.id });
+  }
   const blocked = orders.find(order => !canPayPoBill(order.status));
   if (blocked) {
     throw new ApLedgerError("Review the linked purchase order's approval and status before paying this bill.", 409,
       { code: "AP_PAYMENT_SOURCE_PO_NOT_APPROVED", purchaseOrderId: blocked.id });
   }
+  const limits = await readInvoiceSettlements(tx, invoices, true);
+  const overrides: DisputeOverrideEvidence[] = [];
+  for (const allocation of data.allocations) {
+    const evidence = await validateDisputedPayment(tx, actorId, allocation, limits.get(allocation.vendorInvoiceId)!);
+    if (evidence) overrides.push(evidence);
+  }
+  return overrides;
+}
+
+async function retainDisputeOverrides(tx: ApLedgerDbClient, paymentId: number,
+  overrides: DisputeOverrideEvidence[], at: Date): Promise<void> {
+  for (const evidence of overrides) {
+    const after = await readInvoiceSettlementInTransaction(tx, evidence.invoiceId);
+    await appendApMutationAudit("disputed_payment_override", `payment:${paymentId}`, evidence.actorId,
+      { ...evidence, paymentId, permission: "purchasing:override_disputed_payment", after }, tx, at);
+  }
 }
 
 async function assertNoDuplicatePaymentReferenceOnSamePo(
   tx: ApLedgerDbClient,
-  data: PaymentSourceScope & { referenceNumber?: string | null },
+  data: PaymentSourceScope & { referenceNumber?: string | null; checkNumber?: string | null },
 ): Promise<void> {
-  const reference = data.referenceNumber?.trim();
-  if (!reference || (data.advancePoId === undefined && data.invoiceIds.length === 0)) return;
-  const duplicate = await findOverlappingPayment(tx, data, reference);
+  const reference = data.referenceNumber?.trim() || data.checkNumber?.trim();
+  if (!reference) return;
+  const duplicate = await findOverlappingPayment(tx, data, reference, data.checkNumber?.trim());
   if (!duplicate) return;
   const poLabel = duplicate.po_number ? ` on ${duplicate.po_number}` : "";
   const billLabel = duplicate.invoice_number ? ` against bill ${duplicate.invoice_number}` : "";
@@ -2087,8 +2137,18 @@ async function recordPaymentInTransaction(
 ): Promise<PaymentMutationResult<any>> {
   validateRecordPaymentInput(data);
   const paymentCurrency = requireUsdFinancialDocumentCurrency(data.currency, "currency");
+  // The graph lock is already held. Identify an existing transfer before
+  // reporting a balance or hold created by that very same transfer.
+  await assertNoDuplicatePaymentReferenceOnSamePo(tx, {
+    vendorId: data.vendorId,
+    referenceNumber: data.referenceNumber,
+    checkNumber: data.checkNumber,
+    invoiceIds: data.allocations.map(row => row.vendorInvoiceId),
+    advancePoId,
+  });
+  let overrides: DisputeOverrideEvidence[];
   try {
-    await lockAndValidatePaymentInvoices(tx, data, paymentCurrency);
+    overrides = await lockAndValidatePaymentInvoices(tx, data, paymentCurrency, data.createdBy);
   } catch (error) {
     // Preserve the established new-cash rejection contract; applying existing funds
     // reports the specific evidence conflict without recording another payment.
@@ -2097,13 +2157,6 @@ async function recordPaymentInTransaction(
     }
     throw error;
   }
-  await assertNoDuplicatePaymentReferenceOnSamePo(tx, {
-    vendorId: data.vendorId,
-    totalAmountCents: data.totalAmountCents,
-    referenceNumber: data.referenceNumber,
-    invoiceIds: data.allocations.map(row => row.vendorInvoiceId),
-    advancePoId,
-  });
   const paymentNumber = await generatePaymentNumber(tx, at);
   const affectedPoIds = new Set<number>();
 
@@ -2155,6 +2208,7 @@ async function recordPaymentInTransaction(
       });
     }
 
+    await retainDisputeOverrides(tx, inserted.id, overrides, at);
     return { value: inserted, affectedPoIds: [...affectedPoIds] };
   } catch (error: any) {
     if (error?.code === "23505") {
@@ -2339,7 +2393,7 @@ export async function executeApInvoiceCommandInTransaction(
   const invoiceId = requireCommandId(input.invoiceId, "invoiceId");
   let mutation: InvoiceMutationResult;
   if (command === "approve_invoice") {
-    mutation = await approveInvoiceInTransaction(tx, invoiceId, input.userId, at);
+    mutation = await approveInvoiceInTransaction(tx, invoiceId, input.userId, at, input.acceptPriceVariance === true);
   } else if (command === "dispute_invoice") {
     mutation = await disputeInvoiceInTransaction(
       tx,
@@ -2388,23 +2442,25 @@ async function applyRecordedPaymentInTransaction(tx: ApLedgerDbClient, paymentId
   if (!actorId) throw new ApLedgerError("An authenticated operator is required.", 403, { code: "AP_PAYMENT_AUTHORITY_REQUIRED" });
   const [payment] = await tx.select().from(apPayments).where(eq(apPayments.id, paymentId)).for("update");
   if (!payment) throw new ApLedgerError("Payment not found.", 404, { code: "AP_PAYMENT_NOT_FOUND" });
-  const before = (await readPaymentBalances(tx, [payment])).get(paymentId)!;
+  const before = (await readPaymentBalances(tx, [payment], { lockAllocations: true })).get(paymentId)!;
   if (before.state === "review_required") throw new ApLedgerError(before.issue!.message, 409, { code: before.issue!.code });
   if (before.version !== application.expectedVersion) throw new ApLedgerError("Payment evidence changed. Reload its balance and review the application.", 409, { code: "AP_PAYMENT_VERSION_CONFLICT" });
   if (before.state !== "available") throw new ApLedgerError("This payment has no available funds to apply.", 409, { code: "AP_PAYMENT_NO_AVAILABLE_FUNDS" });
   const requestedTotal = application.allocations.reduce((sum, row) => sum + BigInt(row.appliedAmountCents), BigInt(0));
   if (requestedTotal > BigInt(before.unappliedAmountCents!)) throw new ApLedgerError("Applications exceed the payment's remaining funds.", 409, { code: "AP_PAYMENT_APPLICATION_EXCEEDS_REMAINDER" });
   const allocations = [...application.allocations].sort((a, b) => a.vendorInvoiceId - b.vendorInvoiceId);
-  await assertAdvanceApplication(tx, payment, allocations.map(row => row.vendorInvoiceId), input.depositPurchaseOrderId);
-  await lockAndValidatePaymentInvoices(tx, { vendorId: payment.vendorId, allocations }, payment.currency);
-  // Unallocated cash can acquire its first PO here. Match the original wire
-  // total even for a partial application, excluding this payment's prior uses.
+  const advance = await assertAdvanceApplication(tx, payment, allocations.map(row => row.vendorInvoiceId), input.depositPurchaseOrderId);
+  if (advance) await assertAdvanceShares(tx, advance.id, allocations);
+  const overrides = await lockAndValidatePaymentInvoices(tx, { vendorId: payment.vendorId, allocations }, payment.currency, actorId);
+  // Unallocated cash can acquire its first PO here. Match its source identity
+  // even for a partial application, excluding this payment's prior uses.
   const targetIds = allocations.map(row => row.vendorInvoiceId);
   await assertNoDuplicatePaymentReferenceOnSamePo(tx, {
     vendorId: payment.vendorId,
-    totalAmountCents: payment.totalAmountCents,
     referenceNumber: payment.referenceNumber,
-    invoiceIds: targetIds,
+    checkNumber: payment.checkNumber,
+    invoiceIds: advance ? [] : targetIds,
+    advancePoId: advance?.id,
     excludePaymentId: paymentId,
   });
   // Cached balances are not spending authority. Check them against immutable settlement evidence while invoice locks are held.
@@ -2418,6 +2474,7 @@ async function applyRecordedPaymentInTransaction(tx: ApLedgerDbClient, paymentId
     await recalculateInvoiceBalance(row.vendorInvoiceId, tx, at);
     for (const poId of await getPoIdsForInvoice(row.vendorInvoiceId, tx)) poIds.add(poId);
   }
+  await retainDisputeOverrides(tx, paymentId, overrides, at);
   await recomputePoFinancialAggregatesForMany(poIds, tx, { actorId, reason: `Existing payment ${paymentId} applied. ${application.reason}`, now: at });
   const after = (await readPaymentBalances(tx, [payment])).get(paymentId)!;
   if (after.state === "review_required") throw new Error("Payment application produced inconsistent balance evidence.");
@@ -2452,7 +2509,7 @@ export async function executeApPaymentCommandInTransaction(
     if (input.advance && input.payment) throw new ApLedgerError("Provide one payment instruction.");
     const payment = input.advance ? await preparePoAdvance(tx, input.advance, actor) : input.payment;
     if (!payment) throw new ApLedgerError("payment is required");
-    const mutation = await recordPaymentInTransaction(tx, payment, at, input.advance?.purchaseOrderId);
+    const mutation = await recordPaymentInTransaction(tx, { ...payment, createdBy: actor }, at, input.advance?.purchaseOrderId);
     const advanceLink = input.advance ? await insertPoDepositLink(tx, {
       purchaseOrderId: input.advance.purchaseOrderId,
       apPaymentId: mutation.value.id,
@@ -4031,6 +4088,7 @@ export async function createInvoiceFromShipmentCostsInTransaction(tx: ApLedgerDb
       WHERE id = ANY(ARRAY[${sql.join(costIds, sql`, `)}]::integer[])
     `);
 
+    await holdShipmentValuation(tx, normalizedShipmentId, actorId ?? "system", now);
     await appendApMutationAudit(
       "shipment_cost_invoice_created",
       `invoice:${invoiceRow.id}`,
@@ -4407,6 +4465,7 @@ export async function linkCostToInvoice(costId: number, vendorInvoiceId: number,
       invoiceDate: invoice.invoiceDate, dueDate: invoice.dueDate, costStatus: "invoiced", updatedAt: now }).where(eq(inboundFreightCosts.id, cost.id));
     if (invoice.inboundShipmentId === null) await tx.update(vendorInvoices).set({ inboundShipmentId: cost.inboundShipmentId,
       updatedBy: actorId, updatedAt: now }).where(eq(vendorInvoices.id, invoice.id));
+    await holdShipmentValuation(tx, cost.inboundShipmentId, actorId ?? "system", now);
     await appendApMutationAudit("shipment_cost_invoice_linked", `shipment_cost:${cost.id}`, actorId,
       { costId: cost.id, vendorInvoiceId: invoice.id, invoiceLineId: line.id, inboundShipmentId: cost.inboundShipmentId,
         before: { vendorInvoiceId: cost.vendorInvoiceId, freightCostId: line.freightCostId },

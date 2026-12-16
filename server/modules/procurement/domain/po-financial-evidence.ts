@@ -21,6 +21,7 @@ export interface PoFinancialInvoiceLineEvidence {
 export interface PoFinancialPaymentEvidence {
   allocationId: number;
   paymentId: number;
+  advancePurchaseOrderId?: number | null;
   paymentVendorId: number | null;
   paymentCurrency: string | null;
   paymentStatus: string | null;
@@ -90,6 +91,7 @@ const paymentSchema = z
   .object({
     allocationId: id,
     paymentId: id,
+    advancePurchaseOrderId: id.nullable().optional(),
     paymentVendorId: id.nullable(),
     paymentCurrency: z.string().nullable(),
     paymentStatus: z.string().nullable(),
@@ -221,7 +223,7 @@ function readOwnership(
 function readCompletedPayments(
   invoice: Invoice,
   addReason: AddReason,
-): bigint | null {
+): { completed: bigint; advances: Map<number, bigint> } | null {
   const payments = z.array(paymentSchema).safeParse(invoice.payments);
   if (!payments.success) {
     addReason(
@@ -231,7 +233,7 @@ function readCompletedPayments(
     return null;
   }
   const allocationIds = new Set<number>();
-  const creditAllocationIds = new Set<number>();
+  const advances = new Map<number, bigint>();
   let completed = BigInt(0);
   for (const payment of payments.data) {
     // One recorded payment can be applied repeatedly. Allocation identity,
@@ -272,21 +274,24 @@ function readCompletedPayments(
       );
       return null;
     }
-    if (payment.paymentStatus === "completed") completed += amount;
+    if (payment.paymentStatus !== "completed") continue;
+    completed += amount;
+    const orderId = payment.advancePurchaseOrderId;
+    if (orderId != null) advances.set(orderId, (advances.get(orderId) ?? BigInt(0)) + amount);
   }
-  return completed;
+  return { completed, advances };
 }
 
 function readSettlement(
   invoice: Invoice,
   invoiceAmount: bigint,
   addReason: AddReason,
-): {paid:bigint;credited:bigint;settled:bigint} | null {
+): { paid: bigint; credited: bigint; settled: bigint; advances: Map<number, bigint> } | null {
   const paid = money(invoice.paidAmountCents);
   const credited = money(invoice.creditedAmountCents);
   const actualCredit = sumInvoiceCredits(invoice.credits,invoice.vendorId!,invoice.currency!);
   const balance = money(invoice.balanceCents);
-  const completed = readCompletedPayments(invoice, addReason);
+  const payments = readCompletedPayments(invoice, addReason);
   if (paid === null || balance === null || credited === null || actualCredit === null) {
     addReason(
       "PO_INVOICE_SETTLEMENT_INVALID",
@@ -294,10 +299,10 @@ function readSettlement(
     );
     return null;
   }
-  if (completed === null) return null;
+  if (payments === null) return null;
   if (
     paid + credited > invoiceAmount ||
-    completed !== paid || BigInt(actualCredit) !== credited ||
+    payments.completed !== paid || BigInt(actualCredit) !== credited ||
     balance !== invoiceAmount - paid - credited
   ) {
     addReason(
@@ -318,7 +323,7 @@ function readSettlement(
     );
     return null;
   }
-  return {paid,credited,settled:paid+credited};
+  return { paid, credited, settled: paid + credited, advances: payments.advances };
 }
 
 function readInvoiceFootprint(
@@ -412,11 +417,24 @@ function evaluateInvoice(
     );
     return { invoiced, paid: null, credited: null, settled: null, outstanding: null };
   }
-  const {paid,credited,settled}=settlement;
+  // The PO link retained with an advance is an explicit split. Ordinary cash
+  // and supplier credits still cannot be prorated over a shared invoice.
+  const { paid, credited, settled, advances } = settlement;
+  let knownAdvanceCents = BigInt(0);
+  for (const [orderId, amount] of advances) {
+    if (amount > (buckets.get(orderId) ?? BigInt(0))) {
+      addReason("PO_ADVANCE_OWNERSHIP_INVALID", "A supplier advance exceeds its own order's share of the bill.");
+      return { invoiced, paid: null, credited: null, settled: null, outstanding: null };
+    }
+    knownAdvanceCents += amount;
+  }
   const singleOwner=[...buckets.values()].filter(amount=>amount>BigInt(0)).length<=1;
   let attributedPaid:bigint,attributedCredit:bigint;
   if(singleOwner){attributedPaid=invoiced>BigInt(0)?paid:BigInt(0);attributedCredit=invoiced>BigInt(0)?credited:BigInt(0);}
-  else if(settled===BigInt(0)){attributedPaid=BigInt(0);attributedCredit=BigInt(0);}
+  else if (settled === knownAdvanceCents) {
+    attributedPaid = advances.get(input.purchaseOrderId) ?? BigInt(0);
+    attributedCredit = BigInt(0);
+  }
   else if(paid===invoiceAmount){attributedPaid=invoiced;attributedCredit=BigInt(0);}
   else if(credited===invoiceAmount){attributedPaid=BigInt(0);attributedCredit=invoiced;}
   else {

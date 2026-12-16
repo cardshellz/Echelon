@@ -1699,6 +1699,7 @@ export const inboundFreightCosts = procurementSchema.table("inbound_freight_cost
   currency: varchar("currency", { length: 3 }).default("USD"),
   exchangeRate: numeric("exchange_rate", { precision: 10, scale: 4 }).default("1"),
   allocationMethod: varchar("allocation_method", { length: 30 }),
+  sourceReference: varchar("source_reference", { length: 100 }),
   costStatus: varchar("cost_status", { length: 20 }).default("estimated"),
   invoiceNumber: varchar("invoice_number", { length: 100 }),
   invoiceDate: timestamp("invoice_date"),
@@ -1913,7 +1914,11 @@ export const vendorInvoiceLines = procurementSchema.table("vendor_invoice_lines"
   notes: text("notes"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, table => [
+  index("vendor_invoice_lines_bill_match_idx").on(table.vendorInvoiceId, table.purchaseOrderLineId),
+  index("vendor_invoice_lines_order_match_idx").on(table.purchaseOrderLineId, table.vendorInvoiceId)
+    .where(sql`${table.purchaseOrderLineId} IS NOT NULL`),
+]);
 
 export const insertVendorInvoiceLineSchema = createInsertSchema(vendorInvoiceLines).omit({
   id: true,

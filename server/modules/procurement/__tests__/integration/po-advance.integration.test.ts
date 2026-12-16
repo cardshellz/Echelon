@@ -29,10 +29,12 @@ integration.sequential("PO advances through HTTP, transactional AP and PostgreSQ
     await harness.pool.query(fixtureTable(poRevisions));
     await harness.pool.query(`
       INSERT INTO procurement.purchase_orders(id,po_number,vendor_id,status,physical_status,subtotal_cents,total_cents)
-        SELECT i,'ADV-'||i,5,'sent','sent',10000,10000 FROM generate_series(101,121) i;
+        SELECT i,'ADV-'||i,5,'sent','sent',10000,10000 FROM generate_series(101,126) i;
       INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,product_id,product_variant_id,sku,
         order_qty,unit_cost_cents,unit_cost_mills,total_product_cost_cents,packaging_cost_cents,line_total_cents,status)
-        SELECT i,i,1,100,201,'PROC-UAT-FLOW-A-EACH',100,100,10000,10000,0,10000,'open' FROM generate_series(101,121) i;
+        SELECT i,i,1,100,201,'PROC-UAT-FLOW-A-EACH',100,100,10000,10000,0,10000,'open' FROM generate_series(101,126) i;
+      UPDATE procurement.purchase_order_lines SET received_qty=order_qty
+        WHERE purchase_order_id IN (107,108,112,113,116,117,118,119,120,121);
       UPDATE procurement.purchase_orders SET status='draft',physical_status='draft',subtotal_cents=400,total_cents=400
         WHERE id IN (103,104);
       UPDATE procurement.purchase_order_lines SET order_qty=4,total_product_cost_cents=400,line_total_cents=400
@@ -69,7 +71,7 @@ integration.sequential("PO advances through HTTP, transactional AP and PostgreSQ
   });
 
   function advance(id: number, settleAgainstPo = true, amountCents = 10000) {
-    return { amountCents, paymentDate: "2026-09-10", paymentMethod: "wire", referenceNumber: "WIRE-" + id, settleAgainstPo };
+    return { expectedVendorId: 5, amountCents, paymentDate: "2026-09-10", paymentMethod: "wire", referenceNumber: "WIRE-" + id, settleAgainstPo };
   }
 
   async function post(id: number, key: string, body: unknown, suffix = "") {
@@ -156,6 +158,49 @@ integration.sequential("PO advances through HTTP, transactional AP and PostgreSQ
     const next = await post(106, "second-installment", { ...advance(106, false, 200), referenceNumber: "WIRE-106-B" });
     expect(next.status).toBe(201);
     expect(next.body.depositSummary.totalDepositCents).toBe(400);
+  });
+
+  it("requires supplier and source identity even through the legacy adapter", async () => {
+    expect(await post(122, "no-supplier", { ...advance(122), expectedVendorId: undefined }))
+      .toMatchObject({ status: 400, body: { details: { code: "PO_DEPOSIT_VENDOR_REQUIRED" } } });
+    expect(await post(122, "no-source", { ...advance(122), referenceNumber: "  " }))
+      .toMatchObject({ status: 400, body: { details: { code: "PO_DEPOSIT_REFERENCE_REQUIRED" } } });
+    expect(await effects(122)).toEqual(empty);
+  });
+
+  it("records 30% of $2,000 through AP and rejects a changed amount under a new key on the other route", async () => {
+    await harness.pool.query(`UPDATE procurement.purchase_orders SET subtotal_cents=200000,total_cents=200000 WHERE id=123;
+      UPDATE procurement.purchase_order_lines SET order_qty=2000,total_product_cost_cents=200000,line_total_cents=200000 WHERE id=123`);
+    const input = { ...advance(123, false, 60000), settleAgainstPo: undefined, purchaseOrderId: 123, depositPercent: 30 };
+    const first = await send("/api/ap/advances", "ap-advance", input);
+    expect(first).toMatchObject({ status: 201, body: { vendorId: 5, depositSummary: { unappliedDepositCents: 60000 } } });
+    expect(await send("/api/ap/advances", "ap-advance", input)).toEqual({ ...first, replayed: "true" });
+    expect(await post(123, "fresh-key", { ...advance(123, false, 60001), referenceNumber: " wire-123 " }))
+      .toMatchObject({ status: 409, body: { details: { code: "AP_PAYMENT_DUPLICATE_REFERENCE_ON_PO" } } });
+    expect(await effects(123)).toEqual(oneAdvance);
+  });
+
+  it("waits for a simultaneous supplier edit and rechecks its committed identity before posting cash", async () => {
+    const edit = await harness.pool.connect();
+    try {
+      await edit.query("BEGIN");
+      const changed = await edit.query("UPDATE procurement.purchase_orders SET vendor_id=6 WHERE id=124 RETURNING pg_backend_pid() AS pid");
+      const attempt = post(124, "supplier-edit", advance(124));
+      let blocked = false;
+      for (let i = 0; i < 1000 && !blocked; i++) {
+        const locks = await harness.pool.query(`SELECT 1 FROM pg_stat_activity
+          WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query ILIKE '%purchase_orders%'`,
+        [changed.rows[0].pid]);
+        blocked = locks.rows.length > 0;
+      }
+      await edit.query("COMMIT");
+      expect(await attempt).toMatchObject({ status: 409, body: { details: { code: "PO_DEPOSIT_VENDOR_CHANGED" } } });
+      expect(blocked).toBe(true);
+      expect(await effects(124)).toEqual(empty);
+    } finally {
+      await edit.query("ROLLBACK");
+      edit.release();
+    }
   });
 
   it("only applies an approved, linked bill with exact balance evidence on both endpoints", async () => {
@@ -339,13 +384,21 @@ integration.sequential("PO advances through HTTP, transactional AP and PostgreSQ
 
   it("admits exactly one racing application of the same wire to the same order", async () => {
     const bill = await approvedBill(120);
-    const transfers = await Promise.all(["WIRE-120", " wire-120 "].map((referenceNumber, index) =>
+    const transfers = await Promise.all(["WIRE-120", "WIRE-120-B"].map((referenceNumber, index) =>
       send("/api/ap-payments", "unassigned-" + index, {
         vendorId: 5, paymentDate: "2026-09-10", paymentMethod: "wire",
         totalAmountCents: 2000, referenceNumber, allocations: [],
       }),
     ));
     expect(transfers.map(result => result.status)).toEqual([201, 201]);
+    const duplicate = await send("/api/ap-payments", "unassigned-duplicate", {
+      vendorId: 5, paymentDate: "2026-09-10", paymentMethod: "wire",
+      totalAmountCents: 2300, referenceNumber: " wire-120 ", allocations: [],
+    });
+    expect(duplicate.status).toBe(409);
+    // Two historical unassigned copies can predate the recording guard.
+    await harness.pool.query("UPDATE procurement.ap_payments SET reference_number=' wire-120 ' WHERE id=$1",
+      [transfers[1].body.paymentId]);
     const applications = await Promise.all(transfers.map(({ body }, index) =>
       send("/api/ap-payments/" + body.paymentId + "/applications", "race-apply-" + index, {
         expectedVersion: body.paymentBalance.version,

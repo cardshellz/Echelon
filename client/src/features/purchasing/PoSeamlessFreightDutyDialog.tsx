@@ -8,7 +8,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useToast } from "@/hooks/use-toast";
 import { usePurchaseTaxTypes } from "@/features/purchasing/PurchaseTaxTypes";
 import { apiRequest } from "@/lib/queryClient";
-import { financialCommandFetchJson } from "@/lib/financial-command";
+import { useAuth } from "@/lib/auth";
+import { ChargeAllocationReview, useChargePreview } from "./ChargeAllocationReview";
+import { defaultChargeMethod, fixedChargeMethods } from "@shared/procurement/charge-allocation-policy";
+import { createFinancialCommandIntentStore, financialCommandFetchJson } from "@/lib/financial-command";
 import { invalidatePurchaseCosts } from "@/lib/invalidate-purchase-costs";
 import {
   poLandedCostsResponseSchema,
@@ -59,13 +62,6 @@ function parseUsdToCents(raw: string): number {
   return Number(cents);
 }
 
-function makeIdempotencyKey(prefix: string): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
 export function usePoDirectLandedCosts(poId: number | null, enabled: boolean) {
   return useQuery<PoLandedCostsResponse>({
     queryKey: [`/api/purchase-orders/${poId}/landed-costs`],
@@ -78,7 +74,9 @@ export function usePoDirectLandedCosts(poId: number | null, enabled: boolean) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body?.error || "Failed to load PO landed costs");
       }
-      return poLandedCostsResponseSchema.parse(await res.json());
+      const summary = poLandedCostsResponseSchema.parse(await res.json());
+      if (summary.purchaseOrderId !== poId) throw new Error("Freight response belongs to another order.");
+      return summary;
     },
   });
 }
@@ -94,6 +92,9 @@ export function PoSeamlessFreightDutyDialog(props: {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const hasShipments = activeShipments.length > 0;
+  const { hasPermission } = useAuth();
+  const canOverride = hasPermission("purchasing", "approve");
+  const [intents] = useState(() => createFinancialCommandIntentStore(() => crypto.randomUUID()));
 
   const [selectedShipmentId, setSelectedShipmentId] = useState<string>(() =>
     activeShipments[0] ? String(activeShipments[0].id) : "",
@@ -101,7 +102,7 @@ export function PoSeamlessFreightDutyDialog(props: {
   const [costType, setCostType] = useState<string>("freight");
   const [taxTypeId, setTaxTypeId] = useState<string>("");
   const [amount, setAmount] = useState<string>("");
-  const [allocationMethod, setAllocationMethod] = useState<string>("by_value");
+  const [allocationMethod, setAllocationMethod] = useState<string>("default");
   const [invoiceNumber, setInvoiceNumber] = useState<string>("");
   const [costDate, setCostDate] = useState<string>("");
   const [description, setDescription] = useState<string>("");
@@ -122,140 +123,75 @@ export function PoSeamlessFreightDutyDialog(props: {
   });
   const [vendorId, setVendorId] = useState<string>("none");
 
+  const review = useChargePreview({ poId, selectedShipmentId, hasShipments, costType, amount, vendorId,
+    allocationMethod, taxTypeId, invoiceNumber, costDate, description });
+
   function resetForm() {
+    review.clear();
     setCostType("freight");
     setTaxTypeId("");
     setAmount("");
-    setAllocationMethod("by_value");
+    setAllocationMethod("default");
     setVendorId("none");
     setInvoiceNumber("");
     setCostDate("");
     setDescription("");
   }
 
+  function request() {
+    const amountCents = parseUsdToCents(amount);
+    const supplier = vendorId === "none" ? null : Number(vendorId);
+    const common = { costType, vendorId: supplier, description: description.trim() || null, currency: "USD" };
+    const selected = allocationMethod === "default" ? null : allocationMethod;
+    if (!hasShipments) {
+      return { endpoint: "/api/purchase-orders/" + poId + "/landed-costs",
+        body: { ...common, amountCents, allocationMethod: selected ?? defaultChargeMethod(costType, null),
+          invoiceNumber: invoiceNumber.trim() || null, costDate: costDate || null } };
+    }
+    const shipment = activeShipments.find(row => String(row.id) === selectedShipmentId);
+    if (!shipment) throw new Error("Select a shipment.");
+    if (shipment.status === "closed") throw new Error("Open " + shipment.number + " and reopen costing before adding a late charge.");
+    if (needsTaxType && !taxTypeId) throw new Error("Choose a tax type.");
+    return { endpoint: "/api/inbound-shipments/" + shipment.id + "/costs",
+      body: { ...common, estimatedCents: amountCents, actualCents: amountCents, exchangeRate: "1",
+        allocationMethod: selected, invoiceDate: costDate || null,
+        ...(invoiceNumber.trim() ? { sourceReference: invoiceNumber.trim() } : {}),
+        ...(needsTaxType ? { taxTypeId: Number(taxTypeId) } : {}), reason: "Added from PO " + poNumber } };
+  }
+
   const saveMutation = useMutation({
     mutationFn: async () => {
-      const amountCents = parseUsdToCents(amount);
-      const parsedVendorId = vendorId !== "none" && Number(vendorId) > 0 ? Number(vendorId) : null;
-      const isoDate = costDate ? new Date(`${costDate}T00:00:00`).toISOString() : null;
-
-      if (!hasShipments) {
-        const res = await apiRequest("POST", `/api/purchase-orders/${poId}/landed-costs`, {
-          costType,
-          amountCents,
-          currency: "USD",
-          allocationMethod,
-          vendorId: parsedVendorId,
-          invoiceNumber: invoiceNumber.trim() || null,
-          costDate: isoDate,
-          description: description.trim() || null,
+      if (!review.result) throw new Error("Review how the charge is split first.");
+      const { endpoint, body } = request();
+      const version = review.result.version;
+      const payload = hasShipments ? { ...body, allocationVersion: version } : body;
+      const key = intents.acquire({ endpoint, payload, version });
+      try {
+        await financialCommandFetchJson(endpoint, {
+          method: "POST", credentials: "include",
+          headers: { "Content-Type": "application/json", "Idempotency-Key": key, "X-Allocation-Version": version },
+          body: JSON.stringify(payload),
         });
-        const data = await res.json();
-        return { kind: "po_direct" as const, data };
+        intents.complete(key);
+        return review.result.pending;
+      } catch (error) {
+        intents.fail(key, error);
+        throw error;
       }
-
-      const shipment = activeShipments.find((s) => String(s.id) === selectedShipmentId) ?? activeShipments[0];
-      if (!shipment) throw new Error("Select a linked Inbound Shipment.");
-      if (needsTaxType && !taxTypeId) {
-        throw new Error("Choose a configured tax type for tax charges (or select Customs Duty / Tariff for import duties).");
-      }
-
-      const wasClosed = shipment.status === "closed";
-      const wasCosting = shipment.status === "costing";
-
-      if (wasClosed) {
-        await apiRequest("POST", `/api/inbound-shipments/${shipment.id}/reopen-costing`, {
-          notes: `Reopened from PO ${poNumber} to record late ${costType} charge`,
-        });
-      }
-
-      const forcedMethod =
-        costType === "duty" || costType === "tax"
-          ? "by_value"
-          : costType === "brokerage"
-            ? "by_line_count"
-            : allocationMethod === "default"
-              ? null
-              : allocationMethod;
-
-      await financialCommandFetchJson(`/api/inbound-shipments/${shipment.id}/costs`, {
-        method: "POST",
-        credentials: "include",
-        headers: {
-          "Content-Type": "application/json",
-          "Idempotency-Key": makeIdempotencyKey(`po-${poId}-shp-${shipment.id}-cost`),
-        },
-        body: JSON.stringify({
-          costType,
-          ...(needsTaxType ? { taxTypeId: Number(taxTypeId) } : {}),
-          description:
-            [description.trim(), invoiceNumber.trim() ? `Ref: ${invoiceNumber.trim()}` : ""]
-              .filter(Boolean)
-              .join(" · ") || null,
-          estimatedCents: amountCents,
-          actualCents: amountCents,
-          currency: "USD",
-          exchangeRate: "1",
-          allocationMethod: forcedMethod,
-          vendorId: parsedVendorId,
-          invoiceDate: isoDate,
-          reason: `Added ${costType} charge from PO ${poNumber}`,
-        }),
-      });
-
-      if (wasClosed) {
-        await financialCommandFetchJson(`/api/inbound-shipments/${shipment.id}/close`, {
-          method: "POST",
-          credentials: "include",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ notes: `Re-closed after adding late ${costType} charge from PO ${poNumber}` }),
-        });
-      } else if (wasCosting) {
-        await financialCommandFetchJson(`/api/inbound-shipments/${shipment.id}/update-costs`, {
-          method: "POST",
-          credentials: "include",
-          headers: {
-            "Content-Type": "application/json",
-            "Idempotency-Key": makeIdempotencyKey(`po-${poId}-shp-${shipment.id}-updcost`),
-          },
-          body: JSON.stringify({}),
-        });
-      }
-
-      return { kind: "shipment" as const, shipmentNumber: shipment.number, shipmentId: shipment.id, wasClosed, wasCosting };
     },
-    onSuccess: async (result) => {
+    onSuccess: async pending => {
       await invalidatePurchaseCosts(queryClient);
       await queryClient.invalidateQueries({
-        predicate: (q) =>
-          typeof q.queryKey[0] === "string" &&
-          (q.queryKey[0].startsWith(`/api/purchase-orders/${poId}`) ||
-            q.queryKey[0] === "/api/purchase-orders" ||
-            q.queryKey[0].startsWith("/api/inbound-shipments")),
+        predicate: q => typeof q.queryKey[0] === "string" && (q.queryKey[0].startsWith("/api/purchase-orders")
+          || q.queryKey[0].startsWith("/api/inbound-shipments")),
       });
       resetForm();
       onOpenChange(false);
-      if (result.kind === "po_direct") {
-        const lots = result.data?.revaluation?.lotsUpdated ?? 0;
-        const cogsRows = result.data?.revaluation?.cogsRowsUpdated ?? 0;
-        toast({
-          title: "Landed charge saved & applied",
-          description:
-            lots > 0
-              ? `Updated ${lots} FIFO lot(s)${cogsRows > 0 ? ` and ${cogsRows} shipped order COGS row(s)` : ""}.`
-              : "Allocated across PO lines. Future receipts will inherit this landed cost automatically.",
-        });
-      } else {
-        toast({
-          title: "Shipment charge saved",
-          description:
-            result.wasClosed || result.wasCosting
-              ? `Attached to ${result.shipmentNumber} and pushed updated landed costs to inventory lots.`
-              : `Attached to ${result.shipmentNumber}. Landed costs will push to lots when the shipment closes.`,
-        });
-      }
+      toast({ title: "Charge saved", description: pending
+        ? "Allocation is pending. Receiving can continue." : "Review the cost impact before final approval." });
     },
     onError: (err: Error) => {
+      review.clear();
       let cleanMessage = err.message;
       const jsonStart = cleanMessage.indexOf("{");
       if (jsonStart >= 0) {
@@ -284,9 +220,8 @@ export function PoSeamlessFreightDutyDialog(props: {
         <DialogHeader>
           <DialogTitle>Add Freight, Duty, or Tariff</DialogTitle>
           <DialogDescription>
-            {hasShipments
-              ? "Attach a freight, customs duty, or brokerage bill to this PO's Inbound Shipment. Closed shipments automatically reopen, re-allocate, and update FIFO COGS."
-              : `Attach a freight, customs duty, or tariff bill directly to ${poNumber}. Already-received FIFO lots and order COGS update automatically.`}
+            {hasShipments ? "Record one bill on the shipment. Review the split before saving."
+              : "Record one bill on " + poNumber + ". It stays on this order if you link a shipment later."}
           </DialogDescription>
         </DialogHeader>
 
@@ -316,11 +251,7 @@ export function PoSeamlessFreightDutyDialog(props: {
                 value={costType}
                 onValueChange={(val) => {
                   setCostType(val);
-                  if (val === "duty" || val === "tariff" || val === "tax") {
-                    setAllocationMethod("by_value");
-                  } else if (val === "brokerage") {
-                    setAllocationMethod("by_line_count");
-                  }
+                  setAllocationMethod("default");
                 }}
               >
                 <SelectTrigger className="h-9">
@@ -377,20 +308,20 @@ export function PoSeamlessFreightDutyDialog(props: {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1.5">
               <Label>Split Across Items By</Label>
-              <Select value={allocationMethod} onValueChange={setAllocationMethod}>
+              <Select value={allocationMethod} disabled={!canOverride || !!fixedChargeMethods[costType]} onValueChange={setAllocationMethod}>
                 <SelectTrigger className="h-9">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
+                  <SelectItem value="default">{fixedChargeMethods[costType] === "by_line_count" ? "Equal split" :
+                    costType === "port_handling" ? "By quantity" : hasShipments && !fixedChargeMethods[costType] && costType !== "insurance"
+                    ? "Shipment default" : "By product value"}</SelectItem>
                   <SelectItem value="by_value">By Product Value ($)</SelectItem>
                   <SelectItem value="by_quantity">By Quantity (Pieces)</SelectItem>
                   <SelectItem value="by_line_count">By Line Count (Equal)</SelectItem>
-                  {hasShipments && (
-                    <>
-                      <SelectItem value="by_volume">By Volume (CBM)</SelectItem>
-                      <SelectItem value="by_weight">By Weight (kg)</SelectItem>
-                    </>
-                  )}
+                  <SelectItem value="by_volume">By Volume (CBM)</SelectItem>
+                  <SelectItem value="by_weight">By Weight (kg)</SelectItem>
+                  <SelectItem value="by_chargeable_weight">By Chargeable Weight</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -445,6 +376,7 @@ export function PoSeamlessFreightDutyDialog(props: {
             />
           </div>
 
+          {review.result && <ChargeAllocationReview result={review.result} />}
           <div className="flex justify-end gap-2 pt-2">
             <Button
               type="button"
@@ -456,10 +388,10 @@ export function PoSeamlessFreightDutyDialog(props: {
             </Button>
             <Button
               type="button"
-              disabled={saveMutation.isPending || !amount.trim()}
-              onClick={() => saveMutation.mutate()}
+              disabled={saveMutation.isPending || review.pending || !amount.trim()}
+              onClick={() => review.result ? saveMutation.mutate() : review.preview(request)}
             >
-              {saveMutation.isPending ? "Applying..." : "Save & Apply to COGS"}
+              {saveMutation.isPending ? "Saving…" : review.pending ? "Calculating…" : review.result ? "Save charge" : "Review split"}
             </Button>
           </div>
         </div>

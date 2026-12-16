@@ -86,6 +86,8 @@ export function PoDepositDialog(props: {
   const { open, onOpenChange, poId, poNumber, poTotalCents, alreadyCommittedCashCents } = props;
   const { commands, eligible, vendorId } = props;
   const initializedFor = useRef<number | null>(null);
+  const [reviewedVendorId, setReviewedVendorId] = useState(vendorId);
+  const supplierChanged = reviewedVendorId !== vendorId;
 
   const remainingCents = computeRemainingPoDepositBalanceCents(
     poTotalCents,
@@ -108,6 +110,7 @@ export function PoDepositDialog(props: {
     // A background refetch must never overwrite an operator's edits.
     if (initializedFor.current === poId) return;
     initializedFor.current = poId;
+    setReviewedVendorId(vendorId);
     setSelectedPercent(remainingCents > 0 && remainingCents === poTotalCents ? 100 : null);
     setAmountInput(remainingCents > 0 ? centsToInputDollars(remainingCents) : "");
     setPaymentDate(todayCalendarDate());
@@ -115,7 +118,7 @@ export function PoDepositDialog(props: {
     setReferenceNumber("");
     setNotes("");
     setFormError(null);
-  }, [open, poId, poTotalCents, remainingCents]);
+  }, [open, poId, poTotalCents, remainingCents, vendorId]);
 
   function applyPercentPreset(percent: number) {
     setSelectedPercent(percent);
@@ -132,6 +135,8 @@ export function PoDepositDialog(props: {
   const recordDepositMutation = useMutation({
     mutationFn: async () => {
       if (!eligible || commands.blocked) throw new Error("Review current payment history and permissions before recording an advance.");
+      if (supplierChanged) throw new Error("The supplier changed. Reopen this advance to review the order.");
+      if (!referenceNumber.trim()) throw new Error("Enter the payment or check reference.");
       const amountCents = parsePaymentAmount(amountInput);
       if (amountCents <= 0) throw new Error("Enter a positive advance amount.");
       if (selectedPercent != null && amountCents !== computeDepositAmountFromPercent(poTotalCents, selectedPercent)) {
@@ -142,11 +147,11 @@ export function PoDepositDialog(props: {
         originInvoiceId: null,
         advance: { purchaseOrderId: poId, depositPercent: selectedPercent },
         payload: {
-          vendorId,
+          vendorId: reviewedVendorId,
           totalAmountCents: amountCents,
           paymentDate,
           paymentMethod,
-          referenceNumber: referenceNumber.trim() || undefined,
+          referenceNumber: referenceNumber.trim(),
           notes: notes.trim() || undefined,
           allocations: [],
         },
@@ -169,6 +174,7 @@ export function PoDepositDialog(props: {
 
         <div className="space-y-4">
           {!commands.pending && <ApPaymentRecovery commands={commands} />}
+          {supplierChanged && <p role="alert">The supplier changed. Reopen this advance to review the order.</p>}
           {!eligible && !commands.pending && <p role="alert">Review the order and its payment history before recording an advance.</p>}
           {poTotalCents > 0 && (
             <div className="grid grid-cols-3 gap-2 rounded-md border bg-muted/40 p-2.5 text-xs">
@@ -288,14 +294,16 @@ export function PoDepositDialog(props: {
             </div>
 
             <div className="space-y-1.5">
-              <Label htmlFor="po-deposit-ref">Payment reference</Label>
+              <Label htmlFor="po-deposit-ref">Payment reference *</Label>
               <Input
                 id="po-deposit-ref"
+                required
                 maxLength={100}
                 placeholder="e.g. WIRE-90421"
                 value={referenceNumber}
                 onChange={(e) => setReferenceNumber(e.target.value)}
               />
+              <p className="text-xs text-muted-foreground">Use a distinct reference for each installment.</p>
             </div>
           </div>
 
@@ -327,7 +335,7 @@ export function PoDepositDialog(props: {
             </Button>
             <Button
               type="button"
-              disabled={recordDepositMutation.isPending || commands.blocked || !eligible || !amountInput.trim() || !paymentDate}
+              disabled={recordDepositMutation.isPending || commands.blocked || !eligible || supplierChanged || !amountInput.trim() || !paymentDate || !referenceNumber.trim()}
               onClick={() => recordDepositMutation.mutate()}
             >
               {recordDepositMutation.isPending ? "Recording…" : "Record advance"}

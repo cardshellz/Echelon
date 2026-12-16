@@ -69,8 +69,9 @@ export async function resolveReceiptCostEvidence(
   const packagingTotal = receiptSpecific && provisionalPackaging !== null && provisionalPackaging !== undefined ? provisionalPackaging : actual ? packagingSource!.totalMills! : line.currency === "USD"
     ? costInteger((BigInt(costInteger(line.packaging_cost_cents, "packagingCents")) * BigInt(100)).toString(), "packagingMills") : 0;
   let landedMills = 0;
-  let freightPending = input.inboundShipmentId !== null;
   if (input.inboundShipmentId !== null && input.inboundShipmentLineId !== null) {
+    // Refresh the PO denominator before reading the shipment's composite source.
+    await recordPoLandedCostRevisionForLine(tx, input.purchaseOrderId, input.purchaseOrderLineId, actorId, now);
     const shipmentSources = await recordShipmentCostRevisions(tx, input.inboundShipmentId, actorId, now, { inboundShipmentLineId: input.inboundShipmentLineId });
     const shipmentSource = shipmentSources.revisions.find((revision) => revision.contract.scope.kind === "shipment_line"
       && revision.contract.scope.inboundShipmentLineId === input.inboundShipmentLineId);
@@ -81,7 +82,10 @@ export async function resolveReceiptCostEvidence(
     const source = shipmentSource.contract;
     if (["estimated", "confirmed"].includes(source.evidence) && source.currency === "USD" && source.totalMills !== null
       && source.totalMills >= 0 && source.basePieces !== null) landedMills = scaledCostMills(source.totalMills, units, source.basePieces);
-    freightPending = source.evidence !== "confirmed";
+    if (source.directLanded) {
+      const direct = scaledCostMills(source.directLanded.totalMills, units, source.directLanded.basePieces);
+      landedMills = costInteger((BigInt(landedMills) + BigInt(direct)).toString(), "receipt.landedCostMills");
+    }
   } else if (input.inboundShipmentId === null) {
     const poLandedSource = await recordPoLandedCostRevisionForLine(
       tx,
@@ -102,7 +106,6 @@ export async function resolveReceiptCostEvidence(
       ) {
         landedMills = scaledCostMills(source.totalMills, units, source.basePieces);
       }
-      freightPending = source.evidence !== "confirmed";
     }
   }
   const productMills = scaledCostMills(productTotal, units, qty);
@@ -110,7 +113,9 @@ export async function resolveReceiptCostEvidence(
   return {
     unitCostMills: costInteger((BigInt(productMills) + BigInt(packagingMills) + BigInt(landedMills)).toString(), "receipt.unitCostMills"),
     packagingCostMills: packagingMills, landedCostMills: landedMills,
-    costProvisional: !actual || freightPending ? 1 : 0,
+    // A new receipt has never been part of an explicit valuation approval.
+    // Even an approved supplier bill cannot confirm all remaining charges.
+    costProvisional: 1,
     productUnitCostMills: scaledCostMills(productTotal, 1, qty), revisions,
   };
 }

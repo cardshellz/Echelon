@@ -49,7 +49,7 @@ test("a closed shipment has one working cost update and saved results survive re
   const { state, failures } = await closedShipment(page);
   const review = page.getByRole("region", { name: "Allocation status", exact: true });
   await expect(review).toContainText("The duty charge is saved, but its split across products uses older shipment or PO values.");
-  await expect(review).toContainText("This shipment stays closed; cost adjustments are recorded automatically.");
+  await expect(review).toContainText("Updating shipment costs recalculates this split. Changes to approved costs require a new purchase order review.");
   for (const name of ["Re-run allocation", "Run Allocation", "Finalize", "Push Costs to Lots"]) {
     await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
   }

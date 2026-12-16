@@ -116,6 +116,7 @@ function makeHarness(options: {
     insert: vi.fn(() => ({ values: vi.fn().mockResolvedValue(undefined) })),
     execute: vi.fn(async (query: any) => {
       const sqlStr = dialect.sqlToQuery(query).sql;
+      if (sqlStr.includes("procurement.valuation_approvals")) return { rows: [] };
       if (sqlStr.includes("FROM procurement.receiving_orders")) {
         return { rows: [{ hasReceipts: options.hasClosedReceipts !== false }] };
       }
@@ -283,7 +284,7 @@ describe("2-Stage Provisional -> Final Shipment Landed Cost Flow", () => {
     expect(applyShipmentCostRevisions).toHaveBeenCalledTimes(1);
   });
 
-  it("completes costing and closes a received shipment in one step while clearing provisional flags", async () => {
+  it("closes a received shipment without clearing provisional flags before valuation approval", async () => {
     const h = makeHarness({
       initialStatus: "delivered",
       hasClosedReceipts: true,
@@ -292,7 +293,7 @@ describe("2-Stage Provisional -> Final Shipment Landed Cost Flow", () => {
 
     const closed = await h.service.completeCostingAndClose(98, "approver-1");
     expect(closed.status).toBe("closed");
-    expect(closed.finalizedLotFlagsCleared).toBe(2);
+    expect(closed.finalizedLotFlagsCleared).toBe(0);
     expect(h.statusHistory.map((e) => e.toStatus)).toEqual(["costing", "closed"]);
     expect(applyShipmentCostRevisions).toHaveBeenCalledTimes(1);
   });

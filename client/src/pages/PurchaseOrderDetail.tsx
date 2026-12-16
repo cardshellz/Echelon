@@ -18,6 +18,7 @@ import { usePurchaseApproval } from "@/hooks/use-purchase-approval";
 import { usePurchaseOrderEntry } from "@/hooks/use-purchase-order-entry";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/lib/auth";
+import { ValuationApproval } from "@/features/purchasing/ValuationApproval";
 import { cancellationReview, cancelReviewedOrder, sameCancellation, staleCancellation, type CancellationReview } from "@/features/po-edit/po-cancellation";
 import { parseProcurementJourney, procurementRecordHref } from "@/lib/procurement-navigation";
 import { useDeliverySchedule } from "./purchase-order-detail/use-delivery-schedule";
@@ -1028,6 +1029,8 @@ export default function PurchaseOrderDetail() {
           <Button variant="outline" size="sm" onClick={() => docAndEmail.openDispatch("history")}>
             Supplier dispatch history
           </Button>
+          {shipmentCommandUser?.id && poId && po.status !== "cancelled" && hasPermission("purchasing", "approve") &&
+            <ValuationApproval key={`${shipmentCommandUser.id}:${poId}`} userId={shipmentCommandUser.id} orderId={poId} />}
         </div>
       )}
 

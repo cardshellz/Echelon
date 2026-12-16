@@ -9,6 +9,7 @@ import {
   costInteger,
   type CostEvidenceTransaction,
 } from "../../inventory/cost-evidence.repository.api";
+import { catalogDimensionsForShipmentLine } from "../application/shipment-line-catalog-dimensions";
 import type { PoLandedProductLineInput } from "../domain/po-landed-cost-allocation";
 
 function toIsoString(val: unknown): string {
@@ -88,6 +89,16 @@ export async function hasActiveInboundShipmentForPo(
   };
 }
 
+export async function linkedFreightShipments(tx: CostEvidenceTransaction, purchaseOrderId: number): Promise<number[]> {
+  const result = await tx.execute(sql`
+    SELECT DISTINCT shipment.id FROM procurement.inbound_shipment_lines line
+      JOIN procurement.inbound_shipments shipment ON shipment.id = line.inbound_shipment_id
+    WHERE line.purchase_order_id = ${purchaseOrderId} AND shipment.status <> 'cancelled'
+    ORDER BY shipment.id
+  `);
+  return result.rows.map(row => costInteger(row.id, "linked shipment", 1));
+}
+
 export async function readPoProductLinesForLandedCosts(
   tx: CostEvidenceTransaction,
   purchaseOrderId: number,
@@ -101,10 +112,11 @@ export async function readPoProductLinesForLandedCosts(
       line.order_qty,
       COALESCE(line.received_qty, 0) AS received_qty,
       line.status,
-      COALESCE(line.total_product_cost_cents, 0) AS total_product_cost_cents,
+      line.total_product_cost_cents, variant.weight_grams, variant.length_mm, variant.width_mm, variant.height_mm,
       po.currency
     FROM procurement.purchase_order_lines line
     JOIN procurement.purchase_orders po ON po.id = line.purchase_order_id
+    LEFT JOIN catalog.product_variants variant ON variant.id = line.product_variant_id AND variant.units_per_variant = 1
     WHERE line.purchase_order_id = ${purchaseOrderId}
       AND COALESCE(line.line_type, 'product') = 'product'
       AND COALESCE(line.status, 'open') <> 'cancelled'
@@ -119,7 +131,8 @@ export async function readPoProductLinesForLandedCosts(
     orderQty: costInteger(row.order_qty, "poLine.orderQty", 1),
     receivedQty: costInteger(row.received_qty ?? 0, "poLine.receivedQty", 0),
     status: String(row.status ?? "open"),
-    totalProductCostCents: costInteger(row.total_product_cost_cents ?? 0, "poLine.totalProductCostCents", 0),
+    totalProductCostCents: row.total_product_cost_cents == null ? null : costInteger(row.total_product_cost_cents, "poLine.totalProductCostCents", 0),
+    measurements: catalogDimensionsForShipmentLine({ weightGrams: row.weight_grams, lengthMm: row.length_mm, widthMm: row.width_mm, heightMm: row.height_mm }),
     currency: String(row.currency ?? "USD"),
   }));
 }
@@ -149,14 +162,21 @@ export async function readPoLandedCostRecords(
   tx: CostEvidenceTransaction,
   purchaseOrderId: number,
 ): Promise<PoLandedCostRecord[]> {
-  if (!(await hasPoLandedCostsTable(tx))) return [];
+  return readPoLandedCostRecordsForOrders(tx, [purchaseOrderId]);
+}
+
+export async function readPoLandedCostRecordsForOrders(
+  tx: CostEvidenceTransaction,
+  purchaseOrderIds: readonly number[],
+): Promise<PoLandedCostRecord[]> {
+  if (!purchaseOrderIds.length || !(await hasPoLandedCostsTable(tx))) return [];
   const res = await tx.execute(sql`
     SELECT
       c.*,
       v.name AS vendor_name
     FROM procurement.po_landed_costs c
     LEFT JOIN procurement.vendors v ON v.id = c.vendor_id
-    WHERE c.purchase_order_id = ${purchaseOrderId}
+    WHERE c.purchase_order_id = ANY(${sql.param(purchaseOrderIds)}::int[])
     ORDER BY c.id ASC
   `);
   return res.rows.map((row) => parsePoLandedCostRow(row));

@@ -12,6 +12,8 @@ import { config } from "dotenv";
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import pg from "pg";
+import { registerValuationCases } from "./valuation-approval.cases";
+import { registerChargeControlCases } from "./charge-controls.cases";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import * as schema from "@shared/schema";
 import { lockInventoryCostGraph } from "../../../inventory/infrastructure/cost-evidence.repository";
@@ -21,7 +23,7 @@ import { readPoShipmentCostSummary, readPoShipmentCosts } from "../../infrastruc
 import { installPreOpeningQuantityAuthorityFixture } from "../../../inventory/__tests__/fixtures/pre-opening-quantity-authority.fixture";
 import { receivingUnitVersion } from "../../application/receiving-unit-contract";
 import { shipmentLineVersion } from "../../application/shipment-line-version";
-import { fixtureForeignKeys, fixtureTable, qualifiedTable } from "./shipment-line-fixture";
+import { fixtureColumnDefinitions, fixtureForeignKeys, fixtureTable, qualifiedTable } from "./shipment-line-fixture";
 import { resetFixtureWithEmptyReceivingCustody } from "./receiving-custody-fixture";
 import { createShipmentCostExceptionService, shipmentExceptionScope } from "../../application/shipment-cost-exception.service";
 import { costFingerprint } from "../../../inventory/infrastructure/cost-evidence-values";
@@ -85,6 +87,7 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
   let database: ReturnType<typeof drizzle<typeof schema>>;
   let storage: any;
   let receiving: import("../../application/receiving.service").ReceivingService;
+  let receiptWithShipmentCosts: import("../../application/receiving.service").ReceivingService;
   let receivingWithWarnings: (evaluator: ReceiveWarningEvaluator, reporter: ReceiveWarningReporter) => import("../../application/receiving.service").ReceivingService;
   let purchasing: ReturnType<typeof import("../../application/purchasing.service").createPurchasingService>;
   let shipment: ReturnType<typeof import("../../application/shipment-tracking.service").createShipmentTrackingService>;
@@ -109,7 +112,14 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
       await pool.query(`CREATE SCHEMA ${name}`);
       ownedSchemas.push(name);
     }
-    for (const table of TABLES) await pool.query(fixtureTable(table));
+    for (const table of TABLES) {
+      if (table !== schema.inboundFreightCosts) await pool.query(fixtureTable(table));
+      else {
+        // Start at the pre-Phase-4 boundary and exercise the real charge DDL.
+        const columns = fixtureColumnDefinitions(table).filter(column => column.name !== "source_reference");
+        await pool.query(`CREATE TABLE ${qualifiedTable(table)} (${columns.map(column => column.definition).join(", ")})`);
+      }
+    }
     await pool.query("CREATE UNIQUE INDEX purchase_order_lines_po_id_line_id_uidx ON procurement.purchase_order_lines(purchase_order_id,id)");
     for (const statement of fixtureForeignKeys(TABLES)) await pool.query(statement);
     await installPreOpeningQuantityAuthorityFixture(pool);
@@ -125,6 +135,9 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
         reason VARCHAR(100), created_at TIMESTAMP NOT NULL DEFAULT NOW()
       )`);
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/222_procurement_cost_evidence.sql"), "utf8"));
+    await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000073000021680001_po_landed_cost_charges.sql"), "utf8"));
+    await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000086000022220002_procurement_charge_controls.sql"), "utf8"));
+    await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000087000022220003_procurement_valuation_approvals.sql"), "utf8"));
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/226_purchase_supplier_progress.sql"), "utf8"));
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000035000019280001_retire_obsolete_receive_pack_warnings.sql"), "utf8"));
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000017000018590001_receipt_shipment_quantity_amendments.sql"), "utf8"));
@@ -207,6 +220,13 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
         import("../../application/shipment-cost-update.commands"), import("../../../../platform/commands/command-results.repository"),
       ]);
       costUpdateCommands = createShipmentCostUpdateCommands(shipment, createDrizzleFinancialCommandRepository(database), () => NOW);
+      // Use both owners for the receipt-to-valuation journey. The original
+      // supplier-only fixture isolates AP and explicit freight sequencing.
+      receiptWithShipmentCosts = receivingModule.createReceivingService(database, inventory,
+        { queueSyncAfterInventoryChange: async () => undefined }, storage, purchasing, shipment, null, {
+          reconcilePurchaseOrderLine: (id, tx, actor) => reconcile(id, tx, actor),
+          syncShipment: (tx, id, actor, at) => shipment.syncReceivedShipmentLandedCostsInTransaction(tx, id, actor, at, { advanceToCosting: true }),
+        });
       receiving = new receivingModule.ReceivingService(database, inventory,
         { queueSyncAfterInventoryChange: async () => undefined }, storage, purchasing, shipment, null,
         { reconcilePurchaseOrderLine: (id, tx, actor) => reconcile(id, tx, actor) }, null, null, () => NOW);
@@ -230,13 +250,19 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
     // Restore production immutability guards before any owner code executes.
     await pool.query(`ALTER TABLE inventory.cost_reconciliation_approvals DISABLE TRIGGER cost_reconciliation_approval_no_truncate;
       ALTER TABLE inventory.cost_reconciliation_postings DISABLE TRIGGER cost_reconciliation_posting_no_truncate;
-      ALTER TABLE inventory.cost_origin_repairs DISABLE TRIGGER cost_origin_repair_no_truncate`);
+      ALTER TABLE inventory.cost_origin_repairs DISABLE TRIGGER cost_origin_repair_no_truncate;
+      ALTER TABLE procurement.valuation_approvals DISABLE TRIGGER valuation_approval_no_truncate;
+      ALTER TABLE procurement.valuation_approval_sources DISABLE TRIGGER valuation_approval_no_truncate;
+      ALTER TABLE procurement.valuation_approval_impacts DISABLE TRIGGER valuation_approval_no_truncate`);
     await dropSupplierDispatchFixture(pool);
     try { await withSupplierReturnFixtureReset(pool, () => resetFixtureWithEmptyReceivingCustody(pool,
       `TRUNCATE ${TABLES.map(qualifiedTable).join(",")},inventory.cost_adjustment_log RESTART IDENTITY CASCADE`)); }
     finally { await pool.query(`ALTER TABLE inventory.cost_reconciliation_approvals ENABLE TRIGGER cost_reconciliation_approval_no_truncate;
       ALTER TABLE inventory.cost_reconciliation_postings ENABLE TRIGGER cost_reconciliation_posting_no_truncate;
-      ALTER TABLE inventory.cost_origin_repairs ENABLE TRIGGER cost_origin_repair_no_truncate`); }
+      ALTER TABLE inventory.cost_origin_repairs ENABLE TRIGGER cost_origin_repair_no_truncate;
+      ALTER TABLE procurement.valuation_approvals ENABLE TRIGGER valuation_approval_no_truncate;
+      ALTER TABLE procurement.valuation_approval_sources ENABLE TRIGGER valuation_approval_no_truncate;
+      ALTER TABLE procurement.valuation_approval_impacts ENABLE TRIGGER valuation_approval_no_truncate`); }
     await installSupplierDispatchFixture(pool);
     await pool.query("DELETE FROM public.audit_events WHERE actor=$1", [actorId]);
     await pool.query("ALTER TABLE procurement.supplier_header_cost_reviews ENABLE TRIGGER supplier_header_cost_reviews_truncate_guard");
@@ -286,6 +312,20 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
   });
 
   registerSupplierHeaderCostCases({ pool: () => pool, database: () => database, shipments: () => shipment, actorId, at: NOW, receive, consume: seedConsumedCost });
+  registerChargeControlCases({
+    pool: () => pool, database: () => database, shipment: () => shipment, actorId, at: NOW, receive,
+    async receivePacks(packs) {
+      const draft = await purchasing.createReceiptFromShipment(1, actorId, { purchaseOrderId: 10 });
+      const [line] = await storage.getReceivingLines(draft.id);
+      await receiving.open(draft.id, actorId);
+      await receiving.updateLine(line.id, { receivedQty: packs, putawayLocationId: 99,
+        expectedUnitVersion: receivingUnitVersion(line) }, actorId);
+      await receiving.close(draft.id, actorId);
+      return line.expectedQty;
+    },
+  });
+  registerValuationCases({ pool: () => pool, database: () => database, shipment: () => shipment, actorId, at: NOW, receive,
+    consume: seedConsumedCost, approveInvoice: approveEvidence, prepareReceipt, receiving: () => receiptWithShipmentCosts });
 
   registerPurchaseCostStatusBatchCases({ pool: () => pool, database: () => database });
 

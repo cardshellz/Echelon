@@ -157,7 +157,7 @@ export class PaymentAcceptanceFixture {
     await this.pool.query(readFileSync(resolve(process.cwd(), "migrations/900000016000018570001_ap_payment_balance_completion.sql"), "utf8"));
 
     if (this.creditMigration) {
-      for (const migration of ["222_procurement_cost_evidence.sql", "900000017000018590001_receipt_shipment_quantity_amendments.sql",
+      for (const migration of ["222_procurement_cost_evidence.sql", "900000087000022220003_procurement_valuation_approvals.sql", "900000017000018590001_receipt_shipment_quantity_amendments.sql",
         "0751_exact_inventory_cost_totals.sql",
         "900000007000018030001_shipment_cost_exception_decisions.sql",
         "900000008000018110001_shipment_cost_reconciliation.sql",

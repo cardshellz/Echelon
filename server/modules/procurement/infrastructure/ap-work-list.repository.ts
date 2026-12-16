@@ -1,4 +1,5 @@
 import { readVerifiedInvoiceSettlementProjections } from "./supplier-credit-settlement.repository";
+import { readInvoiceSettlements } from "./ap-invoice-settlement.repository";
 import { readPaymentBalances } from "./ap-payment-balance.repository";
 import { and, desc, eq, ilike, inArray, lt, or, sql, type SQL } from "drizzle-orm";
 import { db } from "../../../db";
@@ -41,8 +42,12 @@ export async function readInvoiceWorkList(query: InvoiceWorkListQuery, now: Date
       .from(vendorInvoicePoLinks).innerJoin(purchaseOrders, eq(purchaseOrders.id, vendorInvoicePoLinks.purchaseOrderId))
       .where(inArray(vendorInvoicePoLinks.vendorInvoiceId, rows.map(row => row.id))).orderBy(purchaseOrders.poNumber, purchaseOrders.id) : [];
     const settlements=await readVerifiedInvoiceSettlementProjections(tx,rows);
-    const items = rows.map(row => ({ ...row, ...settlements.get(row.id)!, invoiceDate: row.invoiceDate?.toISOString() ?? null, dueDate: row.dueDate?.toISOString() ?? null,
-      poNumbers: links.filter(link => link.invoiceId === row.id).map(link => link.poNumber) }));
+    const matches = await readInvoiceSettlements(tx, rows);
+    const items = rows.map(row => {
+      const { lines: _lines, ...match } = matches.get(row.id)!;
+      return { ...row, ...settlements.get(row.id)!, match, invoiceDate: row.invoiceDate?.toISOString() ?? null, dueDate: row.dueDate?.toISOString() ?? null,
+        poNumbers: links.filter(link => link.invoiceId === row.id).map(link => link.poNumber) };
+    });
     return invoiceWorkListPageSchema.parse({ items, ...pageMetadata(count.total, query, items.length) });
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }

@@ -67,7 +67,8 @@ suite.sequential("physical return and cost-only recovery ownership on PostgreSQL
     // Empty prerequisites for unrelated document/portal owners. This suite
     // proves the real return cost/stock and financial application SQL, not
     // portal authorization, receipt close or active quantity-journal admission.
-    await pool.query(`CREATE TABLE procurement.inbound_shipment_lines(id integer PRIMARY KEY,inbound_shipment_id integer);
+    await pool.query(`CREATE TABLE procurement.purchase_orders(id integer PRIMARY KEY);
+      CREATE TABLE procurement.inbound_shipment_lines(id integer PRIMARY KEY,inbound_shipment_id integer);
       CREATE TABLE procurement.vendor_invoice_lines(id integer PRIMARY KEY);
       CREATE TABLE procurement.receipt_reversals(receiving_line_id integer);
       CREATE TABLE oms.oms_order_lines(id integer PRIMARY KEY,product_variant_id integer);
@@ -84,7 +85,7 @@ suite.sequential("physical return and cost-only recovery ownership on PostgreSQL
         product_variant_id integer,sku text,old_cost_cents bigint,new_cost_cents bigint,delta_cents bigint,
         reason text,created_at timestamp NOT NULL);`);
     await installPreOpeningQuantityAuthorityFixture(pool);
-    for (const name of ["222_procurement_cost_evidence.sql", "900000017000018590001_receipt_shipment_quantity_amendments.sql","0751_exact_inventory_cost_totals.sql","0725_inventory_cost_admission_evidence.sql","0726_inventory_return_cost_allocations.sql",
+    for (const name of ["222_procurement_cost_evidence.sql", "900000087000022220003_procurement_valuation_approvals.sql", "900000017000018590001_receipt_shipment_quantity_amendments.sql","0751_exact_inventory_cost_totals.sql","0725_inventory_cost_admission_evidence.sql","0726_inventory_return_cost_allocations.sql",
       "900000007000018030001_shipment_cost_exception_decisions.sql",
       "900000008000018110001_shipment_cost_reconciliation.sql",
       "900000009000018290001_historical_cost_origin_repairs.sql"]) {

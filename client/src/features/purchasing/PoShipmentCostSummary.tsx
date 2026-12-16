@@ -5,6 +5,8 @@ import { formatIntegerCents } from "@shared/utils/format-integer-cents";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { usePoShipmentCosts } from "./use-po-shipment-costs";
+import { usePoDirectLandedCosts } from "./PoSeamlessFreightDutyDialog";
+import { projectPoLandedTotals } from "@shared/procurement/po-line-landed-cost";
 import { PoShipmentCostReview } from "./PoShipmentCostReview";
 import { purchaseLineNeedsCostReview, purchaseLineInventoryEffect } from "@shared/procurement/purchase-cost-status";
 import { buildCostReviewGroups, costReviewSummary } from "@shared/procurement/cost-review-tasks";
@@ -20,11 +22,12 @@ export function PoShipmentCostSummary({
   onViewShipments: () => void;
 }) {
   const [showReview, setShowReview] = useState(false);
+  const direct = usePoDirectLandedCosts(purchaseOrderId, query.data?.summary.currency === "USD");
   const search = useSearch();
   useEffect(() => {
     if (new URLSearchParams(search).get("costReview") === "1") setShowReview(true);
   }, [search]);
-  if (query.isPending)
+  if (query.isPending || direct.isLoading)
     return (
       <p className="text-sm text-muted-foreground" role="status">
         Loading shipment costs…
@@ -48,7 +51,9 @@ export function PoShipmentCostSummary({
     );
   const costs = query.data.summary;
   const supplierReturns = query.data.supplierCosts?.lines.filter(line => purchaseLineInventoryEffect(line) !== null).length ?? 0;
-  if (costs.shipmentCount === 0 && supplierReturns === 0 && !query.data.supplierCosts?.lines.length) return null;
+  const totals = projectPoLandedTotals(query.data, direct.isSuccess ? direct.data : undefined);
+  if (costs.shipmentCount === 0 && supplierReturns === 0 && !query.data.supplierCosts?.lines.length
+    && !direct.data?.charges.length && !direct.isError) return null;
   const money = (cents: number) => formatIntegerCents(cents, costs.currency);
   const posted = query.data.lines.filter(line => line.status === "applied" && line.exceptionReview?.reconciliation?.status === "posted").length;
   const supplierReviews = query.data.supplierCosts?.lines.filter(purchaseLineNeedsCostReview).length ?? 0;
@@ -71,8 +76,14 @@ export function PoShipmentCostSummary({
         <div className="space-y-1 text-sm" role="status">
           <div className="rounded-md bg-muted/50 p-3 mb-3" data-testid="po-landed-cost-breakdown">
             <p className="font-semibold">Total landed cost</p>
-            <p className="font-mono text-lg font-bold">{query.data.taxCosts ? query.data.taxCosts.inventoryLandedCents === null ? "Needs cost review" : money(query.data.taxCosts.inventoryLandedCents)
-              : costs.combinedCostCents === null ? "Incomplete" : money(costs.combinedCostCents)}</p>
+            <p className="font-mono text-lg font-bold">{totals.combinedCostCents === null
+              ? query.data.taxCosts?.inventoryLandedCents === null ? "Needs cost review" : "Incomplete"
+              : money(totals.combinedCostCents)}</p>
+            {direct.isSuccess && direct.data.charges.length > 0 && (
+              <p className="text-xs text-muted-foreground">Direct PO charges {money(direct.data.totalCents)}</p>
+            )}
+            {totals.issue && <p>{totals.issue}</p>}
+            {direct.isError && <Button size="sm" variant="outline" onClick={() => void direct.refetch()}>Reload direct charges</Button>}
             {query.data.taxCosts ? <div className="text-xs text-muted-foreground"><p>Selected supplier cost {query.data.taxCosts.supplierInventoryCents === null ? "needs review" : money(query.data.taxCosts.supplierInventoryCents)} + shipment inventory cost {query.data.taxCosts.shipmentInventoryCents === null ? "needs review" : money(query.data.taxCosts.shipmentInventoryCents)}.</p>
               <p>Recoverable supplier tax: {money(query.data.taxCosts.recoverableSupplierTaxCents)} · Recoverable shipment tax: {money(query.data.taxCosts.recoverableShipmentTaxCents)}. These remain on the bills and are recorded separately from inventory.</p>
               {query.data.taxCosts.reason && <p>{query.data.taxCosts.reason}</p>}</div>

@@ -8,12 +8,14 @@ import { postCostReconciliation, readReconciliationLedger, reconciliationScopeOr
 import { planCostReconciliation } from "./plan-cost-reconciliation";
 import { sql } from "drizzle-orm";
 import { canonicalJson } from "@shared/utils/canonical-json";
+import { insertAuditEventSql } from "../../../infrastructure/transactional-audit";
 import { type CostComponent, type CostIssue, type CostInventoryEffectProof } from "@shared/procurement/cost-source-contracts";
 import { applyNoInventoryEffect } from "./apply-no-inventory-effect";
-import { projectCostForFrozenLot, replaceCostComponent } from "../domain/cost-application.domain";
+import { projectCostForFrozenLot, projectShipmentAndDirectFreight, replaceCostComponent } from "../domain/cost-application.domain";
 import { CostEvidenceError, costFingerprint, costInteger, lockInventoryCostGraph, type CostEvidenceTransaction, type RecordedCostRevision } from "../infrastructure/cost-evidence.repository";
 import type { SupplierReturnCostAdjustment } from "@shared/procurement/supplier-return";
-import { readReceivingLineCostProvenance } from "../../procurement/cost-source-evidence.api";
+import { readReceivingLineCostProvenance, readRevisionValuationStatus } from "../../procurement/cost-source-evidence.api";
+import { refreshReceiptProvisional } from "./refresh-receipt-provisional";
 
 const MAX_APPLICATION_LOTS = 10_000;
 const MAX_APPLICATION_EDGES = 100_000;
@@ -57,6 +59,7 @@ export async function applyCostRevision(
   if (!actorId?.trim() || !(now instanceof Date) || !Number.isFinite(now.getTime())) throw new CostEvidenceError("COST_AUDIT_IDENTITY_REQUIRED", "Cost application requires an actor and valid clock.");
   await lockInventoryCostGraph(tx);
   const source = revision.contract;
+  const valuation = await readRevisionValuationStatus(tx, source.scope.purchaseOrderId, revision.id);
   if (source.inventoryEffect) return applyNoInventoryEffect(tx, revision, actorId, now);
   const shipmentLineId = source.scope.kind === "shipment_line" ? source.scope.inboundShipmentLineId : null;
   const originsResult = await tx.execute(sql`
@@ -64,6 +67,7 @@ export async function applyCostRevision(
     FROM inventory.effective_lot_cost_origins origin
     WHERE origin.purchase_order_line_id = ${source.scope.purchaseOrderLineId}
       AND (${shipmentLineId}::integer IS NULL OR origin.inbound_shipment_line_id = ${shipmentLineId})
+      AND (${source.component === "landed" && shipmentLineId === null}::boolean IS FALSE OR origin.inbound_shipment_line_id IS NULL)
     ORDER BY origin.inventory_lot_id LIMIT ${MAX_APPLICATION_LOTS + 1}
   `);
   const provenanceByReceivingLineId = await readReceivingLineCostProvenance(
@@ -86,6 +90,16 @@ export async function applyCostRevision(
   }
   const rootIds = roots.map((root) => costInteger(root.inventory_lot_id, "root.inventoryLotId", 1));
   const issues: CostIssue[] = [];
+  if (valuation === "pending") {
+    issues.push({ code: "COST_VALUATION_APPROVAL_REQUIRED",
+      message: "Review this change on the purchase order before replacing the approved inventory and past sales costs." });
+    const changes = await refreshReceiptProvisional(tx, source.scope.purchaseOrderLineId, [], false);
+    if (changes.length) await insertAuditEventSql(tx, {
+      timestamp: now, actor: actorId, action: "inventory.valuation.pending_review",
+      target: `purchase_order_line:${source.scope.purchaseOrderLineId}`,
+      changesJson: canonicalJson({ lots: changes }), contextJson: canonicalJson({ sourceRevisionId: revision.id }),
+    });
+  }
   if (historicalReconciliation === "preserve") {
     const scope = reconciliationScopeOrNull(source);
     const ledger = scope !== null ? await readReconciliationLedger(tx, scope) : null;
@@ -106,6 +120,7 @@ export async function applyCostRevision(
     SELECT lot.id FROM inventory.inventory_lots lot
     WHERE lot.po_line_id = ${source.scope.purchaseOrderLineId}
       AND (${shipmentLineId}::integer IS NULL OR lot.inbound_shipment_id = ${source.scope.kind === "shipment_line" ? source.scope.inboundShipmentId : null})
+      AND (${source.component === "landed" && shipmentLineId === null}::boolean IS FALSE OR lot.inbound_shipment_id IS NULL)
       AND NOT EXISTS(SELECT 1 FROM inventory.effective_lot_cost_origins origin WHERE origin.inventory_lot_id = lot.id)
       AND NOT EXISTS(SELECT 1 FROM inventory.lot_cost_contributions edge WHERE edge.output_lot_id = lot.id)
     ORDER BY lot.id LIMIT 1
@@ -191,9 +206,12 @@ export async function applyCostRevision(
         const pieces = costInteger((BigInt(quantity)*BigInt(units)).toString(), "root pieces", 1);
         const start = costInteger(shipmentLineId === null ? root.purchase_start_base_piece : root.shipment_start_base_piece, "startBasePiece");
         const receiptCost = source.receiptCostSegments ? receiptSegmentCost(source.receiptCostSegments, start, pieces, Number(root.receiving_line_id)) : null;
-        const projection = projectCostForFrozenLot({ totalMills: receiptCost?.totalMills ?? source.totalMills,
+        const projection = projectShipmentAndDirectFreight({ totalMills: receiptCost?.totalMills ?? source.totalMills,
           basePieces: receiptCost ? pieces : source.basePieces, startBasePiece: receiptCost ? 0 : start,
-          lotQuantity: quantity, unitsPerVariantSnapshot: units });
+          lotQuantity: quantity, unitsPerVariantSnapshot: units }, source.directLanded ? {
+            totalMills: source.directLanded.totalMills, basePieces: source.directLanded.basePieces,
+            startBasePiece: costInteger(root.purchase_start_base_piece, "purchaseStartBasePiece"),
+          } : undefined);
         projections.set(lot.id, { lot, unitMills: projection.unitMills, remainderMills: projection.remainderMills, allocatedMills: projection.allocatedMills, quantity: projection.lotQuantity });
       } catch (error) {
         issues.push({ code: "COST_SOURCE_INTERVAL_REVIEW", message: `Lot ${lot.id} is outside the captured source quantity: ${error instanceof Error ? error.message : "invalid interval"}` });
@@ -279,7 +297,7 @@ export async function applyCostRevision(
   const allIssues = [...issues, ...quantityReviews.map(issue => costLinksAlreadyReviewed
     ? { ...issue, costLinksAlreadyReviewed: true as const } : issue), ...(orderReview?.issues ?? [])];
   const receivedBasePieces = roots.reduce((sum,root) => sum + BigInt(String(root.received_variant_qty))*BigInt(String(root.units_per_variant_snapshot)),BigInt(0));
-  const reconciliation = historicalReconciliation === "preserve" ? null : await planCostReconciliation(tx,revision,allIssues,
+  const reconciliation = historicalReconciliation === "preserve" || valuation === "pending" ? null : await planCostReconciliation(tx,revision,allIssues,
     issues.length===0 && source.basePieces!==null && receivedBasePieces===BigInt(source.basePieces));
   const identity = { costAllocationVersion: writer.revalueExactComponent ? 3 : 1, sourceRevisionId: revision.id, lotIds, graph: edgeResult.rows, issues: allIssues,
     ...(reconciliation ? { reconciliation:reconciliation.identity } : {}),

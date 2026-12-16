@@ -2,12 +2,16 @@ import { z } from "zod";
 import { costFingerprintSchema, costIssueSchema } from "./cost-source-contracts";
 import { invoiceCostImpactPreviewSchema } from "./invoice-cost-review";
 import { poFinancialWorkflowSchema } from "./po-financial-workflow";
+import { invoiceSettlementSchema } from "./ap-invoice-settlement";
+import { invoiceAdvancePlanSchema } from "./ap-invoice-advance";
 
 export const apInvoiceTransitionActionSchema = z.enum(["approve", "dispute", "void"]);
 export type ApInvoiceTransitionAction = z.infer<typeof apInvoiceTransitionActionSchema>;
 export const apInvoiceTransitionInputSchema = z.object({
   reason: z.string().trim().min(1).max(2000),
   previewVersion: costFingerprintSchema.optional(),
+  acceptPriceVariance: z.literal(true).optional(),
+  advanceChoice: z.enum(["apply", "skip"]).optional(),
 }).strict();
 export type ApInvoiceTransitionInput = z.infer<typeof apInvoiceTransitionInputSchema>;
 const document = z.object({
@@ -20,6 +24,10 @@ export const apInvoiceTransitionPreviewSchema = z.object({
   action: apInvoiceTransitionActionSchema, reason: z.string().trim().min(1).max(2000),
   previewVersion: costFingerprintSchema,
   before: document, after: document,
+  // Existing signed receipts predate these fields and remain readable.
+  match: invoiceSettlementSchema.optional(),
+  priceVarianceAccepted: z.boolean().optional(),
+  advancePlan: invoiceAdvancePlanSchema.optional(),
   impact: invoiceCostImpactPreviewSchema.shape.impact,
   inventoryValues: invoiceCostImpactPreviewSchema.shape.inventoryValues.unwrap(),
   purchaseOrders: z.array(z.object({ purchaseOrderId: z.number().int().positive().safe(),

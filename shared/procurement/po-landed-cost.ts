@@ -1,3 +1,5 @@
+import { SHIPMENT_COST_ALLOCATION_METHODS } from "./shipment-cost-command";
+import { defaultChargeMethod } from "./charge-allocation-policy";
 import { z } from "zod";
 
 export const PO_LANDED_COST_TYPES = [
@@ -15,11 +17,7 @@ export const PO_LANDED_COST_TYPES = [
   "other",
 ] as const;
 
-export const PO_LANDED_COST_ALLOCATION_METHODS = [
-  "by_value",
-  "by_quantity",
-  "by_line_count",
-] as const;
+export const PO_LANDED_COST_ALLOCATION_METHODS = SHIPMENT_COST_ALLOCATION_METHODS;
 
 const POSTGRES_INTEGER_MAX = 2_147_483_647;
 const resourceIdSchema = z.number().int().positive().max(POSTGRES_INTEGER_MAX);
@@ -29,22 +27,30 @@ const isoDateOrDatetimeSchema = z.union([
   z.string().datetime({ offset: true }),
 ]);
 
-export const poLandedCostCreateSchema = z.object({
+const chargeFields = z.object({
   costType: z.enum(PO_LANDED_COST_TYPES),
   description: z.string().trim().max(500).nullable().optional(),
   amountCents: nonnegativeCentsSchema,
   currency: z.literal("USD").default("USD"),
-  allocationMethod: z.enum(PO_LANDED_COST_ALLOCATION_METHODS).default("by_value"),
+  allocationMethod: z.enum(PO_LANDED_COST_ALLOCATION_METHODS).optional(),
   vendorId: resourceIdSchema.nullable().optional(),
   invoiceNumber: z.string().trim().max(100).nullable().optional(),
   costDate: isoDateOrDatetimeSchema.nullable().optional(),
   notes: z.string().trim().max(2_000).nullable().optional(),
 }).strict();
 
-export const poLandedCostPatchSchema = poLandedCostCreateSchema.partial().strict().refine(
+export const poLandedCostCreateSchema = chargeFields.transform(value => ({
+  ...value, allocationMethod: value.allocationMethod ?? z.enum(PO_LANDED_COST_ALLOCATION_METHODS).parse(defaultChargeMethod(value.costType, null)),
+}));
+
+export const poLandedCostPatchSchema = chargeFields.partial().strict().refine(
   (payload) => Object.values(payload).some((val) => val !== undefined),
   { message: "At least one editable landed cost field is required." },
 );
+
+export const poLandedCostDeleteSchema = z.object({
+  expectedUpdatedAt: z.string().datetime({ precision: 3 }),
+}).strict();
 
 export const poLandedCostRecordSchema = z.object({
   id: resourceIdSchema,
@@ -86,6 +92,7 @@ export const poLandedCostsResponseSchema = z.object({
   dutyCents: nonnegativeCentsSchema,
   otherCents: nonnegativeCentsSchema,
   charges: z.array(poLandedCostRecordSchema),
+  pendingChargeIds: z.array(resourceIdSchema).optional(),
   lineAllocations: z.array(poLandedCostLineAllocationSchema),
 }).strict();
 

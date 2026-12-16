@@ -266,10 +266,23 @@ databaseTests.sequential("supplier credit financial ownership and recovery", () 
     expect((await fixture.pool.query("SELECT count(*)::int AS count FROM procurement.supplier_credit_applications")).rows[0].count).toBe(1);
   });
 
+  it("keeps the disputed quantity on hold when applying a supplier credit", async () => {
+    const credit = await approved(10_000);
+    await fixture.pool.query("UPDATE procurement.purchase_order_lines SET received_qty=10 WHERE id=52");
+    expect(await apply(credit, 4201, PAYMENT_FLOW.invoiceB)).toMatchObject({ status: 409 });
+    expect((await detail(credit.id)).appliedAmountCents).toBe(0);
+    const allowed = await apply(credit, 4200, PAYMENT_FLOW.invoiceB);
+    expect(allowed.status, JSON.stringify(allowed.body)).toBe(200);
+    expect((await fixture.request("/api/vendor-invoices/72")).body).toMatchObject({
+      creditedAmountCents: 4200, balanceCents: 205800, match: { heldCents: 205800, payableCents: 0 },
+    });
+  });
+
   it("serializes cash and credit competing for the last payable cents", async () => {
     const credit = await approved(10_000);
     expect(await fixture.request("/api/ap-payments", { key: randomUUID(), body: flowPayment(200_000) })).toMatchObject({ status: 201 });
-    const replies = await Promise.all([apply(credit, 10_000), fixture.request("/api/ap-payments", { key: randomUUID(), body: flowPayment(10_000) })]);
+    const replies = await Promise.all([apply(credit, 10_000), fixture.request("/api/ap-payments", { key: randomUUID(),
+      body: { ...flowPayment(10_000), referenceNumber: "SEPARATE-WIRE" } })]);
     expect(replies.filter(reply => reply.status < 300)).toHaveLength(1);
     expect(replies.filter(reply => reply.status === 409)).toHaveLength(1);
     const invoice = (await fixture.request(`/api/vendor-invoices/${PAYMENT_FLOW.invoiceA}`)).body;

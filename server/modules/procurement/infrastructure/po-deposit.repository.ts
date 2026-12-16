@@ -1,12 +1,13 @@
 import type { ApLedgerDbClient } from "../application/ap-ledger.service";
 import { z } from "zod";
-import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { readIntegerCents } from "@shared/money-read";
 import {
   apPayments,
   poDeposits,
   purchaseOrders,
   vendorInvoicePoLinks,
+  vendorInvoices,
 } from "@shared/schema";
 import { readPaymentBalances } from "./ap-payment-balance.repository";
 
@@ -103,9 +104,37 @@ export async function findPoDepositByPaymentId(dbClient: ApLedgerDbClient, apPay
   return row ?? null;
 }
 
+/** The AP graph and invoice locks are already held. Lock the PO, its cash,
+ * link and application evidence in the same transaction as the approval.
+ * The oldest payment is suggested first, with a stable tie-breaker. */
+export async function lockInvoiceAdvances(tx: ApLedgerDbClient, invoiceId: number) {
+  const rows = await tx.select({
+    payment: apPayments,
+    purchaseOrderId: purchaseOrders.id,
+    poNumber: purchaseOrders.poNumber,
+    orderStatus: purchaseOrders.status,
+    orderVendorId: purchaseOrders.vendorId,
+    orderCurrency: purchaseOrders.currency,
+    invoiceVendorId: vendorInvoices.vendorId,
+    invoiceCurrency: vendorInvoices.currency,
+    invoiceBalanceCents: vendorInvoices.balanceCents,
+  }).from(vendorInvoices)
+    .innerJoin(vendorInvoicePoLinks, eq(vendorInvoicePoLinks.vendorInvoiceId, vendorInvoices.id))
+    .innerJoin(purchaseOrders, eq(purchaseOrders.id, vendorInvoicePoLinks.purchaseOrderId))
+    .innerJoin(poDeposits, eq(poDeposits.purchaseOrderId, purchaseOrders.id))
+    .innerJoin(apPayments, eq(apPayments.id, poDeposits.apPaymentId))
+    .where(eq(vendorInvoices.id, invoiceId))
+    .orderBy(asc(apPayments.paymentDate), asc(apPayments.id))
+    .for("update");
+  const balances = await readPaymentBalances(tx, rows.map(row => row.payment), { lockAllocations: true });
+  return rows.map(row => ({ ...row, balance: balances.get(row.payment.id)! }));
+}
+
 const orderForPayment = z.object({
   id: z.number().int().positive(),
   status: z.string(),
+  vendorId: z.number().int().positive().nullable(),
+  currency: z.string().nullable(),
 }).strict();
 
 /** Preserve retained line provenance when the invoice header link is missing. */
@@ -125,7 +154,7 @@ export async function lockPaymentSourceOrders(tx: ApLedgerDbClient, invoiceIds: 
   const sources = invoiceOrderSources(sql`SELECT unnest(${sql.param(invoiceIds)}::integer[])`);
   const result = await tx.execute(sql`
     WITH sources AS (${sources})
-    SELECT po.id, po.status
+    SELECT po.id, po.status, po.vendor_id AS "vendorId", po.currency
     FROM procurement.purchase_orders po
     WHERE po.id IN (SELECT purchase_order_id FROM sources)
     ORDER BY po.id FOR UPDATE OF po
@@ -142,7 +171,6 @@ const overlappingPayment = z.object({
 
 export type PaymentSourceScope = {
   vendorId: number;
-  totalAmountCents: number;
   invoiceIds: number[];
   advancePoId?: number;
   excludePaymentId?: number;
@@ -154,7 +182,12 @@ export async function findOverlappingPayment(
   tx: ApLedgerDbClient,
   input: PaymentSourceScope,
   reference: string,
+  checkNumber?: string,
 ) {
+  // Amounts are mutable request details, never source identities. A split
+  // wire can identify separate orders. Two unassigned copies have no split.
+  const unassigned = input.invoiceIds.length === 0 && input.advancePoId === undefined;
+  const references = [reference, checkNumber || reference];
   const sources = invoiceOrderSources(sql`SELECT id FROM targets UNION SELECT invoice_id FROM billed`);
   const result = await tx.execute(sql`
     WITH targets AS (
@@ -163,20 +196,29 @@ export async function findOverlappingPayment(
       SELECT id, payment_number
       FROM procurement.ap_payments
       WHERE vendor_id = ${input.vendorId} AND status = 'completed'
-        AND total_amount_cents = ${input.totalAmountCents}
         AND id IS DISTINCT FROM ${input.excludePaymentId ?? null}::integer
-        AND LOWER(REGEXP_REPLACE(reference_number, '^[[:space:]]+|[[:space:]]+$', '', 'g')) = LOWER(${reference})
+        AND (LOWER(REGEXP_REPLACE(reference_number, '^[[:space:]]+|[[:space:]]+$', '', 'g'))
+               IN (LOWER(${references[0]}), LOWER(${references[1]}))
+          OR LOWER(REGEXP_REPLACE(check_number, '^[[:space:]]+|[[:space:]]+$', '', 'g'))
+               IN (LOWER(${references[0]}), LOWER(${references[1]})))
     ), billed AS (
       SELECT p.id AS payment_id, vi.id AS invoice_id, vi.invoice_number
       FROM candidates p
       JOIN procurement.ap_payment_allocations a ON a.ap_payment_id = p.id
       JOIN procurement.vendor_invoices vi ON vi.id = a.vendor_invoice_id AND vi.status <> 'voided'
+      WHERE NOT EXISTS (SELECT 1 FROM procurement.po_deposits d WHERE d.ap_payment_id = p.id)
     ), sources AS (
       ${sources}
     ), target_pos AS (
       SELECT purchase_order_id FROM sources WHERE vendor_invoice_id IN (SELECT id FROM targets)
       UNION SELECT ${input.advancePoId ?? null}::integer
     ), payment_matches AS (
+      SELECT p.id AS payment_id, NULL::integer AS purchase_order_id, NULL::text AS invoice_number
+      FROM candidates p
+      WHERE ${unassigned}
+        AND NOT EXISTS (SELECT 1 FROM procurement.po_deposits d WHERE d.ap_payment_id = p.id)
+        AND NOT EXISTS (SELECT 1 FROM billed b WHERE b.payment_id = p.id)
+      UNION ALL
       SELECT d.ap_payment_id AS payment_id, d.purchase_order_id, NULL::text AS invoice_number
       FROM candidates p JOIN procurement.po_deposits d ON d.ap_payment_id = p.id
       WHERE d.purchase_order_id IN (SELECT purchase_order_id FROM target_pos)
