@@ -1,0 +1,81 @@
+import { installWarehouseOperationMigration } from "../../../server/modules/orders/__tests__/fixtures/install-warehouse-operation-migration";
+import { fixtureTable } from "../../../server/modules/procurement/__tests__/integration/shipment-line-fixture";
+import { readFileSync } from "node:fs";
+import type { Pool } from "pg";
+import { createHash } from "node:crypto";
+import { getTableConfig } from "drizzle-orm/pg-core";
+import { claimPlanSchema } from "@shared/types/inventory-availability-planner";
+import { canonicalJson } from "@shared/utils/canonical-json";
+import * as schema from "../../../shared/schema";
+
+export async function seedConnectedPicker(pool: Pool) {
+  await installWarehouseOperationMigration(pool, [schema.warehouseLocations, schema.inventoryLevels,
+    schema.replenRules, schema.replenTierDefaults]);
+  for (const t of [schema.outboundShipments, schema.outboundShipmentItems,
+      schema.productAssets, schema.locationReplenConfig]) {
+    const c = getTableConfig(t);
+    if (!(await pool.query("select to_regclass($1) as t", [c.schema+"."+c.name])).rows[0].t)
+      await pool.query(fixtureTable(t));
+  }
+  await pool.query(readFileSync("migrations/0703_corrective_picking.sql","utf8"));
+  await pool.query("DROP TABLE inventory.availability_claim_dispatch_movements; DROP TABLE inventory.availability_claim_dispatch_receipts");
+  await pool.query(readFileSync("migrations/0662_inventory_availability_claim_dispatch.sql","utf8"));
+  for (const table of ["availability_claim_dispatch_movements","availability_claim_dispatch_receipts"]) {
+    await pool.query("CREATE TRIGGER aa_cutover_writer_admission BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON inventory."+table+" FOR EACH STATEMENT EXECUTE FUNCTION inventory.pin_cutover_writer_admission()");
+  }
+  // This fixture exercises the real local invalidation function for an unenrolled
+  // product. External publication, workers, and provider credentials stay out.
+  await pool.query("CREATE SCHEMA IF NOT EXISTS dropship; CREATE TABLE IF NOT EXISTS dropship.dropship_catalog_rules(starts_at timestamptz, ends_at timestamptz, is_active boolean)");
+  const publicationSql = readFileSync("migrations/0743_publication_selection_work.sql", "utf8");
+  const publicationEnd = publicationSql.indexOf("CREATE FUNCTION inventory.gate_publication_selection_change()");
+  if (publicationEnd < 0) throw new Error("Unexpected selection migration boundary");
+  await pool.query(publicationSql.slice(0, publicationEnd));
+  await pool.query("UPDATE wms.orders SET order_number='#CONNECTED-PICK', customer_name='Synthetic Customer', warehouse_status='in_progress' WHERE id=1");
+  await pool.query("UPDATE wms.order_items SET name='Synthetic pack of five', catalog_product_id=20, inventory_tracking=true, barcode='901234567891', unit_price_cents=299, paid_price_cents=299, total_price_cents=1794, zone='main', status='in_progress' WHERE id=11");
+  const plan = claimPlanSchema.parse({
+    requestKey: "connected-stocked-pick", scope: {kind:"warehouse", warehouseId:1}, status:"satisfied",
+    lines:[{lineKey:"order-item:11", targetVariantId:101, requestedQty:"5",plannedQty:"5",shortfallQty:"0"}],
+    resourceClaims:[{lineKey:"order-item:11",consumerOperationKey:null,warehouseId:1,warehouseLocationId:100,
+      inventoryLevelId:10,sourceVariantId:101,claimedQty:"5"}],
+    operations:[], fulfillmentGroups:[{groupKey:"connected-stocked-pick:warehouse:1",warehouseId:1,
+      lineAllocations:[{lineKey:"order-item:11",targetVariantId:101,plannedQty:"5"}]}],
+    modelEvidence:[],blockers:[],snapshotFingerprint:"a".repeat(64),
+  });
+  // Reattach the opening fixture's reserved and picked units to the synthetic pick line.
+  // It already owns two picked units and a cost row; neither is reseeded.
+  await pool.query(`
+    WITH claim AS (
+      INSERT INTO inventory.availability_claims(claim_key,order_id,revision,status,plan_status,scope_kind,scope_warehouse_id,
+        activation_run_id,runtime_authority_revision,request_hash,plan_hash,snapshot_fingerprint,request_payload,plan_payload,model_evidence,requested_by,reason,reserved_at)
+      SELECT 'connected-stocked-pick',1,1,'active','satisfied','warehouse',1,activation_run_id,revision,
+        $2,$2,repeat('a',64),$1,$1,'[]','connected-picker','Synthetic opening fixture',now()
+      FROM inventory.availability_runtime_authority WHERE singleton_key RETURNING id
+    ), line AS (
+      INSERT INTO inventory.availability_claim_lines(claim_id,line_key,order_item_id,target_variant_id,requested_qty,planned_qty,shortfall_qty,picked_target_qty)
+      SELECT id,'order-item:11',11,101,5,5,0,2 FROM claim RETURNING id,claim_id
+    ), resource AS (
+      INSERT INTO inventory.availability_claim_resources(claim_id,claim_line_id,consumer_operation_key,warehouse_id,warehouse_location_id,inventory_level_id,source_variant_id,claimed_qty,picked_qty)
+      SELECT claim_id,id,NULL,1,100,10,101,5,2 FROM line RETURNING id,claim_id
+    )
+    INSERT INTO inventory.availability_claim_lot_allocations(claim_id,claim_resource_id,inventory_lot_id,claimed_qty,picked_qty,unit_cost_mills,po_unit_cost_mills,packaging_unit_cost_mills,landed_unit_cost_mills)
+    SELECT resource.claim_id,resource.id,lot.id,5,2,lot.total_unit_cost_mills,lot.po_unit_cost_mills,lot.packaging_cost_mills,lot.landed_cost_mills
+    FROM resource CROSS JOIN inventory.inventory_lots lot WHERE lot.id=4
+  `, [JSON.stringify(plan), createHash("sha256").update(canonicalJson(plan)).digest("hex")]);
+  await pool.query("UPDATE warehouse.warehouse_locations SET is_active=1,is_pickable=1 WHERE id=100");
+
+  await pool.query("UPDATE catalog.product_variants SET barcode='901234567891' WHERE id=101");
+  await pool.query("INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES (101,'picking','view','picking'),(102,'orders','claim','orders'),(103,'orders','pick','orders'),(104,'picking','perform','picking'),(105,'orders','edit','orders'); INSERT INTO identity.auth_role_permissions(role_id,permission_id) VALUES (4,101),(4,102),(4,103),(4,104),(4,105)");
+}
+
+export async function readConnectedPicker(pool: Pool) {
+  return (await pool.query(`SELECT
+    (SELECT authority FROM inventory.availability_runtime_authority) AS authority,
+    (SELECT array_agg(id ORDER BY id) FROM inventory.availability_claims WHERE order_id=1) AS claims,
+    (SELECT picked_quantity FROM wms.order_items WHERE id=11) AS picked,
+    (SELECT qty_on_hand FROM inventory.inventory_lots WHERE id=4) AS onhand,
+    (SELECT qty_reserved FROM inventory.inventory_lots WHERE id=4) AS reserved,
+    (SELECT count(*)::int FROM inventory.availability_claim_pick_movements) AS movements,
+    (SELECT count(*)::int FROM oms.order_item_costs WHERE order_item_id=11) AS costs,
+    (SELECT count(*)::int FROM wms.picking_commands WHERE order_item_id=11 AND physical_receipt IS NOT NULL) AS receipts,
+    (SELECT count(*)::int FROM wms.picking_commands WHERE order_item_id=11 AND jsonb_typeof(physical_receipt->'canonicalRequest')='object') AS "canonicalReceipts"`)).rows[0];
+}

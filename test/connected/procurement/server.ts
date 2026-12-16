@@ -227,6 +227,21 @@ async function main(): Promise<void> {
       res.json({ stopping: true });
       res.once("finish", () => { void stop().then(() => process.exit(0), error => { console.error(error); process.exit(1); }); });
     });
+    if (process.env.ECHELON_CONNECTED_PROFILE === "warehouse") {
+      const { createServices } = await import("../../../server/services/index");
+      const pickerServices = createServices(db, pool);
+      const pickerHarness = await import("./warehouse-picker-fixture");
+      const { registerPickingRoutes } = await import("../../../server/modules/orders/interfaces/http/picking.routes");
+      Object.assign(app.locals.services, { picking: pickerServices.picking, pickCorrections: pickerServices.pickCorrections,
+        orderCombining: pickerServices.orderCombining });
+      app.post("/__test/seed-picker", async (_req, res, next) => {
+        try { await pickerHarness.seedConnectedPicker(context.pool); res.json({ ready:true }); } catch (error) { next(error); }
+      });
+      app.get("/__test/picker-state", async (_req, res, next) => {
+        try { res.json(await pickerHarness.readConnectedPicker(context.pool)); } catch (error) { next(error); }
+      });
+      registerPickingRoutes(app);
+    }
     const { registerAuthRoutes } = await import("../../../server/modules/identity/routes.api");
     const { registerPurchasingRoutes } = await import("../../../server/modules/procurement/interfaces/http/procurement.routes");
     const { registerWarehouseRoutes } = await import("../../../server/modules/warehouse/warehouse-settings-routes.api");

@@ -74,8 +74,9 @@ async function cleanOwnedDatabase(databaseName: string): Promise<boolean> {
     return true;
   } finally { await admin.end(); }
 }
-export const test = base.extend<{ backend: Backend }>({
-  backend: async ({ playwright, context }, use, info) => {
+export const test = base.extend<{ backend: Backend; connectedProfile: "procurement" | "warehouse" }>({
+  connectedProfile: ["procurement", { option: true }],
+  backend: async ({ playwright, context, connectedProfile }, use, info) => {
     const token = randomBytes(32).toString("hex");
     const environment = childEnvironment(token);
     const logPath = info.outputPath("connected-server.log");
@@ -83,7 +84,7 @@ export const test = base.extend<{ backend: Backend }>({
     const request = await playwright.request.newContext();
     const log = createWriteStream(logPath);
     const child = spawn(process.execPath, ["--import", "tsx", resolve("test/connected/procurement/server.ts")], {
-      cwd: process.cwd(), env: environment, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+      cwd: process.cwd(), env: { ...environment, ECHELON_CONNECTED_PROFILE: connectedProfile }, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
     });
     child.stdout.pipe(log, { end: false }); child.stderr.pipe(log, { end: false });
     let childExited = false;
