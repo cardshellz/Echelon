@@ -43,6 +43,16 @@ export function deliveryDateForSave(value: string, saved: string | null | undefi
   return value && saved?.slice(0, 10) === value ? saved : value || null;
 }
 
+const reviewedSource = z.object({ id, updatedAt: z.string().datetime({ offset: true }) });
+export function captureDraftVersion(source: unknown, expectedId: number | null) {
+  const parsed = reviewedSource.safeParse(source);
+  return parsed.success && parsed.data.id === expectedId ? parsed.data : null;
+}
+export type DraftVersion = NonNullable<ReturnType<typeof captureDraftVersion>>;
+export function isCurrentDraftVersion(review: DraftVersion | null, current: DraftVersion | null) {
+  return !!review && !!current && review.id === current.id && review.updatedAt === current.updatedAt;
+}
+
 export function draftLineMetadata(line: { vendorSku?: string | null; notes?: string | null }) {
   return { vendor_sku: line.vendorSku ?? null, notes: line.notes ?? null };
 }

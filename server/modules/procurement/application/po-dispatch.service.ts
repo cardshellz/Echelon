@@ -64,6 +64,21 @@ async function currentApproval(tx: Tx, current: SupplierPoDocument, sent: boolea
   return { ...saved, document };
 }
 
+/** Draft previews are disposable. Print the exact stored HTML for approved
+ * orders, including after sending changes orderDate or the renderer changes. */
+export async function printableSupplierDocument(db: Pick<Tx, "transaction">, poId: number) {
+  return db.transaction(async tx => {
+    const source = await loadSupplierPoDocumentSource(tx, poId);
+    const current = buildSupplierPoDocument(source);
+    if (current.purpose === "draft_preview") {
+      return { html: renderPoHtml(current), purpose: current.purpose, sourceRevision: current.sourceRevision };
+    }
+    const saved = await currentApproval(tx, current, source.po.status !== "approved");
+    if (!saved) conflict("Open supplier dispatch history to review and approve this copy before printing.", "PO_DISPATCH_COPY_REQUIRED");
+    return { html: saved.html, purpose: saved.document.purpose, sourceRevision: saved.document.sourceRevision };
+  }, { isolationLevel: "repeatable read", accessMode: "read only" });
+}
+
 export async function assertEmailMatchesApproval(tx: Tx, input: {
   poId: number; emailId: number; actorId: string; sourceRevision: string; previouslySent: boolean;
 }) {

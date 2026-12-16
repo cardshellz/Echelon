@@ -65,7 +65,7 @@ const TABLES = [
   schema.vendorInvoices, schema.supplierCredits, schema.supplierCreditLines,
   schema.supplierCreditApplications, schema.supplierCreditApplicationReversals, schema.vendorInvoiceLines, schema.vendorInvoiceLineTaxes, schema.receiptInvoiceCostAllocations,
   schema.vendorInvoicePoLinks, schema.poStatusHistory, schema.poEvents, schema.poExceptions,
-  schema.apPayments, schema.apPaymentAllocations,
+  schema.apPayments, schema.apPaymentAllocations, schema.poDeposits, schema.echelonSettings,
   schema.inboundFreightCosts, schema.inboundFreightAllocations,
   schema.landedCostSnapshots, schema.landedCostAdjustments, schema.inboundShipmentStatusHistory,
   schema.warehouses, schema.warehouseLocations, schema.productLocations, schema.inventoryLevels,

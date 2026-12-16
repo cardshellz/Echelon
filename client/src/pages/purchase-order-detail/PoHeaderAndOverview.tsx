@@ -571,7 +571,7 @@ export function PoDetailHeaderBar(props: {
                 : <span className="italic text-amber-600">No incoterms set</span>}
               {canEditHeader && !charges.editing && (
                 <Button
-                  variant="ghost" size="icon" className="h-5 w-5 ml-0.5"
+                  aria-label="Edit Incoterms" variant="ghost" size="icon" className="h-9 w-9 ml-0.5"
                   onClick={() => { charges.setIncotermsEdit(charges.poIncoterms || ""); charges.setEditingIncoterms(true); }}
                 >
                   <Pencil className="h-3 w-3" />
@@ -581,7 +581,7 @@ export function PoDetailHeaderBar(props: {
           ) : (
             <span className="flex items-center gap-1">
               <Select value={charges.incotermsEdit} onValueChange={charges.setIncotermsEdit}>
-                <SelectTrigger className="h-7 w-36 text-xs">
+                <SelectTrigger aria-label="Incoterms" className="h-7 w-36 text-xs">
                   <SelectValue placeholder="Select..." />
                 </SelectTrigger>
                 <SelectContent>
@@ -589,13 +589,14 @@ export function PoDetailHeaderBar(props: {
                 </SelectContent>
               </Select>
               <Button
+                aria-label="Save Incoterms"
                 size="sm" className="h-7 px-2"
                 disabled={charges.revision.blocked || !charges.incotermsEdit || charges.updateChargesMutation.isPending}
                 onClick={() => charges.updateChargesMutation.mutate({ incoterms: charges.incotermsEdit })}
               >
                 <Check className="h-3 w-3" />
               </Button>
-              <Button variant="ghost" size="sm" className="h-7 px-2" onClick={() => charges.setEditingIncoterms(false)}>
+              <Button aria-label="Cancel Incoterms edit" variant="ghost" size="sm" className="h-7 px-2" onClick={() => charges.setEditingIncoterms(false)}>
                 <XCircle className="h-3 w-3" />
               </Button>
             </span>
@@ -726,7 +727,7 @@ export function PoStatusBannersAndSummary(props: {
   history: any[];
   charges: PoHeaderChargesController;
   canEditHeader: boolean;
-  canEditLines: boolean;
+
   shipmentCosts: ReturnType<typeof usePoShipmentCosts>;
   immutableRecommendationPo: boolean;
   autoDraftActionPlan: AutoDraftActionPlan | null | undefined;
@@ -760,7 +761,7 @@ export function PoStatusBannersAndSummary(props: {
     history,
     charges,
     canEditHeader,
-    canEditLines,
+
     shipmentCosts,
     immutableRecommendationPo,
     autoDraftActionPlan,
@@ -892,7 +893,8 @@ export function PoStatusBannersAndSummary(props: {
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-5 w-5"
+                  aria-label="Edit over-receipt tolerance"
+                  className="h-9 w-9"
                   onClick={() => { charges.setToleranceVal(String(Number(po.overReceiptTolerancePct) || 0)); charges.setEditingTolerance(true); }}
                 >
                   <Pencil className="h-3 w-3" />
@@ -902,10 +904,11 @@ export function PoStatusBannersAndSummary(props: {
             {charges.editingTolerance ? (
               <div className="flex gap-1 mt-1">
                 <Input
+                  aria-label="Over-receipt tolerance"
                   type="number"
                   min="0"
                   max="100"
-                  step="1"
+                  step="0.01"
                   value={charges.toleranceVal}
                   onChange={e => charges.setToleranceVal(e.target.value)}
                   className="h-7 text-sm font-mono w-16 px-1"
@@ -917,13 +920,14 @@ export function PoStatusBannersAndSummary(props: {
                 />
                 <Button
                   size="sm"
+                  aria-label="Save over-receipt tolerance"
                   className="h-7 px-1"
                   disabled={charges.revision.blocked || charges.updateChargesMutation.isPending}
                   onClick={() => charges.submitTolerance()}
                 >
                   <Check className="h-3 w-3" />
                 </Button>
-                <Button variant="ghost" size="sm" className="h-7 px-1" onClick={() => charges.setEditingTolerance(false)}>
+                <Button aria-label="Cancel tolerance edit" variant="ghost" size="sm" className="h-7 px-1" onClick={() => charges.setEditingTolerance(false)}>
                   <XCircle className="h-3 w-3" />
                 </Button>
               </div>

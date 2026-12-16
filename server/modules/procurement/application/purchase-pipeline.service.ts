@@ -27,7 +27,8 @@ export const pipelineEvidenceSchema = z.object({
   })).max(PIPELINE_EVIDENCE_LIMIT),
   receipts: z.array(z.object({
     id, receivingOrderId: id, purchaseOrderId: id.nullable(), purchaseOrderLineId: id.nullable(), shipmentId: id.nullable(), shipmentLineId: id.nullable(),
-    received: quantity, reversed: quantity, units: quantity.positive().nullable(), status: z.literal("closed"),
+    received: quantity, reversed: quantity, replacementPieces: quantity.optional(),
+    units: quantity.positive().nullable(), status: z.literal("closed"),
   })).max(PIPELINE_EVIDENCE_LIMIT),
   postings: z.array(z.object({ receivingLineId: id, receivingOrderId: id, purchaseOrderId: id, purchaseOrderLineId: id, qtyReceived: quantity })).max(PIPELINE_EVIDENCE_LIMIT),
   reversals: z.array(z.object({ id, receivingLineId: id, receivingOrderId: id, qty: quantity.positive(), baseUnitsReversed: quantity.positive().nullable() })).max(PIPELINE_EVIDENCE_LIMIT),

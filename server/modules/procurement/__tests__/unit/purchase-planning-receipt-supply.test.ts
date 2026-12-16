@@ -34,6 +34,11 @@ describe("receipt-aware purchase planning supply", () => {
   it("never subtracts both synced PO received quantity and its exact physical receipt", () => {
     expect(position([line({ received: 20 })], evidence({ receipts: [receipt()], postings: [posting] })).on_order_pieces).toBe(80);
   });
+  it("counts the reopened replacement once and retains gross receipt history", () => {
+    const input = evidence({ receipts: [receipt({ replacementPieces: 10 })], postings: [posting] });
+    expect(position([line({ received: 10 })], input)).toMatchObject({ on_order_pieces: 90,
+      receipt_supply_evidence: { lines: [{ closedGrossReceivedPieces: 20, closedReceivedPieces: 10, reviewIssues: [] }] } });
+  });
   it("uses net reversed receipt quantity with its atomic PO mirror and holds inconsistent history", () => {
     const input = evidence({ receipts: [receipt({ reversed: 1 })], postings: [posting],
       reversals: [{ id: 41, receivingLineId: 31, receivingOrderId: 3, qty: 1, baseUnitsReversed: 10 }] });

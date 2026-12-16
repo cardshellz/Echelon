@@ -443,7 +443,7 @@ describe("ReceiptReversalService.reverseReceivingLine", () => {
       reason: "Override — write off shrink",
       idempotencyKey: "rev-override",
       allowNegative: true,
-    })).rejects.toMatchObject({ statusCode: 400, details: { code: "INVALID_REVERSAL_OVERRIDE" } });
+    })).rejects.toMatchObject({ statusCode: 400, code: "VALIDATION_ERROR" });
     expect(override.state.insertedReversals).toEqual([]);
   });
 

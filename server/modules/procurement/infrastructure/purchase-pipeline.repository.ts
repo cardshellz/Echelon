@@ -62,7 +62,7 @@ export function createPurchasePipelineRepository(database: PipelineDatabase) {
         const receipts = await pipelineRows(tx, sql`
           SELECT rl.id,rl.receiving_order_id AS "receivingOrderId",ro.purchase_order_id AS "purchaseOrderId",rl.purchase_order_line_id AS "purchaseOrderLineId",
             ro.inbound_shipment_id AS "shipmentId",rl.inbound_shipment_line_id AS "shipmentLineId",rl.received_qty AS received,COALESCE(rl.reversed_qty,0) AS reversed,
-            rl.units_per_variant_snapshot AS units,ro.status
+            rl.replacement_pieces AS "replacementPieces",rl.units_per_variant_snapshot AS units,ro.status
           FROM procurement.receiving_lines rl JOIN procurement.receiving_orders ro ON ro.id=rl.receiving_order_id
           WHERE ro.status='closed' AND (rl.purchase_order_line_id=ANY(${sql.param(ids)}::int[]) OR ro.purchase_order_id=ANY(${sql.param(purchaseIds)}::int[]))
           ORDER BY rl.id LIMIT ${PIPELINE_EVIDENCE_LIMIT + 1}

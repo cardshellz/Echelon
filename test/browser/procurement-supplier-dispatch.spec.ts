@@ -152,6 +152,58 @@ test("uncertain supplier acceptance cannot be replayed or converted to dispatch"
   expect(failures).toEqual([]);
 });
 
+for (const intent of ["resend", "amended"] as const) {
+  test(`${intent} requires separate confirmation and preserves the previous copy`, async ({ page }) => {
+    const { failures } = await setup(page, "sent");
+    const entries = [{ ...queued, state: "sent", sentAt: SAVED_AT, documentId: intent === "amended" ? 20 : 21 }];
+    const requests: unknown[] = [];
+    await page.route("**/api/purchase-orders/17/dispatches/email/72/document", route => route.fulfill({
+      json: { revision, hash: version, html: "<html><body>Earlier copy</body></html>" },
+    }));
+    await page.route("**/api/purchase-orders/17/dispatches", async route => {
+      const request = route.request();
+      if (request.method() === "GET") return route.fulfill({ json: { ...review(17), intent, entries } });
+      requests.push(request.postDataJSON());
+      return route.fulfill({ status: 202, json: result(17, request.headers()["idempotency-key"], "email") });
+    });
+    await page.getByRole("button", { name: /^Email PO/ }).click();
+    const dialog = page.getByRole("dialog", { name: "Email PO to Vendor" });
+    await dialog.getByRole("button", { name: "View saved copy" }).click();
+    await expect(dialog.frameLocator("iframe[title='Saved email #72']").locator("body")).toContainText("Earlier copy");
+    await dialog.getByLabel("Supplier email").fill(queued.destination);
+    const submit = dialog.getByRole("button", { name: intent === "resend" ? "Queue resend" : "Queue amended order" });
+    await expect(submit).toBeDisabled();
+    await dialog.getByRole("checkbox").click();
+    await submit.click();
+    await expect(dialog).toBeHidden();
+    expect(requests).toEqual([{ kind: "email", intent, documentId: 21, confirmed: true, toEmail: queued.destination, reviewVersion: version }]);
+    expect(failures).toEqual([]);
+  });
+}
+
+test("after a lost reply the retry submits only the original key and evidence", async ({ page }) => {
+  const { failures } = await setup(page, "sent");
+  const attempts: { key: string; body: string | null }[] = [];
+  await page.route("**/api/purchase-orders/17/dispatches", async route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: review(17) });
+    const key = request.headers()["idempotency-key"];
+    attempts.push({ key, body: request.postData() });
+    if (attempts.length === 1) return route.fulfill({ status: 502, json: {} });
+    return route.fulfill({ json: { ...result(17, key, "external"), replayed: true } });
+  });
+  const dialog = await openConfirm(page);
+  await dialog.getByRole("button", { name: "Confirm external send" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("could not be verified");
+  await expect(dialog.getByRole("button", { name: "Confirm external send" })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Retry same request" }).click();
+  await expect(dialog).toBeHidden();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[0].key).toBeTruthy();
+  expect(attempts[1]).toEqual(attempts[0]);
+  expect(failures).toEqual([]);
+});
+
 test("external send requires a separate attestation bound to the displayed PO version", async ({ page }) => {
   const { failures, commands } = await setup(page, "sent");
   const dialog = await openConfirm(page);

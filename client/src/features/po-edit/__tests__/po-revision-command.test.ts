@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { draftLineMetadata, deliveryDateForSave, readPurchaseDraft } from "../draft-review";
+import { captureDraftVersion, draftLineMetadata, deliveryDateForSave, isCurrentDraftVersion, readPurchaseDraft } from "../draft-review";
+import { draftLineCents, draftTotals } from "../draft-totals";
 import { cancellationReview, cancelReviewedOrder, sameCancellation } from "../po-cancellation";
 import { executeRevision, reviewSupplier, revisionStore } from "../po-revision-command";
 
@@ -24,6 +25,27 @@ function storage() {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("purchase draft read and save", () => {
+  it("binds a draft or line edit to the version originally reviewed", () => {
+    const review = captureDraftVersion(source, 17);
+    expect(isCurrentDraftVersion(review, captureDraftVersion(source, 17))).toBe(true);
+    expect(isCurrentDraftVersion(review, captureDraftVersion({ ...source, updatedAt }, 17))).toBe(false);
+    expect(isCurrentDraftVersion(review, captureDraftVersion(source, 18))).toBe(false);
+    expect(isCurrentDraftVersion(review, captureDraftVersion({ ...source, updatedAt: null }, 17))).toBe(false);
+  });
+
+  it("applies saved adjustments only to retained products and includes signed fees and shipping", () => {
+    const goods = { ...line, lineType: "product" as const, productId: 1, savedProductId: 1, totalProductCostCents: 5500,
+      packagingCostCents: 70, taxCents: 250, discountCents: 10 };
+    expect(draftLineCents(goods)).toBe(5810);
+    expect(draftLineCents({ ...goods, productId: 2 })).toBe(5570);
+    const rebate = { productId: null, lineType: "rebate" as const, orderQty: 1, unitCostMills: -1250 };
+    const fee = { productId: null, lineType: "fee" as const, orderQty: 3, unitCostMills: 250 };
+    expect(draftTotals([goods, rebate, fee], { discountCents: 2, taxCents: 3, shippingCostCents: 15 })).toMatchObject({
+      subtotalCents: 5805, totalCents: 5821, discountTotalCents: -13, feeTotalCents: 8,
+    });
+    expect(draftTotals([goods], { shippingCostCents: Number.MAX_SAFE_INTEGER })).toBeNull();
+    expect(draftLineCents({ ...fee, unitCostMills: Number.MAX_SAFE_INTEGER })).toBeNull();
+  });
   it("retains zero, maximum integer cents, order SKU, line notes and full date precision", () => {
     const loaded = readPurchaseDraft({ ...draft, taxCents: Number.MAX_SAFE_INTEGER }, 17);
     expect(loaded.shippingCostCents).toBe(0);

@@ -1,4 +1,5 @@
 import { readIntegerMills } from "@shared/money-read";
+import { ValidationError } from "@shared/errors";
 import type { ReceiptReversalAction, ReceiptReversalOrderInput } from "@shared/procurement/receipt-reversal-command";
 import { ReceiptReversalError } from "../domain/receipt-reversal-error";
 export { ReceiptReversalError } from "../domain/receipt-reversal-error";
@@ -181,8 +182,7 @@ function validateReversalParams(params: Omit<ReverseOrderParams, "receivingOrder
 }
 
 function rejectNegativeOverride(input: ReceiptReversalOrderInput): void {
-  if (input.allowNegative) throw new ReceiptReversalError("Negative stock cannot be used for a receipt correction", 400,
-    { code: "INVALID_REVERSAL_OVERRIDE" });
+  if (input.allowNegative) throw new ValidationError("Negative stock cannot be used for a receipt correction.");
 }
 
 export function reversalEvidenceReviewRequired(): ReceiptReversalError {

@@ -180,22 +180,7 @@ export function PoLineDialogs(props: {
       {/* ── Add Line Dialog ── */}
       <Dialog
         open={lineEditing.showAddLineDialog}
-        onOpenChange={(open) => {
-          lineEditing.setShowAddLineDialog(open);
-          if (!open) {
-            lineEditing.setProductSearch("");
-            lineEditing.setSelectedProductForLine(null);
-            lineEditing.setLinePricing(createEmptyPoLinePricingDraft());
-            lineEditing.setLineQuoteMetadata(createEmptyPoLineQuoteMetadataDraft());
-            lineEditing.setSaveToVendorCatalog(true);
-            lineEditing.setSetAsPreferred(false);
-            lineEditing.setNewLine(createEmptyNewLine());
-            lineEditing.setCatalogSearch("");
-            lineEditing.setSelectedCatalogEntry(null);
-            lineEditing.setCatalogPricingUntouched(false);
-            lineEditing.setAddLineMode("catalog");
-          }
-        }}
+        onOpenChange={lineEditing.setShowAddLineDialog}
       >
         <DialogContent className="max-w-2xl max-h-[85vh] flex flex-col overflow-hidden">
           <style>{`.add-line-scroll [data-radix-popper-content-wrapper] { z-index: 9999 !important; }`}</style>
@@ -473,6 +458,8 @@ export function PoLineDialogs(props: {
                                 value={String(p.id)}
                                 onSelect={() => {
                                   lineEditing.setSelectedProductForLine(p);
+                                  lineEditing.setSaveToVendorCatalog(false);
+                                  lineEditing.setSetAsPreferred(false);
                                   lineEditing.setLinePricing(createEmptyPoLinePricingDraft());
                                   lineEditing.setLineQuoteMetadata(createEmptyPoLineQuoteMetadataDraft());
                                   lineEditing.setNewLine(prev => ({

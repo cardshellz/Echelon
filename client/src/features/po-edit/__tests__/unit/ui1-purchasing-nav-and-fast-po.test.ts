@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { supplierDispatchCommand } from "@shared/procurement/po-dispatch";
+import { executeDispatch } from "../../../../lib/supplier-dispatch-command";
 import {
   applyInlinePoQuantityChange,
   applyInlinePoUnitPriceChange,
@@ -138,21 +140,30 @@ describe("UI-1 — Unified Purchasing Navigation & Fast Spreadsheet PO Composer"
     });
   });
 
-  it("keeps external attestation out of editor saves and supplier email commands", () => {
-    const editor = readFileSync(
-      join(process.cwd(), "client/src/pages/PurchaseOrderEdit.tsx"),
-      "utf8",
-    );
-    const dialogs = readFileSync(
-      join(
-        process.cwd(),
-        "client/src/pages/purchase-order-detail/PoLifecycleAndDocumentDialogs.tsx",
-      ),
-      "utf8",
-    );
-
+  it("keeps external attestation out of editor saves and supplier email commands", async () => {
+    const editor = readFileSync(join(process.cwd(), "client/src/pages/PurchaseOrderEdit.tsx"), "utf8");
     expect(editor).not.toContain("confirmedSentExternally");
-    expect(dialogs).not.toContain("confirmedSentExternally");
-    expect(dialogs).toContain("/send-email");
+    expect(editor).not.toContain("executeDispatch");
+    const command = supplierDispatchCommand.parse({
+      kind: "email", intent: "initial", reviewVersion: "a".repeat(64),
+      documentId: 91, confirmed: true, toEmail: "vendor@example.invalid",
+    });
+    const key = "reviewed-email-91";
+    const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+      receipt: { id: 1, purchaseOrderId: 17, documentId: 91, emailId: 21, commandKey: key,
+        kind: "email", recordedAt: "2026-12-01T00:00:00Z" },
+      replayed: false,
+    }, { status: 202 }));
+    try {
+      await executeDispatch({ poId: 17, key, command });
+      expect(request).toHaveBeenCalledExactlyOnceWith("/api/purchase-orders/17/dispatches", {
+        method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+        body: JSON.stringify(command),
+      });
+      expect(supplierDispatchCommand.safeParse({ ...command, confirmedSentExternally: true }).success).toBe(false);
+      expect(supplierDispatchCommand.safeParse({ ...command, evidenceReference: "Portal receipt" }).success).toBe(false);
+    } finally {
+      request.mockRestore();
+    }
   });
 });

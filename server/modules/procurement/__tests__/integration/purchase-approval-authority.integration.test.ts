@@ -45,7 +45,7 @@ vi.mock("../../../../db", () => ({ db: new Proxy({}, {
 import { procurementMethods } from "../../infrastructure/procurement.storage";
 import { isPurchaseOrderHistoryConstraintViolation } from "../../infrastructure/purchase-order-history.repository";
 import { createPurchasingService } from "../../application/purchasing.service";
-import { pinApprovedSupplierDocument } from "../../application/po-dispatch.service";
+import { pinApprovedSupplierDocument, printableSupplierDocument } from "../../application/po-dispatch.service";
 import { processPoEmailOutboxBatch } from "../../application/po-email-outbox.worker";
 import { purchaseApprovalLinesFingerprint } from "../../application/purchase-approval-review";
 import { synchronizeProcurementSkuReferences } from "../../application/procurement-sku-reference.service";
@@ -703,6 +703,58 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
   const processMail = (deliver: () => Promise<typeof accepted>, batchSize = 10) =>
     processPoEmailOutboxBatch({ dbPool: pool, purchasing: service, batchSize, deliver, now: new Date("2099-01-01T00:00:00Z") });
 
+  it("retains pre-deployment mail, stops unbound transport and requires deliberate review before replacement", async () => {
+    await dropSupplierDispatchFixture(pool);
+    for (const migration of ["138_po_email_outbox.sql", "261_po_email_document_gate.sql"]) {
+      await pool.query(await readFile(resolve(process.cwd(), "migrations", migration), "utf8"));
+    }
+    await pool.query(`UPDATE inventory.warehouse_settings SET require_approval=false;
+      UPDATE procurement.purchase_orders SET status='approved';
+      INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(11,'purchasing','view','purchasing');
+      INSERT INTO identity.auth_role_permissions(id,role_id,permission_id) VALUES(20,1,11)`);
+    const insertOldRequest = (key: string) => pool.query(`INSERT INTO procurement.po_email_outbox
+      (purchase_order_id,created_by,idempotency_key,request_hash,to_email,subject,html_body,message_id,
+       document_contract_version,document_hash,document_source_revision,document_purpose)
+      VALUES (1,'admin-user',$1,repeat('a',64),'supplier@example.invalid','Legacy subject','Legacy copy',$1,
+        1,encode(sha256(convert_to('Legacy copy','UTF8')),'hex'),repeat('b',64),'current_copy') RETURNING id`, [key]);
+    const legacy = await insertOldRequest("legacy-queued");
+    await insertOldRequest("legacy-processing");
+    await pool.query(`UPDATE procurement.po_email_outbox SET status='processing',lease_token='old-worker',
+      lease_expires_at='2026-09-02T00:00:00Z' WHERE idempotency_key='legacy-processing'`);
+    await pool.query(await readFile(resolve(process.cwd(), "migrations", "900000083000022200001_supplier_dispatch_evidence.sql"), "utf8"));
+    await expect(insertOldRequest("unreviewed-post-deploy")).rejects.toMatchObject({ code: "23514" });
+    const deliver = vi.fn().mockResolvedValue(accepted);
+    await processMail(deliver);
+    expect(deliver).not.toHaveBeenCalled();
+    const dispatch = service.supplierDispatch;
+    const read = () => dispatch.review(1, "admin-user");
+    const after = await read();
+    expect(after.document?.id).toBeNull();
+    expect(after.entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ state: "failed", reason: "PO_EMAIL_REVIEW_REQUIRED" }),
+      expect.objectContaining({ state: "unknown", reason: "SMTP_OUTCOME_UNCERTAIN" }),
+    ]));
+    expect((await dispatch.document(1, "admin-user", "email", legacy.rows[0].id)).html).toBe("Legacy copy");
+    await dispatch.execute(1, "admin-user", "resolve-legacy", {
+      kind: "resolve_failed", confirmed: true, channel: "email", dispatchId: after.entries.find(row => row.state === "unknown")!.id,
+      evidenceReference: "Provider trace 100", reviewVersion: after.reviewVersion,
+    });
+    const ready = await read();
+    expect(ready.blocked).toBeNull();
+    await dispatch.execute(1, "admin-user", "pin-legacy", {
+      kind: "approve_copy", confirmed: true, reviewVersion: ready.reviewVersion,
+    });
+    const pinned = await read();
+    expect(pinned.intent).toBe("resend");
+    await dispatch.execute(1, "admin-user", "issue-legacy", {
+      kind: "email", confirmed: true, intent: "resend", reviewVersion: pinned.reviewVersion,
+      documentId: pinned.document!.id, toEmail: "supplier@example.invalid",
+    });
+    await processMail(deliver);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect((await read()).entries[0]).toMatchObject({ state: "sent", documentId: pinned.document!.id });
+  });
+
   it("records dispatch once only after supplier provider acceptance of the current approved revision", async () => {
     const { delivery } = await queueApproved();
     expect((await evidence()).header[0]).toMatchObject({ status: "approved", sent_to_vendor_at: null });
@@ -732,6 +784,7 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
     const deliver = vi.fn().mockResolvedValue(accepted);
     await processMail(deliver);
     const sent = await read();
+    expect(await printableSupplierDocument(database, 1)).toMatchObject({ html: original.html, sourceRevision: original.revision });
     expect(sent).toMatchObject({ intent: "resend", entries: [{ state: "sent", deliveredAt: null }] });
     const proof = { kind: "delivered", confirmed: true, channel: "email", dispatchId: delivery.id,
       reviewVersion: sent.reviewVersion, evidenceReference: "Supplier reply #910" };

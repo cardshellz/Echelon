@@ -1,4 +1,7 @@
 import { assertNoPendingSupplierDispatch, pinApprovedSupplierDocument } from "./po-dispatch.service";
+import { readPurchaseAssignments } from "../infrastructure/purchase-receipt-assignments.repository";
+import { purchaseReceiptCapacity } from "../domain/receipt-admission";
+import { ShipmentReceiptCoverageError } from "./receiving-shipment-coverage";
 import { SupplierPoDocumentError } from "./supplier-po-document";
 import { PurchasingError } from "../purchasing/purchasing.types";
 import { z } from "zod";
@@ -33,6 +36,28 @@ export function createPoQuantityAmendmentService(database: AmendmentDatabase, no
     const additions = await preparePoAdditions(tx, source.facts.header, Math.max(0, ...source.facts.lines.map(line => line.lineNumber)) + 1, request);
     const productChanges = await preparePoProductChanges(tx, source.facts.header, source.facts.lines, request);
     const plan = planQuantityAmendment(source.facts, request, additions, productChanges);
+    // Preserve the same allocation boundary as receiving, even if a reduction
+    // would make a line appear fully received and hide its open shipment.
+    const reductions = plan.preview.lines.filter(({ before, after }) =>
+      before.lineType === "product" && after.orderQty < before.orderQty);
+    if (reductions.length) {
+      try {
+        const assignments = await readPurchaseAssignments(tx, source.facts.header.id, true);
+        for (const { before, after } of reductions) {
+          const capacity = purchaseReceiptCapacity({
+            id: before.id, orderQty: after.orderQty, receivedQty: before.receivedQty,
+            cancelledQty: 0, // lines with cancellations are ineligible in planQuantityAmendment
+          }, assignments);
+          if (capacity.conflictingCredits) throw new PoQuantityAmendmentError(
+            "The revised quantity conflicts with shipment assignments. Resolve them in Inbound before reducing this order.",
+            "PO_AMENDMENT_ASSIGNMENT_CONFLICT");
+        }
+      } catch (error) {
+        if (error instanceof ShipmentReceiptCoverageError) throw new PoQuantityAmendmentError(
+          "Review receipt and shipment assignments before reducing this order.", "PO_AMENDMENT_ASSIGNMENT_CONFLICT");
+        throw error;
+      }
+    }
     const approval = buildCurrentPurchaseApprovalSnapshot({ ...source, totalCents: plan.preview.afterTotalCents });
     return { plan, approval };
   }

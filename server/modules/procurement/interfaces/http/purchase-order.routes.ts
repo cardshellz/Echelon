@@ -27,9 +27,8 @@ import { DocumentNumberError } from "../../../../platform/document-numbering/doc
 import * as poExceptionsService from "../../application/po-exceptions.service";
 import { PoExceptionError } from "../../application/po-exceptions.service";
 import * as apLedger from "../../application/ap-ledger.service";
-import { renderPoHtml } from "../../application/po-document";
-import { buildSupplierPoDocument, SupplierPoDocumentError } from "../../application/supplier-po-document";
-import { loadSupplierPoDocumentSource } from "../../infrastructure/supplier-po-document.repository";
+import { printableSupplierDocument } from "../../application/po-dispatch.service";
+import { SupplierPoDocumentError } from "../../application/supplier-po-document";
 import { inArray } from "drizzle-orm";
 import { db } from "../../../../db";
 import { createPurchaseWorkspaceRepository } from "../../infrastructure/purchase-workspace.repository";
@@ -102,8 +101,8 @@ function sendPoEmailOutboxError(res: Response, error: unknown): Response {
       details: { code: error.code, ...(error instanceof SupplierPoDocumentError ? { context: error.context } : {}) },
     });
   }
-  const message = error instanceof Error ? error.message : "Email delivery request failed";
-  return res.status(500).json({ error: message });
+  logger.error("procurement.supplier_document.failed", { errorType: error instanceof Error ? error.name : "unknown" });
+  return res.status(500).json({ error: "The supplier document or email history could not be verified." });
 }
 
 function sendFinancialCommandResult(res: any, result: FinancialCommandResult): any {
@@ -910,9 +909,12 @@ export function registerPurchaseOrderRoutes(app: Express, financialEvidence: Pic
   app.get("/api/purchase-orders/:id/document", requirePermission("purchasing", "view"), async (req, res) => {
     try {
       const poId = parsePositivePoEmailId(req.params.id, "Purchase order id");
-      const document = buildSupplierPoDocument(await loadSupplierPoDocumentSource(db, poId));
-      res.json({ html: renderPoHtml(document), purpose: document.purpose, sourceRevision: document.sourceRevision });
+      res.setHeader("Cache-Control", "private, no-store");
+      res.json(await printableSupplierDocument(db, poId));
     } catch (error) {
+      if (error instanceof PurchasingError) {
+        return res.status(error.statusCode).json({ error: error.message, details: { code: error.details?.code } });
+      }
       if (error instanceof SupplierPoDocumentError) {
         logger.warn("supplier_po_document_rejected", { event: "supplier_po_document_rejected", code: error.code, purchaseOrderId: req.params.id, actorId: req.session.user?.id ?? null, context: error.context });
       }

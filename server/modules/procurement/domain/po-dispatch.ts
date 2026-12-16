@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { canonicalJson } from "@shared/utils/canonical-json";
 import type { SupplierDispatchEntry } from "@shared/procurement/po-dispatch";
 
-
 export function dispatchFingerprint(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
@@ -29,6 +28,12 @@ export function requiredDispatchIntent(history: SupplierDispatchEntry[], documen
 export const uncertainProviderCodes = [
   "SMTP_OUTCOME_UNCERTAIN", "LEASE_EXHAUSTED", "LOCAL_FINALIZE_FAILED_AFTER_SMTP_ACCEPT", "PARTIAL_RECIPIENT_REJECTION",
 ] as const;
+
+/** Old dead letters may retain provider acceptance without the current
+ * failure code. A message id from the provider always wins over a retry. */
+export function transportFailure(status: string, failure: string | null, providerId: string | null) {
+  return status === "dead_letter" && providerId ? "LOCAL_FINALIZE_FAILED_AFTER_SMTP_ACCEPT" : failure;
+}
 
 export function transportState(input: {
   status: string; failure: string | null; held: boolean; resolution: string | null; delivered: boolean;

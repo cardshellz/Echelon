@@ -135,7 +135,9 @@ export default function PurchaseOrderDetail() {
 
   const immutableRecommendationPo = isImmutableRecommendationPurchaseOrder(po);
   const isDraft = po?.status === "draft";
-  const canEditLines = Boolean(hasPermission("purchasing", "edit") && isDraft && !immutableRecommendationPo);
+  const charges = usePoHeaderCharges({ poId, po, hasPermission });
+  const canEditLines = Boolean(hasPermission("purchasing", "edit") && isDraft && !immutableRecommendationPo &&
+    !entryBlocked && !charges.revision.blocked && !!po?.updatedAt);
   const canEditLine = (line: any) =>
     canEditLines &&
     (line.lineType ?? "product") === "product" &&
@@ -144,9 +146,8 @@ export default function PurchaseOrderDetail() {
       .every((quantity) => Number(quantity ?? 0) === 0);
 
   // Feature section controllers
-  const charges = usePoHeaderCharges({ poId, po, hasPermission });
-  const canEditHeader = canEditLines && !charges.revision.blocked && !!po?.updatedAt;
-  const lineEditing = usePoLineEditing({ poId, po, canEditLine });
+  const canEditHeader = canEditLines;
+  const lineEditing = usePoLineEditing({ poId, po, canEditLine, canEditLines });
   const shipmentsController = usePoShipmentsAndReceipts({
     poId,
     activeTab,
@@ -1085,7 +1086,6 @@ export default function PurchaseOrderDetail() {
         history={history}
         charges={charges}
         canEditHeader={canEditHeader}
-        canEditLines={canEditLines}
         shipmentCosts={shipmentCosts}
         immutableRecommendationPo={immutableRecommendationPo}
         autoDraftActionPlan={autoDraftActionPlan}

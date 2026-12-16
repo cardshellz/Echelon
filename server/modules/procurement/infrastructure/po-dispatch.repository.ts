@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { supplierDispatchEntry, supplierDispatchReceipt, type SupplierDispatchCommand } from "@shared/procurement/po-dispatch";
-import { transportState, uncertainProviderCodes } from "../domain/po-dispatch";
+import { transportFailure, transportState, uncertainProviderCodes } from "../domain/po-dispatch";
 import type { PurchaseOrderEntryTransaction } from "./purchase-order-entry.repository";
 import type { SupplierPoDocument } from "../application/supplier-po-document";
 
@@ -49,6 +49,7 @@ export async function hasPendingDispatch(tx: Tx, poId: number, excludingEmailId?
     WHERE e.purchase_order_id=${poId}
       ${excludingEmailId ? sql`AND e.id<${excludingEmailId}` : sql``}
       AND (e.status IN ('processing','partially_sent') OR (e.status='queued' AND e.document_hold_reason IS NULL)
+        OR (e.status='dead_letter' AND NULLIF(e.provider_message_id,'') IS NOT NULL)
         OR e.last_error_code=ANY(${sql.param([...uncertainProviderCodes])}::text[]))
       AND NOT EXISTS (SELECT 1 FROM procurement.po_dispatch_actions r WHERE r.email_id=e.id AND r.kind IN ('resolve_sent','resolve_failed'))
     LIMIT 1`);
@@ -66,14 +67,14 @@ const historyRow = z.object({
   intent: z.enum(["initial","resend","amended"]).nullable(), documentId: id.nullable(),
   sourceRevision: z.string().nullable(), actorId: z.string().nullable(), destination: z.string().nullable(),
   requestedAt: instant, sentAt: instant.nullable(), deliveredAt: instant.nullable(), reference: z.string().nullable(),
-  failure: z.string().nullable(), held: z.boolean(), resolution: z.enum(["resolve_sent","resolve_failed"]).nullable(),
+  providerId: z.string().nullable(), failure: z.string().nullable(), held: z.boolean(), resolution: z.enum(["resolve_sent","resolve_failed"]).nullable(),
 });
 export async function readDispatchHistory(tx: Tx, poId: number) {
   const rows = await tx.execute(sql`SELECT e.id,'email' AS channel,e.status,a.intent,a.document_id AS "documentId",
     e.document_source_revision AS "sourceRevision",e.created_by AS "actorId",e.to_email AS destination,
     COALESCE(a.recorded_at,e.created_at) AS "requestedAt",COALESCE(e.sent_at,CASE WHEN r.kind='resolve_sent' THEN r.recorded_at END) AS "sentAt",
     d.recorded_at AS "deliveredAt",COALESCE(d.evidence_reference,r.evidence_reference,e.provider_message_id) AS reference,
-    e.last_error_code AS failure,e.document_hold_reason IS NOT NULL AS held,r.kind AS resolution
+    e.provider_message_id AS "providerId",e.last_error_code AS failure,e.document_hold_reason IS NOT NULL AS held,r.kind AS resolution
     FROM procurement.po_email_outbox e
     LEFT JOIN procurement.po_dispatch_actions a ON a.email_id=e.id AND a.kind='email'
     LEFT JOIN procurement.po_dispatch_actions r ON r.email_id=e.id AND r.kind IN ('resolve_failed','resolve_sent')
@@ -81,15 +82,16 @@ export async function readDispatchHistory(tx: Tx, poId: number) {
     WHERE e.purchase_order_id=${poId}
     UNION ALL
     SELECT a.id,'external','sent',a.intent,a.document_id,p.source_revision,a.actor_id,NULL,a.recorded_at,a.recorded_at,
-      d.recorded_at,a.evidence_reference,NULL,false,NULL
+      d.recorded_at,COALESCE(d.evidence_reference,a.evidence_reference),NULL,NULL,false,NULL
     FROM procurement.po_dispatch_actions a JOIN procurement.po_dispatch_documents p ON p.id=a.document_id
     LEFT JOIN procurement.po_dispatch_actions d ON d.external_id=a.id AND d.kind='delivered'
     WHERE a.purchase_order_id=${poId} AND a.kind='external'
     ORDER BY "requestedAt" DESC, id DESC, channel`);
   return z.array(historyRow).parse(rows.rows).map(row => {
-    const { status, failure, held, resolution, ...entry } = row;
+    const { status, failure: code, providerId, held, resolution, ...entry } = row;
+    const failure = transportFailure(status, code, providerId);
     const state = transportState({ status, failure, held, resolution, delivered: !!row.deliveredAt });
-    return supplierDispatchEntry.parse({ ...entry, state, reason: resolution ?? (held ? "DOCUMENT_HELD" : failure) });
+    return supplierDispatchEntry.parse({ ...entry, state, reason: resolution ?? failure ?? (held ? "DOCUMENT_HELD" : null) });
   });
 }
 

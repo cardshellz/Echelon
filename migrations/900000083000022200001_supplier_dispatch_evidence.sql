@@ -1,5 +1,7 @@
 -- Additive supplier-document evidence. The existing outbox owns transport.
 -- No historic PO/email is assumed to have an approved copy or delivery proof.
+-- Drain old SMTP workers before cutover. Unbound queued records will require
+-- review before a new dispatch. Reconcile expired transport via dispatch history.
 CREATE TABLE procurement.po_dispatch_documents (
   id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   purchase_order_id integer NOT NULL REFERENCES procurement.purchase_orders(id),
@@ -87,7 +89,13 @@ CREATE CONSTRAINT TRIGGER po_dispatch_email_intent AFTER INSERT ON procurement.p
 CREATE OR REPLACE FUNCTION procurement.retain_po_dispatch_evidence() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_TABLE_NAME='po_email_outbox' AND TG_OP='UPDATE' THEN
-    IF OLD.created_by IS NOT DISTINCT FROM NEW.created_by AND OLD.status NOT IN ('sent','dead_letter','partially_sent') THEN
+    -- Preserve the 261 safety sweep for terminal rows with newly unsupported
+    -- content. The hold can only be added once, without any other change.
+    IF OLD.status='dead_letter' AND OLD.document_hold_reason IS NULL AND NEW.document_hold_reason IS NOT NULL
+      AND (to_jsonb(OLD)-'document_hold_reason'-'document_held_at') = (to_jsonb(NEW)-'document_hold_reason'-'document_held_at') THEN
+      RETURN NEW;
+    END IF;
+    IF OLD.id=NEW.id AND OLD.created_by IS NOT DISTINCT FROM NEW.created_by AND OLD.status NOT IN ('sent','dead_letter','partially_sent') THEN
       RETURN NEW;
     END IF;
   END IF;

@@ -16,7 +16,7 @@ const product = {
   lineNumber: 1, productName: "Protective sleeve", lineType: "product", status: "open",
   sku: "PCS-10", vendorSku: "SUP-777", notes: "Ship upright", description: "Retail sleeves",
   orderQty: 1000, pricingBasis: "per_piece", unitCostMills: 20000, quotedUnitCostMills: 20000,
-  totalProductCostCents: 200000, packagingCostCents: 0, unitCostCents: 200, pricingSource: "manual",
+  totalProductCostCents: 200000, packagingCostCents: 123, discountCents: 333, taxCents: 222, lineTotalCents: 200012, updatedAt: reviewed, unitCostCents: 200, pricingSource: "manual",
 };
 type Scenario = "success" | "stale" | "history" | "lost" | "invalid" | "noGrant";
 async function setup(page: Page, status: "draft" | "approved" | "sent", scenario: Scenario) {
@@ -24,7 +24,7 @@ async function setup(page: Page, status: "draft" | "approved" | "sent", scenario
   const order = {
     ...po(17), status, physicalStatus: status === "sent" ? "sent" : "draft", currency: "USD", source: "manual",
     vendor: current, updatedAt: reviewed, paymentTermsDays: 45, paymentTermsType: "net", incoterms: "FOB",
-    shippingCostCents: 1200, taxCents: 0, discountCents: 0, totalCents: 201200, subtotalCents: 200000,
+    shippingCostCents: 1200, taxCents: 250, discountCents: 262, totalCents: 201200, subtotalCents: 200012,
     lineCount: 1, lines: [product], internalNotes: "Move to rack 3", vendorNotes: "Call before shipping",
     expectedDeliveryDate: "2027-01-10T15:34:48.000Z",
   };
@@ -72,7 +72,7 @@ async function setup(page: Page, status: "draft" | "approved" | "sent", scenario
       const preview: PoSupplierChangePreview = {
         purchaseOrderId: 17, currentVendorId: 2, vendorId: 3, expectedUpdatedAt: reviewed, previewVersion,
         beforeTotalCents: 201200, afterTotalCents: 218373, currency: "USD", requiresReapproval: status !== "draft",
-        lines: [{ lineId: 8, lineNumber: 1, name: product.productName, vendorSku: "CS-008", orderQty: 1000, oldTotalCents: 200000, newTotalCents: 217173 }],
+        lines: [{ lineId: 8, lineNumber: 1, name: product.productName, vendorSku: "CS-008", orderQty: 1000, oldTotalCents: 200012, newTotalCents: 217185 }],
       };
       return route.fulfill({ json: preview });
     }
@@ -93,6 +93,9 @@ for (const scenario of ["success", "stale"] as const) {
     const { commands, failures } = await setup(page, "draft", scenario);
     const save = page.getByRole("button", { name: "Save draft", exact: true }).filter({ visible: true }).first();
     await expect(page.getByLabel("Saved order amounts")).toContainText("$12.00");
+    await expect(page.getByTestId("draft-total")).toHaveText("$2,012.00");
+    await expect(page.getByTestId("line-total-0")).toHaveText("$2,000.12");
+    await expect(page.getByText(/Terms: net 45/)).toBeVisible();
     await page.getByText("Advanced options", { exact: true }).click();
     const notes = page.getByPlaceholder("For internal reference (not printed)");
     await expect(notes).toHaveValue("Move to rack 3");
@@ -103,9 +106,12 @@ for (const scenario of ["success", "stale"] as const) {
     expect(commands[0]).toMatchObject({ path: "/api/purchase-orders/17/draft", body: {
       expected_updated_at: reviewed, vendor_id: 2, incoterms: "FOB", vendor_notes: "Call before shipping",
       internal_notes: "Move to rack 7", expected_delivery_date: "2027-01-10T15:34:48.000Z",
-      lines: [expect.objectContaining({ line_id: 8, vendor_sku: "SUP-777", notes: "Ship upright", vendor_product_id: 53 })],
+      lines: [expect.objectContaining({ line_id: 8, vendor_sku: "SUP-777", notes: "Ship upright", vendor_product_id: 53, packaging_cost_cents: 123 })],
     } });
     expect(commands[0].body).not.toHaveProperty("shipping_cost_cents");
+    expect(commands[0].body).not.toHaveProperty("lines.0.catalogWrite");
+    expect(commands[0].body).not.toHaveProperty("lines.0.discount_cents");
+    expect(commands[0].body).not.toHaveProperty("lines.0.tax_cents");
     expect(commands[0].body).not.toHaveProperty("payment_terms_days");
     if (scenario === "stale") {
       const reload = page.getByRole("button", { name: "Discard edits and reload order" });

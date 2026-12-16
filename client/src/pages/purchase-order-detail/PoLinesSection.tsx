@@ -1,4 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { z } from "zod";
+import { captureDraftVersion, isCurrentDraftVersion, type DraftVersion } from "@/features/po-edit/draft-review";
+import { useAuth } from "@/lib/auth";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Trash2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -47,12 +50,22 @@ import {
   type UpdatePoLineRequestBody,
 } from "./po-detail-types-and-helpers";
 
+const activeVariants = z.object({
+  id: z.number().int().positive(),
+  variants: z.array(z.object({
+    id: z.number().int().positive(), sku: z.string(), name: z.string().nullable(),
+    unitsPerVariant: z.number().int().positive(), isActive: z.boolean(),
+  })),
+});
+
 export function usePoLineEditing(params: {
   poId: number | null;
   po: any;
+  canEditLines: boolean;
   canEditLine: (line: any) => boolean;
 }) {
-  const { poId, po, canEditLine } = params;
+  const { poId, po, canEditLine, canEditLines } = params;
+  const { user } = useAuth();
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
@@ -66,7 +79,35 @@ export function usePoLineEditing(params: {
     createFinancialCommandIntentStore(genPoLineIdempotencyKey),
   );
 
-  const [showAddLineDialog, setShowAddLineDialog] = useState(false);
+  const currentOrder = captureDraftVersion(po, poId);
+  const [addReview, setAddReview] = useState<DraftVersion | null>(null);
+  const showAddLineDialog = addReview !== null;
+  const [lineReview, setLineReview] = useState<{ order: DraftVersion; line: DraftVersion } | null>(null);
+  const variantRequest = useRef(0);
+  function warnStaleEdit() {
+    toast({ title: "Review the current draft", description: "This order, line or your access changed. Reload the order before editing.", variant: "destructive" });
+  }
+  function setShowAddLineDialog(open: boolean) {
+    if (open && (!canEditLines || !currentOrder)) { warnStaleEdit(); return; }
+    setAddReview(open ? currentOrder : null);
+    setSaveToVendorCatalog(false);
+    setSetAsPreferred(false);
+    setNewLine(createEmptyNewLine());
+    setSelectedProductForLine(null);
+    setLinePricing(createEmptyPoLinePricingDraft());
+    setLineQuoteMetadata(createEmptyPoLineQuoteMetadataDraft());
+    setSelectedCatalogEntry(null);
+    setCatalogPricingUntouched(false);
+    setCatalogSearch("");
+    setProductSearch("");
+    setAddLineMode("catalog");
+  }
+  function captureLineReview(line: { id: number }) {
+    const version = captureDraftVersion(line, line.id);
+    if (!version || !currentOrder || !canEditLine(line)) { warnStaleEdit(); return false; }
+    setLineReview({ order: currentOrder, line: version });
+    return true;
+  }
 
   // Inline line editing state
   const [editingLineId, setEditingLineId] = useState<number | null>(null);
@@ -98,13 +139,19 @@ export function usePoLineEditing(params: {
   const [lineQuoteMetadata, setLineQuoteMetadata] = useState<PoLineQuoteMetadataDraft>(
     createEmptyPoLineQuoteMetadataDraft,
   );
-  const [saveToVendorCatalog, setSaveToVendorCatalog] = useState(true);
+  const [saveToVendorCatalog, setSaveToVendorCatalog] = useState(false);
   const [setAsPreferred, setSetAsPreferred] = useState(false);
   const [addLineMode, setAddLineMode] = useState<"catalog" | "search">("catalog");
   const [catalogSearch, setCatalogSearch] = useState("");
   const [selectedCatalogEntry, setSelectedCatalogEntry] = useState<any>(null);
   const [catalogPricingUntouched, setCatalogPricingUntouched] = useState(false);
   const [newLine, setNewLine] = useState(createEmptyNewLine);
+
+  useEffect(() => {
+    setShowAddLineDialog(false);
+    cancelLineEdit();
+    closePricingEdit();
+  }, [poId, user?.id]);
 
   const { data: products = [] } = useQuery<any[]>({
     queryKey: ["/api/products"],
@@ -170,16 +217,7 @@ export function usePoLineEditing(params: {
         queryClient.invalidateQueries({ queryKey: ["/api/vendor-products"] });
       }
       setShowAddLineDialog(false);
-      setNewLine(createEmptyNewLine());
-      setProductSearch("");
-      setSelectedProductForLine(null);
-      setLinePricing(createEmptyPoLinePricingDraft());
-      setLineQuoteMetadata(createEmptyPoLineQuoteMetadataDraft());
-      setSaveToVendorCatalog(true);
-      setSetAsPreferred(false);
-      setCatalogSearch("");
-      setSelectedCatalogEntry(null);
-      setCatalogPricingUntouched(false);
+
       toast({ title: "Line added" });
     },
     onError: (err: Error, command) => {
@@ -248,26 +286,25 @@ export function usePoLineEditing(params: {
   });
 
   function submitLineUpdate(line: any, updates: Record<string, unknown>) {
-    if (!po?.updatedAt || !line?.updatedAt) {
-      toast({
-        title: "Error",
-        description: "The PO or line version is unavailable. Reload before editing this line.",
-        variant: "destructive",
-      });
+    const currentLine = po?.lines?.find((entry: { id: number }) => entry.id === line.id);
+    if (!lineReview || !currentLine || !canEditLine(currentLine) ||
+        !isCurrentDraftVersion(lineReview.order, currentOrder) ||
+        !isCurrentDraftVersion(lineReview.line, captureDraftVersion(currentLine, line.id))) {
+      warnStaleEdit();
       return;
     }
     const requestUrl = `/api/purchase-orders/lines/${line.id}`;
     const body: UpdatePoLineRequestBody = {
       ...updates,
-      expectedPoUpdatedAt: po.updatedAt,
-      expectedLineUpdatedAt: line.updatedAt,
+      expectedPoUpdatedAt: lineReview.order.updatedAt,
+      expectedLineUpdatedAt: lineReview.line.updatedAt,
     };
     const idempotencyKey = updateLineIntent.acquire({ method: "PATCH", requestUrl, body });
     updateLineMutation.mutate({ idempotencyKey, requestUrl, body });
   }
 
   function submitLineCancellation(line: any) {
-    if (!po?.updatedAt || !line?.updatedAt) {
+    if (!currentOrder || !canEditLine(line) || !captureDraftVersion(line, line.id)) {
       toast({
         title: "Error",
         description: "The PO or line version is unavailable. Reload before removing this line.",
@@ -286,7 +323,8 @@ export function usePoLineEditing(params: {
   }
 
   function startPricingEdit(line: any) {
-    if (!canEditLine(line)) return;
+    if (!captureLineReview(line)) return;
+    cancelLineEdit();
     const stored = createStoredPoLinePricingDraft(line);
     setEditingPricingLine(line);
     setEditLinePricing(stored.draft);
@@ -300,23 +338,30 @@ export function usePoLineEditing(params: {
   }
 
   async function startSkuEdit(line: any) {
-    if (!canEditLine(line)) return;
+    if (!captureLineReview(line)) return;
+    const generation = ++variantRequest.current;
+    setSkuVariants([]);
     setEditingLineId(line.id);
     setEditingLineField("sku");
     try {
       const res = await fetch(`/api/products/${line.productId}`);
-      if (res.ok) {
-        const data = await res.json();
-        setSkuVariants(data.variants || []);
-      }
-    } catch { /* ignore */ }
+      if (!res.ok) throw new Error("Product unavailable");
+      const data = activeVariants.parse(await res.json());
+      const variants = data.variants.filter(variant => variant.isActive);
+      if (data.id !== line.productId || !variants.length) throw new Error("Active variants unavailable");
+      if (generation === variantRequest.current) setSkuVariants(variants.map(variant => ({ ...variant, name: variant.name ?? variant.sku })));
+    } catch {
+      if (generation !== variantRequest.current) return;
+      cancelLineEdit();
+      toast({ title: "No receiving options loaded", description: "Check the product and its active variants before changing the SKU.", variant: "destructive" });
+    }
   }
 
   function saveSkuEdit(line: any, variant: { id: number; sku: string; unitsPerVariant: number }) {
     if (!canEditLine(line)) return;
     submitLineUpdate(line, {
       expectedReceiveVariantId: variant.id,
-      expectedReceiveUnitsPerVariant: variant.unitsPerVariant || 1,
+      expectedReceiveUnitsPerVariant: variant.unitsPerVariant,
     });
   }
 
@@ -377,6 +422,7 @@ export function usePoLineEditing(params: {
   }
 
   function cancelLineEdit() {
+    variantRequest.current++;
     setEditingLineId(null);
     setEditingLineField(null);
     setSkuVariants([]);
@@ -395,7 +441,8 @@ export function usePoLineEditing(params: {
   function submitAddLine() {
     const pricing = linePricingEvaluation.pricing;
     const quoteMetadata = lineQuoteMetadataEvaluation.metadata;
-    if (!pricing || !quoteMetadata || !po?.updatedAt || catalogQuoteDateMissing) return;
+    if (!addReview || !canEditLines || !isCurrentDraftVersion(addReview, currentOrder)) { warnStaleEdit(); return; }
+    if (!pricing || !quoteMetadata || catalogQuoteDateMissing) return;
     const requestUrl = `/api/purchase-orders/${poId}/lines`;
     const pricingSource = selectedCatalogEntry && catalogPricingUntouched
       ? "vendor_catalog" as const
@@ -420,7 +467,7 @@ export function usePoLineEditing(params: {
             },
           }
         : {}),
-      expectedPoUpdatedAt: po.updatedAt,
+      expectedPoUpdatedAt: addReview.updatedAt,
     };
     const idempotencyKey = addLineIntent.acquire({
       method: "POST",

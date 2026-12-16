@@ -44,6 +44,15 @@ describe("purchase pipeline quantity and cost evidence", () => {
     const data = pipelinePartialReceipt(); data.lines[0].received = 10;
     expect(projectPurchasePipeline(data, pipelineTime, 90).rows[0]).toMatchObject({ stage: "review", quantityPieces: null, remainingPieces: null });
   });
+  it("reopens only dispatched replacement pieces on their original shipment", () => {
+    const data = pipelinePartialReceipt();
+    data.postings.push({ receivingLineId: 31, receivingOrderId: 3, purchaseOrderId: 1, purchaseOrderLineId: 11, qtyReceived: 20 });
+    data.receipts[0].replacementPieces = 10;
+    data.lines[0].received = 10;
+    expect(projectPurchasePipeline(data, pipelineTime, 90).rows[0]).toMatchObject({ receivedPieces: 10, quantityPieces: 50 });
+    data.receipts[0].replacementPieces = 30;
+    expect(projectPurchasePipeline(data, pipelineTime, 90).rows[0]).toMatchObject({ stage: "review", quantityPieces: null });
+  });
   it("uses exact original postings for a legacy receipt and requires complete reversal evidence", () => {
     const data = pipelinePartialReceipt(); data.receipts[0].units = null; data.receipts[0].shipmentLineId = null;
     data.postings.push({ receivingLineId: 31, receivingOrderId: 3, purchaseOrderId: 1, purchaseOrderLineId: 11, qtyReceived: 20 });

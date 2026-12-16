@@ -113,7 +113,7 @@ async function setup(page: Page, options: { admin?: boolean; stale?: boolean; lo
   return { failures, approvals, previews, reads, recover: () => { lose = false; }, deny: (value: boolean) => { denied = value; } };
 }
 for (const evidence of ["available", "shared", "missing"] as const) {
-  test(`reduced commitment after receipt shows owner payment evidence (${evidence})`, async ({ page }) => {
+  test(`reduced commitment after receipt shows owner payment evidence (${evidence})`, async ({ page }, testInfo) => {
     const source = { ...line, name: "Shipment cartons", orderQty: 1000, receivedQty: 400, invoicedQty: 1000,
       unitCostMills: 20000, totalProductCostCents: 200000, componentTotalCents: 200000, lineTotalCents: 200000,
       pricing: { ...line.pricing, quantityPieces: 1000, unitCostMills: 20000 } };
@@ -144,6 +144,12 @@ for (const evidence of ["available", "shared", "missing"] as const) {
       await settlement.getByText("Original receipt postings", { exact: false }).click();
       await expect(settlement.getByRole("link", { name: "REC-71" })).toHaveAttribute("href", /receiving\?open=71/);
       await expect(settlement).toContainText("400 pieces accepted");
+      if (evidence === "available") {
+        await settlement.evaluate(element => element.scrollIntoView({ block: "center" }));
+        const screenshot = testInfo.outputPath(`payment-preview-${testInfo.project.name}.png`);
+        await page.screenshot({ path: screenshot });
+        await testInfo.attach("Receipt and payment impact", { path: screenshot, contentType: "image/png" });
+      }
       await expect(modal.getByRole("button", { name: saveAction })).toBeDisabled();
     }
     expect(approvals).toEqual([]);

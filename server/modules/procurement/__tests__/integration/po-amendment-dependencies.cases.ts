@@ -445,6 +445,20 @@ export function registerPoAmendmentDependencyCases(fixture: {
     expect(await actuals()).toEqual(preserved);
   });
 
+  it("PO edit cannot strand the 100 pieces already assigned to an active shipment", async () => {
+    await query(`UPDATE procurement.purchase_orders SET subtotal_cents=22000,total_cents=22000,line_count=1 WHERE id=10;
+      INSERT INTO inventory.warehouse_settings(warehouse_code,require_approval) VALUES('DEFAULT',false);
+      UPDATE procurement.inbound_shipments SET status='in_transit' WHERE id=1;`);
+    const before = await financialState();
+    const request = await draft(99);
+    await expect(service().preview(10, request, "admin-user")).rejects.toMatchObject({ code: "PO_AMENDMENT_ASSIGNMENT_CONFLICT" });
+    const body = { ...request, approvalConfirmed: true as const, previewVersion: "a".repeat(64) };
+    expect(await service().approve(10, body, "admin-user", descriptor(body))).toMatchObject({
+      httpStatus: 409, body: { code: "PO_AMENDMENT_ASSIGNMENT_CONFLICT" },
+    });
+    expect(await financialState()).toEqual(before);
+  });
+
   it("PO edit refreshes open-shipment allocation without pretending inventory costs are finalized", async () => {
     await query(`UPDATE procurement.purchase_orders SET subtotal_cents=22000,total_cents=22000,line_count=1 WHERE id=10;
       INSERT INTO inventory.warehouse_settings(warehouse_code,require_approval) VALUES('DEFAULT',false);
