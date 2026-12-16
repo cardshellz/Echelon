@@ -3,6 +3,7 @@ import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import * as schema from "@shared/schema";
 import { validatePostgresTestEnvironment } from "../../../../../scripts/ci/postgres-tests";
+import { authorizeCompletion } from "../../application/completion-checkpoint";
 import { createWorkspaceAuthority } from "../../application/workspace/authority";
 import { approvedTerms, configuration, delegation } from "../workspace-authority.fixture";
 import { fixtureForeignKeys, fixtureTable } from "./shipment-line-fixture";
@@ -53,6 +54,14 @@ integration.sequential("workspace current grant and delegation evidence", () => 
       INSERT INTO identity.auth_role_permissions(role_id, permission_id)
         SELECT r.id, p.id FROM identity.auth_roles r CROSS JOIN identity.auth_permissions p;
     `);
+  });
+
+  it.each([true, false])("denies agent closure even with full underlying grants (automatic %s)", async automatic => {
+    const authorize = (id: string) => database.transaction(tx => authorizeCompletion(tx, id, automatic));
+    await expect(authorize("owner")).resolves.toBe("owner");
+    await expect(authorize("agent:buy")).rejects.toMatchObject({
+      statusCode: 403, details: { code: "PO_COMPLETION_AUTHORITY" },
+    });
   });
 
   it("uses the transaction clock and enables a human to self-approve by default", async () => {

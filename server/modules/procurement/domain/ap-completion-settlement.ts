@@ -33,13 +33,32 @@ function assessPayments(input: ApCompletionEvidence, report: Report) {
   return cash;
 }
 
-function checkInvoice(invoice: CompletionInvoice, cash: bigint, report: Report) {
+/** Merchandise can be attributed across POs by line. Freight belongs to a
+ * single shipment (possibly serving many POs). Direct charges reconcile to
+ * the entire invoice for one PO. No bill can satisfy two of these contracts. */
+function conflictingInvoiceClaims(invoice: CompletionInvoice) {
+  const directOrders = new Set<number>();
+  let merchandise = invoice.match.lines.some(line => line.purchaseOrderLineId !== null);
+  const freight = invoice.inboundShipmentId !== null || invoice.lines.some(line => line.freightCostId !== null);
+  for (const claim of invoice.claims) {
+    if (claim.invoiceId !== invoice.id) return true;
+    if (claim.kind === "order") merchandise = true;
+    if (claim.kind === "shipment" && claim.ownerId !== invoice.inboundShipmentId) return true;
+    if (claim.kind === "direct") directOrders.add(claim.ownerId);
+  }
+  return directOrders.size > 1 || (merchandise && freight) || (directOrders.size > 0 && (merchandise || freight));
+}
+
+export function checkInvoice(invoice: CompletionInvoice, cash: bigint, report: Report) {
   const { status, id, match } = invoice;
   const credit = sumInvoiceCredits(invoice.credits, invoice.vendorId, invoice.currency);
   if (status === "voided") {
     if (cash || credit !== 0 || invoice.paidAmountCents !== 0 || invoice.creditedAmountCents !== 0)
       report("review_required", "AP_VOID_SETTLEMENT", "Review settlement still linked to a voided invoice.", id);
     return;
+  }
+  if (conflictingInvoiceClaims(invoice)) {
+    report("review_required", "AP_INVOICE_CLAIM_CONFLICT", "Resolve competing claims on this supplier invoice.", id);
   }
   if (invoice.currency !== "USD" || credit === null || credit !== invoice.creditedAmountCents
     || cash !== BigInt(invoice.paidAmountCents) || !Number.isSafeInteger(invoice.balanceCents) || invoice.balanceCents < 0

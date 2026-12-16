@@ -189,6 +189,92 @@ run.sequential("AP completion from independent financial records", () => {
     expect(await codes()).toContain("AP_FREIGHT_INVOICE_UNASSIGNED");
   });
 
+  async function settleSecondOrder() {
+    await query(`
+      INSERT INTO procurement.vendor_invoices(id,invoice_number,vendor_id,status,invoiced_amount_cents,paid_amount_cents,balance_cents,approved_at)
+        VALUES(81,'BILL-B',5,'paid',10000,10000,0,'2026-12-01');
+      INSERT INTO procurement.vendor_invoice_lines(id,vendor_invoice_id,line_number,purchase_order_line_id,
+        qty_invoiced,unit_cost_cents,unit_cost_mills,line_total_cents,match_status,qty_received)
+        VALUES(82,81,1,22,50,200,20000,10000,'matched',50);
+      INSERT INTO procurement.vendor_invoice_po_links(vendor_invoice_id,purchase_order_id,allocated_amount_cents) VALUES(81,20,10000);
+      INSERT INTO procurement.ap_payments(id,payment_number,vendor_id,payment_date,payment_method,total_amount_cents)
+        VALUES(92,'PAY-B',5,'2026-12-02','wire',10000);
+      INSERT INTO procurement.ap_payment_allocations(ap_payment_id,vendor_invoice_id,applied_amount_cents) VALUES(92,81,10000)`);
+    expect((await order(20)).state).toBe("complete");
+  }
+
+  async function expectConflictOnBothOrders(invoiceId: number) {
+    const batch = await read([20, 10]);
+    for (const id of [10, 20]) {
+      const single = await order(id);
+      expect(single).toEqual(batch.get(id));
+      expect(single.state).toBe("review_required");
+      expect(single.issues).toContainEqual(expect.objectContaining({ code: "AP_INVOICE_CLAIM_CONFLICT", invoiceId }));
+    }
+  }
+
+  it("permits several direct charges for one PO but rejects the same paid invoice claimed on a second PO", async () => {
+    await settleSecondOrder();
+    await query(`
+      INSERT INTO procurement.vendor_invoices(id,invoice_number,vendor_id,status,invoiced_amount_cents,paid_amount_cents,balance_cents)
+        VALUES(74,'DIRECT',6,'paid',5000,5000,0);
+      INSERT INTO procurement.ap_payments(id,payment_number,vendor_id,payment_date,payment_method,total_amount_cents)
+        VALUES(93,'PAY-DIRECT',6,'2026-12-06','wire',5000);
+      INSERT INTO procurement.ap_payment_allocations(ap_payment_id,vendor_invoice_id,applied_amount_cents) VALUES(93,74,5000);
+      INSERT INTO procurement.po_landed_costs(purchase_order_id,vendor_id,cost_type,amount_cents,vendor_invoice_id)
+        VALUES(10,6,'duty',3000,74),(10,6,'freight',2000,74)`);
+    const before = await order();
+    expect(before.state).toBe("complete");
+    await query(`INSERT INTO procurement.po_landed_costs(purchase_order_id,vendor_id,cost_type,amount_cents,vendor_invoice_id)
+      VALUES(20,6,'freight',5000,74)`);
+    await expectConflictOnBothOrders(74);
+    expect((await order()).version).not.toBe(before.version);
+  });
+
+  it("rejects using one PO's paid merchandise invoice to settle another PO's direct charge", async () => {
+    await settleSecondOrder();
+    await query(`INSERT INTO procurement.po_landed_costs(purchase_order_id,vendor_id,cost_type,amount_cents,vendor_invoice_id)
+      VALUES(20,5,'freight',20000,71)`);
+    await expectConflictOnBothOrders(71);
+    await query("DELETE FROM procurement.vendor_invoice_po_links WHERE vendor_invoice_id=71");
+    await expectConflictOnBothOrders(71);
+  });
+
+  it("checks a shipment bill against out-of-scope claims without double-counting a shared shipment", async () => {
+    await settleSecondOrder();
+    await query(`
+      INSERT INTO procurement.inbound_shipments(id,shipment_number,status) VALUES(1,'SHIP-1','closed');
+      INSERT INTO procurement.inbound_shipment_lines(id,inbound_shipment_id,purchase_order_id,purchase_order_line_id,product_variant_id,qty_shipped)
+        VALUES(11,1,10,21,200,100);
+      INSERT INTO procurement.vendor_invoices(id,invoice_number,inbound_shipment_id,vendor_id,status,invoiced_amount_cents,paid_amount_cents,balance_cents)
+        VALUES(74,'FREIGHT-A',1,6,'paid',5000,5000,0);
+      INSERT INTO procurement.inbound_freight_costs(id,inbound_shipment_id,vendor_id,cost_type,actual_cents,currency,vendor_invoice_id)
+        VALUES(31,1,6,'freight',5000,'USD',74);
+      INSERT INTO procurement.vendor_invoice_lines(id,vendor_invoice_id,line_number,freight_cost_id,qty_invoiced,unit_cost_cents,line_total_cents)
+        VALUES(75,74,1,31,1,5000,5000);
+      INSERT INTO procurement.ap_payments(id,payment_number,vendor_id,payment_date,payment_method,total_amount_cents)
+        VALUES(93,'PAY-FREIGHT',6,'2026-12-06','wire',5000);
+      INSERT INTO procurement.ap_payment_allocations(ap_payment_id,vendor_invoice_id,applied_amount_cents) VALUES(93,74,5000)`);
+    expect((await order()).state).toBe("complete");
+    await query(`INSERT INTO procurement.po_landed_costs(purchase_order_id,vendor_id,cost_type,amount_cents,vendor_invoice_id)
+      VALUES(20,6,'freight',5000,74)`);
+    await expectConflictOnBothOrders(74);
+    await query(`DELETE FROM procurement.po_landed_costs WHERE vendor_invoice_id=74;
+      INSERT INTO procurement.inbound_shipment_lines(id,inbound_shipment_id,purchase_order_id,purchase_order_line_id,product_variant_id,qty_shipped)
+        VALUES(12,1,20,22,202,50)`);
+    for (const id of [10, 20]) expect((await order(id)).state).toBe("complete");
+    await query(`
+      DELETE FROM procurement.inbound_shipment_lines WHERE id=12;
+      INSERT INTO procurement.inbound_shipments(id,shipment_number,status) VALUES(2,'SHIP-2','closed');
+      INSERT INTO procurement.inbound_shipment_lines(id,inbound_shipment_id,purchase_order_id,purchase_order_line_id,product_variant_id,qty_shipped)
+        VALUES(13,2,20,22,202,50);
+      INSERT INTO procurement.inbound_freight_costs(id,inbound_shipment_id,vendor_id,cost_type,actual_cents,currency,vendor_invoice_id)
+        VALUES(32,2,6,'freight',5000,'USD',74)`);
+    await expectConflictOnBothOrders(74);
+    await query("UPDATE procurement.inbound_freight_costs SET vendor_invoice_id=71,vendor_id=5,actual_cents=20000 WHERE id=32");
+    await expectConflictOnBothOrders(71);
+  });
+
   it("uses one repeatable snapshot during concurrent dispute, then revises the next result", async () => {
     const first = await fixture.database.transaction(async tx => {
       const before = (await readApCompletion(tx, [10])).get(10)!;

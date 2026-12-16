@@ -6,6 +6,12 @@ The order overview derives physical, financial and costing outcomes in one repea
 
 The historical `purchase_orders.status` is retained for compatibility. Read the live completion section for the overall outcome. A late correction can reopen that outcome while the physical header and prior evidence stay intact. An explicit, approved cost decision must cover all current sources unless the owner proves that nothing was received and no charges exist.
 
+## Reviewing a bill for direct charges
+
+An invoice number typed on a PO charge is only a reference. An authorized human with purchasing view, edit and approve grants can select unlinked charges on one order and review an existing standalone USD bill. Confirm the supplier, reference, full amount and settlement evidence before approval. Search and preview leave the evidence unchanged. An ambiguous claim, a competing PO or shipment, a stale preview or an invalid allocation blocks approval.
+
+Approval links the selected charges through Costing in the AP command transaction. It does not create a bill, post cash or change posted stock values. Recheck final valuation after linking. A dispute places the affected costs on hold. Generic edits and voids cannot detach a linked liability. If an approved link is wrong, pause and escalate for an authorized correction. Do not change the database by hand or post a second bill.
+
 ## Before changing a writer
 
 1. Verify the release commit and migration hashes. Check the completion table, chain index, same-order foreign key, immutable triggers and the Administrator grants. Leave `PROCUREMENT_COMPLETION_PILOT` unset. The existing global auto-close setting alone cannot opt in an order.

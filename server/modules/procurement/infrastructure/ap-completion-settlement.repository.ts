@@ -6,7 +6,7 @@ import {
   supplierCreditApplicationReversals, vendorInvoiceLines, vendorInvoices,
 } from "@shared/schema";
 import type { ApLedgerDbClient } from "../application/ap-ledger.service";
-import { sortedIds, type CompletionCredit, type CompletionInvoice, type CompletionPayment } from "../domain/ap-completion-evidence";
+import { invoiceClaimSchema, sortedIds, type CompletionCredit, type CompletionInvoice, type CompletionPayment } from "../domain/ap-completion-evidence";
 import { projectPaymentBalance } from "../domain/ap-payment-balance";
 import { readInvoiceSettlements } from "./ap-invoice-settlement.repository";
 import { readInvoiceCreditEvidence } from "./supplier-credit-settlement.repository";
@@ -26,6 +26,23 @@ const supplierDocument = {
   id: vendorInvoices.id, vendorId: vendorInvoices.vendorId, currency: vendorInvoices.currency, status: vendorInvoices.status,
 };
 
+/** A paid bill may be claimed outside this page of POs. Read every forward
+ * reference to it independently of invoice lines and shipment memberships. */
+async function readInvoiceClaims(tx: ApLedgerDbClient, invoiceIds: number[]) {
+  const ids = sql.param(invoiceIds);
+  const claims = await tx.execute(sql`
+    SELECT vendor_invoice_id AS "invoiceId", id AS "sourceId", 'order' AS kind, purchase_order_id AS "ownerId"
+    FROM procurement.vendor_invoice_po_links WHERE vendor_invoice_id=ANY(${ids}::int[])
+    UNION ALL
+    SELECT vendor_invoice_id, id, 'direct', purchase_order_id
+    FROM procurement.po_landed_costs WHERE vendor_invoice_id=ANY(${ids}::int[])
+    UNION ALL
+    SELECT vendor_invoice_id, id, 'shipment', inbound_shipment_id
+    FROM procurement.inbound_freight_costs WHERE vendor_invoice_id=ANY(${ids}::int[])
+    ORDER BY "invoiceId", kind, "sourceId"`);
+  return rowsById(invoiceClaimSchema.array().parse(claims.rows), row => row.invoiceId);
+}
+
 export async function readCompletionInvoices(tx: ApLedgerDbClient, ids: number[], shipmentIds: number[]): Promise<CompletionInvoice[]> {
   if (!ids.length && !shipmentIds.length) return [];
   const headers = await tx.select({
@@ -36,6 +53,8 @@ export async function readCompletionInvoices(tx: ApLedgerDbClient, ids: number[]
     .where(or(inArray(vendorInvoices.id, ids), inArray(vendorInvoices.inboundShipmentId, shipmentIds)))
     .orderBy(vendorInvoices.id);
   const invoiceIds = headers.map(row => row.id);
+  if (!invoiceIds.length) return [];
+  const claims = await readInvoiceClaims(tx, invoiceIds);
   const lines = await tx.select({
     id: vendorInvoiceLines.id, invoiceId: vendorInvoiceLines.vendorInvoiceId,
     freightCostId: vendorInvoiceLines.freightCostId, lineTotalCents: vendorInvoiceLines.lineTotalCents,
@@ -62,6 +81,7 @@ export async function readCompletionInvoices(tx: ApLedgerDbClient, ids: number[]
   }
   return headers.map(row => ({
     ...row, lines: byInvoice.get(row.id) ?? [], match: matches.get(row.id)!, credits: credits.get(row.id) ?? [],
+    claims: claims.get(row.id) ?? [],
     priceReview: priceReviews.get(row.id) ?? null,
   }));
 }

@@ -1,4 +1,5 @@
 import { readValuationHead } from "../infrastructure/valuation-approval.repository";
+import { readCompletionHead } from "../infrastructure/completion-history.repository";
 import { checkpointCompletion, inspectCompletion, saveObservation } from "./completion-checkpoint";
 import { assertNoPendingSupplierDispatch, pinApprovedSupplierDocument } from "./po-dispatch.service";
 import { readPurchaseAssignments } from "../infrastructure/purchase-receipt-assignments.repository";
@@ -33,13 +34,15 @@ function input<T>(schema: z.ZodType<T>, value: unknown): T {
 function assertVersion(actual: string, expected: string) {
   if (actual !== expected) throw new PoQuantityAmendmentError("The PO, receipts, invoice evidence or approval permissions changed. Reload and review the correction again.", "PO_AMENDMENT_STALE", 409);
 }
-// A PO may have reached verified completion between pilot runs. Protect that
-// interval too. Never infer a past decision from a legacy closed header.
+// Keep an observed order's history current even while valuation is pending.
+// A final approval can also precede the first pilot pass. Neither an old
+// checkpoint nor a legacy closed header proves today's completion.
 async function readReviewedSource(tx: AmendmentTransaction, poId: number, actorId: string) {
   const source = await readQuantityAmendmentSource(tx, poId, actorId);
   const { header } = source.facts;
-  const hasFinalization = ["received", "closed"].includes(header.status) && await readValuationHead(tx, poId);
-  const decision = hasFinalization ? await inspectCompletion(tx, poId) : null;
+  const observed = await readCompletionHead(tx, poId);
+  const finalized = !observed && ["received", "closed"].includes(header.status) && await readValuationHead(tx, poId);
+  const decision = observed || finalized ? await inspectCompletion(tx, poId) : null;
   if (!decision) return { ...source, decision };
   return {
     ...source, decision,

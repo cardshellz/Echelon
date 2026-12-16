@@ -7,7 +7,8 @@ import { apPaymentAllocations, auditEvents, inboundFreightCosts, inboundShipment
 import { invoiceReplacementHistorySchema, invoiceReplacementInputSchema,
   invoiceReplacementResultSchema, type ReplacementInvoiceResult } from "@shared/procurement/invoice-replacement";
 import { costFingerprint, lockInventoryCostGraph } from "../../inventory/cost-evidence.repository.api";
-import { ApLedgerError, recomputeLinkedPurchaseOrders, type ApLedgerDbClient } from "./ap-ledger.service";
+import { ApLedgerError, assertNoDirectChargeClaim, recomputeLinkedPurchaseOrders, type ApLedgerDbClient } from "./ap-ledger.service";
+import { readOrdersWithDirectInvoice } from "../infrastructure/direct-charge-link.repository";
 import { evaluateInvoiceReplacement } from "../domain/invoice-replacement";
 import { readShipmentPurchaseOrders } from "../infrastructure/shipment-purchase-orders.repository";
 import { insertAuditEventDrizzle } from "../../../infrastructure/transactional-audit";
@@ -50,9 +51,10 @@ export async function readInvoiceReplacementDetail(client: ApLedgerDbClient, inv
     .orderBy(asc(vendorInvoices.id));
   const capability = evaluateInvoiceReplacement(source, costFingerprint(source));
   const ownership = await readShipmentBillingOwnership(client, source.costs);
-  const conflictingOwnership = capability.allowed && source.costs.some(cost => ownership.get(cost.id)?.state !== "voided");
+  const conflictingOwnership = capability.allowed && (source.costs.some(cost => ownership.get(cost.id)?.state !== "voided")
+    || (await readOrdersWithDirectInvoice(client, invoiceId)).length > 0);
   return { replacementCapability: conflictingOwnership ? { ...capability, allowed: false, code: "AP_INVOICE_BILLING_REVIEW_REQUIRED",
-    message: "The original invoice has conflicting shipment billing evidence. Review all source invoices before replacement." } : capability,
+    message: "The original invoice has conflicting charge evidence. Review all source invoices before replacement." } : capability,
     replacementHistory: invoiceReplacementHistorySchema.parse(rows) };
 }
 
@@ -68,6 +70,7 @@ export async function replaceVoidedInvoiceInTransaction(client: ApLedgerDbClient
   if (command.data.expectedVersion !== capability.expectedVersion) throw new ApLedgerError(
     "The invoice or its charge assignments changed. Reload the invoice and review the replacement again.", 409, { code: "AP_INVOICE_REPLACEMENT_STALE" });
   if (!capability.allowed) throw new ApLedgerError(capability.message, 409, { code: capability.code });
+  await assertNoDirectChargeClaim(client, invoiceId);
   const ownership = await readShipmentBillingOwnership(client, source.costs);
   if (source.costs.some(cost => ownership.get(cost.id)?.state !== "voided")) throw new ApLedgerError(
     "The original invoice has conflicting shipment billing evidence. Review all source invoices before replacement.", 409,

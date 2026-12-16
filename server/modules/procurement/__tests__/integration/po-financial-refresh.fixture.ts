@@ -5,7 +5,7 @@ import * as schema from "@shared/schema";
 import { fixtureForeignKeys, fixtureTable, qualifiedTable } from "./shipment-line-fixture";
 
 const TABLES = [schema.vendors, schema.purchaseOrders, schema.purchaseOrderLines,
-  schema.vendorInvoices, schema.supplierCredits, schema.supplierCreditLines,
+  schema.vendorInvoices, schema.poLandedCosts, schema.supplierCredits, schema.supplierCreditLines,
   ...supplierReturnReadFixtureTables, schema.supplierCreditApplications, schema.supplierCreditApplicationReversals, schema.purchaseTaxTypes, schema.vendorInvoiceLineTaxes, schema.vendorInvoiceLines, schema.vendorInvoicePoLinks,
   schema.inboundFreightCosts,
   schema.apPayments, schema.apPaymentAllocations, schema.poDeposits, schema.poStatusHistory, schema.poExceptions];

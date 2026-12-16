@@ -17,6 +17,17 @@ const observation = z.object({
 
 export type CompletionObservation = z.infer<typeof observation>;
 
+/** Read from the amendment or closing transaction, after locking the PO.
+ * The existence of a head means keep observing this order. It never grants closure. */
+export async function readCompletionHead(tx: Transaction, orderId: number) {
+  const purchaseOrderId = observation.shape.purchaseOrderId.parse(orderId);
+  const head = await tx.execute(sql`
+    SELECT id::text, source_version FROM procurement.po_completion_events
+    WHERE purchase_order_id = ${purchaseOrderId} ORDER BY po_completion_events.id DESC LIMIT 1
+  `);
+  return checkpoint.optional().parse(head.rows[0]);
+}
+
 /** The caller locks the PO before reading any evidence. The chain index
  * provides a second guard against forks. Retrying an unchanged observation
  * returns its existing ID. A -> B -> A is three observations, not two. */
@@ -25,11 +36,7 @@ export async function recordCompletionCheckpoint(
 ): Promise<string> {
   const { purchaseOrderId, actorId, kind, at } = observation.parse(input);
   if (purchaseOrderId !== decision.purchaseOrderId) throw new Error("Completion order identity mismatch");
-  const head = await tx.execute(sql`
-    SELECT id::text, source_version FROM procurement.po_completion_events
-    WHERE purchase_order_id = ${purchaseOrderId} ORDER BY po_completion_events.id DESC LIMIT 1
-  `);
-  const previous = checkpoint.optional().parse(head.rows[0]);
+  const previous = await readCompletionHead(tx, purchaseOrderId);
   const version = workspaceVersion.parse(decision.version);
   if (previous?.source_version === version) return previous.id;
   const { completion, evidence } = decision;

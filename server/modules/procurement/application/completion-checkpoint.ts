@@ -1,3 +1,4 @@
+import { isAgentAccount } from "./workspace/authority/policy";
 import { readCommandAuthorityActor } from "../../identity/command-authority.api";
 import { PurchasingError } from "../purchasing/purchasing.types";
 import { recordCompletionCheckpoint, type CompletionObservation } from "../infrastructure/completion-history.repository";
@@ -7,8 +8,11 @@ import type { Transaction } from "./purchase-workspace-read";
 
 /** Identity is checked after the graph lock and before the PO lock. The pilot
  * records its approving operator explicitly. It never impersonates a session. */
-export async function authorizeCompletion(tx: Transaction, actorId: string | undefined, automatic: boolean) {
-  const actor = actorId ? await readCommandAuthorityActor(tx, actorId) : null;
+export async function authorizeCompletion(tx: Parameters<typeof readCommandAuthorityActor>[0], actorId: string | undefined, automatic: boolean) {
+  // Neither the pilot nor the legacy route carries a delegated closure grant.
+  // The underlying account's staff-role assignments cannot substitute for it.
+  const staff = actorId && actorId === actorId.trim() && !isAgentAccount(actorId);
+  const actor = staff ? await readCommandAuthorityActor(tx, actorId) : null;
   const required = automatic ? ["purchasing:view", "purchasing:approve"] : ["purchasing:create"];
   if (!actor?.active || required.some(permission => !actor.permissions.includes(permission))) {
     throw new PurchasingError("An active purchasing operator is required.", 403, { code: "PO_COMPLETION_AUTHORITY" });

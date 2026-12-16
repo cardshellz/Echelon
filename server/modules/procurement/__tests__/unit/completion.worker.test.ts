@@ -32,7 +32,7 @@ describe("single-order completion pilot", () => {
       "", "{", "true", "null", " ".repeat(1100) + JSON.stringify(pilot),
       '{"operatorId":"a","operatorId":"b","purchaseOrderIds":[1]}',
       '{"operatorId":"a","purchaseOrderIds":[1.00000000000000001]}',
-      ...["", " ", "a\tbad", "x".repeat(101)].map(operatorId => JSON.stringify({ ...pilot, operatorId })),
+      ...["", " ", "a\tbad", "x".repeat(101), "agent:buy", "AGENT:buy"].map(operatorId => JSON.stringify({ ...pilot, operatorId })),
       JSON.stringify({ ...pilot, all: true }),
       ...[[], [1, 2], [1, 1], [0], [-1], ["1"], [1.5], [2147483648]].map(purchaseOrderIds =>
         JSON.stringify({ ...pilot, purchaseOrderIds })),

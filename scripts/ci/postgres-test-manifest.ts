@@ -174,6 +174,7 @@ export const POSTGRES_TEST_FILES: readonly string[] = Object.freeze([
   "server/modules/procurement/__tests__/integration/ap-completion.integration.test.ts",
   "server/modules/procurement/__tests__/integration/order-completion.integration.test.ts",
   "server/modules/procurement/__tests__/integration/completion-history.integration.test.ts",
+  "server/modules/procurement/__tests__/integration/direct-charge-invoice.integration.test.ts",
   "server/modules/procurement/__tests__/integration/procurement-payment-controlled-acceptance.integration.test.ts",
   "server/modules/procurement/__tests__/integration/document-number-prefix-indexes.integration.test.ts",
   "server/modules/inventory-planning/__tests__/integration/inventory-opening-capture.integration.test.ts",

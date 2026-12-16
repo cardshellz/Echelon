@@ -172,6 +172,7 @@ export async function createConnectedReceivingDatabase(database: InventoryCutove
     await installConnectedWorkflowFixture(pool);
     await pool.query(migration("900000073000021680001_po_landed_cost_charges.sql"));
     await pool.query(migration("900000087000022220003_procurement_valuation_approvals.sql"));
+    await pool.query(migration("900000088000022240001_procurement_completion_history.sql"));
     const authority = await pool.query("SELECT authority FROM inventory.availability_runtime_authority WHERE singleton_key=true");
     if (authority.rows[0]?.authority !== "canonical") throw new Error("Connected fixture failed to activate the quantity ledger");
     return context;

@@ -24,7 +24,15 @@ export type Report = (state: "open" | "review_required", code: string, message: 
 
 type SupplierDocument = { id: number; vendorId: number; currency: string; status: string };
 
+export const invoiceClaimSchema = z.object({
+  invoiceId: id,
+  sourceId: id,
+  kind: z.enum(["order", "shipment", "direct"]),
+  ownerId: id,
+}).strict();
+
 export type CompletionInvoice = SupplierDocument & {
+  claims: Array<z.infer<typeof invoiceClaimSchema>>;
   invoicedAmountCents: number;
   paidAmountCents: number;
   creditedAmountCents: number;

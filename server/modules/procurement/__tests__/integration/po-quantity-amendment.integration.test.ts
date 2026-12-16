@@ -156,6 +156,7 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
     }
     for (const file of migrations.slice(0, 2)) await pool.query(readFileSync(resolve(process.cwd(), "migrations", file), "utf8"));
     for (const file of ["222_procurement_cost_evidence.sql", "900000087000022220003_procurement_valuation_approvals.sql", "900000017000018590001_receipt_shipment_quantity_amendments.sql",
+      "900000088000022240001_procurement_completion_history.sql",
       "900000007000018030001_shipment_cost_exception_decisions.sql", "0751_exact_inventory_cost_totals.sql",
       "900000008000018110001_shipment_cost_reconciliation.sql", "900000009000018290001_historical_cost_origin_repairs.sql"])
       await pool.query(readFileSync(resolve(process.cwd(), "migrations", file), "utf8"));
@@ -187,10 +188,12 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
       DROP TRIGGER IF EXISTS purchase_order_history_retention_rows ON procurement.purchase_orders;
       DROP TRIGGER IF EXISTS purchase_order_history_retention_truncate ON procurement.purchase_orders;
       DROP TRIGGER IF EXISTS amendment_test_failure ON procurement.po_events;
+      ALTER TABLE procurement.po_completion_events DISABLE TRIGGER guard_po_completion_truncate;
       TRUNCATE catalog.products,catalog.product_variants,procurement.vendors,procurement.vendor_products,identity.users,identity.auth_roles,identity.auth_permissions,identity.auth_user_roles,identity.auth_role_permissions,
       procurement.purchase_orders,procurement.purchase_order_lines,procurement.po_approval_tiers,procurement.po_status_history,procurement.po_revisions,procurement.po_events,procurement.po_exceptions,
       procurement.purchasing_recommendation_po_handoffs,procurement.vendor_invoices,procurement.vendor_invoice_lines,procurement.vendor_invoice_po_links,procurement.po_receipts,
       inventory.warehouse_settings,procurement.po_deposits,procurement.ap_payments,procurement.ap_payment_allocations,procurement.receiving_orders,procurement.receiving_lines,inventory.inventory_lots,public.audit_events,public.financial_command_results RESTART IDENTITY CASCADE;
+      ALTER TABLE procurement.po_completion_events ENABLE TRIGGER guard_po_completion_truncate;
       INSERT INTO catalog.products(id,sku,name) VALUES(1,'TEST-ORIGINAL','Original product'),(2,'TEST-NEW','New product');
       INSERT INTO catalog.product_variants(id,product_id,sku,name,units_per_variant,uom_type,is_base_unit) VALUES(1,1,'TEST-ORIGINAL-PIECE','Piece',1,'piece',true),(2,2,'TEST-NEW-PIECE','Piece',1,'piece',true);
       INSERT INTO procurement.vendors(id,code,name) VALUES(2,'TEST-SUPPLIER','Test supplier');
@@ -603,6 +606,8 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
       expect(await post(request, key)).toEqual({ status: 200, body: committed.body, replayed: "true" });
       expect((await pool.query("SELECT status,physical_status,closed_at,closed_by,received_line_count,financial_status FROM procurement.purchase_orders WHERE id=1")).rows[0]).toEqual(closure);
       expect((await pool.query("SELECT status,received_qty,fully_received_date FROM procurement.purchase_order_lines WHERE id=11")).rows[0]).toEqual(lineClosure);
+      // The imported closure has no valuation or prior observation to establish completion.
+      expect((await pool.query("SELECT id FROM procurement.po_completion_events WHERE purchase_order_id=1")).rows).toEqual([]);
       expect(await protectedRecords()).toEqual(protectedBefore);
       expect((await pool.query("SELECT actor_id,payload_json FROM procurement.po_events")).rows).toMatchObject([{ actor_id: "admin-user", payload_json: { closedPurchaseOrderConfirmed: true, before: { header: { status: "closed", totalCents: 1100 } }, after: { header: { status: "closed", totalCents: 1620 } } } }]);
       expect((await pool.query("SELECT COUNT(*)::int AS count FROM procurement.po_events")).rows[0].count).toBe(1);

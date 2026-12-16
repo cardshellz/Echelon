@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isAgentAccount } from "./workspace/authority/policy";
 import { workspaceVersion } from "@shared/procurement/workspace";
 import { valuationOrderIdSchema } from "@shared/procurement/valuation-approval";
 import { startNonOverlappingScheduler } from "../../../infrastructure/non-overlapping-scheduler";
@@ -13,7 +14,7 @@ const MAX_CONFIG_LENGTH = 1_024;
 // This pilot intentionally accepts exactly one PO. Expanding the allowlist
 // requires reviewing cross-order pause and recovery behavior first.
 const pilotSchema = z.object({
-  operatorId: z.string().min(1).max(100).regex(/^[^\s\u0000-\u001f\u007f]+$/),
+  operatorId: z.string().min(1).max(100).regex(/^[^\s\u0000-\u001f\u007f]+$/).refine(id => !isAgentAccount(id)),
   purchaseOrderIds: z.tuple([valuationOrderIdSchema]),
 }).strict();
 

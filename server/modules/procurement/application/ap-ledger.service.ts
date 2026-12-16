@@ -10,6 +10,8 @@ import { readPaymentBalances } from "../infrastructure/ap-payment-balance.reposi
 import { readCommandAuthorityActor } from "../../identity/command-authority.api";
 import { readShipmentBillingOwnership, readInvoiceFreightCosts, readInvoiceSourceCapabilities } from "../infrastructure/shipment-billing-ownership.repository";
 import { holdShipmentValuation } from "./shipment-cost-application.service";
+import { holdDirectInvoiceValuation } from "./direct-charge-costing";
+import { readOrdersWithDirectInvoice } from "../infrastructure/direct-charge-link.repository";
 import { readPoFinancialEvidenceSourcesWithClient } from "../infrastructure/po-financial-evidence.repository";
 import { buildPoFinancialWorkflow } from "../domain/po-financial-workflow";
 import { buildPoFinancialMilestonePatch } from "../domain/po-financial-milestones";
@@ -590,6 +592,15 @@ type EditableInvoice = {
   invoiceNumber?: string;
 };
 
+/** A linked charge is retained liability evidence. A generic edit or void
+ * cannot detach it or leave it assigned to a permanently voided invoice. */
+export async function assertNoDirectChargeClaim(tx: ApLedgerDbClient, invoiceId: number) {
+  if ((await readOrdersWithDirectInvoice(tx, invoiceId)).length) {
+    throw new ApLedgerError("This invoice backs direct purchase charges. Review the linked charges before changing the bill.",
+      409, { code: "AP_DIRECT_CHARGE_CLAIM", invoiceId });
+  }
+}
+
 async function lockEditableInvoice(
   client: ApLedgerDbClient,
   invoiceId: number,
@@ -627,7 +638,7 @@ async function lockEditableInvoice(
   if (!capability.allowed) {
     throw new ApLedgerError(capability.reason, 409, { code: capability.code, invoiceId, status: invoice.status });
   }
-
+  await assertNoDirectChargeClaim(client, invoiceId);
   return invoice;
 }
 
@@ -1652,6 +1663,7 @@ async function disputeInvoiceInTransaction(
     now: at,
   });
   await withdrawFreightInvoiceAuthority(tx, id, userId, at);
+  await holdDirectInvoiceValuation(tx, id, userId ?? "system", at);
   const costReconciliations = await reconcileApprovedInvoiceVariance(id, tx, userId, at);
   return { value: invoice, affectedPoIds, changed: true, costReconciliations };
 }
@@ -1693,6 +1705,7 @@ async function voidInvoiceInTransaction(
     );
   }
 
+  await assertNoDirectChargeClaim(tx, id);
   const affectedPoIds = await getPoIdsForInvoice(id, tx);
   const [invoice] = await tx
     .update(vendorInvoices)

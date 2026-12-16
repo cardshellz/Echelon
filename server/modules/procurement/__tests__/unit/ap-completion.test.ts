@@ -24,7 +24,8 @@ function fixture(amount = 20000, qty = 100, accepted = 100): ApCompletionEvidenc
     source: { purchaseOrderId: 10, vendorId: 5, currency: "USD", invoices: [{ ...invoice, lines: [line],
       links: [{ purchaseOrderId: 10, purchaseOrderVendorId: 5, purchaseOrderCurrency: "USD" }],
       payments: amount ? [paymentProof] : [] }] },
-    invoices: [{ ...invoice, match, lines: [line], priceReview: null, inboundShipmentId: null, credits: [] }],
+    invoices: [{ ...invoice, match, lines: [line], priceReview: null, inboundShipmentId: null, credits: [],
+      claims: [{ invoiceId: 71, sourceId: 1, ownerId: 10, kind: "order" }] }],
     lines: [{ id: 21, orderQty: 100, receivedQty: accepted, lineType: "product", cancelledQty: 0,
       status: "received", closeShortReason: null, lineTotalCents: amount }],
     payments: amount ? [{ ...payment, advanceOrderId: null, balance: projectPaymentBalance(payment, [allocation]),
@@ -36,6 +37,14 @@ function fixture(amount = 20000, qty = 100, accepted = 100): ApCompletionEvidenc
 const codes = (input: ApCompletionEvidence) => assessApCompletion(input).issues.map(row => row.code);
 
 describe("AP completion requires complete retained settlement evidence", () => {
+  it("requires exclusive ownership even when a charge points at a fully settled goods bill", () => {
+    for (const kind of ["shipment", "direct"] as const) {
+      const input = fixture();
+      input.invoices[0].claims.push({ invoiceId: 71, sourceId: 11, kind, ownerId: 20 });
+      expect(codes(input)).toContain("AP_INVOICE_CLAIM_CONFLICT");
+    }
+  });
+
   it("deduplicates shared bills, holds stale shares and attributes only current whole cents", () => {
     const { source, invoices } = fixture(20001);
     const raw = source.invoices[0];

@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+// Model the absence of direct freight claims separately from shipment ownership.
+vi.mock("../../infrastructure/direct-charge-link.repository", () => ({
+  readOrdersWithDirectInvoice: async () => [],
+}));
+
 // These orchestration fixtures contain ordinary product/manual invoices. The real
 // source reader and rejection behavior are covered by shipment-billing-ownership.integration.test.ts.
 vi.mock("../../infrastructure/shipment-billing-ownership.repository", () => ({
