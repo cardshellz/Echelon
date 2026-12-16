@@ -129,13 +129,42 @@ async function captureReview(client: PoolClient, selection: ProductDefinitionSel
         `Variant #${id} was archived after this draft was saved. Edit and save the draft to exclude its rules before applying.`) }
     : await captureDefinitionImpact(client, affectedProductIds,
         productId => captureProductDraftReviewSnapshotInsideTransaction(client, productId, selection.productId));
+  // Existing claims pin historical paths. Do not retire their authority while
+  // work still depends on it; unchanged paths remain valid across versions.
+  const pendingConversionWork = head.active_model_id === null ? 0
+    : await countIncompatibleOpenConversionWork(client, selection.productId, selection.draftModelId);
+  if (pendingConversionWork > 0) blockers.push(
+    `${pendingConversionWork} open conversion operation(s) use a rule this draft removes or changes. Complete or replan that work before applying.`);
   blockers.push(...impact.blockers);
   const content = { selection, ready: blockers.length === 0, authorityRevision: authority.revision,
     previousModel: head.active_model_id === null ? null : { id: head.active_model_id, definitionHash: head.active_definition_hash },
     activationRunId: authority.activation_run_id, affectedProductIds, blockers: [...new Set(blockers)],
     skippedDestinations: impact.skippedDestinations, ...(impact.notices.length > 0 ? { notices: impact.notices } : {}),
+    ...(pendingConversionWork > 0 ? { pendingConversionWork } : {}),
     atp: impact.atp, channels: impact.channels };
   return productDefinitionReviewSchema.parse({ ...content, reviewHash: inventoryCutoverEvidenceHash({ content, fingerprints: impact.fingerprints }) });
+}
+
+export async function countIncompatibleOpenConversionWork(client: PoolClient, productId: number, draftModelId: number): Promise<number> {
+  const result = await client.query<{ count: string }>(`
+    SELECT count(*)::text AS count
+    FROM inventory.availability_claim_operations op
+    JOIN inventory.availability_claims claim ON claim.id = op.claim_id
+    JOIN inventory.transformation_model_paths old ON old.id = op.authority_id AND old.operation_type = op.operation_type
+    JOIN inventory.transformation_model_versions previous ON previous.id = old.model_id AND previous.product_id = $1
+    WHERE op.operation_type IN ('break_pack','assemble_pack')
+      AND op.status IN ('pending','ready','executing','failed')
+      AND claim.status = 'active'
+      AND op.planned_executions > op.executed_executions + op.released_executions
+      AND NOT EXISTS (
+        SELECT 1 FROM inventory.transformation_model_paths next
+        WHERE next.model_id = $2 AND next.authority_state = 'allowed' AND next.validation_state = 'valid'
+          AND next.source_variant_id = old.source_variant_id AND next.destination_variant_id = old.destination_variant_id
+          AND next.operation_type = old.operation_type AND next.input_qty = old.input_qty AND next.output_qty = old.output_qty
+          AND next.source_units_per_variant = old.source_units_per_variant
+          AND next.destination_units_per_variant = old.destination_units_per_variant
+      )`, [productId, draftModelId]);
+  return Number(result.rows[0]?.count ?? "0");
 }
 
 /** Preserve the master-data writer lock order: model owner -> products ->
@@ -147,6 +176,10 @@ async function lockDraftVariantLifecycle(client: PoolClient, modelId: number): P
     `WITH refs(id) AS (
        SELECT source_variant_id FROM inventory.transformation_model_paths WHERE model_id=$1
        UNION SELECT destination_variant_id FROM inventory.transformation_model_paths WHERE model_id=$1
+       UNION SELECT (limits->>'sourceVariantId')::int FROM inventory.transformation_model_versions model
+         CROSS JOIN LATERAL jsonb_array_elements(model.exclusive_package_outputs) limits WHERE model.id=$1
+       UNION SELECT (limits->>'destinationVariantId')::int FROM inventory.transformation_model_versions model
+         CROSS JOIN LATERAL jsonb_array_elements(model.exclusive_package_outputs) limits WHERE model.id=$1
        UNION SELECT output_variant_id_snapshot FROM inventory.transformation_recipe_bindings WHERE model_id=$1
        UNION SELECT component_variant_id FROM inventory.transformation_recipe_component_snapshots WHERE model_id=$1
      ) SELECT variant.id, variant.product_id FROM refs JOIN catalog.product_variants variant ON variant.id=refs.id ORDER BY variant.id`, [modelId],

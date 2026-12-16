@@ -46,6 +46,8 @@ const parityMigrationSql = [
   readFileSync(resolve(process.cwd(), "migrations",
     "0654_inventory_manual_transformation_review.sql"), "utf8"),
   readFileSync(resolve(process.cwd(), "migrations", "0718_inventory_model_behavior.sql"), "utf8"),
+  readFileSync(resolve(process.cwd(), "migrations",
+    "900000085000022210001_exclusive_package_conversion_outputs.sql"), "utf8"),
 ].join("\n");
 const compactMigrationSql = migrationSql.replace(/\s+/g, " ").trim();
 const schemaPath = resolve(process.cwd(), "shared/schema/inventory-planning.schema.ts");
@@ -163,14 +165,14 @@ function migrationNamedObjects(schemaName: string, tableName: string): string[] 
     `\\bCREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+([a-z_][a-z0-9_]*)\\s+ON\\s+${qualifiedName}\\b`,
     "gi",
   );
-  const alterPattern = new RegExp(
-    `\\bALTER\\s+TABLE\\s+${qualifiedName}\\s+ADD\\s+CONSTRAINT\\s+([a-z_][a-z0-9_]*)`,
-    "gi",
-  );
+  const alterPattern = new RegExp(String.raw`\bALTER\s+TABLE\s+${qualifiedName}([\s\S]*?);`, "gi");
+  const alterNames = [...parityMigrationSql.matchAll(alterPattern)]
+    .flatMap(match => splitTopLevel(match[1]))
+    .flatMap(clause => clause.match(/^ADD\s+CONSTRAINT\s+([a-z_][a-z0-9_]*)/i)?.[1] ?? []);
   return [
     ...bodyNames,
     ...[...parityMigrationSql.matchAll(indexPattern)].map((match) => match[1]),
-    ...[...parityMigrationSql.matchAll(alterPattern)].map((match) => match[1]),
+    ...alterNames,
   ].sort();
 }
 

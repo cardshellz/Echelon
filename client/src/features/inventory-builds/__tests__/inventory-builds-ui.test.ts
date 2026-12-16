@@ -80,11 +80,11 @@ describe("Inventory Builds UI contract", () => {
   });
 
   it("exposes protected build routes from Inventory navigation", () => {
-    expect(app).toContain('import Builds from "@/pages/Builds"');
-    expect(app).toContain('import BuildRecipeCreate from "@/pages/BuildRecipeCreate"');
+    expect(app).toContain('const Builds = lazyPage(() => import("@/pages/Builds"))');
+    expect(app).toContain('const BuildRecipeCreate = lazyPage(() => import("@/pages/BuildRecipeCreate"))');
     expect(app).toContain('<Route path="/inventory/builds/recipes/new">');
     expect(app).toContain('<Route path="/inventory/builds">');
-    expect(shell).toContain('{ label: "Builds", icon: PackageCheck, href: "/inventory/builds" }');
+    expect(shell).toContain('{ label: "Builds", icon: PackageCheck, href: "/inventory/builds", requiredPermission: { resource: "inventory", action: "view" } }');
   });
 
   it("shows canonical recipe selections and product-scoped recipe authoring", () => {

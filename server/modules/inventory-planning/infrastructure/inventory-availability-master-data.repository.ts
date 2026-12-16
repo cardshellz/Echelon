@@ -300,6 +300,7 @@ implements InventoryAvailabilityMasterDataAdminStore {
           lifecycleStatus: "draft",
           buildToPromiseEnabled: command.definition.buildToPromiseEnabled,
           inventoryBehavior: command.definition.inventoryBehavior ?? null,
+          exclusivePackageOutputs: command.definition.exclusivePackageOutputs ?? null,
           definitionHash,
           validationState: "invalid",
           validationErrors: [{ code: "members_pending" }],
@@ -349,6 +350,7 @@ implements InventoryAvailabilityMasterDataAdminStore {
             definitionHash,
             validationState: "valid",
             inventoryBehavior: command.definition.inventoryBehavior ?? null,
+            exclusivePackageOutputs: command.definition.exclusivePackageOutputs ?? null,
           },
         },
         context: {
@@ -454,6 +456,7 @@ implements InventoryAvailabilityMasterDataAdminStore {
         productId: command.productId, version, lifecycleStatus: "draft",
         buildToPromiseEnabled: command.definition.buildToPromiseEnabled,
         inventoryBehavior: command.definition.inventoryBehavior ?? null,
+        exclusivePackageOutputs: command.definition.exclusivePackageOutputs ?? null,
         definitionHash, validationState: "invalid", validationErrors: [{ code: "members_pending" }],
         supersedesModelId: command.draftModelId, changeReason: command.changeReason,
         idempotencyKey: successorKey, requestHash: command.requestHash,
@@ -638,6 +641,7 @@ implements InventoryAvailabilityMasterDataAdminStore {
           lifecycleStatus: "draft",
           buildToPromiseEnabled: command.definition.buildToPromiseEnabled,
           inventoryBehavior: command.definition.inventoryBehavior ?? null,
+          exclusivePackageOutputs: command.definition.exclusivePackageOutputs ?? null,
           definitionHash,
           validationState: "invalid",
           validationErrors: [{ code: "members_pending" }],
@@ -1175,6 +1179,7 @@ export async function loadTransformationModel(
     lifecycleStatus: model.lifecycleStatus as TransformationAdminModel["lifecycleStatus"],
     buildToPromiseEnabled: model.buildToPromiseEnabled,
     ...(model.inventoryBehavior == null ? {} : { inventoryBehavior: model.inventoryBehavior as TransformationAdminModel["inventoryBehavior"] }),
+    ...(model.exclusivePackageOutputs === null || model.exclusivePackageOutputs === undefined ? {} : { exclusivePackageOutputs: model.exclusivePackageOutputs }),
     definitionHash: model.definitionHash,
     origin: model.origin as TransformationAdminModel["origin"],
     originInputHash: model.originInputHash,
@@ -1240,7 +1245,8 @@ async function assertTransformationReferences(
       });
     }
   }
-  const variantIds = [...expectedVariants.keys()].sort((left, right) => left - right);
+  const limitIds = (definition.exclusivePackageOutputs ?? []).flatMap(limit => [limit.sourceVariantId, limit.destinationVariantId]);
+  const variantIds = [...new Set([...expectedVariants.keys(), ...limitIds])].sort((left, right) => left - right);
   if (variantIds.length > 0) {
     const rows = await tx.execute(sql`
       SELECT id, product_id, units_per_variant, is_active, requires_shipping, track_inventory
@@ -1250,12 +1256,13 @@ async function assertTransformationReferences(
       FOR SHARE
     `);
     const actual = new Map(rows.rows.map((row) => [Number(row.id), row]));
-    for (const [variantId, expected] of expectedVariants) {
+    for (const variantId of variantIds) {
+      const expected = expectedVariants.get(variantId);
       const row = actual.get(variantId);
       if (
         !row
-        || Number(row.product_id) !== expected.productId
-        || Number(row.units_per_variant) !== expected.unitsPerVariant
+        || Number(row.product_id) !== (expected?.productId ?? definition.productId)
+        || (expected && Number(row.units_per_variant) !== expected.unitsPerVariant)
         || !(row.is_active === true || Number(row.is_active) === 1)
         || row.requires_shipping !== true
         || row.track_inventory === false

@@ -197,7 +197,7 @@ function StockRules({ productId, canChange }: { productId: number; canChange: bo
       )}
 
       <EvidenceNote>
-        Stock is one shared pool across this product's SKUs and follows the package hierarchy. These rules only limit what each channel is sent.
+        Stock can supply another SKU only through approved conversion routes. These settings only limit what each channel is sent.
       </EvidenceNote>
 
       {target && (

@@ -8,7 +8,7 @@ export const INVENTORY_BEHAVIORS: ReadonlyArray<{
   value: InventoryBehavior; label: string; description: string;
 }> = [
   { value: "physical_only", label: "Physical only", description: "Use stock of the exact SKU. No conversions or builds." },
-  { value: "package_hierarchy", label: "Package hierarchy", description: "Use only the package directions you explicitly allow." },
+  { value: "package_hierarchy", label: "Package conversions", description: "Use only the package directions you explicitly allow." },
   { value: "build_managed", label: "Build managed", description: "Every transformation requires an explicitly selected recipe." },
 ];
 
@@ -61,7 +61,7 @@ export function inventoryBehaviorDefinitionIssues(definition: {
     && !permitsPackagePath(behavior, path.operationType, path.transformationRecipeBindingKey !== null))) {
     issues.push(behavior === "physical_only" ? "Physical only cannot allow transformation paths."
       : behavior === "build_managed" ? "Build managed requires a recipe for every allowed transformation."
-        : "Package hierarchy allows only explicit, recipe-free break-down and build-up directions.");
+        : "Package conversions allow only explicit, recipe-free break-down and build-up directions.");
   }
   return issues;
 }

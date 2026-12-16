@@ -1,3 +1,4 @@
+import { packageConversionRoutes } from "@shared/inventory/package-conversion-routes";
 import React, { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { SupplyTransformationsAdminView } from "@shared/types/inventory-availability-admin";
@@ -63,6 +64,12 @@ export function ProductDefinitionReview({ view, onApplyBlockedChange, onApplied 
   });
   const stale = review && (review.selection.draftModelId !== draft?.id
     || review.selection.expectedDefinitionHash !== draft?.definitionHash || review.selection.expectedHeadRevision !== view.head?.revision);
+  const sku = (id: number) => view.variants.find(v => v.id === id)?.sku ?? `SKU #${id}`;
+  const newRoutes = (review && draft) ? view.variants.filter(v => v.isActive).flatMap(v => {
+    const current = packageConversionRoutes(view.activeModel?.paths ?? [], v.id);
+    return [...packageConversionRoutes(draft.paths, v.id)]
+      .filter(([id]) => !current.has(id)).map(([, route]) => route);
+  }) : [];
   useEffect(() => { onApplyBlockedChange(apply.isPending || uncertain); }, [apply.isPending, uncertain, onApplyBlockedChange]);
   return <section className="space-y-3 border-t pt-4" aria-label="Review and apply conversion rules">
     {draft && <Button variant="outline" onClick={() => preview.mutate()} disabled={preview.isPending || apply.isPending || uncertain}>
@@ -81,9 +88,15 @@ export function ProductDefinitionReview({ view, onApplyBlockedChange, onApplied 
               {path.inputQty} {view.variants.find(v => v.id === path.sourceVariantId)?.sku ?? path.sourceVariantId} → {path.outputQty} {view.variants.find(v => v.id === path.destinationVariantId)?.sku ?? path.destinationVariantId}: {path.authorityState}
             </li>)}</ul>
             <p>{model?.bindings.length ?? 0} recipe bindings</p>
+            <ul>{model?.exclusivePackageOutputs?.map(limit => <li key={limit.sourceVariantId}>
+              {sku(limit.sourceVariantId)} can only supply {sku(limit.destinationVariantId)}
+            </li>)}</ul>
           </div>)}
       </div>
       <p className="text-sm">{review.affectedProductIds.length} affected product(s), including dependent builds. Applying changes rules only—it does not move or assemble stock.</p>
+      {newRoutes.length > 0 && <details open><summary>Newly reachable outputs ({newRoutes.length})</summary>
+        <ul className="max-h-48 list-disc overflow-auto pl-5 text-sm">{newRoutes.map(route =>
+          <li key={route.join(":")}>{route.map(sku).join(" → ")}</li>)}</ul></details>}
       {stale && <p role="alert">The draft changed. Review it again.</p>}
       {review.blockers.length > 0 && <ul className="list-disc pl-5 text-sm text-destructive">{review.blockers.map(message => <li key={message}>{message}</li>)}</ul>}
       {(review.notices?.length ?? 0) > 0 && <ul aria-label="Review notices" className="list-disc pl-5 text-sm text-amber-700 dark:text-amber-400">
