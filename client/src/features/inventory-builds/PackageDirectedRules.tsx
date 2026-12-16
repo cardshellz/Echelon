@@ -7,6 +7,10 @@ import { exclusivePackageOutputConflicts, packageConversionRoutes, type Exclusiv
 import type { TransformationAdminVariant } from "@shared/types/inventory-availability-admin";
 import type { PackageConversionEdit } from "./package-conversion-draft";
 
+import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/select";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+
 type Props = {
   variants: TransformationAdminVariant[];
   paths: PathDraft[];
@@ -77,16 +81,16 @@ export function PackageDirectedRules({ variants, paths, limits, stalePairs: stal
     <section className="min-w-0 rounded-lg border p-4" aria-label="What stock can supply">
       <h3 className="font-semibold">What stock can supply</h3>
       <p className="text-xs text-muted-foreground">Direct and indirect routes from each source SKU.</p>
-      {selectable.length <= 10 ? <div className="mt-3 overflow-x-auto"><table className="w-full text-left text-xs">
-        <thead><tr><th scope="col" className="p-2">From / To</th>{selectable.map(v =>
-          <th scope="col" key={v.id} className="p-2" title={label(v.id)}>{shortLabel(v)}</th>)}</tr></thead>
-        <tbody>{selectable.map(v => {
+      {selectable.length <= 10 ? <div className="mt-3 overflow-x-auto"><Table className="w-full text-left text-xs">
+        <TableHeader><TableRow><TableHead scope="col" className="p-2">From / To</TableHead>{selectable.map(v =>
+          <TableHead scope="col" key={v.id} className="p-2" title={label(v.id)}>{shortLabel(v)}</TableHead>)}</TableRow></TableHeader>
+        <TableBody>{selectable.map(v => {
           const routes = packageConversionRoutes(graph, v.id);
-          return <tr key={v.id} className="border-t"><th scope="row" title={label(v.id)} className="p-2">{shortLabel(v)}</th>
-            {selectable.map(d => { const r = routes.get(d.id); return <td key={d.id} className="p-2"
+          return <TableRow key={v.id} className="border-t"><TableHead scope="row" title={label(v.id)} className="p-2">{shortLabel(v)}</TableHead>
+            {selectable.map(d => { const r = routes.get(d.id); return <TableCell key={d.id} className="p-2"
               title={r?.map(label).join(" → ")}>{v.id === d.id ? "Own" : !r ? "—"
-                : outputLimit.has(v.id) && outputLimit.get(v.id) !== d.id ? "Conflict" : r.length === 2 ? "Direct" : "Indirect"}</td>; })}
-          </tr>; })}</tbody></table></div> :
+                : outputLimit.has(v.id) && outputLimit.get(v.id) !== d.id ? "Conflict" : r.length === 2 ? "Direct" : "Indirect"}</TableCell>; })}
+          </TableRow>; })}</TableBody></Table></div> :
         <ul className="my-3 space-y-2 text-xs">{selectable.map(v => {
           const routes = packageConversionRoutes(graph, v.id);
           return routes.size > 0 && <li key={v.id}><details><summary>{label(v.id)} · {routes.size} outputs</summary>
@@ -112,17 +116,19 @@ export function PackageDirectedRules({ variants, paths, limits, stalePairs: stal
       <DialogContent><DialogHeader><DialogTitle>{mode === "limit" ? "Exclusive output" : "Add conversion"}</DialogTitle>
         <DialogDescription>{mode === "limit" ? "This limit does not add a conversion." : "Choose any two eligible SKUs and review the exact yield."}</DialogDescription></DialogHeader>
         <div className="grid gap-3 sm:grid-cols-2">
-          <label className="grid gap-1 text-sm">From SKU
-            <select className="rounded-md border bg-background p-2" value={from} onChange={e => {
-              const id = Number(e.target.value); setFrom(id); setTo(mode === "limit" ? outputLimit.get(id) ?? 0 : 0);
-            }}><option value={0}>Select source</option>
-              {selectable.map(v => <option key={v.id} value={v.id}>{label(v.id)}</option>)}</select>
-          </label>
-          <label className="grid gap-1 text-sm">To SKU
-            <select className="rounded-md border bg-background p-2" disabled={!from} value={to} onChange={e => setTo(Number(e.target.value))}>
-              <option value={0}>{mode === "limit" ? "No exclusive limit" : "Select destination"}</option>
-              {selectable.filter(v => v.id !== from).map(v => <option key={v.id} value={v.id}>{label(v.id)}</option>)}</select>
-          </label>
+          <Label className="grid gap-1 text-sm">From SKU
+            <NativeSelect value={from ? String(from) : ""} placeholder="Select source"
+              options={selectable.map(v => ({ value: String(v.id), label: label(v.id) }))}
+              onValueChange={value => {
+                const id = Number(value); setFrom(id); setTo(mode === "limit" ? outputLimit.get(id) ?? 0 : 0);
+              }} />
+          </Label>
+          <Label className="grid gap-1 text-sm">To SKU
+            <NativeSelect disabled={!from} value={to ? String(to) : ""}
+              placeholder={mode === "limit" ? "No exclusive limit" : "Select destination"}
+              options={selectable.filter(v => v.id !== from).map(v => ({ value: String(v.id), label: label(v.id) }))}
+              onValueChange={value => setTo(Number(value))} />
+          </Label>
         </div>
         {mode === "conversion" && from > 0 && to > 0 && <p className="rounded-md bg-muted p-2 text-sm">
           {existing ? "That direction is already listed. Remove it before replacing it."

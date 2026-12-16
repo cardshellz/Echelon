@@ -6,6 +6,8 @@ import { ArrowRightLeft, RefreshCw } from "lucide-react";
 import type { SupplyTransformationsAdminView, TransformationAdminModel } from "@shared/types/inventory-availability-admin";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { useAuth } from "@/lib/auth";
 import { prefillPathsFromModel, transformationRuntimeLabel } from "@/pages/supply-transformations-model";
@@ -211,17 +213,26 @@ function AuthorizedConversionCard({ productId, enabled, canEdit }: Props & { can
           {model && model.inventoryBehavior === undefined && <p className="text-xs text-muted-foreground">
             Existing model: the selection below describes its saved rules. Saving records an explicit behavior on a new version; live rules stay unchanged until Apply.
           </p>}
-          <fieldset disabled={!edit || busy}>
-            <legend className="mb-2 text-sm font-medium">Product inventory behavior</legend>
-            <div className="grid gap-2 lg:grid-cols-3">{INVENTORY_BEHAVIORS.map(option => <label key={option.value}
-              className={`flex cursor-pointer items-start gap-2 rounded-md border p-3 ${behavior === option.value ? "border-primary bg-primary/5" : ""}`}>
-              <input type="radio" name={`inventory-behavior-${productId}`} value={option.value}
-                checked={behavior === option.value} onChange={() => { if (edit) {
+          <fieldset>
+            <legend id={"inventory-behavior-label-" + productId} className="mb-2 text-sm font-medium">Product inventory behavior</legend>
+            <RadioGroup aria-labelledby={"inventory-behavior-label-" + productId} disabled={!edit || busy}
+              className="grid gap-2 lg:grid-cols-3" value={behavior ?? ""} onValueChange={value => {
+                const option = INVENTORY_BEHAVIORS.find(choice => choice.value === value);
+                if (edit && option) {
                   setEdit(changeInventoryBehavior(edit, option.value)); setError(null); pendingCommand.current = null;
-                } }} />
-              <span><span className="block text-sm font-medium">{option.label}</span>
-                <span className="mt-1 block text-xs text-muted-foreground">{option.description}</span></span>
-            </label>)}</div>
+                }
+              }}>
+              {INVENTORY_BEHAVIORS.map(option => {
+                const id = "inventory-behavior-" + productId + "-" + option.value;
+                return <Label key={option.value} htmlFor={id}
+                  className={"flex items-start gap-2 rounded-md border p-3 " +
+                    (edit && !busy ? "cursor-pointer " : "") + (behavior === option.value ? "border-primary bg-primary/5" : "")}>
+                  <RadioGroupItem id={id} value={option.value} aria-labelledby={id + "-label"} aria-describedby={id + "-description"} />
+                  <span><span id={id + "-label"} className="block text-sm font-medium">{option.label}</span>
+                    <span id={id + "-description"} className="mt-1 block text-xs text-muted-foreground">{option.description}</span></span>
+                </Label>;
+              })}
+            </RadioGroup>
           </fieldset>
           {edit && model && <ArchivedTransformationNotice view={view}
             lifecycle={prepareTransformationDraft(model, archivedTransformationVariantIds(view))} />}

@@ -486,6 +486,9 @@ export const transformationModelVersions = inventoryPlanningSchema.table(
       .on(table.supersedesModelId)
       .where(sql`${table.supersedesModelId} IS NOT NULL`),
     versionPositive: check("transformation_model_versions_version_chk", sql`${table.version} > 0`),
+    exclusiveOutputsValid: check("transformation_exclusive_outputs_array",
+      sql`${table.exclusivePackageOutputs} IS NULL OR
+        (jsonb_typeof(${table.exclusivePackageOutputs}) = 'array' AND jsonb_array_length(${table.exclusivePackageOutputs}) <= 100)`),
     behaviorValid: check("transformation_model_versions_behavior_chk",
       sql`${table.inventoryBehavior} IS NULL OR ${table.inventoryBehavior} IN ('physical_only', 'package_hierarchy', 'build_managed')`),
     statusValid: check(

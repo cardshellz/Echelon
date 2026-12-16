@@ -53,6 +53,7 @@ async function setup(page: Page, options: { strategy?: ProductInventoryStrategy;
       const existing = state.view.draftModel ?? viewFixture(strategy).draftModel!;
       state.view.draftModel = { ...existing, id: existing.id + 1, version: existing.version + 1,
         inventoryBehavior: body.inventoryBehavior, buildToPromiseEnabled: body.buildToPromiseEnabled,
+        exclusivePackageOutputs: body.exclusivePackageOutputs ?? existing.exclusivePackageOutputs,
         bindings: existing.bindings.filter(binding => body.recipeBindings.some((input: { bindingKey: string }) => input.bindingKey === binding.bindingKey)),
         paths: body.paths.map((path: { sourceVariantId: number; destinationVariantId: number }) => ({ ...path,
           sourceUnitsPerVariant: state.view.variants.find(v => v.id === path.sourceVariantId)!.unitsPerVariant,
@@ -179,6 +180,23 @@ test.describe("Procurement safety controls", () => {
   });
 });
 
+async function addPackageConversion(page: Page, from: string, to: string, yieldText?: string) {
+  await page.getByRole("button", { name: "Add conversion", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Add conversion" });
+  await dialog.getByLabel("From SKU").selectOption({ label: from });
+  await dialog.getByLabel("To SKU").selectOption({ label: to });
+  if (yieldText) await expect(dialog.getByText(yieldText, { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "Add to draft", exact: true }).click();
+}
+
+async function setExclusiveOutput(page: Page, from: string, to: string) {
+  await page.getByRole("button", { name: "Add or edit limit" }).click();
+  const dialog = page.getByRole("dialog", { name: "Exclusive output" });
+  await dialog.getByLabel("From SKU").selectOption({ label: from });
+  await dialog.getByLabel("To SKU").selectOption({ label: to });
+  await dialog.getByRole("button", { name: "Save limit to draft" }).click();
+}
+
 test.describe("catalog conversion controls", () => {
   test("an unchanged saved direction can be reviewed and applied without cancelling the editor", async ({ page }) => {
     const state = await setup(page, { permission: "activate" });
@@ -186,10 +204,12 @@ test.describe("catalog conversion controls", () => {
       sourceUnitsPerVariant: 800, destinationUnitsPerVariant: 20, inputQty: 1, outputQty: 40,
       operationType: "break_pack", authorityState: "allowed", transformationRecipeBindingKey: null }];
     await page.getByRole("button", { name: "Refresh test data" }).click();
-    const pair = page.getByRole("region", { name: "Conversion P20 to C800", exact: true });
-    await expect(pair.getByLabel("None", { exact: true })).toBeChecked();
+    const active = page.getByRole("region", { name: "Active conversions", exact: true });
+    const draft = page.getByRole("region", { name: "Draft conversions", exact: true });
+    await expect(active).toContainText("1 C800 → 800 EA");
+    await expect(active).not.toContainText("1 C800 → 40 P20");
     await page.getByRole("button", { name: "Continue editing draft" }).click();
-    await expect(pair.getByLabel("Break down", { exact: true })).toBeChecked();
+    await expect(draft).toContainText("1 C800 → 40 P20");
     await expect(page.getByRole("button", { name: "Save draft", exact: true })).toBeDisabled();
     await expect(page.getByRole("status")).toContainText("already saved in draft v2");
 
@@ -214,12 +234,12 @@ test.describe("catalog conversion controls", () => {
     });
     await page.getByRole("button", { name: "Review draft changes" }).click();
     await page.getByRole("button", { name: "Apply reviewed changes" }).click();
-    await expect(pair.getByLabel("None", { exact: true })).toBeDisabled();
+    await expect(draft.getByRole("button", { name: "Add conversion" })).toBeDisabled();
     await expect(page.getByRole("button", { name: "Cancel", exact: true })).toBeDisabled();
     finishApply();
     await expect(page.getByText("Rules applied", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Save draft", exact: true })).toHaveCount(0);
-    await expect(pair.getByLabel("Break down", { exact: true })).toBeChecked();
+    await expect(active).toContainText("1 C800 → 40 P20");
     expect(applies).toHaveLength(1);
     expect(state.writes).toEqual([]);
     expect(state.errors).toEqual([]);
@@ -229,15 +249,15 @@ test.describe("catalog conversion controls", () => {
     const state = await setup(page, { permission: "activate" });
     await page.getByRole("button", { name: "Continue editing draft" }).click();
     await expect(page.getByRole("button", { name: "Review draft changes" })).toBeVisible();
-    const pair = page.getByRole("region", { name: "Conversion P20 to C800", exact: true });
-    await pair.getByLabel("Break down", { exact: true }).check();
+    const draft = page.getByRole("region", { name: "Draft conversions", exact: true });
+    await addPackageConversion(page, "C800", "P20");
     await expect(page.getByRole("button", { name: "Save draft", exact: true })).toBeEnabled();
     await expect(page.getByRole("button", { name: "Review draft changes" })).toHaveCount(0);
     await page.getByRole("button", { name: "Save draft", exact: true }).click();
     await expect(page.getByRole("status")).toContainText("Review and apply the saved draft below");
     await expect(page.getByRole("button", { name: "Review draft changes" })).toBeVisible();
     await page.getByRole("button", { name: "Continue editing draft" }).click();
-    await expect(pair.getByLabel("Break down", { exact: true })).toBeChecked();
+    await expect(draft).toContainText("1 C800 → 40 P20");
     await expect(page.getByRole("button", { name: "Save draft", exact: true })).toBeDisabled();
     await expect(page.getByRole("button", { name: "Review draft changes" })).toBeVisible();
     expect(state.writes).toHaveLength(1);
@@ -348,12 +368,13 @@ test.describe("catalog conversion controls", () => {
     expect(state.errors).toEqual([]);
   });
 
-  test("saves an explicit reversible pair and preserves nonadjacent paths", async ({ page }, testInfo) => {
+  test("saves explicitly selected reciprocal directions and preserves nonadjacent paths", async ({ page }, testInfo) => {
     const state = await setup(page);
-    const pair = page.getByRole("region", { name: "Conversion P20 to C800", exact: true });
-    await expect(pair).toContainText("40 P20 = 1 C800");
+    const active = page.getByRole("region", { name: "Active conversions", exact: true });
+    await expect(active).toContainText("1 C800 → 800 EA");
     await page.getByRole("button", { name: "Continue editing draft" }).click();
-    await pair.getByLabel("Reversible", { exact: true }).check();
+    await addPackageConversion(page, "P20", "C800", "40 P20 → 1 C800");
+    await addPackageConversion(page, "C800", "P20", "1 C800 → 40 P20");
     await page.getByTestId("product-conversion-card").screenshot({ path: testInfo.outputPath("package-directions.png") });
     await expect(page.getByLabel(/reason/i)).toHaveCount(0);
     await page.getByRole("button", { name: "Save draft", exact: true }).click();
@@ -368,11 +389,48 @@ test.describe("catalog conversion controls", () => {
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
 
+  test("blocks direct and indirect cross-pair routes, then saves only the exact case-to-pack pairs", async ({ page }) => {
+    const state = await setup(page, { configureView: view => {
+      view.variants = [{ id: 50, sku: "P50", unitsPerVariant: 50 }, { id: 100, sku: "P100", unitsPerVariant: 100 },
+        { id: 2500, sku: "C2500", unitsPerVariant: 2500 }, { id: 5000, sku: "C5000", unitsPerVariant: 5000 }]
+        .map(v => ({ ...v, productId: 17, name: v.sku, uomType: "pack", isActive: true }));
+      for (const model of [view.activeModel!, view.draftModel!]) model.paths = [];
+    } });
+    await page.getByRole("button", { name: "Continue editing draft" }).click();
+    await addPackageConversion(page, "C2500", "P50", "1 C2500 → 50 P50");
+    await addPackageConversion(page, "C5000", "P100", "1 C5000 → 50 P100");
+    await setExclusiveOutput(page, "C2500", "P50");
+    await setExclusiveOutput(page, "C5000", "P100");
+    await addPackageConversion(page, "C2500", "P100");
+    const save = page.getByRole("button", { name: "Save draft", exact: true });
+    await expect(page.getByRole("alert")).toContainText("C2500 → P100");
+    await expect(save).toBeDisabled();
+    await page.getByRole("button", { name: "Remove C2500 to P100" }).click();
+    await addPackageConversion(page, "P100", "P50");
+    await expect(page.getByRole("alert")).toContainText("C5000 → P100 → P50");
+    await expect(save).toBeDisabled();
+    expect(state.writes).toEqual([]);
+    await page.getByRole("button", { name: "Remove P100 to P50" }).click();
+    await save.click();
+    await expect(page.getByRole("status")).toContainText("Draft v3 saved");
+    expect(state.writes).toHaveLength(1);
+    expect(state.writes[0]!.body.paths).toEqual([
+      expect.objectContaining({ sourceVariantId: 2500, destinationVariantId: 50, inputQty: 1, outputQty: 50 }),
+      expect.objectContaining({ sourceVariantId: 5000, destinationVariantId: 100, inputQty: 1, outputQty: 50 }),
+    ]);
+    expect(state.writes[0]!.body.exclusivePackageOutputs).toEqual([
+      { sourceVariantId: 2500, destinationVariantId: 50 }, { sourceVariantId: 5000, destinationVariantId: 100 },
+    ]);
+    await page.getByRole("button", { name: "Draft", exact: true }).click();
+    await expect(page.getByText("C5000 can only supply P100", { exact: true })).toBeVisible();
+    expect(state.errors).toEqual([]);
+  });
+
   test("starts a new model as a draft only", async ({ page }) => {
     const state = await setup(page, { empty: true });
     await page.getByRole("button", { name: "Edit inventory behavior" }).click();
-    await page.getByRole("radio", { name: /Package hierarchy/ }).check();
-    await page.getByRole("region", { name: "Conversion EA to P20", exact: true }).getByLabel("Break down", { exact: true }).check();
+    await page.getByRole("radio", { name: /Package conversions/ }).check();
+    await addPackageConversion(page, "P20", "EA");
     await page.getByRole("button", { name: "Save draft", exact: true }).click();
     await expect(page.getByRole("status")).toContainText("Live conversion rules and inventory are unchanged");
     expect(state.writes[0]).toMatchObject({ method: "POST", body: { productId: 17, paths: [
@@ -404,7 +462,7 @@ test.describe("catalog conversion controls", () => {
     const oldReads = state.reads;
     await page.getByRole("button", { name: "Refresh test data" }).click();
     await expect.poll(() => state.reads).toBeGreaterThan(oldReads);
-    await page.getByRole("region", { name: "Conversion EA to P20", exact: true }).getByLabel("Build up", { exact: true }).check();
+    await addPackageConversion(page, "EA", "P20");
     state.failure = 409;
     await page.getByRole("button", { name: "Save draft", exact: true }).click();
     await expect(page.getByRole("alert")).toContainText("Reload and review");
@@ -417,7 +475,7 @@ test.describe("catalog conversion controls", () => {
   test("retries an uncertain save with the identical request and idempotency key", async ({ page }) => {
     const state = await setup(page);
     await page.getByRole("button", { name: "Continue editing draft" }).click();
-    await page.getByRole("region", { name: "Conversion EA to P20", exact: true }).getByLabel("Build up", { exact: true }).check();
+    await addPackageConversion(page, "EA", "P20");
     state.failure = 503;
     await page.getByRole("button", { name: "Save draft", exact: true }).click();
     await expect(page.getByRole("alert")).toContainText("save outcome is unknown");
@@ -435,11 +493,13 @@ test.describe("catalog conversion controls", () => {
     await expect(page.getByRole("heading", { name: "Product variants" })).toBeVisible();
     await expect(page.getByRole("radio", { name: /Physical only/ })).toBeChecked();
     await page.getByRole("button", { name: "Continue editing draft" }).click();
-    await page.getByRole("radio", { name: /Package hierarchy/ }).check();
-    await expect(page.getByRole("region", { name: "Conversion EA to P20", exact: true }).getByLabel("None", { exact: true })).toBeChecked();
+    await page.getByRole("radio", { name: /Package conversions/ }).check();
+    await expect(page.getByRole("region", { name: "Draft conversions", exact: true })).toContainText("No conversions.");
     await page.getByRole("button", { name: "Save draft", exact: true }).click();
     await expect(page.getByRole("status")).toContainText("Live conversion rules and inventory are unchanged");
     expect(state.writes[0].body).toMatchObject({ inventoryBehavior: "package_hierarchy", paths: [], recipeBindings: [] });
+    await expect(page.getByRole("radio", { name: /Package conversions/ })).toBeChecked();
+    await page.getByRole("button", { name: "Active rules", exact: true }).click();
     await expect(page.getByRole("radio", { name: /Physical only/ })).toBeChecked();
     expect(state.errors).toEqual([]);
   });
@@ -455,15 +515,19 @@ test.describe("catalog conversion controls", () => {
     const card = page.getByTestId("product-conversion-card");
     await expect(card).toContainText("Active rules · v1");
     await expect(card).toContainText("Draft changes available");
-    const pair = page.getByRole("region", { name: "Conversion EA to P20", exact: true });
-    await expect(pair.getByLabel("Break down", { exact: true })).toBeChecked();
+    const active = page.getByRole("region", { name: "Active conversions", exact: true });
+    const draft = page.getByRole("region", { name: "Draft conversions", exact: true });
+    await expect(active).toContainText("1 P20 → 20 EA");
+    await page.getByRole("button", { name: "Draft", exact: true }).click();
+    await expect(draft).toContainText("1 C800 → 800 EA");
+    await expect(active).toHaveCount(0);
     await page.getByRole("button", { name: "Continue editing draft" }).click();
     await expect(card).toContainText("Your changes — not live");
     await expect(card.getByText("Validated", { exact: true })).toHaveCount(0);
-    await expect(pair.getByLabel("None", { exact: true })).toBeChecked();
+    await expect(draft).not.toContainText("1 P20 → 20 EA");
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(card).toContainText("Active rules · v1");
-    await expect(pair.getByLabel("Break down", { exact: true })).toBeChecked();
+    await expect(active).toContainText("1 P20 → 20 EA");
     expect(state.writes).toEqual([]);
     expect(state.errors).toEqual([]);
   });
