@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { readSupplierHeaderSources } from "../../infrastructure/supplier-header-cost-source.repository";
+import { allocateSupplierHeader, proposedSupplierHeaderEntries, supplierHeaderSourceFingerprint } from "../../domain/supplier-header-costs";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { invoiceSettlementSchema, type DisputedPaymentOverride } from "@shared/procurement/ap-invoice-settlement";
 import { PaymentAcceptanceFixture, PAYMENT_ACTORS, flowPayment } from "./payment-controlled-acceptance.fixture";
@@ -59,6 +62,67 @@ run.sequential("Invoice matching and disputed payment authority over HTTP", () =
     expect(after.invoiceLines).toEqual(start.invoiceLines);
     expect(after.inventory).toEqual(afterReceipt);
     expect(after.payments).toHaveLength(2);
+  });
+
+  it("blocks all cash and overrides on a PO-linked invoice with no source lines", async () => {
+    await fixture.pool.query(`DELETE FROM procurement.vendor_invoice_lines WHERE vendor_invoice_id=71;
+      UPDATE procurement.purchase_order_lines SET received_qty=0 WHERE id=51`);
+    const current = await match();
+    const attempted = await pay(200000);
+    expect(attempted).toMatchObject({ status: 409, body: { details: { code: "AP_PAYMENT_INVOICE_SOURCE_REQUIRED" } } });
+    expect(current).toMatchObject({ sourceIssue: "missing_order_lines", payableCents: 0, approvedCents: 0, heldCents: 200000, lines: [] });
+    expect((await pay(200000, { amountCents: 200000, settlementVersion: current.version,
+      reason: "Supplier requested payment" })).status).toBe(409);
+    expect((await fixture.graph()).payments).toHaveLength(0);
+  });
+
+  it("keeps a prior PO advance unapplied when the invoice has lost its lines", async () => {
+    const prior = await fixture.request<{ id: number; paymentBalance: { version: string } }>("/api/ap-payments", {
+      key: randomUUID(), body: { ...flowPayment(60000), allocations: [] },
+    });
+    expect(prior.status).toBe(201);
+    await fixture.pool.query("INSERT INTO procurement.po_deposits(purchase_order_id,ap_payment_id,deposit_percent) VALUES(11,$1,30)",
+      [prior.body.id]);
+    await fixture.pool.query("DELETE FROM procurement.vendor_invoice_lines WHERE vendor_invoice_id=71");
+    const attempted = await fixture.request("/api/ap-payments/" + prior.body.id + "/applications", {
+      key: randomUUID(), body: { expectedVersion: prior.body.paymentBalance.version, reason: "Apply prior advance",
+        allocations: [{ vendorInvoiceId: 71, appliedAmountCents: 60000 }] },
+    });
+    expect(attempted).toMatchObject({ status: 409, body: { details: { code: "PO_DEPOSIT_SHARE_EXCEEDED" } } });
+    expect((await fixture.graph()).allocations).toHaveLength(0);
+  });
+
+  it("keeps a standalone supplier bill payable without purchase order lines", async () => {
+    await fixture.pool.query(`DELETE FROM procurement.vendor_invoice_lines WHERE vendor_invoice_id=71;
+      DELETE FROM procurement.vendor_invoice_po_links WHERE vendor_invoice_id=71`);
+    expect(await match()).toMatchObject({ approvedCents: 200000, payableCents: 200000, heldCents: 0, lines: [] });
+    expect((await pay(200000)).status).toBe(201);
+  });
+
+  it("holds unproved amounts and applies reviewed header shares only to accepted pieces", async () => {
+    await fixture.pool.query("UPDATE procurement.vendor_invoices SET invoiced_amount_cents=210000,balance_cents=210000 WHERE id=71");
+    const current = await match();
+    expect(current).toMatchObject({ sourceIssue: "unverified_header", payableCents: 0, heldCents: 210000 });
+    expect((await pay(1)).status).toBe(409);
+    expect((await pay(210000, { amountCents: 210000, settlementVersion: current.version,
+      reason: "Supplier requested payment" })).status).toBe(409);
+    const header = await readSupplierHeaderSources(drizzle(fixture.pool), [{ kind: "invoice", id: 71 }]);
+    const source = header.get("invoice:71")!.source;
+    const entries = proposedSupplierHeaderEntries(source);
+    const shares = allocateSupplierHeader(source, entries);
+    const fingerprint = supplierHeaderSourceFingerprint(source);
+    await fixture.pool.query(`INSERT INTO procurement.supplier_header_cost_reviews
+      (vendor_invoice_id,source_fingerprint,source_version,entries_json,before_json,after_json,purchase_order_ids,
+       actor_id,actor_name,reason,approved_at,command_key,preview_version)
+      VALUES(71,$1,$1,$2,'[]',$3,ARRAY[11],$4,'Reviewer','Reviewed commercial amount',CURRENT_TIMESTAMP,'review-fixture',$1)`,
+      [fingerprint, JSON.stringify(entries), JSON.stringify(shares), PAYMENT_ACTORS.owner]);
+    const reviewed = await match();
+    expect(reviewed.sourceIssue).toBeUndefined();
+    expect(reviewed).toMatchObject({ payableCents: 205800, heldCents: 4200 });
+    expect((await pay(205801)).status).toBe(409);
+    await fixture.pool.query("UPDATE procurement.vendor_invoices SET invoiced_amount_cents=210001,balance_cents=210001 WHERE id=71");
+    expect(await match()).toMatchObject({ sourceIssue: "unverified_header", payableCents: 0, heldCents: 210001 });
+    expect((await fixture.graph()).payments).toHaveLength(0);
   });
 
   it("serializes simultaneous payments against the matched amount", async () => {
@@ -141,6 +205,7 @@ run.sequential("Invoice matching and disputed payment authority over HTTP", () =
     expect(saved.status, JSON.stringify(saved.body)).toBe(201);
     expect(await pay(199800, current, key)).toMatchObject({ status: 201, replayed: "true", body: saved.body });
     const history = await fixture.request("/api/vendor-invoices/71");
+    expect(history.status, JSON.stringify(history.body)).toBe(200);
     expect(history.body.overrideHistory).toEqual([{ amountCents: 4000, actorId: PAYMENT_ACTORS.owner,
       paymentId: saved.body.id, paymentNumber: saved.body.paymentNumber, reason: current.reason, recordedAt: expect.any(String) }]);
     for (const actor of [PAYMENT_ACTORS.delegate, PAYMENT_ACTORS.viewer]) {
@@ -150,7 +215,9 @@ run.sequential("Invoice matching and disputed payment authority over HTTP", () =
       expect(JSON.stringify(restricted.body)).not.toContain(current.reason);
     }
     await fixture.pool.query("DELETE FROM identity.auth_role_permissions WHERE permission_id IN (SELECT id FROM identity.auth_permissions WHERE action='override_disputed_payment')");
-    expect((await fixture.request("/api/vendor-invoices/71")).body).not.toHaveProperty("overrideHistory");
+    const revoked = await fixture.request("/api/vendor-invoices/71");
+    expect(revoked.status).toBe(200);
+    expect(revoked.body).not.toHaveProperty("overrideHistory");
     const events = (await fixture.pool.query("SELECT actor, context FROM public.audit_events WHERE action='ap_ledger.disputed_payment_override'")).rows;
     expect(events).toMatchObject([{ actor: PAYMENT_ACTORS.owner, context: { invoiceId: 71, approvedOverrideCents: 4000,
       paymentId: saved.body.id, reason: current.reason, before: { heldCents: 4200 }, after: { heldCents: 200, payableCents: 0 } } }]);

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { PO_LINE_TYPES } from "@shared/procurement/po-line-type";
+import type { SupplierHeaderShare } from "@shared/procurement/supplier-header-costs";
 import { invoiceSettlementSchema, type InvoiceSettlement, type InvoiceSettlementLine } from "@shared/procurement/ap-invoice-settlement";
 import { costFingerprint, costInteger } from "../../inventory/cost-evidence-values.api";
 
@@ -77,13 +78,39 @@ function matchLine(row: MatchSource, consumed: Map<number, bigint>): InvoiceSett
   };
 }
 
+/** An invoice-level adjustment can enter the matched amount only through the
+ * reviewed supplier-header owner. Never treat a positive gap as received goods. */
+export function invoiceHeaderReviewTargets(documents: readonly SettlementInvoice[], sources: readonly MatchSource[]) {
+  const totals = new Map<number, bigint>();
+  for (const row of sources) {
+    if (row.hasOrders) totals.set(row.invoiceId, (totals.get(row.invoiceId) ?? BigInt(0)) + BigInt(row.lineCents));
+  }
+  return documents.filter(doc => doc.status !== "voided" && totals.has(doc.id)
+    && totals.get(doc.id) !== BigInt(documentSchema.parse(doc).invoicedAmountCents))
+    .map(doc => ({ kind: "invoice" as const, id: doc.id }));
+}
+
+type OrderEvidence = {
+  linkedWithoutLines: ReadonlySet<number>;
+  reviewedShares: readonly Pick<SupplierHeaderShare, "lineId" | "amountMills">[];
+};
+
 /** Derive the live limit from AP documents and accepted PO pieces. Snapshot fields
  * such as vendor_invoice_lines.qty_received never convey spending authority. */
-export function matchInvoiceSettlements(documents: readonly SettlementInvoice[], sources: readonly MatchSource[]) {
+export function matchInvoiceSettlements(documents: readonly SettlementInvoice[], sources: readonly MatchSource[], evidence?: OrderEvidence) {
   const consumed = new Map<number, bigint>();
   const byInvoice = new Map<number, InvoiceSettlementLine[]>();
+  const linkedOrders = new Set(evidence?.linkedWithoutLines);
+  const headerCents = new Map<number, bigint>();
+  for (const share of evidence?.reviewedShares ?? []) {
+    const mills = BigInt(costInteger(share.amountMills, "header share", -Number.MAX_SAFE_INTEGER));
+    if (mills % BigInt(100) !== BigInt(0)) throw new RangeError("A supplier header share must use whole cents.");
+    headerCents.set(share.lineId, (headerCents.get(share.lineId) ?? BigInt(0)) + mills / BigInt(100));
+  }
   for (const row of sources.map(source => matchSourceSchema.parse(source)).sort(priority)) {
-    const line = matchLine(row, consumed);
+    if (row.hasOrders || row.purchaseOrderLineId !== null) linkedOrders.add(row.invoiceId);
+    const adjusted = BigInt(row.lineCents) + (headerCents.get(row.invoiceLineId) ?? BigInt(0));
+    const line = matchLine({ ...row, lineCents: costInteger(adjusted.toString(), "invoice line with header", -Number.MAX_SAFE_INTEGER) }, consumed);
     const lines = byInvoice.get(row.invoiceId) ?? [];
     lines.push(line);
     byInvoice.set(row.invoiceId, lines);
@@ -96,7 +123,10 @@ export function matchInvoiceSettlements(documents: readonly SettlementInvoice[],
     const amount = BigInt(Math.max(0, invoice.invoicedAmountCents));
     const settled = BigInt(invoice.paidAmountCents) + BigInt(invoice.creditedAmountCents);
     const balance = settled < amount ? amount - settled : BigInt(0);
-    const blocked = invoice.status === "disputed" || invoice.status === "voided";
+    const covered = lines.reduce((sum, line) => sum + BigInt(line.approvedCents) + BigInt(line.heldCents), BigInt(0));
+    const sourceIssue = !linkedOrders.has(invoice.id) || invoice.status === "voided" || covered === amount ? undefined
+      : lines.length ? "unverified_header" : "missing_order_lines";
+    const blocked = invoice.status === "disputed" || invoice.status === "voided" || !!sourceIssue;
     const approved = blocked || held > amount ? BigInt(0) : amount - held;
     const payable = ["approved", "partially_paid"].includes(invoice.status) && approved > settled ? approved - settled : BigInt(0);
     const heldCents = blocked ? balance : held < balance ? held : balance;
@@ -105,7 +135,8 @@ export function matchInvoiceSettlements(documents: readonly SettlementInvoice[],
       heldCents: costInteger(heldCents.toString(), "heldCents"),
       payableCents: costInteger(payable.toString(), "payableCents"),
       hasPriceVariance: lines.some(line => line.differenceMills !== null && line.differenceMills !== 0),
-      version: costFingerprint({ contract: 1, invoice, lines }),
+      ...(sourceIssue ? { sourceIssue } : {}),
+      version: costFingerprint({ contract: 1, invoice, lines, ...(sourceIssue ? { sourceIssue } : {}) }),
     }));
   }
   return output;

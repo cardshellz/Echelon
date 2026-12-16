@@ -13,13 +13,16 @@ const match: InvoiceSettlement = {
     invoiceUnitMills: 21000, orderUnitMills: 20000, differenceMills: 1000 }],
 };
 
-async function setup(page: Page, status: "received" | "approved", override = false, history = false) {
+async function setup(page: Page, status: "received" | "approved", override = false, history = false, sourceIssue?: InvoiceSettlement["sourceIssue"]) {
   const failures = await installFixtures(page, { permissions: ["purchasing:view", "purchasing:approve",
     ...(override ? ["purchasing:override_disputed_payment"] : [])] });
   await page.route("**/api/vendor-invoices/71", route => route.fulfill({ json: {
     id: 71, invoiceNumber: "MATCH-71", vendorId: 2, vendorName: "Test supplier", status, currency: "USD",
     invoicedAmountCents: 210000, paidAmountCents: 0, creditedAmountCents: 0, balanceCents: 210000,
-    match: { ...match, payableCents: status === "approved" ? 205800 : 0 },
+    match: sourceIssue
+      ? { ...match, sourceIssue, approvedCents: 0, payableCents: 0, heldCents: 210000,
+          ...(sourceIssue === "missing_order_lines" ? { lines: [], hasPriceVariance: false } : {}) }
+      : { ...match, payableCents: status === "approved" ? 205800 : 0 },
     sourceCapabilities: invoiceSourceFixture("ordinary"), lines: [], poLinks: [], payments: [], attachments: [],
     ...(history ? { payments: [{ id: 1, apPaymentId: 5, paymentNumber: "PAY-5", appliedAmountCents: 4200,
       paymentDate: "2026-12-01T12:00:00.000Z", paymentStatus: "voided", paymentMethod: "wire" }],
@@ -27,8 +30,21 @@ async function setup(page: Page, status: "received" | "approved", override = fal
         reason: "Supplier authorized early payment", recordedAt: "2026-12-01T12:00:00.000Z" }] } : {}),
   } }));
   await page.goto("/ap-invoices/71?tab=lines");
-  await expect(page.getByRole("region", { name: "Invoice matching" })).toContainText("980 of 1,000 matched");
+  const review = page.getByRole("region", { name: "Invoice matching" });
+  await expect(review).toContainText(sourceIssue ? "Payment is on hold." : "980 of 1,000 matched");
   return failures;
+}
+
+for (const [issue, instruction] of [
+  ["missing_order_lines", "Link the invoice lines to the purchase order"],
+  ["unverified_header", "Reconcile the invoice total with its lines and charges"],
+] as const) {
+  test(`even an override approver cannot pay with ${issue}`, async ({ page }) => {
+    const failures = await setup(page, "approved", true, false, issue);
+    await expect(page.getByRole("region", { name: "Invoice matching" }).getByRole("alert")).toContainText(instruction);
+    await expect(page.getByRole("button", { name: "Record Payment" })).toHaveCount(0);
+    expect(failures).toEqual([]);
+  });
 }
 
 test("invoice approval requires an explicit supplier price decision", async ({ page }) => {

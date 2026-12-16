@@ -250,13 +250,19 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
     // Restore production immutability guards before any owner code executes.
     await pool.query(`ALTER TABLE inventory.cost_reconciliation_approvals DISABLE TRIGGER cost_reconciliation_approval_no_truncate;
       ALTER TABLE inventory.cost_reconciliation_postings DISABLE TRIGGER cost_reconciliation_posting_no_truncate;
-      ALTER TABLE inventory.cost_origin_repairs DISABLE TRIGGER cost_origin_repair_no_truncate`);
+      ALTER TABLE inventory.cost_origin_repairs DISABLE TRIGGER cost_origin_repair_no_truncate;
+      ALTER TABLE procurement.valuation_approvals DISABLE TRIGGER valuation_approval_no_truncate;
+      ALTER TABLE procurement.valuation_approval_sources DISABLE TRIGGER valuation_approval_no_truncate;
+      ALTER TABLE procurement.valuation_approval_impacts DISABLE TRIGGER valuation_approval_no_truncate`);
     await dropSupplierDispatchFixture(pool);
     try { await withSupplierReturnFixtureReset(pool, () => resetFixtureWithEmptyReceivingCustody(pool,
       `TRUNCATE ${TABLES.map(qualifiedTable).join(",")},inventory.cost_adjustment_log RESTART IDENTITY CASCADE`)); }
     finally { await pool.query(`ALTER TABLE inventory.cost_reconciliation_approvals ENABLE TRIGGER cost_reconciliation_approval_no_truncate;
       ALTER TABLE inventory.cost_reconciliation_postings ENABLE TRIGGER cost_reconciliation_posting_no_truncate;
-      ALTER TABLE inventory.cost_origin_repairs ENABLE TRIGGER cost_origin_repair_no_truncate`); }
+      ALTER TABLE inventory.cost_origin_repairs ENABLE TRIGGER cost_origin_repair_no_truncate;
+      ALTER TABLE procurement.valuation_approvals ENABLE TRIGGER valuation_approval_no_truncate;
+      ALTER TABLE procurement.valuation_approval_sources ENABLE TRIGGER valuation_approval_no_truncate;
+      ALTER TABLE procurement.valuation_approval_impacts ENABLE TRIGGER valuation_approval_no_truncate`); }
     await installSupplierDispatchFixture(pool);
     await pool.query("DELETE FROM public.audit_events WHERE actor=$1", [actorId]);
     await pool.query("ALTER TABLE procurement.supplier_header_cost_reviews ENABLE TRIGGER supplier_header_cost_reviews_truncate_guard");

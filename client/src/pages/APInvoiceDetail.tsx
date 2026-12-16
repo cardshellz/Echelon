@@ -223,7 +223,7 @@ export default function APInvoiceDetail() {
   const overrideAuthorized = hasPermission("purchasing", "approve") && hasPermission("purchasing", "override_disputed_payment");
   const overrideHistory = overrideAuthorized && !invoiceError && !invoiceRefreshing && invoice?.id === invoiceId && invoice?.overrideHistory !== undefined
     ? disputeOverrideHistorySchema.safeParse(invoice.overrideHistory) : undefined;
-  const canOverride = overrideAuthorized && settlement
+  const canOverride = overrideAuthorized && settlement && !settlement.sourceIssue
     && settlement.heldCents > 0 && !settlement.lines.some(line => line.basis === "missing_link");
   const amountInput = recordableAmount(payment.amountDollars);
   const overrideAmount = amountInput !== null && amountInput > payable ? amountInput - payable : 0;
@@ -501,7 +501,7 @@ export default function APInvoiceDetail() {
   const canVoid = hasPermission("purchasing", "approve") && status !== "voided" && (invoice.creditedAmountCents ?? 0) === 0 && invoice.hasSupplierCreditHistory === false;
   const hasActivePaidAmount = Number(invoice.paidAmountCents ?? 0) > 0;
   const canPay = !invoiceError && !invoiceRefreshing && hasPermission("purchasing", "approve") && sourceCapabilities.success && sourceCapabilities.data.payment.allowed && !invoice.paymentReviewRequired && !invoice.settlementReviewRequired && ["approved", "partially_paid"].includes(status)
-    && (invoice.match === undefined || settlement) && (payable > 0 || canOverride);
+    && (invoice.match === undefined || settlement) && !settlement?.sourceIssue && (payable > 0 || canOverride);
   // Evidence attachments and reviewed quantity corrections retain their own owners.
   const canManageAttachments = hasPermission("purchasing", "edit") && status !== "voided";
   const canRunMatch = hasPermission("purchasing", "edit") && status !== "voided";
@@ -646,7 +646,7 @@ export default function APInvoiceDetail() {
         </Card>
       </div>
 
-      {settlement && status !== "voided" && (settlement.hasPriceVariance || settlement.heldCents > 0) &&
+      {settlement && status !== "voided" && (settlement.sourceIssue || settlement.hasPriceVariance || settlement.heldCents > 0) &&
         <InvoiceSettlementReview match={settlement} approved={status !== "received"} currency={invoice.currency} />}
       {invoice.match !== undefined && !settlement && <p role="alert">Reload this invoice to verify its payable amount.</p>}
 

@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import { vendorInvoices } from "@shared/schema";
 import { disputeOverrideHistorySchema, disputedPaymentOverrideSchema, type DisputedPaymentOverride, type InvoiceSettlement } from "@shared/procurement/ap-invoice-settlement";
+import { costInteger } from "../../inventory/cost-evidence-values.api";
 import { readCommandAuthorityActor } from "../../identity/command-authority.api";
 import { readDisputeOverrideEvents, readInvoiceSettlements } from "../infrastructure/ap-invoice-settlement.repository";
 import { ApLedgerError, type ApLedgerDbClient } from "./ap-ledger.service";
@@ -35,10 +36,13 @@ export async function readDisputeOverrideHistory(tx: ApLedgerDbClient, actorId: 
   const numbers = new Map(payments.map(row => [row.apPaymentId, row.paymentNumber]));
   const events = await readDisputeOverrideEvents(tx, invoiceId, [...numbers.keys()]);
   return disputeOverrideHistorySchema.parse(events.map(event => {
-    if (event.target !== `payment:${event.payment_id}` || !(event.timestamp instanceof Date))
+    const paymentId = costInteger(event.payment_id, "override payment ID", 1);
+    // Raw PostgreSQL rows can carry timestamptz as an offset-bearing string.
+    const recordedAt = typeof event.timestamp === "string" ? new Date(event.timestamp) : event.timestamp;
+    if (event.target !== `payment:${paymentId}` || !numbers.has(paymentId) || !(recordedAt instanceof Date) || !Number.isFinite(recordedAt.getTime()))
       throw new ApLedgerError("The payment override history could not be verified.", 500, { code: "AP_PAYMENT_OVERRIDE_HISTORY_INVALID" });
-    return { paymentId: event.payment_id, paymentNumber: numbers.get(event.payment_id), amountCents: event.amount_cents,
-      reason: event.reason, actorId: event.actor, recordedAt: event.timestamp.toISOString() };
+    return { paymentId, paymentNumber: numbers.get(paymentId), amountCents: event.amount_cents,
+      reason: event.reason, actorId: event.actor, recordedAt: recordedAt.toISOString() };
   }));
 }
 
@@ -47,6 +51,13 @@ export async function readDisputeOverrideHistory(tx: ApLedgerDbClient, actorId: 
 export async function validateDisputedPayment(tx: ApLedgerDbClient, actorId: string | undefined,
   allocation: { vendorInvoiceId: number; appliedAmountCents: number; disputeOverride?: DisputedPaymentOverride },
   settlement: InvoiceSettlement): Promise<DisputeOverrideEvidence | null> {
+  // Overrides settle identified held goods. They cannot invent the source
+  // of an unallocated invoice amount or reconstruct a missing order line.
+  if (settlement.sourceIssue) throw new ApLedgerError(
+    settlement.sourceIssue === "missing_order_lines"
+      ? "Restore the order lines on this invoice before paying."
+      : "Review the invoice total and any amounts outside its lines before paying.",
+    409, { code: "AP_PAYMENT_INVOICE_SOURCE_REQUIRED", invoiceId: allocation.vendorInvoiceId, sourceIssue: settlement.sourceIssue });
   const excess = allocation.appliedAmountCents - settlement.payableCents;
   if (allocation.disputeOverride === undefined) {
     if (excess <= 0) return null;

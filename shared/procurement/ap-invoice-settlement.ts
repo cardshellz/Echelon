@@ -25,6 +25,7 @@ export const invoicePayableSchema = z.object({
   approvedCents: cents,
   heldCents: cents,
   payableCents: cents,
+  sourceIssue: z.enum(["missing_order_lines", "unverified_header"]).optional(),
   hasPriceVariance: z.boolean(),
   version,
 }).strict();

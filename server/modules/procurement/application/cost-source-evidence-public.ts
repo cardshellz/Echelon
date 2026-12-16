@@ -46,7 +46,7 @@ export async function readApprovedValuationLines(tx: CostEvidenceTransaction, li
   // AP document cannot support a current approval, even during a queued retry.
   const sourceIds = result.rows.flatMap(row => {
     if (!Array.isArray(row.source_ids)) throw new Error("Missing valuation source identities.");
-    return row.source_ids.map(id => costInteger(id, "source ID", 1));
+    return row.source_ids.map((id: unknown) => costInteger(id, "source ID", 1));
   });
   const documents = await tx.execute(sql`
     SELECT DISTINCT revision.purchase_order_line_id,invoice.status

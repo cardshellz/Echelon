@@ -55,8 +55,8 @@ import { shipmentCostCreateSchema, shipmentCostResourceIdSchema, shipmentCostPat
 import { shipmentHeaderPatchSchema } from "@shared/procurement/shipment-header-input";
 import { chargeDefaults, fixedChargeMethods } from "@shared/procurement/charge-allocation-policy";
 import { chargePreviewSchema } from "@shared/procurement/charge-preview";
-import { chargeIdentityConflicts } from "../domain/charge-identity";
-import { hasPoLandedCostsTable, readPoLandedCostRecords } from "../infrastructure/po-landed-cost.repository";
+import { chargeIdentityConflicts, type ChargeIdentity } from "../domain/charge-identity";
+import { readPoLandedCostRecordsForOrders } from "../infrastructure/po-landed-cost.repository";
 import { shipmentCostVersion, versionShipmentCost } from "./shipment-cost-version";
 import type { ShipmentCostCommand } from "./shipment-cost-commands";
 import { eq, sql as sqlTag } from "drizzle-orm";
@@ -234,6 +234,7 @@ const VALID_TRANSITIONS: Record<string, string[]> = {
 
 // Every line needs the saved measurements required by its charge's physical
 // method. Keep allocation pending and closing blocked when that basis is absent.
+type AllocationWriteTransaction = Parameters<typeof lockInventoryCostGraph>[0] & Parameters<typeof insertAuditEventDrizzle>[0];
 const DIMENSIONAL_METHODS = DIMENSIONAL_ALLOCATION_METHODS;
 const DIMENSION_LABELS: Record<string, string> = {
   by_volume: "volume (length × width × height)",
@@ -1064,6 +1065,39 @@ export function createShipmentTrackingService(
     return runInTransaction(async tx => previewNewCharge(tx, await lockShipment(tx, shipmentId), input));
   }
 
+  function shipmentBillIdentity(item: InboundFreightCost): ChargeIdentity {
+    return { costType: item.costType, vendorId: item.vendorId, reference: item.sourceReference ?? item.invoiceNumber,
+      amountCents: item.actualCents ?? item.estimatedCents ?? null };
+  }
+
+  // Check the same identities in either order: linking a charged PO to a
+  // shipment with bills, or adding a bill to a previously linked shipment.
+  async function assertNoDirectBillConflict(
+    tx: Parameters<typeof lockInventoryCostGraph>[0], purchaseOrderIds: readonly number[], bills: readonly ChargeIdentity[],
+  ) {
+    if (!bills.length) return;
+    const direct = await readPoLandedCostRecordsForOrders(tx, purchaseOrderIds);
+    const duplicate = direct.find(item =>
+      bills.some(bill => chargeIdentityConflicts(bill, { ...item, reference: item.invoiceNumber })));
+    if (duplicate) costError(
+      `This bill is already recorded on purchase order #${duplicate.purchaseOrderId}. Review the original charge.`,
+      409, "PO_CHARGE_DUPLICATE",
+    );
+  }
+
+  // The shipment and cost graph are locked for both create and amend. Check
+  // the full resulting bill, excluding only the row being amended.
+  async function assertUniqueShipmentBill(
+    tx: Parameters<typeof lockInventoryCostGraph>[0], shipmentId: number,
+    charges: readonly InboundFreightCost[], candidate: ChargeIdentity, excludeId?: number,
+  ) {
+    const duplicate = charges.find(item => item.id !== excludeId && chargeIdentityConflicts(candidate, shipmentBillIdentity(item)));
+    if (duplicate) costError("This bill may already be recorded. Check charge #" + duplicate.id + " or use a distinct bill reference.", 409, "SHIPMENT_CHARGE_DUPLICATE");
+    const lines = await storage.getInboundShipmentLines(shipmentId, tx);
+    const orderIds = new Set(lines.flatMap(line => line.purchaseOrderId ? [line.purchaseOrderId] : []));
+    await assertNoDirectBillConflict(tx, [...orderIds], [candidate]);
+  }
+
   async function executeCostCommandInTransaction(
     tx: any, command: ShipmentCostCommand, actorId: string, now: Date,
   ) {
@@ -1130,10 +1164,13 @@ export function createShipmentTrackingService(
       costError("This charge is referenced by an invoice. Edit the invoice through Accounts Payable; its source charge cannot be removed or financially amended here.", 409, "SHIPMENT_COST_AP_OWNED");
     }
 
+    const identityFields = ["costType", "vendorId", "estimatedCents", "actualCents"] as const;
+    const changesIdentity = command.operation === "create" ||
+      (command.operation === "update" && identityFields.some(field => costFieldChanged(before!, updates, field)));
+    const costs = affectsEconomics || changesIdentity ? await storage.getInboundFreightCosts(shipmentId, tx) : [];
     if (affectsEconomics) {
       // Existing foreign/unknown-basis rows remain readable and permit metadata
       // correction. Never combine them with USD or silently change their basis.
-      const costs = await storage.getInboundFreightCosts(shipmentId, tx);
       for (const cost of costs) assertCostCurrencyBasis(cost);
       if (before) assertCostCurrencyBasis(before);
     }
@@ -1144,23 +1181,10 @@ export function createShipmentTrackingService(
       if (input.allocationVersion && (await previewNewCharge(tx, shipment, input)).version !== input.allocationVersion) {
         costError("The allocation changed. Review it again.", 409, "CHARGE_PREVIEW_STALE");
       }
-      const candidate = { costType: input.costType, vendorId: input.vendorId, reference: input.sourceReference,
-        amountCents: input.actualCents ?? input.estimatedCents ?? null };
-      const charges = await storage.getInboundFreightCosts(shipmentId, tx);
-      const duplicate = charges.find(item => chargeIdentityConflicts(candidate, { costType: item.costType,
-        vendorId: item.vendorId, reference: item.sourceReference ?? item.invoiceNumber,
-        amountCents: item.actualCents ?? item.estimatedCents ?? null }));
-      if (duplicate) costError("This bill may already be recorded. Check charge #" + duplicate.id + " or use a distinct bill reference.", 409, "SHIPMENT_CHARGE_DUPLICATE");
-      if (await hasPoLandedCostsTable(tx)) {
-        const lines = await storage.getInboundShipmentLines(shipmentId, tx);
-        const orderIds = new Set(lines.flatMap(line => line.purchaseOrderId ? [line.purchaseOrderId] : []));
-        for (const id of orderIds) {
-          const direct = await readPoLandedCostRecords(tx, id);
-          if (direct.some(item => chargeIdentityConflicts(candidate, { ...item, reference: item.invoiceNumber }))) {
-            costError("This bill is already recorded on a linked purchase order. Check the charge before adding another.", 409, "PO_CHARGE_DUPLICATE");
-          }
-        }
-      }
+      await assertUniqueShipmentBill(tx, shipmentId, costs, {
+        costType: input.costType, vendorId: input.vendorId, reference: input.sourceReference,
+        amountCents: input.actualCents ?? input.estimatedCents ?? null,
+      });
       after = await storage.createInboundFreightCost({
         ...updates, inboundShipmentId: shipmentId,
         ...(input.sourceReference ? { sourceReference: input.sourceReference } : {}),
@@ -1170,6 +1194,13 @@ export function createShipmentTrackingService(
         costStatus: updates.actualCents == null ? "estimated" : "finalized",
       }, tx, now);
     } else if (command.operation === "update") {
+      if (changesIdentity) {
+        const effective = { ...before!, ...updates };
+        await assertUniqueShipmentBill(tx, shipmentId, costs, {
+          costType: effective.costType, vendorId: effective.vendorId, reference: effective.sourceReference ?? effective.invoiceNumber,
+          amountCents: effective.actualCents ?? effective.estimatedCents ?? null,
+        }, before!.id);
+      }
       const patch = { ...updates };
       if (costFieldChanged(before!, updates, "actualCents") && !before!.vendorInvoiceId && !hasInvoiceSourceReference) {
         patch.costStatus = updates.actualCents === null ? "estimated" : "finalized";
@@ -1979,8 +2010,14 @@ export function createShipmentTrackingService(
       );
     }
 
-    // Run allocation first to ensure fresh numbers
-    await runAllocationInTransaction(tx, shipmentId, shipment, finalizedAt, userId);
+    // A draft may retain an unresolved bill. Never turn the missing share
+    // into a zero-valued final snapshot, even via the standalone action.
+    const allocation = await runAllocationInTransaction(tx, shipmentId, shipment, finalizedAt, userId);
+    if (allocation.pendingCostIds.length) {
+      throw new ShipmentTrackingError("Review the missing allocation basis before finalizing shipment costs.", 409, {
+        code: "ALLOCATION_BASIS_MISSING", shipmentId, pendingCostIds: allocation.pendingCostIds,
+      });
+    }
 
     // Re-fetch lines after allocation
     const updatedLines = await storage.getInboundShipmentLines(shipmentId, tx);
@@ -2341,7 +2378,7 @@ export function createShipmentTrackingService(
     method: "by_value" | "by_quantity" | "by_line_count" | "by_weight" | "by_volume" | "by_chargeable_weight",
     actorId?: string,
     expectedVersion?: string,
-    ownerTransaction?: Parameters<typeof lockInventoryCostGraph>[0],
+    ownerTransaction?: AllocationWriteTransaction,
   ) {
     const allowedMethods = new Set([
       "by_value",
@@ -2355,7 +2392,7 @@ export function createShipmentTrackingService(
       throw new ShipmentTrackingError("Unsupported allocation method", 400, { code: "INVALID_ALLOCATION_METHOD" });
     }
 
-    const apply = async (tx: Parameters<typeof lockInventoryCostGraph>[0]) => {
+    const apply = async (tx: AllocationWriteTransaction) => {
       const now = finalizationTime();
       const shipment = await lockShipment(tx, shipmentId);
       if (shipment.status === "closed" || shipment.status === "cancelled") {
@@ -2738,6 +2775,10 @@ export function createShipmentTrackingService(
 
   const lineMutationOwner = createShipmentLineMutationOwner({
     storage, lockShipment, resolveDimensions: resolveDimensionsForVariant,
+    assertNewOrderBills: async (tx, shipmentId, purchaseOrderIds) => {
+      const charges = await storage.getInboundFreightCosts(shipmentId, tx);
+      await assertNoDirectBillConflict(tx, purchaseOrderIds, charges.map(shipmentBillIdentity));
+    },
     checkReceivingSetup,
     materializePhysicalTotals: materializePhysicalTotalsInTransaction,
     recomputeTotals: recomputeShipmentTotals,

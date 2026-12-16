@@ -1,4 +1,7 @@
 import type pg from "pg";
+import { inboundFreightCosts } from "@shared/schema";
+import { eq } from "drizzle-orm";
+import { shipmentCostVersion } from "../../application/shipment-cost-version";
 import express, { type Request } from "express";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -205,6 +208,33 @@ export function registerChargeControlCases(fixture: {
       expect((await query("SELECT mode FROM procurement.inbound_shipments WHERE id=1")).rows[0].mode).toBe("sea_fcl");
     });
 
+    it.each([
+      { scope: "shipment", code: "SHIPMENT_CHARGE_DUPLICATE" },
+      { scope: "linked PO", code: "PO_CHARGE_DUPLICATE" },
+    ])("rejects an edit that would duplicate a $7.50 bill on the $scope", async ({ scope, code }) => {
+      if (scope === "linked PO") {
+        await startDirect();
+        await service().addPoLandedCost(10, bill, fixture.actorId);
+        await linkShipment();
+      } else {
+        await query(`INSERT INTO procurement.inbound_freight_costs
+          (id,inbound_shipment_id,cost_type,actual_cents,allocation_method,cost_status,currency,exchange_rate)
+          VALUES(32,1,'freight',750,'by_line_count','finalized','USD',1)`);
+      }
+      await query("UPDATE procurement.inbound_freight_costs SET actual_cents=800,estimated_cents=750 WHERE id=31");
+      const database = fixture.database();
+      const [charge] = await database.select().from(inboundFreightCosts).where(eq(inboundFreightCosts.id, 31));
+      const change = (actualCents: number | null) => database.transaction(tx =>
+        fixture.shipment().executeCostCommandInTransaction(tx, {
+          operation: "update", resourceId: 31, body: { actualCents, expectedVersion: shipmentCostVersion(charge) },
+        }, fixture.actorId, fixture.at));
+      await expect(change(750)).rejects.toMatchObject({ details: { code } });
+      // Removing the actual amount reactivates the conflicting estimate.
+      await expect(change(null)).rejects.toMatchObject({ details: { code } });
+      expect((await query("SELECT actual_cents::text FROM procurement.inbound_freight_costs WHERE id=31")).rows[0].actual_cents).toBe("800");
+      expect((await query("SELECT id FROM public.audit_events WHERE action='procurement.shipment_cost.amended'")).rows).toHaveLength(0);
+    });
+
     it("keeps direct freight evidence when a draft shipment is added", async () => {
       await startDirect();
       await service().addPoLandedCost(10, { ...bill, amountCents: 5000 }, fixture.actorId);
@@ -271,6 +301,37 @@ export function registerChargeControlCases(fixture: {
       await fixture.shipment().pushLandedCostsToLots(1, fixture.actorId);
       expect(await landed()).toEqual(expected);
       expect((await query("SELECT count(*)::int AS n FROM procurement.inbound_freight_costs")).rows).toEqual([{ n: 1 }]);
+    });
+
+    it.each([
+      { operation: "add-from-po", deferred: false },
+      { operation: "import", deferred: false },
+      { operation: "add-from-po", deferred: true },
+      { operation: "import", deferred: true },
+    ] as const)("checks both existing bills before linking via $operation (deferred=$deferred)", async ({ operation, deferred }) => {
+      await startDirect();
+      await query("UPDATE procurement.inbound_shipments SET status='draft' WHERE id=1");
+      await query(`UPDATE procurement.inbound_freight_costs SET vendor_id=5,actual_cents=750,
+        source_reference=' carrier-7 ' WHERE id=31`);
+      await service().addPoLandedCost(10, { ...bill, invoiceNumber: "CARRIER-7" }, fixture.actorId);
+      const command = { operation, resourceId: 1, body: operation === "add-from-po"
+        ? { purchaseOrderId: 10, lineSelections: [{ poLineId: 21, qty: 100,
+          unitSelection: { productVariantId: 200, unitsPerVariant: 50, quantity: 2 } }] }
+        : { rows: [{ purchaseOrderLineId: 21, qtyShipped: 100, cartonCount: 2 }] } };
+      const link = () => fixture.database().transaction(tx => deferred
+        ? fixture.shipment().executeLineBatchInTransaction(tx, 1, [command], fixture.actorId, fixture.at)
+        : fixture.shipment().executeLineCommandInTransaction(tx, command, fixture.actorId, fixture.at));
+      const evidence = async () => (await query(`SELECT
+        (SELECT count(*)::int FROM procurement.inbound_shipment_lines WHERE inbound_shipment_id=1) AS links,
+        (SELECT sum(amount_cents)::int FROM procurement.po_landed_costs WHERE purchase_order_id=10) AS direct,
+        (SELECT sum(actual_cents)::int FROM procurement.inbound_freight_costs WHERE inbound_shipment_id=1) AS shipment,
+        (SELECT count(*)::int FROM procurement.inbound_freight_allocations WHERE shipment_cost_id=31) AS allocations`)).rows[0];
+      await expect(link()).rejects.toMatchObject({ statusCode: 409, details: { code: "PO_CHARGE_DUPLICATE" } });
+      expect(await evidence()).toEqual({ links: 0, direct: 750, shipment: 750, allocations: 0 });
+      // Two independently identified bills can have the exact same amount.
+      await query("UPDATE procurement.inbound_freight_costs SET source_reference='CARRIER-8' WHERE id=31");
+      await link();
+      expect(await evidence()).toEqual({ links: 1, direct: 750, shipment: 750, allocations: 1 });
     });
   });
 }

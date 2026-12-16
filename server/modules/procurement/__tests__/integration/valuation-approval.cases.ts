@@ -175,6 +175,10 @@ export function registerValuationCases(fixture: {
       expect((await action().preview()).state).toBe("finalized");
       expect((await query("SELECT 1 FROM procurement.valuation_approvals")).rowCount).toBe(1);
       await expect(query("DELETE FROM procurement.valuation_approval_impacts")).rejects.toMatchObject({ code: "55000" });
+      await expect(query("TRUNCATE procurement.valuation_approval_impacts")).rejects.toMatchObject({ code: "55000" });
+      await expect(query("TRUNCATE procurement.valuation_approval_sources")).rejects.toMatchObject({ code: "55000" });
+      await expect(query("TRUNCATE procurement.valuation_approvals CASCADE")).rejects.toMatchObject({ code: "55000" });
+      expect((await action().preview()).state).toBe("finalized");
     });
     it("blocks unapproved reverse-linked freight even if the charge has no invoice pointer", async () => {
       await prepare();

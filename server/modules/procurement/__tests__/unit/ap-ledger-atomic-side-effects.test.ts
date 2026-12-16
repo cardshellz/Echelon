@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { PgDialect } from "drizzle-orm/pg-core";
+import type { SQL } from "drizzle-orm";
 import type { PoFinancialEvidenceInput } from "../../domain/po-financial-evidence";
 
 // These orchestration fixtures contain ordinary goods invoices. PostgreSQL
@@ -185,8 +187,17 @@ function buildTx(selectResults: unknown[][], returnedPayment = { id: 21, payment
       });
       return makeSelectChain(rows);
     }),
-    // No credit documents or applications exist in these orchestration fixtures.
-    execute: vi.fn(async () => ({ rows: [] })),
+    // The ordinary goods invoice has one fully accepted line and no credits.
+    // Returning no lines here would exercise a different header-only bill.
+    execute: vi.fn(async (query: SQL) => {
+      const statement = new PgDialect().sqlToQuery(query).sql;
+      if (!statement.includes("WITH requested AS")) return { rows: [] };
+      return { rows: [{
+        id: 22, vendor_invoice_id: 12, line_number: 1, purchase_order_line_id: 17, purchase_order_id: 7,
+        qty_invoiced: 1, line_total_cents: 2500, unit_cost_cents: 2500, po_cents: 2500, received_qty: 1,
+        order_qty: 1, line_type: "product", has_orders: true, linked: true, status: "approved",
+      }] };
+    }),
     insert: vi.fn((table) => ({
       values: vi.fn(() => {
         if (table === tables.apPayments) {

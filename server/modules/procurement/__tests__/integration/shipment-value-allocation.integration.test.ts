@@ -161,19 +161,33 @@ integration.sequential("exact shipment product-value allocation through real fin
     expect(rows[0].basis_evidence).toMatchObject({ usedFallback: false, rawRatio: { numerator: "0", denominator: "1" } });
   });
 
-  it("records the existing equal-line fallback only when every product source is explicitly zero", async () => {
-    await fixture().pool.query("UPDATE procurement.purchase_order_lines SET total_product_cost_cents=0 WHERE id IN(21,22)");
-    await fixture().pool.query("UPDATE procurement.inbound_freight_costs SET actual_cents=5 WHERE id=31");
-    await fixture().shipment.runAllocation(SHIPMENT_ID);
-    const rows = await allocations();
-    expect(rows.map(row => row.cents)).toEqual(["3", "2"]);
-    for (const row of rows) expect(row.basis_evidence).toMatchObject({ usedFallback: true,
-      rawRatio: { numerator: "0", denominator: "1" }, ratio: { numerator: "1", denominator: "1" } });
+  it.each(["zero_product_value", "missing_po_line"] as const)("holds the whole bill for %s and blocks final snapshots", async missing => {
+    const { pool, shipment } = fixture();
+    await shipment.runAllocation(SHIPMENT_ID);
+    expect(await allocations()).toHaveLength(2);
+    if (missing === "zero_product_value") {
+      await pool.query("UPDATE procurement.purchase_order_lines SET total_product_cost_cents=0 WHERE id IN(21,22)");
+    } else {
+      await pool.query("UPDATE procurement.inbound_shipment_lines SET purchase_order_line_id=NULL WHERE id=11");
+    }
+    await pool.query("UPDATE procurement.inbound_freight_costs SET actual_cents=5 WHERE id=31");
+    const pending = await shipment.runAllocation(SHIPMENT_ID);
+    expect(pending).toMatchObject({ pendingCostIds: [31], totalAllocated: 0 });
+    expect(pending.allocations.map(row => row.landedUnitCostCents)).toEqual([null, null]);
+    expect(await allocations()).toEqual([]);
+    const status = await shipment.getAllocationStatus(SHIPMENT_ID);
+    expect(status.issues).toContainEqual(expect.objectContaining({ severity: "blocker", code: "invalid_value_basis", costId: 31 }));
+    const before = await allocationState();
+    await expect(shipment.finalizeAllocations(SHIPMENT_ID, FLOW_ACTOR)).rejects.toMatchObject({
+      details: { code: "ALLOCATION_BASIS_MISSING", pendingCostIds: [31] },
+    });
+    expect(await allocationState()).toEqual(before);
+    expect((await pool.query("SELECT actual_cents::text AS cents FROM procurement.inbound_freight_costs WHERE id=31")).rows).toEqual([{ cents: "5" }]);
+    expect((await pool.query("SELECT 1 FROM procurement.landed_cost_snapshots")).rows).toHaveLength(0);
   });
 
-  it.each(["invalid_ordered_quantity", "missing_po_line", "unsupported_currency"] as const)("rejects %s instead of turning missing evidence into zero or equal shares", async missing => {
+  it.each(["invalid_ordered_quantity", "unsupported_currency"] as const)("rejects %s instead of turning missing evidence into zero or equal shares", async missing => {
     if (missing === "invalid_ordered_quantity") await fixture().pool.query("UPDATE procurement.purchase_order_lines SET order_qty=0 WHERE id=21");
-    if (missing === "missing_po_line") await fixture().pool.query("UPDATE procurement.inbound_shipment_lines SET purchase_order_line_id=NULL WHERE id=11");
     if (missing === "unsupported_currency") await fixture().pool.query("UPDATE procurement.purchase_orders SET currency='EUR' WHERE id=10");
     const before = await allocationState();
     await expect(fixture().shipment.runAllocation(SHIPMENT_ID)).rejects.toMatchObject({ details: { code: "INVALID_ALLOCATION_BASIS" } });

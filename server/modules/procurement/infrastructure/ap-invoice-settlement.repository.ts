@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import { costInteger } from "../../inventory/cost-evidence-values.api";
-import { matchInvoiceSettlements, type MatchSource, type SettlementInvoice } from "../domain/ap-invoice-settlement";
+import { invoiceHeaderReviewTargets, matchInvoiceSettlements, type MatchSource, type SettlementInvoice } from "../domain/ap-invoice-settlement";
+import { readSupplierHeaderSources } from "./supplier-header-cost-source.repository";
 import type { ApLedgerDbClient } from "../application/ap-ledger.service";
 
 /** Return only the invoice-specific decision. Before/after snapshots and
@@ -64,5 +65,16 @@ export async function readInvoiceSettlements(tx: Pick<ApLedgerDbClient, "execute
     approvalOrder: row.approval_order == null ? null : String(row.approval_order),
     voided: row.status === "voided",
   }));
-  return matchInvoiceSettlements(invoices, sources);
+  // A header can outlive its last invoice line. Preserve the order link even
+  // when no row in the line query can carry has_orders back to the matcher.
+  const withLines = new Set(sources.map(row => row.invoiceId));
+  const missing = invoices.filter(row => !withLines.has(row.id)).map(row => row.id);
+  const remainingLinks = missing.length ? (await tx.execute(sql`
+    SELECT DISTINCT vendor_invoice_id FROM procurement.vendor_invoice_po_links
+    WHERE vendor_invoice_id = ANY(${sql.param(missing)}::int[])`)).rows : [];
+  const headers = await readSupplierHeaderSources(tx, invoiceHeaderReviewTargets(invoices, sources));
+  return matchInvoiceSettlements(invoices, sources, {
+    linkedWithoutLines: new Set(remainingLinks.map(row => costInteger(row.vendor_invoice_id, "linked invoice", 1))),
+    reviewedShares: [...headers.values()].flatMap(header => header.current && !header.issue ? header.shares : []),
+  });
 }

@@ -34,6 +34,7 @@ interface LineStorage {
 interface Dependencies {
   storage: LineStorage;
   lockShipment(tx: any, id: number): Promise<InboundShipment>;
+  assertNewOrderBills(tx: any, shipmentId: number, purchaseOrderIds: readonly number[]): Promise<void>;
   resolveDimensions(variantId: number, vendorId: number | undefined, tx: any): Promise<Dimensions>;
   recomputeTotals(id: number, tx: any, now?: Date): Promise<void>;
   materializePhysicalTotals(tx: any, shipment: InboundShipment, lines: InboundShipmentLine[], now: Date, actorId: string): Promise<void>;
@@ -279,14 +280,24 @@ export function createShipmentLineMutationOwner(dependencies: Dependencies) {
       }
     } else {
       await assertShipmentLineHistoryMutable(tx, shipmentId);
+      // A shipment can already carry a bill before any PO is attached. Check
+      // only newly introduced orders under the graph lock, even when the
+      // editor defers allocation until the end of a multi-command batch.
+      const insertLines = async (lines: InsertInboundShipmentLine[]) => {
+        const existing = new Set(before.map(line => line.purchaseOrderId));
+        const introduced = new Set(lines.flatMap(line =>
+          line.purchaseOrderId && !existing.has(line.purchaseOrderId) ? [line.purchaseOrderId] : []));
+        if (introduced.size) await dependencies.assertNewOrderBills(tx, shipmentId, [...introduced]);
+        return storage.bulkCreateInboundShipmentLines(lines, tx, now);
+      };
       if (command.operation === "add-from-po") {
         const rows = await addFromPo(tx, shipmentId, command.body);
-        const created = await storage.bulkCreateInboundShipmentLines(rows, tx, now);
+        const created = await insertLines(rows);
         createdIds = created.map((line) => line.id);
         affectsPhysical = created.length > 0;
       } else if (command.operation === "import") {
         const imported = await importRows(tx, shipmentId, command.body);
-        const created = await storage.bulkCreateInboundShipmentLines(imported.lines, tx, now);
+        const created = await insertLines(imported.lines);
         createdIds = created.map((line) => line.id);
         affectsPhysical = created.length > 0;
         result = { imported: created.length, errors: imported.errors };

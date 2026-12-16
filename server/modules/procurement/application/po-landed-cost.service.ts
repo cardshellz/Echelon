@@ -1,6 +1,7 @@
 import { insertAuditEventSql } from "../../../infrastructure/transactional-audit";
 import { recordShipmentCostRevisions } from "./shipment-cost-revisions";
 import { chargeIdentityConflicts } from "../domain/charge-identity";
+import { fixedChargeMethods } from "@shared/procurement/charge-allocation-policy";
 import { costFingerprint } from "../../inventory/cost-evidence-values.api";
 import {
   type PoLandedCostRecord,
@@ -152,7 +153,17 @@ async function applyAllPoLandedCostRevisionsInTx(
   };
 }
 
-function checkIdentity(records: readonly PoLandedCostRecord[], input: PoLandedCostCreateInput, excludeId?: number) {
+// Enforce today's policy on the proposed bill only. Historical allocations
+// retain their recorded basis until an operator reviews a correction.
+function validateProposedCharge(records: readonly PoLandedCostRecord[], input: PoLandedCostCreateInput, excludeId?: number) {
+  const fixed = fixedChargeMethods[input.costType];
+  if (fixed && input.allocationMethod !== fixed) {
+    const method = fixed === "by_value" ? "product value" : "an equal split across lines";
+    throw new PoLandedCostError(
+      `Allocate ${input.costType.replaceAll("_", " ")} using ${method}.`,
+      422, "PO_CHARGE_METHOD_FIXED", { costType: input.costType, requiredMethod: fixed },
+    );
+  }
   const duplicate = records.find(charge => charge.id !== excludeId && chargeIdentityConflicts(
     { ...charge, reference: charge.invoiceNumber }, { ...input, reference: input.invoiceNumber },
   ));
@@ -222,7 +233,7 @@ export function createPoLandedCostService(
         throw new PoLandedCostError("Review the purchase order and its currency.", 409, "PO_UNAVAILABLE");
       }
       const charges = await readPoLandedCostRecords(tx, purchaseOrderId);
-      checkIdentity(charges, parsed.data);
+      validateProposedCharge(charges, parsed.data);
       const lines = await readPoProductLinesForLandedCosts(tx, purchaseOrderId);
       if (!lines.length) throw new PoLandedCostError("Add a product line first.", 409, "PO_NO_PRODUCT_LINES");
       const allocated = allocatePoLandedCostsAcrossLines(purchaseOrderId, lines, [{ id: 1, ...parsed.data }]);
@@ -284,7 +295,7 @@ export function createPoLandedCostService(
       }
 
       const existing = await readPoLandedCostRecords(tx, purchaseOrderId);
-      checkIdentity(existing, input);
+      validateProposedCharge(existing, input);
       if (previewVersion && previewVersion !== costFingerprint({ lines, input, charges: existing })) {
         throw new PoLandedCostError("The allocation changed. Review it again.", 409, "CHARGE_PREVIEW_STALE");
       }
@@ -331,7 +342,7 @@ export function createPoLandedCostService(
     const charges = await readPoLandedCostRecords(tx, purchaseOrderId);
     const before = editableCharge(charges, chargeId);
     const candidate = { ...before, ...patch.data };
-    checkIdentity(charges, candidate, chargeId);
+    validateProposedCharge(charges, candidate, chargeId);
     const lines = await readPoProductLinesForLandedCosts(tx, purchaseOrderId);
     if (!lines.length) throw new PoLandedCostError("Add a product line first.", 409, "PO_NO_PRODUCT_LINES");
     const allocated = allocatePoLandedCostsAcrossLines(purchaseOrderId, lines, [candidate]);

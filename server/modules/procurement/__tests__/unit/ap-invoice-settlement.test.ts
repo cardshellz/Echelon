@@ -74,6 +74,31 @@ describe("invoice settlement projection", () => {
     expect(evaluate({ invoicedAmountCents: 0 }, [{ ...line, lineCents: 0 }]).payableCents).toBe(0);
   });
 
+  it("distinguishes missing PO lines from a standalone header even after a partial payment", () => {
+    const partial = { ...invoice, status: "partially_paid", paidAmountCents: 120000 };
+    const linked = matchInvoiceSettlements([partial], [], { linkedWithoutLines: new Set([71]), reviewedShares: [] }).get(71)!;
+    const standalone = evaluate(partial, []);
+    expect(linked).toMatchObject({ sourceIssue: "missing_order_lines", payableCents: 0, heldCents: 80000 });
+    expect(standalone).toMatchObject({ payableCents: 80000, heldCents: 0 });
+    expect(standalone.sourceIssue).toBeUndefined();
+    expect(linked.version).not.toBe(standalone.version);
+  });
+
+  it.each([10000, -10000])("requires exact reviewed shares before matching a signed header difference of %i cents", cents => {
+    const bill = { ...invoice, invoicedAmountCents: invoice.invoicedAmountCents + cents };
+    expect(evaluate(bill)).toMatchObject({ sourceIssue: "unverified_header", payableCents: 0, heldCents: bill.invoicedAmountCents });
+    const withShare = (amountMills: number) => matchInvoiceSettlements([bill], [line], {
+      linkedWithoutLines: new Set(), reviewedShares: [{ lineId: line.invoiceLineId, amountMills }],
+    }).get(71)!;
+    expect(withShare(cents * 100 - 100).sourceIssue).toBe("unverified_header");
+    expect(() => withShare(cents * 100 + 1)).toThrow("whole cents");
+    const current = withShare(cents * 100);
+    expect(current.sourceIssue).toBeUndefined();
+    expect(current.payableCents).toBe(cents > 0 ? 205800 : 186200);
+    expect(current.payableCents + current.heldCents).toBe(bill.invoicedAmountCents);
+    expect(current.lines[0].invoiceUnitMills).toBe(line.invoiceUnitMills);
+  });
+
   it("rejects invalid financial inputs", () => {
     expect(() => evaluate({ paidAmountCents: 0.1 })).toThrow();
     expect(() => evaluate({ invoicedAmountCents: Number.MAX_SAFE_INTEGER + 1 })).toThrow();

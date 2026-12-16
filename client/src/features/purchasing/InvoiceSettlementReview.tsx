@@ -16,6 +16,9 @@ export function InvoiceSettlementReview({ match, approved, accepted = false, cur
       <h3 className="font-medium">Invoice matching</h3>
       <StatusPill tone={match.heldCents ? "attention" : "neutral"}>{`${approved ? "Payable" : "Matched"} ${formatIntegerCents(approved ? match.payableCents : match.approvedCents, currency)}${match.heldCents > 0 ? ` · Held ${formatIntegerCents(match.heldCents, currency)}` : ""}`}</StatusPill>
     </div>
+    {match.sourceIssue && <p role="alert">{match.sourceIssue === "missing_order_lines"
+      ? "Payment is on hold. Link the invoice lines to the purchase order before paying."
+      : "Payment is on hold. Reconcile the invoice total with its lines and charges before paying."}</p>}
     {issues.length > 0 && <ul className="divide-y">
       {issues.map(row => <li className="space-y-1 py-2 tabular-nums" key={row.invoiceLineId}>
         <p className="font-medium">Line {row.lineNumber} · {row.matchedQty.toLocaleString()} of {row.invoicedQty.toLocaleString()} matched</p>

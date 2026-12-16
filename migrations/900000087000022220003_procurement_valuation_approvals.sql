@@ -30,6 +30,18 @@ CREATE TABLE IF NOT EXISTS procurement.valuation_approval_impacts (
   evidence jsonb NOT NULL CHECK (jsonb_typeof(evidence) = 'object')
 );
 
+-- A row guard alone cannot protect the approval chain from TRUNCATE CASCADE.
+-- Both dependent tables have mandatory foreign keys to valuation_approvals.
+CREATE OR REPLACE FUNCTION procurement.protect_valuation_approval_history()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM procurement.valuation_approvals) THEN
+    RAISE EXCEPTION 'Cannot truncate valuation approval history' USING ERRCODE = '55000';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
 DO $$
 DECLARE relation_name text;
 BEGIN
@@ -40,6 +52,9 @@ BEGIN
   ] LOOP
     IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = relation_name::regclass AND tgname = 'cost_evidence_immutable') THEN
       EXECUTE format('CREATE TRIGGER cost_evidence_immutable BEFORE UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION inventory.reject_cost_evidence_mutation()', relation_name);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = relation_name::regclass AND tgname = 'valuation_approval_no_truncate') THEN
+      EXECUTE format('CREATE TRIGGER valuation_approval_no_truncate BEFORE TRUNCATE ON %s FOR EACH STATEMENT EXECUTE FUNCTION procurement.protect_valuation_approval_history()', relation_name);
     END IF;
   END LOOP;
 END;

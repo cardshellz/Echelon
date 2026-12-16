@@ -162,14 +162,21 @@ export async function readPoLandedCostRecords(
   tx: CostEvidenceTransaction,
   purchaseOrderId: number,
 ): Promise<PoLandedCostRecord[]> {
-  if (!(await hasPoLandedCostsTable(tx))) return [];
+  return readPoLandedCostRecordsForOrders(tx, [purchaseOrderId]);
+}
+
+export async function readPoLandedCostRecordsForOrders(
+  tx: CostEvidenceTransaction,
+  purchaseOrderIds: readonly number[],
+): Promise<PoLandedCostRecord[]> {
+  if (!purchaseOrderIds.length || !(await hasPoLandedCostsTable(tx))) return [];
   const res = await tx.execute(sql`
     SELECT
       c.*,
       v.name AS vendor_name
     FROM procurement.po_landed_costs c
     LEFT JOIN procurement.vendors v ON v.id = c.vendor_id
-    WHERE c.purchase_order_id = ${purchaseOrderId}
+    WHERE c.purchase_order_id = ANY(${sql.param(purchaseOrderIds)}::int[])
     ORDER BY c.id ASC
   `);
   return res.rows.map((row) => parsePoLandedCostRow(row));
