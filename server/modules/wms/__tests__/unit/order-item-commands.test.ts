@@ -274,7 +274,22 @@ describe("WMS order-item command boundary", () => {
       true,
       "partial",
       false,
+      null, // Optional quantity fence is not applied to a partial-short update.
     ]);
+  });
+
+  it("binds an ordinary scan to its original ordered quantity and rejects a held or edited line", async () => {
+    const query = vi.fn(async (_statement: string, _parameters?: unknown[]) => ({ rows: [], rowCount: 0 }));
+    await expect(persistCanonicalWmsPickProgress({ query }, {
+      movementType: "pick", movementQuantity: 1, orderId: 42, orderItemId: 77,
+      targetVariantId: 105, warehouseLocationId: 9, occurredAt: new Date("2026-09-11T12:00:00Z"),
+      progress: { expectedStatus: "in_progress", expectedPickedQuantity: 2, expectedLineQuantity: 6,
+        targetStatus: "in_progress", targetPickedQuantity: 3 },
+    })).rejects.toMatchObject({ code: "WMS_PICK_PROGRESS_CHANGED" });
+    expect(query).toHaveBeenCalledTimes(1);
+    const [statement, parameters] = query.mock.calls[0];
+    expect(statement).toContain("($12::integer IS NULL OR (quantity = $12::integer AND NOT COALESCE(on_hold, false)))");
+    expect(parameters?.slice(10)).toEqual([false, 6]);
   });
 
   // #64254 (2026-10-18): ShipStation shipped 20 unpicked units and the line was
@@ -295,7 +310,8 @@ describe("WMS order-item command boundary", () => {
     const update = query.mock.calls.find(([statement]) => String(statement).startsWith("UPDATE wms.order_items"))!;
     expect(update[0]).toContain("CASE WHEN $11::boolean THEN 'completed' ELSE $1 END");
     expect(update[1]).toEqual(expect.arrayContaining(["completed", 0, 20]));
-    expect(update[1]?.at(-1)).toBe(true);
+    expect(update[1]?.[10]).toBe(true); // $11: retain the already-shipped line status.
+    expect(update[1]?.[11]).toBeNull(); // $12: no scan quantity fence for a correction.
   });
 
   it("still refuses a completed line without an authorized correction", async () => {

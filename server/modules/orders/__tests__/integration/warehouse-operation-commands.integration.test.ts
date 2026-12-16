@@ -647,6 +647,42 @@ suite("warehouse command owners with actual PostgreSQL migrations", () => {
     );
   });
 
+
+  it("reads only the scanner's own exact receipt without waiting on the command row lock", async () => {
+    const commandId = randomUUID();
+    const key = pickingCommandKey("pick", commandId);
+    const prepared = await preparePickingCommand(
+      orm, key, { action: "pick", itemId: 11, actor, params: { pickedQuantity: 5 } }, clock,
+    );
+    const picking = new PickingUseCases(orm as any, {} as any, {} as any, {} as any);
+    const check = (userId: string, itemId = 11) => picking.reconcilePendingCommand({
+      action: "pick", itemId, commandId, checkOnly: true, userId,
+    });
+    const writer = await database.pool.connect();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await writer.query("BEGIN");
+      await writer.query("SELECT command_key FROM wms.picking_commands WHERE command_key=$1 FOR UPDATE", [key]);
+      const read = await Promise.race([
+        check(actor),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => reject(new Error("Receipt status lookup waited for the writer lock")), 2_000);
+        }),
+      ]);
+      expect(read).toEqual({ status: "uncommitted", canRelease: false, completed: false });
+      expect((await readPickingCommand(orm, key))?.last_error).toBeNull();
+    } finally {
+      if (timeout) clearTimeout(timeout);
+      await writer.query("ROLLBACK");
+      writer.release();
+    }
+    await orm.transaction(tx => commitPickingReceipt(tx, key, { item: prepared.before_item, deductResult: null }, clock()));
+    expect(await check(actor)).toEqual({ status: "committed", canRelease: false, completed: false });
+    expect(await check("test:other-picker")).toEqual({ status: "missing", canRelease: false, completed: false });
+    expect(await check(" ")).toEqual({ status: "missing", canRelease: false, completed: false });
+    expect(await check(actor, 999)).toEqual({ status: "missing", canRelease: false, completed: false });
+  });
+
   it("creates and replays manual plans without nested pool connections or method drift", async () => {
     const resolver = new ReplenishmentUseCases(
       orm as any,

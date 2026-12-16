@@ -20,8 +20,12 @@ test("stocked picker restores the durable count after a committed reply is lost"
   const queueResponse = await queue;
   expect(queueResponse.status(), await queueResponse.text()).toBe(200);
 
-  await page.getByTestId("card-order-1").click();
-  await page.getByRole("button", { name: "List View", exact: true }).click();
+  // Freeze browser time before selecting work so the delayed autofocus can
+  // be fired on demand, while a manual barcode is already being entered.
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1_000));
+  await page.getByTestId("card-order-1").evaluate((card: HTMLElement) => card.click());
+  await page.getByRole("button", { name: "List View", exact: true }).evaluate((button: HTMLElement) => button.click());
   const scan = page.getByTestId("input-scan-sku-list");
   const row = page.getByTestId("list-item-11");
   await expect(row).toContainText("2/6");
@@ -44,8 +48,15 @@ test("stocked picker restores the durable count after a committed reply is lost"
     await route.abort("connectionreset");
   });
 
-  await scan.fill("901234567891");
-  await scan.press("Enter");
+  await scan.evaluate((input: HTMLInputElement) => input.focus());
+  await page.keyboard.insertText("901234");
+  await expect(scan).toHaveValue("901234");
+  await page.clock.runFor(125);
+  await expect(scan).toBeFocused();
+  await page.keyboard.insertText("567891");
+  await expect(scan).toHaveValue("901234567891");
+  await page.clock.resume();
+  await page.keyboard.press("Enter");
   await expect.poll(() => firstStatus).toBe(200);
   await expect.poll(() => retainedCommandId).toBeTruthy();
   const first = JSON.parse(attempts[0].body ?? "{}");
@@ -73,4 +84,133 @@ test("stocked picker restores the durable count after a committed reply is lost"
   const next = JSON.parse(attempts[1].body ?? "{}");
   expect(next.pickedQuantity).toBe(4);
   expect(next.commandId).not.toBe(first.commandId);
+});
+
+type ClaimRaceEvidence = {
+  replacement: { previous: string; successor: string };
+  attempts: Array<{ claim: string; key: string }>;
+  command: { command_key: string; canonical_request: { claimId: string }; physical_receipt: unknown | null };
+};
+
+for (const scenario of ["same-work", "changed-demand", "changed-after-rebind", "released-then-reclaimed"] as const) {
+  test("scanner reservation replacement: " + scenario, async ({ page, backend }) => {
+    const evidence = () => backend.control<PickerEvidence>("picker-state");
+    await backend.control("seed-picker", {});
+    const before = await evidence();
+    const actor = backend.actors.find(candidate => candidate.id === "connected-picker")!;
+    await login(page, backend, actor);
+    await page.goto(backend.url + "/picking");
+    await page.getByTestId("card-order-1").click();
+    await page.getByRole("button", { name: "List View", exact: true }).click();
+    const scan = page.getByTestId("input-scan-sku-list");
+    const row = page.getByTestId("list-item-11");
+    await expect(row).toContainText("2/6");
+    await backend.control("arm-picker-claim-race", { scenario });
+    const saved = page.waitForResponse(r => r.request().method() === "PATCH" && new URL(r.url()).pathname === "/api/picking/items/11");
+    await scan.evaluate((input: HTMLInputElement) => input.focus());
+    await page.keyboard.insertText("901234567891");
+    await page.keyboard.press("Enter");
+    const response = await saved;
+    const body = await response.text();
+    const race = await backend.control<ClaimRaceEvidence>("picker-claim-race");
+    if (scenario === "same-work") {
+      expect(response.status(), body).toBe(200);
+      await expect(row).toContainText("3/6");
+      expect(await evidence()).toMatchObject({ picked: 3, onhand: before.onhand - 1, reserved: before.reserved - 1,
+        receipts: before.receipts + 1, canonicalReceipts: before.canonicalReceipts + 1,
+        movements: before.movements + 1, costs: before.costs + 1 });
+      expect(race.command.physical_receipt).toMatchObject({
+        canonicalResult: { claimId: race.replacement.successor, quantity: "1" },
+      });
+      const committed = await evidence();
+      const request = response.request();
+      const deviceType = await request.headerValue("x-device-type");
+      const replay = await page.request.patch(response.url(), { data: request.postDataJSON(),
+        headers: deviceType ? { "x-device-type": deviceType } : {} });
+      expect(replay.status(), await replay.text()).toBe(200);
+      expect(await evidence()).toEqual(committed);
+      expect(await backend.control<ClaimRaceEvidence>("picker-claim-race")).toEqual(race);
+    } else {
+      expect(response.status(), body).toBe(409);
+      expect(JSON.parse(body)).toMatchObject({ commandRejected: true });
+      if (scenario !== "changed-after-rebind") expect(JSON.parse(body)).toMatchObject({ reason: "scan_reservation_changed" });
+      expect(await evidence()).toMatchObject({ picked: before.picked, onhand: before.onhand, reserved: before.reserved,
+        receipts: before.receipts, canonicalReceipts: before.canonicalReceipts, movements: before.movements, costs: before.costs });
+      expect(race.command.physical_receipt).toBeNull();
+    }
+    const claims = scenario === "changed-demand" || scenario === "released-then-reclaimed"
+      ? [race.replacement.previous] : [race.replacement.previous, race.replacement.successor];
+    expect(race.attempts).toEqual(claims.map(claim => ({ claim, key: race.command.command_key })));
+    expect(race.command.canonical_request.claimId).toBe(claims.at(-1));
+  });
+}
+
+test("matching queue progress does not settle another scanner command", async ({ page, backend }) => {
+  await backend.control("seed-picker", {});
+  const before = await backend.control<PickerEvidence>("picker-state");
+  const actor = backend.actors.find(candidate => candidate.id === "connected-picker")!;
+  await login(page, backend, actor);
+  await page.goto(backend.url + "/picking");
+  await page.getByTestId("card-order-1").click();
+  await page.getByRole("button", { name: "List View", exact: true }).click();
+  const scan = page.getByTestId("input-scan-sku-list");
+  const pendingKey = "echelon.picking.pending.v1:pick:11";
+  await expect(page.getByTestId("list-item-11")).toContainText("2/6");
+
+  await backend.control("arm-picker-claim-race", { scenario: "abort-before-pick" });
+  const save = page.waitForResponse(r => r.request().method() === "PATCH" && new URL(r.url()).pathname === "/api/picking/items/11");
+  await scan.evaluate((input: HTMLInputElement) => input.focus());
+  await page.keyboard.insertText("901234567891");
+  await page.keyboard.press("Enter");
+  const a = await save;
+  expect(a.status()).toBe(500);
+  const intent = a.request().postDataJSON();
+  const pending = () => page.evaluate(key => JSON.parse(localStorage.getItem(key) ?? "null"), pendingKey);
+  await expect.poll(pending).toMatchObject({ commandId: intent.commandId });
+  expect(await backend.control<PickerEvidence>("picker-state")).toEqual(before);
+
+  // B records the exact same line count, but under a different command key.
+  const bId = await page.evaluate(() => crypto.randomUUID());
+  const deviceType = await a.request().headerValue("x-device-type");
+  const b = await page.request.patch(a.url(), { data: { ...intent, commandId: bId },
+    headers: deviceType ? { "x-device-type": deviceType } : {} });
+  expect(b.status(), await b.text()).toBe(200);
+
+  const receiptCheck = page.waitForResponse(r => new URL(r.url()).pathname === "/api/picking/commands/reconcile"
+    && r.request().postDataJSON()?.checkOnly === true && r.request().postDataJSON()?.commandId === intent.commandId);
+  await page.reload();
+  await page.getByTestId("card-order-1").click();
+  await expect(page.getByTestId("list-item-11")).toContainText("3/6");
+  expect(await (await receiptCheck).json()).toMatchObject({ status: "uncommitted", canRelease: false });
+  expect(await pending()).toMatchObject({ commandId: intent.commandId });
+
+  const evidence = await backend.control<PickerEvidence>("picker-state");
+  expect(evidence).toMatchObject({ picked: 3, onhand: before.onhand - 1, reserved: before.reserved - 1,
+    canonicalReceipts: before.canonicalReceipts + 1, receipts: before.receipts + 1,
+    movements: before.movements + 1, costs: before.costs + 1 });
+  const { commands } = await backend.control<{ commands: Array<{ command_key: string; committed: boolean; last_error: string | null }> }>("picker-claim-race");
+  expect(commands).toEqual([
+    { command_key: "wms-pick:" + intent.commandId, committed: false, last_error: null },
+    { command_key: "wms-pick:" + bId, committed: true, last_error: null },
+  ]);
+
+  const retried: string[] = [];
+  page.on("request", request => {
+    if (request.method() === "PATCH" && new URL(request.url()).pathname === "/api/picking/items/11") {
+      retried.push(request.postDataJSON().commandId);
+    }
+  });
+  await scan.evaluate((input: HTMLInputElement) => input.focus());
+  await page.keyboard.insertText("901234567891");
+  await page.keyboard.press("Enter");
+  const retry = page.getByRole("button", { name: "Retry previous pick" });
+  await expect(retry).toBeVisible();
+  expect(retried).toEqual([]);
+  expect(await pending()).toMatchObject({ commandId: intent.commandId });
+  const definitive = page.waitForResponse(r => r.request().method() === "PATCH" && new URL(r.url()).pathname === "/api/picking/items/11");
+  await retry.click();
+  expect((await definitive).status()).toBe(409);
+  expect(retried).toEqual([intent.commandId]);
+  await expect.poll(pending).toBeNull();
+  expect(await backend.control<PickerEvidence>("picker-state")).toEqual(evidence);
 });

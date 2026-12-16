@@ -22,6 +22,7 @@ const canonicalWmsPickProgressSchema = z.object({
    * commands omit this field and therefore retain the pre-cutover zero floor.
    */
   expectedFulfilledQuantity: nonnegativePostgresInteger.optional(),
+  expectedLineQuantity: positiveInteger.optional(),
   /** Explicit durable missing-pick work; validated under the order lock by the owner. */
   pickCorrectionId: positiveInteger.optional(),
   pickCorrectionRevision: positiveInteger.optional(),
