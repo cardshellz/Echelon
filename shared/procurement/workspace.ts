@@ -55,6 +55,7 @@ export const actionDestinations = {
   putaway: ["inventory", "/receiving?tab=putaway"],
   invoices: ["ap", "/purchase-orders/:id?tab=invoices"],
   payments: ["ap", "/purchase-orders/:id?tab=payments"],
+  costing: ["costing", "/purchase-orders/:id?tab=lifecycle&review=costing"],
   exceptions: ["purchasing", "/purchase-orders/:id?tab=exceptions"],
   history: ["purchasing", "/purchase-orders/:id?tab=history"],
 } as const;
@@ -78,7 +79,23 @@ function linkedSources(kind: keyof typeof sourceDestinations) {
   ));
 }
 
+const completionSection = z.object({
+  state: z.enum(["complete", "open", "review_required", "not_applicable"]),
+  label, detail: label, actionId: action.shape.id.nullable(),
+}).strict();
+export const orderCompletionSchema = z.object({
+  state: z.enum(["open", "closed", "cancelled", "review_required"]),
+  label, physical: completionSection, financial: completionSection, costing: completionSection,
+}).strict().superRefine((completion, ctx) => {
+  if (completion.state === "closed" && (completion.physical.state !== "complete" ||
+      completion.financial.state !== "complete" || !["complete", "not_applicable"].includes(completion.costing.state))) {
+    ctx.addIssue({ code: "custom", message: "A closed order must have three verified outcomes" });
+  }
+});
+export type OrderCompletion = z.infer<typeof orderCompletionSchema>;
+
 export const procurementWorkspaceSchema = workspaceSnapshotSchema.extend({
+  completion: orderCompletionSchema.optional(),
   order: order.omit({ createdBy: true }),
   sources: z.object({
     shipments: linkedSources("shipments"), receipts: linkedSources("receipts"),
@@ -102,6 +119,13 @@ export const procurementWorkspaceSchema = workspaceSnapshotSchema.extend({
       ctx.addIssue({ code: "custom", message: "Invalid or repeated order action" });
     }
     seen.add(item.id);
+  }
+  if (view.completion) {
+    for (const section of [view.completion.physical, view.completion.financial, view.completion.costing]) {
+      if (section.actionId && !seen.has(section.actionId)) {
+        ctx.addIssue({ code: "custom", message: "Completion action unavailable" });
+      }
+    }
   }
   if (view.primaryActionId && !seen.has(view.primaryActionId)) {
     ctx.addIssue({ code: "custom", message: "Primary action unavailable" });
