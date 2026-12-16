@@ -8,6 +8,9 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
+import { Checkbox } from "@/components/ui/checkbox";
+import { InvoiceAdvanceReview } from "./InvoiceAdvanceReview";
+import { InvoiceSettlementReview } from "./InvoiceSettlementReview";
 import { createFinancialCommandIntentStore, financialCommandFetchJson, FinancialCommandRequestError,
   shouldRetryFinancialCommand, financialCommandRetryDelay } from "@/lib/financial-command";
 
@@ -26,9 +29,12 @@ export function InvoiceTransitionImpact({ preview }: { preview: ApInvoiceTransit
     ...preview.impact.historicalCosts.filter(row => row.totalMills.before !== row.totalMills.after).map(row => [row.destination === "historical_cogs" ? "Previously approved cost of sold goods" : "Previously approved inventory expense", money(row.totalMills.before, 4, "USD"), money(row.totalMills.after, 4, "USD")] as [string, string, string]),
   ];
   return <div className="space-y-3 text-sm">
+    {preview.match && <InvoiceSettlementReview match={preview.match} approved={false}
+      accepted={preview.priceVarianceAccepted} currency={preview.after.currency} />}
+    {preview.advancePlan && <InvoiceAdvanceReview plan={preview.advancePlan} />}
     <table className="w-full table-fixed"><thead><tr className="border-b"><th className="w-[45%] text-left py-2">What changes</th><th className="text-right p-2">Before</th><th className="text-right py-2">After</th></tr></thead>
       <tbody>{rows.map(([label, before, after], index) => <tr className="border-b" key={index}><th className="text-left py-2 pr-2 font-normal break-words">{label}</th><td className="text-right p-2 break-words">{before}</td><td className="text-right py-2 break-words font-medium">{after}</td></tr>)}</tbody></table>
-    <p>Invoice line amounts, payments, stock counts, receipts and shipments stay unchanged. Review the approval, purchase balances and stock cost changes shown here.</p>
+    <p>Invoice line amounts, stock counts, receipts and shipments stay unchanged. Review the approval, purchase balances and stock cost changes shown here.</p>
     {preview.purchaseOrders.length > 0 && <details><summary className="cursor-pointer font-medium">Purchase order shares ({preview.purchaseOrders.length})</summary>
       <table className="w-full table-fixed mt-2"><thead><tr className="border-b"><th className="w-[45%] text-left py-2">Purchase order</th><th className="text-right p-2">Before</th><th className="text-right py-2">After</th></tr></thead>
         <tbody>{preview.purchaseOrders.flatMap(row => [
@@ -53,22 +59,25 @@ export function InvoiceTransitionReview({ invoiceId, action, initialReason, onCl
 }) {
   const [reason, setReason] = useState(initialReason ?? (action === "approve" ? "Supplier invoice checked and approved." : ""));
   const [preview, setPreview] = useState<ApInvoiceTransitionPreview | null>(null);
+  const [acceptPrice, setAcceptPrice] = useState(false);
   const [unresolved, setUnresolved] = useState<Intent | null>(null);
   const [saved, setSaved] = useState<z.infer<typeof apInvoiceTransitionReceiptSchema> | null>(null);
   const store = useRef(createFinancialCommandIntentStore(() => crypto.randomUUID()));
   const endpoint = `/api/vendor-invoices/${invoiceId}/${action}`;
-  const review = useMutation<ApInvoiceTransitionPreview, Error, void>({ mutationFn: async () => {
+  const review = useMutation<ApInvoiceTransitionPreview, Error, "apply" | "skip" | undefined>({ mutationFn: async (advanceChoice) => {
     const result = apInvoiceTransitionPreviewSchema.parse(await financialCommandFetchJson(`${endpoint}/preview`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason }) }));
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason, advanceChoice }) }));
     if (result.invoiceId !== invoiceId || result.action !== action || result.reason !== reason.trim()) throw new Error("The review does not match this invoice action. Reload and try again.");
     return result;
-  }, onSuccess: setPreview });
+  }, onSuccess: result => { setAcceptPrice(false); setPreview(result); } });
   const save = useMutation<z.infer<typeof apInvoiceTransitionReceiptSchema>, Error, Intent>({ mutationFn: async (intent: Intent) => {
     const result = await financialCommandFetchJson<unknown>(endpoint, { method: "POST",
       headers: { "Content-Type": "application/json", "Idempotency-Key": intent.key }, body: JSON.stringify(intent.body) });
     const receipt = z.object({ transitionReview: apInvoiceTransitionReceiptSchema }).safeParse(result);
     if (!receipt.success || receipt.data.transitionReview.preview.invoiceId !== invoiceId || receipt.data.transitionReview.preview.action !== action
-      || receipt.data.transitionReview.preview.previewVersion !== intent.body.previewVersion) throw new FinancialCommandRequestError(
+      || receipt.data.transitionReview.preview.previewVersion !== intent.body.previewVersion
+      || (intent.body.acceptPriceVariance && !receipt.data.transitionReview.preview.priceVarianceAccepted)
+      || (intent.body.advanceChoice && receipt.data.transitionReview.preview.advancePlan?.choice !== intent.body.advanceChoice)) throw new FinancialCommandRequestError(
       "The action may have saved, but its confirmation was incomplete. Retry the saved request safely.", { status: 200, retryable: true, ambiguous: true, code: "AP_INVOICE_TRANSITION_RESPONSE_INVALID" });
     return receipt.data.transitionReview;
   }, retry: shouldRetryFinancialCommand, retryDelay: financialCommandRetryDelay,
@@ -78,9 +87,14 @@ export function InvoiceTransitionReview({ invoiceId, action, initialReason, onCl
   const error = save.error ?? review.error;
   const stale = error instanceof FinancialCommandRequestError && error.code === "AP_INVOICE_TRANSITION_STALE";
   const locked = review.isPending || save.isPending || unresolved !== null;
+  const needsPrice = preview?.match?.hasPriceVariance && !acceptPrice;
+  const advance = preview?.advancePlan;
+  const canChooseAdvance = advance && !advance.unavailableReason;
   function approve() {
-    if (!preview || locked || stale) return;
-    const body = { reason: preview.reason, previewVersion: preview.previewVersion };
+    if (!preview || locked || stale || needsPrice || review.isError) return;
+    const body: ApInvoiceTransitionInput = { reason: preview.reason, previewVersion: preview.previewVersion,
+      ...(preview.match?.hasPriceVariance ? { acceptPriceVariance: true } : {}),
+      ...(canChooseAdvance ? { advanceChoice: advance.choice } : {}) };
     const intent = { key: store.current.acquire({ endpoint, body }), body };
     save.mutate(intent);
   }
@@ -89,14 +103,24 @@ export function InvoiceTransitionReview({ invoiceId, action, initialReason, onCl
     <div className="min-h-0 overflow-y-auto space-y-4 pr-1">
       {!preview && <><Label htmlFor="invoice-transition-reason">Reason / supplier reference</Label><Textarea id="invoice-transition-reason" value={reason} maxLength={2000} disabled={locked} onChange={event => setReason(event.target.value)} /></>}
       {preview && <InvoiceTransitionImpact preview={saved?.preview ?? preview} />}
+      {preview && !saved && canChooseAdvance && <div className="flex items-center gap-2">
+        <Checkbox id="apply-advances" disabled={locked || stale} checked={advance.choice === "apply"}
+          onCheckedChange={checked => review.mutate(checked === true ? "apply" : "skip")} />
+        <Label htmlFor="apply-advances">Apply these advances</Label>
+      </div>}
+      {preview?.match?.hasPriceVariance && !saved && <div className="flex items-center gap-2">
+        <Checkbox id="accept-price" disabled={locked || stale} checked={acceptPrice}
+          onCheckedChange={checked => setAcceptPrice(checked === true)} />
+        <Label htmlFor="accept-price">I accept the supplier price differences shown above</Label>
+      </div>}
       {preview && <p className="text-sm">Reason: {preview.reason}</p>}
       {error && <p role="alert" className="text-sm text-destructive">{error.message}</p>}
       {saved && <p role="status" className="rounded border border-green-600 p-3 text-sm">Saved by {saved.actorName} · {new Date(saved.approvedAt).toLocaleString()}. The reviewed changes and approval details are retained in history.</p>}
     </div>
     <div className="flex flex-wrap justify-end gap-2 border-t pt-3">
       <Button variant="outline" disabled={locked} onClick={onClose}>Close review</Button>
-      {!saved && !preview && <Button disabled={locked || !reason.trim()} onClick={() => review.mutate()}>{review.isPending ? "Loading changes…" : "Review changes"}</Button>}
-      {!saved && preview && !unresolved && <><Button variant="outline" disabled={locked} onClick={() => { setPreview(null); save.reset(); }}>Review again</Button><Button disabled={locked || stale} onClick={approve}>{save.isPending ? "Saving…" : labels[action]}</Button></>}
+      {!saved && !preview && <Button disabled={locked || !reason.trim()} onClick={() => review.mutate(undefined)}>{review.isPending ? "Loading changes…" : "Review changes"}</Button>}
+      {!saved && preview && !unresolved && <><Button variant="outline" disabled={locked} onClick={() => { setPreview(null); save.reset(); }}>Review again</Button><Button disabled={locked || stale || needsPrice || review.isError} onClick={approve}>{save.isPending ? "Saving…" : labels[action]}</Button></>}
       {unresolved && <Button disabled={save.isPending} onClick={() => save.mutate(unresolved)}>Retry saved request</Button>}
     </div>
   </DialogContent></Dialog>;

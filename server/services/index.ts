@@ -444,6 +444,8 @@ export function createServices(
       details: input.details,
     });
   }, {
+    syncShipment: (tx, shipmentId, actorId, at) =>
+      shipmentTracking.syncReceivedShipmentLandedCostsInTransaction(tx, shipmentId, actorId, at, { advanceToCosting: true }),
     reconcilePurchaseOrderLine: (
       purchaseOrderLineId,
       tx,

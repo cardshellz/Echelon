@@ -150,6 +150,19 @@ export function projectCostForFrozenLot(input: FrozenLotCostInput): FrozenLotCos
   };
 }
 
+/** Allocate the two independent sources over their own frozen offsets, then
+ * round the combined amount once. Each interval retains its exact remainder. */
+export function projectShipmentAndDirectFreight(
+  shipment: FrozenLotCostInput,
+  direct?: Pick<FrozenLotCostInput, "totalMills" | "basePieces" | "startBasePiece">,
+): FrozenLotCostProjection {
+  const own = projectCostForFrozenLot(shipment);
+  if (!direct) return own;
+  const supplement = projectCostForFrozenLot({ ...shipment, ...direct });
+  const totalMills = toSafeInteger(BigInt(own.allocatedMills) + BigInt(supplement.allocatedMills), "combined landed amount");
+  return projectCostForFrozenLot({ ...shipment, totalMills, startBasePiece: 0, basePieces: own.quantityBasePieces });
+}
+
 /** Recover exact normalized quote economics instead of multiplying a rounded price. */
 export function exactCostTotalFromUnitAndRemainder(input: {
   unitMills: number;

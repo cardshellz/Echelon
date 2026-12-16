@@ -1,5 +1,7 @@
 import { readShipmentPackingUnitOptions, ShipmentUnitOptionsError } from "../../application/shipment-unit-options.service";
 import { registerSupplierHeaderCostRoutes } from "./supplier-header-costs.routes";
+import { registerValuationApprovalRoutes } from "./valuation-approval.routes";
+import { createValuationApprovalService } from "../../application/valuation-approval.service";
 import { createSupplierHeaderCostService } from "../../application/supplier-header-cost-review.service";
 import { registerFreightInvoiceCostRoutes } from "./freight-invoice-costs.routes";
 import { createFreightInvoiceCostService } from "../../application/freight-invoice-costs.service";
@@ -19,7 +21,9 @@ import { createShipmentCostCommands, shipmentCostCommandScope, SHIPMENT_COST_COM
 import { financialCommandFromRequest } from "../../../../platform/commands/http-command";
 import { FinancialCommandError } from "../../../../platform/commands/transactional-command.service";
 import { z } from "zod";
-import { shipmentCostResourceIdSchema } from "@shared/procurement/shipment-cost-command";
+import { hasPermission } from "../../../identity";
+import { fixedChargeMethods, chargeDefaults } from "@shared/procurement/charge-allocation-policy";
+import { shipmentCostResourceIdSchema, shipmentCostVersionSchema } from "@shared/procurement/shipment-cost-command";
 import { requireAuth, requirePermission } from "../../../../routes/middleware";
 import { requireIdempotency } from "../../../../middleware/idempotency";
 import { ShipmentTrackingError } from "../../application/shipment-tracking.service";
@@ -41,6 +45,7 @@ export function registerInboundShipmentRoutes(app: Express) {
   registerShipmentInvoiceRoutes(app);
   const { shipmentTracking } = app.locals.services;
   registerSupplierHeaderCostRoutes(app, createSupplierHeaderCostService(db, shipmentTracking, () => new Date()));
+  registerValuationApprovalRoutes(app, createValuationApprovalService(db, () => new Date()));
   registerFreightInvoiceCostRoutes(app, createFreightInvoiceCostService(db, shipmentTracking, () => new Date()));
   registerShipmentEditorRoutes(app, createShipmentEditorService(db, shipmentTracking, () => new Date()));
   registerReceiptShipmentQuantityCorrectionRoutes(app, createReceiptShipmentQuantityCorrectionService(db, shipmentTracking, () => new Date()));
@@ -57,6 +62,14 @@ export function registerInboundShipmentRoutes(app: Express) {
       const resourceId = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(shipmentCostResourceIdSchema).parse(rawId);
       const actorId = getActorId(req);
       if (!actorId) throw new FinancialCommandError("An authenticated actor is required", 401, "SHIPMENT_COST_ACTOR_REQUIRED");
+      const selected = req.body?.allocationMethod;
+      const type = req.body?.costType;
+      const policy = typeof type === "string" ? fixedChargeMethods[type] ?? chargeDefaults[type] : undefined;
+      const overrides = operation === "update" ? selected !== undefined || type !== undefined
+        : operation === "create" && selected != null && selected !== policy;
+      if (overrides && !await hasPermission(actorId, "purchasing", "approve")) {
+        return res.status(403).json({ code: "CHARGE_APPROVAL_REQUIRED", error: "Purchasing approval is required to change the allocation method." });
+      }
       const descriptor = financialCommandFromRequest(req, {
         actorType: "service", actorId: SHIPMENT_COST_COMMAND_PRINCIPAL,
         ...shipmentCostCommandScope({ operation, resourceId }),
@@ -375,13 +388,30 @@ export function registerInboundShipmentRoutes(app: Express) {
     })
     .strict();
 
-  app.post("/api/inbound-shipments/:id/switch-allocation-method", requirePermission("purchasing", "edit"), async (req, res) => {
+  for (const target of ["allocation", "costs"] as const) {
+    app.post("/api/inbound-shipments/:id/" + target + "/preview", requirePermission("purchasing", "view"), async (req, res) => {
+      try {
+        const id = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(shipmentCostResourceIdSchema).parse(req.params.id);
+        const result = target === "allocation"
+          ? await shipmentTracking.previewAllocationMethod(id, switchAllocationMethodSchema.parse(req.body).method)
+          : await shipmentTracking.previewShipmentCharge(id, req.body);
+        return res.json(result);
+      } catch (error) {
+        if (error instanceof z.ZodError) return res.status(400).json({ code: "INVALID_ALLOCATION", error: "Review the amount and method." });
+        if (error instanceof ShipmentTrackingError) return res.status(error.statusCode).json({ code: error.details?.code, error: error.message });
+        logger.error("procurement.allocation.preview_failed", { target, id: req.params.id, errorType: error instanceof Error ? error.name : typeof error });
+        return res.status(503).json({ code: "PREVIEW_UNAVAILABLE", error: "Could not calculate the allocation. Try again." });
+      }
+    });
+  }
+
+  app.post("/api/inbound-shipments/:id/switch-allocation-method", requirePermission("purchasing", "approve"), async (req, res) => {
     try {
       const shipmentId = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(shipmentCostWorkflowIdSchema).parse(req.params.id);
       const actorId = getActorId(req);
       if (!actorId) return res.status(401).json({ code: "SHIPMENT_ALLOCATION_ACTOR_REQUIRED", error: "Sign in before changing the allocation method." });
-      const { method } = switchAllocationMethodSchema.parse(req.body ?? {});
-      const result = await shipmentTracking.switchAllocationMethod(shipmentId, method, actorId);
+      const { method, expectedVersion } = switchAllocationMethodSchema.extend({ expectedVersion: shipmentCostVersionSchema }).parse(req.body);
+      const result = await shipmentTracking.switchAllocationMethod(shipmentId, method, actorId, expectedVersion);
       return res.json(result);
     } catch (error: unknown) {
       if (error instanceof z.ZodError) return res.status(400).json({ code: "SHIPMENT_ALLOCATION_INPUT_INVALID", error: "Choose a valid shipment and allocation method." });

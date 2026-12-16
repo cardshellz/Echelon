@@ -17,6 +17,9 @@ import {
   readPoDepositHeader,
 } from "../infrastructure/po-deposit.repository";
 import type { ApLedgerDbClient, RecordApPaymentInput } from "./ap-ledger.service";
+import { advanceCapacity } from "../domain/ap-invoice-advance";
+import { readPoFinancialEvidenceSourcesWithClient } from "../infrastructure/po-financial-evidence.repository";
+import { readInvoiceSettlementInTransaction } from "./ap-invoice-settlement";
 
 export class PoDepositError extends Error {
   constructor(
@@ -53,9 +56,17 @@ async function lockAdvanceOrder(tx: ApLedgerDbClient, purchaseOrderId: number, a
 export async function preparePoAdvance(tx: ApLedgerDbClient, advance: PoAdvance, actorId: string): Promise<RecordApPaymentInput> {
   const input = recordPoDepositRequestSchema.parse(advance.request);
   const header = await lockAdvanceOrder(tx, advance.purchaseOrderId, "record");
-  if (input.expectedVendorId !== undefined && header.vendorId !== input.expectedVendorId) {
+  // Check inside the command, after replay recovery. Older receipts without
+  // supplier/reference fields remain recoverable but cannot create new cash.
+  if (input.expectedVendorId === undefined) {
+    throw new PoDepositError("Confirm the supplier before recording this advance.", 400, "PO_DEPOSIT_VENDOR_REQUIRED");
+  }
+  if (header.vendorId !== input.expectedVendorId) {
     throw new PoDepositError("The PO supplier changed. Reload the order before recording an advance.", 409,
       "PO_DEPOSIT_VENDOR_CHANGED");
+  }
+  if (!input.referenceNumber) {
+    throw new PoDepositError("Enter the payment or check reference for this advance.", 400, "PO_DEPOSIT_REFERENCE_REQUIRED");
   }
   // Never replace confirmed cash with a recalculated amount. Only percentage
   // claims depend on the order total. Manual amounts record the actual wire.
@@ -75,7 +86,7 @@ export async function preparePoAdvance(tx: ApLedgerDbClient, advance: PoAdvance,
     paymentDate: paymentCalendarDateToUtc(input.paymentDate),
     paymentCalendarDate: input.paymentDate,
     paymentMethod: input.paymentMethod,
-    referenceNumber: input.referenceNumber || undefined,
+    referenceNumber: input.referenceNumber,
     bankAccountLabel: input.bankAccountLabel || undefined,
     totalAmountCents: input.amountCents,
     currency: header.currency,
@@ -107,6 +118,26 @@ export async function assertAdvanceApplication(
   if (unlinked !== undefined) {
     throw new PoDepositError("Select an approved bill linked to this purchase order.", 409,
       "PO_DEPOSIT_INVOICE_NOT_LINKED", { purchaseOrderId: header.id, vendorInvoiceId: unlinked });
+  }
+  return header;
+}
+
+/** Even a generic AP application must respect the deposit's original PO.
+ * The caller owns the graph and existing payment locks. */
+export async function assertAdvanceShares(
+  tx: ApLedgerDbClient,
+  purchaseOrderId: number,
+  allocations: readonly { vendorInvoiceId: number; appliedAmountCents: number }[],
+): Promise<void> {
+  const sources = await readPoFinancialEvidenceSourcesWithClient(tx, [purchaseOrderId]);
+  const source = sources.get(purchaseOrderId);
+  for (const allocation of allocations) {
+    const settlement = await readInvoiceSettlementInTransaction(tx, allocation.vendorInvoiceId);
+    const maximum = source && advanceCapacity(source, allocation.vendorInvoiceId, settlement);
+    if (maximum == null || allocation.appliedAmountCents > maximum) {
+      throw new PoDepositError("This advance exceeds the verified payable share of its purchase order.", 409,
+        "PO_DEPOSIT_SHARE_EXCEEDED", { purchaseOrderId, invoiceId: allocation.vendorInvoiceId, maximumCents: maximum ?? null });
+    }
   }
 }
 

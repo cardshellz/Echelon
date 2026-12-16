@@ -15,7 +15,8 @@ const header = {
 function prepare(amountCents: number, depositPercent?: number | null) {
   return preparePoAdvance(tx, {
     purchaseOrderId: header.id,
-    request: { expectedVendorId: header.vendorId, paymentDate: "2026-12-15", paymentMethod: "wire", amountCents, depositPercent },
+    request: { expectedVendorId: header.vendorId, paymentDate: "2026-12-15", paymentMethod: "wire",
+      referenceNumber: "WIRE-42", amountCents, depositPercent },
   }, "operator");
 }
 

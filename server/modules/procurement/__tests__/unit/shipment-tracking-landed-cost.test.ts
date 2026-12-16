@@ -203,7 +203,7 @@ describe("ShipmentTrackingService.getAllocationStatus", () => {
     }));
   });
 
-  it("keeps NON-dimensional (by_value) fallback as a warning, not a blocker", async () => {
+  it("blocks historical equal splits when product values are all zero", async () => {
     const storage = buildStorage({
       getInboundShipmentById: vi.fn().mockResolvedValue({ id: 1, status: "costing", allocationMethodDefault: "by_volume" }),
       getInboundShipmentLines: vi.fn().mockResolvedValue([
@@ -222,11 +222,11 @@ describe("ShipmentTrackingService.getAllocationStatus", () => {
 
     const result = await service.getAllocationStatus(1);
 
-    expect(result.blockerCount).toBe(0);
-    expect(result.warningCount).toBe(1);
+    expect(result.blockerCount).toBe(1);
+    expect(result.warningCount).toBe(0);
     expect(result.issues[0]).toEqual(expect.objectContaining({
-      code: "allocation_basis_fallback",
-      severity: "warning",
+      code: "invalid_value_basis",
+      severity: "blocker",
     }));
   });
 
@@ -1186,13 +1186,13 @@ describe("ShipmentTrackingService cost mutation integrity", () => {
     });
     const service = createShipmentTrackingService(db as any, storage);
 
-    await expect(db.transaction((executor) => service.executeCostCommandInTransaction(executor, { operation: "create", resourceId: 1, body: { costType: "freight", actualCents: 100 } }, "test-user", new Date("2026-09-06T12:00:00.000Z")))).rejects.toMatchObject({
+    await expect(db.transaction((executor) => service.executeCostCommandInTransaction(executor, { operation: "create", resourceId: 1, body: { costType: "freight", actualCents: 101 } }, "test-user", new Date("2026-09-06T12:00:00.000Z")))).rejects.toMatchObject({
       statusCode: 409,
       details: expect.objectContaining({ code: "INVALID_SHIPMENT_LINE_QUANTITY" }),
     });
 
     expect(storage.createInboundFreightCost).toHaveBeenCalledWith(
-      expect.objectContaining({ inboundShipmentId: 1, costType: "freight", actualCents: 100 }),
+      expect.objectContaining({ inboundShipmentId: 1, costType: "freight", actualCents: 101 }),
       tx, new Date("2026-09-06T12:00:00.000Z"),
     );
     expect(storage.updateInboundShipment).not.toHaveBeenCalled();

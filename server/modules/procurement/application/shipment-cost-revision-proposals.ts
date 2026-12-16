@@ -1,7 +1,7 @@
 import { shipmentHeaderExclusions } from "../domain/shipment-header-exclusions";
 import { buildShipmentAllocationBasis, resolveShipmentAllocationMethod, shipmentAllocationBasisMatches,
   allocateShipmentCents, shipmentAllocationEvidenceMatches, type ShipmentAllocationBasis } from "../domain/shipment-allocation-basis";
-import type { CostIssue, CostSourceReference } from "@shared/procurement/cost-source-contracts";
+import { costSourceRevisionSchema, type CostIssue, type CostSourceReference } from "@shared/procurement/cost-source-contracts";
 import { costFingerprint, costInteger } from "../../inventory/cost-evidence-values.api";
 import type { CostEvidenceTransaction } from "../../inventory/cost-evidence.repository.api";
 import { resolveShipmentChargeEvidence } from "../domain/shipment-charge-evidence";
@@ -12,7 +12,7 @@ import type { ShipmentPhysicalSource } from "@shared/procurement/shipment-physic
 import { purchaseTaxEvidence } from "../domain/purchase-tax";
 
 type ReadRows = Awaited<ReturnType<CostEvidenceTransaction["execute"]>>["rows"];
-export type ShipmentRevisionOptions = { allocationJustFinalized?: boolean; inboundShipmentLineId?: number };
+export type ShipmentRevisionOptions = { allocationJustFinalized?: boolean; inboundShipmentLineId?: number; confirmNoShipmentCharges?: boolean };
 export interface ShipmentCostRevisionReadEvidence {
   lines: ReadRows;
   charges: ReadRows;
@@ -83,7 +83,7 @@ export function buildShipmentCostRevisionProposals(shipmentId: number, evidence:
       const expectedCents = new Map(allocateShipmentCents(costInteger(charge.actual_cents ?? charge.estimated_cents, "chargeCents"), basis)
         .map((allocation) => [allocation.lineId, allocation.allocatedCents]));
       const seen = new Set(allocated.map((allocation) => Number(allocation.inbound_shipment_line_id)));
-      basisStale ||= basis.missingDimensionLineIds.length > 0 || allocated.length !== basis.values.length || seen.size !== allocated.length
+      basisStale ||= basis.usedFallback || basis.missingDimensionLineIds.length > 0 || allocated.length !== basis.values.length || seen.size !== allocated.length
         || basis.values.some((value) => {
           const saved = allocated.find((allocation) => Number(allocation.inbound_shipment_line_id) === value.lineId);
           if (method.method === "by_value" || saved?.basis_evidence != null) {
@@ -112,6 +112,19 @@ export function buildShipmentCostRevisionProposals(shipmentId: number, evidence:
     }
     const saved = previous.rows.find((revision) => Number(revision.inbound_shipment_line_id) === Number(line.id));
     const prior = saved?.confirmed_source_evidence;
+    const direct = line.direct_landed == null ? null : costSourceRevisionSchema.parse(line.direct_landed);
+    const directLanded = direct?.component === "landed" && direct.scope.kind === "purchase_order_line"
+      && direct.scope.purchaseOrderId === Number(line.purchase_order_id) && direct.scope.purchaseOrderLineId === Number(line.purchase_order_line_id)
+      && direct.currency === "USD" && direct.evidence === "confirmed" && direct.issue === null && direct.totalMills !== null
+      && direct.totalMills >= 0 && direct.basePieces !== null && direct.basePieces > 0
+      ? { totalMills: direct.totalMills, basePieces: direct.basePieces, fingerprint: direct.fingerprint } : undefined;
+    const directIssue = direct && !directLanded ? { code: "DIRECT_FREIGHT_UNRESOLVED", message: "Resolve the purchase order freight allocation." } : null;
+    // A zero amount is an explicit approval fact. Bind it to this exact line
+    // and quantity. A later charge or quantity change invalidates that fact.
+    const zeroIdentity = costFingerprint({ shipmentId, shipmentLineId: line.id, poLineId: line.purchase_order_line_id,
+      quantity: line.qty_shipped, directFingerprint: directLanded?.fingerprint ?? null });
+    const zeroConfirmed = charges.rows.length === 0 && (options.confirmNoShipmentCharges === true
+      || saved?.source_evidence?.confirmedNoCharges === zeroIdentity);
     const chargeAuthorities = charges.rows.map((charge) => {
       const saved = prior?.chargeAuthorities?.find((authority: { chargeId: number }) => authority.chargeId === Number(charge.id));
       const previousCharge = prior?.charges?.find((entry: { id: number }) => Number(entry.id) === Number(charge.id));
@@ -150,20 +163,21 @@ export function buildShipmentCostRevisionProposals(shipmentId: number, evidence:
     const allocationStale = savedOther !== currentOther || basisStale || !allocationsComplete || savedRecoverable !== currentRecoverable || (amount !== null && lineAllocatedMills !== BigInt(amount))
       || (line.qty != null && Number(line.qty) !== Number(line.qty_shipped)) || ((allocationPolicyChanged || effectiveMethodChanged) && !options.allocationJustFinalized);
     const netAmount = amount === null ? null : costInteger((BigInt(amount) - BigInt(creditAdjustment.creditedCentsByLine.get(Number(line.id)) ?? 0) * BigInt(100)).toString(), "netAllocatedMills", -Number.MAX_SAFE_INTEGER);
-    const issue = amount === null ? { code: "LANDED_ALLOCATION_MISSING", message: `Shipment line ${line.id} has no saved allocation.` }
+    const issue = directIssue ?? (zeroConfirmed ? null : amount === null ? { code: "LANDED_ALLOCATION_MISSING", message: `Shipment line ${line.id} has no saved allocation.` }
       : amount < 0 ? { code: "SIGNED_LANDED_CREDIT_REVIEW", message: "Preserved signed freight credits need an explicit supported inventory disposition." }
       : sources.length === 0 ? { code: "LANDED_SOURCE_MISSING", message: "A zero allocation without charge evidence does not establish a confirmed zero freight cost." }
       : allocationStale ? { code: "LANDED_ALLOCATION_STALE", message: "The saved allocation no longer reconciles to the current charge, allocation basis, method or shipment quantity. Finalize allocation again before applying it." }
       : creditAdjustment.issues[0] ?? (netAmount !== null && netAmount < 0 ? { code: "CREDIT_LANDED_ALLOCATION_REVIEW", message: "Supplier credits exceed the original allocated shipment cost." } : null)
-        ?? chargeAuthorities.find((authority) => authority.issue !== null)?.issue ?? null;
+        ?? chargeAuthorities.find((authority) => authority.issue !== null)?.issue ?? null);
     proposals.push(retainEquivalentShipmentCostSource({ input: {
       contractVersion: 1, component: "landed",
       scope: { kind: "shipment_line", purchaseOrderId: costInteger(line.purchase_order_id, "purchaseOrderId", 1), purchaseOrderLineId: costInteger(line.purchase_order_line_id, "purchaseOrderLineId", 1), inboundShipmentId: shipmentId, inboundShipmentLineId: costInteger(line.id, "shipmentLineId", 1) },
       sources: sources.length > 0 ? sources : [{ kind: "purchase_order_line", documentId: Number(line.purchase_order_id), lineId: Number(line.purchase_order_line_id), version: costFingerprint(line) }],
-      currency: charges.rows.length > 0 && charges.rows.every((charge) => charge.currency === "USD") ? "USD" : null,
-      totalMills: netAmount, basePieces: line.qty == null ? null : costInteger(line.qty, "snapshot.qty", 1),
-      evidence: issue ? "review_required" : actual ? "confirmed" : "estimated", packagingTreatment: "not_applicable", issue, manualOverride: null,
-    }, sourceEvidence: { shipmentLineSnapshot: line, allocationBasis: currentBasis, charges: charges.rows, chargeAuthorities,
+      currency: zeroConfirmed || (charges.rows.length > 0 || directLanded) && charges.rows.every((charge) => charge.currency === "USD") ? "USD" : null,
+      ...(directLanded && charges.rows.every(charge => charge.currency === "USD") ? { directLanded } : {}),
+      totalMills: zeroConfirmed ? 0 : netAmount, basePieces: zeroConfirmed ? costInteger(line.qty_shipped, "shipped.qty", 1) : line.qty == null ? null : costInteger(line.qty, "snapshot.qty", 1),
+      evidence: issue ? "review_required" : actual || zeroConfirmed ? "confirmed" : "estimated", packagingTreatment: "not_applicable", issue, manualOverride: null,
+    }, sourceEvidence: { ...(zeroConfirmed ? { confirmedNoCharges: zeroIdentity } : {}), shipmentLineSnapshot: line, allocationBasis: currentBasis, charges: charges.rows, chargeAuthorities,
       invoices: invoiceRows.rows, allocations: allocationRows.rows.filter((allocation) => Number(allocation.inbound_shipment_line_id) === Number(line.id)),
       ...(supplierCredits.length ? { supplierCredits, creditedCents: creditAdjustment.creditedCentsByLine.get(Number(line.id)) ?? 0 } : {}) } }, saved));
   }

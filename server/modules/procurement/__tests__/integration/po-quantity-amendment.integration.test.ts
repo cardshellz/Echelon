@@ -155,7 +155,7 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
       }
     }
     for (const file of migrations.slice(0, 2)) await pool.query(readFileSync(resolve(process.cwd(), "migrations", file), "utf8"));
-    for (const file of ["222_procurement_cost_evidence.sql", "900000017000018590001_receipt_shipment_quantity_amendments.sql",
+    for (const file of ["222_procurement_cost_evidence.sql", "900000087000022220003_procurement_valuation_approvals.sql", "900000017000018590001_receipt_shipment_quantity_amendments.sql",
       "900000007000018030001_shipment_cost_exception_decisions.sql", "0751_exact_inventory_cost_totals.sql",
       "900000008000018110001_shipment_cost_reconciliation.sql", "900000009000018290001_historical_cost_origin_repairs.sql"])
       await pool.query(readFileSync(resolve(process.cwd(), "migrations", file), "utf8"));

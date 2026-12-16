@@ -60,7 +60,7 @@ export async function readShipmentCostRevisionEvidence(tx: CostEvidenceTransacti
       po_line.id AS allocation_po_line_id,po_line.purchase_order_id AS allocation_po_id,po_line.line_type AS allocation_po_line_type,
       po_line.order_qty AS allocation_po_order_qty,po_line.total_product_cost_cents AS allocation_po_product_total_cents,
       po.currency AS allocation_po_currency,
-      shipment.allocation_method_default,
+      shipment.allocation_method_default, direct.contract AS __direct_landed,
       snapshot.id AS snapshot_id,snapshot.product_value_evidence AS snapshot_product_value_evidence,
       snapshot.freight_allocated_cents,snapshot.duty_allocated_cents,snapshot.insurance_allocated_cents,snapshot.other_allocated_cents,
       snapshot.recoverable_tax_allocated_cents AS __recoverable_tax_cents,snapshot.excluded_supplier_allocated_cents AS __excluded_supplier_cents
@@ -68,6 +68,12 @@ export async function readShipmentCostRevisionEvidence(tx: CostEvidenceTransacti
     JOIN procurement.inbound_shipments shipment ON shipment.id=line.inbound_shipment_id
     LEFT JOIN procurement.purchase_order_lines po_line ON po_line.id=line.purchase_order_line_id
     LEFT JOIN procurement.purchase_orders po ON po.id=po_line.purchase_order_id
+    LEFT JOIN LATERAL (
+      SELECT rev.contract FROM procurement.cost_source_revisions rev
+      WHERE rev.purchase_order_line_id = line.purchase_order_line_id
+        AND rev.inbound_shipment_line_id IS NULL AND rev.component = 'landed'
+      ORDER BY rev.id DESC LIMIT 1
+    ) direct ON TRUE
     LEFT JOIN procurement.landed_cost_snapshots snapshot ON snapshot.inbound_shipment_line_id=line.id
     WHERE line.inbound_shipment_id=ANY(${sql.param(ids)}::int[]) ORDER BY line.id
   `)).rows, ids);
@@ -77,13 +83,13 @@ export async function readShipmentCostRevisionEvidence(tx: CostEvidenceTransacti
     lines.set(shipmentId, shipmentLines.map(row => {
       // Keep the existing immutable economic evidence byte-for-byte. Physical
       // inputs are current validation evidence, not new fingerprint fields.
-      const { __excluded_supplier_cents: excludedSupplier, __recoverable_tax_cents: recoverableTax, __physical_cartons: cartons, __physical_basis: basis, __physical_weight: weight,
+      const { __direct_landed: direct, __excluded_supplier_cents: excludedSupplier, __recoverable_tax_cents: recoverableTax, __physical_cartons: cartons, __physical_basis: basis, __physical_weight: weight,
         __physical_length: length, __physical_width: width, __physical_height: height, ...economicRow } = row;
       const text = (value: unknown) => value == null ? null : String(value);
       sources.set(costInteger(row.id, "shipmentLineId", 1), { qtyShipped: costInteger(row.qty_shipped, "qtyShipped", 1),
         cartonCount: cartons == null ? null : costInteger(cartons, "cartonCount", 0), dimensionBasis: text(basis),
         weightKg: text(weight), lengthCm: text(length), widthCm: text(width), heightCm: text(height) });
-      return { ...economicRow,
+      return { ...economicRow, ...(direct ? { direct_landed: direct } : {}),
         ...(recoverableTax != null && costInteger(recoverableTax, "recoverable tax") !== 0 ? { recoverable_tax_allocated_cents: recoverableTax } : {}),
         ...(excludedSupplier != null && costInteger(excludedSupplier, "excluded supplier share", -Number.MAX_SAFE_INTEGER) !== 0 ? { excluded_supplier_allocated_cents: excludedSupplier } : {}),
       };

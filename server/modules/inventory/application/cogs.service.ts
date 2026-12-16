@@ -7,6 +7,7 @@ import { normalizeLotCosts, recordedUnitCostMills, moneyToSafeNumber, roundedSig
   lotCostTotals, hasExactLotCostTotals, lotCostsForIntervals, unitCostMirrorsFromTotals, type LotCostRecord } from "../domain/lot-cost";
 import { ensureLotCostQuantityBasis, readLotCostAllocation } from "../infrastructure/cost-quantity.repository";
 import { costInteger, lockInventoryCostGraph, CostEvidenceError } from "../infrastructure/cost-evidence.repository";
+import { readApprovedValuationLines } from "../../procurement/cost-source-evidence.api";
 import type { CostComponent } from "@shared/procurement/cost-source-contracts";
 /**
  * FIFO COGS Engine for Echelon WMS.
@@ -1250,8 +1251,9 @@ export class COGSService {
   }
 
   /**
-   * When a shipment closes (`Complete Costing & Close`), clear `cost_provisional = 0`
-   * and stamp `cost_source = 'po_landed'` (preserving `'manual'`) on all root lots of
+   * A closed shipment may only stamp already-approved costs. Mixed descendants
+   * must keep their provisional state until every contributing source is final.
+   * Stamp `cost_source = 'po_landed'` (preserving `'manual'`) on eligible lots of
    * that shipment and their conversion/transfer descendants whose PO lines do not
    * use receipt-segmented AP invoice provisional tracking.
    */
@@ -1261,10 +1263,10 @@ export class COGSService {
     nonReceiptCostedPoLineIds: readonly number[],
   ): Promise<number> {
     const cleanShipmentId = costInteger(shipmentId, "shipmentId", 1);
-    const poLineIds = [...new Set(nonReceiptCostedPoLineIds.map((id) => costInteger(id, "poLineId", 1)))];
+    await lockInventoryCostGraph(tx);
+    const poLineIds = await readApprovedValuationLines(tx, nonReceiptCostedPoLineIds);
     if (poLineIds.length === 0) return 0;
 
-    await lockInventoryCostGraph(tx);
     const updated = await tx.execute(sql`
       WITH RECURSIVE root_lots AS (
         SELECT il.id
@@ -1299,17 +1301,14 @@ export class COGSService {
         JOIN descendant_graph g ON g.id = edge.source_lot_id
       )
       UPDATE inventory.inventory_lots il
-      SET cost_provisional = 0,
-          cost_source = CASE
+      SET cost_source = CASE
             WHEN il.cost_source IN ('po', 'cost_revision') THEN 'po_landed'
             ELSE il.cost_source
           END
       FROM descendant_graph g
       WHERE il.id = g.id
-        AND (
-          il.cost_provisional = 1
-          OR il.cost_source IN ('po', 'cost_revision')
-        )
+        AND il.cost_provisional = 0
+        AND il.cost_source IN ('po', 'cost_revision')
       RETURNING il.id
     `);
     return updated.rows?.length ?? 0;

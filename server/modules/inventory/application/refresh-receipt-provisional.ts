@@ -8,7 +8,7 @@ import {
   type CostRevisionInput,
 } from "../infrastructure/cost-evidence.repository";
 import { readLatestCostApplicationStatuses } from "./cost-application-public";
-import { readLatestLandedCostRevisions } from "../../procurement/cost-source-evidence.api";
+import { readApprovedValuationLines, readLatestLandedCostRevisions } from "../../procurement/cost-source-evidence.api";
 
 /** Inventory owns this derived flag. Supplier coverage is evaluated per frozen
  * root; mixed transfers/repacking inherit any provisional input. Clearing also
@@ -74,6 +74,7 @@ export async function refreshReceiptProvisional(
     status: landedStatuses.get(row.sourceRevisionId) ?? null,
   }));
   const states = new Map<number, boolean>();
+  const explicitlyApproved = supplierApplied && (await readApprovedValuationLines(tx, [lineId])).includes(lineId);
   for (const root of roots) {
     const pieces = costInteger(
       (
@@ -84,17 +85,18 @@ export async function refreshReceiptProvisional(
       1,
     );
     const supplierConfirmed =
-      supplierApplied &&
+      explicitlyApproved &&
       selected.length === 2 &&
       selected.every(
         (source) =>
-          source.receiptCostSegments &&
-          receiptSegmentCost(
+          source.evidence === "confirmed" && source.issue === null && source.currency === "USD" &&
+          (source.receiptCostSegments ? receiptSegmentCost(
             source.receiptCostSegments,
             costInteger(root.purchase_start_base_piece, "receipt offset"),
             pieces,
             Number(root.receiving_line_id),
-          ).provisionalPieces === 0,
+          ).provisionalPieces === 0 : source.basePieces !== null &&
+            BigInt(source.basePieces) >= BigInt(root.purchase_start_base_piece) + BigInt(pieces)),
       );
     const shipment = freight.find(
       (row) =>

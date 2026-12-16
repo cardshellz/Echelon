@@ -6,7 +6,31 @@ import { costFingerprint, costInteger, lockInventoryCostGraph, type CostEvidence
 import { logger } from "../../../platform/observability/logger";
 
 type Database = CostEvidenceTransaction & { transaction<T>(work: (tx: any) => Promise<T>): Promise<T> };
-export type ReceiptCostReconciler = { reconcilePurchaseOrderLine(lineId: number, tx: any, actorId?: string): Promise<unknown> };
+export type ReceiptCostReconciler = {
+  reconcilePurchaseOrderLine(lineId: number, tx: any, actorId?: string): Promise<unknown>;
+  syncShipment?(tx: CostEvidenceTransaction, shipmentId: number, actorId: string, at: Date): Promise<unknown>;
+};
+const shipmentResultSchema = z.object({
+  synced: z.boolean(),
+  blockerCount: z.number().int().nonnegative(),
+  applicationStatus: z.enum(["applied", "review_required"]).optional(),
+  issues: z.array(z.object({ severity: z.enum(["blocker", "warning"]), code: z.string(), message: z.string() })),
+});
+
+/** Exactly one durable request owns shipment-wide allocation, including after
+ * a crash. An explicit retry uses current sources. A worker cannot turn a
+ * previous successful or blocked attempt into another shipment operation. */
+async function syncReceiptShipment(tx: CostEvidenceTransaction, receiptId: number, requestId: number,
+  owner: ReceiptCostReconciler, actor: string, at: Date) {
+  if (!owner.syncShipment) return null;
+  const result = await tx.execute(sql`SELECT inbound_shipment_id FROM procurement.receiving_orders
+    WHERE id=${receiptId} AND status='closed' AND inbound_shipment_id IS NOT NULL
+      AND ${requestId}=(SELECT max(id) FROM procurement.receipt_cost_requests WHERE receiving_order_id=${receiptId})`);
+  if (!result.rows.length) return null;
+  const shipmentId = costInteger(result.rows[0].inbound_shipment_id, "shipment ID", 1);
+  const shipment = shipmentResultSchema.parse(await owner.syncShipment(tx, shipmentId, actor, at));
+  return { shipmentId, ...shipment };
+}
 export interface ReceiptCostRequestResult {
   requestId: number;
   purchaseOrderLineId: number;
@@ -75,10 +99,20 @@ export async function processReceiptCostRequests(db: Database, receiptId: number
         }
         if (!owner) throw new Error("Approved invoice cost owner is unavailable");
         const reconciliation = reconciliationSchema.parse(await owner.reconcilePurchaseOrderLine(purchaseOrderLineId, tx, actor));
+        const shipment = await syncReceiptShipment(tx, receiptId, requestId, owner, actor, clock());
         const issues = reconciliation.costApplications.flatMap((application) => application.issues);
-        const state = reconciliation.costApplications.every((application) => application.status === "applied") ? "applied" : "review_required";
+        if (shipment) {
+          for (const issue of shipment.issues) {
+            if (issue.severity === "blocker") issues.push({ code: issue.code, message: issue.message });
+          }
+          if (shipment.applicationStatus === "review_required") issues.push({
+            code: "RECEIPT_SHIPMENT_COST_REVIEW", message: "Review the shipment charges and purchase order valuation.",
+          });
+        }
+        const state = !shipment?.blockerCount && shipment?.applicationStatus !== "review_required" &&
+          reconciliation.costApplications.every((application) => application.status === "applied") ? "applied" : "review_required";
         const summary: ReceiptCostRequestResult = { requestId, purchaseOrderLineId, state, issues, attemptRecorded: true };
-        const evidence = { summary, reconciliation };
+        const evidence = { summary, reconciliation, ...(shipment ? { shipment } : {}) };
         if (latest?.state !== state || costFingerprint(latest.result) !== costFingerprint(evidence)) {
           await appendAttempt(tx, requestId, state, evidence, actor, clock());
         }

@@ -26,6 +26,7 @@ import {
 } from "@/features/po-edit/PoLineQuoteMetadataEditor";
 import { PoLineShipmentLinks, PoLineShippingQuantity } from "@/features/purchasing/PoLineShipping";
 import { PoLineLandedCost } from "@/features/purchasing/PoLineLandedCost";
+import { usePoDirectLandedCosts } from "@/features/purchasing/PoSeamlessFreightDutyDialog";
 import type { usePoShipmentCosts } from "@/features/purchasing/use-po-shipment-costs";
 import type { useProcurementNavigation } from "@/hooks/use-procurement-navigation";
 import { useToast } from "@/hooks/use-toast";
@@ -579,7 +580,10 @@ export function PoLinesTab(props: {
     procurementNavigation,
   } = props;
 
-  const landedCosts = projectPoLineLandedCosts({ poHeader: po, poLines: lines, costs: shipmentCosts.data });
+  const direct = usePoDirectLandedCosts(po?.id ?? null, po?.currency === "USD");
+  const landedCosts = projectPoLineLandedCosts({ poHeader: po, poLines: lines, costs: shipmentCosts.data,
+    direct: po?.currency === "USD" ? direct.isSuccess ? direct.data : null : undefined });
+  const loadingCosts = shipmentCosts.isPending || direct.isLoading;
   const landedCostByLine = new Map(
     landedCosts.status === "complete"
       ? landedCosts.lines.map(line => [line.purchaseOrderLineId, line])
@@ -605,15 +609,15 @@ export function PoLinesTab(props: {
           {landedCosts.status === "complete"
             ? (
               <>
-                Landed costs include the supplier line amount and its allocated shipment charges. Per-piece rates are rounded; line totals keep exact cents.
+                Landed costs include the supplier line amount and allocated direct and shipment charges. Per-piece rates are rounded. Line totals keep exact cents.
                 {landedCosts.poLevelAdjustmentCents !== 0 && (
                   <> PO-level charges or discounts of {formatIntegerCents(landedCosts.poLevelAdjustmentCents, landedCurrency)} are included in the PO total, separately from these lines.</>
                 )}
               </>
             )
-            : shipmentCosts.isPending ? "Loading landed costs…" : landedCosts.reason}
-          {landedCosts.status === "unavailable" && !shipmentCosts.isPending && (
-            <Button variant="outline" size="sm" className="ml-2" onClick={() => void Promise.all([onRefetchPo(), shipmentCosts.refetch()])}>
+            : loadingCosts ? "Loading landed costs…" : landedCosts.reason}
+          {landedCosts.status === "unavailable" && !loadingCosts && (
+            <Button variant="outline" size="sm" className="ml-2" onClick={() => void Promise.all([onRefetchPo(), shipmentCosts.refetch(), direct.refetch()])}>
               Reload costs
             </Button>
           )}

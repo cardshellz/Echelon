@@ -9,6 +9,7 @@ import {
   costInteger,
   type CostEvidenceTransaction,
 } from "../../inventory/cost-evidence.repository.api";
+import { catalogDimensionsForShipmentLine } from "../application/shipment-line-catalog-dimensions";
 import type { PoLandedProductLineInput } from "../domain/po-landed-cost-allocation";
 
 function toIsoString(val: unknown): string {
@@ -101,10 +102,11 @@ export async function readPoProductLinesForLandedCosts(
       line.order_qty,
       COALESCE(line.received_qty, 0) AS received_qty,
       line.status,
-      COALESCE(line.total_product_cost_cents, 0) AS total_product_cost_cents,
+      line.total_product_cost_cents, variant.weight_grams, variant.length_mm, variant.width_mm, variant.height_mm,
       po.currency
     FROM procurement.purchase_order_lines line
     JOIN procurement.purchase_orders po ON po.id = line.purchase_order_id
+    LEFT JOIN catalog.product_variants variant ON variant.id = line.product_variant_id AND variant.units_per_variant = 1
     WHERE line.purchase_order_id = ${purchaseOrderId}
       AND COALESCE(line.line_type, 'product') = 'product'
       AND COALESCE(line.status, 'open') <> 'cancelled'
@@ -119,7 +121,8 @@ export async function readPoProductLinesForLandedCosts(
     orderQty: costInteger(row.order_qty, "poLine.orderQty", 1),
     receivedQty: costInteger(row.received_qty ?? 0, "poLine.receivedQty", 0),
     status: String(row.status ?? "open"),
-    totalProductCostCents: costInteger(row.total_product_cost_cents ?? 0, "poLine.totalProductCostCents", 0),
+    totalProductCostCents: row.total_product_cost_cents == null ? null : costInteger(row.total_product_cost_cents, "poLine.totalProductCostCents", 0),
+    measurements: catalogDimensionsForShipmentLine({ weightGrams: row.weight_grams, lengthMm: row.length_mm, widthMm: row.width_mm, heightMm: row.height_mm }),
     currency: String(row.currency ?? "USD"),
   }));
 }

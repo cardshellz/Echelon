@@ -12,6 +12,9 @@ import { readInvoiceCorrectionInventoryValues } from "./invoice-correction-cost-
 import { buildCostDestinationImpact } from "./cost-change-impact";
 import { readPoFinancialEvidenceSourcesWithClient } from "../infrastructure/po-financial-evidence.repository";
 import { buildPoFinancialWorkflow } from "../domain/po-financial-workflow";
+import { readInvoiceSettlementInTransaction } from "./ap-invoice-settlement";
+import { reviewInvoiceAdvances } from "./ap-invoice-advance";
+import { procurementVariancePolicy } from "../domain/procurement-variance-policy";
 import type { AmendmentDatabase, AmendmentTransaction } from "../infrastructure/po-quantity-amendment.repository";
 
 export const invoiceTransitionIdSchema = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.number().int().positive().max(2_147_483_647));
@@ -31,6 +34,8 @@ export async function reviewInvoiceTransitionInTransaction(tx: AmendmentTransact
   z.number().int().positive().max(2_147_483_647).parse(invoiceId);
   apInvoiceTransitionActionSchema.parse(action);
   const request = apInvoiceTransitionInputSchema.parse(input);
+  if (action !== "approve" && (request.acceptPriceVariance || request.advanceChoice))
+    throw new ApLedgerError("Price and advance decisions apply only to invoice approval.", 400, { code: "AP_INVOICE_APPROVAL_INPUT_INVALID" });
   if (commandKey && !request.previewVersion) throw new ApLedgerError("Review the invoice changes before saving.", 409,
     { code: "AP_INVOICE_TRANSITION_PREVIEW_REQUIRED" });
   if (!(clockValue instanceof Date) || !Number.isFinite(clockValue.getTime()))
@@ -51,7 +56,16 @@ export async function reviewInvoiceTransitionInTransaction(tx: AmendmentTransact
   if (!authority.active || !authority.grantIds.length) throw new ApLedgerError("Your current purchasing permission does not allow this invoice action.", 403,
     { code: "AP_INVOICE_TRANSITION_PERMISSION_REQUIRED" });
   const beforeValues = await readInvoiceCorrectionInventoryValues(tx, dependencies);
-  const result = await executeApInvoiceCommandInTransaction(commands[action], { invoiceId, userId: actorId, reason: request.reason, now: at }, tx);
+  // A preview simulates acceptance inside its rollback-only savepoint. The
+  // committing request has to supply the operator's actual decision.
+  const result = await executeApInvoiceCommandInTransaction(commands[action], {
+    invoiceId, userId: actorId, reason: request.reason, now: at,
+    acceptPriceVariance: !commandKey || request.acceptPriceVariance === true,
+  }, tx);
+  const match = action === "approve" ? await readInvoiceSettlementInTransaction(tx, invoiceId) : undefined;
+  const advancePlan = action === "approve" && ["received", "disputed"].includes(String(before.invoice.status))
+    ? await reviewInvoiceAdvances(tx, invoiceId, actorId, at, request.advanceChoice, Boolean(commandKey), beforeFinancialSources, match)
+    : undefined;
   const after = await readInvoiceTransitionDocuments(tx, invoiceId);
   const afterDependencies = await readPoAmendmentDependencies(tx, lineIds, options);
   const afterFinancialSources = await readPoFinancialEvidenceSourcesWithClient(tx, purchaseOrderIds);
@@ -72,10 +86,13 @@ export async function reviewInvoiceTransitionInTransaction(tx: AmendmentTransact
   const costReviews = reconciliations.map(row => ({ purchaseOrderLineId: row.purchaseOrderLineId, state: row.state,
     issues: [...new Map([...row.costSources.flatMap(source => source.contract.issue ? [source.contract.issue] : []),
       ...row.costApplications.flatMap(application => application.issues)].map(issue => [`${issue.code}:${issue.message}`, issue])).values()] }));
-  const measured = { invoiceId, action, reason: request.reason, before: document(before.invoice), after: document(after.invoice), impact, inventoryValues, costReviews, purchaseOrders };
+  const measured = { invoiceId, action, reason: request.reason, before: document(before.invoice), after: document(after.invoice),
+    ...(match ? { match, priceVarianceAccepted: Boolean(commandKey && match.hasPriceVariance && request.acceptPriceVariance) } : {}),
+    ...(advancePlan ? { advancePlan } : {}), impact, inventoryValues, costReviews, purchaseOrders };
   // Clock/generated identities are retained in the receipt, not hashed as
   // economic inputs. Original document approval and all prior evidence ARE bound.
-  const previewVersion = costFingerprint({ contract: 2, invoiceId, action, reason: request.reason, before, dependencies, authority,
+  const previewVersion = costFingerprint({ contract: 3, invoiceId, action, reason: request.reason, before, dependencies, authority,
+    variancePolicy: procurementVariancePolicy, match: match ?? null, advancePlan: advancePlan ?? null,
     beforePurchaseFinancialSources: [...beforeFinancialSources.entries()], purchaseOrders,
     impact, inventoryValues, costReviews, afterStatus: after.invoice.status,
     sources: reconciliations.flatMap(row => row.costSources.map(source => source.contract)) });
@@ -86,9 +103,14 @@ export async function reviewInvoiceTransitionInTransaction(tx: AmendmentTransact
     "The invoice, stock, costs or purchasing permissions changed. Review the current changes before saving.", 409, { code: "AP_INVOICE_TRANSITION_STALE" });
   if (!commandKey) return { result, preview };
   const receipt = apInvoiceTransitionReceiptSchema.parse({ preview, actorId, actorName: await readPurchaseApproverName(tx, actorId), approvedAt: at.toISOString() });
-  await retainInvoiceTransitionReview(tx, receipt, commandKey, authority,
+  await retainInvoiceTransitionReview(tx, receipt, commandKey, { ...authority, variancePolicy: procurementVariancePolicy },
     result.apLedgerOutcome.affectedPurchaseOrderIds);
-  return { result: { ...result, transitionReview: receipt }, preview };
+  const affectedPaymentIds = advancePlan?.choices.filter(row => row.appliedCents > 0).map(row => row.paymentId) ?? [];
+  const committed = affectedPaymentIds.length ? {
+    ...result, status: preview.after.status, balanceCents: preview.after.balanceCents, paidAmountCents: preview.after.paidCents,
+    apLedgerOutcome: { ...result.apLedgerOutcome, affectedPaymentIds },
+  } : result;
+  return { result: { ...committed, transitionReview: receipt }, preview };
 }
 
 export function createInvoiceTransitionPreview(database: AmendmentDatabase, clock: () => Date) {

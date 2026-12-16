@@ -26,11 +26,15 @@ export async function prepareShipmentCostRevisionBatch(tx: CostEvidenceTransacti
   return result;
 }
 
-export async function recordShipmentCostRevisions(tx: CostEvidenceTransaction, shipmentId: number, actorId: string, now: Date, options: ShipmentRevisionOptions = {}): Promise<{ revisions: RecordedCostRevision[]; issues: CostIssue[] }> {
+export async function recordShipmentCostRevisions(tx: CostEvidenceTransaction, shipmentId: number, actorId: string, now: Date,
+  options: ShipmentRevisionOptions & { purchaseOrderId?: number } = {}): Promise<{ revisions: RecordedCostRevision[]; issues: CostIssue[] }> {
   await lockInventoryCostGraph(tx);
   const { proposals, issues } = await prepareShipmentCostRevisions(tx, shipmentId, options);
   const revisions: RecordedCostRevision[] = [];
-  for (const proposal of proposals) revisions.push(await recordCostRevision(tx, proposal.input, actorId, now, proposal.sourceEvidence));
+  for (const proposal of proposals) {
+    if (options.purchaseOrderId !== undefined && proposal.input.scope.purchaseOrderId !== options.purchaseOrderId) continue;
+    revisions.push(await recordCostRevision(tx, proposal.input, actorId, now, proposal.sourceEvidence));
+  }
   return { revisions, issues };
 }
 

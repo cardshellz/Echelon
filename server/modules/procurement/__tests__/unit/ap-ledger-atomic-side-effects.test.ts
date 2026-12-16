@@ -256,8 +256,8 @@ describe("AP ledger atomic side effects", () => {
     expect(payment).toEqual({ id: 21, paymentNumber: "PAY-20260518-001" });
     expect(mocks.db.transaction).toHaveBeenCalledTimes(1);
     expect(tx.insert).toHaveBeenCalledWith(tables.apPayments);
-    // Both credit-evidence reads and the purchase-order eligibility lock use this transaction.
-    expect(tx.execute).toHaveBeenCalledTimes(3);
+    // Credit evidence, order eligibility, accepted-quantity locks and invoice matches share this transaction.
+    expect(tx.execute).toHaveBeenCalledTimes(5);
     expect(tx.insert).toHaveBeenCalledWith(tables.apPaymentAllocations);
     const paymentWrite = tx.insert.mock.results[tx.insert.mock.calls.findIndex(([table]: [unknown]) => table === tables.apPayments)].value;
     const allocationWrite = tx.insert.mock.results[tx.insert.mock.calls.findIndex(([table]: [unknown]) => table === tables.apPaymentAllocations)].value;
@@ -527,8 +527,8 @@ describe("AP ledger atomic side effects", () => {
     }, tx)).rejects.toThrow("audit unavailable");
 
     expect(tx.insert).toHaveBeenCalledWith(tables.apPayments);
-    // Both credit-evidence reads and the purchase-order eligibility lock use this transaction.
-    expect(tx.execute).toHaveBeenCalledTimes(3);
+    // Credit evidence, order eligibility, accepted-quantity locks and invoice matches share this transaction.
+    expect(tx.execute).toHaveBeenCalledTimes(5);
     expect(tx.insert).toHaveBeenCalledWith(tables.auditEvents);
   });
 

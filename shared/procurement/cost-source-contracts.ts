@@ -129,6 +129,13 @@ export const costSourceRevisionSchema = z.object({
   // The exact extended amount belongs to this many base pieces, not cartons or
   // today's catalog variant factor. Unknown history must retain null.
   basePieces: nonnegativeInteger.nullable(),
+  // A shipment can cover only part of a PO. Its own denominator cannot be
+  // used to distribute the PO's entire freight bill a second time.
+  directLanded: z.object({
+    fingerprint: costFingerprintSchema,
+    totalMills: nonnegativeInteger,
+    basePieces: positiveInteger,
+  }).strict().optional(),
   receiptCostSegments: z.array(receiptCostSegmentSchema).min(1).max(2001).optional(),
   inventoryEffect: costInventoryEffectSchema.optional(),
   evidence: z.enum(COST_SOURCE_EVIDENCE_STATES),
@@ -136,6 +143,9 @@ export const costSourceRevisionSchema = z.object({
   issue: costIssueSchema.nullable(),
   manualOverride: costManualOverrideSchema.nullable(),
 }).strict().superRefine((source, context) => {
+  if (source.directLanded && (source.component !== "landed" || source.scope.kind !== "shipment_line" || source.currency !== "USD")) {
+    context.addIssue({ code: "custom", message: "Direct freight can only supplement a USD shipment allocation." });
+  }
   if (source.receiptCostSegments) {
     if (source.scope.kind !== "purchase_order_line" || source.component === "landed" || source.inventoryEffect
       || source.totalMills === null || source.basePieces === null || !Number.isSafeInteger(source.basePieces)) {

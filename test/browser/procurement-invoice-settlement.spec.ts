@@ -1,0 +1,104 @@
+import { test, expect, type Page } from "@playwright/test";
+import { installFixtures } from "./procurement-fixtures";
+import { invoiceSourceFixture } from "../fixtures/invoice-source";
+import { recordedPaymentReply } from "./procurement-payment-fixtures";
+import type { InvoiceSettlement } from "../../shared/procurement/ap-invoice-settlement";
+import type { ApInvoiceTransitionPreview } from "../../shared/procurement/ap-invoice-transition";
+
+const version = "a".repeat(64);
+const match: InvoiceSettlement = {
+  approvedCents: 205800, payableCents: 205800, heldCents: 4200, version, hasPriceVariance: true,
+  lines: [{ invoiceLineId: 72, lineNumber: 1, purchaseOrderId: 11, purchaseOrderLineId: 51, basis: "accepted",
+    invoicedQty: 1000, acceptedQty: 980, matchedQty: 980, heldQty: 20, approvedCents: 205800, heldCents: 4200,
+    invoiceUnitMills: 21000, orderUnitMills: 20000, differenceMills: 1000 }],
+};
+
+async function setup(page: Page, status: "received" | "approved", override = false) {
+  const failures = await installFixtures(page, { permissions: ["purchasing:view", "purchasing:approve",
+    ...(override ? ["purchasing:override_disputed_payment"] : [])] });
+  await page.route("**/api/vendor-invoices/71", route => route.fulfill({ json: {
+    id: 71, invoiceNumber: "MATCH-71", vendorId: 2, vendorName: "Test supplier", status, currency: "USD",
+    invoicedAmountCents: 210000, paidAmountCents: 0, creditedAmountCents: 0, balanceCents: 210000,
+    match: { ...match, payableCents: status === "approved" ? 205800 : 0 },
+    sourceCapabilities: invoiceSourceFixture("ordinary"), lines: [], poLinks: [], payments: [], attachments: [],
+  } }));
+  await page.goto("/ap-invoices/71?tab=lines");
+  await expect(page.getByRole("region", { name: "Invoice matching" })).toContainText("980 of 1,000 matched");
+  return failures;
+}
+
+test("invoice approval requires an explicit supplier price decision", async ({ page }) => {
+  const failures = await setup(page, "received");
+  const requests: unknown[] = [];
+  let preview: ApInvoiceTransitionPreview;
+  await page.route("**/api/vendor-invoices/71/approve/preview", route => {
+    const document = { currency: "USD", amountCents: 210000, paidCents: 0, balanceCents: 210000 };
+    preview = {
+      invoiceId: 71, action: "approve", previewVersion: version, reason: route.request().postDataJSON().reason,
+      before: { ...document, status: "received", approvedBy: null, approvedAt: null },
+      after: { ...document, status: "approved", approvedBy: "test-user", approvedAt: "2026-12-01T12:00:00.000Z" },
+      impact: { lots: [], orderCosts: [], historicalCosts: [] }, purchaseOrders: [], inventoryValues: [], costReviews: [],
+      match, priceVarianceAccepted: false,
+    };
+    return route.fulfill({ json: preview });
+  });
+  await page.route("**/api/vendor-invoices/71/approve", route => {
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    return route.fulfill({ json: { transitionReview: {
+      preview: { ...preview, priceVarianceAccepted: body.acceptPriceVariance }, actorId: "test-user",
+      actorName: "Purchasing approver", approvedAt: "2026-12-01T12:00:00.000Z",
+    } } });
+  });
+  await page.getByRole("button", { name: "Approve", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Review changes" }).click();
+  await expect(dialog).toContainText("Ordered $2.00 · Invoiced $2.10 · +$0.10 per unit");
+  await expect(dialog).toContainText("20 unmatched · $42.00 held");
+  const approve = dialog.getByRole("button", { name: "Approve invoice" });
+  await expect(approve).toBeDisabled();
+  expect(requests).toEqual([]);
+  await dialog.getByRole("checkbox", { name: "I accept the supplier price differences shown above" }).check();
+  await approve.click();
+  await expect(dialog.getByRole("status")).toContainText("Saved by");
+  expect(requests).toEqual([expect.objectContaining({ acceptPriceVariance: true, previewVersion: version })]);
+  expect(failures).toEqual([]);
+});
+
+for (const override of [false, true]) {
+  test(`invoice payments default to matched units and enforce override permission (${override})`, async ({ page }) => {
+    const failures = await setup(page, "approved", override);
+    const requests: unknown[] = [];
+    await page.route("**/api/ap-payments", route => {
+      const request = route.request(), body = request.postDataJSON();
+      requests.push(body);
+      const reply = recordedPaymentReply(body, request.headers()["idempotency-key"], "test-user");
+      return route.fulfill({ json: { ...reply, applications: [{ allocationId: 1, vendorInvoiceId: 71, appliedAmountCents: 210000 }] } });
+    });
+    await page.getByRole("button", { name: "Record Payment", exact: true }).first().click();
+    const dialog = page.getByRole("dialog");
+    const amount = dialog.getByLabel("Amount ($)", { exact: false });
+    await expect(amount).toHaveValue("2058.00");
+    await amount.fill("2100.00");
+    const reason = dialog.getByLabel("Reason for paying $42.00 on hold");
+    if (!override) {
+      await expect(reason).toHaveCount(0);
+      await expect(dialog.getByText("Pay the matched amount or request a disputed payment override.")).toBeVisible();
+      await expect(dialog.getByRole("button", { name: "Record Payment", exact: true })).toBeDisabled();
+      expect(requests).toHaveLength(0);
+    } else {
+      const submit = dialog.getByRole("button", { name: "Override and record payment" });
+      await expect(submit).toBeDisabled();
+      await reason.fill("Supplier accommodation");
+      await amount.fill("2099.00");
+      await expect(submit).toBeDisabled();
+      await amount.fill("2100.00");
+      await reason.fill("Supplier accommodation");
+      await submit.click();
+      await expect(dialog).toHaveCount(0);
+      expect(requests).toMatchObject([{ allocations: [{ vendorInvoiceId: 71, appliedAmountCents: 210000,
+        disputeOverride: { amountCents: 4200, reason: "Supplier accommodation", settlementVersion: version } }] }]);
+    }
+    expect(failures).toEqual([]);
+  });
+}

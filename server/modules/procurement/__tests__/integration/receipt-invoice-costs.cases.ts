@@ -1,4 +1,5 @@
 import type { ShipmentTrackingService } from "../../application/shipment-tracking.service";
+import { valuationAction } from "./valuation-approval.cases";
 import type { ReceivingLine } from "@shared/schema/procurement.schema";
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
@@ -384,7 +385,7 @@ export function registerReceiptInvoiceCostCases(fixture: {
         expect(await state()).toEqual(before);
       },
     );
-    it("updates actual and provisional inventory flags separately after freight is posted", async () => {
+    it("keeps invoice-matched receipts provisional until all charges and the valuation are approved", async () => {
       const { rows } = await setup(),
         { body } = await review([rows[0]]);
       expect((await post("", body, randomUUID())).status).toBe(200);
@@ -396,9 +397,11 @@ export function registerReceiptInvoiceCostCases(fixture: {
             "SELECT cost_provisional FROM inventory.inventory_lots ORDER BY id",
           )
         ).rows,
-      ).toEqual([{ cost_provisional: 0 }, { cost_provisional: 1 }]);
+      ).toEqual([{ cost_provisional: 1 }, { cost_provisional: 1 }]);
       const final = await review(rows);
       expect((await post("", final.body, randomUUID())).status).toBe(200);
+      const valuation = valuationAction(fixture.database(), fixture.at);
+      expect(await valuation.approve(await valuation.preview())).toMatchObject({ httpStatus: 200 });
       expect(
         (
           await query(
@@ -413,6 +416,8 @@ export function registerReceiptInvoiceCostCases(fixture: {
       expect((await post("", reviewed.body, randomUUID())).status).toBe(200);
       await fixture.shipments().finalizeAllocations(1, fixture.actorId);
       await fixture.shipments().pushLandedCostsToLots(1, fixture.actorId);
+      const valuation = valuationAction(fixture.database(), fixture.at);
+      expect(await valuation.approve(await valuation.preview())).toMatchObject({ httpStatus: 200 });
       const before = (
         await query(
           "SELECT id,qty_on_hand,product_total_cost_mills,packaging_total_cost_mills,cost_provisional FROM inventory.inventory_lots ORDER BY id",
@@ -454,7 +459,7 @@ export function registerReceiptInvoiceCostCases(fixture: {
             "SELECT cost_provisional FROM inventory.inventory_lots ORDER BY id",
           )
         ).rows,
-      ).toEqual([{ cost_provisional: 1 }, { cost_provisional: 0 }]);
+      ).toEqual([{ cost_provisional: 1 }, { cost_provisional: 1 }]);
       expect((await context()).approvals[1]).toEqual(approvals[0]);
     });
     it("keeps a second received batch provisional until its own invoice is assigned", async () => {

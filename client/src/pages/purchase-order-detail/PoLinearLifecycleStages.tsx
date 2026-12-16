@@ -14,12 +14,12 @@ import {
   Plus,
   Send,
   Ship,
-  Trash2,
   Truck,
   AlertTriangle,
   XCircle,
 } from "lucide-react";
 import { VoidVendorBillDialog } from "@/features/purchasing/VoidVendorBillDialog";
+import { PoDirectCharges } from "@/features/purchasing/PoDirectCharges";
 import {
   PoSeamlessFreightDutyDialog,
   usePoDirectLandedCosts,
@@ -50,6 +50,7 @@ import { apiRequest } from "@/lib/queryClient";
 import {
   formatLandedCostPerPiece,
   projectPoLineLandedCosts,
+  projectPoLandedTotals,
 } from "@shared/procurement/po-line-landed-cost";
 import type { PurchaseLineShipping } from "@shared/procurement/purchase-line-shipping";
 import { formatIntegerCents } from "@shared/utils/format-integer-cents";
@@ -247,46 +248,18 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
   );
   const lineReceivingBreakdown = summarizePoLineReceiving(lines, shippingByLine);
   const activeShipments = linkedShipments.filter((s) => s.status !== "cancelled");
-  const poDirectLanded = usePoDirectLandedCosts(
-    poId,
-    activeShipments.length === 0 && (po.currency ?? "USD") === "USD",
-  );
-  const poDirectCharges = poDirectLanded.data?.charges ?? [];
-  const poDirectAllocByLine = new Map(
-    (poDirectLanded.data?.lineAllocations ?? []).map((row) => [row.purchaseOrderLineId, row]),
-  );
-
-  const removePoDirectChargeMutation = useMutation({
-    mutationFn: async (chargeId: number) => {
-      const res = await apiRequest("DELETE", `/api/purchase-orders/${poId}/landed-costs/${chargeId}`);
-      return res.json();
-    },
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({
-        predicate: (q) =>
-          typeof q.queryKey[0] === "string" &&
-          (q.queryKey[0].startsWith(`/api/purchase-orders/${poId}`) ||
-            q.queryKey[0] === "/api/purchase-orders"),
-      });
-      toast({
-        title: "Landed charge removed",
-        description: "FIFO inventory lots and order COGS updated.",
-      });
-    },
-    onError: (err: Error) => {
-      toast({ title: "Error", description: err.message, variant: "destructive" });
-    },
-  });
+  const poDirectLanded = usePoDirectLandedCosts(poId, po.currency === "USD");
+  const direct = poDirectLanded.isSuccess ? poDirectLanded.data : undefined;
+  const totals = projectPoLandedTotals(shipmentCosts.data, direct);
+  const pendingDirectCount = direct?.pendingChargeIds?.length ?? 0;
 
   const allShipmentsDeliveredOrLater =
     activeShipments.length > 0 &&
     activeShipments.every((s) => ["delivered", "costing", "closed"].includes(s.status));
 
   const activeInvoices = invoices.filter((inv: any) => inv.status !== "voided");
-  const effectiveInventoryCostingStatus =
-    activeShipments.length === 0 && poDirectCharges.length > 0
-      ? "applied"
-      : shipmentCosts.data?.summary.inventoryCosting;
+  const effectiveInventoryCostingStatus = pendingDirectCount || poDirectLanded.isError
+    ? "review_required" : shipmentCosts.data?.summary.inventoryCosting;
 
   const stages = computePoLinearStageStates({
     poStatus: po.status,
@@ -301,11 +274,12 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
     linkedInvoicesCount: activeInvoices.length,
     inventoryCostingStatus: effectiveInventoryCostingStatus,
     costReviewLinesCount: shipmentCosts.data?.summary.reviewLines ?? 0,
-    unallocatedChargeCount: shipmentCosts.data?.summary.unallocatedChargeCount ?? 0,
+    unallocatedChargeCount: (shipmentCosts.data?.summary.unallocatedChargeCount ?? 0) + pendingDirectCount,
   });
 
   const stageMap = new Map(stages.map((s) => [s.id, s]));
-  const landedCosts = projectPoLineLandedCosts({ poHeader: po, poLines: lines, costs: shipmentCosts.data });
+  const landedCosts = projectPoLineLandedCosts({ poHeader: po, poLines: lines, costs: shipmentCosts.data,
+    direct: po.currency === "USD" ? direct ?? null : undefined });
   const landedByLine = new Map(
     landedCosts.status === "complete"
       ? landedCosts.lines.map((line) => [line.purchaseOrderLineId, line])
@@ -475,17 +449,9 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                     const ordered = Number(shipInfo?.line.orderedPieces ?? line.orderQty) || 0;
                     const received = Number(shipInfo?.line.receivedPieces ?? line.receivedQty) || 0;
                     const landedLine = landedByLine.get(line.id);
-                    const poDirectAlloc = poDirectAllocByLine.get(line.id);
-                    const landedUnitDisplay =
-                      activeShipments.length === 0 && poDirectCharges.length > 0 && poDirectAlloc
-                        ? (formatLandedCostPerPiece(
-                            Number(line.lineTotalCents || 0) + poDirectAlloc.totalAllocatedCents,
-                            poDirectAlloc.basePieces,
-                            currency,
-                          ) ?? "—")
-                        : landedLine
-                          ? (formatLandedCostPerPiece(landedLine.totalCents, landedLine.pieces, currency) ?? "—")
-                          : "—";
+                    const landedUnitDisplay = landedLine
+                      ? formatLandedCostPerPiece(landedLine.totalCents, landedLine.pieces, currency) ?? "—"
+                      : "—";
                     return (
                       <TableRow key={line.id}>
                         <TableCell className="py-2 max-w-[240px]">
@@ -825,58 +791,19 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
               </div>
             </div>
 
-            {activeShipments.length === 0 ? (
-              <div className="space-y-2">
-                {poDirectCharges.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">
-                    Receive PO-direct and click <strong>+ Add Freight / Duty / Tariff</strong> anytime (before or weeks after dock receipt) to allocate carrier or customs bills into FIFO COGS—or create an Inbound Shipment for multi-PO containers.
-                  </p>
-                ) : (
-                  <div className="space-y-1.5">
-                    {poDirectCharges.map((charge) => (
-                      <div
-                        key={charge.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs"
-                      >
-                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                          <Badge variant="outline" className="text-[11px] capitalize">
-                            {charge.costType.replace(/_/g, " ")}
-                          </Badge>
-                          <span className="truncate font-medium">
-                            {charge.description || charge.vendorName || "PO Landed Charge"}
-                          </span>
-                          {charge.invoiceNumber && (
-                            <span className="font-mono text-muted-foreground">#{charge.invoiceNumber}</span>
-                          )}
-                          <span className="text-[11px] text-muted-foreground">
-                            ({charge.allocationMethod === "by_value"
-                              ? "By Value"
-                              : charge.allocationMethod === "by_quantity"
-                                ? "By Qty"
-                                : "By Line Count"})
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono font-semibold">{formatCents(charge.amountCents)}</span>
-                          {hasPurchasingEdit && po.status !== "cancelled" && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              className="h-6 w-6 p-0 text-destructive"
-                              aria-label="Remove PO landed charge"
-                              disabled={removePoDirectChargeMutation.isPending}
-                              onClick={() => removePoDirectChargeMutation.mutate(charge.id)}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </Button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
+            {poDirectLanded.isError && (
+              <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+                Direct charge history could not be loaded.
+                <Button variant="outline" size="sm" onClick={() => void poDirectLanded.refetch()}>Reload direct charges</Button>
               </div>
+            )}
+            {direct && direct.charges.length > 0 && (
+              <PoDirectCharges key={poId} costs={direct}
+                canRemove={hasPurchasingEdit && canApprovePurchasing && po.status !== "cancelled"
+                  && !poDirectLanded.isFetching && activeShipments.length === 0} />
+            )}
+            {activeShipments.length === 0 ? (
+              <p className="text-sm text-muted-foreground">Receive directly on this order or create a shipment to track delivery.</p>
             ) : (
               <div className="space-y-1.5">
                 {activeShipments.map((shipment) => {
@@ -1049,74 +976,23 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
               )}
             </div>
 
-            {(() => {
-              const poSupplierAmountCents =
-                shipmentCosts.data?.summary.poAmountCents ?? Number(po.totalCents ?? 0);
-              const poDirectFreightCents =
-                activeShipments.length === 0 ? (poDirectLanded.data?.freightCents ?? 0) : 0;
-              const poDirectDutyAndOtherCents =
-                activeShipments.length === 0
-                  ? (poDirectLanded.data?.dutyCents ?? 0) + (poDirectLanded.data?.otherCents ?? 0)
-                  : 0;
-              const poDirectTotalCents =
-                activeShipments.length === 0 ? (poDirectLanded.data?.totalCents ?? 0) : 0;
-
-              if (!shipmentCosts.data && poDirectCharges.length === 0) {
-                return (
-                  <p className="text-xs text-muted-foreground">
-                    Landed cost totals combine supplier quotes, freight, duties, and any post-receipt invoice updates into FIFO inventory lots.
-                  </p>
-                );
-              }
-
-              const freightTotal =
-                shipmentCosts.data?.totals.freightCents != null
-                  ? shipmentCosts.data.totals.freightCents + poDirectFreightCents
-                  : activeShipments.length === 0
-                    ? Number(po.shippingCostCents ?? 0) + poDirectFreightCents
-                    : null;
-              const dutyTotal =
-                shipmentCosts.data?.totals.dutyCents != null
-                  ? shipmentCosts.data.totals.dutyCents + poDirectDutyAndOtherCents
-                  : activeShipments.length === 0
-                    ? Number(po.taxCents ?? 0) + poDirectDutyAndOtherCents
-                    : null;
-              const combinedTotal =
-                shipmentCosts.data?.totals.combinedCostCents != null
-                  ? shipmentCosts.data.totals.combinedCostCents + poDirectTotalCents
-                  : activeShipments.length === 0
-                    ? poSupplierAmountCents + poDirectTotalCents
-                    : null;
-
-              return (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-md bg-muted/40 p-2.5 text-xs">
-                  <div>
-                    <div className="text-muted-foreground">Supplier PO</div>
-                    <div className="font-mono font-semibold mt-0.5">
-                      {formatIntegerCents(poSupplierAmountCents, currency)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-muted-foreground">Freight</div>
-                    <div className="font-mono font-semibold mt-0.5">
-                      {freightTotal != null ? formatIntegerCents(freightTotal, currency) : "Incomplete"}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-muted-foreground">Duties &amp; Tax</div>
-                    <div className="font-mono font-semibold mt-0.5">
-                      {dutyTotal != null ? formatIntegerCents(dutyTotal, currency) : "Incomplete"}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-muted-foreground">Total Landed</div>
-                    <div className="font-mono font-bold text-primary mt-0.5">
-                      {combinedTotal != null ? formatIntegerCents(combinedTotal, currency) : "Incomplete"}
-                    </div>
-                  </div>
+            <dl className="grid grid-cols-2 gap-3 rounded-md bg-muted/40 p-3 text-sm">
+              {([
+                ["Supplier PO", shipmentCosts.data?.summary.poAmountCents],
+                ["Freight", totals.freightCents],
+                ["Duties & tax", totals.dutyCents],
+                ...(totals.otherCents ? [["Other charges", totals.otherCents] as const] : []),
+                ["Total landed", totals.combinedCostCents],
+              ] as const).map(([label, amount]) => (
+                <div key={label}>
+                  <dt className="text-muted-foreground">{label}</dt>
+                  <dd className="mt-1 font-medium tabular-nums">
+                    {amount != null ? formatIntegerCents(amount, currency) : "Incomplete"}
+                  </dd>
                 </div>
-              );
-            })()}
+              ))}
+            </dl>
+            {totals.issue && !poDirectLanded.isLoading && <p role="status" className="text-sm">{totals.issue}</p>}
           </CardContent>
         </Card>
       </div>

@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import type pg from "pg";
 import { apInvoiceTransitionPreviewSchema, type ApInvoiceTransitionAction } from "@shared/procurement/ap-invoice-transition";
 import { createInvoiceTransitionPreview, createInvoiceTransitionHistory } from "../../application/ap-invoice-transition.service";
+import { registerInvoiceAdvanceCases } from "./ap-invoice-advance.cases";
 import { createApInvoiceCommands } from "../../application/ap-invoice-commands";
 import { createDrizzleFinancialCommandRepository } from "../../../../platform/commands/command-results.repository";
 import { hashHttpFinancialCommand } from "../../../../platform/commands/http-command";
@@ -18,6 +19,7 @@ export function registerApInvoiceTransitionCases(fixture: {
   receive: () => Promise<unknown>; consume: () => Promise<unknown>;
   finalizeFreight: () => Promise<unknown>;
 }) {
+  registerInvoiceAdvanceCases(fixture);
   const query = (text: string, values?: unknown[]) => fixture.pool().query(text, values);
   const preview = () => createInvoiceTransitionPreview(fixture.database(), () => fixture.at);
   const commands = (at = fixture.at) => createApInvoiceCommands(createDrizzleFinancialCommandRepository(fixture.database()), () => at);
@@ -55,7 +57,8 @@ export function registerApInvoiceTransitionCases(fixture: {
   }
   async function review(action: ApInvoiceTransitionAction, actor = fixture.actorId) {
     const result = apInvoiceTransitionPreviewSchema.parse(await preview()(71, action, { reason }, actor));
-    return { preview: result, body: { reason, previewVersion: result.previewVersion } };
+    return { preview: result, body: { reason, previewVersion: result.previewVersion,
+      ...(result.match?.hasPriceVariance ? { acceptPriceVariance: true } : {}) } };
   }
   async function approve() { const reviewed = await review("approve"); return save("approve", reviewed.body); }
 
@@ -216,7 +219,8 @@ export function registerApInvoiceTransitionCases(fixture: {
         idempotencyKey: randomUUID(), requestHash: hashHttpFinancialCommand({ ...scope, body }) })).toMatchObject({ httpStatus: 200 });
       const assignments = (await query("SELECT * FROM procurement.receipt_invoice_cost_allocations ORDER BY id")).rows;
       const approved = (await query("SELECT product_total_cost_mills::text,cost_provisional FROM inventory.inventory_lots ORDER BY id")).rows;
-      expect(approved).toEqual([{ product_total_cost_mills: "1200000", cost_provisional: 0 }]);
+      // Assigning an invoice updates price. Finalizing valuation is a separate approval.
+      expect(approved).toEqual([{ product_total_cost_mills: "1200000", cost_provisional: 1 }]);
       const dispute = await review("dispute");
       expect(dispute.preview.costReviews[0]).toMatchObject({ state: "review_required", issues: expect.arrayContaining([expect.objectContaining({ code: "RECEIPT_INVOICE_ALLOCATION_REVIEW" })]) });
       await save("dispute", dispute.body);
@@ -250,7 +254,15 @@ export function registerApInvoiceTransitionCases(fixture: {
         expect(await post("/71/approve", {})).toMatchObject({ status: 400 });
         const response = await post("/71/approve/preview", { reason });
         expect(response.status).toBe(200); const reviewed = apInvoiceTransitionPreviewSchema.parse(response.body);
-        expect(await post("/71/approve", { reason, previewVersion: reviewed.previewVersion })).toMatchObject({ status: 200, body: { transitionReview: { preview: { action: "approve" } } } });
+        expect(reviewed.match).toMatchObject({ hasPriceVariance: true, payableCents: 13000, heldCents: 0,
+          lines: [{ invoiceUnitMills: 12000, orderUnitMills: 10000, differenceMills: 2000 }] });
+        const before = await snapshot();
+        expect(await post("/71/approve", { reason, previewVersion: reviewed.previewVersion })).toMatchObject({
+          status: 409, body: { details: { code: "AP_INVOICE_PRICE_ACCEPTANCE_REQUIRED" } } });
+        expect(await snapshot()).toEqual(before);
+        expect(await post("/71/approve", { reason, previewVersion: reviewed.previewVersion, acceptPriceVariance: true })).toMatchObject({
+          status: 200, body: { transitionReview: { preview: { action: "approve", priceVarianceAccepted: true } } } });
+        expect((await query("SELECT unit_cost_mills::text FROM procurement.purchase_order_lines WHERE id=21")).rows).toEqual([{ unit_cost_mills: "10000" }]);
         const history = await requestLocalHttp(endpoint + "/71/transition-history"); expect(history.status).toBe(200); expect(await history.json()).toHaveLength(1);
         expect(await post("/071/approve/preview", { reason })).toMatchObject({ status: 400 });
       });

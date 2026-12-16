@@ -46,7 +46,10 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
 import { financialCommandFetchJson, FinancialCommandRequestError } from "@/lib/financial-command";
+import { ChargeAllocationReview, useChargePreview } from "@/features/purchasing/ChargeAllocationReview";
+import { defaultChargeMethod, fixedChargeMethods, shipmentDefaultAllocation } from "@shared/procurement/charge-allocation-policy";
 import { useAuth } from "@/lib/auth";
+import { ValuationApproval } from "@/features/purchasing/ValuationApproval";
 import { createShipmentCostRecoveryStore, type ShipmentCostCreateRecovery } from "@/lib/shipment-cost-create-recovery";
 import {
   createShipmentCostCommandClient,
@@ -132,16 +135,6 @@ const COST_TYPE_OPTIONS = [
   { value: "other", label: "Other" },
 ];
 
-const MODE_DEFAULT_ALLOCATION: Record<string, string> = {
-  sea_fcl: "by_volume",
-  sea_lcl: "by_volume",
-  air: "by_chargeable_weight",
-  ground: "by_weight",
-  ltl: "by_weight",
-  ftl: "by_weight",
-  parcel: "by_weight",
-  courier: "by_weight",
-};
 
 const ALLOCATION_METHOD_LABELS: Record<string, string> = {
   by_volume: "By Volume",
@@ -152,14 +145,6 @@ const ALLOCATION_METHOD_LABELS: Record<string, string> = {
   by_line_count: "By Line Count",
 };
 
-// Cost types that force a specific allocation method
-const COST_TYPE_ALLOCATION_OVERRIDES: Record<string, string> = {
-  duty: "by_value",
-  tax: "by_value",
-  brokerage: "by_line_count",
-  inspection: "by_line_count",
-  platform_fee: "by_line_count",
-};
 
 const ALLOCATION_METHOD_OPTIONS = [
   { value: "default", label: "Default" },
@@ -425,6 +410,11 @@ export default function InboundShipmentDetail() {
     costDate: "",
   });
   const purchaseTaxTypes = usePurchaseTaxTypes(newCost.costType === "tax");
+  const canOverrideAllocation = hasPermission("purchasing", "approve");
+  const chargeReview = useChargePreview({ shipmentId, newCost });
+  const [proposedMethod, setProposedMethod] = useState<"by_value" | "by_quantity" | null>(null);
+  const splitReview = useChargePreview({ shipmentId, proposedMethod });
+
 
   // Edit cost form
   const [editingCost, setEditingCost] = useState<ShipmentCostEditor | null>(null);
@@ -503,6 +493,7 @@ export default function InboundShipmentDetail() {
     enabled: !!shipmentId,
   });
 
+  const freightDefault = shipment?.allocationMethodDefault ?? shipmentDefaultAllocation(shipment?.mode);
   const { data: shipmentPoReceiveOptions, isLoading: loadingShipmentPoReceiveOptions } = useQuery<any>({
     queryKey: [`/api/inbound-shipments/${shipmentId}/po-receive-options`],
     enabled: poPickerOpen && !!shipmentId,
@@ -1028,7 +1019,10 @@ export default function InboundShipmentDetail() {
   const addCostMutation = useMutation({
     mutationFn: async ({ originatingShipmentId, form, recoveryBody }: { originatingShipmentId: number; form: ShipmentCostForm; recoveryBody?: ReturnType<typeof createShipmentCostPayload> }) => {
       if (!costRecoveryStore) throw new Error("Sign in before creating a shipment cost.");
-      await costCommands.execute({ method: "POST", shipmentId: originatingShipmentId, body: recoveryBody ?? createShipmentCostPayload(form) });
+      await costCommands.execute({ method: "POST", shipmentId: originatingShipmentId, body: recoveryBody ?? {
+        ...createShipmentCostPayload(form), ...(chargeReview.result ? { allocationVersion: chargeReview.result.version } : {}),
+      } });
+      chargeReview.clear();
     },
     onMutate: () => captureNavigation(),
     onSuccess: async (_data, variables, context) => {
@@ -1129,11 +1123,15 @@ export default function InboundShipmentDetail() {
   });
 
   const switchAllocationMethodMutation = useMutation({
-    mutationFn: async (method: "by_value" | "by_quantity" | "by_line_count") => {
-      const res = await apiRequest("POST", `/api/inbound-shipments/${shipmentId}/switch-allocation-method`, { method });
+    mutationFn: async (method: "by_value" | "by_quantity") => {
+      if (!splitReview.result || splitReview.result.pending) throw new Error("Review the charge split first.");
+      const res = await apiRequest("POST", `/api/inbound-shipments/${shipmentId}/switch-allocation-method`,
+        { method, expectedVersion: splitReview.result.version });
       return res.json();
     },
     onSuccess: async (data, method) => {
+      splitReview.clear();
+      setProposedMethod(null);
       await refreshShipmentCostingViews();
       void queryClient.invalidateQueries({ queryKey: [`/api/inbound-shipments/${shipmentId}/cost-review`] });
       void queryClient.invalidateQueries({ queryKey: ["/api/inbound-shipments"] });
@@ -1148,6 +1146,7 @@ export default function InboundShipmentDetail() {
       });
     },
     onError: (err: Error) => {
+      splitReview.clear();
       toast({ title: "Could not switch allocation basis", description: err.message, variant: "destructive" });
     },
   });
@@ -1211,8 +1210,8 @@ export default function InboundShipmentDetail() {
         return;
       }
       toast({
-        title: "Costing completed & shipment closed",
-        description: "Finalized landed costs have been applied to FIFO lots, child lots, and order COGS.",
+        title: "Shipment closed",
+        description: "Review final costs on each purchase order to approve the inventory value.",
       });
     },
     onError: (err: Error, _vars, context) => {
@@ -1405,14 +1404,14 @@ export default function InboundShipmentDetail() {
               if (c.state === "finalized_closed") {
                 return (
                   <span className="inline-flex items-center rounded-full border border-emerald-600 bg-emerald-600 px-2.5 py-0.5 text-xs font-medium text-white">
-                    PO Landed Finalized ✓
+                    Shipment closed
                   </span>
                 );
               }
               if (c.state === "provisional_live") {
                 return (
                   <span className="inline-flex items-center rounded-full border border-sky-300 bg-sky-50 px-2.5 py-0.5 text-xs font-medium text-sky-900 dark:border-sky-700 dark:bg-sky-950/50 dark:text-sky-200">
-                    Provisional Freight Live · Needs Close
+                    Provisional freight
                   </span>
                 );
               }
@@ -1442,6 +1441,9 @@ export default function InboundShipmentDetail() {
                 legacyPurchaseOrderIds={linkedPurchaseOrderIds}
                 hrefFor={(id, poNumber) => procurementNavigation.childHref(`/purchase-orders/${id}?tab=shipments&poScope=${id}&document=${encodeURIComponent(poNumber)}`, { currentLabel: shipment.shipmentNumber })}
               />
+              {user?.id && hasPermission("purchasing", "approve") && ["costing", "closed", "delivered"].includes(shipment.status)
+                && linkedPurchaseOrderIds.map(orderId => <ValuationApproval key={`${user.id}:${orderId}`}
+                  orderId={orderId} userId={user.id} label={linkedPurchaseOrderIds.length > 1 ? `Review PO #${orderId} costs` : "Review final costs"} />)}
             </div>
           )}
 
@@ -1891,15 +1893,15 @@ export default function InboundShipmentDetail() {
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                        3. Landed Cost &amp; Close
+                        3. Shipment charges
                       </div>
                       <div className="text-[11px] text-muted-foreground/80">
-                        Owner: <span className="font-mono">Costing → COGSService</span>
+                        Approve final costs on each purchase order.
                       </div>
                     </div>
                     {shipment.status === "closed" ? (
                       <Badge className="bg-emerald-600 text-white text-[11px]">
-                        Finalized &amp; Closed ✓
+                        Shipment closed
                       </Badge>
                     ) : dimBlockerCount > 0 ? (
                       <Badge variant="destructive" className="text-[11px]">
@@ -1923,8 +1925,7 @@ export default function InboundShipmentDetail() {
                   <p className="text-xs text-muted-foreground leading-relaxed pt-1">
                     {shipment.status === "closed" ? (
                       <>
-                        <strong className="font-mono text-foreground">{formatCents(effectiveChargesCents)}</strong> locked as{" "}
-                        <strong className="text-foreground">PO Landed</strong> across all FIFO lots, child lots, and order COGS.
+                        <strong className="font-mono text-foreground">{formatCents(effectiveChargesCents)}</strong> in recorded charges. Review changes before updating previously approved costs.
                       </>
                     ) : dimBlockerCount > 0 ? (
                       <>
@@ -1967,8 +1968,8 @@ export default function InboundShipmentDetail() {
                         size="sm"
                         variant="outline"
                         className="flex-1 text-xs"
-                        disabled={switchAllocationMethodMutation.isPending}
-                        onClick={() => switchAllocationMethodMutation.mutate("by_value")}
+                        disabled={!canOverrideAllocation || switchAllocationMethodMutation.isPending}
+                        onClick={() => setProposedMethod("by_value")}
                       >
                         Split by Product Value
                       </Button>
@@ -1976,8 +1977,8 @@ export default function InboundShipmentDetail() {
                         size="sm"
                         variant="outline"
                         className="text-xs"
-                        disabled={switchAllocationMethodMutation.isPending}
-                        onClick={() => switchAllocationMethodMutation.mutate("by_quantity")}
+                        disabled={!canOverrideAllocation || switchAllocationMethodMutation.isPending}
+                        onClick={() => setProposedMethod("by_quantity")}
                       >
                         By Qty
                       </Button>
@@ -2017,7 +2018,7 @@ export default function InboundShipmentDetail() {
                         onClick={() => completeCostingMutation.mutate()}
                       >
                         <CheckCircle className="h-3.5 w-3.5 mr-1" />
-                        {completeCostingMutation.isPending ? "Closing..." : "Close & Lock COGS"}
+                        {completeCostingMutation.isPending ? "Closing..." : "Close shipment"}
                       </Button>
                     </div>
                   )}
@@ -2236,9 +2237,9 @@ export default function InboundShipmentDetail() {
                         <Button
                           size="sm"
                           variant="outline"
-                          className="border-red-300 bg-white text-red-900 hover:bg-red-100"
-                          disabled={switchAllocationMethodMutation.isPending}
-                          onClick={() => switchAllocationMethodMutation.mutate("by_value")}
+                          className="border-destructive/40 text-destructive hover:bg-destructive/10"
+                          disabled={!canOverrideAllocation || switchAllocationMethodMutation.isPending}
+                          onClick={() => setProposedMethod("by_value")}
                         >
                           Split by Product Value Instead
                         </Button>
@@ -2645,7 +2646,7 @@ export default function InboundShipmentDetail() {
                         <TableCell className="text-xs">
                           {cost.allocationMethod
                             ? ALLOCATION_METHOD_LABELS[cost.allocationMethod] || cost.allocationMethod.replace(/_/g, " ")
-                            : `Default (${ALLOCATION_METHOD_LABELS[MODE_DEFAULT_ALLOCATION[shipment?.mode] || "by_volume"] || "By Volume"})`}
+                            : `Default (${ALLOCATION_METHOD_LABELS[freightDefault] || "By Volume"})`}
                         </TableCell>
                         <TableCell>
                           <Badge variant="outline" className="text-xs whitespace-normal">{costInvoiceStatus(cost)}</Badge>
@@ -2762,7 +2763,7 @@ export default function InboundShipmentDetail() {
                     <ShipmentCostUpdateAction key={shipment.id} shipmentId={shipment.id} onMeasurementsNeeded={() => setShowMeasurementCorrection(true)} />
                   </details>
                 </div> : <div className="space-y-2 rounded-md bg-muted/40 p-3">
-                  <p className="text-sm">Update shipment costs recalculates this split and updates stock and sold-order costs. {shipment.status === "closed" && "This shipment stays closed; cost adjustments are recorded automatically."}</p>
+                  <p className="text-sm">Updating shipment costs recalculates this split. Changes to approved costs require a new purchase order review.</p>
                   <ShipmentCostUpdateAction key={shipment.id} shipmentId={shipment.id} disabled={allocationStatusError || lines.length === 0} onMeasurementsNeeded={() => setShowMeasurementCorrection(true)} />
                 </div> : shipment.status !== "cancelled" && <div className="space-y-2">
                   <p className="text-sm text-muted-foreground">The charge split updates when charges change. Stock and sold-order costs are updated when the shipment closes.</p>
@@ -3308,6 +3309,27 @@ export default function InboundShipmentDetail() {
       </Dialog>
 
       {/* ═══════ Add Cost Dialog ═══════ */}
+      <Dialog open={!!proposedMethod} onOpenChange={open => {
+        if (!open && !switchAllocationMethodMutation.isPending) { splitReview.clear(); setProposedMethod(null); }
+      }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Review the shipment split</DialogTitle>
+            <DialogDescription>
+              {proposedMethod === "by_value" ? "Split by product value" : "Split by quantity"}.
+              This replaces measurement-based overrides. Invoice-linked charges stay protected.
+            </DialogDescription>
+          </DialogHeader>
+          {splitReview.result && <ChargeAllocationReview result={splitReview.result} />}
+          <Button disabled={!canOverrideAllocation || splitReview.pending || switchAllocationMethodMutation.isPending || !!splitReview.result?.pending}
+            onClick={() => proposedMethod && (splitReview.result
+              ? switchAllocationMethodMutation.mutate(proposedMethod)
+              : splitReview.preview(() => ({ endpoint: "/api/inbound-shipments/" + shipmentId + "/allocation", body: { method: proposedMethod } })))}>
+            {splitReview.result ? "Apply split" : "Preview split"}
+          </Button>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={showAddCostDialog} onOpenChange={(open) => { if (!addCostMutation.isPending) setShowAddCostDialog(open); }}>
         <DialogContent className="max-w-3xl max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
@@ -3323,7 +3345,7 @@ export default function InboundShipmentDetail() {
                 ...prev,
                 costType: v,
                 ...(v !== "tax" ? { taxTypeId: "" } : {}),
-                allocationMethod: COST_TYPE_ALLOCATION_OVERRIDES[v] || "default",
+                allocationMethod: fixedChargeMethods[v] || "default",
               }))}>
                 <SelectTrigger className="h-10">
                   <SelectValue />
@@ -3348,6 +3370,9 @@ export default function InboundShipmentDetail() {
             </div>}
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-2">
+                <Label htmlFor="charge-reference">Bill or line reference</Label>
+                <Input id="charge-reference" value={newCost.sourceReference ?? ""} maxLength={100}
+                  onChange={event => setNewCost({ ...newCost, sourceReference: event.target.value })} />
                 <Label>Date</Label>
                 <Input
                   type="date"
@@ -3401,14 +3426,14 @@ export default function InboundShipmentDetail() {
               </div>
               <div className="space-y-2">
                 <Label>Allocation Method</Label>
-                <Select value={newCost.allocationMethod} onValueChange={(v) => setNewCost((prev) => ({ ...prev, allocationMethod: v }))}>
+                <Select disabled={!canOverrideAllocation || !!fixedChargeMethods[newCost.costType]} value={newCost.allocationMethod} onValueChange={(v) => setNewCost((prev) => ({ ...prev, allocationMethod: v }))}>
                   <SelectTrigger className="h-10">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     {ALLOCATION_METHOD_OPTIONS.map((opt) => {
                       const label = opt.value === "default"
-                        ? `Default (${ALLOCATION_METHOD_LABELS[MODE_DEFAULT_ALLOCATION[shipment?.mode] || "by_volume"] || "By Volume"})`
+                        ? `Default (${ALLOCATION_METHOD_LABELS[defaultChargeMethod(newCost.costType, freightDefault)] || "By Volume"})`
                         : opt.label;
                       return <SelectItem key={opt.value} value={opt.value}>{label}</SelectItem>;
                     })}
@@ -3418,7 +3443,13 @@ export default function InboundShipmentDetail() {
             </div>
 
             </fieldset>
-            <div className="flex gap-2 justify-end">
+            {chargeReview.result && <ChargeAllocationReview result={chargeReview.result} />}
+            <div className="flex flex-wrap gap-2 justify-end">
+              {!costCreateRecovery && <Button type="button" variant="outline"
+                disabled={chargeReview.pending || addCostMutation.isPending || !newCost.amount}
+                onClick={() => chargeReview.preview(() => ({
+                  endpoint: "/api/inbound-shipments/" + shipmentId + "/costs", body: createShipmentCostPayload(newCost),
+                }))}>Preview split</Button>}
               <Button variant="outline" disabled={addCostMutation.isPending} onClick={() => setShowAddCostDialog(false)}>{costCreateRecovery ? "Close" : "Cancel"}</Button>
               <Button
                 onClick={() => addCostMutation.mutate({ originatingShipmentId: shipmentId!, form: newCost, recoveryBody: costCreateRecovery?.body })}
@@ -3454,7 +3485,7 @@ export default function InboundShipmentDetail() {
                 <Select disabled={editingCost.economicFieldsLocked} value={editingCost.costType} onValueChange={(v) => setEditingCost((prev: any) => ({
                   ...prev,
                   costType: v,
-                  allocationMethod: COST_TYPE_ALLOCATION_OVERRIDES[v] || prev.allocationMethod,
+                  allocationMethod: fixedChargeMethods[v] || prev.allocationMethod,
                 }))}>
                   <SelectTrigger className="h-10">
                     <SelectValue />
@@ -3521,14 +3552,14 @@ export default function InboundShipmentDetail() {
                 </div>
                 <div className="space-y-2">
                   <Label>Allocation Method</Label>
-                  <Select disabled={editingCost.economicFieldsLocked} value={editingCost.allocationMethod || "default"} onValueChange={(v) => setEditingCost((prev: any) => ({ ...prev, allocationMethod: v }))}>
+                  <Select disabled={editingCost.economicFieldsLocked || !canOverrideAllocation || !!fixedChargeMethods[editingCost.costType]} value={editingCost.allocationMethod || "default"} onValueChange={(v) => setEditingCost((prev: any) => ({ ...prev, allocationMethod: v }))}>
                     <SelectTrigger className="h-10">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       {ALLOCATION_METHOD_OPTIONS.map((opt) => {
                         const label = opt.value === "default"
-                          ? `Default (${ALLOCATION_METHOD_LABELS[MODE_DEFAULT_ALLOCATION[shipment?.mode] || "by_volume"] || "By Volume"})`
+                          ? `Default (${ALLOCATION_METHOD_LABELS[freightDefault] || "By Volume"})`
                           : opt.label;
                         return <SelectItem key={opt.value} value={opt.value}>{label}</SelectItem>;
                       })}

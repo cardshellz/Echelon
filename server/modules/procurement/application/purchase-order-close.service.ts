@@ -3,6 +3,7 @@ import {
   type PoPhysicalStatus,
 } from "@shared/schema/procurement.schema";
 import { isPoLineType } from "@shared/procurement/po-line-type";
+import { confirmedVariance } from "../domain/procurement-variance-policy";
 import {
   buildPhysicalTransitionChange,
   canOrdinarilyClosePurchaseOrder,
@@ -34,7 +35,7 @@ function closeTimestamp(value: Date): Date {
 }
 
 export function normalizePoCloseShortReason(value: unknown): string {
-  if (typeof value !== "string" || value.trim().length === 0) {
+  if (typeof value !== "string" || !confirmedVariance("shortClose", value)) {
     throw new PoLifecycleError("Close-short reason is required", 400, {
       code: "PO_CLOSE_SHORT_REASON_REQUIRED",
     });

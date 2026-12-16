@@ -1,5 +1,11 @@
+import { insertAuditEventSql } from "../../../infrastructure/transactional-audit";
+import { chargeIdentityConflicts } from "../domain/charge-identity";
+import { costFingerprint } from "../../inventory/cost-evidence-values.api";
 import {
+  type PoLandedCostRecord,
+  type PoLandedCostCreateInput,
   poLandedCostCreateSchema,
+  poLandedCostDeleteSchema,
   poLandedCostPatchSchema,
   poLandedCostsResponseSchema,
   type PoLandedCostsResponse,
@@ -57,8 +63,8 @@ export async function recordPoLandedCostRevisionForLine(
   now: Date,
 ): Promise<RecordedCostRevision | null> {
   if (!(await hasPoLandedCostsTable(tx))) return null;
-  const shipmentCheck = await hasActiveInboundShipmentForPo(tx, purchaseOrderId);
-  if (shipmentCheck.hasShipment) return null;
+  // A link cannot cancel a PO-level bill. Shipment receipts also use this
+  // revision, but distribute it over the purchase interval exactly once.
   const charges = await readPoLandedCostRecords(tx, purchaseOrderId);
   if (charges.length === 0) return null;
   const lines = await readPoProductLinesForLandedCosts(tx, purchaseOrderId);
@@ -135,6 +141,33 @@ async function applyAllPoLandedCostRevisionsInTx(
   };
 }
 
+function checkIdentity(records: readonly PoLandedCostRecord[], input: PoLandedCostCreateInput, excludeId?: number) {
+  const duplicate = records.find(charge => charge.id !== excludeId && chargeIdentityConflicts(
+    { ...charge, reference: charge.invoiceNumber }, { ...input, reference: input.invoiceNumber },
+  ));
+  if (duplicate) throw new PoLandedCostError(
+    "This bill may already be recorded. Review the existing charge or provide distinct bill references.",
+    409, "PO_CHARGE_DUPLICATE", { chargeId: duplicate.id });
+}
+
+function editableCharge(records: readonly PoLandedCostRecord[], id: number): PoLandedCostRecord {
+  const row = records.find(charge => charge.id === id);
+  if (!row) throw new PoLandedCostError("PO landed cost charge not found.", 404, "CHARGE_NOT_FOUND");
+  if (row.vendorInvoiceId !== null) throw new PoLandedCostError("Review this invoice-linked bill in Accounts Payable.", 409, "PO_CHARGE_AP_OWNED");
+  return row;
+}
+
+async function auditCharge(tx: CostEvidenceTransaction, actor: string, timestamp: Date,
+  before: PoLandedCostRecord | null, after: PoLandedCostRecord | null) {
+  const charge = after ?? before;
+  if (!charge) throw new Error("Missing charge audit identity");
+  await insertAuditEventSql(tx, {
+    timestamp, actor, action: "procurement.po_charge." + (!before ? "created" : after ? "updated" : "removed"),
+    target: "po_charge:" + charge.id, changesJson: JSON.stringify({ before, after }),
+    contextJson: JSON.stringify({ purchaseOrderId: charge.purchaseOrderId }),
+  });
+}
+
 export function createPoLandedCostService(
   db: TransactionalDb,
   clock: () => Date = () => new Date(),
@@ -162,8 +195,28 @@ export function createPoLandedCostService(
         dutyCents: allocated.dutyCents,
         otherCents: allocated.otherCents,
         charges,
+        pendingChargeIds: allocated.pendingChargeIds,
         lineAllocations: allocated.lineAllocations,
       });
+    });
+  }
+
+  async function previewPoLandedCost(purchaseOrderId: number, rawBody: unknown) {
+    const parsed = poLandedCostCreateSchema.safeParse(rawBody);
+    if (!parsed.success) throw new PoLandedCostError("Review the amount and allocation method.", 400, "PO_LANDED_COST_INPUT_INVALID");
+    return db.transaction(async tx => {
+      await lockInventoryCostGraph(tx);
+      const po = await lockPurchaseOrderForLandedCosts(tx, purchaseOrderId);
+      if (!po || po.status === "cancelled" || po.currency !== "USD") {
+        throw new PoLandedCostError("Review the purchase order and its currency.", 409, "PO_UNAVAILABLE");
+      }
+      const charges = await readPoLandedCostRecords(tx, purchaseOrderId);
+      checkIdentity(charges, parsed.data);
+      const lines = await readPoProductLinesForLandedCosts(tx, purchaseOrderId);
+      if (!lines.length) throw new PoLandedCostError("Add a product line first.", 409, "PO_NO_PRODUCT_LINES");
+      const allocated = allocatePoLandedCostsAcrossLines(purchaseOrderId, lines, [{ id: 1, ...parsed.data }]);
+      return { version: costFingerprint({ lines, input: parsed.data, charges }), pending: allocated.pendingChargeIds.length > 0,
+        lines: allocated.lineAllocations.map(line => ({ lineId: line.purchaseOrderLineId, sku: line.sku, cents: line.totalAllocatedCents })) };
     });
   }
 
@@ -171,6 +224,7 @@ export function createPoLandedCostService(
     purchaseOrderId: number,
     rawBody: unknown,
     actorId: string,
+    previewVersion?: string,
   ): Promise<PoLandedCostsResponse & { revaluation: { lotsUpdated: number; cogsRowsUpdated: number; totalCogsDeltaCents: number } }> {
     costInteger(purchaseOrderId, "purchaseOrderId", 1);
     if (!actorId || !actorId.trim()) {
@@ -218,7 +272,13 @@ export function createPoLandedCostService(
         throw new PoLandedCostError("Add at least one product line to this PO before recording landed costs.", 409, "PO_NO_PRODUCT_LINES");
       }
 
-      await insertPoLandedCostRecord(tx, purchaseOrderId, input, actorId, now);
+      const existing = await readPoLandedCostRecords(tx, purchaseOrderId);
+      checkIdentity(existing, input);
+      if (previewVersion && previewVersion !== costFingerprint({ lines, input, charges: existing })) {
+        throw new PoLandedCostError("The allocation changed. Review it again.", 409, "CHARGE_PREVIEW_STALE");
+      }
+      const inserted = await insertPoLandedCostRecord(tx, purchaseOrderId, input, actorId, now);
+      await auditCharge(tx, actorId, now, null, inserted);
       const revaluation = await applyAllPoLandedCostRevisionsInTx(tx, purchaseOrderId, actorId, now);
       const charges = await readPoLandedCostRecords(tx, purchaseOrderId);
       const allocated = allocatePoLandedCostsAcrossLines(purchaseOrderId, lines, charges);
@@ -233,6 +293,7 @@ export function createPoLandedCostService(
           dutyCents: allocated.dutyCents,
           otherCents: allocated.otherCents,
           charges,
+          pendingChargeIds: allocated.pendingChargeIds,
           lineAllocations: allocated.lineAllocations,
         }),
         revaluation: {
@@ -286,10 +347,14 @@ export function createPoLandedCostService(
         );
       }
 
+      const existing = await readPoLandedCostRecords(tx, purchaseOrderId);
+      const before = editableCharge(existing, chargeId);
+      checkIdentity(existing, { ...before, ...patch }, chargeId);
       const updated = await updatePoLandedCostRecord(tx, purchaseOrderId, chargeId, patch, now);
       if (!updated) {
         throw new PoLandedCostError("PO landed cost charge not found.", 404, "CHARGE_NOT_FOUND");
       }
+      await auditCharge(tx, actorId, now, before, updated);
 
       const revaluation = await applyAllPoLandedCostRevisionsInTx(tx, purchaseOrderId, actorId, now);
       const lines = await readPoProductLinesForLandedCosts(tx, purchaseOrderId);
@@ -306,6 +371,7 @@ export function createPoLandedCostService(
           dutyCents: allocated.dutyCents,
           otherCents: allocated.otherCents,
           charges,
+          pendingChargeIds: allocated.pendingChargeIds,
           lineAllocations: allocated.lineAllocations,
         }),
         revaluation: {
@@ -321,11 +387,16 @@ export function createPoLandedCostService(
     purchaseOrderId: number,
     chargeId: number,
     actorId: string,
+    rawBody: unknown,
   ): Promise<PoLandedCostsResponse & { revaluation: { lotsUpdated: number; cogsRowsUpdated: number; totalCogsDeltaCents: number } }> {
     costInteger(purchaseOrderId, "purchaseOrderId", 1);
     costInteger(chargeId, "chargeId", 1);
     if (!actorId || !actorId.trim()) {
       throw new PoLandedCostError("An authenticated user is required.", 401, "ACTOR_REQUIRED");
+    }
+    const request = poLandedCostDeleteSchema.safeParse(rawBody);
+    if (!request.success) {
+      throw new PoLandedCostError("Review the saved charge before removing it.", 400, "PO_CHARGE_VERSION_REQUIRED");
     }
     const now = clock();
 
@@ -335,10 +406,18 @@ export function createPoLandedCostService(
       if (!po) {
         throw new PoLandedCostError("Purchase order not found.", 404, "PO_NOT_FOUND");
       }
+      const before = editableCharge(await readPoLandedCostRecords(tx, purchaseOrderId), chargeId);
+      if (before.updatedAt !== request.data.expectedUpdatedAt) {
+        throw new PoLandedCostError("This charge changed. Reload and review it before removing it.", 409, "PO_CHARGE_CHANGED");
+      }
+      if (po.status === "cancelled" || (await hasActiveInboundShipmentForPo(tx, purchaseOrderId)).hasShipment) {
+        throw new PoLandedCostError("Review the existing charge before removing costs from a linked or cancelled order.", 409, "PO_CHARGE_SCOPE_LOCKED");
+      }
       const deleted = await deletePoLandedCostRecord(tx, purchaseOrderId, chargeId);
       if (!deleted) {
         throw new PoLandedCostError("PO landed cost charge not found.", 404, "CHARGE_NOT_FOUND");
       }
+      await auditCharge(tx, actorId, now, before, null);
 
       const revaluation = await applyAllPoLandedCostRevisionsInTx(tx, purchaseOrderId, actorId, now);
       const lines = await readPoProductLinesForLandedCosts(tx, purchaseOrderId);
@@ -355,6 +434,7 @@ export function createPoLandedCostService(
           dutyCents: allocated.dutyCents,
           otherCents: allocated.otherCents,
           charges,
+          pendingChargeIds: allocated.pendingChargeIds,
           lineAllocations: allocated.lineAllocations,
         }),
         revaluation: {
@@ -368,6 +448,7 @@ export function createPoLandedCostService(
 
   return {
     getPoLandedCosts,
+    previewPoLandedCost,
     addPoLandedCost,
     updatePoLandedCost,
     removePoLandedCost,

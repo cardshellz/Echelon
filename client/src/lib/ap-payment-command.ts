@@ -1,20 +1,19 @@
 import { z } from "zod";
 import { applyPoDepositRequestSchema, poDepositsResponseSchema, recordPoDepositRequestSchema } from "@shared/procurement/po-deposit";
 import { canonicalJson } from "@shared/utils/canonical-json";
-import { paymentCalendarDateSchema, paymentApplicationInputSchema, paymentApplicationResultSchema, recordPaymentResultSchema, voidPaymentResultSchema } from "@shared/procurement/ap-payment-contract";
+import { paymentAllocationSchema, paymentCalendarDateSchema, paymentApplicationInputSchema, paymentApplicationResultSchema, recordPaymentResultSchema, voidPaymentResultSchema } from "@shared/procurement/ap-payment-contract";
 import { createPersistentFinancialIntentStore } from "./persistent-financial-intent";
 import { financialCommandFetchJson, FinancialCommandRequestError } from "./financial-command";
 
 const id = z.number().int().positive().max(2_147_483_647);
 const cents = z.number().int().nonnegative().safe();
-const allocation = z.object({ vendorInvoiceId: id, appliedAmountCents: cents.positive() }).strict();
 const optionalText = z.string().max(2000).optional();
 export const recordPaymentInputSchema = z.object({
   vendorId: id, paymentDate: paymentCalendarDateSchema,
   paymentMethod: z.enum(["ach", "check", "wire", "credit_card", "other"]),
   totalAmountCents: cents.positive(), referenceNumber: optionalText, checkNumber: optionalText,
   bankAccountLabel: optionalText, notes: optionalText,
-  allocations: z.array(allocation).max(100),
+  allocations: z.array(paymentAllocationSchema).max(100),
 }).strict().superRefine((value, context) => {
   if (!Number.isSafeInteger(value.totalAmountCents) || value.totalAmountCents <= 0 || value.allocations.some(row => !Number.isSafeInteger(row.appliedAmountCents) || row.appliedAmountCents <= 0)) return;
   if (new Set(value.allocations.map(row => row.vendorInvoiceId)).size !== value.allocations.length)

@@ -171,6 +171,7 @@ databaseTests.sequential("shipment cost command PostgreSQL guarantees", () => {
     }
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/0722_shipment_cost_performer_vendor.sql"), "utf8"));
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/222_procurement_cost_evidence.sql"), "utf8"));
+    await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000087000022220003_procurement_valuation_approvals.sql"), "utf8"));
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000017000018590001_receipt_shipment_quantity_amendments.sql"), "utf8"));
     commandTablesReady = true;
     database = drizzle(pool, { schema });

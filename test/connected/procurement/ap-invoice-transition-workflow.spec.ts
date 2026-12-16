@@ -41,6 +41,10 @@ test("AP approval, dispute, restored approval and void share the reviewed costin
     await expect(dialog.getByRole("row", { name: /PO #11 · invoice share/ })).toContainText(index === 3 ? "0.00 USD" : "30.00 USD");
     await expect(dialog.getByRole("row", { name: /PO #12 · invoice share/ })).toContainText(index === 3 ? "0.00 USD" : "50.00 USD");
     expect(await backend.control<State>("workflow-state")).toEqual(start);
+    if (action === "Approve") {
+      await expect(dialog.getByRole("button", { name: "Approve invoice", exact: true })).toBeDisabled();
+      await dialog.getByRole("checkbox", { name: "I accept the supplier price differences shown above" }).check();
+    }
     if (index === 0) await page.screenshot({ path: info.outputPath("invoice-approval-before-after.png"), fullPage: true });
     await dialog.getByRole("button", { name: `${action} invoice`, exact: true }).click();
     await expect(dialog.getByRole("status")).toContainText("Saved by");

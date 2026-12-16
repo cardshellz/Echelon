@@ -6,6 +6,7 @@ import { lockInventoryCostGraph } from "../../inventory/cost-evidence.repository
 import { readCommandAuthorityActor } from "../../identity/command-authority.api";
 import { recalculateInvoiceBalance, recomputeLinkedPurchaseOrders } from "./ap-ledger.service";
 import { assertInvoiceSettlementEvidence } from "../infrastructure/supplier-credit-settlement.repository";
+import { readInvoiceSettlements } from "../infrastructure/ap-invoice-settlement.repository";
 import { approveSupplierCreditSources, validateSupplierCreditSourceLines, voidSupplierCreditSources, createSupplierCreditCostReadCache } from "./supplier-credit-source.service";
 import { creditHash, loadSupplierCredit, loadSupplierCreditSource, readSupplierCreditDetail, readSupplierCreditOptions, SupplierCreditError, type CreditTransaction } from "../infrastructure/supplier-credit.repository";
 import { insertAuditEventDrizzle } from "../../../infrastructure/transactional-audit";
@@ -141,11 +142,14 @@ async function applyCredit(tx: CreditTransaction, input: SupplierCreditCommandIn
   if (exactTotal(data.allocations.map(row => row.appliedAmountCents)) > current.unappliedAmountCents) throw new SupplierCreditError("SUPPLIER_CREDIT_OVERAPPLIED", "Applications exceed the remaining supplier credit.");
   const ids = data.allocations.map(row => row.vendorInvoiceId).sort((a, b) => a - b);
   const invoices = await tx.select().from(vendorInvoices).where(inArray(vendorInvoices.id, ids)).orderBy(asc(vendorInvoices.id)).for("update");
+  const limits = await readInvoiceSettlements(tx, invoices, true);
   for (const allocation of data.allocations) {
     const invoice = invoices.find(row => row.id === allocation.vendorInvoiceId);
     if (!invoice || invoice.vendorId !== credit.vendorId || invoice.currency !== credit.currency || !["approved", "partially_paid"].includes(invoice.status)) throw new SupplierCreditError("SUPPLIER_CREDIT_TARGET_INVALID", "Apply credit only to an approved payable USD invoice for the same supplier.");
     await assertInvoiceSettlementEvidence(tx, invoice);
     if (allocation.appliedAmountCents > invoice.balanceCents) throw new SupplierCreditError("SUPPLIER_CREDIT_INVOICE_EXCEEDED", "Application exceeds the invoice's verified outstanding balance.");
+    if (allocation.appliedAmountCents > limits.get(invoice.id)!.payableCents)
+      throw new SupplierCreditError("SUPPLIER_CREDIT_INVOICE_HELD", "Apply credit only to the approved, matched portion of this invoice.");
   }
   const rows = await tx.insert(supplierCreditApplications).values(data.allocations.map(row => ({
     ...row,

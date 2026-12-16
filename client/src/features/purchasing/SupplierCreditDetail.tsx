@@ -244,10 +244,10 @@ function CreditApplication({ credit, commands, sourceBusy }: { credit: Credit; c
         <div className="min-w-0 flex-1">
           <p>{invoice.invoiceNumber}
           </p>
-          <p className="text-xs text-muted-foreground">Remaining payable {formatPaymentAmount(invoice.balanceCents)}
+          <p className="text-xs text-muted-foreground">Remaining payable {formatPaymentAmount(invoice.match?.payableCents ?? invoice.balanceCents)}{invoice.match?.heldCents ? ` · Held ${formatPaymentAmount(invoice.match.heldCents)}` : ""}
           </p>
         </div>
-        <Input className="w-28" aria-label={`Apply credit to ${invoice.invoiceNumber}`} inputMode="decimal" placeholder="0.00" value={amounts[invoice.id] ?? ""} disabled={commands.blocked || invoice.currency !== credit.currency || invoice.vendorId !== credit.vendorId || invoice.balanceCents <= 0} onChange={event => { setReviewedVersion(current => current ?? credit.version); setAmounts(current => ({ ...current, [invoice.id]: event.target.value })); setLabels(current => ({ ...current, [invoice.id]: invoice.invoiceNumber })); }} />
+        <Input className="w-28" aria-label={`Apply credit to ${invoice.invoiceNumber}`} inputMode="decimal" placeholder="0.00" value={amounts[invoice.id] ?? ""} disabled={commands.blocked || invoice.currency !== credit.currency || invoice.vendorId !== credit.vendorId || (invoice.match?.payableCents ?? invoice.balanceCents) <= 0} onChange={event => { setReviewedVersion(current => current ?? credit.version); setAmounts(current => ({ ...current, [invoice.id]: event.target.value })); setLabels(current => ({ ...current, [invoice.id]: invoice.invoiceNumber })); }} />
       </div>)}{invoices.data?.items.length === 0 && <p className="p-3">No eligible invoices match this supplier and search.</p>}
       </div>}
       {!invoices.isError && <WorkListPagination page={invoices.data} busy={invoices.isFetching || commands.blocked} onOffset={setOffset} label="credit invoices" />}

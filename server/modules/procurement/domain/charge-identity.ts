@@ -6,7 +6,7 @@ export type ChargeIdentity = Readonly<{
 }>;
 
 export function normalizedChargeReference(value: string | null | undefined): string | null {
-  return value?.normalize("NFKC").trim().replace(/\s+/gu, " ").toUpperCase() || null;
+  return value?.normalize("NFKC").trim().replace(/\s+/g, " ").toUpperCase() || null;
 }
 
 /** Compare only within the same economic scope. Two legitimate equal bills

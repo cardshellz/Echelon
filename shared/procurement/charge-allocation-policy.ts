@@ -9,7 +9,7 @@ export const fixedChargeMethods: Readonly<Record<string, AllocationMethod>> = Ob
   duty: "by_value", tax: "by_value", tariff: "by_value",
   brokerage: "by_line_count", inspection: "by_line_count", platform_fee: "by_line_count",
 });
-const chargeDefaults: Readonly<Record<string, AllocationMethod>> = Object.freeze({
+export const chargeDefaults: Readonly<Record<string, AllocationMethod>> = Object.freeze({
   insurance: "by_value", port_handling: "by_quantity",
 });
 

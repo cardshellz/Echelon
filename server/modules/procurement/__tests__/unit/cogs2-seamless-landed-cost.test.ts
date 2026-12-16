@@ -18,6 +18,7 @@ import type { PoLandedCostRecord } from "@shared/procurement/po-landed-cost";
 
 vi.mock("../../../../infrastructure/transactional-audit", () => ({
   insertAuditEventDrizzle: vi.fn().mockResolvedValue(undefined),
+  insertAuditEventSql: vi.fn().mockResolvedValue({ rows: [] }),
 }));
 
 vi.mock("../../../inventory/cost-application-public.api", async () => {

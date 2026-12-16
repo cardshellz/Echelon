@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { purchaseTaxCostsSchema } from "./purchase-tax-costs";
+import { poLandedCostsResponseSchema, type PoLandedCostsResponse } from "./po-landed-cost";
+import type { PoShipmentCosts } from "./po-shipment-costs";
 
 const cents = z.number().int().safe();
 const id = z.number().int().positive().safe();
@@ -7,10 +9,12 @@ const optionalHeaderCents = cents.nullish().transform((value) => value ?? 0);
 const inputSchema = z.object({
   poHeader: z.object({
     totalCents: cents,
+    id: id.optional(),
     discountCents: optionalHeaderCents,
     taxCents: optionalHeaderCents,
     shippingCostCents: optionalHeaderCents,
   }),
+  direct: poLandedCostsResponseSchema.nullable().optional(),
   poLines: z.array(
     z.object({
       id,
@@ -41,6 +45,7 @@ export interface PoLandedCostLine {
   pieces: number;
   supplierCents: number;
   shipmentCents: number;
+  directCents?: number;
   totalCents: number;
 }
 export type PoLineLandedCosts =
@@ -58,22 +63,78 @@ function safeCents(amount: bigint): number | null {
     : Number(amount);
 }
 
+// Shipment totals include the supplier quote and shipment charges only. The
+// PO's direct carrier bills have their own identity and allocation evidence.
+function directIssue(direct: PoLandedCostsResponse | undefined | null): string | null {
+  if (!direct) return "Direct charge history is unavailable. Reload costs before using the landed amount.";
+  if (direct.pendingChargeIds?.length) return "Direct charges need allocation. Review the missing measurements or allocation method.";
+  if (new Set(direct.charges.map(row => row.id)).size !== direct.charges.length
+    || direct.charges.some(row => row.purchaseOrderId !== direct.purchaseOrderId)
+    || new Set(direct.lineAllocations.map(row => row.purchaseOrderLineId)).size !== direct.lineAllocations.length
+    || direct.charges.reduce((sum, row) => sum + BigInt(row.amountCents), BigInt(0)) !== BigInt(direct.totalCents)
+    || BigInt(direct.freightCents) + BigInt(direct.dutyCents) + BigInt(direct.otherCents) !== BigInt(direct.totalCents)
+    || direct.lineAllocations.reduce((sum, row) => sum + BigInt(row.totalAllocatedCents), BigInt(0)) !== BigInt(direct.totalCents))
+    return "Direct charges do not reconcile to their saved line allocations.";
+  return null;
+}
+
+/** Reuse the same direct charge evidence on the lifecycle and detail screens.
+ * Never add supplier header costs to a total that already contains them. */
+export function projectPoLandedTotals(costs?: PoShipmentCosts, direct?: PoLandedCostsResponse) {
+  const issue = directIssue(direct);
+  const combined = costs?.taxCosts ? costs.taxCosts.inventoryLandedCents : costs?.totals.combinedCostCents;
+  const add = (value: number | null | undefined, extra: number | undefined) =>
+    value == null || extra == null || issue ? null : safeCents(BigInt(value) + BigInt(extra));
+  return {
+    issue,
+    combinedCostCents: add(combined, direct?.totalCents),
+    freightCents: add(costs?.totals.freightCents, direct?.freightCents),
+    dutyCents: add(costs?.totals.dutyCents, direct?.dutyCents),
+    otherCents: add(costs?.summary.otherCents, direct?.otherCents),
+  };
+}
+
+export function projectPoLineLandedCosts(input: unknown): PoLineLandedCosts {
+  const parsed = inputSchema.safeParse(input);
+  if (!parsed.success) return { status: "unavailable", reason: "Line cost details are unavailable." };
+  const base = projectSupplierAndShipment(parsed.data);
+  const { direct, poHeader } = parsed.data;
+  // Older read-only integrations supply the original shipment-only contract.
+  // PO screens pass null while the direct evidence is unavailable.
+  if (base.status !== "complete" || direct === undefined) return base;
+  const issue = directIssue(direct);
+  if (!direct || issue) return { status: "unavailable", reason: issue ?? "Direct costs are unavailable." };
+  if (poHeader.id !== direct.purchaseOrderId)
+    return { status: "unavailable", reason: "Direct charges belong to another order." };
+  if (!direct.totalCents) return base;
+  const lineIds = new Set(base.lines.map(line => line.purchaseOrderLineId));
+  if (direct.lineAllocations.some(row => row.totalAllocatedCents && !lineIds.has(row.purchaseOrderLineId)))
+    return { status: "unavailable", reason: "Direct charges are missing a purchase order line." };
+  const allocations = new Map(direct.lineAllocations.map(row => [row.purchaseOrderLineId, row]));
+  const lines: PoLandedCostLine[] = [];
+  for (const line of base.lines) {
+    const row = allocations.get(line.purchaseOrderLineId);
+    if (!row?.totalAllocatedCents) {
+      lines.push(line);
+      continue;
+    }
+    const totalCents = safeCents(BigInt(line.totalCents) + BigInt(row.totalAllocatedCents));
+    if (totalCents === null) return { status: "unavailable", reason: "The landed amount exceeds the supported currency range." };
+    lines.push({ ...line, directCents: row.totalAllocatedCents, pieces: row.basePieces, totalCents });
+  }
+  return { ...base, lines };
+}
+
 /** Read projection only: use the saved charge allocations, never split a whole
  * shipment again or match by SKU. Supplier line totals already include packaging,
  * line discounts and tax. PO-level adjustments are kept separate rather than
  * inventing an allocation policy for them. */
-export function projectPoLineLandedCosts(input: unknown): PoLineLandedCosts {
-  const parsed = inputSchema.safeParse(input);
-  if (!parsed.success)
-    return {
-      status: "unavailable",
-      reason: "Line cost details are unavailable.",
-    };
-  const { poHeader, costs } = parsed.data;
+function projectSupplierAndShipment(data: z.infer<typeof inputSchema>): PoLineLandedCosts {
+  const { poHeader, costs } = data;
   // The purchasing total owner excludes cancelled lines and treats absent
   // header charges as zero. Check those same saved amounts; a difference is
   // not evidence of a new charge or discount.
-  const poLines = parsed.data.poLines.filter(
+  const poLines = data.poLines.filter(
     (line) => line.status !== "cancelled",
   );
   if (costs.taxCosts) {

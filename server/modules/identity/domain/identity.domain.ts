@@ -75,6 +75,7 @@ export const DEFAULT_PERMISSIONS: InsertAuthPermission[] = [
   { resource: "purchasing", action: "create", description: "Create purchase orders", category: "purchasing" },
   { resource: "purchasing", action: "edit", description: "Edit purchase orders and vendor products", category: "purchasing" },
   { resource: "purchasing", action: "approve", description: "Approve purchase orders (multi-level)", category: "purchasing" },
+  { resource: "purchasing", action: "override_disputed_payment", description: "Pay an exact held invoice amount with a recorded reason", category: "purchasing" },
   { resource: "purchasing", action: "correct_receipts", description: "Correct a posted receipt with inventory and purchasing evidence", category: "purchasing" },
   { resource: "purchasing", action: "review_consumed_receipts", description: "Confirm a correction after stock has been sold or consumed", category: "purchasing" },
   { resource: "purchasing", action: "cancel", description: "Cancel purchase orders", category: "purchasing" },

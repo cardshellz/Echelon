@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "migration": "900000087000022220003_procurement_valuation_approvals.sql",
+  "generation": 87,
+  "pr": 2222,
+  "ordinal": 3,
+  "after": [
+    "900000086000022220002_procurement_charge_controls.sql"
+  ]
+}

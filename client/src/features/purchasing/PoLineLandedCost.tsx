@@ -40,6 +40,9 @@ export function PoLineLandedCost({
           Supplier {formatIntegerCents(line.supplierCents, currency)}
           <br />
           Shipment {formatIntegerCents(line.shipmentCents, currency)}
+          {line.directCents !== undefined && (
+            <><br />Direct {formatIntegerCents(line.directCents, currency)}</>
+          )}
         </div>
       )}
       {!line && supplierCents !== undefined && (
