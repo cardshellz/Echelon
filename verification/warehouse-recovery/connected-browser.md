@@ -26,3 +26,37 @@ Install Playwright Chromium first or set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to a c
 ## Remaining production acceptance
 
 A mobile browser viewport is not a physical handheld. On a staging or otherwise approved isolated setup reachable by a warehouse handheld, record trigger to screen and trigger to durable confirmation for list and focus modes, during and between queue refreshes. Keep actual triggered scans distinct from double reads. Do not deliberately drop replies or create synthetic picks in production. The shared-donor replenishment browser journey is a separate case from this direct stock pick.
+
+## Release acceptance checklist
+
+Keep the result for each gate separate. A green model, a local build, and a
+measure on a physical scanner are different pieces of evidence.
+
+1. **Before publishing:** Run the model and its negative controls, the canonical
+   case-break and WMS command suites, and the connected desktop/mobile picker.
+   In the exact-receipt pair, a real lost reply resolves to the original receipt;
+   an identical count from another command does not resolve it. A new action
+   must not silently replace the uncertain scan.
+2. **After an approved release:** Confirm the production commit and release
+   version. Read a bounded window of existing canonical pick receipts for normal
+   work and check for outstanding follow-up. Do not create production test orders,
+   force connection failures, or probe stock by moving it.
+3. **On the next agreed picking shift:** Observe ordinary scans without filming
+   barcodes or order details. Record scanner trigger, visible count, and durable
+   completion separately; the first two can be timed from the same device.
+   Compare List and Focus modes, and note whether a queue refresh overlapped.
+   Report sample size and p50/p95 for each usable cohort. Treat a small sample
+   as a baseline, not proof of an improvement or a warehouse-wide guarantee.
+4. **Go/no-go:** Hold rollout or investigate if a normal scan falsely confirms,
+   unexpectedly loses focus, duplicates custody, or fails to progress. Keep
+   latency conclusions separate from custody checks. Repeat induced failures
+   only in the disposable test environment.
+
+### Local receipt-lookup baseline
+
+Loopback HTTP, fixture authentication and disposable PostgreSQL, with 32
+requests per cohort. One Dec 16, 2026 run measured p95 31.63 ms for serial
+fresh non-stock commands, 85.11 ms for four concurrent fresh commands,
+16.47 ms for four concurrent same-command replays, and 16.47 ms for four
+concurrent read-only exact receipt checks. This run does not measure stocked
+picks, scanner trigger or display time, or improvements in production.

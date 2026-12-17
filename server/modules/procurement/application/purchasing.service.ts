@@ -209,6 +209,7 @@ export function createPurchasingService(
     acknowledge: lifecycleActions.acknowledge,
     cancel: lifecycleActions.cancel,
     close: lifecycleActions.close,
+    reconcileCompletion: lifecycleActions.reconcileCompletion,
     closeShort: lifecycleActions.closeShort,
     executeLifecycleCommand: lifecycleActions.executeLifecycleCommand,
 

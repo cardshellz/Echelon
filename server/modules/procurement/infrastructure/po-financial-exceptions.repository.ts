@@ -10,10 +10,8 @@ import {
 import { lockInventoryCostGraph } from "../../inventory/cost-evidence.repository.api";
 import type { AmendmentTransaction } from "./po-quantity-amendment.repository";
 import { insertAuditEventDrizzle } from "../../../infrastructure/transactional-audit";
-import {
-  PoFinancialEvidenceSourceError,
-  readPoFinancialEvidenceSourcesWithClient,
-} from "./po-financial-evidence.repository";
+import { PoFinancialEvidenceSourceError } from "./po-financial-evidence.repository";
+import { readReviewedPoFinancialEvidenceSourcesWithClient } from "./po-reviewed-financial-evidence.repository";
 import {
   FINANCIAL_EXCEPTION_KINDS,
   type FinancialAlert,
@@ -49,7 +47,7 @@ export async function readFinancialExceptionEvidence(
   poId: number,
 ) {
   const source = (
-    await readPoFinancialEvidenceSourcesWithClient(tx, [poId])
+    await readReviewedPoFinancialEvidenceSourcesWithClient(tx, [poId])
   ).get(poId);
   if (!source) throw new PoFinancialEvidenceSourceError();
   const ids = [...new Set(source.invoices.map((invoice) => invoice.id))];

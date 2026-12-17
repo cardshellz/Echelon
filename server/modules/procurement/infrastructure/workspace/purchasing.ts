@@ -2,10 +2,10 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   PO_FINANCIAL_STATUSES, PO_PHYSICAL_STATUSES, poExceptions, poLineStatusEnum,
-  poStatusEnum, purchaseOrderLines, purchaseOrders, vendors,
+  poStatusEnum, purchaseOrderLines, purchaseOrders, purchasingRecommendationPoHandoffs, vendors,
 } from "@shared/schema";
 import { PO_LINE_TYPES } from "@shared/procurement/po-line-type";
-import { resolveCurrentPhysicalStatus } from "@shared/procurement/purchase-order-status";
+import { isImmutableRecommendationPurchaseOrder, resolveCurrentPhysicalStatus } from "@shared/procurement/purchase-order-status";
 import type { WorkspaceException, WorkspaceSnapshot } from "@shared/procurement/workspace";
 import { purchaseApprovalLinesFingerprint } from "../../application/purchase-approval-review";
 import { PURCHASE_WORKSPACE_LINE_LIMIT, PURCHASE_WORKSPACE_RECORD_LIMIT } from "../../application/purchase-workspace-read";
@@ -31,10 +31,16 @@ export async function readPurchasing(reader: WorkspaceReader, orderId: number) {
     id: purchaseOrders.id, vendorId: purchaseOrders.vendorId, vendorName: vendors.name,
     poNumber: purchaseOrders.poNumber, status: purchaseOrders.status, physicalStatus: purchaseOrders.physicalStatus,
     financialStatus: purchaseOrders.financialStatus, currency: purchaseOrders.currency, totalCents: purchaseOrders.totalCents,
-    createdBy: purchaseOrders.createdBy, updatedAt: purchaseOrders.updatedAt,
+    createdBy: purchaseOrders.createdBy, updatedAt: purchaseOrders.updatedAt, metadata: purchaseOrders.metadata,
   }).from(purchaseOrders).leftJoin(vendors, eq(vendors.id, purchaseOrders.vendorId)).where(eq(purchaseOrders.id, orderId));
   if (!record) return null;
   const po = header.parse(record);
+  // Header markers are useful for legacy drafts. A missing marker must never
+  // advertise edits that the purchasing writer rejects for a persisted handoff.
+  const handoffs = po.status === "draft" ? await reader.select({ id: purchasingRecommendationPoHandoffs.id })
+    .from(purchasingRecommendationPoHandoffs)
+    .where(eq(purchasingRecommendationPoHandoffs.purchaseOrderId, orderId)).limit(1) : [];
+  const recommendationOwned = handoffs.length > 0 || isImmutableRecommendationPurchaseOrder(record);
   const persisted = await reader.select().from(purchaseOrderLines).where(eq(purchaseOrderLines.purchaseOrderId, orderId))
     .orderBy(purchaseOrderLines.lineNumber, purchaseOrderLines.id).limit(PURCHASE_WORKSPACE_LINE_LIMIT + 1);
   // Drizzle maps int8 to JS numbers for these columns. Reject unsafe input
@@ -57,7 +63,7 @@ export async function readPurchasing(reader: WorkspaceReader, orderId: number) {
     exceptions.push(issue("purchasing", "ORDER_HEADER_REVIEW", "Check the supplier and order total.", orderId));
   }
   const { updatedAt, ...fields } = po;
-  const order = { ...fields, id: String(po.id), vendorId: String(po.vendorId), physicalStatus: resolveCurrentPhysicalStatus(po) };
+  const order = { ...fields, recommendationOwned, id: String(po.id), vendorId: String(po.vendorId), physicalStatus: resolveCurrentPhysicalStatus(po) };
   const activeProducts = products.filter(line => line.status !== "cancelled");
   const approvable = ["draft", "pending_approval"].includes(po.status) && order.physicalStatus === "draft"
     && activeProducts.length > 0 && activeProducts.every(line =>
@@ -93,7 +99,7 @@ export function projectObligations(
     const quantities = { ...identity, receivedPieces: receivedQty, openPieces };
     if (!assignments) return { ...quantities, ...missing };
     const capacity = purchaseReceiptCapacity(line, byLine.get(id) ?? []);
-    if (capacity.conflictingCredits || capacity.assigned > orderQty - cancelledQty) {
+    if (capacity.conflictingCredits || capacity.assigned > orderQty - cancelledQty || (closed && capacity.outstandingAssignments > 0)) {
       exceptions.push(issue("purchasing", "COMMITMENT_REVIEW", "Check the assignments and direct receipts for this line.", id));
       return { ...quantities, ...missing };
     }

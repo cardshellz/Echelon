@@ -176,6 +176,23 @@ describe("retained warehouse command intent", () => {
     await duplicate;
     expect(storage.getItem(storage.key(0)!)).toContain(newer);
   });
+  it("does not replace a newer pending action after a late receipt lookup", async () => {
+    const storage = memoryStorage();
+    await expect(sendPickingCommand("pick", 11, { pickedQuantity: 3 }, async () => {
+      throw new Error("response lost");
+    }, storage, () => uuid)).rejects.toThrow("response lost");
+    let found!: (outcome: "release" | "retain") => void;
+    const send = vi.fn<PickingCommandSender>();
+    const pending = sendPickingCommand("pick", 11, { pickedQuantity: 4 }, send, storage, undefined,
+      () => new Promise(resolve => { found = resolve; }));
+    const newer = { commandId: "123e4567-e89b-42d3-a456-426614174001", payload: { pickedQuantity: 5 } };
+    storage.setItem(storage.key(0)!, JSON.stringify(newer));
+    found("release");
+    await expect(pending).rejects.toMatchObject({ pendingCommand: newer });
+    expect(send).not.toHaveBeenCalled();
+    expect(getPendingPickingCommand("pick", 11, storage)).toEqual(newer);
+  });
+
   it("recovers cleanly from corrupted localStorage entries and supports explicit conflict reset", async () => {
     const storage = memoryStorage();
     storage.setItem("echelon.picking.pending.v1:pick:55", "{not-valid-json");

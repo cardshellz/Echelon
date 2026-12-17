@@ -700,14 +700,6 @@ export default function PurchasingDashboard() {
     refetchInterval: 5 * 60 * 1000,
   });
 
-  // Feature flag: when new PO editor is enabled, draft "Review" buttons
-  // should open the inline editor (/edit) instead of the old detail page.
-  const { data: procurementSettings } = useQuery<{ useNewPoEditor?: boolean }>({
-    queryKey: ["/api/settings/procurement"],
-    staleTime: 60_000,
-  });
-  const useNewPoEditor = procurementSettings?.useNewPoEditor === true;
-
   const runAutoDraftMutation = useMutation({
     mutationFn: async (): Promise<{ runId: number; interruptedRunIds: number[] }> => {
       if (!canRunAutoDraft) throw new Error("Admin role and inventory adjustment permission are required to run auto-draft.");
@@ -833,7 +825,7 @@ export default function PurchasingDashboard() {
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-7">
-        <DailyBuyingReview data={data} useNewPoEditor={useNewPoEditor} />
+        <DailyBuyingReview data={data} />
         <PurchasePipeline />
         <details className="rounded-lg border bg-card">
           <summary className="cursor-pointer px-4 py-4 text-sm font-semibold">

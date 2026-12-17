@@ -329,16 +329,7 @@ export function buildPoLifecycleSummary(po: Record<string, any>): PoLifecycleSum
     }));
   }
 
-  if (canOrdinarilyClosePurchaseOrder(po)) {
-    nextActions.push(action(po, {
-      id: "close",
-      label: "Close PO",
-      track: "legacy",
-      endpointSuffix: "close",
-      targetStatus: "closed",
-      requiredPermission: { resource: "purchasing", action: "create" },
-    }));
-  }
+  // Ordinary closure follows verified completion. Only short closure is an operator decision.
 
   if (legacyStatus === "partially_received" && allowedPhysicalTransitions.includes("short_closed")) {
     nextActions.push(action(po, {
@@ -613,15 +604,6 @@ export function buildPoAutoDraftActionPlan(
   const financialAction = financialFollowupAction();
   if (financialAction) return makePrimary(financialAction);
 
-  if (hasAction("close")) {
-    return makePrimary({
-      id: "close",
-      lifecycleActionId: "close",
-      label: "Close PO",
-      detail: "The PO can be closed once receiving and finance review are complete.",
-      severity: "info",
-    });
-  }
 
   return makePrimary({
     id: "done",

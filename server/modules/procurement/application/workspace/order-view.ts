@@ -6,6 +6,7 @@ import {
 import type { Transaction } from "../purchase-workspace-read";
 import { approvalPreview } from "../../purchasing/approval-preview";
 import { orderActions } from "./actions";
+import { readOrderCompletion, type VerifiedOrderCompletion } from "../order-completion";
 import { canApproveWorkspaceOrder, type WorkspaceAuthority } from "./authority";
 
 function linkedSources(sources: WorkspaceSnapshot["sources"], kind: keyof WorkspaceSnapshot["sources"], staff: boolean) {
@@ -16,8 +17,9 @@ function linkedSources(sources: WorkspaceSnapshot["sources"], kind: keyof Worksp
  * Effective time is captured on approval. A timestamp alone must not invalidate a review. */
 export async function composeOrderView(
   tx: Transaction, snapshot: WorkspaceSnapshot, authority: WorkspaceAuthority, lock: boolean,
+  measured?: VerifiedOrderCompletion,
 ): Promise<ProcurementWorkspace> {
-  const { createdBy, ...order } = snapshot.order;
+  const { createdBy, recommendationOwned: _recommendationOwned, ...order } = snapshot.order;
   const allowed = snapshot.approvalReview && order.totalCents !== null && canApproveWorkspaceOrder(
     authority, { totalCents: order.totalCents, createdBy },
   );
@@ -29,12 +31,23 @@ export async function composeOrderView(
     invoices: linkedSources(snapshot.sources, "invoices", staff),
     payments: linkedSources(snapshot.sources, "payments", staff),
   };
+  const decision = measured ?? await readOrderCompletion(tx, snapshot);
+  if (decision.purchaseOrderId !== Number(snapshot.order.id) || decision.evidence.workspaceVersion !== snapshot.version) {
+    throw new Error("Completion evidence has a different order or workspace version.");
+  }
+  const navigation = orderActions(snapshot, authority, Boolean(policy), decision.completion);
+  const visible = new Set(navigation.actions.map(action => action.id));
+  const { physical, financial, costing } = decision.completion;
+  const section = (item: typeof physical) => ({
+    ...item, actionId: item.actionId && visible.has(item.actionId) ? item.actionId : null,
+  });
   const payload = {
     ...snapshot, order, sources, approvalReview: policy ? snapshot.approvalReview : null,
-    ...orderActions(snapshot, authority, Boolean(policy)),
+    completion: { ...decision.completion, physical: section(physical), financial: section(financial), costing: section(costing) },
+    ...navigation,
   };
   const version = createHash("sha256").update(canonicalJson({
-    contract: 1, payload, policy, actorId: authority.actorId, principalId: authority.principalId,
+    contract: 1, payload, policy, completionVersion: decision.version, actorId: authority.actorId, principalId: authority.principalId,
     delegationId: authority.delegationId, organizationId: authority.organizationId,
     policyVersion: authority.policyVersion,
   })).digest("hex");

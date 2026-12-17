@@ -60,6 +60,10 @@ describe("PostgreSQL CI coverage and isolation", () => {
     const addedSuites = [
       "server/modules/procurement/__tests__/integration/po-advance.integration.test.ts",
       "server/modules/procurement/__tests__/integration/ap-invoice-settlement.integration.test.ts",
+      "server/modules/procurement/__tests__/integration/ap-completion.integration.test.ts",
+      "server/modules/procurement/__tests__/integration/order-completion.integration.test.ts",
+      "server/modules/procurement/__tests__/integration/completion-history.integration.test.ts",
+      "server/modules/procurement/__tests__/integration/direct-charge-invoice.integration.test.ts",
       "server/modules/catalog/__tests__/integration/catalog-image-originals.integration.test.ts",
       "server/modules/oms/__tests__/integration/shopify-paid-event-replay.integration.test.ts",
       "server/modules/catalog/__tests__/integration/shopify-product-connection.integration.test.ts",
@@ -665,7 +669,7 @@ describe("PostgreSQL CI coverage and isolation", () => {
     expect(workflow).toContain("POSTGRES_SELECTED_TEST_FILES: ${{ needs.preflight.outputs.files }}");
     expect(workflow).toContain("POSTGRES_SHARD: ${{ matrix.shard }}/${{ matrix.count }}");
     expect(workflow).toContain('node --import tsx scripts/ci/postgres-tests.ts "$POSTGRES_SHARD"');
-    expect(workflow).toContain("image: postgres:17");
+    expect(workflow).toMatch(/image: mirror\.gcr\.io\/library\/postgres:17@sha256:[0-9a-f]{64}\r?\n/);
     expect(workflow).toContain('ECHELON_TEST_DATABASE_DISPOSABLE: "true"');
     expect(workflow).toContain("path: test-results/postgres-hardening-" + "$" + "{{ matrix.shard }}/");
     expect(workflow).toContain("name: PostgreSQL hardening tests");

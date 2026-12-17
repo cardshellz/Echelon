@@ -182,8 +182,117 @@ test("keeps unresolved allocation visible and requires approval to remove direct
   const direct = page.getByRole("region", { name: "Direct PO charges" });
   await expect(direct).toContainText("Needs allocation");
   await expect(direct.getByRole("button", { name: "Review split" })).toHaveCount(0);
+  await expect(direct.getByRole("button", { name: "Link supplier bill" })).toHaveCount(0);
   await expect(direct.getByRole("button", { name: "Remove" })).toHaveCount(0);
   await expect(page.getByTestId("po-stage-cogs")).toContainText("Incomplete");
+  expect(failures).toEqual([]);
+});
+
+async function billLinkFixture(page: Page, linked: boolean) {
+  const { failures, data } = await directFixture(page, { linked });
+  const [first] = data.charges;
+  const missing = { ...first, id: 104, vendorId: null, vendorName: null, description: "Port fee", invoiceNumber: null,
+    costType: "port_handling", amountCents: 2500 };
+  const other = { ...first, id: 105, vendorId: 6, vendorName: "Other carrier", invoiceNumber: "F-105", amountCents: 1000 };
+  const bill = { invoiceId: 71, invoiceNumber: "F-103", vendorId: 5, vendorName: "Carrier", amountCents: 7500 };
+  const preview = { ...bill, purchaseOrderId: 17, poNumber: "TEST-PO-17", currency: "USD", invoiceStatus: "partially_paid",
+    paidCents: 3000, creditedCents: 500, balanceCents: 4000, previewVersion: "c".repeat(64),
+    charges: [first, missing].map(({ id, costType, vendorId, amountCents, invoiceNumber }) =>
+      ({ id, costType, vendorId, amountCents, invoiceNumber })) };
+  const approvals: Array<{ key: string; body: unknown }> = [];
+  const lookups: URLSearchParams[] = [];
+  const actions: string[] = [];
+  const state = { linked: false };
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() !== "GET" && path.startsWith("/api/")) actions.push(path);
+  });
+  await page.route("**/api/purchase-orders/17/landed-costs", route => route.fulfill({ json: {
+    ...data, freightCents: 6000, otherCents: 2500, totalCents: 8500,
+    charges: [...[first, missing].map(row => state.linked
+      ? { ...row, vendorId: 5, vendorName: "Carrier", vendorInvoiceId: 71 } : row), other],
+  } }));
+  await page.route("**/api/purchase-orders/17/direct-charge-invoices*", route => {
+    lookups.push(new URL(route.request().url()).searchParams);
+    return route.fulfill({ json: { invoices: [{ ...bill, status: "partially_paid" }], hasMore: false } });
+  });
+  const endpoint = "/api/vendor-invoices/71/direct-charges";
+  await page.route(`**${endpoint}/preview`, route => {
+    expect(route.request().postDataJSON()).toEqual({ purchaseOrderId: 17, chargeIds: [103, 104] });
+    return route.fulfill({ json: preview });
+  });
+  const direct = page.getByRole("region", { name: "Direct PO charges" });
+  const dialog = page.getByRole("dialog");
+  await page.goto("/purchase-orders/17?tab=lifecycle");
+  await direct.getByRole("button", { name: "Link supplier bill" }).click();
+  expect(lookups).toHaveLength(0);
+  await dialog.getByRole("checkbox", { name: /Port fee/ }).check();
+  await expect.poll(() => lookups.length).toBeGreaterThan(0);
+  expect(lookups[0].has("vendorId")).toBe(false);
+  await dialog.getByRole("checkbox", { name: /Port delivery.*F-103/ }).check();
+  await expect(dialog.getByRole("checkbox", { name: /Other carrier/ })).toBeDisabled();
+  await dialog.getByRole("searchbox").fill("Carrier");
+  await expect.poll(() => lookups.at(-1)?.get("search")).toBe("Carrier");
+  expect(lookups.at(-1)?.get("vendorId")).toBe("5");
+  await dialog.getByRole("button", { name: /Carrier.*F-103/ }).click();
+  await expect(dialog.getByRole("region", { name: "Bill match" })).toContainText("$40.00");
+  await expect(dialog).toContainText("approve final costs again");
+  await dialog.getByRole("textbox", { name: "Reason for linking" }).fill("Carrier statement received");
+  await dialog.getByRole("checkbox", { name: /I verified/ }).check();
+  const approve = dialog.getByRole("button", { name: "Approve link" });
+  await expect(approve).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: /Assign Carrier/ }).check();
+  await expect(approve).toBeEnabled();
+  expect(actions).toEqual([`${endpoint}/preview`]);
+  return { failures, direct, dialog, state, preview, approvals, approve, endpoint, actions };
+}
+
+test("links selected direct charges alongside shipments and recovers the same approval after reload", async ({ page }, info) => {
+  const { failures, direct, dialog, state, preview, approvals, approve, endpoint, actions } = await billLinkFixture(page, true);
+  await page.route(`**${endpoint}/approve`, route => {
+    approvals.push({ key: route.request().headers()["idempotency-key"], body: route.request().postDataJSON() });
+    state.linked = true;
+    if (approvals.length === 1) return route.fulfill({ json: { linked: true, preview: { ...preview, invoiceId: 88 } } });
+    return route.fulfill({ json: { linked: true, preview } });
+  });
+  await expect(dialog).toBeInViewport();
+  expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await page.screenshot({ path: info.outputPath("direct-preview.png") });
+  await approve.click();
+  await expect(dialog.getByRole("button", { name: "Retry saved link" })).toBeEnabled();
+  expect(approvals[0]).toEqual({ key: expect.stringMatching(/^[a-f0-9-]{36}$/),
+    body: { purchaseOrderId: 17, chargeIds: [103, 104], reason: "Carrier statement received",
+      approvalConfirmed: true, previewVersion: preview.previewVersion } });
+  await page.reload();
+  await direct.getByRole("button", { name: "Recover bill link" }).click();
+  expect(approvals).toHaveLength(1);
+  await expect(dialog.getByRole("textbox")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Retry saved link" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(direct.getByRole("link", { name: "Managed by AP" })).toHaveCount(2);
+  await expect(direct.getByRole("link", { name: "Managed by AP" }).first()).toHaveAttribute("href", /^\/ap-invoices\/71\?/);
+  await expect(direct.getByRole("button", { name: "Recover bill link" })).toHaveCount(0);
+  expect(approvals[1]).toEqual(approvals[0]);
+  expect(actions).toEqual([`${endpoint}/preview`, `${endpoint}/approve`, `${endpoint}/approve`]);
+  expect(failures).toEqual([]);
+});
+
+test("stale links on orders without shipments require a new preview and confirmation", async ({ page }) => {
+  const { failures, dialog, preview, approvals, approve, endpoint, actions } = await billLinkFixture(page, false);
+  await page.route(`**${endpoint}/approve`, route => {
+    approvals.push({ key: route.request().headers()["idempotency-key"], body: route.request().postDataJSON() });
+    return route.fulfill({ status: 409, json: { message: "Bill changed. Review it again." } });
+  });
+  await approve.click();
+  await expect(dialog.getByRole("alert")).toContainText("Bill changed");
+  await expect(approve).toHaveCount(0);
+  preview.previewVersion = "e".repeat(64);
+  await dialog.getByRole("button", { name: /Carrier.*F-103/ }).click();
+  await expect(dialog.getByRole("textbox", { name: "Reason for linking" })).toHaveValue("Carrier statement received");
+  await expect(dialog.getByRole("checkbox", { name: /I verified/ })).not.toBeChecked();
+  await expect(dialog.getByRole("checkbox", { name: /Assign Carrier/ })).not.toBeChecked();
+  await expect(approve).toBeDisabled();
+  expect(actions).toEqual([`${endpoint}/preview`, `${endpoint}/approve`, `${endpoint}/preview`]);
   expect(failures).toEqual([]);
 });
 

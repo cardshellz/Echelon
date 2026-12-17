@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, like, or, sql, type SQL } from "drizzle-orm";
 import { purchaseOrders } from "@shared/schema";
 import { db } from "../../../db";
-import { readPoFinancialEvidenceSourcesWithClient } from "./po-financial-evidence.repository";
+import { readReviewedPoFinancialEvidenceSourcesWithClient } from "./po-reviewed-financial-evidence.repository";
 
 export interface PurchaseOrderListFilters {
   status?: string | string[];
@@ -38,7 +38,7 @@ export function createPurchaseOrderListRepository(database: ListDatabase = db) {
     snapshot<T>(filters: PurchaseOrderListFilters, read: (source: {
       rows(limit: number, offset: number): Promise<(typeof purchaseOrders.$inferSelect)[]>;
       count(): Promise<number>;
-      evidence: (ids: readonly number[]) => ReturnType<typeof readPoFinancialEvidenceSourcesWithClient>;
+      evidence: (ids: readonly number[]) => ReturnType<typeof readReviewedPoFinancialEvidenceSourcesWithClient>;
     }) => Promise<T>): Promise<T> {
       const predicate = listPredicate(filters);
       return database.transaction(async tx => read({
@@ -50,7 +50,7 @@ export function createPurchaseOrderListRepository(database: ListDatabase = db) {
           if (!Number.isSafeInteger(count) || count < 0) throw new Error("Purchase order count is outside the supported range");
           return count;
         },
-        evidence: ids => readPoFinancialEvidenceSourcesWithClient(tx, ids),
+        evidence: ids => readReviewedPoFinancialEvidenceSourcesWithClient(tx, ids),
       }), { isolationLevel: "repeatable read", accessMode: "read only" });
     },
   };

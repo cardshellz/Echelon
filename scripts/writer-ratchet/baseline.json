@@ -1310,6 +1310,9 @@
   "procurement.po_approval_tiers": [
     "modules/procurement"
   ],
+  "procurement.po_completion_events": [
+    "modules/procurement"
+  ],
   "procurement.po_deposits": [
     "modules/procurement"
   ],

@@ -1,4 +1,4 @@
-import { sendPickingCommand, PickingCommandRejectedError } from "@/lib/picking-command";
+import { getPendingPickingCommand, sendPickingCommand, PickingCommandRejectedError, type StoredPickingCommand } from "@/lib/picking-command";
 import { pickingSourcePlanSchema, type PickingSourcePlan } from "@shared/picking-source-plan";
 import { sortByWalkPath } from "@shared/warehouse/walk-path";
 import type { PickingAssignmentSnapshot } from "@shared/types/picking-assignment-release";
@@ -268,6 +268,15 @@ export function sortPickItemsByWalkPath(items: readonly PickItem[]): PickItem[] 
   });
 }
 
+/** Queue progress can come from a different command; only the receipt confirms this one. */
+export async function hasPendingPickReceipt(itemId: number, commandId: string): Promise<boolean> {
+  const res = await fetch("/api/picking/commands/reconcile", {
+    method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "pick", itemId, commandId, checkOnly: true }),
+  });
+  return res.ok && (await res.json())?.status === "committed";
+}
+
 async function reconcileServerPendingCommand(
   action: "pick" | "unpick",
   itemId: number,
@@ -374,25 +383,34 @@ export async function updateOrderItem(
         ? { confirmFoundOnShelf: options.confirmFoundOnShelf }
         : {}),
     },
-    async ({ commandId, payload }) => {
-      const res = await fetch(`/api/picking/items/${itemId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...payload, commandId }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: "Unknown error" }));
-        const message = err.message || err.error || `Failed to update item (${res.status})`;
-        throw isDefiniteCommandRejection(res.status, err)
-          ? new PickingCommandRejectedError(message, err?.error || err?.code, err)
-          : new Error(message);
-      }
-      return res.json();
-    },
+    (command) => submitStoredPick(itemId, command),
     undefined,
     undefined,
-    (pending) => reconcileServerPendingCommand("pick", itemId, pending.commandId),
+    async (pending) => await hasPendingPickReceipt(itemId, pending.commandId) ? "release" : "retain",
   );
+}
+
+async function submitStoredPick(itemId: number, { commandId, payload }: StoredPickingCommand): Promise<PickResponse> {
+  const res = await fetch(`/api/picking/items/${itemId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...payload, commandId }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: "Unknown error" }));
+    const message = err.message || err.error || `Failed to update item (${res.status})`;
+    throw isDefiniteCommandRejection(res.status, err)
+      ? new PickingCommandRejectedError(message, err?.error || err?.code, err)
+      : new Error(message);
+  }
+  return res.json();
+}
+
+/** A deliberate retry uses the retained command, not the current absolute count. */
+export async function retryRetainedPick(itemId: number, commandId: string): Promise<PickResponse | null> {
+  const pending = getPendingPickingCommand("pick", itemId);
+  if (pending?.commandId !== commandId) return null;
+  return sendPickingCommand("pick", itemId, pending.payload, command => submitStoredPick(itemId, command));
 }
 
 export async function resolveAllocationBin(itemId: number, locationCode: string): Promise<ResolveAllocationResponse> {

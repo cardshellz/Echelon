@@ -134,6 +134,7 @@ export async function createFlowCostHarness(url: string) {
     for (const migration of [...rfqHelper.RFQ_CONTROLLED_MIGRATIONS,
       "900000074000021690001_po_deposits.sql",
       "221_receiving_unit_snapshots.sql", "222_procurement_cost_evidence.sql", "900000017000018590001_receipt_shipment_quantity_amendments.sql", "0751_exact_inventory_cost_totals.sql", "0725_inventory_cost_admission_evidence.sql", "231_receipt_cost_recovery.sql",
+      "900000073000021680001_po_landed_cost_charges.sql",
       "900000087000022220003_procurement_valuation_approvals.sql",
       "900000007000018030001_shipment_cost_exception_decisions.sql",
       "900000008000018110001_shipment_cost_reconciliation.sql",

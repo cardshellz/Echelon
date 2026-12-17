@@ -138,6 +138,7 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000073000021680001_po_landed_cost_charges.sql"), "utf8"));
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000086000022220002_procurement_charge_controls.sql"), "utf8"));
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000087000022220003_procurement_valuation_approvals.sql"), "utf8"));
+    await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000088000022240001_procurement_completion_history.sql"), "utf8"));
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/226_purchase_supplier_progress.sql"), "utf8"));
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000035000019280001_retire_obsolete_receive_pack_warnings.sql"), "utf8"));
     await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000017000018590001_receipt_shipment_quantity_amendments.sql"), "utf8"));
@@ -252,6 +253,7 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
       ALTER TABLE inventory.cost_reconciliation_postings DISABLE TRIGGER cost_reconciliation_posting_no_truncate;
       ALTER TABLE inventory.cost_origin_repairs DISABLE TRIGGER cost_origin_repair_no_truncate;
       ALTER TABLE procurement.valuation_approvals DISABLE TRIGGER valuation_approval_no_truncate;
+      ALTER TABLE procurement.po_completion_events DISABLE TRIGGER guard_po_completion_truncate;
       ALTER TABLE procurement.valuation_approval_sources DISABLE TRIGGER valuation_approval_no_truncate;
       ALTER TABLE procurement.valuation_approval_impacts DISABLE TRIGGER valuation_approval_no_truncate`);
     await dropSupplierDispatchFixture(pool);
@@ -261,6 +263,7 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
       ALTER TABLE inventory.cost_reconciliation_postings ENABLE TRIGGER cost_reconciliation_posting_no_truncate;
       ALTER TABLE inventory.cost_origin_repairs ENABLE TRIGGER cost_origin_repair_no_truncate;
       ALTER TABLE procurement.valuation_approvals ENABLE TRIGGER valuation_approval_no_truncate;
+      ALTER TABLE procurement.po_completion_events ENABLE TRIGGER guard_po_completion_truncate;
       ALTER TABLE procurement.valuation_approval_sources ENABLE TRIGGER valuation_approval_no_truncate;
       ALTER TABLE procurement.valuation_approval_impacts ENABLE TRIGGER valuation_approval_no_truncate`); }
     await installSupplierDispatchFixture(pool);

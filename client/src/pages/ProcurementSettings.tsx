@@ -46,7 +46,7 @@ const SETTING_META: SettingMeta[] = [
     active: false,
   },
   {
-    // PurchaseOrders.tsx:handleNewPoClick/poHref; purchase detail/dashboard links
+    // PurchaseOrders.tsx:handleNewPoClick and direct purchase detail routing.
     key: "useNewPoEditor",
     label: "Use the new PO editor",
     description:
@@ -96,12 +96,13 @@ const SETTING_META: SettingMeta[] = [
     active: false,
   },
   {
+    // purchasing-lifecycle-actions.ts verifies this policy again in the closing transaction.
     key: "autoCloseOnReconcile",
     label: "Auto-close on reconcile",
     description:
-      "This option does not close reconciled purchases automatically.",
+      "Completion is calculated from receipts, bills and costs. Automatic status updates also require approval for the pilot.",
     category: "Reconciliation",
-    active: false,
+    active: true,
   },
   {
     // App.tsx:ReorderAnalysisRoute and AppShell.tsx procurement nav label

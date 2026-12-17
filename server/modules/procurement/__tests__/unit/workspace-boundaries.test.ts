@@ -15,7 +15,7 @@ const tables: Record<string, readonly string[]> = {
   costing: ["procurement.receipt_cost_requests", "procurement.receipt_cost_attempts"],
   ap: ["procurement.vendor_invoices", "procurement.ap_payments", "procurement.ap_payment_allocations", "procurement.po_deposits"],
 };
-const purchasingTables = ["purchaseOrders", "purchaseOrderLines", "poExceptions", "vendors"];
+const purchasingTables = ["purchaseOrders", "purchaseOrderLines", "purchasingRecommendationPoHandoffs", "poExceptions", "vendors"];
 const sourcePath = (file: string, specifier: string) => specifier.startsWith(".")
   ? path.posix.join(path.posix.dirname(file), specifier).replace(/\.[cm]?[jt]sx?$/, "") : specifier;
 const ownerOf = (file: string) => /^infrastructure\/workspace\/([a-z-]+)\.ts$/.exec(file)?.[1];
@@ -64,6 +64,7 @@ function allowed(file: string, source: string, symbol: string, typeOnly: boolean
     }
     if (owner === "costing") return source === "@shared/procurement/receipt-cost-queue";
     if (owner === "ap") {
+      if (source === "application/ap-completion") return typeOnly && symbol === "WorkspaceApEvidence";
       return ["@shared/money-read", "domain/po-financial-workflow", "domain/ap-payment-balance"].includes(source)
         || (source === "infrastructure/po-financial-evidence.repository" && symbol === "readPoFinancialEvidenceSourcesWithClient");
     }
@@ -74,15 +75,20 @@ function allowed(file: string, source: string, symbol: string, typeOnly: boolean
       || (source === "../identity/command-authority.api" && (typeOnly || symbol === "readCommandAuthorityActor"))
       || (source === "../identity/purchase-approval-authority.api" && typeOnly);
   }
+  if (file === "application/workspace/snapshot.ts" && source === "application/ap-completion") return symbol === "readWorkspaceApEvidence";
   if (source.startsWith("infrastructure/workspace/")) {
     return file === "application/workspace/snapshot.ts" && (typeOnly || source !== "infrastructure/workspace/read");
   }
   if (/^application\/workspace\/[a-z-]+$/.test(source)) return true;
+  if (file === "application/workspace/order-view.ts" && source === "application/order-completion") {
+    return symbol === "readOrderCompletion" || (typeOnly && symbol === "VerifiedOrderCompletion");
+  }
   if (file === "application/workspace/approval-decision.ts") {
     return (source === "purchasing/purchasing.types" && symbol === "PurchasingError")
       || (source === "purchasing/workspace-approval" && typeOnly && symbol === "ApprovalContext");
   }
   if (file === "application/workspace/index.ts") {
+    if (source === "application/order-completion") return symbol === "readWorkspaceWithCompletion";
     return (source === "../../db" && typeOnly && symbol === "db") || source === "purchasing/workspace-approval"
       || (source === "../../platform/commands/command-results.repository" && symbol === "readCommandOutcome");
   }

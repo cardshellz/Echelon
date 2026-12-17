@@ -376,6 +376,7 @@ export interface CanonicalWmsPickProgress {
   expectedPickedQuantity: number;
   /** Fulfilled units are a non-reversible floor within cumulative picked progress. */
   expectedFulfilledQuantity?: number;
+  expectedLineQuantity?: number;
   pickCorrectionId?: number;
   pickCorrectionRevision?: number;
   targetStatus: ItemStatus;
@@ -488,6 +489,7 @@ export async function persistCanonicalWmsPickProgress(
          AND status = $6
          AND picked_quantity = $7
          AND COALESCE(fulfilled_quantity, 0) = $8
+         AND ($12::integer IS NULL OR (quantity = $12::integer AND NOT COALESCE(on_hold, false)))
          AND $2 BETWEEN 1 AND quantity
          AND ($11::boolean
            OR ($1 = 'completed' AND $2 = quantity)
@@ -505,6 +507,7 @@ export async function persistCanonicalWmsPickProgress(
         progress.targetShortReason !== undefined,
         targetShortReason ?? null,
         shippedLineCorrection,
+        progress.expectedLineQuantity ?? null,
       ],
     );
     if (Number(updated.rowCount ?? updated.rows?.length ?? 0) !== 1) {

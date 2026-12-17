@@ -175,7 +175,7 @@ export function DualTrackHeader({
   po: any;
   history?: Array<{ toStatus?: string; changedAt?: string | null }>;
 }) {
-  const isCancelled = po.physicalStatus === "cancelled" || po.physicalStatus === "short_closed";
+  const isCancelled = po.physicalStatus === "cancelled";
 
   // physical summary text
   const totalOrderQty: number = (po.lines ?? []).reduce(
@@ -187,7 +187,9 @@ export function DualTrackHeader({
     0,
   );
   let physicalSummary: React.ReactNode;
-  if (isCancelled) {
+  if (po.physicalStatus === "short_closed") {
+    physicalSummary = <span className="font-medium">Closed short</span>;
+  } else if (isCancelled) {
     physicalSummary = <span className="text-red-600 font-medium">Cancelled</span>;
   } else if (po.physicalStatus === "received") {
     physicalSummary = <span className="text-green-600 font-medium">All received</span>;
@@ -475,9 +477,6 @@ export function PoDetailHeaderBar(props: {
   onOpenAckDialog: () => void;
   canCreateReceiptForPo: boolean;
   onOpenReceivePicker: () => void;
-  canClosePo: boolean;
-  closePending: boolean;
-  onClosePo: () => void;
   canCloseShortPo: boolean;
   closeShortPending: boolean;
   onOpenCloseShortDialog: () => void;
@@ -519,9 +518,6 @@ export function PoDetailHeaderBar(props: {
     onOpenAckDialog,
     canCreateReceiptForPo,
     onOpenReceivePicker,
-    canClosePo,
-    closePending,
-    onClosePo,
     canCloseShortPo,
     closeShortPending,
     onOpenCloseShortDialog,
@@ -679,12 +675,6 @@ export function PoDetailHeaderBar(props: {
           </Button>
         )}
         {poId !== null && <PoQuantityAmendment key={poId} purchaseOrderId={poId} status={po.status} />}
-        {canClosePo && (
-          <Button onClick={onClosePo} disabled={closePending} className="flex-1 sm:flex-none min-h-[44px]">
-            <Archive className="h-4 w-4 mr-2" />
-            Close PO
-          </Button>
-        )}
         {canCloseShortPo && (
           <Button variant="outline" onClick={onOpenCloseShortDialog} disabled={closeShortPending} className="flex-1 sm:flex-none min-h-[44px]">
             <Archive className="h-4 w-4 mr-2" />
@@ -793,11 +783,11 @@ export function PoStatusBannersAndSummary(props: {
   return (
     <>
       {po.status === "closed" && (
-        <div className="rounded-md border border-green-600/30 bg-green-50 p-3 dark:bg-green-950/20" data-testid="po-closed-summary">
+        <div className="rounded-md border bg-muted/40 p-3" data-testid="po-closed-summary">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <p className="font-semibold">This purchase order is closed</p>
-              <p className="text-sm text-muted-foreground">Any remaining invoice or cost reviews are follow-up work. They do not reopen this PO.</p>
+              <p className="font-semibold">Receiving is closed</p>
+              <p className="text-sm text-muted-foreground">Check the order overview for payment and costing progress.</p>
             </div>
             <Button size="sm" variant="outline" onClick={() => setActiveTab("history")}>View closure history</Button>
           </div>
@@ -1429,7 +1419,7 @@ export function PoQuickActionsRail(props: {
           )}
 
           {po.status === "closed" ? (
-            <p className="text-xs text-muted-foreground py-2">PO closed. Any remaining cost follow-ups are listed in the cost summary.</p>
+            <p className="text-xs text-muted-foreground py-2">Receiving is closed. Check the order overview for payment and costing progress.</p>
           ) : po.physicalStatus === "received" && financialCompletionSupported && (
             <p className="text-xs text-muted-foreground text-center py-2">
               PO fully received and paid. Review the cost summary for any remaining cost follow-ups.

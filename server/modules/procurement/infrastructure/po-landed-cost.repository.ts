@@ -103,6 +103,14 @@ export async function readPoProductLinesForLandedCosts(
   tx: CostEvidenceTransaction,
   purchaseOrderId: number,
 ): Promise<PoLandedProductLineInput[]> {
+  return readPoProductLinesForLandedCostsBatch(tx, [purchaseOrderId]);
+}
+
+export async function readPoProductLinesForLandedCostsBatch(
+  tx: CostEvidenceTransaction,
+  purchaseOrderIds: readonly number[],
+): Promise<PoLandedProductLineInput[]> {
+  if (!purchaseOrderIds.length) return [];
   const res = await tx.execute(sql`
     SELECT
       line.id,
@@ -117,7 +125,7 @@ export async function readPoProductLinesForLandedCosts(
     FROM procurement.purchase_order_lines line
     JOIN procurement.purchase_orders po ON po.id = line.purchase_order_id
     LEFT JOIN catalog.product_variants variant ON variant.id = line.product_variant_id AND variant.units_per_variant = 1
-    WHERE line.purchase_order_id = ${purchaseOrderId}
+    WHERE line.purchase_order_id = ANY(${sql.param(purchaseOrderIds)}::int[])
       AND COALESCE(line.line_type, 'product') = 'product'
       AND COALESCE(line.status, 'open') <> 'cancelled'
     ORDER BY line.id ASC

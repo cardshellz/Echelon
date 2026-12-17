@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { procurementWorkspaceSchema, type ProcurementWorkspace } from "@shared/procurement/workspace";
 import { reviewedApproval } from "@/features/procurement/approval-review";
 import { loadOrderWorkspace, workspaceLink } from "@/features/procurement/order-workspace";
-import { orderListFilters, orderListReturnHref, orderOverviewHref } from "../../procurement-order-list";
+import { orderDetails, orderDetailSearch, orderListFilters, orderListReturnHref, orderOverviewHref } from "../../procurement-order-list";
 import { parseProcurementRecord, procurementBackHref, procurementChildHref } from "../../procurement-navigation";
 
 const path = "/procurement/orders/17";
@@ -78,7 +78,7 @@ describe("order workspace read", () => {
   it.each([401, 403, 404, 503])("handles HTTP %i without displaying server response bodies", async status => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("Private internal details", { status })));
     await expect(loadOrderWorkspace("17", signal)).rejects.toMatchObject({
-      retryable: status === 503, message: expect.not.stringContaining("Private"),
+      retryable: status === 503, ownerReadAvailable: status === 503, message: expect.not.stringContaining("Private"),
     });
   });
 });
@@ -148,6 +148,42 @@ describe("order workspace journeys", () => {
     expect(parts(order)[0]).toBe(path);
     expect(purchase).toBe("/purchase-orders/17?tab=history");
     expect(procurementBackHref(parts(purchase)[1], "/purchase-orders")).toBe("/purchase-orders");
+  });
+
+  it("retains the order page and expanded details without passing arbitrary costing parameters", () => {
+    const search = orderDetailSearch(list + "&offset=50&expanded=20,20,9", "balances", true);
+    const target = "/purchase-orders/17?tab=lifecycle&review=costing";
+    const href = workspaceLink(path, search, target, "action-costing");
+    expect(new URLSearchParams(parts(href.destination)[1]).get("review")).toBe("costing");
+    const back = procurementBackHref(parts(href.destination)[1], "/purchase-orders");
+    const params = new URLSearchParams(parts(back)[1]);
+    expect(orderDetails(params)).toEqual(["20", "9", "balances"]);
+    expect(orderListFilters(params.toString())).toEqual({ ...filters, offset: 50 });
+    expect(orderDetails(new URLSearchParams(orderDetailSearch(params.toString(), "9", false)))).toEqual(["20", "balances"]);
+    for (const invalid of [target + "&review=post", target.replace("17", "18")]) {
+      const child = workspaceLink(path, "", invalid, "action-costing");
+      expect(new URLSearchParams(parts(child.destination)[1]).has("review")).toBe(false);
+    }
+  });
+
+  it("bounds list offsets and disclosure state copied across owner boundaries", () => {
+    for (const offset of ["1", "-50", "2147483650", "50&offset=50"]) {
+      expect(orderListFilters("offset=" + offset).offset).toBeUndefined();
+    }
+    expect(orderDetails(new URLSearchParams("expanded=1,a,2,0,20.0,-1,2,2147483648,balances"))).toEqual(["1", "2", "balances"]);
+    expect(orderDetails(new URLSearchParams("expanded=1&expanded=2"))).toEqual([]);
+    expect(orderDetails(new URLSearchParams("expanded=" + Array.from({ length: 100 }, (_, i) => i + 1).join(",")))).toHaveLength(32);
+  });
+
+  it("returns to the Buying Desk only from allowlisted pipeline filters", () => {
+    const search = "from=pipeline&search=A%26B&horizon=30&arrival=unknown&stage=in_transit&page=2&redirect=evil";
+    const order = orderOverviewHref(17, search);
+    const child = workspaceLink(...parts(order), "/shipments/42?tab=lines", "shipments-42");
+    const back = procurementBackHref(parts(child.destination)[1], "/shipments");
+    const desk = orderListReturnHref(17, parts(back)[1]);
+    expect(desk).toBe("/purchasing?from=pipeline&horizon=30&page=2&stage=in_transit&arrival=unknown&search=A%26B&focusOrder=17");
+    expect(orderListReturnHref(17, "from=pipeline&from=bad")).toBe("/purchase-orders?focusOrder=17");
+    expect(orderListFilters("status=draft").scope).toBe("draft");
   });
 
   it("discards arbitrary exit paths, corrupt filters and duplicate focus", () => {

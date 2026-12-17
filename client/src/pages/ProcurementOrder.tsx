@@ -8,9 +8,10 @@ import { loadOrderWorkspace, OrderWorkspaceError } from "@/features/procurement/
 import { useProcurementNavigation, useProcurementSearch } from "@/hooks/use-procurement-navigation";
 import { useAuth } from "@/lib/auth";
 import { orderListReturnHref } from "@/lib/procurement-order-list";
+import { actionDestinations } from "@shared/procurement/workspace";
 
 export default function ProcurementOrder() {
-  const { user, permissions } = useAuth();
+  const { user, permissions, hasPermission } = useAuth();
   const navigation = useProcurementNavigation();
   const search = useProcurementSearch();
   const id = navigation.record?.kind === "order" ? navigation.record.id : null;
@@ -38,7 +39,7 @@ export default function ProcurementOrder() {
       <nav aria-label="Order navigation" className="flex flex-wrap items-center justify-between gap-x-3 border-b pb-2">
         <Link href={back} className="inline-flex min-h-11 items-center gap-1 rounded-sm text-sm font-medium text-primary hover:underline">
           <ChevronLeft aria-hidden="true" className="size-4" />
-          {navigation.backLabel ?? "Purchase orders"}
+          {navigation.backLabel ?? (back.startsWith("/purchasing?") ? "Buying Desk" : "Purchase orders")}
         </Link>
         {!failure || failure.retryable ? (
           <Button type="button" variant="ghost" className="min-h-11" aria-disabled={order.isFetching}
@@ -53,6 +54,13 @@ export default function ProcurementOrder() {
       ) : failure ? (
         <div role="alert">
           <PageHeader title="Order overview unavailable" description={failure.message} />
+          {failure.ownerReadAvailable && id && hasPermission("purchasing", "view") && (
+            <Button asChild variant="outline" className="mt-4">
+              <Link href={navigation.childHref(actionDestinations.review[1].replace(":id", String(id)))}>
+                Open purchase record
+              </Link>
+            </Button>
+          )}
         </div>
       ) : order.data ? <OrderWorkspace view={order.data} /> : null}
     </div>

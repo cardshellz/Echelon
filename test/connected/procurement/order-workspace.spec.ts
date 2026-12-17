@@ -18,8 +18,11 @@ test("a purchasing viewer follows the order overview to its shipment and returns
   });
   page.on("pageerror", error => errors.push(error.message));
 
+  await page.goto(backend.url + "/purchase-orders?search=CONNECTED-PO-A");
+  const item = page.getByRole("link", { name: "Overview for CONNECTED-PO-A", exact: true });
+  await expect(item).toHaveText("CONNECTED-PO-A");
   const read = page.waitForResponse(backend.url + "/api/v1/procurement/orders/" + id);
-  await page.goto(backend.url + "/procurement/orders/" + id);
+  await item.click();
   const response = await read;
   expect(response.status()).toBe(200);
   const workspace = procurementWorkspaceSchema.parse(await response.json());
@@ -29,6 +32,15 @@ test("a purchasing viewer follows the order overview to its shipment and returns
   expect(workspace.approvalReview).toBeNull();
   await expect(page.getByRole("heading", { name: "Connected goods supplier", level: 1 })).toBeVisible();
   await expect(page.getByLabel("Order balances")).toContainText("$25.00");
+  if (!workspace.completion) throw new Error("The connected workspace is missing completion evidence.");
+  await expect(page.getByTestId("procurement-order-workspace").locator("header")).toContainText(workspace.completion.label);
+  for (const [key, title] of [["physical", "Physical"], ["financial", "Financial"], ["costing", "Costing"]] as const) {
+    const section = page.getByRole("region", { name: title, exact: true });
+    await expect(section).toContainText(workspace.completion[key].label);
+    await expect(section).toContainText(workspace.completion[key].detail);
+  }
+  await page.getByText("Balance details", { exact: true }).click();
+  await expect(page.getByText("Unapplied advances", { exact: true })).toBeVisible();
 
   const shipment = page.getByRole("link", { name: "CONNECTED-SHIPMENT", exact: true });
   await shipment.focus();
@@ -38,6 +50,10 @@ test("a purchasing viewer follows the order overview to its shipment and returns
   await expect(page.getByRole("heading", { name: "CONNECTED-SHIPMENT", exact: true, level: 1 })).toBeVisible();
   await page.getByRole("link", { name: "Back to order overview #" + id, exact: true }).click();
   await expect(shipment).toBeFocused();
+  await expect(page.getByText("Unapplied advances", { exact: true })).toBeVisible();
+  await page.getByRole("navigation", { name: "Order navigation" }).getByRole("link").click();
+  await expect(item).toBeFocused();
+  await expect(page.getByRole("textbox", { name: "Search purchase orders" })).toHaveValue("CONNECTED-PO-A");
   expect(writes).toEqual([]);
   expect(errors).toEqual([]);
   expect(await backend.control("navigation-state")).toEqual(before);
