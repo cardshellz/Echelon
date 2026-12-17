@@ -112,3 +112,52 @@ it clears local uncertainty when that exact receipt is found and accepts
 a later fresh scan. A PostgreSQL lock test also verifies that read-only status
 does not wait for the command writer's row lock, does not modify the command,
 and does not reveal a receipt to another picker.
+
+
+## Unpick recovery: a receipt lookup is not cancellation
+
+A lost response keeps the original unpick key and quantity on the device.
+The server may not have seen the command yet, or may have recorded intent
+without committing the reversal. Neither observation permits replacing the
+retained request: the original dispatch can still finish. Receipt lookup is
+read-only and actor/line scoped, including when an older client omits
+`checkOnly`. The picker can retry the original request and read the refreshed
+queue; replaying an old receipt must not replace a newer count on the screen.
+
+| Configuration | Observed with TLC revision `5e4bb0c` |
+| --- | --- |
+| UnpickRetention.cfg | Pass; 63 generated, 23 distinct, 0 queued, depth 7 |
+| unpick-release-missing.cfg | `NoLateCommitAfterRelease` fails: lookup misses the row, then the original request prepares and commits (exit 12) |
+| unpick-release-prepared.cfg | `NoLateCommitAfterRelease` fails: lookup sees an intent without a receipt, then that intent commits (exit 12) |
+
+The model covers one retained unpick, delayed preparation/commit, exact status
+lookup, replay, and the decision to start a different unpick. It abstracts
+physical reversal and receipt as one commit. It does not prove inventory
+accounting, process timing, or handheld behavior. The companion PostgreSQL
+cases exercise the two traces against a confirmation-only line with the real
+order handler and command table. They fail on the previous implementation's
+`canRelease: true` after demonstrating that the original late request can
+still finish. The corrected handler leaves the record untouched, and an
+explicit replay does not decrease progress again. The stocked connected
+browser case separately checks the canonical inventory/FIFO reversal and
+exact replay after the first committed response is discarded.
+
+## Shared browser staff handoff
+
+Pending scanner picks and unpicks use a key scoped to the authenticated picker, not just the
+order line. Both routes check the optional expected picker against the live
+session before preparing any command. It does not trust the expectation as
+identity, and a session change cannot clear a prior command. A legacy browser
+entry can be adopted only if the authenticated picker owns its prepared request
+in the server ledger. If already committed, tell the picker to refresh and do
+not also submit fresh work. Preserve unknown entries for operator review.
+
+TLC `PickerHandoff.cfg`: 22 generated, 12 distinct, zero queued, depth 6.
+`picker-handoff-shared-slot.cfg` violates `NoForeignReplay` (exit 12).
+The connected desktop/mobile cases use real login, release and claim with two
+staff accounts in one browser, test a prepared original and a committed reply
+lost, and verify the second picker has a distinct command and only their own
+stock, cost and receipt changes. The first picker resolves their own confirmed
+receipt or retains the still-unresolved intent. This does not test a physical
+handheld, fence a request already executing during assignment release, or
+partition replenishment slots.

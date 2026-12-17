@@ -296,12 +296,20 @@ export function registerPickingRoutes(app: Express) {
 
   app.patch("/api/picking/items/:id", requireAuth, requirePermission("picking", "perform"), async (req, res) => {
     try {
-      const command = pickingCommandSchema.safeParse(req.body);
+      const command = pickingCommandSchema.extend({ expectedPickerId: z.string().min(1).max(100).optional() }).safeParse(req.body);
       if (!command.success) return res.status(400).json({ code: "PICK_COMMAND_INVALID", error: "Invalid picking command", details: command.error.flatten() });
       const { picking } = req.app.locals.services;
+      const { expectedPickerId, ...intent } = command.data;
+      const activePickerId = req.session.user?.id;
+      if (expectedPickerId !== undefined && expectedPickerId !== activePickerId) {
+        return res.status(409).json({
+          code: "PICKER_SESSION_CHANGED", commandRejected: false,
+          error: "Sign in as the picker who started this request before retrying it.",
+        });
+      }
       const result = await picking.pickItem(Number(req.params.id), {
-        ...command.data,
-        userId: req.session.user?.id,
+        ...intent,
+        userId: activePickerId,
         deviceType: req.headers["x-device-type"] as string,
         sessionId: req.sessionID,
       });
@@ -339,12 +347,20 @@ export function registerPickingRoutes(app: Express) {
 
   app.post("/api/picking/items/:id/unpick", requireAuth, requirePermission("picking", "perform"), async (req, res) => {
     try {
-      const command = unpickingCommandSchema.safeParse(req.body);
+      const command = unpickingCommandSchema.extend({ expectedPickerId: z.string().min(1).max(100).optional() }).safeParse(req.body);
       if (!command.success) return res.status(400).json({ code: "UNPICK_COMMAND_INVALID", error: "Invalid unpick command", details: command.error.flatten() });
       const { picking } = req.app.locals.services;
+      const { expectedPickerId, ...intent } = command.data;
+      const activePickerId = req.session.user?.id;
+      if (expectedPickerId !== undefined && expectedPickerId !== activePickerId) {
+        return res.status(409).json({
+          code: "PICKER_SESSION_CHANGED", commandRejected: false,
+          error: "Sign in as the picker who started this request before retrying it.",
+        });
+      }
       const result = await picking.unpickItem(Number(req.params.id), {
-        ...command.data,
-        userId: req.session.user?.id,
+        ...intent,
+        userId: activePickerId,
         deviceType: req.headers["x-device-type"] as string,
         sessionId: req.sessionID,
       });

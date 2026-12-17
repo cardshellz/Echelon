@@ -1,6 +1,6 @@
 import { preparePickingCommand, pickingCommandKey, pickingCommandBeforeItem, readPickingCommand,
   freezeCanonicalPickingRequest, commitPickingReceipt, deliverPickingFollowup, pendingPickingCommandKeys,
-  reconcileUncommittedPickingCommand, type PickingCommandReconciliationResult,
+  type PickingCommandReconciliationResult,
   type PickingCommandRecord, pickingReceiptItemSchema, executePickingCommand } from "../../wms/picking-execution.api";
 import { createPickingCommandLog } from "../../wms/picking-execution.api";
 import { selectPickingSource, PickingSourcePlanError, type PickingSourcePlan } from "@shared/picking-source-plan";
@@ -4020,16 +4020,19 @@ export class PickingUseCases {
     userId?: string;
   }): Promise<PickingCommandReconciliationResult> {
     const key = pickingCommandKey(params.action, params.commandId);
-    if (params.checkOnly) {
-      if (!params.userId?.trim()) return { status: "missing", canRelease: false, completed: false };
-      const command = await readPickingCommand(this.db, key);
-      if (!command || command.order_item_id !== params.itemId || command.request_payload.actor !== canonicalPickerActor(params.userId)) {
-        return { status: "missing", canRelease: false, completed: false };
-      }
-      return { status: command.physical_receipt ? "committed" : "uncommitted", canRelease: false,
-        completed: Boolean(command.completed_at) };
+    // The old client may omit checkOnly. A lookup is never a cancellation:
+    // an unseen request may still arrive, and a prepared request can still commit.
+    // Keep the legacy response field false and expose only the same actor's receipt.
+    if (!params.userId?.trim()) return { status: "missing", canRelease: false, completed: false };
+    const command = await readPickingCommand(this.db, key);
+    if (!command || command.order_item_id !== params.itemId || command.request_payload.actor !== canonicalPickerActor(params.userId)) {
+      return { status: "missing", canRelease: false, completed: false };
     }
-    return reconcileUncommittedPickingCommand(this.db, key, params.itemId);
+    return {
+      status: command.physical_receipt ? "committed" : "uncommitted",
+      canRelease: false,
+      completed: Boolean(command.completed_at),
+    };
   }
 
   async unpickItem(itemId: number, params: Parameters<PickingUseCases["performUnpickItem"]>[1]): Promise<UnpickItemResult> {

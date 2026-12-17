@@ -34,6 +34,7 @@ import {
   updateOrderItem,
   hasPendingPickReceipt,
   retryRetainedPick,
+  retryRetainedUnpick,
   type OrderItemWithReplen,
   type OrderWithItems,
   type PickBatch,
@@ -171,9 +172,11 @@ function PickingWorkspace() {
   // Progress suggests which receipts to look up, but never identifies the command.
   const pendingReceiptChecks = useRef(new Set<string>());
   useEffect(() => {
+    const pickerId = user?.id;
+    if (!pickerId) return;
     for (const order of ordersFromApi) {
       for (const item of order.items) {
-        const pending = getPendingPickingCommand("pick", item.id);
+        const pending = getPendingPickingCommand("pick", item.id, undefined, pickerId);
         if (!pending) continue;
         const pendingQty = Number(pending.payload.pickedQuantity);
         const pendingStatus = String(pending.payload.status ?? "");
@@ -185,14 +188,14 @@ function PickingWorkspace() {
         const commandId = pending.commandId;
         pendingReceiptChecks.current.add(commandId);
         void hasPendingPickReceipt(item.id, commandId).then(committed => {
-          if (committed && getPendingPickingCommand("pick", item.id)?.commandId === commandId) {
-            clearPendingPickingCommand("pick", item.id);
+          if (committed && getPendingPickingCommand("pick", item.id, undefined, pickerId)?.commandId === commandId) {
+            clearPendingPickingCommand("pick", item.id, undefined, pickerId);
           }
         }).catch(() => { /* Keep the exact intent if its outcome is still unknown. */ })
           .finally(() => pendingReceiptChecks.current.delete(commandId));
       }
     }
-  }, [ordersFromApi]);
+  }, [ordersFromApi, user?.id]);
 
   // Bin count dialog state for true inventory discrepancies.
   const [binCountOpen, setBinCountOpen] = useState(false);
@@ -366,52 +369,40 @@ function PickingWorkspace() {
   };
 
   const handlePendingCommandConflict = (conflictError: PendingPickingCommandConflictError) => {
-    if (conflictError.action === "pick") {
-      toast({
-        title: "Previous pick not confirmed",
-        description: "The count can include another picker’s work. Check the previous pick before scanning again.",
-        variant: "destructive",
-        action: <ToastAction altText="Retry previous pick" onClick={async () => {
-          try {
-            const result = await retryRetainedPick(conflictError.itemId, conflictError.pendingCommand.commandId);
-            if (result) toast({ title: "Previous pick confirmed" });
-          } catch (error) {
-            toast({ title: "Could not confirm the previous pick",
-              description: error instanceof Error ? error.message : "Check picking progress before continuing.", variant: "destructive" });
-          } finally {
-            void queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
-          }
-        }}>Retry previous pick</ToastAction>,
-      });
-      playSound("error");
-      void queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
-      return;
-    }
+    const { action, itemId, pendingCommand } = conflictError;
+    const pickerId = user?.id;
+    if (!pickerId || (action !== "pick" && action !== "unpick")) return;
+    const retryLabel = `Retry previous ${action}`;
     toast({
-      title: "Previous action pending",
-      description: conflictError.message,
+      title: `Previous ${action} not confirmed`,
+      description: action === "pick"
+        ? "The count can include another picker's work. Check the previous pick before scanning again."
+        : "The previous unpick might still finish. Retry it before entering a different quantity.",
       variant: "destructive",
-      action: (
-        <ToastAction
-          altText="Clear stuck retry"
-          onClick={() => {
-            clearPendingPickingCommand(conflictError.action, conflictError.itemId);
-            queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
-            toast({
-              title: "Cleared pending retry",
-              description: "Refreshed order state — you can record the pick now.",
-            });
-          }}
-        >
-          Clear stuck retry
-        </ToastAction>
-      ),
+      action: <ToastAction altText={retryLabel} onClick={async () => {
+        try {
+          const retry = action === "pick" ? retryRetainedPick : retryRetainedUnpick;
+          const result = await retry(itemId, pendingCommand.commandId, pickerId);
+          if (result) toast({
+            title: `Previous ${action} confirmed`,
+            description: result.followupPending ? result.message : undefined,
+          });
+        } catch (error) {
+          toast({
+            title: `Could not confirm the previous ${action}`,
+            description: error instanceof Error ? error.message : "Refresh picking progress before continuing.",
+            variant: "destructive",
+          });
+        } finally {
+          // Use fresh queue state, not a replayed receipt's historical count.
+          void queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
+        }
+      }}>{retryLabel}</ToastAction>,
     });
     playSound("error");
-    queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
+    void queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
   };
 
-  // Mutation for updating items
   const updateItemMutation = useMutation({
     mutationFn: ({
       itemId,
@@ -441,7 +432,9 @@ function PickingWorkspace() {
           : status !== "short"
             ? false
             : undefined;
+      if (!user?.id) throw new Error("Sign in before recording a pick.");
       return updateOrderItem(itemId, status, pickedQuantity, shortReason, pickMethod, source, {
+        pickerId: user.id,
         replenSourceLocationId: effectiveReplenSourceId,
         confirmFoundOnShelf: effectiveConfirmFoundOnShelf,
       });
@@ -610,8 +603,10 @@ function PickingWorkspace() {
   resendPickRef.current = (variables) => updateItemMutation.mutate(variables);
 
   const unpickItemMutation = useMutation({
-    mutationFn: ({ itemId, qty, reason }: { itemId: number; qty: number; reason?: string }) =>
-      unpickItem(itemId, qty, reason),
+    mutationFn: ({ itemId, qty, reason }: { itemId: number; qty: number; reason?: string }) => {
+      if (!user?.id) throw new Error("Sign in before recording an unpick.");
+      return unpickItem(itemId, qty, user.id, reason);
+    },
     onSuccess: (data: PickResponse) => {
       const { item: updatedItem } = data;
       if (data.followupPending) toast({ title: "Unpick recorded; follow-up pending", description: data.message, duration: 8000 });
@@ -629,6 +624,11 @@ function PickingWorkspace() {
     },
     onError: (error: Error, variables) => {
       discardOptimisticLocalOrderForItem(variables.itemId);
+      const pending = user?.id ? getPendingPickingCommand("unpick", variables.itemId, undefined, user.id) : null;
+      if (pending) {
+        handlePendingCommandConflict(new PendingPickingCommandConflictError("unpick", variables.itemId, pending));
+        return;
+      }
       toast({
         title: "Unpick failed",
         description: error.message || "Failed to unpick item. Try again.",

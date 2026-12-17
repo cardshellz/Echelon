@@ -2,6 +2,13 @@ import { canonicalJson } from "@shared/utils/canonical-json";
 import { z } from "zod";
 
 const storagePrefix = "echelon.picking.pending.v1:";
+const pickerStoragePrefix = "echelon.picking.pending.v2:";
+
+function pendingStorageKey(action: PickingCommandAction, itemId: number, pickerId?: string): string {
+  return pickerId
+    ? `${pickerStoragePrefix}${encodeURIComponent(pickerId)}:${action}:${itemId}`
+    : `${storagePrefix}${action}:${itemId}`;
+}
 export type PickingCommandAction =
   | "pick"
   | "unpick"
@@ -41,16 +48,51 @@ export function getPendingPickingCommand(
   action: PickingCommandAction,
   itemId: number,
   storage: Storage = localStorage,
+  pickerId?: string,
 ): StoredPickingCommand | null {
-  return readStoredCommand(storage, `${storagePrefix}${action}:${itemId}`)?.command ?? null;
+  return readStoredCommand(storage, pendingStorageKey(action, itemId, pickerId))?.command ?? null;
 }
 
 export function clearPendingPickingCommand(
   action: PickingCommandAction,
   itemId: number,
   storage: Storage = localStorage,
+  pickerId?: string,
 ): void {
-  storage.removeItem(`${storagePrefix}${action}:${itemId}`);
+  storage.removeItem(pendingStorageKey(action, itemId, pickerId));
+}
+
+/** A pre-upgrade slot has no browser-side owner. Only an exact server
+ * lookup using the current session can authorize adopting or clearing it. */
+export async function reconcileLegacyPickingCommand(
+  action: "pick" | "unpick",
+  itemId: number,
+  pickerId: string,
+  lookup: (commandId: string) => Promise<"committed" | "uncommitted" | "missing">,
+  storage: Storage = localStorage,
+): Promise<"ready" | "confirmed"> {
+  const oldKey = pendingStorageKey(action, itemId);
+  const nextKey = pendingStorageKey(action, itemId, pickerId);
+  const legacy = readStoredCommand(storage, oldKey);
+  if (!legacy) return "ready";
+
+  const status = await lookup(legacy.command.commandId).catch(() => "missing" as const);
+  // A retry lookup may finish after another tab moved or changed this slot.
+  if (storage.getItem(oldKey) !== legacy.raw || status === "missing") {
+    throw new Error("A previous action on this device could not be verified. Refresh and have a supervisor reconcile it before trying again.");
+  }
+  if (status === "committed") {
+    storage.removeItem(oldKey);
+    // Do not also send the requested action: it may be a retry of this undo.
+    return "confirmed";
+  }
+  const current = readStoredCommand(storage, nextKey);
+  if (current && current.raw !== legacy.raw) {
+    throw new Error("Two saved actions need review. Ask a supervisor to reconcile them before trying again.");
+  }
+  if (!current) storage.setItem(nextKey, legacy.raw);
+  storage.removeItem(oldKey);
+  return "ready";
 }
 
 export class PendingPickingCommandConflictError extends Error {
@@ -79,8 +121,9 @@ export async function sendPickingCommand<T>(
   storage: Storage = localStorage,
   newId = () => crypto.randomUUID(),
   reconcileConflict?: PendingCommandConflictReconciler,
+  pickerId?: string,
 ): Promise<T> {
-  const key = `${storagePrefix}${action}:${itemId}`;
+  const key = pendingStorageKey(action, itemId, pickerId);
   let existing = readStoredCommand(storage, key);
   let command: StoredPickingCommand = existing
     ? existing.command

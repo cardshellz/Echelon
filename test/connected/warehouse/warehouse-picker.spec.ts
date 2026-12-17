@@ -29,7 +29,7 @@ test("stocked picker restores the durable count after a committed reply is lost"
   const scan = page.getByTestId("input-scan-sku-list");
   const row = page.getByTestId("list-item-11");
   await expect(row).toContainText("2/6");
-  const pendingKey = "echelon.picking.pending.v1:pick:11";
+  const pendingKey = "echelon.picking.pending.v2:connected-picker:pick:11";
   const attempts: Array<{ body: string | null }> = [];
   let firstStatus: number | undefined;
   let retainedCommandId: string | undefined;
@@ -145,6 +145,73 @@ for (const scenario of ["same-work", "changed-demand", "changed-after-rebind", "
   });
 }
 
+test("stocked unpick replays the retained undo after a lost committed response", async ({ page, backend }) => {
+  const evidence = () => backend.control<PickerEvidence>("picker-state");
+  await backend.control("seed-picker", {});
+  const actor = backend.actors.find(candidate => candidate.id === "connected-picker")!;
+  await login(page, backend, actor);
+  await page.goto(backend.url + "/picking");
+  await page.getByTestId("card-order-1").click();
+  await page.getByRole("button", { name: "List View", exact: true }).click();
+  const scan = page.getByTestId("input-scan-sku-list");
+  const row = page.getByTestId("list-item-11");
+  await expect(row).toContainText("2/6");
+  const save = page.waitForResponse(r => r.request().method() === "PATCH" && new URL(r.url()).pathname === "/api/picking/items/11");
+  await scan.evaluate((input: HTMLInputElement) => input.focus());
+  await page.keyboard.insertText("901234567891");
+  await page.keyboard.press("Enter");
+  const pickResponse = await save;
+  expect(pickResponse.status(), await pickResponse.text()).toBe(200);
+  await expect(row).toContainText("3/6");
+  const picked = await evidence();
+
+  const pendingKey = "echelon.picking.pending.v2:connected-picker:unpick:11";
+  const pending = () => page.evaluate(key => JSON.parse(localStorage.getItem(key) ?? "null"), pendingKey);
+  const requests: unknown[] = [];
+  let firstStatus: number | undefined;
+  let committed: PickerEvidence | undefined;
+  await page.route("**/api/picking/items/11/unpick", async route => {
+    requests.push(route.request().postDataJSON());
+    if (requests.length !== 1) { await route.continue(); return; }
+    const response = await route.fetch({ maxRetries: 0 });
+    firstStatus = response.status();
+    if (firstStatus !== 200) { await route.fulfill({ response }); return; }
+    committed = await evidence();
+    await route.abort("connectionreset");
+  });
+
+  await page.getByTestId("button-more-11").click();
+  await page.getByTestId("menu-minus-11").click();
+  await expect.poll(() => firstStatus).toBe(200);
+  const retry = page.getByRole("button", { name: "Retry previous unpick" });
+  await expect(retry).toBeVisible();
+  expect(committed).toMatchObject({
+    picked: 2, onhand: picked.onhand + 1, reserved: picked.reserved + 1,
+    movements: picked.movements + 1, costs: picked.costs + 1,
+    canonicalReceipts: picked.canonicalReceipts + 1, receipts: picked.receipts + 1,
+  });
+  const retained = await pending();
+  expect(retained?.payload).toMatchObject({ qty: 1 });
+
+  await page.getByTestId("button-more-11").click();
+  await page.getByTestId("menu-editqty-11").click();
+  await page.getByTestId("input-edit-qty").fill("0");
+  await page.getByRole("button", { name: "Set to 0", exact: true }).click();
+  await expect(retry).toBeVisible();
+  expect(await pending()).toEqual(retained);
+  expect(requests).toHaveLength(1);
+  expect(await evidence()).toEqual(committed);
+
+  const replay = page.waitForResponse(r => new URL(r.url()).pathname === "/api/picking/items/11/unpick");
+  await retry.click();
+  const response = await replay;
+  expect(response.status(), await response.text()).toBe(200);
+  await expect.poll(pending).toBeNull();
+  await expect(row).toContainText("2/6");
+  expect(requests).toEqual([requests[0], requests[0]]);
+  expect(await evidence()).toEqual(committed);
+});
+
 test("matching queue progress does not settle another scanner command", async ({ page, backend }) => {
   await backend.control("seed-picker", {});
   const before = await backend.control<PickerEvidence>("picker-state");
@@ -154,7 +221,7 @@ test("matching queue progress does not settle another scanner command", async ({
   await page.getByTestId("card-order-1").click();
   await page.getByRole("button", { name: "List View", exact: true }).click();
   const scan = page.getByTestId("input-scan-sku-list");
-  const pendingKey = "echelon.picking.pending.v1:pick:11";
+  const pendingKey = "echelon.picking.pending.v2:connected-picker:pick:11";
   await expect(page.getByTestId("list-item-11")).toContainText("2/6");
 
   await backend.control("arm-picker-claim-race", { scenario: "abort-before-pick" });
@@ -214,3 +281,127 @@ test("matching queue progress does not settle another scanner command", async ({
   await expect.poll(pending).toBeNull();
   expect(await backend.control<PickerEvidence>("picker-state")).toEqual(evidence);
 });
+
+for (const delayed of ["committed", "prepared"] as const) {
+  test(`shared browser picker handoff preserves the first picker's ${delayed} request`, async ({ page, backend }) => {
+    const evidence = () => backend.control<PickerEvidence>("picker-state");
+    await backend.control("seed-picker", {});
+    const before = await evidence();
+    const pickerA = backend.actors.find(actor => actor.id === "connected-picker")!;
+    const pickerB = backend.actors.find(actor => actor.id === "connected-picker-relief")!;
+    const orderRoute = backend.url + "/api/picking/orders/1";
+    const scanRoute = "/api/picking/items/11";
+    const openOrder = async () => {
+      await page.goto(backend.url + "/picking");
+      await page.getByTestId("card-order-1").click();
+      const scan = page.getByTestId("input-scan-sku-list");
+      if (!(await scan.isVisible())) await page.getByRole("button", { name: "List View", exact: true }).click();
+      await expect(scan).toBeVisible();
+    };
+    const scanOnce = async () => {
+      await page.getByTestId("input-scan-sku-list").evaluate((input: HTMLInputElement) => input.focus());
+      await page.keyboard.insertText("901234567891");
+      await page.keyboard.press("Enter");
+    };
+
+    await login(page, backend, pickerA);
+    const claimA = await page.request.post(orderRoute + "/claim", { data: { claimSource: "order_card" } });
+    expect(claimA.status(), await claimA.text()).toBe(200);
+    const assignmentA = await claimA.json();
+    expect(assignmentA.assignedPickerId).toBe(pickerA.id);
+    await openOrder();
+    let aCommand: string | undefined;
+    let aStatus: number | undefined;
+    let aBody: Record<string, unknown> | undefined;
+    let suppressAReceipt = delayed === "committed";
+    // Model the reply and its immediate receipt read both being unavailable on
+    // A's device before logout. APIRequestContext below still checks real actor scope.
+    await page.route("**/api/picking/commands/reconcile", async route => {
+      if (suppressAReceipt && route.request().postDataJSON()?.commandId === aCommand) {
+        await route.fulfill({ status: 503, json: { error: "Synthetic receipt transport interruption" } });
+        return;
+      }
+      await route.continue();
+    });
+    if (delayed === "prepared") {
+      await backend.control("arm-picker-claim-race", { scenario: "abort-before-pick" });
+    }
+    await page.route("**" + scanRoute, async route => {
+      if (route.request().method() !== "PATCH" || aCommand) { await route.continue(); return; }
+      aBody = route.request().postDataJSON();
+      aCommand = String(aBody?.commandId);
+      const raw = await route.fetch({ maxRetries: 0 });
+      aStatus = raw.status();
+      await route.abort("connectionreset");
+    });
+    await scanOnce();
+    await expect.poll(() => aStatus).toBe(delayed === "committed" ? 200 : 500);
+    const afterA = await evidence();
+    const aMoves = delayed === "committed" ? 1 : 0;
+    expect(afterA).toMatchObject({ picked: 2 + aMoves, movements: before.movements + aMoves,
+      costs: before.costs + aMoves, receipts: before.receipts + aMoves });
+    const retainedIds = () => page.evaluate(() =>
+      Object.keys(localStorage).filter(k => k.startsWith("echelon.picking.pending."))
+        .map(k => JSON.parse(localStorage.getItem(k) ?? "{}").commandId));
+    await expect.poll(retainedIds).toContain(aCommand);
+
+    const release = await page.request.post(orderRoute + "/release", {
+      data: { expectedAssignment: { assignedPickerId: assignmentA.assignedPickerId, startedAt: assignmentA.startedAt } },
+    });
+    expect(release.status(), await release.text()).toBe(200);
+    expect(await evidence()).toEqual(afterA);
+    expect((await page.request.post(backend.url + "/api/auth/logout")).ok()).toBe(true);
+    await login(page, backend, pickerB);
+    const claimB = await page.request.post(orderRoute + "/claim", { data: { claimSource: "order_card" } });
+    expect(claimB.status(), await claimB.text()).toBe(200);
+    const assignmentB = await claimB.json();
+    expect(assignmentB.assignedPickerId).toBe(pickerB.id);
+    const foreignRead = await page.request.post(backend.url + "/api/picking/commands/reconcile",
+      { data: { action: "pick", itemId: 11, commandId: aCommand, checkOnly: true } });
+    expect(await foreignRead.json()).toMatchObject({ status: "missing", canRelease: false });
+    // A stale retry control from the previous session cannot submit as B.
+    const wrongSession = await page.request.patch(backend.url + scanRoute, { data: aBody });
+    expect(wrongSession.status()).toBe(409);
+    expect(await wrongSession.json()).toMatchObject({ code: "PICKER_SESSION_CHANGED", commandRejected: false });
+    expect(await evidence()).toEqual(afterA);
+
+    await openOrder();
+    await expect(page.getByTestId("list-item-11")).toContainText(`${2 + aMoves}/6`);
+    const sentByB: string[] = [];
+    page.on("request", request => {
+      if (request.method() === "PATCH" && new URL(request.url()).pathname === scanRoute) {
+        sentByB.push(request.postDataJSON().commandId);
+      }
+    });
+    await scanOnce();
+    await expect.poll(async () => {
+      const p = (await evidence()).picked;
+      const foreignRetry = await page.getByRole("button", { name: "Retry previous pick" }).isVisible();
+      return { p, foreignRetry };
+    }, { timeout: 5_000 }).toEqual({ p: 3 + aMoves, foreignRetry: false });
+    expect(sentByB).toHaveLength(1);
+    expect(sentByB[0]).not.toBe(aCommand);
+
+    await expect.poll(retainedIds).toContain(aCommand);
+    const afterB = await evidence();
+    expect(afterB).toMatchObject({ picked: 3 + aMoves, onhand: before.onhand - aMoves - 1,
+      reserved: before.reserved - aMoves - 1, movements: before.movements + aMoves + 1,
+      costs: before.costs + aMoves + 1, receipts: before.receipts + aMoves + 1 });
+    expect((await page.request.post(orderRoute + "/release", {
+      data: { expectedAssignment: { assignedPickerId: assignmentB.assignedPickerId, startedAt: assignmentB.startedAt } },
+    })).ok()).toBe(true);
+    expect((await page.request.post(backend.url + "/api/auth/logout")).ok()).toBe(true);
+    await login(page, backend, pickerA);
+    const reclaimA = await page.request.post(orderRoute + "/claim", { data: { claimSource: "order_card" } });
+    expect(reclaimA.status(), await reclaimA.text()).toBe(200);
+    suppressAReceipt = false;
+    await openOrder();
+    await expect(page.getByTestId("list-item-11")).toContainText(`${3 + aMoves}/6`);
+    if (delayed === "committed") {
+      await expect.poll(retainedIds).not.toContain(aCommand);
+    } else {
+      await expect.poll(retainedIds).toContain(aCommand);
+    }
+    expect(await evidence()).toEqual(afterB);
+  });
+}

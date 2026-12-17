@@ -322,7 +322,8 @@ test("reuses the unpick command after response loss, refreshed progress and page
   await page.getByTestId("card-order-101").click();
   await page.getByTestId("button-more-202").click();
   await page.getByRole("menuitem",{name:"Unpick one (−1)",exact:true}).click();
-  await expect(page.getByText("Unpick failed",{exact:true})).toBeVisible();
+  await expect(page.getByText("Previous unpick not confirmed",{exact:true})).toBeVisible();
+  await expect(page.getByRole("button",{name:"Retry previous unpick",exact:true})).toBeVisible();
   await page.reload();
   await page.getByRole("button",{name:/^1 Active$/}).click();
   await page.getByTestId("card-order-101").click();
@@ -331,7 +332,7 @@ test("reuses the unpick command after response loss, refreshed progress and page
   await expect.poll(()=>state.writes.filter(write=>write.path==="/api/picking/items/202/unpick").length).toBe(2);
   const attempts=state.writes.filter(write=>write.path==="/api/picking/items/202/unpick");
   expect(attempts[1].body).toEqual(attempts[0].body);
-  expect(attempts[0].body).toMatchObject({qty:1});
+  expect(attempts[0].body).toMatchObject({qty:1,expectedPickerId:"picker"});
   expect(state.order.items[1].pickedQuantity).toBe(1);
   expect(state.unexpected).toEqual([]);
 });

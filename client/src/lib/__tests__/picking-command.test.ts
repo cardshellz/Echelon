@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   clearPendingPickingCommand,
   getPendingPickingCommand,
+  reconcileLegacyPickingCommand,
   PendingPickingCommandConflictError,
   sendPickingCommand,
   PickingCommandRejectedError,
@@ -26,6 +27,43 @@ function memoryStorage(): Storage {
   };
 }
 describe("retained warehouse command intent", () => {
+  it("does not let a second picker replace or replay the first picker's unpick", async () => {
+    const storage = memoryStorage();
+    const a = vi.fn<PickingCommandSender>().mockRejectedValue(new Error("lost reply"));
+    const b = vi.fn<PickingCommandSender>().mockResolvedValue({ pickedQuantity: 2 });
+    const secondId = "123e4567-e89b-42d3-a456-426614174001";
+    await expect(sendPickingCommand("unpick", 11, { qty: 1 }, a, storage, () => uuid, undefined, "picker-a"))
+      .rejects.toThrow("lost reply");
+    await sendPickingCommand("unpick", 11, { qty: 1 }, b, storage, () => secondId, undefined, "picker-b");
+    expect(b).toHaveBeenCalledExactlyOnceWith({ commandId: secondId, payload: { qty: 1 } });
+    expect(getPendingPickingCommand("unpick", 11, storage, "picker-a")?.commandId).toBe(uuid);
+    expect(getPendingPickingCommand("unpick", 11, storage, "picker-b")).toBeNull();
+  });
+
+  it("keeps legacy undo evidence if ownership is unknown and adopts only exact owned intent", async () => {
+    const storage = memoryStorage();
+    const send = vi.fn<PickingCommandSender>().mockRejectedValue(new Error("lost reply"));
+    await expect(sendPickingCommand("unpick", 11, { qty: 1 }, send, storage, () => uuid)).rejects.toThrow("lost reply");
+    await expect(reconcileLegacyPickingCommand("unpick", 11, "picker-b", async () => "missing", storage))
+      .rejects.toThrow("could not be verified");
+    expect(getPendingPickingCommand("unpick", 11, storage)?.commandId).toBe(uuid);
+    const owned = vi.fn(async (_id: string) => "uncommitted" as const);
+    await expect(reconcileLegacyPickingCommand("unpick", 11, "picker-a", owned, storage)).resolves.toBe("ready");
+    expect(owned).toHaveBeenCalledExactlyOnceWith(uuid);
+    expect(getPendingPickingCommand("unpick", 11, storage)).toBeNull();
+    expect(getPendingPickingCommand("unpick", 11, storage, "picker-a")).toEqual({ commandId: uuid, payload: { qty: 1 } });
+  });
+
+  it("distinguishes an already committed legacy unpick from permission to submit another", async () => {
+    const storage = memoryStorage();
+    const send = vi.fn<PickingCommandSender>().mockRejectedValue(new Error("lost reply"));
+    await expect(sendPickingCommand("unpick", 11, { qty: 2 }, send, storage, () => uuid)).rejects.toThrow("lost reply");
+    await expect(reconcileLegacyPickingCommand("unpick", 11, "picker-a", async () => "committed", storage)).resolves.toBe("confirmed");
+    expect(getPendingPickingCommand("unpick", 11, storage, "picker-a")).toBeNull();
+    expect(getPendingPickingCommand("unpick", 11, storage)).toBeNull();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("retries the exact retired No payload from an equivalent scan after reload", async () => {
     const storage = memoryStorage();
     const send = vi.fn<PickingCommandSender>()

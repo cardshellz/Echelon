@@ -18,6 +18,7 @@ export const CONNECTED_PASSWORD = "connected-local-password-v1";
 export const CONNECTED_ACTORS = [
   { id: "connected-receiver", username: "connected-receiver", role: "lead", roleId: 1 },
   { id: "connected-picker", username: "connected-picker", role: "picker", roleId: 4 },
+  { id: "connected-picker-relief", username: "connected-picker-relief", role: "picker", roleId: 4 },
   { id: "connected-viewer", username: "connected-viewer", role: "lead", roleId: 2 },
   { id: "connected-second-receiver", username: "connected-second-receiver", role: "lead", roleId: 5 },
   { id: "connected-admin", username: "connected-admin", role: "admin", roleId: 3 },
