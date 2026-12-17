@@ -683,6 +683,44 @@ suite("warehouse command owners with actual PostgreSQL migrations", () => {
     expect(await check(actor, 999)).toEqual({ status: "missing", canRelease: false, completed: false });
   });
 
+  it.each([false, true])("keeps a delayed unpick unresolved without a receipt (already prepared: %s)", async (prepared) => {
+    const storage = {
+      getOrderById: async (id: number) => (await orm.select().from(schema.orders).where(eq(schema.orders.id, id)))[0],
+      getOrderItemById: async (id: number) => (await orm.select().from(schema.orderItems).where(eq(schema.orderItems.id, id)))[0],
+      getProductVariantById: async (id: number) => (await orm.select().from(schema.productVariants).where(eq(schema.productVariants.id, id)))[0],
+      getAllWarehouseSettings: async () => [],
+      getUser: async () => undefined,
+      createPickingLog: vi.fn(),
+    };
+    const picking = () => new PickingUseCases(
+      orm as any, {} as any, {} as any, storage as any, undefined, undefined, false, undefined, undefined, clock,
+    );
+    const input = { commandId: randomUUID(), qty: 1, userId: actor, reason: "Undo one" };
+    const key = pickingCommandKey("unpick", input.commandId);
+    if (prepared) {
+      await preparePickingCommand(orm, key, { action: "unpick", itemId: 11, actor, params: input }, clock);
+    }
+    const reconcile = (userId = actor, checkOnly?: boolean) => picking().reconcilePendingCommand({
+      action: "unpick", itemId: 11, commandId: input.commandId, userId, checkOnly,
+    });
+    const before = await reconcile(); // Older client sends no checkOnly.
+    const beforeRow = await readPickingCommand(orm, key);
+    const otherBefore = await reconcile("test:other-picker");
+    const explicitBefore = await reconcile(actor, true);
+    const moved = await picking().unpickItem(11, input); // The delayed original dispatch can still execute.
+    expect(moved.success && moved.item.pickedQuantity).toBe(3);
+    expect(await picking().unpickItem(11, input)).toEqual(moved);
+    expect(before).toEqual({ status: prepared ? "uncommitted" : "missing", canRelease: false, completed: false });
+    expect(explicitBefore).toEqual(before);
+    expect(otherBefore).toEqual({ status: "missing", canRelease: false, completed: false });
+    expect(await reconcile()).toEqual({ status: "committed", canRelease: false, completed: true });
+    expect(await reconcile("test:other-picker")).toEqual({ status: "missing", canRelease: false, completed: false });
+    const log = await database.pool.query("SELECT action_type FROM wms.picking_logs");
+    expect(log.rows).toEqual([{ action_type: "item_unpicked" }]);
+
+    expect(beforeRow?.last_error ?? null).toBeNull();
+  });
+
   it("creates and replays manual plans without nested pool connections or method drift", async () => {
     const resolver = new ReplenishmentUseCases(
       orm as any,

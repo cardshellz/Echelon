@@ -277,51 +277,33 @@ export async function hasPendingPickReceipt(itemId: number, commandId: string): 
   return res.ok && (await res.json())?.status === "committed";
 }
 
-async function reconcileServerPendingCommand(
-  action: "pick" | "unpick",
-  itemId: number,
-  commandId: string,
-): Promise<"release" | "retain"> {
-  const res = await fetch("/api/picking/commands/reconcile", {
+async function submitStoredUnpick(itemId: number, { commandId, payload }: StoredPickingCommand): Promise<PickResponse> {
+  const res = await fetch(`/api/picking/items/${itemId}/unpick`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     credentials: "include",
-    body: JSON.stringify({ action, itemId, commandId }),
+    body: JSON.stringify({ ...payload, commandId }),
   });
-  if (!res.ok) return "retain";
-  const body = await res.json().catch(() => null);
-  return body?.canRelease === true ? "release" : "retain";
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    const message = body?.error || body?.message || "Failed to unpick item";
+    throw isDefiniteCommandRejection(res.status, body)
+      ? new PickingCommandRejectedError(message)
+      : new Error(message);
+  }
+  return res.json();
 }
 
 export async function unpickItem(itemId: number, qty: number, reason: string = "Picker unpick"): Promise<PickResponse> {
-  return sendPickingCommand(
-    "unpick",
-    itemId,
-    { qty, reason },
-    async ({ commandId, payload }) => {
-      const res = await fetch(`/api/picking/items/${itemId}/unpick`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify({ ...payload, commandId }),
-      });
-      if (!res.ok) {
-        let message = "Failed to unpick item";
-        let body: any = null;
-        try {
-          body = await res.json();
-          if (body?.error || body?.message) message = body.error || body.message;
-        } catch {
-          // Non-JSON error body.
-        }
-        throw isDefiniteCommandRejection(res.status, body) ? new PickingCommandRejectedError(message) : new Error(message);
-      }
-      return res.json();
-    },
-    undefined,
-    undefined,
-    (pending) => reconcileServerPendingCommand("unpick", itemId, pending.commandId),
-  );
+  // A missing receipt proves neither failure nor cancellation. Do not replace
+  // a different retained request; offer to replay that exact request instead.
+  return sendPickingCommand("unpick", itemId, { qty, reason }, command => submitStoredUnpick(itemId, command));
+}
+
+export async function retryRetainedUnpick(itemId: number, commandId: string): Promise<PickResponse | null> {
+  const pending = getPendingPickingCommand("unpick", itemId);
+  if (pending?.commandId !== commandId) return null;
+  return sendPickingCommand("unpick", itemId, pending.payload, command => submitStoredUnpick(itemId, command));
 }
 
 export async function holdOrder(orderId: number): Promise<Order> {

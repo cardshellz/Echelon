@@ -112,3 +112,32 @@ it clears local uncertainty when that exact receipt is found and accepts
 a later fresh scan. A PostgreSQL lock test also verifies that read-only status
 does not wait for the command writer's row lock, does not modify the command,
 and does not reveal a receipt to another picker.
+
+
+## Unpick recovery: a receipt lookup is not cancellation
+
+A lost response keeps the original unpick key and quantity on the device.
+The server may not have seen the command yet, or may have recorded intent
+without committing the reversal. Neither observation permits replacing the
+retained request: the original dispatch can still finish. Receipt lookup is
+read-only and actor/line scoped, including when an older client omits
+`checkOnly`. The picker can retry the original request and read the refreshed
+queue; replaying an old receipt must not replace a newer count on the screen.
+
+| Configuration | Observed with TLC revision `5e4bb0c` |
+| --- | --- |
+| UnpickRetention.cfg | Pass; 63 generated, 23 distinct, 0 queued, depth 7 |
+| unpick-release-missing.cfg | `NoLateCommitAfterRelease` fails: lookup misses the row, then the original request prepares and commits (exit 12) |
+| unpick-release-prepared.cfg | `NoLateCommitAfterRelease` fails: lookup sees an intent without a receipt, then that intent commits (exit 12) |
+
+The model covers one retained unpick, delayed preparation/commit, exact status
+lookup, replay, and the decision to start a different unpick. It abstracts
+physical reversal and receipt as one commit. It does not prove inventory
+accounting, process timing, or handheld behavior. The companion PostgreSQL
+cases exercise the two traces against a confirmation-only line with the real
+order handler and command table. They fail on the previous implementation's
+`canRelease: true` after demonstrating that the original late request can
+still finish. The corrected handler leaves the record untouched, and an
+explicit replay does not decrease progress again. The stocked connected
+browser case separately checks the canonical inventory/FIFO reversal and
+exact replay after the first committed response is discarded.

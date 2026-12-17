@@ -145,6 +145,73 @@ for (const scenario of ["same-work", "changed-demand", "changed-after-rebind", "
   });
 }
 
+test("stocked unpick replays the retained undo after a lost committed response", async ({ page, backend }) => {
+  const evidence = () => backend.control<PickerEvidence>("picker-state");
+  await backend.control("seed-picker", {});
+  const actor = backend.actors.find(candidate => candidate.id === "connected-picker")!;
+  await login(page, backend, actor);
+  await page.goto(backend.url + "/picking");
+  await page.getByTestId("card-order-1").click();
+  await page.getByRole("button", { name: "List View", exact: true }).click();
+  const scan = page.getByTestId("input-scan-sku-list");
+  const row = page.getByTestId("list-item-11");
+  await expect(row).toContainText("2/6");
+  const save = page.waitForResponse(r => r.request().method() === "PATCH" && new URL(r.url()).pathname === "/api/picking/items/11");
+  await scan.evaluate((input: HTMLInputElement) => input.focus());
+  await page.keyboard.insertText("901234567891");
+  await page.keyboard.press("Enter");
+  const pickResponse = await save;
+  expect(pickResponse.status(), await pickResponse.text()).toBe(200);
+  await expect(row).toContainText("3/6");
+  const picked = await evidence();
+
+  const pendingKey = "echelon.picking.pending.v1:unpick:11";
+  const pending = () => page.evaluate(key => JSON.parse(localStorage.getItem(key) ?? "null"), pendingKey);
+  const requests: unknown[] = [];
+  let firstStatus: number | undefined;
+  let committed: PickerEvidence | undefined;
+  await page.route("**/api/picking/items/11/unpick", async route => {
+    requests.push(route.request().postDataJSON());
+    if (requests.length !== 1) { await route.continue(); return; }
+    const response = await route.fetch({ maxRetries: 0 });
+    firstStatus = response.status();
+    if (firstStatus !== 200) { await route.fulfill({ response }); return; }
+    committed = await evidence();
+    await route.abort("connectionreset");
+  });
+
+  await page.getByTestId("button-more-11").click();
+  await page.getByTestId("menu-minus-11").click();
+  await expect.poll(() => firstStatus).toBe(200);
+  const retry = page.getByRole("button", { name: "Retry previous unpick" });
+  await expect(retry).toBeVisible();
+  expect(committed).toMatchObject({
+    picked: 2, onhand: picked.onhand + 1, reserved: picked.reserved + 1,
+    movements: picked.movements + 1, costs: picked.costs + 1,
+    canonicalReceipts: picked.canonicalReceipts + 1, receipts: picked.receipts + 1,
+  });
+  const retained = await pending();
+  expect(retained?.payload).toMatchObject({ qty: 1 });
+
+  await page.getByTestId("button-more-11").click();
+  await page.getByTestId("menu-editqty-11").click();
+  await page.getByTestId("input-edit-qty").fill("0");
+  await page.getByRole("button", { name: "Set to 0", exact: true }).click();
+  await expect(retry).toBeVisible();
+  expect(await pending()).toEqual(retained);
+  expect(requests).toHaveLength(1);
+  expect(await evidence()).toEqual(committed);
+
+  const replay = page.waitForResponse(r => new URL(r.url()).pathname === "/api/picking/items/11/unpick");
+  await retry.click();
+  const response = await replay;
+  expect(response.status(), await response.text()).toBe(200);
+  await expect.poll(pending).toBeNull();
+  await expect(row).toContainText("2/6");
+  expect(requests).toEqual([requests[0], requests[0]]);
+  expect(await evidence()).toEqual(committed);
+});
+
 test("matching queue progress does not settle another scanner command", async ({ page, backend }) => {
   await backend.control("seed-picker", {});
   const before = await backend.control<PickerEvidence>("picker-state");
