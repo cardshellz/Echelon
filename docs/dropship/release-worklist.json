@@ -33,7 +33,7 @@
     {
       "stage": 5,
       "name": "Rehearse, verify and control release",
-      "exit": "Internal rehearsal and rollback pass. Release owners review evidence before a separate capped live pilot."
+      "exit": "Internal rehearsal and rollback pass. The owner reviews evidence before a separate capped live pilot."
     }
   ],
   "items": [
@@ -52,11 +52,12 @@
         "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L195-L211"
       ],
       "updated": "2026-12-17",
-      "progress": "Pinned all three source revisions. Echelon v3698 and Club v1629 match their current main prefixes. Both databases reported PostgreSQL 17.11 and en_US.UTF-8. The three sampled open queue counts were zero.",
-      "remaining": "Confirm published theme revision, per-worker completions and provider dependencies. Assign individual reviewers and refresh at candidate sign-off.",
+      "progress": "Recorded Echelon v3698, Club v1629 and the published CardShellz theme linked to main. Vendor login is at cardshellz.io. Eight worker locks showed completed callbacks. All three sampled queues were empty, with zero connected stores.",
+      "remaining": "Confirm theme asset parity, per-worker outcomes and provider dependencies. Refresh versions at sign-off. The owner is the sole reviewer.",
       "finding": "Three applications release independently. The review is a source snapshot and production parity is unknown.",
       "evidence": "docs/dropship/stage-0.md#g01",
-      "revision": "Echelon a9bfa739aeb4 / Club d881f014d511 / Theme 2cae00d5c51a"
+      "revision": "Echelon codex/dropship-stage-0 / Club d881f014d511 / Theme 2cae00d5c51a",
+      "reviewer": "Owner"
     },
     {
       "id": "G02",
@@ -75,11 +76,12 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1410"
       ],
       "updated": "2026-12-17",
-      "progress": "The disposable PostgreSQL run passed 288 tests across 11 guarded processes. It blocked 24 planned attempts, including staff and scheduled calls, with zero unexpected blocks.",
-      "remaining": "Verify network controls outside the test processes, disposable stores, provider test accounts, notification sinks and independent dispatch audit.",
+      "progress": "The disposable PostgreSQL run passed 288 tests across 11 guarded processes with 24 expected denials and zero unexpected blocks. Added a separate network check before and after the Linux rehearsal.",
+      "remaining": "Check the isolated CI run, connected test environments, scoped sandbox stores, provider accounts, delivery sinks and dispatch records.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
       "evidence": "docs/dropship/stage-0.md#g02",
-      "revision": "Echelon a9bfa739aeb4"
+      "revision": "Echelon codex/dropship-stage-0 / Club d881f014d511 / Theme 2cae00d5c51a",
+      "reviewer": "Owner"
     },
     {
       "id": "G03",
@@ -97,11 +99,12 @@
         "server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts#L223-L241"
       ],
       "updated": "2026-12-17",
-      "progress": "Fixed the URL fixture and added two mobile checks. Each of the nine original skip cases passed on its intended layout. Club passed 1,876 tests locally, and the theme passed 318. All four Club jobs passed on rerun against the unchanged main revision.",
-      "remaining": "Require CI against the edited revisions and safe-outcome tests for the remaining review examples. Keep locale and heap failures open under P08.",
+      "progress": "The Club draft #305 passed all four workflows. The theme passed 318 local tests. All nine previously skipped cases passed on their intended layout. Ten of 11 isolated release assertions failed across reloads, credits, subscription access and database locking. The restored-balance control passed.",
+      "remaining": "Check Echelon draft CI, fix F03, O01, B01, B03 and B05, rerun the release suite and add the remaining review cases. Resolve locale and heap issues under P08.",
       "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
       "evidence": "docs/dropship/stage-0.md#g03",
-      "revision": "Echelon a9bfa739aeb4 / Club d881f014d511 / Theme 2cae00d5c51a"
+      "revision": "Echelon codex/dropship-stage-0 / Club d881f014d511 / Theme 2cae00d5c51a",
+      "reviewer": "Owner"
     },
     {
       "id": "G06",
@@ -112,7 +115,7 @@
       "dependencies": [
         "G01"
       ],
-      "work": "Set up independent monitoring, a status page and an alternate responder. Start Shopify public distribution, data access and test shop provisioning. Check eBay credentials, required headers and supported APIs.",
+      "work": "Prepare independent monitoring, status hosting and two delivery channels to the sole owner. Check Shopify distribution, data access, test shops, eBay sandbox credentials, headers and supported APIs.",
       "passCondition": "Verify alert receipt during simulated total loss. Record provider blockers and owners. Schedule Shopify token work ahead of 1 Jan 2027 and eBay migration ahead of 30 Jun 2027.",
       "source": [
         "server/modules/dropship/infrastructure/dropship-ebay-order-intake-runner.ts#L43-L70",
@@ -121,8 +124,8 @@
         "server/modules/dropship/infrastructure/dropship-ebay-order-cancellation.provider.ts#L99-L110"
       ],
       "updated": "2026-12-17",
-      "progress": "An independent loopback monitor detected app loss on the second missed check. A lost acknowledgment led to one unique alert after retry. Recovery stayed pending reconciliation.",
-      "remaining": "Confirm independent hosting, external alert receipt, backup responder, public status host and Shopify and eBay test access. No customer notices were sent.",
+      "progress": "The separate monitor detected two missed checks, retried using the same alert ID and escalated after ten unacknowledged minutes in synthetic tests. The current public health path returned HTML, which the monitor rejects.",
+      "remaining": "Verify a deployed test health route, independent hosting, actual delivery to the owner through two channels, status hosting and Shopify and eBay test access. Do not contact customers during drills.",
       "finding": "The eBay worker runs its own stale check. A stopped worker cannot report its outage from that callback. External monitoring and app permissions remain unverified.",
       "guides": [
         "Shopify approvals",
@@ -131,19 +134,20 @@
         "eBay request headers"
       ],
       "evidence": "docs/dropship/stage-0.md#g06",
-      "revision": "Echelon a9bfa739aeb4"
+      "revision": "Echelon codex/dropship-stage-0 / Club d881f014d511 / Theme 2cae00d5c51a",
+      "reviewer": "Owner"
     },
     {
       "id": "G04",
       "stage": 0,
-      "title": "Replace the destructive reset in step 3.3",
+      "title": "Replace step 3.3 with fresh isolated accounts",
       "lead": "Operations",
       "status": "Evidence needed",
       "dependencies": [
         "G02"
       ],
-      "work": "Prefer fresh fixtures. Remove destructive defaults. Require scoped preview, elevated approval, proof per QA object, final import and confirmed remote withdrawal before disconnect. Block unresolved funds, returns and shared offers.",
-      "passCondition": "Test a lifetime .dealer or .club account with a live offer, mixed funds and an open return. Reset refuses unsafe work, preserves independent plans and history, and leaves zero unmanaged offers.",
+      "work": "Retire both account wipes permanently. Expose scoped read-only checks, refuse destructive legacy requests and preserve all plans, funds, listings and orders. Start each test with new isolated fixtures.",
+      "passCondition": "Legacy and current clients cannot wipe either account, including lifetime members with mixed funds, open returns and listed inventory. Fresh fixtures do not depend on erasing prior history.",
       "source": [
         "shellz-club-app/server/application/member-account-lifecycle.ts#L1857-L1975",
         "client/src/pages/dropship-admin/PartnerLifecycleOpsTab.tsx#L325-L350",
@@ -151,33 +155,35 @@
       ],
       "updated": "2026-12-17",
       "progress": "Replaced both QA wipe controls with read-only checks. New resets are refused. Covered non-closed returns, lifetime membership, mixed wallet funds, active listing records and Shopify identity aliases in synthetic tests.",
-      "remaining": "Verify paired releases, legacy clients and historical offers. Continue using fresh fixtures. No account may be cleared based on a local preview.",
+      "remaining": "Verify paired releases and legacy clients in isolation. Reconcile old marketplace records under G05. The deployed builds predate this change.",
       "finding": "Club targets non-free plans. Echelon can clear listing links, credentials and funds without proving marketplace withdrawal. Reset options can be preselected.",
       "evidence": "docs/dropship/stage-0.md#g04",
-      "revision": "Echelon a9bfa739aeb4 / Club d881f014d511"
+      "revision": "Echelon codex/dropship-stage-0 / Club d881f014d511 / Theme 2cae00d5c51a",
+      "reviewer": "Owner"
     },
     {
       "id": "G05",
       "stage": 0,
-      "title": "Make reset retries safe across systems",
+      "title": "Reconcile historical resets and prevent replays",
       "lead": "Operations",
       "status": "In progress",
       "dependencies": [
         "G04"
       ],
-      "work": "Claim the reset and its fixed target list before any external work. Persist each stop, item settlement and withdrawal outcome. Resume from checkpoints and route unknown results to operations.",
-      "passCondition": "Retry a completed reset after a new order arrives. Interrupt the second of two stops. The newer order stays untouched, the first stop is settled once and all unresolved work remains visible.",
+      "work": "Never resume a wipe. Confirm completed replays are read-only and all other reset commands fail safely. Compare historical audit, .ops ledger, warehouse and marketplace evidence. Escalate gaps for owner review.",
+      "passCondition": "New, incomplete and conflicting requests cannot start work. A completed replay leaves newer orders untouched. Each historical exception has a documented disposition supported by independent evidence.",
       "source": [
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1411",
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1719-L1757",
         "server/modules/dropship/infrastructure/dropship-marketplace-order-cancel.repository.ts#L545-L588"
       ],
       "updated": "2026-12-17",
-      "progress": "Completed Echelon requests now replay as reads only. Mismatched, incomplete and new requests cannot issue warehouse stops. Two prior reset commands were recorded as complete.",
-      "remaining": "Reconcile historical effects. Before any future reset can run, persist its fixed targets and outcomes, test interruption after one stop and verify safe resume. Keep execution disabled meanwhile.",
+      "progress": "Owner retired wipes. Two historical commands match two audits. One older record lacks wallet fields. One accepted stop has no OMS link or corresponding debit or credit. Both retained listings showed out of stock on eBay.",
+      "remaining": "Check seller-side withdrawal and late orders, historical warehouse and .ops wallet evidence, and the older record format. No corrective transaction is justified by these counts alone.",
       "finding": "The optional warehouse stop can happen before reset replay detection. A later rollback cannot undo that external action.",
       "evidence": "docs/dropship/stage-0.md#g05",
-      "revision": "Echelon a9bfa739aeb4 / Club d881f014d511"
+      "revision": "Echelon codex/dropship-stage-0 / Club d881f014d511 / Theme 2cae00d5c51a",
+      "reviewer": "Owner"
     },
     {
       "id": "B01",
@@ -193,7 +199,8 @@
         "server/modules/dropship/domain/auth.ts#L56-L78",
         "server/modules/dropship/infrastructure/shellz-club-membership.reader.ts#L158-L204"
       ],
-      "finding": "A disabled channel still reached the Stripe stub through a stacking-group match. The access reader denied the synthetic purchase."
+      "finding": "A disabled channel still reached the Stripe stub through a stacking-group match. The access reader denied the synthetic purchase.",
+      "reviewer": "Owner"
     },
     {
       "id": "B05",
@@ -209,7 +216,8 @@
         "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L551-L600",
         "server/modules/dropship/application/dropship-direct-subscription-service.ts#L239-L250"
       ],
-      "finding": "A test checkout held an exclusive table lock during the provider call. A parallel membership read timed out."
+      "finding": "A test checkout held an exclusive table lock during the provider call. A parallel membership read timed out.",
+      "reviewer": "Owner"
     },
     {
       "id": "F01",
@@ -225,7 +233,8 @@
         "server/modules/dropship/domain/vendor-credit.ts#L42-L53",
         "server/modules/dropship/domain/acceptance-funding.ts#L259-L269"
       ],
-      "finding": "Current eligibility checks company status, balance verification and prior settlement. A vendor override can exceed a zero program cap. The earned credit terms are unspecified."
+      "finding": "Current eligibility checks company status, balance verification and prior settlement. A vendor override can exceed a zero program cap. The earned credit terms are unspecified.",
+      "reviewer": "Owner"
     },
     {
       "id": "F03",
@@ -241,7 +250,8 @@
         "server/modules/dropship/infrastructure/dropship-wallet.repository.ts#L1962-L2003",
         "server/modules/dropship/infrastructure/dropship-stripe-funding.provider.ts#L918-L942"
       ],
-      "finding": "After a lost response or failed wallet posting, a retry can confirm a new Stripe intent with a different key. The offline test observed two requests for one daily reload."
+      "finding": "After a lost response or failed wallet posting, a retry can confirm a new Stripe intent with a different key. The offline test observed two requests for one daily reload.",
+      "reviewer": "Owner"
     },
     {
       "id": "F04",
@@ -257,7 +267,8 @@
         "server/modules/dropship/infrastructure/dropship-wallet.repository.ts#L1769-L1784",
         "server/modules/dropship/infrastructure/dropship-wallet.repository.ts#L1521-L1550"
       ],
-      "finding": "Failure can precede the pending credit and leave it available for advances. A dispute win can precede its withdrawal and go unmatched. Review of individual reversals can miss cumulative excess."
+      "finding": "Failure can precede the pending credit and leave it available for advances. A dispute win can precede its withdrawal and go unmatched. Review of individual reversals can miss cumulative excess.",
+      "reviewer": "Owner"
     },
     {
       "id": "F09",
@@ -273,7 +284,8 @@
         "server/modules/dropship/infrastructure/dropship-wallet.factory.ts#L124-L131",
         "server/modules/dropship/application/dropship-wallet-service.ts#L1579-L1607"
       ],
-      "finding": "If USDC is offered, staff can credit a wallet without an active chain verifier. With verification enabled, submitted confirmations can still exceed the observed count in the record."
+      "finding": "If USDC is offered, staff can credit a wallet without an active chain verifier. With verification enabled, submitted confirmations can still exceed the observed count in the record.",
+      "reviewer": "Owner"
     },
     {
       "id": "U01",
@@ -289,7 +301,8 @@
         "client/src/lib/dropship-auth.tsx#L196-L200",
         "client/src/pages/dropship/DropshipPortalDashboard.tsx#L78-L112"
       ],
-      "finding": "In a same-tab account switch, the next seller saw the prior seller’s business, order and wallet balance during a slow refresh. The client also dismisses sign-out errors."
+      "finding": "In a same-tab account switch, the next seller saw the prior seller’s business, order and wallet balance during a slow refresh. The client also dismisses sign-out errors.",
+      "reviewer": "Owner"
     },
     {
       "id": "B02",
@@ -307,7 +320,8 @@
         "shellz-club-app/server/application/subscription-bundle-discount-guard.ts#L160-L217",
         "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L345-L396"
       ],
-      "finding": "A storefront bundle can lack a selling plan on one line. Plan ownership alone does not prove a discount applies to an option."
+      "finding": "A storefront bundle can lack a selling plan on one line. Plan ownership alone does not prove a discount applies to an option.",
+      "reviewer": "Owner"
     },
     {
       "id": "B03",
@@ -325,7 +339,8 @@
         "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L588-L657",
         "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L803-L825"
       ],
-      "finding": "A delayed update restored a cancelled membership. A stale failure overrode a paid invoice. Renewal reactivated a suspended test member."
+      "finding": "A delayed update restored a cancelled membership. A stale failure overrode a paid invoice. Renewal reactivated a suspended test member.",
+      "reviewer": "Owner"
     },
     {
       "id": "F02",
@@ -345,7 +360,8 @@
         "server/modules/dropship/application/dropship-wallet-service.ts#L1863-L1889",
         "server/modules/dropship/application/dropship-wallet-service.ts#L2698-L2714"
       ],
-      "finding": "The order fallback can refill the reserve and exceed the routine limit. A $30 shortfall produced an $80 funding request before fees. Older settings without fee acknowledgement use the live rate."
+      "finding": "The order fallback can refill the reserve and exceed the routine limit. A $30 shortfall produced an $80 funding request before fees. Older settings without fee acknowledgement use the live rate.",
+      "reviewer": "Owner"
     },
     {
       "id": "F05",
@@ -363,7 +379,8 @@
         "server/modules/dropship/infrastructure/dropship-ops-surface.repository.ts#L1710-L1731",
         "server/modules/dropship/infrastructure/dropship-vendor-standing.repository.ts#L72-L101"
       ],
-      "finding": "Activation requires a usable card and autopay. Staff checks can show ACH alone as ready. Resuming after a funding pause can restore selling without rechecking either requirement."
+      "finding": "Activation requires a usable card and autopay. Staff checks can show ACH alone as ready. Resuming after a funding pause can restore selling without rechecking either requirement.",
+      "reviewer": "Owner"
     },
     {
       "id": "O01",
@@ -381,7 +398,8 @@
         "server/modules/dropship/infrastructure/dropship-marketplace-order-cancel.repository.ts#L196-L217",
         "server/modules/dropship/application/dropship-return-service.ts#L1515-L1533"
       ],
-      "finding": "In two database tests a stopped order restored 1,200 cents and staff approved another 500 cents for a return. The return limit omitted the cancellation credit."
+      "finding": "In two database tests a stopped order restored 1,200 cents and staff approved another 500 cents for a return. The return limit omitted the cancellation credit.",
+      "reviewer": "Owner"
     },
     {
       "id": "U02",
@@ -399,7 +417,8 @@
         "client/src/lib/dropship-auth.tsx#L319-L334",
         "server/modules/dropship/interfaces/http/dropship-auth.routes.ts#L270-L275"
       ],
-      "finding": "Onboarding points new sellers to Settings to add a passkey. The registration method exists but the portal offers no enrollment control there."
+      "finding": "Onboarding points new sellers to Settings to add a passkey. The registration method exists but the portal offers no enrollment control there.",
+      "reviewer": "Owner"
     },
     {
       "id": "B04",
@@ -419,7 +438,8 @@
         "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L762-L782",
         "shellz-club-app/server/application/member-account-lifecycle.ts#L953-L982"
       ],
-      "finding": "The member cancellation path requires a Shopify contract. A direct Stripe plan lacks that contract. Staff flows can leave local and provider states different."
+      "finding": "The member cancellation path requires a Shopify contract. A direct Stripe plan lacks that contract. Staff flows can leave local and provider states different.",
+      "reviewer": "Owner"
     },
     {
       "id": "F06",
@@ -438,7 +458,8 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1974-L1981",
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1200-L1229"
       ],
-      "finding": "Daily wallet maintenance skips paused vendors. Closure checks refundable cash, which floors a negative balance at zero. A funding pause can leave debt outstanding through closure."
+      "finding": "Daily wallet maintenance skips paused vendors. Closure checks refundable cash, which floors a negative balance at zero. A funding pause can leave debt outstanding through closure.",
+      "reviewer": "Owner"
     },
     {
       "id": "O05",
@@ -454,7 +475,8 @@
         "server/modules/dropship/infrastructure/dropship-ebay-order-intake.provider.ts#L267-L283",
         "server/modules/dropship/application/dropship-ebay-order-intake-poll-service.ts#L218-L297"
       ],
-      "finding": "A synthetic amount of 10.009 caused the eBay adapter to reject a whole batch containing a valid sale and cancellation. The service fetches the batch before it checks accepted orders."
+      "finding": "A synthetic amount of 10.009 caused the eBay adapter to reject a whole batch containing a valid sale and cancellation. The service fetches the batch before it checks accepted orders.",
+      "reviewer": "Owner"
     },
     {
       "id": "P01",
@@ -472,7 +494,8 @@
         "server/modules/dropship/infrastructure/dropship-ebay-listing-setup.factory.ts#L40-L87",
         "server/modules/dropship/infrastructure/dropship-marketplace-credentials.ts#L642-L658"
       ],
-      "finding": "Store connection can persist while post-connection setup is incomplete. A redirect alone cannot prove the marketplace, identity or warehouse is correct."
+      "finding": "Store connection can persist while post-connection setup is incomplete. A redirect alone cannot prove the marketplace, identity or warehouse is correct.",
+      "reviewer": "Owner"
     },
     {
       "id": "P08",
@@ -487,7 +510,8 @@
         "server/modules/dropship/__tests__/integration/dropship-vendor-catalog-read.integration.test.ts#L231-L259",
         "server/modules/dropship/__tests__/integration/dropship-catalog-arrivals.integration.test.ts#L336-L346"
       ],
-      "finding": "The catalog memory check exceeded 64 MiB twice in three runs. A locale-sensitive arrivals suite changed results across isolated PostgreSQL clusters. A leak is unproven."
+      "finding": "The catalog memory check exceeded 64 MiB twice in three runs. A locale-sensitive arrivals suite changed results across isolated PostgreSQL clusters. A leak is unproven.",
+      "reviewer": "Owner"
     },
     {
       "id": "O02",
@@ -505,7 +529,8 @@
         "server/modules/dropship/infrastructure/dropship-ebay-order-intake.mapper.ts#L247-L268",
         "server/modules/oms/application/dropship-order-command.ts#L204-L225"
       ],
-      "finding": "An offline first import of an in-progress sale kept both already fulfilled units. The mapper drops line fulfillment state and OMS marks the full quantity available to ship."
+      "finding": "An offline first import of an in-progress sale kept both already fulfilled units. The mapper drops line fulfillment state and OMS marks the full quantity available to ship.",
+      "reviewer": "Owner"
     },
     {
       "id": "P02",
@@ -529,7 +554,8 @@
         "Shopify approvals",
         "Customer data access",
         "Shopify token migration"
-      ]
+      ],
+      "reviewer": "Owner"
     },
     {
       "id": "P04",
@@ -547,7 +573,8 @@
         "server/modules/dropship/domain/order-acceptance-cost.ts#L79-L111",
         "server/modules/dropship/application/dropship-order-acceptance-service.ts#L946-L970"
       ],
-      "finding": "A retail fallback can produce a ready preview while order acceptance requires a positive wholesale cost. Optional retail limits can also block acceptance."
+      "finding": "A retail fallback can produce a ready preview while order acceptance requires a positive wholesale cost. Optional retail limits can also block acceptance.",
+      "reviewer": "Owner"
     },
     {
       "id": "O03",
@@ -565,7 +592,8 @@
         "server/modules/dropship/infrastructure/dropship-order-processing.repository.ts#L224-L263",
         "server/modules/dropship/infrastructure/dropship-order-acceptance.repository.ts#L638-L665"
       ],
-      "finding": "Manual Accept failed before quoting an imported eBay line without a variant or staged quote. An initial payment hold can occur before staging. The automatic worker has a separate resolver."
+      "finding": "Manual Accept failed before quoting an imported eBay line without a variant or staged quote. An initial payment hold can occur before staging. The automatic worker has a separate resolver.",
+      "reviewer": "Owner"
     },
     {
       "id": "P03",
@@ -583,7 +611,8 @@
         "server/modules/dropship/infrastructure/dropship-shopify-order-intake.mapper.ts#L88-L123",
         "server/modules/dropship/infrastructure/dropship-shopify-webhook-subscription.provider.ts#L62-L75"
       ],
-      "finding": "Shopify intake maps all lines. The configured webhook subscriptions include created and paid orders and uninstall. Their presence alone cannot prove coverage of later changes."
+      "finding": "Shopify intake maps all lines. The configured webhook subscriptions include created and paid orders and uninstall. Their presence alone cannot prove coverage of later changes.",
+      "reviewer": "Owner"
     },
     {
       "id": "P05",
@@ -601,7 +630,8 @@
         "server/modules/dropship/application/dropship-listing-push-worker-service.ts#L706-L715",
         "server/modules/channels/listing-connectors/ebay-listing.connector.ts#L292-L354"
       ],
-      "finding": "Publish new relies on local identifiers. A matching remote offer may already exist and be updated by the connector."
+      "finding": "Publish new relies on local identifiers. A matching remote offer may already exist and be updated by the connector.",
+      "reviewer": "Owner"
     },
     {
       "id": "O04",
@@ -619,7 +649,8 @@
         "server/modules/dropship/infrastructure/dropship-order-acceptance.repository.ts#L2922-L2954",
         "server/modules/dropship/application/dropship-order-acceptance-service.ts#L418-L453"
       ],
-      "finding": "A poll can change order details during processing. The stage compares the acceptance request hash. A changed address or quantity could leave the staged plan stale."
+      "finding": "A poll can change order details during processing. The stage compares the acceptance request hash. A changed address or quantity could leave the staged plan stale.",
+      "reviewer": "Owner"
     },
     {
       "id": "P06",
@@ -637,7 +668,8 @@
         "server/modules/dropship/infrastructure/dropship-listing-push-worker.repository.ts#L322-L374",
         "server/modules/dropship/application/dropship-ebay-order-intake-poll-service.ts#L561-L570"
       ],
-      "finding": "The marketplace may publish before .ops saves the new offer ID. A normal order search can miss intervening sales."
+      "finding": "The marketplace may publish before .ops saves the new offer ID. A normal order search can miss intervening sales.",
+      "reviewer": "Owner"
     },
     {
       "id": "P07",
@@ -655,7 +687,8 @@
         "server/modules/dropship/infrastructure/dropship-ebay-inventory-publication.adapter.ts#L270-L299",
         "server/modules/dropship/application/dropship-listing-end-service.ts#L510-L531"
       ],
-      "finding": "Local eligibility and the marketplace quantity are separate facts. The stock writer requires known offer identities and a valid destination."
+      "finding": "Local eligibility and the marketplace quantity are separate facts. The stock writer requires known offer identities and a valid destination.",
+      "reviewer": "Owner"
     },
     {
       "id": "O06",
@@ -674,7 +707,8 @@
         "server/modules/oms/application/wms-sync.service.ts#L2781-L2799",
         "server/modules/oms/shipstation/shipstation-contracts.ts#L351-L402"
       ],
-      "finding": "WMS rechecks duplicate orders and reserves stock before shipment. ShipStation can fall back to default routing after lookup errors. Last-unit contention and the actual destination remain unverified."
+      "finding": "WMS rechecks duplicate orders and reserves stock before shipment. ShipStation can fall back to default routing after lookup errors. Last-unit contention and the actual destination remain unverified.",
+      "reviewer": "Owner"
     },
     {
       "id": "O07",
@@ -692,7 +726,8 @@
         "server/modules/oms/application/fulfillment-push.service.ts#L1929-L1953",
         "server/modules/dropship/infrastructure/dropship-ebay-tracking.provider.ts#L111-L129"
       ],
-      "finding": "The worker skips voided labels before claiming work and rejects tracking replacement. A later void could leave invalid tracking on eBay. The provider prefers the legacy order ID when both IDs exist."
+      "finding": "The worker skips voided labels before claiming work and rejects tracking replacement. A later void could leave invalid tracking on eBay. The provider prefers the legacy order ID when both IDs exist.",
+      "reviewer": "Owner"
     },
     {
       "id": "C01",
@@ -710,7 +745,8 @@
         "server/modules/dropship/application/dropship-order-cancellation-service.ts#L104-L117",
         "client/src/pages/dropship/DropshipPortalOrders.tsx#L834-L838"
       ],
-      "finding": "A rejected intake or expired hold can reach a marketplace cancellation worker. The reviewed path lacks a separate vendor choice."
+      "finding": "A rejected intake or expired hold can reach a marketplace cancellation worker. The reviewed path lacks a separate vendor choice.",
+      "reviewer": "Owner"
     },
     {
       "id": "N01",
@@ -721,14 +757,15 @@
       "dependencies": [
         "G06"
       ],
-      "work": "Monitor portal, database, provider events, wallet, stock, each store, orders, warehouse, shipping, credits and message delivery. Measure oldest pending and last success independently. Include new stores and fair scheduling across failed stores.",
+      "work": "Monitor portal, database, provider events, wallet, stock, each store, orders, warehouse, shipping, credits and message delivery. Measure oldest pending and last success independently. Include new stores and fair scheduling across failed stores. Reconcile runtime catalog schedules with worker defaults before setting stale-work thresholds.",
       "passCondition": "Stop a worker while the portal stays healthy, then lose the entire stack. Detect both externally. With 25 persistent failing stores and a new one, prove bounded intake for healthy stores and identify never-polled stores.",
       "source": [
         "server/modules/dropship/infrastructure/dropship-process-heartbeat.ts#L123-L162",
         "server/modules/dropship/infrastructure/dropship-order-intake-health.repository.ts#L150-L178",
         "server/modules/dropship/infrastructure/dropship-ebay-order-intake.repository.ts#L87-L100"
       ],
-      "finding": "Process heartbeats and five-minute operational checks do not prove end-to-end progress. The vendor poller checks its own health and stale selection requires a previous attempt."
+      "finding": "Process heartbeats and five-minute operational checks do not prove end-to-end progress. The vendor poller checks its own health and stale selection requires a previous attempt.",
+      "reviewer": "Owner"
     },
     {
       "id": "O08",
@@ -747,7 +784,8 @@
         "server/modules/dropship/infrastructure/dropship-return-intake.repository.ts#L218-L224",
         "server/modules/dropship/infrastructure/dropship-no-inspection-review.repository.ts#L84-L116"
       ],
-      "finding": "The first matching SKU can override a line ID. A mapped return lost its variant in a probe and computed inspection failed. The no-inspection path skips unpriced null variants while retaining shipping."
+      "finding": "The first matching SKU can override a line ID. A mapped return lost its variant in a probe and computed inspection failed. The no-inspection path skips unpriced null variants while retaining shipping.",
+      "reviewer": "Owner"
     },
     {
       "id": "C02",
@@ -772,7 +810,8 @@
       "guides": [
         "Shopify cancellation",
         "eBay whole-order scope"
-      ]
+      ],
+      "reviewer": "Owner"
     },
     {
       "id": "N02",
@@ -790,7 +829,8 @@
         "server/modules/oms/application/oms-ops-alert.service.ts#L100-L125",
         "server/modules/oms/application/oms-ops-alert.service.ts#L143-L162"
       ],
-      "finding": "The current alert path uses a process-local signature with counts and cooldown. An unconfigured webhook only logs. The alert simulation suppressed a recurrence after recovery."
+      "finding": "The current alert path uses a process-local signature with counts and cooldown. An unconfigured webhook only logs. The alert simulation suppressed a recurrence after recovery.",
+      "reviewer": "Owner"
     },
     {
       "id": "O09",
@@ -808,7 +848,8 @@
         "server/modules/dropship/infrastructure/dropship-ebay-return-intake.provider.ts#L134-L145",
         "server/modules/dropship/application/dropship-return-intake-service.ts#L135-L141"
       ],
-      "finding": "The poller logs failed returns and advances its timestamp. eBay searches by creation time. Failures can age out of the overlap, and an existing return exits before applying later tracking changes."
+      "finding": "The poller logs failed returns and advances its timestamp. eBay searches by creation time. Failures can age out of the overlap, and an existing return exits before applying later tracking changes.",
+      "reviewer": "Owner"
     },
     {
       "id": "C03",
@@ -831,7 +872,8 @@
       "guides": [
         "eBay seller impact",
         "eBay API lifecycle"
-      ]
+      ],
+      "reviewer": "Owner"
     },
     {
       "id": "N03",
@@ -849,7 +891,8 @@
         "server/modules/dropship/application/dropship-wallet-policy-service.ts#L350-L379",
         "server/modules/dropship/application/dropship-payment-hold-expiration-service.ts#L23-L27"
       ],
-      "finding": "The eBay thresholds are environment defaults. Wallet policy bounds can allow a warning interval rejected by the running notification service."
+      "finding": "The eBay thresholds are environment defaults. Wallet policy bounds can allow a warning interval rejected by the running notification service.",
+      "reviewer": "Owner"
     },
     {
       "id": "N04",
@@ -867,7 +910,8 @@
         "server/modules/dropship/application/dropship-notification-service.ts#L360-L425",
         "server/modules/dropship/application/dropship-vendor-standing-service.ts#L349-L380"
       ],
-      "finding": "Saving a state change and requesting notification are separate operations. A failed notification insert can leave no email record to retry. A pause can suppress another notice."
+      "finding": "Saving a state change and requesting notification are separate operations. A failed notification insert can leave no email record to retry. A pause can suppress another notice.",
+      "reviewer": "Owner"
     },
     {
       "id": "N05",
@@ -886,7 +930,8 @@
         "server/modules/dropship/application/dropship-payment-hold-expiration-service.ts#L146-L194",
         "server/modules/dropship/infrastructure/dropship-notification.repository.ts#L388-L408"
       ],
-      "finding": "The query repeatedly selects the earliest batch. The reminder key stays fixed while its message changes. Counts reflect selected rows even if dispatch fails."
+      "finding": "The query repeatedly selects the earliest batch. The reminder key stays fixed while its message changes. Counts reflect selected rows even if dispatch fails.",
+      "reviewer": "Owner"
     },
     {
       "id": "N06",
@@ -905,7 +950,8 @@
         "server/modules/dropship/application/dropship-ebay-order-intake-poll-service.ts#L253-L292",
         "server/modules/oms/application/channel-writeback.service.ts#L567-L588"
       ],
-      "finding": "Three interruptions generated six notification requests in 40 simulated minutes. A single successful poll can coexist with unresolved order conflicts."
+      "finding": "Three interruptions generated six notification requests in 40 simulated minutes. A single successful poll can coexist with unresolved order conflicts.",
+      "reviewer": "Owner"
     },
     {
       "id": "C04",
@@ -925,7 +971,8 @@
         "server/modules/dropship/infrastructure/dropship-payment-hold-expiration.repository.ts#L54-L106",
         "server/modules/dropship/infrastructure/dropship-order-processing-runner.ts#L131-L151"
       ],
-      "finding": "Expiry runs before funding retries. A due hold can be cancelled before a wallet recheck. The local recovery probe reproduced expiry after a missed interval."
+      "finding": "Expiry runs before funding retries. A due hold can be cancelled before a wallet recheck. The local recovery probe reproduced expiry after a missed interval.",
+      "reviewer": "Owner"
     },
     {
       "id": "O10",
@@ -946,7 +993,8 @@
         "server/modules/dropship/infrastructure/dropship-ebay-order-cancellation.provider.ts#L210-L220",
         "server/modules/dropship/domain/marketplace-order-cancel.ts#L133-L146"
       ],
-      "finding": "A simulated empty eBay HTTP 202 became cancelled without a cancellation ID. A timeout is retryable even when the first request may have succeeded. Marketplace confirmation and a warehouse stop are separate facts."
+      "finding": "A simulated empty eBay HTTP 202 became cancelled without a cancellation ID. A timeout is retryable even when the first request may have succeeded. Marketplace confirmation and a warehouse stop are separate facts.",
+      "reviewer": "Owner"
     },
     {
       "id": "C05",
@@ -969,7 +1017,8 @@
       "guides": [
         "Shopify cancellation",
         "eBay API lifecycle"
-      ]
+      ],
+      "reviewer": "Owner"
     },
     {
       "id": "F07",
@@ -988,7 +1037,8 @@
         "server/modules/dropship/infrastructure/dropship-wallet.repository.ts#L5068-L5086",
         "server/modules/dropship/infrastructure/dropship-wallet.repository.ts#L5378-L5434"
       ],
-      "finding": "Stripe closure can record the planned refund despite a pending, failed or mismatched response. A disputed, previously refunded or unverified deposit can also be routed to external payout."
+      "finding": "Stripe closure can record the planned refund despite a pending, failed or mismatched response. A disputed, previously refunded or unverified deposit can also be routed to external payout.",
+      "reviewer": "Owner"
     },
     {
       "id": "F08",
@@ -1006,7 +1056,8 @@
         "server/modules/dropship/infrastructure/dropship-finance-sql.ts#L500-L533",
         "server/modules/dropship/domain/program-finance-statement.ts#L235-L255"
       ],
-      "finding": "Late settlement failures record the credited amount but omit the dispute amount used by finance. The return disappears from the cash subtotal and the report marks the result partial."
+      "finding": "Late settlement failures record the credited amount but omit the dispute amount used by finance. The return disappears from the cash subtotal and the report marks the result partial.",
+      "reviewer": "Owner"
     },
     {
       "id": "U03",
@@ -1026,7 +1077,8 @@
         "client/src/pages/dropship/DropshipPortalAuth.tsx#L682-L691",
         "server/modules/dropship/application/dropship-vendor-provisioning-service.ts#L317-L387"
       ],
-      "finding": "A failed plan lookup silently hides options. A membership name can trigger a discount claim for an excluded option. A new seller can start at two of five steps before connecting a store."
+      "finding": "A failed plan lookup silently hides options. A membership name can trigger a discount claim for an excluded option. A new seller can start at two of five steps before connecting a store.",
+      "reviewer": "Owner"
     },
     {
       "id": "U04",
@@ -1044,7 +1096,8 @@
         "client/src/pages/dropship/DropshipPortalOrders.tsx#L825-L863",
         "server/modules/dropship/infrastructure/dropship-order-cancellation.repository.ts#L211-L217"
       ],
-      "finding": "An email code sent during rejection appears behind the modal. Sellers cannot enter it there. A retrying marketplace cancellation can already be labeled cancelled."
+      "finding": "An email code sent during rejection appears behind the modal. Sellers cannot enter it there. A retrying marketplace cancellation can already be labeled cancelled.",
+      "reviewer": "Owner"
     },
     {
       "id": "U05",
@@ -1063,7 +1116,8 @@
         "client/src/lib/dropship-wallet-flow.ts#L267-L273",
         "client/src/pages/dropship/DropshipPortalWallet.tsx#L684-L705"
       ],
-      "finding": "An unrelated $10 debit triggered Payment received for a $250 checkout in a browser test. A failed onboarding read also left Wallet loading indefinitely with no funding controls."
+      "finding": "An unrelated $10 debit triggered Payment received for a $250 checkout in a browser test. A failed onboarding read also left Wallet loading indefinitely with no funding controls.",
+      "reviewer": "Owner"
     },
     {
       "id": "U06",
@@ -1081,7 +1135,8 @@
         "client/src/pages/dropship/DropshipPortalDashboard.tsx#L109-L119",
         "server/modules/dropship/infrastructure/dropship-order-ops.repository.ts#L275-L299"
       ],
-      "finding": "A 27½-hour hold still showed over a day remaining after the browser clock advanced 29 hours. The cash request ignores applicable rewards and can overstate the deposit needed."
+      "finding": "A 27½-hour hold still showed over a day remaining after the browser clock advanced 29 hours. The cash request ignores applicable rewards and can overstate the deposit needed.",
+      "reviewer": "Owner"
     },
     {
       "id": "U07",
@@ -1099,7 +1154,8 @@
         "client/src/pages/dropship/DropshipPortalReturns.tsx#L566-L586",
         "server/modules/dropship/interfaces/http/dropship-return.routes.ts#L55-L75"
       ],
-      "finding": "Submission omits the selected order line and creates a new key per click. A repeated variant or a lost response can misdirect or duplicate a partial return. Create responses bypass the vendor detail filter."
+      "finding": "Submission omits the selected order line and creates a new key per click. A repeated variant or a lost response can misdirect or duplicate a partial return. Create responses bypass the vendor detail filter.",
+      "reviewer": "Owner"
     },
     {
       "id": "U09",
@@ -1117,7 +1173,8 @@
         "client/src/pages/dropship/DropshipPortalSettings.tsx#L634-L644",
         "client/src/lib/dropship-wallet-flow.ts#L869-L884"
       ],
-      "finding": "Dashboard can show Ready during stopped order intake. Settings shows only three open checks. Wallet calls eligible listings live before publication is verified."
+      "finding": "Dashboard can show Ready during stopped order intake. Settings shows only three open checks. Wallet calls eligible listings live before publication is verified.",
+      "reviewer": "Owner"
     },
     {
       "id": "U08",
@@ -1137,7 +1194,8 @@
         "server/modules/dropship/infrastructure/dropship-order-acceptance.repository.ts#L2464-L2485",
         "server/modules/dropship/application/dropship-order-acceptance-service.ts#L643-L659"
       ],
-      "finding": "Order detail shows retail amounts but omits a separately posted advance fee. Wallet activity lacks order links, making equal debits hard to distinguish and the displayed balance incomplete after a fee."
+      "finding": "Order detail shows retail amounts but omits a separately posted advance fee. Wallet activity lacks order links, making equal debits hard to distinguish and the displayed balance incomplete after a fee.",
+      "reviewer": "Owner"
     },
     {
       "id": "U10",
@@ -1156,7 +1214,8 @@
         "client/src/pages/dropship/DropshipPortalOrders.tsx#L777-L797",
         "client/src/pages/dropship/DropshipPortalReturns.tsx#L123-L133"
       ],
-      "finding": "Orders and Returns fetch only the first 50 records. The return picker misses older accepted orders. At 390 pixels wide, Reject started 712 pixels from the left and required horizontal scrolling."
+      "finding": "Orders and Returns fetch only the first 50 records. The return picker misses older accepted orders. At 390 pixels wide, Reject started 712 pixels from the left and required horizontal scrolling.",
+      "reviewer": "Owner"
     },
     {
       "id": "V01",
@@ -1172,7 +1231,8 @@
         "server/modules/dropship/application/dropship-direct-subscription-service.ts#L479-L549",
         "server/modules/dropship/domain/acceptance-funding.ts#L234-L278"
       ],
-      "finding": "An account reset can touch independent plans. Existing fixtures cover individual paths and cannot establish a working cross-application rollout."
+      "finding": "An account reset can touch independent plans. Existing fixtures cover individual paths and cannot establish a working cross-application rollout.",
+      "reviewer": "Owner"
     },
     {
       "id": "V02",
@@ -1190,7 +1250,8 @@
         "client/src/pages/dropship/DropshipPortalOrders.tsx#L611-L667",
         "server/modules/dropship/application/dropship-listing-push-worker-service.ts#L456-L488"
       ],
-      "finding": "Publication, purchase, tracking and return are separate transitions. A status label cannot verify an external effect."
+      "finding": "Publication, purchase, tracking and return are separate transitions. A status label cannot verify an external effect.",
+      "reviewer": "Owner"
     },
     {
       "id": "V03",
@@ -1208,7 +1269,8 @@
         "server/modules/dropship/infrastructure/dropship-order-processing-runner.ts#L209-L255",
         "server/modules/dropship/infrastructure/dropship-ebay-order-intake-runner.ts#L43-L87"
       ],
-      "finding": "Live redundancy, backups, database recovery time, callback delivery and on-call response remain unknown."
+      "finding": "Live redundancy, backups, database recovery time, callback delivery and on-call response remain unknown.",
+      "reviewer": "Owner"
     },
     {
       "id": "V04",
@@ -1226,7 +1288,8 @@
         "migrations/900000078000021750004_dropship_batch4_immutability_and_ledger_fences.sql#L46-L104",
         "server/modules/dropship/application/dropship-order-acceptance-service.ts#L643-L659"
       ],
-      "finding": "Isolated defects do not prove any live losses. Deployed provider, order and wallet history remain unverified."
+      "finding": "Isolated defects do not prove any live losses. Deployed provider, order and wallet history remain unverified.",
+      "reviewer": "Owner"
     },
     {
       "id": "V05",
@@ -1245,12 +1308,13 @@
         "server/modules/dropship/infrastructure/dropship-order-processing-runner.ts#L291-L305",
         "server/modules/dropship/infrastructure/dropship-ebay-order-intake-runner.ts#L43-L70"
       ],
-      "finding": "Source and simulated tests cannot establish which workers, flags or integrations are enabled in production."
+      "finding": "Source and simulated tests cannot establish which workers, flags or integrations are enabled in production.",
+      "reviewer": "Owner"
     }
   ],
   "updated": "2026-12-17",
   "releaseDecision": "Live testing on hold.",
-  "summary": "Stage 0 · Isolated work only",
+  "summary": "Stage 0 · Isolated tests only · Sole reviewer is the owner",
   "guides": {
     "Shopify approvals": "https://shopify.dev/docs/apps/launch/distribution",
     "Customer data access": "https://shopify.dev/docs/apps/launch/protected-customer-data",

@@ -48,12 +48,39 @@ A failed shutdown leaves its directory intact.
   together. Temporary event records contain transport names and probe labels only.
   Stripe attempts to start `uname` before HTTPS, so two denials are expected there.
 
+## Linux network isolation
+
+The [PR workflow](../../.github/workflows/dropship-stage0.yml) has a connected
+setup phase for checkout, migration validation, Node, locked npm dependencies
+with lifecycle scripts disabled, and the pinned PostgreSQL 17 image. The
+rehearsal then runs inside a disposable Docker container with networking
+disabled, the checkout and Node executable mounted read-only, a writable
+temporary directory, and no forwarded GitHub or application credentials.
+
+[verify-network.mjs](./verify-network.mjs) runs in separate processes before
+and after the rehearsal, outside the Vitest transport hooks. It requires a
+non-root user with no effective or bounding capabilities, privilege escalation
+disabled and only the loopback interface. A UDP route lookup must work for
+127.0.0.1 and return ENETUNREACH for 192.0.2.1 and 2001:db8::1. IPv6 may also
+report EAFNOSUPPORT. These lookups send no payload. Unexpected routes, errors,
+interfaces or tool versions fail the job. The first check must pass before
+PostgreSQL starts.
+
+Retain the checked-out revision and the successful job log with two
+`STAGE0_NETWORK` records surrounding `STAGE0_REHEARSAL`. The standalone
+`node --test scripts/dropship-stage0/verify-network.test.mjs` command tests
+the policy and a loopback control. It cannot supply that job evidence.
+
 ## Limits
 
-These hooks protect the covered JavaScript paths from accidental dispatch. Use a separate operating-system firewall for host-level isolation. Trust the checkout, launcher environment,
-Vitest coordinator, PostgreSQL binaries and dependencies. Native code, hostile test
-code, browser processes, other applications and deployed workers are outside this
-guard. Use a network-isolated host for independent egress verification. The probes
-exercise real adapter methods with synthetic inputs and injected dependencies.
-They do not verify end-to-end worker composition, provider sandbox accounts,
-external delivery, live account statements, production flags or deployment state.
+Running `run.mjs` directly installs only the JavaScript safeguards. Native
+code and other processes can bypass those hooks. The CI container isolates
+the rehearsal from external networks. Its evidence covers only that container
+and revision. Trust the checkout, launcher, runner, container runtime,
+PostgreSQL binaries and dependencies. Review deployed workers, browser and
+staff access, external destinations and responder evidence separately.
+
+The probes exercise real adapter methods with synthetic inputs and injected
+dependencies. They do not verify end-to-end worker composition, provider
+sandbox accounts, external delivery, live account statements, production
+flags or deployment state.

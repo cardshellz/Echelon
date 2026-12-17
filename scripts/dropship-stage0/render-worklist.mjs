@@ -83,7 +83,7 @@ function renderItem(row, plan, csv) {
     row.reviewer ? "<div><b>Reviewer</b> &nbsp; " + e(row.reviewer) + "</div>" : "",
     row.revision ? "<div><b>Revision</b> &nbsp; " + e(row.revision) + "</div>" : "",
     "</div>",
-  ].join("") : "";
+  ].join("") : row.reviewer ? '<div class="update"><b>Reviewer</b> &nbsp; ' + e(row.reviewer) + "</div>" : "";
   csv.push([row.id, row.stage, row.lead, row.status, row.assignee ?? "", row.reviewer ?? "", row.title,
     [initial, ...row.dependencies].join(" · "), row.finding, row.work, row.passCondition, row.evidence ?? "",
     row.revision ?? "", links.map(([, url]) => url).join(" | "), row.progress ?? "", row.remaining ?? "", row.updated ?? ""]);
