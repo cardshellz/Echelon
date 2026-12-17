@@ -268,6 +268,16 @@ export function allocateShipmentCents(amountCents: number, basis: ShipmentAlloca
   return rows.map((row) => ({ lineId: row.lineId, basis: row.basis, allocatedCents: Number(row.allocated), sharePercent: row.sharePercent }));
 }
 
+/** A reviewed bill reduction uses the same positive weights and deterministic
+ * remainder ordering as a charge. Invert only the resulting integer cents. */
+export function allocateSignedShipmentCents(amountCents: number, basis: ShipmentAllocationBasis) {
+  if (!Number.isSafeInteger(amountCents)) throw new Error("Shipment allocation requires safe integer cents");
+  const shares = allocateShipmentCents(Math.abs(amountCents), basis);
+  return amountCents < 0 ? shares.map(row => ({
+    ...row, allocatedCents: row.allocatedCents === 0 ? 0 : -row.allocatedCents,
+  })) : shares;
+}
+
 /** Compatibility entry point for existing numeric callers. It uses the same
  * rational allocator and retains rejection of an all-zero supplied basis. */
 export function allocateCentsFromNumericBasis(amountCents: number, values: Array<{ lineId: number; basis: number }>) {

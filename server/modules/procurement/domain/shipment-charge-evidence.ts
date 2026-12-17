@@ -107,6 +107,9 @@ export function resolveShipmentChargeEvidence(value: unknown): ShipmentChargeEvi
     && ["invoiced", "paid", "partially_paid"].includes(charge.status ?? "");
   const confirmedCharge = currentIsConfirmed ? charge : priorStillApplies ? previous.data : null;
   const effectiveCents = charge.actualCents ?? charge.estimatedCents;
+  if (effectiveCents !== null && effectiveCents < 0 && charge.invoiceId === null) {
+    return review("SIGNED_LANDED_CREDIT_REVIEW", "A reduction requires a reviewed supplier invoice line.");
+  }
   const ancestors = replacedAncestorIds(charge, invoices);
   if (ancestors === null) {
     return review("LANDED_INVOICE_REPLACEMENT_REVIEW", `Shipment charge ${charge.id} has incomplete or conflicting invoice replacement history. Review its original and replacement documents.`);
@@ -139,14 +142,21 @@ export function resolveShipmentChargeEvidence(value: unknown): ShipmentChargeEvi
       })) });
     if (ownership.state === "review_required") return review("LANDED_INVOICE_SOURCE_MISMATCH", ownership.message);
     if (sourcedLines.some((line) => line.id === null || line.quantity === null || line.lineTotalCents === null
-      || line.lineTotalCents < 0 || line.invoiceTotalCents < 0 || line.documentLinesTotalCents !== line.invoiceTotalCents && !reviewedHeader(line, invoices)
+      || line.invoiceTotalCents < 0 || line.documentLinesTotalCents !== line.invoiceTotalCents && !reviewedHeader(line, invoices)
       || (line.unitCostMills === null && line.unitCostCents === null))) {
       return review("LANDED_INVOICE_TOTAL_REVIEW", `Shipment charge ${charge.id} needs complete invoice lines that reconcile to the document total.`);
     }
     let invoicedCents = BigInt(0);
     for (const line of sourcedLines) {
       const unitMills = line.unitCostMills === null ? BigInt(line.unitCostCents!) * BigInt(100) : BigInt(line.unitCostMills);
-      if (unitMills < BigInt(0) || (unitMills * BigInt(line.quantity!) + BigInt(50)) / BigInt(100) !== BigInt(line.lineTotalCents!)) {
+      const signed = line.lineTotalCents! < 0;
+      const mismatch = signed
+        ? sourcedLines.length !== 1 || line.quantity !== 1 || line.unitCostCents !== line.lineTotalCents
+          || line.unitCostMills === null || unitMills !== BigInt(line.lineTotalCents!) * BigInt(100)
+          || charge.actualCents !== line.lineTotalCents || ["tax", "duty"].includes(charge.costType)
+          || !["approved", "partially_paid", "paid"].includes(line.status)
+        : unitMills < BigInt(0) || (unitMills * BigInt(line.quantity!) + BigInt(50)) / BigInt(100) !== BigInt(line.lineTotalCents!);
+      if (mismatch) {
         return review("LANDED_INVOICE_TOTAL_REVIEW", `Shipment charge ${charge.id} has inconsistent invoice quantity, unit price, or extended amount.`);
       }
       invoicedCents += BigInt(line.lineTotalCents!);
