@@ -101,6 +101,7 @@ import {
   startCompletionPilot,
   startCostReportingWorker,
   startInboundTrackingScheduler,
+  startInvoiceRevisionAlertWorker,
   startPoEmailOutboxWorker,
   startReceiptCostRecoveryWorker,
 } from "./modules/procurement/runtime-workers.api";
@@ -848,6 +849,13 @@ app.use(createHttpRequestLogger());
         startPoEmailOutboxWorker(services.purchasing);
       } else {
         logSchedulerDisabled("scheduler", "PO email outbox worker", "PO_EMAIL_OUTBOX_WORKER_DISABLED");
+      }
+
+      if (!schedulersDisabled("AP_INVOICE_REVISION_ALERT_WORKER_DISABLED")) {
+        const invoiceRevisionAlerts = startInvoiceRevisionAlertWorker();
+        if (invoiceRevisionAlerts) httpServer.once("close", () => invoiceRevisionAlerts.stop());
+      } else {
+        logSchedulerDisabled("scheduler", "Invoice revision financial alert worker", "AP_INVOICE_REVISION_ALERT_WORKER_DISABLED");
       }
 
       const receiptCostRecovery = startReceiptCostRecoveryWorker({ repository: createReceiptCostRecoveryRepository(dbPool), receiving: services.receiving });

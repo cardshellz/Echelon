@@ -8,6 +8,7 @@ import {
 import { shipmentRevisionChargeSchema } from "@shared/procurement/shipment-charge-revision";
 import { requestLocalHttp } from "../../../../__tests__/helpers/local-http";
 import { registerInvoiceRevisionRoutes } from "../../interfaces/http/invoice-revision.routes";
+import { processInvoiceRevisionAlertBatch } from "../../application/invoice-revision-alerts.worker";
 import { createInvoiceRevisionService } from "../../application/invoice-revision.service";
 import { createFlowCostHarness, FLOW_ACTOR, FLOW_AT, seedFlowMasterData, type FlowCostHarness } from "./procurement-flow-cost.fixture";
 import { seedRevisionCase } from "./invoice-revision.fixture";
@@ -40,11 +41,11 @@ run.sequential("invoice #8 — one revised shipment bill and three captures", ()
     await fixture?.dispose();
   });
 
-  async function request(action: "" | "/preview" | "/approve" = "", body?: unknown, commandKey?: string) {
+  async function request(action: "" | "/preview" | "/approve" = "", body?: unknown, commandKey?: string, timeoutMs?: number) {
     const response = await requestLocalHttp(endpoint + action, action ? {
       method: "POST", headers: { "Content-Type": "application/json", ...(commandKey ? { "Idempotency-Key": commandKey } : {}) },
-      body: JSON.stringify(body),
-    } : {});
+      body: JSON.stringify(body), timeoutMs,
+    } : timeoutMs === undefined ? {} : { timeoutMs });
     return { status: response.status, body: await response.json(), replay: response.headers.get("Idempotency-Replayed") };
   }
 
@@ -74,6 +75,90 @@ run.sequential("invoice #8 — one revised shipment bill and three captures", ()
     const preview = invoiceRevisionPreviewSchema.parse(result.body);
     return { preview, approval: { ...input, previewVersion: preview.previewVersion, approvalConfirmed: true } };
   }
+
+  it("serves a coherent read-only context while graph and bill writers hold locks, but preview still waits", async () => {
+    const input = await plan();
+    const blocker = await fixture.pool.connect();
+    const pid = (await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+    let previewInFlight: ReturnType<typeof request> | undefined;
+    try {
+      await blocker.query("BEGIN");
+      await blocker.query("SELECT pg_advisory_xact_lock(hashtext('inventory.cost_graph'), hashtext('version_1'))");
+      await blocker.query("UPDATE procurement.vendor_invoices SET invoice_number='uncommitted' WHERE id=8");
+      const read = await request("", undefined, undefined, 2000);
+      expect(read.status, JSON.stringify(read.body)).toBe(200);
+      expect(read.body).toMatchObject({ invoiceNumber: "UAT-SHIPPING", sourceVersion: input.sourceVersion });
+      previewInFlight = request("/preview", input);
+      await expect.poll(async () => (await fixture.pool.query(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1 = ANY(pg_blocking_pids(pid)) AND wait_event='advisory') AS blocked",
+        [pid],
+      )).rows[0].blocked).toBe(true);
+      await blocker.query("ROLLBACK");
+      expect((await previewInFlight).status).toBe(200);
+    } finally {
+      await blocker.query("ROLLBACK");
+      blocker.release();
+      await previewInFlight?.catch(() => undefined);
+    }
+  });
+
+  it("persists linked-PO alert refresh with the approval and retries the worker without another payment", async () => {
+    await query(`
+      INSERT INTO procurement.purchase_orders(id,po_number,vendor_id,status,physical_status,financial_status,currency,
+        subtotal_cents,total_cents,invoiced_total_cents,paid_total_cents,outstanding_cents,first_invoiced_at)
+      VALUES(11,'UAT-REVISION-PO',5,'received','received','invoiced','USD',210000,210000,210000,0,210000,'2026-03-04');
+      INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,product_id,product_variant_id,sku,
+        order_qty,received_qty,status,unit_cost_cents,unit_cost_mills,total_product_cost_cents,packaging_cost_cents,line_total_cents)
+      VALUES(51,11,1,100,201,'UAT-REVISION-SKU',1000,1000,'received',210,21000,210000,0,210000);
+      INSERT INTO procurement.vendor_invoices(id,vendor_id,invoice_number,status,currency,invoiced_amount_cents,
+        paid_amount_cents,balance_cents,approved_at,due_date)
+      VALUES(9,5,'UAT-LINKED-REVISION','approved','USD',210000,0,210000,'2026-03-04','2026-04-01');
+      INSERT INTO procurement.vendor_invoice_po_links(vendor_invoice_id,purchase_order_id,allocated_amount_cents) VALUES(9,11,210000);
+      INSERT INTO procurement.vendor_invoice_lines(vendor_invoice_id,purchase_order_line_id,line_number,sku,product_name,
+        qty_invoiced,unit_cost_cents,unit_cost_mills,line_total_cents)
+      VALUES(9,51,1,'UAT-REVISION-SKU','Example product',1000,210,21000,210000)
+    `);
+    endpoint = endpoint.replace("/8/", "/9/");
+    const source = await context();
+    const input = {
+      sourceVersion: source.sourceVersion, charges: null, reason: "Record verified missing payment",
+      evidenceReference: "UAT-PO-BANK-STATEMENT",
+      paymentPlan: { payments: [{ paymentDate: "2026-04-02", paymentMethod: "wire", referenceNumber: "UAT-PO-WIRE", totalAmountCents: 90_000 }] },
+    };
+    const { approval } = await reviewed(input);
+    const queue = () => query("SELECT revision_id,purchase_order_id FROM procurement.ap_invoice_revision_alert_refresh");
+    const alerts = () => query("SELECT kind,status FROM procurement.po_exceptions WHERE po_id=11 ORDER BY id");
+    expect((await queue()).rows).toEqual([]);
+    const posted = await request("/approve", approval, key);
+    expect(posted.status, JSON.stringify(posted.body)).toBe(200);
+    const receipt = invoiceRevisionResultSchema.parse(posted.body);
+    expect((await queue()).rows).toEqual([{ revision_id: receipt.revisionId, purchase_order_id: 11 }]);
+    expect((await alerts()).rows).toEqual([]);
+    const paymentProjection = () => query("SELECT id,status,total_amount_cents FROM procurement.ap_payments ORDER BY id");
+    const payments = (await paymentProjection()).rows;
+    await query(`
+      CREATE FUNCTION procurement.fail_alert_ack() RETURNS trigger LANGUAGE plpgsql AS $fixture$
+      BEGIN RAISE EXCEPTION 'fixture unavailable after generating alert'; END $fixture$;
+      CREATE TRIGGER fail_alert_ack BEFORE DELETE ON procurement.ap_invoice_revision_alert_refresh
+        FOR EACH ROW EXECUTE FUNCTION procurement.fail_alert_ack()
+    `);
+    await processInvoiceRevisionAlertBatch(fixture.database, () => FLOW_AT);
+    expect((await queue()).rows).toHaveLength(1);
+    expect((await alerts()).rows).toEqual([]);
+    expect((await query("SELECT available_at > CURRENT_TIMESTAMP AS delayed FROM procurement.ap_invoice_revision_alert_refresh")).rows)
+      .toEqual([{ delayed: true }]);
+    expect(await request("/approve", approval, key)).toEqual({ ...posted, replay: "true" });
+    await query(`
+      DROP TRIGGER fail_alert_ack ON procurement.ap_invoice_revision_alert_refresh;
+      UPDATE procurement.ap_invoice_revision_alert_refresh SET available_at=CURRENT_TIMESTAMP
+    `);
+    // Fresh invocations (including a concurrent poll) need no approval request,
+    // in-memory ID set, or AP write to finish the already committed work.
+    await Promise.all([processInvoiceRevisionAlertBatch(fixture.database, () => FLOW_AT), processInvoiceRevisionAlertBatch(fixture.database, () => FLOW_AT)]);
+    expect((await queue()).rows).toEqual([]);
+    expect((await alerts()).rows).toEqual([{ kind: "past_due", status: "open" }]);
+    expect((await paymentProjection()).rows).toEqual(payments);
+  });
 
   it("rehearses without writes, reconciles every cent, retains duty and replays the same approval", async () => {
     const input = await plan();
@@ -181,7 +266,7 @@ run.sequential("invoice #8 — one revised shipment bill and three captures", ()
         { id: first.history[0].revisionId, previous_id: null }]);
     await expect(query("UPDATE procurement.ap_invoice_revisions SET reason='edited'")).rejects.toMatchObject({ code: "23514" });
     await expect(query("DELETE FROM procurement.ap_invoice_revisions")).rejects.toMatchObject({ code: "23514" });
-    await expect(query("TRUNCATE procurement.ap_invoice_revisions")).rejects.toMatchObject({ code: "23514" });
+    await expect(query("TRUNCATE procurement.ap_invoice_revisions, procurement.ap_invoice_revision_alert_refresh")).rejects.toMatchObject({ code: "23514" });
     await query("UPDATE procurement.vendor_invoices SET status='disputed' WHERE id=8");
     expect(await context()).toMatchObject({ canCorrectPayments: false, canReviseCharges: false, history: next.history });
   });

@@ -1244,6 +1244,9 @@
   "operations.control_tower_work_items": [
     "modules/operations"
   ],
+  "procurement.ap_invoice_revision_alert_refresh": [
+    "modules/procurement"
+  ],
   "procurement.ap_invoice_revisions": [
     "modules/procurement"
   ],

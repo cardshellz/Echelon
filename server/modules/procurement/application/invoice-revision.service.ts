@@ -13,7 +13,8 @@ import { InvoiceRevisionError } from "../domain/invoice-revision";
 import type { AmendmentDatabase } from "../infrastructure/po-quantity-amendment.repository";
 import { ApLedgerError } from "./ap-ledger.service";
 import { applyRevision, authorizeRevision, loadRevision, previewRevision, type RevisionCosting } from "./invoice-revision-review";
-import { PaymentCorrectionError, runPaymentCorrectionHooks } from "./payment-correction.service";
+import { PaymentCorrectionError } from "./payment-correction.service";
+import { enqueueInvoiceRevisionAlerts } from "../infrastructure/invoice-revision-alerts.repository";
 import { ShipmentChargeRevisionError } from "./shipment-charge-revision.service";
 import { ShipmentTrackingError } from "./shipment-tracking.service";
 import { WorkspaceAuthorityError } from "./workspace/authority";
@@ -51,7 +52,8 @@ export function createInvoiceRevisionService(database: AmendmentDatabase, costin
   const repository = createDrizzleFinancialCommandRepository(database);
   return {
     async context(invoiceId: number, actorId: string) {
-      return database.transaction(async tx => (await loadRevision(tx, id.parse(invoiceId), actorId, clock())).context);
+      return database.transaction(async tx => (await loadRevision(tx, id.parse(invoiceId), actorId, clock())).context,
+        { isolationLevel: "repeatable read", accessMode: "read only" });
     },
     async preview(invoiceId: number, body: unknown, actorId: string) {
       const request = invoiceRevisionInputSchema.safeParse(body);
@@ -71,7 +73,6 @@ export function createInvoiceRevisionService(database: AmendmentDatabase, costin
       }
       // A saved command skips work. Verify current access on replay as well.
       await database.transaction(tx => authorizeRevision(tx, actorId, false, input.charges !== null), { accessMode: "read only" });
-      const affectedPurchaseOrderIds = new Set<number>();
       const result = await runTransactionalFinancialCommand({
         repository, descriptor,
         classifyFailure(error) {
@@ -82,9 +83,11 @@ export function createInvoiceRevisionService(database: AmendmentDatabase, costin
           return failure;
         },
         work: async tx => {
+          const affectedPurchaseOrderIds = new Set<number>();
           const reviewed = await applyRevision(tx, costing, invoiceId, actorId, clock(), input,
             { previewVersion, commandKey: descriptor.idempotencyKey, affectedPurchaseOrderIds });
           const receipt = invoiceRevisionResultSchema.parse(reviewed);
+          await enqueueInvoiceRevisionAlerts(tx, receipt.revisionId, affectedPurchaseOrderIds);
           return { httpStatus: 200, body: receipt, resultType: "ap_invoice_revision", resultId: receipt.revisionId };
         },
       });
@@ -94,7 +97,6 @@ export function createInvoiceRevisionService(database: AmendmentDatabase, costin
           || saved.data.recordedPaymentIds.length !== input.paymentPlan.payments.length) {
           throw new FinancialCommandError("Saved invoice revision verification failed.", 503, "REVISION_RECEIPT_INVALID");
         }
-        if (!result.replayed && affectedPurchaseOrderIds.size) await runPaymentCorrectionHooks([...affectedPurchaseOrderIds]);
       }
       return result;
     },

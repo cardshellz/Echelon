@@ -27,10 +27,10 @@ function deny(): never {
   throw new PaymentCorrectionError("AP_CORRECTION_PERMISSION", "A human purchasing approver with edit access must review these payments.", 403);
 }
 
-async function lockAndAuthorize(tx: ApLedgerDbClient, actorId: string): Promise<void> {
+async function authorizePaymentCorrection(tx: ApLedgerDbClient, actorId: string, lock = true): Promise<void> {
   if (!actorId || actorId !== actorId.trim() || actorId.length > 100 || isAgentAccount(actorId)) deny();
-  await lockInventoryCostGraph(tx);
-  const actor = await readCommandAuthorityActor(tx, actorId, { lock: true });
+  if (lock) await lockInventoryCostGraph(tx);
+  const actor = await readCommandAuthorityActor(tx, actorId, { lock });
   if (!actor.active || actor.userId !== actorId
     || !["purchasing:view", "purchasing:edit", "purchasing:approve"].every(grant => actor.permissions.includes(grant))) deny();
 }
@@ -51,15 +51,17 @@ function approval(review: PaymentCorrectionReview, actorId: string, reason: stri
 export async function planPaymentCorrection(
   tx: ApLedgerDbClient,
   input: { invoiceId: number; actorId: string; plan: PaymentCorrectionPlan; at: Date },
+  lock = true,
 ): Promise<PaymentCorrectionReview> {
   const request = requestSchema.safeParse(input);
   if (!request.success) {
     throw new PaymentCorrectionError("AP_CORRECTION_INPUT_INVALID", "Check the bill, payment references, dates and amounts.", 400);
   }
   const { invoiceId, actorId, plan, at } = request.data;
-  await lockAndAuthorize(tx, actorId);
-  const source = await readPaymentCorrectionEvidence(tx, invoiceId);
+  await authorizePaymentCorrection(tx, actorId, lock);
+  const source = await readPaymentCorrectionEvidence(tx, invoiceId, lock);
   const review = reviewPaymentCorrection(source, plan, actorId, at);
+  if (!lock && plan.payments.length) changed();
   for (const [index, capture] of plan.payments.entries()) {
     if (await hasConflictingCapture(tx, review.vendorId, capture, index === 0 ? plan.replacePaymentId : undefined)) {
       throw new PaymentCorrectionError("AP_CORRECTION_PAYMENT_DUPLICATE", "A payment may already record this capture. Review the original payment before continuing.");
@@ -116,7 +118,7 @@ export async function recordCorrectedPayments(
   const checked = paymentCorrectionPlanSchema.safeParse(review.plan);
   if (!checked.success) changed();
   const plan = checked.data;
-  await lockAndAuthorize(tx, actorId);
+  await authorizePaymentCorrection(tx, actorId);
   const source = await readPaymentCorrectionEvidence(tx, invoiceId);
   const retained = reviewPaymentCorrection(source, { payments: [] }, actorId, approved.at);
   if (retained.vendorId !== vendorId || retained.retainedVersion !== review.retainedVersion

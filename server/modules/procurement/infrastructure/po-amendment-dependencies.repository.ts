@@ -23,15 +23,16 @@ function bounded(rows: Row[]): Row[] {
 export async function readPoAmendmentDependencies(
   tx: AmendmentTransaction,
   lineIds: number[],
-  options: { shipmentIds?: readonly number[] } = {},
+  options: { shipmentIds?: readonly number[]; lock?: boolean } = {},
 ) {
+  const rowLock = options.lock === false ? sql.empty() : sql`FOR UPDATE`;
   const shipments = bounded(
     (
       await tx.execute(sql`SELECT s.* FROM procurement.inbound_shipments s
     WHERE s.status <> 'cancelled' AND (s.id=ANY(${sql.param(options.shipmentIds ?? [])}::int[])
       OR EXISTS(SELECT 1 FROM procurement.inbound_shipment_lines l
       WHERE l.inbound_shipment_id=s.id AND l.purchase_order_line_id=ANY(${sql.param(lineIds)}::int[])))
-    ORDER BY s.id LIMIT ${MAX_DEPENDENCY_ROWS + 1} FOR UPDATE`)
+    ORDER BY s.id LIMIT ${MAX_DEPENDENCY_ROWS + 1} ${rowLock}`)
     ).rows,
   );
   const shipmentIds = shipments.map((row) =>
@@ -40,13 +41,13 @@ export async function readPoAmendmentDependencies(
   const shipmentLines = bounded(
     (
       await tx.execute(sql`SELECT * FROM procurement.inbound_shipment_lines
-    WHERE inbound_shipment_id=ANY(${sql.param(shipmentIds)}::int[]) ORDER BY id LIMIT ${MAX_DEPENDENCY_ROWS + 1} FOR UPDATE`)
+    WHERE inbound_shipment_id=ANY(${sql.param(shipmentIds)}::int[]) ORDER BY id LIMIT ${MAX_DEPENDENCY_ROWS + 1} ${rowLock}`)
     ).rows,
   );
   const costs = bounded(
     (
       await tx.execute(sql`SELECT * FROM procurement.inbound_freight_costs
-    WHERE inbound_shipment_id=ANY(${sql.param(shipmentIds)}::int[]) ORDER BY id LIMIT ${MAX_DEPENDENCY_ROWS + 1} FOR UPDATE`)
+    WHERE inbound_shipment_id=ANY(${sql.param(shipmentIds)}::int[]) ORDER BY id LIMIT ${MAX_DEPENDENCY_ROWS + 1} ${rowLock}`)
     ).rows,
   );
   const allocations = bounded(

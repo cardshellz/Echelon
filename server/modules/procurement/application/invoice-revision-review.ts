@@ -41,9 +41,10 @@ export async function authorizeRevision(tx: AmendmentTransaction, actorId: strin
 }
 
 export async function loadRevision(tx: AmendmentTransaction, invoiceId: number, actorId: string, at: Date, input?: InvoiceRevisionInput) {
-  await lockInventoryCostGraph(tx);
-  const { canAdjustCharges } = await authorizeRevision(tx, actorId, true, Boolean(input?.charges));
-  const bill = await readRevisionBill(tx, invoiceId);
+  const lock = input !== undefined;
+  if (lock) await lockInventoryCostGraph(tx);
+  const { canAdjustCharges } = await authorizeRevision(tx, actorId, lock, Boolean(input?.charges));
+  const bill = await readRevisionBill(tx, invoiceId, lock);
   const { invoice, lines, vendorName } = bill;
   const history = await revisionHistory(tx, invoiceId);
   let payments: PaymentCorrectionReview | null = null;
@@ -54,7 +55,7 @@ export async function loadRevision(tx: AmendmentTransaction, invoiceId: number, 
     if (!invoice.approvedAt || !bill.activeVendor) {
       throw new PaymentCorrectionError("REVISION_APPROVAL_REQUIRED", "Verify the active supplier and original invoice approval first.");
     }
-    payments = await planPaymentCorrection(tx, { invoiceId, actorId, at, plan: input?.paymentPlan ?? { payments: [] } });
+    payments = await planPaymentCorrection(tx, { invoiceId, actorId, at, plan: input?.paymentPlan ?? { payments: [] } }, lock);
   } catch (error) {
     // Read-only history remains available when a later dispute or credit
     // prevents a new revision. Never downgrade a permission or storage error.
@@ -63,7 +64,7 @@ export async function loadRevision(tx: AmendmentTransaction, invoiceId: number, 
   }
   if (payments && canAdjustCharges && invoice.inboundShipmentId !== null) {
     try {
-      shipment = await readShipmentChargeRevisionSource(tx, invoice.inboundShipmentId, invoiceId);
+      shipment = await readShipmentChargeRevisionSource(tx, invoice.inboundShipmentId, invoiceId, lock);
     } catch (error) {
       if (!(error instanceof ShipmentChargeRevisionError) || error.statusCode !== 409 || input?.charges) throw error;
       chargeReason = error.message;

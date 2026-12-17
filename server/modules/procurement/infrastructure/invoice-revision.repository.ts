@@ -9,20 +9,26 @@ import type { PaymentCorrectionReview } from "../domain/payment-correction";
 import { InvoiceRevisionError, invoiceUnitMills, type RevisionBill } from "../domain/invoice-revision";
 import type { AmendmentTransaction } from "./po-quantity-amendment.repository";
 
-export async function readRevisionBill(tx: AmendmentTransaction, invoiceId: number): Promise<RevisionBill> {
-  const [invoice] = await tx.select().from(vendorInvoices).where(eq(vendorInvoices.id, invoiceId)).for("update");
+export async function readRevisionBill(tx: AmendmentTransaction, invoiceId: number, lock = true): Promise<RevisionBill> {
+  const invoiceQuery = tx.select().from(vendorInvoices).where(eq(vendorInvoices.id, invoiceId));
+  const [invoice] = await (lock ? invoiceQuery.for("update") : invoiceQuery);
   if (!invoice) throw new InvoiceRevisionError("REVISION_BILL_MISSING", "This invoice is unavailable.", 404);
-  const [vendor] = await tx.select({ name: vendors.name, active: vendors.active }).from(vendors)
-    .where(eq(vendors.id, invoice.vendorId)).for("share");
+  const vendorQuery = tx.select({ name: vendors.name, active: vendors.active }).from(vendors)
+    .where(eq(vendors.id, invoice.vendorId));
+  const [vendor] = await (lock ? vendorQuery.for("share") : vendorQuery);
   if (!vendor) throw new InvoiceRevisionError("REVISION_VENDOR_MISSING", "Verify the billing vendor before continuing.");
-  const lines = await tx.select().from(vendorInvoiceLines).where(eq(vendorInvoiceLines.vendorInvoiceId, invoiceId))
-    .orderBy(asc(vendorInvoiceLines.lineNumber), asc(vendorInvoiceLines.id)).for("update");
-  const [tax] = await tx.select({ id: vendorInvoiceLineTaxes.id }).from(vendorInvoiceLineTaxes)
-    .where(inArray(vendorInvoiceLineTaxes.vendorInvoiceLineId, lines.map(line => line.id))).limit(1).for("share");
-  const [po] = await tx.select({ id: vendorInvoicePoLinks.id }).from(vendorInvoicePoLinks)
-    .where(eq(vendorInvoicePoLinks.vendorInvoiceId, invoiceId)).limit(1).for("share");
-  const [direct] = await tx.select({ id: poLandedCosts.id }).from(poLandedCosts)
-    .where(eq(poLandedCosts.vendorInvoiceId, invoiceId)).limit(1).for("share");
+  const linesQuery = tx.select().from(vendorInvoiceLines).where(eq(vendorInvoiceLines.vendorInvoiceId, invoiceId))
+    .orderBy(asc(vendorInvoiceLines.lineNumber), asc(vendorInvoiceLines.id));
+  const lines = await (lock ? linesQuery.for("update") : linesQuery);
+  const taxQuery = tx.select({ id: vendorInvoiceLineTaxes.id }).from(vendorInvoiceLineTaxes)
+    .where(inArray(vendorInvoiceLineTaxes.vendorInvoiceLineId, lines.map(line => line.id))).limit(1);
+  const [tax] = await (lock ? taxQuery.for("share") : taxQuery);
+  const poQuery = tx.select({ id: vendorInvoicePoLinks.id }).from(vendorInvoicePoLinks)
+    .where(eq(vendorInvoicePoLinks.vendorInvoiceId, invoiceId)).limit(1);
+  const [po] = await (lock ? poQuery.for("share") : poQuery);
+  const directQuery = tx.select({ id: poLandedCosts.id }).from(poLandedCosts)
+    .where(eq(poLandedCosts.vendorInvoiceId, invoiceId)).limit(1);
+  const [direct] = await (lock ? directQuery.for("share") : directQuery);
   return { invoice, lines, vendorName: vendor.name, activeVendor: vendor.active === 1, hasTaxOrOrderSource: Boolean(tax || po || direct) };
 }
 

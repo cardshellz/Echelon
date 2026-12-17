@@ -7,10 +7,10 @@ import { readPoLandedCostRecordsForOrders } from "./po-landed-cost.repository";
 import { hasProtectedShipmentLineHistory } from "./shipment-measurement-correction.repository";
 import type { AmendmentTransaction } from "./po-quantity-amendment.repository";
 
-export async function readShipmentRevisionRecords(tx: AmendmentTransaction, shipmentId: number, invoiceId: number) {
+export async function readShipmentRevisionRecords(tx: AmendmentTransaction, shipmentId: number, invoiceId: number, lock = true) {
   // Freeze the same complete cost graph used by reviewed quantity amendments.
   // Include every charge and all competing reverse links, even off this bill.
-  const dependencies = await readPoAmendmentDependencies(tx, [], { shipmentIds: [shipmentId] });
+  const dependencies = await readPoAmendmentDependencies(tx, [], { shipmentIds: [shipmentId], lock });
   const shipment = dependencies.shipments[0];
   if (!shipment) shipmentReviewRequired("Choose an existing shipment that has not been cancelled.");
   const lines = dependencies.shipmentLines;
@@ -40,10 +40,11 @@ export async function readShipmentRevisionRecords(tx: AmendmentTransaction, ship
   const costs = await tx.select().from(inboundFreightCosts)
     .where(eq(inboundFreightCosts.inboundShipmentId, shipmentId)).orderBy(asc(inboundFreightCosts.id));
   const costIds = costs.map(cost => cost.id);
-  const links = await tx.select({ id: vendorInvoiceLines.id, invoiceId: vendorInvoiceLines.vendorInvoiceId,
+  const linksQuery = tx.select({ id: vendorInvoiceLines.id, invoiceId: vendorInvoiceLines.vendorInvoiceId,
     chargeId: vendorInvoiceLines.freightCostId }).from(vendorInvoiceLines)
     .where(or(eq(vendorInvoiceLines.vendorInvoiceId, invoiceId), inArray(vendorInvoiceLines.freightCostId, costIds)))
-    .orderBy(asc(vendorInvoiceLines.id)).for("update");
+    .orderBy(asc(vendorInvoiceLines.id));
+  const links = await (lock ? linksQuery.for("update") : linksQuery);
   if (links.some(line => line.invoiceId === invoiceId && line.chargeId !== null && !costIds.includes(line.chargeId))) {
     shipmentReviewRequired("This bill references another shipment. Review each charge in its original scope.");
   }
@@ -56,8 +57,9 @@ export async function readShipmentRevisionRecords(tx: AmendmentTransaction, ship
   ) AS found`)).rows[0];
   if (mislinked?.found !== false) shipmentReviewRequired("Review conflicting shipment charge or allocation ownership.");
   const providerIds = costs.flatMap(row => row.vendorId === null ? [] : [row.vendorId]);
-  const providers = await tx.select({ id: vendors.id, name: vendors.name }).from(vendors)
-    .where(inArray(vendors.id, providerIds)).orderBy(asc(vendors.id)).for("share");
+  const providersQuery = tx.select({ id: vendors.id, name: vendors.name }).from(vendors)
+    .where(inArray(vendors.id, providerIds)).orderBy(asc(vendors.id));
+  const providers = await (lock ? providersQuery.for("share") : providersQuery);
   const orderIds = [...new Set(lines.flatMap(row => row.purchase_order_id === null ? [] : [costInteger(row.purchase_order_id, "PO", 1)]))];
   const direct = await readPoLandedCostRecordsForOrders(tx, orderIds);
   return { dependencies, shipment, shipmentOnly, protectedHistory, costs, links, providers, direct, lineIds };

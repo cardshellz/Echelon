@@ -20,11 +20,11 @@ const request = z.object({
   reason: z.string().trim().min(1).max(500),
 }).strict();
 
-export async function readShipmentChargeRevisionSource(tx: AmendmentTransaction, shipmentId: number, invoiceId: number) {
+export async function readShipmentChargeRevisionSource(tx: AmendmentTransaction, shipmentId: number, invoiceId: number, lock = true) {
   id.parse(shipmentId);
   id.parse(invoiceId);
-  await lockInventoryCostGraph(tx);
-  const records = await readShipmentRevisionRecords(tx, shipmentId, invoiceId);
+  if (lock) await lockInventoryCostGraph(tx);
+  const records = await readShipmentRevisionRecords(tx, shipmentId, invoiceId, lock);
   const providers = new Map(records.providers.map(row => [row.id, row.name]));
   const options = shipmentRevisionOptions(invoiceId, records.costs, records.links, providers);
   const version = costFingerprint({ contract: 1, invoiceId, shipmentId, records });

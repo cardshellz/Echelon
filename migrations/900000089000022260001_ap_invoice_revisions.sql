@@ -34,6 +34,18 @@ CREATE TABLE IF NOT EXISTS procurement.ap_invoice_revisions (
 CREATE UNIQUE INDEX IF NOT EXISTS ap_invoice_revision_successor_uidx
   ON procurement.ap_invoice_revisions (invoice_id, COALESCE(previous_id,0));
 
+
+-- Durable intent for the PO financial-alert owner. This is not a second AP
+-- command: a worker evaluates current evidence and acknowledges the queue.
+CREATE TABLE IF NOT EXISTS procurement.ap_invoice_revision_alert_refresh (
+  revision_id bigint NOT NULL REFERENCES procurement.ap_invoice_revisions(id) ON DELETE RESTRICT,
+  purchase_order_id integer NOT NULL CHECK (purchase_order_id > 0),
+  available_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (revision_id, purchase_order_id)
+);
+CREATE INDEX IF NOT EXISTS ap_invoice_revision_alert_refresh_due_idx
+  ON procurement.ap_invoice_revision_alert_refresh (available_at, revision_id, purchase_order_id);
+
 CREATE OR REPLACE FUNCTION procurement.protect_ap_invoice_revisions()
 RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
