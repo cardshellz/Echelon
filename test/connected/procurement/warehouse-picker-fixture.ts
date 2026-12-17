@@ -18,6 +18,7 @@ export async function seedConnectedPicker(pool: Pool) {
       await pool.query(fixtureTable(t));
   }
   await pool.query(readFileSync("migrations/0703_corrective_picking.sql","utf8"));
+  await pool.query(readFileSync("migrations/900000090000022280001_picker_assignment_revision.sql","utf8"));
   await pool.query("DROP TABLE inventory.availability_claim_dispatch_movements; DROP TABLE inventory.availability_claim_dispatch_receipts");
   await pool.query(readFileSync("migrations/0662_inventory_availability_claim_dispatch.sql","utf8"));
   for (const table of ["availability_claim_dispatch_movements","availability_claim_dispatch_receipts"]) {

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "migration": "900000090000022280001_picker_assignment_revision.sql",
+  "generation": 90,
+  "pr": 2228,
+  "ordinal": 1,
+  "after": [
+    "900000089000022260001_ap_invoice_revisions.sql"
+  ]
+}

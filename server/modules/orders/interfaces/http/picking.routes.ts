@@ -301,6 +301,7 @@ export function registerPickingRoutes(app: Express) {
       const { picking } = req.app.locals.services;
       const { expectedPickerId, ...intent } = command.data;
       const activePickerId = req.session.user?.id;
+      if (!activePickerId) return res.status(401).json({ error: "Sign in before recording picking work." });
       if (expectedPickerId !== undefined && expectedPickerId !== activePickerId) {
         return res.status(409).json({
           code: "PICKER_SESSION_CHANGED", commandRejected: false,
@@ -312,7 +313,7 @@ export function registerPickingRoutes(app: Express) {
         userId: activePickerId,
         deviceType: req.headers["x-device-type"] as string,
         sessionId: req.sessionID,
-      });
+      }, activePickerId);
 
       if (!result.success) {
         return res.status(400).json(result);
@@ -352,6 +353,7 @@ export function registerPickingRoutes(app: Express) {
       const { picking } = req.app.locals.services;
       const { expectedPickerId, ...intent } = command.data;
       const activePickerId = req.session.user?.id;
+      if (!activePickerId) return res.status(401).json({ error: "Sign in before recording picking work." });
       if (expectedPickerId !== undefined && expectedPickerId !== activePickerId) {
         return res.status(409).json({
           code: "PICKER_SESSION_CHANGED", commandRejected: false,
@@ -363,7 +365,7 @@ export function registerPickingRoutes(app: Express) {
         userId: activePickerId,
         deviceType: req.headers["x-device-type"] as string,
         sessionId: req.sessionID,
-      });
+      }, activePickerId);
 
       if (!result.success) {
         return res.status(409).json({

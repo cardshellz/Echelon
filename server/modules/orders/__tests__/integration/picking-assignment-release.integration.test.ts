@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { SQL, getTableColumns } from "drizzle-orm";
 import type { QueryResult } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
@@ -37,6 +38,7 @@ const fixture = `CREATE SCHEMA wms; CREATE SCHEMA identity;
   ALTER TABLE identity.auth_role_permissions ADD FOREIGN KEY(role_id) REFERENCES identity.auth_roles(id);
   ALTER TABLE identity.auth_role_permissions ADD FOREIGN KEY(permission_id) REFERENCES identity.auth_permissions(id);
   ALTER TABLE wms.picking_logs ADD FOREIGN KEY(order_id) REFERENCES wms.orders(id);
+  ${readFileSync("migrations/900000090000022280001_picker_assignment_revision.sql", "utf8")}
 `;
 const expectedAssignment = { assignedPickerId: "picker", startedAt: "2026-10-03T10:00:00.000Z" };
 const clock = () => new Date("2026-10-03T12:00:00.000Z");
@@ -82,7 +84,7 @@ describeDatabase("picking assignment release PostgreSQL safety", () => {
     const itemsBefore = (await database.pool.query("SELECT * FROM wms.order_items ORDER BY id")).rows;
     const result = await releasePickingAssignment(repository, command(), clock);
     expect(result).toMatchObject({ warehouseStatus: "ready", assignedPickerId: null, startedAt: null, onHold: 1, pickedCount: 2 });
-    expect(await state()).toEqual({ ...before, warehouse_status: "ready", assigned_picker_id: null, started_at: null });
+    expect(await state()).toEqual({ ...before, warehouse_status: "ready", assigned_picker_id: null, started_at: null, picking_assignment_revision: "1" });
     expect((await database.pool.query("SELECT * FROM wms.order_items ORDER BY id")).rows).toEqual(itemsBefore);
     expect(await logs()).toEqual([expect.objectContaining({ picker_id: "picker", action_type: "order_released", timestamp: clock(),
       metadata: expect.objectContaining({ authority: "own_assignment",
@@ -94,6 +96,18 @@ describeDatabase("picking assignment release PostgreSQL safety", () => {
     expect(writes[0]).toMatch(/^update "wms"\."orders" set "warehouse_status" = \$1, "assigned_picker_id" = \$2, "started_at" = \$3 /);
     expect(writes[1]).toMatch(/^insert into "wms"\."picking_logs"/);
   });
+  it("rotates the fence on release and same-timestamp reclaim, but not normal progress writes", async () => {
+    const revision = async () => (await state()).picking_assignment_revision;
+    expect(await revision()).toBe("0");
+    await database.pool.query("UPDATE wms.orders SET picked_count=picked_count+1 WHERE id=$1", [orderId]);
+    expect(await revision()).toBe("0");
+    await releasePickingAssignment(repository, command(), clock);
+    expect(await revision()).toBe("1");
+    await database.pool.query(`UPDATE wms.orders SET warehouse_status='in_progress', assigned_picker_id='picker',
+      started_at=$2 WHERE id=$1`, [orderId, expectedAssignment.startedAt]);
+    expect(await revision()).toBe("2");
+  });
+
   it("allows a custom supervisor grant, but no override from the legacy admin role alone", async () => {
     await expect(releasePickingAssignment(repository, command("other"), clock)).rejects.toMatchObject({ statusCode: 403 });
     expect((await state()).assigned_picker_id).toBe("picker");
