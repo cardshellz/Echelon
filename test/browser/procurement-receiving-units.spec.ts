@@ -128,13 +128,21 @@ async function setup(page: Page, options: { catalogCreate?: boolean; catalogSku?
 const control = (page: Page) => page.getByTestId("receipt-line-7");
 const count = (page: Page) => page.locator('input[aria-label="Received count for line 7"]:visible');
 const done = (page: Page) => page.locator('[data-testid="btn-complete-line-7"]:visible, [data-testid="btn-complete-line-mobile-7"]:visible');
-// The "Count saved" toast is raised by the same success handler that replaces the
-// line and drops its draft, so its title is the visible sign that a save landed.
-// Exact text keeps the toast's screen-reader announcement ("Notification Count
-// saved") out of the match.
-const expectCountSaved = (page: Page) => expect(page.getByText("Count saved", { exact: true })).toBeVisible();
-const confirmedCount = (page: Page) => page.getByRole("status", { name: "Received count confirmed for line 7" }).filter({ visible: true });
+const confirmedCount = (page: Page) => control(page).getByRole("status", { name: "Received count confirmed for line 7", exact: true });
+const savedCount = (page: Page) => control(page).getByRole("status", { name: "Saved count for line 7", exact: true });
 const refreshLine = (page: Page) => page.getByRole("button", { name: "Load latest line and discard count draft" }).filter({ visible: true });
+
+async function expectReviewReachable(page: Page) {
+  const review = page.getByTestId("btn-close-receipt");
+  await expect(review).toBeEnabled();
+  // Check immediately. Waiting for a toast to disappear would miss a blocked tap.
+  const hit = await review.evaluate(button => {
+    const rect = button.getBoundingClientRect();
+    const target = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    return { reachable: button.contains(target), text: target?.textContent };
+  });
+  expect(hit, "The center of Review receipt must accept the tap").toMatchObject({ reachable: true });
+}
 
 test("a shipment count can be saved beside its field without horizontal scrolling", async ({ page }, testInfo) => {
   if (testInfo.project.name === "desktop") await page.setViewportSize({ width: 935, height: 867 });
@@ -157,17 +165,34 @@ test("a shipment count can be saved beside its field without horizontal scrollin
   await expect(page.getByText("Unsaved count", { exact: true }).filter({ visible: true })).toBeVisible();
   await expect(page.getByText(/Use Confirm count beside each Received field/)).toBeVisible();
   await done(page).click();
-  await expectCountSaved(page);
+  await expect(confirmedCount(page)).toHaveText("Count confirmed");
+  expect(await page.getByText("Count saved", { exact: true }).count()).toBe(0);
   await expect(control(page)).toContainText("Received: 525,000 pieces");
-  await expect(page.getByTestId("btn-close-receipt")).toBeEnabled();
+  await expectReviewReachable(page);
   expect(state.commands).toEqual([
     { path: "/api/receiving/31/open", body: {} },
     { path: "/api/receiving/lines/7", body: { receivedQty: 525, expectedUnitVersion: version } },
   ]);
-  await expect(confirmedCount(page)).toHaveText("Count confirmed");
   await expect(confirmedCount(page)).toBeInViewport({ ratio: 1 });
   await expect(done(page)).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("shipment-count-saved.png"), fullPage: true, animations: "disabled" });
+  expect(failures).toEqual([]);
+});
+
+test("an overage stays visible beside the saved count until the next edit", async ({ page }) => {
+  const { state, failures } = await setup(page, { shipmentCase: true });
+  await count(page).fill("526");
+  await done(page).click();
+  await expect(savedCount(page)).toContainText("Count saved");
+  await expect(savedCount(page)).toContainText("exceeds the expected quantity");
+  await expect(confirmedCount(page)).toHaveCount(0);
+  await expect(page.getByTestId("btn-close-receipt")).toBeEnabled();
+  await count(page).fill("525");
+  await expect(savedCount(page)).toHaveCount(0);
+  await expect(page.getByTestId("btn-close-receipt")).toBeDisabled();
+  expect(state.commands).toEqual([
+    { path: "/api/receiving/lines/7", body: { receivedQty: 526, expectedUnitVersion: version } },
+  ]);
   expect(failures).toEqual([]);
 });
 
@@ -176,11 +201,10 @@ test("Enter saves actual shipment counts, including a zero edit to a completed l
   await count(page).fill("525");
   await expect(page.getByTestId("btn-close-receipt")).toBeDisabled();
   await count(page).press("Enter");
-  await expectCountSaved(page);
+  await expect(confirmedCount(page)).toHaveText("Count confirmed");
   await expect(control(page)).toContainText("Received: 525,000 pieces");
   await expect(page.getByTestId("btn-close-receipt")).toBeEnabled();
   await expect(done(page)).toHaveCount(0);
-  await expect(confirmedCount(page)).toHaveText("Count confirmed");
   expect(state.commands).toEqual([
     { path: "/api/receiving/lines/7", body: { receivedQty: 525, expectedUnitVersion: version } },
   ]);
@@ -242,7 +266,7 @@ test("starting a shipment receipt retains its version and saves 525 cases before
   await expect(page.getByTestId("btn-complete-all")).toBeEnabled();
   await expect(control(page)).toContainText("Expected: 525,000 pieces / Received: 0 pieces");
   await count(page).fill("525"); await done(page).click();
-  await expectCountSaved(page);
+  await expect(confirmedCount(page)).toHaveText("Count confirmed");
   expect(state.commands).toEqual([
     { path: "/api/receiving/31/open", body: {} },
     { path: "/api/receiving/lines/7", body: { receivedQty: 525, expectedUnitVersion: version } },
@@ -269,7 +293,7 @@ test("an unversioned open response offers a verified reload without sending an u
   await expect(count(page)).toHaveValue("");
   expect(state.commands).toHaveLength(1);
   await count(page).fill("525"); await done(page).click();
-  await expectCountSaved(page);
+  await expect(confirmedCount(page)).toHaveText("Count confirmed");
   expect(state.commands[1].body).toEqual({ receivedQty: 525, expectedUnitVersion: version });
   expect(failures).toEqual([]);
 });
@@ -286,7 +310,7 @@ test("reopening the same receipt reloads the missing version through its detail 
   expect(state.reads).toBe(2);
   expect(state.commands).toHaveLength(1);
   await count(page).fill("525"); await done(page).click();
-  await expectCountSaved(page);
+  await expect(confirmedCount(page)).toHaveText("Count confirmed");
   expect(state.commands[1].body).toEqual({ receivedQty: 525, expectedUnitVersion: version });
   expect(failures).toEqual([]);
 });
@@ -329,10 +353,11 @@ test("opening a receipt does not mutate units; Confirm count preserves partial c
   expect(state.commands).toEqual([]);
   await done(page).click(); await expect.poll(() => state.commands.length).toBe(1);
   expect(state.commands[0].body).toEqual({ receivedQty: 401, expectedUnitVersion: version });
-  // The save's success handler drops the line's count draft. A count typed before
-  // it runs is discarded with it, so wait for the page to confirm the save first.
-  await expectCountSaved(page);
+  // The partial count was present on load. Wait for the save to unlock editing.
+  await expect(count(page)).toBeEnabled();
+  await expect(savedCount(page)).toHaveText("Count saved");
   await count(page).fill("0");
+  await expect(savedCount(page)).toHaveCount(0);
   expect(state.commands).toHaveLength(1);
   await expect(page.getByTestId("btn-complete-all")).toBeDisabled();
   await expect(page.getByTestId("btn-close-receipt")).toBeDisabled();
@@ -416,6 +441,13 @@ test("complete-all submits the exact receipt line versions", async ({ page }) =>
   await page.getByTestId("btn-complete-all").click();
   await expect.poll(() => state.commands.length).toBe(1);
   expect(state.commands[0].body).toEqual({ expectedUnitVersions: [{ lineId: 7, unitVersion: version }] });
+  const confirmation = page.getByRole("status").filter({ hasText: "Review any partial quantities before closing." });
+  await expect(confirmation).toBeVisible();
+  await expectReviewReachable(page);
+  expect(await page.getByText("Counts saved", { exact: true }).count()).toBe(0);
+  await count(page).fill("400");
+  await expect(confirmation).toHaveCount(0);
+  expect(state.commands).toHaveLength(1);
   expect(state.line.receivedQty).toBe(401); expect(failures).toEqual([]);
 });
 

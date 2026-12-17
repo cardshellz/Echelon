@@ -159,7 +159,7 @@ test("pack counts save from the same row on mobile and desktop without duplicate
   expect(bounds.height).toBeGreaterThanOrEqual(44);
   expect(bounds.width).toBeGreaterThanOrEqual(44);
   await confirm(page).click();
-  await expect(page.getByText("Count saved", { exact: true })).toBeVisible();
+  await expect(row(page).getByRole("status", { name: "Saved count for line 7", exact: true })).toHaveText("Count saved");
   await expect(row(page)).toContainText("790,000");
   expect(state.order.lines[0].expectedQty).toBe(80);
   expect(state.order.lines[0].unitsPerVariantSnapshot).toBe(10000);

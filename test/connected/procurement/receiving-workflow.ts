@@ -50,9 +50,11 @@ export async function receiveShipmentPurchase(page: Page, backend: Backend, ship
   const [line] = (await state(backend)).receivingLines.filter(
     (row) => Number(row.receiving_order_id) === receiptId,
   );
+  const expectedPacks = options.expectedPacks ?? 5;
+  const piecesPerPack = 5;
   expect(line).toMatchObject({
-    units_per_variant_snapshot: 5,
-    expected_qty: options.expectedPacks ?? 5,
+    units_per_variant_snapshot: piecesPerPack,
+    expected_qty: expectedPacks,
   });
   await page
     .getByRole("button", { name: "Start receiving", exact: true })
@@ -68,7 +70,7 @@ export async function receiveShipmentPurchase(page: Page, backend: Backend, ship
   await page
     .getByLabel(`Received count for line ${line.id}`, { exact: true })
     .filter({ visible: true })
-    .fill(String(options.expectedPacks ?? 5));
+    .fill(String(expectedPacks));
   await page
     .getByTestId(`btn-complete-line-${line.id}`)
     .filter({ visible: true })
@@ -81,10 +83,16 @@ export async function receiveShipmentPurchase(page: Page, backend: Backend, ship
       .filter({ visible: true }),
   ).toBeVisible();
   await page.getByTestId("btn-close-receipt").click();
+  const review = page.getByTestId("dock-review");
+  await expect(review).toBeVisible();
+  const destinations = review.getByRole("list", { name: "Receipt destinations", exact: true });
+  await expect(destinations.getByText(`${expectedPacks * piecesPerPack} accepted`, { exact: true })).toBeVisible();
+  const post = review.getByTestId("btn-post-receipt");
+  await expect(post).toBeEnabled();
   const [closed] = await Promise.all([
     page.waitForResponse(response => response.request().method() === "POST" &&
       new URL(response.url()).pathname === `/api/v1/receiving/orders/${receiptId}/post`),
-    page.getByTestId("btn-post-receipt").click(),
+    post.click(),
   ]);
   expect(closed.status(), await closed.text()).toBe(201);
   expect(await closed.json()).toMatchObject({ outcome: "succeeded", receivingOrderId: receiptId, status: "closed" });
