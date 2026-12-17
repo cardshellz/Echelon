@@ -1,7 +1,7 @@
 import { preparePickingCommand, pickingCommandKey, pickingCommandBeforeItem, readPickingCommand,
   freezeCanonicalPickingRequest, commitPickingReceipt, deliverPickingFollowup, pendingPickingCommandKeys,
   type PickingCommandReconciliationResult,
-  type PickingCommandRecord, pickingReceiptItemSchema, executePickingCommand, assertPickingAssignmentRevision, requirePreparedPickingAssignment } from "../../wms/picking-execution.api";
+  type PickingCommandRecord, pickingReceiptItemSchema, executePickingCommand, assertCurrentPickingAssignment, preparedPickingAssignmentRevision, requirePreparedPickingAssignment } from "../../wms/picking-execution.api";
 import { createPickingCommandLog } from "../../wms/picking-execution.api";
 import { selectPickingSource, PickingSourcePlanError, type PickingSourcePlan } from "@shared/picking-source-plan";
 import { sortByWalkPath } from "@shared/warehouse/walk-path";
@@ -1559,7 +1559,7 @@ export class PickingUseCases {
     },
   ): Promise<PickProgressAtomicResult> {
     const lockedOrder = await tx.execute(sql`
-      SELECT warehouse_status, on_hold, order_edit_operation_id, to_jsonb(orders)->>'picking_assignment_revision' AS picking_assignment_revision
+      SELECT warehouse_status, on_hold, order_edit_operation_id
       FROM wms.orders
       WHERE id = ${input.beforeItem.orderId}
       FOR UPDATE
@@ -1568,7 +1568,7 @@ export class PickingUseCases {
       throw new IntegrityError(`Order ${input.beforeItem.orderId} not found`);
     }
     const orderState = lockedOrder.rows[0];
-    assertPickingAssignmentRevision(input.pickingAssignmentRevision, orderState.picking_assignment_revision);
+    await assertCurrentPickingAssignment(tx, input.beforeItem.orderId, input.pickingAssignmentRevision);
     if (orderState.warehouse_status === "cancelled" || (orderState.warehouse_status === "shipped" && !input.pickCorrectionId)) {
       throw new IntegrityError(
         `Cannot pick item ${input.itemId}: order ${input.beforeItem.orderId} is ${orderState.warehouse_status}`,
@@ -1735,7 +1735,7 @@ export class PickingUseCases {
   }): Promise<PickProgressAtomicResult> {
     return this.db.transaction(async (tx: any) => {
       const lockedOrder = await tx.execute(sql`
-        SELECT warehouse_status, on_hold, order_edit_operation_id, to_jsonb(orders)->>'picking_assignment_revision' AS picking_assignment_revision
+        SELECT warehouse_status, on_hold, order_edit_operation_id
         FROM wms.orders
         WHERE id = ${input.beforeItem.orderId}
         FOR UPDATE
@@ -1744,7 +1744,7 @@ export class PickingUseCases {
         throw new IntegrityError(`Order ${input.beforeItem.orderId} not found`);
       }
       const orderState = lockedOrder.rows[0];
-      assertPickingAssignmentRevision(input.pickingAssignmentRevision, orderState.picking_assignment_revision);
+      await assertCurrentPickingAssignment(tx, input.beforeItem.orderId, input.pickingAssignmentRevision);
       if (orderState.warehouse_status === "cancelled"
         || (orderState.warehouse_status === "shipped" && !input.pickCorrectionId)) {
         throw new IntegrityError(
@@ -2815,7 +2815,7 @@ export class PickingUseCases {
     if (pickedQuantityDelta > 0) {
       const atomicResult = await this.applyInventoryPickProgress({
         commandKey: command?.command_key,
-        pickingAssignmentRevision: command?.request_payload.pickingAssignmentRevision,
+        pickingAssignmentRevision: preparedPickingAssignmentRevision(command),
         itemId,
         beforeItem,
         status: status as ItemStatus,
@@ -2862,7 +2862,7 @@ export class PickingUseCases {
       // increment when both requests started from the same status.
       const atomicResult = await this.persistWmsOnlyPickProgress({
         commandKey: command?.command_key,
-        pickingAssignmentRevision: command?.request_payload.pickingAssignmentRevision,
+        pickingAssignmentRevision: preparedPickingAssignmentRevision(command),
         itemId,
         beforeItem,
         status: status as ItemStatus,
@@ -4137,7 +4137,7 @@ export class PickingUseCases {
 
     const executeLegacyUnpick = async (tx: any) => {
       const lockedOrder = await tx.execute(sql`
-        SELECT warehouse_status, on_hold, order_edit_operation_id, to_jsonb(orders)->>'picking_assignment_revision' AS picking_assignment_revision
+        SELECT warehouse_status, on_hold, order_edit_operation_id
         FROM wms.orders
         WHERE id = ${beforeItem.orderId}
           AND warehouse_id IS NOT DISTINCT FROM ${orderBefore.warehouseId ?? null}
@@ -4149,7 +4149,7 @@ export class PickingUseCases {
       }
 
       const orderState = lockedOrder.rows[0];
-      assertPickingAssignmentRevision(command?.request_payload.pickingAssignmentRevision, orderState.picking_assignment_revision);
+      await assertCurrentPickingAssignment(tx, beforeItem.orderId, preparedPickingAssignmentRevision(command));
       if (Number(orderState.on_hold) === 1 || orderState.order_edit_operation_id != null) {
         throw new IntegrityError(
           `Cannot unpick item ${itemId}: order ${beforeItem.orderId} is on hold`,

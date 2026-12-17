@@ -10,9 +10,8 @@ import { MigrationPolicyError } from "./migration-policy.mjs";
  * Both dumps must come from databases that were loaded the same way. PostgreSQL
  * rewords stored expressions when a dump is reloaded (for example the list of
  * values in a CHECK constraint), so a first-generation production dump never
- * matches a rebuilt database line for line. The drift check therefore reloads
- * production's dump into a scratch database and dumps that again before calling
- * this module.
+ * matches a rebuilt database line for line. The drift check therefore round-trips
+ * both the repository and production dumps once before calling this module.
  *
  * Objects are matched by type, schema and name, not by position, so the order
  * pg_dump happens to write them in does not matter.

@@ -7,7 +7,7 @@ import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import * as crypto from 'crypto';
-import { validateMigrationDirectory } from '../scripts/migrations/migration-policy.mjs';
+import { activeMigrationFiles, assertKnownRetiredPickerAssignmentHash, RETIRED_PICKER_ASSIGNMENT } from '../scripts/migrations/active-migrations.mjs';
 import { createDatabasePoolConfig } from '../server/database-pool-config';
 import { applyBaselineToEmptyDatabase } from './baseline-bootstrap';
 import {
@@ -107,7 +107,7 @@ async function runMigrations() {
     // and lexical order while checking ownership and declared dependency order
     // for the collision-resistant namespace before any migration is executed.
     const migrationsDir = join(__dirname);
-    const files = validateMigrationDirectory(migrationsDir);
+    const files = activeMigrationFiles(migrationsDir);
 
     // An empty database is built from the schema baseline first; the loop below
     // then applies only what the baseline does not cover. A database that
@@ -142,6 +142,7 @@ async function runMigrations() {
     const appliedByFilename = new Map<string, string | null>(
       applied.map(r => [r.filename, normalizeRecordedHash(r.content_hash)]),
     );
+    assertKnownRetiredPickerAssignmentHash(appliedByFilename.get(RETIRED_PICKER_ASSIGNMENT));
     const appliedHashes = new Set(
       applied.map(r => normalizeRecordedHash(r.content_hash)).filter((hash): hash is string => hash !== null),
     );

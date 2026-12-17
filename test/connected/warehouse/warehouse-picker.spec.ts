@@ -475,6 +475,15 @@ for (const reassignment of ["relief picker", "same picker"] as const) {
       picked: before.picked + delta, onhand: before.onhand - delta, reserved: before.reserved - delta,
       movements: before.movements + 1, costs: before.costs + 1, receipts: before.receipts + 1,
     });
+    const persisted = await backend.control<{ command: {
+      request_payload: Record<string, unknown>; canonical_request: Record<string, unknown>;
+      physical_receipt: { canonicalRequest: Record<string, unknown> }; assignment_revision: string;
+    } }>("picker-claim-race");
+    expect(persisted.command.assignment_revision).toMatch(/^[1-9][0-9]*$/);
+    // v3694 strictly decodes the saved request and the canonical receipt.
+    expect(Object.keys(persisted.command.request_payload).sort()).toEqual(["action", "actor", "itemId", "params"]);
+    expect(persisted.command.canonical_request).not.toHaveProperty("pickingAssignmentRevision");
+    expect(persisted.command.physical_receipt.canonicalRequest).not.toHaveProperty("pickingAssignmentRevision");
     expect((await fresh()).status()).toBe(200);
     expect(await count()).toEqual(committed);
   });
