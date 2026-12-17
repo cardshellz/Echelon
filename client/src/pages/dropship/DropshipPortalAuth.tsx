@@ -139,7 +139,7 @@ export default function DropshipPortalAuth() {
     confirmSubscriptionCheckout(sessionId)
       .then(() => {
         setMessage("");
-        setLocation(dropshipPortalPath("/onboarding"));
+        setLocation(dropshipPortalPath("/home"));
       })
       .catch((caught) => {
         setMessage("");

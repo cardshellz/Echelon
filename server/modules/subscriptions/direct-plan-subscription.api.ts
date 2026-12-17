@@ -9,6 +9,7 @@ export {
   computeWholesaleSheetPriceCents,
   PgDirectPlanSubscriptionRepository,
   type DirectPlanSubscriptionRepository,
+  type LockedMemberCheckoutState,
   type MemberStorefrontDiscountContext,
   type PreparedDirectSubscriptionCheckout,
   type RawDropshipBillingOptionRow,

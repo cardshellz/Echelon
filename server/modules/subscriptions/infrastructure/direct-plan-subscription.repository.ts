@@ -46,6 +46,15 @@ export interface PreparedDirectSubscriptionCheckout {
   discountContext: MemberStorefrontDiscountContext;
 }
 
+export type LockedMemberCheckoutState =
+  | {
+      status: "ready";
+      prepared: PreparedDirectSubscriptionCheckout;
+      persistStripeCustomerId: (stripeCustomerId: string) => Promise<string>;
+    }
+  | { status: "option_not_found" }
+  | { status: "already_active" };
+
 export interface UpsertDirectStripeSubscriptionInput {
   memberId: string;
   planId: string;
@@ -59,13 +68,32 @@ export interface UpsertDirectStripeSubscriptionInput {
   unitAmountCents: number;
   stripeSubscriptionId: string;
   stripeCustomerId: string | null;
+  now: Date;
 }
 
-export interface UpsertDirectStripeSubscriptionResult {
-  memberId: string;
-  memberEmail: string;
-  memberSubscriptionId: string;
-}
+export type UpsertDirectStripeSubscriptionResult =
+  | {
+      outcome: "activated" | "updated";
+      memberId: string;
+      memberEmail: string;
+      memberSubscriptionId: string;
+      retiredStripeSubscriptionIds: string[];
+    }
+  | {
+      outcome: "duplicate_active_subscription";
+      memberId: string;
+      memberEmail: string;
+      winningMemberSubscriptionId: string;
+      winningPlanId: string;
+      winningBillingProvider: string;
+      winningStripeSubscriptionId: string | null;
+      winningShopifyContractId: string | null;
+    }
+  | {
+      outcome: "ignored_cancelled_untracked";
+      memberId: string;
+      memberEmail: string;
+    };
 
 export interface DirectPlanSubscriptionRepository {
   listDropshipBillingOptionsAndDiscountContext(input: {
@@ -75,15 +103,14 @@ export interface DirectPlanSubscriptionRepository {
     rawOptions: RawDropshipBillingOptionRow[];
     discountContext: MemberStorefrontDiscountContext;
   }>;
-  prepareMemberForDirectCheckout(input: {
-    normalizedEmail: string;
-    billingOptionId: string;
-    now: Date;
-  }): Promise<
-    | { status: "ready"; prepared: PreparedDirectSubscriptionCheckout }
-    | { status: "option_not_found" }
-    | { status: "already_active" }
-  >;
+  withLockedMemberCheckout<T>(
+    input: {
+      normalizedEmail: string;
+      billingOptionId: string;
+      now: Date;
+    },
+    callback: (state: LockedMemberCheckoutState) => Promise<T>,
+  ): Promise<T>;
   upsertDirectStripeSubscription(
     input: UpsertDirectStripeSubscriptionInput,
   ): Promise<UpsertDirectStripeSubscriptionResult | null>;
@@ -388,19 +415,34 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
     }
   }
 
-  async prepareMemberForDirectCheckout(input: {
-    normalizedEmail: string;
-    billingOptionId: string;
-    now: Date;
-  }): Promise<
-    | { status: "ready"; prepared: PreparedDirectSubscriptionCheckout }
-    | { status: "option_not_found" }
-    | { status: "already_active" }
-  > {
+  async withLockedMemberCheckout<T>(
+    input: {
+      normalizedEmail: string;
+      billingOptionId: string;
+      now: Date;
+    },
+    callback: (state: LockedMemberCheckoutState) => Promise<T>,
+  ): Promise<T> {
     const client = await this.dbPool.connect();
+    let committed = false;
     try {
       await client.query("BEGIN");
       await this.ensureMemberSubscriptionStripeColumns(client);
+      // Serialize concurrent checkout starts for the same email (including brand-new emails
+      // before any membership.members row exists) so retries and simultaneous Monthly/Annual
+      // clicks cannot race.
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('dropship_direct_sub_checkout'), hashtext($1))`,
+        [input.normalizedEmail],
+      );
+
+      const rawOptions = await this.queryDropshipBillingOptions(client);
+      const matched = rawOptions.find((o) => o.option_id === input.billingOptionId);
+      if (!matched) {
+        await client.query("ROLLBACK");
+        committed = true;
+        return await callback({ status: "option_not_found" });
+      }
 
       const existingRes = await client.query<{ id: string; stripe_customer_id: string | null }>(
         `SELECT id, stripe_customer_id
@@ -459,26 +501,30 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
         }
       }
 
-      const rawOptions = await this.queryDropshipBillingOptions(client);
-      const matched = rawOptions.find((o) => o.option_id === input.billingOptionId);
-      if (!matched) {
-        await client.query("ROLLBACK");
-        return { status: "option_not_found" };
-      }
-
-      const existingPlanSub = await client.query<{ id: string }>(
+      const targetExclusivityGroup = matched.exclusivity_group || "dropship";
+      const existingGroupSub = await client.query<{ id: string }>(
         `SELECT ms.id
          FROM membership.member_subscriptions ms
+         JOIN membership.plans p ON p.id = ms.plan_id
          WHERE ms.member_id = $1
-           AND ms.plan_id = $2
            AND ms.status IN ('active', 'pending_downgrade', 'pending_cancellation')
-           AND (ms.cycle_ends_at IS NULL OR ms.cycle_ends_at > $3)
+           AND COALESCE(NULLIF(TRIM(to_jsonb(p)->>'exclusivity_group'), ''), 'storefront_membership') = $2
+           AND (
+             ms.cycle_ends_at IS NULL
+             OR ms.cycle_ends_at > $3
+             OR (
+               COALESCE(ms.shopify_contract_id, ms.shopify_subscription_contract_gid) IS NOT NULL
+               AND ms.status = 'active'
+               AND ms.cancelled_at IS NULL
+             )
+           )
          LIMIT 1`,
-        [memberId, matched.plan_id, input.now],
+        [memberId, targetExclusivityGroup, input.now],
       );
-      if (existingPlanSub.rows.length > 0) {
+      if (existingGroupSub.rows.length > 0) {
         await client.query("ROLLBACK");
-        return { status: "already_active" };
+        committed = true;
+        return await callback({ status: "already_active" });
       }
 
       const discountContext = await this.queryStorefrontDiscountContext(
@@ -487,18 +533,48 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
         input.now,
       );
 
-      await client.query("COMMIT");
-      return {
-        status: "ready",
-        prepared: {
-          memberId,
-          existingStripeCustomerId,
-          option: matched,
-          discountContext,
-        },
+      const persistStripeCustomerId = async (stripeCustomerId: string): Promise<string> => {
+        const updated = await client.query<{ stripe_customer_id: string }>(
+          `UPDATE membership.members
+           SET stripe_customer_id = COALESCE(stripe_customer_id, $2)
+           WHERE id = $1
+           RETURNING stripe_customer_id`,
+          [memberId, stripeCustomerId],
+        );
+        const authoritative = updated.rows[0]?.stripe_customer_id || stripeCustomerId;
+        existingStripeCustomerId = authoritative;
+        return authoritative;
       };
+
+      let result: T;
+      try {
+        result = await callback({
+          status: "ready",
+          prepared: {
+            memberId,
+            existingStripeCustomerId,
+            option: matched,
+            discountContext,
+          },
+          persistStripeCustomerId,
+        });
+      } catch (callbackError) {
+        // Persist any newly linked stripe_customer_id + member record even if callback discovered
+        // an already-active subscription on Stripe so subsequent calls share the same customer ID.
+        await client.query("COMMIT").catch(async () => {
+          await client.query("ROLLBACK").catch(() => undefined);
+        });
+        committed = true;
+        throw callbackError;
+      }
+
+      await client.query("COMMIT");
+      committed = true;
+      return result;
     } catch (error) {
-      await client.query("ROLLBACK").catch(() => undefined);
+      if (!committed) {
+        await client.query("ROLLBACK").catch(() => undefined);
+      }
       throw error;
     } finally {
       client.release();
@@ -523,28 +599,26 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
         return null;
       }
 
-      if (input.stripeCustomerId) {
-        await client.query(
-          `UPDATE membership.members
-           SET stripe_customer_id = COALESCE(stripe_customer_id, $2),
-               stripe_subscription_id = $3,
-               status = 'active'
-           WHERE id = $1`,
-          [member.id, input.stripeCustomerId, input.stripeSubscriptionId],
-        );
-      }
-
       const existingByStripeId = await client.query<{ id: string }>(
         `SELECT id
          FROM membership.member_subscriptions
          WHERE stripe_subscription_id = $1
-         LIMIT 1`,
+         LIMIT 1
+         FOR UPDATE`,
         [input.stripeSubscriptionId],
       );
 
-      let memberSubscriptionId: string;
       if (existingByStripeId.rows[0]) {
-        memberSubscriptionId = existingByStripeId.rows[0].id;
+        const memberSubscriptionId = existingByStripeId.rows[0].id;
+        if (input.stripeCustomerId) {
+          await client.query(
+            `UPDATE membership.members
+             SET stripe_customer_id = COALESCE(stripe_customer_id, $2),
+                 status = 'active'
+             WHERE id = $1`,
+            [member.id, input.stripeCustomerId],
+          );
+        }
         await client.query(
           `UPDATE membership.member_subscriptions
            SET status = $2,
@@ -569,62 +643,152 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
             input.stripeCustomerId,
           ],
         );
-      } else {
-        const planGroupRes = await client.query<{ exclusivity_group: string }>(
-          `SELECT COALESCE(NULLIF(TRIM(to_jsonb(p)->>'exclusivity_group'), ''), 'dropship') AS exclusivity_group
-           FROM membership.plans p
-           WHERE p.id = $1
-           LIMIT 1`,
-          [input.planId],
-        );
-        const exclusivityGroup = planGroupRes.rows[0]?.exclusivity_group || "dropship";
-
-        if (input.mappedStatus !== "cancelled") {
-          await client.query(
-            `UPDATE membership.member_subscriptions ms
-             SET status = 'upgraded',
-                 cancelled_at = NOW(),
-                 cancellation_reason = 'Replaced by new direct Stripe subscription'
-             FROM membership.plans p
-             WHERE p.id = ms.plan_id
-               AND ms.member_id = $1
-               AND ms.status IN ('active', 'pending_downgrade', 'pending_cancellation')
-               AND COALESCE(NULLIF(TRIM(to_jsonb(p)->>'exclusivity_group'), ''), 'storefront_membership') = $2`,
-            [member.id, exclusivityGroup],
-          );
-        }
-
-        const insertedSub = await client.query<{ id: string }>(
-          `INSERT INTO membership.member_subscriptions (
-             member_id, plan_id, plan_billing_option_id, status, billing_interval,
-             cycle_started_at, cycle_ends_at, next_billing_date, amount_paid_cents,
-             billing_provider, stripe_subscription_id, stripe_customer_id, billing_status
-           )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'stripe', $10, $11, $12)
-           RETURNING id`,
-          [
-            member.id,
-            input.planId,
-            input.billingOptionId,
-            input.mappedStatus,
-            input.billingInterval,
-            input.cycleStart,
-            input.cycleEnd,
-            input.cancelAtPeriodEnd ? null : input.cycleEnd,
-            input.unitAmountCents,
-            input.stripeSubscriptionId,
-            input.stripeCustomerId,
-            input.billingStatus,
-          ],
-        );
-        memberSubscriptionId = insertedSub.rows[0]!.id;
+        await client.query("COMMIT");
+        return {
+          outcome: "updated",
+          memberId: member.id,
+          memberEmail: member.email,
+          memberSubscriptionId,
+          retiredStripeSubscriptionIds: [],
+        };
       }
+
+      // Untracked Stripe subscription that is already cancelled (e.g., webhook from a duplicate
+      // subscription we cancelled): never touch existing active memberships.
+      if (input.mappedStatus === "cancelled") {
+        await client.query("COMMIT");
+        return {
+          outcome: "ignored_cancelled_untracked",
+          memberId: member.id,
+          memberEmail: member.email,
+        };
+      }
+
+      const planGroupRes = await client.query<{ exclusivity_group: string }>(
+        `SELECT COALESCE(NULLIF(TRIM(to_jsonb(p)->>'exclusivity_group'), ''), 'dropship') AS exclusivity_group
+         FROM membership.plans p
+         WHERE p.id = $1
+         LIMIT 1`,
+        [input.planId],
+      );
+      const exclusivityGroup = planGroupRes.rows[0]?.exclusivity_group || "dropship";
+
+      const existingGroupSubsRes = await client.query<{
+        id: string;
+        plan_id: string;
+        status: string;
+        cycle_ends_at: Date | null;
+        cancelled_at: Date | null;
+        billing_provider: string;
+        stripe_subscription_id: string | null;
+        shopify_contract_id: string | null;
+      }>(
+        `SELECT
+           ms.id,
+           ms.plan_id,
+           ms.status,
+           ms.cycle_ends_at,
+           ms.cancelled_at,
+           COALESCE(NULLIF(TRIM(to_jsonb(ms)->>'billing_provider'), ''), 'shopify') AS billing_provider,
+           NULLIF(TRIM(to_jsonb(ms)->>'stripe_subscription_id'), '') AS stripe_subscription_id,
+           COALESCE(ms.shopify_contract_id, ms.shopify_subscription_contract_gid) AS shopify_contract_id
+         FROM membership.member_subscriptions ms
+         JOIN membership.plans p ON p.id = ms.plan_id
+         WHERE ms.member_id = $1
+           AND ms.status IN ('active', 'pending_downgrade', 'pending_cancellation')
+           AND COALESCE(NULLIF(TRIM(to_jsonb(p)->>'exclusivity_group'), ''), 'storefront_membership') = $2
+         ORDER BY ms.created_at ASC
+         FOR UPDATE OF ms`,
+        [member.id, exclusivityGroup],
+      );
+
+      // An existing subscription is still live if its paid term has not ended OR if it has an
+      // uncancelled active Shopify contract that has not stopped billing.
+      const liveExisting = existingGroupSubsRes.rows.find((row) => {
+        const hasUnexpiredTerm =
+          !row.cycle_ends_at || new Date(row.cycle_ends_at).getTime() > input.now.getTime();
+        const hasUncancelledActiveShopifyContract =
+          Boolean(row.shopify_contract_id) && row.status === "active" && !row.cancelled_at;
+        return hasUnexpiredTerm || hasUncancelledActiveShopifyContract;
+      });
+
+      if (liveExisting) {
+        // NEVER silently replace an active Shopify or Stripe subscription! Keep the winning active
+        // subscription authoritative so the caller immediately cancels & refunds this duplicate
+        // Stripe subscription.
+        await client.query("COMMIT");
+        return {
+          outcome: "duplicate_active_subscription",
+          memberId: member.id,
+          memberEmail: member.email,
+          winningMemberSubscriptionId: liveExisting.id,
+          winningPlanId: liveExisting.plan_id,
+          winningBillingProvider: liveExisting.billing_provider,
+          winningStripeSubscriptionId: liveExisting.stripe_subscription_id,
+          winningShopifyContractId: liveExisting.shopify_contract_id,
+        };
+      }
+
+      // Any remaining rows in existingGroupSubsRes have ended (`cycle_ends_at <= now`) and do not
+      // have an uncancelled active Shopify contract. Mark them expired and return any stale Stripe
+      // subscription IDs so the caller verifies they are cancelled on Stripe as well.
+      const expiredIds = existingGroupSubsRes.rows.map((r) => r.id);
+      const retiredStripeSubscriptionIds = existingGroupSubsRes.rows
+        .map((r) => r.stripe_subscription_id)
+        .filter((id): id is string => Boolean(id && id !== input.stripeSubscriptionId));
+
+      if (expiredIds.length > 0) {
+        await client.query(
+          `UPDATE membership.member_subscriptions
+           SET status = 'expired'
+           WHERE id = ANY($1::varchar[])`,
+          [expiredIds],
+        );
+      }
+
+      if (input.stripeCustomerId) {
+        await client.query(
+          `UPDATE membership.members
+           SET stripe_customer_id = COALESCE(stripe_customer_id, $2),
+               stripe_subscription_id = $3,
+               status = 'active'
+           WHERE id = $1`,
+          [member.id, input.stripeCustomerId, input.stripeSubscriptionId],
+        );
+      }
+
+      const insertedSub = await client.query<{ id: string }>(
+        `INSERT INTO membership.member_subscriptions (
+           member_id, plan_id, plan_billing_option_id, status, billing_interval,
+           cycle_started_at, cycle_ends_at, next_billing_date, amount_paid_cents,
+           billing_provider, stripe_subscription_id, stripe_customer_id, billing_status
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'stripe', $10, $11, $12)
+         RETURNING id`,
+        [
+          member.id,
+          input.planId,
+          input.billingOptionId,
+          input.mappedStatus,
+          input.billingInterval,
+          input.cycleStart,
+          input.cycleEnd,
+          input.cancelAtPeriodEnd ? null : input.cycleEnd,
+          input.unitAmountCents,
+          input.stripeSubscriptionId,
+          input.stripeCustomerId,
+          input.billingStatus,
+        ],
+      );
+      const memberSubscriptionId = insertedSub.rows[0]!.id;
 
       await client.query("COMMIT");
       return {
+        outcome: "activated",
         memberId: member.id,
         memberEmail: member.email,
         memberSubscriptionId,
+        retiredStripeSubscriptionIds,
       };
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined);
