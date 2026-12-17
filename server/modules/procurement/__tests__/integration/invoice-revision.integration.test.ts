@@ -120,7 +120,7 @@ run.sequential("invoice #8 — one revised shipment bill and three captures", ()
     `);
     endpoint = endpoint.replace("/8/", "/9/");
     const source = await context();
-    const input = {
+    const input: InvoiceRevisionInput = {
       sourceVersion: source.sourceVersion, charges: null, reason: "Record verified missing payment",
       evidenceReference: "UAT-PO-BANK-STATEMENT",
       paymentPlan: { payments: [{ paymentDate: "2026-04-02", paymentMethod: "wire", referenceNumber: "UAT-PO-WIRE", totalAmountCents: 90_000 }] },
