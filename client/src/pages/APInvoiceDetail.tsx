@@ -3,6 +3,8 @@ import { ReceiptInvoiceCosts } from "@/features/purchasing/ReceiptInvoiceCosts";
 import { FreightInvoiceCosts } from "@/features/purchasing/FreightInvoiceCosts";
 import { InvoiceTransitionHistory, InvoiceTransitionReview } from "@/features/purchasing/InvoiceTransitionReview";
 import { InvoiceSettlementReview } from "@/features/purchasing/InvoiceSettlementReview";
+import { InvoiceRevisionPanel, PaymentCorrectionButton } from "@/features/purchasing/invoice-revisions/InvoiceRevisionPanel";
+import { useInvoiceRevisions } from "@/features/purchasing/invoice-revisions/use-invoice-revisions";
 import { disputeOverrideHistorySchema, invoiceSettlementSchema } from "@shared/procurement/ap-invoice-settlement";
 import { VoidVendorBillDialog } from "@/features/purchasing/VoidVendorBillDialog";
 import type { ApInvoiceTransitionAction } from "@shared/procurement/ap-invoice-transition";
@@ -23,7 +25,8 @@ import { apInvoiceEditCapabilitySchema } from "@shared/procurement/ap-invoice-ca
 import { useAuth } from "@/lib/auth";
 import { InvoiceQuantityCorrection } from "@/features/purchasing/InvoiceQuantityCorrection";
 import { InvoicePoQuantity } from "@/features/purchasing/InvoicePoQuantity";
-import { centsToDollarString, centsToMills, dollarsToCents, dollarsToMills, formatMills } from "@shared/utils/money";
+import { centsToDollarString, dollarsToCents, dollarsToMills } from "@shared/utils/money";
+import { formatWorkspaceMills } from "@/features/purchasing/purchase-workspace-format";
 import React, { useEffect, useState, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "wouter";
@@ -68,19 +71,13 @@ import {
   Ship,
 } from "lucide-react";
 import { format, parseISO } from "date-fns";
-function formatCents(cents: number | null | undefined): string {
-  if (!cents && cents !== 0) return "$0.00";
-  return `$${(Number(cents) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
+const formatCents = formatPaymentAmount;
 
-function formatUnitCost(
-  mills: number | null | undefined,
-  cents: number | null | undefined,
-): string {
-  const authoritativeMills = mills === null || mills === undefined
-    ? centsToMills(Number(cents ?? 0))
-    : Number(mills);
-  return formatMills(authoritativeMills);
+function formatUnitCost(mills: number | null | undefined, cents: number | null | undefined): string {
+  // Older freight discounts have signed cents only. Preserve the four-place
+  // unit display even when scaling that amount would exceed safe integers.
+  if (mills == null) return Number.isSafeInteger(cents) ? formatPaymentAmount(cents) + "00" : "Unavailable";
+  return Number.isSafeInteger(mills) ? formatWorkspaceMills(mills, "USD") : "Invalid amount";
 }
 
 function formatDate(d: string | null | undefined) {
@@ -215,6 +212,8 @@ export default function APInvoiceDetail() {
     queryKey: [`/api/vendor-invoices/${invoiceId}`],
     enabled: !!invoiceId,
   });
+  const revisions = useInvoiceRevisions(invoice?.id === invoiceId ? invoiceId : null,
+    paymentCommands.blocked || invoiceRefreshing || !!invoiceError);
 
   const sourceCapabilities = invoiceSourceCapabilitiesSchema.safeParse(!invoiceRefreshing && !invoiceError && invoice?.id === invoiceId ? invoice.sourceCapabilities : undefined);
   const matchResult = invoiceSettlementSchema.safeParse(invoice?.match);
@@ -497,16 +496,23 @@ export default function APInvoiceDetail() {
   // cached document identity only opens the review; its own current context and
   // locked server approval enforce authority and source/impact versions.
   const recordedSourceCapabilities = invoiceSourceCapabilitiesSchema.safeParse(invoice.id === invoiceId ? invoice.sourceCapabilities : undefined);
-  const canDispute = hasPermission("purchasing", "edit") && ["received", "approved", "partially_paid"].includes(status);
-  const canVoid = hasPermission("purchasing", "approve") && status !== "voided" && (invoice.creditedAmountCents ?? 0) === 0 && invoice.hasSupplierCreditHistory === false;
+  const canDispute = !revisions.unresolved && hasPermission("purchasing", "edit") && ["received", "approved", "partially_paid"].includes(status);
+  const canVoid = !revisions.unresolved && hasPermission("purchasing", "approve") && status !== "voided" && (invoice.creditedAmountCents ?? 0) === 0 && invoice.hasSupplierCreditHistory === false;
   const hasActivePaidAmount = Number(invoice.paidAmountCents ?? 0) > 0;
-  const canPay = !invoiceError && !invoiceRefreshing && hasPermission("purchasing", "approve") && sourceCapabilities.success && sourceCapabilities.data.payment.allowed && !invoice.paymentReviewRequired && !invoice.settlementReviewRequired && ["approved", "partially_paid"].includes(status)
+  const canPay = !revisions.unresolved && !invoiceError && !invoiceRefreshing && hasPermission("purchasing", "approve") && sourceCapabilities.success && sourceCapabilities.data.payment.allowed && !invoice.paymentReviewRequired && !invoice.settlementReviewRequired && ["approved", "partially_paid"].includes(status)
     && (invoice.match === undefined || settlement) && !settlement?.sourceIssue && (payable > 0 || canOverride);
   // Evidence attachments and reviewed quantity corrections retain their own owners.
   const canManageAttachments = hasPermission("purchasing", "edit") && status !== "voided";
   const canRunMatch = hasPermission("purchasing", "edit") && status !== "voided";
   const lines: any[] = invoice.lines ?? [];
   const attachments: any[] = invoice.attachments ?? [];
+  // The original freight approval accepts positive charge evidence only.
+  // Signed corrections to an approved bill belong to the revision review.
+  const signedShipmentBill = ["approved", "partially_paid", "paid"].includes(status)
+    && lines.some(line => line.lineTotalCents < 0 || line.unitCostCents < 0 || line.unitCostMills < 0);
+  const revisionExplainsLock = editCapability.success
+    && ["AP_INVOICE_FINANCIAL_HISTORY", "AP_INVOICE_IMMUTABLE"].includes(editCapability.data.code)
+    && (revisions.context?.canCorrectPayments || revisions.context?.canReviseCharges);
 
   const isVoided = status === "voided";
 
@@ -515,7 +521,7 @@ export default function APInvoiceDetail() {
       <ProcurementContext navigation={procurementNavigation} />
       <ApPaymentRecovery commands={paymentCommands} />
       {/* ── Voided Banner ── */}
-      {!isVoided && !canEdit && (
+      {!isVoided && !canEdit && !revisionExplainsLock && (
         <p role="status" className="rounded-lg border px-4 py-3 text-sm text-muted-foreground">
           {editUnavailableReason}
         </p>
@@ -577,7 +583,7 @@ export default function APInvoiceDetail() {
         {!isVoided && (
           <div className="flex gap-2 flex-wrap justify-end">
             {invoiceId !== null && <SupplierHeaderCosts target={{ kind: "invoice", id: invoiceId }} />}
-            {invoiceId !== null && recordedSourceCapabilities.success && recordedSourceCapabilities.data.freightSourceLineIds.length > 0 && (
+            {invoiceId !== null && !signedShipmentBill && recordedSourceCapabilities.success && recordedSourceCapabilities.data.freightSourceLineIds.length > 0 && (
               <FreightInvoiceCosts invoiceId={invoiceId} label={canApprove ? "Review & approve" : "Shipment costs"} />
             )}
             {canApprove && sourceCapabilities.success && sourceCapabilities.data.freightSourceLineIds.length === 0 && (
@@ -645,6 +651,8 @@ export default function APInvoiceDetail() {
           </CardContent>
         </Card>
       </div>
+
+      <InvoiceRevisionPanel key={invoiceId} actions={revisions} onReload={invalidate} />
 
       {settlement && status !== "voided" && (settlement.sourceIssue || settlement.hasPriceVariance || settlement.heldCents > 0) &&
         <InvoiceSettlementReview match={settlement} approved={status !== "received"} currency={invoice.currency} />}
@@ -1004,13 +1012,15 @@ export default function APInvoiceDetail() {
                     <TableCell><Badge variant="outline" className="text-xs">{p.paymentStatus}</Badge></TableCell>
                     {hasPermission("purchasing", "approve") && (
                       <TableCell className="text-right">
+                        {p.paymentStatus === "completed" && <PaymentCorrectionButton
+                          actions={revisions} paymentId={p.apPaymentId} paymentNumber={p.paymentNumber} />}
                         {p.paymentStatus === "completed" && (
                           <Button
                             size="sm"
                             variant="ghost"
                             className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive"
                             aria-label={`Void payment ${p.paymentNumber}`}
-                            disabled={paymentCommands.blocked}
+                            disabled={paymentCommands.blocked || revisions.unresolved}
                             onClick={() => {
                               setVoidingPaymentRow({ apPaymentId: Number(p.apPaymentId), paymentNumber: String(p.paymentNumber) });
                               setPaymentVoidReason("");

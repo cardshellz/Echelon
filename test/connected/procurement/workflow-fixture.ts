@@ -1,3 +1,4 @@
+import { insertLegacyShipmentBill, installRevisionProtections } from "../../../server/modules/procurement/__tests__/integration/invoice-revision.fixture";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Pool } from "pg";
@@ -17,11 +18,15 @@ export async function installConnectedWorkflowFixture(pool: Pool): Promise<void>
   // No CASCADE: an unexpected dependent owner must fail setup visibly.
   await pool.query(`DROP TABLE ${empty.join(",")}`);
   await pool.query(`CREATE UNIQUE INDEX ap_payments_payment_number_active_uidx ON procurement.ap_payments(payment_number) WHERE voided_at IS NULL`);
+  const revisionCase = process.env.ECHELON_CONNECTED_PROFILE === "invoice-revision";
+  if (revisionCase) await insertLegacyShipmentBill(pool);
   for (const name of ["0751_exact_inventory_cost_totals.sql", "157_procurement_usd_financial_authority.sql",
     "900000016000018570001_ap_payment_balance_completion.sql",
     "900000017000018610001_supplier_credit_completion.sql"]) {
     await pool.query(readFileSync(resolve(process.cwd(), "migrations", name), "utf8"));
   }
+  if (revisionCase) await installRevisionProtections(pool);
+  else await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000089000022260001_ap_invoice_revisions.sql"), "utf8"));
   await installSupplierReturnCompletionFixture(pool);
   await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000052000019930001_receipt_supplier_credit_sources.sql"), "utf8"));
   await pool.query(readFileSync(resolve(process.cwd(), "migrations/900000055000020000001_supplier_header_tax_return_sources.sql"), "utf8"));

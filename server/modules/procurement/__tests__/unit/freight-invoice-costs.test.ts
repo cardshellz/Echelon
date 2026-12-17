@@ -16,6 +16,13 @@ function code(value: unknown) {
   catch (error) { expect(error).toBeInstanceOf(FreightInvoiceCostError); return (error as FreightInvoiceCostError).code; }
 }
 describe("explicit freight invoice cost planning", () => {
+  it("routes signed charges to the reviewed invoice revision instead of overwriting them", () => {
+    const source = facts();
+    expect(code({ ...source, lines: [{ ...source.lines[0], unitMills: -100, amountCents: -1 }] }))
+      .toBe("FREIGHT_INVOICE_SIGNED_REVISION");
+    expect(code({ ...source, charges: [{ ...source.charges[0], actualCents: -1 }] }))
+      .toBe("FREIGHT_INVOICE_SIGNED_REVISION");
+  });
   it("replaces the charge's estimate with its exact billed amount without mutating the evidence", () => {
     const source = facts(), before = structuredClone(source);
     expect(planFreightInvoiceCosts(source)).toEqual({ requiresChange: true, charges: [{ chargeId: 5, shipmentId: 3, label: "Freight", estimatedCents: 20000, actualCents: null, invoiceCents: 22000 }] });

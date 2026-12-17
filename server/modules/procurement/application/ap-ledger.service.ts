@@ -2231,6 +2231,9 @@ async function recordPaymentInTransaction(
           { code: "AP_PAYMENT_ALLOCATION_DUPLICATE_INVOICE" },
         );
       }
+      // A collision on another identity (or an audit record) is a storage
+      // failure. It must roll back and remain retryable, not reject the bill.
+      if (error.constraint !== "ap_payments_payment_number_active_uidx") throw error;
       throw new ApLedgerError(
         `Payment number '${paymentNumber}' already in use by an active record.`,
         409,
@@ -2579,7 +2582,7 @@ export async function executeApPaymentCommandInTransaction(
 }
 
 export async function runApPaymentCommandPostCommit(
-  outcome: ApLedgerCommandOutcome,
+  outcome: Pick<ApLedgerCommandOutcome, "affectedPurchaseOrderIds">,
 ): Promise<void> {
   await runPoFinancialDetectionHooksForMany(outcome.affectedPurchaseOrderIds);
 }

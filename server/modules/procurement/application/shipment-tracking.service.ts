@@ -1,4 +1,6 @@
 import { readIntegerCents, readIntegerMills } from "@shared/money-read";
+import { shipmentReviewRequired, shipmentValuationNotices, signedShipmentChargesApproved, validateRetainedShares } from "../domain/shipment-charge-revision";
+import { readSavedShipmentAllocation, readSignedShipmentInvoiceRows } from "../infrastructure/shipment-charge-revision.repository";
 import { insertAuditEventDrizzle } from "../../../infrastructure/transactional-audit";
 import { readShipmentCostExclusions } from "../infrastructure/shipment-cost-exclusions.repository";
 import { readTaxedShipmentSupplierCosts } from "../infrastructure/purchase-tax-costs.repository";
@@ -9,7 +11,7 @@ import { executeCreateShipmentInTransaction as createShipmentInTransaction, asse
 import { shipmentDefaultAllocation } from "../domain/shipment-create";
 import type { ShipmentCreateTransaction } from "../infrastructure/shipment-create.repository";
 import { buildShipmentAllocationBasis, resolveShipmentAllocationMethod, shipmentAllocationBasisMatches, DIMENSIONAL_ALLOCATION_METHODS,
-  allocateShipmentCents, buildShipmentAllocationEvidence, shipmentAllocationEvidenceMatches, storedBasisMirror,
+  allocateShipmentCents, allocateSignedShipmentCents, buildShipmentAllocationEvidence, shipmentAllocationEvidenceMatches, storedBasisMirror,
   allocateCentsFromNumericBasis, projectShipmentProductValue,
   type ShipmentAllocationBasis, type ShipmentAllocationBasisLine } from "../domain/shipment-allocation-basis";
 import { lockInventoryCostGraph } from "../../inventory/cost-evidence.repository.api";
@@ -172,7 +174,7 @@ interface Storage {
   getAllocationsForLine(inboundShipmentLineId: number, executor?: any): Promise<any[]>;
   createInboundFreightCostAllocation(data: InsertInboundFreightAllocation, executor?: any): Promise<any>;
   bulkCreateInboundFreightCostAllocations(allocations: InsertInboundFreightAllocation[], executor?: any): Promise<any[]>;
-  deleteAllocationsForShipment(inboundShipmentId: number, executor?: any): Promise<void>;
+  deleteAllocationsForShipment(inboundShipmentId: number, executor?: any, retained?: ReadonlySet<number>): Promise<void>;
   // Landed cost snapshots
   getLandedCostSnapshots(inboundShipmentLineId: number, executor?: any): Promise<any[]>;
   getLandedCostSnapshotByPoLine(purchaseOrderLineId: number): Promise<any>;
@@ -431,12 +433,12 @@ export function createShipmentTrackingService(
     else await storage.createInboundShipmentStatusHistory(entry);
   }
 
-  async function recomputeShipmentTotals(shipmentId: number, executor?: any, recordedAt?: Date) {
+  async function recomputeShipmentTotals(shipmentId: number, executor?: any, recordedAt?: Date, costsOnly = false) {
     const lines = await storage.getInboundShipmentLines(shipmentId, executor);
     const costs = await storage.getInboundFreightCosts(shipmentId, executor);
 
     assertShippedQuantities(lines, shipmentId);
-    const physicalTotals = summarizeShipmentPhysicalTotals(lines);
+    const physicalTotals = costsOnly ? {} : summarizeShipmentPhysicalTotals(lines);
 
     let estimatedTotal = BigInt(0);
     let actualTotal = BigInt(0);
@@ -458,11 +460,15 @@ export function createShipmentTrackingService(
     const actualTotalCostCents = Number(actualTotal);
 
     // NOTE: grossWeightKg, totalGrossVolumeCbm, palletCount are user-entered at shipment level (from BOL) — never overwritten here
-    await storage.updateInboundShipment(shipmentId, {
+    const saved = await storage.updateInboundShipment(shipmentId, {
       ...physicalTotals,
       estimatedTotalCostCents,
       actualTotalCostCents,
     } as any, executor, recordedAt);
+    if (costsOnly && (saved?.id !== shipmentId || saved.actualTotalCostCents !== actualTotalCostCents
+        || saved.estimatedTotalCostCents !== estimatedTotalCostCents)) {
+      shipmentReviewRequired("The shipment totals differ from the revised charges.", "SHIPMENT_REVISION_TOTAL");
+    }
   }
 
   async function refreshAllocationsForShipmentInTransaction(
@@ -1233,7 +1239,8 @@ export function createShipmentTrackingService(
 
   // ─── Allocation engine ─────────────────────────────────────────
 
-  async function runAllocationInTransaction(tx: any, shipmentId: number, lockedShipment?: InboundShipment, recordedAt?: Date, actorId?: string): Promise<{
+  async function runAllocationInTransaction(tx: any, shipmentId: number, lockedShipment?: InboundShipment, recordedAt?: Date, actorId?: string,
+    retained?: ReadonlySet<number>): Promise<{
     allocations: Array<{
       lineId: number;
       sku: string | null;
@@ -1259,27 +1266,31 @@ export function createShipmentTrackingService(
 
     // Per-line accumulators
     assertShippedQuantities(lines, shipmentId);
-    const lineAllocations = new Map<number, {
-      freightCents: number;
-      dutyCents: number;
-      insuranceCents: number;
-      otherCents: number;
-    }>();
-    for (const line of lines) {
-      lineAllocations.set(line.id, { freightCents: 0, dutyCents: 0, insuranceCents: 0, otherCents: 0 });
-    }
-
+    const lineAllocations = new Map(lines.map(line => [line.id, {
+      freightCents: BigInt(0), dutyCents: BigInt(0), insuranceCents: BigInt(0), otherCents: BigInt(0),
+    }]));
     const allNewAllocations: InsertInboundFreightAllocation[] = [];
+    const savedAllocations: InsertInboundFreightAllocation[] = [];
+    for (const cost of costs) savedAllocations.push(...await storage.getInboundFreightCostAllocations(cost.id, tx));
+    const reductions = costs.filter(cost => (cost.actualCents ?? cost.estimatedCents ?? 0) < 0);
+    if (reductions.some(cost => !cost.vendorInvoiceId)) {
+      throw new ShipmentTrackingError("A reduction requires a reviewed supplier bill.", 409, {
+        code: "INVALID_LANDED_COST_AMOUNT", shipmentId,
+      });
+    }
+    const signedInvoices = await readSignedShipmentInvoiceRows(tx, reductions.map(row => row.id));
+    if (!signedShipmentChargesApproved(shipmentId, reductions, signedInvoices)) {
+      costError("Review the signed invoice line and its allocation before revising shipment costs.", 409, "SIGNED_LANDED_CREDIT_REVIEW");
+    }
     const pendingCostIds: number[] = [];
 
     for (const cost of costs) {
       const effectiveAmount = readIntegerCents(cost.actualCents ?? cost.estimatedCents ?? 0, "effective amount", true);
-      if (!Number.isSafeInteger(effectiveAmount) || effectiveAmount < 0) {
-        throw new ShipmentTrackingError(
-          `Cost ${cost.id} must have a non-negative safe integer cents amount`,
-          409,
-          { code: "INVALID_LANDED_COST_AMOUNT", shipmentId, costId: cost.id, effectiveAmount },
-        );
+      if (retained?.has(cost.id)) {
+        const saved = savedAllocations.filter(row => row.shipmentCostId === cost.id);
+        validateRetainedShares(cost.id, effectiveAmount, lines.map(line => line.id), saved);
+        allNewAllocations.push(...saved);
+        continue;
       }
       if (effectiveAmount === 0) continue;
 
@@ -1287,6 +1298,12 @@ export function createShipmentTrackingService(
       // Unlinked historical lines have no product denominator. Retain the
       // complete bill without inventing shares or blocking physical receipt.
       if (needsProductLink(lines, method)) {
+        // A later generic allocation must never erase a historical billed
+        // split that cannot be reconstructed from a PO product denominator.
+        if (!retained && cost.vendorInvoiceId && savedAllocations.some(row => row.shipmentCostId === cost.id)) {
+          throw new ShipmentTrackingError("Review the original bill and purchase source before replacing these saved shares.", 409,
+            { code: "SHIPMENT_BILLED_SPLIT_PROTECTED", shipmentId, costId: cost.id });
+        }
         pendingCostIds.push(cost.id);
         continue;
       }
@@ -1298,7 +1315,7 @@ export function createShipmentTrackingService(
       const basisValues = basisSummary.values;
       const basisTotal = basisSummary.basisTotal;
 
-      const distributed = allocateShipmentCents(effectiveAmount, basisSummary);
+      const distributed = allocateSignedShipmentCents(effectiveAmount, basisSummary);
       for (const allocation of distributed) {
         allNewAllocations.push({
           shipmentCostId: cost.id,
@@ -1310,28 +1327,38 @@ export function createShipmentTrackingService(
           allocatedCents: allocation.allocatedCents,
         } as any);
 
-        // Accumulate by cost type category
-        const lineAcc = lineAllocations.get(allocation.lineId)!;
-        const category = getCostCategory(cost.costType);
-        if (category === "freight") lineAcc.freightCents += allocation.allocatedCents;
-        else if (category === "duty") lineAcc.dutyCents += allocation.allocatedCents;
-        else if (category === "insurance") lineAcc.insuranceCents += allocation.allocatedCents;
-        else lineAcc.otherCents += allocation.allocatedCents;
       }
-
     }
 
-    // Bulk insert all allocations
-    let totalAllocated = 0;
+    const categories = new Map(costs.map(row => [row.id, getCostCategory(row.costType)]));
+    for (const row of allNewAllocations) {
+      const acc = lineAllocations.get(row.inboundShipmentLineId);
+      const category = categories.get(row.shipmentCostId);
+      if (!acc || !category) shipmentReviewRequired("An allocation refers to a different shipment.");
+      const key = `${category}Cents` as const;
+      acc[key] += BigInt(readIntegerCents(row.allocatedCents, "charge share", true));
+    }
+    let total = BigInt(0);
     const exclusions = await readShipmentCostExclusions(tx, shipmentId, costs, allNewAllocations.map(row => ({ shipment_cost_id: row.shipmentCostId, inbound_shipment_line_id: row.inboundShipmentLineId, allocated_cents: row.allocatedCents })));
     const recoverableTaxes = exclusions.taxByLine;
     const resultLines: Awaited<ReturnType<typeof runAllocationInTransaction>>["allocations"] = [];
     const lineUpdates: Array<{ lineId: number; allocatedCostCents: number | null; landedUnitCostCents: number | null }> = [];
 
     for (const line of lines) {
-      const acc = lineAllocations.get(line.id)!;
-      const totalForLine = acc.freightCents + acc.dutyCents + acc.insuranceCents + acc.otherCents;
-      totalAllocated += totalForLine;
+      const amounts = lineAllocations.get(line.id)!;
+      const acc = {
+        freightCents: readIntegerCents(amounts.freightCents, "freight allocation", true),
+        dutyCents: readIntegerCents(amounts.dutyCents, "duty allocation", true),
+        insuranceCents: readIntegerCents(amounts.insuranceCents, "insurance allocation", true),
+        otherCents: readIntegerCents(amounts.otherCents, "other allocation", true),
+      };
+      const gross = amounts.freightCents + amounts.dutyCents + amounts.insuranceCents + amounts.otherCents;
+      // Linked stock snapshots require each component to be nonnegative.
+      if (gross < BigInt(0) || line.purchaseOrderLineId != null && Object.values(amounts).some(cents => cents < BigInt(0))) {
+        costError("A reduction exceeds this line's allocated costs.", 409, "SHIPMENT_REVISION_NEGATIVE");
+      }
+      const totalForLine = readIntegerCents(gross, "allocated cost");
+      total += gross;
 
       const inventoryChargeCents = readIntegerCents(BigInt(totalForLine) - BigInt(recoverableTaxes.get(line.id) ?? 0) - BigInt(exclusions.otherByLine.get(line.id) ?? 0), "inventory-valued allocation");
       const productValue = await projectLineProductValue(line, inventoryChargeCents, tx);
@@ -1349,19 +1376,18 @@ export function createShipmentTrackingService(
       });
     }
 
-    if (!Number.isSafeInteger(totalAllocated)) {
+    if (total > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new ShipmentTrackingError("Allocated landed cost exceeds safe integer range", 409, {
-        code: "LANDED_COST_OVERFLOW",
-        shipmentId,
+        code: "LANDED_COST_OVERFLOW", shipmentId,
       });
     }
-
-    const savedAllocations = [];
-    for (const cost of costs) savedAllocations.push(...await storage.getInboundFreightCostAllocations(cost.id, tx));
+    const totalAllocated = Number(total);
     const allocationChanged = !shipmentAllocationsEqual(savedAllocations, allNewAllocations);
     if (allocationChanged) {
-      await storage.deleteAllocationsForShipment(shipmentId, tx);
-      await storage.bulkCreateInboundFreightCostAllocations(allNewAllocations, tx);
+      const replacing = allNewAllocations.filter(row => !retained?.has(row.shipmentCostId));
+      if (retained?.size) await storage.deleteAllocationsForShipment(shipmentId, tx, retained);
+      else await storage.deleteAllocationsForShipment(shipmentId, tx);
+      await storage.bulkCreateInboundFreightCostAllocations(replacing, tx);
     }
     const changedLines = [];
     for (const update of lineUpdates) {
@@ -1373,6 +1399,20 @@ export function createShipmentTrackingService(
         allocatedCostCents: update.allocatedCostCents,
         landedUnitCostCents: update.landedUnitCostCents,
       } as any, tx, at);
+    }
+    // Reviewed revisions must reconcile the persisted splits, line projections
+    // and unchanged shipped quantities before AP can commit the new invoice.
+    if (retained !== undefined) {
+      const stored = await readSavedShipmentAllocation(tx, shipmentId);
+      const savedById = new Map(stored.lines.map(line => [line.id, line]));
+      const mismatched = lineUpdates.some(update => {
+        const saved = savedById.get(update.lineId);
+        return !saved || saved.qty !== lines.find(line => line.id === update.lineId)?.qtyShipped
+          || saved.allocated !== update.allocatedCostCents || saved.landed !== update.landedUnitCostCents;
+      });
+      if (mismatched || savedById.size !== lineUpdates.length || !shipmentAllocationsEqual(stored.allocations, allNewAllocations)) {
+        shipmentReviewRequired("The saved shipment splits differ from the reviewed allocation.", "SHIPMENT_REVISION_SPLIT");
+      }
     }
     if (allocationChanged || changedLines.length) await insertAuditEventDrizzle(tx, {
       timestamp: at, level: "AUDIT", actor: actorId ?? "system:shipment-allocation", action: "procurement.shipment.allocation_refreshed",
@@ -1420,8 +1460,8 @@ export function createShipmentTrackingService(
     }> = [];
     const costStatuses: any[] = [];
 
-    let effectiveCostCents = 0;
-    let allocatedCostCents = 0;
+    let effectiveCostCents = BigInt(0);
+    let allocatedCostCents = BigInt(0);
     let allocatableCostCount = 0;
 
     if (lines.length === 0) {
@@ -1437,7 +1477,8 @@ export function createShipmentTrackingService(
       const { method, source } = resolveAllocationMethod(cost, shipment);
       const allocations = evidence ? evidence.allocationsByCostId.get(cost.id) ?? []
         : await storage.getInboundFreightCostAllocations(cost.id, executor);
-      const recordedAllocatedCents = allocations.reduce((sum: number, allocation: any) => sum + readIntegerCents(allocation.allocatedCents ?? 0, "allocated", true), 0);
+      const recordedAllocatedCents = readIntegerCents(allocations.reduce((sum: bigint, allocation: InsertInboundFreightAllocation) =>
+        sum + BigInt(readIntegerCents(allocation.allocatedCents ?? 0, "allocated", true)), BigInt(0)), "allocated total", true);
       const staleAllocationCount = allocations.filter((allocation: any) => !currentLineIds.has(allocation.inboundShipmentLineId)).length;
       let basisSummary: ShipmentAllocationBasis | null = null;
       let basisIssue: string | null = null;
@@ -1452,8 +1493,8 @@ export function createShipmentTrackingService(
       const expectedBasisByLine = new Map(
         basisValues.map((value: any) => [value.lineId, value.basis]),
       );
-      const expectedCentsByLine = basisSummary && basisSummary.missingDimensionLineIds.length === 0 && Number.isSafeInteger(effectiveCents) && effectiveCents >= 0
-        ? new Map(allocateShipmentCents(effectiveCents, basisSummary).map((value) => [value.lineId, value.allocatedCents]))
+      const expectedCentsByLine = basisSummary && basisSummary.missingDimensionLineIds.length === 0 && Number.isSafeInteger(effectiveCents)
+        ? new Map(allocateSignedShipmentCents(effectiveCents, basisSummary).map((value) => [value.lineId, value.allocatedCents]))
         : new Map<number, number>();
       const staleBasisCount = allocations.filter((allocation: any) => {
         if (!currentLineIds.has(allocation.inboundShipmentLineId)) return false;
@@ -1470,7 +1511,7 @@ export function createShipmentTrackingService(
           || !shipmentAllocationBasisMatches(allocation.allocationBasisTotal, basisSummary.basisTotal);
       }).length;
 
-      effectiveCostCents += effectiveCents;
+      effectiveCostCents += BigInt(readIntegerCents(effectiveCents, "effective amount", true));
       if (effectiveCents !== 0) {
         allocatableCostCount += 1;
       }
@@ -1482,7 +1523,7 @@ export function createShipmentTrackingService(
       const unavailablePhysicalBasis = DIMENSIONAL_METHODS.has(method) && (basisIssue !== null || missingDimLines.length > 0
         || allocations.some(allocation => isUnresolvedPhysicalAllocation(allocation.basisEvidence)));
       const allocatedCents = unavailablePhysicalBasis ? 0 : recordedAllocatedCents;
-      allocatedCostCents += allocatedCents;
+      allocatedCostCents += BigInt(allocatedCents);
 
       let status = "allocated";
       if (effectiveCents === 0) {
@@ -1588,9 +1629,9 @@ export function createShipmentTrackingService(
       lineCount: lines.length,
       costCount: costs.length,
       allocatableCostCount,
-      effectiveCostCents,
-      allocatedCostCents,
-      unallocatedCents: effectiveCostCents - allocatedCostCents,
+      effectiveCostCents: readIntegerCents(effectiveCostCents, "effective total", true),
+      allocatedCostCents: readIntegerCents(allocatedCostCents, "allocated total", true),
+      unallocatedCents: readIntegerCents(effectiveCostCents - allocatedCostCents, "remaining allocation", true),
       issueCount: issues.length,
       blockerCount,
       warningCount,
@@ -1960,6 +2001,33 @@ export function createShipmentTrackingService(
     return { ...shipmentCostUpdateResultSchema.parse({ ...application, shipmentId,
       finalizedLines: finalization.finalized, adjustments: finalization.adjustments }),
       costApplications: application.costApplications };
+  }
+
+  /** A reviewed bill changes the cost basis. Refresh the charge allocations
+   * only. Previously posted values require a separate final valuation review. */
+  async function refreshChargeRevisionInTransaction(
+    tx: Parameters<typeof lockInventoryCostGraph>[0], shipmentId: number, actorId: string, at: Date,
+    context: { shipmentOnly: boolean; protectedHistory: boolean; retained: ReadonlySet<number> },
+  ) {
+    await lockInventoryCostGraph(tx);
+    const shipment = await lockShipment(tx, shipmentId);
+    if (shipment.status === "cancelled" || (!context.shipmentOnly && context.retained.size)) {
+      shipmentReviewRequired("Resolve the shipment status and purchase ownership before revising the bill.");
+    }
+    await recomputeShipmentTotals(shipmentId, tx, at, true);
+    const result = await runAllocationInTransaction(tx, shipmentId, shipment, at, actorId, context.retained);
+    if (result.pendingCostIds.length) shipmentReviewRequired(
+      "Complete the shipment measurements and product allocation basis before approving this revision.", "SHIPMENT_REVISION_BASIS");
+    const issues: string[] = [];
+    if (context.shipmentOnly) {
+      issues.push("Shipment allocation only. No purchase lines are linked and no inventory was revalued.");
+      if (context.retained.size) issues.push("Preserved the original splits for unchanged charges.");
+    } else if (context.protectedHistory) {
+      const pending = await holdShipmentValuation(tx, shipmentId, actorId, at);
+      issues.push("Inventory and historical costs remain unchanged. Review final costs again.", ...shipmentValuationNotices(pending));
+    }
+    const state = context.shipmentOnly ? "shipment_only" : context.protectedHistory ? "review_required" : "pending_finalization";
+    return { allocatedCents: result.totalAllocated, lineCount: result.allocations.length, issues, state };
   }
 
   /** A quantity amendment refreshes open shipment allocations without pretending
@@ -2845,6 +2913,7 @@ export function createShipmentTrackingService(
     finalizeAllocations,
     updateCostsInTransaction,
     refreshQuantityAllocationInTransaction,
+    refreshChargeRevisionInTransaction,
     getCostReview: (shipmentId: number) => readShipmentCostReview(db, shipmentId),
 
     // Receiving integration
