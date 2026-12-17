@@ -8,6 +8,7 @@ interface ReceivingCountControlProps {
   hasDraft: boolean;
   showSave: boolean;
   confirmed: boolean;
+  savedVariance: "partial" | "overage" | null;
   disabled: boolean;
   discardDisabled: boolean;
   compact: boolean;
@@ -21,7 +22,7 @@ interface ReceivingCountControlProps {
 
 /** Keep count entry and its confirmation state together in both layouts. */
 export function ReceivingCountControl({
-  lineId, value, hasDraft, showSave, confirmed, disabled, discardDisabled, compact,
+  lineId, value, hasDraft, showSave, confirmed, savedVariance, disabled, discardDisabled, compact,
   saveTestId, onChange, onSave, onDiscard, inline = false, unitDescription,
 }: ReceivingCountControlProps) {
   const draftDescriptionId = `received-count-draft-${compact ? "desktop" : "mobile"}-${lineId}`;
@@ -70,6 +71,20 @@ export function ReceivingCountControl({
           <Check aria-hidden="true" className="h-4 w-4 shrink-0" />
           Count confirmed
         </div>
+      )}
+      {savedVariance && !hasDraft && (
+        <p
+          role="status"
+          aria-label={`Saved count for line ${lineId}`}
+          className="col-span-2 text-xs text-muted-foreground"
+        >
+          Count saved
+          {savedVariance === "overage" && (
+            <span className="block font-medium text-[var(--ec-attention)]">
+              The received count exceeds the expected quantity. Review the difference before closing.
+            </span>
+          )}
+        </p>
       )}
       {hasDraft && <p id={draftDescriptionId} className={inline ? "col-span-2 text-xs text-amber-800 dark:text-amber-200" : "text-xs text-amber-800 dark:text-amber-200"}>Unsaved count</p>}
       {hasDraft && (

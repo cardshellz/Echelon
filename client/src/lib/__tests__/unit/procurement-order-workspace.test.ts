@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { procurementWorkspaceSchema, type ProcurementWorkspace } from "@shared/procurement/workspace";
 import { reviewedApproval } from "@/features/procurement/approval-review";
 import { loadOrderWorkspace, workspaceLink } from "@/features/procurement/order-workspace";
+import { paymentProgress, perPiece, receiptProgress } from "@/features/procurement/order-progress";
 import { orderDetails, orderDetailSearch, orderListFilters, orderListReturnHref, orderOverviewHref } from "../../procurement-order-list";
 import { parseProcurementRecord, procurementBackHref, procurementChildHref } from "../../procurement-navigation";
 
@@ -29,6 +30,46 @@ function parts(href: string): [string, string] {
   return [url.pathname, url.search];
 }
 
+describe("order progress displays", () => {
+  const cash = { ...response.balances, billedCents: 10000, paidCents: 7000, creditedCents: 1000, outstandingCents: 2000 };
+
+  it("keeps credits distinct from paid cash and ignores unapplied advances in the ratio", () => {
+    expect(paymentProgress({ ...cash, advanceCents: 7500, unappliedAdvanceCents: 500 })).toEqual({
+      percent: 80, text: "80% paid or credited",
+    });
+    expect(paymentProgress({ ...cash, paidCents: null })).toBeNull();
+    expect(paymentProgress({ ...cash, creditedCents: null })).toBeNull();
+    expect(paymentProgress({ ...cash, outstandingCents: 1999 })).toBeNull();
+    expect(paymentProgress({ ...cash, billedCents: 0 })).toBeNull();
+  });
+
+  it("never rounds an outstanding amount into completion", () => {
+    const full = { ...cash, billedCents: Number.MAX_SAFE_INTEGER, creditedCents: 0 };
+    expect(paymentProgress({ ...full, paidCents: Number.MAX_SAFE_INTEGER - 1, outstandingCents: 1 })?.text).toBe(">99% paid");
+    expect(paymentProgress({ ...full, paidCents: 1, outstandingCents: Number.MAX_SAFE_INTEGER - 1 })?.text).toBe("<1% paid");
+    expect(paymentProgress({ ...full, paidCents: Number.MAX_SAFE_INTEGER, outstandingCents: 0 })?.text).toBe("100% paid");
+  });
+
+  it("withholds misleading receipt percentages for unknown, cancelled, over-received and short-closed goods", () => {
+    const balances = { ...response.balances, orderedPieces: 100, receivedPieces: 100, openPieces: 0 };
+    const line = { ...balances, id: "1", productName: "Box", sku: null, orderedPieces: 50 };
+    const order = { ...response.order, lines: [{ ...line, receivedPieces: 60 }, { ...line, id: "2", receivedPieces: 40 }] };
+    expect(receiptProgress({ ...response, order, balances })).toBeNull();
+    expect(receiptProgress({ ...response, balances: { ...balances, openPieces: 10 } })).toBeNull();
+    expect(receiptProgress({ ...response, balances: { ...balances, cancelledPieces: 1 } })).toBeNull();
+    expect(receiptProgress(response)).toBeNull();
+  });
+
+  it("uses the full extension per piece while retaining sub-cent prices and signs", () => {
+    expect(perPiece(1338750, 25000, "USD")).toBe("$0.5355");
+    expect(perPiece(1277000, 200000, "USD")).toBe("$0.063850");
+    expect(perPiece(-1, 3, "USD")).toBe("-$0.003333");
+    expect(perPiece(0, 1, "USD")).toBe("$0.0000");
+    expect(perPiece(null, 1, "USD")).toBe("—");
+    expect(perPiece(100, 0, "USD")).toBe("—");
+  });
+});
+
 describe("order workspace read", () => {
   afterEach(() => vi.unstubAllGlobals());
   const signal = new AbortController().signal;
@@ -44,7 +85,7 @@ describe("order workspace read", () => {
     await expect(loadOrderWorkspace("17", signal)).resolves.toEqual(response);
     expect(request).toHaveBeenCalledOnce();
     expect(request).toHaveBeenCalledWith("/api/v1/procurement/orders/17", {
-      headers: { Accept: "application/json" }, redirect: "error", cache: "no-store", signal,
+      headers: { Accept: "application/json", Prefer: 'include="line-costs"' }, redirect: "error", cache: "no-store", signal,
     });
   });
 

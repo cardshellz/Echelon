@@ -344,6 +344,13 @@ describe("fast CI preserves coverage and required checks", () => {
     expect(step).toContain("run: npx tsc -p tsconfig.tests.server.json");
   });
 
+  it("gives the full browser typecheck its own heap and reports actual memory use", () => {
+    const step = job(workflow, "contracts").split("\n      - name: ")
+      .find(section => section.startsWith("All Dropship browser spec, stub, and harness types\n"));
+    expect(step).toContain("NODE_OPTIONS: --max-old-space-size=6144");
+    expect(step).toContain("run: npx tsc -p tsconfig.tests.browser.json --extendedDiagnostics");
+  });
+
   it("partitions the unchanged unit selection into four complete, isolated shards", () => {
     const unit = job(workflow, "unit-tests");
     expect(unit).toContain("shard: [1, 2, 3, 4]");

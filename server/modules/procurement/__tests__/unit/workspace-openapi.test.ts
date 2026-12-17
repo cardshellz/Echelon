@@ -8,26 +8,30 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { z } from "zod";
 import { purchaseApprovalInputSchema } from "@shared/procurement/purchase-approval-command";
 import {
-  procurementWorkspaceSchema, workspaceApprovalReceipt, workspaceCommandError, workspaceCommandKey,
-  workspaceId, workspaceSnapshotSchema,
+  lineCostPreference, procurementWorkspaceSchema, workspaceApprovalReceipt, workspaceCommandError, workspaceCommandKey,
+  workspaceId, workspaceSnapshotSchema, type WorkspaceLineCosts,
 } from "@shared/procurement/workspace";
 import { requestLocalHttp } from "../../../../__tests__/helpers/local-http";
 import { spyLoggerJson } from "../../../../__tests__/helpers/logger-spy";
 import { FinancialCommandError } from "../../../../platform/commands/transactional-command.service";
 import type { Transaction } from "../../application/purchase-workspace-read";
 import { registerProcurementWorkspace } from "../../interfaces/http/procurement-workspace.routes";
+import { readWorkspaceWithCompletion } from "../../application/order-completion";
+import { createWorkspaceReader } from "../../application/workspace";
+import { authorizeWorkspaceRead } from "../../application/workspace/authority";
 import { restrictProcurementAgents } from "../../application/workspace/authority/session";
-import { composeOrderView } from "../../application/workspace/order-view";
+import { deriveOrderCompletion } from "../../domain/order-completion";
 import { delegation } from "../workspace-authority.fixture";
 
-// Exercise the real adapter, agent route gate and view composer. The session,
+// Exercise the real adapter, agent route gate, reader and view composer. The session,
 // order data, live grants, approval tier and command owner are fixtures.
 vi.mock("../../../../db", () => ({ db: {} }));
 vi.mock("../../purchasing/approval-preview", () => ({ approvalPreview: async () => ({ revision: 1 }) }));
+vi.mock("../../application/order-completion", () => ({ readWorkspaceWithCompletion: vi.fn() }));
 vi.mock("../../application/workspace/authority", async importOriginal => {
   const authority = await importOriginal<typeof import("../../application/workspace/authority")>();
   const { configuration } = await import("../workspace-authority.fixture");
-  return { ...authority, ...authority.createWorkspaceAuthority(configuration()) };
+  return { ...authority, ...authority.createWorkspaceAuthority(configuration()), authorizeWorkspaceRead: vi.fn() };
 });
 
 const raw = readFileSync(resolve(process.cwd(), "docs/openapi/procurement.v1.json"), "utf8");
@@ -45,7 +49,7 @@ const doc = z.object({
   components: z.object({
     schemas: z.record(z.record(z.unknown())), responses: z.record(response),
     parameters: z.record(z.object({ name: z.string(), in: z.string(), required: z.boolean(), schema: ref })),
-    headers: z.record(z.object({ schema: z.record(z.unknown()) })),
+    headers: z.record(z.object({ required: z.boolean().optional(), schema: z.record(z.unknown()) })),
     securitySchemes: z.object({ StaffSession: z.object({ in: z.literal("cookie"), name: z.literal("connect.sid") }) }),
   }),
 }).parse(JSON.parse(raw));
@@ -81,6 +85,32 @@ const snapshot = workspaceSnapshotSchema.parse({
   sources: { shipments: source, receipts: [], invoices: [], payments: [] },
   costing: { status: "no_requests", pendingCount: 0 }, exceptions: [],
 });
+const active = workspaceSnapshotSchema.parse({
+  ...snapshot, approvalReview: null,
+  order: { ...snapshot.order, status: "sent", physicalStatus: "sent", financialStatus: "payment_due" },
+  balances: { ...snapshot.balances, billedCents: 5050, outstandingCents: 5050 },
+  sources: { ...snapshot.sources, invoices: [{ id: "8", number: "INV-8", status: "approved" }] },
+});
+const billing = {
+  invoiceIds: ["8"], billedPieces: 5, unmatchedPieces: 0, billedCents: 5050, unitMills: 101000, differenceCents: 50, priceVariance: true,
+};
+const costLine = {
+  lineId: "1", orderCents: 5000, unitMills: 100000, billing, landed: { totalCents: 5350, pieces: 5 },
+};
+const comparison: WorkspaceLineCosts = { lines: [costLine], landedIssue: null, adjustmentCents: 0 };
+const preferCosts = { Prefer: lineCostPreference };
+
+function offerOrder(order: typeof snapshot, comparisonData?: WorkspaceLineCosts) {
+  vi.mocked(readWorkspaceWithCompletion).mockImplementation(async (_tx, orderId, _match, includeLineCosts) => ({
+    snapshot: order,
+    decision: {
+      purchaseOrderId: orderId, completion: deriveOrderCompletion({ snapshot: order }), version: digest,
+      evidence: { workspaceVersion: order.version, matchVersion: null, settlementVersion: null,
+        valuationVersion: null, approvalId: null, issueCodes: [] },
+    },
+    lineCosts: includeLineCosts ? comparisonData : undefined,
+  }));
+}
 const receipt = workspaceApprovalReceipt.parse({
   outcome: "succeeded", commandKey: key, orderId: "42", status: "approved", approvedBy: "owner",
   approvedAt: instant, totalCents: 5000, currency: "USD",
@@ -103,8 +133,9 @@ async function exchange(template: string, status: number, body?: unknown, header
   const linked = doc.paths[template][method].responses[status];
   const contract = "$ref" in linked ? doc.components.responses[linked.$ref.split("/").at(-1)!] : linked;
   for (const [name, header] of Object.entries(contract.headers ?? {})) {
-    const schema = doc.components.headers[header.$ref.split("/").at(-1)!].schema;
+    const { schema, required } = doc.components.headers[header.$ref.split("/").at(-1)!];
     const value = result.headers.get(name);
+    if (value === null && required === false) continue;
     expect(ajv.validate(schemaRefs(schema), schema.type === "integer" ? Number(value) : value), name).toBe(true);
   }
   if (!contract.content) {
@@ -126,11 +157,12 @@ describe("procurement v1 OpenAPI", () => {
     app.use((req, _res, next) => { Object.assign(req, { session: { user: { id: actor } } }); next(); });
     app.use(restrictProcurementAgents);
     const noDatabase = new Proxy({} as Transaction, { get() { throw new Error("Unexpected database request"); } });
+    vi.mocked(authorizeWorkspaceRead).mockImplementation(async (_tx, identity) => ({
+      ...identity, effectiveAt: instant, permissions: ["purchasing:view", "purchasing:approve"], canApprove: permitted,
+      approvedLimitCents: 5000, independentApprovalFromCents: null,
+    }));
     registerProcurementWorkspace(app, {
-      readWorkspaceOrder: async identity => composeOrderView(noDatabase, snapshot, {
-        ...identity, effectiveAt: instant, permissions: ["purchasing:view", "purchasing:approve"], canApprove: permitted,
-        approvedLimitCents: 5000, independentApprovalFromCents: null,
-      }, false),
+      readWorkspaceOrder: createWorkspaceReader({ transaction: async action => action(noDatabase) }),
       workspaceApproval: { execute, recover: recovery },
     });
     server = app.listen(0, "127.0.0.1");
@@ -146,6 +178,8 @@ describe("procurement v1 OpenAPI", () => {
   beforeEach(() => {
     actor = "owner";
     permitted = true;
+    vi.mocked(readWorkspaceWithCompletion).mockClear();
+    offerOrder(snapshot);
     execute.mockReset().mockResolvedValue({ status: 200, body: receipt, replayed: false });
     recovery.mockReset().mockResolvedValue({ status: 200, body: receipt });
   });
@@ -156,16 +190,18 @@ describe("procurement v1 OpenAPI", () => {
     const routes = Object.entries(doc.paths).flatMap(([route, methods]) => Object.entries(methods).map(([method, entry]) =>
       [method, route, entry.parameters.map(link => {
         const parameter = doc.components.parameters[link.$ref.split("/").at(-1)!];
-        expect(parameter.required).toBe(true);
+        expect(parameter.required).toBe(parameter.name !== "Prefer");
         return [parameter.in, parameter.name];
       })]));
     expect(routes).toEqual(expect.arrayContaining([
-      ["get", read, [["path", "id"]]], ["post", approve, [["path", "id"], ["header", "Idempotency-Key"], ["header", "If-Match"]]],
+      ["get", read, [["path", "id"], ["header", "Prefer"]]],
+      ["post", approve, [["path", "id"], ["header", "Idempotency-Key"], ["header", "If-Match"]]],
       ["get", recover, [["path", "key"]]],
     ]));
     expect(routes).toHaveLength(3);
     expect(Object.fromEntries(Object.values(doc.components.parameters).map(row => [row.name, row.schema.$ref]))).toEqual({
       id: "#/components/schemas/Id", key: "#/components/schemas/CommandKey",
+      Prefer: "#/components/schemas/LineCostPreference",
       "If-Match": "#/components/schemas/ETag", "Idempotency-Key": "#/components/schemas/CommandKey",
     });
     for (const [, pointer] of raw.matchAll(/"\$ref":\s*"#\/(.*?)"/g)) expect(doc).toHaveProperty(pointer.split("/"));
@@ -210,6 +246,100 @@ describe("procurement v1 OpenAPI", () => {
     }));
     permitted = false;
     expect((await exchange(read, 200)).payload).toMatchObject({ actions: [], primaryActionId: null, approvalReview: null });
+  });
+
+  it("selects the staff comparison only on request and revalidates its ETag when costs alone change", async () => {
+    offerOrder(active, comparison);
+    const validate = validator("LineCostPreference");
+    expect(validate(lineCostPreference)).toBe(true);
+    expect(validate('include="other"')).toBe(false);
+    const standard = await exchange(read, 200);
+    const plain = procurementWorkspaceSchema.parse(standard.payload);
+    expect(standard.headers.get("Preference-Applied")).toBeNull();
+    expect(plain).not.toHaveProperty("lineCosts");
+    expect((await exchange(read, 200, undefined, { Prefer: 'include="other"' })).payload).toEqual(plain);
+    expect(vi.mocked(readWorkspaceWithCompletion).mock.calls.map(call => call[3])).toEqual([false, false]);
+
+    const result = await exchange(read, 200, undefined, { ...preferCosts, "If-None-Match": '"' + plain.version + '"' });
+    const view = procurementWorkspaceSchema.parse(result.payload);
+    expect(result.headers.get("Preference-Applied")).toBe(lineCostPreference);
+    expect(result.headers.get("ETag")).toBe('"' + view.version + '"');
+    expect(view.version).not.toBe(plain.version);
+    expect(view).toEqual({ ...plain, lineCosts: comparison, version: view.version });
+    const conditional = { ...preferCosts, "If-None-Match": '"' + view.version + '"' };
+    const cached = await exchange(read, 304, undefined, conditional);
+    expect(cached.headers.get("Preference-Applied")).toBe(lineCostPreference);
+    expect(cached.headers.get("ETag")).toBe(result.headers.get("ETag"));
+
+    const revised = { ...comparison, lines: [{ ...costLine, landed: { totalCents: 5480, pieces: 5 } }] };
+    offerOrder(active, revised);
+    const refreshed = await exchange(read, 200, undefined, conditional);
+    const updated = procurementWorkspaceSchema.parse(refreshed.payload);
+    expect(updated.version).not.toBe(view.version);
+    expect(updated.lineCosts).toEqual(revised);
+    expect(refreshed.headers.get("ETag")).toBe('"' + updated.version + '"');
+    expect((await exchange(read, 200)).payload).toEqual(plain);
+  });
+
+  it("preserves the pending approval precondition and suppresses cost reads for agents", async () => {
+    const standard = await exchange(read, 200);
+    const result = await exchange(read, 200, undefined, preferCosts);
+    const pending = procurementWorkspaceSchema.parse(result.payload);
+    expect(pending).toEqual(standard.payload);
+    expect(pending.approvalReview).toEqual(review);
+    expect(result.headers.get("Preference-Applied")).toBeNull();
+    expect(result.headers.get("ETag")).toBe(standard.headers.get("ETag"));
+    await exchange(approve, 200, pending.approvalReview, { "Idempotency-Key": key, "If-Match": '"' + pending.version + '"' });
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ version: pending.version, review }));
+
+    offerOrder(active, comparison);
+    actor = delegation.actorId;
+    const machine = await exchange(read, 200);
+    const requested = await exchange(read, 200, undefined, preferCosts);
+    expect(vi.mocked(readWorkspaceWithCompletion).mock.lastCall?.[3]).toBe(false);
+    expect(requested.headers.get("Preference-Applied")).toBeNull();
+    expect(requested.payload).toEqual(machine.payload);
+    const agent = procurementWorkspaceSchema.parse(requested.payload);
+    expect(agent).not.toHaveProperty("lineCosts");
+    expect(validator("OrderWorkspace")({ ...agent, lineCosts: comparison })).toBe(false);
+  });
+
+  it("requires exact cost units, distinct invoice links and unavailable estimates when evidence fails", async () => {
+    offerOrder(active, comparison);
+    const view = procurementWorkspaceSchema.parse((await exchange(read, 200, undefined, preferCosts)).payload);
+    const validate = validator("OrderWorkspace");
+    const withLine = (row: Partial<typeof costLine>) => ({ ...comparison, lines: [{ ...costLine, ...row }] });
+    const missing = { ...costLine, billing: null, orderCents: null, unitMills: null, landed: null };
+    const lowerBill = { ...billing, billedCents: 4900, differenceCents: -100, unitMills: null };
+    for (const lineCosts of [
+      { lines: [missing], landedIssue: "Missing cost evidence", adjustmentCents: null },
+      { lines: [{ ...costLine, billing: lowerBill }], landedIssue: null, adjustmentCents: -200 },
+    ]) {
+      expect(validate({ ...view, lineCosts })).toBe(true);
+      expect(procurementWorkspaceSchema.safeParse({ ...view, lineCosts }).success).toBe(true);
+    }
+    const invalid = [
+      null, { ...comparison, extra: true }, { ...comparison, landedIssue: "Missing cost evidence" },
+      withLine({ unitMills: Number.MAX_SAFE_INTEGER + 1 }), withLine({ orderCents: 1.5 }),
+      withLine({ landed: { totalCents: 1, pieces: 0 } }), withLine({ billing: { ...billing, billedCents: 1.5 } }),
+      withLine({ billing: { ...billing, differenceCents: 1.5 } }), withLine({ billing: { ...billing, invoiceIds: [] } }),
+      withLine({ billing: { ...billing, invoiceIds: ["8", "8"] } }),
+    ];
+    for (const payload of [
+      ...invalid.map(lineCosts => ({ ...view, lineCosts })),
+      ...["draft", "pending_approval", "cancelled"].map(status => ({ ...view, order: { ...view.order, status } })),
+      { ...view, approvalReview: review },
+    ]) {
+      expect(validate(payload)).toBe(false);
+      expect(procurementWorkspaceSchema.safeParse(payload).success).toBe(false);
+    }
+    // Runtime validation also cross-checks document relationships and line arithmetic.
+    for (const lineCosts of [
+      { ...comparison, lines: [] }, { ...comparison, lines: [costLine, costLine] }, withLine({ lineId: "2" }),
+      withLine({ billing: { ...billing, invoiceIds: ["9"] } }), withLine({ billing: { ...billing, billedPieces: 4 } }),
+      withLine({ billing: { ...billing, differenceCents: 49 } }),
+      withLine({ billing: { ...billing, unmatchedPieces: 6 } }),
+    ]) expect(procurementWorkspaceSchema.safeParse({ ...view, lineCosts }).success).toBe(false);
   });
 
   it("submits reviewed terms with strong preconditions and recovers the encoded command key", async () => {

@@ -85,7 +85,7 @@ test("live grant revocation denies a reviewed order, then one approval survives 
 
   await page.goto(backend.url + "/procurement/orders/" + id);
   await page.getByRole("link", { name: "Review approval", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "CONNECTED-DRAFT-PO", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "CONNECTED-DRAFT-PO", exact: true, level: 1 })).toBeVisible();
   await page.getByRole("button", { name: "Approve", exact: true }).click();
   const recover = page.getByRole("button", { name: "Recover purchase approval", exact: true });
   await expect(recover).toBeEnabled();

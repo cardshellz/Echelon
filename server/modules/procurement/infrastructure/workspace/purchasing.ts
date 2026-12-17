@@ -32,6 +32,7 @@ export async function readPurchasing(reader: WorkspaceReader, orderId: number) {
     poNumber: purchaseOrders.poNumber, status: purchaseOrders.status, physicalStatus: purchaseOrders.physicalStatus,
     financialStatus: purchaseOrders.financialStatus, currency: purchaseOrders.currency, totalCents: purchaseOrders.totalCents,
     createdBy: purchaseOrders.createdBy, updatedAt: purchaseOrders.updatedAt, metadata: purchaseOrders.metadata,
+    discountCents: purchaseOrders.discountCents, taxCents: purchaseOrders.taxCents, shippingCostCents: purchaseOrders.shippingCostCents,
   }).from(purchaseOrders).leftJoin(vendors, eq(vendors.id, purchaseOrders.vendorId)).where(eq(purchaseOrders.id, orderId));
   if (!record) return null;
   const po = header.parse(record);
@@ -71,7 +72,15 @@ export async function readPurchasing(reader: WorkspaceReader, orderId: number) {
   const approvalReview = approvable && po.totalCents !== null && po.vendorName
     ? { expectedUpdatedAt: updatedAt.toISOString(), expectedTotalCents: po.totalCents, expectedLinesFingerprint: fingerprint }
     : null;
-  return { scope, products, order, approvalReview, exceptions, evidence: { po, fingerprint, active } };
+  // Preserve the complete order for Costing, including non-product charges.
+  // Only product rows participate in the goods counts and line comparisons.
+  const costHeader = {
+    totalCents: po.totalCents, currency: po.currency, discountCents: record.discountCents,
+    taxCents: record.taxCents, shippingCostCents: record.shippingCostCents,
+  };
+  const costLines = persisted.map(({ id, orderQty, lineTotalCents, unitCostMills, unitCostCents, lineType, status }) =>
+    ({ id, orderQty, lineTotalCents, unitCostMills, unitCostCents, lineType, status }));
+  return { scope, products, order, costHeader, costLines, approvalReview, exceptions, evidence: { po, fingerprint, active } };
 }
 
 type QuantityLine = WorkspaceSnapshot["order"]["lines"][number] & { unassignedPieces: number | null };

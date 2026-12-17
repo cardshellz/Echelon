@@ -71,6 +71,161 @@ async function prepare(page: Page, permissions?: string[]) {
 const link = (page: Page, name: string) => page.getByRole("link", { name, exact: true });
 const back = (page: Page) => link(page, "Back to order overview #17");
 
+function comparisonFixture(): ProcurementWorkspace {
+  const view = fixture();
+  const items = [
+    { id: "1", sku: "STO-12", productName: "Storage carton, 12 pack", pieces: 1000, mills: 30000,
+      order: 300000, billed: 300000, landed: 329000 },
+    { id: "2", sku: "ARC-800", productName: "Card storage box", pieces: 5000, mills: 5000,
+      order: 250000, billed: 267500, landed: 287500 },
+    { id: "3", sku: "KFT-620", productName: "Kraft mailer", pieces: 10000, mills: 1000,
+      order: 100000, billed: 100000, landed: 110225 },
+  ];
+  view.order = { ...view.order, totalCents: 650000, status: "closed", physicalStatus: "received",
+    financialStatus: "review_required", lines: items.map(item => ({
+      id: item.id, productName: item.productName, sku: item.sku, orderedPieces: item.pieces,
+      receivedPieces: item.pieces, openPieces: 0, cancelledPieces: 0, assignedPieces: 0,
+    })),
+  };
+  view.balances = {
+    orderedPieces: 16000, receivedPieces: 16000, openPieces: 0, cancelledPieces: 0,
+    assignedPieces: 0, unassignedPieces: 0, pendingPutawayPieces: 0, billedCents: 667500, paidCents: 600000,
+    creditedCents: 0, outstandingCents: 67500, advanceCents: 0, unappliedAdvanceCents: 0,
+  };
+  view.lineCosts = { adjustmentCents: 0, landedIssue: null, lines: items.map(item => ({
+    lineId: item.id, orderCents: item.order, unitMills: item.mills,
+    billing: { invoiceIds: ["71"], billedPieces: item.pieces, unmatchedPieces: 0, billedCents: item.billed,
+      unitMills: item.id === "2" ? 5020 : item.mills, differenceCents: item.billed - item.order,
+      priceVariance: item.order !== item.billed },
+    landed: { totalCents: item.landed, pieces: item.pieces },
+  })) };
+  view.primaryActionId = "exceptions";
+  view.actions = [
+    { id: "exceptions", owner: "purchasing", label: "Review purchasing exceptions", href: "/purchase-orders/17?tab=exceptions" },
+    { id: "invoices", owner: "ap", label: "Review bills", href: "/purchase-orders/17?tab=invoices" },
+    { id: "payments", owner: "ap", label: "Payments", href: "/purchase-orders/17?tab=payments" },
+    { id: "shipments", owner: "shipping", label: "Shipments and costs", href: "/purchase-orders/17?tab=shipments" },
+    { id: "costing", owner: "costing", label: "Review final costs", href: "/purchase-orders/17?tab=lifecycle&review=costing" },
+    { id: "review", owner: "purchasing", label: "Open purchase order", href: "/purchase-orders/17?tab=lifecycle" },
+    { id: "history", owner: "purchasing", label: "Order history", href: "/purchase-orders/17?tab=history" },
+  ];
+  view.sources.shipments[0].status = "closed";
+  view.sources.invoices[0].status = "partially_paid";
+  view.costing = { status: "review_required", pendingCount: 0 };
+  view.completion = { state: "review_required", label: "Needs review",
+    physical: { state: "complete", label: "Received", detail: "All pieces are accounted for.", actionId: null },
+    financial: { state: "review_required", label: "Check bills", detail: "3-way match discrepancy — Invoice TEST-INV-71", actionId: "invoices" },
+    costing: { state: "review_required", label: "Check costs", detail: "Review missing or unsuccessful receipt cost requests.", actionId: "costing" },
+  };
+  view.exceptions = [
+    { code: "PO_OPEN_MATCH_MISMATCH", owner: "purchasing", message: view.completion.financial.detail, sourceId: "17" },
+    { code: "RECEIPT_COST_REVIEW", owner: "costing", message: view.completion.costing.detail, sourceId: "17" },
+  ];
+  return view;
+}
+
+test("separates payment from receipt and traces a price difference to its bill", async ({ page }, info) => {
+  const { state, failures } = await prepare(page);
+  state.view = comparisonFixture();
+  const writes: string[] = [];
+  page.on("request", request => {
+    if (request.url().includes("/api/") && request.method() !== "GET") writes.push(request.url());
+  });
+  await page.goto(overview);
+  const area = page.getByTestId("procurement-order-workspace");
+  const finance = area.getByRole("region", { name: "Financial", exact: true });
+  const goods = area.getByRole("region", { name: "Physical", exact: true });
+  for (const amount of ["$6,500.00", "$6,675.00", "$6,000.00", "$675.00"]) {
+    await expect(finance.getByText(amount, { exact: true })).toBeVisible();
+  }
+  await expect(finance.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "90");
+  await expect(goods.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "100");
+  await expect(goods.getByRole("link", { name: "TEST-SHIP-42", exact: true })).toBeVisible();
+  await expect(goods.getByText("Closed", { exact: true })).toBeVisible();
+  await expect(area.getByText("3-way match discrepancy", { exact: false })).toHaveCount(1);
+  await expect(area.locator("img")).toHaveCount(0);
+  await expect(area.getByRole("region", { name: "Needs attention" })).toContainText("$175.00 above PO");
+  await expect(link(page, "Open TEST-INV-71")).toHaveAttribute("href", /^\/ap-invoices\/71\?tab=lines&/);
+  const lines = area.getByRole("region", { name: "Unit costs", exact: true });
+  for (const cost of ["$0.5000", "$0.5350", "$0.5750", "$0.110225"]) {
+    await expect(lines.getByText(cost, { exact: true }).filter({ visible: true })).toHaveCount(1);
+  }
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({ path: info.outputPath("comparison.png") });
+  await area.getByRole("button", { name: "Compare Card storage box" }).click();
+  await expect(page.locator("#order-line-2")).toBeFocused();
+  await expect(lines.getByText("$0.5020")).toBeVisible();
+  await expect(lines.getByText("$2,675.00")).toBeVisible();
+  await expect(page).toHaveURL(/expanded=2/);
+  const source = link(page, "Review TEST-INV-71");
+  await expect(source).toHaveAttribute("href", /^\/ap-invoices\/71\?tab=lines&/);
+  await page.screenshot({ path: info.outputPath("comparison-open.png") });
+  await source.click();
+  await expect(page).toHaveURL(/\/ap-invoices\/71\?tab=lines/);
+  await back(page).click();
+  await expect(source).toBeFocused();
+  await expect(lines.getByText("$0.5020")).toBeVisible();
+  expect(writes).toEqual([]);
+  expect(failures).toEqual([]);
+});
+
+test("unverified landed costs retain the order, invoices and owner warning, even on a narrow phone", async ({ page }) => {
+  const { state, failures } = await prepare(page, ["purchasing:view"]);
+  const view = comparisonFixture();
+  state.view = view;
+  const costs = view.lineCosts!;
+  costs.lines.forEach(line => { line.landed = null; });
+  costs.landedIssue = "Check the shipment allocation.";
+  view.sources.invoices[0].href = null;
+  view.exceptions.push({ code: "PAYMENT_EVIDENCE_REVIEW", owner: "ap", message: "Check the payment applications.", sourceId: "8" });
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.goto(overview);
+  await expect(page.getByText(/Check the shipment allocation/)).toBeVisible();
+  await expect(link(page, "Review bills and payments")).toHaveAttribute("href", /^\/purchase-orders\/17\?tab=payments&/);
+  await expect(page.getByRole("region", { name: "Costing", exact: true }).getByRole("link", { name: "Shipments and costs" })).toBeVisible();
+  await page.getByRole("button", { name: "Compare Card storage box" }).click();
+  await expect(page.getByRole("region", { name: "Unit costs", exact: true }).getByText("$0.5350", { exact: true })).toBeVisible();
+  await expect(link(page, "Review TEST-INV-71")).toHaveCount(0);
+  await expect(link(page, "Open TEST-INV-71")).toHaveCount(0);
+  await expect(page.getByText("$0.5750")).toHaveCount(0);
+  expect(await page.locator("[data-app-scroll-container]").evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  expect(failures).toEqual([]);
+});
+
+test("separates unmatched pieces from a price difference and avoids double counting credits", async ({ page }) => {
+  const { state, failures } = await prepare(page);
+  const view = comparisonFixture();
+  state.view = view;
+  const line = view.order.lines[0];
+  line.openPieces = 50;
+  line.receivedPieces = 950;
+  view.balances.receivedPieces = 15950;
+  view.balances.openPieces = 50;
+  view.balances.unassignedPieces = 50;
+  view.sources.shipments.push({ id: "43", number: "TEST-SHIP-43", status: "in_transit", href: "/shipments/43?tab=lines" });
+  view.balances.creditedCents = 67500;
+  view.balances.outstandingCents = 0;
+  view.balances.advanceCents = 20000;
+  view.balances.unappliedAdvanceCents = 10000;
+  view.lineCosts!.lines[0].billing!.unmatchedPieces = 50;
+  view.completion!.physical = { state: "open", label: "Partially received", detail: "50 pieces still expected.", actionId: null };
+  await page.goto(overview);
+  const goods = page.getByRole("region", { name: "Physical", exact: true });
+  await expect(goods.getByRole("progressbar")).toHaveAttribute("aria-valuetext", ">99% received");
+  await expect(goods.getByText("2 shipments")).toBeVisible();
+  await expect(link(page, "TEST-SHIP-42")).toHaveCount(1);
+  await expect(link(page, "TEST-SHIP-43")).toHaveCount(1);
+  const finance = page.getByRole("region", { name: "Financial", exact: true });
+  await expect(finance.getByRole("progressbar")).toHaveAttribute("aria-valuetext", "100% paid or credited");
+  await expect(finance.getByText("Advance still available · $100.00")).toBeVisible();
+  const warning = page.getByRole("region", { name: "Needs attention" }).getByRole("listitem").filter({ hasText: "Storage carton" });
+  await expect(warning).toContainText("50 billed pieces unmatched to receipts");
+  await expect(warning).not.toContainText("above PO");
+  await warning.getByRole("button").click();
+  await expect(page.locator("#order-line-1")).toBeFocused();
+  expect(failures).toEqual([]);
+});
+
 test("overview keeps list filters, expanded details and keyboard focus through shipment navigation", async ({ page }, info) => {
   const { state, failures } = await prepare(page);
   state.view.completion = progress();
@@ -244,7 +399,9 @@ test("zero, unknown and restricted values stay distinct, including a narrow dark
   const area = page.getByTestId("procurement-order-workspace");
   await expect(area.getByText(/Check the invoice allocations/)).toBeVisible();
   await expect(area.getByLabel("Order balances").getByText("0", { exact: true })).toBeVisible();
-  await expect(area.getByLabel("Order balances").getByText("Unavailable")).toBeVisible();
+  await expect(area.getByRole("region", { name: "Financial", exact: true }).getByText("Unavailable")).toBeVisible();
+  await expect(area.getByRole("region", { name: "Physical", exact: true }).getByText("Unavailable")).toBeVisible();
+  await expect(area.getByRole("progressbar")).toHaveCount(0);
   await expect(link(page, "TEST-RECEIPT-31")).toHaveCount(0);
   await expect(area.getByText("TEST-RECEIPT-31")).toBeVisible();
   await expect(link(page, "Find delivery")).toHaveCount(0);

@@ -36,7 +36,7 @@ test("find a simple order, count cases, stage at the default dock and verify dir
   await count.fill("20");
   await page.getByTestId("btn-complete-line-" + line.id).filter({ visible: true }).click();
   await expect(page.getByLabel("Received count confirmed for line " + line.id, { exact: true }).filter({ visible: true })).toBeVisible();
-  await expect(page.getByText("Count saved", { exact: true })).toBeHidden();
+  expect(await page.getByText("Count saved", { exact: true }).count()).toBe(0);
   await snapshot("count");
   await page.getByTestId("btn-close-receipt").click();
   const dialog = page.getByTestId("dock-review");

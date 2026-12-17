@@ -628,7 +628,6 @@ DEF-456,25,,,5.00,,Location TBD`;
       queryClient.invalidateQueries({ queryKey: ["/api/receiving"] });
       if (!isCurrentReceiptNavigation(context)) return;
       setSelectedReceipt(data);
-      toast({ title: "Receipt opened for receiving" });
     },
     onError: (_cause, _variables, context) => {
       if (isCurrentReceiptNavigation(context)) setReceiptSettingsError("Receipt opening was not confirmed. Load the latest receipt before continuing.");
@@ -874,8 +873,6 @@ DEF-456,25,,,5.00,,Location TBD`;
         setLegacyResolveVariant(null);
         setShowResolveDialog(false);
         toast({ title: "Receive unit confirmed", description: variables.updates.confirmLegacyUnit ? "The existing counts now have an explicitly confirmed unit." : "Expected, received and damaged piece totals were preserved." });
-      } else if ("receivedQty" in variables.updates) {
-        toast({ title: "Count saved", description: updatedLine.status === "overage" ? "The received count exceeds the expected quantity. Review the difference before closing." : undefined });
       }
     },
     onError: (cause: Error & { status?: number }, variables, context) => {
@@ -1133,16 +1130,19 @@ DEF-456,25,,,5.00,,Location TBD`;
     }
     const draft = countDrafts[line.id];
     const factor = recordedReceivingFactor(line);
+    const complete = line.status === "complete" || line.status === "counted_zero";
+    // Keep feedback on the line so it cannot cover Review receipt on a phone.
+    // A draft or ambiguous response must not confirm a previously saved count.
+    const verified = !draft && hasReceivingUnitVersion(line) && factor !== null && !unitErrors[line.id];
     return <ReceivingCountControl
       lineId={line.id}
       unitDescription={factor === null ? "The count unit needs confirmation." : factor === 1 ? "Count individual pieces." : `Count in packs of ${factor.toLocaleString("en-US")} pieces.`}
       value={draft?.value ?? (pendingCount(line) ? "" : String(line.receivedQty))}
       hasDraft={!!draft}
-      showSave={!(line.status === "complete" || line.status === "counted_zero") || !!draft}
-      // A stale or ambiguous response must not leave a green confirmation on
-      // the previous count after its draft is discarded; verify the source first.
-      confirmed={(line.status === "complete" || line.status === "counted_zero") && !draft && hasReceivingUnitVersion(line) && recordedReceivingFactor(line) !== null && !unitErrors[line.id]}
-      disabled={adjustmentBlocked || entryMutation.isPending || quarantineCommandPending || updateReceiptMutation.isPending || !!receiptSettingsError || !!savingLineIds[line.id] || completeAllMutation.isPending || reloadingUnits || recordedReceivingFactor(line) === null || !!unitErrors[line.id]?.needsRefresh}
+      showSave={!complete || !!draft}
+      confirmed={complete && verified}
+      savedVariance={verified && (line.status === "partial" || line.status === "overage") ? line.status : null}
+      disabled={adjustmentBlocked || entryMutation.isPending || quarantineCommandPending || updateReceiptMutation.isPending || !!receiptSettingsError || !!savingLineIds[line.id] || completeAllMutation.isPending || reloadingUnits || factor === null || !!unitErrors[line.id]?.needsRefresh}
       discardDisabled={!!savingLineIds[line.id]}
       compact={false}
       inline
@@ -1250,7 +1250,6 @@ DEF-456,25,,,5.00,,Location TBD`;
       queryClient.invalidateQueries({ queryKey: ["/api/receiving"] });
       if (!isCurrentReceiptNavigation(context)) return;
       setSelectedReceipt(data.order);
-      toast({ title: "Counts saved", description: "Positive entered counts were preserved. Review any partial quantities before closing." });
     },
     onError: (cause: Error, variables, context) => {
       if (!isCurrentReceiptNavigation(context)) return;
@@ -2157,9 +2156,11 @@ DEF-456,25,,,5.00,,Location TBD`;
                 <DialogTitle className="flex flex-wrap items-center gap-2">
                   <FileText className="h-5 w-5" />
                   <span className="text-base md:text-lg">Receipt {selectedReceipt.receiptNumber}</span>
-                  <StatusPill tone={selectedReceipt.status === "closed" ? "positive" : "info"}>
-                    {STATUS_BADGES[selectedReceipt.status]?.label || selectedReceipt.status}
-                  </StatusPill>
+                  <span aria-live="polite" aria-atomic="true">
+                    <StatusPill tone={selectedReceipt.status === "closed" ? "positive" : "info"}>
+                      {STATUS_BADGES[selectedReceipt.status]?.label || selectedReceipt.status}
+                    </StatusPill>
+                  </span>
                 </DialogTitle>
                 <DialogDescription className="text-xs md:text-sm">
                   {selectedReceipt.vendor?.name || (selectedReceipt.sourceType === "initial_load" ? "Initial inventory load" : "Count accepted goods. Record damaged or unexpected items separately.")}
@@ -2332,6 +2333,13 @@ DEF-456,25,,,5.00,,Location TBD`;
                   )}
                 </div>
 
+                {/* Only acknowledge the exact receipt snapshot returned by Fill uncounted. */}
+                {completeAllMutation.isSuccess && completeAllMutation.data.order === selectedReceipt &&
+                  Object.keys(countDrafts).length === 0 && Object.keys(unitErrors).length === 0 && (
+                    <p role="status" className="text-sm text-muted-foreground">
+                      Counts saved. Existing counts were preserved. Review any partial quantities before closing.
+                    </p>
+                  )}
                 {selectedReceipt.status === "closed" && !receiptReversalCapability.allowed && <div className="space-y-2 text-sm"><p>{receiptReversalCapability.reason}</p><Button variant="outline" size="sm" onClick={() => setReceiptLoadAttempt(attempt => attempt + 1)}>Reload receipt return history</Button></div>}
                 {selectedReceipt.status === "closed" && !reversal.allowed && <p className="text-sm text-muted-foreground">Purchasing approval and receipt correction permissions are required.</p>}
                 {!quarantineAcceptAll.allowed && quarantineAcceptAll.reason && (selectedReceipt.status === "open" || selectedReceipt.status === "receiving") && <p className="text-sm text-muted-foreground">Accept all: {quarantineAcceptAll.reason}</p>}

@@ -30,6 +30,14 @@ test("a purchasing viewer follows the order overview to its shipment and returns
   expect(workspace.order).toMatchObject({ id: String(id), poNumber: "CONNECTED-PO-A", totalCents: 2500 });
   expect(workspace.balances.orderedPieces).toBe(25);
   expect(workspace.approvalReview).toBeNull();
+  expect(response.request().headers().prefer).toBe('include="line-costs"');
+  expect(response.headers()["preference-applied"]).toBe('include="line-costs"');
+  expect(workspace.lineCosts?.lines).toMatchObject([{
+    orderCents: 2500, unitMills: 10000,
+    billing: { billedCents: 2500, billedPieces: 25, unmatchedPieces: 25, invoiceIds: [String(backend.navigation.goodsInvoiceId)] },
+  }]);
+  await expect(page.getByRole("region", { name: "Needs attention" })).toContainText("25 billed pieces unmatched to receipts");
+  await expect(page.getByRole("region", { name: "Unit costs", exact: true })).toContainText("$1.0000");
   await expect(page.getByRole("heading", { name: "Connected goods supplier", level: 1 })).toBeVisible();
   await expect(page.getByLabel("Order balances")).toContainText("$25.00");
   if (!workspace.completion) throw new Error("The connected workspace is missing completion evidence.");

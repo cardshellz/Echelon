@@ -94,7 +94,34 @@ export const orderCompletionSchema = z.object({
 });
 export type OrderCompletion = z.infer<typeof orderCompletionSchema>;
 
+// An opt-in staff read. The default v1 response, agent scope and approval
+// precondition do not change when the overview requests cost comparisons.
+export const lineCostPreference = 'include="line-costs"';
+const signedAmount = z.number().int().safe();
+const lineBilling = z.object({
+  invoiceIds: z.array(workspaceId).min(1),
+  billedPieces: z.number().int().safe().nonnegative(),
+  unmatchedPieces: z.number().int().safe().nonnegative(),
+  billedCents: signedAmount,
+  unitMills: signedAmount.nullable(),
+  differenceCents: signedAmount.nullable(),
+  priceVariance: z.boolean(),
+}).strict();
+export type WorkspaceLineBilling = z.infer<typeof lineBilling>;
+
+const workspaceLineCosts = z.object({
+  lines: z.array(z.object({
+    lineId: workspaceId, orderCents: signedAmount.nullable(), unitMills: signedAmount.nullable(),
+    billing: lineBilling.nullable(),
+    landed: z.object({ totalCents: signedAmount, pieces: z.number().int().safe().positive() }).strict().nullable(),
+  }).strict()),
+  landedIssue: label.nullable(),
+  adjustmentCents: signedAmount.nullable(),
+}).strict();
+export type WorkspaceLineCosts = z.infer<typeof workspaceLineCosts>;
+
 export const procurementWorkspaceSchema = workspaceSnapshotSchema.extend({
+  lineCosts: workspaceLineCosts.optional(),
   completion: orderCompletionSchema.optional(),
   order: order.omit({ createdBy: true, recommendationOwned: true }),
   sources: z.object({
@@ -107,6 +134,39 @@ export const procurementWorkspaceSchema = workspaceSnapshotSchema.extend({
   for (const rows of [view.order.lines, ...Object.values(view.sources)]) {
     if (new Set(rows.map(row => row.id)).size !== rows.length) {
       ctx.addIssue({ code: "custom", message: "Repeated workspace document or line" });
+    }
+  }
+  if (view.lineCosts) {
+    if (view.approvalReview || ["draft", "pending_approval", "cancelled"].includes(view.order.status)) {
+      ctx.addIssue({ code: "custom", message: "Line comparisons require an active or completed order" });
+    }
+    const lines = new Map(view.order.lines.map(line => [line.id, line]));
+    const invoices = new Set(view.sources.invoices.filter(invoice => invoice.status !== "voided").map(invoice => invoice.id));
+    const costs = view.lineCosts.lines;
+    if (costs.length !== lines.size || new Set(costs.map(line => line.lineId)).size !== costs.length) {
+      ctx.addIssue({ code: "custom", message: "Line costs must cover each purchase line exactly once" });
+    }
+    for (const row of costs) {
+      const line = lines.get(row.lineId);
+      const bill = row.billing;
+      if (!line || (row.landed && view.lineCosts.landedIssue)) {
+        ctx.addIssue({ code: "custom", message: "Line costs disagree with the order or invoice evidence" });
+        continue;
+      }
+      if (!bill) continue;
+      if (bill.unmatchedPieces > bill.billedPieces) {
+        ctx.addIssue({ code: "custom", message: "Unmatched quantity exceeds invoiced quantity" });
+      }
+      if (new Set(bill.invoiceIds).size !== bill.invoiceIds.length || bill.invoiceIds.some(id => !invoices.has(id))) {
+        ctx.addIssue({ code: "custom", message: "Line costs must use unique active invoice sources" });
+      }
+      if (bill.differenceCents !== null && (row.orderCents === null || !bill.billedPieces
+        || line.orderedPieces !== bill.billedPieces
+        || ![bill.billedCents, row.orderCents, bill.differenceCents].every(Number.isSafeInteger)
+        || BigInt(bill.billedCents) - BigInt(row.orderCents) !== BigInt(bill.differenceCents)
+        || (bill.differenceCents !== 0 && !bill.priceVariance))) {
+        ctx.addIssue({ code: "custom", message: "Invalid invoice line difference" });
+      }
     }
   }
   const seen = new Set<WorkspaceActionId>();

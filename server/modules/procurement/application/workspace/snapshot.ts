@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
-import { workspaceSnapshotSchema, type WorkspaceSnapshot } from "@shared/procurement/workspace";
+import { workspaceSnapshotSchema, type WorkspaceLineCosts, type WorkspaceSnapshot } from "@shared/procurement/workspace";
 import { canonicalJson } from "@shared/utils/canonical-json";
+import { centsToMills } from "@shared/utils/money";
 import type { Transaction } from "../purchase-workspace-read";
-import { readWorkspaceApEvidence } from "../ap-completion";
+import { projectWorkspaceBilling, readWorkspaceApEvidence } from "../ap-completion";
+import { readWorkspaceLandedCosts } from "../workspace-landed-costs";
 import { readAp } from "../../infrastructure/workspace/ap";
 import { readCosting } from "../../infrastructure/workspace/costing";
 import { readInventory } from "../../infrastructure/workspace/inventory";
@@ -16,7 +18,7 @@ export async function readWorkspaceSnapshot(reader: Transaction, orderId: number
   return (await readWorkspaceSettlement(reader, orderId))?.snapshot ?? null;
 }
 
-export async function readWorkspaceSettlement(reader: Transaction, orderId: number) {
+export async function readWorkspaceSettlement(reader: Transaction, orderId: number, includeLineCosts = false) {
   const purchase = await readPurchasing(reader, orderId);
   if (!purchase) return null;
   const { scope, products, approvalReview } = purchase;
@@ -46,5 +48,23 @@ export async function readWorkspaceSettlement(reader: Transaction, orderId: numb
     contract: "procurement.order.v1", view, purchasing: purchase.evidence, shipping: shipping.evidence,
     receiving: receiving.evidence, inventory: inventory.evidence, costing: costs.evidence, ap: ap.evidence,
   })).digest("hex");
-  return { snapshot: workspaceSnapshotSchema.parse({ ...view, version }), ap: settlement?.completion };
+  const snapshot = workspaceSnapshotSchema.parse({ ...view, version });
+  // The optional staff comparison must never change approval or completion
+  // evidence. Only post-approval orders have an active AP and cost assessment.
+  let lineCosts: WorkspaceLineCosts | undefined;
+  if (includeLineCosts && settlement) {
+    const lines = purchase.costLines.filter(line => line.lineType === "product").map(line => ({
+      ...line, unitCostMills: line.unitCostMills ?? centsToMills(line.unitCostCents),
+    }));
+    const billing = projectWorkspaceBilling(orderId, settlement, lines);
+    const landed = await readWorkspaceLandedCosts(reader, orderId, purchase.costHeader, purchase.costLines);
+    lineCosts = {
+      lines: lines.map(line => ({
+        lineId: String(line.id), orderCents: line.lineTotalCents, unitMills: line.unitCostMills,
+        billing: billing.get(line.id) ?? null, landed: landed.lines.get(line.id) ?? null,
+      })),
+      landedIssue: landed.issue, adjustmentCents: landed.adjustmentCents,
+    };
+  }
+  return { snapshot, ap: settlement?.completion, lineCosts };
 }
