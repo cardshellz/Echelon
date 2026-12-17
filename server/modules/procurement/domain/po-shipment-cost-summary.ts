@@ -3,6 +3,7 @@ import {
   type PoShipmentCostSummary,
 } from "@shared/procurement/po-shipment-cost-summary";
 import { z } from "zod";
+import { readIntegerCents } from "@shared/money-read";
 import { isCostReconciliationPosted, resolveCostPostingStatus } from "@shared/procurement/cost-posting-status";
 import { shipmentCostExceptionSchema } from "@shared/procurement/shipment-cost-exception";
 import {
@@ -89,14 +90,7 @@ export interface PoShipmentCostLine {
 }
 
 function safeAmount(value: bigint): number {
-  if (
-    value > BigInt(Number.MAX_SAFE_INTEGER) ||
-    value < -BigInt(Number.MAX_SAFE_INTEGER)
-  )
-    throw new RangeError(
-      "Shipment cost summary exceeds supported integer precision",
-    );
-  return Number(value);
+  return readIntegerCents(value, "Shipment cost summary", true);
 }
 
 /** Supplier contractual totals and allocated shipment charges remain distinct.

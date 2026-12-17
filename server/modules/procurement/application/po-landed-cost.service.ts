@@ -24,6 +24,7 @@ import {
   type RecordedCostRevision,
 } from "../../inventory/cost-application-public.api";
 import { recordCostRevision } from "../infrastructure/cost-source-revision.repository";
+import { projectDirectPoLandedCosts } from "../domain/po-landed-cost-projection";
 import {
   allocatePoLandedCostsAcrossLines,
   buildPoLandedCostRevisionInputs,
@@ -207,19 +208,7 @@ export function createPoLandedCostService(
       const shipmentInfo = await hasActiveInboundShipmentForPo(tx, purchaseOrderId);
       const charges = await readPoLandedCostRecords(tx, purchaseOrderId);
       const lines = await readPoProductLinesForLandedCosts(tx, purchaseOrderId);
-      const allocated = allocatePoLandedCostsAcrossLines(purchaseOrderId, lines, charges);
-      return poLandedCostsResponseSchema.parse({
-        purchaseOrderId,
-        currency: "USD",
-        hasActiveInboundShipment: shipmentInfo.hasShipment,
-        totalCents: allocated.totalCents,
-        freightCents: allocated.freightCents,
-        dutyCents: allocated.dutyCents,
-        otherCents: allocated.otherCents,
-        charges,
-        pendingChargeIds: allocated.pendingChargeIds,
-        lineAllocations: allocated.lineAllocations,
-      });
+      return projectDirectPoLandedCosts(purchaseOrderId, lines, charges, shipmentInfo.hasShipment);
     });
   }
 

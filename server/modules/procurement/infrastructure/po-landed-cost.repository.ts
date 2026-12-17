@@ -177,7 +177,17 @@ export async function readPoLandedCostRecordsForOrders(
   tx: CostEvidenceTransaction,
   purchaseOrderIds: readonly number[],
 ): Promise<PoLandedCostRecord[]> {
-  if (!purchaseOrderIds.length || !(await hasPoLandedCostsTable(tx))) return [];
+  return (await readPoLandedCostHistory(tx, purchaseOrderIds)) ?? [];
+}
+
+/** Disambiguate unavailable history from a verified absence of direct charges.
+ * Older callers retain the empty-list behavior of the original records API. */
+export async function readPoLandedCostHistory(
+  tx: CostEvidenceTransaction,
+  purchaseOrderIds: readonly number[],
+): Promise<PoLandedCostRecord[] | null> {
+  if (!purchaseOrderIds.length) return [];
+  if (!(await hasPoLandedCostsTable(tx))) return null;
   const res = await tx.execute(sql`
     SELECT
       c.*,

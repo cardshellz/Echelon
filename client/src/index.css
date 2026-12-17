@@ -5,6 +5,7 @@
 @import "./design-system/theme.css";
 @import "./design-system/controls.css";
 @import "./design-system/workspace.css";
+@import "./design-system/comparison.css";
 
 @custom-variant dark (&:is(.dark *));
 

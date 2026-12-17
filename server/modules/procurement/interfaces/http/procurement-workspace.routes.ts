@@ -2,7 +2,7 @@ import type { Express, Request, Response } from "express";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { purchaseApprovalInputSchema } from "@shared/procurement/purchase-approval-command";
-import { workspaceId, workspaceCommandError, workspaceCommandKey } from "@shared/procurement/workspace";
+import { lineCostPreference, workspaceId, workspaceCommandError, workspaceCommandKey } from "@shared/procurement/workspace";
 import { FinancialCommandError } from "../../../../platform/commands/transactional-command.service";
 import { logger } from "../../../../platform/observability/logger";
 import type { PurchasingService } from "../../application/purchasing.service";
@@ -62,8 +62,10 @@ export function registerProcurementWorkspace(app: Express, services: WorkspaceSe
     res.setHeader("Cache-Control", "private, no-store");
     try {
       const identity = parseRequest(req);
-      const view = await services.readWorkspaceOrder(identity, readId(req));
+      res.vary("Prefer");
+      const view = await services.readWorkspaceOrder(identity, readId(req), req.get("Prefer") === lineCostPreference);
       if (!view) fail(404, "WORKSPACE_ORDER_NOT_FOUND", "Purchase order unavailable.");
+      if (view.lineCosts) res.setHeader("Preference-Applied", lineCostPreference);
       res.setHeader("ETag", '"' + view.version + '"');
       return res.json(view);
     } catch (error) {

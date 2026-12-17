@@ -4,10 +4,11 @@ import { eq } from "drizzle-orm";
 import * as schema from "@shared/schema";
 import { createInventoryCutoverTestDatabase, type InventoryCutoverTestDatabase } from "../../../inventory/__tests__/fixtures/inventory-cutover-database";
 import { purchaseApprovalLinesFingerprint } from "../../application/purchase-approval-review";
-import { readWorkspaceSnapshot } from "../../application/workspace/snapshot";
+import { readWorkspaceSettlement, readWorkspaceSnapshot } from "../../application/workspace/snapshot";
 import { orderActions } from "../../application/workspace/actions";
 import type { WorkspaceAuthority } from "../../application/workspace/authority";
 import { installWorkspaceTables } from "./workspace-snapshot.fixture";
+import { fixtureTable } from "./shipment-line-fixture";
 
 const run = process.env.ECHELON_TEST_DATABASE_URL && process.env.ECHELON_TEST_DATABASE_DISPOSABLE === "true" ? describe : describe.skip;
 const snapshotRead = { isolationLevel: "repeatable read", accessMode: "read only" } as const;
@@ -20,6 +21,8 @@ run.sequential("Procurement owner reads in a single PostgreSQL snapshot", () => 
   beforeAll(async () => {
     context = await createInventoryCutoverTestDatabase(process.env.ECHELON_TEST_DATABASE_URL, true, "SELECT 1");
     await installWorkspaceTables(context.pool);
+    await context.pool.query("CREATE SCHEMA IF NOT EXISTS catalog");
+    await context.pool.query(fixtureTable(schema.productVariants));
     db = drizzle(context.pool, { schema, logger: { logQuery(query) { statements.push(query); } } });
     await context.pool.query(`
       INSERT INTO procurement.vendors(id,code,name) VALUES (1,'V1','Test supplier');
@@ -38,6 +41,22 @@ run.sequential("Procurement owner reads in a single PostgreSQL snapshot", () => 
     statements.length = 0;
     expect(await snapshot(1000)).toBeNull();
     expect(statements.filter(text => /^select/i.test(text))).toHaveLength(1);
+  });
+
+  it("loads post-approval price evidence in the same read-only snapshot without changing the approval version", async () => {
+    statements.length = 0;
+    await db.transaction(async tx => {
+      const draft = await readWorkspaceSettlement(tx, 1, true);
+      expect(draft?.lineCosts).toBeUndefined();
+      const basic = await readWorkspaceSettlement(tx, 2);
+      const comparison = await readWorkspaceSettlement(tx, 2, true);
+      expect(comparison?.snapshot).toEqual(basic?.snapshot);
+      expect(basic?.lineCosts).toBeUndefined();
+      expect(comparison?.lineCosts?.lines).toMatchObject([
+        { lineId: "20", orderCents: 10000, unitMills: 10000, billing: null },
+      ]);
+    }, snapshotRead);
+    expect(statements.some(text => /\b(?:update|insert|delete|truncate|for share|pg_advisory)\b/i.test(text))).toBe(false);
   });
 
   it("keeps recommendation drafts reviewable but omits edit for either a handoff or a legacy marker", async () => {
@@ -201,6 +220,12 @@ run.sequential("Procurement owner reads in a single PostgreSQL snapshot", () => 
     expect(paid?.order.financialStatus).toBe("payment_due");
     expect(paid?.sources.payments.map(row => row.number)).toEqual(["PAY-110", "PAY-111", "PAY-112"]);
     expect(paid?.exceptions).toEqual([]);
+    const compared = await db.transaction(tx => readWorkspaceSettlement(tx, 5, true), snapshotRead);
+    expect(compared?.snapshot).toEqual(paid);
+    expect(compared?.lineCosts?.lines).toMatchObject([{
+      lineId: "50", orderCents: 10000, unitMills: 10000,
+      billing: { invoiceIds: ["101"], billedPieces: 100, billedCents: 10000, differenceCents: 0, priceVariance: false },
+    }]);
 
     await context.pool.query("UPDATE procurement.ap_payments SET total_amount_cents=2500 WHERE id=110");
     const invalid = await snapshot(5);
