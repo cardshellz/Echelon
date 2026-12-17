@@ -56,3 +56,28 @@ Scope: pick progress, stock issue, and stock reversal. An independent inline
 replenishment task initiated before the canonical stock transaction remains a
 separate inventory-owned operation; this is not proof of its handoff fencing.
 No production writes or handheld check were performed.
+
+## Lower-impact rollout
+
+The merged #2228 migration never applied to Echelon production: a live orders
+reader can prevent its ACCESS EXCLUSIVE lock from being granted. Keep that
+migration file and metadata immutable. Migration execution, clean database
+builds and schema comparison use the same pinned supersession; a skipped
+migration is not written to the applied ledger. Existing databases with the
+old recovery trigger keep their generation and genuine applied history.
+
+The successor keeps a sparse order-generation table and increments it inside
+the assignment transaction. A trigger installation is compatible with ordinary
+orders reads, not with conflicting orders writes. The command-table column and
+trigger installation both use a short lock timeout. The admission revision is
+stored separately from the request/canonical receipt JSON; the original
+idempotency hash and old reader wire shape are unchanged. The physical writer
+loads that admission after taking the existing orders lock. This does not
+authorize a partial/live command replay or promise rollback restores the new
+writer's safety rules: drain old in-flight writers at rollout, and pause picker
+activity if returning to an older writer.
+
+Release acceptance: check the exact migration ledger, table + enabled trigger,
+current Heroku commit and healthy web process; no synthetic live stock writes.
+Actual handheld timing and independently committed pre-pick replenishment or
+short-claim refresh are not covered by this rollout.

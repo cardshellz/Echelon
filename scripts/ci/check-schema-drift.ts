@@ -40,7 +40,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import pg from "pg";
 import { transformProductionDump } from "../migrations/baseline-format.mjs";
-import { MigrationPolicyError, validateMigrationDirectory } from "../migrations/migration-policy.mjs";
+import { MigrationPolicyError } from "../migrations/migration-policy.mjs";
+import { activeMigrationFiles } from "../migrations/active-migrations.mjs";
 import {
   APPLIED_MIGRATIONS_FILENAME, HEARTBEAT_FILENAME, STRUCTURE_FILENAME, verifyPublication,
 } from "../migrations/production-structure.mjs";
@@ -127,7 +128,7 @@ async function loadStructure(databaseUrl: URL, ssl: ReturnType<typeof localSslFr
 async function compareWithProduction(options: DriftCheckOptions, env: NodeJS.ProcessEnv, now: Date): Promise<StructureComparison> {
   const adminUrl = adminUrlFromEnv(env);
   const ssl = localSslFromEnv(env);
-  const repositoryMigrations = validateMigrationDirectory(MIGRATIONS_DIR);
+  const repositoryMigrations = activeMigrationFiles(MIGRATIONS_DIR);
   const selfCheck = options.source.kind === "self-check";
 
   const admin = new pg.Client({ connectionString: adminUrl.toString(), ssl, statement_timeout: ADMIN_STATEMENT_TIMEOUT_MS });

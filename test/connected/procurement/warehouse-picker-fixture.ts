@@ -18,7 +18,7 @@ export async function seedConnectedPicker(pool: Pool) {
       await pool.query(fixtureTable(t));
   }
   await pool.query(readFileSync("migrations/0703_corrective_picking.sql","utf8"));
-  await pool.query(readFileSync("migrations/900000090000022280001_picker_assignment_revision.sql","utf8"));
+  await pool.query(readFileSync("migrations/900000091000022290001_online_picker_assignment_fence.sql","utf8"));
   await pool.query("DROP TABLE inventory.availability_claim_dispatch_movements; DROP TABLE inventory.availability_claim_dispatch_receipts");
   await pool.query(readFileSync("migrations/0662_inventory_availability_claim_dispatch.sql","utf8"));
   for (const table of ["availability_claim_dispatch_movements","availability_claim_dispatch_receipts"]) {
@@ -143,6 +143,6 @@ export async function replaceConnectedPickerClaim(pool: Pool, claimId: string, s
 }
 
 export async function readConnectedPickerCommand(pool: Pool) {
-  return (await pool.query(`SELECT command_key, canonical_request, physical_receipt
+  return (await pool.query(`SELECT command_key, request_payload, canonical_request, physical_receipt, assignment_revision::text
     FROM wms.picking_commands WHERE order_item_id=11 ORDER BY created_at DESC LIMIT 1`)).rows[0] ?? null;
 }

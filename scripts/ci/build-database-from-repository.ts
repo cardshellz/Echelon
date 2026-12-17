@@ -15,7 +15,7 @@
  */
 import { randomUUID } from "node:crypto";
 import pg from "pg";
-import { validateMigrationDirectory } from "../migrations/migration-policy.mjs";
+import { activeMigrationFiles } from "../migrations/active-migrations.mjs";
 import {
   ADMIN_STATEMENT_TIMEOUT_MS, CheckError, MIGRATIONS_DIR,
   adminUrlFromEnv, databaseUrlOn, localSslFromEnv, runMigrationRunner,
@@ -26,7 +26,7 @@ async function main(): Promise<void> {
   const ssl = localSslFromEnv(process.env);
   const databaseName = `echelon_from_repository_${randomUUID().replace(/-/g, "")}`;
   const databaseUrl = databaseUrlOn(adminUrl, databaseName);
-  const files = validateMigrationDirectory(MIGRATIONS_DIR);
+  const files = activeMigrationFiles(MIGRATIONS_DIR);
 
   const admin = new pg.Client({ connectionString: adminUrl.toString(), ssl, statement_timeout: ADMIN_STATEMENT_TIMEOUT_MS });
   await admin.connect();

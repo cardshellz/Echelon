@@ -45,6 +45,7 @@ const recordSchema = z
   .object({
     command_key: keySchema,
     request_payload: requestSchema,
+    assignment_revision: z.string().regex(/^(0|[1-9][0-9]*)$/).nullish(),
     order_id: z.number().int().positive(),
     order_item_id: z.number().int().positive(),
     request_hash: z.string().regex(/^[a-f0-9]{64}$/),
@@ -69,16 +70,40 @@ export function assertPickingAssignmentRevision(expected: string | undefined, cu
 }
 
 export async function requirePreparedPickingAssignment(database: Transaction, command: PickingCommandRecord) {
-  const expected = command.request_payload.pickingAssignmentRevision;
+  const expected = preparedPickingAssignmentRevision(command);
   if (expected === undefined) {
     throw new IntegrityError("This unsaved request predates assignment checks. Refresh the queue and verify the physical count.", {
       reason: "picking_assignment_refresh_required",
     });
   }
-  const check = await database.execute(sql`SELECT picking_assignment_revision::text AS revision
-    FROM wms.orders WHERE id=${command.order_id}`);
   // Fast rejection before touching a claim; the physical owner checks again under lock.
+  await assertCurrentPickingAssignment(database, command.order_id, expected);
+}
+
+export function preparedPickingAssignmentRevision(command?: PickingCommandRecord | null): string | undefined {
+  return command?.assignment_revision ?? command?.request_payload.pickingAssignmentRevision;
+}
+
+export async function assertCurrentPickingAssignment(database: Transaction, orderId: number, expected?: string) {
+  if (expected === undefined) return;
+  const check = await database.execute(sql`SELECT wms.current_order_picking_assignment_revision(${orderId}) AS revision`);
   assertPickingAssignmentRevision(expected, check.rows[0]?.revision);
+}
+
+/** The caller already holds the order lock. The admission token travels in
+ * separately stored server metadata, never in the rollback-compatible receipt. */
+export async function assertCanonicalPickingAssignment(
+  client: CanonicalClaimTransactionClient, orderId: number, key: string,
+) {
+  if (!keySchema.safeParse(key).success) return;
+  const { rows } = await client.query(
+    "SELECT COALESCE(to_jsonb(c)->>'assignment_revision', request_payload->>'pickingAssignmentRevision') AS expected FROM wms.picking_commands c WHERE command_key=$1 AND order_id=$2",
+    [key, orderId],
+  );
+  const expected = rows[0]?.expected;
+  if (typeof expected !== "string") return;
+  const current = await client.query("SELECT wms.current_order_picking_assignment_revision($1) AS revision", [orderId]);
+  assertPickingAssignmentRevision(expected, current.rows[0]?.revision);
 }
 
 export const MAX_PICKING_FOLLOWUP_ATTEMPTS = 10;
@@ -119,7 +144,7 @@ export async function preparePickingCommand(
   assignmentActor?: string,
 ): Promise<PickingCommandRecord> {
   keySchema.parse(key);
-  const payload = requestSchema.parse(request);
+  const { pickingAssignmentRevision: _legacyAdmission, ...payload } = requestSchema.parse(request);
   if (!key.startsWith(`wms-${payload.action}:`))
     throw new ValidationError(
       "Picking command action differs from its identity",
@@ -151,9 +176,9 @@ export async function preparePickingCommand(
       throw new IntegrityError("Picking command item does not exist", {
         orderItemId: payload.itemId,
       });
-    const admitted = { ...payload };
+    let assignmentRevision: string | undefined;
     if (assignmentActor !== undefined) {
-      const result = await tx.execute(sql`SELECT assigned_picker_id, picking_assignment_revision::text AS revision
+      const result = await tx.execute(sql`SELECT assigned_picker_id, wms.current_order_picking_assignment_revision(id) AS revision
         FROM wms.orders WHERE id=${item.orderId}`);
       const assignment = result.rows[0];
       if (typeof assignment?.revision !== "string" ||
@@ -162,11 +187,16 @@ export async function preparePickingCommand(
           reason: "picking_assignment_changed",
         });
       }
-      admitted.pickingAssignmentRevision = assignment.revision;
+      assignmentRevision = assignment.revision;
     }
-    await tx.execute(sql`INSERT INTO wms.picking_commands(command_key,order_id,order_item_id,request_hash,request_payload,before_item,created_at)
-      VALUES (${key},${item.orderId},${item.id},${requestHash},${JSON.stringify(admitted)}::jsonb,${JSON.stringify(item)}::jsonb,${timestamp(clock)})
-      ON CONFLICT(command_key) DO NOTHING`);
+    const values = sql`${key},${item.orderId},${item.id},${requestHash},${JSON.stringify(payload)}::jsonb,${JSON.stringify(item)}::jsonb,${timestamp(clock)}`;
+    if (assignmentRevision === undefined) {
+      await tx.execute(sql`INSERT INTO wms.picking_commands(command_key,order_id,order_item_id,request_hash,request_payload,before_item,created_at)
+        VALUES (${values}) ON CONFLICT(command_key) DO NOTHING`);
+    } else {
+      await tx.execute(sql`INSERT INTO wms.picking_commands(command_key,order_id,order_item_id,request_hash,request_payload,before_item,created_at,assignment_revision)
+        VALUES (${values},${assignmentRevision}) ON CONFLICT(command_key) DO NOTHING`);
+    }
     const stored = await readPickingCommand(tx, key);
     if (!stored || stored.request_hash !== requestHash)
       throw new IntegrityError("Concurrent picking command input conflict", {
@@ -188,13 +218,13 @@ export async function freezeCanonicalPickingRequest(
       sql`SELECT request_payload FROM wms.picking_commands WHERE command_key=${key} FOR UPDATE`,
     );
     if (!locked.rows[0]) throw new IntegrityError("Picking command was not prepared", { commandKey: key });
-    const { pickingAssignmentRevision } = requestSchema.parse(locked.rows[0].request_payload);
+    requestSchema.parse(locked.rows[0].request_payload);
     const { pickingAssignmentRevision: _ignored, ...intent } = rawRequest;
     const request = (
       key.startsWith("wms-pick:")
         ? canonicalAvailabilityClaimPickCommandSchema
         : canonicalAvailabilityClaimUnpickCommandSchema
-    ).parse(pickingAssignmentRevision === undefined ? intent : { ...intent, pickingAssignmentRevision });
+    ).parse(intent);
     await tx.execute(sql`UPDATE wms.picking_commands SET canonical_request=${JSON.stringify(request)}::jsonb
       WHERE command_key=${key} AND canonical_request IS NULL AND physical_receipt IS NULL`);
     const command = await readPickingCommand(tx, key);
@@ -211,7 +241,7 @@ export async function freezeCanonicalPickingRequest(
         "Canonical picking request differs from its prepared identity",
         { commandKey: key },
       );
-    const frozen = command.canonical_request;
+    const { pickingAssignmentRevision: _oldRevision, ...frozen } = command.canonical_request;
     if (command.physical_receipt || key.startsWith("wms-unpick:"))
       return frozen;
     if (claimRefresh) {

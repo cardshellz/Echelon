@@ -38,7 +38,8 @@ const fixture = `CREATE SCHEMA wms; CREATE SCHEMA identity;
   ALTER TABLE identity.auth_role_permissions ADD FOREIGN KEY(role_id) REFERENCES identity.auth_roles(id);
   ALTER TABLE identity.auth_role_permissions ADD FOREIGN KEY(permission_id) REFERENCES identity.auth_permissions(id);
   ALTER TABLE wms.picking_logs ADD FOREIGN KEY(order_id) REFERENCES wms.orders(id);
-  ${readFileSync("migrations/900000090000022280001_picker_assignment_revision.sql", "utf8")}
+  CREATE TABLE wms.picking_commands (command_key text PRIMARY KEY);
+  ${readFileSync("migrations/900000091000022290001_online_picker_assignment_fence.sql", "utf8")}
 `;
 const expectedAssignment = { assignedPickerId: "picker", startedAt: "2026-10-03T10:00:00.000Z" };
 const clock = () => new Date("2026-10-03T12:00:00.000Z");
@@ -56,7 +57,7 @@ describeDatabase("picking assignment release PostgreSQL safety", () => {
     repository = createPickingAssignmentReleaseRepository(orm);
   });
   beforeEach(async () => {
-    await database.pool.query(`TRUNCATE wms.picking_logs, wms.order_items, wms.orders,
+    await database.pool.query(`TRUNCATE wms.picking_logs, wms.order_items, wms.orders, wms.order_picking_assignment_revisions,
       identity.auth_user_roles, identity.auth_role_permissions, identity.auth_roles, identity.auth_permissions, identity.users RESTART IDENTITY;
       INSERT INTO identity.users (id, username, password, role) VALUES
         ('picker', 'picker', 'not-a-login', 'picker'), ('other', 'other', 'not-a-login', 'admin'),
@@ -76,7 +77,7 @@ describeDatabase("picking assignment release PostgreSQL safety", () => {
   });
   afterAll(async () => { try { await database?.close(); } finally { vi.unstubAllEnvs(); } });
   const command = (userId = "picker") => ({ orderId, userId, expectedAssignment });
-  const state = async () => (await database.pool.query("SELECT * FROM wms.orders WHERE id = $1", [orderId])).rows[0];
+  const state = async () => (await database.pool.query("SELECT o.*, wms.current_order_picking_assignment_revision(o.id) AS picking_assignment_revision FROM wms.orders o WHERE id = $1", [orderId])).rows[0];
   const logs = async () => (await database.pool.query("SELECT * FROM wms.picking_logs ORDER BY id")).rows;
 
   it("preserves the complete order except assignment fields, every line, and records an atomic before/after audit", async () => {
