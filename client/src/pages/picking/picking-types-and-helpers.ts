@@ -1,4 +1,4 @@
-import { getPendingPickingCommand, sendPickingCommand, PickingCommandRejectedError, type StoredPickingCommand } from "@/lib/picking-command";
+import { getPendingPickingCommand, reconcileLegacyPickingCommand, sendPickingCommand, PickingCommandRejectedError, type StoredPickingCommand } from "@/lib/picking-command";
 import { pickingSourcePlanSchema, type PickingSourcePlan } from "@shared/picking-source-plan";
 import { sortByWalkPath } from "@shared/warehouse/walk-path";
 import type { PickingAssignmentSnapshot } from "@shared/types/picking-assignment-release";
@@ -269,41 +269,56 @@ export function sortPickItemsByWalkPath(items: readonly PickItem[]): PickItem[] 
 }
 
 /** Queue progress can come from a different command; only the receipt confirms this one. */
-export async function hasPendingPickReceipt(itemId: number, commandId: string): Promise<boolean> {
+async function readPendingReceipt(action: "pick" | "unpick", itemId: number, commandId: string): Promise<"committed" | "uncommitted" | "missing"> {
   const res = await fetch("/api/picking/commands/reconcile", {
     method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action: "pick", itemId, commandId, checkOnly: true }),
+    body: JSON.stringify({ action, itemId, commandId, checkOnly: true }),
   });
-  return res.ok && (await res.json())?.status === "committed";
+  if (!res.ok) return "missing";
+  const { status } = await res.json();
+  return status === "committed" || status === "uncommitted" ? status : "missing";
 }
 
-async function submitStoredUnpick(itemId: number, { commandId, payload }: StoredPickingCommand): Promise<PickResponse> {
+export async function hasPendingPickReceipt(itemId: number, commandId: string): Promise<boolean> {
+  return await readPendingReceipt("pick", itemId, commandId) === "committed";
+}
+
+async function checkLegacyAction(action: "pick" | "unpick", itemId: number, pickerId: string): Promise<void> {
+  const status = await reconcileLegacyPickingCommand(action, itemId, pickerId,
+    commandId => readPendingReceipt(action, itemId, commandId));
+  if (status === "confirmed") {
+    throw new Error("The previous action was already saved. Check the refreshed count before recording new work.");
+  }
+}
+
+async function submitStoredUnpick(itemId: number, { commandId, payload }: StoredPickingCommand, pickerId: string): Promise<PickResponse> {
   const res = await fetch(`/api/picking/items/${itemId}/unpick`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     credentials: "include",
-    body: JSON.stringify({ ...payload, commandId }),
+    body: JSON.stringify({ ...payload, commandId, expectedPickerId: pickerId }),
   });
   if (!res.ok) {
     const body = await res.json().catch(() => null);
     const message = body?.error || body?.message || "Failed to unpick item";
-    throw isDefiniteCommandRejection(res.status, body)
+    throw res.status !== 401 && res.status !== 403 && isDefiniteCommandRejection(res.status, body)
       ? new PickingCommandRejectedError(message)
       : new Error(message);
   }
   return res.json();
 }
 
-export async function unpickItem(itemId: number, qty: number, reason: string = "Picker unpick"): Promise<PickResponse> {
-  // A missing receipt proves neither failure nor cancellation. Do not replace
-  // a different retained request; offer to replay that exact request instead.
-  return sendPickingCommand("unpick", itemId, { qty, reason }, command => submitStoredUnpick(itemId, command));
+export async function unpickItem(itemId: number, qty: number, pickerId: string, reason: string = "Picker unpick"): Promise<PickResponse> {
+  await checkLegacyAction("unpick", itemId, pickerId);
+  return sendPickingCommand("unpick", itemId, { qty, reason }, command => submitStoredUnpick(itemId, command, pickerId),
+    undefined, undefined, undefined, pickerId);
 }
 
-export async function retryRetainedUnpick(itemId: number, commandId: string): Promise<PickResponse | null> {
-  const pending = getPendingPickingCommand("unpick", itemId);
+export async function retryRetainedUnpick(itemId: number, commandId: string, pickerId: string): Promise<PickResponse | null> {
+  const pending = getPendingPickingCommand("unpick", itemId, undefined, pickerId);
   if (pending?.commandId !== commandId) return null;
-  return sendPickingCommand("unpick", itemId, pending.payload, command => submitStoredUnpick(itemId, command));
+  return sendPickingCommand("unpick", itemId, pending.payload, command => submitStoredUnpick(itemId, command, pickerId),
+    undefined, undefined, undefined, pickerId);
 }
 
 export async function holdOrder(orderId: number): Promise<Order> {
@@ -352,6 +367,7 @@ export async function updateOrderItem(
 ): Promise<PickResponse> {
   const pickerId = options?.pickerId;
   if (!pickerId) throw new Error("Sign in before recording a pick.");
+  await checkLegacyAction("pick", itemId, pickerId);
   return sendPickingCommand(
     "pick",
     itemId,

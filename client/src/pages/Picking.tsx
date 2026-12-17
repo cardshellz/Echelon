@@ -370,7 +370,8 @@ function PickingWorkspace() {
 
   const handlePendingCommandConflict = (conflictError: PendingPickingCommandConflictError) => {
     const { action, itemId, pendingCommand } = conflictError;
-    if (action !== "pick" && action !== "unpick") return;
+    const pickerId = user?.id;
+    if (!pickerId || (action !== "pick" && action !== "unpick")) return;
     const retryLabel = `Retry previous ${action}`;
     toast({
       title: `Previous ${action} not confirmed`,
@@ -381,7 +382,7 @@ function PickingWorkspace() {
       action: <ToastAction altText={retryLabel} onClick={async () => {
         try {
           const retry = action === "pick" ? retryRetainedPick : retryRetainedUnpick;
-          const result = await retry(itemId, pendingCommand.commandId);
+          const result = await retry(itemId, pendingCommand.commandId, pickerId);
           if (result) toast({
             title: `Previous ${action} confirmed`,
             description: result.followupPending ? result.message : undefined,
@@ -602,8 +603,10 @@ function PickingWorkspace() {
   resendPickRef.current = (variables) => updateItemMutation.mutate(variables);
 
   const unpickItemMutation = useMutation({
-    mutationFn: ({ itemId, qty, reason }: { itemId: number; qty: number; reason?: string }) =>
-      unpickItem(itemId, qty, reason),
+    mutationFn: ({ itemId, qty, reason }: { itemId: number; qty: number; reason?: string }) => {
+      if (!user?.id) throw new Error("Sign in before recording an unpick.");
+      return unpickItem(itemId, qty, user.id, reason);
+    },
     onSuccess: (data: PickResponse) => {
       const { item: updatedItem } = data;
       if (data.followupPending) toast({ title: "Unpick recorded; follow-up pending", description: data.message, duration: 8000 });
@@ -621,7 +624,7 @@ function PickingWorkspace() {
     },
     onError: (error: Error, variables) => {
       discardOptimisticLocalOrderForItem(variables.itemId);
-      const pending = getPendingPickingCommand("unpick", variables.itemId);
+      const pending = user?.id ? getPendingPickingCommand("unpick", variables.itemId, undefined, user.id) : null;
       if (pending) {
         handlePendingCommandConflict(new PendingPickingCommandConflictError("unpick", variables.itemId, pending));
         return;

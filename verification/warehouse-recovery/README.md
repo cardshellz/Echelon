@@ -144,12 +144,13 @@ exact replay after the first committed response is discarded.
 
 ## Shared browser staff handoff
 
-Pending scanner picks use a key scoped to the authenticated picker, not just the
-order line. The pick route checks the optional expected picker against the live
+Pending scanner picks and unpicks use a key scoped to the authenticated picker, not just the
+order line. Both routes check the optional expected picker against the live
 session before preparing any command. It does not trust the expectation as
-identity, and a session change cannot clear a prior command. Older unscoped
-browser entries are intentionally not replayed or erased by the scoped client;
-resolve any remaining entries against their own receipts before rollout.
+identity, and a session change cannot clear a prior command. A legacy browser
+entry can be adopted only if the authenticated picker owns its prepared request
+in the server ledger. If already committed, tell the picker to refresh and do
+not also submit fresh work. Preserve unknown entries for operator review.
 
 TLC `PickerHandoff.cfg`: 22 generated, 12 distinct, zero queued, depth 6.
 `picker-handoff-shared-slot.cfg` violates `NoForeignReplay` (exit 12).
@@ -159,4 +160,4 @@ lost, and verify the second picker has a distinct command and only their own
 stock, cost and receipt changes. The first picker resolves their own confirmed
 receipt or retains the still-unresolved intent. This does not test a physical
 handheld, fence a request already executing during assignment release, or
-partition unpick or replenishment slots.
+partition replenishment slots.

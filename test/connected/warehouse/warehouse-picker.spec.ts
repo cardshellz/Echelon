@@ -165,7 +165,7 @@ test("stocked unpick replays the retained undo after a lost committed response",
   await expect(row).toContainText("3/6");
   const picked = await evidence();
 
-  const pendingKey = "echelon.picking.pending.v1:unpick:11";
+  const pendingKey = "echelon.picking.pending.v2:connected-picker:unpick:11";
   const pending = () => page.evaluate(key => JSON.parse(localStorage.getItem(key) ?? "null"), pendingKey);
   const requests: unknown[] = [];
   let firstStatus: number | undefined;
