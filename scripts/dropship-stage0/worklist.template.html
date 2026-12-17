@@ -1,0 +1,83 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Card Shellz .ops | Remediation worklist</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f3;color:#142d3d;font-family:"Segoe UI",Arial,sans-serif;font-size:15px;line-height:1.5}
+header{background:#0f2c3b;color:white;border-top:5px solid #42c1af}main,.wrap{max-width:1190px;margin:auto;padding:0 32px}header .wrap{padding-top:29px;padding-bottom:30px}
+.line,.stitle,.row{display:flex;align-items:center;gap:18px}.line{justify-content:space-between;color:#b5ccc9;flex-wrap:wrap;letter-spacing:.06em;font-size:12px;font-weight:600}
+.word{font-size:20px;letter-spacing:-.03em;color:white}.word em{color:#72dfca;font-style:normal}
+h1{font-size:clamp(30px,4.6vw,46px);line-height:1.12;margin:18px 0 10px;letter-spacing:-.035em}p{margin:.45em 0}
+header p{max-width:880px;color:#def0f0;font-size:16px}.verdict{color:#ffd394;font-weight:650}
+.strip{margin-top:21px;display:flex;flex-wrap:wrap;gap:10px 31px;font-size:14px;color:#aff1de;font-weight:600}
+.guide{background:#e5efeb;border-left:4px solid #087a70;padding:14px 17px;margin:21px 0 10px;color:#224853;font-size:14px}
+nav{position:sticky;top:0;background:#f5f6f3ed;backdrop-filter:blur(9px);z-index:2;padding:12px 0 8px;border-bottom:1px solid #ccdbd7}
+.controls{display:grid;grid-template-columns:1.4fr 1fr .9fr .9fr auto;gap:9px}
+input,select,button{min-width:0;border:1px solid #adc3be;background:white;padding:10px 12px;border-radius:6px;color:#0e3040;font:inherit}
+button{cursor:pointer;font-weight:600}button:hover,summary:hover{background:#edf6f3}button.export{background:#05695f;color:white;border:1px solid #05695f}
+button.export:hover{background:#09483f}.row{font-size:13px;gap:16px;margin-top:7px;color:#41606b}button.text{background:none;color:#006a60;padding:3px 0;border:0;text-decoration:underline;text-underline-offset:3px}
+#count{margin-right:auto;font-weight:600}h2{font-size:24px;margin:0;line-height:1.25;letter-spacing:-.02em}
+.stitle{padding:27px 0 14px}.step{font:600 23px Consolas,monospace;background:#18394b;color:white;display:grid;place-items:center;flex-shrink:0;width:53px;height:53px;border-radius:7px}
+.tip{margin-top:4px;color:#526674;font-size:14px}.tip b{color:#07695f;margin-right:6px}
+details{background:white;border:1px solid #d3dedc;border-radius:7px;margin-bottom:6px;scroll-margin-top:135px}
+details[open]{border-color:#428f83;box-shadow:0 2px 7px #163e3510}summary{padding:14px 18px;display:grid;align-items:center;gap:13px;grid-template-columns:52px 1fr 140px 18px;cursor:pointer;list-style:none;border-radius:7px}
+details[open] summary{background:#f2f9f6;border-bottom:1px solid #dae6e2}summary::-webkit-details-marker{display:none}
+code{font:600 15px Consolas,monospace;color:#007265}.title{font-weight:650;font-size:16px}.role{font-size:14px;color:#3e5b68}.icon:after{content:"+";color:#116d64;font-size:19px}details[open] .icon:after{content:"−"}
+.body{padding:14px 20px 16px}.prior{font-size:13px;color:#466170}.prev{font:600 14px Consolas;margin-right:4px;color:#006a60}
+.grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:24px;margin:14px 0 18px}.grid>div{line-height:1.55}
+h3{font-size:12px;text-transform:uppercase;color:#4d6571;letter-spacing:.06em;margin:0 0 4px}
+.prove h3{color:#087161}.refs{font-size:12.5px;overflow-wrap:anywhere;display:grid;gap:3px;border-top:1px dashed #bdceca;padding-top:11px}.refs b{font-weight:600;color:#4c6971}.refs a{width:fit-content}
+a{color:#006b63;text-underline-offset:2px}footer{padding:32px 0;color:#48616c;font-size:13px}footer p{max-width:975px}
+[hidden]{display:none!important}:focus-visible{outline:3px solid #df923a;outline-offset:2px}
+@media(max-width:810px){main,.wrap{padding:0 15px}.controls{grid-template-columns:1fr 1fr}.grid{grid-template-columns:1fr;gap:16px}summary{grid-template-columns:38px 1fr 14px;gap:4px;padding:11px}
+.role{grid-column:2;font-size:12px}.icon{grid-column:3;grid-row:1}.title{font-size:15px}h2{font-size:20px}.step{width:40px;height:40px;font-size:18px}.stitle{gap:10px}details{scroll-margin-top:176px}
+.row{gap:10px;font-size:12px}.controls>*{font-size:14px;padding:10px 6px}.body{padding:13px}.strip{font-size:13px}.line{gap:6px}nav{padding-top:8px}details{scroll-margin-top:235px}#download{grid-column:1/-1}}
+@media print{nav,.strip,.guide,.icon{display:none}body{background:white;font-size:10pt}header,.word,.word em,.line,.verdict,header p{color:#12324a;background:white}.step{background:white;color:#0f2c3b}
+main,.wrap,header .wrap{max-width:none;padding:0}header{border:0}.stage+.stage{break-before:page}.stitle{break-after:avoid}.item{break-inside:avoid}.grid{grid-template-columns:1fr 1fr 1fr;gap:11pt;margin:7pt 0}
+summary{padding:6pt 9pt;grid-template-columns:32pt 1fr 75pt}h1{font-size:18pt}.title,h2{font-size:12pt}.body{padding:6pt}.refs{font-size:8pt}.role{font-size:9pt}}
+small{display:inline-block;font:600 11px/1.5 system-ui;padding:2px 7px;background:#e7edf1;color:#41536a;border-radius:6px;margin-left:4px;vertical-align:middle}
+.update{font-size:14px;line-height:1.55;background:#eaf6f4;border-left:3px solid #168278;padding:10px 14px;margin:10px 0 14px}.update div{margin-top:5px}
+[data-state="In progress"] small{background:#d4f2eb;color:#125049}[data-state="Evidence needed"] small{background:#ffedc9;color:#7c4306}
+</style></head><body>
+<header><div class="wrap"><div class="line"><div class="word">Card Shellz <em>.ops</em></div><div>ENGINEERING PLAN &nbsp; / &nbsp; $date</div></div>
+<h1>Dropship remediation worklist</h1>
+<p><span class="verdict">$decision</span> Use the exit tests below to decide when to advance. A local pass alone does not authorize live activity.</p>
+<div class="strip">$stats</div></div></header>
+<main><div class="guide"><b>$summary</b> &nbsp; Updated $date. Open an item for progress, remaining checks and evidence. Verification requires its pass condition and preceding gates. Export the filtered list for review.</div>
+<nav aria-label="Filter work items"><div class="controls">
+<input type="search" id="query" aria-label="Search work items" placeholder="Search issues">
+<select id="stages" aria-label="Filter by stage"><option value="">All stages</option>$stageopt</select>
+<select id="owners" aria-label="Filter by role"><option value="">All roles</option>$owners</select>
+<select id="states" aria-label="Filter by status"><option value="">All statuses</option>$statusopt</select><button class="export" id="download">Export CSV</button></div><div class="row"><span id="count" role="status"></span><button class="text" id="openall">Expand</button><button class="text" id="closeall">Collapse</button><button class="text" id="reset">Clear filters</button></div></nav>
+<div id="none" class="guide" hidden>No items match these filters. Try a different role or search term.</div>$content
+<footer><p><b>Scope</b> &nbsp; Vendor billing includes products, shipping, fees, funding and credits. The vendor owns retail revenue and buyer settlement. The four owner decisions supersede conflicting recommendations in the original review.</p>
+<p><b>Evidence</b> &nbsp; Findings describe reviewed source and isolated examples. The links point to the pinned code, which may require repository access. See the dated evidence for changes since review. Deployed fixes and external approvals require separate verification. This document performs no live actions.</p>
+<p>Echelon 14c1c6581 &nbsp; / &nbsp; Shellz Club 3233a6a &nbsp; / &nbsp; Card Shellz theme a5aaff3</p></footer>
+</main><script>
+const byId=id=>document.getElementById(id);
+const states=byId('states'),query=byId('query'),stages=byId('stages'),owners=byId('owners'),items=Array.from(document.querySelectorAll('.item')),sections=Array.from(document.querySelectorAll('.stage'));
+const values=$values;
+const active=()=>items.filter(x=>!x.hidden);
+function filter(){
+ const terms=query.value.trim().toLowerCase().split(/\s+/);
+ items.forEach(x=>{x.hidden=!!((states.value&&x.dataset.state!==states.value)||(owners.value&&x.dataset.owner!==owners.value)||(stages.value&&x.parentElement.dataset.num!==stages.value)||terms.some(t=>!x.textContent.toLowerCase().includes(t)))});
+ sections.forEach(s=>{s.hidden=!s.querySelector('details:not([hidden])')});
+ const n=active().length;byId('count').textContent=n+' of '+items.length+' items';byId('none').hidden=!!n;byId('download').disabled=!n
+}
+function clear(){states.value=query.value=stages.value=owners.value='';filter()}
+function jump(){const el=byId(location.hash.slice(1));if(el&&el.classList.contains('item')){if(el.hidden)clear();el.open=true;el.scrollIntoView({block:'start'})}}
+[query,owners,stages,states].forEach(i=>i.addEventListener('input',filter));
+byId('openall').onclick=()=>active().forEach(i=>i.open=true);
+byId('closeall').onclick=()=>items.forEach(i=>i.open=false);
+byId('reset').onclick=clear;
+window.addEventListener('hashchange',jump);
+document.querySelectorAll('.prev').forEach(el=>el.addEventListener('click',()=>setTimeout(jump,0)));
+let initial=[];
+window.addEventListener('beforeprint',()=>{initial=items.map(x=>x.open);active().forEach(x=>x.open=true)});
+window.addEventListener('afterprint',()=>items.forEach((x,i)=>x.open=initial[i]));
+byId('download').onclick=()=>{
+ const rows=[['ID','Stage','Lead role','Status','Assignee','Reviewer','Work item','Dependencies','Review finding','Proposed work','Pass condition','Evidence record','Candidate revision','Source links','Progress','Remaining checks','Updated'],...values.filter(v=>!byId(v[0]).hidden)];
+ const csv=rows.map(row=>row.map(s=>'"'+String(s).replace(/^[\s]*[=+\-@]/,m=>'\''+m).replaceAll('"','""')+'"').join(',')).join('\r\n');
+ const u=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8'}));
+ const a=document.createElement('a');a.href=u;a.download='Dropship-worklist.csv';a.click();setTimeout(()=>URL.revokeObjectURL(u),2000)
+};
+filter();if(!location.hash)(items.find(x=>x.dataset.state!=='Verified')||items[0]).open=true;jump();
+</script></body></html>

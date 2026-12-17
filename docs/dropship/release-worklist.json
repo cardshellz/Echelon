@@ -1,0 +1,1264 @@
+{
+  "reviewCommits": {
+    "Echelon": "14c1c6581ab54a28181a5c0f4ac1e0447e79d10e",
+    "shellz-club-app": "3233a6afb1a00a42283cd4cf4c968d57e51a77f4",
+    "cardshellz-theme": "a5aaff3f1c3d9a53db1e32744f27cc85ece452e7"
+  },
+  "stages": [
+    {
+      "stage": 0,
+      "name": "Contain risk and prove the baseline",
+      "exit": "Isolated test targets, pinned builds, reset protection and an external alarm. No live actions."
+    },
+    {
+      "stage": 1,
+      "name": "Protect accounts and money",
+      "exit": "Both subscription routes, session isolation, reliable funding and a shared credit limit pass adversarial tests."
+    },
+    {
+      "stage": 2,
+      "name": "Prove the path from store to shipment",
+      "exit": "Both marketplace routes, price and stock controls, intake, packing and tracking agree in test systems."
+    },
+    {
+      "stage": 3,
+      "name": "Make cancellation and recovery safe",
+      "exit": "Only eligible orders can be cancelled. Returns, outages, delivery failures and alerts pass fault tests."
+    },
+    {
+      "stage": 4,
+      "name": "Finish the vendor and staff experience",
+      "exit": "Receipts, controls and statements work across desktop and mobile. Every amount ties to the ledger."
+    },
+    {
+      "stage": 5,
+      "name": "Rehearse, verify and control release",
+      "exit": "Internal rehearsal and rollback pass. Release owners review evidence before a separate capped live pilot."
+    }
+  ],
+  "items": [
+    {
+      "id": "G01",
+      "stage": 0,
+      "title": "Establish a reproducible baseline",
+      "lead": "Release",
+      "status": "Evidence needed",
+      "dependencies": [],
+      "work": "Compare the pinned revisions with current branches and deployed versions. Record migrations, flag states, worker schedules, queue age, dependencies, collation and ownership. Keep secrets out of the manifest.",
+      "passCondition": "A dated manifest identifies the three versions, database and running workers. Each finding has a named reviewer and a reproducible check or evidence that the defect is already closed.",
+      "source": [
+        "server/index.ts#L933-L947",
+        "server/index.ts#L983-L997",
+        "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L195-L211"
+      ],
+      "updated": "2026-12-17",
+      "progress": "Pinned all three source revisions. Echelon v3698 and Club v1629 match their current main prefixes. Both databases reported PostgreSQL 17.11 and en_US.UTF-8. The three sampled open queue counts were zero.",
+      "remaining": "Confirm published theme revision, per-worker completions and provider dependencies. Assign individual reviewers and refresh at candidate sign-off.",
+      "finding": "Three applications release independently. The review is a source snapshot and production parity is unknown.",
+      "evidence": "docs/dropship/stage-0.md#g01",
+      "revision": "Echelon a9bfa739aeb4 / Club d881f014d511 / Theme 2cae00d5c51a"
+    },
+    {
+      "id": "G02",
+      "stage": 0,
+      "title": "Isolate every external side effect",
+      "lead": "Release",
+      "status": "Evidence needed",
+      "dependencies": [
+        "G01"
+      ],
+      "work": "Use disposable databases, two synthetic vendors, scoped test stores, provider test keys and sinks for shipping, mail and paging. Deny production endpoints. Gate scheduled and staff-initiated commands independently.",
+      "passCondition": "Verified targets and an egress audit prove zero live charges, notices, shipments and listing mutations. Deliberately misroute each adapter and require refusal before dispatch.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-worker-ops.factory.ts#L22-L31",
+        "server/modules/dropship/infrastructure/dropship-order-processing-runner.ts#L291-L305",
+        "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1410"
+      ],
+      "updated": "2026-12-17",
+      "progress": "The disposable PostgreSQL run passed 288 tests across 11 guarded processes. It blocked 24 planned attempts, including staff and scheduled calls, with zero unexpected blocks.",
+      "remaining": "Verify network controls outside the test processes, disposable stores, provider test accounts, notification sinks and independent dispatch audit.",
+      "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
+      "evidence": "docs/dropship/stage-0.md#g02",
+      "revision": "Echelon a9bfa739aeb4"
+    },
+    {
+      "id": "G03",
+      "stage": 0,
+      "title": "Turn reproduced defects into release checks",
+      "lead": "Release",
+      "status": "In progress",
+      "dependencies": [
+        "G01"
+      ],
+      "work": "Retain the failing examples, then assert the safe outcome for each in the appropriate repository. Repair URL path construction, rerun the Club job and require the coordinated theme, Club and Echelon checks.",
+      "passCondition": "Capture a failing regression before each fix, then a passing run. Triage every skip, including nine browser cases, and replace any missing launch coverage. No unresolved required check.",
+      "source": [
+        "server/modules/marketplace-listings/__tests__/unit/listing-update-http.test.ts#L91-L94",
+        "server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts#L223-L241"
+      ],
+      "updated": "2026-12-17",
+      "progress": "Fixed the URL fixture and added two mobile checks. Each of the nine original skip cases passed on its intended layout. Club passed 1,876 tests locally, and the theme passed 318. All four Club jobs passed on rerun against the unchanged main revision.",
+      "remaining": "Require CI against the edited revisions and safe-outcome tests for the remaining review examples. Keep locale and heap failures open under P08.",
+      "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
+      "evidence": "docs/dropship/stage-0.md#g03",
+      "revision": "Echelon a9bfa739aeb4 / Club d881f014d511 / Theme 2cae00d5c51a"
+    },
+    {
+      "id": "G06",
+      "stage": 0,
+      "title": "Start independent monitoring and provider approvals",
+      "lead": "Platform",
+      "status": "Evidence needed",
+      "dependencies": [
+        "G01"
+      ],
+      "work": "Set up independent monitoring, a status page and an alternate responder. Start Shopify public distribution, data access and test shop provisioning. Check eBay credentials, required headers and supported APIs.",
+      "passCondition": "Verify alert receipt during simulated total loss. Record provider blockers and owners. Schedule Shopify token work ahead of 1 Jan 2027 and eBay migration ahead of 30 Jun 2027.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-ebay-order-intake-runner.ts#L43-L70",
+        "server/modules/dropship/infrastructure/dropship-marketplace-oauth.providers.ts#L42-L49",
+        "server/modules/oms/application/oms-ops-alert.service.ts#L99-L110",
+        "server/modules/dropship/infrastructure/dropship-ebay-order-cancellation.provider.ts#L99-L110"
+      ],
+      "updated": "2026-12-17",
+      "progress": "An independent loopback monitor detected app loss on the second missed check. A lost acknowledgment led to one unique alert after retry. Recovery stayed pending reconciliation.",
+      "remaining": "Confirm independent hosting, external alert receipt, backup responder, public status host and Shopify and eBay test access. No customer notices were sent.",
+      "finding": "The eBay worker runs its own stale check. A stopped worker cannot report its outage from that callback. External monitoring and app permissions remain unverified.",
+      "guides": [
+        "Shopify approvals",
+        "Customer data access",
+        "eBay API lifecycle",
+        "eBay request headers"
+      ],
+      "evidence": "docs/dropship/stage-0.md#g06",
+      "revision": "Echelon a9bfa739aeb4"
+    },
+    {
+      "id": "G04",
+      "stage": 0,
+      "title": "Replace the destructive reset in step 3.3",
+      "lead": "Operations",
+      "status": "Evidence needed",
+      "dependencies": [
+        "G02"
+      ],
+      "work": "Prefer fresh fixtures. Remove destructive defaults. Require scoped preview, elevated approval, proof per QA object, final import and confirmed remote withdrawal before disconnect. Block unresolved funds, returns and shared offers.",
+      "passCondition": "Test a lifetime .dealer or .club account with a live offer, mixed funds and an open return. Reset refuses unsafe work, preserves independent plans and history, and leaves zero unmanaged offers.",
+      "source": [
+        "shellz-club-app/server/application/member-account-lifecycle.ts#L1857-L1975",
+        "client/src/pages/dropship-admin/PartnerLifecycleOpsTab.tsx#L325-L350",
+        "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1470-L1567"
+      ],
+      "updated": "2026-12-17",
+      "progress": "Replaced both QA wipe controls with read-only checks. New resets are refused. Covered non-closed returns, lifetime membership, mixed wallet funds, active listing records and Shopify identity aliases in synthetic tests.",
+      "remaining": "Verify paired releases, legacy clients and historical offers. Continue using fresh fixtures. No account may be cleared based on a local preview.",
+      "finding": "Club targets non-free plans. Echelon can clear listing links, credentials and funds without proving marketplace withdrawal. Reset options can be preselected.",
+      "evidence": "docs/dropship/stage-0.md#g04",
+      "revision": "Echelon a9bfa739aeb4 / Club d881f014d511"
+    },
+    {
+      "id": "G05",
+      "stage": 0,
+      "title": "Make reset retries safe across systems",
+      "lead": "Operations",
+      "status": "In progress",
+      "dependencies": [
+        "G04"
+      ],
+      "work": "Claim the reset and its fixed target list before any external work. Persist each stop, item settlement and withdrawal outcome. Resume from checkpoints and route unknown results to operations.",
+      "passCondition": "Retry a completed reset after a new order arrives. Interrupt the second of two stops. The newer order stays untouched, the first stop is settled once and all unresolved work remains visible.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1411",
+        "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1719-L1757",
+        "server/modules/dropship/infrastructure/dropship-marketplace-order-cancel.repository.ts#L545-L588"
+      ],
+      "updated": "2026-12-17",
+      "progress": "Completed Echelon requests now replay as reads only. Mismatched, incomplete and new requests cannot issue warehouse stops. Two prior reset commands were recorded as complete.",
+      "remaining": "Reconcile historical effects. Before any future reset can run, persist its fixed targets and outcomes, test interruption after one stop and verify safe resume. Keep execution disabled meanwhile.",
+      "finding": "The optional warehouse stop can happen before reset replay detection. A later rollback cannot undo that external action.",
+      "evidence": "docs/dropship/stage-0.md#g05",
+      "revision": "Echelon a9bfa739aeb4 / Club d881f014d511"
+    },
+    {
+      "id": "B01",
+      "stage": 1,
+      "title": "Enforce one eligibility rule across both checkouts",
+      "lead": "Membership",
+      "status": "Planned",
+      "dependencies": [],
+      "work": "Apply the same plan policy at option display, price quote, checkout, activation and renewals. Explicit denial wins. Resolve existing subscriptions and outstanding attempts before offering checkout.",
+      "passCondition": "Test both cadences and providers, disabled or missing access and simultaneous checkouts. One paid entitlement at most. A change in flight opens a reconciled case and never prompts a duplicate purchase.",
+      "source": [
+        "server/modules/dropship/application/dropship-direct-subscription-service.ts#L151-L229",
+        "server/modules/dropship/domain/auth.ts#L56-L78",
+        "server/modules/dropship/infrastructure/shellz-club-membership.reader.ts#L158-L204"
+      ],
+      "finding": "A disabled channel still reached the Stripe stub through a stacking-group match. The access reader denied the synthetic purchase."
+    },
+    {
+      "id": "B05",
+      "stage": 1,
+      "title": "Remove schema changes from checkout",
+      "lead": "Database",
+      "status": "Planned",
+      "dependencies": [],
+      "work": "Move column and index setup to a compatible release migration. Verify database readiness at startup, persist the checkout identity and keep slow network calls outside the locking transaction.",
+      "passCondition": "Migrate an existing and a fresh schema. Delay the provider, run concurrent login and cancellation, then restart mid-checkout. Reads continue and only one purchase completes. Rehearse application rollback.",
+      "source": [
+        "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L190-L211",
+        "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L551-L600",
+        "server/modules/dropship/application/dropship-direct-subscription-service.ts#L239-L250"
+      ],
+      "finding": "A test checkout held an exclusive table lock during the provider call. A parallel membership read timed out."
+    },
+    {
+      "id": "F01",
+      "stage": 1,
+      "title": "Define how vendors earn and retain ACH advances",
+      "lead": "Payments",
+      "status": "Planned",
+      "dependencies": [],
+      "work": "Obtain approval for earning, loss, reinstatement, fee and override rules. Record the policy version and reason for each decision. Include fees in exposure and withhold advances without proven eligibility.",
+      "passCondition": "Test first transfer, earned eligibility, returned funds and zero cap with an override. Under a 1% test fee, a $60 gap needs $60.60 of allowance. $60 alone cannot cover it.",
+      "source": [
+        "server/modules/dropship/domain/acceptance-funding.ts#L349-L360",
+        "server/modules/dropship/domain/vendor-credit.ts#L42-L53",
+        "server/modules/dropship/domain/acceptance-funding.ts#L259-L269"
+      ],
+      "finding": "Current eligibility checks company status, balance verification and prior settlement. A vendor override can exceed a zero program cap. The earned credit terms are unspecified."
+    },
+    {
+      "id": "F03",
+      "stage": 1,
+      "title": "Reconcile uncertain reloads before charging again",
+      "lead": "Payments",
+      "status": "Planned",
+      "dependencies": [],
+      "work": "Persist the original request, method, amount, fees, metadata and key before confirmation. Keep unknown outcomes open across restarts. Reconcile the intent and require proof it cannot settle before replacing it.",
+      "passCondition": "Inject a lost reply, posting rollback, stale attempt and delayed webhook. Race daily and order reloads for the same need. One successful $100 payment must yield one $100 credit with no second charge.",
+      "source": [
+        "server/modules/dropship/application/dropship-wallet-service.ts#L2046-L2058",
+        "server/modules/dropship/infrastructure/dropship-wallet.repository.ts#L1962-L2003",
+        "server/modules/dropship/infrastructure/dropship-stripe-funding.provider.ts#L918-L942"
+      ],
+      "finding": "After a lost response or failed wallet posting, a retry can confirm a new Stripe intent with a different key. The offline test observed two requests for one daily reload."
+    },
+    {
+      "id": "F04",
+      "stage": 1,
+      "title": "Reconcile Stripe events in any arrival order",
+      "lead": "Payments",
+      "status": "Planned",
+      "dependencies": [],
+      "work": "Track unresolved events by payment and dispute. Reconcile against provider state before lending or reversing funds. Limit cumulative principal reversals to the original credit and track reward recovery separately.",
+      "passCondition": "Permute and duplicate pending, settled, failed, withdrawal and win events. Test partial disputes and overlapping failure reports. Cash, pending, points and standing must agree for each final provider state.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-wallet.repository.ts#L1273-L1283",
+        "server/modules/dropship/infrastructure/dropship-wallet.repository.ts#L1769-L1784",
+        "server/modules/dropship/infrastructure/dropship-wallet.repository.ts#L1521-L1550"
+      ],
+      "finding": "Failure can precede the pending credit and leave it available for advances. A dispute win can precede its withdrawal and go unmatched. Review of individual reversals can miss cumulative excess."
+    },
+    {
+      "id": "F09",
+      "stage": 1,
+      "title": "Verify USDC transfers before making funds spendable",
+      "lead": "Payments",
+      "status": "Planned",
+      "dependencies": [],
+      "work": "Keep USDC unavailable unless in scope. Require independent transfer evidence before any manual credit. Store observed confirmations separately and reconcile staff and watcher submissions by transfer identity.",
+      "passCondition": "No verifier and no independent evidence must yield zero spendable credit. Reject a wrong address or amount. A higher submitted count cannot change the observed count. Staff and watcher replay yields one credit.",
+      "source": [
+        "server/modules/dropship/interfaces/http/dropship-wallet.routes.ts#L96-L113",
+        "server/modules/dropship/infrastructure/dropship-wallet.factory.ts#L124-L131",
+        "server/modules/dropship/application/dropship-wallet-service.ts#L1579-L1607"
+      ],
+      "finding": "If USDC is offered, staff can credit a wallet without an active chain verifier. With verification enabled, submitted confirmations can still exceed the observed count in the record."
+    },
+    {
+      "id": "U01",
+      "stage": 1,
+      "title": "Isolate seller sessions and verify sign-out",
+      "lead": "Identity",
+      "status": "Planned",
+      "dependencies": [],
+      "work": "Create a fresh cache for each authenticated session. Cancel old requests, discard private drafts and proofs, and block account switching until sign-out succeeds. Offer retry on failure.",
+      "passCondition": "Switch A to B to A through login, single sign-on, two tabs and Back. Fail logout and delay old reads or mutations. Zero prior-seller fields, cross-account submissions or false sign-outs. Reject expired or reused proofs.",
+      "source": [
+        "client/src/OpsApp.tsx#L16-L25",
+        "client/src/lib/dropship-auth.tsx#L196-L200",
+        "client/src/pages/dropship/DropshipPortalDashboard.tsx#L78-L112"
+      ],
+      "finding": "In a same-tab account switch, the next seller saw the prior seller’s business, order and wallet balance during a slow refresh. The client also dismisses sign-out errors."
+    },
+    {
+      "id": "B02",
+      "stage": 1,
+      "title": "Verify storefront bundles and renewal prices",
+      "lead": "Membership",
+      "status": "Planned",
+      "dependencies": [
+        "B01"
+      ],
+      "work": "Validate variant, quantity, plan, cadence and next charge per line. Show actual .dealer and .club discounts, exclusions and failed reads. Align theme, Club renewal logic and .ops checkout pricing.",
+      "passCondition": "Exercise both cadences, bundled and standalone, changed variant, missing sync, expired eligibility and double clicks. The approved amount in cents agrees with checkout and each renewal.",
+      "source": [
+        "cardshellz-theme/sections/new-latest_product.liquid#L2706-L2765",
+        "shellz-club-app/server/application/subscription-bundle-discount-guard.ts#L160-L217",
+        "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L345-L396"
+      ],
+      "finding": "A storefront bundle can lack a selling plan on one line. Plan ownership alone does not prove a discount applies to an option."
+    },
+    {
+      "id": "B03",
+      "stage": 1,
+      "title": "Protect access against delayed billing events",
+      "lead": "Membership",
+      "status": "Planned",
+      "dependencies": [
+        "B01"
+      ],
+      "work": "Serialize by subscription, reconcile verified invoices and provider state, quarantine unmatched events and protect explicit suspension separately. Reconcile any existing exceptions without silently changing access.",
+      "passCondition": "Replay deletion before active, paid before failed, duplicate and concurrent renewals, and renewal during suspension. Access and renewal agree with authoritative state and staff restrictions survive.",
+      "source": [
+        "server/modules/dropship/application/dropship-direct-subscription-service.ts#L1073-L1179",
+        "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L588-L657",
+        "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L803-L825"
+      ],
+      "finding": "A delayed update restored a cancelled membership. A stale failure overrode a paid invoice. Renewal reactivated a suspended test member."
+    },
+    {
+      "id": "F02",
+      "stage": 1,
+      "title": "Charge only the order shortfall on the backup card",
+      "lead": "Payments",
+      "status": "Planned",
+      "dependencies": [
+        "F01",
+        "F03",
+        "F04"
+      ],
+      "work": "Recheck the authorized gap under lock. Never top up a reserve or add an unapproved fee to rescue an order. Show any separately authorized cost and hold if total authority is insufficient.",
+      "passCondition": "With $20 available, a $50 order and a $100 reserve, charge only $30 for this order, once. Never use a routine replenishment mandate to authorize over-limit rescue. Test fee changes and partial failure.",
+      "source": [
+        "server/modules/dropship/domain/acceptance-funding.ts#L333-L346",
+        "server/modules/dropship/application/dropship-wallet-service.ts#L1863-L1889",
+        "server/modules/dropship/application/dropship-wallet-service.ts#L2698-L2714"
+      ],
+      "finding": "The order fallback can refill the reserve and exceed the routine limit. A $30 shortfall produced an $80 funding request before fees. Older settings without fee acknowledgement use the live rate."
+    },
+    {
+      "id": "F05",
+      "stage": 1,
+      "title": "Require payment readiness whenever selling resumes",
+      "lead": "Payments",
+      "status": "Planned",
+      "dependencies": [
+        "F04"
+      ],
+      "work": "Apply the same readiness decision to activation, settings, operations and resumption. Lock the vendor while changing methods or restoring selling, then recheck card, autopay, standing and entitlement together.",
+      "passCondition": "Test ACH alone, a paused vendor with one cent and disabled autopay, and simultaneous attempts to remove both cards. No path may grant or retain active status without the required payment methods.",
+      "source": [
+        "server/modules/dropship/application/dropship-vendor-provisioning-service.ts#L320-L330",
+        "server/modules/dropship/infrastructure/dropship-ops-surface.repository.ts#L1710-L1731",
+        "server/modules/dropship/infrastructure/dropship-vendor-standing.repository.ts#L72-L101"
+      ],
+      "finding": "Activation requires a usable card and autopay. Staff checks can show ACH alone as ready. Resuming after a funding pause can restore selling without rechecking either requirement."
+    },
+    {
+      "id": "O01",
+      "stage": 1,
+      "title": "Cap all vendor credits against the original debit",
+      "lead": "Fulfillment",
+      "status": "Planned",
+      "dependencies": [
+        "F04"
+      ],
+      "work": "Lock one order across cancellation, inspection, no-inspection and other return settlements. Subtract prior credits by funding source, including rewards and fees. Reject returns on fully stopped orders and audit decisions.",
+      "passCondition": "Run cancellation and return in both orders, concurrently and after rollback. Restore at most 1,200 cents in the fixture. Verify partial credits, mixed funding, fee limits and unchanged balances on replay.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-return.repository.ts#L2226-L2284",
+        "server/modules/dropship/infrastructure/dropship-marketplace-order-cancel.repository.ts#L196-L217",
+        "server/modules/dropship/application/dropship-return-service.ts#L1515-L1533"
+      ],
+      "finding": "In two database tests a stopped order restored 1,200 cents and staff approved another 500 cents for a return. The return limit omitted the cancellation credit."
+    },
+    {
+      "id": "U02",
+      "stage": 1,
+      "title": "Let sellers enroll a passkey in Settings",
+      "lead": "Identity",
+      "status": "Planned",
+      "dependencies": [
+        "U01"
+      ],
+      "work": "Connect the Settings button to registration proof, authenticator setup and completion. Refresh the signed-in account and keep email verification available if enrollment is cancelled or denied.",
+      "passCondition": "A new seller follows the onboarding link, registers a passkey and verifies a store action. Denial, timeout and expired proof allow a fresh attempt or email fallback without false success.",
+      "source": [
+        "client/src/pages/dropship/DropshipPortalOnboarding.tsx#L1069-L1080",
+        "client/src/lib/dropship-auth.tsx#L319-L334",
+        "server/modules/dropship/interfaces/http/dropship-auth.routes.ts#L270-L275"
+      ],
+      "finding": "Onboarding points new sellers to Settings to add a passkey. The registration method exists but the portal offers no enrollment control there."
+    },
+    {
+      "id": "B04",
+      "stage": 1,
+      "title": "Manage every dropship subscription in .ops",
+      "lead": "Membership",
+      "status": "Planned",
+      "dependencies": [
+        "B01",
+        "B03"
+      ],
+      "work": "Provide a single .ops screen for either purchase route. Show plan, source, price, next charge, renewal, cancellation date and refund status. Route member, admin, termination and goodwill commands to the owning provider.",
+      "passCondition": "On each provider, test end-of-term, permitted immediate cancellation, expiry, failed request and restart. Show pending until readback. No extra renewal or lost lifetime membership. Verify refunds separately.",
+      "source": [
+        "shellz-club-app/server/billing.ts#L1650-L1714",
+        "shellz-club-app/server/application/member-account-lifecycle.ts#L1621-L1701",
+        "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L762-L782",
+        "shellz-club-app/server/application/member-account-lifecycle.ts#L953-L982"
+      ],
+      "finding": "The member cancellation path requires a Shopify contract. A direct Stripe plan lacks that contract. Staff flows can leave local and provider states different."
+    },
+    {
+      "id": "F06",
+      "stage": 1,
+      "title": "Safeguard debt recovery and block unresolved account closure",
+      "lead": "Payments",
+      "status": "Planned",
+      "dependencies": [
+        "F04",
+        "F05"
+      ],
+      "work": "Route unpaid balances to an assigned collection case. Require authorized recovery or an approved write-off before closure. Keep selling restrictions in force and describe the actual recovery process to vendors.",
+      "passCondition": "Fail an advance, pause the vendor and run next-day maintenance. Verify the debt remains assigned, no unauthorized charge occurs and closure stays blocked until payment or an audited disposition clears it.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-wallet-maintenance.repository.ts#L59-L79",
+        "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1974-L1981",
+        "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1200-L1229"
+      ],
+      "finding": "Daily wallet maintenance skips paused vendors. Closure checks refundable cash, which floors a negative balance at zero. A funding pause can leave debt outstanding through closure."
+    },
+    {
+      "id": "O05",
+      "stage": 2,
+      "title": "Isolate malformed sales without delaying cancellation checks",
+      "lead": "Fulfillment",
+      "status": "Planned",
+      "dependencies": [],
+      "work": "Validate sales independently. Keep malformed optional retail information out of the fulfillment decision. Park unusable records durably before advancing the cursor. Isolate cancellation checks.",
+      "passCondition": "Poll a valid sale, a cancellation and an invalid retail amount. Keep eligible orders moving, process the cancellation and retain any data warning. Replay an unusable record exactly once after repair.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-ebay-order-intake.provider.ts#L96-L120",
+        "server/modules/dropship/infrastructure/dropship-ebay-order-intake.provider.ts#L267-L283",
+        "server/modules/dropship/application/dropship-ebay-order-intake-poll-service.ts#L218-L297"
+      ],
+      "finding": "A synthetic amount of 10.009 caused the eBay adapter to reject a whole batch containing a valid sale and cancellation. The service fetches the batch before it checks accepted orders."
+    },
+    {
+      "id": "P01",
+      "stage": 2,
+      "title": "Verify store ownership and actual readiness",
+      "lead": "Commerce",
+      "status": "Planned",
+      "dependencies": [
+        "U01"
+      ],
+      "work": "Bind the verified member, vendor, account, permissions, environment and warehouse. Verify policies, origin, rate tables, inventory location and callback nonce. Separate connected from ready. Remove access on uninstall and transfer.",
+      "passCondition": "Two sellers with identical SKUs connect, reauthorize, change and disconnect. Reject replay and account mismatches. Incomplete setup blocks publication and shows remediation. No action reaches the other seller.",
+      "source": [
+        "server/modules/dropship/application/dropship-store-connection-service.ts#L544-L598",
+        "server/modules/dropship/infrastructure/dropship-ebay-listing-setup.factory.ts#L40-L87",
+        "server/modules/dropship/infrastructure/dropship-marketplace-credentials.ts#L642-L658"
+      ],
+      "finding": "Store connection can persist while post-connection setup is incomplete. A redirect alone cannot prove the marketplace, identity or warehouse is correct."
+    },
+    {
+      "id": "P08",
+      "stage": 2,
+      "title": "Resolve catalog scale and locale failures",
+      "lead": "Database",
+      "status": "Planned",
+      "dependencies": [],
+      "work": "Profile query plans, materialized rows, peak and retained memory. Bound pagination, isolate case mapping and investigate overlapping queries on one database client. Repeat with deployment collation and expected concurrency. Compare the C locale fixture to a disposable PostgreSQL 17.11 cluster matching the observed en_US.UTF-8 settings.",
+      "passCondition": "Read 200 of 30,000 variants repeatedly and under concurrent sellers. Demonstrate a defensible memory budget and stable throughput. Resolve locale failures, independent fixture state and client warnings before sign-off.",
+      "source": [
+        "server/modules/dropship/__tests__/integration/dropship-vendor-catalog-read.integration.test.ts#L231-L259",
+        "server/modules/dropship/__tests__/integration/dropship-catalog-arrivals.integration.test.ts#L336-L346"
+      ],
+      "finding": "The catalog memory check exceeded 64 MiB twice in three runs. A locale-sensitive arrivals suite changed results across isolated PostgreSQL clusters. A leak is unproven."
+    },
+    {
+      "id": "O02",
+      "stage": 2,
+      "title": "Process only verified unfulfilled eBay units",
+      "lead": "Fulfillment",
+      "status": "Planned",
+      "dependencies": [
+        "P01"
+      ],
+      "work": "Keep fulfillment state for each marketplace line. Exclude completed units, hold unknown remaining quantities and recheck before approving the debit or releasing warehouse work.",
+      "passCondition": "First import and replay a sale with a completed two-unit line. Expect zero debit and zero picks for it. With one verified open unit, charge and pick exactly one. Hold ambiguous partials.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-ebay-order-intake.provider.ts#L82-L118",
+        "server/modules/dropship/infrastructure/dropship-ebay-order-intake.mapper.ts#L247-L268",
+        "server/modules/oms/application/dropship-order-command.ts#L204-L225"
+      ],
+      "finding": "An offline first import of an in-progress sale kept both already fulfilled units. The mapper drops line fulfillment state and OMS marks the full quantity available to ship."
+    },
+    {
+      "id": "P02",
+      "stage": 2,
+      "title": "Qualify independent Shopify merchants",
+      "lead": "Commerce",
+      "status": "Planned",
+      "dependencies": [
+        "G06",
+        "P01"
+      ],
+      "work": "Verify public distribution, data access, order scopes, install and uninstall. Implement expiring token rotation per shop. Enable Shopify through catalog, publication and orders after verification. Start external approvals in G06.",
+      "passCondition": "Two independent test shops complete installation and refresh, including concurrent refresh and revoked access. Publish one test listing each. Losing either connection cannot redirect or block the other shop.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-marketplace-oauth.providers.ts#L267-L305",
+        "server/modules/dropship/domain/store-connection.ts#L3-L19",
+        "client/src/lib/dropship-catalog-steps.ts#L275-L297"
+      ],
+      "finding": "The grant drops token expiry and refresh data. From 1 Jan 2027 Shopify blocks new installs for public apps using non-expiring offline tokens. The catalog selector only offers eBay.",
+      "guides": [
+        "Shopify approvals",
+        "Customer data access",
+        "Shopify token migration"
+      ]
+    },
+    {
+      "id": "P04",
+      "stage": 2,
+      "title": "Require positive wholesale costs before publication",
+      "lead": "Catalog",
+      "status": "Planned",
+      "dependencies": [
+        "P01"
+      ],
+      "work": "Make product identity, positive chargeable cost, shipping configuration and inventory authority mandatory at preview and execution. Keep seller pricing tools separate. Audit retail-policy blocks and remove accidental retail dependencies from billing.",
+      "passCondition": "Block sale without valid cost. At a fixed .ops quote, varying or omitting the retail price must never change the debit. Test a multi-package order and keep seller pricing guidance separate.",
+      "source": [
+        "server/modules/dropship/application/dropship-listing-preview-service.ts#L1344-L1403",
+        "server/modules/dropship/domain/order-acceptance-cost.ts#L79-L111",
+        "server/modules/dropship/application/dropship-order-acceptance-service.ts#L946-L970"
+      ],
+      "finding": "A retail fallback can produce a ready preview while order acceptance requires a positive wholesale cost. Optional retail limits can also block acceptance."
+    },
+    {
+      "id": "O03",
+      "stage": 2,
+      "title": "Resolve variants for manual Accept and payment recovery",
+      "lead": "Fulfillment",
+      "status": "Planned",
+      "dependencies": [
+        "O02"
+      ],
+      "work": "Share the worker's vendor and store listing lookup with manual Accept before quoting unstaged orders. Preserve valid staged quotes and hold unresolved or ambiguous matches for review.",
+      "passCondition": "Accept a mapped eBay line before staging and again after a top-up. Race the worker in each case. Each order gets one debit and one OMS record. An ambiguous mapping gets neither.",
+      "source": [
+        "server/modules/dropship/application/dropship-order-acceptance-workflow-service.ts#L223-L241",
+        "server/modules/dropship/infrastructure/dropship-order-processing.repository.ts#L224-L263",
+        "server/modules/dropship/infrastructure/dropship-order-acceptance.repository.ts#L638-L665"
+      ],
+      "finding": "Manual Accept failed before quoting an imported eBay line without a variant or staged quote. An initial payment hold can occur before staging. The automatic worker has a separate resolver."
+    },
+    {
+      "id": "P03",
+      "stage": 2,
+      "title": "Separate Shopify orders by line and merchant",
+      "lead": "Commerce",
+      "status": "Planned",
+      "dependencies": [
+        "P02"
+      ],
+      "work": "Verify signed delivery against the correct store, deduplicate by event and order, map eligible lines and ignore unrelated sales. Reconcile with store history independently, including edits, cancellations and refunds as fulfillment signals.",
+      "passCondition": "Drop, delay and reorder create, payment and cancellation events. Compare source IDs with .ops. Every eligible quantity is accounted for exactly once. Unpaid or uncertain units stay held. Vendor-only orders create no work.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-shopify-order-intake.mapper.ts#L46-L60",
+        "server/modules/dropship/infrastructure/dropship-shopify-order-intake.mapper.ts#L88-L123",
+        "server/modules/dropship/infrastructure/dropship-shopify-webhook-subscription.provider.ts#L62-L75"
+      ],
+      "finding": "Shopify intake maps all lines. The configured webhook subscriptions include created and paid orders and uninstall. Their presence alone cannot prove coverage of later changes."
+    },
+    {
+      "id": "P05",
+      "stage": 2,
+      "title": "Protect existing seller listings from accidental overwrite",
+      "lead": "Catalog",
+      "status": "Planned",
+      "dependencies": [
+        "P04"
+      ],
+      "work": "Look up the actual seller and offer before writing. Separate create, verified repair and explicit adoption. Preserve the selected scope and revalidate current price, policies, photos, package and quantity at execution.",
+      "passCondition": "A collision under the same seller causes zero unintended writes. Test duplicate clicks, bulk resume, wrong seller, changed price and seller edits. A genuine new listing appears once and the readback matches.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-listing-push-run.repository.ts#L87-L145",
+        "server/modules/dropship/application/dropship-listing-push-worker-service.ts#L706-L715",
+        "server/modules/channels/listing-connectors/ebay-listing.connector.ts#L292-L354"
+      ],
+      "finding": "Publish new relies on local identifiers. A matching remote offer may already exist and be updated by the connector."
+    },
+    {
+      "id": "O04",
+      "stage": 2,
+      "title": "Recheck order changes before committing acceptance",
+      "lead": "Fulfillment",
+      "status": "Planned",
+      "dependencies": [
+        "O03"
+      ],
+      "work": "Save the intake payload hash with the quote and stage. Recheck it under lock before committing acceptance and warehouse release. On a mismatch, stop the stale plan, release its reservations and require a fresh quote.",
+      "passCondition": "Pause between staging and settlement. Change the address, then repeat with a quantity edit. No stale debit, pick or stranded reservation survives. Replaying an unchanged order still completes once.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-order-intake.repository.ts#L267-L308",
+        "server/modules/dropship/infrastructure/dropship-order-acceptance.repository.ts#L2922-L2954",
+        "server/modules/dropship/application/dropship-order-acceptance-service.ts#L418-L453"
+      ],
+      "finding": "A poll can change order details during processing. The stage compares the acceptance request hash. A changed address or quantity could leave the staged plan stale."
+    },
+    {
+      "id": "P06",
+      "stage": 2,
+      "title": "Recover publication after a lost acknowledgment",
+      "lead": "Commerce",
+      "status": "Planned",
+      "dependencies": [
+        "P05"
+      ],
+      "work": "Persist intent before dispatch and save remote identifiers independently of verification. Quarantine uncertain offers. Recover by verified identity, then backfill sales and cancellations from the earliest uncertain attempt before advancing coverage.",
+      "passCondition": "Lose first-publication readback, place a sale in the gap and repair after the usual overlap. Require one remote offer, one imported order, one debit, one fulfillment and correct stock. Never republish on ambiguity.",
+      "source": [
+        "server/modules/channels/listing-connectors/ebay-listing.connector.ts#L372-L390",
+        "server/modules/dropship/infrastructure/dropship-listing-push-worker.repository.ts#L322-L374",
+        "server/modules/dropship/application/dropship-ebay-order-intake-poll-service.ts#L561-L570"
+      ],
+      "finding": "The marketplace may publish before .ops saves the new offer ID. A normal order search can miss intervening sales."
+    },
+    {
+      "id": "P07",
+      "stage": 2,
+      "title": "Prove available stock across all stores",
+      "lead": "Inventory",
+      "status": "Planned",
+      "dependencies": [
+        "P06"
+      ],
+      "work": "Identify the authoritative stock path, verify seller caps and tier allocation, and protect reservations under concurrency. Verify zero quantity, shared listing withdrawal, replacement IDs and safe restoration after outages.",
+      "passCondition": "Two sellers contend for the final unit. Only one reservation and pick succeed. Other stores show the correct availability. Repeated stock events and delayed writebacks cannot reopen sold stock.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-ebay-stock-readiness.gate.ts#L99-L150",
+        "server/modules/dropship/infrastructure/dropship-ebay-inventory-publication.adapter.ts#L270-L299",
+        "server/modules/dropship/application/dropship-listing-end-service.ts#L510-L531"
+      ],
+      "finding": "Local eligibility and the marketplace quantity are separate facts. The stock writer requires known offer identities and a valid destination."
+    },
+    {
+      "id": "O06",
+      "stage": 2,
+      "title": "Verify warehouse reservations and shipping destinations under contention",
+      "lead": "Fulfillment",
+      "status": "Planned",
+      "dependencies": [
+        "P07",
+        "O04"
+      ],
+      "work": "Exercise the existing warehouse locks and reservation checks with competing sellers. Verify available stock and the approved store and warehouse before releasing the pick. Hold unresolved routing for review.",
+      "passCondition": "Race two sellers for one unit. Allow at most one pick and one debit. Stop the winner during promotion and verify release. Replays create no duplicate shipment. A wrong fallback destination receives nothing.",
+      "source": [
+        "server/modules/oms/application/wms-sync.service.ts#L1205-L1233",
+        "server/modules/oms/application/wms-sync.service.ts#L2781-L2799",
+        "server/modules/oms/shipstation/shipstation-contracts.ts#L351-L402"
+      ],
+      "finding": "WMS rechecks duplicate orders and reserves stock before shipment. ShipStation can fall back to default routing after lookup errors. Last-unit contention and the actual destination remain unverified."
+    },
+    {
+      "id": "O07",
+      "stage": 2,
+      "title": "Verify tracking and handle label voids after dispatch",
+      "lead": "Fulfillment",
+      "status": "Planned",
+      "dependencies": [
+        "O06"
+      ],
+      "work": "Verify the order, package and line quantities against marketplace tracking. Recheck label status before sending. Route uncertain or published voids to staff for correction and require marketplace confirmation before closure.",
+      "passCondition": "With distinct legacy and current IDs, simulate voids before claim, during dispatch and after success. Send nothing for a prior void. Confirm the correct tracking on the correct order or keep an open correction task.",
+      "source": [
+        "server/modules/oms/infrastructure/channel-fulfillment-authority.repository.ts#L4491-L4509",
+        "server/modules/oms/application/fulfillment-push.service.ts#L1929-L1953",
+        "server/modules/dropship/infrastructure/dropship-ebay-tracking.provider.ts#L111-L129"
+      ],
+      "finding": "The worker skips voided labels before claiming work and rejects tracking replacement. A later void could leave invalid tracking on eBay. The provider prefers the legacy order ID when both IDs exist."
+    },
+    {
+      "id": "C01",
+      "stage": 3,
+      "title": "Require a recorded policy for each store",
+      "lead": "Commerce",
+      "status": "Planned",
+      "dependencies": [
+        "P01"
+      ],
+      "work": "Recommend automatic cancellation at onboarding. Record consent, policy version, scope, actor and changes per store. For opt-out or no decision, leave the marketplace alone and notify the vendor. Recheck consent before each attempt.",
+      "passCondition": "Test opt-in, opt-out, a legacy account and a preference changed while queued. Apply the latest choice on the server to scheduled, manual and retried requests. Retain an audit trail.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-order-cancellation.repository.ts#L12-L17",
+        "server/modules/dropship/application/dropship-order-cancellation-service.ts#L104-L117",
+        "client/src/pages/dropship/DropshipPortalOrders.tsx#L834-L838"
+      ],
+      "finding": "A rejected intake or expired hold can reach a marketplace cancellation worker. The reviewed path lacks a separate vendor choice."
+    },
+    {
+      "id": "N01",
+      "stage": 3,
+      "title": "Cover every critical service independently",
+      "lead": "Platform",
+      "status": "Planned",
+      "dependencies": [
+        "G06"
+      ],
+      "work": "Monitor portal, database, provider events, wallet, stock, each store, orders, warehouse, shipping, credits and message delivery. Measure oldest pending and last success independently. Include new stores and fair scheduling across failed stores.",
+      "passCondition": "Stop a worker while the portal stays healthy, then lose the entire stack. Detect both externally. With 25 persistent failing stores and a new one, prove bounded intake for healthy stores and identify never-polled stores.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-process-heartbeat.ts#L123-L162",
+        "server/modules/dropship/infrastructure/dropship-order-intake-health.repository.ts#L150-L178",
+        "server/modules/dropship/infrastructure/dropship-ebay-order-intake.repository.ts#L87-L100"
+      ],
+      "finding": "Process heartbeats and five-minute operational checks do not prove end-to-end progress. The vendor poller checks its own health and stale selection requires a previous attempt."
+    },
+    {
+      "id": "O08",
+      "stage": 3,
+      "title": "Preserve accepted order lines through returns and inspection",
+      "lead": "Fulfillment",
+      "status": "Planned",
+      "dependencies": [
+        "O01",
+        "O04"
+      ],
+      "work": "Store the accepted OMS line, external line, resolved variant and price on each return. Prefer exact line IDs, hold ambiguous matches and enforce cumulative returned units under lock for both credit paths.",
+      "passCondition": "Return the second of two equal SKUs at different prices through each path. Credit the correct line once. Race partial returns and reject excess units. Missing identity cannot create a shipping-only credit.",
+      "source": [
+        "server/modules/dropship/application/dropship-return-intake-service.ts#L268-L283",
+        "server/modules/dropship/infrastructure/dropship-return-intake.repository.ts#L218-L224",
+        "server/modules/dropship/infrastructure/dropship-no-inspection-review.repository.ts#L84-L116"
+      ],
+      "finding": "The first matching SKU can override a line ID. A mapped return lost its variant in a probe and computed inspection failed. The no-inspection path skips unpriced null variants while retaining shipping."
+    },
+    {
+      "id": "C02",
+      "stage": 3,
+      "title": "Forbid mixed or unverified whole-order cancellation",
+      "lead": "Commerce",
+      "status": "Planned",
+      "dependencies": [
+        "C01",
+        "P03",
+        "O02"
+      ],
+      "work": "At every dispatch fetch all pages of the current order. Require an exact match of seller, store, order, line, variant, quantity and fulfillment state. Block null, changed, mixed, partial, shipping or stale orders on every path including staff tools.",
+      "passCondition": "For each platform test a mixed cart, missing ID, duplicate SKU, edit, incomplete page, API timeout, partial fulfillment and staff retry. Zero cancellation calls and zero buyer refunds requested. Alert the vendor and staff with the affected lines.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-order-cancellation.repository.ts#L70-L88",
+        "server/modules/dropship/application/dropship-order-cancellation-service.ts#L175-L191",
+        "server/modules/dropship/infrastructure/dropship-shopify-order-cancellation.provider.ts#L78-L114",
+        "server/modules/dropship/application/dropship-order-cancellation-service.ts#L175-L191"
+      ],
+      "finding": "The eBay check uses saved items. Shopify receives an unknown ownership result that passes the current guard. A simulated mixed Shopify order reached the mock provider.",
+      "guides": [
+        "Shopify cancellation",
+        "eBay whole-order scope"
+      ]
+    },
+    {
+      "id": "N02",
+      "stage": 3,
+      "title": "Implement tiered escalation and durable incidents",
+      "lead": "Operations",
+      "status": "Planned",
+      "dependencies": [
+        "N01"
+      ],
+      "work": "Use durable incident IDs across replicas, route P1 through P4 to named owners, require acknowledgment and escalate to a backup. Test alternate delivery if Discord or the primary channel fails. Resolve and reopen explicitly.",
+      "passCondition": "Simulate changing counts, duplicate workers, missing endpoint, restart, failed delivery and recurrence. One incident per continuing cause. Unacknowledged P1 escalates within 10 minutes. A genuine recurrence alerts again.",
+      "source": [
+        "server/modules/oms/application/oms-ops-alert.service.ts#L41-L65",
+        "server/modules/oms/application/oms-ops-alert.service.ts#L100-L125",
+        "server/modules/oms/application/oms-ops-alert.service.ts#L143-L162"
+      ],
+      "finding": "The current alert path uses a process-local signature with counts and cooldown. An unconfigured webhook only logs. The alert simulation suppressed a recurrence after recovery."
+    },
+    {
+      "id": "O09",
+      "stage": 3,
+      "title": "Recover failed return imports and refresh existing cases",
+      "lead": "Fulfillment",
+      "status": "Planned",
+      "dependencies": [
+        "O08"
+      ],
+      "work": "Persist each failed return for retry before advancing the timestamp. Recheck open cases by store and return ID, apply newer tracking changes once and surface exhausted retries for staff review.",
+      "passCondition": "Fail one return in a batch and resume after the overlap expires. Recover it once with no duplicate case or credit. Apply changed tracking to the existing return and keep older repeats from reverting it.",
+      "source": [
+        "server/modules/dropship/application/dropship-return-intake-poll-service.ts#L110-L145",
+        "server/modules/dropship/infrastructure/dropship-ebay-return-intake.provider.ts#L134-L145",
+        "server/modules/dropship/application/dropship-return-intake-service.ts#L135-L141"
+      ],
+      "finding": "The poller logs failed returns and advances its timestamp. eBay searches by creation time. Failures can age out of the overlap, and an existing return exits before applying later tracking changes."
+    },
+    {
+      "id": "C03",
+      "stage": 3,
+      "title": "Separate inability to fulfill from service failures",
+      "lead": "Operations",
+      "status": "Planned",
+      "dependencies": [
+        "C02",
+        "O06"
+      ],
+      "work": "Require confirmed inability to fulfill by cutoff or a valid expired funding hold, an accurate permitted reason and a confirmed warehouse stop. Freeze risky actions on outages or unusual cancellation bursts. Queue conflicting cases for review.",
+      "passCondition": "A provider failure, outage, setup error or unpaid vendor balance alone never triggers a stock or buyer-nonpayment claim. A genuine eligible order follows the elected policy once. Test a burst and individual release after recovery.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-ebay-order-cancellation.provider.ts#L158-L196",
+        "server/modules/dropship/application/dropship-order-processing-service.ts#L972-L995",
+        "server/modules/dropship/infrastructure/dropship-ebay-order-intake.mapper.ts#L69-L88"
+      ],
+      "finding": "The eBay provider defaults to a stock reason. An expired vendor funding hold says nothing about whether the buyer paid. A transient inventory error is retried.",
+      "guides": [
+        "eBay seller impact",
+        "eBay API lifecycle"
+      ]
+    },
+    {
+      "id": "N03",
+      "stage": 3,
+      "title": "Make thresholds editable and auditable in Echelon",
+      "lead": "Operations",
+      "status": "Planned",
+      "dependencies": [
+        "N02"
+      ],
+      "work": "Implement the approved matrix as versioned Echelon policy with role checks, validation, preview, reason, old and new values, effective time and rollback. Keep the last validated policy available outside Echelon. Isolate notice errors from processing.",
+      "passCondition": "Apply and roll back a test policy without deployment. Reject unauthorized and invalid combinations. A 9-day timeout and 8-day warning must be accepted consistently or rejected before save. A notice failure cannot halt order processing.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-order-intake-health.factory.ts#L10-L55",
+        "server/modules/dropship/application/dropship-wallet-policy-service.ts#L350-L379",
+        "server/modules/dropship/application/dropship-payment-hold-expiration-service.ts#L23-L27"
+      ],
+      "finding": "The eBay thresholds are environment defaults. Wallet policy bounds can allow a warning interval rejected by the running notification service."
+    },
+    {
+      "id": "N04",
+      "stage": 3,
+      "title": "Make critical delivery recoverable",
+      "lead": "Platform",
+      "status": "Planned",
+      "dependencies": [
+        "N02"
+      ],
+      "work": "Write a durable delivery task with each critical change. Claim it atomically, deduplicate per recipient and channel, recover abandoned sends, retry safely and escalate undeliverable items. Distinguish queued, provider accepted and failed.",
+      "passCondition": "Force failure before insert, after commit and after mail acceptance. Race two workers and pause a vendor. Verify one actionable notice or a visible delivery exception, with no lost critical event and no blind resend.",
+      "source": [
+        "server/modules/dropship/application/dropship-notification-dispatch.ts#L7-L34",
+        "server/modules/dropship/application/dropship-notification-service.ts#L360-L425",
+        "server/modules/dropship/application/dropship-vendor-standing-service.ts#L349-L380"
+      ],
+      "finding": "Saving a state change and requesting notification are separate operations. A failed notification insert can leave no email record to retry. A pause can suppress another notice."
+    },
+    {
+      "id": "N05",
+      "stage": 3,
+      "title": "Deliver each funding warning before its deadline",
+      "lead": "Payments",
+      "status": "Planned",
+      "dependencies": [
+        "N03",
+        "N04"
+      ],
+      "work": "Persist each warning milestone and delivery result. Select unserved holds fairly, use stable retry content, and keep counts of sent, failed and outstanding notices. Route missed deadlines to staff before cancellation.",
+      "passCondition": "Create eleven simultaneous deadlines against a batch of ten. Vary minutes, fail delivery and restart. All eleven receive the intended reminder or enter an owned exception. A repeated attempt never changes the same request.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-payment-hold-expiration.repository.ts#L39-L50",
+        "server/modules/dropship/application/dropship-payment-hold-expiration-service.ts#L146-L194",
+        "server/modules/dropship/infrastructure/dropship-notification.repository.ts#L388-L408"
+      ],
+      "finding": "The query repeatedly selects the earliest batch. The reminder key stays fixed while its message changes. Counts reflect selected rows even if dispatch fails."
+    },
+    {
+      "id": "N06",
+      "stage": 3,
+      "title": "Target vendor notices and verify recovery",
+      "lead": "Operations",
+      "status": "Planned",
+      "dependencies": [
+        "N03",
+        "N04"
+      ],
+      "work": "Use an independent public status page, affected-store banners and only relevant email. Consolidate updates. Restore connection first, verify backlog and balances, then resolve. Keep unresolved orders visible privately and avoid sending status notices to buyers.",
+      "passCondition": "Replay unstable service, unrelated vendors and an interrupted import. Verify the exact timing matrix, two successful checks, reconciled delayed work and one resolution only to prior recipients. Expose no private details publicly.",
+      "source": [
+        "server/modules/dropship/application/dropship-order-intake-health-service.ts#L182-L265",
+        "server/modules/dropship/application/dropship-ebay-order-intake-poll-service.ts#L253-L292",
+        "server/modules/oms/application/channel-writeback.service.ts#L567-L588"
+      ],
+      "finding": "Three interruptions generated six notification requests in 40 simulated minutes. A single successful poll can coexist with unresolved order conflicts."
+    },
+    {
+      "id": "C04",
+      "stage": 3,
+      "title": "Protect deadlines across downtime",
+      "lead": "Payments",
+      "status": "Planned",
+      "dependencies": [
+        "F02",
+        "N01",
+        "N05"
+      ],
+      "work": "Record affected outage intervals and extend deadlines for lost access. Reconcile pending payments and credits, recalculate available funds under lock and ensure meaningful warning time before expiry. Recheck eligibility before any outbound action.",
+      "passCondition": "Cross a deadline during an outage. Test a timely deposit, delayed confirmation, overlapping downtime and restart. No early cancellation, duplicate extension or second charge. Unaffected stores retain their deadlines.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-order-processing-runner.ts#L209-L249",
+        "server/modules/dropship/infrastructure/dropship-payment-hold-expiration.repository.ts#L54-L106",
+        "server/modules/dropship/infrastructure/dropship-order-processing-runner.ts#L131-L151"
+      ],
+      "finding": "Expiry runs before funding retries. A due hold can be cancelled before a wallet recheck. The local recovery probe reproduced expiry after a missed interval."
+    },
+    {
+      "id": "O10",
+      "stage": 3,
+      "title": "Confirm each stop and limit the vendor credit",
+      "lead": "Fulfillment",
+      "status": "Planned",
+      "dependencies": [
+        "O01",
+        "C02",
+        "C03",
+        "C04"
+      ],
+      "work": "Track the marketplace request separately from fulfillment. Read back unknown requests before retries. Restore the vendor debit once a stop is proven, subject to the shared cap. Never require buyer payment or refund reconciliation.",
+      "passCondition": "Simulate an empty 202, a lost response and a retry. Keep unknown outcomes pending and send no duplicate request after confirmation. A shipped or unconfirmed stop gives no credit. A confirmed stop restores only the balance due.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-ebay-order-cancellation.provider.ts#L71-L117",
+        "server/modules/dropship/infrastructure/dropship-ebay-order-cancellation.provider.ts#L210-L220",
+        "server/modules/dropship/domain/marketplace-order-cancel.ts#L133-L146"
+      ],
+      "finding": "A simulated empty eBay HTTP 202 became cancelled without a cancellation ID. A timeout is retryable even when the first request may have succeeded. Marketplace confirmation and a warehouse stop are separate facts."
+    },
+    {
+      "id": "C05",
+      "stage": 3,
+      "title": "Confirm the marketplace result and correct failed notices",
+      "lead": "Commerce",
+      "status": "Planned",
+      "dependencies": [
+        "O10"
+      ],
+      "work": "Migrate and verify the supported cancellation API, seller scopes and outcome mapping. Keep warehouse, request, final outcome and credit distinct. Notify on failure. Recheck the job or order before retry.",
+      "passCondition": "Test unfinished Shopify jobs, eBay acknowledgments, a rejected cancellation and a lost response. No false success, repeated refund instruction or silent failure. Verify the relevant marketplace signal without reconciling retail receipts.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-shopify-order-cancellation.provider.ts#L92-L114",
+        "server/modules/dropship/application/dropship-payment-hold-expiration-service.ts#L100-L117",
+        "server/modules/dropship/application/dropship-order-cancellation-service.ts#L132-L163",
+        "server/modules/dropship/infrastructure/dropship-ebay-order-cancellation.provider.ts#L66-L88"
+      ],
+      "finding": "Shopify can return an unfinished job while .ops reports cancelled. eBay lists the current cancellation endpoint for retirement on 30 Jun 2027.",
+      "guides": [
+        "Shopify cancellation",
+        "eBay API lifecycle"
+      ]
+    },
+    {
+      "id": "F07",
+      "stage": 4,
+      "title": "Verify every wallet payout before posting settlement",
+      "lead": "Payments",
+      "status": "Planned",
+      "dependencies": [
+        "F06",
+        "O01"
+      ],
+      "work": "Keep Stripe settlement disabled pending verification. Reconcile uncertain deposits separately. Match each approved amount and unique reference to confirmed payment evidence before posting any Stripe or external payout. Include the QA exemption for external payouts. A test marker alone must never establish that a payout took place.",
+      "passCondition": "Exercise timeouts, partial success, changed balances, duplicate references and late completion. Only confirmed amounts settle once. Unresolved amounts stay open and cannot be paid through another route.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-wallet.repository.ts#L4973-L4989",
+        "server/modules/dropship/infrastructure/dropship-wallet.repository.ts#L5068-L5086",
+        "server/modules/dropship/infrastructure/dropship-wallet.repository.ts#L5378-L5434"
+      ],
+      "finding": "Stripe closure can record the planned refund despite a pending, failed or mismatched response. A disputed, previously refunded or unverified deposit can also be routed to external payout."
+    },
+    {
+      "id": "F08",
+      "stage": 4,
+      "title": "Include late ACH returns in finance totals",
+      "lead": "Payments",
+      "status": "Planned",
+      "dependencies": [
+        "F04"
+      ],
+      "work": "Use a common withdrawal amount across both reversal paths. Separate recovered rewards from returned principal. Reconcile historical rows without rewriting immutable ledger entries and flag genuinely missing evidence.",
+      "passCondition": "A $100 ACH deposit and full return in the same period produce $0 net provider cash and a complete subtotal. Repeat with spent rewards and verify their recovery is counted separately.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-wallet.repository.ts#L3396-L3429",
+        "server/modules/dropship/infrastructure/dropship-finance-sql.ts#L500-L533",
+        "server/modules/dropship/domain/program-finance-statement.ts#L235-L255"
+      ],
+      "finding": "Late settlement failures record the credited amount but omit the dispute amount used by finance. The return disappears from the cash subtotal and the report marks the result partial."
+    },
+    {
+      "id": "U03",
+      "stage": 4,
+      "title": "Show accurate signup and onboarding progress",
+      "lead": "Portal",
+      "status": "Planned",
+      "dependencies": [
+        "B02",
+        "B04",
+        "P02"
+      ],
+      "work": "Explain both purchase routes, actual discounts and next charge. Resume interrupted confirmation safely. Show completed steps, required card and autopay, then link to Choose, Setup and Publish.",
+      "passCondition": "On failed lookup offer retry. Restore interrupted confirmation without repurchase. An excluded option shows no savings. With profile and catalog ready, show 2 of 5 and identify the missing store, selection and wallet setup.",
+      "source": [
+        "client/src/pages/dropship/DropshipPortalAuth.tsx#L123-L186",
+        "client/src/pages/dropship/DropshipPortalAuth.tsx#L682-L691",
+        "server/modules/dropship/application/dropship-vendor-provisioning-service.ts#L317-L387"
+      ],
+      "finding": "A failed plan lookup silently hides options. A membership name can trigger a discount claim for an excluded option. A new seller can start at two of five steps before connecting a store."
+    },
+    {
+      "id": "U04",
+      "stage": 4,
+      "title": "Complete rejection and show marketplace status",
+      "lead": "Orders",
+      "status": "Planned",
+      "dependencies": [
+        "C05"
+      ],
+      "work": "Keep proof, resend, reason and inline errors in the order dialog. Track the specific order. Display requested, retrying, confirmed and failed cancellation states separately from acceptance, shipment and tracking.",
+      "passCondition": "Using touch and keyboard, expire a code, resend and reject exactly once. Passkey and verified sessions still work. Retrying never reads as confirmed. A terminal failure shows the action the seller must take.",
+      "source": [
+        "client/src/pages/dropship/DropshipPortalOrders.tsx#L418-L424",
+        "client/src/pages/dropship/DropshipPortalOrders.tsx#L825-L863",
+        "server/modules/dropship/infrastructure/dropship-order-cancellation.repository.ts#L211-L217"
+      ],
+      "finding": "An email code sent during rejection appears behind the modal. Sellers cannot enter it there. A retrying marketplace cancellation can already be labeled cancelled."
+    },
+    {
+      "id": "U05",
+      "stage": 4,
+      "title": "Confirm the specific wallet deposit",
+      "lead": "Wallet",
+      "status": "Planned",
+      "dependencies": [
+        "F03",
+        "F04"
+      ],
+      "work": "Save the seller’s checkout ID, amount and currency. Ask the server for that attempt’s status and show pending, settled, cancelled or reversed. Keep credit, fee and charge distinct. Offer retry when either required read fails.",
+      "passCondition": "Two tabs, duplicate callbacks and a $10 debit cannot confirm a pending $250 deposit. Only the matching credit settles it once. Cancellation and reversal update correctly. An onboarding 503 shows retry and recovers.",
+      "source": [
+        "client/src/pages/dropship/DropshipPortalWallet.tsx#L582-L595",
+        "client/src/lib/dropship-wallet-flow.ts#L267-L273",
+        "client/src/pages/dropship/DropshipPortalWallet.tsx#L684-L705"
+      ],
+      "finding": "An unrelated $10 debit triggered Payment received for a $250 checkout in a browser test. A failed onboarding read also left Wallet loading indefinitely with no funding controls."
+    },
+    {
+      "id": "U06",
+      "stage": 4,
+      "title": "Refresh hold deadlines and funding gaps",
+      "lead": "Orders",
+      "status": "Planned",
+      "dependencies": [
+        "C04"
+      ],
+      "work": "Show dated deadlines with a shared ticking clock on Dashboard and Orders. Refresh at expiry and on focus. Calculate the gap from the same funding rules used for acceptance, allocating each reward once across holds.",
+      "passCondition": "Advance 29 hours and resume a background tab. Both views refresh expired holds. A $100 hold with $40 cash and $20 applicable points asks for $40 absent other funding. Disabled or exhausted points never reduce the gap.",
+      "source": [
+        "client/src/pages/dropship/DropshipPortalOrders.tsx#L164-L166",
+        "client/src/pages/dropship/DropshipPortalDashboard.tsx#L109-L119",
+        "server/modules/dropship/infrastructure/dropship-order-ops.repository.ts#L275-L299"
+      ],
+      "finding": "A 27½-hour hold still showed over a day remaining after the browser clock advanced 29 hours. The cash request ignores applicable rewards and can overstate the deposit needed."
+    },
+    {
+      "id": "U07",
+      "stage": 4,
+      "title": "Keep returns tied to the selected line",
+      "lead": "Returns",
+      "status": "Planned",
+      "dependencies": [
+        "O08"
+      ],
+      "work": "Send the selected line index. Keep one retry key for the unchanged request and show validation errors inside the sheet. Apply the same vendor-safe response fields to creation, replay and detail.",
+      "passCondition": "Choose the second identical variant after a partial return. Drop the first response and retry. Exactly one return targets that line. Excess quantity stays blocked. Neither response exposes staff identity, hashes or internal metadata.",
+      "source": [
+        "client/src/pages/dropship/DropshipPortalReturns.tsx#L165-L198",
+        "client/src/pages/dropship/DropshipPortalReturns.tsx#L566-L586",
+        "server/modules/dropship/interfaces/http/dropship-return.routes.ts#L55-L75"
+      ],
+      "finding": "Submission omits the selected order line and creates a new key per click. A repeated variant or a lost response can misdirect or duplicate a partial return. Create responses bypass the vendor detail filter."
+    },
+    {
+      "id": "U09",
+      "stage": 4,
+      "title": "Distinguish store setup from live operations",
+      "lead": "Portal",
+      "status": "Planned",
+      "dependencies": [
+        "N06"
+      ],
+      "work": "Show connection, order flow and listing status separately. Pin active incidents across pages with last success, next action and recovery state. Show every open check. Use Eligible to publish until marketplace confirmation.",
+      "passCondition": "A connected store with stopped intake and four checks shows the outage first. A resumed poll with unresolved orders still shows pending work. An eligible unpublished item never reads Live. Confirmed publication shows its listing ID.",
+      "source": [
+        "client/src/pages/dropship/DropshipPortalDashboard.tsx#L752-L762",
+        "client/src/pages/dropship/DropshipPortalSettings.tsx#L634-L644",
+        "client/src/lib/dropship-wallet-flow.ts#L869-L884"
+      ],
+      "finding": "Dashboard can show Ready during stopped order intake. Settings shows only three open checks. Wallet calls eligible listings live before publication is verified."
+    },
+    {
+      "id": "U08",
+      "stage": 4,
+      "title": "Show a seller statement of .ops charges",
+      "lead": "Wallet",
+      "status": "Planned",
+      "dependencies": [
+        "F08",
+        "O01"
+      ],
+      "work": "Show dated .ops charges and one shipping total. Separate fees, credits, reversals, cash, points and open advances. Link each posting. Show net cost by order and period. Omit buyer payments and retail profit.",
+      "passCondition": "For two same-value orders, split shipments, a fee and a partial return, each entry links to the right order. Count shipping once. Order and period totals and closing balances match posted entries to the cent.",
+      "source": [
+        "client/src/pages/dropship/DropshipPortalOrders.tsx#L590-L610",
+        "client/src/pages/dropship/DropshipPortalWallet.tsx#L2685-L2726",
+        "server/modules/dropship/infrastructure/dropship-order-acceptance.repository.ts#L2464-L2485",
+        "server/modules/dropship/application/dropship-order-acceptance-service.ts#L643-L659"
+      ],
+      "finding": "Order detail shows retail amounts but omits a separately posted advance fee. Wallet activity lacks order links, making equal debits hard to distinguish and the displayed balance incomplete after a fee."
+    },
+    {
+      "id": "U10",
+      "stage": 4,
+      "title": "Make older records and mobile actions accessible",
+      "lead": "Portal",
+      "status": "Planned",
+      "dependencies": [
+        "U07",
+        "U08"
+      ],
+      "work": "Add paging and search to order, return and wallet histories and the return picker. Preserve filters and handle empty pages. Use mobile cards or pinned controls for order deadlines and actions.",
+      "passCondition": "Find and return order 51, then exercise empty and shortened pages. At 390 by 844, accept and reject without sideways scrolling. Test touch and keyboard. Record p95 latency and query plans against representative histories.",
+      "source": [
+        "client/src/pages/dropship/DropshipPortalOrders.tsx#L139-L148",
+        "client/src/pages/dropship/DropshipPortalOrders.tsx#L777-L797",
+        "client/src/pages/dropship/DropshipPortalReturns.tsx#L123-L133"
+      ],
+      "finding": "Orders and Returns fetch only the first 50 records. The return picker misses older accepted orders. At 390 pixels wide, Reject started 712 pixels from the left and required horizontal scrolling."
+    },
+    {
+      "id": "V01",
+      "stage": 5,
+      "title": "Rehearse steps 1 through 7 in isolation",
+      "lead": "QA",
+      "status": "Planned",
+      "dependencies": [],
+      "work": "Use new sellers, a lifetime member and a second account. Rehearse sign-in, guarded reset refusal, both purchase paths, billing changes, onboarding, two store platforms, small deposits and advance decisions. Test mobile and desktop.",
+      "passCondition": "Each seller sees only their data. Activation follows the actual payment, one renewal exists and the original membership survives. Deposit receipt, reserve, advance exposure and gap agree with the journal.",
+      "source": [
+        "client/src/pages/dropship/DropshipPortalOnboarding.tsx#L560-L595",
+        "server/modules/dropship/application/dropship-direct-subscription-service.ts#L479-L549",
+        "server/modules/dropship/domain/acceptance-funding.ts#L234-L278"
+      ],
+      "finding": "An account reset can touch independent plans. Existing fixtures cover individual paths and cannot establish a working cross-application rollout."
+    },
+    {
+      "id": "V02",
+      "stage": 5,
+      "title": "Rehearse steps 8 through 11 with repeatable orders",
+      "lead": "QA",
+      "status": "Planned",
+      "dependencies": [
+        "V01"
+      ],
+      "work": "Follow /catalog/choose, /catalog/setup and /catalog/publish. Check one listing per test store before bulk. Split shipping, stop, mixed, stockout, multi-parcel, return and outage cases. Never void a dispatched label for cleanup.",
+      "passCondition": "Trace every eligible order to one debit, correct reserved units, destination, shipment, tracking acknowledgment and applicable vendor credit. Zero mixed cancellations and no shipment after a confirmed stop. Recheck all remote listings at cleanup.",
+      "source": [
+        "client/src/lib/dropship-catalog-steps.ts#L11-L17",
+        "client/src/pages/dropship/DropshipPortalOrders.tsx#L611-L667",
+        "server/modules/dropship/application/dropship-listing-push-worker-service.ts#L456-L488"
+      ],
+      "finding": "Publication, purchase, tracking and return are separate transitions. A status label cannot verify an external effect."
+    },
+    {
+      "id": "V03",
+      "stage": 5,
+      "title": "Rehearse outages and restoration before releasing traffic",
+      "lead": "Platform",
+      "status": "Planned",
+      "dependencies": [
+        "V02"
+      ],
+      "work": "Use production-like capacity and fail an instance, then all workers, database, marketplaces, payment responses, inventory and email. Exercise rolling deployment, restore a point-in-time backup and resume safely from recorded events.",
+      "passCondition": "Show an independent alert and status page during total loss, safe retries, outage-adjusted holds, no silent data gaps and no duplicate effects. Record recovery time, oldest delayed work and acknowledgment evidence for each failure.",
+      "source": [
+        "server/index.ts#L729-L735",
+        "server/modules/dropship/infrastructure/dropship-order-processing-runner.ts#L209-L255",
+        "server/modules/dropship/infrastructure/dropship-ebay-order-intake-runner.ts#L43-L87"
+      ],
+      "finding": "Live redundancy, backups, database recovery time, callback delivery and on-call response remain unknown."
+    },
+    {
+      "id": "V04",
+      "stage": 5,
+      "title": "Reconcile money and historical exceptions",
+      "lead": "Finance",
+      "status": "Planned",
+      "dependencies": [
+        "V02"
+      ],
+      "work": "Use authorized read-only comparisons for duplicate payments, unsettled advances, overlapping credits, subscriptions, orphan listings and unshipped orders. Match each ID across systems. Protect vendor data and route discrepancies for explicit disposition.",
+      "passCondition": "Reconcile processor cash, pending, rewards, fees, refunds and receivables separately. Tie order and period totals to ledger movements. Resolve all material unknowns before scale. No historical write or new charge is part of this plan.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-order-acceptance.repository.ts#L891-L925",
+        "migrations/900000078000021750004_dropship_batch4_immutability_and_ledger_fences.sql#L46-L104",
+        "server/modules/dropship/application/dropship-order-acceptance-service.ts#L643-L659"
+      ],
+      "finding": "Isolated defects do not prove any live losses. Deployed provider, order and wallet history remain unverified."
+    },
+    {
+      "id": "V05",
+      "stage": 5,
+      "title": "Exercise stop controls and gate the pilot",
+      "lead": "Release",
+      "status": "Planned",
+      "dependencies": [
+        "V03",
+        "V04"
+      ],
+      "work": "Before any live pilot, sign the exact build, owners, provider evidence, destinations, caps, cutoffs and rollback drill. Rehearse pausing writes per store and operation while preserving evidence, inbound capture and safe recovery.",
+      "passCondition": "Prove both automatic and staff-triggered work honor pauses. After separate authorization reconcile the first capped orders through delivery and any adjustments. Expand only with no duplicate, wrong-store, unmanaged stock or money exceptions.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-worker-ops.factory.ts#L22-L35",
+        "server/modules/dropship/infrastructure/dropship-order-processing-runner.ts#L291-L305",
+        "server/modules/dropship/infrastructure/dropship-ebay-order-intake-runner.ts#L43-L70"
+      ],
+      "finding": "Source and simulated tests cannot establish which workers, flags or integrations are enabled in production."
+    }
+  ],
+  "updated": "2026-12-17",
+  "releaseDecision": "Live testing on hold.",
+  "summary": "Stage 0 · Isolated work only",
+  "guides": {
+    "Shopify approvals": "https://shopify.dev/docs/apps/launch/distribution",
+    "Customer data access": "https://shopify.dev/docs/apps/launch/protected-customer-data",
+    "Shopify token migration": "https://shopify.dev/docs/apps/build/authentication-authorization/migrate-to-expiring-offline-access-tokens",
+    "Shopify cancellation": "https://shopify.dev/docs/api/admin-graphql/2026-04/mutations/orderCancel",
+    "eBay whole-order scope": "https://developer.ebay.com/devzone/post-order/post-order_v2_cancellation__post.html",
+    "eBay seller impact": "https://www.ebay.com/help/selling/getting-paid/cancelling-transaction?id=4136",
+    "eBay API lifecycle": "https://developer.ebay.com/develop/get-started/api-deprecation-status",
+    "eBay request headers": "https://developer.ebay.com/devzone/post-order/concepts/MakingACall.html"
+  }
+}
