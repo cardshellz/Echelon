@@ -2,6 +2,7 @@ import Stripe from "stripe";
 import { formatFeeRate } from "../../../../shared/dropship/wallet-funding-fee";
 import { readIntegerCents } from "../../../../shared/money-read";
 import { DropshipError } from "../domain/errors";
+import { isDuplicateSubscriptionRefundEvent } from "../domain/direct-subscription-refund";
 import {
   FUNDING_METHOD_ACCOUNT_HOLDER_TYPE_KEY,
   FUNDING_METHOD_FINANCIAL_CONNECTIONS_ACCOUNT_KEY,
@@ -137,6 +138,12 @@ export type DropshipStripeFundingWebhookEvent =
       vendorId: number | null;
       failureCode: string | null;
       failureMessage: string | null;
+    }
+  | {
+      kind: "subscription_refund_lifecycle";
+      providerEventId: string;
+      eventType: string;
+      providerRefundId: string;
     }
   | {
       kind: "ignored";
@@ -971,6 +978,15 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
         "Stripe webhook signature verification failed.",
         { provider: "stripe", detail: error instanceof Error ? error.message : "unknown" },
       );
+    }
+
+    if (isDuplicateSubscriptionRefundEvent(event)) {
+      return {
+        kind: "subscription_refund_lifecycle",
+        providerEventId: event.id,
+        eventType: event.type,
+        providerRefundId: event.data.object.id,
+      };
     }
 
     if (event.type === "checkout.session.completed") {

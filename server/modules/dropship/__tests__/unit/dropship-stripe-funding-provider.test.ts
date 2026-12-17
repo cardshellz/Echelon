@@ -7,6 +7,26 @@ import {
 } from "../../infrastructure/dropship-stripe-funding.provider";
 
 describe("StripeDropshipFundingProvider", () => {
+  it("routes signed duplicate subscription refund events without funding payloads", async () => {
+    const stripe = new Stripe("sk_test_local_fixture");
+    const secret = "whsec_test";
+    const provider = new StripeDropshipFundingProvider({ stripeClient: stripe, webhookSecret: secret });
+    async function parse(type: string, reason: string) {
+      const payload = JSON.stringify({
+        type, id: "evt_refund", data: { object: { id: "re_duplicate", metadata: { reason } } },
+      });
+      const signature = stripe.webhooks.generateTestHeaderString({ payload, secret });
+      return provider.parseWebhookEvent({ rawBody: Buffer.from(payload), signature });
+    }
+    for (const type of ["refund.updated", "refund.failed", "charge.refund.updated"]) {
+      expect(await parse(type, "duplicate_dropship_subscription")).toEqual({
+        kind: "subscription_refund_lifecycle", providerEventId: "evt_refund", eventType: type,
+        providerRefundId: "re_duplicate",
+      });
+    }
+    expect(await parse("refund.updated", "another_payment_flow")).toMatchObject({ kind: "ignored" });
+  });
+
   it("creates setup sessions without creating duplicate customers when one is reusable", async () => {
     const stripe = makeStripeDouble();
     const provider = new StripeDropshipFundingProvider({
