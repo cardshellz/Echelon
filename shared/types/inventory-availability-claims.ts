@@ -170,6 +170,8 @@ const canonicalAvailabilityClaimPickCommandBaseSchema = z.object({
    * repository tests; the authority-aware picker boundary requires it.
    */
   wmsProgress: canonicalWmsPickProgressSchema.optional(),
+  /** Server-owned WMS command evidence, never accepted from picker HTTP input. */
+  pickingAssignmentRevision: nonnegativeBigintString.optional(),
   assemblyWork: assemblyOutputPickFenceSchema.optional(),
   /**
    * Use recorded finished stock for the line instead of executing an untouched
@@ -222,6 +224,8 @@ export const canonicalAvailabilityClaimUnpickCommandSchema = z.object({
   actor: nonblank(100),
   reason: nonblank(1000),
   wmsProgress: canonicalWmsPickProgressSchema.optional(),
+  /** Server-owned WMS command evidence, never accepted from picker HTTP input. */
+  pickingAssignmentRevision: nonnegativeBigintString.optional(),
 }).strict();
 
 export const canonicalAvailabilityCycleCountReconciliationCommandSchema = z.object({

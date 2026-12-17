@@ -38,6 +38,7 @@ const requestSchema = z
     itemId: z.number().int().positive(),
     actor: z.string().min(1),
     params: z.record(z.unknown()),
+    pickingAssignmentRevision: z.string().regex(/^(0|[1-9][0-9]*)$/).optional(),
   })
   .strict();
 const recordSchema = z
@@ -58,6 +59,27 @@ const recordSchema = z
   })
   .passthrough();
 export type PickingCommandRecord = z.infer<typeof recordSchema>;
+
+export function assertPickingAssignmentRevision(expected: string | undefined, current: unknown) {
+  if (expected !== undefined && current !== expected) {
+    throw new IntegrityError("The picking assignment changed. Refresh the queue before recording work.", {
+      reason: "picking_assignment_changed",
+    });
+  }
+}
+
+export async function requirePreparedPickingAssignment(database: Transaction, command: PickingCommandRecord) {
+  const expected = command.request_payload.pickingAssignmentRevision;
+  if (expected === undefined) {
+    throw new IntegrityError("This unsaved request predates assignment checks. Refresh the queue and verify the physical count.", {
+      reason: "picking_assignment_refresh_required",
+    });
+  }
+  const check = await database.execute(sql`SELECT picking_assignment_revision::text AS revision
+    FROM wms.orders WHERE id=${command.order_id}`);
+  // Fast rejection before touching a claim; the physical owner checks again under lock.
+  assertPickingAssignmentRevision(expected, check.rows[0]?.revision);
+}
 
 export const MAX_PICKING_FOLLOWUP_ATTEMPTS = 10;
 const PICKING_RETRY_NEXT_RE = /^\[retry next=([^\]]+)\]\s*/;
@@ -92,8 +114,9 @@ export async function readPickingCommand(
 export async function preparePickingCommand(
   database: Database,
   key: string,
-  request: z.input<typeof requestSchema>,
+  request: Omit<z.input<typeof requestSchema>, "pickingAssignmentRevision">,
   clock: () => Date,
+  assignmentActor?: string,
 ): Promise<PickingCommandRecord> {
   keySchema.parse(key);
   const payload = requestSchema.parse(request);
@@ -128,8 +151,21 @@ export async function preparePickingCommand(
       throw new IntegrityError("Picking command item does not exist", {
         orderItemId: payload.itemId,
       });
+    const admitted = { ...payload };
+    if (assignmentActor !== undefined) {
+      const result = await tx.execute(sql`SELECT assigned_picker_id, picking_assignment_revision::text AS revision
+        FROM wms.orders WHERE id=${item.orderId}`);
+      const assignment = result.rows[0];
+      if (typeof assignment?.revision !== "string" ||
+          (assignment.assigned_picker_id != null && assignment.assigned_picker_id !== assignmentActor)) {
+        throw new IntegrityError("The picking assignment changed. Refresh the queue before recording work.", {
+          reason: "picking_assignment_changed",
+        });
+      }
+      admitted.pickingAssignmentRevision = assignment.revision;
+    }
     await tx.execute(sql`INSERT INTO wms.picking_commands(command_key,order_id,order_item_id,request_hash,request_payload,before_item,created_at)
-      VALUES (${key},${item.orderId},${item.id},${requestHash},${JSON.stringify(payload)}::jsonb,${JSON.stringify(item)}::jsonb,${timestamp(clock)})
+      VALUES (${key},${item.orderId},${item.id},${requestHash},${JSON.stringify(admitted)}::jsonb,${JSON.stringify(item)}::jsonb,${timestamp(clock)})
       ON CONFLICT(command_key) DO NOTHING`);
     const stored = await readPickingCommand(tx, key);
     if (!stored || stored.request_hash !== requestHash)
@@ -147,15 +183,18 @@ export async function freezeCanonicalPickingRequest(
   claimRefresh?: { fromClaimId: string; toClaimId: string; occurredAt: Date },
 ): Promise<Record<string, unknown>> {
   keySchema.parse(key);
-  const request = (
-    key.startsWith("wms-pick:")
-      ? canonicalAvailabilityClaimPickCommandSchema
-      : canonicalAvailabilityClaimUnpickCommandSchema
-  ).parse(rawRequest);
   return database.transaction(async (tx) => {
-    await tx.execute(
-      sql`SELECT command_key FROM wms.picking_commands WHERE command_key=${key} FOR UPDATE`,
+    const locked = await tx.execute(
+      sql`SELECT request_payload FROM wms.picking_commands WHERE command_key=${key} FOR UPDATE`,
     );
+    if (!locked.rows[0]) throw new IntegrityError("Picking command was not prepared", { commandKey: key });
+    const { pickingAssignmentRevision } = requestSchema.parse(locked.rows[0].request_payload);
+    const { pickingAssignmentRevision: _ignored, ...intent } = rawRequest;
+    const request = (
+      key.startsWith("wms-pick:")
+        ? canonicalAvailabilityClaimPickCommandSchema
+        : canonicalAvailabilityClaimUnpickCommandSchema
+    ).parse(pickingAssignmentRevision === undefined ? intent : { ...intent, pickingAssignmentRevision });
     await tx.execute(sql`UPDATE wms.picking_commands SET canonical_request=${JSON.stringify(request)}::jsonb
       WHERE command_key=${key} AND canonical_request IS NULL AND physical_receipt IS NULL`);
     const command = await readPickingCommand(tx, key);

@@ -39,3 +39,20 @@ authority paths. Include lost-reply replay, release-only, cross-operator,
 same-operator re-claim, and valid current-operator controls. Prove canonical
 and legacy separately before treating the warehouse cutover as universal.
 Live rollout and physical scanner acceptance are separate gates.
+
+## Implementation in draft #2228
+
+The additive WMS migration maintains an order-local assignment revision. A
+timestamp collision on re-claim cannot revive the original request. The
+picker API freezes the revision in its command receipt record, independent
+of the client-provided command hash. Both physical owners check it under the
+order lock used by assignment writers. The WMS-only status path uses the same
+fence. Existing completed receipts are recovered before checking the current
+assignment; an unfinished historical command without a revision must refresh
+instead of acquiring a new assignment silently. Apply the migration before
+starting code that reads the new column; let old in-flight processes drain.
+
+Scope: pick progress, stock issue, and stock reversal. An independent inline
+replenishment task initiated before the canonical stock transaction remains a
+separate inventory-owned operation; this is not proof of its handoff fencing.
+No production writes or handheld check were performed.

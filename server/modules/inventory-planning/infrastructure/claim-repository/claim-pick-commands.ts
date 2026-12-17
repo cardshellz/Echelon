@@ -12,6 +12,7 @@ import {
 } from "@shared/utils/recorded-cost-total";
 import { recordAssemblyOutputPickLocation } from "../../../wms/assembly-and-packing.api";
 import { persistCanonicalWmsPickProgress } from "../../../wms/order-intake-and-items.api";
+import { assertPickingAssignmentRevision } from "../../../wms/picking-execution.api";
 import { lockClaimPickCorrection } from "../../../wms/pick-corrections-and-holds.api";
 import { CLAIM_PICK_REQUIRES_COST_GRAPH, type CanonicalClaimInventoryUnpickResource } from "../../application/canonical-claim-inventory.port";
 import {
@@ -107,6 +108,15 @@ export async function executePickClaimLine(
       }
       await lockGraphProducts(client, graphProductIds);
       const order = await loadOrder(client, preliminaryClaim.orderId, true);
+      if (command.pickingAssignmentRevision !== undefined) {
+        // loadOrder locked the same WMS row that assignment writers update.
+        // Keep that lock through inventory movement, WMS progress and receipt.
+        const assignment = await client.query(
+          "SELECT picking_assignment_revision::text AS revision FROM wms.orders WHERE id = $1",
+          [order.orderId],
+        );
+        assertPickingAssignmentRevision(command.pickingAssignmentRevision, assignment.rows[0]?.revision);
+      }
       // A correction records units the provider already shipped, so shipped or
       // held cannot stop it; its owner refuses held orders for a new scan pick.
       if (order.warehouseStatus === "cancelled"
@@ -539,6 +549,15 @@ export async function executeUnpickClaimLine(
       }
       await lockGraphProducts(client, graphProductIds);
       const order = await loadOrder(client, preliminaryClaim.orderId, true);
+      if (command.pickingAssignmentRevision !== undefined) {
+        // loadOrder locked the same WMS row that assignment writers update.
+        // Keep that lock through inventory movement, WMS progress and receipt.
+        const assignment = await client.query(
+          "SELECT picking_assignment_revision::text AS revision FROM wms.orders WHERE id = $1",
+          [order.orderId],
+        );
+        assertPickingAssignmentRevision(command.pickingAssignmentRevision, assignment.rows[0]?.revision);
+      }
       if (["packing", "packed", "shipped"].includes(order.warehouseStatus) || order.onHold) {
         throw new InventoryAvailabilityClaimRepositoryError(
           "CLAIM_ORDER_NOT_UNPICKABLE",

@@ -457,6 +457,26 @@ for (const reassignment of ["relief picker", "same picker"] as const) {
     const result = await count();
     expect.soft(result).toEqual(before);
     expect(outcome.status(), await outcome.text()).toBe(409);
+    expect(await outcome.json()).toMatchObject({ reason: "picking_assignment_changed", commandRejected: true });
+
+    const freshId = randomUUID();
+    const fresh = () => action === "pick"
+      ? page.request.patch(backend.url + "/api/picking/items/11", { data: {
+        commandId: freshId, status: "in_progress", pickedQuantity: 3, pickMethod: "scan", expectedPickerId: next.id,
+      } })
+      : page.request.post(backend.url + "/api/picking/items/11/unpick", { data: {
+        commandId: freshId, qty: 1, reason: "Synthetic reversal", expectedPickerId: next.id,
+      } });
+    const current = await fresh();
+    expect(current.status(), await current.text()).toBe(200);
+    const committed = await count();
+    const delta = action === "pick" ? 1 : -1;
+    expect(committed).toMatchObject({
+      picked: before.picked + delta, onhand: before.onhand - delta, reserved: before.reserved - delta,
+      movements: before.movements + 1, costs: before.costs + 1, receipts: before.receipts + 1,
+    });
+    expect((await fresh()).status()).toBe(200);
+    expect(await count()).toEqual(committed);
   });
 }
 }
