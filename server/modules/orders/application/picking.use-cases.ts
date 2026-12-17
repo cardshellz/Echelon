@@ -2489,8 +2489,8 @@ export class PickingUseCases {
       actor: canonicalPickerActor(params.userId), params: JSON.parse(JSON.stringify(params)) }, this.clock, assignmentActor);
     return executePickingCommand(this.db, key, async command => {
       if (command.physical_receipt) return this.respondToCommittedPick(command);
-      if (assignmentActor !== undefined) await requirePreparedPickingAssignment(this.db, command);
       try {
+        if (assignmentActor !== undefined) await requirePreparedPickingAssignment(this.db, command);
         return await this.performPickItem(itemId, params, command);
       } catch (error) {
         const committed = await readPickingCommand(this.db, key);
@@ -4051,8 +4051,8 @@ export class PickingUseCases {
       params: JSON.parse(JSON.stringify(params)) }, this.clock, assignmentActor);
     return executePickingCommand(this.db, key, async command => {
       if (command.physical_receipt) return this.resumePickingCommand(command);
-      if (assignmentActor !== undefined) await requirePreparedPickingAssignment(this.db, command);
       try {
+        if (assignmentActor !== undefined) await requirePreparedPickingAssignment(this.db, command);
         const result = await this.performUnpickItem(itemId, params, command);
         const committed = await readPickingCommand(this.db, key);
         return committed?.physical_receipt ? this.resumePickingCommand(committed) : result;
