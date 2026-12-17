@@ -1,3 +1,4 @@
+import Stripe from "stripe";
 import { describe, expect, it, vi } from "vitest";
 import { PgDirectPlanSubscriptionRepository } from "../../../subscriptions/direct-plan-subscription.api";
 import {
@@ -764,6 +765,142 @@ describe("DropshipDirectSubscriptionService", () => {
       action: "dropship_subscription_duplicate_refund_pending",
     });
     expect(storedRefunds).toHaveLength(1);
+  });
+
+  describe("signed Stripe refund lifecycle", () => {
+    function fixture() {
+      const secret = "whsec_refund_test";
+      const stripeSignature = new Stripe("sk_test_local_fixture").webhooks;
+      const metadata = {
+        reason: "duplicate_dropship_subscription",
+        duplicate_stripe_subscription_id: "sub_loser",
+        invoice_id: "in_loser",
+      };
+      const refund = {
+        id: "re_first", amount: 9900, status: "pending", currency: "usd",
+        payment_intent: "pi_loser", metadata,
+      };
+      const refunds = [refund];
+      const retrieveRefund = vi.fn(async (id: string) => {
+        const row = refunds.find((candidate) => candidate.id === id);
+        if (!row) throw new Error("refund missing from fixture");
+        return { ...row };
+      });
+      const createRefund = vi.fn(async (_params: unknown, _options: unknown) => {
+        const row = { ...refund, id: "re_second", status: "pending" };
+        refunds.push(row);
+        return row;
+      });
+      const subscription = {
+        id: "sub_loser", status: "canceled", metadata: {
+          type: DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE,
+          duplicate_resolution_required: "true",
+          duplicate_of_member_subscription_id: "winning-shopify",
+        },
+      };
+      const invoice = {
+        id: "in_loser", currency: "usd", amount_paid: 9900, payment_intent: "pi_loser",
+        parent: { subscription_details: { subscription: "sub_loser" } },
+      };
+      const cancel = vi.fn();
+      const upsertDirectStripeSubscription = vi.fn();
+      const onEntitlementChanged = vi.fn();
+      const stripe = {
+        webhooks: stripeSignature,
+        refunds: {
+          retrieve: retrieveRefund,
+          list: vi.fn(async () => ({ data: refunds.map(row => ({ ...row })), has_more: false })),
+          create: createRefund,
+        },
+        invoices: { retrieve: vi.fn(async () => invoice) },
+        subscriptions: { retrieve: vi.fn(async () => subscription), cancel },
+      };
+      const service = new DropshipDirectSubscriptionService({
+        repository: { upsertDirectStripeSubscription } as any,
+        stripeClient: stripe as any, webhookSecret: secret, onEntitlementChanged,
+      });
+
+      let eventNumber = 0;
+      function delivery(type: string, object = { ...refund, status: "pending" }) {
+        const payload = JSON.stringify({ id: `evt_refund_${++eventNumber}`, type, data: { object } });
+        return {
+          rawBody: Buffer.from(payload),
+          signature: stripeSignature.generateTestHeaderString({ payload, secret }),
+        };
+      }
+      return { service, delivery, refund, refunds, stripe, createRefund, retrieveRefund, invoice,
+        upsertDirectStripeSubscription, onEntitlementChanged, cancel };
+    }
+
+    it("acknowledges pending and later success without a checkout callback or another credit", async () => {
+      const f = fixture();
+      await expect(f.service.handleVerifiedStripeWebhook(f.delivery("refund.updated"))).resolves.toEqual({
+        handled: true, action: "dropship_subscription_duplicate_refund_pending",
+      });
+      f.refund.status = "succeeded";
+      // Stripe sends an old snapshot; the current provider read wins.
+      const stale = f.delivery("refund.updated");
+      for (const e of [stale, stale, f.delivery("charge.refund.updated")]) {
+        await expect(f.service.handleVerifiedStripeWebhook(e)).resolves.toEqual({
+          handled: true, action: "dropship_subscription_duplicate_refunded",
+        });
+      }
+      expect(f.createRefund).not.toHaveBeenCalled();
+      expect(f.upsertDirectStripeSubscription).not.toHaveBeenCalled();
+      expect(f.onEntitlementChanged).not.toHaveBeenCalled();
+      expect(f.cancel).not.toHaveBeenCalled();
+    });
+
+    it("retries a failed pending refund once for the exact amount and never touches the winning subscription", async () => {
+      const f = fixture();
+      await f.service.handleVerifiedStripeWebhook(f.delivery("refund.updated"));
+      f.refund.status = "failed";
+      const failed = f.delivery("refund.failed");
+      await expect(f.service.handleVerifiedStripeWebhook(failed)).resolves.toMatchObject({
+        action: "dropship_subscription_duplicate_refund_pending",
+      });
+      expect(f.createRefund).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ payment_intent: "pi_loser", amount: 9900 }),
+        { idempotencyKey: "dropship-dup-sub-refund:sub_loser:in_loser:attempt-1" },
+      );
+      await f.service.handleVerifiedStripeWebhook(failed);
+      expect(f.createRefund).toHaveBeenCalledTimes(1);
+      f.refunds[1].status = "succeeded";
+      await expect(f.service.handleVerifiedStripeWebhook(f.delivery("refund.updated", f.refunds[1]))).resolves.toMatchObject({
+        action: "dropship_subscription_duplicate_refunded",
+      });
+      expect(f.createRefund).toHaveBeenCalledTimes(1);
+      expect(f.upsertDirectStripeSubscription).not.toHaveBeenCalled();
+      expect(f.onEntitlementChanged).not.toHaveBeenCalled();
+      expect(f.cancel).not.toHaveBeenCalled();
+    });
+
+    it("fails closed after repeated failure or a mismatched payment and ignores unrelated refunds", async () => {
+      const f = fixture();
+      const unrelated = { ...f.refund, metadata: { ...f.refund.metadata, reason: "other" } };
+      await expect(f.service.handleVerifiedStripeWebhook(f.delivery("refund.updated", unrelated))).resolves.toMatchObject({
+        handled: false,
+      });
+      const invalid = f.delivery("refund.updated");
+      await expect(f.service.handleVerifiedStripeWebhook({ ...invalid, signature: "invalid" })).rejects.toThrow();
+      expect(f.retrieveRefund).not.toHaveBeenCalled();
+
+      f.refund.payment_intent = "pi_unrelated";
+      await expect(f.service.handleVerifiedStripeWebhook(f.delivery("refund.failed"))).rejects.toMatchObject({
+        code: "DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_EVIDENCE_MISMATCH",
+      });
+      expect(f.createRefund).not.toHaveBeenCalled();
+
+      f.refund.payment_intent = "pi_loser";
+      f.refund.status = "failed";
+      f.refunds.push({ ...f.refund, id: "re_second" });
+      await expect(f.service.handleVerifiedStripeWebhook(f.delivery("refund.failed", f.refunds[1]))).rejects.toMatchObject({
+        code: "DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_REVIEW_REQUIRED",
+        context: { retryable: false },
+      });
+      expect(f.createRefund).not.toHaveBeenCalled();
+      expect(f.upsertDirectStripeSubscription).not.toHaveBeenCalled();
+    });
   });
 
   it("confirms completed checkout sessions and rejects email mismatches", async () => {

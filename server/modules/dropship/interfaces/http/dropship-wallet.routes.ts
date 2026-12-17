@@ -201,8 +201,9 @@ export function registerDropshipWalletRoutes(
               },
             });
           } else if (
-            event.kind === "ignored" &&
-            (directSubscriptionWebhookHandler || Boolean(process.env.STRIPE_SECRET_KEY))
+            event.kind === "subscription_refund_lifecycle" ||
+            (event.kind === "ignored" &&
+              (directSubscriptionWebhookHandler || Boolean(process.env.STRIPE_SECRET_KEY)))
           ) {
             const subHandler =
               directSubscriptionWebhookHandler ?? createDropshipDirectSubscriptionServiceFromEnv();
@@ -212,6 +213,12 @@ export function registerDropshipWalletRoutes(
             });
             if (subResult.handled) {
               effectiveAction = subResult.action;
+            } else if (event.kind === "subscription_refund_lifecycle") {
+              throw new DropshipError(
+                "DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_EVIDENCE_MISMATCH",
+                "The registered handler did not accept the duplicate refund event.",
+                { retryable: false },
+              );
             }
           }
           await service.markStripeWebhookProcessed?.({ providerEventId: event.providerEventId });
@@ -882,7 +889,8 @@ function statusForDropshipWalletError(code: string): number {
   ) {
     return 502;
   }
-  if (code === "DROPSHIP_STRIPE_SETUP_SESSION_URL_MISSING") {
+  if (code.startsWith("DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_") ||
+      code === "DROPSHIP_STRIPE_SETUP_SESSION_URL_MISSING") {
     return 502;
   }
   if (code === "DROPSHIP_STRIPE_FUNDING_SESSION_URL_MISSING") {

@@ -477,12 +477,16 @@ describe("dropship wallet routes advance and bank balance (funding design phase 
   let webhookEvent: unknown;
   let verifyError: unknown;
   let registrationReplayed: boolean;
+  let refundHandlerError: unknown;
+  let refundInboxCalls: Array<{ method: string; input: unknown }>;
 
   beforeEach(async () => {
     calls = [];
     webhookEvent = null;
     verifyError = null;
     registrationReplayed = false;
+    refundHandlerError = null;
+    refundInboxCalls = [];
     for (const level of ["error", "warn", "info"] as const) {
       spyLoggerJson(level);
     }
@@ -527,6 +531,16 @@ describe("dropship wallet routes advance and bank balance (funding design phase 
         calls.push({ method: "recordWalletFundingDisputeOutcome", input });
         return { outcome: "reinstated" };
       },
+      recordStripeWebhookInbox: async (input: unknown) => {
+        refundInboxCalls.push({ method: "recordStripeWebhookInbox", input });
+        return { alreadyProcessed: false };
+      },
+      markStripeWebhookProcessed: async (input: unknown) => {
+        refundInboxCalls.push({ method: "markStripeWebhookProcessed", input });
+      },
+      markStripeWebhookFailed: async (input: unknown) => {
+        refundInboxCalls.push({ method: "markStripeWebhookFailed", input });
+      },
     } as unknown as DropshipWalletService;
     const provider = {
       parseWebhookEvent: async () => webhookEvent,
@@ -538,7 +552,16 @@ describe("dropship wallet routes advance and bank balance (funding design phase 
       (req as Request & { rawBody?: Buffer }).rawBody = Buffer.from("{}");
       next();
     });
-    registerDropshipWalletRoutes(app, service, provider, { resolveForVendor: fakeListingTierView }, fakeUsdcDepositService());
+    registerDropshipWalletRoutes(
+      app, service, provider, { resolveForVendor: fakeListingTierView }, fakeUsdcDepositService(),
+      undefined, undefined, {
+        async handleVerifiedStripeWebhook(input) {
+          refundInboxCalls.push({ method: "directSubscriptionWebhook", input });
+          if (refundHandlerError) throw refundHandlerError;
+          return { handled: true, action: "dropship_subscription_duplicate_refunded" };
+        },
+      },
+    );
     server = await startServer(app);
   });
 
@@ -561,6 +584,31 @@ describe("dropship wallet routes advance and bank balance (funding design phase 
       body: "{}",
     });
   }
+
+  it("dispatches signed refund lifecycle events and retains the refund ID in the inbox", async () => {
+    webhookEvent = {
+      kind: "subscription_refund_lifecycle", eventType: "refund.updated",
+      providerEventId: "evt_sub_refund", providerRefundId: "re_duplicate",
+    };
+    const response = await postWebhook();
+    expect(response.status).toBe(200);
+    expect(response.body.action).toBe("dropship_subscription_duplicate_refunded");
+    expect(refundInboxCalls).toEqual([
+      { method: "recordStripeWebhookInbox", input: expect.objectContaining({
+        providerEventId: "evt_sub_refund", actionKind: "subscription_refund_lifecycle",
+        payload: expect.objectContaining({ providerRefundId: "re_duplicate" }),
+      }) },
+      { method: "directSubscriptionWebhook", input: { rawBody: Buffer.from("{}"), signature: "sig" } },
+      { method: "markStripeWebhookProcessed", input: { providerEventId: "evt_sub_refund" } },
+    ]);
+
+    refundInboxCalls = [];
+    refundHandlerError = new DropshipError("DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_REVIEW_REQUIRED", "Needs review.", { retryable: false });
+    expect((await postWebhook()).status).toBe(502);
+    expect(refundInboxCalls.map(({ method }) => method)).toEqual([
+      "recordStripeWebhookInbox", "directSubscriptionWebhook", "markStripeWebhookFailed",
+    ]);
+  });
 
   it("reads the balance behind a bank account right after it is registered, and never for a card", async () => {
     webhookEvent = { kind: "funding_method_setup_completed", providerEventId: "evt_1", eventType: "setup_intent.succeeded", fundingMethod: { vendorId: 10, rail: "stripe_ach" } };

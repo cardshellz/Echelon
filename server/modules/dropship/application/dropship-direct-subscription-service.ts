@@ -7,10 +7,12 @@ import {
 } from "../../subscriptions/direct-plan-subscription.api";
 import { normalizeCardShellzEmail, resolveDropshipPlanAccess } from "../domain/auth";
 import { DropshipError } from "../domain/errors";
+import { DUPLICATE_REFUND_REASON, isDuplicateSubscriptionRefundEvent } from "../domain/direct-subscription-refund";
 import type { DropshipClock } from "./dropship-ports";
 
 const STRIPE_API_VERSION = "2024-12-18.acacia";
 const MIN_REUSABLE_SESSION_TTL_MS = 5 * 60 * 1000;
+const MAX_DUPLICATE_REFUND_ATTEMPTS = 2;
 export const DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE = "dropship_plan_subscription";
 
 export { computeWholesaleSheetPriceCents };
@@ -80,6 +82,15 @@ function webhookActionForDuplicateResolution(
     return "dropship_subscription_duplicate_cancelled";
   }
   return "dropship_subscription_duplicate_refunded";
+}
+
+function stripeObjectId(value: string | { id: string } | null | undefined): string | null {
+  return typeof value === "string" ? value : value?.id ?? null;
+}
+
+function stripeInvoiceSubscriptionId(invoice: Stripe.Invoice): string | null {
+  const legacyInvoice = invoice as Stripe.Invoice & { subscription?: string | Stripe.Subscription | null };
+  return stripeObjectId(invoice.parent?.subscription_details?.subscription ?? legacyInvoice.subscription);
 }
 
 export class DropshipDirectSubscriptionService {
@@ -799,6 +810,7 @@ export class DropshipDirectSubscriptionService {
     duplicateStripeSubscriptionId: string,
     invoice: Stripe.Invoice,
     amountPaidCents: number,
+    observedRefund?: Stripe.Refund,
   ): Promise<"refunded" | "refund_pending"> {
     const legacyAndModernInvoice = invoice as Stripe.Invoice & {
       payment_intent?: string | Stripe.PaymentIntent | null;
@@ -848,6 +860,23 @@ export class DropshipDirectSubscriptionService {
       );
     }
 
+    if (observedRefund) {
+      const refundIntentId = stripeObjectId(observedRefund.payment_intent);
+      const refundChargeId = stripeObjectId(observedRefund.charge);
+      const matchesPayment = paymentIntentId
+        ? refundIntentId === paymentIntentId || (!refundIntentId && !!chargeId && refundChargeId === chargeId)
+        : !!chargeId && refundChargeId === chargeId;
+      if (!matchesPayment || observedRefund.currency !== invoice.currency ||
+          !Number.isSafeInteger(observedRefund.amount) || observedRefund.amount <= 0 ||
+          observedRefund.amount > amountPaidCents) {
+        throw new DropshipError(
+          "DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_EVIDENCE_MISMATCH",
+          "Stripe refund does not match the duplicate invoice payment, currency, or amount.",
+          { retryable: false },
+        );
+      }
+    }
+
     const inspectExistingRefunds = async (): Promise<{
       state: "none" | "refunded" | "refund_pending";
       failedAttemptCount: number;
@@ -870,13 +899,28 @@ export class DropshipDirectSubscriptionService {
       let pendingCents = 0;
       let failedAttemptCount = 0;
 
-      for (const r of existing.data) {
+      // A truncated ledger cannot prove what remains refundable. Fail closed.
+      if (existing.has_more) {
+        throw new DropshipError(
+          "DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_EVIDENCE_MISMATCH",
+          "Stripe returned an incomplete refund history for the duplicate invoice payment.",
+          { retryable: false },
+        );
+      }
+      const refunds = new Map(existing.data.map(refund => [refund.id, refund]));
+      // Stripe's current retrieve result beats a stale event payload or list row.
+      if (observedRefund) refunds.set(observedRefund.id, observedRefund);
+
+      for (const r of refunds.values()) {
         const refundCents = readIntegerCents(r.amount ?? 0, "refund_amount");
         if (r.status === "succeeded") {
           succeededCents += refundCents;
         } else if (r.status === "pending" || r.status === "requires_action") {
           pendingCents += refundCents;
-        } else if (r.status === "failed" || r.status === "canceled") {
+        } else if ((r.status === "failed" || r.status === "canceled") &&
+          r.metadata?.reason === DUPLICATE_REFUND_REASON &&
+          r.metadata?.duplicate_stripe_subscription_id === duplicateStripeSubscriptionId &&
+          r.metadata?.invoice_id === invoice.id) {
           failedAttemptCount += 1;
         }
       }
@@ -888,7 +932,7 @@ export class DropshipDirectSubscriptionService {
           remainingToRefundCents: 0,
         };
       }
-      if (succeededCents + pendingCents >= amountPaidCents && pendingCents > 0) {
+      if (pendingCents > 0) {
         return {
           state: "refund_pending",
           failedAttemptCount,
@@ -910,17 +954,26 @@ export class DropshipDirectSubscriptionService {
       return "refund_pending";
     }
 
+    // Cancellation can be intentional; do not undo it. Stop repeated
+    // provider failures in the durable failed-webhook inbox for operator review.
+    if (observedRefund?.status === "canceled" ||
+        precheck.failedAttemptCount >= MAX_DUPLICATE_REFUND_ATTEMPTS) {
+      throw new DropshipError(
+        "DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_REVIEW_REQUIRED",
+        "The duplicate payment remains unresolved after a canceled refund or exhausted retries.",
+        { retryable: false },
+      );
+    }
+
     let createdRefund: Stripe.Refund;
     try {
       createdRefund = await stripe.refunds.create(
         {
           ...(paymentIntentId ? { payment_intent: paymentIntentId } : { charge: chargeId! }),
-          ...(precheck.remainingToRefundCents < amountPaidCents
-            ? { amount: precheck.remainingToRefundCents }
-            : {}),
+          amount: precheck.remainingToRefundCents,
           reason: "duplicate",
           metadata: {
-            reason: "duplicate_dropship_subscription",
+            reason: DUPLICATE_REFUND_REASON,
             duplicate_stripe_subscription_id: duplicateStripeSubscriptionId,
             invoice_id: invoice.id,
           },
@@ -929,40 +982,92 @@ export class DropshipDirectSubscriptionService {
           idempotencyKey: `dropship-dup-sub-refund:${duplicateStripeSubscriptionId}:${invoice.id}:attempt-${precheck.failedAttemptCount}`,
         },
       );
-      } catch (refundError) {
-        const msg = refundError instanceof Error ? refundError.message : String(refundError);
-        if (/already been refunded|charge_already_refunded/i.test(msg)) {
-          const postcheck = await inspectExistingRefunds();
-          if (postcheck.state === "refund_pending") {
-            return "refund_pending";
-          }
-          if (postcheck.state === "refunded") {
-            return "refunded";
-          }
+    } catch (refundError) {
+      const msg = refundError instanceof Error ? refundError.message : String(refundError);
+      if (/already been refunded|charge_already_refunded/i.test(msg)) {
+        const postcheck = await inspectExistingRefunds();
+        if (postcheck.state === "refund_pending") {
+          return "refund_pending";
         }
-        throw refundError;
-      }
-
-      let observedStatus = createdRefund.status;
-      if (observedStatus === "pending" && typeof stripe.refunds?.retrieve === "function") {
-        const refreshed = await stripe.refunds.retrieve(createdRefund.id).catch(() => null);
-        if (refreshed?.status) {
-          observedStatus = refreshed.status;
+        if (postcheck.state === "refunded") {
+          return "refunded";
         }
       }
+      throw refundError;
+    }
 
-      if (observedStatus === "succeeded") {
-        return "refunded";
+    let observedStatus = createdRefund.status;
+    if (observedStatus === "pending" && typeof stripe.refunds?.retrieve === "function") {
+      const refreshed = await stripe.refunds.retrieve(createdRefund.id).catch(() => null);
+      if (refreshed?.status) {
+        observedStatus = refreshed.status;
       }
+    }
 
-      if (observedStatus === "pending") {
-        return "refund_pending";
-      }
+    if (observedStatus === "succeeded") {
+      return "refunded";
+    }
 
+    if (observedStatus === "pending" || observedStatus === "requires_action") {
+      return "refund_pending";
+    }
+
+    throw new DropshipError(
+      "DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_FAILED",
+      `Stripe refund ${createdRefund.id} for duplicate subscription ${duplicateStripeSubscriptionId} did not succeed (status '${observedStatus ?? "unknown"}').`,
+    );
+  }
+
+  private async reconcileDuplicateRefundEvent(eventRefund: Stripe.Refund): Promise<{
+    handled: boolean;
+    action: string;
+  }> {
+    // Other products share this endpoint. Do not fetch or change their refunds.
+    if (eventRefund.metadata?.reason !== DUPLICATE_REFUND_REASON) {
+      return { handled: false, action: "ignored" };
+    }
+    const stripe = this.getStripe();
+    const refund = await stripe.refunds.retrieve(eventRefund.id);
+    const invoiceId = refund.metadata?.invoice_id;
+    const subscriptionId = refund.metadata?.duplicate_stripe_subscription_id;
+    if (refund.id !== eventRefund.id || refund.metadata?.reason !== DUPLICATE_REFUND_REASON ||
+        !invoiceId || !subscriptionId || invoiceId !== eventRefund.metadata.invoice_id ||
+        subscriptionId !== eventRefund.metadata.duplicate_stripe_subscription_id) {
       throw new DropshipError(
-        "DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_FAILED",
-        `Stripe refund ${createdRefund.id} for duplicate subscription ${duplicateStripeSubscriptionId} did not succeed (status '${observedStatus ?? "unknown"}').`,
+        "DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_EVIDENCE_MISMATCH",
+        "Stripe refund identity changed or is missing duplicate payment metadata.",
+        { retryable: false },
       );
+    }
+
+    if (!["succeeded", "pending", "requires_action", "failed", "canceled"].includes(refund.status ?? "")) {
+      throw new DropshipError(
+        "DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_EVIDENCE_MISMATCH",
+        "Stripe returned an unknown status for the duplicate refund.",
+        { retryable: false },
+      );
+    }
+
+    const [invoice, subscription] = await Promise.all([
+      stripe.invoices.retrieve(invoiceId),
+      stripe.subscriptions.retrieve(subscriptionId),
+    ]);
+    if (invoice.id !== invoiceId || stripeInvoiceSubscriptionId(invoice) !== subscriptionId ||
+        subscription.id !== subscriptionId || subscription.status !== "canceled" ||
+        subscription.metadata?.type !== DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE ||
+        subscription.metadata?.duplicate_resolution_required !== "true") {
+      throw new DropshipError(
+        "DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_EVIDENCE_MISMATCH",
+        "Stripe invoice and canceled duplicate subscription could not be linked.",
+        { retryable: false },
+      );
+    }
+
+    // No entitlement write, cancellation, or browser session is involved.
+    const resolution = await this.refundDuplicatePaidInvoiceExactOnce(
+      stripe, subscriptionId, invoice, readIntegerCents(invoice.amount_paid ?? 0, "amount_paid"), refund,
+    );
+    return { handled: true, action: webhookActionForDuplicateResolution(resolution) };
   }
 
   async handleVerifiedStripeWebhook(input: {
@@ -975,6 +1080,10 @@ export class DropshipDirectSubscriptionService {
       input.signature,
       this.getWebhookSecret(),
     );
+
+    if (isDuplicateSubscriptionRefundEvent(event)) {
+      return this.reconcileDuplicateRefundEvent(event.data.object);
+    }
 
     if (event.type === "checkout.session.completed") {
       const session = event.data.object as Stripe.Checkout.Session;
