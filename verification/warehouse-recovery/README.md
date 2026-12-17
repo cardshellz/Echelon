@@ -141,3 +141,22 @@ still finish. The corrected handler leaves the record untouched, and an
 explicit replay does not decrease progress again. The stocked connected
 browser case separately checks the canonical inventory/FIFO reversal and
 exact replay after the first committed response is discarded.
+
+## Shared browser staff handoff
+
+Pending scanner picks use a key scoped to the authenticated picker, not just the
+order line. The pick route checks the optional expected picker against the live
+session before preparing any command. It does not trust the expectation as
+identity, and a session change cannot clear a prior command. Older unscoped
+browser entries are intentionally not replayed or erased by the scoped client;
+resolve any remaining entries against their own receipts before rollout.
+
+TLC `PickerHandoff.cfg`: 22 generated, 12 distinct, zero queued, depth 6.
+`picker-handoff-shared-slot.cfg` violates `NoForeignReplay` (exit 12).
+The connected desktop/mobile cases use real login, release and claim with two
+staff accounts in one browser, test a prepared original and a committed reply
+lost, and verify the second picker has a distinct command and only their own
+stock, cost and receipt changes. The first picker resolves their own confirmed
+receipt or retains the still-unresolved intent. This does not test a physical
+handheld, fence a request already executing during assignment release, or
+partition unpick or replenishment slots.

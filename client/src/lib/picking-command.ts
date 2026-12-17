@@ -2,6 +2,13 @@ import { canonicalJson } from "@shared/utils/canonical-json";
 import { z } from "zod";
 
 const storagePrefix = "echelon.picking.pending.v1:";
+const pickerStoragePrefix = "echelon.picking.pending.v2:";
+
+function pendingStorageKey(action: PickingCommandAction, itemId: number, pickerId?: string): string {
+  return pickerId
+    ? `${pickerStoragePrefix}${encodeURIComponent(pickerId)}:${action}:${itemId}`
+    : `${storagePrefix}${action}:${itemId}`;
+}
 export type PickingCommandAction =
   | "pick"
   | "unpick"
@@ -41,16 +48,18 @@ export function getPendingPickingCommand(
   action: PickingCommandAction,
   itemId: number,
   storage: Storage = localStorage,
+  pickerId?: string,
 ): StoredPickingCommand | null {
-  return readStoredCommand(storage, `${storagePrefix}${action}:${itemId}`)?.command ?? null;
+  return readStoredCommand(storage, pendingStorageKey(action, itemId, pickerId))?.command ?? null;
 }
 
 export function clearPendingPickingCommand(
   action: PickingCommandAction,
   itemId: number,
   storage: Storage = localStorage,
+  pickerId?: string,
 ): void {
-  storage.removeItem(`${storagePrefix}${action}:${itemId}`);
+  storage.removeItem(pendingStorageKey(action, itemId, pickerId));
 }
 
 export class PendingPickingCommandConflictError extends Error {
@@ -79,8 +88,9 @@ export async function sendPickingCommand<T>(
   storage: Storage = localStorage,
   newId = () => crypto.randomUUID(),
   reconcileConflict?: PendingCommandConflictReconciler,
+  pickerId?: string,
 ): Promise<T> {
-  const key = `${storagePrefix}${action}:${itemId}`;
+  const key = pendingStorageKey(action, itemId, pickerId);
   let existing = readStoredCommand(storage, key);
   let command: StoredPickingCommand = existing
     ? existing.command

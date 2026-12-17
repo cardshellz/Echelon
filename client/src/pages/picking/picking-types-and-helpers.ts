@@ -345,10 +345,13 @@ export async function updateOrderItem(
   pickMethod?: "scan" | "manual" | "pick_all" | "button" | "short",
   warehouseLocationId?: number,
   options?: {
+    pickerId: string;
     replenSourceLocationId?: number;
     confirmFoundOnShelf?: boolean;
   },
 ): Promise<PickResponse> {
+  const pickerId = options?.pickerId;
+  if (!pickerId) throw new Error("Sign in before recording a pick.");
   return sendPickingCommand(
     "pick",
     itemId,
@@ -365,23 +368,29 @@ export async function updateOrderItem(
         ? { confirmFoundOnShelf: options.confirmFoundOnShelf }
         : {}),
     },
-    (command) => submitStoredPick(itemId, command),
+    (command) => submitStoredPick(itemId, command, pickerId),
     undefined,
     undefined,
     async (pending) => await hasPendingPickReceipt(itemId, pending.commandId) ? "release" : "retain",
+    pickerId,
   );
 }
 
-async function submitStoredPick(itemId: number, { commandId, payload }: StoredPickingCommand): Promise<PickResponse> {
+async function submitStoredPick(
+  itemId: number,
+  { commandId, payload }: StoredPickingCommand,
+  pickerId: string,
+): Promise<PickResponse> {
   const res = await fetch(`/api/picking/items/${itemId}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...payload, commandId }),
+    body: JSON.stringify({ ...payload, commandId, expectedPickerId: pickerId }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: "Unknown error" }));
     const message = err.message || err.error || `Failed to update item (${res.status})`;
-    throw isDefiniteCommandRejection(res.status, err)
+    // An expired or changed login cannot settle an already-retained action.
+    throw res.status !== 401 && res.status !== 403 && isDefiniteCommandRejection(res.status, err)
       ? new PickingCommandRejectedError(message, err?.error || err?.code, err)
       : new Error(message);
   }
@@ -389,10 +398,11 @@ async function submitStoredPick(itemId: number, { commandId, payload }: StoredPi
 }
 
 /** A deliberate retry uses the retained command, not the current absolute count. */
-export async function retryRetainedPick(itemId: number, commandId: string): Promise<PickResponse | null> {
-  const pending = getPendingPickingCommand("pick", itemId);
+export async function retryRetainedPick(itemId: number, commandId: string, pickerId: string): Promise<PickResponse | null> {
+  const pending = getPendingPickingCommand("pick", itemId, undefined, pickerId);
   if (pending?.commandId !== commandId) return null;
-  return sendPickingCommand("pick", itemId, pending.payload, command => submitStoredPick(itemId, command));
+  return sendPickingCommand("pick", itemId, pending.payload, command => submitStoredPick(itemId, command, pickerId),
+    undefined, undefined, undefined, pickerId);
 }
 
 export async function resolveAllocationBin(itemId: number, locationCode: string): Promise<ResolveAllocationResponse> {

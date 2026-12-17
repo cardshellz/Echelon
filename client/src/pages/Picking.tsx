@@ -172,9 +172,11 @@ function PickingWorkspace() {
   // Progress suggests which receipts to look up, but never identifies the command.
   const pendingReceiptChecks = useRef(new Set<string>());
   useEffect(() => {
+    const pickerId = user?.id;
+    if (!pickerId) return;
     for (const order of ordersFromApi) {
       for (const item of order.items) {
-        const pending = getPendingPickingCommand("pick", item.id);
+        const pending = getPendingPickingCommand("pick", item.id, undefined, pickerId);
         if (!pending) continue;
         const pendingQty = Number(pending.payload.pickedQuantity);
         const pendingStatus = String(pending.payload.status ?? "");
@@ -186,14 +188,14 @@ function PickingWorkspace() {
         const commandId = pending.commandId;
         pendingReceiptChecks.current.add(commandId);
         void hasPendingPickReceipt(item.id, commandId).then(committed => {
-          if (committed && getPendingPickingCommand("pick", item.id)?.commandId === commandId) {
-            clearPendingPickingCommand("pick", item.id);
+          if (committed && getPendingPickingCommand("pick", item.id, undefined, pickerId)?.commandId === commandId) {
+            clearPendingPickingCommand("pick", item.id, undefined, pickerId);
           }
         }).catch(() => { /* Keep the exact intent if its outcome is still unknown. */ })
           .finally(() => pendingReceiptChecks.current.delete(commandId));
       }
     }
-  }, [ordersFromApi]);
+  }, [ordersFromApi, user?.id]);
 
   // Bin count dialog state for true inventory discrepancies.
   const [binCountOpen, setBinCountOpen] = useState(false);
@@ -429,7 +431,9 @@ function PickingWorkspace() {
           : status !== "short"
             ? false
             : undefined;
+      if (!user?.id) throw new Error("Sign in before recording a pick.");
       return updateOrderItem(itemId, status, pickedQuantity, shortReason, pickMethod, source, {
+        pickerId: user.id,
         replenSourceLocationId: effectiveReplenSourceId,
         confirmFoundOnShelf: effectiveConfirmFoundOnShelf,
       });
