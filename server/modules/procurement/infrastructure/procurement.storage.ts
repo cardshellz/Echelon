@@ -1,4 +1,5 @@
 import { readIntegerCents, readIntegerMills } from "@shared/money-read";
+import { createShipmentCharge, changeShipmentCharge } from "./shipment-charge-writer.repository";
 import { allocateDocumentNumber } from "../../../platform/document-numbering/document-number.repository";
 import { documentNumberPrefix } from "../../../platform/document-numbering/document-number";
 import { readShipmentList, countShipmentList, type ShipmentListFilters } from "./shipment-work-list.repository";
@@ -210,7 +211,7 @@ export interface IProcurementStorage {
   getAllocationsForLine(inboundShipmentLineId: number, executor?: any): Promise<any[]>;
   createInboundFreightCostAllocation(data: InsertInboundFreightAllocation, executor?: any): Promise<any>;
   bulkCreateInboundFreightCostAllocations(allocations: InsertInboundFreightAllocation[], executor?: any): Promise<any[]>;
-  deleteAllocationsForShipment(inboundShipmentId: number, executor?: any): Promise<void>;
+  deleteAllocationsForShipment(inboundShipmentId: number, executor?: any, retained?: ReadonlySet<number>): Promise<void>;
   getLandedCostSnapshots(inboundShipmentLineId: number, executor?: any): Promise<any[]>;
   getLandedCostSnapshotByPoLine(purchaseOrderLineId: number, executor?: any): Promise<any>;
   createLandedCostSnapshot(data: InsertLandedCostSnapshot, executor?: any): Promise<any>;
@@ -1159,13 +1160,11 @@ export const procurementMethods: IProcurementStorage = {
   },
 
   async createInboundFreightCost(data: InsertInboundFreightCost, executor: any = db, recordedAt = new Date()): Promise<InboundFreightCost> {
-    const result = await executor.insert(inboundFreightCosts).values({ ...data, createdAt: recordedAt, updatedAt: recordedAt } as any).returning();
-    return result[0];
+    return createShipmentCharge(executor, data, recordedAt);
   },
 
   async updateInboundFreightCost(id: number, updates: Partial<InsertInboundFreightCost>, executor: any = db, recordedAt = new Date()): Promise<InboundFreightCost | null> {
-    const result = await executor.update(inboundFreightCosts).set({ ...updates, updatedAt: recordedAt } as any).where(eq(inboundFreightCosts.id, id)).returning();
-    return result[0] || null;
+    return changeShipmentCharge(executor, id, updates, recordedAt);
   },
 
   async deleteInboundFreightCost(id: number, executor: any = db): Promise<boolean> {
@@ -1191,8 +1190,8 @@ export const procurementMethods: IProcurementStorage = {
     return await executor.insert(inboundFreightAllocations).values(allocations as any).returning();
   },
 
-  async deleteAllocationsForShipment(inboundShipmentId: number, executor: any = db): Promise<void> {
-    const costs = await this.getInboundFreightCosts(inboundShipmentId, executor);
+  async deleteAllocationsForShipment(inboundShipmentId: number, executor: any = db, retained?: ReadonlySet<number>): Promise<void> {
+    const costs = (await this.getInboundFreightCosts(inboundShipmentId, executor)).filter(cost => !retained?.has(cost.id));
     if (costs.length > 0) {
       await executor.delete(inboundFreightAllocations).where(inArray(inboundFreightAllocations.shipmentCostId, costs.map(c => c.id)));
     }

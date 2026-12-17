@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "migration": "900000089000022260001_ap_invoice_revisions.sql",
+  "generation": 89,
+  "pr": 2226,
+  "ordinal": 1,
+  "after": [
+    "900000088000022240001_procurement_completion_history.sql"
+  ]
+}

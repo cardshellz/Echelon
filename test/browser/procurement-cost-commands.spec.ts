@@ -15,9 +15,10 @@ const fixtureCost = () => ({
 type Cost = ReturnType<typeof fixtureCost>;
 type Captured = { method: string; key: string; body: Record<string, unknown> };
 
-async function setup(page: Page, options: { protected?: "header" | "source"; lostCreateResponse?: boolean; conflictPatch?: boolean; failRefresh?: boolean; deadCreateResponse?: boolean } = {}) {
+async function setup(page: Page, options: { protected?: "header" | "source"; lostCreateResponse?: boolean; conflictPatch?: boolean; failRefresh?: boolean; deadCreateResponse?: boolean; credit?: boolean } = {}) {
   const failures = await installFixtures(page);
   const cost = fixtureCost();
+  if (options.credit) Object.assign(cost, { costType: "dimensions_adjustment", description: "Reduced shipment volume", actualCents: -15351 });
   if (options.protected === "header") cost.vendorInvoiceId = 71;
   if (options.protected === "source") cost.hasInvoiceSourceReference = true;
   const state = { costs: [cost], commands: [] as Captured[], detailReads: 0, nextId: 32, committed: false, allowCreateRetry: false };
@@ -33,7 +34,11 @@ async function setup(page: Page, options: { protected?: "header" | "source"; los
         if (options.failRefresh && state.committed) return route.fulfill({ status: 503, json: { error: "Fixture refresh failed" } });
         return route.fulfill({ json: {
           id: 42, shipmentNumber: "TEST-SHIP-42", status: "booked", mode: "sea_fcl",
-          lines: [], costs: state.costs, statusHistory: [],
+          lines: options.credit ? [{
+            id: 101, sku: "TEST-CREDIT", qtyShipped: 100, freightAllocatedCents: -15351,
+            freightAllocatedMillsPerUnit: -15351, allocatedCostCents: -15351, totalAllocatedMillsPerUnit: -15351,
+            poUnitCostMills: 20000, landedUnitCostMills: 4649,
+          }] : [], costs: state.costs, statusHistory: [],
         } });
       }
       if (path === "/api/inbound-shipments/42/costs") return route.fulfill({ json: state.costs });
@@ -92,6 +97,17 @@ const editButton = (page: Page) => page.locator('button[aria-label="Edit cost"]:
 const removeButton = (page: Page) => page.locator('button[aria-label="Remove cost"]:visible').first();
 const field = (page: Page, label: string) => page.getByRole("dialog").locator("div.space-y-2").filter({ has: page.locator("label", { hasText: new RegExp(`^${label}$`) }) }).locator("input").first();
 
+test("shipment reductions keep their signs on charge and per-unit allocation displays", async ({ page }) => {
+  const { failures, state } = await setup(page, { credit: true });
+  await expect(page.getByText("-$153.51", { exact: true }).filter({ visible: true }).first()).toBeVisible();
+  await page.getByRole("tab", { name: "Cost review" }).click();
+  const allocation = page.getByRole("row", { name: /TEST-CREDIT/ });
+  await expect(allocation.getByText("-$1.5351/unit", { exact: true })).toHaveCount(2);
+  await expect(allocation).toContainText("$0.4649");
+  expect(state.commands).toEqual([]);
+  expect(failures).toEqual([]);
+});
+
 for (const protectedBy of ["header", "source"] as const) {
   test(`invoice ${protectedBy} ownership permits only metadata corrections`, async ({ page }, testInfo) => {
     const { state, failures } = await setup(page, { protected: protectedBy });
@@ -103,9 +119,9 @@ for (const protectedBy of ["header", "source"] as const) {
     await expect(dialog.getByRole("spinbutton")).toBeDisabled();
     await expect(dialog.locator('input[type="date"]')).toBeDisabled();
     await expect(dialog.getByRole("combobox")).toHaveCount(4);
-    await expect(dialog.getByRole("combobox", { name: "Performed By", exact: true })).toBeEnabled();
+    await expect(dialog.getByRole("combobox", { name: "Performed by", exact: true })).toBeEnabled();
     for (const select of await dialog.getByRole("combobox").all()) {
-      if (await select.getAttribute("aria-label") !== "Performed By") await expect(select).toBeDisabled();
+      if (await select.getAttribute("aria-label") !== "Performed by") await expect(select).toBeDisabled();
     }
     await field(page, "Description").fill("Corrected freight description");
     await dialog.getByRole("button", { name: "Save Changes" }).click();
@@ -153,7 +169,7 @@ test("lost create response retries the original key and creates one cost", async
   const { state, failures } = await setup(page, { lostCreateResponse: true });
   await page.getByRole("button", { name: "Add Cost", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Add Shipment Cost", exact: true });
-  await dialog.getByRole("combobox", { name: "Performed By", exact: true }).click();
+  await dialog.getByRole("combobox", { name: "Performed by", exact: true }).click();
   await page.getByRole("option", { name: "Test forwarder FWD", exact: true }).click();
   await dialog.getByRole("spinbutton").fill("-0.55");
   await dialog.getByRole("button", { name: "Add Cost", exact: true }).click();
@@ -181,14 +197,14 @@ test("billing and performer dropdowns use the same vendors with independent iden
   const { state, failures } = await setup(page);
   await page.getByRole("button", { name: "Add Cost", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Add Shipment Cost", exact: true });
-  await dialog.getByRole("combobox", { name: "Service Provider", exact: true }).click();
-  const providerWidth = await dialog.getByRole("combobox", { name: "Service Provider", exact: true }).evaluate((element) => getComputedStyle(element).width);
-  await expect(page.getByRole("dialog", { name: "Service Provider vendors", exact: true })).toHaveCSS("width", providerWidth);
+  await dialog.getByRole("combobox", { name: "Billed by", exact: true }).click();
+  const providerWidth = await dialog.getByRole("combobox", { name: "Billed by", exact: true }).evaluate((element) => getComputedStyle(element).width);
+  await expect(page.getByRole("dialog", { name: "Billed by vendors", exact: true })).toHaveCSS("width", providerWidth);
   await page.getByRole("option", { name: "Test carrier BILL", exact: true }).click();
-  await dialog.getByRole("combobox", { name: "Performed By", exact: true }).click();
-  await page.getByRole("combobox", { name: "Performed By vendor search", exact: true }).fill("ALT");
-  const performerChoices = page.getByRole("dialog", { name: "Performed By vendors", exact: true });
-  const performerWidth = await dialog.getByRole("combobox", { name: "Performed By", exact: true }).evaluate((element) => getComputedStyle(element).width);
+  await dialog.getByRole("combobox", { name: "Performed by", exact: true }).click();
+  await page.getByRole("combobox", { name: "Performed by vendor search", exact: true }).fill("ALT");
+  const performerChoices = page.getByRole("dialog", { name: "Performed by vendors", exact: true });
+  const performerWidth = await dialog.getByRole("combobox", { name: "Performed by", exact: true }).evaluate((element) => getComputedStyle(element).width);
   await expect(performerChoices).toHaveCSS("width", performerWidth);
   await page.screenshot({ path: testInfo.outputPath("cost-performer-choices.png"), fullPage: true, animations: "disabled" });
   await performerChoices.getByRole("option", { name: "Test forwarder ALT", exact: true }).click();
@@ -218,8 +234,8 @@ for (const mode of ["create", "edit"] as const) {
     if (testInfo.project.name === "desktop") await page.setViewportSize({ width: 827, height: 820 });
     const { state, failures } = await setup(page);
     const roles = [
-      { label: "Service Provider", id: 7, code: "BILLING-VENDOR-123456", name: "International Shipment Billing and Customs Brokerage Services — European Regional Operations" },
-      { label: "Performed By", id: 8, code: "PERFORMER-CODE-12345", name: "ConsolidatedInternationalFreightHandlingAndTransportationServicesABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" },
+      { label: "Billed by", id: 7, code: "BILLING-VENDOR-123456", name: "International Shipment Billing and Customs Brokerage Services — European Regional Operations" },
+      { label: "Performed by", id: 8, code: "PERFORMER-CODE-12345", name: "ConsolidatedInternationalFreightHandlingAndTransportationServicesABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" },
     ];
     await page.route("**/api/vendors", (route) => route.fulfill({ json: roles.map(({ id, code, name }) => ({ id, code, name })) }));
     if (mode === "create") await page.getByRole("button", { name: "Add Cost", exact: true }).click();
@@ -265,8 +281,8 @@ test("an invoiced cost permits performer selection while its billing vendor rema
   const { state, failures } = await setup(page, { protected: "header" });
   await editButton(page).click();
   const dialog = page.getByRole("dialog", { name: "Edit Cost", exact: true });
-  await expect(dialog.getByRole("combobox", { name: "Service Provider", exact: true })).toBeDisabled();
-  await dialog.getByRole("combobox", { name: "Performed By", exact: true }).click();
+  await expect(dialog.getByRole("combobox", { name: "Billed by", exact: true })).toBeDisabled();
+  await dialog.getByRole("combobox", { name: "Performed by", exact: true }).click();
   await page.getByRole("option", { name: "Test forwarder FWD", exact: true }).click();
   await dialog.getByRole("button", { name: "Save Changes" }).click();
   await expect(dialog).not.toBeVisible();
@@ -288,10 +304,10 @@ for (const mode of ["create", "edit"] as const) {
       const costDialog = page.getByRole("dialog", { name: mode === "create" ? "Add Shipment Cost" : "Edit Cost", exact: true });
       if (mode === "create") {
         await costDialog.getByRole("spinbutton").fill("25.00");
-        await costDialog.getByRole("combobox", { name: "Service Provider", exact: true }).click();
-        await page.getByRole("dialog", { name: "Service Provider vendors", exact: true }).getByRole("option", { name: "Test carrier BILL", exact: true }).click();
+        await costDialog.getByRole("combobox", { name: "Billed by", exact: true }).click();
+        await page.getByRole("dialog", { name: "Billed by vendors", exact: true }).getByRole("option", { name: "Test carrier BILL", exact: true }).click();
       }
-      const label = role === "provider" ? "Service Provider" : "Performed By";
+      const label = role === "provider" ? "Billed by" : "Performed by";
       await costDialog.getByRole("combobox", { name: label, exact: true }).click();
       await page.getByRole("dialog", { name: `${label} vendors`, exact: true }).getByRole("option", { name: "Add New Vendor", exact: true }).click();
       const createDialog = page.getByRole("dialog", { name: "Add New Vendor", exact: true });
@@ -300,8 +316,8 @@ for (const mode of ["create", "edit"] as const) {
       await createDialog.getByRole("button", { name: "Create Vendor" }).click();
       await expect(createDialog).not.toBeVisible();
       await expect(costDialog.getByRole("combobox", { name: label, exact: true })).toHaveText(newName);
-      if (role === "performer") await expect(costDialog.getByRole("combobox", { name: "Service Provider", exact: true })).toHaveText("Test carrier");
-      else await expect(costDialog.getByRole("combobox", { name: "Performed By", exact: true })).toHaveText(mode === "edit" ? "Test forwarder" : "Select vendor...");
+      if (role === "performer") await expect(costDialog.getByRole("combobox", { name: "Billed by", exact: true })).toHaveText("Test carrier");
+      else await expect(costDialog.getByRole("combobox", { name: "Performed by", exact: true })).toHaveText(mode === "edit" ? "Test forwarder" : "Select vendor...");
       await costDialog.getByRole("button", { name: mode === "create" ? "Add Cost" : "Save Changes", exact: true }).click();
       await expect(costDialog).not.toBeVisible();
       if (role === "performer") {
@@ -321,8 +337,8 @@ test("preserves a historical performer until the user explicitly clears it", asy
   const { state, failures } = await setup(page);
   await editButton(page).click();
   const dialog = page.getByRole("dialog", { name: "Edit Cost", exact: true });
-  await expect(dialog.getByRole("combobox", { name: "Performed By", exact: true })).toHaveText("Test forwarder");
-  await dialog.getByRole("combobox", { name: "Performed By", exact: true }).click();
+  await expect(dialog.getByRole("combobox", { name: "Performed by", exact: true })).toHaveText("Test forwarder");
+  await dialog.getByRole("combobox", { name: "Performed by", exact: true }).click();
   await page.getByRole("option", { name: "Clear selection", exact: true }).click();
   await dialog.getByRole("button", { name: "Save Changes" }).click();
   await expect(dialog).not.toBeVisible();
@@ -339,7 +355,7 @@ test("reports vendor-list failures and supports an explicit retry", async ({ pag
     : route.fulfill({ json: [{ id: 8, name: "Test forwarder", code: "FWD" }] }));
   await editButton(page).click();
   const dialog = page.getByRole("dialog", { name: "Edit Cost", exact: true });
-  await dialog.getByRole("combobox", { name: "Performed By", exact: true }).click();
+  await dialog.getByRole("combobox", { name: "Performed by", exact: true }).click();
   await expect(page.getByRole("alert").filter({ hasText: "Could not load vendors." })).toBeVisible();
   await page.getByRole("option", { name: "Retry loading vendors", exact: true }).click();
   await page.getByRole("option", { name: "Test forwarder FWD", exact: true }).click();

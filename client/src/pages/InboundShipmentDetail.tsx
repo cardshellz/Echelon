@@ -16,7 +16,8 @@ import type { ShipmentReceiptUnitSelection } from "@shared/procurement/shipment-
 import type { ShipmentOperationalState } from "@shared/procurement/shipment-operational-state";
 import { shipmentReceivingSetupSchema } from "@shared/procurement/shipment-receiving-setup";
 import { ShipmentCustodyReceiptLinks } from "@/components/purchasing/ShipmentCustodyReceiptLinks";
-import { formatMills } from "@shared/utils/money";
+import { formatWorkspaceMills } from "@/features/purchasing/purchase-workspace-format";
+import { MoneyInputError, readIntegerCents, readIntegerMills } from "@shared/money-read";
 import { useEffect, useMemo, useState, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation } from "wouter";
@@ -273,30 +274,30 @@ const PAYMENT_STATUS_BADGES: Record<string, { label: string; variant: "default" 
 
 // ── Helpers ──
 
-function formatCents(cents: number | null | undefined, opts?: { unitCost?: boolean }): string {
-  if (!cents && cents !== 0) return "$0.00";
-  const n = Number(cents) / 100;
-  if (opts?.unitCost && n > 0 && n !== parseFloat(n.toFixed(2))) {
-    // Has sub-cent precision: show all significant decimals, no rounding
-    return `$${String(n)}`;
+// Credits can make an allocation negative even if the shipment total is positive.
+function formatCents(cents: number | string | null | undefined): string {
+  if (cents == null) return "—";
+  try {
+    return formatPaymentAmount(readIntegerCents(cents, "shipment amount", true));
+  } catch (error) {
+    if (error instanceof MoneyInputError) return "Invalid amount";
+    throw error;
   }
-  return `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
-
-function formatSignedCents(cents: number | null | undefined): string {
-  const n = Number(cents || 0);
-  if (n < 0) return `-${formatCents(Math.abs(n))}`;
-  return formatCents(n);
 }
 
 function formatMillsPerUnit(mills: number | null | undefined): string {
   if (mills === null || mills === undefined) return "—";
-  return `${formatMills(mills)}/unit`;
+  return `${formatMillsOrDash(mills)}/unit`;
 }
 
 function formatMillsOrDash(mills: number | null | undefined): string {
   if (mills === null || mills === undefined) return "—";
-  return formatMills(mills);
+  try {
+    return formatWorkspaceMills(readIntegerMills(mills, "shipment unit cost", true), "USD");
+  } catch (error) {
+    if (error instanceof MoneyInputError) return "Invalid amount";
+    throw error;
+  }
 }
 
 function AllocationAmountCell({
@@ -313,7 +314,7 @@ function AllocationAmountCell({
   if (cents === null || cents === undefined) return pending ? <span className="text-xs text-muted-foreground">Awaiting measurements</span> : <>—</>;
   return (
     <div className={`font-mono ${strong ? "font-medium" : ""}`}>
-      <div>{formatCents(Number(cents))}</div>
+      <div>{formatCents(cents)}</div>
       <div className="text-xs font-normal text-muted-foreground">{formatMillsPerUnit(millsPerUnit)}</div>
     </div>
   );
@@ -2455,7 +2456,7 @@ export default function InboundShipmentDetail() {
               <div>
                 <div className="text-xs text-muted-foreground">Checksum delta</div>
                 <div className={`font-mono font-medium ${allocationChecksumDeltaCents === 0 ? "" : "text-destructive"}`}>
-                  {formatSignedCents(allocationChecksumDeltaCents)}
+                  {formatCents(allocationChecksumDeltaCents)}
                 </div>
               </div>
             </div>
@@ -2547,10 +2548,10 @@ export default function InboundShipmentDetail() {
                             {cost.invoiceDate && <span className="text-xs text-muted-foreground">{format(new Date(cost.invoiceDate), "MMM d, yyyy")}</span>}
                           </div>
                           {cost.description && <div className="text-sm mt-1 truncate">{cost.description}</div>}
-                          <div className="flex items-center gap-2 mt-1">
+                          <div className="flex flex-wrap items-center gap-2 mt-1 break-words">
                             <span className="text-sm font-mono">{formatCents(effectiveShipmentCostCents(cost))}</span>
-                            {cost.vendorName && <span className="text-xs text-muted-foreground">Pay to: {cost.vendorName}</span>}
-                            {cost.performedByName && <span className="text-xs text-muted-foreground">By: {cost.performedByName}</span>}
+                            {cost.vendorName && <span className="text-xs text-muted-foreground">Billed by {cost.vendorName}</span>}
+                            {cost.performedByName && <span className="text-xs text-muted-foreground">Performed by {cost.performedByName}</span>}
                             <Badge variant="outline" className="text-xs whitespace-normal">{costInvoiceStatus(cost)}</Badge>
                           </div>
                           {cost.linkedInvoice && (
@@ -2609,8 +2610,8 @@ export default function InboundShipmentDetail() {
                   <TableHead>Type</TableHead>
                   <TableHead>Description</TableHead>
                   <TableHead className="text-right">Amount</TableHead>
-                  <TableHead>Pay To</TableHead>
-                  <TableHead>Performed By</TableHead>
+                  <TableHead>Billed by</TableHead>
+                  <TableHead>Performed by</TableHead>
                   <TableHead>Invoice</TableHead>
                   <TableHead>Method</TableHead>
                   <TableHead>Status</TableHead>
@@ -3394,8 +3395,8 @@ export default function InboundShipmentDetail() {
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="new-cost-provider">Service Provider</Label>
-                <ShipmentCostVendorSelect id="new-cost-provider" label="Service Provider"
+                <Label htmlFor="new-cost-provider">Billed by</Label>
+                <ShipmentCostVendorSelect id="new-cost-provider" label="Billed by"
                   vendorId={newCost.vendorId} recordedName={newCost.vendorName} vendors={vendorsData}
                   loading={vendorsLoading} error={vendorsError} onRetry={() => { void refetchVendors(); }}
                   disabled={addCostMutation.isPending || !!costCreateRecovery || !!costCreateRecoveryError}
@@ -3405,8 +3406,8 @@ export default function InboundShipmentDetail() {
             </div>
 
             <div className="space-y-2">
-              <Label htmlFor="new-cost-performer">Performed By</Label>
-              <ShipmentCostVendorSelect id="new-cost-performer" label="Performed By" allowClear
+              <Label htmlFor="new-cost-performer">Performed by</Label>
+              <ShipmentCostVendorSelect id="new-cost-performer" label="Performed by" allowClear
                 vendorId={newCost.performedByVendorId} recordedName={newCost.performedByName} vendors={vendorsData}
                 loading={vendorsLoading} error={vendorsError} onRetry={() => { void refetchVendors(); }}
                 disabled={addCostMutation.isPending || !!costCreateRecovery || !!costCreateRecoveryError}
@@ -3521,8 +3522,8 @@ export default function InboundShipmentDetail() {
                   />
                 </div>
                 <div className="space-y-2">
-                  <Label htmlFor="edit-cost-provider">Service Provider</Label>
-                  <ShipmentCostVendorSelect id="edit-cost-provider" label="Service Provider"
+                  <Label htmlFor="edit-cost-provider">Billed by</Label>
+                  <ShipmentCostVendorSelect id="edit-cost-provider" label="Billed by"
                     vendorId={editingCost.vendorId} recordedName={editingCost.vendorName} vendors={vendorsData}
                     loading={vendorsLoading} error={vendorsError} onRetry={() => { void refetchVendors(); }}
                     disabled={editingCost.economicFieldsLocked || updateCostMutation.isPending || reloadingCost || costEditConflict}
@@ -3532,8 +3533,8 @@ export default function InboundShipmentDetail() {
               </div>
 
               <div className="space-y-2">
-                <Label htmlFor="edit-cost-performer">Performed By</Label>
-                <ShipmentCostVendorSelect id="edit-cost-performer" label="Performed By" allowClear
+                <Label htmlFor="edit-cost-performer">Performed by</Label>
+                <ShipmentCostVendorSelect id="edit-cost-performer" label="Performed by" allowClear
                   vendorId={editingCost.performedByVendorId} recordedName={editingCost.performedByName} vendors={vendorsData}
                   loading={vendorsLoading} error={vendorsError} onRetry={() => { void refetchVendors(); }}
                   disabled={updateCostMutation.isPending || reloadingCost || costEditConflict}

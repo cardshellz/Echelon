@@ -10,12 +10,13 @@ export { recordShipmentCostRevisions, prepareShipmentCostRevisions, prepareShipm
 /** A removed last charge or incomplete allocation cannot silently keep the
  * previous valuation final. Retain posted amounts until sources are reviewed. */
 export async function holdShipmentValuation(tx: CostEvidenceTransaction, shipmentId: number, actorId: string, at: Date) {
-  const { revisions } = await recordShipmentCostRevisions(tx, shipmentId, actorId, at);
+  const { revisions, issues } = await recordShipmentCostRevisions(tx, shipmentId, actorId, at);
   const ids = new Set(revisions.map(row => row.contract.scope.purchaseOrderLineId));
   for (const lineId of ids) {
     const changes = await refreshReceiptProvisional(tx, lineId, [], false);
     await recordReceiptProvisionalAudit(tx, lineId, changes, false, actorId, at);
   }
+  return [...issues, ...revisions.flatMap(row => row.contract.issue ? [row.contract.issue] : [])];
 }
 
 export async function applyShipmentCostRevisions(tx: CostEvidenceTransaction, shipmentId: number, writer: CostComponentWriter, actorId: string, now: Date, options: CostApplicationOptions = {}) {

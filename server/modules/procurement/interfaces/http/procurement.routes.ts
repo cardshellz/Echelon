@@ -12,6 +12,8 @@ import { registerReceivingRoutes } from "./receiving.routes";
 import { registerPurchaseOrderRoutes } from "./purchase-order.routes";
 import { registerPurchasingAdminRoutes } from "./purchasing-admin.routes";
 import { registerInboundShipmentRoutes } from "./inbound-shipment.routes";
+import { registerInvoiceRevisionRoutes } from "./invoice-revision.routes";
+import { createInvoiceRevisionService } from "../../application/invoice-revision.service";
 import { registerApLedgerRoutes } from "./ap-ledger.routes";
 import { registerProcurementReportRoutes } from "./procurement-report.routes";
 import { registerProcurementHealthRoutes } from "./procurement-health.routes";
@@ -109,6 +111,7 @@ export function registerPurchasingRoutes(app: Express) {
   registerInboundShipmentRoutes(app);
 
   registerApLedgerRoutes(app);
+  registerInvoiceRevisionRoutes(app, createInvoiceRevisionService(db, app.locals.services.shipmentTracking, () => new Date()));
 
   registerPurchasingRecommendationAdminRoutes(app);
 

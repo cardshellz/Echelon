@@ -74,7 +74,7 @@ async function cleanOwnedDatabase(databaseName: string): Promise<boolean> {
     return true;
   } finally { await admin.end(); }
 }
-export const test = base.extend<{ backend: Backend; connectedProfile: "procurement" | "warehouse" }>({
+export const test = base.extend<{ backend: Backend; connectedProfile: "procurement" | "warehouse" | "invoice-revision" }>({
   connectedProfile: ["procurement", { option: true }],
   backend: async ({ playwright, context, connectedProfile }, use, info) => {
     const token = randomBytes(32).toString("hex");

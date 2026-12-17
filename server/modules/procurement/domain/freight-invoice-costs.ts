@@ -4,7 +4,8 @@ import { freightInvoiceIdSchema, type FreightInvoiceCharge } from "@shared/procu
 import { invoiceSourceCapabilitiesSchema } from "@shared/procurement/shipment-billing-ownership";
 
 const id = freightInvoiceIdSchema;
-const cents = z.number().int().nonnegative().safe();
+const signed = z.number().int().safe();
+const cents = signed.nonnegative();
 export const freightInvoiceFactsSchema = z.object({
   invoice: z.object({
     id, number: z.string(), vendorId: id, shipmentId: id.nullable(), currency: z.string(), status: z.string(),
@@ -12,11 +13,11 @@ export const freightInvoiceFactsSchema = z.object({
   }).strict(),
   lines: z.array(z.object({
     id, freightCostId: id.nullable(), purchaseOrderLineId: id.nullable(), productVariantId: id.nullable(),
-    quantity: z.number().int().positive().safe(), unitMills: cents, amountCents: cents,
+    quantity: z.number().int().positive().safe(), unitMills: signed, amountCents: signed,
   }).strict()).min(1).max(1000),
   charges: z.array(z.object({
     id, shipmentId: id, vendorId: id.nullable(), invoiceId: id.nullable(), currency: z.string().nullable(),
-    label: z.string(), estimatedCents: cents.nullable(), actualCents: cents.nullable(),
+    label: z.string(), estimatedCents: signed.nullable(), actualCents: signed.nullable(),
   }).strict()).min(1).max(500),
   capabilities: invoiceSourceCapabilitiesSchema,
   hasCreditHistory: z.boolean(),
@@ -37,6 +38,10 @@ export function planFreightInvoiceCosts(value: unknown): { charges: FreightInvoi
   const parsed = freightInvoiceFactsSchema.safeParse(value);
   if (!parsed.success) return reject("The complete invoice and shipment charge evidence is invalid. Review the source records.", "FREIGHT_INVOICE_EVIDENCE_INVALID");
   const { invoice, lines, charges, capabilities, hasCreditHistory, hasPurchaseOrderLinks } = parsed.data;
+  if (lines.some(row => row.unitMills < 0 || row.amountCents < 0)
+      || charges.some(row => (row.actualCents ?? 0) < 0 || (row.estimatedCents ?? 0) < 0)) {
+    return reject("Use Revise invoice on the approved bill to review shipment reductions and charges together.", "FREIGHT_INVOICE_SIGNED_REVISION");
+  }
   if (invoice.currency !== "USD" || charges.some(charge => charge.currency !== "USD"))
     return reject("This review requires explicit USD invoice and charge amounts. No currency conversion will be guessed.", "FREIGHT_INVOICE_CURRENCY_REVIEW");
   if (!["received", "disputed", "approved", "partially_paid", "paid"].includes(invoice.status))

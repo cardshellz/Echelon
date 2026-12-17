@@ -16,7 +16,7 @@ import { planFreightInvoiceCosts, FreightInvoiceCostError } from "../domain/frei
 const MAX_INVOICE_LINES = 1000;
 const MAX_CHARGES = 500;
 const dateText = (value: unknown) => value == null ? null : z.coerce.date().parse(value).toISOString();
-const optionalCents = (value: unknown) => value == null ? null : readIntegerCents(value, "shipment charge");
+const optionalCents = (value: unknown) => value == null ? null : readIntegerCents(value, "shipment charge", true);
 
 function approvalHistory(rows: Array<Record<string, unknown>>) {
   return freightInvoiceApprovalHistorySchema.parse(rows.map(row => {
@@ -69,8 +69,8 @@ export async function readFreightInvoiceReviewSource(tx: AmendmentTransaction, i
       purchaseOrderLineId: row.purchase_order_line_id == null ? null : costInteger(row.purchase_order_line_id, "poLineId", 1),
       productVariantId: row.product_variant_id == null ? null : costInteger(row.product_variant_id, "variantId", 1),
       quantity: costInteger(row.qty_invoiced, "invoice quantity", 1),
-      unitMills: row.unit_cost_mills == null ? readIntegerMills(BigInt(readIntegerCents(row.unit_cost_cents)) * BigInt(100)) : readIntegerMills(row.unit_cost_mills),
-      amountCents: readIntegerCents(row.line_total_cents) })),
+      unitMills: readIntegerMills(row.unit_cost_mills ?? BigInt(readIntegerCents(row.unit_cost_cents, "unit cents", true)) * BigInt(100), "unit mills", true),
+      amountCents: readIntegerCents(row.line_total_cents, "invoice line", true) })),
     charges: charges.map(row => ({ id: costInteger(row.id, "chargeId", 1), shipmentId: costInteger(row.inbound_shipment_id, "shipmentId", 1),
       vendorId: row.vendor_id == null ? null : costInteger(row.vendor_id, "vendorId", 1),
       invoiceId: row.vendor_invoice_id == null ? null : costInteger(row.vendor_invoice_id, "invoiceId", 1),

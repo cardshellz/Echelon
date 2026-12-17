@@ -1,6 +1,6 @@
 import { shipmentHeaderExclusions } from "../domain/shipment-header-exclusions";
 import { buildShipmentAllocationBasis, resolveShipmentAllocationMethod, shipmentAllocationBasisMatches,
-  allocateShipmentCents, shipmentAllocationEvidenceMatches, type ShipmentAllocationBasis } from "../domain/shipment-allocation-basis";
+  allocateSignedShipmentCents, shipmentAllocationEvidenceMatches, type ShipmentAllocationBasis } from "../domain/shipment-allocation-basis";
 import { costSourceRevisionSchema, type CostIssue, type CostSourceReference } from "@shared/procurement/cost-source-contracts";
 import { costFingerprint, costInteger } from "../../inventory/cost-evidence-values.api";
 import type { CostEvidenceTransaction } from "../../inventory/cost-evidence.repository.api";
@@ -80,7 +80,7 @@ export function buildShipmentCostRevisionProposals(shipmentId: number, evidence:
         poLineId: line.allocation_po_line_id, poOrderQty: line.allocation_po_order_qty,
         poTotalProductCostCents: line.allocation_po_product_total_cents, poCurrency: line.allocation_po_currency })), method.method);
       const allocated = allocationRows.rows.filter((allocation) => Number(allocation.shipment_cost_id) === Number(charge.id));
-      const expectedCents = new Map(allocateShipmentCents(costInteger(charge.actual_cents ?? charge.estimated_cents, "chargeCents"), basis)
+      const expectedCents = new Map(allocateSignedShipmentCents(costInteger(charge.actual_cents ?? charge.estimated_cents, "chargeCents", -Number.MAX_SAFE_INTEGER), basis)
         .map((allocation) => [allocation.lineId, allocation.allocatedCents]));
       const seen = new Set(allocated.map((allocation) => Number(allocation.inbound_shipment_line_id)));
       basisStale ||= basis.usedFallback || basis.missingDimensionLineIds.length > 0 || allocated.length !== basis.values.length || seen.size !== allocated.length
@@ -88,7 +88,7 @@ export function buildShipmentCostRevisionProposals(shipmentId: number, evidence:
           const saved = allocated.find((allocation) => Number(allocation.inbound_shipment_line_id) === value.lineId);
           if (method.method === "by_value" || saved?.basis_evidence != null) {
             return !saved || !shipmentAllocationEvidenceMatches(saved.basis_evidence, basis, value.lineId)
-              || costInteger(saved.allocated_cents, "allocationCents") !== expectedCents.get(value.lineId);
+              || costInteger(saved.allocated_cents, "allocationCents", -Number.MAX_SAFE_INTEGER) !== expectedCents.get(value.lineId);
           }
           return !saved || !shipmentAllocationBasisMatches(saved.allocation_basis_value, value.basis)
             || !shipmentAllocationBasisMatches(saved.allocation_basis_total, basis.basisTotal);
