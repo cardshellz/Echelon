@@ -159,26 +159,31 @@ async function compareWithProduction(options: DriftCheckOptions, env: NodeJS.Pro
       throw new CheckError("SCHEMA_DRIFT_PRODUCTION_MISSING_MIGRATIONS", `Production has not applied ${unreleased.length} migration(s) in the repository, so the structures cannot be compared until they are released: ${unreleased.join(", ")}`, { unreleased });
     }
 
-    const reload = (extraSql: string | null) => withScratchDatabase(admin, "production", async (databaseName) => {
+    const reload = (dump: string, extraSql: string | null) => withScratchDatabase(admin, "production", async (databaseName) => {
       const databaseUrl = databaseUrlOn(adminUrl, databaseName);
-      await loadStructure(databaseUrl, ssl, production.dump, extraSql);
+      await loadStructure(databaseUrl, ssl, dump, extraSql);
       return dumpStructure(libpqEnvironment(databaseUrl, { production: false }), "SCHEMA_DRIFT_LOCAL_DUMP_FAILED");
     });
 
-    const comparison = compareStructureDumps({ repositoryDump, productionDump: await reload(null) });
+    // The repository build mixes restored baseline objects and new DDL.
+    // Round-trip both inputs once, otherwise PostgreSQL may render equivalent
+    // constraints and index predicates differently on only the restored side.
+    const canonicalRepository = await reload(repositoryDump, null);
+    const comparison = compareStructureDumps({
+      repositoryDump: canonicalRepository, productionDump: await reload(production.dump, null),
+    });
     if (!selfCheck) return comparison;
 
-    // Self-check: identical input must compare as identical, and one planted
-    // table must be reported as exactly one difference. Either failing means
-    // the check itself is broken and would mislead on a real run.
+    // Self-check: the same input must compare equal, and one planted table
+    // must be the only difference after the same round-trip.
     if (!comparison.identical) {
       throw new CheckError("SCHEMA_DRIFT_SELF_CHECK_FALSE_DRIFT", "The check reported drift between a database and its own reloaded dump.", {
         differences: comparison.differences.slice(0, 20).map(({ schema, type, name, kind }) => ({ schema, type, name, kind })),
       });
     }
     const planted = compareStructureDumps({
-      repositoryDump,
-      productionDump: await reload(`CREATE TABLE public.${SELF_CHECK_MARKER_TABLE} (id integer)`),
+      repositoryDump: canonicalRepository,
+      productionDump: await reload(production.dump, `CREATE TABLE public.${SELF_CHECK_MARKER_TABLE} (id integer)`),
     });
     const found = planted.differences.map(({ schema, type, name, kind }) => `${schema}|${type}|${name}|${kind}`);
     if (found.length !== 1 || found[0] !== `public|TABLE|${SELF_CHECK_MARKER_TABLE}|only_in_production`) {
