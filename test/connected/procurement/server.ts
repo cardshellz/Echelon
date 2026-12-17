@@ -242,10 +242,44 @@ async function main(): Promise<void> {
       });
 
       type Race = import("./warehouse-picker-fixture").PickerClaimRace;
-      let armedRace: Race | "abort-before-pick" | null = null;
+      let armedRace: Race | "abort-before-pick" | "pause-before-pick" | null = null;
       let replayGuard: { scenario: Race; previous: string; successor: string } | null = null;
       const attempts: Array<{ claim: string; key: string }> = [];
+      let resumePausedPick: (() => void) | undefined;
+      let pauseNextUnpick = false;
+      const pauseAssignment = () => new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          resumePausedPick = undefined;
+          reject(new Error("Synthetic assignment barrier timed out"));
+        }, 15_000);
+        resumePausedPick = () => { clearTimeout(timer); resumePausedPick = undefined; resolve(); };
+      });
+      app.post("/__test/arm-picker-assignment-unpick", (_req, res) => {
+        pauseNextUnpick = true;
+        res.json({ armed: true });
+      });
+      app.get("/__test/picker-assignment-pause", (_req, res) => res.json({ paused: !!resumePausedPick }));
+      app.post("/__test/resume-picker-assignment", (_req, res) => {
+        resumePausedPick?.();
+        res.json({ resumed: true });
+      });
       const claimService = pickerServices.inventoryAvailabilityClaims;
+      const unpick = claimService.unpickClaimLine.bind(claimService);
+      claimService.unpickClaimLine = async (rawInput: unknown) => {
+        const command = rawInput as { orderItemId: number; claimId: string; idempotencyKey: string };
+        if (command.orderItemId === 11 && pauseNextUnpick) {
+          pauseNextUnpick = false;
+          const frozen = (await context.pool.query(
+            "SELECT canonical_request, physical_receipt FROM wms.picking_commands WHERE command_key=$1",
+            [command.idempotencyKey],
+          )).rows[0];
+          if (frozen?.canonical_request?.claimId !== command.claimId || frozen.physical_receipt) {
+            throw new Error("The unpick must be frozen before the synthetic handoff");
+          }
+          await pauseAssignment();
+        }
+        return unpick(rawInput);
+      };
       const pick = claimService.pickClaimLine.bind(claimService);
       claimService.pickClaimLine = async (rawInput: unknown) => {
         const command = rawInput as { orderItemId: number; claimId: string; idempotencyKey: string };
@@ -256,6 +290,10 @@ async function main(): Promise<void> {
           const frozen = await pickerHarness.readConnectedPickerCommand(context.pool);
           if (frozen?.canonical_request?.claimId !== command.claimId || frozen.physical_receipt) {
             throw new Error("The test race must begin after intent freeze and before physical commit");
+          }
+          if (scenario === "pause-before-pick") {
+            await pauseAssignment();
+            return pick(rawInput);
           }
           if (scenario === "abort-before-pick") throw new Error("Synthetic interruption before physical pick");
           const successor = await pickerHarness.replaceConnectedPickerClaim(context.pool, command.claimId, scenario);
@@ -269,7 +307,7 @@ async function main(): Promise<void> {
         return pick(rawInput);
       };
       app.post("/__test/arm-picker-claim-race", (req, res) => {
-        const parsed = z.object({ scenario: z.enum(["same-work", "changed-demand", "changed-after-rebind", "released-then-reclaimed", "abort-before-pick"]) }).strict().safeParse(req.body);
+        const parsed = z.object({ scenario: z.enum(["same-work", "changed-demand", "changed-after-rebind", "released-then-reclaimed", "abort-before-pick", "pause-before-pick"]) }).strict().safeParse(req.body);
         if (!parsed.success || armedRace || replayGuard) return res.status(400).json({ error: "Expected one synthetic scenario" });
         armedRace = parsed.data.scenario;
         res.json({ armed: true });

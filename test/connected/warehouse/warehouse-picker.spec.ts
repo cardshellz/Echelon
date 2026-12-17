@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { test, expect, login } from "../procurement/fixtures";
 
 test.use({ connectedProfile: "warehouse" });
@@ -404,4 +405,58 @@ for (const delayed of ["committed", "prepared"] as const) {
     }
     expect(await evidence()).toEqual(afterB);
   });
+}
+
+
+for (const action of ["pick", "unpick"] as const) {
+for (const reassignment of ["relief picker", "same picker"] as const) {
+  test(`rejects an in-flight ${action} after reassignment to the ${reassignment}`, async ({ page, backend }) => {
+    await backend.control("seed-picker", {});
+    const picker = backend.actors.find(actor => actor.id === "connected-picker")!;
+    const next = reassignment === "relief picker"
+      ? backend.actors.find(actor => actor.id === "connected-picker-relief")! : picker;
+    const order = backend.url + "/api/picking/orders/1";
+    const count = () => backend.control<PickerEvidence>("picker-state");
+    await login(page, backend, picker);
+    const first = await page.request.post(order + "/claim", { data: { claimSource: "order_card" } });
+    expect(first.status(), await first.text()).toBe(200);
+    const original = await first.json();
+    const scan = () => page.request.patch(backend.url + "/api/picking/items/11", { data: {
+      commandId: randomUUID(), status: "in_progress", pickedQuantity: 3, pickMethod: "scan",
+      expectedPickerId: picker.id,
+    } });
+    if (action === "unpick") {
+      const seedPick = await scan();
+      expect(seedPick.status(), await seedPick.text()).toBe(200);
+    }
+    const before = await count();
+    if (action === "pick") await backend.control("arm-picker-claim-race", { scenario: "pause-before-pick" });
+    else await backend.control("arm-picker-assignment-unpick", {});
+    const pick = action === "pick" ? scan() : page.request.post(backend.url + "/api/picking/items/11/unpick", {
+      data: { commandId: randomUUID(), qty: 1, reason: "Synthetic reversal", expectedPickerId: picker.id },
+    });
+    try {
+      await expect.poll(async () =>
+        (await backend.control<{ paused: boolean }>("picker-assignment-pause")).paused).toBe(true);
+      const released = await page.request.post(order + "/release", {
+        data: { expectedAssignment: { assignedPickerId: original.assignedPickerId, startedAt: original.startedAt } },
+      });
+      expect(released.status(), await released.text()).toBe(200);
+      if (next.id !== picker.id) {
+        expect((await page.request.post(backend.url + "/api/auth/logout")).ok()).toBe(true);
+        await login(page, backend, next);
+      }
+      const claimed = await page.request.post(order + "/claim", { data: { claimSource: "order_card" } });
+      expect(claimed.status(), await claimed.text()).toBe(200);
+      expect(await claimed.json()).toMatchObject({ assignedPickerId: next.id });
+      expect((await count()).picked).toBe(before.picked);
+    } finally {
+      await backend.control("resume-picker-assignment", {});
+    }
+    const outcome = await pick;
+    const result = await count();
+    expect.soft(result).toEqual(before);
+    expect(outcome.status(), await outcome.text()).toBe(409);
+  });
+}
 }
