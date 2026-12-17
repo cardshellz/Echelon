@@ -10,6 +10,7 @@ import {
   type CanonicalAvailabilityClaimResult,
 } from "@shared/types/inventory-availability-claims";
 import { canonicalJson } from "@shared/utils/canonical-json";
+import { assertPickingAssignmentRevision } from "../../../wms/picking-execution.api";
 import {
   rejectSupplyRefreshBeforePlanning,
   rejectSupplyRefreshPlan,
@@ -231,7 +232,10 @@ export async function executeReplaceOrderClaim(
 ): Promise<CanonicalAvailabilityClaimReplacementResult> {
   const command = canonicalAvailabilityClaimReplacementCommandSchema.parse(rawCommand);
   const expectedClaimId = positiveBigInt(command.expectedClaimId, "replacement.expectedClaimId");
-  const requestHash = hash(command);
+  // Admission evidence is not the reservation intent. Preserve receipt replay for
+  // a completed refresh, including receipts saved before the fence existed.
+  const { pickingAssignmentRevision, ...replacementIntent } = command;
+  const requestHash = hash(replacementIntent);
   const occurredAt = deps.clock();
   if (Number.isNaN(occurredAt.getTime())) {
     throw new InventoryAvailabilityClaimRepositoryError(
@@ -309,6 +313,15 @@ export async function executeReplaceOrderClaim(
       await lockPlanningPolicyHeads(client, preliminarySnapshot);
 
       const lockedOrder = await loadOrder(client, command.orderId, true);
+      if (pickingAssignmentRevision !== undefined) {
+        // The WMS row locked by loadOrder prevents a release/reclaim until the
+        // replacement commits or rolls back, without changing lock order.
+        const assignment = await client.query(
+          "SELECT wms.current_order_picking_assignment_revision($1) AS revision",
+          [lockedOrder.orderId],
+        );
+        assertPickingAssignmentRevision(pickingAssignmentRevision, assignment.rows[0]?.revision);
+      }
       if (!orderClaimable(lockedOrder, command.refreshSupply === true)) {
         throw new InventoryAvailabilityClaimRepositoryError(
           "REPLACEMENT_ORDER_NOT_CLAIMABLE",
@@ -417,7 +430,7 @@ export async function executeReplaceOrderClaim(
         authority,
         request,
         plan,
-        command,
+        command: replacementIntent,
         supersedesClaimId: claim.id,
         occurredAt,
       });
@@ -446,7 +459,7 @@ export async function executeReplaceOrderClaim(
       await persistReplacementCommandAndEvents(client, {
         supersededClaim: claim,
         replacementClaimId,
-        command,
+        command: replacementIntent,
         requestHash,
         result,
         occurredAt,

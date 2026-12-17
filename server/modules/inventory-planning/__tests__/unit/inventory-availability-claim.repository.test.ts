@@ -148,12 +148,12 @@ function directClaimPlan(requestedQty = 3, revision = 1) {
 }
 
 function createClaimReplacementPool(
-  oldPlan = directClaimPlan(),
-  options: { currentRequestedQty?: number; pickedTargetQty?: string; cycleCountShortage?: boolean } = {},
+  oldPlan: Omit<ReturnType<typeof directClaimPlan>, "status"> & { status: "satisfied" | "partial" } = directClaimPlan(),
+  options: { currentRequestedQty?: number; pickedTargetQty?: string; cycleCountShortage?: boolean; assignmentRevision?: string } = {},
 ) {
   let snapshotInventoryReads = 0;
   const pickedQty = options.pickedTargetQty ?? "0";
-  const openClaimQty = String(BigInt("3") - BigInt(pickedQty));
+  const openClaimQty = String(BigInt(oldPlan.lines[0].plannedQty) - BigInt(pickedQty));
   const fake = createPool(async (text) => {
     const sql = text.trim();
     if (sql.startsWith("BEGIN") || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [] };
@@ -190,6 +190,7 @@ function createClaimReplacementPool(
         plan_payload: oldPlan,
       }] };
     }
+    if (sql.includes("SELECT wms.current_order_picking_assignment_revision($1) AS revision")) return { rows: [{ revision: options.assignmentRevision }] };
     if (sql.includes("FROM wms.orders")) {
       return { rows: [{ order_id: 70, warehouse_id: 1, warehouse_status: "ready", on_hold: 0 }] };
     }
@@ -307,13 +308,13 @@ function createClaimReplacementPool(
     if (sql.includes("FROM inventory.location_promise_policy_heads")
       || sql.includes("FROM inventory.demand_evidence_snapshots")) return { rows: [] };
     if (sql.includes("FROM inventory.availability_claim_build_handoffs")) return { rows: [] };
-    if (sql.includes("FROM inventory.availability_claim_lines") && sql.includes("FOR SHARE")) {
+    if (sql.includes("FROM inventory.availability_claim_lines") && (sql.includes("FOR SHARE") || sql.startsWith("SELECT line_key, requested_qty, planned_qty"))) {
       return { rows: [{
         line_key: "order-item:71",
         target_variant_id: 101,
         requested_qty: "3",
-        planned_qty: "3",
-        shortfall_qty: "0",
+        planned_qty: oldPlan.lines[0].plannedQty,
+        shortfall_qty: oldPlan.lines[0].shortfallQty,
         released_target_qty: "0",
         consumed_target_qty: "0",
         picked_target_qty: pickedQty,
@@ -326,7 +327,7 @@ function createClaimReplacementPool(
         inventory_level_id: 1,
         warehouse_location_id: 11,
         source_variant_id: 101,
-        claimed_qty: "3",
+        claimed_qty: oldPlan.lines[0].plannedQty,
         released_qty: "0",
         consumed_qty: "0",
         picked_qty: pickedQty,
@@ -338,7 +339,7 @@ function createClaimReplacementPool(
         id: "21",
         claim_resource_id: "12",
         inventory_lot_id: 51,
-        claimed_qty: "3",
+        claimed_qty: oldPlan.lines[0].plannedQty,
         released_qty: "0",
         consumed_qty: "0",
         picked_qty: pickedQty,
@@ -2550,13 +2551,14 @@ describe("PostgresInventoryAvailabilityClaimRepository", () => {
     }));
   });
 
-  it("replays an exact claim replacement receipt without releasing or reserving inventory", async () => {
+  it.each([false, true])("replays a saved replacement receipt without new reservation writes (picker refresh: %s)", async refreshSupply => {
     const command = {
       orderId: 70,
       expectedClaimId: "9",
       idempotencyKey: "replace:70:9:2",
       actor: "test-user",
-      reason: "accepted order quantity changed",
+      reason: refreshSupply ? "New stock is available" : "accepted order quantity changed",
+      ...(refreshSupply ? { refreshSupply: true as const } : {}),
     };
     const persisted = {
       outcome: "replaced" as const,
@@ -2585,12 +2587,52 @@ describe("PostgresInventoryAvailabilityClaimRepository", () => {
     const writer = createInventoryWriter();
     const repository = new PostgresInventoryAvailabilityClaimRepository(writer, fake.pool, () => FIXED_TIME);
 
-    await expect(repository.replaceOrderClaim(command)).resolves.toEqual({
+    await expect(repository.replaceOrderClaim(refreshSupply ? { ...command, pickingAssignmentRevision: "4" } : command)).resolves.toEqual({
       ...persisted,
       idempotentReplay: true,
     });
     expect(writer.releaseResources).not.toHaveBeenCalled();
     expect(writer.reserveResource).not.toHaveBeenCalled();
+  });
+
+  it.each(["4", "5", undefined])("fences new refresh writes under the order lock (expected assignment %s)", async expected => {
+    const opening = directClaimPlan();
+    const partial = {
+      ...opening,
+      status: "partial" as const,
+      lines: [{ ...opening.lines[0], plannedQty: "2", shortfallQty: "1" }],
+      resourceClaims: [{ ...opening.resourceClaims[0], claimedQty: "2" }],
+      fulfillmentGroups: [{ ...opening.fulfillmentGroups[0],
+        lineAllocations: [{ ...opening.fulfillmentGroups[0].lineAllocations[0], plannedQty: "2" }] }],
+    };
+    const fake = createClaimReplacementPool(partial, { currentRequestedQty: 3, assignmentRevision: "5" });
+    const writer = createInventoryWriter();
+    const repository = new PostgresInventoryAvailabilityClaimRepository(writer, fake.pool, () => FIXED_TIME);
+    const result = repository.replaceOrderClaim({
+      orderId: 70, expectedClaimId: "9", idempotencyKey: "refresh:70:9",
+      actor: expected === undefined ? "system" : "picker", reason: "New stock is available",
+      refreshSupply: true, pickingAssignmentRevision: expected,
+    });
+    if (expected === "4") {
+      await expect(result).rejects.toMatchObject({ context: { reason: "picking_assignment_changed" } });
+      expect(writer.releaseResources).not.toHaveBeenCalled();
+      expect(writer.reserveResource).not.toHaveBeenCalled();
+      expect(fake.query.mock.calls.some(([sql]) => /^\s*(INSERT INTO|UPDATE) inventory\.availability_claim/m.test(sql))).toBe(false);
+      expect(fake.query.mock.calls.at(-1)?.[0]).toBe("ROLLBACK");
+    } else {
+      await expect(result).resolves.toMatchObject({
+        outcome: "replaced", replacementClaim: { plan: { lines: [{ plannedQty: "3", shortfallQty: "0" }] } },
+      });
+      expect(writer.releaseResources).toHaveBeenCalledOnce();
+      expect(writer.reserveResource).toHaveBeenCalledOnce();
+      expect(fake.query.mock.calls.at(-1)?.[0]).toBe("COMMIT");
+    }
+    const statements = fake.query.mock.calls.map(([sql]) => sql);
+    const lock = statements.findIndex(sql => sql.includes("FROM wms.orders") && sql.includes("FOR UPDATE"));
+    const fence = statements.findIndex(sql => sql.includes("SELECT wms.current_order_picking_assignment_revision($1) AS revision"));
+    expect(lock).toBeGreaterThan(0);
+    if (expected === undefined) expect(fence).toBe(-1);
+    else expect(fence).toBeGreaterThan(lock);
   });
 
   it("fails closed before reading an order when claim replacement authority is inactive", async () => {

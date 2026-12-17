@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { IntegrityError } from "@shared/errors";
 
 import type { InventoryAvailabilityRuntimeClaimContext } from "../../../inventory-planning/application/inventory-availability-runtime-claim.service";
 import { PickingUseCases } from "../../application/picking.use-cases";
@@ -15,7 +16,7 @@ const beforeItem = {
   requiresShipping: 1, location: "C-11", status: "pending", shortReason: null, onHold: 0,
 } as any;
 
-function harness(options: { replace: ReturnType<typeof vi.fn>; pickClaimLine: ReturnType<typeof vi.fn> }) {
+function harness(options: { replace: ReturnType<typeof vi.fn>; pickClaimLine: ReturnType<typeof vi.fn>; shortBeforePick?: boolean }) {
   let latestClaimId = "9";
   // Default: the refresh succeeds and the order's latest claim becomes 10.
   options.replace.mockImplementation(async () => {
@@ -25,22 +26,22 @@ function harness(options: { replace: ReturnType<typeof vi.fn>; pickClaimLine: Re
   const context: InventoryAvailabilityRuntimeClaimContext = {
     authority: "canonical", authorityRevision: "2", activationRunId: "8", legacy: {} as any,
     canonical: { pickClaimLine: options.pickClaimLine, replaceOrderClaim: options.replace } as any,
-    getLatestClaim: vi.fn(async () => ({ claimId: latestClaimId, revision: 1, status: "active" as const, plan: {} as any })),
+    getLatestClaim: vi.fn(async () => ({ claimId: latestClaimId, revision: 1, status: "active" as const, plan: { lines: options.shortBeforePick ? [{ lineKey: "order-item:500", plannedQty: "0" }] : [] } as any })),
     getClaimLinePickMovementCursor: vi.fn(async (claimId: string) => `cursor-${claimId}`),
     getVariantMetadata: vi.fn(async () => new Map()),
     getOrderIdByShopifyOrderId: vi.fn(async () => null),
   };
   const storage = {
     getProductVariantBySku: vi.fn(async () => ({ id: 105, sku: beforeItem.sku, requiresShipping: true, trackInventory: true })),
-    getInventoryLevelsByProductVariantId: vi.fn(async () => [{ warehouseLocationId: 1, variantQty: 50 }]),
+    getInventoryLevelsByProductVariantId: vi.fn(async () => [{ warehouseLocationId: 1, variantQty: options.shortBeforePick ? 0 : 50 }]),
     getAllWarehouseLocations: vi.fn(async () => [{ id: 1, code: "C-11", warehouseId: 1,
       isPickable: 1, isActive: 1, cycleCountFreezeId: null, locationType: "pick" }]),
     getOrderItemById: vi.fn(async () => ({ ...beforeItem, pickedQuantity: 3, status: "completed" })),
   };
   const service = new PickingUseCases({} as any, { getLevel: vi.fn(async () => ({ variantQty: 47 })) } as any,
     {} as any, storage as any);
-  const pick = () => (service as any).applyCanonicalPickProgress(context, { itemId: 500, beforeItem,
-    status: "completed", effectivePickedQuantity: 3, warehouseId: 1, userId: "picker", pickMethod: "scan" });
+  const pick = (pickingAssignmentRevision?: string) => (service as any).applyCanonicalPickProgress(context, { itemId: 500, beforeItem,
+    status: "completed", effectivePickedQuantity: 3, warehouseId: 1, userId: "picker", pickMethod: "scan", pickingAssignmentRevision });
   return { pick, context };
 }
 
@@ -63,6 +64,19 @@ describe("picking a line whose claim was planned short", () => {
     expect(pickClaimLine.mock.calls[1][0]).toMatchObject({ claimId: "10", locationStrategy: "strict" });
     // The retry is a different command, so it must not replay the failed one's key.
     expect(pickClaimLine.mock.calls[1][0].idempotencyKey).not.toBe(pickClaimLine.mock.calls[0][0].idempotencyKey);
+  });
+
+  it.each([true, false])("keeps the assignment fence on a short-claim refresh (before first pick: %s)", async shortBeforePick => {
+    const pickClaimLine = vi.fn().mockRejectedValue(codedError("CLAIM_LINE_PICK_OVERAGE"));
+    const replace = vi.fn();
+    const { pick } = harness({ replace, pickClaimLine, shortBeforePick });
+    const rejection = new IntegrityError("This assignment changed", { reason: "picking_assignment_changed" });
+    replace.mockReset().mockRejectedValue(rejection);
+    await expect(pick("4")).rejects.toBe(rejection);
+    expect(replace).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      orderId: 900, refreshSupply: true, pickingAssignmentRevision: "4",
+    }));
+    expect(pickClaimLine).toHaveBeenCalledTimes(shortBeforePick ? 0 : 1);
   });
 
   it("explains the shortage plainly when no free stock exists, without retrying the pick", async () => {
