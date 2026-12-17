@@ -376,6 +376,8 @@ jobs:
       - name: Dropship catalog browser stub types
         run: npx tsc --noEmit --incremental false --target ES2022 --module ESNext --moduleResolution Bundler --esModuleInterop --skipLibCheck --strict --types node --allowImportingTsExtensions --jsx preserve --lib esnext,dom test/browser/dropship-policy-catalog-stubs.ts test/browser/dropship-policy-listing-settings-*.ts test/browser/dropship-policy-catalog-steps.spec.ts test/browser/dropship-policy-catalog-choose.spec.ts test/browser/dropship-policy-catalog-choose-scale.spec.ts test/browser/dropship-policy-catalog-end.spec.ts test/browser/dropship-policy-catalog-publish-runs.spec.ts test/browser/dropship-policy-listing-access.spec.ts test/browser/dropship-policy-cost-changes-portal.spec.ts
       - name: All Dropship browser spec, stub, and harness types
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npx tsc -p tsconfig.tests.browser.json
 
   database-from-repository:
