@@ -56,7 +56,7 @@
       "remaining": "Confirm theme asset parity, per-worker outcomes and provider dependencies. Refresh versions at sign-off. The owner is the sole reviewer.",
       "finding": "Three applications release independently. The review is a source snapshot and production parity is unknown.",
       "evidence": "docs/dropship/stage-0.md#g01",
-      "revision": "Echelon codex/dropship-stage-0 / Club d881f014d511 / Theme 2cae00d5c51a",
+      "revision": "Echelon #2232 / Club #305 d881f014d511 / Theme 2cae00d5c51a",
       "reviewer": "Owner"
     },
     {
@@ -76,11 +76,11 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1410"
       ],
       "updated": "2026-12-17",
-      "progress": "The disposable PostgreSQL run passed 288 tests across 11 guarded processes with 24 expected denials and zero unexpected blocks. Added a separate network check before and after the Linux rehearsal.",
-      "remaining": "Check the isolated CI run, connected test environments, scoped sandbox stores, provider accounts, delivery sinks and dispatch records.",
+      "progress": "Echelon draft #2232 passed the network-isolated rehearsal. Both independent route checks confirmed loopback only. All 288 tests passed with 24 expected denials, zero unexpected blocks and no missing probes.",
+      "remaining": "Repeat isolation on each candidate. Confirm the separate connected test environment, scoped sandbox stores, provider accounts, delivery sinks and dispatch records.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
       "evidence": "docs/dropship/stage-0.md#g02",
-      "revision": "Echelon codex/dropship-stage-0 / Club d881f014d511 / Theme 2cae00d5c51a",
+      "revision": "Echelon #2232 / Club #305 d881f014d511 / Theme 2cae00d5c51a",
       "reviewer": "Owner"
     },
     {
@@ -100,10 +100,10 @@
       ],
       "updated": "2026-12-17",
       "progress": "The Club draft #305 passed all four workflows. The theme passed 318 local tests. All nine previously skipped cases passed on their intended layout. Ten of 11 isolated release assertions failed across reloads, credits, subscription access and database locking. The restored-balance control passed.",
-      "remaining": "Check Echelon draft CI, fix F03, O01, B01, B03 and B05, rerun the release suite and add the remaining review cases. Resolve locale and heap issues under P08.",
+      "remaining": "Verify #2232 after relocating test fixtures and narrowing the writer baseline. Fix F03, O01, B01, B03 and B05, rerun the release suite and add the remaining review cases. Resolve locale and heap issues under P08.",
       "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
       "evidence": "docs/dropship/stage-0.md#g03",
-      "revision": "Echelon codex/dropship-stage-0 / Club d881f014d511 / Theme 2cae00d5c51a",
+      "revision": "Echelon #2232 / Club #305 d881f014d511 / Theme 2cae00d5c51a",
       "reviewer": "Owner"
     },
     {
@@ -124,7 +124,7 @@
         "server/modules/dropship/infrastructure/dropship-ebay-order-cancellation.provider.ts#L99-L110"
       ],
       "updated": "2026-12-17",
-      "progress": "The separate monitor detected two missed checks, retried using the same alert ID and escalated after ten unacknowledged minutes in synthetic tests. The current public health path returned HTML, which the monitor rejects.",
+      "progress": "Echelon has a Discord operations destination. The independent monitor passed simulated missed checks, restart, delivery retry and escalation after ten minutes. The deployed health URL returned HTML and failed the expected JSON contract.",
       "remaining": "Verify a deployed test health route, independent hosting, actual delivery to the owner through two channels, status hosting and Shopify and eBay test access. Do not contact customers during drills.",
       "finding": "The eBay worker runs its own stale check. A stopped worker cannot report its outage from that callback. External monitoring and app permissions remain unverified.",
       "guides": [
@@ -134,7 +134,7 @@
         "eBay request headers"
       ],
       "evidence": "docs/dropship/stage-0.md#g06",
-      "revision": "Echelon codex/dropship-stage-0 / Club d881f014d511 / Theme 2cae00d5c51a",
+      "revision": "Echelon #2232 / Club #305 d881f014d511 / Theme 2cae00d5c51a",
       "reviewer": "Owner"
     },
     {
@@ -158,7 +158,7 @@
       "remaining": "Verify paired releases and legacy clients in isolation. Reconcile old marketplace records under G05. The deployed builds predate this change.",
       "finding": "Club targets non-free plans. Echelon can clear listing links, credentials and funds without proving marketplace withdrawal. Reset options can be preselected.",
       "evidence": "docs/dropship/stage-0.md#g04",
-      "revision": "Echelon codex/dropship-stage-0 / Club d881f014d511 / Theme 2cae00d5c51a",
+      "revision": "Echelon #2232 / Club #305 d881f014d511 / Theme 2cae00d5c51a",
       "reviewer": "Owner"
     },
     {
@@ -178,11 +178,11 @@
         "server/modules/dropship/infrastructure/dropship-marketplace-order-cancel.repository.ts#L545-L588"
       ],
       "updated": "2026-12-17",
-      "progress": "Owner retired wipes. Two historical commands match two audits. One older record lacks wallet fields. One accepted stop has no OMS link or corresponding debit or credit. Both retained listings showed out of stock on eBay.",
+      "progress": "Two historical commands match two audits. One record lacks wallet fields. One accepted stop has no matching ledger references, OMS order or warehouse result in the available searches. Both historical eBay listings showed out of stock.",
       "remaining": "Check seller-side withdrawal and late orders, historical warehouse and .ops wallet evidence, and the older record format. No corrective transaction is justified by these counts alone.",
       "finding": "The optional warehouse stop can happen before reset replay detection. A later rollback cannot undo that external action.",
       "evidence": "docs/dropship/stage-0.md#g05",
-      "revision": "Echelon codex/dropship-stage-0 / Club d881f014d511 / Theme 2cae00d5c51a",
+      "revision": "Echelon #2232 / Club #305 d881f014d511 / Theme 2cae00d5c51a",
       "reviewer": "Owner"
     },
     {

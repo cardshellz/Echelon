@@ -35,7 +35,7 @@ A failed shutdown leaves its directory intact.
   loopback listeners can receive TCP connections. Fetch accepts only local fixture
   HTTP with redirects disabled. The guard also blocks Node HTTP, HTTPS, HTTP/2, TLS,
   DNS, UDP sends, WebSocket, worker and child process entry points.
-* [isolation.stage0.mjs](./isolation.stage0.mjs) exercises the wallet provider and
+* [isolation.stage0.mjs](../../test/dropship-stage0/isolation.stage0.mjs) exercises the wallet provider and
   Stripe SDK, SMTP sender and Nodemailer, ShipStation return-label purchase, OMS
   paging and retry to an owned HTTP sink, eBay inventory removal, and Shopify listing
   submission through both a scheduled callback and an admin sweep. Each deliberate

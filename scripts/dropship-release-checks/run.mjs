@@ -9,7 +9,7 @@ const checks = {
   "financial": ["F03.response", "F03.write", "F03.restored", "O01.resolved", "O01.ebay-no-variant"],
   "legacy": ["B01.list", "B01.checkout", "B03.cancel", "B03.invoice", "B03.suspension", "B05.lock"],
 };
-const files = Object.keys(checks).map(name => `scripts/dropship-release-checks/${name}.release.ts`);
+const files = Object.keys(checks).map(name => `test/dropship-stage0/${name}.release.ts`);
 const results = new Map(Object.values(checks).flat().map(id => [id, "MISSING"]));
 
 function verify(report, events, exit) {

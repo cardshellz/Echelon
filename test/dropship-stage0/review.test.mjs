@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import pg from "pg";
-import { withCluster } from "../dropship-stage0/postgres.mjs";
+import { withCluster } from "../../scripts/dropship-stage0/postgres.mjs";
 
-const diagnostics = readFileSync(new URL("./diagnostics.sql", import.meta.url), "utf8");
-const review = readFileSync(new URL("./review.sql", import.meta.url), "utf8");
+const diagnostics = readFileSync(new URL("../../scripts/dropship-reset-audit/diagnostics.sql", import.meta.url), "utf8");
+const review = readFileSync(new URL("../../scripts/dropship-reset-audit/review.sql", import.meta.url), "utf8");
 
 // Synthetic projections only. The real schema has additional constraints and triggers.
 const fixture = `
