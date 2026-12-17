@@ -1,6 +1,8 @@
 import { sql } from "drizzle-orm";
 import { invoiceRevisionContextSchema, invoiceRevisionPreviewSchema, type InvoiceRevisionInput } from "@shared/procurement/invoice-revision";
 import { lockInventoryCostGraph, costFingerprint } from "../../inventory/cost-evidence.repository.api";
+import { readPurchaseApprovalActor } from "../../identity/purchase-approval-authority.api";
+import { hasQuantityAmendmentAuthority } from "../domain/po-quantity-amendment.policy";
 import { readCommandAuthorityActor } from "../../identity/command-authority.api";
 import { billTotals, chargeBlock, InvoiceRevisionError, reviewInvoiceRevision } from "../domain/invoice-revision";
 import { appendRevision, readRevisionBill, revisionHistory, revisionSnapshot, writeRevisedInvoiceLines } from "../infrastructure/invoice-revision.repository";
@@ -19,7 +21,9 @@ import { isAgentAccount, workspaceIdentity } from "./workspace/authority";
 
 export type RevisionCosting = Pick<ShipmentTrackingService, "refreshChargeRevisionInTransaction">;
 
-export async function authorizeRevision(tx: AmendmentTransaction, actorId: string, lock: boolean): Promise<void> {
+const chargePermission = "A current Administrator with purchasing approval must review changes to shipment charges.";
+
+export async function authorizeRevision(tx: AmendmentTransaction, actorId: string, lock: boolean, changesCharges: boolean) {
   if (!actorId || actorId !== actorId.trim() || actorId.length > 100 || isAgentAccount(actorId)
     || workspaceIdentity(actorId).actorType !== "user") {
     throw new InvoiceRevisionError("REVISION_STAFF_REQUIRED", "A staff approver must review the invoice.", 403);
@@ -29,18 +33,23 @@ export async function authorizeRevision(tx: AmendmentTransaction, actorId: strin
       || !["purchasing:view", "purchasing:edit", "purchasing:approve"].every(grant => actor.permissions.includes(grant))) {
     throw new InvoiceRevisionError("REVISION_APPROVER_REQUIRED", "A purchasing approver with edit access must review this invoice.", 403);
   }
+  // Use the same persisted authority as freight-invoice-costs and shipment
+  // editing. Granting an AP payment role alone must never unlock costing.
+  const canAdjustCharges = hasQuantityAmendmentAuthority(await readPurchaseApprovalActor(tx, actorId, { lock }));
+  if (changesCharges && !canAdjustCharges) throw new InvoiceRevisionError("REVISION_CHARGE_AUTHORITY", chargePermission, 403);
+  return { canAdjustCharges };
 }
 
 export async function loadRevision(tx: AmendmentTransaction, invoiceId: number, actorId: string, at: Date, input?: InvoiceRevisionInput) {
   await lockInventoryCostGraph(tx);
-  await authorizeRevision(tx, actorId, true);
+  const { canAdjustCharges } = await authorizeRevision(tx, actorId, true, Boolean(input?.charges));
   const bill = await readRevisionBill(tx, invoiceId);
   const { invoice, lines, vendorName } = bill;
   const history = await revisionHistory(tx, invoiceId);
   let payments: PaymentCorrectionReview | null = null;
   let shipment: ShipmentChargeRevisionSource | null = null;
   let paymentReason: string | null = null;
-  let chargeReason: string | null = null;
+  let chargeReason = invoice.inboundShipmentId !== null && !canAdjustCharges ? chargePermission : null;
   try {
     if (!invoice.approvedAt || !bill.activeVendor) {
       throw new PaymentCorrectionError("REVISION_APPROVAL_REQUIRED", "Verify the active supplier and original invoice approval first.");
@@ -52,7 +61,7 @@ export async function loadRevision(tx: AmendmentTransaction, invoiceId: number, 
     if (input || !(error instanceof PaymentCorrectionError) || error.statusCode !== 409) throw error;
     paymentReason = error.message;
   }
-  if (payments && invoice.inboundShipmentId !== null) {
+  if (payments && canAdjustCharges && invoice.inboundShipmentId !== null) {
     try {
       shipment = await readShipmentChargeRevisionSource(tx, invoice.inboundShipmentId, invoiceId);
     } catch (error) {

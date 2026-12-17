@@ -70,7 +70,7 @@ export function createInvoiceRevisionService(database: AmendmentDatabase, costin
         throw new FinancialCommandError("The approval does not match this invoice.", 400, "REVISION_SCOPE_INVALID");
       }
       // A saved command skips work. Verify current access on replay as well.
-      await database.transaction(tx => authorizeRevision(tx, actorId, false), { accessMode: "read only" });
+      await database.transaction(tx => authorizeRevision(tx, actorId, false, input.charges !== null), { accessMode: "read only" });
       const affectedPurchaseOrderIds = new Set<number>();
       const result = await runTransactionalFinancialCommand({
         repository, descriptor,

@@ -11,6 +11,7 @@ const migration = (name: string) => readFileSync(resolve(process.cwd(), "migrati
 export async function seedRevisionCase(fixture: FlowCostHarness) {
   const { pool } = fixture;
   await pool.query(`
+    UPDATE identity.auth_roles SET name='Administrator', is_system=1 WHERE id=1;
     INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES
       (82,'purchasing','approve','purchasing'),(83,'purchasing','view','purchasing');
     INSERT INTO identity.auth_role_permissions(role_id,permission_id) VALUES(1,82),(1,83);

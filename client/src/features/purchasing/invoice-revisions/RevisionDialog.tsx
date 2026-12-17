@@ -44,10 +44,14 @@ export function RevisionDialog({ start, latest, unresolved, approve, onClose, on
   const [saved, setSaved] = useState<InvoiceRevisionResult | null>(null);
   const [discard, setDiscard] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
+  const body = useRef<HTMLDivElement>(null);
   const message = useRef<HTMLParagraphElement>(null);
   const posting = useRef(false);
   function focusHeader() {
-    requestAnimationFrame(() => heading.current?.focus());
+    requestAnimationFrame(() => {
+      body.current?.scrollTo({ top: 0 });
+      heading.current?.focus();
+    });
   }
   function handleError(problem: unknown) {
     const stale = problem instanceof FinancialCommandRequestError && problem.status === 409;
@@ -118,7 +122,7 @@ export function RevisionDialog({ start, latest, unresolved, approve, onClose, on
   }
 
   return <Dialog open onOpenChange={open => { if (!open) close(); }}>
-    <DialogContent className="max-h-[92dvh] max-w-2xl grid-cols-1 overflow-y-auto scroll-pb-24 break-words" onInteractOutside={event => event.preventDefault()}>
+    <DialogContent className="max-h-[92dvh] max-w-2xl grid-cols-1 grid-rows-[auto_minmax(6rem,1fr)_auto] overflow-y-auto break-words" onInteractOutside={event => event.preventDefault()}>
       <DialogHeader>
         <DialogTitle ref={heading} tabIndex={-1}>{title}</DialogTitle>
         <DialogDescription>Invoice #{context.invoiceNumber} · {context.vendorName} · {money(context.amountCents)}</DialogDescription>
@@ -128,47 +132,52 @@ export function RevisionDialog({ start, latest, unresolved, approve, onClose, on
         <ActionFooter primaryAction={<Button onClick={() => setDiscard(false)}>Keep editing</Button>}
           secondaryAction={<Button variant="outline" onClick={onClose}>Discard draft</Button>} />
       </> : saved ? <>
-        <p role="status" className="text-sm">Revision #{saved.revisionId} saved. The original records remain in history.</p>
-        <RevisionSummary preview={saved.preview} />
+        <div className="min-w-0 space-y-4 overflow-y-auto">
+          <p role="status" className="text-sm">Revision #{saved.revisionId} saved. The original records remain in history.</p>
+          <RevisionSummary preview={saved.preview} />
+        </div>
         <ActionFooter primaryAction={<Button onClick={onClose}>Done</Button>} />
       </> : <>
-        <div><StatusPill tone="info">{"Step " + step + " of " + (includeCharges ? 3 : 2)}</StatusPill></div>
-        {reviewed ? <>
-          <RevisionSummary preview={reviewed.preview} />
-          <ReviewEvidence context={context} input={reviewed.input} />
-          {!recovering && <Label className="flex items-start gap-3 rounded-lg border p-3">
-            <Checkbox checked={confirmed} disabled={pending || changed || !!error} onCheckedChange={value => setConfirmed(value === true)} />
-            I verified the supplier bill, the payment records and the changes shown above.
-          </Label>}
-        </> : <fieldset disabled={pending} className="min-w-0 space-y-4">
-          {atCosts ? <ChargeEditor context={context} costs={costs} onChange={rows => { setCosts(rows); setError(""); }} /> : <>
-            <PaymentEditor context={context} cash={cash} onChange={draft => { setCash(draft); setError(""); }} />
-            <div className="space-y-3 border-t pt-4">
-              <Label className="grid grid-cols-1 gap-2">Supporting reference
-                <Input placeholder="Supplier statement or bank record" maxLength={200} value={evidenceReference} onChange={event => setReference(event.target.value)} />
-              </Label>
-              <Label className="grid grid-cols-1 gap-2">Reason for revision
-                <Input placeholder="What changed and why?" maxLength={500} value={reason} onChange={event => setReason(event.target.value)} />
-              </Label>
-              <p className="text-xs text-muted-foreground">Use references only. Leave out full bank and card numbers.</p>
-            </div>
-          </>}
-        </fieldset>}
-        {error && <p role="alert" ref={message} tabIndex={-1} className="text-sm text-destructive">{error}</p>}
-        {changed && <div className="space-y-2 rounded-lg border p-3 text-sm" role="status">
-          {!latest ? <>
-            <p>The current invoice could not be verified. Your draft is still here.</p>
-            <Button variant="outline" onClick={onReload}>Reload invoice</Button>
-          </> : canRefreshDraft ? <>
-            <p>AP needs another review. The amounts and records shown here are unchanged.</p>
-            <Button variant="outline" onClick={() => { setContext(latest); back(); }}>Keep edits and review again</Button>
-          </> : <>
-            <p>The source records have changed. Keep this draft open to check your entries, or start over with the current records.</p>
-            <Button variant="outline" onClick={close}>Close this draft</Button>
-          </>}
-        </div>}
+        <div ref={body} role="region" aria-label="Revision details" tabIndex={0}
+          className="min-w-0 space-y-4 overflow-y-auto overscroll-contain px-1 py-1">
+          <div><StatusPill tone="info">{"Step " + step + " of " + (includeCharges ? 3 : 2)}</StatusPill></div>
+          {reviewed ? <>
+            <RevisionSummary preview={reviewed.preview} />
+            <ReviewEvidence context={context} input={reviewed.input} />
+            {!recovering && <Label className="flex items-start gap-3 rounded-lg border p-3">
+              <Checkbox checked={confirmed} disabled={pending || changed || !!error} onCheckedChange={value => setConfirmed(value === true)} />
+              I verified the supplier bill, the payment records and the changes shown above.
+            </Label>}
+          </> : <fieldset disabled={pending} className="min-w-0 space-y-4">
+            {atCosts ? <ChargeEditor context={context} costs={costs} onChange={rows => { setCosts(rows); setError(""); }} /> : <>
+              <PaymentEditor context={context} cash={cash} onChange={draft => { setCash(draft); setError(""); }} />
+              <div className="space-y-3 border-t pt-4">
+                <Label className="grid grid-cols-1 gap-2">Supporting reference
+                  <Input placeholder="Supplier statement or bank record" maxLength={200} value={evidenceReference} onChange={event => setReference(event.target.value)} />
+                </Label>
+                <Label className="grid grid-cols-1 gap-2">Reason for revision
+                  <Input placeholder="What changed and why?" maxLength={500} value={reason} onChange={event => setReason(event.target.value)} />
+                </Label>
+                <p className="text-xs text-muted-foreground">Use references only. Leave out full bank and card numbers.</p>
+              </div>
+            </>}
+          </fieldset>}
+          {error && <p role="alert" ref={message} tabIndex={-1} className="text-sm text-destructive">{error}</p>}
+          {changed && <div className="space-y-2 rounded-lg border p-3 text-sm" role="status">
+            {!latest ? <>
+              <p>The current invoice could not be verified. Your draft is still here.</p>
+              <Button variant="outline" onClick={onReload}>Reload invoice</Button>
+            </> : canRefreshDraft ? <>
+              <p>AP needs another review. The amounts and records shown here are unchanged.</p>
+              <Button variant="outline" onClick={() => { setContext(latest); back(); }}>Keep edits and review again</Button>
+            </> : <>
+              <p>The source records have changed. Keep this draft open to check your entries, or start over with the current records.</p>
+              <Button variant="outline" onClick={close}>Close this draft</Button>
+            </>}
+          </div>}
+          {recovering && <p className="text-sm">The outcome is uncertain. Use the saved approval on the invoice to check it safely.</p>}
+        </div>
         {recovering ? <>
-          <p className="text-sm">The outcome is uncertain. Use the saved approval on the invoice to check it safely.</p>
           <ActionFooter primaryAction={<Button onClick={onClose}>Return to invoice</Button>} />
         </> : <ActionFooter
           secondaryAction={(reviewed || (includeCharges && !atCosts))

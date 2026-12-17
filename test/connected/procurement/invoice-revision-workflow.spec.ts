@@ -52,6 +52,10 @@ test("review invoice #8, correct the payment record and retain the existing duty
   await dialog.getByRole("button", { name: "Review changes" }).click();
   await expect(dialog.getByRole("row", { name: /Cash paid/ })).toContainText("$12,772.53");
   await expect(dialog.getByRole("row", { name: /Excess/ })).toContainText("$7,304.57");
+  const detailBox = await dialog.getByRole("region", { name: "Revision details" }).boundingBox();
+  const actionBox = await dialog.getByRole("group", { name: "Actions" }).boundingBox();
+  if (!detailBox || !actionBox) throw new Error("Missing revision details or footer.");
+  expect(detailBox.y + detailBox.height).toBeLessThanOrEqual(actionBox.y);
   expect((await state(backend)).payments).toEqual(before.payments);
   await dialog.getByRole("checkbox").check();
   await dialog.getByRole("button", { name: "Approve revision" }).click();

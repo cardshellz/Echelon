@@ -17,8 +17,8 @@ function CostImpact({ impact }: { impact: ShipmentRevisionImpact }) {
   const needsReview = impact.state === "review_required" || impact.state === "pending_finalization";
   return <section className="space-y-2 rounded-lg border p-3" aria-label="Shipment cost effect">
     <StatusPill tone={needsReview ? "attention" : "info"}>{outcomes[impact.state]}</StatusPill>
-    {impact.state === "shipment_only" && <p>Inventory values stay unchanged.</p>}
-    {needsReview && <p>Review provisional stock values separately in shipment costs.</p>}
+    {impact.state === "shipment_only" && <p>No purchase lines are linked. Inventory values stay unchanged.</p>}
+    {needsReview && !impact.issues.length && <p>Review provisional stock values separately in shipment costs.</p>}
     <p>Shipment total · {money(impact.previousTotalCents)} → {money(impact.totalCents)}</p>
     <p>{money(impact.allocatedCents)} allocated across {impact.lineCount} shipment lines.</p>
     {impact.retainedChargeIds.length > 0 && <p>Splits kept for charges {impact.retainedChargeIds.map(id => "#" + id).join(", ")}.</p>}

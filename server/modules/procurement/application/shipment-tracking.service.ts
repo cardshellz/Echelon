@@ -2019,10 +2019,7 @@ export function createShipmentTrackingService(
     if (result.pendingCostIds.length) shipmentReviewRequired(
       "Complete the shipment measurements and product allocation basis before approving this revision.", "SHIPMENT_REVISION_BASIS");
     const issues: string[] = [];
-    if (context.shipmentOnly) {
-      issues.push("Shipment allocation only. No purchase lines are linked and no inventory was revalued.");
-      if (context.retained.size) issues.push("Preserved the original splits for unchanged charges.");
-    } else if (context.protectedHistory) {
+    if (!context.shipmentOnly && context.protectedHistory) {
       const pending = await holdShipmentValuation(tx, shipmentId, actorId, at);
       issues.push("Inventory and historical costs remain unchanged. Review final costs again.", ...shipmentValuationNotices(pending));
     }

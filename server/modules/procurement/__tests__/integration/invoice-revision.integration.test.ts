@@ -141,6 +141,26 @@ run.sequential("invoice #8 — one revised shipment bill and three captures", ()
     expect((await request("/approve", altered, key)).status).toBe(403);
   });
 
+  it("checks persisted freight approval on preview, commit and replay even for an AP approver", async () => {
+    const input = await plan();
+    const { approval } = await reviewed(input);
+    const revoke = "UPDATE identity.auth_roles SET is_system=0 WHERE id=1";
+    await query(revoke);
+    expect(await context()).toMatchObject({ canCorrectPayments: true, canReviseCharges: false, charges: [] });
+    for (const result of [await request("/preview", input), await request("/approve", approval, key)]) {
+      expect(result).toMatchObject({ status: 403, body: { code: "REVISION_CHARGE_AUTHORITY" } });
+    }
+    expect((await context()).history).toEqual([]);
+    await query("UPDATE identity.auth_roles SET is_system=1 WHERE id=1");
+    expect((await request("/approve", approval, key)).status).toBe(200);
+    await query(revoke);
+    expect((await request("/approve", approval, key)).status).toBe(403);
+    const current = await context();
+    const card = current.payments.find(payment => payment.paymentMethod === "credit_card")!;
+    const replacement = await reviewed(paymentOnlyInput(current.sourceVersion, card.paymentId));
+    expect((await request("/approve", replacement.approval, key + "-payment")).status).toBe(200);
+  });
+
   it("serializes two distinct approvals, preserves the chain and allows a later payment-only correction", async () => {
     const { approval } = await reviewed(await plan());
     const results = await Promise.all([request("/approve", approval, key), request("/approve", approval, key + "-other")]);
