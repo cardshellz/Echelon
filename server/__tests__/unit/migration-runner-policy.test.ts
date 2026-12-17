@@ -8,7 +8,7 @@ const doubles = vi.hoisted(() => ({
   connect: vi.fn(),
   end: vi.fn<() => Promise<void>>(),
   readFileSync: vi.fn<(path: string, encoding: string) => string>(),
-  validateMigrationDirectory: vi.fn<(directory: string) => string[]>(),
+  activeMigrationFiles: vi.fn<(directory: string) => string[]>(),
   acquireLock: vi.fn<() => Promise<void>>(),
   releaseLock: vi.fn<() => Promise<void>>(),
   execute: vi.fn<(input: { file: string; sql: string; contentHash: string }) => Promise<{ attempts: number }>>(),
@@ -24,8 +24,9 @@ vi.mock("pg", () => ({
   },
 }));
 vi.mock("fs", () => ({ readFileSync: doubles.readFileSync }));
-vi.mock("../../../scripts/migrations/migration-policy.mjs", () => ({
-  validateMigrationDirectory: doubles.validateMigrationDirectory,
+vi.mock("../../../scripts/migrations/active-migrations.mjs", async importOriginal => ({
+  ...await importOriginal<typeof import("../../../scripts/migrations/active-migrations.mjs")>(),
+  activeMigrationFiles: doubles.activeMigrationFiles,
 }));
 vi.mock("../../../migrations/migration-executor", () => ({
   acquireMigrationAdvisoryLock: doubles.acquireLock,
@@ -67,7 +68,7 @@ describe("release migration runner policy boundary", () => {
     doubles.execute.mockResolvedValue({ attempts: 1 });
     // The default is a database that already has migration records (production).
     doubles.baseline.mockResolvedValue({ applied: false, reason: "database_has_migration_records" });
-    doubles.validateMigrationDirectory.mockReturnValue([firstFile, secondFile]);
+    doubles.activeMigrationFiles.mockReturnValue([firstFile, secondFile]);
     doubles.readFileSync.mockImplementation((path) => {
       if (basename(path) === firstFile) return firstSql;
       if (basename(path) === secondFile) return secondSql;
@@ -89,7 +90,7 @@ describe("release migration runner policy boundary", () => {
 
   it("rejects an invalid catalog before tracking or migration writes and cleans up the release connection", async () => {
     const rejection = new Error("Migration dependency metadata is missing");
-    doubles.validateMigrationDirectory.mockImplementation(() => { throw rejection; });
+    doubles.activeMigrationFiles.mockImplementation(() => { throw rejection; });
 
     await import("../../../migrations/run-migrations");
     await vi.waitFor(() => expect(process.exit).toHaveBeenCalledWith(1));
@@ -98,6 +99,17 @@ describe("release migration runner policy boundary", () => {
     expect(doubles.readFileSync).not.toHaveBeenCalled();
     expect(doubles.execute).not.toHaveBeenCalled();
     expect(console.error).toHaveBeenCalledWith("Migration error:", rejection);
+    expectCleanup();
+  });
+
+  it("preserves genuinely applied superseded history and refuses a mismatched checksum", async () => {
+    const filename = "900000090000022280001_picker_assignment_revision.sql";
+    doubles.query.mockImplementation(async sql => ({ rows: sql.includes("SELECT filename, content_hash")
+      ? [{ filename, content_hash: "unexpected" }] : [] }));
+    await import("../../../migrations/run-migrations");
+    await vi.waitFor(() => expect(process.exit).toHaveBeenCalledWith(1));
+    expect(doubles.execute).not.toHaveBeenCalled();
+    expect(doubles.query.mock.calls.some(([sql]) => /^(UPDATE|DELETE|INSERT).*_migrations/i.test(sql.trim()))).toBe(false);
     expectCleanup();
   });
 
@@ -116,7 +128,7 @@ describe("release migration runner policy boundary", () => {
   });
 
   it("does not reapply unchanged SQL adopted under a new filename when its historical hash is recorded", async () => {
-    doubles.validateMigrationDirectory.mockReturnValue([firstFile]);
+    doubles.activeMigrationFiles.mockReturnValue([firstFile]);
     doubles.query.mockImplementation(async (sql) => ({
       rows: sql === "SELECT filename, content_hash FROM _migrations"
         ? [{ filename: "0750_prior_name.sql", content_hash: sqlHash(firstSql) }]
@@ -134,7 +146,7 @@ describe("release migration runner policy boundary", () => {
   });
 
   it("backfills content_hash when an already-applied migration has a null historical hash", async () => {
-    doubles.validateMigrationDirectory.mockReturnValue([firstFile, secondFile]);
+    doubles.activeMigrationFiles.mockReturnValue([firstFile, secondFile]);
     doubles.query.mockImplementation(async (sql) => ({
       rows: sql === "SELECT filename, content_hash FROM _migrations"
         ? [{ filename: firstFile, content_hash: null }]
@@ -160,7 +172,7 @@ describe("release migration runner policy boundary", () => {
 
   it("fails the release without overwriting _migrations when an already-applied migration has a conflicting non-null hash (FC-MIG-02)", async () => {
     const conflictingHash = sqlHash("CREATE TABLE tampered_migration (id integer);\n");
-    doubles.validateMigrationDirectory.mockReturnValue([firstFile, secondFile]);
+    doubles.activeMigrationFiles.mockReturnValue([firstFile, secondFile]);
     doubles.query.mockImplementation(async (sql) => ({
       rows: sql === "SELECT filename, content_hash FROM _migrations"
         ? [{ filename: firstFile, content_hash: conflictingHash }]
@@ -187,7 +199,7 @@ describe("release migration runner policy boundary", () => {
     const renamedFile = "0121_replen_task_method_and_autoreplen.sql";
     const legacyFile = "012_replen_task_method_and_autoreplen.sql";
     const conflictingHash = sqlHash("ALTER TABLE legacy_tampered ADD COLUMN x integer;\n");
-    doubles.validateMigrationDirectory.mockReturnValue([renamedFile]);
+    doubles.activeMigrationFiles.mockReturnValue([renamedFile]);
     doubles.readFileSync.mockImplementation((path) => {
       if (basename(path) === renamedFile) return firstSql;
       throw new Error(`Unexpected migration read: ${path}`);

@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "migration": "900000091000022290001_online_picker_assignment_fence.sql",
+  "generation": 91,
+  "pr": 2229,
+  "ordinal": 1,
+  "after": ["900000090000022280001_picker_assignment_revision.sql"]
+}
