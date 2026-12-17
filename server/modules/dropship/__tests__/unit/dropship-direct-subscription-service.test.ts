@@ -346,7 +346,6 @@ describe("DropshipDirectSubscriptionService", () => {
       cancelUrl: "https://cardshellz.io/login",
     });
 
-    // Retry after a lost network response: must reuse cs_test_123 without creating a second session!
     const retry = await service.createSubscriptionCheckoutSession({
       verifiedEmail: "newvendor@example.com",
       billingOptionId: "opt_ops_monthly",
@@ -425,8 +424,209 @@ describe("DropshipDirectSubscriptionService", () => {
     expect(annual.sessionId).toBe("cs_annual_new");
   });
 
-  it("preserves an active Shopify subscription, cancels the duplicate Stripe subscription, and refunds the duplicate initial Stripe invoice when Shopify completes while Stripe Checkout was open", async () => {
+  it("recovers from a crash between subscription cancellation and refund, refunds the duplicate payment exactly once across retries, and leaves the winning Shopify subscription untouched", async () => {
+    const winningShopifySub = {
+      id: "sub_shopify_active",
+      plan_id: "plan_ops",
+      status: "active",
+      cycle_ends_at: new Date("2027-12-16T15:00:00.000Z"),
+      cancelled_at: null,
+      billing_provider: "shopify",
+      stripe_subscription_id: null,
+      shopify_contract_id: "gid://shopify/SubscriptionContract/999",
+    };
+
     const { pool, queries } = createFakePool({
+      hasMember: true,
+      existingActiveDropshipSubOnUpsert: winningShopifySub,
+    });
+
+    // Stateful Stripe mock simulating real Stripe mutation across crash & retries:
+    let stripeSubStatus: "active" | "canceled" = "active";
+    let stripeSubMetadata: Record<string, string> = {
+      type: DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE,
+      member_id: "member_1",
+      plan_id: "plan_ops",
+      billing_option_id: "opt_ops_annual",
+      billing_interval: "yearly",
+      effective_price_cents: "9900",
+    };
+    const storedRefunds: Array<{ id: string; amount: number; status: string }> = [];
+    let shouldCrashBeforeRefundCompletes = true;
+
+    const currentStripeSub = () => ({
+      id: "sub_stripe_dup",
+      status: stripeSubStatus,
+      latest_invoice: "in_dup_1",
+      cancel_at_period_end: false,
+      current_period_start: Math.floor(fixedNow.getTime() / 1000),
+      current_period_end: Math.floor(fixedNow.getTime() / 1000) + 365 * 86400,
+      metadata: { ...stripeSubMetadata },
+      items: {
+        data: [{ price: { unit_amount: 9900, recurring: { interval: "year" } } }],
+      },
+    });
+
+    const updateStripeSub = vi.fn(async (_id: string, patch: any) => {
+      if (patch?.metadata) {
+        stripeSubMetadata = { ...stripeSubMetadata, ...patch.metadata };
+      }
+      return currentStripeSub();
+    });
+
+    const cancelStripeSub = vi.fn(async () => {
+      stripeSubStatus = "canceled";
+      return currentStripeSub();
+    });
+
+    const listInvoices = vi.fn(async () => ({
+      data: [
+        {
+          id: "in_dup_1",
+          status: "paid",
+          amount_paid: 9900,
+          amount_remaining: 0,
+          payment_intent: "pi_dup_initial",
+        },
+      ],
+    }));
+
+    const listRefunds = vi.fn(async () => ({
+      data: [...storedRefunds],
+    }));
+
+    const createRefund = vi.fn(async () => {
+      if (shouldCrashBeforeRefundCompletes) {
+        throw new Error("Simulated crash / network drop after cancel before refund");
+      }
+      const created = {
+        id: "re_dup_1",
+        amount: 9900,
+        status: "succeeded",
+      };
+      storedRefunds.push(created);
+      return created;
+    });
+
+    const constructEvent = vi.fn((rawBody: Buffer) => JSON.parse(rawBody.toString("utf8")));
+
+    const fakeStripe = {
+      webhooks: {
+        constructEvent,
+      },
+      checkout: {
+        sessions: {
+          retrieve: vi.fn(async () => ({
+            id: "cs_dup_1",
+            mode: "subscription",
+            status: "complete",
+            customer: "cus_existing",
+            customer_email: "vendor@example.com",
+            metadata: {
+              type: DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE,
+              card_shellz_email: "vendor@example.com",
+              member_id: "member_1",
+              plan_id: "plan_ops",
+              billing_option_id: "opt_ops_annual",
+            },
+            subscription: currentStripeSub(),
+          })),
+        },
+      },
+      subscriptions: {
+        retrieve: vi.fn(async () => currentStripeSub()),
+        update: updateStripeSub,
+        cancel: cancelStripeSub,
+      },
+      invoices: {
+        list: listInvoices,
+        retrieve: vi.fn(async () => ({
+          id: "in_dup_1",
+          status: "paid",
+          amount_paid: 9900,
+          payment_intent: "pi_dup_initial",
+        })),
+      },
+      refunds: {
+        list: listRefunds,
+        create: createRefund,
+      },
+    } as any;
+
+    const service = new DropshipDirectSubscriptionService({
+      repository: new PgDirectPlanSubscriptionRepository(pool),
+      stripeClient: fakeStripe,
+      webhookSecret: "whsec_test",
+      clock: { now: () => fixedNow },
+    });
+
+    // Attempt 1: cancels duplicate Stripe subscription (status -> "canceled"), then crashes before refund!
+    await expect(
+      service.confirmCheckoutSession({
+        sessionId: "cs_dup_1",
+        expectedEmail: "vendor@example.com",
+      }),
+    ).rejects.toThrow("Simulated crash / network drop after cancel before refund");
+
+    expect(stripeSubStatus).toBe("canceled");
+    expect(cancelStripeSub).toHaveBeenCalledTimes(1);
+    expect(storedRefunds).toHaveLength(0);
+
+    // Attempt 2: Stripe subscription is ALREADY "canceled", and customer.subscription.deleted
+    // (or confirmCheckoutSession retry) runs. Must NOT skip the refund!
+    shouldCrashBeforeRefundCompletes = false;
+
+    const deletedWebhookPayload = Buffer.from(
+      JSON.stringify({
+        id: "evt_sub_deleted",
+        type: "customer.subscription.deleted",
+        data: { object: currentStripeSub() },
+      }),
+      "utf8",
+    );
+    const retryWebhookResult = await service.handleVerifiedStripeWebhook({
+      rawBody: deletedWebhookPayload,
+      signature: "sig_test",
+    });
+
+    expect(retryWebhookResult).toEqual({
+      handled: true,
+      action: "dropship_subscription_duplicate_refunded",
+    });
+    expect(storedRefunds).toEqual([{ id: "re_dup_1", amount: 9900, status: "succeeded" }]);
+
+    // Attempt 3: User browser ALSO retries confirmCheckoutSession("cs_dup_1") after webhook refunded.
+    // Must see existing settled refund via refunds.list, NOT create a second refund, and return
+    // the untouched winning Shopify subscription!
+    const confirmRetryResult = await service.confirmCheckoutSession({
+      sessionId: "cs_dup_1",
+      expectedEmail: "vendor@example.com",
+    });
+
+    expect(confirmRetryResult).toMatchObject({
+      memberId: "member_1",
+      memberSubscriptionId: "sub_shopify_active",
+      deduplicatedAgainstExistingSubscription: true,
+      duplicateResolution: "refunded",
+    });
+
+    // Release proof: refunded that same payment EXACTLY ONCE (1 successful refund creation)
+    // and left the winning Shopify subscription completely untouched!
+    expect(storedRefunds).toHaveLength(1);
+    expect(cancelStripeSub).toHaveBeenCalledTimes(1);
+    expect(
+      queries.some(
+        (q) =>
+          (q.sql.includes("UPDATE membership.member_subscriptions") ||
+            q.sql.includes("DELETE FROM membership.member_subscriptions") ||
+            (q.sql.includes("INSERT INTO membership.member_subscriptions") &&
+              q.sql.includes("RETURNING id"))),
+      ),
+    ).toBe(false);
+  });
+
+  it("reports dropship_subscription_duplicate_refund_pending (never 'refunded') while Stripe refund status is pending, and fails closed if a refund fails", async () => {
+    const { pool } = createFakePool({
       hasMember: true,
       existingActiveDropshipSubOnUpsert: {
         id: "sub_shopify_active",
@@ -440,18 +640,13 @@ describe("DropshipDirectSubscriptionService", () => {
       },
     });
 
-    const cancelStripeSub = vi.fn(async () => ({ id: "sub_stripe_dup", status: "canceled" }));
-    const retrieveInvoice = vi.fn(async () => ({
-      id: "in_dup_1",
-      amount_paid: 9900,
-      payment_intent: "pi_dup_initial",
-    }));
-    const createRefund = vi.fn(async () => ({ id: "re_dup_1", status: "succeeded" }));
+    let nextRefundStatus: "pending" | "failed" = "pending";
+    const storedRefunds: Array<{ id: string; amount: number; status: string }> = [];
 
-    const duplicateStripeSub = {
-      id: "sub_stripe_dup",
+    const duplicateSub = {
+      id: "sub_stripe_ach_dup",
       status: "active",
-      latest_invoice: "in_dup_1",
+      latest_invoice: "in_ach_dup_1",
       cancel_at_period_end: false,
       current_period_start: Math.floor(fixedNow.getTime() / 1000),
       current_period_end: Math.floor(fixedNow.getTime() / 1000) + 365 * 86400,
@@ -468,33 +663,42 @@ describe("DropshipDirectSubscriptionService", () => {
       },
     };
 
+    const createRefund = vi.fn(async () => {
+      const created = {
+        id: `re_${storedRefunds.length + 1}`,
+        amount: 9900,
+        status: nextRefundStatus,
+      };
+      if (nextRefundStatus === "pending") {
+        storedRefunds.push(created);
+      }
+      return created;
+    });
+
     const fakeStripe = {
-      checkout: {
-        sessions: {
-          retrieve: vi.fn(async () => ({
-            id: "cs_dup_1",
-            mode: "subscription",
-            status: "complete",
-            customer: "cus_existing",
-            customer_email: "vendor@example.com",
-            metadata: {
-              type: DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE,
-              card_shellz_email: "vendor@example.com",
-              member_id: "member_1",
-              plan_id: "plan_ops",
-              billing_option_id: "opt_ops_annual",
-            },
-            subscription: duplicateStripeSub,
-          })),
-        },
+      webhooks: {
+        constructEvent: vi.fn((rawBody: Buffer) => JSON.parse(rawBody.toString("utf8"))),
       },
       subscriptions: {
-        cancel: cancelStripeSub,
+        retrieve: vi.fn(async () => duplicateSub),
+        update: vi.fn(async () => duplicateSub),
+        cancel: vi.fn(async () => ({ ...duplicateSub, status: "canceled" })),
       },
       invoices: {
-        retrieve: retrieveInvoice,
+        list: vi.fn(async () => ({
+          data: [
+            {
+              id: "in_ach_dup_1",
+              status: "paid",
+              amount_paid: 9900,
+              amount_remaining: 0,
+              payment_intent: "pi_ach_dup_1",
+            },
+          ],
+        })),
       },
       refunds: {
+        list: vi.fn(async () => ({ data: [...storedRefunds] })),
         create: createRefund,
       },
     } as any;
@@ -502,39 +706,64 @@ describe("DropshipDirectSubscriptionService", () => {
     const service = new DropshipDirectSubscriptionService({
       repository: new PgDirectPlanSubscriptionRepository(pool),
       stripeClient: fakeStripe,
+      webhookSecret: "whsec_test",
       clock: { now: () => fixedNow },
     });
 
-    const result = await service.confirmCheckoutSession({
-      sessionId: "cs_dup_1",
-      expectedEmail: "vendor@example.com",
+    const eventPayload = Buffer.from(
+      JSON.stringify({
+        id: "evt_1",
+        type: "checkout.session.completed",
+        data: {
+          object: {
+            id: "cs_ach_dup",
+            mode: "subscription",
+            customer: "cus_existing",
+            subscription: "sub_stripe_ach_dup",
+            metadata: {
+              type: DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE,
+              member_id: "member_1",
+              plan_id: "plan_ops",
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    // 1. Failed refund must fail closed (throw) rather than reporting refunded:
+    nextRefundStatus = "failed";
+    await expect(
+      service.handleVerifiedStripeWebhook({
+        rawBody: eventPayload,
+        signature: "sig_test",
+      }),
+    ).rejects.toMatchObject({
+      code: "DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_FAILED",
     });
 
-    expect(result).toMatchObject({
-      memberId: "member_1",
-      memberSubscriptionId: "sub_shopify_active",
-      deduplicatedAgainstExistingSubscription: true,
+    // 2. Pending refund must report dropship_subscription_duplicate_refund_pending (never 'refunded'):
+    nextRefundStatus = "pending";
+    const pendingRes = await service.handleVerifiedStripeWebhook({
+      rawBody: eventPayload,
+      signature: "sig_test",
     });
-    expect(cancelStripeSub).toHaveBeenCalledWith("sub_stripe_dup");
-    expect(retrieveInvoice).toHaveBeenCalledWith("in_dup_1");
-    expect(createRefund).toHaveBeenCalledWith(
-      expect.objectContaining({
-        payment_intent: "pi_dup_initial",
-        reason: "duplicate",
-      }),
-      expect.objectContaining({
-        idempotencyKey: "dropship-dup-sub-refund:sub_stripe_dup:in_dup_1",
-      }),
-    );
-    // Must NOT insert a second membership row or overwrite the active Shopify subscription!
-    expect(
-      queries.some(
-        (q) =>
-          q.sql.includes("INSERT INTO membership.member_subscriptions") &&
-          q.sql.includes("RETURNING id"),
-      ),
-    ).toBe(false);
-    expect(queries.some((q) => q.sql.includes("SET status = 'upgraded'"))).toBe(false);
+    expect(pendingRes).toEqual({
+      handled: true,
+      action: "dropship_subscription_duplicate_refund_pending",
+    });
+
+    // 3. Subsequent retry while refund is still pending in refunds.list must NOT issue another
+    // refund and must STILL report dropship_subscription_duplicate_refund_pending:
+    const secondPendingRes = await service.handleVerifiedStripeWebhook({
+      rawBody: eventPayload,
+      signature: "sig_test",
+    });
+    expect(secondPendingRes).toEqual({
+      handled: true,
+      action: "dropship_subscription_duplicate_refund_pending",
+    });
+    expect(storedRefunds).toHaveLength(1);
   });
 
   it("confirms completed checkout sessions and rejects email mismatches", async () => {

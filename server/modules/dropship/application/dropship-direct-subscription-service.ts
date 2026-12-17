@@ -15,6 +15,11 @@ export const DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE = "dropship_plan_subscript
 
 export { computeWholesaleSheetPriceCents };
 
+export type DuplicateStripeSubscriptionResolution =
+  | "refunded"
+  | "refund_pending"
+  | "cancelled_unpaid";
+
 export interface DropshipPurchasableBillingOptionDto {
   billingOptionId: string;
   planId: string;
@@ -43,6 +48,7 @@ export interface ActivatedDropshipDirectSubscription {
   memberSubscriptionId: string;
   stripeSubscriptionId: string;
   deduplicatedAgainstExistingSubscription?: boolean;
+  duplicateResolution?: DuplicateStripeSubscriptionResolution;
 }
 
 function isDropshipOptionEntitled(row: RawDropshipBillingOptionRow): boolean {
@@ -62,6 +68,18 @@ function parseOptionalMetadataCents(raw: string | undefined): number {
   } catch {
     return 0;
   }
+}
+
+function webhookActionForDuplicateResolution(
+  resolution: DuplicateStripeSubscriptionResolution | undefined,
+): string {
+  if (resolution === "refund_pending") {
+    return "dropship_subscription_duplicate_refund_pending";
+  }
+  if (resolution === "cancelled_unpaid") {
+    return "dropship_subscription_duplicate_cancelled";
+  }
+  return "dropship_subscription_duplicate_refunded";
 }
 
 export class DropshipDirectSubscriptionService {
@@ -274,21 +292,52 @@ export class DropshipDirectSubscriptionService {
             }
           }
 
-          // Guard 2: Inspect all open Checkout Sessions on this customer.
-          // - Reuse an existing open session if it matches the exact billingOptionId & price
-          //   (handles lost checkout response / network retry with zero duplicate sessions).
-          // - Expire all other open .ops Checkout Sessions (handles simultaneous or subsequent
-          //   Monthly <-> Annual switches so only ONE session can ever remain payable).
+          // Guard 2: Inspect recent Checkout Sessions on this customer.
+          // - Reuse an existing open session if it matches the exact billingOptionId & price.
+          // - Expire all other open .ops Checkout Sessions so at most ONE session remains payable.
+          // - Count prior expired sessions for this exact (billingOptionId, price) so our Stripe
+          //   idempotencyKey deduplicates rapid retries while rotating cleanly after expiration.
+          let expiredSameOptionCount = 0;
           if (typeof stripe.checkout?.sessions?.list === "function") {
-            const openSessions = await stripe.checkout.sessions.list({
+            const customerSessions = await stripe.checkout.sessions.list({
               customer: stripeCustomerId,
-              status: "open",
-              limit: 10,
+              limit: 20,
             });
-            const openOpsSessions = openSessions.data.filter(
+            const opsSessions = customerSessions.data.filter(
               (s) =>
                 s.mode === "subscription" &&
                 s.metadata?.type === DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE,
+            );
+
+            const completedSamePlan = opsSessions.find(
+              (s) =>
+                s.status === "complete" &&
+                s.metadata?.plan_id === selectedOption.planId &&
+                Boolean(s.subscription),
+            );
+            if (completedSamePlan && typeof completedSamePlan.subscription === "string" && typeof stripe.subscriptions?.retrieve === "function") {
+              const completedSub = await stripe.subscriptions
+                .retrieve(completedSamePlan.subscription)
+                .catch(() => null);
+              if (completedSub && ["active", "trialing", "past_due"].includes(completedSub.status)) {
+                detectedLiveStripeSubToSync = completedSub;
+                detectedStripeCustomerId = stripeCustomerId;
+                throw new DropshipError(
+                  "DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE",
+                  "This account already holds an active .ops subscription. Sign in to continue.",
+                );
+              }
+            }
+
+            expiredSameOptionCount = opsSessions.filter(
+              (s) =>
+                s.status === "expired" &&
+                s.metadata?.billing_option_id === selectedOption.billingOptionId &&
+                s.metadata?.effective_price_cents === String(selectedOption.effectivePriceCents),
+            ).length;
+
+            const openOpsSessions = opsSessions.filter(
+              (s) => !s.status || s.status === "open",
             );
 
             const reusableSession = openOpsSessions.find((s) => {
@@ -305,6 +354,12 @@ export class DropshipDirectSubscriptionService {
                 continue;
               }
               await this.expireOpenCheckoutSessionOrThrowIfPaid(stripe, other.id);
+              if (
+                other.metadata?.billing_option_id === selectedOption.billingOptionId &&
+                other.metadata?.effective_price_cents === String(selectedOption.effectivePriceCents)
+              ) {
+                expiredSameOptionCount += 1;
+              }
             }
 
             if (reusableSession?.url) {
@@ -335,30 +390,35 @@ export class DropshipDirectSubscriptionService {
             ? `${selectedOption.planName} (${selectedOption.displayName} — ${selectedOption.discountSourcePlanName} Member Rate)`
             : `${selectedOption.planName} (${selectedOption.displayName})`;
 
-          const session = await stripe.checkout.sessions.create({
-            mode: "subscription",
-            customer: stripeCustomerId,
-            line_items: [
-              {
-                quantity: 1,
-                price_data: {
-                  currency: selectedOption.currency.toLowerCase(),
-                  unit_amount: selectedOption.effectivePriceCents,
-                  recurring: { interval: stripeInterval, interval_count: 1 },
-                  product_data: {
-                    name: productLabel,
-                    description: "Card Shellz .ops Dropship Portal subscription",
+          const session = await stripe.checkout.sessions.create(
+            {
+              mode: "subscription",
+              customer: stripeCustomerId,
+              line_items: [
+                {
+                  quantity: 1,
+                  price_data: {
+                    currency: selectedOption.currency.toLowerCase(),
+                    unit_amount: selectedOption.effectivePriceCents,
+                    recurring: { interval: stripeInterval, interval_count: 1 },
+                    product_data: {
+                      name: productLabel,
+                      description: "Card Shellz .ops Dropship Portal subscription",
+                    },
                   },
                 },
-              },
-            ],
-            metadata,
-            subscription_data: {
+              ],
               metadata,
+              subscription_data: {
+                metadata,
+              },
+              success_url: input.successUrl,
+              cancel_url: input.cancelUrl,
             },
-            success_url: input.successUrl,
-            cancel_url: input.cancelUrl,
-          });
+            {
+              idempotencyKey: `dropship-sub-checkout:${memberId}:${selectedOption.billingOptionId}:${selectedOption.effectivePriceCents}:gen-${expiredSameOptionCount}`,
+            },
+          );
 
           if (!session.url) {
             throw new DropshipError(
@@ -451,19 +511,36 @@ export class DropshipDirectSubscriptionService {
         ? await stripe.subscriptions.retrieve(session.subscription)
         : session.subscription;
 
-    if (!subscription || !["active", "trialing"].includes(subscription.status)) {
+    // Allow "canceled" into activateOrSyncStripeSubscription so that if a previous callback
+    // cancelled a duplicate Stripe subscription and crashed before refunding (or already
+    // deduplicated against an active Shopify subscription), retrying confirmCheckoutSession
+    // finishes the refund and resolves the winning active membership cleanly.
+    if (!subscription || !["active", "trialing", "canceled"].includes(subscription.status)) {
       throw new DropshipError(
         "DROPSHIP_SUBSCRIPTION_NOT_ACTIVE",
         "Stripe subscription is not active yet.",
       );
     }
 
-    return await this.activateOrSyncStripeSubscription({
+    const activated = await this.activateOrSyncStripeSubscription({
       stripeSubscription: subscription,
       stripeCustomerId:
         typeof session.customer === "string" ? session.customer : session.customer?.id ?? null,
       fallbackMetadata: session.metadata ?? {},
     });
+
+    if (
+      !activated.memberSubscriptionId ||
+      (subscription.status === "canceled" &&
+        !activated.deduplicatedAgainstExistingSubscription)
+    ) {
+      throw new DropshipError(
+        "DROPSHIP_SUBSCRIPTION_NOT_ACTIVE",
+        "Stripe subscription has been cancelled.",
+      );
+    }
+
+    return activated;
   }
 
   private async activateOrSyncStripeSubscription(input: {
@@ -494,6 +571,21 @@ export class DropshipDirectSubscriptionService {
       );
     }
 
+    if (sub.status === "incomplete") {
+      // Initial subscription invoice has not been paid yet; never grant active entitlement
+      // before payment succeeds.
+      return {
+        memberId,
+        cardShellzEmail: String(meta.card_shellz_email || "").trim()
+          ? normalizeCardShellzEmail(String(meta.card_shellz_email))
+          : "",
+        planId,
+        billingOptionId,
+        memberSubscriptionId: "",
+        stripeSubscriptionId: sub.id,
+      };
+    }
+
     const now = this.clock.now();
     const legacySub = sub as Stripe.Subscription & {
       current_period_start?: number;
@@ -509,11 +601,15 @@ export class DropshipDirectSubscriptionService {
     const mappedStatus =
       sub.status === "canceled" || sub.status === "incomplete_expired"
         ? "cancelled"
-        : sub.cancel_at_period_end
+        : sub.cancel_at_period_end || sub.status === "paused"
           ? "pending_cancellation"
           : "active";
     const billingStatus =
-      sub.status === "past_due" || sub.status === "unpaid" ? "past_due" : "current";
+      sub.status === "unpaid"
+        ? "unpaid"
+        : sub.status === "past_due"
+          ? "past_due"
+          : "current";
 
     const upserted = await this.config.repository.upsertDirectStripeSubscription({
       memberId,
@@ -536,6 +632,16 @@ export class DropshipDirectSubscriptionService {
     }
 
     if (upserted.outcome === "ignored_cancelled_untracked") {
+      // Even if the winning subscription later ended after an earlier attempt stamped and
+      // cancelled this duplicate Stripe subscription (and crashed before refunding), still
+      // finish refunding any paid invoice marked for duplicate resolution.
+      let duplicateResolution: DuplicateStripeSubscriptionResolution | undefined;
+      if (meta.duplicate_resolution_required === "true") {
+        duplicateResolution = await this.cancelAndRefundDuplicateStripeSubscription(
+          sub,
+          meta.duplicate_of_member_subscription_id || null,
+        );
+      }
       return {
         memberId: upserted.memberId,
         cardShellzEmail: normalizeCardShellzEmail(upserted.memberEmail),
@@ -543,16 +649,20 @@ export class DropshipDirectSubscriptionService {
         billingOptionId,
         memberSubscriptionId: "",
         stripeSubscriptionId: sub.id,
+        ...(duplicateResolution
+          ? {
+              deduplicatedAgainstExistingSubscription: true,
+              duplicateResolution,
+            }
+          : {}),
       };
     }
 
     if (upserted.outcome === "duplicate_active_subscription") {
-      // Another active subscription (e.g. a Shopify purchase completed while Stripe Checkout
-      // was open, or a winning concurrent Stripe subscription) already owns this entitlement.
-      // Cancel this duplicate Stripe subscription AND refund its paid initial invoice before
-      // returning, so the customer has exactly ONE paid invoice, ONE recurring contract, and
-      // ONE active membership.
-      await this.cancelAndRefundDuplicateStripeSubscription(sub);
+      const duplicateResolution = await this.cancelAndRefundDuplicateStripeSubscription(
+        sub,
+        upserted.winningMemberSubscriptionId,
+      );
       if (this.config.onEntitlementChanged) {
         await this.config.onEntitlementChanged(upserted.memberId).catch(() => undefined);
       }
@@ -564,6 +674,7 @@ export class DropshipDirectSubscriptionService {
         memberSubscriptionId: upserted.winningMemberSubscriptionId,
         stripeSubscriptionId: upserted.winningStripeSubscriptionId ?? sub.id,
         deduplicatedAgainstExistingSubscription: true,
+        duplicateResolution,
       };
     }
 
@@ -605,28 +716,90 @@ export class DropshipDirectSubscriptionService {
 
   private async cancelAndRefundDuplicateStripeSubscription(
     duplicateSub: Stripe.Subscription,
-  ): Promise<void> {
+    winningMemberSubscriptionId: string | null,
+  ): Promise<DuplicateStripeSubscriptionResolution> {
     const stripe = this.getStripe();
+
+    // Persist duplicate marker on Stripe BEFORE cancelling so even if BOTH the app crashes AND
+    // the winning subscription later expires before retry, Stripe retains durable proof that
+    // this subscription was a duplicate requiring refund.
+    if (
+      duplicateSub.status !== "canceled" &&
+      duplicateSub.metadata?.duplicate_resolution_required !== "true" &&
+      typeof stripe.subscriptions?.update === "function"
+    ) {
+      await stripe.subscriptions.update(duplicateSub.id, {
+        metadata: {
+          ...(duplicateSub.metadata ?? {}),
+          duplicate_resolution_required: "true",
+          ...(winningMemberSubscriptionId
+            ? { duplicate_of_member_subscription_id: winningMemberSubscriptionId }
+            : {}),
+        },
+      });
+    }
 
     if (duplicateSub.status !== "canceled") {
       await this.cancelStripeSubscriptionIfNotCanceled(duplicateSub.id);
     }
 
-    const latestInvoiceRef = duplicateSub.latest_invoice;
-    if (!latestInvoiceRef) {
-      return;
+    const invoicesToInspect: Stripe.Invoice[] = [];
+    if (typeof stripe.invoices?.list === "function") {
+      const listed = await stripe.invoices.list({
+        subscription: duplicateSub.id,
+        limit: 10,
+      });
+      invoicesToInspect.push(...listed.data);
     }
 
-    const invoice =
-      typeof latestInvoiceRef === "string"
-        ? await stripe.invoices.retrieve(latestInvoiceRef)
-        : latestInvoiceRef;
-
-    const amountPaid = readIntegerCents(invoice.amount_paid ?? 0, "amount_paid");
-    if (amountPaid <= 0) {
-      return;
+    if (invoicesToInspect.length === 0 && duplicateSub.latest_invoice) {
+      const latestInvoice =
+        typeof duplicateSub.latest_invoice === "string"
+          ? await stripe.invoices.retrieve(duplicateSub.latest_invoice)
+          : duplicateSub.latest_invoice;
+      invoicesToInspect.push(latestInvoice);
     }
 
+    let sawPaidInvoice = false;
+    let sawPendingRefund = false;
+
+    for (const invoice of invoicesToInspect) {
+      const amountPaid = readIntegerCents(invoice.amount_paid ?? 0, "amount_paid");
+      if (amountPaid <= 0) {
+        if (
+          invoice.status === "open" &&
+          readIntegerCents(invoice.amount_remaining ?? 0, "amount_remaining") > 0 &&
+          typeof stripe.invoices?.voidInvoice === "function"
+        ) {
+          await stripe.invoices.voidInvoice(invoice.id).catch(() => undefined);
+        }
+        continue;
+      }
+
+      sawPaidInvoice = true;
+      const invoiceOutcome = await this.refundDuplicatePaidInvoiceExactOnce(
+        stripe,
+        duplicateSub.id,
+        invoice,
+        amountPaid,
+      );
+      if (invoiceOutcome === "refund_pending") {
+        sawPendingRefund = true;
+      }
+    }
+
+    if (!sawPaidInvoice) {
+      return "cancelled_unpaid";
+    }
+    return sawPendingRefund ? "refund_pending" : "refunded";
+  }
+
+  private async refundDuplicatePaidInvoiceExactOnce(
+    stripe: Stripe,
+    duplicateStripeSubscriptionId: string,
+    invoice: Stripe.Invoice,
+    amountPaidCents: number,
+  ): Promise<"refunded" | "refund_pending"> {
     const legacyAndModernInvoice = invoice as Stripe.Invoice & {
       payment_intent?: string | Stripe.PaymentIntent | null;
       charge?: string | Stripe.Charge | null;
@@ -671,32 +844,125 @@ export class DropshipDirectSubscriptionService {
     if (!paymentIntentId && !chargeId) {
       throw new DropshipError(
         "DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_TARGET_MISSING",
-        `Duplicate Stripe subscription ${duplicateSub.id} has paid invoice ${invoice.id} without a refundable payment_intent or charge.`,
+        `Duplicate Stripe subscription ${duplicateStripeSubscriptionId} has paid invoice ${invoice.id} without a refundable payment_intent or charge.`,
       );
     }
 
+    const inspectExistingRefunds = async (): Promise<{
+      state: "none" | "refunded" | "refund_pending";
+      failedAttemptCount: number;
+      remainingToRefundCents: number;
+    }> => {
+      if (typeof stripe.refunds?.list !== "function") {
+        return {
+          state: "none",
+          failedAttemptCount: 0,
+          remainingToRefundCents: amountPaidCents,
+        };
+      }
+      const existing = await stripe.refunds.list(
+        paymentIntentId
+          ? { payment_intent: paymentIntentId, limit: 20 }
+          : { charge: chargeId!, limit: 20 },
+      );
+
+      let succeededCents = 0;
+      let pendingCents = 0;
+      let failedAttemptCount = 0;
+
+      for (const r of existing.data) {
+        const refundCents = readIntegerCents(r.amount ?? 0, "refund_amount");
+        if (r.status === "succeeded") {
+          succeededCents += refundCents;
+        } else if (r.status === "pending" || r.status === "requires_action") {
+          pendingCents += refundCents;
+        } else if (r.status === "failed" || r.status === "canceled") {
+          failedAttemptCount += 1;
+        }
+      }
+
+      if (succeededCents >= amountPaidCents) {
+        return {
+          state: "refunded",
+          failedAttemptCount,
+          remainingToRefundCents: 0,
+        };
+      }
+      if (succeededCents + pendingCents >= amountPaidCents && pendingCents > 0) {
+        return {
+          state: "refund_pending",
+          failedAttemptCount,
+          remainingToRefundCents: 0,
+        };
+      }
+      return {
+        state: "none",
+        failedAttemptCount,
+        remainingToRefundCents: Math.max(0, amountPaidCents - succeededCents - pendingCents),
+      };
+    };
+
+    const precheck = await inspectExistingRefunds();
+    if (precheck.state === "refunded") {
+      return "refunded";
+    }
+    if (precheck.state === "refund_pending") {
+      return "refund_pending";
+    }
+
+    let createdRefund: Stripe.Refund;
     try {
-      await stripe.refunds.create(
+      createdRefund = await stripe.refunds.create(
         {
           ...(paymentIntentId ? { payment_intent: paymentIntentId } : { charge: chargeId! }),
+          ...(precheck.remainingToRefundCents < amountPaidCents
+            ? { amount: precheck.remainingToRefundCents }
+            : {}),
           reason: "duplicate",
           metadata: {
             reason: "duplicate_dropship_subscription",
-            duplicate_stripe_subscription_id: duplicateSub.id,
+            duplicate_stripe_subscription_id: duplicateStripeSubscriptionId,
             invoice_id: invoice.id,
           },
         },
         {
-          idempotencyKey: `dropship-dup-sub-refund:${duplicateSub.id}:${invoice.id}`,
+          idempotencyKey: `dropship-dup-sub-refund:${duplicateStripeSubscriptionId}:${invoice.id}:attempt-${precheck.failedAttemptCount}`,
         },
       );
-    } catch (refundError) {
-      const msg = refundError instanceof Error ? refundError.message : String(refundError);
-      if (/already been refunded|charge_already_refunded/i.test(msg)) {
-        return;
+      } catch (refundError) {
+        const msg = refundError instanceof Error ? refundError.message : String(refundError);
+        if (/already been refunded|charge_already_refunded/i.test(msg)) {
+          const postcheck = await inspectExistingRefunds();
+          if (postcheck.state === "refund_pending") {
+            return "refund_pending";
+          }
+          if (postcheck.state === "refunded") {
+            return "refunded";
+          }
+        }
+        throw refundError;
       }
-      throw refundError;
-    }
+
+      let observedStatus = createdRefund.status;
+      if (observedStatus === "pending" && typeof stripe.refunds?.retrieve === "function") {
+        const refreshed = await stripe.refunds.retrieve(createdRefund.id).catch(() => null);
+        if (refreshed?.status) {
+          observedStatus = refreshed.status;
+        }
+      }
+
+      if (observedStatus === "succeeded") {
+        return "refunded";
+      }
+
+      if (observedStatus === "pending") {
+        return "refund_pending";
+      }
+
+      throw new DropshipError(
+        "DROPSHIP_DUPLICATE_SUBSCRIPTION_REFUND_FAILED",
+        `Stripe refund ${createdRefund.id} for duplicate subscription ${duplicateStripeSubscriptionId} did not succeed (status '${observedStatus ?? "unknown"}').`,
+      );
   }
 
   async handleVerifiedStripeWebhook(input: {
@@ -732,7 +998,7 @@ export class DropshipDirectSubscriptionService {
       return {
         handled: true,
         action: result.deduplicatedAgainstExistingSubscription
-          ? "dropship_subscription_duplicate_refunded"
+          ? webhookActionForDuplicateResolution(result.duplicateResolution)
           : "dropship_subscription_activated",
       };
     }
@@ -752,7 +1018,7 @@ export class DropshipDirectSubscriptionService {
       if (result.deduplicatedAgainstExistingSubscription) {
         return {
           handled: true,
-          action: "dropship_subscription_duplicate_refunded",
+          action: webhookActionForDuplicateResolution(result.duplicateResolution),
         };
       }
       return {
@@ -788,7 +1054,7 @@ export class DropshipDirectSubscriptionService {
       if (result.deduplicatedAgainstExistingSubscription) {
         return {
           handled: true,
-          action: "dropship_subscription_duplicate_refunded",
+          action: webhookActionForDuplicateResolution(result.duplicateResolution),
         };
       }
 

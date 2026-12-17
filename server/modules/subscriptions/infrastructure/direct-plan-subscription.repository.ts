@@ -61,7 +61,7 @@ export interface UpsertDirectStripeSubscriptionInput {
   billingOptionId: string | null;
   billingInterval: "monthly" | "yearly";
   mappedStatus: "active" | "pending_cancellation" | "cancelled";
-  billingStatus: "current" | "past_due";
+  billingStatus: "current" | "past_due" | "unpaid";
   cycleStart: Date;
   cycleEnd: Date | null;
   cancelAtPeriodEnd: boolean;
@@ -533,6 +533,7 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
         input.now,
       );
 
+      let didPersistStripeCustomer = false;
       const persistStripeCustomerId = async (stripeCustomerId: string): Promise<string> => {
         const updated = await client.query<{ stripe_customer_id: string }>(
           `UPDATE membership.members
@@ -543,6 +544,7 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
         );
         const authoritative = updated.rows[0]?.stripe_customer_id || stripeCustomerId;
         existingStripeCustomerId = authoritative;
+        didPersistStripeCustomer = true;
         return authoritative;
       };
 
@@ -559,11 +561,13 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
           persistStripeCustomerId,
         });
       } catch (callbackError) {
-        // Persist any newly linked stripe_customer_id + member record even if callback discovered
-        // an already-active subscription on Stripe so subsequent calls share the same customer ID.
-        await client.query("COMMIT").catch(async () => {
+        if (didPersistStripeCustomer) {
+          await client.query("COMMIT").catch(async () => {
+            await client.query("ROLLBACK").catch(() => undefined);
+          });
+        } else {
           await client.query("ROLLBACK").catch(() => undefined);
-        });
+        }
         committed = true;
         throw callbackError;
       }
@@ -653,17 +657,6 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
         };
       }
 
-      // Untracked Stripe subscription that is already cancelled (e.g., webhook from a duplicate
-      // subscription we cancelled): never touch existing active memberships.
-      if (input.mappedStatus === "cancelled") {
-        await client.query("COMMIT");
-        return {
-          outcome: "ignored_cancelled_untracked",
-          memberId: member.id,
-          memberEmail: member.email,
-        };
-      }
-
       const planGroupRes = await client.query<{ exclusivity_group: string }>(
         `SELECT COALESCE(NULLIF(TRIM(to_jsonb(p)->>'exclusivity_group'), ''), 'dropship') AS exclusivity_group
          FROM membership.plans p
@@ -702,8 +695,11 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
         [member.id, exclusivityGroup],
       );
 
-      // An existing subscription is still live if its paid term has not ended OR if it has an
-      // uncancelled active Shopify contract that has not stopped billing.
+      // IMPORTANT: Check liveExisting BEFORE short-circuiting on `input.mappedStatus === "cancelled"`.
+      // If a previous attempt cancelled a duplicate Stripe subscription and crashed before refunding
+      // its paid initial invoice, subsequent retries (or `customer.subscription.deleted`) arrive
+      // with `mappedStatus === "cancelled"` and MUST still enter `duplicate_active_subscription`
+      // so the missed refund completes idempotently while leaving `liveExisting` untouched.
       const liveExisting = existingGroupSubsRes.rows.find((row) => {
         const hasUnexpiredTerm =
           !row.cycle_ends_at || new Date(row.cycle_ends_at).getTime() > input.now.getTime();
@@ -713,9 +709,6 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
       });
 
       if (liveExisting) {
-        // NEVER silently replace an active Shopify or Stripe subscription! Keep the winning active
-        // subscription authoritative so the caller immediately cancels & refunds this duplicate
-        // Stripe subscription.
         await client.query("COMMIT");
         return {
           outcome: "duplicate_active_subscription",
@@ -726,6 +719,15 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
           winningBillingProvider: liveExisting.billing_provider,
           winningStripeSubscriptionId: liveExisting.stripe_subscription_id,
           winningShopifyContractId: liveExisting.shopify_contract_id,
+        };
+      }
+
+      if (input.mappedStatus === "cancelled") {
+        await client.query("COMMIT");
+        return {
+          outcome: "ignored_cancelled_untracked",
+          memberId: member.id,
+          memberEmail: member.email,
         };
       }
 
