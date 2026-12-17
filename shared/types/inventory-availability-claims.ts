@@ -113,7 +113,12 @@ export const canonicalAvailabilityClaimReplacementCommandSchema = z.object({
    * units that were never recorded as picked.
    */
   refreshSupply: z.literal(true).optional(),
-}).strict();
+  /** Internal admission fence for a refresh triggered by a prepared warehouse scan. */
+  pickingAssignmentRevision: nonnegativeBigintString.optional(),
+}).strict().refine(command => command.pickingAssignmentRevision === undefined || command.refreshSupply === true, {
+  path: ["pickingAssignmentRevision"],
+  message: "The picker assignment fence applies only to supply refresh",
+});
 
 /**
  * A picker confirmed units of this order already shipped, but every unit of the

@@ -45,6 +45,14 @@ describe("canonical availability claim replacement contract", () => {
     }).success).toBe(false);
   });
 
+  it("accepts an internal assignment revision only on the supply-refresh command", () => {
+    const intent = { orderId: 70, expectedClaimId: "9", idempotencyKey: "replace-claim:70:2", actor: "picker", reason: "Refresh short claim" };
+    const schema = canonicalAvailabilityClaimReplacementCommandSchema;
+    expect(schema.safeParse({ ...intent, pickingAssignmentRevision: "0" }).success).toBe(false);
+    expect(schema.parse({ ...intent, refreshSupply: true, pickingAssignmentRevision: "0" })).toMatchObject({ pickingAssignmentRevision: "0" });
+    expect(schema.safeParse({ ...intent, refreshSupply: true, pickingAssignmentRevision: "-1" }).success).toBe(false);
+  });
+
   it("returns both immutable predecessor identity and the complete successor plan", () => {
     const result = canonicalAvailabilityClaimReplacementResultSchema.parse({
       outcome: "replaced",

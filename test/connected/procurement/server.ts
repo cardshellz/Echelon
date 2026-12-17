@@ -234,11 +234,12 @@ async function main(): Promise<void> {
       const { registerPickingRoutes } = await import("../../../server/modules/orders/interfaces/http/picking.routes");
       Object.assign(app.locals.services, { picking: pickerServices.picking, pickCorrections: pickerServices.pickCorrections,
         orderCombining: pickerServices.orderCombining });
-      app.post("/__test/seed-picker", async (_req, res, next) => {
-        try { await pickerHarness.seedConnectedPicker(context.pool); res.json({ ready:true }); } catch (error) { next(error); }
+      let shortPicker = false;
+      app.post("/__test/seed-picker", async (req, res, next) => {
+        try { shortPicker = req.body?.short === true; await pickerHarness.seedConnectedPicker(context.pool, shortPicker); res.json({ ready:true }); } catch (error) { next(error); }
       });
       app.get("/__test/picker-state", async (_req, res, next) => {
-        try { res.json(await pickerHarness.readConnectedPicker(context.pool)); } catch (error) { next(error); }
+        try { res.json(await pickerHarness.readConnectedPicker(context.pool, shortPicker)); } catch (error) { next(error); }
       });
 
       type Race = import("./warehouse-picker-fixture").PickerClaimRace;
@@ -264,6 +265,20 @@ async function main(): Promise<void> {
         res.json({ resumed: true });
       });
       const claimService = pickerServices.inventoryAvailabilityClaims;
+      let pauseNextRefresh = false;
+      app.post("/__test/arm-picker-short-refresh", (_req, res) => {
+        pauseNextRefresh = true;
+        res.json({ armed: true });
+      });
+      const replace = claimService.replaceOrderClaim.bind(claimService);
+      claimService.replaceOrderClaim = async rawInput => {
+        const command = rawInput as { orderId: number; refreshSupply?: boolean };
+        if (command.orderId === 2 && command.refreshSupply && pauseNextRefresh) {
+          pauseNextRefresh = false;
+          await pauseAssignment();
+        }
+        return replace(rawInput);
+      };
       const unpick = claimService.unpickClaimLine.bind(claimService);
       claimService.unpickClaimLine = async (rawInput: unknown) => {
         const command = rawInput as { orderItemId: number; claimId: string; idempotencyKey: string };
