@@ -2065,7 +2065,11 @@ export class PickingUseCases {
           claimId: claim.claimId,
           actor,
           reason: `Refresh short claim supply before picking item ${input.itemId}`,
-        }).catch(() => null);
+          pickingAssignmentRevision: input.pickingAssignmentRevision,
+        }).catch(error => {
+          if (error instanceof IntegrityError && error.context?.reason === "picking_assignment_changed") throw error;
+          return null;
+        });
         if (refreshed?.outcome === "refreshed" || refreshed?.code === "ACTIVE_CLAIM_CHANGED") {
           claim = await loadActiveClaim();
         }
@@ -2291,6 +2295,7 @@ export class PickingUseCases {
           claimId: claim.claimId,
           actor,
           reason: `Re-reserve short order ${input.beforeItem.orderId} before picking item ${input.itemId}`,
+          pickingAssignmentRevision: input.pickingAssignmentRevision,
         });
         const unreserved = (code: string) => new IntegrityError(
           shortClaimMessage(code, input.beforeItem.sku, target.locationCode), {

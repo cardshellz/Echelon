@@ -132,7 +132,7 @@ export type ClaimSupplyRefreshOutcome =
  */
 export async function refreshCanonicalClaimSupply(
   context: InventoryAvailabilityRuntimeClaimContext,
-  input: { orderId: number; claimId: string; actor: string; reason: string },
+  input: { orderId: number; claimId: string; actor: string; reason: string; pickingAssignmentRevision?: string },
 ): Promise<ClaimSupplyRefreshOutcome> {
   try {
     const result = await context.canonical.replaceOrderClaim({
@@ -142,6 +142,7 @@ export async function refreshCanonicalClaimSupply(
       actor: input.actor,
       reason: input.reason,
       refreshSupply: true,
+      ...(input.pickingAssignmentRevision === undefined ? {} : { pickingAssignmentRevision: input.pickingAssignmentRevision }),
     });
     return {
       outcome: "refreshed",

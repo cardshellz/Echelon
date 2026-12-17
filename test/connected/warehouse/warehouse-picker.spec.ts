@@ -489,3 +489,68 @@ for (const reassignment of ["relief picker", "same picker"] as const) {
   });
 }
 }
+
+
+test("short reservation refresh cannot reserve stock for a released assignment", async ({ page, backend }) => {
+  await backend.control("seed-picker", { short: true });
+  const picker = backend.actors.find(actor => actor.id === "connected-picker")!;
+  const relief = backend.actors.find(actor => actor.id === "connected-picker-relief")!;
+  await login(page, backend, picker);
+  const order = backend.url + "/api/picking/orders/2";
+  const first = await page.request.post(order + "/claim", { data: { claimSource: "order_card" } });
+  expect(first.status(), await first.text()).toBe(200);
+  const original = await first.json();
+  const evidence = () => backend.control<PickerEvidence & { claims: string[] }>("picker-state");
+  const before = await evidence();
+  expect(before).toMatchObject({ picked: 0, onhand: 20, reserved: 3 });
+  const scan = (actor: string, commandId: string) => page.request.patch(backend.url + "/api/picking/items/12", {
+    data: { commandId, status: "in_progress", pickedQuantity: 1, pickMethod: "scan", expectedPickerId: actor },
+  });
+  await backend.control("arm-picker-short-refresh", {});
+  const stale = scan(picker.id, randomUUID());
+  try {
+    await expect.poll(async () =>
+      (await backend.control<{ paused: boolean }>("picker-assignment-pause")).paused).toBe(true);
+    const released = await page.request.post(order + "/release", {
+      data: { expectedAssignment: { assignedPickerId: original.assignedPickerId, startedAt: original.startedAt } },
+    });
+    expect(released.status(), await released.text()).toBe(200);
+    expect((await page.request.post(backend.url + "/api/auth/logout")).ok()).toBe(true);
+    await login(page, backend, relief);
+    const claimed = await page.request.post(order + "/claim", { data: { claimSource: "order_card" } });
+    expect(claimed.status(), await claimed.text()).toBe(200);
+    expect(await claimed.json()).toMatchObject({ assignedPickerId: relief.id });
+  } finally {
+    await backend.control("resume-picker-assignment", {});
+  }
+  const outcome = await stale;
+  expect.soft(await evidence()).toEqual(before);
+  expect(outcome.status(), await outcome.text()).toBe(409);
+  expect(await outcome.json()).toMatchObject({ reason: "picking_assignment_changed", commandRejected: true });
+
+  await page.goto(backend.url + "/picking");
+  await page.getByTestId("card-order-2").click();
+  await page.getByRole("button", { name: "List View", exact: true }).click();
+  const input = page.getByTestId("input-scan-sku-list");
+  const row = page.getByTestId("list-item-12");
+  await expect(row).toContainText("0/6");
+  const saved = page.waitForResponse(response => response.request().method() === "PATCH"
+    && new URL(response.url()).pathname === "/api/picking/items/12");
+  await input.evaluate((element: HTMLInputElement) => element.focus());
+  await page.keyboard.insertText("901234567891");
+  await page.keyboard.press("Enter");
+  const current = await saved;
+  expect(current.status(), await current.text()).toBe(200);
+  const after = await evidence();
+  expect(after.claims).toHaveLength(before.claims.length + 1);
+  expect(after).toMatchObject({ picked: 1, onhand: before.onhand - 1, reserved: before.reserved + 5,
+    movements: before.movements + 1, costs: before.costs + 1, canonicalReceipts: before.canonicalReceipts + 1 });
+  await expect(row).toContainText("1/6");
+  const request = current.request();
+  const device = await request.headerValue("x-device-type");
+  const replay = await page.request.patch(current.url(), {
+    data: request.postDataJSON(), headers: device ? { "x-device-type": device } : {},
+  });
+  expect(replay.status(), await replay.text()).toBe(200);
+  expect(await evidence()).toEqual(after);
+});

@@ -60,3 +60,11 @@ fresh non-stock commands, 85.11 ms for four concurrent fresh commands,
 16.47 ms for four concurrent same-command replays, and 16.47 ms for four
 concurrent read-only exact receipt checks. This run does not measure stocked
 picks, scanner trigger or display time, or improvements in production.
+
+## Picker-triggered short reservation refresh
+
+An admitted scan may need the planner to reserve stock that was missing when the order was first claimed. The physical pick already checks its assignment, but that alone cannot prevent an earlier reservation write. The planner now uses the server-admitted assignment revision after locking the WMS order row, before replacing the claim. Scheduled refreshes remain order-owned, not picker-owned. Revision metadata is not part of the replacement's durable intent hash.
+
+`ShortRefreshFence.tla` models the reservation and the later physical pick as separate commits. Run TLC with `ShortRefreshFence.cfg`; `short-refresh-fence-disabled.cfg` is the negative control that leaves the physical pick guarded but permits a stale reservation. This is a bounded safety model, not a proof of the TypeScript or production behavior.
+
+The focused connected case pauses a scan before the real reservation owner runs, reassigns the order through the WMS, and checks that the old request leaves the claim, stock, and cost evidence unchanged. The replacement picker scans once; replay cannot reserve or pick it again. Run with `-g "short reservation refresh"`.
