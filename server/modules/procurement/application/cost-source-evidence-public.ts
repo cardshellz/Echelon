@@ -55,7 +55,15 @@ export async function readApprovedValuationLines(tx: CostEvidenceTransaction, li
     LEFT JOIN procurement.vendor_invoice_lines line ON line.id=(reference->>'lineId')::int
       AND line.vendor_invoice_id=(reference->>'documentId')::int
     LEFT JOIN procurement.vendor_invoices invoice ON invoice.id=line.vendor_invoice_id
-    WHERE revision.id=ANY(${sql.param(sourceIds)}::bigint[]) AND reference->>'kind'='vendor_invoice_line'`);
+    WHERE revision.id=ANY(${sql.param(sourceIds)}::bigint[]) AND reference->>'kind'='vendor_invoice_line'
+    UNION
+    SELECT revision.purchase_order_line_id, invoice.status
+    FROM procurement.cost_source_revisions revision
+    CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN revision.source_evidence->>'kind'='po_landed_costs'
+      THEN revision.source_evidence->'charges' ELSE '[]'::jsonb END) charge
+    LEFT JOIN procurement.vendor_invoices invoice ON invoice.id=(charge->>'vendorInvoiceId')::int
+      AND invoice.vendor_id=(charge->>'vendorId')::int
+    WHERE revision.id=ANY(${sql.param(sourceIds)}::bigint[]) AND charge->>'vendorInvoiceId' IS NOT NULL`);
   const blocked = new Set(documents.rows.filter(row => !isApprovedCostInvoiceStatus(row.status))
     .map(row => costInteger(row.purchase_order_line_id, "unapproved invoice line", 1)));
   return result.rows.map(row => costInteger(row.approved_line, "approved line", 1)).filter(id => !blocked.has(id));

@@ -32,7 +32,7 @@ const SCHEMAS = ["identity", "catalog", "procurement", "warehouse", "inventory",
 const TABLES = [
   schema.users, schema.authRoles, schema.authPermissions, schema.authUserRoles, schema.authRolePermissions,
   schema.products, schema.productVariants, schema.vendors, schema.purchaseOrders, schema.purchaseOrderLines,
-  schema.vendorInvoices, schema.supplierCredits, schema.supplierCreditLines,
+  schema.vendorInvoices, schema.poLandedCosts, schema.supplierCredits, schema.supplierCreditLines,
   ...supplierReturnReadFixtureTables, schema.supplierCreditApplications, schema.supplierCreditApplicationReversals, schema.purchaseTaxTypes, schema.vendorInvoiceLineTaxes, schema.vendorInvoiceLines, schema.vendorInvoicePoLinks, schema.vendorInvoiceAttachments,
   // Invoice detail reads the freight footprint for replacement eligibility even
   // when this payment fixture's product invoice has no shipment or freight rows.

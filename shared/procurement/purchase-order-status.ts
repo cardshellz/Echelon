@@ -1,5 +1,23 @@
 import type { PoPhysicalStatus } from "../schema/procurement.schema";
 
+const RECOMMENDATION_METADATA_SOURCES = new Set([
+  "accepted_recommendation_handoff",
+  "automatic_recommendation_handoff",
+]);
+
+export type PurchaseOrderEditabilityMarker = {
+  status?: unknown;
+  source?: unknown;
+  metadata?: unknown;
+};
+
+/** Legacy headers mark the recommendation owner. Writers also verify the handoff table. */
+export function isImmutableRecommendationPurchaseOrder(po: PurchaseOrderEditabilityMarker | null | undefined): boolean {
+  if (!po?.metadata || typeof po.metadata !== "object") return false;
+  const source = (po.metadata as Record<string, unknown>).source;
+  return typeof source === "string" && RECOMMENDATION_METADATA_SOURCES.has(source);
+}
+
 export interface PurchaseOrderStatusSource {
   readonly status?: string | null;
   readonly physicalStatus?: string | null;

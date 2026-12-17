@@ -246,9 +246,14 @@ describe("Batch R-2: public schema tablesFilter, PostgreSQL 17 CI alignment, and
       expect(content, `${wf} should not use postgres:16`).not.toContain("postgres:16");
     }
 
-    expect(readRepoFile(".github/workflows/ci.yml").match(/image: postgres:17\n/g)).toHaveLength(2);
-    expect(readRepoFile(".github/workflows/procurement-connected.yml")).toContain("image: postgres:17");
-    expect(readRepoFile(".github/workflows/returns-preview.yml")).toContain("image: postgres:17");
+    // All PR services must use the same immutable PostgreSQL 17 image.
+    const pinned = /image: mirror\.gcr\.io\/library\/postgres:17@sha256:[0-9a-f]{64}\r?\n/g;
+    const image = readRepoFile(".github/workflows/ci.yml").match(pinned);
+    expect(image).toHaveLength(2);
+    expect(image?.[0]).toEqual(image?.[1]);
+    for (const name of ["procurement-connected", "returns-preview"]) {
+      expect(readRepoFile(`.github/workflows/${name}.yml`).match(pinned)).toEqual([image?.[0]]);
+    }
     expect(readRepoFile(".github/workflows/schema-drift.yml").match(/image: postgres:17\n/g)).toHaveLength(2);
     expect(readRepoFile("docker-compose.test.yml")).toContain("image: postgres:17-alpine");
   });

@@ -299,7 +299,7 @@ describe("fast CI preserves coverage and required checks", () => {
 
   it("builds an empty database from the repository on production's PostgreSQL major version", () => {
     const build = job(workflow, "database-from-repository");
-    expect(build).toContain("image: postgres:17");
+    expect(build).toMatch(/image: mirror\.gcr\.io\/library\/postgres:17@sha256:[0-9a-f]{64}\r?\n/);
     expect(build).toContain('ECHELON_TEST_DATABASE_DISPOSABLE: "true"');
     expect(build).toContain("MIGRATION_DATABASE_SSL: disable");
     expect(build).toContain("run: node --import tsx scripts/ci/build-database-from-repository.ts");

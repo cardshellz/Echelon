@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { sql } from "drizzle-orm";
+import { readValuationCompletion } from "../../application/valuation-completion";
 import express from "express";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -60,6 +62,64 @@ export function registerValuationCases(fixture: {
     await update();
   }
   describe("explicit valuation approval", () => {
+    const completion = (...ids: number[]) => fixture.database().transaction(async tx => {
+      await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`);
+      return readValuationCompletion(tx, ids);
+    });
+    it("proves costing completion is not applicable only for an explicitly closed shortage with no receipts or charges", async () => {
+      await query(`
+        INSERT INTO procurement.purchase_orders(id,po_number,vendor_id,status,physical_status,warehouse_id)
+          VALUES(12,'AUDIT-SHORT',5,'closed','short_closed',1);
+        INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,product_id,product_variant_id,sku,
+          order_qty,unit_cost_cents,unit_cost_mills,total_product_cost_cents,packaging_cost_cents,line_total_cents,status,close_short_reason)
+          VALUES(22,12,1,100,200,'AUDIT-SHORT',200,100,10000,20000,2000,22000,'closed','Supplier cancelled all units')`);
+      const page = await completion(10, 12);
+      expect(page.get(10)).toMatchObject({ complete: false, notApplicable: false });
+      expect(page.get(12)).toMatchObject({ complete: true, notApplicable: true, approvalId: null, sourceVersion: null });
+      await query(`INSERT INTO procurement.receiving_orders(receipt_number,purchase_order_id,status)
+        VALUES('LATE-RECEIPT',12,'draft')`);
+      expect((await completion(12)).get(12)).toMatchObject({ complete: false, notApplicable: false, reason: "VALUATION_RECEIPT_PENDING" });
+      await query(`UPDATE procurement.receiving_orders SET status='cancelled' WHERE receipt_number='LATE-RECEIPT';
+        INSERT INTO procurement.po_landed_costs(purchase_order_id,cost_type,amount_cents) VALUES(12,'freight',1)`);
+      expect((await completion(12)).get(12)).toMatchObject({ complete: false, notApplicable: false, reason: "VALUATION_APPROVAL_REQUIRED" });
+    });
+    it("proves costing completion from the current approval and revokes it on a late shipment revision", async () => {
+      await prepare();
+      await query("UPDATE procurement.purchase_orders SET status='received' WHERE id=10");
+      expect((await completion(10)).get(10)).toMatchObject({ complete: false, reason: "VALUATION_APPROVAL_REQUIRED" });
+      const review = await action().preview();
+      expect(await action().approve(review)).toMatchObject({ httpStatus: 200 });
+      const read = await completion(10, 10, 999);
+      expect(read.size).toBe(2);
+      expect(read.get(999)).toMatchObject({ complete: false, reason: "VALUATION_SOURCE_MISSING" });
+      expect(read.get(10)).toMatchObject({ complete: true, notApplicable: false, reason: null, sourceVersion: review.sourceVersion });
+      await query("UPDATE procurement.purchase_orders SET status='closed',updated_at=updated_at + interval '1 day' WHERE id=10");
+      expect((await completion(10)).get(10)).toEqual(read.get(10));
+      expect(await action().preview()).toMatchObject({ state: "finalized", sourceVersion: review.sourceVersion });
+      const before = await amounts();
+      const change = await chargeChange({ actualCents: 6000 });
+      await fixture.database().transaction(tx => fixture.shipment().executeCostCommandInTransaction(tx, change, approver, fixture.at));
+      expect((await completion(10)).get(10)).toMatchObject({ complete: false, approvalId: read.get(10)?.approvalId });
+      expect((await amounts())[0].landed).toEqual(before[0].landed);
+      expect(await action().approve(await action().preview())).toMatchObject({ httpStatus: 200 });
+      const after = (await completion(10)).get(10);
+      expect(after?.complete).toBe(true);
+      expect(after?.approvalId).not.toEqual(read.get(10)?.approvalId);
+    });
+    it("rejects stale costing completion when an invoice, source amount, or receipt changes without a posting", async () => {
+      await prepare();
+      expect(await action().approve(await action().preview())).toMatchObject({ httpStatus: 200 });
+      expect((await completion(10)).get(10)?.complete).toBe(true);
+      await query("UPDATE procurement.vendor_invoices SET status='disputed' WHERE id=71");
+      expect((await completion(10)).get(10)?.complete).toBe(false);
+      await query("UPDATE procurement.vendor_invoices SET status='approved' WHERE id=71");
+      await query("UPDATE procurement.inbound_freight_costs SET actual_cents=5001 WHERE id=31");
+      expect((await completion(10)).get(10)?.complete).toBe(false);
+      await query("UPDATE procurement.inbound_freight_costs SET actual_cents=5000 WHERE id=31");
+      expect((await completion(10)).get(10)?.complete).toBe(true);
+      await query("UPDATE inventory.inventory_lots SET cost_provisional=1 WHERE po_line_id=21");
+      expect((await completion(10)).get(10)).toMatchObject({ complete: false, reason: "VALUATION_PROVISIONAL" });
+    });
     it("requires a signed-in approver, strict scoped input and a durable command key through the public API", async () => {
       await prepare();
       const app = express();
@@ -287,6 +347,13 @@ export function registerValuationCases(fixture: {
       expect((await query("SELECT charge_confirmation FROM procurement.valuation_approvals")).rows)
         .toEqual([{ charge_confirmation: "no_charges" }]);
       expect((await amounts())[0]).toMatchObject({ cost_provisional: 0, landed: "0" });
+      expect((await completion(10)).get(10)).toMatchObject({ complete: true, notApplicable: false });
+      await fixture.consume();
+      expect((await completion(10)).get(10)?.complete).toBe(true);
+      await query("INSERT INTO procurement.po_landed_costs(purchase_order_id,cost_type,amount_cents) VALUES(10,'duty',1)");
+      expect((await completion(10)).get(10)?.complete).toBe(false);
+      expect(await action().approve(await action().preview())).toMatchObject({ httpStatus: 200 });
+      expect((await completion(10)).get(10)?.complete).toBe(true);
     });
   });
 }

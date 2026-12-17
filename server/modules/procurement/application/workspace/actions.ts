@@ -1,5 +1,5 @@
 import {
-  actionDestinations, type WorkspaceAction, type WorkspaceActionId, type WorkspaceSnapshot,
+  actionDestinations, type OrderCompletion, type WorkspaceAction, type WorkspaceActionId, type WorkspaceSnapshot,
 } from "@shared/procurement/workspace";
 import type { WorkspaceAuthority } from "./authority";
 
@@ -7,6 +7,7 @@ import type { WorkspaceAuthority } from "./authority";
  * review the actual document and authorize each effect at execution time. */
 export function orderActions(
   snapshot: WorkspaceSnapshot, authority: WorkspaceAuthority, approvalAllowed: boolean,
+  completion?: OrderCompletion,
 ): { actions: WorkspaceAction[]; primaryActionId: WorkspaceActionId | null } {
   const { order, balances, exceptions } = snapshot;
   const { status, physicalStatus } = order;
@@ -28,7 +29,7 @@ export function orderActions(
     add("exceptions", "Review purchasing exceptions");
   }
   if (approvalAllowed) add("approve", "Review approval");
-  if (status === "draft" && !terminal && permissions.has("purchasing:edit")) add("edit", "Edit order");
+  if (status === "draft" && !terminal && !order.recommendationOwned && permissions.has("purchasing:edit")) add("edit", "Edit order");
   if (!terminal && status === "approved" && permissions.has("purchasing:create")) add("dispatch", "Review supplier delivery");
   if (balances.pendingPutawayPieces !== null && balances.pendingPutawayPieces > 0 && permissions.has("inventory:adjust")) {
     add("putaway", "Open putaway queue");
@@ -44,6 +45,10 @@ export function orderActions(
   if (snapshot.sources.shipments.length || !terminal) add("shipments", "Shipments and costs");
   if (!actions.some(item => item.id === "invoices")) add("invoices", "Bills");
   add("payments", "Payments");
+  if (completion?.costing.actionId && permissions.has("purchasing:approve")) add("costing", "Review final costs");
   add("history", "Order history");
-  return { actions, primaryActionId: actions[0]?.id ?? null };
+  const next = completion && [completion.physical, completion.financial, completion.costing]
+    .find(stage => stage.actionId && actions.some(action => action.id === stage.actionId))?.actionId;
+  const priority = actions.find(item => ["approve", "edit", "dispatch", "putaway", "exceptions"].includes(item.id));
+  return { actions, primaryActionId: priority?.id ?? next ?? actions[0]?.id ?? null };
 }

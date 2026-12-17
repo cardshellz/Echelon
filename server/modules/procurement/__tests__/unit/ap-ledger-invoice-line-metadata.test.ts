@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+// Model the absence of direct freight claims separately from shipment ownership.
+vi.mock("../../infrastructure/direct-charge-link.repository", () => ({
+  readOrdersWithDirectInvoice: vi.fn(async (): Promise<number[]> => []),
+}));
+
 // These owner fixtures isolate financial state changes. The real PostgreSQL
 // cost suites verify the shared graph lock and its transaction ordering.
 vi.mock("../../../inventory/infrastructure/cost-evidence.repository", async (importOriginal) => ({
@@ -92,6 +97,17 @@ describe("invoice line metadata preserves recorded economics", () => {
     vi.setSystemTime(fixedTime);
   });
   afterEach(() => vi.useRealTimers());
+
+  it("refuses an edit when a direct charge already relies on this invoice", async () => {
+    const state = configure(fixture());
+    const { readOrdersWithDirectInvoice } = await import("../../infrastructure/direct-charge-link.repository");
+    vi.mocked(readOrdersWithDirectInvoice).mockResolvedValueOnce([9]);
+    const { updateInvoiceLine } = await import("../../application/ap-ledger.service");
+    await expect(updateInvoiceLine(33, { notes: "Edited" }, "operator-9"))
+      .rejects.toMatchObject({ statusCode: 409, details: { code: "AP_DIRECT_CHARGE_CLAIM", invoiceId: 12 } });
+    expect(readOrdersWithDirectInvoice).toHaveBeenCalledWith(mocks.db, 12);
+    expect(state.writes).toHaveLength(0);
+  });
 
   it("preserves an imported total and matching state, skips financial projection, and audits metadata", async () => {
     const record = fixture();

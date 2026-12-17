@@ -16,8 +16,8 @@ const settingsFixture = () => ({
   revision: 0,
   futureServerField: { preserved: true },
 });
-const available = ["requireApproval", "hideIncotermsDomestic", "useNewPoEditor", "useNewReorderCockpit"];
-const unavailable = ["autoSendOnApprove", "requireAcknowledgeBeforeReceive", "enableShipmentTracking", "autoPutawayLocation", "autoCloseOnReconcile", "oneClickReceiveStart"];
+const available = ["requireApproval", "hideIncotermsDomestic", "useNewPoEditor", "useNewReorderCockpit", "autoCloseOnReconcile"];
+const unavailable = ["autoSendOnApprove", "requireAcknowledgeBeforeReceive", "enableShipmentTracking", "autoPutawayLocation", "oneClickReceiveStart"];
 
 async function setup(page: Page, canEdit = true) {
   const failures = await installFixtures(page);
@@ -85,8 +85,29 @@ test("an admin with purchasing view but no settings-write capability can only in
   await expect(page.getByRole("switch")).toHaveCount(10);
   for (const control of await page.getByRole("switch").all()) await expect(control).toBeDisabled();
   await expect(page.getByRole("switch", { name: "Auto-send on approve", exact: true })).toBeChecked();
+  await expect(page.getByRole("switch", { name: "Auto-close on reconcile", exact: true })).toBeChecked();
   // Even clicking the disabled DOM control cannot dispatch the mutation.
   await page.getByRole("switch", { name: "Require approval", exact: true }).evaluate((element) => (element as HTMLButtonElement).click());
+  expect(failures).toEqual([]);
+});
+
+test("automatic closure uses the settings owner and labels the separate pilot gate", async ({ page }) => {
+  const { saved, failures } = await setup(page);
+  const writes: unknown[] = [];
+  await page.route("**/api/settings/procurement", async route => {
+    if (route.request().method() !== "PATCH") return route.fallback();
+    writes.push({ body: route.request().postDataJSON(), key: route.request().headers()["idempotency-key"] });
+    saved.autoCloseOnReconcile = false;
+    saved.revision++;
+    await route.fulfill({ json: saved });
+  });
+  await page.goto("/settings/procurement");
+  const setting = page.locator('[data-setting="autoCloseOnReconcile"]');
+  await expect(setting).toContainText("Automatic status updates also require approval for the pilot.");
+  await expect(setting.getByRole("switch")).toBeChecked();
+  await setting.getByRole("switch").click();
+  await expect(setting.getByRole("switch")).not.toBeChecked();
+  expect(writes).toEqual([{ key: expect.any(String), body: { key: "autoCloseOnReconcile", value: false, expectedRevision: 0 } }]);
   expect(failures).toEqual([]);
 });
 

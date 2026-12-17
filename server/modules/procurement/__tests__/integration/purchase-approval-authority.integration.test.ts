@@ -35,6 +35,20 @@ afterAll(() => vi.unstubAllEnvs());
 // Redirect only the connection boundary. HTTP permission middleware, identity
 // queries, purchase application service, policy and audit writes remain real.
 const connection = vi.hoisted(() => ({ database: null as any }));
+// This isolated approval fixture lacks settlement and valuation tables.
+// Verify the real identity lock here. The full-stack order-completion suite
+// exercises the owner decisions, authorization and journal without doubles.
+vi.mock("../../application/ap-completion", () => ({
+  readWorkspaceApEvidence: async () => undefined,
+  readApCompletion: async () => new Map(),
+}));
+vi.mock("../../application/valuation-completion", () => ({ readValuationCompletion: async () => new Map() }));
+vi.mock("../../application/completion-checkpoint", async importOriginal => ({
+  ...await importOriginal<typeof import("../../application/completion-checkpoint")>(),
+  inspectCompletion: async () => ({ completion: { state: "closed" }, version: "a".repeat(64) }),
+  checkpointCompletion: async () => ({ checkpointId: "1", state: "closed", version: "b".repeat(64) }),
+}));
+
 vi.mock("../../../../db", () => ({ db: new Proxy({}, {
   get(_target, property) {
     if (!connection.database) throw new Error("Approval test database not initialized");

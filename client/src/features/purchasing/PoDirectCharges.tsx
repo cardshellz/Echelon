@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Link } from "wouter";
 import { z } from "zod";
 import { formatIntegerCents } from "@shared/utils/format-integer-cents";
 import { poLandedCostsResponseSchema, type PoLandedCostsResponse, type PoLandedCostRecord,
@@ -14,6 +15,9 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { createFinancialCommandIntentStore, financialCommandFetchJson, financialCommandNeedsRecovery,
   financialCommandRetryDelay, shouldRetryFinancialCommand } from "@/lib/financial-command";
 import { useToast } from "@/hooks/use-toast";
+import { useAuth } from "@/lib/auth";
+import { useProcurementNavigation } from "@/hooks/use-procurement-navigation";
+import { DirectChargeBillLink } from "./DirectChargeBillLink";
 
 const savedChargeSchema = poLandedCostsResponseSchema.extend({
   revaluation: z.object({
@@ -39,6 +43,10 @@ export function PoDirectCharges({ costs, canManage, linked }: {
   const store = useRef(createFinancialCommandIntentStore(() => crypto.randomUUID()));
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const { user, hasPermission } = useAuth();
+  const navigation = useProcurementNavigation();
+  const canLink = hasPermission("purchasing", "view") && hasPermission("purchasing", "edit")
+    && hasPermission("purchasing", "approve");
   const selected = selection?.charge;
   const removing = selection?.operation === "remove";
   const canRemove = canManage && !linked && !costs.hasActiveInboundShipment;
@@ -100,7 +108,11 @@ export function PoDirectCharges({ costs, canManage, linked }: {
   const busy = save.isPending || review.pending;
   return (
     <section aria-label="Direct PO charges" className="space-y-2">
-      <h3 className="text-sm font-medium">Direct PO charges</h3>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-medium">Direct PO charges</h3>
+        {user && canLink && <DirectChargeBillLink key={`${user.id}:${costs.purchaseOrderId}`} costs={costs}
+          userId={user.id} available={canManage && !busy} />}
+      </div>
       {costs.charges.map(charge => (
         <div key={charge.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
           <div className="min-w-0 break-words">
@@ -110,7 +122,8 @@ export function PoDirectCharges({ costs, canManage, linked }: {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {costs.pendingChargeIds?.includes(charge.id) && <Badge variant="outline">Needs allocation</Badge>}
-            {charge.vendorInvoiceId !== null && <Badge variant="outline">Managed by AP</Badge>}
+            {charge.vendorInvoiceId !== null && <Link className="text-sm text-primary underline"
+              href={navigation.childHref(`/ap-invoices/${charge.vendorInvoiceId}`)}>Managed by AP</Link>}
             <span className="font-medium tabular-nums">{formatIntegerCents(charge.amountCents, charge.currency)}</span>
             {canManage && charge.vendorInvoiceId === null && (
               <Button type="button" size="sm" variant="outline" disabled={busy}

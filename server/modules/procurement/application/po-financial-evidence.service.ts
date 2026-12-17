@@ -12,10 +12,8 @@ import {
   type PoFinancialEvidenceInput,
 } from "../domain/po-financial-evidence";
 import { buildPoFinancialWorkflow } from "../domain/po-financial-workflow";
-import {
-  readPoFinancialEvidenceSourcesWithClient,
-  type PoFinancialEvidenceDatabase,
-} from "../infrastructure/po-financial-evidence.repository";
+import type { PoFinancialEvidenceDatabase } from "../infrastructure/po-financial-evidence.repository";
+import { readReviewedPoFinancialEvidenceSourcesWithClient } from "../infrastructure/po-reviewed-financial-evidence.repository";
 
 export function createPoFinancialEvidenceService(
   database: PoFinancialEvidenceDatabase,
@@ -26,7 +24,7 @@ export function createPoFinancialEvidenceService(
     const ids = poFinancialEvidenceIdSchema.array().parse(purchaseOrderIds);
     if (ids.length === 0) return new Map();
     return database.transaction(
-      (tx) => readPoFinancialEvidenceSourcesWithClient(tx, ids),
+      (tx) => readReviewedPoFinancialEvidenceSourcesWithClient(tx, ids),
       { isolationLevel: "repeatable read", accessMode: "read only" },
     );
   }

@@ -1,3 +1,5 @@
+import { db } from "../../../../db";
+import { registerDirectChargeInvoiceRoutes } from "./direct-charge-invoice.routes";
 import { DocumentNumberError } from "../../../../platform/document-numbering/document-number";
 import { registerSupplierReturnRoutes } from "./supplier-return.routes";
 import { SupplierCreditEvidenceError } from "../../infrastructure/supplier-credit-settlement.repository";
@@ -55,6 +57,7 @@ function sendFinancialCommandError(res: any, error: FinancialCommandError): any 
 }
 
 export function registerApLedgerRoutes(app: Express) {
+  registerDirectChargeInvoiceRoutes(app, db);
   registerInvoiceTransitionPreviewRoutes(app);
   registerInvoiceCostReviewPreviewRoute(app, previewInvoiceCostReview);
   registerSupplierCreditRoutes(app);

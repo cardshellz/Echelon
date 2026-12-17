@@ -90,8 +90,8 @@ test("a closed PO retains posted freight and offers direct supplier follow-ups w
   } }));
   await page.goto("/purchase-orders/17?tab=lines");
   const closed = page.getByTestId("po-closed-summary");
-  await expect(closed).toContainText("This purchase order is closed");
-  await expect(closed).toContainText("They do not reopen this PO.");
+  await expect(closed).toContainText("Receiving is closed");
+  await expect(closed).toContainText("Check the order overview for payment and costing progress.");
   await expect(page.getByRole("button", { name: "Close PO", exact: true })).toHaveCount(0);
   await expect(page.getByText(/shipment lines have an inventory cost exception/)).toHaveCount(0);
   await page.getByRole("button", { name: "Review costs", exact: true }).click();

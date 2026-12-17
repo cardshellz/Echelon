@@ -5,6 +5,14 @@ import { installFixtures, po } from "./procurement-fixtures";
 const endpoint = "/api/v1/procurement/orders/17";
 const overview = "/procurement/orders/17";
 const version = "c".repeat(64);
+function progress(): NonNullable<ProcurementWorkspace["completion"]> {
+  return {
+    state: "open", label: "In progress",
+    physical: { state: "open", label: "Partially received", detail: "600 pieces still expected.", actionId: "receive" },
+    financial: { state: "review_required", label: "Approval needed", detail: "Review the supplier invoice.", actionId: "invoices" },
+    costing: { state: "open", label: "Provisional costs", detail: "Review final costs after receiving.", actionId: null },
+  };
+}
 function fixture(): ProcurementWorkspace {
   return {
     version, approvalReview: null,
@@ -63,14 +71,17 @@ async function prepare(page: Page, permissions?: string[]) {
 const link = (page: Page, name: string) => page.getByRole("link", { name, exact: true });
 const back = (page: Page) => link(page, "Back to order overview #17");
 
-test("overview keeps the list search, filters and keyboard focus through shipment navigation", async ({ page }, info) => {
-  const { failures } = await prepare(page);
+test("overview keeps list filters, expanded details and keyboard focus through shipment navigation", async ({ page }, info) => {
+  const { state, failures } = await prepare(page);
+  state.view.completion = progress();
+  state.view.actions.push({ id: "invoices", owner: "ap", label: "Review bills", href: "/purchase-orders/17?tab=invoices" });
   await page.goto("/purchase-orders");
   const search = page.getByPlaceholder("Search PO#, reference...");
   const reference = "TEST-PO-17 & cartons 5+2! %23";
   await search.fill(reference);
-  await page.getByTestId("scope-all").click();
+  await page.getByTestId("scope-active").click();
   const selected = link(page, "Overview for TEST-PO-17");
+  await expect(selected).toHaveText("TEST-PO-17");
   await selected.focus();
   await page.keyboard.press("Enter");
   const workspace = page.getByTestId("procurement-order-workspace");
@@ -78,13 +89,18 @@ test("overview keeps the list search, filters and keyboard focus through shipmen
   await expect(workspace.getByLabel("Order balances")).toContainText("$2,000.00");
   await expect(workspace.getByLabel("Order balances").getByText("400", { exact: true })).toBeVisible();
   await expect(workspace.getByRole("link", { name: "Find delivery" })).toHaveCount(1);
+  await expect(workspace.getByRole("region", { name: "Physical" })).toContainText("600 pieces still expected.");
+  await expect(workspace.getByRole("region", { name: "Financial" })).toContainText("Approval needed");
+  await expect(workspace.getByRole("region", { name: "Costing" })).toContainText("Provisional costs");
+  await expect(link(page, "Review bills")).toHaveCount(1);
   await expect(workspace.locator("form")).toHaveCount(0);
   await page.evaluate(() => document.fonts.ready);
   await expect(page.getByRole("navigation", { name: "Order navigation" })).toBeInViewport();
   await workspace.getByText("Kraft mailer", { exact: true }).click();
   await expect(workspace.getByText("Open", { exact: true }).first()).toBeVisible();
-  await workspace.getByText("Kraft mailer", { exact: true }).click();
   await page.screenshot({ path: info.outputPath("overview.png") });
+  await workspace.getByText("Balance details").click();
+  await expect(workspace.getByText("Unapplied advances")).toBeVisible();
   const shipment = link(page, "TEST-SHIP-42");
   await shipment.focus();
   await page.keyboard.press("Enter");
@@ -92,9 +108,12 @@ test("overview keeps the list search, filters and keyboard focus through shipmen
   await page.reload();
   await back(page).click();
   await expect(shipment).toBeFocused();
+  await expect(workspace.getByText("Open", { exact: true }).first()).toBeVisible();
+  await expect(workspace.getByText("Unapplied advances")).toBeVisible();
   await page.getByRole("navigation", { name: "Order navigation" }).getByRole("link").click();
   await expect(search).toHaveValue(reference);
-  await expect(page).toHaveURL(/scope=all/);
+  await expect(page).toHaveURL(/scope=active/);
+  await expect(page.getByTestId("scope-active")).toHaveAttribute("aria-pressed", "true");
   await expect(selected).toBeFocused();
   expect(failures).toEqual([]);
 });
@@ -125,6 +144,86 @@ test("reads lead to the original receiving, putaway and payment screens with no 
   expect(failures).toEqual([]);
 });
 
+test("the default list includes legacy closed orders and restores the selected page and focus", async ({ page }, info) => {
+  const { state, failures } = await prepare(page);
+  const requests: URLSearchParams[] = [];
+  await page.route("**/api/purchase-orders?*", route => {
+    const params = new URL(route.request().url()).searchParams;
+    requests.push(params);
+    const id = params.get("offset") === "50" ? 17 : 19;
+    return route.fulfill({ json: { purchaseOrders: [{ ...po(id), createdAt: "2026-01-03T16:00:00Z",
+      status: "closed", physicalStatus: "short_closed", vendor: { name: "Northstar Packaging" }, currency: "USD" }], total: 51 } });
+  });
+  Object.assign(state.view.order, { status: "closed", physicalStatus: "short_closed" });
+  await page.goto("/purchase-orders");
+  const pages = page.getByRole("navigation", { name: "purchase orders pages" });
+  await pages.getByRole("button", { name: "Next" }).click();
+  await expect(pages).toContainText("51–51 of 51");
+  await expect(page.getByText("Closed short", { exact: true }).filter({ visible: true })).toBeVisible();
+  await page.screenshot({ path: info.outputPath("purchase-orders.png") });
+  await page.getByText("Northstar Packaging", { exact: true }).filter({ visible: true }).click();
+  const area = page.getByTestId("procurement-order-workspace");
+  await expect(area).toBeVisible();
+  // Older responses must not turn a legacy status into overall completion.
+  await expect(area.getByRole("region", { name: "Order progress" })).toHaveCount(0);
+  await expect(area.getByText("Closed", { exact: true })).toHaveCount(1); // receipt only
+  await page.getByRole("navigation", { name: "Order navigation" }).getByRole("link").click();
+  await expect(link(page, "Overview for TEST-PO-17")).toBeFocused();
+  await expect(pages).toContainText("51–51 of 51");
+  expect(requests.every(request => !request.has("status") && request.get("limit") === "50")).toBe(true);
+  expect(requests.at(-1)?.get("offset")).toBe("50");
+  expect(failures).toEqual([]);
+});
+
+test("unverified purchase IDs and money cannot become list links or draft actions", async ({ page }) => {
+  const { failures } = await prepare(page);
+  const draft = { ...po(17), status: "draft", physicalStatus: "draft", createdAt: "2026-01-03T16:00:00Z", currency: "USD" };
+  const payloads = [[{ ...draft, id: 0 }], [draft, draft], [{ ...draft, totalCents: Number.MAX_SAFE_INTEGER + 1 }]];
+  let attempt = 0;
+  await page.route("**/api/purchase-orders?*", route => {
+    const rows = payloads[attempt] ?? [draft];
+    return route.fulfill({ json: { purchaseOrders: rows, total: rows.length } });
+  });
+  await page.goto("/purchase-orders?status=draft");
+  const reload = page.getByRole("button", { name: "Reload purchase orders" });
+  while (attempt < payloads.length) {
+    await expect(reload).toBeVisible();
+    await expect(link(page, "Overview for TEST-PO-17")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Delete draft TEST-PO-17" })).toHaveCount(0);
+    attempt++;
+    await reload.click();
+  }
+  await expect(link(page, "Overview for TEST-PO-17")).toBeVisible();
+  await expect(page.getByTestId("scope-draft")).toHaveAttribute("aria-pressed", "true");
+  expect(failures).toEqual([]);
+});
+
+test("costing goes to the existing review without starting a preview or posting", async ({ page }) => {
+  const { state, failures } = await prepare(page);
+  const writes: string[] = [];
+  page.on("request", request => {
+    if (new URL(request.url()).pathname.startsWith("/api/") && request.method() !== "GET") writes.push(request.url());
+  });
+  state.view.completion = { ...progress(), state: "review_required", label: "Review required",
+    physical: { state: "complete", label: "Received", detail: "All deliveries accounted for.", actionId: null },
+    financial: { state: "complete", label: "Settled", detail: "All invoices paid.", actionId: null },
+    costing: { state: "review_required", label: "Final costs pending", detail: "Check the freight bill.", actionId: "costing" },
+  };
+  state.view.primaryActionId = "costing";
+  state.view.actions = [{ id: "costing", owner: "costing", label: "Review costs", href: "/purchase-orders/17?tab=lifecycle&review=costing" }];
+  await page.goto(overview);
+  const action = link(page, "Review costs");
+  await expect(action).toHaveCount(1);
+  await action.click();
+  await expect(page.getByRole("tab", { name: "Lifecycle" })).toHaveAttribute("data-state", "active");
+  await expect(page.getByRole("button", { name: "Review final costs", exact: true })).toBeFocused();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await back(page).click();
+  await expect(action).toBeFocused();
+  expect(writes).toEqual([]);
+  expect(failures).toEqual([]);
+});
+
 test("zero, unknown and restricted values stay distinct, including a narrow dark appearance", async ({ page }, info) => {
   const { state, failures } = await prepare(page, ["purchasing:view"]);
   const view = state.view;
@@ -136,6 +235,10 @@ test("zero, unknown and restricted values stay distinct, including a narrow dark
   view.sources.receipts[0].href = null;
   view.primaryActionId = null;
   view.actions = [];
+  const completion = progress();
+  completion.physical.actionId = null;
+  completion.financial.actionId = null;
+  view.completion = completion;
   view.exceptions = [{ owner: "ap", sourceId: null, code: "REVIEW", message: "Check the invoice allocations." }];
   await page.goto(overview);
   const area = page.getByTestId("procurement-order-workspace");
@@ -150,8 +253,26 @@ test("zero, unknown and restricted values stay distinct, including a narrow dark
   await expect(area.getByText("$600.00", { exact: true }).first()).toBeVisible();
   await page.evaluate(() => document.documentElement.classList.add("dark"));
   await page.setViewportSize({ width: 320, height: 700 });
+  await area.getByRole("region", { name: "Order progress" }).scrollIntoViewIfNeeded();
   expect(await page.locator("[data-app-scroll-container]").evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
   await page.screenshot({ path: info.outputPath("narrow-dark.png") });
+  expect(failures).toEqual([]);
+});
+
+test("a workspace outage retains read-only navigation to Purchasing and a retry with context", async ({ page }) => {
+  const { state, failures } = await prepare(page, ["purchasing:view"]);
+  state.status = 503;
+  await page.goto(overview + "?scope=all&search=TEST&expanded=balances");
+  await link(page, "Open purchase record").click();
+  await expect(page.getByRole("tab", { name: "Lifecycle" })).toHaveAttribute("data-state", "active");
+  await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
+  await back(page).click();
+  const retry = page.getByRole("button", { name: "Retry order" });
+  await expect(retry).toBeVisible();
+  state.status = 200;
+  await retry.click();
+  await expect(page.getByText("Unapplied advances", { exact: true })).toBeVisible();
+  expect(new URL(page.url()).searchParams.get("search")).toBe("TEST");
   expect(failures).toEqual([]);
 });
 
@@ -169,6 +290,7 @@ test("a failed refresh or mismatched response hides old data and permissions unt
   const retry = page.getByRole("button", { name: "Retry order" });
   await retry.click();
   await expect(page.getByText(/version could not be verified/)).toBeVisible();
+  await expect(link(page, "Open purchase record")).toHaveCount(0);
   await expect(retry).toBeFocused();
   await expect(area).toHaveCount(0);
   state.etag = '"' + version + '"';
@@ -177,6 +299,7 @@ test("a failed refresh or mismatched response hides old data and permissions unt
   state.status = 403;
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   await expect(page.getByText(/no longer have access/)).toBeVisible();
+  await expect(link(page, "Open purchase record")).toHaveCount(0);
   await expect(area).toHaveCount(0);
   await expect(retry).toHaveCount(0);
   expect(failures).toEqual([]);

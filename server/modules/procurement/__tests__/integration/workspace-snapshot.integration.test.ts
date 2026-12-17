@@ -5,6 +5,8 @@ import * as schema from "@shared/schema";
 import { createInventoryCutoverTestDatabase, type InventoryCutoverTestDatabase } from "../../../inventory/__tests__/fixtures/inventory-cutover-database";
 import { purchaseApprovalLinesFingerprint } from "../../application/purchase-approval-review";
 import { readWorkspaceSnapshot } from "../../application/workspace/snapshot";
+import { orderActions } from "../../application/workspace/actions";
+import type { WorkspaceAuthority } from "../../application/workspace/authority";
 import { installWorkspaceTables } from "./workspace-snapshot.fixture";
 
 const run = process.env.ECHELON_TEST_DATABASE_URL && process.env.ECHELON_TEST_DATABASE_DISPOSABLE === "true" ? describe : describe.skip;
@@ -36,6 +38,42 @@ run.sequential("Procurement owner reads in a single PostgreSQL snapshot", () => 
     statements.length = 0;
     expect(await snapshot(1000)).toBeNull();
     expect(statements.filter(text => /^select/i.test(text))).toHaveLength(1);
+  });
+
+  it("keeps recommendation drafts reviewable but omits edit for either a handoff or a legacy marker", async () => {
+    const viewer: WorkspaceAuthority = {
+      actorType: "user", actorId: "buyer", principalId: "buyer", delegationId: null, organizationId: "org",
+      policyVersion: "v1", permissions: ["purchasing:view", "purchasing:edit"], canApprove: false,
+      approvedLimitCents: null, independentApprovalFromCents: null, effectiveAt: "2026-10-15T14:00:00.000Z",
+    };
+    const read = async () => {
+      const draft = await snapshot(91);
+      if (!draft) throw new Error("Expected draft");
+      return { version: draft.version, actions: orderActions(draft, viewer, false).actions.map(item => item.id) };
+    };
+    await context.pool.query(`
+      INSERT INTO procurement.purchase_orders(id,po_number,vendor_id,status,total_cents,created_by,updated_at)
+        VALUES (91,'PO-91',1,'draft',10000,'creator','2026-10-15 14:00:00');
+      INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,product_id,sku,order_qty,unit_cost_cents,line_total_cents)
+        VALUES (910,91,1,100,'COMMON-SKU',100,100,10000)`);
+    const ordinary = await read();
+    expect(ordinary.actions).toContain("edit");
+    for (const source of ["accepted_recommendation_handoff", "automatic_recommendation_handoff"]) {
+      await context.pool.query("UPDATE procurement.purchase_orders SET metadata=$1 WHERE id=91", [{ source }]);
+      const marked = await read();
+      expect(marked.version).not.toEqual(ordinary.version);
+      expect(marked.actions).not.toContain("edit");
+      expect(marked.actions).toContain("review");
+    }
+    await context.pool.query(`
+      UPDATE procurement.purchase_orders SET metadata=NULL WHERE id=91;
+      INSERT INTO procurement.purchasing_recommendation_po_handoffs
+        (id,accepted_decision_id,handoff_decision_id,purchase_order_id,purchase_order_line_id,recommendation_id,kind)
+        VALUES (901,501,502,91,910,'REC-91','manual')`);
+    const owned = await read();
+    expect(owned.version).not.toEqual(ordinary.version);
+    expect(owned.actions).not.toContain("edit");
+    expect(owned.actions).toContain("review");
   });
 
   it("binds approval to all persisted terms, including fees excluded from piece quantities", async () => {
@@ -153,7 +191,7 @@ run.sequential("Procurement owner reads in a single PostgreSQL snapshot", () => 
         credit_calendar_date,total_amount_cents,status,reason,created_by,created_at)
         VALUES (8,101,1,'{}','SUP-8','2026-10-02',1000,'approved','Damaged','operator',now());
       INSERT INTO procurement.supplier_credit_lines(supplier_credit_id,invoice_line_id,amount_cents,source_key,disposition,created_at)
-        VALUES (8,1,1000,'damaged','{}',now());
+        VALUES (8,1,1000,'price_reduction:product','{"kind":"price_reduction","component":"product"}',now());
       INSERT INTO procurement.supplier_credit_applications(supplier_credit_id,vendor_invoice_id,applied_amount_cents,actor_id,recorded_at,reason)
         VALUES (8,101,1000,'operator',now(),'Damaged')`);
     const paid = await snapshot(5);

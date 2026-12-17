@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { valuationApprovalResultSchema, valuationPreviewSchema, type ValuationPreview } from "@shared/procurement/valuation-approval";
 import { canonicalJson } from "@shared/utils/canonical-json";
@@ -44,7 +44,16 @@ function Impact({ review, finalized }: { review: ValuationPreview; finalized: bo
   </>;
 }
 
-export function ValuationApproval({ userId, orderId, label = "Review final costs" }: { userId: string; orderId: number; label?: string }) {
+export function ValuationApproval({ userId, orderId, label = "Review final costs", focusOnArrival }: {
+  userId: string; orderId: number; label?: string; focusOnArrival?: boolean;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!focusOnArrival) return;
+    // Opening the dialog requests a fresh preview. Navigation only focuses the trigger.
+    trigger.current?.focus({ preventScroll: true });
+    trigger.current?.scrollIntoView({ block: "center" });
+  }, [focusOnArrival]);
   const client = useQueryClient();
   const [store] = useState(() => createValuationIntentStore(userId, orderId, () => sessionStorage));
   const [open, setOpen] = useState(false);
@@ -124,7 +133,7 @@ export function ValuationApproval({ userId, orderId, label = "Review final costs
     setOpen(next);
     if (next) load();
   }}>
-    <DialogTrigger asChild><Button size="sm" variant="outline">{label}</Button></DialogTrigger>
+    <DialogTrigger asChild><Button ref={trigger} className="focus:ring-2 focus:ring-ring" size="sm" variant="outline">{label}</Button></DialogTrigger>
     <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
       <DialogHeader>
         <DialogTitle>{finalized ? "Approved costs" : review?.previous ? "Review cost changes" : "Review final costs"}</DialogTitle>

@@ -73,7 +73,7 @@ const snapshot = workspaceSnapshotSchema.parse({
   version: digest, approvalReview: review,
   order: {
     id: "42", poNumber: "PO-42", vendorId: "3", vendorName: "Test supplier", createdBy: "creator", currency: "USD",
-    status: "pending_approval", physicalStatus: "draft", financialStatus: "unbilled", totalCents: 5000,
+    recommendationOwned: false, status: "pending_approval", physicalStatus: "draft", financialStatus: "unbilled", totalCents: 5000,
     lines: [{ id: "1", sku: "PART", productName: null, ...pieces }],
   },
   balances: { ...pieces, unassignedPieces: 5, pendingPutawayPieces: 0, billedCents: 0, paidCents: 0, creditedCents: 0,

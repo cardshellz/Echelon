@@ -5,6 +5,6 @@ export function PurchaseOrderStatusBadge({ purchaseOrder }: { purchaseOrder: Pur
   const status = purchaseOrderStatus(purchaseOrder);
   return <Badge data-testid="purchase-order-status" variant={status.code === "cancelled" ? "destructive"
     : ["closed", "short_closed", "draft"].includes(status.code) ? "secondary" : "outline"}>
-    {status.label}
+    {status.code === "closed" ? "Receiving closed" : status.label}
   </Badge>;
 }

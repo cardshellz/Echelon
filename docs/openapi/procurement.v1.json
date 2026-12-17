@@ -262,6 +262,7 @@
           "putaway",
           "invoices",
           "payments",
+          "costing",
           "exceptions",
           "history"
         ]
@@ -506,6 +507,27 @@
           "payments": {"type": "array", "items": {"$ref": "#/components/schemas/AgentSource"}, "uniqueItems": true}
         }
       },
+      "CompletionStage": {
+        "type": "object", "additionalProperties": false,
+        "required": ["state", "label", "detail", "actionId"],
+        "properties": {
+          "state": {"enum": ["open", "complete", "not_applicable", "review_required"]},
+          "label": {"type": "string", "minLength": 1},
+          "detail": {"type": "string", "minLength": 1},
+          "actionId": {"anyOf": [{"$ref": "#/components/schemas/ActionId"}, {"type": "null"}]}
+        }
+      },
+      "OrderCompletion": {
+        "type": "object", "additionalProperties": false,
+        "required": ["state", "label", "physical", "financial", "costing"],
+        "properties": {
+          "state": {"enum": ["open", "closed", "cancelled", "review_required"]},
+          "label": {"type": "string", "minLength": 1},
+          "physical": {"$ref": "#/components/schemas/CompletionStage"},
+          "financial": {"$ref": "#/components/schemas/CompletionStage"},
+          "costing": {"$ref": "#/components/schemas/CompletionStage"}
+        }
+      },
       "HumanAction": {
         "type": "object",
         "additionalProperties": false,
@@ -569,6 +591,13 @@
           },
           {
             "properties": {
+              "id": {"type": "string", "enum": ["costing"]},
+              "owner": {"const": "costing"},
+              "href": {"type": "string", "pattern": "^/purchase-orders/[1-9][0-9]{0,9}\\?tab=lifecycle&review=costing$"}
+            }
+          },
+          {
+            "properties": {
               "id": {"type": "string", "enum": ["exceptions"]},
               "owner": {"const": "purchasing"},
               "href": {"type": "string", "pattern": "^/purchase-orders/[1-9][0-9]{0,9}\\?tab=exceptions$"}
@@ -616,6 +645,7 @@
           "approvalReview": {"anyOf": [{"$ref": "#/components/schemas/ApprovalReview"}, {"type": "null"}]},
           "balances": {"$ref": "#/components/schemas/Balances"},
           "costing": {"$ref": "#/components/schemas/Costing"},
+          "completion": {"$ref": "#/components/schemas/OrderCompletion"},
           "exceptions": {"type": "array", "items": {"$ref": "#/components/schemas/Exception"}},
           "sources": {"$ref": "#/components/schemas/HumanSources"},
           "actions": {
@@ -657,6 +687,7 @@
           "approvalReview": {"anyOf": [{"$ref": "#/components/schemas/ApprovalReview"}, {"type": "null"}]},
           "balances": {"$ref": "#/components/schemas/Balances"},
           "costing": {"$ref": "#/components/schemas/Costing"},
+          "completion": {"$ref": "#/components/schemas/OrderCompletion"},
           "exceptions": {"type": "array", "items": {"$ref": "#/components/schemas/Exception"}},
           "sources": {"$ref": "#/components/schemas/AgentSources"},
           "actions": {"type": "array", "items": {"$ref": "#/components/schemas/AgentAction"}, "maxItems": 1},
