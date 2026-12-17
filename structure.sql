@@ -4495,6 +4495,24 @@ END $$;
 
 
 --
+-- Name: guard_exclusive_package_output_definition(); Type: FUNCTION; Schema: inventory; Owner: -
+--
+
+CREATE FUNCTION inventory.guard_exclusive_package_output_definition() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.exclusive_package_outputs IS DISTINCT FROM OLD.exclusive_package_outputs THEN
+      RAISE EXCEPTION 'Exclusive package output limits require a new model version' USING ERRCODE = '23514';
+    END IF;
+  END IF;
+  RETURN NEW;
+END
+$$;
+
+
+--
 -- Name: guard_initial_listing_quantity_evidence(); Type: FUNCTION; Schema: inventory; Owner: -
 --
 
@@ -6879,6 +6897,56 @@ BEGIN
   END IF;
   RETURN NULL;
 END;
+$$;
+
+
+--
+-- Name: validate_sealed_exclusive_package_outputs(); Type: FUNCTION; Schema: inventory; Owner: -
+--
+
+CREATE FUNCTION inventory.validate_sealed_exclusive_package_outputs() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  model inventory.transformation_model_versions%ROWTYPE;
+BEGIN
+  SELECT * INTO model FROM inventory.transformation_model_versions WHERE id = NEW.id;
+  IF NOT FOUND OR model.lifecycle_status <> 'sealed'
+    OR COALESCE(jsonb_array_length(model.exclusive_package_outputs), 0) = 0 THEN
+    RETURN NULL;
+  END IF;
+  IF model.inventory_behavior IS DISTINCT FROM 'package_hierarchy' OR EXISTS (
+    SELECT 1
+    FROM jsonb_to_recordset(model.exclusive_package_outputs) AS l("sourceVariantId" int, "destinationVariantId" int)
+    LEFT JOIN catalog.product_variants s ON s.id = l."sourceVariantId" AND s.product_id = model.product_id AND s.is_active
+    LEFT JOIN catalog.product_variants d ON d.id = l."destinationVariantId" AND d.product_id = model.product_id AND d.is_active
+    WHERE s.id IS NULL OR d.id IS NULL OR s.id = d.id
+  ) OR EXISTS (
+    SELECT 1 FROM jsonb_to_recordset(model.exclusive_package_outputs) AS l("sourceVariantId" int)
+    GROUP BY l."sourceVariantId" HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION 'Invalid exclusive package output limits' USING ERRCODE = '23514';
+  END IF;
+
+  IF EXISTS (
+    WITH RECURSIVE limits AS (
+      SELECT l."sourceVariantId" AS source_id, l."destinationVariantId" AS only_id
+      FROM jsonb_to_recordset(model.exclusive_package_outputs) AS l("sourceVariantId" int, "destinationVariantId" int)
+    ), routes(source_id, to_id) AS (
+      SELECT source_id, source_id FROM limits
+      UNION
+      SELECT r.source_id, p.destination_variant_id
+      FROM routes r
+      JOIN inventory.transformation_model_paths p ON p.source_variant_id = r.to_id
+      WHERE p.model_id = model.id AND p.authority_state = 'allowed'
+    )
+    SELECT 1 FROM routes r JOIN limits l ON l.source_id = r.source_id
+    WHERE r.to_id <> l.source_id AND r.to_id <> l.only_id
+  ) THEN
+    RAISE EXCEPTION 'Approved conversion routes violate an exclusive package output' USING ERRCODE = '23514';
+  END IF;
+  RETURN NULL;
+END
 $$;
 
 
@@ -10716,6 +10784,54 @@ END $$;
 
 
 --
+-- Name: check_dispatched_replacement(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.check_dispatched_replacement() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE source_id integer;
+BEGIN
+  IF TG_TABLE_NAME='receiving_lines' THEN source_id:=NEW.id;
+  ELSE source_id:=NEW.receiving_line_id; END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM procurement.receiving_lines l WHERE l.id=source_id
+    AND l.replacement_pieces=(SELECT COALESCE(sum(r.base_pieces),0) FROM procurement.supplier_return_lines r
+      WHERE r.receiving_line_id=l.id AND r.resolution='replacement')
+    AND NOT EXISTS (SELECT 1 FROM procurement.supplier_return_lines r WHERE r.receiving_line_id=l.id AND r.resolution='replacement'
+      AND (r.receiving_order_id IS DISTINCT FROM l.receiving_order_id
+        OR r.purchase_order_line_id IS DISTINCT FROM l.purchase_order_line_id
+        OR (r.source_snapshot#>>'{sourceProof,origin,inboundShipmentLineId}')::int IS DISTINCT FROM l.inbound_shipment_line_id))
+  ) THEN RAISE EXCEPTION 'Replacement quantity differs from dispatched return evidence' USING ERRCODE='23514'; END IF;
+  RETURN NULL;
+END $$;
+
+
+--
+-- Name: check_po_dispatch_action(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.check_po_dispatch_action() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF NEW.email_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM procurement.po_email_outbox e WHERE e.id=NEW.email_id AND e.purchase_order_id=NEW.purchase_order_id
+      AND (NEW.kind<>'email' OR (e.status='queued' AND e.created_by=NEW.actor_id AND e.idempotency_key=NEW.command_key
+        AND e.document_source_revision=(SELECT source_revision FROM procurement.po_dispatch_documents WHERE id=NEW.document_id)))
+  ) THEN
+    RAISE EXCEPTION 'Dispatch must match the original PO email' USING ERRCODE='23514';
+  END IF;
+  IF NEW.external_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM procurement.po_dispatch_actions WHERE id=NEW.external_id AND kind='external'
+  ) THEN
+    RAISE EXCEPTION 'Confirmation must reference an external dispatch' USING ERRCODE='23514';
+  END IF;
+  RETURN NEW;
+END; $$;
+
+
+--
 -- Name: check_receiving_quarantine_constraint(); Type: FUNCTION; Schema: procurement; Owner: -
 --
 
@@ -10780,11 +10896,30 @@ BEGIN
       RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Receiving quarantine source line identity disagrees with its immutable observation';
     END IF;
   END IF;
+  -- The typed evidence must settle precisely the immutable source pack, never
+  -- a guessed variant or a different PO. The Purchasing owner values the line.
+  IF EXISTS (
+    SELECT 1 FROM procurement.receiving_quarantine_dispositions d
+      LEFT JOIN procurement.purchase_order_lines pol ON pol.id=observation.purchase_order_line_id
+    WHERE d.observation_id=p_observation_id AND (
+      (d.kind IN ('return_replacement','return_credit','scrap_credit','scrap_loss')
+        AND (pol.id IS NULL OR observation.condition='unexpected'
+          OR pol.product_id IS DISTINCT FROM observation.product_id))
+      OR (d.kind='unexpected_return' AND pol.id IS NOT NULL AND observation.condition<>'unexpected')
+      OR (d.kind IN ('return_credit','scrap_credit','scrap_loss') AND (
+        d.request_evidence#>'{settlement,purchaseOrderId}' IS DISTINCT FROM to_jsonb(pol.purchase_order_id)
+        OR d.request_evidence#>'{settlement,closedPieces}' IS DISTINCT FROM
+          to_jsonb(observation.units_per_variant_snapshot::bigint * d.observation_qty::bigint)
+      ))
+    )
+  ) THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Quarantine disposition must preserve exact purchase, product and piece evidence';
+  END IF;
   SELECT count(*) AS versions,coalesce(max(version_after),0) AS last_version,
     coalesce(sum(observation_qty::bigint) FILTER (WHERE kind='prepare_acceptance'),0) AS prepared,
     coalesce(sum(observation_qty::bigint) FILTER (WHERE kind='cancel_acceptance'),0) AS cancelled,
     coalesce(sum(observation_qty::bigint) FILTER (WHERE kind='receive'),0) AS received,
-    coalesce(sum(observation_qty::bigint) FILTER (WHERE kind='return'),0) AS returned
+    coalesce(sum(observation_qty::bigint) FILTER (WHERE acceptance_id IS NULL),0) AS returned
     INTO totals FROM procurement.receiving_quarantine_dispositions WHERE observation_id=p_observation_id;
   IF totals.versions<>observation.version OR totals.last_version<>observation.version
     OR totals.prepared-totals.cancelled-totals.received<>observation.awaiting_receipt_qty
@@ -11203,6 +11338,31 @@ END $$;
 
 
 --
+-- Name: guard_po_completion_event(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.guard_po_completion_event() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+BEGIN
+  IF TG_OP <> 'INSERT' THEN
+    RAISE EXCEPTION 'PO completion history is immutable' USING ERRCODE = '23514';
+  END IF;
+  IF NEW.valuation_approval_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM procurement.valuation_approvals a
+    WHERE a.id = NEW.valuation_approval_id AND a.purchase_order_id = NEW.purchase_order_id
+      AND a.source_version = NEW.evidence->>'valuationVersion'
+      AND a.id::text = NEW.evidence->>'approvalId'
+  ) THEN
+    RAISE EXCEPTION 'PO completion has inconsistent valuation evidence' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: guard_po_line_vendor_product_identity(); Type: FUNCTION; Schema: procurement; Owner: -
 --
 
@@ -11481,6 +11641,21 @@ BEGIN
     RAISE EXCEPTION 'Replaced invoice evidence is immutable' USING ERRCODE='23514';
   END IF;
   IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+  RETURN NEW;
+END $$;
+
+
+--
+-- Name: guard_replacement_credit(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.guard_replacement_credit() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM procurement.supplier_return_lines WHERE id=NEW.supplier_return_line_id AND resolution='replacement') THEN
+    RAISE EXCEPTION 'Replacement goods cannot receive a supplier credit' USING ERRCODE='23514';
+  END IF;
   RETURN NEW;
 END $$;
 
@@ -12181,6 +12356,29 @@ END $$;
 
 
 --
+-- Name: protect_ap_dispute_override_history(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.protect_ap_dispute_override_history() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE event_name CONSTANT text := 'ap_ledger.disputed_payment_override';
+BEGIN
+  IF TG_OP = 'TRUNCATE' THEN
+    IF EXISTS (SELECT 1 FROM public.audit_events WHERE action = event_name) THEN
+      RAISE EXCEPTION 'Cannot truncate disputed payment history' USING ERRCODE = '23514';
+    END IF;
+    RETURN NULL;
+  END IF;
+  IF OLD.action = event_name OR (TG_OP = 'UPDATE' AND NEW.action = event_name) THEN
+    RAISE EXCEPTION 'Disputed payment history is immutable' USING ERRCODE = '23514';
+  END IF;
+  IF TG_OP = 'UPDATE' THEN RETURN NEW; END IF;
+  RETURN OLD;
+END $$;
+
+
+--
 -- Name: protect_cost_report_delivery(); Type: FUNCTION; Schema: procurement; Owner: -
 --
 
@@ -12195,6 +12393,21 @@ BEGIN
     OR NEW.recorded_at IS DISTINCT FROM OLD.recorded_at
     OR (OLD.acknowledgement IS NOT NULL AND NEW IS DISTINCT FROM OLD)
   THEN RAISE EXCEPTION 'Reporting identity, payload and acknowledged history are immutable' USING ERRCODE='55000'; END IF;
+  RETURN NEW;
+END $$;
+
+
+--
+-- Name: protect_dispatched_replacement(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.protect_dispatched_replacement() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF NEW.replacement_pieces < OLD.replacement_pieces THEN
+    RAISE EXCEPTION 'Dispatched replacement history cannot be reduced' USING ERRCODE='23514';
+  END IF;
   RETURN NEW;
 END $$;
 
@@ -12215,6 +12428,66 @@ END $$;
 
 
 --
+-- Name: protect_receipt_correction_history(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.protect_receipt_correction_history() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE actions CONSTANT text[]:=ARRAY['procurement.receiving.receipt_corrected','procurement.purchasing.replacement_dispatched'];
+BEGIN
+  IF TG_OP='TRUNCATE' THEN
+    IF EXISTS(SELECT 1 FROM public.audit_events WHERE action=ANY(actions)) THEN
+      RAISE EXCEPTION 'Cannot truncate correction history' USING ERRCODE='23514';
+    END IF;
+    RETURN NULL;
+  END IF;
+  IF OLD.action=ANY(actions) OR (TG_OP='UPDATE' AND NEW.action=ANY(actions)) THEN
+    RAISE EXCEPTION 'Correction history is immutable' USING ERRCODE='23514';
+  END IF;
+  IF TG_OP='UPDATE' THEN RETURN NEW; END IF;
+  RETURN OLD;
+END $$;
+
+
+--
+-- Name: protect_receiving_posting_audit(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.protect_receiving_posting_audit() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  protected_actions CONSTANT text[] := ARRAY[
+    'procurement.receiving.posted',
+    'procurement.receiving.excess_confirmed',
+    'procurement.receiving.quarantine_recount',
+    'procurement.receiving.quarantine_acceptance_prepared',
+    'procurement.receiving.quarantine_acceptance_cancelled',
+    'procurement.receiving.quarantine_receipt_cancelled',
+    'procurement.purchasing.quarantine_closure'
+  ];
+BEGIN
+  IF TG_OP = 'TRUNCATE' THEN
+    IF EXISTS (SELECT 1 FROM public.audit_events WHERE action = ANY(protected_actions)) THEN
+      RAISE EXCEPTION USING ERRCODE='23514', MESSAGE='Cannot truncate receiving posting evidence';
+    END IF;
+    RETURN NULL;
+  END IF;
+  IF OLD.action = ANY(protected_actions) THEN
+    RAISE EXCEPTION USING ERRCODE='23514', MESSAGE='Receiving posting evidence is immutable';
+  END IF;
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.action = ANY(protected_actions) THEN
+      RAISE EXCEPTION USING ERRCODE='23514', MESSAGE='Cannot reclassify a historical event as a receiving posting';
+    END IF;
+    RETURN NEW;
+  END IF;
+  RETURN OLD;
+END $$;
+
+
+--
 -- Name: protect_shipment_history_corrections(); Type: FUNCTION; Schema: procurement; Owner: -
 --
 
@@ -12223,6 +12496,22 @@ CREATE FUNCTION procurement.protect_shipment_history_corrections() RETURNS trigg
     AS $$
 BEGIN
   RAISE EXCEPTION 'Approved shipment history corrections are immutable' USING ERRCODE = '23514';
+END;
+$$;
+
+
+--
+-- Name: protect_valuation_approval_history(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.protect_valuation_approval_history() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM procurement.valuation_approvals) THEN
+    RAISE EXCEPTION 'Cannot truncate valuation approval history' USING ERRCODE = '55000';
+  END IF;
+  RETURN NULL;
 END;
 $$;
 
@@ -12408,6 +12697,22 @@ $$;
 
 
 --
+-- Name: require_po_dispatch_intent(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.require_po_dispatch_intent() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM procurement.po_dispatch_actions
+    WHERE email_id=NEW.id AND kind='email' AND purchase_order_id=NEW.purchase_order_id) THEN
+    RAISE EXCEPTION 'Supplier email requires an approved dispatch' USING ERRCODE='23514';
+  END IF;
+  RETURN NEW;
+END; $$;
+
+
+--
 -- Name: require_quantity_correction_result(); Type: FUNCTION; Schema: procurement; Owner: -
 --
 
@@ -12444,6 +12749,29 @@ BEGIN
   RETURN NEW;
 END;
 $$;
+
+
+--
+-- Name: retain_po_dispatch_evidence(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.retain_po_dispatch_evidence() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF TG_TABLE_NAME='po_email_outbox' AND TG_OP='UPDATE' THEN
+    -- Preserve the 261 safety sweep for terminal rows with newly unsupported
+    -- content. The hold can only be added once, without any other change.
+    IF OLD.status='dead_letter' AND OLD.document_hold_reason IS NULL AND NEW.document_hold_reason IS NOT NULL
+      AND (to_jsonb(OLD)-'document_hold_reason'-'document_held_at') = (to_jsonb(NEW)-'document_hold_reason'-'document_held_at') THEN
+      RETURN NEW;
+    END IF;
+    IF OLD.id=NEW.id AND OLD.created_by IS NOT DISTINCT FROM NEW.created_by AND OLD.status NOT IN ('sent','dead_letter','partially_sent') THEN
+      RETURN NEW;
+    END IF;
+  END IF;
+  RAISE EXCEPTION 'Supplier dispatch evidence is immutable' USING ERRCODE='23514';
+END; $$;
 
 
 --
@@ -29742,6 +30070,8 @@ CREATE TABLE inventory.transformation_model_versions (
     supersession_reason character varying(1000),
     operator_input_hash character varying(64),
     inventory_behavior character varying(30),
+    exclusive_package_outputs jsonb,
+    CONSTRAINT transformation_exclusive_outputs_array CHECK (((exclusive_package_outputs IS NULL) OR ((jsonb_typeof(exclusive_package_outputs) = 'array'::text) AND (jsonb_array_length(exclusive_package_outputs) <= 100)))),
     CONSTRAINT transformation_model_versions_behavior_chk CHECK (((inventory_behavior IS NULL) OR ((inventory_behavior)::text = ANY ((ARRAY['physical_only'::character varying, 'package_hierarchy'::character varying, 'build_managed'::character varying])::text[])))),
     CONSTRAINT transformation_model_versions_hash_chk CHECK ((((definition_hash)::text ~ '^[0-9a-f]{64}$'::text) AND ((request_hash)::text ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT transformation_model_versions_lifecycle_chk CHECK (((((lifecycle_status)::text = 'draft'::text) AND (sealed_by IS NULL) AND (sealed_at IS NULL) AND (retired_by IS NULL) AND (retired_at IS NULL) AND (superseded_by IS NULL) AND (superseded_at IS NULL) AND (supersession_reason IS NULL)) OR (((lifecycle_status)::text = 'sealed'::text) AND ((validation_state)::text = 'valid'::text) AND (sealed_by IS NOT NULL) AND (btrim((sealed_by)::text) <> ''::text) AND (sealed_at IS NOT NULL) AND (retired_by IS NULL) AND (retired_at IS NULL) AND (superseded_by IS NULL) AND (superseded_at IS NULL) AND (supersession_reason IS NULL)) OR (((lifecycle_status)::text = 'retired'::text) AND (sealed_by IS NOT NULL) AND (btrim((sealed_by)::text) <> ''::text) AND (sealed_at IS NOT NULL) AND (retired_by IS NOT NULL) AND (btrim((retired_by)::text) <> ''::text) AND (retired_at IS NOT NULL) AND (retired_at >= sealed_at) AND (superseded_by IS NULL) AND (superseded_at IS NULL) AND (supersession_reason IS NULL)) OR (((lifecycle_status)::text = 'superseded'::text) AND (sealed_by IS NULL) AND (sealed_at IS NULL) AND (retired_by IS NULL) AND (retired_at IS NULL) AND (superseded_by IS NOT NULL) AND (btrim((superseded_by)::text) <> ''::text) AND (superseded_at IS NOT NULL) AND (superseded_at >= created_at) AND ((char_length(btrim((supersession_reason)::text)) >= 1) AND (char_length(btrim((supersession_reason)::text)) <= 1000))))),
@@ -31742,7 +32072,11 @@ CREATE TABLE membership.member_subscriptions (
     revision_id character varying(50),
     plan_billing_option_id character varying,
     subscription_group_id character varying,
-    exclusivity_group text DEFAULT 'storefront_membership'::text NOT NULL
+    exclusivity_group text DEFAULT 'storefront_membership'::text NOT NULL,
+    billing_provider text DEFAULT 'shopify'::text NOT NULL,
+    stripe_subscription_id text,
+    stripe_customer_id text,
+    CONSTRAINT member_subscriptions_billing_provider_check CHECK ((billing_provider = ANY (ARRAY['shopify'::text, 'stripe'::text, 'manual'::text])))
 );
 
 
@@ -31829,6 +32163,20 @@ CREATE TABLE membership.plan_benefits (
     show_on_cart boolean DEFAULT false NOT NULL,
     show_on_portal boolean DEFAULT false NOT NULL,
     effect_key text
+);
+
+
+--
+-- Name: plan_channel_access; Type: TABLE; Schema: membership; Owner: -
+--
+
+CREATE TABLE membership.plan_channel_access (
+    id character varying DEFAULT gen_random_uuid() NOT NULL,
+    plan_id character varying NOT NULL,
+    channel_id integer NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
+    created_at timestamp with time zone DEFAULT now(),
+    updated_at timestamp with time zone DEFAULT now()
 );
 
 
@@ -31985,6 +32333,17 @@ CREATE VIEW membership.member_current_membership AS
             p.is_free_tier,
             p.exclusivity_group,
                 CASE
+                    WHEN (NOT (EXISTS ( SELECT 1
+                       FROM (membership.plan_channel_access pca
+                         JOIN channels.channels c ON ((c.id = pca.channel_id)))
+                      WHERE (((pca.plan_id)::text = (p.id)::text) AND (COALESCE(lower(TRIM(BOTH FROM c.status)), 'active'::text) = ANY (ARRAY[''::text, 'active'::text])))))) THEN true
+                    ELSE (EXISTS ( SELECT 1
+                       FROM ((membership.plan_channel_access pca
+                         JOIN channels.channels c ON ((c.id = pca.channel_id)))
+                         LEFT JOIN storefront_channel sc ON (true))
+                      WHERE (((pca.plan_id)::text = (p.id)::text) AND (pca.enabled = true) AND (COALESCE(lower(TRIM(BOTH FROM c.status)), 'active'::text) = ANY (ARRAY[''::text, 'active'::text])) AND ((lower(TRIM(BOTH FROM c.provider)) = 'shopify'::text) OR ((sc.channel_id IS NOT NULL) AND (c.id = sc.channel_id))))))
+                END AS is_allowed_on_storefront,
+                CASE
                     WHEN (EXISTS ( SELECT 1
                        FROM (membership.plan_benefit_assignments pba
                          JOIN membership.plan_benefits pb ON (((pb.id)::text = (pba.benefit_id)::text)))
@@ -32028,7 +32387,7 @@ CREATE VIEW membership.member_current_membership AS
     ms.created_at AS updated_at
    FROM (membership.member_subscriptions ms
      JOIN plan_storefront_capabilities cap ON (((cap.plan_id)::text = (ms.plan_id)::text)))
-  WHERE ((ms.status = ANY (ARRAY['active'::text, 'pending_downgrade'::text, 'pending_cancellation'::text])) AND (cap.has_any_storefront_benefit = true))
+  WHERE ((ms.status = ANY (ARRAY['active'::text, 'pending_downgrade'::text, 'pending_cancellation'::text])) AND (cap.is_allowed_on_storefront = true) AND (cap.has_any_storefront_benefit = true))
   ORDER BY ms.member_id, cap.has_pricing_or_shipping_benefit DESC, COALESCE(cap.tier_level, 0) DESC, cap.is_free_tier, ms.amount_paid_cents DESC, ms.created_at DESC;
 
 
@@ -32305,6 +32664,8 @@ CREATE TABLE membership.plan_billing_options (
     shopify_synced_currency text,
     shopify_sync_error text,
     shopify_synced_at timestamp with time zone,
+    shopify_variant_id text,
+    selling_plan_group_id character varying,
     CONSTRAINT plan_billing_options_billing_interval_chk CHECK ((billing_interval = ANY (ARRAY['monthly'::text, 'yearly'::text, 'lifetime'::text]))),
     CONSTRAINT plan_billing_options_billing_interval_count_chk CHECK ((billing_interval_count > 0)),
     CONSTRAINT plan_billing_options_intro_price_nonnegative_chk CHECK (((intro_price_cents IS NULL) OR (intro_price_cents >= 0))),
@@ -32312,20 +32673,6 @@ CREATE TABLE membership.plan_billing_options (
     CONSTRAINT plan_billing_options_shopify_sync_status_check CHECK ((shopify_sync_status = ANY (ARRAY['pending'::text, 'in_progress'::text, 'synced'::text, 'not_required'::text, 'failed'::text]))),
     CONSTRAINT plan_billing_options_shopify_sync_versions_check CHECK (((shopify_sync_version >= 1) AND (shopify_synced_version >= 0) AND (shopify_synced_version <= shopify_sync_version))),
     CONSTRAINT plan_billing_options_trial_days_nonnegative_chk CHECK ((trial_days >= 0))
-);
-
-
---
--- Name: plan_channel_access; Type: TABLE; Schema: membership; Owner: -
---
-
-CREATE TABLE membership.plan_channel_access (
-    id character varying DEFAULT gen_random_uuid() NOT NULL,
-    plan_id character varying NOT NULL,
-    channel_id integer NOT NULL,
-    enabled boolean DEFAULT true NOT NULL,
-    created_at timestamp with time zone DEFAULT now(),
-    updated_at timestamp with time zone DEFAULT now()
 );
 
 
@@ -35276,7 +35623,9 @@ CREATE TABLE procurement.inbound_freight_costs (
     vendor_id integer,
     vendor_invoice_id integer,
     performed_by_vendor_id integer,
-    tax_type_id integer
+    tax_type_id integer,
+    source_reference character varying(100),
+    CONSTRAINT freight_source_reference_present CHECK (((source_reference IS NULL) OR (btrim((source_reference)::text) <> ''::text)))
 );
 
 
@@ -35659,6 +36008,51 @@ ALTER TABLE procurement.po_approval_tiers ALTER COLUMN id ADD GENERATED ALWAYS A
 
 
 --
+-- Name: po_completion_events; Type: TABLE; Schema: procurement; Owner: -
+--
+
+CREATE TABLE procurement.po_completion_events (
+    id bigint NOT NULL,
+    purchase_order_id integer NOT NULL,
+    previous_id bigint,
+    source_version text NOT NULL,
+    state text NOT NULL,
+    physical text NOT NULL,
+    financial text NOT NULL,
+    costing text NOT NULL,
+    valuation_approval_id bigint,
+    evidence jsonb NOT NULL,
+    actor_id text NOT NULL,
+    trigger_kind text NOT NULL,
+    observed_at timestamp with time zone NOT NULL,
+    CONSTRAINT po_completion_events_actor_id_check CHECK ((btrim(actor_id) <> ''::text)),
+    CONSTRAINT po_completion_events_check CHECK (((previous_id IS NULL) OR (previous_id < id))),
+    CONSTRAINT po_completion_events_check1 CHECK (((state <> 'closed'::text) OR ((physical = 'complete'::text) AND (financial = 'complete'::text) AND ((costing = 'not_applicable'::text) OR ((costing = 'complete'::text) AND (valuation_approval_id IS NOT NULL))) AND (((evidence ->> 'settlementVersion'::text) ~ '^[0-9a-f]{64}$'::text) IS TRUE) AND (((evidence ->> 'workspaceVersion'::text) ~ '^[0-9a-f]{64}$'::text) IS TRUE) AND ((evidence -> 'issueCodes'::text) = '[]'::jsonb)))),
+    CONSTRAINT po_completion_events_costing_check CHECK ((costing = ANY (ARRAY['open'::text, 'review_required'::text, 'complete'::text, 'not_applicable'::text]))),
+    CONSTRAINT po_completion_events_evidence_check CHECK (((jsonb_typeof(evidence) = 'object'::text) AND (evidence ?& ARRAY['workspaceVersion'::text, 'settlementVersion'::text, 'valuationVersion'::text, 'approvalId'::text, 'issueCodes'::text]))),
+    CONSTRAINT po_completion_events_financial_check CHECK ((financial = ANY (ARRAY['open'::text, 'review_required'::text, 'complete'::text, 'not_applicable'::text]))),
+    CONSTRAINT po_completion_events_physical_check CHECK ((physical = ANY (ARRAY['open'::text, 'review_required'::text, 'complete'::text, 'not_applicable'::text]))),
+    CONSTRAINT po_completion_events_source_version_check CHECK ((source_version ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT po_completion_events_state_check CHECK ((state = ANY (ARRAY['open'::text, 'review_required'::text, 'closed'::text, 'cancelled'::text]))),
+    CONSTRAINT po_completion_events_trigger_kind_check CHECK ((trigger_kind = ANY (ARRAY['automatic'::text, 'requested'::text, 'amendment'::text])))
+);
+
+
+--
+-- Name: po_completion_events_id_seq; Type: SEQUENCE; Schema: procurement; Owner: -
+--
+
+ALTER TABLE procurement.po_completion_events ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME procurement.po_completion_events_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: po_deposits; Type: TABLE; Schema: procurement; Owner: -
 --
 
@@ -35680,6 +36074,87 @@ CREATE TABLE procurement.po_deposits (
 
 ALTER TABLE procurement.po_deposits ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
     SEQUENCE NAME procurement.po_deposits_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: po_dispatch_actions; Type: TABLE; Schema: procurement; Owner: -
+--
+
+CREATE TABLE procurement.po_dispatch_actions (
+    id integer NOT NULL,
+    purchase_order_id integer NOT NULL,
+    actor_id character varying NOT NULL,
+    recorded_at timestamp with time zone DEFAULT statement_timestamp() NOT NULL,
+    command_key character varying(200) NOT NULL,
+    request_hash character varying(64) NOT NULL,
+    kind text NOT NULL,
+    intent text,
+    document_id integer,
+    email_id integer,
+    external_id integer,
+    evidence_reference text,
+    CONSTRAINT po_dispatch_actions_check CHECK (
+CASE kind
+    WHEN 'approve_copy'::text THEN ((document_id IS NOT NULL) AND (email_id IS NULL) AND (external_id IS NULL) AND (intent IS NULL) AND (evidence_reference IS NULL))
+    WHEN 'email'::text THEN ((document_id IS NOT NULL) AND (email_id IS NOT NULL) AND (external_id IS NULL) AND (intent IS NOT NULL) AND (evidence_reference IS NULL))
+    WHEN 'external'::text THEN ((document_id IS NOT NULL) AND (email_id IS NULL) AND (external_id IS NULL) AND (intent IS NOT NULL) AND (evidence_reference IS NOT NULL))
+    ELSE ((document_id IS NULL) AND (intent IS NULL) AND (evidence_reference IS NOT NULL) AND (((email_id IS NOT NULL) AND (external_id IS NULL)) OR ((kind = 'delivered'::text) AND (email_id IS NULL) AND (external_id IS NOT NULL))))
+END),
+    CONSTRAINT po_dispatch_actions_command_key_check CHECK ((length((command_key)::text) >= 8)),
+    CONSTRAINT po_dispatch_actions_evidence_reference_check CHECK (((length(btrim(evidence_reference)) >= 1) AND (length(btrim(evidence_reference)) <= 500))),
+    CONSTRAINT po_dispatch_actions_intent_check CHECK ((intent = ANY (ARRAY['initial'::text, 'resend'::text, 'amended'::text]))),
+    CONSTRAINT po_dispatch_actions_kind_check CHECK ((kind = ANY (ARRAY['approve_copy'::text, 'email'::text, 'external'::text, 'resolve_sent'::text, 'resolve_failed'::text, 'delivered'::text]))),
+    CONSTRAINT po_dispatch_actions_request_hash_check CHECK (((request_hash)::text ~ '^[0-9a-f]{64}$'::text))
+);
+
+
+--
+-- Name: po_dispatch_actions_id_seq; Type: SEQUENCE; Schema: procurement; Owner: -
+--
+
+ALTER TABLE procurement.po_dispatch_actions ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME procurement.po_dispatch_actions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: po_dispatch_documents; Type: TABLE; Schema: procurement; Owner: -
+--
+
+CREATE TABLE procurement.po_dispatch_documents (
+    id integer NOT NULL,
+    purchase_order_id integer NOT NULL,
+    approval_event_id bigint,
+    actor_id character varying NOT NULL,
+    recorded_at timestamp with time zone DEFAULT statement_timestamp() NOT NULL,
+    source_revision character varying(64) NOT NULL,
+    document_json jsonb NOT NULL,
+    html_body text NOT NULL,
+    html_hash character varying(64) NOT NULL,
+    CONSTRAINT po_dispatch_documents_check CHECK (((html_hash)::text = encode(sha256(convert_to(html_body, 'UTF8'::name)), 'hex'::text))),
+    CONSTRAINT po_dispatch_documents_check1 CHECK (((((document_json ->> 'sourceRevision'::text) = (source_revision)::text) AND ((document_json ->> 'purpose'::text) = 'current_copy'::text) AND ((document_json -> 'purchaseOrderId'::text) = to_jsonb(purchase_order_id))) IS TRUE)),
+    CONSTRAINT po_dispatch_documents_html_body_check CHECK ((length(html_body) > 0)),
+    CONSTRAINT po_dispatch_documents_source_revision_check CHECK (((source_revision)::text ~ '^[0-9a-f]{64}$'::text))
+);
+
+
+--
+-- Name: po_dispatch_documents_id_seq; Type: SEQUENCE; Schema: procurement; Owner: -
+--
+
+ALTER TABLE procurement.po_dispatch_documents ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME procurement.po_dispatch_documents_id_seq
     START WITH 1
     INCREMENT BY 1
     NO MINVALUE
@@ -35876,7 +36351,7 @@ CREATE TABLE procurement.po_landed_costs (
     created_by text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT po_landed_costs_allocation_method_check CHECK (((allocation_method)::text = ANY ((ARRAY['by_value'::character varying, 'by_quantity'::character varying, 'by_line_count'::character varying])::text[]))),
+    CONSTRAINT po_landed_costs_allocation_method_check CHECK (((allocation_method)::text = ANY ((ARRAY['by_value'::character varying, 'by_quantity'::character varying, 'by_line_count'::character varying, 'by_volume'::character varying, 'by_weight'::character varying, 'by_chargeable_weight'::character varying])::text[]))),
     CONSTRAINT po_landed_costs_amount_cents_check CHECK ((amount_cents >= 0)),
     CONSTRAINT po_landed_costs_cost_type_check CHECK (((cost_type)::text = ANY ((ARRAY['freight'::character varying, 'duty'::character varying, 'tariff'::character varying, 'tax'::character varying, 'insurance'::character varying, 'brokerage'::character varying, 'platform_fee'::character varying, 'port_handling'::character varying, 'drayage'::character varying, 'warehousing'::character varying, 'inspection'::character varying, 'other'::character varying])::text[]))),
     CONSTRAINT po_landed_costs_currency_check CHECK (((currency)::text = 'USD'::text))
@@ -37224,6 +37699,8 @@ CREATE TABLE procurement.receiving_lines (
     inbound_shipment_line_id integer,
     cost_source_kind character varying(30),
     cost_source_evidence jsonb,
+    replacement_pieces integer DEFAULT 0 NOT NULL,
+    CONSTRAINT receiving_line_replacement_balance CHECK (((replacement_pieces = 0) OR ((replacement_pieces > 0) AND (units_per_variant_snapshot IS NOT NULL) AND (replacement_pieces <= (((received_qty)::bigint - reversed_qty) * units_per_variant_snapshot))))),
     CONSTRAINT receiving_lines_reversed_qty_chk CHECK (((reversed_qty >= 0) AND (reversed_qty <= received_qty))),
     CONSTRAINT receiving_lines_unit_snapshot_positive_chk CHECK (((units_per_variant_snapshot IS NULL) OR (units_per_variant_snapshot > 0)))
 );
@@ -37357,12 +37834,25 @@ CREATE TABLE procurement.receiving_quarantine_dispositions (
     version_after integer NOT NULL,
     command_key character varying(200) NOT NULL,
     request_evidence jsonb NOT NULL,
-    CONSTRAINT receiving_quarantine_disposition_acceptance CHECK ((((kind = 'return'::text) AND (acceptance_id IS NULL) AND (evidence_reference IS NOT NULL)) OR ((kind <> 'return'::text) AND (acceptance_id IS NOT NULL)))),
+    CONSTRAINT receiving_quarantine_disposition_acceptance CHECK (
+CASE
+    WHEN (kind = ANY (ARRAY['prepare_acceptance'::text, 'cancel_acceptance'::text, 'receive'::text])) THEN (acceptance_id IS NOT NULL)
+    ELSE ((acceptance_id IS NULL) AND (evidence_reference IS NOT NULL))
+END),
+    CONSTRAINT receiving_quarantine_disposition_closure CHECK ((
+CASE
+    WHEN (kind = ANY (ARRAY['return_credit'::text, 'scrap_credit'::text, 'scrap_loss'::text])) THEN ((jsonb_typeof((request_evidence -> 'settlement'::text)) = 'object'::text) AND ((request_evidence #>> '{settlement,currency}'::text[]) = 'USD'::text) AND (jsonb_typeof((request_evidence #> '{settlement,unitCostMills}'::text[])) = 'number'::text) AND ((request_evidence #>> '{settlement,unitCostMills}'::text[]) ~ '^(0|[1-9][0-9]*)$'::text) AND (((request_evidence #>> '{settlement,unitCostMills}'::text[]))::numeric <= ('9007199254740991'::bigint)::numeric) AND
+    CASE
+        WHEN (kind = 'scrap_loss'::text) THEN ((jsonb_typeof((request_evidence #> '{settlement,lossCents}'::text[])) = 'number'::text) AND ((request_evidence #>> '{settlement,lossCents}'::text[]) ~ '^(0|[1-9][0-9]*)$'::text) AND (((request_evidence #>> '{settlement,lossCents}'::text[]))::numeric <= ('9007199254740991'::bigint)::numeric))
+        ELSE ((request_evidence #> '{settlement,lossCents}'::text[]) = 'null'::jsonb)
+    END)
+    ELSE (NOT (request_evidence ? 'settlement'::text))
+END IS TRUE)),
     CONSTRAINT receiving_quarantine_dispositions_actor_id_check CHECK ((length(btrim((actor_id)::text)) > 0)),
     CONSTRAINT receiving_quarantine_dispositions_check CHECK (((version_after > 0) AND ((version_after)::bigint = ((version_before)::bigint + 1)))),
     CONSTRAINT receiving_quarantine_dispositions_command_key_check CHECK ((length(btrim((command_key)::text)) > 0)),
     CONSTRAINT receiving_quarantine_dispositions_evidence_reference_check CHECK (((evidence_reference IS NULL) OR ((length(btrim(evidence_reference)) >= 1) AND (length(btrim(evidence_reference)) <= 200)))),
-    CONSTRAINT receiving_quarantine_dispositions_kind_check CHECK ((kind = ANY (ARRAY['prepare_acceptance'::text, 'cancel_acceptance'::text, 'receive'::text, 'return'::text]))),
+    CONSTRAINT receiving_quarantine_dispositions_kind_check CHECK ((kind = ANY (ARRAY['prepare_acceptance'::text, 'cancel_acceptance'::text, 'receive'::text, 'return'::text, 'unexpected_return'::text, 'return_replacement'::text, 'return_credit'::text, 'scrap_credit'::text, 'scrap_loss'::text]))),
     CONSTRAINT receiving_quarantine_dispositions_observation_qty_check CHECK ((observation_qty > 0)),
     CONSTRAINT receiving_quarantine_dispositions_reason_check CHECK (((length(btrim(reason)) >= 1) AND (length(btrim(reason)) <= 2000))),
     CONSTRAINT receiving_quarantine_dispositions_request_evidence_check CHECK ((jsonb_typeof(request_evidence) = 'object'::text)),
@@ -38074,10 +38564,12 @@ CREATE TABLE procurement.supplier_return_lines (
     units_per_variant integer NOT NULL,
     base_pieces bigint NOT NULL,
     source_snapshot jsonb NOT NULL,
+    resolution text DEFAULT 'credit'::text NOT NULL,
     CONSTRAINT supplier_return_lines_check CHECK ((((base_pieces >= 1) AND (base_pieces <= '9007199254740991'::bigint)) AND (base_pieces = ((quantity)::bigint * (units_per_variant)::bigint)))),
     CONSTRAINT supplier_return_lines_quantity_check CHECK ((quantity > 0)),
     CONSTRAINT supplier_return_lines_source_snapshot_check CHECK ((jsonb_typeof(source_snapshot) = 'object'::text)),
-    CONSTRAINT supplier_return_lines_units_per_variant_check CHECK ((units_per_variant > 0))
+    CONSTRAINT supplier_return_lines_units_per_variant_check CHECK ((units_per_variant > 0)),
+    CONSTRAINT supplier_return_resolution CHECK ((resolution = ANY (ARRAY['credit'::text, 'replacement'::text])))
 );
 
 
@@ -38192,6 +38684,63 @@ CREATE TABLE procurement.supplier_sourcing_revisions (
 
 ALTER TABLE procurement.supplier_sourcing_revisions ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
     SEQUENCE NAME procurement.supplier_sourcing_revisions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: valuation_approval_impacts; Type: TABLE; Schema: procurement; Owner: -
+--
+
+CREATE TABLE procurement.valuation_approval_impacts (
+    approval_id bigint NOT NULL,
+    evidence jsonb NOT NULL,
+    CONSTRAINT valuation_approval_impacts_evidence_check CHECK ((jsonb_typeof(evidence) = 'object'::text))
+);
+
+
+--
+-- Name: valuation_approval_sources; Type: TABLE; Schema: procurement; Owner: -
+--
+
+CREATE TABLE procurement.valuation_approval_sources (
+    approval_id bigint NOT NULL,
+    source_revision_id bigint NOT NULL
+);
+
+
+--
+-- Name: valuation_approvals; Type: TABLE; Schema: procurement; Owner: -
+--
+
+CREATE TABLE procurement.valuation_approvals (
+    id bigint NOT NULL,
+    purchase_order_id integer NOT NULL,
+    previous_approval_id bigint,
+    source_version text NOT NULL,
+    preview_version text NOT NULL,
+    charge_confirmation text NOT NULL,
+    approver_id text NOT NULL,
+    approved_at timestamp with time zone NOT NULL,
+    command_key text NOT NULL,
+    CONSTRAINT valuation_approvals_approver_id_check CHECK ((btrim(approver_id) <> ''::text)),
+    CONSTRAINT valuation_approvals_charge_confirmation_check CHECK ((charge_confirmation = ANY (ARRAY['all_confirmed'::text, 'no_charges'::text]))),
+    CONSTRAINT valuation_approvals_command_key_check CHECK ((btrim(command_key) <> ''::text)),
+    CONSTRAINT valuation_approvals_preview_version_check CHECK ((preview_version ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT valuation_approvals_source_version_check CHECK ((source_version ~ '^[0-9a-f]{64}$'::text))
+);
+
+
+--
+-- Name: valuation_approvals_id_seq; Type: SEQUENCE; Schema: procurement; Owner: -
+--
+
+ALTER TABLE procurement.valuation_approvals ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME procurement.valuation_approvals_id_seq
     START WITH 1
     INCREMENT BY 1
     NO MINVALUE
@@ -53629,6 +54178,22 @@ ALTER TABLE ONLY procurement.po_approval_tiers
 
 
 --
+-- Name: po_completion_events po_completion_events_pkey; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_completion_events
+    ADD CONSTRAINT po_completion_events_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: po_completion_events po_completion_events_purchase_order_id_id_key; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_completion_events
+    ADD CONSTRAINT po_completion_events_purchase_order_id_id_key UNIQUE (purchase_order_id, id);
+
+
+--
 -- Name: po_deposits po_deposits_ap_payment_id_key; Type: CONSTRAINT; Schema: procurement; Owner: -
 --
 
@@ -53642,6 +54207,46 @@ ALTER TABLE ONLY procurement.po_deposits
 
 ALTER TABLE ONLY procurement.po_deposits
     ADD CONSTRAINT po_deposits_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: po_dispatch_actions po_dispatch_actions_pkey; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_dispatch_actions
+    ADD CONSTRAINT po_dispatch_actions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: po_dispatch_actions po_dispatch_actions_purchase_order_id_command_key_key; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_dispatch_actions
+    ADD CONSTRAINT po_dispatch_actions_purchase_order_id_command_key_key UNIQUE (purchase_order_id, command_key);
+
+
+--
+-- Name: po_dispatch_actions po_dispatch_actions_purchase_order_id_id_key; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_dispatch_actions
+    ADD CONSTRAINT po_dispatch_actions_purchase_order_id_id_key UNIQUE (purchase_order_id, id);
+
+
+--
+-- Name: po_dispatch_documents po_dispatch_documents_pkey; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_dispatch_documents
+    ADD CONSTRAINT po_dispatch_documents_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: po_dispatch_documents po_dispatch_documents_purchase_order_id_id_key; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_dispatch_documents
+    ADD CONSTRAINT po_dispatch_documents_purchase_order_id_id_key UNIQUE (purchase_order_id, id);
 
 
 --
@@ -54386,6 +54991,38 @@ ALTER TABLE ONLY procurement.supplier_sourcing_revisions
 
 ALTER TABLE ONLY procurement.supplier_sourcing_revisions
     ADD CONSTRAINT supplier_sourcing_revisions_vendor_product_id_revision_key UNIQUE (vendor_product_id, revision);
+
+
+--
+-- Name: valuation_approval_impacts valuation_approval_impacts_pkey; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.valuation_approval_impacts
+    ADD CONSTRAINT valuation_approval_impacts_pkey PRIMARY KEY (approval_id);
+
+
+--
+-- Name: valuation_approval_sources valuation_approval_sources_pkey; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.valuation_approval_sources
+    ADD CONSTRAINT valuation_approval_sources_pkey PRIMARY KEY (approval_id, source_revision_id);
+
+
+--
+-- Name: valuation_approvals valuation_approvals_pkey; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.valuation_approvals
+    ADD CONSTRAINT valuation_approvals_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: valuation_approvals valuation_approvals_purchase_order_id_preview_version_key; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.valuation_approvals
+    ADD CONSTRAINT valuation_approvals_purchase_order_id_preview_version_key UNIQUE (purchase_order_id, preview_version);
 
 
 --
@@ -61278,6 +61915,20 @@ CREATE INDEX idx_plan_benefits_effect_key ON membership.plan_benefits USING btre
 
 
 --
+-- Name: idx_plan_billing_options_selling_plan_group_id; Type: INDEX; Schema: membership; Owner: -
+--
+
+CREATE INDEX idx_plan_billing_options_selling_plan_group_id ON membership.plan_billing_options USING btree (selling_plan_group_id) WHERE (selling_plan_group_id IS NOT NULL);
+
+
+--
+-- Name: idx_plan_billing_options_shopify_variant_id; Type: INDEX; Schema: membership; Owner: -
+--
+
+CREATE INDEX idx_plan_billing_options_shopify_variant_id ON membership.plan_billing_options USING btree (shopify_variant_id) WHERE (shopify_variant_id IS NOT NULL);
+
+
+--
 -- Name: idx_plan_earning_rules_activity_id; Type: INDEX; Schema: membership; Owner: -
 --
 
@@ -61534,6 +62185,13 @@ CREATE UNIQUE INDEX uq_back_in_stock_subscriptions_shop_email_variant ON members
 --
 
 CREATE UNIQUE INDEX uq_member_subscriptions_one_active_per_group ON membership.member_subscriptions USING btree (member_id, exclusivity_group) WHERE (status = ANY (ARRAY['active'::text, 'pending_downgrade'::text, 'pending_cancellation'::text]));
+
+
+--
+-- Name: uq_member_subscriptions_stripe_subscription_id; Type: INDEX; Schema: membership; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_member_subscriptions_stripe_subscription_id ON membership.member_subscriptions USING btree (stripe_subscription_id) WHERE (stripe_subscription_id IS NOT NULL);
 
 
 --
@@ -62608,10 +63266,66 @@ CREATE UNIQUE INDEX landed_cost_snapshots_shipment_line_uidx ON procurement.land
 
 
 --
+-- Name: po_completion_successor_uidx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE UNIQUE INDEX po_completion_successor_uidx ON procurement.po_completion_events USING btree (purchase_order_id, COALESCE(previous_id, (0)::bigint));
+
+
+--
 -- Name: po_deposits_po_idx; Type: INDEX; Schema: procurement; Owner: -
 --
 
 CREATE INDEX po_deposits_po_idx ON procurement.po_deposits USING btree (purchase_order_id);
+
+
+--
+-- Name: po_dispatch_document_event_idx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE INDEX po_dispatch_document_event_idx ON procurement.po_dispatch_documents USING btree (approval_event_id);
+
+
+--
+-- Name: po_dispatch_document_idx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE INDEX po_dispatch_document_idx ON procurement.po_dispatch_actions USING btree (document_id);
+
+
+--
+-- Name: po_dispatch_email_delivered_once; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE UNIQUE INDEX po_dispatch_email_delivered_once ON procurement.po_dispatch_actions USING btree (email_id) WHERE (kind = 'delivered'::text);
+
+
+--
+-- Name: po_dispatch_email_idx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE INDEX po_dispatch_email_idx ON procurement.po_dispatch_actions USING btree (email_id);
+
+
+--
+-- Name: po_dispatch_email_once; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE UNIQUE INDEX po_dispatch_email_once ON procurement.po_dispatch_actions USING btree (email_id) WHERE (kind = 'email'::text);
+
+
+--
+-- Name: po_dispatch_external_delivered_once; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE UNIQUE INDEX po_dispatch_external_delivered_once ON procurement.po_dispatch_actions USING btree (external_id) WHERE (kind = 'delivered'::text);
+
+
+--
+-- Name: po_dispatch_resolution_once; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE UNIQUE INDEX po_dispatch_resolution_once ON procurement.po_dispatch_actions USING btree (email_id) WHERE (kind = ANY (ARRAY['resolve_sent'::text, 'resolve_failed'::text]));
 
 
 --
@@ -63091,6 +63805,13 @@ CREATE INDEX rfq_quote_revisions_rfq_idx ON procurement.rfq_quote_revisions USIN
 
 
 --
+-- Name: shipment_charge_reference_uidx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE UNIQUE INDEX shipment_charge_reference_uidx ON procurement.inbound_freight_costs USING btree (inbound_shipment_id, COALESCE(vendor_id, 0), cost_type, upper(btrim((source_reference)::text))) WHERE (source_reference IS NOT NULL);
+
+
+--
 -- Name: shipment_cost_exception_decision_chain_idx; Type: INDEX; Schema: procurement; Owner: -
 --
 
@@ -63224,10 +63945,31 @@ CREATE INDEX supplier_return_lines_receipt_idx ON procurement.supplier_return_li
 
 
 --
+-- Name: supplier_return_replacement_source_idx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE INDEX supplier_return_replacement_source_idx ON procurement.supplier_return_lines USING btree (receiving_line_id) WHERE (resolution = 'replacement'::text);
+
+
+--
 -- Name: supplier_returns_vendor_idx; Type: INDEX; Schema: procurement; Owner: -
 --
 
 CREATE INDEX supplier_returns_vendor_idx ON procurement.supplier_returns USING btree (vendor_id, id);
+
+
+--
+-- Name: valuation_approvals_chain_uidx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE UNIQUE INDEX valuation_approvals_chain_uidx ON procurement.valuation_approvals USING btree (purchase_order_id, COALESCE(previous_approval_id, (0)::bigint));
+
+
+--
+-- Name: valuation_approvals_current_idx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE INDEX valuation_approvals_current_idx ON procurement.valuation_approvals USING btree (purchase_order_id, id DESC);
 
 
 --
@@ -63238,10 +63980,24 @@ CREATE INDEX vendor_invoice_line_taxes_type_idx ON procurement.vendor_invoice_li
 
 
 --
+-- Name: vendor_invoice_lines_bill_match_idx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE INDEX vendor_invoice_lines_bill_match_idx ON procurement.vendor_invoice_lines USING btree (vendor_invoice_id, purchase_order_line_id);
+
+
+--
 -- Name: vendor_invoice_lines_freight_cost_id_idx; Type: INDEX; Schema: procurement; Owner: -
 --
 
 CREATE INDEX vendor_invoice_lines_freight_cost_id_idx ON procurement.vendor_invoice_lines USING btree (freight_cost_id) WHERE (freight_cost_id IS NOT NULL);
+
+
+--
+-- Name: vendor_invoice_lines_order_match_idx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE INDEX vendor_invoice_lines_order_match_idx ON procurement.vendor_invoice_lines USING btree (purchase_order_line_id, vendor_invoice_id) WHERE (purchase_order_line_id IS NOT NULL);
 
 
 --
@@ -69193,6 +69949,13 @@ CREATE CONSTRAINT TRIGGER transformation_binding_behavior_guard AFTER INSERT OR 
 
 
 --
+-- Name: transformation_model_versions transformation_exclusive_outputs_immutable; Type: TRIGGER; Schema: inventory; Owner: -
+--
+
+CREATE TRIGGER transformation_exclusive_outputs_immutable BEFORE UPDATE ON inventory.transformation_model_versions FOR EACH ROW EXECUTE FUNCTION inventory.guard_exclusive_package_output_definition();
+
+
+--
 -- Name: transformation_model_versions transformation_model_behavior_guard; Type: TRIGGER; Schema: inventory; Owner: -
 --
 
@@ -69323,6 +70086,13 @@ CREATE TRIGGER transformation_recipe_component_snapshots_invalidate_parent AFTER
 --
 
 CREATE TRIGGER transformation_recipe_component_snapshots_write_guard BEFORE INSERT OR DELETE OR UPDATE ON inventory.transformation_recipe_component_snapshots FOR EACH ROW EXECUTE FUNCTION inventory.guard_transformation_member_write();
+
+
+--
+-- Name: transformation_model_versions transformation_sealed_exclusive_outputs; Type: TRIGGER; Schema: inventory; Owner: -
+--
+
+CREATE CONSTRAINT TRIGGER transformation_sealed_exclusive_outputs AFTER INSERT OR UPDATE ON inventory.transformation_model_versions DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION inventory.validate_sealed_exclusive_package_outputs();
 
 
 --
@@ -70320,6 +71090,27 @@ CREATE TRIGGER cost_evidence_immutable BEFORE DELETE OR UPDATE ON procurement.re
 
 
 --
+-- Name: valuation_approval_impacts cost_evidence_immutable; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER cost_evidence_immutable BEFORE DELETE OR UPDATE ON procurement.valuation_approval_impacts FOR EACH ROW EXECUTE FUNCTION inventory.reject_cost_evidence_mutation();
+
+
+--
+-- Name: valuation_approval_sources cost_evidence_immutable; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER cost_evidence_immutable BEFORE DELETE OR UPDATE ON procurement.valuation_approval_sources FOR EACH ROW EXECUTE FUNCTION inventory.reject_cost_evidence_mutation();
+
+
+--
+-- Name: valuation_approvals cost_evidence_immutable; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER cost_evidence_immutable BEFORE DELETE OR UPDATE ON procurement.valuation_approvals FOR EACH ROW EXECUTE FUNCTION inventory.reject_cost_evidence_mutation();
+
+
+--
 -- Name: cost_report_deliveries cost_report_delivery_no_truncate; Type: TRIGGER; Schema: procurement; Owner: -
 --
 
@@ -70390,6 +71181,20 @@ CREATE TRIGGER forecast_register_identity BEFORE INSERT ON procurement.purchase_
 
 
 --
+-- Name: po_completion_events guard_po_completion_event; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER guard_po_completion_event BEFORE INSERT OR DELETE OR UPDATE ON procurement.po_completion_events FOR EACH ROW EXECUTE FUNCTION procurement.guard_po_completion_event();
+
+
+--
+-- Name: po_completion_events guard_po_completion_truncate; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER guard_po_completion_truncate BEFORE TRUNCATE ON procurement.po_completion_events FOR EACH STATEMENT EXECUTE FUNCTION procurement.guard_po_completion_event();
+
+
+--
 -- Name: putaway_movement_allocations guard_putaway_allocation; Type: TRIGGER; Schema: procurement; Owner: -
 --
 
@@ -70450,6 +71255,48 @@ CREATE TRIGGER invoice_credit_source_history BEFORE DELETE OR UPDATE ON procurem
 --
 
 CREATE TRIGGER invoice_line_credit_graph_lock BEFORE DELETE OR UPDATE ON procurement.vendor_invoice_lines FOR EACH STATEMENT EXECUTE FUNCTION procurement.lock_ap_payment_graph();
+
+
+--
+-- Name: po_dispatch_actions po_dispatch_action_check; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER po_dispatch_action_check BEFORE INSERT ON procurement.po_dispatch_actions FOR EACH ROW EXECUTE FUNCTION procurement.check_po_dispatch_action();
+
+
+--
+-- Name: po_dispatch_actions po_dispatch_actions_immutable; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER po_dispatch_actions_immutable BEFORE DELETE OR UPDATE OR TRUNCATE ON procurement.po_dispatch_actions FOR EACH STATEMENT EXECUTE FUNCTION procurement.retain_po_dispatch_evidence();
+
+
+--
+-- Name: po_dispatch_documents po_dispatch_documents_immutable; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER po_dispatch_documents_immutable BEFORE DELETE OR UPDATE OR TRUNCATE ON procurement.po_dispatch_documents FOR EACH STATEMENT EXECUTE FUNCTION procurement.retain_po_dispatch_evidence();
+
+
+--
+-- Name: po_email_outbox po_dispatch_email_immutable; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER po_dispatch_email_immutable BEFORE DELETE OR UPDATE ON procurement.po_email_outbox FOR EACH ROW EXECUTE FUNCTION procurement.retain_po_dispatch_evidence();
+
+
+--
+-- Name: po_email_outbox po_dispatch_email_intent; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE CONSTRAINT TRIGGER po_dispatch_email_intent AFTER INSERT ON procurement.po_email_outbox DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION procurement.require_po_dispatch_intent();
+
+
+--
+-- Name: po_email_outbox po_dispatch_email_truncate; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER po_dispatch_email_truncate BEFORE TRUNCATE ON procurement.po_email_outbox FOR EACH STATEMENT EXECUTE FUNCTION procurement.retain_po_dispatch_evidence();
 
 
 --
@@ -70649,6 +71496,13 @@ CREATE TRIGGER receiving_custody_fence_no_remove BEFORE DELETE OR TRUNCATE ON pr
 
 
 --
+-- Name: receiving_lines receiving_line_replacement_proof; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE CONSTRAINT TRIGGER receiving_line_replacement_proof AFTER INSERT OR UPDATE ON procurement.receiving_lines DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN ((new.replacement_pieces <> 0)) EXECUTE FUNCTION procurement.check_dispatched_replacement();
+
+
+--
 -- Name: receiving_quarantine_acceptances receiving_quarantine_acceptance_immutable; Type: TRIGGER; Schema: procurement; Owner: -
 --
 
@@ -70730,6 +71584,13 @@ CREATE TRIGGER receiving_quarantine_observed_line_counts BEFORE UPDATE ON procur
 --
 
 CREATE CONSTRAINT TRIGGER receiving_quarantine_order_proof AFTER UPDATE ON procurement.receiving_orders DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION procurement.check_receiving_quarantine_constraint();
+
+
+--
+-- Name: receiving_lines receiving_replacement_monotonic; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER receiving_replacement_monotonic BEFORE UPDATE OF replacement_pieces ON procurement.receiving_lines FOR EACH ROW EXECUTE FUNCTION procurement.protect_dispatched_replacement();
 
 
 --
@@ -70926,6 +71787,13 @@ CREATE TRIGGER supplier_credit_history_guard BEFORE INSERT OR DELETE OR UPDATE O
 --
 
 CREATE TRIGGER supplier_credit_history_guard BEFORE INSERT OR DELETE OR UPDATE ON procurement.supplier_credits FOR EACH ROW EXECUTE FUNCTION procurement.guard_supplier_credit_history();
+
+
+--
+-- Name: supplier_return_credit_entitlements supplier_credit_no_replacement; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER supplier_credit_no_replacement BEFORE INSERT ON procurement.supplier_return_credit_entitlements FOR EACH ROW EXECUTE FUNCTION procurement.guard_replacement_credit();
 
 
 --
@@ -71146,6 +72014,13 @@ CREATE TRIGGER supplier_return_line_guard BEFORE INSERT ON procurement.supplier_
 
 
 --
+-- Name: supplier_return_lines supplier_return_replacement_proof; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE CONSTRAINT TRIGGER supplier_return_replacement_proof AFTER INSERT ON procurement.supplier_return_lines DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN ((new.resolution = 'replacement'::text)) EXECUTE FUNCTION procurement.check_dispatched_replacement();
+
+
+--
 -- Name: supplier_return_reporting_events supplier_return_report_guard; Type: TRIGGER; Schema: procurement; Owner: -
 --
 
@@ -71181,6 +72056,27 @@ CREATE TRIGGER supplier_tax_return_credit_line_guard AFTER INSERT ON procurement
 
 
 --
+-- Name: valuation_approval_impacts valuation_approval_no_truncate; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER valuation_approval_no_truncate BEFORE TRUNCATE ON procurement.valuation_approval_impacts FOR EACH STATEMENT EXECUTE FUNCTION procurement.protect_valuation_approval_history();
+
+
+--
+-- Name: valuation_approval_sources valuation_approval_no_truncate; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER valuation_approval_no_truncate BEFORE TRUNCATE ON procurement.valuation_approval_sources FOR EACH STATEMENT EXECUTE FUNCTION procurement.protect_valuation_approval_history();
+
+
+--
+-- Name: valuation_approvals valuation_approval_no_truncate; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER valuation_approval_no_truncate BEFORE TRUNCATE ON procurement.valuation_approvals FOR EACH STATEMENT EXECUTE FUNCTION procurement.protect_valuation_approval_history();
+
+
+--
 -- Name: vendor_invoice_lines vendor_invoice_lines_require_mills_on_financial_update; Type: TRIGGER; Schema: procurement; Owner: -
 --
 
@@ -71213,6 +72109,20 @@ CREATE TRIGGER vendor_invoice_unit_cost_repairs_immutable BEFORE DELETE OR UPDAT
 --
 
 CREATE TRIGGER vendor_products_linked_identity_guard BEFORE UPDATE OF vendor_id, product_id, product_variant_id ON procurement.vendor_products FOR EACH ROW EXECUTE FUNCTION procurement.guard_linked_vendor_product_identity_change();
+
+
+--
+-- Name: audit_events ap_dispute_override_history_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER ap_dispute_override_history_guard BEFORE DELETE OR UPDATE ON public.audit_events FOR EACH ROW EXECUTE FUNCTION procurement.protect_ap_dispute_override_history();
+
+
+--
+-- Name: audit_events ap_dispute_override_truncate_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER ap_dispute_override_truncate_guard BEFORE TRUNCATE ON public.audit_events FOR EACH STATEMENT EXECUTE FUNCTION procurement.protect_ap_dispute_override_history();
 
 
 --
@@ -71293,6 +72203,20 @@ CREATE TRIGGER procurement_settings_audit_immutable_truncate BEFORE TRUNCATE ON 
 
 
 --
+-- Name: audit_events receipt_correction_history_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER receipt_correction_history_guard BEFORE DELETE OR UPDATE ON public.audit_events FOR EACH ROW EXECUTE FUNCTION procurement.protect_receipt_correction_history();
+
+
+--
+-- Name: audit_events receipt_correction_truncate_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER receipt_correction_truncate_guard BEFORE TRUNCATE ON public.audit_events FOR EACH STATEMENT EXECUTE FUNCTION procurement.protect_receipt_correction_history();
+
+
+--
 -- Name: audit_events receiving_integrity_audit_immutable_rows; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -71304,6 +72228,20 @@ CREATE TRIGGER receiving_integrity_audit_immutable_rows BEFORE DELETE OR UPDATE 
 --
 
 CREATE TRIGGER receiving_integrity_audit_immutable_truncate BEFORE TRUNCATE ON public.audit_events FOR EACH STATEMENT EXECUTE FUNCTION public.guard_receiving_integrity_audit_history();
+
+
+--
+-- Name: audit_events receiving_posting_audit_immutable_rows; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER receiving_posting_audit_immutable_rows BEFORE DELETE OR UPDATE ON public.audit_events FOR EACH ROW EXECUTE FUNCTION procurement.protect_receiving_posting_audit();
+
+
+--
+-- Name: audit_events receiving_posting_audit_immutable_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER receiving_posting_audit_immutable_truncate BEFORE TRUNCATE ON public.audit_events FOR EACH STATEMENT EXECUTE FUNCTION procurement.protect_receiving_posting_audit();
 
 
 --
@@ -79825,6 +80763,14 @@ ALTER TABLE ONLY membership.plan_billing_options
 
 
 --
+-- Name: plan_billing_options plan_billing_options_selling_plan_group_id_fkey; Type: FK CONSTRAINT; Schema: membership; Owner: -
+--
+
+ALTER TABLE ONLY membership.plan_billing_options
+    ADD CONSTRAINT plan_billing_options_selling_plan_group_id_fkey FOREIGN KEY (selling_plan_group_id) REFERENCES membership.selling_plan_groups(id) ON DELETE SET NULL;
+
+
+--
 -- Name: plan_channel_access plan_channel_access_channel_fk; Type: FK CONSTRAINT; Schema: membership; Owner: -
 --
 
@@ -81161,6 +82107,30 @@ ALTER TABLE ONLY procurement.landed_cost_snapshots
 
 
 --
+-- Name: po_completion_events po_completion_events_purchase_order_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_completion_events
+    ADD CONSTRAINT po_completion_events_purchase_order_id_fkey FOREIGN KEY (purchase_order_id) REFERENCES procurement.purchase_orders(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: po_completion_events po_completion_events_purchase_order_id_previous_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_completion_events
+    ADD CONSTRAINT po_completion_events_purchase_order_id_previous_id_fkey FOREIGN KEY (purchase_order_id, previous_id) REFERENCES procurement.po_completion_events(purchase_order_id, id) ON DELETE RESTRICT;
+
+
+--
+-- Name: po_completion_events po_completion_events_valuation_approval_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_completion_events
+    ADD CONSTRAINT po_completion_events_valuation_approval_id_fkey FOREIGN KEY (valuation_approval_id) REFERENCES procurement.valuation_approvals(id) ON DELETE RESTRICT;
+
+
+--
 -- Name: po_deposits po_deposits_ap_payment_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
 --
 
@@ -81174,6 +82144,70 @@ ALTER TABLE ONLY procurement.po_deposits
 
 ALTER TABLE ONLY procurement.po_deposits
     ADD CONSTRAINT po_deposits_purchase_order_id_fkey FOREIGN KEY (purchase_order_id) REFERENCES procurement.purchase_orders(id) ON DELETE CASCADE;
+
+
+--
+-- Name: po_dispatch_actions po_dispatch_actions_actor_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_dispatch_actions
+    ADD CONSTRAINT po_dispatch_actions_actor_id_fkey FOREIGN KEY (actor_id) REFERENCES identity.users(id);
+
+
+--
+-- Name: po_dispatch_actions po_dispatch_actions_email_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_dispatch_actions
+    ADD CONSTRAINT po_dispatch_actions_email_id_fkey FOREIGN KEY (email_id) REFERENCES procurement.po_email_outbox(id);
+
+
+--
+-- Name: po_dispatch_actions po_dispatch_actions_purchase_order_id_document_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_dispatch_actions
+    ADD CONSTRAINT po_dispatch_actions_purchase_order_id_document_id_fkey FOREIGN KEY (purchase_order_id, document_id) REFERENCES procurement.po_dispatch_documents(purchase_order_id, id);
+
+
+--
+-- Name: po_dispatch_actions po_dispatch_actions_purchase_order_id_external_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_dispatch_actions
+    ADD CONSTRAINT po_dispatch_actions_purchase_order_id_external_id_fkey FOREIGN KEY (purchase_order_id, external_id) REFERENCES procurement.po_dispatch_actions(purchase_order_id, id);
+
+
+--
+-- Name: po_dispatch_actions po_dispatch_actions_purchase_order_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_dispatch_actions
+    ADD CONSTRAINT po_dispatch_actions_purchase_order_id_fkey FOREIGN KEY (purchase_order_id) REFERENCES procurement.purchase_orders(id);
+
+
+--
+-- Name: po_dispatch_documents po_dispatch_documents_actor_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_dispatch_documents
+    ADD CONSTRAINT po_dispatch_documents_actor_id_fkey FOREIGN KEY (actor_id) REFERENCES identity.users(id);
+
+
+--
+-- Name: po_dispatch_documents po_dispatch_documents_approval_event_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_dispatch_documents
+    ADD CONSTRAINT po_dispatch_documents_approval_event_id_fkey FOREIGN KEY (approval_event_id) REFERENCES procurement.po_events(id);
+
+
+--
+-- Name: po_dispatch_documents po_dispatch_documents_purchase_order_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.po_dispatch_documents
+    ADD CONSTRAINT po_dispatch_documents_purchase_order_id_fkey FOREIGN KEY (purchase_order_id) REFERENCES procurement.purchase_orders(id);
 
 
 --
@@ -82462,6 +83496,46 @@ ALTER TABLE ONLY procurement.supplier_returns
 
 ALTER TABLE ONLY procurement.supplier_sourcing_revisions
     ADD CONSTRAINT supplier_sourcing_revisions_vendor_product_id_fkey FOREIGN KEY (vendor_product_id) REFERENCES procurement.vendor_products(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: valuation_approval_impacts valuation_approval_impacts_approval_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.valuation_approval_impacts
+    ADD CONSTRAINT valuation_approval_impacts_approval_id_fkey FOREIGN KEY (approval_id) REFERENCES procurement.valuation_approvals(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: valuation_approval_sources valuation_approval_sources_approval_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.valuation_approval_sources
+    ADD CONSTRAINT valuation_approval_sources_approval_id_fkey FOREIGN KEY (approval_id) REFERENCES procurement.valuation_approvals(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: valuation_approval_sources valuation_approval_sources_source_revision_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.valuation_approval_sources
+    ADD CONSTRAINT valuation_approval_sources_source_revision_id_fkey FOREIGN KEY (source_revision_id) REFERENCES procurement.cost_source_revisions(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: valuation_approvals valuation_approvals_previous_approval_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.valuation_approvals
+    ADD CONSTRAINT valuation_approvals_previous_approval_id_fkey FOREIGN KEY (previous_approval_id) REFERENCES procurement.valuation_approvals(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: valuation_approvals valuation_approvals_purchase_order_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.valuation_approvals
+    ADD CONSTRAINT valuation_approvals_purchase_order_id_fkey FOREIGN KEY (purchase_order_id) REFERENCES procurement.purchase_orders(id) ON DELETE RESTRICT;
 
 
 --
