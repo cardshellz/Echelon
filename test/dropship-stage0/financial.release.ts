@@ -5,6 +5,11 @@ import type { DropshipVendorProvisioningService } from "../../server/modules/dro
 import { PgDropshipReturnRepository } from "../../server/modules/dropship/infrastructure/dropship-return.repository";
 import { PgDropshipMarketplaceOrderCancelRepository } from "../../server/modules/dropship/infrastructure/dropship-marketplace-order-cancel.repository";
 import { decideAcceptedCancelOutcome } from "../../server/modules/dropship/domain/marketplace-order-cancel";
+import { PgDropshipPaymentHoldExpirationRepository } from "../../server/modules/dropship/infrastructure/dropship-payment-hold-expiration.repository";
+import { PgDropshipOrderCancellationRepository } from "../../server/modules/dropship/infrastructure/dropship-order-cancellation.repository";
+import { DropshipPaymentHoldExpirationService } from "../../server/modules/dropship/application/dropship-payment-hold-expiration-service";
+import { DropshipOrderCancellationService } from "../../server/modules/dropship/application/dropship-order-cancellation-service";
+import { ShopifyDropshipOrderCancellationProvider } from "../../server/modules/dropship/infrastructure/dropship-shopify-order-cancellation.provider";
 import Stripe from "stripe";
 import { DropshipWalletMaintenanceService } from "../../server/modules/dropship/application/dropship-wallet-maintenance-service";
 import { DropshipWalletService } from "../../server/modules/dropship/application/dropship-wallet-service";
@@ -16,6 +21,7 @@ import { resolveDropshipWalletPolicyLimitsFromEnv } from "../../server/modules/d
 import { migration, releasePool } from "./database";
 
 vi.mock("../../server/db", () => ({ pool: {}, db: {} }));
+vi.mock("../../server/modules/oms/dropship-order-authority.api", () => ({ cancelStagedDropshipOrderInTransaction: vi.fn() }));
 const pool = releasePool("stage0");
 const NOW = new Date("2026-11-29T15:00:00.000Z");
 
@@ -342,4 +348,83 @@ it.each(["response", "write", "restored"])("F03.%s one daily refill must not cha
     );
     expect(credits.rows).toEqual([{ reference_id: "pi_synthetic_" + vendorId + "_1", cents: 10000 }]);
   }
+});
+
+function shopifyCancellation(vendorId: number, storeConnectionId: number) {
+  const credentials = {
+    async loadForStoreConnection() {
+      return {
+        vendorId, storeConnectionId, platform: "shopify" as const, status: "connected",
+        shopDomain: "seller.invalid", externalAccountId: "seller.invalid", externalDisplayName: "Fixture",
+        providerEnvironment: null, externalAccountIdentityScheme: null, externalAccountVerifiedAt: null,
+        accessToken: "synthetic", accessTokenRef: "fixture", accessTokenExpiresAt: null,
+        refreshToken: null, refreshTokenRef: null, refreshTokenExpiresAt: null, config: {},
+      };
+    },
+    async replaceTokens(): Promise<never> { throw new Error("Unexpected refresh"); },
+  };
+  // An accepted background job has no final outcome yet. Never contact a store.
+  const transport = vi.fn(async () => Response.json({
+    data: { orderCancel: { job: { id: "gid://shopify/Job/42", done: false }, userErrors: [] } },
+  }));
+  const provider = new ShopifyDropshipOrderCancellationProvider(credentials, transport, { now: () => NOW });
+  return { provider, transport };
+}
+
+it("C05.shopify never treats an unfinished Shopify job as cancellation confirmation", async () => {
+  const { provider, transport } = shopifyCancellation(1, 2);
+  const result = await provider.cancelOrder({
+    vendorId: 1, storeConnectionId: 2, intakeId: 3, platform: "shopify", externalOrderId: "4567",
+    externalOrderNumber: null, sourceOrderId: null, orderedAt: null,
+    reason: "payment_hold_expired", idempotencyKey: "fixture-background-job",
+  });
+  expect(transport).toHaveBeenCalledTimes(1);
+  expect(["pending", "unconfirmed", "unknown"]).toContain(result.status);
+});
+
+// Expire an isolated synthetic hold and run the same cancellation sweep twice.
+// The raw order contains a second item with no listing for this seller.
+it.each(["ebay", "shopify"] as const)("C02.%s never sends a mixed order to the provider", async platform => {
+  const { vendorId, storeId } = await createSeededVendor("mixed-" + platform);
+  const orderId = platform === "shopify" ? "9876" : "44-44444-44444";
+  const raw = platform === "ebay"
+    ? { lineItems: [{ lineItemId: "1", legacyItemId: "1234", quantity: 1 },
+                    { lineItemId: "2", legacyItemId: "9999", quantity: 1 }] }
+    : { line_items: [{ id: 1, product_id: 1234, quantity: 1 }, { id: 2, product_id: 9999, quantity: 1 }] };
+  await pool.query(`
+    UPDATE dropship.dropship_store_connections
+    SET platform = $2, setup_status = 'ready', access_token_ref = 'fixture', refresh_token_ref = 'fixture'
+    WHERE id = $1`, [storeId, platform]);
+  await pool.query(`
+    INSERT INTO dropship.dropship_vendor_listings
+      (vendor_id, store_connection_id, product_variant_id, platform, external_listing_id, status)
+    VALUES ($1, $2, $3, $4, '1234', 'active')`, [vendorId, storeId, variantId, platform]);
+  const held = await pool.query<{ id: number }>(`
+    INSERT INTO dropship.dropship_order_intake
+      (channel_id, vendor_id, store_connection_id, platform, external_order_id, status,
+       payment_hold_expires_at, raw_payload, normalized_payload, updated_at)
+    VALUES ($1, $2, $3, $4, $5, 'payment_hold', $6, $7::jsonb, '{"lines":[]}'::jsonb, $6)
+    RETURNING id`, [channelId, vendorId, storeId, platform, orderId, NOW, JSON.stringify(raw)]);
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  const clock = { now: () => NOW };
+  const expiry = new DropshipPaymentHoldExpirationService({
+    repository: new PgDropshipPaymentHoldExpirationRepository(pool), logger, clock,
+  });
+  const cancelOrder = vi.fn(async () => ({
+    status: "cancelled" as const, externalCancellationId: "synthetic", rawResult: {},
+  }));
+  const shopify = shopifyCancellation(vendorId, storeId);
+  const sweep = new DropshipOrderCancellationService({
+    repository: new PgDropshipOrderCancellationRepository(pool), logger, clock,
+    marketplaceCancellation: platform === "shopify" ? shopify.provider : { cancelOrder },
+  });
+  const input = { workerId: "mixed-fixture" };
+  const expired = await expiry.expireExpiredPaymentHolds(input);
+  expect(expired.expired.map(entry => entry.intakeId)).toContain(held.rows[0].id);
+  await sweep.processPendingCancellations(input);
+  await sweep.processPendingCancellations(input);
+  expect.soft(cancelOrder).not.toHaveBeenCalled();
+  expect.soft(shopify.transport).not.toHaveBeenCalled();
+  const intake = await pool.query("SELECT status FROM dropship.dropship_order_intake WHERE id = $1", [held.rows[0].id]);
+  expect(intake.rows).toEqual([{ status: "exception" }]);
 });

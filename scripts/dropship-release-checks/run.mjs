@@ -6,7 +6,9 @@ import { withCluster } from "../dropship-stage0/postgres.mjs";
 
 const root = realpathSync(resolve(import.meta.dirname, "../.."));
 const checks = {
-  "financial": ["F03.response", "F03.write", "F03.restored", "O01.resolved", "O01.ebay-no-variant"],
+  "financial": ["F03.response", "F03.write", "F03.restored", "O01.resolved", "O01.ebay-no-variant", "C02.ebay", "C02.shopify", "C05.shopify"],
+  "fulfillment": ["O02.shipped", "O02.partial", "O02.control", "O05.malformed", "O03.accept", "C05.pending", "O08.variant"],
+  "alerts": ["N02.control", "N02.counts", "N02.recurrence", "N03.control", "N03.isolation", "N04.retry", "N06.thresholds", "N06.flapping", "N06.recovery"],
   "legacy": ["B01.list", "B01.checkout", "B03.cancel", "B03.invoice", "B03.suspension", "B05.lock"],
 };
 const files = Object.keys(checks).map(name => `test/dropship-stage0/${name}.release.ts`);
