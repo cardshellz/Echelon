@@ -318,7 +318,6 @@ test("the strip's Fix on a can't-be-priced line with no product opens the sheet 
 });
 
 test("over 200 typed prices Save is off with the words; 200 save in one request, with Load more keeping the pages as one list (D12, 9.3)", async ({ page }, testInfo) => {
-  test.skip(phone(testInfo), "Typing 201 prices is checked on a wide screen only; the phone journey covers Load more.");
   // 201 boxes typed one by one over a growing list: the bulk spec's budget for its heaviest journey.
   test.setTimeout(90_000);
   const state = await openStep(page, { catalog: manyUnpriced(201) });
@@ -326,7 +325,7 @@ test("over 200 typed prices Save is off with the words; 200 save in one request,
   const fillPage = async (loaded: number) => {
     for (let n = (loaded - 1) * 50 + 1; n <= Math.min(loaded * 50, 201); n += 1) await box(page, `Binder Page ${String(n).padStart(3, "0")}`, "Pack of 10").fill("2.49");
   };
-  // Four more pages on a wide screen too (9.3): one list, each size once; each page's boxes typed before the next loads.
+  // Both layouts append four pages (9.3). Enter each page's prices before loading the next.
   for (let loaded = 1; loaded < 5; loaded += 1) {
     await expect(sheet(page).locator("[data-testid^='size-price-']")).toHaveCount(loaded * 50);
     await fillPage(loaded);
@@ -335,13 +334,13 @@ test("over 200 typed prices Save is off with the words; 200 save in one request,
   await expect(sheet(page).locator("[data-testid^='size-price-']")).toHaveCount(201);
   await expect(sheet(page).getByTestId("size-prices-load-more")).toHaveCount(0);
   await fillPage(5);
-  await expect(sheetFooter(page)).toContainText("● Not saved · 201 prices");
+  await expect(sheet(page).getByTestId("size-prices-not-saved")).toHaveText(notSaved(testInfo, 201));
   await expect(sheetFooter(page)).toContainText("Save up to 200 prices at a time.");
   await expect(savePrices(page)).toBeDisabled();
   expect(state.sizePricesWrites).toEqual([]);
   // One box emptied: 200, Save on; one request of 200 rows.
   await box(page, "Binder Page 201", "Pack of 10").fill("");
-  await expect(sheetFooter(page)).toContainText("● Not saved · 200 prices");
+  await expect(sheet(page).getByTestId("size-prices-not-saved")).toHaveText(notSaved(testInfo, 200));
   await expect(sheetFooter(page)).not.toContainText("Save up to 200 prices at a time.");
   await savePrices(page).click();
   await expect(sheetFooter(page)).toContainText("Saved");

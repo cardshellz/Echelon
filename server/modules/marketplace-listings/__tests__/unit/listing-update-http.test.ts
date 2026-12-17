@@ -21,8 +21,18 @@ vi.mock("../../../../routes/middleware", () => ({
     },
 }));
 
+function listingUpdatesUrl(port: number, channelId: number): string {
+  return `http://127.0.0.1:${port}/api/channels/${channelId}/listing-updates`;
+}
+
+it("keeps the listener port intact when it contains the channel ID", () => {
+  expect(listingUpdatesUrl(41049, -1)).toBe(
+    "http://127.0.0.1:41049/api/channels/-1/listing-updates",
+  );
+});
+
 describe("listing update HTTP boundary", () => {
-  let server: Server, base: string;
+  let server: Server, port: number, base: string;
   const service = {
     list: vi.fn(),
     context: vi.fn(),
@@ -41,7 +51,8 @@ describe("listing update HTTP boundary", () => {
     server = await new Promise<Server>((resolve) => {
       const listener = app.listen(0, "127.0.0.1", () => resolve(listener));
     });
-    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/channels/104/listing-updates`;
+    port = (server.address() as AddressInfo).port;
+    base = listingUpdatesUrl(port, 104);
   });
   afterEach(async () => {
     await new Promise<void>((resolve, reject) =>
@@ -89,7 +100,7 @@ describe("listing update HTTP boundary", () => {
     );
   });
   it("rejects invalid channel IDs before calling the owner", async () => {
-    const response = await fetch(base.replace("104", "-1"), {
+    const response = await fetch(listingUpdatesUrl(port, -1), {
       headers: { "x-permission": "channels:view" },
     });
     expect(response.status).toBe(400);

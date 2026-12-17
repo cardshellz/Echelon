@@ -53,7 +53,7 @@ export const BROWSER_SUITES = {
     roots: [
       "dropship-catalog", "dropship-cost-change-policy",
       "dropship-cost-changes",
-      "dropship-shipping-estimate", "dropship-wallet", "dropship-orders", "dropship-finance", "dropship-onboarding",
+      "dropship-shipping-estimate", "dropship-wallet", "dropship-orders", "dropship-finance", "dropship-qa-preview", "dropship-onboarding",
       "shared-shipping-configuration", "bounded-page-loading", "catalog-conversion",
     ].map((harness) => `test/browser/fixtures/${harness}-harness.tsx`),
     ownedPrefixes: ["client/src/pages/dropship/", "client/src/components/shipping/", "server/modules/dropship/", "client/ops.html", "client/src/ops-main.tsx", "client/src/OpsApp.tsx"],

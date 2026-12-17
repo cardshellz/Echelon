@@ -1,4 +1,6 @@
 import { createHash } from "crypto";
+import { once } from "node:events";
+import express, { type NextFunction, type Request, type Response } from "express";
 import type { Pool, PoolClient } from "pg";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -12,12 +14,22 @@ import {
   type CreateStripeTopupFn,
   type RefundStripePaymentIntentFn,
   type RetrieveStripeTopupFn,
-  type StopAcceptedOrderForCancelFn,
 } from "../../infrastructure/dropship-admin-vendor-lifecycle.repository";
 import type {
   GetStripeUsdBalanceForSettlementFn,
   InspectStripePaymentIntentForSettlementFn,
 } from "../../infrastructure/dropship-wallet.repository";
+
+import { registerDropshipAdminVendorLifecycleRoutes } from "../../interfaces/http/dropship-admin-vendor-lifecycle.routes";
+
+vi.mock("../../../../db", () => ({ pool: {}, db: {} }));
+vi.mock("../../../identity", () => ({}));
+vi.mock("../../../../routes/middleware", () => ({
+  requirePermission: (resource: string, action: string) => (req: Request, res: Response, next: NextFunction) => {
+    if (req.header("x-test-permission") !== `${resource}:${action}`) return res.sendStatus(403);
+    return next();
+  },
+}));
 
 const FIXED_NOW = new Date("2026-12-10T12:00:00.000Z");
 
@@ -49,6 +61,11 @@ interface MockRepoState {
     in_flight_order_count: number;
     unfunded_hold_order_count: number;
     open_rma_count: number;
+    unsettled_stop_count: number;
+    unmatched_line_count: number;
+    nonclosed_rma_count: number;
+    pending_end_count: number;
+    listing_count: number;
     last_shipped_at: Date | null;
     available_balance_cents: number;
     pending_balance_cents: number;
@@ -69,7 +86,13 @@ interface MockRepoState {
     reversed_cents: number;
     previously_refunded_cents: number;
   }>;
-  commands: Map<string, { request_hash: string }>;
+  commands: Map<string, {
+    request_hash: string;
+    command_type?: string;
+    entity_type?: string;
+    entity_id?: string;
+    completed_at?: Date | null;
+  }>;
   rolling24hTopupCents: number;
   executedSql: Array<{ sql: string; params: unknown[] }>;
 }
@@ -98,6 +121,11 @@ function createMockLifecyclePool(
       in_flight_order_count: 0,
       unfunded_hold_order_count: 0,
       open_rma_count: 0,
+      unsettled_stop_count: 0,
+      unmatched_line_count: 0,
+      nonclosed_rma_count: 0,
+      pending_end_count: 0,
+      listing_count: 9,
       last_shipped_at: null,
       available_balance_cents: 0,
       pending_balance_cents: 0,
@@ -142,151 +170,9 @@ function createMockLifecyclePool(
       return { rows: [{ id: state.vendor.vendor_id }], rowCount: 1 };
     }
 
-    if (sql.includes("AS is_qa_test_account FROM dropship.dropship_vendors WHERE id = $1 LIMIT 1")) {
-      if (!state.vendor || state.vendor.vendor_id !== Number(params[0])) {
-        return { rows: [], rowCount: 0 };
-      }
-      return {
-        rows: [{ is_qa_test_account: state.vendor.is_qa_test_account }],
-        rowCount: 1,
-      };
-    }
-
-    if (sql.includes("FROM dropship.dropship_order_intake oi") && sql.includes("AND oi.status = 'accepted'") && sql.includes("ORDER BY oi.id ASC")) {
-      if (!state.vendor || state.vendor.in_flight_order_count <= 0) {
-        return { rows: [], rowCount: 0 };
-      }
-      const acceptedCount = Math.max(
-        0,
-        state.vendor.in_flight_order_count - state.vendor.unfunded_hold_order_count,
-      );
-      if (acceptedCount === 0) return { rows: [], rowCount: 0 };
-      return {
-        rows: [
-          {
-            id: 901,
-            vendor_id: state.vendor.vendor_id,
-            store_connection_id: 1,
-            external_order_id: "24-00001-99999",
-            external_order_number: "24-00001-99999",
-            oms_order_id: 4001,
-          },
-        ],
-        rowCount: 1,
-      };
-    }
-
-    if (sql.includes("UPDATE dropship.dropship_order_intake AS oi SET status = 'cancelled', cancellation_status = 'cancelled_on_marketplace'")) {
-      if (state.vendor && state.vendor.unfunded_hold_order_count > 0) {
-        const cleared = state.vendor.unfunded_hold_order_count;
-        state.vendor.in_flight_order_count = Math.max(0, state.vendor.in_flight_order_count - cleared);
-        state.vendor.unfunded_hold_order_count = 0;
-        return {
-          rows: [
-            {
-              id: 88,
-              vendor_id: state.vendor.vendor_id,
-              store_connection_id: 1,
-              external_order_id: "11-22222-33333",
-              oms_order_id: null,
-            },
-          ],
-          rowCount: 1,
-        };
-      }
-      return { rows: [], rowCount: 0 };
-    }
-
-    if (sql.includes("FROM dropship.dropship_order_intake oi WHERE oi.id = $1 AND oi.vendor_id = $2 FOR UPDATE OF oi")) {
-      if (!state.vendor) return { rows: [], rowCount: 0 };
-      return {
-        rows: [
-          {
-            id: Number(params[0]),
-            vendor_id: state.vendor.vendor_id,
-            store_connection_id: 1,
-            status: "accepted",
-            cancellation_status: null,
-            marketplace_cancelled_at: null,
-            oms_order_id: 4001,
-            external_order_id: "24-00001-99999",
-            external_order_number: "24-00001-99999",
-            stage_state: null,
-          },
-        ],
-        rowCount: 1,
-      };
-    }
-
-    if (sql.includes("FROM dropship.dropship_wallet_ledger WHERE vendor_id = $1 AND status = 'settled' AND reference_id = $2")) {
-      return {
-        rows: [
-          {
-            id: 301,
-            type: "order_debit",
-            amount_cents: -1424,
-            wallet_account_id: 10,
-            currency: "USD",
-          },
-        ],
-        rowCount: 1,
-      };
-    }
-
-    if (sql.includes("FROM dropship.dropship_wallet_ledger WHERE idempotency_key = ANY")) {
-      return { rows: [], rowCount: 0 };
-    }
-
-    if (sql.includes("FROM dropship.dropship_wallet_accounts WHERE id = $1 AND vendor_id = $2 FOR UPDATE")) {
-      if (!state.vendor) return { rows: [], rowCount: 0 };
-      return {
-        rows: [
-          {
-            id: 10,
-            vendor_id: state.vendor.vendor_id,
-            available_balance_cents: state.vendor.available_balance_cents,
-            pending_balance_cents: state.vendor.pending_balance_cents,
-            rewards_balance_cents: state.vendor.rewards_balance_cents,
-            currency: "USD",
-          },
-        ],
-        rowCount: 1,
-      };
-    }
-
-    if (sql.startsWith("UPDATE dropship.dropship_wallet_accounts SET available_balance_cents = $3, rewards_balance_cents = $4")) {
-      if (state.vendor) {
-        state.vendor.available_balance_cents = Number(params[2]);
-        state.vendor.rewards_balance_cents = Number(params[3]);
-      }
-      return { rows: [], rowCount: 1 };
-    }
-
-    if (sql.startsWith("UPDATE dropship.dropship_order_intake SET marketplace_cancelled_at = COALESCE(marketplace_cancelled_at, $2), cancellation_status = $3")) {
-      if (state.vendor) {
-        state.vendor.in_flight_order_count = 0;
-      }
-      return { rows: [], rowCount: 1 };
-    }
-
-    if (sql.includes("FROM dropship.dropship_rmas WHERE vendor_id = $1 AND status IN ('requested', 'in_transit', 'received', 'inspecting')")) {
-      if (!state.vendor || state.vendor.open_rma_count <= 0) {
-        return { rows: [], rowCount: 0 };
-      }
-      return {
-        rows: [
-          { id: 601, vendor_id: state.vendor.vendor_id, status: "requested", policy_version_id: null },
-          { id: 602, vendor_id: state.vendor.vendor_id, status: "in_transit", policy_version_id: null },
-        ].slice(0, state.vendor.open_rma_count),
-        rowCount: state.vendor.open_rma_count,
-      };
-    }
-
-    if (sql.startsWith("UPDATE dropship.dropship_rmas SET status = 'closed'")) {
-      if (state.vendor && state.vendor.open_rma_count > 0) {
-        state.vendor.open_rma_count -= 1;
-      }
-      return { rows: [], rowCount: 1 };
+    if (sql.startsWith("WITH partner AS")) {
+      const rows = state.vendor?.vendor_id === params[0] ? [{ ...state.vendor }] : [];
+      return { rows, rowCount: rows.length };
     }
 
     if (sql.includes("FROM dropship.dropship_vendors v") && sql.includes("WHERE v.id = $1 LIMIT 1")) {
@@ -496,32 +382,6 @@ function createMockLifecyclePool(
       return { rows: [], rowCount: 1 };
     }
 
-    if (sql.startsWith("UPDATE dropship.dropship_vendors SET status = 'onboarding'")) {
-      if (state.vendor) {
-        state.vendor.status = "onboarding";
-        state.vendor.entitlement_status = "unknown";
-        state.vendor.standing_reason = null;
-        state.vendor.paused_at = null;
-        state.vendor.listing_hold_state = "released";
-        state.vendor.is_qa_test_account = true;
-        state.vendor.pending_wallet_settlement = null;
-      }
-      return { rows: [], rowCount: 1 };
-    }
-
-    if (sql.startsWith("DELETE FROM dropship.dropship_vendor_selected_variants")) {
-      if (state.vendor) state.vendor.selected_variant_count = 0;
-      return { rows: [], rowCount: 1 };
-    }
-
-    if (
-      sql.startsWith("DELETE FROM dropship.dropship_vendor_listings")
-      || sql.startsWith("UPDATE dropship.dropship_vendor_listings SET status = 'ended'")
-    ) {
-      if (state.vendor) state.vendor.active_listing_count = 0;
-      return { rows: [], rowCount: 1 };
-    }
-
     if (sql.startsWith("UPDATE dropship.dropship_store_connections SET status = 'disconnected'")) {
       if (state.vendor) state.vendor.connected_store_count = 0;
       return { rows: [], rowCount: 1 };
@@ -579,7 +439,6 @@ function createServiceWithMockPool(
     getStripeUsdBalance?: GetStripeUsdBalanceForSettlementFn;
     createStripeTopup?: CreateStripeTopupFn;
     retrieveStripeTopup?: RetrieveStripeTopupFn;
-    stopAcceptedOrderForCancel?: StopAcceptedOrderForCancelFn;
     maxSingleStripeTopupCents?: number;
     maxDailyStripeTopupCents?: number;
     stripeWalletSettlementEnabled?: boolean;
@@ -594,19 +453,12 @@ function createServiceWithMockPool(
       amountCents: req.amountCents,
       status: "succeeded",
     }));
-  const stopOrderMock: StopAcceptedOrderForCancelFn =
-    options?.stopAcceptedOrderForCancel
-    ?? vi.fn<StopAcceptedOrderForCancelFn>(async () => ({
-      kind: "stopped" as const,
-      shipments: [],
-    }));
   const repository = new PgDropshipAdminVendorLifecycleRepository(pool, {
     refundStripePaymentIntent: refundMock,
     inspectStripePaymentIntent: options?.inspectStripePaymentIntent,
     getStripeUsdBalance: options?.getStripeUsdBalance,
     createStripeTopup: options?.createStripeTopup,
     retrieveStripeTopup: options?.retrieveStripeTopup,
-    stopAcceptedOrderForCancel: stopOrderMock,
     maxSingleStripeTopupCents: options?.maxSingleStripeTopupCents,
     maxDailyStripeTopupCents: options?.maxDailyStripeTopupCents,
     stripeWalletSettlementEnabled: options?.stripeWalletSettlementEnabled ?? true,
@@ -617,7 +469,7 @@ function createServiceWithMockPool(
     clock: { now: () => FIXED_NOW },
     logger: makeNoopLogger(),
   });
-  return { service, state, refundMock, stopOrderMock };
+  return { service, state, refundMock };
 }
 
 describe("DropshipAdminVendorLifecycleService & Repository", () => {
@@ -920,144 +772,185 @@ describe("DropshipAdminVendorLifecycleService & Repository", () => {
     ).toBe(true);
   });
 
-  it("fences Reset Test (QA) behind QA Test Mode, then resets to clean onboarding while preserving QA Test Mode & ledgers", async () => {
-    const { service, state } = createServiceWithMockPool({
-      status: "lapsed",
-      is_qa_test_account: false,
-      selected_variant_count: 62,
-      active_listing_count: 9,
-      connected_store_count: 1,
-      total_store_count: 1,
-      auto_reload_enabled: true,
-    });
-
-    await expect(
-      service.resetTestVendor({
-        vendorId: 1,
-        confirmation: "RESET",
-        reason: "Attempt QA reset on non-QA customer account",
-        idempotencyKey: "reset-blocked-non-qa-001",
-        actor: { actorType: "admin", actorId: "admin-1" },
-      }),
-    ).rejects.toMatchObject({ code: "DROPSHIP_VENDOR_NOT_QA_TEST_ACCOUNT" });
-
-    const qaEnabled = await service.setQaTestMode({
-      vendorId: 1,
-      enabled: true,
-      reason: "Designate founder test partner account",
-      idempotencyKey: "enable-qa-mode-001",
-      actor: { actorType: "admin", actorId: "admin-1" },
-    });
-    expect(qaEnabled.vendor.isQaTestAccount).toBe(true);
-
-    const res = await service.resetTestVendor({
-      vendorId: 1,
-      confirmation: "RESET",
-      reason: "Pre-launch QA walkthrough reset",
-      idempotencyKey: "reset-test-vendor-1-001",
-      actor: { actorType: "admin", actorId: "admin-1" },
-    });
-
-    expect(res.action).toBe("reset_test");
-    expect(res.vendor.status).toBe("onboarding");
-    expect(res.vendor.isQaTestAccount).toBe(true);
-    expect(res.vendor.selectedVariantCount).toBe(0);
-    expect(res.vendor.activeListingCount).toBe(0);
-    expect(res.vendor.connectedStoreCount).toBe(0);
-    expect(res.vendor.totalStoreCount).toBe(1);
-    expect(
-      state.executedSql.some((q) => q.sql.includes("DELETE FROM dropship.dropship_wallet_ledger")),
-    ).toBe(false);
-  });
-
-  it("cancels unshipped QA test orders (refunding wallet debits) and closes open test RMAs when cancelOpenTestOrdersAndRmas is checked", async () => {
-    const nonQaStopMock = vi.fn(async () => ({ kind: "stopped" as const, shipments: [] }));
-    const { service: nonQaSvc } = createServiceWithMockPool(
-      {
-        status: "lapsed",
-        is_qa_test_account: false,
-        in_flight_order_count: 2,
-        open_rma_count: 2,
-      },
-      { stopAcceptedOrderForCancel: nonQaStopMock },
-    );
-
-    await expect(
-      nonQaSvc.resetTestVendor({
-        vendorId: 1,
-        confirmation: "RESET",
-        cancelOpenTestOrdersAndRmas: true,
-        reason: "Attempt QA order cancel on non-QA customer account",
-        idempotencyKey: "reset-non-qa-orders-001",
-        actor: { actorType: "admin", actorId: "admin-1" },
-      }),
-    ).rejects.toMatchObject({ code: "DROPSHIP_VENDOR_NOT_QA_TEST_ACCOUNT" });
-    expect(nonQaStopMock).not.toHaveBeenCalled();
-
-    const { service, stopOrderMock } = createServiceWithMockPool({
-      status: "lapsed",
-      is_qa_test_account: true,
-      in_flight_order_count: 2, // 1 unfunded hold + 1 accepted order ($14.24 debit)
-      unfunded_hold_order_count: 1,
-      open_rma_count: 2,
-      available_balance_cents: 18576,
-    });
-
-    await expect(
-      service.resetTestVendor({
-        vendorId: 1,
-        confirmation: "RESET",
-        cancelOpenTestOrdersAndRmas: false,
-        reason: "Reset without checking cancel checkbox",
-        idempotencyKey: "reset-unchecked-orders-001",
-        actor: { actorType: "admin", actorId: "admin-1" },
-      }),
-    ).rejects.toMatchObject({ code: "DROPSHIP_VENDOR_TEST_RESET_ACTIVE_ORDERS_BLOCKED" });
-
-    const res = await service.resetTestVendor({
+  describe("retired QA reset", () => {
+    const request = {
       vendorId: 1,
       confirmation: "RESET",
       cancelOpenTestOrdersAndRmas: true,
-      reason: "Full pre-launch QA wipe including smoke orders and RMAs",
-      idempotencyKey: "reset-with-orders-rmas-001",
+      wipeTestWalletBalance: true,
+      reason: "Legacy QA retry",
+      idempotencyKey: "legacy-reset-001",
       actor: { actorType: "admin", actorId: "admin-1" },
-    });
-
-    expect(stopOrderMock).toHaveBeenCalledWith({ omsOrderId: 4001, intakeId: 901 });
-    expect(res.vendor.status).toBe("onboarding");
-    expect(res.vendor.inFlightOrderCount).toBe(0);
-    expect(res.vendor.openRmaCount).toBe(0);
-    // $185.76 + $14.24 refunded from stopped accepted test order = $200.00 ready for Settle Wallet!
-    expect(res.vendor.availableBalanceCents).toBe(20000);
-    expect(res.vendor.refundableCashBalanceCents).toBe(20000);
-  });
-
-  it("blocks QA order auto-cancel if OMS reports a bought carrier label or shipped status", async () => {
-    const { service } = createServiceWithMockPool(
-      {
-        status: "lapsed",
-        is_qa_test_account: true,
-        in_flight_order_count: 1,
-        unfunded_hold_order_count: 0,
-      },
-      {
-        stopAcceptedOrderForCancel: vi.fn<StopAcceptedOrderForCancelFn>(async () => ({
-          kind: "not_stopped" as const,
-          shipments: [{ id: 12, status: "labeled", hadTracking: true, mode: "untouched", reason: "labeled" }],
-        })),
-      },
-    );
-
-    await expect(
-      service.resetTestVendor({
+    };
+    const completed = {
+      request_hash: createHash("sha256").update(JSON.stringify({
+        action: "reset_test",
         vendorId: 1,
         confirmation: "RESET",
         cancelOpenTestOrdersAndRmas: true,
-        reason: "Attempt auto-cancel on order with live carrier label",
-        idempotencyKey: "reset-labeled-blocked-001",
-        actor: { actorType: "admin", actorId: "admin-1" },
-      }),
-    ).rejects.toMatchObject({ code: "DROPSHIP_QA_RESET_ORDER_STOP_BLOCKED" });
+        wipeTestWalletBalance: true,
+        reason: "Legacy QA retry",
+      })).digest("hex"),
+      command_type: "vendor_lifecycle_reset_test",
+      entity_type: "dropship_vendor",
+      entity_id: "1",
+      completed_at: FIXED_NOW,
+    };
+
+    it("returns one scoped, local snapshot including cancelled OMS orders missing intake settlement", async () => {
+      const { service, state } = createServiceWithMockPool({
+        is_qa_test_account: true, in_flight_order_count: 1, unsettled_stop_count: 1,
+        open_rma_count: 1, nonclosed_rma_count: 2, listing_count: 12, pending_end_count: 3, unmatched_line_count: 4,
+        available_balance_cents: 15000, pending_balance_cents: 150, rewards_balance_cents: 500,
+      });
+      const preview = await service.previewTestReset({ vendorId: 1 });
+      expect(preview.vendorId).toBe(1);
+      expect(preview.canReset).toBe(false);
+      expect(preview.blockers.map(({ code, count }) => [code, count])).toEqual([
+        ["RESET_DISABLED", undefined], ["STORES", 1], ["LISTINGS", 12], ["PENDING_ENDS", 3],
+        ["ORDERS", 1], ["UNSETTLED_STOPS", 1], ["UNMATCHED_LINES", 4], ["RETURNS", 2], ["WALLET", undefined],
+      ]);
+      expect(state.executedSql).toHaveLength(1);
+      const [{ sql, params }] = state.executedSql;
+      expect(params).toEqual([1, "marketplace_cancel_stopped"]);
+      expect(sql).toContain("o.status = 'cancelled' AND oi.cancellation_status IS DISTINCT FROM $2");
+      expect(sql).toContain("FROM dropship.dropship_vendor_listings WHERE vendor_id = $1) AS listing_count");
+      expect(sql).not.toMatch(/INSERT|UPDATE|DELETE/);
+      expect(JSON.stringify(preview)).not.toContain("owner@cardshellz.com");
+    });
+
+    it.each([
+      { available_balance_cents: -1 },
+      { pending_balance_cents: 1 },
+      { rewards_balance_cents: Number.MAX_SAFE_INTEGER },
+      { pending_wallet_settlement: { status: "unknown" } },
+    ])("flags unresolved money even in isolation: %j", async (condition) => {
+      const { service } = createServiceWithMockPool(condition);
+      const preview = await service.previewTestReset({ vendorId: 1 });
+      expect(preview.blockers.map(({ code }) => code)).toEqual(expect.arrayContaining(["NOT_QA", "WALLET"]));
+    });
+
+    it("never treats a local zero count or QA designation as proof", async () => {
+      const { service, state } = createServiceWithMockPool({
+        is_qa_test_account: true, total_store_count: 0, connected_store_count: 0,
+        listing_count: 0, active_listing_count: 0, selected_variant_count: 0,
+      });
+      const preview = await service.previewTestReset({ vendorId: 1 });
+      expect(preview.canReset).toBe(false);
+      expect(preview.blockers.map(({ code }) => code)).toEqual(["RESET_DISABLED"]);
+      await expect(service.resetTestVendor({
+        ...request, cancelOpenTestOrdersAndRmas: false, wipeTestWalletBalance: false,
+      })).rejects.toMatchObject({ code: "DROPSHIP_VENDOR_TEST_RESET_DISABLED" });
+      expect(state.commands.size).toBe(0);
+    });
+
+    it("rejects an unscoped or corrupt snapshot and never authorizes reset", async () => {
+      const { service, state } = createServiceWithMockPool({ listing_count: -1 });
+      for (const vendorId of [0, -1, 1.5, 2_147_483_648, "1"]) {
+        await expect(service.previewTestReset({ vendorId })).rejects.toMatchObject({
+          code: "DROPSHIP_INVALID_VENDOR_LIFECYCLE_REQUEST",
+        });
+      }
+      expect(state.executedSql).toHaveLength(0);
+      await expect(service.previewTestReset({ vendorId: 2 })).rejects.toMatchObject({ code: "DROPSHIP_VENDOR_NOT_FOUND" });
+      await expect(service.previewTestReset({ vendorId: 1 })).rejects.toThrow("invalid local evidence");
+    });
+
+    it("protects the preview and keeps finance step-up on legacy requests, including malformed flags", async () => {
+      const { service, state } = createServiceWithMockPool({ is_qa_test_account: true });
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        Object.assign(req, { session: { user: { id: "admin-1" } } });
+        next();
+      });
+      registerDropshipAdminVendorLifecycleRoutes(app, service, {
+        hasPermissionFn: async (_staff, resource, permission) =>
+          resource === "dropship" && permission === "manage_finance",
+        loadActiveUserFn: async (id) => ({ id, active: 1, password: "synthetic", mustChangePassword: false }),
+        comparePasswordFn: async () => true,
+        nowMs: () => FIXED_NOW.getTime(),
+      });
+      const server = app.listen(0, "127.0.0.1");
+      try {
+        await once(server, "listening");
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("Expected a local HTTP test socket.");
+        const base = `http://127.0.0.1:${address.port}/api/dropship/admin/vendors`;
+        const url = `${base}/1/reset-test`;
+        const headers = { "x-test-permission": "dropship:manage_operations" };
+        expect((await fetch(url + "-preview")).status).toBe(403);
+        expect((await fetch(base + "/1e1/reset-test-preview", { headers })).status).toBe(400);
+        const body = JSON.stringify(request);
+        const post = { method: "POST", headers: { "Content-Type": "application/json" }, body };
+        expect((await fetch(url, post)).status).toBe(401);
+        expect(state.executedSql).toHaveLength(0);
+
+        const preview = await fetch(url + "-preview", { headers });
+        expect(preview.status).toBe(200);
+        expect(preview.headers.get("cache-control")).toBe("no-store");
+        expect(await preview.json()).toMatchObject({ vendorId: 1, canReset: false });
+        const authorized = { ...post, headers: { ...post.headers, "x-dropship-admin-password": "synthetic" } };
+        const malformed = await fetch(url, {
+          ...authorized, body: JSON.stringify({ ...request, wipeTestWalletBalance: "true" }),
+        });
+        expect(malformed.status).toBe(400);
+        const refused = await fetch(url, authorized);
+        expect(refused.status).toBe(409);
+        expect(await refused.json()).toMatchObject({ error: { code: "DROPSHIP_VENDOR_TEST_RESET_DISABLED" } });
+        expect(state.executedSql).toHaveLength(2);
+      } finally {
+        await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      }
+    });
+
+    it("refuses concurrent new commands before selecting any order or starting either stop", async () => {
+      const { service, state, refundMock } = createServiceWithMockPool({
+        is_qa_test_account: true, in_flight_order_count: 2, open_rma_count: 1,
+        available_balance_cents: 18576, rewards_balance_cents: 20, pending_balance_cents: 500,
+      });
+      const before = structuredClone(state.vendor);
+      await Promise.all([request, request].map(async (input) => {
+        await expect(service.resetTestVendor(input)).rejects.toMatchObject({
+          code: "DROPSHIP_VENDOR_TEST_RESET_DISABLED", context: { retryable: false },
+        });
+      }));
+      expect(state.executedSql).toHaveLength(2);
+      for (const { sql, params } of state.executedSql) {
+        expect(sql).toMatch(/^SELECT .* FROM dropship.dropship_admin_config_commands WHERE idempotency_key = \$1$/);
+        expect(params).toEqual([request.idempotencyKey]);
+      }
+      expect(state.vendor).toEqual(before);
+      expect(state.commands.size).toBe(0);
+      expect(refundMock).not.toHaveBeenCalled();
+    });
+
+    it("reads a completed legacy command before the current summary without touching any new order", async () => {
+      const { service, state, refundMock } = createServiceWithMockPool({ is_qa_test_account: true });
+      state.commands.set(request.idempotencyKey, completed);
+      state.vendor!.in_flight_order_count = 1;
+      const replay = await service.resetTestVendor(request);
+      expect(replay).toMatchObject({ action: "reset_test", idempotentReplay: true, vendor: { inFlightOrderCount: 1 } });
+      expect(state.executedSql).toHaveLength(2);
+      expect(state.executedSql[0].sql).toContain("FROM dropship.dropship_admin_config_commands");
+      expect(state.executedSql[1].sql).toContain("FROM dropship.dropship_vendors v");
+      expect(state.executedSql.every(({ sql }) => sql.startsWith("SELECT") && !sql.includes("FOR UPDATE"))).toBe(true);
+      expect(refundMock).not.toHaveBeenCalled();
+    });
+
+    it("refuses changed payloads, another vendor and an interrupted command with unresolved work", async () => {
+      const { service, state } = createServiceWithMockPool({ unsettled_stop_count: 1, in_flight_order_count: 1 });
+      state.commands.set(request.idempotencyKey, completed);
+      await expect(service.resetTestVendor({ ...request, wipeTestWalletBalance: false }))
+        .rejects.toMatchObject({ code: "DROPSHIP_IDEMPOTENCY_CONFLICT" });
+      state.commands.set(request.idempotencyKey, { ...completed, entity_id: "2" });
+      await expect(service.resetTestVendor(request)).rejects.toMatchObject({ code: "DROPSHIP_IDEMPOTENCY_CONFLICT" });
+      state.commands.set(request.idempotencyKey, { ...completed, completed_at: null });
+      await expect(service.resetTestVendor(request)).rejects.toMatchObject({
+        code: "DROPSHIP_VENDOR_TEST_RESET_DISABLED", context: { incompleteCommand: true },
+      });
+      expect(state.executedSql.every(({ sql }) => sql.includes("FROM dropship.dropship_admin_config_commands"))).toBe(true);
+    });
   });
 
   it("replays idempotent commands cleanly and rejects conflicting payloads on the same idempotencyKey", async () => {
@@ -1497,7 +1390,7 @@ describe("DropshipAdminVendorLifecycleService & Repository", () => {
     expect(listedAfter.items[0]?.pendingWalletSettlement).toBeNull();
   });
 
-  it("blocks manual external_payout zeroing on real customer wallets refundable via Stripe, and fences no-transfer wallet wipes strictly to QA Reset", async () => {
+  it("blocks manual external_payout zeroing on real customer wallets refundable via Stripe, and blocks QA reset wipes even after enabling QA Test Mode", async () => {
     const fortyDaysAgo = new Date(FIXED_NOW.getTime() - 40 * 24 * 60 * 60 * 1000);
     const { service } = createServiceWithMockPool(
       {
@@ -1541,10 +1434,10 @@ describe("DropshipAdminVendorLifecycleService & Repository", () => {
         idempotencyKey: "block-qa-wipe-real-customer-001",
         actor: { actorType: "admin", actorId: "admin-1" },
       }),
-    ).rejects.toMatchObject({ code: "DROPSHIP_VENDOR_NOT_QA_TEST_ACCOUNT" });
+    ).rejects.toMatchObject({ code: "DROPSHIP_VENDOR_TEST_RESET_DISABLED" });
 
-    // Enabling QA Test Mode unlocks the explicit 1-step QA test wallet balance wipe inside Reset Test (QA).
-    await service.setQaTestMode({
+    // A partner-level QA designation cannot prove the source of wallet funds.
+    const qaMode = await service.setQaTestMode({
       vendorId: 1,
       enabled: true,
       reason: "Enable QA test mode on internal test account",
@@ -1552,17 +1445,16 @@ describe("DropshipAdminVendorLifecycleService & Repository", () => {
       actor: { actorType: "admin", actorId: "admin-1" },
     });
 
-    const qaReset = await service.resetTestVendor({
+    expect(qaMode.vendor.isQaTestAccount).toBe(true);
+    expect(qaMode.summary).toContain("Test resets remain disabled");
+    await expect(service.resetTestVendor({
       vendorId: 1,
       confirmation: "RESET",
       wipeTestWalletBalance: true,
       reason: "Internal QA test reset with test balance wipe",
       idempotencyKey: "qa-reset-with-wallet-wipe-001",
       actor: { actorType: "admin", actorId: "admin-1" },
-    });
-    expect(qaReset.vendor.isQaTestAccount).toBe(true);
-    expect(qaReset.vendor.availableBalanceCents).toBe(0);
-    expect(qaReset.summary).toContain("QA test wallet wiped to $0.00 ($185.76 cash)");
+    })).rejects.toMatchObject({ code: "DROPSHIP_VENDOR_TEST_RESET_DISABLED" });
   });
 
   it("deducts pro-rated unrecovered Stripe processing fees from the vendor's refund payout by default, and allows explicit goodwill waiver", async () => {

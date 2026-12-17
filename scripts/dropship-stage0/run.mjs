@@ -1,0 +1,85 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { withCluster } from "./postgres.mjs";
+
+const root = realpathSync(resolve(import.meta.dirname, "../.."));
+const required = [
+  "scripts/dropship-stage0/isolation.stage0.mjs",
+  "server/modules/dropship/__tests__/integration/dropship-admin-reset-review.integration.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-admin-vendor-lifecycle.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-admin-worker-ops.routes.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-worker-ops-service.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-worker-schedule.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-stripe-funding-provider.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-notification-email.sender.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-marketplace-listing-push-providers.test.ts",
+  "server/modules/shipping-engine/__tests__/unit/shipstation-return-label.adapter.test.ts",
+  "server/modules/marketplace-listings/__tests__/unit/listing-update-http.test.ts",
+];
+const additional = process.argv.slice(2);
+for (const path of additional) {
+  if (!/^server\/modules\/[\w-]+\/__tests__\/(unit|integration)\/[\w.-]+\.test\.ts$/.test(path)
+      || realpathSync(join(root, path)) !== join(root, path)) throw new Error("Invalid Stage 0 test path");
+}
+const files = [...new Set([...required, ...additional])];
+for (const name of [".env", ".env.local", ".env.test", ".env.test.local"]) {
+  if (existsSync(join(root, name))) throw new Error("Use a clean checkout without environment files");
+}
+
+function verify(report, events) {
+  const completed = new Set(report.testResults.filter(result =>
+    result.status === "passed" && result.assertionResults.length > 0
+    && result.assertionResults.every(test => test.status === "passed")
+  ).map(result => resolve(result.name)));
+  const installed = events.filter(event => event.decision === "installed").length;
+  const denied = events.filter(event => event.decision === "denied");
+  const unintended = denied.filter(event => !event.probe);
+  const probes = [...new Set(denied.map(event => event.probe))];
+  const missing = ["page", "mail", "shipping", "payment", "ebay", "scheduled-shopify", "staff-shopify",
+    "remote-database", "other-local-database"].filter(probe => !probes.includes(probe));
+  console.log(JSON.stringify({
+    code: "STAGE0_REHEARSAL", files: completed.size, passed: report.numPassedTests,
+    guards: installed, localConnections: events.filter(event => event.decision === "local").length,
+    blocked: denied.length, unexpected: unintended.length,
+    probes, missing,
+    transports: Object.fromEntries(probes.map(name => [name,
+      denied.filter(event => event.probe === name).map(event => event.transport),
+    ])),
+  }));
+  if (!report.success || installed !== files.length || unintended.length || missing.length
+      || files.some(file => !completed.has(join(root, file)))) {
+    throw new Error("Stage 0 rehearsal incomplete, skipped a case, or detected unexpected egress");
+  }
+}
+
+const directory = mkdtempSync(join(tmpdir(), "dropship-stage0-"));
+const audit = join(directory, "audit.jsonl");
+const report = join(directory, "results.json");
+const env = { TEMP: directory, TMP: directory, TMPDIR: directory, TZ: "UTC" };
+if (process.platform === "win32") env.SystemRoot = process.env.SystemRoot;
+try {
+  writeFileSync(audit, "", { flag: "wx" });
+  await withCluster(directory, env, async database => {
+    const result = spawnSync(process.execPath, [
+      join(root, "node_modules/vitest/vitest.mjs"), "run",
+      "--configLoader", "native", "--config", "scripts/dropship-stage0/vitest.config.mjs",
+    ], {
+      cwd: root, stdio: "inherit", windowsHide: true,
+      env: {
+        ...env, ...database, NODE_ENV: "test", DISABLE_SCHEDULERS: "true", CI: "true",
+        STAGE0_FILES: JSON.stringify(files), STAGE0_AUDIT: audit, STAGE0_REPORT: report,
+      },
+    });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error("Stage 0 Vitest run failed");
+    const events = readFileSync(audit, "utf8").trim().split(/\r?\n/).map(line => JSON.parse(line));
+    verify(JSON.parse(readFileSync(report, "utf8")), events);
+  });
+} finally {
+  if (existsSync(join(directory, "data/postmaster.pid"))) {
+    throw new Error("PostgreSQL may still be running, inspect " + directory);
+  }
+  rmSync(directory, { recursive: true, maxRetries: 3 });
+}

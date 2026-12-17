@@ -27,22 +27,13 @@ import {
   type DropshipAdminWalletSettlementPreviewResult,
   type DropshipQueuedWalletSettlementReconcileResult,
   type ListDropshipAdminVendorsInput,
+  type TestResetFacts,
 } from "../application/dropship-admin-vendor-lifecycle-service";
 import type { DropshipEntitlementStatus } from "../domain/auth";
 import { DropshipError } from "../domain/errors";
 import { resolveDropshipVendorProvisioningStatus } from "../domain/vendor-provisioning";
-import type { DropshipMarketplaceCancelStop } from "../application/dropship-ports";
-import { getDropshipMarketplaceCancelStop } from "./dropship-fulfillment-sync.registry";
-import {
-  finalizeStoppedAcceptedIntakeForQaResetWithClient,
-  listAcceptedUnshippedIntakesForQaReset,
-  type QaResetAcceptedOrderCandidate,
-} from "./dropship-marketplace-order-cancel.repository";
-import {
-  cancelNeverChargedTestIntakesForQaResetWithClient,
-  rejectVendorPaymentHoldsOnSuspensionWithClient,
-} from "./dropship-payment-hold-expiration.repository";
-import { closeOpenTestRmasForQaResetWithClient } from "./dropship-return.repository";
+import { MARKETPLACE_CANCEL_STATUSES } from "../domain/marketplace-order-cancel";
+import { rejectVendorPaymentHoldsOnSuspensionWithClient } from "./dropship-payment-hold-expiration.repository";
 import {
   StripeDropshipFundingProvider,
   type DropshipAdminStripeMandateAcceptance,
@@ -217,15 +208,12 @@ export type RetrieveStripeTopupFn = (input: {
   topupId: string;
 }) => Promise<DropshipAdminStripeTopupResult>;
 
-export type StopAcceptedOrderForCancelFn = DropshipMarketplaceCancelStop["stopOrderForMarketplaceCancel"];
-
 export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVendorLifecycleRepository {
   private readonly refundStripePaymentIntent: RefundStripePaymentIntentFn;
   private readonly inspectStripePaymentIntent?: InspectStripePaymentIntentForSettlementFn;
   private readonly getStripeUsdBalance?: GetStripeUsdBalanceForSettlementFn;
   private readonly createStripeTopup?: CreateStripeTopupFn;
   private readonly retrieveStripeTopup?: RetrieveStripeTopupFn;
-  private readonly stopAcceptedOrderForCancel?: StopAcceptedOrderForCancelFn;
   private readonly maxSingleStripeTopupCents?: number;
   private readonly maxDailyStripeTopupCents?: number;
   private readonly stripeWalletSettlementEnabled?: boolean;
@@ -239,7 +227,6 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
       getStripeUsdBalance?: GetStripeUsdBalanceForSettlementFn;
       createStripeTopup?: CreateStripeTopupFn;
       retrieveStripeTopup?: RetrieveStripeTopupFn;
-      stopAcceptedOrderForCancel?: StopAcceptedOrderForCancelFn;
       maxSingleStripeTopupCents?: number;
       maxDailyStripeTopupCents?: number;
       stripeWalletSettlementEnabled?: boolean;
@@ -268,7 +255,6 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         options?.retrieveStripeTopup
         ?? ((input) => stripeProvider.retrieveAdminBalanceTopup(input));
     }
-    this.stopAcceptedOrderForCancel = options?.stopAcceptedOrderForCancel;
     this.maxSingleStripeTopupCents = options?.maxSingleStripeTopupCents;
     this.maxDailyStripeTopupCents = options?.maxDailyStripeTopupCents;
     this.stripeWalletSettlementEnabled = options?.stripeWalletSettlementEnabled;
@@ -667,7 +653,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
         });
 
         // Never allow free-text external payout zeroing when 100% of the balance is refundable via Stripe
-        // on a real customer account (no-transfer wallet wipes are strictly fenced to QA Test Mode).
+        // on a non-QA account. This restriction is separate from the retired QA reset.
         if (
           !before.isQaTestAccount
           && (input.method === "external_payout" || input.method === "split_stripe_and_external")
@@ -1326,379 +1312,113 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
           now: input.now,
         });
 
-        return input.enabled
-          ? `QA Test Mode ENABLED on Partner #${input.vendorId}; internal QA test resets are now unlocked.`
-          : `QA Test Mode DISABLED on Partner #${input.vendorId}; internal QA test resets are now locked.`;
+        return `QA Test Mode ${input.enabled ? "enabled" : "disabled"} on Partner #${input.vendorId}. Test resets remain disabled.`;
       },
     });
   }
 
+  async readTestResetFacts(vendorId: number, now: Date): Promise<TestResetFacts> {
+    // One local snapshot. Include ended/failed listings and OMS cancellations
+    // missing a completed intake settlement, both absent from the active counts.
+    const result = await this.dbPool.query<VendorSummaryRow & {
+      listing_count: string;
+      pending_end_count: string;
+      unsettled_stop_count: string;
+      unmatched_line_count: string;
+      nonclosed_rma_count: string;
+    }>(
+      `WITH partner AS (${VENDOR_SUMMARY_SELECT_SQL} WHERE v.id = $1)
+       SELECT partner.*,
+         (SELECT COUNT(*) FROM dropship.dropship_vendor_listings WHERE vendor_id = $1) AS listing_count,
+         (SELECT COUNT(*) FROM dropship.dropship_listing_end_requests
+          WHERE vendor_id = $1 AND state IN ('pending', 'ending', 'failed')) AS pending_end_count,
+         (SELECT COUNT(*) FROM dropship.dropship_unmatched_marketplace_orders
+          WHERE vendor_id = $1 AND status = 'open') AS unmatched_line_count,
+         (SELECT COUNT(*) FROM dropship.dropship_rmas
+          WHERE vendor_id = $1 AND status IS DISTINCT FROM 'closed') AS nonclosed_rma_count,
+         (SELECT COUNT(*) FROM dropship.dropship_order_intake oi
+          JOIN oms.oms_orders o ON o.id = oi.oms_order_id
+          WHERE oi.vendor_id = $1 AND oi.status = 'accepted'
+            AND o.status = 'cancelled'
+            AND oi.cancellation_status IS DISTINCT FROM $2) AS unsettled_stop_count
+       FROM partner`,
+      [vendorId, MARKETPLACE_CANCEL_STATUSES.stopped],
+    );
+    const row = result.rows[0];
+    if (!row) {
+      throw new DropshipError("DROPSHIP_VENDOR_NOT_FOUND", `Dropship partner #${vendorId} was not found.`, {
+        vendorId, retryable: false,
+      });
+    }
+    const vendor = mapVendorSummaryRow(row, now);
+    return {
+      vendorId: vendor.vendorId,
+      isQaTestAccount: vendor.isQaTestAccount,
+      storeCount: vendor.totalStoreCount,
+      listingCount: Number(row.listing_count),
+      pendingEndCount: Number(row.pending_end_count),
+      inFlightOrderCount: vendor.inFlightOrderCount,
+      unsettledStopCount: Number(row.unsettled_stop_count),
+      unmatchedLineCount: Number(row.unmatched_line_count),
+      // The regular summary omits disputes and returns awaiting credit or closure.
+      openRmaCount: Number(row.nonclosed_rma_count),
+      availableBalanceCents: vendor.availableBalanceCents,
+      pendingBalanceCents: vendor.pendingBalanceCents,
+      rewardsBalanceCents: vendor.rewardsBalanceCents,
+      hasPendingSettlement: row.pending_wallet_settlement != null,
+    };
+  }
+
+  // Compatibility only. Never enumerate stop candidates or start a new command.
+  // Preserve the exact serialized key order used by completed legacy requests.
   async resetTestVendor(
     input: AdminResetTestVendorInput & { now: Date },
   ): Promise<DropshipAdminVendorLifecycleMutationResult> {
-    let stoppedAcceptedCandidates: QaResetAcceptedOrderCandidate[] = [];
-    if (input.cancelOpenTestOrdersAndRmas) {
-      // Verify QA Test Mode BEFORE asking OMS to stop any accepted orders.
-      const preflight = await this.dbPool.query<{ is_qa_test_account: boolean }>(
-        `SELECT CASE
-           WHEN LOWER(COALESCE(metadata->>'isQaTestAccount', 'false')) IN ('true', '1') THEN true
-           ELSE false
-         END AS is_qa_test_account
-         FROM dropship.dropship_vendors
-         WHERE id = $1
-         LIMIT 1`,
-        [input.vendorId],
-      );
-      if (!preflight.rows[0]) {
-        throw new DropshipError(
-          "DROPSHIP_VENDOR_NOT_FOUND",
-          `Dropship partner #${input.vendorId} was not found.`,
-          { vendorId: input.vendorId, retryable: false },
-        );
-      }
-      if (!preflight.rows[0].is_qa_test_account) {
-        throw new DropshipError(
-          "DROPSHIP_VENDOR_NOT_QA_TEST_ACCOUNT",
-          "Reset Test (QA) is locked on real customer accounts. Enable 'QA Test Mode' on this partner first if it is a designated internal test account.",
-          { vendorId: input.vendorId, isQaTestAccount: false, retryable: false },
-        );
-      }
-
-      const acceptedCandidates = await listAcceptedUnshippedIntakesForQaReset(
-        this.dbPool,
-        input.vendorId,
-      );
-      if (acceptedCandidates.length > 0) {
-        const stopFn =
-          this.stopAcceptedOrderForCancel
-          ?? getDropshipMarketplaceCancelStop()?.stopOrderForMarketplaceCancel;
-        for (const candidate of acceptedCandidates) {
-          if (candidate.omsOrderId !== null) {
-            if (!stopFn) {
-              throw new DropshipError(
-                "DROPSHIP_QA_RESET_ORDER_STOP_BLOCKED",
-                "OMS marketplace cancellation port is not wired in this process; cannot stop accepted orders safely.",
-                { vendorId: input.vendorId, intakeId: candidate.intakeId, omsOrderId: candidate.omsOrderId, retryable: false },
-              );
-            }
-            const stopResult = await stopFn({
-              omsOrderId: candidate.omsOrderId,
-              intakeId: candidate.intakeId,
-            });
-            if (stopResult.kind === "already_shipped" || stopResult.kind === "not_stopped") {
-              throw new DropshipError(
-                "DROPSHIP_QA_RESET_ORDER_STOP_BLOCKED",
-                `Cannot auto-cancel order ${candidate.externalOrderNumber ?? candidate.externalOrderId} (OMS #${candidate.omsOrderId}): OMS reported '${stopResult.kind}' (a carrier label may already be purchased or shipped in ShipStation). Void the shipment first.`,
-                {
-                  vendorId: input.vendorId,
-                  intakeId: candidate.intakeId,
-                  omsOrderId: candidate.omsOrderId,
-                  verdict: stopResult.kind,
-                  shipments: stopResult.shipments,
-                  retryable: false,
-                },
-              );
-            }
-          }
-          stoppedAcceptedCandidates.push(candidate);
-        }
-      }
-    }
-
-    return this.executeIdempotentCommand({
-      action: "reset_test",
-      vendorId: input.vendorId,
-      idempotencyKey: input.idempotencyKey,
-      actor: input.actor,
-      requestPayload: {
+    const { rows } = await this.dbPool.query<{
+      command_type: string;
+      entity_type: string;
+      entity_id: string;
+      request_hash: string;
+      completed_at: Date | null;
+    }>(
+      `SELECT command_type, entity_type, entity_id, request_hash, completed_at
+       FROM dropship.dropship_admin_config_commands WHERE idempotency_key = $1`,
+      [input.idempotencyKey],
+    );
+    const command = rows[0];
+    if (command) {
+      const requestHash = createHash("sha256").update(JSON.stringify({
         action: "reset_test",
         vendorId: input.vendorId,
         confirmation: input.confirmation,
         cancelOpenTestOrdersAndRmas: input.cancelOpenTestOrdersAndRmas,
         wipeTestWalletBalance: input.wipeTestWalletBalance,
         reason: input.reason,
-      },
-      now: input.now,
-      mutate: async (client, before, requestHash) => {
-        if (!before.isQaTestAccount) {
-          throw new DropshipError(
-            "DROPSHIP_VENDOR_NOT_QA_TEST_ACCOUNT",
-            "Reset Test (QA) is locked on real customer accounts. Enable 'QA Test Mode' on this partner first if it is a designated internal test account.",
-            { vendorId: input.vendorId, isQaTestAccount: false, retryable: false },
-          );
-        }
-
-        let cancelledUnchargedOrders = 0;
-        let stoppedAcceptedOrders = 0;
-        let refundedOrderCashCents = 0;
-        let refundedOrderRewardsCents = 0;
-        let closedTestRmas = 0;
-        let wipedTestWalletCashCents = 0;
-        let wipedTestWalletRewardsCents = 0;
-
-        if (input.cancelOpenTestOrdersAndRmas) {
-          const neverCharged = await cancelNeverChargedTestIntakesForQaResetWithClient(client, {
-            vendorId: input.vendorId,
-            reason: input.reason,
-            actorId: input.actor.actorId ?? null,
-            now: input.now,
-          });
-          cancelledUnchargedOrders = neverCharged.cancelledCount;
-
-          for (const candidate of stoppedAcceptedCandidates) {
-            const finalized = await finalizeStoppedAcceptedIntakeForQaResetWithClient(client, {
-              intakeId: candidate.intakeId,
-              vendorId: input.vendorId,
-              reason: input.reason,
-              actorId: input.actor.actorId ?? null,
-              now: input.now,
-            });
-            stoppedAcceptedOrders += 1;
-            refundedOrderCashCents += finalized.refundedCashCents;
-            refundedOrderRewardsCents += finalized.refundedRewardsCents;
-          }
-
-          const closedRmas = await closeOpenTestRmasForQaResetWithClient(client, {
-            vendorId: input.vendorId,
-            reason: input.reason,
-            actorId: input.actor.actorId ?? null,
-            idempotencyKey: input.idempotencyKey,
-            now: input.now,
-          });
-          closedTestRmas = closedRmas.closedCount;
-
-          const refreshed = await loadVendorSummaryById(client, input.vendorId, input.now);
-          if (refreshed.inFlightOrderCount > 0) {
-            throw new DropshipError(
-              "DROPSHIP_VENDOR_TEST_RESET_ACTIVE_ORDERS_BLOCKED",
-              `${refreshed.inFlightOrderCount} in-flight order(s) could not be stopped automatically (e.g. mid-claim or newly received). Retry in a moment or inspect Dropship Orders.`,
-              { vendorId: input.vendorId, inFlightOrderCount: refreshed.inFlightOrderCount, retryable: false },
-            );
-          }
-        } else if (before.inFlightOrderCount > 0 || before.openRmaCount > 0) {
-          throw new DropshipError(
-            "DROPSHIP_VENDOR_TEST_RESET_ACTIVE_ORDERS_BLOCKED",
-            `Cannot reset test vendor while ${before.inFlightOrderCount} in-flight order(s) or ${before.openRmaCount} open RMA(s) remain. Check 'Cancel unshipped QA test orders & close open test RMAs' in the dialog to clear them safely.`,
-            {
-              vendorId: input.vendorId,
-              inFlightOrderCount: before.inFlightOrderCount,
-              openRmaCount: before.openRmaCount,
-              retryable: false,
-            },
-          );
-        }
-
-        // 1. Close out any open listing-end requests cleanly before clearing picks/listings.
-        await client.query(
-          `UPDATE dropship.dropship_listing_end_requests
-           SET state = 'superseded',
-               next_attempt_at = NULL,
-               decided_at = COALESCE(decided_at, $2),
-               ended_at = NULL,
-               updated_at = $2,
-               version = version + 1
-           WHERE vendor_id = $1
-             AND state IN ('pending', 'ending', 'failed')`,
-          [input.vendorId, input.now],
+      })).digest("hex");
+      if (command.command_type !== "vendor_lifecycle_reset_test"
+        || command.entity_type !== "dropship_vendor"
+        || command.entity_id !== String(input.vendorId)
+        || command.request_hash !== requestHash) {
+        throw new DropshipError(
+          "DROPSHIP_IDEMPOTENCY_CONFLICT",
+          "Idempotency key was already used for a different vendor lifecycle request.",
+          { vendorId: input.vendorId, retryable: false },
         );
-
-        // 2. Clear catalog selections, variant overrides, category arrival marks, and per-size policy/shelf leftovers.
-        await client.query(`DELETE FROM dropship.dropship_vendor_selected_variants WHERE vendor_id = $1`, [input.vendorId]);
-        await client.query(`DELETE FROM dropship.dropship_vendor_variant_overrides WHERE vendor_id = $1`, [input.vendorId]);
-        await client.query(`DELETE FROM dropship.dropship_vendor_category_notice_marks WHERE vendor_id = $1`, [input.vendorId]);
-        await client.query(`DELETE FROM dropship.dropship_ebay_listing_policy_overrides WHERE vendor_id = $1`, [input.vendorId]);
-        await client.query(`DELETE FROM dropship.dropship_ebay_store_category_assignments WHERE vendor_id = $1`, [input.vendorId]);
-
-        // 2b. Reset coherence-guarded Step 2 price, product, and category listing settings via new immutable revisions
-        //     (triggers forbid DELETE on these tables; dropship_product_category_seen is append-only history and left intact).
-        await resetVendorListingSettingsViaRevisions(client, {
-          vendorId: input.vendorId,
-          actor: input.actor,
-          requestHash,
-          now: input.now,
-        });
-
-        // 3. Remove unpushed draft/failed listing rows; mark pushed test rows ended at qty 0.
-        await client.query(
-          `DELETE FROM dropship.dropship_vendor_listings
-           WHERE vendor_id = $1
-             AND external_listing_id IS NULL
-             AND external_offer_id IS NULL`,
-          [input.vendorId],
-        );
-        await client.query(
-          `UPDATE dropship.dropship_vendor_listings
-           SET status = 'ended',
-               pushed_quantity = 0,
-               updated_at = $2
-           WHERE vendor_id = $1
-             AND status <> 'ended'`,
-          [input.vendorId, input.now],
-        );
-
-        // 4. Disconnect stores (preserving registered external_account_id so re-connecting the same test eBay store reuses the row cleanly),
-        //    purge OAuth tokens, store listing configs, setup checks, and blockers.
-        await client.query(
-          `DELETE FROM dropship.dropship_store_connection_tokens
-           WHERE store_connection_id IN (SELECT id FROM dropship.dropship_store_connections WHERE vendor_id = $1)`,
-          [input.vendorId],
-        );
-        await client.query(
-          `DELETE FROM dropship.dropship_store_listing_configs
-           WHERE store_connection_id IN (SELECT id FROM dropship.dropship_store_connections WHERE vendor_id = $1)`,
-          [input.vendorId],
-        );
-        await client.query(`DELETE FROM dropship.dropship_store_setup_checks WHERE vendor_id = $1`, [input.vendorId]);
-        await client.query(`DELETE FROM dropship.dropship_setup_blockers WHERE vendor_id = $1`, [input.vendorId]);
-        await client.query(
-          `UPDATE dropship.dropship_store_connections
-           SET status = 'disconnected',
-               setup_status = 'pending',
-               access_token_ref = NULL,
-               refresh_token_ref = NULL,
-               token_expires_at = NULL,
-               disconnect_reason = $2,
-               disconnected_at = $3,
-               grace_ends_at = NULL,
-               config = '{}'::jsonb,
-               updated_at = $3
-           WHERE vendor_id = $1`,
-          [input.vendorId, `Internal test reset: ${input.reason}`, input.now],
-        );
-
-        // 5. Reset wallet autopay & archive saved funding methods (leaving append-only wallet_ledger intact).
-        await client.query(
-          `UPDATE dropship.dropship_auto_reload_settings
-           SET enabled = false,
-               funding_method_id = NULL,
-               minimum_balance_cents = 0,
-               top_up_amount_cents = NULL,
-               updated_at = $2
-           WHERE vendor_id = $1`,
-          [input.vendorId, input.now],
-        );
-        await client.query(
-          `UPDATE dropship.dropship_funding_methods
-           SET status = 'archived',
-               is_default = false,
-               updated_at = $2
-           WHERE vendor_id = $1
-             AND status <> 'archived'`,
-          [input.vendorId, input.now],
-        );
-
-        // 5b. Optional QA-only no-transfer test balance wipe (strictly fenced behind isQaTestAccount === true).
-        if (input.wipeTestWalletBalance) {
-          const postOrderSummary = await loadVendorSummaryById(client, input.vendorId, input.now);
-          if (postOrderSummary.pendingBalanceCents > 0) {
-            throw new DropshipError(
-              "DROPSHIP_WALLET_SETTLEMENT_PENDING_FUNDS_BLOCKED",
-              `Cannot wipe QA test wallet balance while $${(postOrderSummary.pendingBalanceCents / 100).toFixed(2)} in pending deposits is still clearing.`,
-              { vendorId: input.vendorId, pendingBalanceCents: postOrderSummary.pendingBalanceCents, retryable: false },
-            );
-          }
-          if (postOrderSummary.refundableCashBalanceCents > 0 || postOrderSummary.rewardsBalanceCents > 0) {
-            const wiped = await settleVendorWalletForClosureWithClient(client, {
-              vendorId: input.vendorId,
-              method: "external_payout",
-              externalReference: "qa-test-no-transfer-wipe",
-              allowPartialStripeOnly: false,
-              waiveProcessingFee: true,
-              waiveAchCoolingHold: true,
-              reason: `QA Test Reset no-transfer balance wipe: ${input.reason}`,
-              idempotencyKey: `qa-reset-wallet-wipe:${input.idempotencyKey}`,
-              now: input.now,
-            });
-            wipedTestWalletCashCents = wiped.refundedCashCents;
-            wipedTestWalletRewardsCents = wiped.forfeitedRewardsCents;
-          }
-        }
-
-        // 6. Reset auth passkeys, password, challenges, and active browser sessions so Step 4 SSO & Passkey run fresh.
-        await client.query(`DELETE FROM dropship.dropship_passkey_credentials WHERE member_id = $1`, [before.memberId]);
-        await client.query(`DELETE FROM dropship.dropship_sensitive_action_challenges WHERE member_id = $1`, [before.memberId]);
-        await client.query(
-          `UPDATE dropship.dropship_auth_identities
-           SET password_hash = NULL,
-               password_hash_algorithm = NULL,
-               password_updated_at = NULL,
-               passkey_enrolled_at = NULL,
-               status = 'active',
-               updated_at = $2
-           WHERE member_id = $1`,
-          [before.memberId, input.now],
-        );
-        await clearDropshipMemberSessions(client, before.memberId);
-
-        // 7. Reset vendor standing back to fresh onboarding while keeping isQaTestAccount = true.
-        await client.query(
-          `UPDATE dropship.dropship_vendors
-           SET status = 'onboarding',
-               entitlement_status = 'unknown',
-               entitlement_checked_at = NULL,
-               current_subscription_id = NULL,
-               current_plan_id = NULL,
-               standing_reason = NULL,
-               paused_at = NULL,
-               membership_grace_ends_at = NULL,
-               listing_hold_state = 'released',
-               listing_hold_reconciled_at = $2,
-               listing_hold_detail = NULL,
-               metadata = jsonb_set(
-                 COALESCE(metadata, '{}'::jsonb) - 'pendingWalletSettlement',
-                 '{isQaTestAccount}',
-                 'true'::jsonb,
-                 true
-               ),
-               standing_revision = standing_revision + 1,
-               updated_at = $2
-           WHERE id = $1`,
-          [input.vendorId, input.now],
-        );
-
-        await recordLifecycleAudit(client, {
-          vendorId: input.vendorId,
-          eventType: "vendor_test_account_reset",
-          actor: input.actor,
-          severity: "warning",
-          payload: {
-            reason: input.reason,
-            previousStatus: before.status,
-            resetToStatus: "onboarding",
-            preservedQaTestMode: true,
-            preservedImmutableLedgers: true,
-            cancelledUnchargedOrders,
-            stoppedAcceptedOrders,
-            refundedOrderCashCents,
-            refundedOrderRewardsCents,
-            closedTestRmas,
-            wipedTestWalletCashCents,
-            wipedTestWalletRewardsCents,
-          },
-          now: input.now,
-        });
-
-        const clearedParts: string[] = [];
-        const totalOrdersCleared = cancelledUnchargedOrders + stoppedAcceptedOrders;
-        if (totalOrdersCleared > 0) {
-          const refundNote = refundedOrderCashCents > 0
-            ? ` ($${(refundedOrderCashCents / 100).toFixed(2)} refunded to wallet)`
-            : "";
-          clearedParts.push(`${totalOrdersCleared} unshipped test order(s) cancelled${refundNote}`);
-        }
-        if (closedTestRmas > 0) {
-          clearedParts.push(`${closedTestRmas} open test RMA(s) closed`);
-        }
-        if (wipedTestWalletCashCents > 0 || wipedTestWalletRewardsCents > 0) {
-          clearedParts.push(
-            `QA test wallet wiped to $0.00 ($${(wipedTestWalletCashCents / 100).toFixed(2)} cash${wipedTestWalletRewardsCents > 0 ? ` + $${(wipedTestWalletRewardsCents / 100).toFixed(2)} pts` : ""})`,
-          );
-        }
-        const clearedSuffix = clearedParts.length > 0 ? `; ${clearedParts.join(", ")}` : "";
-
-        return `Test partner #${input.vendorId} reset to clean onboarding (0 picks, disconnected store, autopay & passkeys cleared${clearedSuffix}; financial ledgers preserved).`;
-      },
-    });
+      }
+      if (command.completed_at) {
+        return {
+          vendor: await loadVendorSummaryById(this.dbPool, input.vendorId, input.now),
+          action: "reset_test",
+          idempotentReplay: true,
+          summary: `Found a completed reset for partner #${input.vendorId}. No new action was taken.`,
+        };
+      }
+    }
+    throw new DropshipError(
+      "DROPSHIP_VENDOR_TEST_RESET_DISABLED",
+      "Test resets are disabled. Use a new QA account. Ask Operations to reconcile any prior stops, returns, offers and balances.",
+      { vendorId: input.vendorId, incompleteCommand: Boolean(command), retryable: false },
+    );
   }
 
   private async executeIdempotentCommand(input: {
@@ -1711,7 +1431,6 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
     mutate: (
       client: PoolClient,
       before: DropshipAdminVendorSummaryItem,
-      requestHash: string,
     ) => Promise<
       string | { summary: string; partialWarning?: string | null; settlementQueued?: boolean }
     >;
@@ -1754,7 +1473,7 @@ export class PgDropshipAdminVendorLifecycleRepository implements DropshipAdminVe
       }
 
       const before = await loadVendorSummaryForUpdate(client, input.vendorId, input.now);
-      const mutationOut = await input.mutate(client, before, requestHash);
+      const mutationOut = await input.mutate(client, before);
       const summary = typeof mutationOut === "string" ? mutationOut : mutationOut.summary;
       const partialWarning = typeof mutationOut === "string" ? null : mutationOut.partialWarning ?? null;
       const settlementQueued =
@@ -1814,7 +1533,7 @@ async function loadVendorSummaryForUpdate(
 }
 
 async function loadVendorSummaryById(
-  client: PoolClient,
+  client: Pick<PoolClient, "query">,
   vendorId: number,
   now: Date,
 ): Promise<DropshipAdminVendorSummaryItem> {
@@ -2205,173 +1924,4 @@ function normalizeEntitlementStatus(value: string): DropshipEntitlementStatus {
     return value;
   }
   return "not_entitled";
-}
-
-async function resetVendorListingSettingsViaRevisions(
-  client: PoolClient,
-  input: {
-    vendorId: number;
-    actor: AdminVendorLifecycleMutationInput["actor"];
-    requestHash: string;
-    now: Date;
-  },
-): Promise<void> {
-  const actorId = input.actor.actorId?.trim() || "system-admin";
-  const hashPrefix = input.requestHash.slice(0, 24);
-
-  // 1. Reset per-size listing price overrides back to rule-derived pricing.
-  const priceRows = await client.query<{
-    store_connection_id: number;
-    product_variant_id: number;
-    revision_id: number;
-  }>(
-    `SELECT store_connection_id, product_variant_id, revision_id
-     FROM dropship.dropship_listing_price_settings
-     WHERE vendor_id = $1
-       AND (override_price_cents IS NOT NULL OR pricing_mode IS DISTINCT FROM 'rules')
-     FOR UPDATE`,
-    [input.vendorId],
-  );
-
-  for (const row of priceRows.rows) {
-    const revKey = `qa-reset:${hashPrefix}:price:${row.store_connection_id}:${row.product_variant_id}`;
-    const inserted = await client.query<{ id: number }>(
-      `INSERT INTO dropship.dropship_listing_price_revisions
-         (vendor_id, store_connection_id, product_variant_id, previous_revision_id,
-          override_price_cents, pricing_mode, idempotency_key, request_hash, actor_id, created_at)
-       VALUES ($1, $2, $3, $4, NULL, 'rules', $5, $6, $7, $8)
-       RETURNING id`,
-      [
-        input.vendorId,
-        row.store_connection_id,
-        row.product_variant_id,
-        row.revision_id,
-        revKey,
-        input.requestHash,
-        actorId,
-        input.now,
-      ],
-    );
-    const newRevId = inserted.rows[0]?.id;
-    if (newRevId) {
-      await client.query(
-        `UPDATE dropship.dropship_listing_price_settings
-         SET revision_id = $1,
-             override_price_cents = NULL,
-             pricing_mode = 'rules',
-             updated_at = $2
-         WHERE store_connection_id = $3
-           AND product_variant_id = $4`,
-        [newRevId, input.now, row.store_connection_id, row.product_variant_id],
-      );
-    }
-  }
-
-  // 2. Reset per-product listing settings back to all-NULL (inherit category/store defaults).
-  const productRows = await client.query<{
-    store_connection_id: number;
-    product_id: number;
-    revision_id: number;
-  }>(
-    `SELECT s.store_connection_id, s.product_id, s.revision_id
-     FROM dropship.dropship_product_listing_settings s
-     JOIN dropship.dropship_product_listing_setting_revisions r ON r.id = s.revision_id
-     WHERE s.vendor_id = $1
-       AND num_nonnulls(
-         r.price_basis, r.ebay_category_id, r.shelf_mode,
-         r.fulfillment_policy_id, r.return_policy_id, r.payment_policy_id,
-         r.text_above_mode, r.text_below_mode, r.body_text
-       ) > 0
-     FOR UPDATE OF s`,
-    [input.vendorId],
-  );
-
-  for (const row of productRows.rows) {
-    const revKey = `qa-reset:${hashPrefix}:prod:${row.store_connection_id}:${row.product_id}`;
-    const inserted = await client.query<{ id: number }>(
-      `INSERT INTO dropship.dropship_product_listing_setting_revisions
-         (vendor_id, store_connection_id, product_id, previous_revision_id,
-          idempotency_key, request_hash, actor_type, actor_id, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-       RETURNING id`,
-      [
-        input.vendorId,
-        row.store_connection_id,
-        row.product_id,
-        row.revision_id,
-        revKey,
-        input.requestHash,
-        input.actor.actorType,
-        actorId,
-        input.now,
-      ],
-    );
-    const newRevId = inserted.rows[0]?.id;
-    if (newRevId) {
-      await client.query(
-        `UPDATE dropship.dropship_product_listing_settings
-         SET revision_id = $1
-         WHERE store_connection_id = $2
-           AND product_id = $3`,
-        [newRevId, row.store_connection_id, row.product_id],
-      );
-    }
-  }
-
-  // 3. Reset per-category listing settings back to all-NULL (inherit store defaults).
-  const categoryRows = await client.query<{
-    store_connection_id: number;
-    category_id: number;
-    revision_id: number;
-    category_name: string;
-  }>(
-    `SELECT s.store_connection_id,
-            s.category_id,
-            s.revision_id,
-            COALESCE(pc.name, r.category_name) AS category_name
-     FROM dropship.dropship_category_listing_settings s
-     JOIN dropship.dropship_category_listing_setting_revisions r ON r.id = s.revision_id
-     LEFT JOIN catalog.product_categories pc ON pc.id = s.category_id
-     WHERE s.vendor_id = $1
-       AND num_nonnulls(
-         r.price_basis, r.ebay_category_id, r.shelf_mode,
-         r.fulfillment_policy_id, r.return_policy_id, r.payment_policy_id,
-         r.text_above_mode, r.text_below_mode
-       ) > 0
-     FOR UPDATE OF s`,
-    [input.vendorId],
-  );
-
-  for (const row of categoryRows.rows) {
-    const revKey = `qa-reset:${hashPrefix}:cat:${row.store_connection_id}:${row.category_id}`;
-    const inserted = await client.query<{ id: number }>(
-      `INSERT INTO dropship.dropship_category_listing_setting_revisions
-         (vendor_id, store_connection_id, category_id, category_name, previous_revision_id,
-          idempotency_key, request_hash, actor_type, actor_id, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-       RETURNING id`,
-      [
-        input.vendorId,
-        row.store_connection_id,
-        row.category_id,
-        row.category_name,
-        row.revision_id,
-        revKey,
-        input.requestHash,
-        input.actor.actorType,
-        actorId,
-        input.now,
-      ],
-    );
-    const newRevId = inserted.rows[0]?.id;
-    if (newRevId) {
-      await client.query(
-        `UPDATE dropship.dropship_category_listing_settings
-         SET revision_id = $1
-         WHERE store_connection_id = $2
-           AND category_id = $3`,
-        [newRevId, row.store_connection_id, row.category_id],
-      );
-    }
-  }
 }

@@ -312,4 +312,5 @@ export const POSTGRES_TEST_FILES: readonly string[] = Object.freeze([
   "server/modules/dropship/__tests__/integration/dropship-batch2-order-fulfillment-fences.integration.test.ts",
   "server/modules/dropship/__tests__/integration/dropship-batch3-sso-and-entitlement.integration.test.ts",
   "server/modules/dropship/__tests__/integration/dropship-batch4-immutability-and-ledger.integration.test.ts",
+  "server/modules/dropship/__tests__/integration/dropship-admin-reset-review.integration.test.ts",
 ]);

@@ -12,7 +12,6 @@ import {
   FlaskConical,
   PauseCircle,
   PlayCircle,
-  RotateCcw,
   Search,
   ShieldAlert,
   Users,
@@ -67,6 +66,7 @@ import {
   subscriptionStatusLabel,
   subscriptionStatusTone,
 } from "./dropship-admin-shared";
+import { VendorQaPreview } from "./VendorQaPreview";
 
 type VendorStatusFilter =
   | "all"
@@ -83,15 +83,13 @@ type LifecycleActionKind =
   | "suspend"
   | "settle_wallet"
   | "close"
-  | "set_qa_test_mode"
-  | "reset_test";
+  | "set_qa_test_mode";
 
 function requiresFinancePasswordStepUp(action: LifecycleActionKind): boolean {
   return (
     action === "settle_wallet"
     || action === "close"
     || action === "set_qa_test_mode"
-    || action === "reset_test"
   );
 }
 
@@ -256,7 +254,7 @@ export default function PartnerLifecycleOpsTab() {
     action: LifecycleActionKind;
   } | null>(null);
   const [reason, setReason] = useState("");
-  const [resetConfirmation, setResetConfirmation] = useState("");
+  const [qaVendorId, setQaVendorId] = useState<number | null>(null);
   const [settlementMethod, setSettlementMethod] = useState<SettlementMethodOption>("stripe_refund");
   const [userPickedMethod, setUserPickedMethod] = useState(false);
   const [allowPartialStripeOnly, setAllowPartialStripeOnly] = useState(false);
@@ -265,8 +263,6 @@ export default function PartnerLifecycleOpsTab() {
   const [waiveReturnWindowHold, setWaiveReturnWindowHold] = useState(false);
   const [waiveAchCoolingHold, setWaiveAchCoolingHold] = useState(false);
   const [authorizeBankMandate, setAuthorizeBankMandate] = useState(true);
-  const [cancelOpenTestOrdersAndRmas, setCancelOpenTestOrdersAndRmas] = useState(false);
-  const [wipeTestWalletBalance, setWipeTestWalletBalance] = useState(false);
   const [adminPassword, setAdminPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [reconcilingVendorId, setReconcilingVendorId] = useState<number | null>(null);
@@ -325,15 +321,12 @@ export default function PartnerLifecycleOpsTab() {
   function openActionDialog(vendor: AdminVendorSummaryItem, action: LifecycleActionKind) {
     setDialogTarget({ vendor, action });
     setReason(
-      action === "reset_test"
-        ? "Internal pre-launch QA walkthrough reset"
-        : action === "set_qa_test_mode"
-          ? vendor.isQaTestAccount
-            ? "Lock QA test mode on account"
-            : "Designate internal pre-launch QA test account"
-          : "",
+      action === "set_qa_test_mode"
+        ? vendor.isQaTestAccount
+          ? "Lock QA test mode on account"
+          : "Designate internal pre-launch QA test account"
+        : "",
     );
-    setResetConfirmation("");
     setSettlementMethod("stripe_refund");
     setUserPickedMethod(false);
     setAllowPartialStripeOnly(false);
@@ -342,12 +335,6 @@ export default function PartnerLifecycleOpsTab() {
     setWaiveReturnWindowHold(false);
     setWaiveAchCoolingHold(false);
     setAuthorizeBankMandate(true);
-    setCancelOpenTestOrdersAndRmas(
-      action === "reset_test" && (vendor.inFlightOrderCount > 0 || vendor.openRmaCount > 0),
-    );
-    setWipeTestWalletBalance(
-      action === "reset_test" && (vendor.refundableCashBalanceCents > 0 || vendor.rewardsBalanceCents > 0),
-    );
     setAdminPassword("");
     setErrorMessage("");
   }
@@ -388,10 +375,6 @@ export default function PartnerLifecycleOpsTab() {
       setErrorMessage("Enter a brief reason (at least 3 characters) for the audit log.");
       return;
     }
-    if (dialogTarget.action === "reset_test" && resetConfirmation.trim() !== "RESET") {
-      setErrorMessage("Type RESET in all caps to confirm resetting this internal test account.");
-      return;
-    }
     if (
       dialogTarget.action === "settle_wallet"
       && dialogTarget.vendor.refundableCashBalanceCents > 0
@@ -418,18 +401,13 @@ export default function PartnerLifecycleOpsTab() {
         settle_wallet: "settle-wallet",
         close: "close",
         set_qa_test_mode: "qa-test-mode",
-        reset_test: "reset-test",
       };
       const endpointAction = endpointMap[dialogTarget.action];
       const body: Record<string, unknown> = {
         reason: trimmedReason,
         idempotencyKey: createDropshipIdempotencyKey(`vendor-${dialogTarget.action}`),
       };
-      if (dialogTarget.action === "reset_test") {
-        body.confirmation = "RESET";
-        body.cancelOpenTestOrdersAndRmas = cancelOpenTestOrdersAndRmas;
-        body.wipeTestWalletBalance = wipeTestWalletBalance;
-      } else if (dialogTarget.action === "set_qa_test_mode") {
+      if (dialogTarget.action === "set_qa_test_mode") {
         body.enabled = !dialogTarget.vendor.isQaTestAccount;
       } else if (dialogTarget.action === "settle_wallet") {
         if ((settlementPreview?.achBalanceShortfallCents ?? 0) > 0 && !authorizeBankMandate) {
@@ -532,7 +510,7 @@ export default function PartnerLifecycleOpsTab() {
           <div>
             <h2 className="text-lg font-semibold">Partner account lifecycle</h2>
             <p className="text-sm text-muted-foreground">
-              Manage `.ops` seller standing, 30-day post-shipment wallet settlement & cash refunds, suspension for cause, permanent closure, and fenced QA test resets. Financial and fulfillment ledgers are always preserved immutably.
+              Manage .ops seller standing, post-shipment settlement, cash refunds and account closure. QA safety checks are read-only.
             </p>
           </div>
           <div className="flex flex-col gap-2 sm:flex-row">
@@ -816,12 +794,12 @@ export default function PartnerLifecycleOpsTab() {
                               type="button"
                               variant="outline"
                               size="sm"
-                              className="h-8 gap-1 border-amber-300 bg-amber-50/50 text-amber-900 hover:bg-amber-100"
-                              onClick={() => openActionDialog(vendor, "reset_test")}
-                              data-testid={`vendor-reset-test-${vendor.vendorId}`}
+                              className="h-8 gap-1"
+                              onClick={() => setQaVendorId(vendor.vendorId)}
+                              data-testid={`vendor-qa-preview-${vendor.vendorId}`}
                             >
-                              <RotateCcw className="h-3.5 w-3.5" />
-                              Reset Test (QA)
+                              <ShieldAlert className="h-3.5 w-3.5" />
+                              QA safety check
                             </Button>
                           )}
                         </div>
@@ -862,6 +840,14 @@ export default function PartnerLifecycleOpsTab() {
           </div>
         )}
       </section>
+
+      {qaVendorId !== null && (
+        <VendorQaPreview
+          key={qaVendorId}
+          vendorId={qaVendorId}
+          onClose={() => setQaVendorId(null)}
+        />
+      )}
 
       <Dialog
         open={dialogTarget !== null}
@@ -1148,61 +1134,6 @@ export default function PartnerLifecycleOpsTab() {
               />
             </div>
 
-            {dialogTarget?.action === "reset_test" && (
-              <div className="space-y-3">
-                {(dialogTarget.vendor.inFlightOrderCount > 0 || dialogTarget.vendor.openRmaCount > 0) && (
-                  <div className="flex items-start gap-2 rounded-md border bg-muted/40 p-3 text-xs">
-                    <Checkbox
-                      id="cancel-open-test-orders-rmas"
-                      checked={cancelOpenTestOrdersAndRmas}
-                      onCheckedChange={(checked) => setCancelOpenTestOrdersAndRmas(checked === true)}
-                    />
-                    <Label htmlFor="cancel-open-test-orders-rmas" className="cursor-pointer text-xs font-normal leading-snug">
-                      <strong>
-                        Cancel {dialogTarget.vendor.inFlightOrderCount} unshipped QA test order(s) &amp; close{" "}
-                        {dialogTarget.vendor.openRmaCount} open test RMA(s)
-                      </strong>
-                      : stops any unshipped OMS/WMS test orders, refunds debited test order funds back to the wallet ledger cleanly, and closes uncredited test RMAs.
-                    </Label>
-                  </div>
-                )}
-
-                {(dialogTarget.vendor.refundableCashBalanceCents > 0 || dialogTarget.vendor.rewardsBalanceCents > 0) && (
-                  <div className="flex items-start gap-2 rounded-md border bg-muted/40 p-3 text-xs">
-                    <Checkbox
-                      id="wipe-qa-test-wallet-balance"
-                      checked={wipeTestWalletBalance}
-                      onCheckedChange={(checked) => setWipeTestWalletBalance(checked === true)}
-                    />
-                    <Label htmlFor="wipe-qa-test-wallet-balance" className="cursor-pointer text-xs font-normal leading-snug">
-                      <strong>
-                        Also wipe remaining QA test wallet balance (
-                        {formatMoney(dialogTarget.vendor.refundableCashBalanceCents)}
-                        {dialogTarget.vendor.rewardsBalanceCents > 0
-                          ? ` + ${formatMoney(dialogTarget.vendor.rewardsBalanceCents)} pts`
-                          : ""}
-                        ) to $0.00
-                      </strong>{" "}
-                      (no Stripe money transfer — strictly locked to internal QA Test Mode accounts; uncheck if you want to test a live Stripe refund via Settle Wallet instead).
-                    </Label>
-                  </div>
-                )}
-
-                <div className="space-y-1.5">
-                  <label className="text-sm font-medium" htmlFor="vendor-reset-confirm">
-                    Type <span className="font-mono font-bold">RESET</span> to confirm internal QA wipe *
-                  </label>
-                  <Input
-                    id="vendor-reset-confirm"
-                    value={resetConfirmation}
-                    onChange={(e) => setResetConfirmation(e.target.value)}
-                    placeholder="RESET"
-                    className="font-mono"
-                  />
-                </div>
-              </div>
-            )}
-
             {dialogTarget && requiresFinancePasswordStepUp(dialogTarget.action) && (
               <div className="space-y-1.5 rounded-md border bg-muted/40 p-3">
                 <Label className="text-sm font-medium" htmlFor="vendor-finance-step-up-password">
@@ -1345,23 +1276,13 @@ function describeActionDialog(
       return {
         title: `${vendor.isQaTestAccount ? "Disable" : "Enable"} QA Test Mode — ${label}`,
         description: vendor.isQaTestAccount
-          ? "Locks 'Reset Test (QA)' on this partner so it behaves like a standard production customer account."
-          : "Designates this partner as an internal QA test account, unlocking 'Reset Test (QA)' in both Echelon and Shellz Club Admin.",
+          ? "Remove the QA designation from this partner."
+          : "Mark this internal account for testing. QA mode does not isolate funds, orders or connected stores. Account resets remain disabled.",
         warning: vendor.isQaTestAccount
           ? null
           : "Only enable QA Test Mode on internal staff/founder test accounts — never on real external customers.",
         confirmLabel: vendor.isQaTestAccount ? "Disable QA Test Mode" : "Enable QA Test Mode",
         destructive: false,
-      };
-    case "reset_test":
-      return {
-        title: `Reset Internal Test Account — ${label}`,
-        description:
-          "Internal QA only: resets this partner back to Step 1 onboarding (clears catalog picks, listing policies/prices, store OAuth tokens, saved funding methods, autopay, passkeys, and active sessions) while keeping append-only financial/audit ledgers and marketplace account bindings intact so you can reconnect the exact same eBay store cleanly.",
-        warning:
-          "QA Test Mode stays ON after reset. Pair this with 'Reset Test Account (QA)' on the member in Shellz Club Admin if you also want to re-purchase the .ops subscription from scratch.",
-        confirmLabel: "Reset Test Account",
-        destructive: true,
       };
   }
 }
