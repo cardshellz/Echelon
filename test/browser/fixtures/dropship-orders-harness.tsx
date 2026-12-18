@@ -1,7 +1,7 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { DropshipAuthProvider } from "../../../client/src/lib/dropship-auth";
-import { DropshipPortalProtectedRoute } from "../../../client/src/pages/dropship/DropshipPortalRouter";
+import { DropshipPortalProtectedRoute } from "../../../client/src/pages/dropship/DropshipPortalProtectedRoute";
 import DropshipPortalOrders from "../../../client/src/pages/dropship/DropshipPortalOrders";
 import "../../../client/src/index.css";
 

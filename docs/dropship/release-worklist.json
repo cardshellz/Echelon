@@ -136,7 +136,7 @@
       ],
       "updated": "2026-12-18",
       "progress": "Archon #358 passed all six workflows, including 34 monitor tests. A synthetic relapse generated a new alert. Stopping both local listeners reached separate primary receivers at minute two and backups at minute twelve. The process health check returned JSON. No live delivery.",
-      "remaining": "Prove receipt on a locked phone, a separate phone route, independent hosting, full outage and acknowledgment, status publishing, Shopify permissions and eBay sandbox. Keep customer delivery off.",
+      "remaining": "The owner uses an iPhone and has no spare always-on host. Verify installed Home Screen app enrollment, locked-device receipt, an independent phone route and separately hosted backup checks during total loss. Confirm status publishing, Shopify permissions and eBay sandbox. Keep customer delivery off.",
       "finding": "The eBay worker runs its own stale check. A stopped worker cannot report its outage from that callback. External monitoring and app permissions remain unverified.",
       "guides": [
         "Shopify approvals",
