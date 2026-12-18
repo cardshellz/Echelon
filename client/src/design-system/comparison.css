@@ -1,18 +1,52 @@
 @layer components {
-  /* Respond to the order's actual width, including beside an open sidebar. */
-  .ec-order-overview,
-  .ec-unit-comparison {
+  /* Density follows the workspace width, including beside an open sidebar. */
+  .ec-order-overview {
+    --ec-title: 1.5rem;
+    --ec-section: 1rem;
+    --ec-pad: 1rem;
+    --ec-gap: .5rem;
+    --ec-radius-panel: .75rem;
     container-type: inline-size;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: .75rem;
+  }
+
+  .ec-order-overview .ec-page-header > div {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .25rem .75rem;
+  }
+
+  .ec-order-overview .ec-workspace-description {
+    margin-block-start: 0;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ec-order-progress {
+    border: 1px solid var(--ec-rule);
+    border-radius: var(--ec-radius-panel);
+    background: var(--ec-paper);
   }
 
   .ec-balance-pair {
     display: grid;
-    gap: 1rem;
+    grid-template-columns: minmax(0, 1fr);
   }
 
-  @container (min-width: 50rem) {
+  .ec-balance-pair > section + section {
+    border-block-start: 1px solid var(--ec-rule);
+  }
+
+  @container (min-width: 52rem) {
     .ec-balance-pair {
       grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .ec-balance-pair > section + section {
+      border-block-start: 0;
+      border-inline-start: 1px solid var(--ec-rule);
     }
   }
 
@@ -21,19 +55,62 @@
     flex-direction: column;
     height: 100%;
     gap: var(--ec-gap);
-    padding-bottom: .5rem;
+    padding-block: .75rem 0;
+    border: 0;
+    background: transparent;
     container-type: inline-size;
   }
 
-  .ec-balance .ec-panel-header {
+  .ec-balance .ec-panel-header,
+  .ec-order-lines .ec-panel-header {
+    justify-content: start;
     margin-bottom: 0;
+    row-gap: .25rem;
+  }
+
+  .ec-balance-percent {
+    margin-inline-start: auto;
+    font-size: var(--ec-body);
+    font-weight: 570;
+    font-variant-numeric: tabular-nums;
   }
 
   .ec-balance-figures {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    display: flex;
+    flex-wrap: wrap;
     gap: var(--ec-gap);
-    margin-block: .25rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Let a large amount move its entire label/value pair to a new row. */
+  .ec-balance-figures > div {
+    flex: 1 0 0;
+    min-inline-size: min-content;
+    overflow-wrap: normal;
+  }
+
+  .ec-balance-figures dt,
+  .ec-balance-detail {
+    font-size: var(--ec-caption);
+    line-height: 1.4;
+    color: var(--ec-muted);
+  }
+
+  .ec-balance-detail {
+    text-wrap: pretty;
+  }
+
+  .ec-balance-figures dd {
+    font-size: 1rem;
+    font-weight: 620;
+    line-height: 1.4;
+    letter-spacing: -.02em;
+    white-space: nowrap;
+  }
+
+  .ec-balance:has(.ec-balance-actions:empty),
+  .ec-balance-breakdown {
+    padding-block-end: .75rem;
   }
 
   .ec-balance-actions {
@@ -54,18 +131,54 @@
     flex-basis: 100%;
   }
 
-  .ec-order-review {
-    border: 1px solid var(--ec-rule);
-    border-radius: var(--ec-radius-panel);
-    background: var(--ec-paper);
-  }
-
   .ec-order-review > section {
-    padding: .875rem var(--ec-pad);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+    gap: .25rem .75rem;
+    padding: .5rem var(--ec-pad);
+    border-block-start: 1px solid var(--ec-rule);
+    font-size: var(--ec-body);
+    line-height: 1.4;
   }
 
-  .ec-order-review > section + section {
-    border-top: 1px solid var(--ec-rule);
+  .ec-review-heading {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .125rem .5rem;
+  }
+
+  .ec-order-review li + li {
+    padding-block-start: .375rem;
+    margin-block-start: .375rem;
+  }
+
+  @container (min-width: 56rem) {
+    .ec-order-review > section {
+      grid-template-columns: 9.5rem minmax(0, 1fr);
+    }
+    .ec-review-heading {
+      flex-direction: column;
+      align-items: start;
+    }
+  }
+
+  .ec-order-lines {
+    padding-block: 0 .25rem;
+  }
+
+  .ec-order-lines .ec-panel-header {
+    min-height: var(--ec-touch);
+    column-gap: 0;
+  }
+
+  .ec-order-lines .ec-panel-header > div:last-child:not(:first-child) {
+    margin-inline-start: auto;
+  }
+
+  .ec-unit-comparison {
+    container-type: inline-size;
   }
 
   .ec-unit-row {
@@ -74,9 +187,10 @@
     align-items: center;
     gap: .75rem;
     min-height: var(--ec-touch);
-    padding-block: .875rem;
+    padding-block: .3125rem;
     text-align: right;
-    font-size: .875rem;
+    font-size: var(--ec-body);
+    line-height: 1.3;
     font-variant-numeric: tabular-nums;
     list-style: none;
   }
@@ -86,11 +200,26 @@
   }
 
   .ec-unit-head {
-    min-height: auto;
-    padding-block: .5rem;
+    min-height: 2rem;
     color: var(--ec-muted);
     font-size: var(--ec-caption);
-    border-bottom: 1px solid var(--ec-rule);
+    font-weight: 550;
+    border-block: 1px solid var(--ec-rule);
+  }
+
+  .ec-product-sku {
+    display: block;
+    font-size: var(--ec-caption);
+    color: var(--ec-muted);
+  }
+
+  .ec-unit-comparison li[data-variance] > details > summary {
+    border-inline-start: 3px solid var(--ec-attention);
+    padding-inline-start: .5rem;
+  }
+
+  .ec-unit-comparison summary:hover {
+    background: var(--ec-rail);
   }
 
   .ec-unit-row > :first-child {
@@ -118,7 +247,8 @@
     .ec-unit-row,
     .ec-unit-comparison[data-costs="true"] .ec-unit-row {
       grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: .5rem;
+      gap: .25rem .5rem;
+      padding-block: .5rem;
       text-align: left;
     }
 
@@ -157,22 +287,46 @@
     }
   }
 
-  @container (max-width: 22rem) {
+  @container (max-width: 26rem) {
     .ec-balance-figures {
-      grid-template-columns: 1fr;
-      gap: .25rem;
+      gap: .25rem .375rem;
     }
 
-    .ec-balance-figures > div,
+    .ec-balance-figures dd {
+      font-size: var(--ec-body);
+    }
+
+    .ec-balance-actions a > svg {
+      display: none;
+    }
+
+    .ec-balance-actions :is(a, summary) {
+      font-size: .8125rem;
+    }
+
+    .ec-order-overview .ec-page-header > a {
+      width: 100%;
+    }
+
+    .ec-order-review,
+    .ec-balance {
+      --ec-pad: .75rem;
+    }
+  }
+
+  @container (max-width: 20rem) {
+    .ec-balance-figures > div {
+      flex-basis: calc(50% - .375rem);
+    }
+  }
+
+  @container (max-width: 19rem) {
     .ec-unit-value {
       display: flex;
       flex-wrap: wrap;
       align-items: baseline;
       justify-content: space-between;
       gap: 0 .5rem;
-    }
-
-    .ec-unit-value {
       grid-column: 1 / -1;
     }
   }

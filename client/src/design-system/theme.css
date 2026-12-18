@@ -1,8 +1,8 @@
-/* Local variable font from @fontsource-variable/inter 5.3.2 (Latin, normal).
-   Keep a separate family from the styles used by storefronts. */
+/* @fontsource-variable/geist 5.3.1, Latin, normal. The private family name
+   keeps the local face independent of any storefront or hosted fonts. */
 @font-face {
-  font-family: "Echelon Inter";
-  src: url("./Inter.woff2") format("woff2");
+  font-family: "Echelon Geist";
+  src: url("./Geist.woff2") format("woff2");
   font-weight: 100 900;
   font-style: normal;
   font-display: swap;
@@ -10,11 +10,22 @@
 
 @custom-variant staff (&:where(html[data-echelon-theme="staff"] *));
 
+/* Staff identity screens use the same typography before the shell mounts.
+   Keep the color and control theme exclusive to the authenticated shell. */
+html[data-echelon-theme="staff"],
+.ec-staff-type {
+  --font-sans: "Echelon Geist", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --ec-font: var(--font-sans);
+  --ec-title-tracking: -.018em;
+  --ec-section-tracking: -.012em;
+  /* Shared order editor and member prices also run in the storefront. */
+  --font-body-family: var(--ec-font);
+}
+
 /* Existing Tailwind colors use HSL channels. Preserve alpha modifiers and
    derive component tokens from these same channels for both appearances. */
 html[data-echelon-theme="staff"] {
   color-scheme: light;
-  --font-sans: "Echelon Inter", Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
   --background: 0 0% 100%;
   --foreground: 221.739 31.507% 14.314%;
   --card: var(--background);
@@ -60,7 +71,6 @@ html[data-echelon-theme="staff"] {
   --ec-attention-bg: #fff4dc;
   --ec-error: #a73419;
   --ec-error-bg: #fff0ef;
-  --ec-font: var(--font-sans);
   --ec-title: clamp(1.6875rem, 2.9vw, 2.25rem);
   --ec-section: 1.1875rem;
   --ec-body: .875rem;
@@ -102,10 +112,26 @@ html[data-echelon-theme="staff"].dark {
 }
 
 @layer base {
-  html[data-echelon-theme="staff"] body {
+  html[data-echelon-theme="staff"] body,
+  .ec-staff-type {
     font-family: var(--ec-font);
     font-variant-numeric: tabular-nums;
   }
+
+  /* Older screens use Tailwind's tracking-tight on headings. Set its token
+     on the heading itself so the utility and plain headings agree without
+     changing tracking on metrics, buttons or uppercase labels. */
+  :is(html[data-echelon-theme="staff"], .ec-staff-type) {
+    & :where(h1, h2, h3, h4, h5, h6, [role="heading"], .ec-card-title, .ec-dialog-title, [data-slot="empty-title"]) {
+      --tracking-tight: var(--ec-section-tracking);
+      letter-spacing: var(--tracking-tight);
+    }
+
+    & :where(h1, [role="heading"][aria-level="1"]) {
+      --tracking-tight: var(--ec-title-tracking);
+    }
+  }
+
   html[data-echelon-theme="staff"] nav a:focus-visible {
     outline: var(--ec-focus);
     outline-offset: -3px;

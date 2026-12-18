@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { ProcurementWorkspace } from "../../shared/procurement/workspace";
 import { installFixtures, po } from "./procurement-fixtures";
+import { expectStaffHeading } from "./fixtures/staff-typography";
 
 const endpoint = "/api/v1/procurement/orders/17";
 const overview = "/procurement/orders/17";
@@ -166,6 +167,75 @@ test("separates payment from receipt and traces a price difference to its bill",
   await expect(source).toBeFocused();
   await expect(lines.getByText("$0.5020")).toBeVisible();
   expect(writes).toEqual([]);
+  expect(failures).toEqual([]);
+});
+
+test("compact overview keeps costs and warnings visible with a keyboard-accessible calculation guide", async ({ page }, info) => {
+  const mobile = info.project.name === "mobile";
+  await page.setViewportSize(mobile ? { width: 390, height: 844 } : { width: 1550, height: 900 });
+  const { state, failures } = await prepare(page);
+  const view = comparisonFixture();
+  view.lineCosts!.lines.forEach(line => { line.landed = null; });
+  view.lineCosts!.landedIssue = "Review the shipment charges and linked invoices before using landed costs.";
+  state.view = view;
+  await page.goto(overview);
+  const area = page.getByTestId("procurement-order-workspace");
+  const title = area.getByRole("heading", { level: 1 });
+  const row = page.locator("#order-line-1");
+  await expect(row).toContainText("STO-12");
+  await expectStaffHeading(title, "page");
+  await expectStaffHeading(area.getByRole("heading", { name: "Supplier payments" }), "section");
+  await expect(row).toHaveCSS("font-family", /Echelon Geist/);
+  await expect(row).toHaveCSS("font-variant-numeric", "tabular-nums");
+  await expect(area.getByText(/Landed estimates unavailable/)).toBeVisible();
+  await expect(area.getByText(view.completion!.financial.detail, { exact: true })).toHaveCount(1);
+  await expect(area.getByText(view.completion!.costing.detail, { exact: true })).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+
+  // Bound empty space at the two reference widths without fixing the height
+  // of rows that need to wrap on smaller screens or with longer product names.
+  const first = (await row.boundingBox())!;
+  const heading = (await title.boundingBox())!;
+  expect(first.y - heading.y).toBeLessThan(mobile ? 900 : 510);
+  expect(first.height).toBeGreaterThanOrEqual(44);
+  if (!mobile) expect(first.height).toBeLessThanOrEqual(50);
+  expect(await area.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+
+  const guide = area.getByRole("button", { name: "How unit costs are calculated" });
+  const bounds = (await guide.boundingBox())!;
+  expect(Math.min(bounds.width, bounds.height)).toBeGreaterThanOrEqual(44);
+  await guide.focus();
+  await page.keyboard.press("Enter");
+  const explanation = page.getByRole("dialog", { name: "How unit costs are calculated" });
+  await expect(explanation).toContainText("line total divided by pieces");
+  await expect(explanation).toContainText("A dash means the cost is unavailable.");
+  await page.keyboard.press("Escape");
+  await expect(guide).toBeFocused();
+  await expect(area.locator("details[open]")).toHaveCount(0);
+  expect(failures).toEqual([]);
+});
+
+test("large balances wrap as whole amounts without obscuring exceptions", async ({ page }, info) => {
+  const { state, failures } = await prepare(page);
+  const view = state.view;
+  const totalCents = 123456789012;
+  view.order.totalCents = totalCents;
+  view.balances.billedCents = totalCents;
+  view.balances.outstandingCents = totalCents;
+  view.completion = progress();
+  view.completion.financial.actionId = null;
+  const detail = "Confirm the receipt reference.";
+  view.completion.physical = { state: "complete", label: "Received", detail, actionId: null };
+  view.exceptions = [{ owner: "receiving", sourceId: "31", code: "REVIEW", message: detail }];
+  await page.setViewportSize({ width: info.project.name === "mobile" ? 320 : 1280, height: 800 });
+  await page.goto(overview);
+  const area = page.getByTestId("procurement-order-workspace");
+  await expect(area.getByRole("region", { name: "Needs attention" })).toContainText(detail);
+  const amounts = area.getByRole("region", { name: "Financial" }).getByText("$1,234,567,890.12", { exact: true });
+  await expect(amounts).toHaveCount(3);
+  await page.evaluate(() => document.fonts.ready);
+  expect(await amounts.evaluateAll(values => values.every(value => value.scrollWidth <= value.clientWidth))).toBe(true);
+  expect(await area.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
   expect(failures).toEqual([]);
 });
 

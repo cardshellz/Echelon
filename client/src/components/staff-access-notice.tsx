@@ -17,7 +17,7 @@ export function StaffAccessNotice({ denied = false }: { denied?: boolean }) {
     finally { setPending(false); }
   };
   const hasAssignments = assignedRoles.length > 0;
-  return <main className="flex min-h-screen items-center justify-center p-6" data-testid="staff-access-notice">
+  return <main className="ec-staff-type flex min-h-screen items-center justify-center p-6" data-testid="staff-access-notice">
     <section className="max-w-lg space-y-4 rounded-lg border bg-card p-6">
       <h1 className="text-xl font-semibold">{accessStatus === "unverified" ? "Access verification unavailable" : "Access unavailable"}</h1>
       <p>{accessError || (denied ? "Your assigned roles do not provide access to this page." : hasAssignments
