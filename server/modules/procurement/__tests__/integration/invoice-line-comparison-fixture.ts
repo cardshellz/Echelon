@@ -3,7 +3,7 @@ import { invoiceComparisonLines } from "@shared/procurement/__tests__/invoice-li
 import { millsToCents } from "@shared/utils/money";
 
 /** Share the exact purchase, invoice and wire across invoice details and the editor's HTTP read. */
-export async function seedInvoiceLineComparison(pool: pg.Pool) {
+export async function seedInvoiceLineComparison(pool: pg.Pool, scenario: "original" | "stale_product_rate" = "original") {
   const fixture = await pool.connect();
   try {
     await fixture.query("BEGIN");
@@ -29,6 +29,20 @@ export async function seedInvoiceLineComparison(pool: pg.Pool) {
         id,vendor_invoice_id,purchase_order_line_id,line_number,product_name,qty_invoiced,unit_cost_mills,unit_cost_cents,line_total_cents)
         VALUES($1,90,$2,$3,$4,$5,$6,$7,$8)`,
       [200 + item.lineNumber, id, item.lineNumber, item.productName, item.qty, item.billedRateMills, millsToCents(item.billedRateMills), item.billedCents]);
+    }
+    if (scenario === "stale_product_rate") {
+      // Reproduce a legacy operator edit: goods and invoice totals now agree
+      // with the PO, but line 8 still carries the old four-place rate.
+      await fixture.query(`
+        UPDATE procurement.vendor_invoice_lines
+           SET line_total_cents=1250000, match_status='price_discrepancy',
+               cost_component_evidence='{"contractVersion":1,"source":"operator_review","packagingTreatment":"included_in_product","productMills":125000000,"packagingMills":0,"adjustmentMills":0}'::jsonb
+         WHERE id=208 AND vendor_invoice_id=90 AND line_number=8;
+        UPDATE procurement.vendor_invoices
+           SET invoiced_amount_cents=6600725, balance_cents=6600725-paid_amount_cents,
+               approved_at='2026-05-01 10:00:00'
+         WHERE id=90
+      `);
     }
     await fixture.query("COMMIT");
   } catch (error) {

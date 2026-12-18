@@ -87,6 +87,9 @@ export const invoiceQuantityContextSchema = z.object({
   poUnitCostMills: money.optional(),
   poLineAmountCents: money.optional(),
   poComparison: invoiceLinePoComparisonSchema.nullable().optional(),
+  // Read-only proof for independent rounding of a supplier's case quote.
+  // The server reconstructs it from locked PO facts for every command.
+  purchaseUomPrice: z.object({ quantityPieces: invoiceQuantityIdSchema, unitCostMills: money, productMills: money }).strict().optional(),
   tax: invoiceLineTaxSummarySchema.optional(),
   closedPurchaseOrder: z.boolean().optional(),
 }).strict();

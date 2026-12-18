@@ -13,6 +13,7 @@ interface State {
 test("one reviewed supplier split updates stock components and retains the approval without changing bills or counts", async ({ page, backend }, info) => {
   const actor = backend.actors.find(row => row.id === "connected-admin");
   if (!actor) throw new Error("Connected administrator missing");
+  await backend.control("unallocated-invoice-charges", { scenario: "packaging" });
   await login(page, backend, actor);
   await receiveShipmentPurchase(page, backend, 31);
   await receiveShipmentPurchase(page, backend, 31, { purchaseOrderId: 12, expectedPacks: 10 });
@@ -37,12 +38,13 @@ test("one reviewed supplier split updates stock components and retains the appro
   await page.getByRole("option", { name: "No, packaging is charged separately", exact: true }).click();
   await dialog.getByLabel(/^Product total/).fill("20.0000");
   await dialog.getByLabel(/^Packaging total/).fill("5.0000");
+  await expect(dialog.getByLabel("Product unit price (USD)")).toHaveValue("0.8000");
   await dialog.getByText("Adjustments and discounts", { exact: true }).click();
   await dialog.getByLabel(/^Billed adjustments total/).fill("0");
   await dialog.getByLabel("Notes / supplier invoice reference", { exact: true }).fill("Supplier confirms $20 goods and $5 packaging for this receipt.");
   await dialog.getByRole("button", { name: "Review cost changes", exact: true }).click();
   const review = dialog.getByRole("region", { name: "Supplier cost changes", exact: true });
-  await expect(review.getByRole("row", { name: /Product amount/ })).toContainText("25.0000 USD");
+  await expect(review.getByRole("row", { name: /Product amount/ })).toContainText("Not confirmed");
   await expect(review.getByRole("row", { name: /Product amount/ })).toContainText("20.0000 USD");
   await expect(review.getByRole("row", { name: /Packaging amount/ })).toContainText("5.0000 USD");
   await expect(review.getByRole("row", { name: /stock units on hand/ })).toHaveCount(2);

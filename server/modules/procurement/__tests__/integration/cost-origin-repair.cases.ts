@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { invoiceUnitCostMills } from "@shared/procurement/invoice-product-pricing";
+import { millsToCents } from "@shared/utils/money";
 import { expect, it } from "vitest";
 import type pg from "pg";
 import type {
@@ -89,8 +91,9 @@ export function registerOriginRepairCases(fixture: {
   ];
   async function prepare(values = cases[0]) {
     const base = (values.old + values.later) * values.units;
-    const productCents = values.product / 100,
-      packagingCents = values.packaging / 100;
+    const productCents = millsToCents(values.product);
+    const packagingCents = millsToCents(values.packaging);
+    const rate = invoiceUnitCostMills(values.product, base);
     // Recorded July receipt lacks snapshots; the September receipt already owns
     // interval zero. All identifiers and financial amounts are fictional.
     await query(
@@ -106,8 +109,8 @@ export function registerOriginRepairCases(fixture: {
     );
     await query(
       `UPDATE procurement.vendor_invoices SET status='paid',currency='USD',invoiced_amount_cents=$1,paid_amount_cents=$1,balance_cents=0 WHERE id=71;
-      UPDATE procurement.vendor_invoice_lines SET qty_invoiced=$2,line_total_cents=$1,cost_component_evidence=NULL WHERE id=72`,
-      [productCents + packagingCents, base],
+      UPDATE procurement.vendor_invoice_lines SET qty_invoiced=$2,line_total_cents=$1,unit_cost_mills=$3,unit_cost_cents=$4,cost_component_evidence=NULL WHERE id=72`,
+      [productCents + packagingCents, base, rate, millsToCents(rate)],
     );
     await query(
       `INSERT INTO procurement.inbound_shipments(id,shipment_number,status) VALUES(2,'LATER-SHIP','closed');

@@ -80,6 +80,11 @@ export function paymentInputs(draft: CashDraft) {
   });
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
+    const [group, index, field] = issue.path;
+    if (group === "payments" && typeof index === "number" && field === "referenceNumber") {
+      const target = replacement && index === 0 ? "the replacement payment" : "missing payment " + (replacement ? index : index + 1);
+      throw new Error(`Enter a payment reference for ${target}. Use the bank or card reference, up to 100 characters.`);
+    }
     throw new Error(issue.code === "custom" ? issue.message : "Check the date, method, amount and reference on each payment.");
   }
   return parsed.data;

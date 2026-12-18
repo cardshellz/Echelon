@@ -163,7 +163,16 @@ describe("PO advances in the shared payment recovery store", () => {
 
 describe("exact payment amount input",()=>{
   it.each([["0",0],[".01",1],["0.29",29],["100.10",10010],["90071992547409.91",Number.MAX_SAFE_INTEGER]])("parses %s exactly",(input,cents)=>expect(parsePaymentAmount(input as string)).toBe(cents));
-  it.each(["", "-1", "1.001", "1e3", "Infinity", "1,000", "1x", "90071992547409.92"])("rejects %s without truncation",input=>expect(()=>parsePaymentAmount(input)).toThrow());
+  it.each([
+    ["66,007.25", 6600725], [" 60,201.00 ", 6020100], ["1,234,567.8", 123456780],
+    ["90,071,992,547,409.91", Number.MAX_SAFE_INTEGER],
+  ] as const)("accepts unambiguous grouped amounts %s", (input, cents) => {
+    expect(parsePaymentAmount(input)).toBe(cents);
+    expect(parsePaymentAmount(input.replace(/,/g, ""))).toBe(cents);
+  });
+  it.each(["", "-1", "1.001", "1e3", "Infinity", "1,000", "1x", "90071992547409.92",
+    "66,07.25", "6,60,07.25", "66,,007.25", "66,007.250", "66007,25", "66.007,25", "-66,007.25",
+    "90,071,992,547,409.92", "0,001.50", ",123.45", "1,000.00abc", "66,007.", "6,6.0"])("rejects %s without truncation",input=>expect(()=>parsePaymentAmount(input)).toThrow());
   it("retains exact cents across pages and never rounds allocation totals",()=>{expect(paymentAllocationInputs({21:".10",22:".20",23:"",24:"0"})).toEqual([{vendorInvoiceId:21,appliedAmountCents:10},{vendorInvoiceId:22,appliedAmountCents:20}]);expect(sumPaymentCents([10,20])).toBe(30);expect(formatPaymentAmount(100010)).toBe("$1,000.10");expect(formatPaymentAmount(null)).toBe("Unavailable");});
   it.each([0.5, Number.MAX_SAFE_INTEGER+1, NaN, Infinity])("classifies invalid cents %s without throwing from schema validation",value=>{
     expect(()=>recordPaymentInputSchema.safeParse({...record.payload,totalAmountCents:value})).not.toThrow();

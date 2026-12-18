@@ -131,6 +131,31 @@ describe("invoice editor's PO prefill", () => {
       billing: { ...source.billing!, allInvoiceLines: [line], hasLineTaxes: false, tax: { entries: [], configuredTypeCount: 0 } },
     } satisfies InvoiceCorrectionFacts;
   }
+  it("reconstructs independently rounded case prices from the linked order and ignores unverified prices", () => {
+    const source: InvoiceCorrectionFacts = lineFacts(1);
+    const quote = { pricingBasis: "per_purchase_uom", purchaseUom: "case", purchaseUomQuantity: 1,
+      piecesPerPurchaseUom: 110, quotedUnitCostMills: 494, pricingRemainderMills: 54 };
+    source.lines[0] = { ...source.lines[0], ...quote, orderQty: 110, receivedQty: 110, unitCostMills: 4, unitCostCents: 0,
+      lineTotalCents: 5, totalProductCostCents: 5, packagingCostCents: 0 };
+    source.invoiceLines[0] = { ...source.invoiceLines[0], qtyInvoiced: 110, unitCostMills: 5, unitCostCents: 0, lineTotalCents: 5 };
+    source.invoices[0] = { ...source.invoices[0], invoicedAmountCents: 5, paidAmountCents: 5 };
+    source.billing!.allInvoiceLines = [source.invoiceLines[0]];
+    source.billing!.allocations[0].amountCents = 5;
+    const change = { sourceVersion: version, quantityPieces: 110, unitCostMills: 4, lineTotalCents: 5, closedPurchaseOrderConfirmed: true as const };
+    const context = invoiceQuantityContext(source, 72, admin, version);
+    expect(context.purchaseUomPrice).toEqual({ quantityPieces: 110, unitCostMills: 4, productMills: 500 });
+    expect(invoiceQuantityPreviewRequestSchema.safeParse({ ...change, purchaseUomPrice: context.purchaseUomPrice }).success).toBe(false);
+    expect(planInvoiceQuantityCorrection(source, 72, change)).toMatchObject({ afterMatch: "matched", afterUnitCostMills: 4 });
+    const withCosts = { ...change, costComponents: { packagingTreatment: "included_in_product" as const, productMills: 500, packagingMills: 0, adjustmentMills: 0 } };
+    expect(planInvoiceQuantityCorrection(source, 72, withCosts)).toMatchObject({ afterMatch: "matched", afterCostComponents: { productMills: 500 } });
+    source.lines[0].quotedUnitCostMills = 495;
+    expect(invoiceQuantityContext(source, 72, admin, version).purchaseUomPrice).toBeUndefined();
+    expect(() => planInvoiceQuantityCorrection(source, 72, withCosts)).toThrow(expect.objectContaining({ code: "INVOICE_PRODUCT_PRICE_MISMATCH" }));
+    source.lines[0].quotedUnitCostMills = 494;
+    source.billing!.purchaseOrderIds = [999];
+    expect(invoiceQuantityContext(source, 72, admin, version).purchaseUomPrice).toBeUndefined();
+    expect(() => planInvoiceQuantityCorrection(source, 72, change)).toThrow(expect.objectContaining({ code: "INVOICE_PRODUCT_PRICE_MISMATCH" }));
+  });
   it("keeps the second line's PO proposal out of confirmed amounts, financial previews and saved input", () => {
     const source = lineFacts(1);
     const before = structuredClone(source);
@@ -203,7 +228,7 @@ describe("reviewed invoice line economics", () => {
     expect(source).toEqual(before);
   });
   it("allows a price and amount change without changing the piece count", () => {
-    expect(planInvoiceQuantityCorrection(billingFacts(), 72, financialRequest({ quantityPieces: 12500 }))).toMatchObject({ afterQuantity: 12500, afterLineAmountCents: 1338750 });
+    expect(planInvoiceQuantityCorrection(billingFacts(), 72, financialRequest({ quantityPieces: 12500, unitCostMills: 10710 }))).toMatchObject({ afterQuantity: 12500, afterLineAmountCents: 1338750 });
   });
   it("requires explicit billing approval for closed purchases while retaining the goods closure", () => {
     const source = billingFacts(); source.header.status = "closed"; source.header.closedAt = new Date("2026-10-01");
@@ -271,7 +296,7 @@ describe("reviewed invoice line economics", () => {
     expect(invoiceQuantityPreviewRequestSchema.safeParse(partial).success).toBe(false);
   });
   it("accepts safe integer limits and rejects a total that exceeds them", () => {
-    expect(planInvoiceQuantityCorrection(billingFacts(), 72, financialRequest({ lineTotalCents: Number.MAX_SAFE_INTEGER })).afterInvoiceAmountCents).toBe(Number.MAX_SAFE_INTEGER);
+    expect(planInvoiceQuantityCorrection(billingFacts(), 72, financialRequest({ quantityPieces: 100, unitCostMills: Number.MAX_SAFE_INTEGER, lineTotalCents: Number.MAX_SAFE_INTEGER })).afterInvoiceAmountCents).toBe(Number.MAX_SAFE_INTEGER);
     const source = billingFacts(); source.invoiceLines.push({ ...source.invoiceLines[0], id: 73, lineTotalCents: 1 }); source.billing!.allInvoiceLines.push(source.invoiceLines[1]); source.invoices[0].invoicedAmountCents++; source.invoices[0].balanceCents = 1;
     expect(() => planInvoiceQuantityCorrection(source, 72, financialRequest({ lineTotalCents: Number.MAX_SAFE_INTEGER }))).toThrow(expect.objectContaining({ code: "INVOICE_CORRECTION_AMOUNT_INVALID" }));
   });
@@ -297,6 +322,7 @@ describe("supplier amounts included in one invoice correction", () => {
   const corrected = { packagingTreatment: "separate" as const, productMills: 120_000_000, packagingMills: 13_875_000, adjustmentMills: 0 };
   it("keeps the saved supplier amounts on a quantity-only correction without changing its source facts", () => {
     const source = facts(); source.invoiceLines[0].costComponentEvidence = current;
+    source.invoiceLines[0].unitCostMills = 2400;
     const before = structuredClone(source);
     expect(planInvoiceQuantityCorrection(source, 72, request())).toMatchObject({
       beforeCostComponents: current, afterCostComponents: current, costComponentsReviewed: false,
@@ -306,15 +332,54 @@ describe("supplier amounts included in one invoice correction", () => {
   it("accepts explicit reconciled supplier amounts with a billed-amount correction", () => {
     const source = billingFacts(); source.invoiceLines[0].costComponentEvidence = current;
     const before = structuredClone(source);
-    expect(planInvoiceQuantityCorrection(source, 72, financialRequest({ costComponents: corrected }))).toMatchObject({
+    expect(planInvoiceQuantityCorrection(source, 72, financialRequest({ unitCostMills: 4800, costComponents: corrected }))).toMatchObject({
       beforeCostComponents: current, afterCostComponents: { ...corrected, contractVersion: 1, source: "operator_review" }, costComponentsReviewed: true,
     });
     expect(source).toEqual(before);
   });
-  it("keeps a changed bill's unknown cost split explicit instead of silently preserving the old split", () => {
+  it("cannot erase a saved breakdown by omitting the components during a monetary correction", () => {
     const source = billingFacts(); source.invoiceLines[0].costComponentEvidence = current;
-    expect(planInvoiceQuantityCorrection(source, 72, financialRequest())).toMatchObject({ beforeCostComponents: current, afterCostComponents: null,
+    expect(() => planInvoiceQuantityCorrection(source, 72, financialRequest()))
+      .toThrow(expect.objectContaining({ code: "INVOICE_PRODUCT_BREAKDOWN_REQUIRED", statusCode: 422 }));
+  });
+  it("leaves a missing split unknown on a price edit only if the rate and bill reconcile", () => {
+    expect(planInvoiceQuantityCorrection(billingFacts(), 72, financialRequest())).toMatchObject({ afterCostComponents: null,
       warnings: expect.arrayContaining([expect.stringContaining("not confirmed")]) });
+    expect(() => planInvoiceQuantityCorrection(billingFacts(), 72, financialRequest({ unitCostMills: 5023, lineTotalCents: 1250000 })))
+      .toThrow(expect.objectContaining({ code: "INVOICE_PRODUCT_PRICE_MISMATCH", statusCode: 422 }));
+  });
+  it("does not create a price conflict by changing only the quantity of a reconciled unsplit line", () => {
+    const source = billingFacts();
+    source.invoiceLines[0].unitCostMills = 5355;
+    const before = structuredClone(source);
+    for (const change of [request(), financialRequest({ lineTotalCents: 669375 })]) {
+      expect(() => planInvoiceQuantityCorrection(source, 72, change))
+        .toThrow(expect.objectContaining({ code: "INVOICE_PRODUCT_PRICE_MISMATCH", statusCode: 422 }));
+    }
+    expect(source).toEqual(before);
+    expect(planInvoiceQuantityCorrection(source, 72, financialRequest())).toMatchObject({ afterQuantity: 25000, afterLineAmountCents: 1338750 });
+  });
+  it("requires retained quantity-only evidence to agree with both the extension and the bill", () => {
+    const source = facts(); source.invoiceLines[0].costComponentEvidence = current;
+    expect(() => planInvoiceQuantityCorrection(source, 72, request()))
+      .toThrow(expect.objectContaining({ code: "INVOICE_PRODUCT_PRICE_MISMATCH" }));
+    source.invoiceLines[0].costComponentEvidence = { ...current, adjustmentMills: 1 };
+    expect(() => planInvoiceQuantityCorrection(source, 72, request()))
+      .toThrow(expect.objectContaining({ code: "INVOICE_CORRECTION_COST_TOTAL_MISMATCH" }));
+    source.invoiceLines[0].costComponentEvidence = { missing: true };
+    expect(() => planInvoiceQuantityCorrection(source, 72, request()))
+      .toThrow(expect.objectContaining({ code: "INVOICE_PRODUCT_BREAKDOWN_REQUIRED" }));
+  });
+  it("does not equate a separate packaging charge to the product unit price", () => {
+    expect(() => planInvoiceQuantityCorrection(billingFacts(), 72, financialRequest({ costComponents: corrected })))
+      .toThrow(expect.objectContaining({ code: "INVOICE_PRODUCT_PRICE_MISMATCH", statusCode: 422 }));
+  });
+  it("an unknown goods split cannot authorize an independent rate change", () => {
+    const costComponents = { packagingTreatment: "combined", productMills: 133875000, packagingMills: 0, adjustmentMills: 0 };
+    expect(() => planInvoiceQuantityCorrection(billingFacts(), 72, financialRequest({ costComponents })))
+      .toThrow(expect.objectContaining({ code: "INVOICE_PRODUCT_BREAKDOWN_REQUIRED", statusCode: 422 }));
+    expect(planInvoiceQuantityCorrection(billingFacts(), 72, financialRequest({ unitCostMills: 5023, costComponents })))
+      .toMatchObject({ afterCostComponents: { packagingTreatment: "combined", productMills: 133875000 } });
   });
   it("rejects costs that do not equal the corrected line amount exactly", () => {
     expect(() => planInvoiceQuantityCorrection(billingFacts(), 72, financialRequest({ costComponents: { ...corrected, productMills: 1 } })))
@@ -322,11 +387,12 @@ describe("supplier amounts included in one invoice correction", () => {
   });
   it("allows an explicit supplier-cost correction without editing otherwise correct invoice amounts", () => {
     const source = billingFacts(); source.invoiceLines[0].costComponentEvidence = current;
+    source.invoiceLines[0].unitCostMills = 4800;
     const costComponents = { packagingTreatment: "separate", productMills: 59_999_900, packagingMills: 6_937_600, adjustmentMills: 0 };
-    expect(planInvoiceQuantityCorrection(source, 72, financialRequest({ quantityPieces: 12500, unitCostMills: 5023, lineTotalCents: 669375, costComponents })))
+    expect(planInvoiceQuantityCorrection(source, 72, financialRequest({ quantityPieces: 12500, unitCostMills: 4800, lineTotalCents: 669375, costComponents })))
       .toMatchObject({ beforeQuantity: 12500, afterQuantity: 12500, afterLineAmountCents: 669375, costComponentsReviewed: true });
     const { packagingTreatment, productMills, packagingMills, adjustmentMills } = current;
-    expect(() => planInvoiceQuantityCorrection(source, 72, financialRequest({ quantityPieces: 12500, unitCostMills: 5023, lineTotalCents: 669375,
+    expect(() => planInvoiceQuantityCorrection(source, 72, financialRequest({ quantityPieces: 12500, unitCostMills: 4800, lineTotalCents: 669375,
       costComponents: { packagingTreatment, productMills, packagingMills, adjustmentMills } })))
       .toThrow(expect.objectContaining({ code: "INVOICE_QUANTITY_NO_CHANGE" }));
   });

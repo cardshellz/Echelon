@@ -44,16 +44,23 @@ test("classified invoice adjustments and a receipt credit retain exact costs, or
   await dialog.getByLabel("Amount (USD)", { exact: true }).nth(1).fill("1");
   await dialog.getByLabel("Type", { exact: true }).nth(1).selectOption("other");
   await dialog.getByLabel("Apply to", { exact: true }).nth(1).selectOption("excluded");
-  await dialog.getByLabel("Notes / supplier invoice reference", { exact: true }).fill("Supplier confirms the billed discount and separate service");
-  await dialog.getByRole("button", { name: "Review cost changes", exact: true }).click();
-  await expect(dialog.getByRole("table")).toContainText("24.0000 USD");
+  await expect(dialog.getByLabel("Product unit price (USD)")).toHaveValue("1.0400");
+  await expect(dialog.getByLabel("Invoice line amount (USD)")).toHaveValue("25.00");
+  await dialog.getByRole("button", { name: "Review changes", exact: true }).click();
+  await expect(dialog.getByRole("table", { name: "Inventory cost changes", exact: true })).toContainText("24.00 USD");
+  await dialog.getByLabel("Why are you changing it?").fill("Supplier confirms the billed discount and separate service");
+  await dialog.getByRole("checkbox", { name: "I reviewed these invoice changes." }).check();
   expect((await state(backend)).lots).toEqual(original.lots);
-  await dialog.getByRole("button", { name: "Approve and apply costs", exact: true }).click();
-  await expect(dialog.getByRole("status")).toContainText("Supplier amounts saved");
-  await dialog.getByRole("button", { name: "Close review", exact: true }).click();
+  await dialog.getByRole("button", { name: "Approve & save invoice", exact: true }).click();
+  await expect(dialog.getByText(/Invoice correction approved and saved/)).toBeVisible();
+  await dialog.getByRole("button", { name: "Close invoice editor", exact: true }).click();
   const classified = await state(backend);
   expect(classified.lots.filter(row => row.po_line_id === 21).map(row => String(row.product_total_cost_mills))).toEqual(["240000", "300000"]);
-  expect(classified.invoices).toEqual(original.invoices);
+  // A reviewed rate change touches only the parent invoice timestamp.
+  const revisedBill = classified.invoices.find(row => row.id === 71);
+  expect(revisedBill?.updated_at).toEqual(expect.any(String));
+  expect(classified.invoices).toEqual(original.invoices.map(row =>
+    row.id === 71 ? { ...row, updated_at: revisedBill?.updated_at } : row));
   expect(classified.receivingLines).toEqual(original.receivingLines);
 
   await page.goto(`${backend.url}/supplier-credits?new=1&sourceInvoiceId=71`);
@@ -78,7 +85,7 @@ test("classified invoice adjustments and a receipt credit retain exact costs, or
   await expect(dialog).toHaveCount(0);
   const approved = await state(backend);
   expect(approved.lots.filter(row => row.po_line_id === 21).map(row => String(row.product_total_cost_mills))).toEqual(["220000", "300000"]);
-  expect(approved.invoices).toEqual(original.invoices);
+  expect(approved.invoices).toEqual(classified.invoices);
   expect(approved.payments).toEqual(original.payments);
   expect(approved.receivingLines).toEqual(original.receivingLines);
   expect(approved.receiptInvoiceApprovals).toEqual(original.receiptInvoiceApprovals);
@@ -96,7 +103,7 @@ test("classified invoice adjustments and a receipt credit retain exact costs, or
   await expect(dialog).toHaveCount(0);
   const restored = await state(backend);
   expect(restored.lots.filter(row => row.po_line_id === 21).map(row => String(row.product_total_cost_mills))).toEqual(["240000", "300000"]);
-  expect(restored.invoices).toEqual(original.invoices);
+  expect(restored.invoices).toEqual(classified.invoices);
   expect(restored.payments).toEqual(original.payments);
   expect(restored.receivingLines).toEqual(original.receivingLines);
   await expect(history.locator(":scope > details > summary")).toHaveCount(2);

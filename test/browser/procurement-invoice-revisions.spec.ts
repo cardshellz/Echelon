@@ -280,6 +280,23 @@ test("a cost revision leaves paid cash intact and discloses a new balance and pr
   expect(failures).toEqual([]);
 });
 
+test("a grouped payment correction keeps exact cents and rejects a misplaced comma before preview", async ({ page }) => {
+  const { dialog, approvals, previews, failures } = await setup(page, { paymentsOnly: true });
+  await page.getByRole("button", { name: "Correct WIRE-5", exact: true }).click();
+  const amount = dialog.getByLabel("Amount (USD)");
+  await amount.fill("4,92.45");
+  await evidence(dialog);
+  await expect(dialog.getByRole("alert")).toContainText("1,000.00");
+  expect(previews).toEqual([]);
+  await amount.fill("4,922.45");
+  await dialog.getByRole("button", { name: "Review changes" }).click();
+  await expect(dialog.getByRole("row", { name: /Balance/ })).toContainText("$70.00");
+  expect(previews).toHaveLength(1);
+  expect(previews[0].paymentPlan).toMatchObject({ replacePaymentId: 5, payments: [{ totalAmountCents: 492245 }] });
+  expect(approvals).toEqual([]);
+  expect(failures).toEqual([]);
+});
+
 test("a payment-only correction keeps the draft after rejection and requires another review", async ({ page }) => {
   const { dialog, approvals, previews, failures } = await setup(page, { paymentsOnly: true, stale: true });
   await expect(page.getByRole("button", { name: "Revise invoice" })).toHaveCount(0);

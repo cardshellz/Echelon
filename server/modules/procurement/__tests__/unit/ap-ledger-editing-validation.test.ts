@@ -133,6 +133,19 @@ describe("AP invoice editing boundary validation", () => {
     expect(mocks.db.transaction).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { data: { qtyInvoiced: 25000, unitCostMills: 5023, lineTotalCents: 1250000 }, code: "AP_INPUT_FIELDS_UNSUPPORTED" },
+    { data: { qtyInvoiced: 2147483648, unitCostMills: 1 }, code: "AP_INPUT_POSITIVE_INTEGER_REQUIRED" },
+    { data: { qtyInvoiced: "25000", unitCostMills: 5023 }, code: "AP_INPUT_POSITIVE_INTEGER_REQUIRED" },
+    { data: { qtyInvoiced: 25000, unitCostMills: null }, code: "AP_INPUT_NONNEGATIVE_INTEGER_REQUIRED" },
+    { data: { qtyInvoiced: 25000, unitCostMills: Number.MAX_SAFE_INTEGER }, code: "INVOICE_PRODUCT_AMOUNT_INVALID" },
+    { data: { qtyInvoiced: 1, unitCostCents: Number.MAX_SAFE_INTEGER }, code: "INVOICE_PRODUCT_AMOUNT_INVALID" },
+  ])("rejects unsupported create-line inputs without writing a bill $data", async ({ data, code }) => {
+    const { addInvoiceLine } = await import("../../application/ap-ledger.service");
+    await expect(addInvoiceLine(12, data as Parameters<typeof addInvoiceLine>[1])).rejects.toMatchObject({ details: { code } });
+    expect(mocks.db.transaction).not.toHaveBeenCalled();
+  });
+
   it("rejects arbitrary invoice-line patch fields before opening a transaction", async () => {
     const { updateInvoiceLine } = await import("../../application/ap-ledger.service");
 

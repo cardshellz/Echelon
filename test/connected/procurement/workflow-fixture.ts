@@ -178,3 +178,17 @@ export async function seedSupplierHeaderWorkflow(pool: Pool): Promise<void> {
   await seedReceiptInvoiceWorkflow(pool);
   await pool.query(`UPDATE procurement.vendor_invoices SET invoiced_amount_cents=7700,balance_cents=7700 WHERE id=71`);
 }
+
+/** A $25 bill records a product rate of $0.80 for 25 pieces. Until charge
+ * classification the supplier has either a combined goods amount or an
+ * identified $20 product and a $5 adjustment awaiting tax classification. */
+export async function seedUnallocatedInvoiceCharges(pool: Pool, scenario: "packaging" | "tax"): Promise<void> {
+  const evidence = scenario === "packaging"
+    ? { packagingTreatment: "combined", productMills: 250000, adjustmentMills: 0 }
+    : { packagingTreatment: "separate", productMills: 200000, adjustmentMills: 50000 };
+  const result = await pool.query(`UPDATE procurement.vendor_invoice_lines
+    SET unit_cost_cents=80, unit_cost_mills=8000, cost_component_evidence=$1::jsonb
+    WHERE vendor_invoice_id=71 AND purchase_order_line_id=21 AND qty_invoiced=25 AND line_total_cents=2500`,
+  [{ ...evidence, contractVersion: 1, packagingMills: 0, source: "operator_review" }]);
+  if (result.rowCount !== 1) throw new Error("Expected one connected $25 supplier line");
+}

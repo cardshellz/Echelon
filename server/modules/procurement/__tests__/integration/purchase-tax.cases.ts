@@ -147,10 +147,22 @@ export function registerPurchaseTaxCases(fixture: {
       expect(await lotTotals()).toMatchObject([{ product_total_cost_mills: "1000000" }]);
     });
 
+    it("blocks tax changes that silently reduce the invoice's product rate", async () => {
+      await setup(); await fixture.receive(); await applyShipment();
+      const current = await context({ kind: "invoice_line", id: 72 }), before = await state();
+      // 200 pieces at 1.2000 on a 260.00 bill. A 230.00 product plus 20.00
+      // packaging and 10.00 tax balances the bill but changes the unit price.
+      const change = { kind: "invoice_line", id: 72, taxes: [{ taxTypeId: 2, amountMills: 100000 }],
+        components: { contractVersion: 1, source: "operator_review", productMills: 2300000, packagingMills: 200000, adjustmentMills: 100000, packagingTreatment: "separate" } };
+      expect(await post("/preview", { sourceVersion: current.sourceVersion, change }))
+        .toMatchObject({ status: 422, body: { error: expect.stringContaining("product unit price") } });
+      expect(await state()).toEqual(before);
+    });
+
     it("uses actual invoice tax instead of adding the PO tax twice", async () => {
       await setup(); await fixture.receive(); await applyShipment();
       await query(`UPDATE procurement.vendor_invoices SET status='approved',invoiced_amount_cents=13000,balance_cents=13000 WHERE id=71;
-        UPDATE procurement.vendor_invoice_lines SET qty_invoiced=100,line_total_cents=13000,cost_component_evidence=NULL WHERE id=72`);
+        UPDATE procurement.vendor_invoice_lines SET qty_invoiced=100,unit_cost_cents=110,unit_cost_mills=11000,line_total_cents=13000,cost_component_evidence=NULL WHERE id=72`);
       const unchanged = await physical(), { preview, request } = await review({ kind: "invoice_line", id: 72, taxes: [{ taxTypeId: 2, amountMills: 100000 }],
         components: { contractVersion: 1, source: "operator_review", productMills: 1100000, packagingMills: 100000, adjustmentMills: 100000, packagingTreatment: "separate" } });
       expect(preview.impact.inventoryValues).toMatchObject([{ onHandValueMills: { after: 1200000 } }]);
@@ -360,7 +372,7 @@ export function registerPurchaseTaxCases(fixture: {
 
     it("records mixed invoice tax treatments once with exact billed conservation", async () => {
       await setup(); await fixture.receive(); await applyShipment();
-      await query("UPDATE procurement.vendor_invoices SET status='approved',invoiced_amount_cents=13000,balance_cents=13000 WHERE id=71; UPDATE procurement.vendor_invoice_lines SET qty_invoiced=100,line_total_cents=13000,cost_component_evidence=NULL WHERE id=72");
+      await query("UPDATE procurement.vendor_invoices SET status='approved',invoiced_amount_cents=13000,balance_cents=13000 WHERE id=71; UPDATE procurement.vendor_invoice_lines SET qty_invoiced=100,unit_cost_cents=110,unit_cost_mills=11000,line_total_cents=13000,cost_component_evidence=NULL WHERE id=72");
       const { request } = await review({ kind: "invoice_line", id: 72, taxes: [{ taxTypeId: 1, amountMills: 40000 }, { taxTypeId: 2, amountMills: 60000 }],
         components: { contractVersion: 1, source: "operator_review", packagingTreatment: "separate", productMills: 1100000, packagingMills: 100000, adjustmentMills: 100000 } });
       expect((await post("", request, randomUUID())).status).toBe(200);

@@ -57,6 +57,16 @@ describe("invoice revision drafts", () => {
     expect(() => costInputs({ lines: [line] }, [assigned, { ...assigned, chargeId: 8 }])).toThrow("Match each original");
   });
 
+  it("identifies the payment that needs a reference after parsing a grouped amount", () => {
+    const wire = { ...capture, amount: "66,007.25", referenceNumber: " " };
+    expect(() => paymentInputs({ replacement: { paymentId: 5, capture: wire }, additions: [] }))
+      .toThrow("payment reference for the replacement payment");
+    expect(() => paymentInputs({ replacement: { paymentId: 5, capture }, additions: [wire] }))
+      .toThrow("payment reference for missing payment 1");
+    expect(() => paymentInputs({ replacement: null, additions: [capture, wire] }))
+      .toThrow("payment reference for missing payment 2");
+  });
+
   it("keeps existing cash by default, with one designated replacement first and distinct additional references", () => {
     expect(paymentInputs({ replacement: null, additions: [] })).toEqual({ payments: [] });
     const replacement = { paymentId: 5, capture };

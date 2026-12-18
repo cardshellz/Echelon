@@ -50,10 +50,16 @@ export function invoiceLineDisplay(line: InvoiceTableLine, currency: string) {
   const order = quantities?.status === "current" && comparison.success ? comparison.data : null;
   const variance = amountDifference(line, order, quantities?.status === "current" ? quantities.orderedQty : null, currency);
   const linked = line.purchaseOrderLineId != null;
+  // Billed / unit is the gross average. If the totals agree, show which
+  // recorded product prices the settlement actually compared.
+  const rateIssue = order?.unitCostMills != null && order.lineTotalCents === line.lineTotalCents
+    && line.unitCostMills != null && Number.isSafeInteger(line.unitCostMills) && order.unitCostMills !== line.unitCostMills
+    ? `Product price ${recordedRate(line, currency)} vs PO ${formatWorkspaceMills(order.unitCostMills, currency)}`
+    : "Price Mismatch";
   const issue = match === "qty_discrepancy" ? "Qty Mismatch"
     : match === "over_billed" ? "Over-billed"
     : match === "po_line_missing" ? "PO Line Missing"
-    : match === "price_discrepancy" && !variance ? "Price Mismatch" : null;
+    : match === "price_discrepancy" && !variance ? rateIssue : null;
   return {
     linked, quantities,
     sku: line.sku?.trim() || order?.sku || null,

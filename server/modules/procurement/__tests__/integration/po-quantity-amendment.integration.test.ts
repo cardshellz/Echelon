@@ -620,6 +620,7 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
       expect(await post(poRequest)).toMatchObject({ status: 200, body: { preview: { afterTotalCents: 3100, afterStatus: "closed" } } });
       const invoiceContext = await invoiceService.context(81, "admin-user");
       const invoiceRequest = await reviewInvoiceRequest({ sourceVersion: invoiceContext.sourceVersion, quantityPieces: 20, unitCostMills: 15000, lineTotalCents: 3100,
+        costComponents: { packagingTreatment: "separate", productMills: 300000, packagingMills: 10000, adjustmentMills: 0 },
         closedPurchaseOrderConfirmed: true, approvalConfirmed: true, reason: "Supplier invoice confirms these manually corrected values" });
       const invoiceReply = await requestLocalHttp(url + "/api/vendor-invoice-lines/81/quantity-correction", { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": randomUUID() }, body: JSON.stringify(invoiceRequest) });
       expect(invoiceReply.status).toBe(200); expect(await invoiceReply.json()).toMatchObject({ preview: { afterMatch: "matched", afterBalanceCents: 2100 } });
@@ -821,7 +822,7 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
     });
     it("rechecks approval tiers against the new invoice exposure", async () => {
       await pool.query("UPDATE inventory.warehouse_settings SET require_approval=true; INSERT INTO procurement.po_approval_tiers(tier_name,threshold_cents,approver_role,active) VALUES('Finance',2200,'Finance Director',1)");
-      const request = await economicBody({ lineTotalCents: 2300 }), before = await protectedRecords();
+      const request = await economicBody({ lineTotalCents: 2300, unitCostMills: 11500 }), before = await protectedRecords();
       expect((await invoicePost(request)).status).toBe(403); expect(await protectedRecords()).toEqual(before);
     });
     it("reconciles the full invoice and rejects stale changes to a different line or payment allocation", async () => {
@@ -843,116 +844,143 @@ databaseTests.sequential("PO quantity amendment real PostgreSQL and HTTP guarant
       expect((await invoiceService.approve(81, request, "admin-user", command)).httpStatus).toBe(200);
     });
     it("serializes financial corrections and records only one economic result", async () => {
-      const request = await economicBody(), other = await economicBody({ lineTotalCents: 2500 });
+      const request = await economicBody(), other = await economicBody({ lineTotalCents: 2500, unitCostMills: 12500 });
       const results = await Promise.all([invoiceService.approve(81, request, "admin-user", invoiceDescriptor(request)), invoiceService.approve(81, other, "admin-user", invoiceDescriptor(other))]);
       expect(results.map(row => row.httpStatus).sort()).toEqual([200, 409]);
       expect((await pool.query("SELECT COUNT(*)::int AS count FROM procurement.po_events WHERE event_type='invoice_line_corrected'")).rows[0].count).toBe(1);
     });
-    it("prefills agreed PO/receipt quantities and previews the changed average without any writes", async () => {
+    it("does not let a quantity edit conflict with a previously reconciled invoice price", async () => {
       const before = await evidence(), protectedBefore = await protectedRecords();
       const context = await invoiceService.context(81, "admin-user");
-      expect(context).toMatchObject({ canApprove: true, suggestedQuantity: 20, current: { beforeQuantity: 10 }, suggested: {
-        afterQuantity: 20, beforeAmountPerPiece: "1.000000", afterAmountPerPiece: "0.500000", invoiceLineAmountCents: 1000,
-        invoiceAmountCents: 1000, paidAmountCents: 1000, balanceCents: 0, recordedUnitCostMills: 10000, beforeMatch: "qty_discrepancy", afterMatch: "matched",
-      } });
-      const preview = await invoiceService.preview(81, { sourceVersion: context.sourceVersion, quantityPieces: 15 }, "admin-user");
-      expect(preview).toMatchObject({ afterQuantity: 15, afterMatch: "qty_discrepancy", afterAmountPerPiece: "0.666667" });
-      expect(await evidence()).toEqual(before); expect(await protectedRecords()).toEqual(protectedBefore);
-    });
-    it("preserves all money, payment, PO, receiving and inventory facts and commits a complete immutable audit", async () => {
-      const request = await invoiceBody(), protectedBefore = await invoiceProtected();
-      const result = await invoicePost(request);
-      expect(result).toMatchObject({ status: 200, replayed: "false", body: { invoiceLineId: 81, preview: { beforeQuantity: 10, afterQuantity: 20, afterMatch: "matched", remainingIssues: [] } } });
-      expect(await invoiceProtected()).toEqual(protectedBefore);
-      expect((await pool.query("SELECT qty_invoiced,match_status FROM procurement.vendor_invoice_lines WHERE id=81")).rows[0]).toEqual({ qty_invoiced: 20, match_status: "matched" });
-      expect((await pool.query("SELECT status FROM procurement.po_exceptions ORDER BY id")).rows).toEqual([{ status: "dismissed" }]);
-      const events = (await pool.query("SELECT event_type,actor_id,payload_json FROM procurement.po_events")).rows;
-      expect(events).toHaveLength(1);
-      expect(events[0]).toMatchObject({ event_type: "invoice_quantity_corrected", actor_id: "admin-user", payload_json: {
-        reason: request.reason, approvalConfirmed: true, reviewedSourceVersion: request.sourceVersion, approvalAuthority: { active: true },
-        before: { qtyInvoiced: 10, lineTotalCents: 1000 }, after: { qtyInvoiced: 20, lineTotalCents: 1000, matchStatus: "matched" },
-      } });
-      expect((await pool.query("SELECT changes,context FROM public.audit_events WHERE action='procurement.invoice.quantity_corrected'")).rows[0]).toMatchObject({
-        changes: { before: { qtyInvoiced: 10 }, after: { qtyInvoiced: 20 } }, context: { supersededMatchExceptions: [{ status: "resolved" }] },
-      });
-      await expect(pool.query("UPDATE procurement.po_events SET actor_id='forged'")).rejects.toMatchObject({ code: "23514" });
-      await expect(pool.query("DELETE FROM procurement.po_events")).rejects.toMatchObject({ code: "23514" });
-    });
-    it("replays exactly once even after later changes and rejects a different request using the same key", async () => {
-      const request = await invoiceBody(), key = randomUUID(); const first = await invoicePost(request, key);
-      await pool.query("UPDATE procurement.purchase_order_lines SET received_qty=21 WHERE id=11");
-      expect(await invoicePost(request, key)).toEqual({ ...first, replayed: "true" });
-      expect((await invoicePost({ ...request, quantityPieces: 30 }, key)).status).toBe(422);
-      expect((await pool.query("SELECT COUNT(*)::int AS count FROM procurement.po_events WHERE event_type='invoice_quantity_corrected'")).rows[0].count).toBe(1);
-      expect((await pool.query("SELECT COUNT(*)::int AS count FROM public.audit_events WHERE action='procurement.invoice.quantity_corrected'")).rows[0].count).toBe(1);
-    });
-    it("serializes competing invoice corrections and allows only one from a source version", async () => {
-      const request = await invoiceBody(), other = await invoiceBody(15);
-      const results = await Promise.all([invoiceService.approve(81, request, "admin-user", invoiceDescriptor(request)), invoiceService.approve(81, other, "admin-user", invoiceDescriptor(other))]);
-      expect(results.map((result) => result.httpStatus).sort()).toEqual([200, 409]);
-      expect((await pool.query("SELECT COUNT(*)::int AS count FROM procurement.po_events")).rows[0].count).toBe(1);
-    });
-    it.each(["lead-user", "custom-user", "scoped-user"])("rejects noncanonical admin authority for %s", async (actor) => {
-      const request = await invoiceBody(20, actor); requestActor = actor;
-      const before = await evidence(), protectedBefore = await protectedRecords();
-      expect((await invoicePost(request)).status).toBe(403);
-      expect(await evidence()).toEqual(before); expect(await protectedRecords()).toEqual(protectedBefore);
-    });
-    it("rechecks active membership and approval permission rather than trusting a cached admin session", async () => {
-      const request = await invoiceBody();
-      await pool.query("DELETE FROM identity.auth_user_roles WHERE user_id='admin-user'");
-      expect((await invoiceService.approve(81, request, "admin-user", invoiceDescriptor(request))).httpStatus).toBe(403);
-      await pool.query("INSERT INTO identity.auth_user_roles(user_id,role_id) VALUES('admin-user',1); UPDATE identity.users SET active=0 WHERE id='admin-user'");
-      expect((await invoicePost(request)).status).toBe(403);
-      requestActor = null; expect((await invoicePost(request)).status).toBe(401);
-      expect((await pool.query("SELECT qty_invoiced FROM procurement.vendor_invoice_lines WHERE id=81")).rows[0].qty_invoiced).toBe(10);
-    });
-    it.each([
-      "UPDATE procurement.purchase_order_lines SET received_qty=21 WHERE id=11",
-      "UPDATE procurement.vendor_invoice_lines SET qty_invoiced=11 WHERE id=81",
-      "UPDATE procurement.vendor_invoices SET invoiced_amount_cents=1100,paid_amount_cents=1100 WHERE id=71",
-      "UPDATE procurement.vendor_invoices SET status='voided' WHERE id=71",
-      "UPDATE procurement.purchase_orders SET status='closed',closed_at=now() WHERE id=1",
-      "UPDATE inventory.warehouse_settings SET require_approval=true",
-    ])("rejects a stale invoice correction after source changes: %s", async (sqlText) => {
-      const request = await invoiceBody(); await pool.query(sqlText);
-      const before = await evidence(), protectedBefore = await protectedRecords();
-      expect((await invoicePost(request)).status).toBe(409);
-      expect(await evidence()).toEqual(before); expect(await protectedRecords()).toEqual(protectedBefore);
-    });
-    it("subtracts other active bills from the default and recomputes the entire linked PO", async () => {
-      await pool.query("INSERT INTO procurement.vendor_invoices(id,invoice_number,vendor_id,status,invoiced_amount_cents,balance_cents) VALUES(73,'OTHER-INV',2,'received',500,500); INSERT INTO procurement.vendor_invoice_po_links(vendor_invoice_id,purchase_order_id,allocated_amount_cents) VALUES(73,1,500); INSERT INTO procurement.vendor_invoice_lines(id,vendor_invoice_id,line_number,purchase_order_line_id,qty_invoiced,unit_cost_cents,unit_cost_mills,line_total_cents,match_status) VALUES(83,73,1,11,5,100,10000,500,'qty_discrepancy')");
-      expect(await invoiceService.context(81, "admin-user")).toMatchObject({ suggestedQuantity: 15, suggested: { otherInvoicedQuantity: 5, afterMatch: "matched", remainingIssues: [] } });
-      expect((await invoicePost(await invoiceBody(15))).status).toBe(200);
-      expect((await pool.query("SELECT match_status FROM procurement.vendor_invoice_lines ORDER BY id")).rows).toEqual([{ match_status: "matched" }, { match_status: "matched" }]);
-    });
-    it("retains an explicit override's remaining mismatch as a fresh exception with new evidence", async () => {
-      const request = await invoiceBody(15);
-      expect(await invoicePost(request)).toMatchObject({ status: 200, body: { preview: { afterMatch: "qty_discrepancy" } } });
-      expect((await pool.query("SELECT status,payload FROM procurement.po_exceptions ORDER BY id")).rows).toMatchObject([
-        { status: "dismissed" }, { status: "open", payload: { quantityCorrectionInvoiceLineId: 81, invoiceId: 71, mismatchedLineIds: [81], matchStatuses: ["qty_discrepancy"] } },
-      ]);
-    });
-    it("requires a command key, explicit approval and valid whole quantities and rejects mismatched command scope", async () => {
-      const request = await invoiceBody(), before = await evidence();
-      const noKey = await requestLocalHttp(`${url}/api/vendor-invoice-lines/81/quantity-correction`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) });
-      expect(noKey.status).toBe(400);
-      for (const invalid of [{ approvalConfirmed: false }, { quantityPieces: 0 }, { quantityPieces: 1.5 }, { quantityPieces: 2147483648 }, { reason: "short" }]) {
-        expect((await invoicePost({ ...request, ...invalid })).status).toBe(400);
+      expect(context.current).toMatchObject({ beforeQuantity: 10, recordedUnitCostMills: 10000, invoiceLineAmountCents: 1000 });
+      const conflict = { code: "INVOICE_PRODUCT_PRICE_MISMATCH", statusCode: 422 };
+      const change = { sourceVersion: context.sourceVersion, quantityPieces: 20 };
+      await expect(invoiceService.preview(81, change, "admin-user")).rejects.toMatchObject(conflict);
+      const request = await rawInvoiceBody();
+      for (const body of [request, { ...request, unitCostMills: 10000, lineTotalCents: 1000 }]) {
+        expect(await invoicePost(body)).toMatchObject({ status: 422, body: { code: conflict.code } });
       }
-      await expect(invoiceService.approve(81, request, "admin-user", { ...invoiceDescriptor(request), resourceKey: "vendor_invoice_line:999" })).rejects.toMatchObject({ code: "INVOICE_QUANTITY_SCOPE_INVALID" });
-      expect((await requestLocalHttp(`${url}/api/vendor-invoice-lines/1e2/quantity-correction`)).status).toBe(400);
       expect(await evidence()).toEqual(before);
+      expect(await protectedRecords()).toEqual(protectedBefore);
     });
-    it("rolls back the quantity, matches, exceptions and audit together when audit append fails", async () => {
-      const request = await invoiceBody(), command = invoiceDescriptor(request), before = await evidence(), protectedBefore = await protectedRecords();
-      await pool.query("CREATE OR REPLACE FUNCTION procurement.amendment_test_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Injected audit failure'; END; $$; CREATE TRIGGER amendment_test_failure BEFORE INSERT ON procurement.po_events FOR EACH ROW EXECUTE FUNCTION procurement.amendment_test_fail()");
-      await expect(invoiceService.approve(81, request, "admin-user", command)).rejects.toThrow();
-      expect(await evidence()).toEqual(before); expect(await protectedRecords()).toEqual(protectedBefore);
-      expect((await pool.query("SELECT COUNT(*)::int AS count FROM public.audit_events WHERE action='procurement.invoice.quantity_corrected'")).rows[0].count).toBe(0);
-      await pool.query("DROP TRIGGER amendment_test_failure ON procurement.po_events");
-      await retryEligible(command.idempotencyKey);
-      expect((await invoiceService.approve(81, request, "admin-user", command)).httpStatus).toBe(200);
+
+    describe("quantity-only repair of legacy billed amounts", () => {
+      beforeEach(async () => {
+        // The supplier billed 20 pieces at $1 and the wire covered all $20.
+        // An earlier import recorded only 10 pieces and no cost breakdown.
+        await pool.query(`
+          UPDATE procurement.vendor_invoice_lines SET line_total_cents=2000 WHERE id=81;
+          UPDATE procurement.vendor_invoices SET invoiced_amount_cents=2000,paid_amount_cents=2000 WHERE id=71;
+          UPDATE procurement.vendor_invoice_po_links SET allocated_amount_cents=2000 WHERE vendor_invoice_id=71;
+          UPDATE procurement.ap_payments SET total_amount_cents=2000 WHERE id=91;
+          UPDATE procurement.ap_payment_allocations SET applied_amount_cents=2000 WHERE vendor_invoice_id=71`);
+      });
+      it("prefills agreed PO/receipt quantities and previews the changed average without any writes", async () => {
+        const before = await evidence(), protectedBefore = await protectedRecords();
+        const context = await invoiceService.context(81, "admin-user");
+        expect(context).toMatchObject({ canApprove: true, suggestedQuantity: 20, current: { beforeQuantity: 10 }, suggested: {
+          afterQuantity: 20, beforeAmountPerPiece: "2.000000", afterAmountPerPiece: "1.000000", invoiceLineAmountCents: 2000,
+          invoiceAmountCents: 2000, paidAmountCents: 2000, balanceCents: 0, recordedUnitCostMills: 10000, beforeMatch: "qty_discrepancy", afterMatch: "matched",
+        } });
+        const preview = await invoiceService.preview(81, { sourceVersion: context.sourceVersion, quantityPieces: 15 }, "admin-user");
+        expect(preview).toMatchObject({ afterQuantity: 15, afterMatch: "qty_discrepancy", afterAmountPerPiece: "1.333333" });
+        expect(await evidence()).toEqual(before); expect(await protectedRecords()).toEqual(protectedBefore);
+      });
+      it("preserves all money, payment, PO, receiving and inventory facts and commits a complete immutable audit", async () => {
+        const request = await invoiceBody(), protectedBefore = await invoiceProtected();
+        const result = await invoicePost(request);
+        expect(result).toMatchObject({ status: 200, replayed: "false", body: { invoiceLineId: 81, preview: { beforeQuantity: 10, afterQuantity: 20, afterMatch: "matched", remainingIssues: [] } } });
+        expect(await invoiceProtected()).toEqual(protectedBefore);
+        expect((await pool.query("SELECT qty_invoiced,match_status FROM procurement.vendor_invoice_lines WHERE id=81")).rows[0]).toEqual({ qty_invoiced: 20, match_status: "matched" });
+        expect((await pool.query("SELECT status FROM procurement.po_exceptions ORDER BY id")).rows).toEqual([{ status: "dismissed" }]);
+        const events = (await pool.query("SELECT event_type,actor_id,payload_json FROM procurement.po_events")).rows;
+        expect(events).toHaveLength(1);
+        expect(events[0]).toMatchObject({ event_type: "invoice_quantity_corrected", actor_id: "admin-user", payload_json: {
+          reason: request.reason, approvalConfirmed: true, reviewedSourceVersion: request.sourceVersion, approvalAuthority: { active: true },
+          before: { qtyInvoiced: 10, lineTotalCents: 2000 }, after: { qtyInvoiced: 20, lineTotalCents: 2000, matchStatus: "matched" },
+        } });
+        expect((await pool.query("SELECT changes,context FROM public.audit_events WHERE action='procurement.invoice.quantity_corrected'")).rows[0]).toMatchObject({
+          changes: { before: { qtyInvoiced: 10 }, after: { qtyInvoiced: 20 } }, context: { supersededMatchExceptions: [{ status: "resolved" }] },
+        });
+        await expect(pool.query("UPDATE procurement.po_events SET actor_id='forged'")).rejects.toMatchObject({ code: "23514" });
+        await expect(pool.query("DELETE FROM procurement.po_events")).rejects.toMatchObject({ code: "23514" });
+      });
+      it("replays exactly once even after later changes and rejects a different request using the same key", async () => {
+        const request = await invoiceBody(), key = randomUUID(); const first = await invoicePost(request, key);
+        await pool.query("UPDATE procurement.purchase_order_lines SET received_qty=21 WHERE id=11");
+        expect(await invoicePost(request, key)).toEqual({ ...first, replayed: "true" });
+        expect((await invoicePost({ ...request, quantityPieces: 30 }, key)).status).toBe(422);
+        expect((await pool.query("SELECT COUNT(*)::int AS count FROM procurement.po_events WHERE event_type='invoice_quantity_corrected'")).rows[0].count).toBe(1);
+        expect((await pool.query("SELECT COUNT(*)::int AS count FROM public.audit_events WHERE action='procurement.invoice.quantity_corrected'")).rows[0].count).toBe(1);
+      });
+      it("serializes competing invoice corrections and allows only one from a source version", async () => {
+        const request = await invoiceBody(), other = await invoiceBody(15);
+        const results = await Promise.all([invoiceService.approve(81, request, "admin-user", invoiceDescriptor(request)), invoiceService.approve(81, other, "admin-user", invoiceDescriptor(other))]);
+        expect(results.map((result) => result.httpStatus).sort()).toEqual([200, 409]);
+        expect((await pool.query("SELECT COUNT(*)::int AS count FROM procurement.po_events")).rows[0].count).toBe(1);
+      });
+      it.each(["lead-user", "custom-user", "scoped-user"])("rejects noncanonical admin authority for %s", async (actor) => {
+        const request = await invoiceBody(20, actor); requestActor = actor;
+        const before = await evidence(), protectedBefore = await protectedRecords();
+        expect((await invoicePost(request)).status).toBe(403);
+        expect(await evidence()).toEqual(before); expect(await protectedRecords()).toEqual(protectedBefore);
+      });
+      it("rechecks active membership and approval permission rather than trusting a cached admin session", async () => {
+        const request = await invoiceBody();
+        await pool.query("DELETE FROM identity.auth_user_roles WHERE user_id='admin-user'");
+        expect((await invoiceService.approve(81, request, "admin-user", invoiceDescriptor(request))).httpStatus).toBe(403);
+        await pool.query("INSERT INTO identity.auth_user_roles(user_id,role_id) VALUES('admin-user',1); UPDATE identity.users SET active=0 WHERE id='admin-user'");
+        expect((await invoicePost(request)).status).toBe(403);
+        requestActor = null; expect((await invoicePost(request)).status).toBe(401);
+        expect((await pool.query("SELECT qty_invoiced FROM procurement.vendor_invoice_lines WHERE id=81")).rows[0].qty_invoiced).toBe(10);
+      });
+      it.each([
+        "UPDATE procurement.purchase_order_lines SET received_qty=21 WHERE id=11",
+        "UPDATE procurement.vendor_invoice_lines SET qty_invoiced=11 WHERE id=81",
+        "UPDATE procurement.vendor_invoices SET invoiced_amount_cents=1100,paid_amount_cents=1100 WHERE id=71",
+        "UPDATE procurement.vendor_invoices SET status='voided' WHERE id=71",
+        "UPDATE procurement.purchase_orders SET status='closed',closed_at=now() WHERE id=1",
+        "UPDATE inventory.warehouse_settings SET require_approval=true",
+      ])("rejects a stale invoice correction after source changes: %s", async (sqlText) => {
+        const request = await invoiceBody(); await pool.query(sqlText);
+        const before = await evidence(), protectedBefore = await protectedRecords();
+        expect((await invoicePost(request)).status).toBe(409);
+        expect(await evidence()).toEqual(before); expect(await protectedRecords()).toEqual(protectedBefore);
+      });
+      it("subtracts other active bills from the default and recomputes the entire linked PO", async () => {
+        await pool.query("INSERT INTO procurement.vendor_invoices(id,invoice_number,vendor_id,status,invoiced_amount_cents,balance_cents) VALUES(73,'OTHER-INV',2,'received',500,500); INSERT INTO procurement.vendor_invoice_po_links(vendor_invoice_id,purchase_order_id,allocated_amount_cents) VALUES(73,1,500); INSERT INTO procurement.vendor_invoice_lines(id,vendor_invoice_id,line_number,purchase_order_line_id,qty_invoiced,unit_cost_cents,unit_cost_mills,line_total_cents,match_status) VALUES(83,73,1,11,5,100,10000,500,'qty_discrepancy')");
+        expect(await invoiceService.context(81, "admin-user")).toMatchObject({ suggestedQuantity: 15, suggested: { otherInvoicedQuantity: 5, afterMatch: "matched", remainingIssues: [] } });
+        expect((await invoicePost(await invoiceBody(15))).status).toBe(200);
+        expect((await pool.query("SELECT match_status FROM procurement.vendor_invoice_lines ORDER BY id")).rows).toEqual([{ match_status: "matched" }, { match_status: "matched" }]);
+      });
+      it("retains an explicit override's remaining mismatch as a fresh exception with new evidence", async () => {
+        const request = await invoiceBody(15);
+        expect(await invoicePost(request)).toMatchObject({ status: 200, body: { preview: { afterMatch: "qty_discrepancy" } } });
+        expect((await pool.query("SELECT status,payload FROM procurement.po_exceptions ORDER BY id")).rows).toMatchObject([
+          { status: "dismissed" }, { status: "open", payload: { quantityCorrectionInvoiceLineId: 81, invoiceId: 71, mismatchedLineIds: [81], matchStatuses: ["qty_discrepancy"] } },
+        ]);
+      });
+      it("requires a command key, explicit approval and valid whole quantities and rejects mismatched command scope", async () => {
+        const request = await invoiceBody(), before = await evidence();
+        const noKey = await requestLocalHttp(`${url}/api/vendor-invoice-lines/81/quantity-correction`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) });
+        expect(noKey.status).toBe(400);
+        for (const invalid of [{ approvalConfirmed: false }, { quantityPieces: 0 }, { quantityPieces: 1.5 }, { quantityPieces: 2147483648 }, { reason: "short" }]) {
+          expect((await invoicePost({ ...request, ...invalid })).status).toBe(400);
+        }
+        await expect(invoiceService.approve(81, request, "admin-user", { ...invoiceDescriptor(request), resourceKey: "vendor_invoice_line:999" })).rejects.toMatchObject({ code: "INVOICE_QUANTITY_SCOPE_INVALID" });
+        expect((await requestLocalHttp(`${url}/api/vendor-invoice-lines/1e2/quantity-correction`)).status).toBe(400);
+        expect(await evidence()).toEqual(before);
+      });
+      it("rolls back the quantity, matches, exceptions and audit together when audit append fails", async () => {
+        const request = await invoiceBody(), command = invoiceDescriptor(request), before = await evidence(), protectedBefore = await protectedRecords();
+        await pool.query("CREATE OR REPLACE FUNCTION procurement.amendment_test_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Injected audit failure'; END; $$; CREATE TRIGGER amendment_test_failure BEFORE INSERT ON procurement.po_events FOR EACH ROW EXECUTE FUNCTION procurement.amendment_test_fail()");
+        await expect(invoiceService.approve(81, request, "admin-user", command)).rejects.toThrow();
+        expect(await evidence()).toEqual(before); expect(await protectedRecords()).toEqual(protectedBefore);
+        expect((await pool.query("SELECT COUNT(*)::int AS count FROM public.audit_events WHERE action='procurement.invoice.quantity_corrected'")).rows[0].count).toBe(0);
+        await pool.query("DROP TRIGGER amendment_test_failure ON procurement.po_events");
+        await retryEligible(command.idempotencyKey);
+        expect((await invoiceService.approve(81, request, "admin-user", command)).httpStatus).toBe(200);
+      });
     });
   });
   describe("administrator approval of current financial variances", () => {

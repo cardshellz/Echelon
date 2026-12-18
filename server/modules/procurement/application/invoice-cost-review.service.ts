@@ -14,9 +14,12 @@ import { CostEvidenceError } from "../../inventory/cost-evidence-values.api";
 import { MoneyInputError } from "@shared/money-read";
 import { isApprovedCostInvoiceStatus } from "@shared/procurement/purchase-cost-authority";
 import { readInvoiceCorrectionInventoryValues } from "./invoice-correction-cost-values";
-import { readInvoiceCostReviewLine, persistInvoiceCostComponents, recordInvoiceCostReview } from "../infrastructure/invoice-cost-review.repository";
+import { readInvoiceCostReviewLine, readInvoiceCostReviewQuoteSource, persistInvoiceCostComponents, recordInvoiceCostReview } from "../infrastructure/invoice-cost-review.repository";
 import { readInvoiceLineTaxSummary } from "../infrastructure/purchase-tax-evidence.repository";
 import { invoiceAdjustmentsCoverTax, savedInvoiceTaxReview } from "../domain/purchase-tax";
+import { buildInvoiceLinePoComparison } from "../domain/invoice-line-po-comparison";
+import { invoiceProductPriceMatches, invoiceProductPriceMismatch, invoicePurchaseUomPriceMatches } from "@shared/procurement/invoice-product-pricing";
+import { MILLS_PER_CENT } from "@shared/utils/po-line-pricing";
 
 import type { AmendmentTransaction } from "../infrastructure/po-quantity-amendment.repository";
 
@@ -26,6 +29,19 @@ type ReviewExecution =
   // Tax/origin commands bind their own complete preview and authority. They
   // stage components before their existing owner applies the complete change.
   | { kind: "nested"; replacingTaxes?: true };
+
+// A case quote can round independently to the per-piece rate and the printed
+// product amount. Only the verified, still-linked PO can prove that exception.
+async function matchesPurchaseQuote(tx: AmendmentTransaction, lineId: number, quantity: number, rate: number, productMills: number) {
+  const source = await readInvoiceCostReviewQuoteSource(tx, lineId);
+  if (!source || source.orderLine.orderQty !== quantity) return false;
+  const comparison = buildInvoiceLinePoComparison({
+    ...source, allowPoSuggestions: false, hasLineTaxes: false, hasOtherBilling: false,
+  });
+  return comparison?.unitCostMills === rate && comparison.productCents != null
+    && BigInt(comparison.productCents) * BigInt(MILLS_PER_CENT) === BigInt(productMills)
+    && invoicePurchaseUomPriceMatches(quantity, rate, productMills, source.orderLine);
+}
 
 /** Shared transactional component review. New standalone approvals require the
  * measured preview; nested tax/origin commands keep their owning approval. */
@@ -55,6 +71,22 @@ export async function reviewInvoiceCostComponentsInTransaction(tx: AmendmentTran
   const taxes = execution.kind === "nested" && execution.replacingTaxes ? [] : (await readInvoiceLineTaxSummary(tx, lineId)).entries;
   if (taxes.length && !invoiceAdjustmentsCoverTax(review, taxes)) {
     throw new ApLedgerError(savedInvoiceTaxReview.message, 409, { code: savedInvoiceTaxReview.code });
+  }
+  // Cost-only, tax and origin approvals may classify existing charges. Only
+  // a reviewed invoice correction can also change the AP product rate.
+  if (line.purchase_order_line_id != null && line.po_line_type == null)
+    throw new ApLedgerError("The linked purchase order line is unavailable. Reload the invoice before reviewing costs.", 409,
+      { code: "INVOICE_COST_REVIEW_STALE" });
+  if (line.po_line_type === "product" && line.freight_cost_id == null && versioned.lineTotalCents >= 0) {
+    const rate = versioned.unitCostMills ?? signedInteger((BigInt(versioned.unitCostCents) * BigInt(MILLS_PER_CENT)).toString(), "unitCostMills");
+    const matches = rate >= 0 && versioned.qtyInvoiced > 0 && (
+      invoiceProductPriceMatches(versioned.qtyInvoiced, rate, review)
+      || (line.po_pricing_basis === "per_purchase_uom"
+        && await matchesPurchaseQuote(tx, lineId, versioned.qtyInvoiced, rate, review.productMills))
+    );
+    if (!matches) {
+      throw new ApLedgerError(invoiceProductPriceMismatch.message, 422, { code: invoiceProductPriceMismatch.code });
+    }
   }
   const captureImpact = execution.kind !== "nested";
   const purchaseLineId = line.purchase_order_line_id == null ? null : costInteger(line.purchase_order_line_id, "purchaseOrderLineId", 1);
