@@ -7,6 +7,7 @@ import { withCluster } from "./postgres.mjs";
 const root = realpathSync(resolve(import.meta.dirname, "../.."));
 const required = [
   "test/dropship-stage0/isolation.stage0.mjs",
+  "test/dropship-stage0/isolation/providers.stage0.mjs",
   "server/modules/dropship/__tests__/integration/dropship-admin-reset-review.integration.test.ts",
   "test/dropship-stage0/dropship-monitor.integration.test.ts",
   "server/modules/oms/__tests__/unit/oms-ops-alert.service.test.ts",
