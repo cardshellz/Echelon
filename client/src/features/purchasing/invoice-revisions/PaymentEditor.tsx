@@ -33,7 +33,7 @@ function CaptureFields({ value, onChange }: { value: CaptureDraft; onChange: (dr
       <Input inputMode="decimal" value={value.amount} placeholder="0.00" onChange={event => onChange({ ...value, amount: event.target.value })} />
     </Label>
     <Label className="grid grid-cols-1 gap-2">Payment reference
-      <Input value={value.referenceNumber} placeholder="Bank or card reference" maxLength={100}
+      <Input value={value.referenceNumber} required placeholder="Bank or card reference (required)" maxLength={100}
         onChange={event => onChange({ ...value, referenceNumber: event.target.value })} />
     </Label>
   </div>;
