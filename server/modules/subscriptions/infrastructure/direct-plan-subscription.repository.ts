@@ -79,6 +79,7 @@ export interface UpsertDirectStripeSubscriptionInput {
 }
 
 export type UpsertDirectStripeSubscriptionResult =
+  | { outcome: "terminal_state_conflict" }
   | {
       outcome: "activated" | "updated";
       memberId: string;
@@ -662,7 +663,7 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
         }
         if (["cancelled", "expired"].includes(current.status) && input.mappedStatus !== "cancelled") {
           await client.query("COMMIT");
-          return { outcome: "ignored_cancelled_untracked", memberId: member.id, memberEmail: member.email };
+          return { outcome: "terminal_state_conflict" };
         }
         const memberSubscriptionId = current.id;
         if (input.stripeCustomerId) {

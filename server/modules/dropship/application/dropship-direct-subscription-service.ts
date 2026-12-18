@@ -205,8 +205,9 @@ export class DropshipDirectSubscriptionService {
     const stripe = this.getStripe();
     const now = this.clock.now();
 
-    let detectedLiveStripeSubToSync: Stripe.Subscription | null = null;
-    let detectedStripeCustomerId: string | null = null;
+    const repair: {
+      candidate?: { subscriptionId: string; customerId: string; memberId: string; planId: string };
+    } = {};
 
     try {
       return await this.config.repository.withLockedMemberCheckout(
@@ -306,8 +307,7 @@ export class DropshipDirectSubscriptionService {
                 ["active", "trialing", "past_due"].includes(s.status),
             );
             if (liveSub) {
-              detectedLiveStripeSubToSync = liveSub;
-              detectedStripeCustomerId = stripeCustomerId;
+              repair.candidate = { subscriptionId: liveSub.id, customerId: stripeCustomerId, memberId, planId: selectedOption.planId };
               throw new DropshipError(
                 "DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE",
                 "This account already holds an active .ops subscription. Sign in to continue.",
@@ -341,8 +341,7 @@ export class DropshipDirectSubscriptionService {
             if (completedSamePlan && typeof completedSamePlan.subscription === "string" && typeof stripe.subscriptions?.retrieve === "function") {
               const completedSub = await stripe.subscriptions.retrieve(completedSamePlan.subscription);
               if (completedSub && ["active", "trialing", "past_due"].includes(completedSub.status)) {
-                detectedLiveStripeSubToSync = completedSub;
-                detectedStripeCustomerId = stripeCustomerId;
+                repair.candidate = { subscriptionId: completedSub.id, customerId: stripeCustomerId, memberId, planId: selectedOption.planId };
                 throw new DropshipError(
                   "DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE",
                   "This account already holds an active .ops subscription. Sign in to continue.",
@@ -457,11 +456,21 @@ export class DropshipDirectSubscriptionService {
         },
       );
     } catch (error) {
-      if (detectedLiveStripeSubToSync) {
+      if (repair.candidate && error instanceof DropshipError && error.code === "DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE") {
+        // The listing was read before the checkout lease was released. Re-read
+        // with a local version guard before trying to repair missing access.
+        const { subscriptionId, customerId, memberId, planId } = repair.candidate;
+        const { subscription, observedVersion } = await this.readCurrentSubscription(subscriptionId);
+        if (stripeObjectId(subscription.customer) !== customerId || subscription.metadata?.member_id !== memberId
+            || subscription.metadata?.plan_id !== planId || !["active", "trialing", "past_due"].includes(subscription.status)) {
+          throw new DropshipError("DROPSHIP_SUBSCRIPTION_STATE_CONFLICT",
+            "Your subscription changed during checkout. Check your membership before trying again.",
+            { retryable: true });
+        }
         await this.activateOrSyncStripeSubscription({
-          stripeSubscription: detectedLiveStripeSubToSync,
-          stripeCustomerId: detectedStripeCustomerId,
-        }).catch(() => undefined);
+          stripeSubscription: subscription, observedVersion,
+          stripeCustomerId: customerId,
+        });
       }
       throw error;
     }
@@ -666,6 +675,14 @@ export class DropshipDirectSubscriptionService {
 
     if (!upserted) {
       throw new DropshipError("DROPSHIP_MEMBER_NOT_FOUND", "Member record not found.");
+    }
+
+    // Do not report a successful renewal, reactivate a staff-retired row, or
+    // run duplicate refunds when the two systems disagree on a known ID.
+    if (upserted.outcome === "terminal_state_conflict") {
+      throw new DropshipError("DROPSHIP_SUBSCRIPTION_RECONCILIATION_REQUIRED",
+        "Your billing and membership records disagree. Contact support before purchasing again.",
+        { retryable: true, requiresReview: true });
     }
 
     if (upserted.outcome === "ignored_cancelled_untracked") {

@@ -386,8 +386,61 @@ describe("DropshipDirectSubscriptionService", () => {
     await expect(repo.upsertDirectStripeSubscription({ ...input, observedVersion: "8" }))
       .rejects.toThrow("DIRECT_SUBSCRIPTION_PROVIDER_SNAPSHOT_STALE");
     expect(await repo.upsertDirectStripeSubscription({ ...input, observedVersion: "9" }))
-      .toMatchObject({ outcome: "ignored_cancelled_untracked" });
+      .toMatchObject({ outcome: "terminal_state_conflict" });
     expect(queries.some(({ sql }) => /UPDATE membership|INSERT INTO/.test(sql))).toBe(false);
+  });
+
+  it.each(["expired", "cancelled"])("holds a paid renewal for review when membership is %s", async currentStatus => {
+    const { pool, queries } = createFakePool({
+      observedVersion: "9", currentVersion: "9", currentStatus, hasClubMembership: true,
+    });
+    const paid = {
+      id: "sub_1", status: "active", customer: "cus_existing",
+      latest_invoice: { id: "in_paid", status: "paid" },
+      metadata: {
+        type: DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE, member_id: "member_1", plan_id: "plan_ops",
+        billing_option_id: "opt_ops_annual", billing_interval: "yearly", effective_price_cents: "9900",
+        duplicate_resolution_required: "true",
+      },
+    };
+    const retrieve = vi.fn(async () => paid);
+    const create = vi.fn();
+    const cancel = vi.fn();
+    const refund = vi.fn();
+    const stripe = {
+      webhooks: { constructEvent: () => ({
+        type: "invoice.payment_succeeded", data: { object: { id: "in_paid", subscription: paid.id } },
+      }) },
+      subscriptions: { list: async () => ({ data: [paid] }), retrieve, cancel },
+      checkout: { sessions: { create } }, refunds: { create: refund },
+    };
+    const service = new DropshipDirectSubscriptionService({
+      repository: new PgDirectPlanSubscriptionRepository(pool), webhookSecret: "stub",
+      clock: { now: () => fixedNow }, stripeClient: stripe as any,
+    });
+    const conflict = {
+      code: "DROPSHIP_SUBSCRIPTION_RECONCILIATION_REQUIRED",
+      context: { retryable: true, requiresReview: true },
+    };
+    for (let i = 0; i < 2; i++) {
+      await expect(service.handleVerifiedStripeWebhook({ rawBody: Buffer.from("{}"), signature: "stub" }))
+        .rejects.toMatchObject(conflict);
+    }
+    await expect(service.createSubscriptionCheckoutSession(checkoutInput)).rejects.toMatchObject(conflict);
+    expect(retrieve).toHaveBeenCalledTimes(3);
+    expect(queries.some(({ sql }) => /UPDATE membership.member_subscriptions|INSERT INTO membership.member_subscriptions/.test(sql))).toBe(false);
+    for (const operation of [create, cancel, refund]) expect(operation).not.toHaveBeenCalled();
+
+    for (const changed of [
+      { ...paid, status: "canceled" }, { ...paid, customer: "cus_other" },
+      { ...paid, metadata: { ...paid.metadata, member_id: "other" } },
+      { ...paid, metadata: { ...paid.metadata, plan_id: "other" } },
+    ]) {
+      retrieve.mockResolvedValueOnce(changed);
+      await expect(service.createSubscriptionCheckoutSession(checkoutInput))
+        .rejects.toMatchObject({ code: "DROPSHIP_SUBSCRIPTION_STATE_CONFLICT" });
+    }
+    expect(create).not.toHaveBeenCalled();
   });
 
   it("applies the current invoice attempt count once per snapshot and preserves staff status", async () => {
