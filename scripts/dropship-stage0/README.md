@@ -42,6 +42,13 @@ A failed shutdown leaves its directory intact.
   misroute must hit its expected guard. The staff flow checks the failed audit status.
   PostgreSQL tests check a non-superuser identity and two synthetic vendors against
   the real marketplace credential reader with a fake cipher.
+* [Provider fixtures](../../test/dropship-stage0/isolation/providers.stage0.mjs) additionally
+  exercise the Stripe SDK, Shopify draft submission, eBay sandbox inventory,
+  [warehouse handoff and label requests](../../test/dropship-stage0/isolation/shipping.mjs)
+  and a local SMTP receiver. The injected HTTP transport requires the scripted
+  URL, method and identity. Tests reject misroutes at the sink. This checks
+  request construction and failure handling without proving any deployed
+  destination policy or provider account permissions.
 * A zero exit and the final `STAGE0_REHEARSAL` JSON line together indicate that
   required files ran, every collected case passed, and there were no unplanned
   refusals, even if a caller caught the exception. Archive stdout and the revision

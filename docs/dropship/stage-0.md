@@ -6,6 +6,16 @@
 
 [Release worklist](release-worklist.json) · [Archon #358](https://github.com/cardshellz/archon/pull/358) · [Club #305](https://github.com/cardshellz/shellz-club-app/pull/305) · [P08 catalog drill](stage-0-p08-drill.md)
 
+### Historical exceptions and isolated tests · 18 December, afternoon
+
+GitHub recorded merges of Echelon #2234, Club #305 and Archon #358. Heroku release and process metadata subsequently showed Echelon v3704 (bd3c101e), Club v1630 (484e6ce3) and Archon v524 (44647a1b) running. These observations supersede older release numbers below. No live command was used to verify retirement.
+
+* **G01** — The recovered Club journal entry 0019 and current catalog agree on four member deletion rules. Three manual tags and two historical backfill digests remain unverified. Keep legacy deletion differences and prior seed history open. Never rerun those backfills to generate a digest.
+* **G02 and G03** — The Echelon rehearsal now requires success and wrong-target checks against controlled HTTP and SMTP destinations. The [Club follow-up](https://github.com/cardshellz/shellz-club-app/pull/306) exercises account routes inside a network-disabled container. Hosted Club staging is excluded. Continue to use fresh fixtures. Verify CI on the revised heads.
+* **G04** — The [Echelon repository](../../server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1374) and [Club lifecycle](https://github.com/cardshellz/shellz-club-app/blob/484e6ce38f23ce939e147dcd16f57d1ac2fb8629/server/application/member-account-lifecycle.ts#L1861) contain the retirement protections. Club v1629 is unsafe as a rollback target. Check worker revisions independently. The Echelon catalog heartbeat version is shared by older code.
+* **G05** — Use the [aggregate audit instructions](../../scripts/dropship-reset-audit/README.md) to trace stopped orders, their returns, listing updates, order debits and dispatch. Keep private evidence outside source control. Seller confirmation and independent test or warehouse evidence remain required.
+* **G06** — Archon-OS only. Keep customer delivery off during drills. Verify enrollment and delivery on the owner's iPhone separately.
+
 ### Follow-up · Archon-OS only and release verification
 
 The [updated worklist](release-worklist.json) supersedes the earlier observations below. All 18 workflows on Echelon 2d188c38, Archon 39804321 and Club dc5bb408 passed. Check the new draft revisions separately. Keep connected testing on hold.

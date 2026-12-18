@@ -53,11 +53,11 @@
         "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L195-L211"
       ],
       "updated": "2026-12-18",
-      "progress": "18 Dec release snapshot showed Echelon v3702 (e7284994), Club v1629 (3233a6af) and Archon v521 (261258fb). A fresh PostgreSQL 17.11 cluster restored 111 tables and sequences after the source stopped. Provisioning through verification took 13.076 s. Both clusters rejected six invalid writes. Same host and synthetic data only. A separate read-only snapshot showed zero connected stores, zero open intake or listing work and zero reloads flagged by the new monitor. Eight scheduler groups reported completed callbacks with no recorded failures in the sample.",
-      "remaining": "Verify recovery from a representative backup off-host, release dependencies, migrations and worker completion on the launch revisions. A running process alone is insufficient.",
+      "progress": "Heroku showed Echelon v3704 web and inventory capture, Club v1630 web and Archon v524 web up on 18 Dec. Recovered Club journal 0019. Its four member deletion rules match the current database. The previous comparison matched 626 active Echelon hashes and 132 Club tags. A same-host PostgreSQL 17 restore matched 111 objects.",
+      "remaining": "Resolve three historical Club tags and two Echelon backfills without digests using archives or a documented exception review. Check legacy deletion rules, worker outcomes, Archon readiness and an off-host restore.",
       "finding": "Three applications release independently. The review is a source snapshot and production parity is unknown.",
-      "evidence": "Stage 0 evidence bundle · G01-release-snapshot.json · G01-two-cluster-restore.json · G01-queues.json",
-      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
+      "evidence": "Stage 0 evidence bundle · G01-migrations.md · G01-two-cluster-restore.json · Stage-0-history.md",
+      "revision": "18 Dec releases · Echelon bd3c101e · Club 484e6ce3 · Archon 44647a1b · Follow-up CI tracked separately",
       "reviewer": "Owner"
     },
     {
@@ -77,11 +77,11 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1410"
       ],
       "updated": "2026-12-18",
-      "progress": "The expanded local suite passed 587 tests in 26 files on the prior candidate. The latest guarded rehearsal, including legacy wipe refusal, passed 330 cases across 13 files. All 24 expected egress attempts were blocked with zero unexpected blocks. Provider and dispatch isolation is a separate check.",
-      "remaining": "Verify provider sandboxes and vendor store permissions, trapped messages, no-ship routing and live egress prevention before connected tests.",
+      "progress": "Echelon passed 340 local cases in 14 files with 25 deliberate denials and zero unexpected ones. The new HTTP and SMTP tests exercise success and wrong destinations. Club #306 ran 16 real route cases on a fresh PostgreSQL 17 database in GitHub with only loopback available. Existing hosted Club staging is unsuitable for these drills.",
+      "remaining": "Keep tests disposable. Prove sandbox grants, vendor-store ownership, approved test funding, no-ship and message capture in the connected test environment. No production fallback.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
-      "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
+      "evidence": "Stage 0 evidence bundle · Stage-0-history.md · scripts/dropship-stage0/README.md · Club #306",
+      "revision": "18 Dec releases · Echelon bd3c101e · Club 484e6ce3 · Archon 44647a1b · Follow-up CI tracked separately",
       "reviewer": "Owner"
     },
     {
@@ -100,11 +100,11 @@
         "server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts#L223-L241"
       ],
       "updated": "2026-12-18",
-      "progress": "All 30 original checks pass locally and in CI, up from eight. The workflow also requires both offline Chrome account changes. The wallet passed 44 desktop and phone cases. All nine original skips are accounted for. Two tests now pass on both layouts and seven pass on their intended layout. All 18 workflows passed on the prior revisions. Each new head needs its own run.",
-      "remaining": "Review checks on each candidate, account races and the remaining P08 concurrency and variability risk.",
+      "progress": "The earlier three PRs merged. Their final PR heads passed 18 workflows. The 30 local release checks still pass. Verify each updated draft separately.",
+      "remaining": "Check all follow-up CI jobs and the P08 concurrency and memory risk. Retain the earlier browser layout evidence as historical.",
       "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
-      "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
+      "evidence": "Stage 0 evidence bundle · Stage-0-verification.md · G03-current-layouts.json",
+      "revision": "18 Dec releases · Echelon bd3c101e · Club 484e6ce3 · Archon 44647a1b · Follow-up CI tracked separately",
       "reviewer": "Owner"
     },
     {
@@ -135,8 +135,8 @@
         "archon/server/sync/api-client.ts#L416-L443"
       ],
       "updated": "2026-12-18",
-      "progress": "Owner chose Archon-OS only on 18 December. External monitoring is out of scope. Archon passed 39 local tests including reminder delivery after failed fallback, loss of the owner role, stale readings and relapse. Device delivery remains unverified.",
-      "remaining": "Verify the Archon build, iPhone delivery, owner acknowledgment and recovery in isolation. Check Shopify grants and eBay test access. Do not send vendor notices. No external monitoring account or separate host is required.",
+      "progress": "Owner chose Archon-OS only on 18 December. External monitoring is out of scope. Archon passed 39 tests locally and on GitHub including reminder delivery after failed fallback, loss of the owner role, stale readings and relapse. Device delivery remains unverified.",
+      "remaining": "Check Web Push delivery to the owner, acknowledgment and recovery in an isolated Archon build. Confirm Shopify and eBay test permissions. Keep customer delivery off. No external service setup.",
       "finding": "Archon can monitor Echelon while Archon is running. A shared hosting outage or a stopped Archon process can silence alerts.",
       "guides": [
         "Shopify approvals",
@@ -146,7 +146,7 @@
         "Twilio toll-free use cases"
       ],
       "evidence": "archon/docs/dropship-monitor.md · archon/server/dropship-monitor/monitor.postgres.test.ts",
-      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
+      "revision": "18 Dec releases · Echelon bd3c101e · Club 484e6ce3 · Archon 44647a1b · Follow-up CI tracked separately",
       "reviewer": "Owner"
     },
     {
@@ -166,11 +166,11 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1470-L1567"
       ],
       "updated": "2026-12-18",
-      "progress": "The Echelon rehearsal proved valid staff step-up still returns 409 on retired writes. No change to either fixture or refund call occurred. Club rejected missing and revoked sessions with 401 and authenticated RESET with 409. Club passed 42 local route and lifecycle tests with synthetic accounts and a read-only application connection.",
-      "remaining": "Confirm the paired builds, global middleware, deployed sessions, worker retirement and rollback protection in a disposable environment. Never issue a production wipe.",
+      "progress": "Current Heroku release revisions contain both retirement paths. No older web process appeared in the sample. Club #306 refused all five reset attempts in the first offline CI rehearsal. Echelon refuses new writes after valid staff step-up. No production command was issued.",
+      "remaining": "Verify the full session and middleware paths in isolation. Exclude old workers and unsafe rollback targets. Club v1629 accepts the retired command. Never verify by trying a production wipe.",
       "finding": "Club targets non-free plans. Echelon can clear listing links, credentials and funds without proving marketplace withdrawal. Reset options can be preselected.",
-      "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
+      "evidence": "Stage 0 evidence bundle · Stage-0-history.md · Club #306 · scripts/dropship-reset-audit/README.md",
+      "revision": "18 Dec releases · Echelon bd3c101e · Club 484e6ce3 · Archon 44647a1b · Follow-up CI tracked separately",
       "reviewer": "Owner"
     },
     {
@@ -190,11 +190,11 @@
         "server/modules/dropship/infrastructure/dropship-marketplace-order-cancel.repository.ts#L545-L588"
       ],
       "updated": "2026-12-18",
-      "progress": "The 18 Dec read-only follow-up found one stopped intake, zero alternate OMS links, zero linked warehouse claims or shipments and zero matching wallet debit keys. Two historical listings had no confirmed end timestamp and neither had a retained sync cursor later than the last reset. No matching late sale line was found locally. The listings cannot be attributed to a specific reset.",
-      "remaining": "Confirm withdrawal and any later orders from original seller records. Verify the stop with independent warehouse, carrier and .ops payment history. No new listings, buyer prices or corrective transactions are requested.",
+      "progress": "Both locally ended eBay items share one reset clock. The seller connection was disconnected at a later reset. The earlier matching order has reconciled .ops principal, a dispatch timestamp and completed tracking. A different test-marked intake lacked an item ID. An admin recorded its return as received before the verified reset closure. No linked debit, inspection or return credit was found for that case.",
+      "remaining": "Verify seller status and any later orders independently. Confirm the stopped order and return against original test or warehouse evidence. Missing fields cannot establish physical receipt or justify a corrective entry.",
       "finding": "The optional warehouse stop can happen before reset replay detection. A later rollback cannot undo that external action.",
-      "evidence": "scripts/dropship-reset-audit/follow-up.sql · restricted G05 aggregate report",
-      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
+      "evidence": "Stage 0 evidence bundle · Stage-0-history.md · scripts/dropship-reset-audit/README.md · Private aggregate review",
+      "revision": "18 Dec releases · Echelon bd3c101e · Club 484e6ce3 · Archon 44647a1b · Follow-up CI tracked separately",
       "reviewer": "Owner"
     },
     {
@@ -572,7 +572,7 @@
       "progress": "Removing empty PostgreSQL array parsing reduced observed 30,000-size catalog page heap growth from 44.1–48.8 MiB to 19.9–20.0 MiB in two candidate runs. Both passed all seven cases under the existing budgets. ID reads varied from 14.7 to 56.9 MiB. Locale coverage is recorded separately.",
       "remaining": "Check Linux parity, retained memory, peak and realistic concurrency. Earlier intermittent growth remains unexplained. Keep the same budget.",
       "updated": "2026-12-18",
-      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
+      "revision": "Echelon #2234 8cb11be6fa / archon #358 0e00ccc167 / shellz-club-app #305 7b80dfcfdd",
       "evidence": "docs/dropship/stage-0.md#g03 · docs/dropship/stage-0-p08-drill.md"
     },
     {
@@ -841,7 +841,7 @@
       "updated": "2026-12-18",
       "progress": "Echelon reports uncertain auto-reloads. Archon checks portal health and aggregate operations. Authenticated heartbeat diagnostics can signal a missing owner or overdue critical alert delivery. External monitoring was dropped by owner decision.",
       "remaining": "Verify store fairness, payment, Shopify, warehouse and shipping coverage, and actual delivery to the owner. A shared outage can silence Archon.",
-      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
+      "revision": "Echelon #2234 8cb11be6fa / archon #358 0e00ccc167 / shellz-club-app #305 7b80dfcfdd",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md · scripts/dropship-monitor/worker/README.md"
     },
     {
@@ -924,7 +924,7 @@
       "progress": "Archon persists incident generations and explicit responses. Simulated delivery proved retries and a new alert after recovery and relapse. The optional alternate receiver is outside the selected Archon-only configuration.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md#g06",
-      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
+      "revision": "Echelon #2234 8cb11be6fa / archon #358 0e00ccc167 / shellz-club-app #305 7b80dfcfdd",
       "remaining": "Verify physical iPhone receipt, recovery after restarting Archon, and lower-priority routing. An unreachable device or unavailable Archon can prevent delivery."
     },
     {
@@ -1385,7 +1385,8 @@
       ],
       "finding": "Live redundancy, backups, database recovery time, callback delivery and on-call response remain unknown.",
       "reviewer": "Owner",
-      "updated": "2026-12-18"
+      "updated": "2026-12-18",
+      "revision": "Echelon #2234 8cb11be6fa / archon #358 0e00ccc167 / shellz-club-app #305 7b80dfcfdd"
     },
     {
       "id": "V04",
@@ -1429,7 +1430,7 @@
   ],
   "updated": "2026-12-18",
   "releaseDecision": "Live testing on hold.",
-  "summary": "Stage 0 · Archon-OS only · Account wipe safeguards tested · Live testing on hold",
+  "summary": "Stage 0 · Historical order and return traced · Isolated testing only",
   "guides": {
     "Shopify approvals": "https://shopify.dev/docs/apps/launch/distribution",
     "Customer data access": "https://shopify.dev/docs/apps/launch/protected-customer-data",
