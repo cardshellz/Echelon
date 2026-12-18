@@ -470,6 +470,7 @@ function httpStatusForSubscriptionError(code: string): number {
       return 404;
     case "DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE":
       return 409;
+    case "DROPSHIP_SUBSCRIPTION_CHECKOUT_BUSY":
     case "DROPSHIP_AUTH_EMAIL_DELIVERY_FAILED":
     case "DROPSHIP_STRIPE_SECRET_NOT_CONFIGURED":
     case "DROPSHIP_STRIPE_WEBHOOK_SECRET_NOT_CONFIGURED":

@@ -104,8 +104,8 @@ export class DropshipPaymentHoldExpirationService {
         eventType: DROPSHIP_NOTIFICATION_EVENTS.ORDER_PAYMENT_HOLD_EXPIRED,
         critical: true,
         channels: ["email", "in_app"],
-        title: "Order cancelled: not paid in time",
-        message: `Order ${hold.externalOrderId} wasn't paid in time, so we're cancelling it on the marketplace.`,
+        title: "Payment hold expired in .ops",
+        message: `.ops stopped processing order ${hold.externalOrderId} because payment was overdue. Check the order in your store. Marketplace cancellation is unconfirmed.`,
         payload: {
           intakeId: hold.intakeId,
           vendorId: hold.vendorId,
@@ -154,7 +154,7 @@ export class DropshipPaymentHoldExpirationService {
         critical: true,
         channels: ["email", "in_app"],
         title: "Order payment due soon",
-        message: `Add money to your wallet within ${minutesUntilExpiration} minute${minutesUntilExpiration === 1 ? "" : "s"}, or order ${hold.externalOrderId} will be cancelled.`,
+        message: `Add money to your wallet within ${minutesUntilExpiration} minute${minutesUntilExpiration === 1 ? "" : "s"}, or .ops will stop processing order ${hold.externalOrderId}. Check the order separately in your store.`,
         payload: {
           intakeId: hold.intakeId,
           vendorId: hold.vendorId,

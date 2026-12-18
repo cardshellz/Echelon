@@ -260,10 +260,9 @@ export class DropshipReturnIntakeService {
 }
 
 /**
- * Map draft items onto the original order's lines. A draft item maps when its
- * external line item id or SKU matches an order line; unmapped draft items are
- * dropped (the channel may return partial lines). Returns [] when nothing
- * maps — the caller quarantines rather than creating an empty RMA.
+ * An explicit line ID is authoritative. A SKU can identify a line only in the
+ * absence of an ID and only when unique. An ambiguous return needs review as a
+ * whole so that a partial RMA cannot consume the channel return key.
  */
 export function mapDraftItemsToOrder(input: {
   draft: DropshipReturnIntakeDraft;
@@ -271,13 +270,11 @@ export function mapDraftItemsToOrder(input: {
 }): { productVariantId: number | null; quantity: number }[] {
   const items: { productVariantId: number | null; quantity: number }[] = [];
   for (const draftItem of input.draft.items) {
-    const line = input.order.lines.find((candidate) => {
-      if (draftItem.externalLineItemId && candidate.externalLineItemId === draftItem.externalLineItemId) {
-        return true;
-      }
-      return Boolean(draftItem.sku && candidate.sku && candidate.sku === draftItem.sku);
-    });
-    if (!line) continue;
+    const matches = input.order.lines.filter(candidate => draftItem.externalLineItemId
+      ? candidate.externalLineItemId === draftItem.externalLineItemId
+      : Boolean(draftItem.sku && candidate.sku === draftItem.sku));
+    if (matches.length !== 1) return [];
+    const line = matches[0];
     items.push({ productVariantId: line.productVariantId, quantity: draftItem.quantity });
   }
   return items;

@@ -229,16 +229,24 @@ export class DropshipNotificationService {
   async send(input: unknown): Promise<DropshipNotificationSendResult> {
     const parsed = parseNotificationInput(sendDropshipNotificationInputSchema, input, "DROPSHIP_NOTIFICATION_INVALID_SEND");
     const critical = normalizeNotificationCriticality(parsed.eventType, parsed.critical);
+    // The outage policy schedules mandatory in-app and email delivery at
+    // different milestones. Expanding either request would email too early.
+    const intakeNotice = parsed.eventType === DROPSHIP_NOTIFICATION_EVENTS.ORDER_INTAKE_DEGRADED ||
+      parsed.eventType === DROPSHIP_NOTIFICATION_EVENTS.ORDER_INTAKE_STOPPED ||
+      parsed.eventType === DROPSHIP_NOTIFICATION_EVENTS.ORDER_INTAKE_RECOVERED;
     const normalized = {
       ...parsed,
       critical,
-      channels: normalizeNotificationChannels(parsed.channels, critical),
+      channels: normalizeNotificationChannels(parsed.channels, critical && !intakeNotice),
     };
     const result = await this.deps.repository.send({
       ...normalized,
       requestHash: hashDropshipNotificationSend(normalized),
       now: this.deps.clock.now(),
     });
+    // A replay may see pending while the first caller is already sending.
+    // Never blindly resubmit an ambiguous vendor outage email.
+    if (intakeNotice && result.idempotentReplay) return result;
     const delivered = await this.deliverEmailNotifications(result.events);
     if (!result.idempotentReplay && result.events.length > 0) {
       this.deps.logger.info({

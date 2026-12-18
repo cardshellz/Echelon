@@ -3,6 +3,7 @@ import { config } from "dotenv";
 import pg, { type Pool, type PoolClient } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PgDropshipEbayOrderIntakeRepository } from "../../infrastructure/dropship-ebay-order-intake.repository";
+import { PgDropshipNotificationRepository } from "../../infrastructure/dropship-notification.repository";
 import { PgDropshipOrderIntakeHealthRepository } from "../../infrastructure/dropship-order-intake-health.repository";
 import { PgDropshipOrderCancellationRepository } from "../../infrastructure/dropship-order-cancellation.repository";
 import { hasOpenStoreSetupBlockers } from "../../infrastructure/dropship-store-setup-blockers";
@@ -91,13 +92,25 @@ describeDatabase.sequential("eBay dropship order intake store selection and reco
         last_failure_code varchar(100), last_failure_message text,
         status_changed_at timestamptz NOT NULL, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL
       );
+      CREATE TABLE dropship.dropship_notification_events (
+        id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, vendor_id int, event_type text, channel text, critical boolean,
+        title text, message text, payload jsonb, status text, delivered_at timestamptz, read_at timestamptz,
+        idempotency_key text, request_hash text, created_at timestamptz, UNIQUE (idempotency_key, channel)
+      );
+      CREATE TABLE dropship.dropship_notification_preferences (
+        id int PRIMARY KEY, vendor_id int, event_type text, critical boolean, email_enabled boolean,
+        in_app_enabled boolean, sms_enabled boolean, webhook_enabled boolean, created_at timestamptz, updated_at timestamptz
+      );
       CREATE TABLE dropship.dropship_audit_events (
         id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
         vendor_id integer, store_connection_id integer, entity_type varchar(80) NOT NULL,
         entity_id varchar(255), event_type varchar(120) NOT NULL, actor_type varchar(40) NOT NULL,
         actor_id varchar(255), severity varchar(20) NOT NULL, payload jsonb, created_at timestamptz NOT NULL
       );
+      CREATE TABLE dropship.dropship_unmatched_marketplace_orders (store_connection_id int, status text);
+      CREATE TABLE dropship.dropship_order_economics_snapshots (intake_id int, total_debit_cents bigint, currency text);
       CREATE TABLE dropship.dropship_order_intake (
+        accepted_at timestamptz,
         id integer PRIMARY KEY, vendor_id integer NOT NULL, store_connection_id integer NOT NULL,
         platform varchar(30) NOT NULL, external_order_id varchar(255) NOT NULL,
         external_order_number varchar(255), source_order_id varchar(255),
@@ -113,6 +126,7 @@ describeDatabase.sequential("eBay dropship order intake store selection and reco
         state varchar(30) NOT NULL
       );
       CREATE TABLE dropship.dropship_wallet_ledger (
+        vendor_id int, currency text, amount_cents bigint,
         id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
         reference_type varchar(80),
         reference_id varchar(255),
@@ -131,6 +145,8 @@ describeDatabase.sequential("eBay dropship order intake store selection and reco
       dropship.dropship_store_connections, dropship.dropship_vendor_listings,
       dropship.dropship_store_setup_checks, dropship.dropship_store_order_intake_health,
       dropship.dropship_audit_events, dropship.dropship_order_acceptance_stages,
+      dropship.dropship_notification_events, dropship.dropship_notification_preferences,
+      dropship.dropship_unmatched_marketplace_orders, dropship.dropship_order_economics_snapshots,
       dropship.dropship_wallet_ledger, dropship.dropship_order_intake RESTART IDENTITY`));
   });
 
@@ -272,6 +288,65 @@ describeDatabase.sequential("eBay dropship order intake store selection and reco
       .toEqual([22]);
     expect(await healthRepository.restoreStoresHeldOnlyByOrderIntakeHealth({ platform: "ebay", limit: 25, now })).toEqual([]);
     expect(await rows(`SELECT 1 FROM dropship.dropship_audit_events`)).toHaveLength(1);
+  });
+
+  it("persists a single incident through concurrent successes and waits for delayed orders and their debits", async () => {
+    await insertStore({ id: 22, vendorId: 10, setupStatus: "ready", lastOrderSyncAt: lastSuccess });
+    const store = { vendorId: 10, storeConnectionId: 22, platform: "ebay", mode: "poll" as const, policy };
+    const at = (minutes: number) => new Date(now.getTime() + minutes * 60_000);
+    const fail = (minutes: number) => healthRepository.recordPollFailed({
+      ...store, now: at(minutes), failureCode: "UNAVAILABLE", failureMessage: "Synthetic outage",
+    });
+    const succeed = (minutes: number) => healthRepository.recordPollSucceeded({
+      ...store, now: at(minutes), syncedThrough: at(minutes),
+    });
+    await fail(0);
+    const outage = await fail(30);
+    expect(outage.transition.current.incident).toMatchObject({
+      startedMs: now.getTime(), statusDue: true, emailDue: true, reconciled: false,
+    });
+    await pool!.query(qualify(`INSERT INTO dropship.dropship_unmatched_marketplace_orders VALUES (22, 'open'), (99, 'open')`));
+    const sameCheck = await Promise.all([succeed(35), succeed(35)]);
+    for (const result of sameCheck) expect(result.transition.current.incident?.successfulChecks).toBe(1);
+    expect((await succeed(40)).transition.current.incident).toMatchObject({ successfulChecks: 2, reconciled: false });
+    expect(await one(`SELECT status, resolved_at FROM dropship.dropship_store_setup_checks
+      WHERE store_connection_id = 22 AND check_key = 'order_intake_health'`))
+      .toEqual({ status: "failed", resolved_at: null });
+
+    await pool!.query(qualify(`UPDATE dropship.dropship_unmatched_marketplace_orders SET status = 'resolved' WHERE store_connection_id = 22;
+      INSERT INTO dropship.dropship_order_intake
+        (id, vendor_id, store_connection_id, platform, external_order_id, status, accepted_at, updated_at)
+        VALUES (50, 10, 22, 'ebay', 'delayed', 'accepted', '2026-10-02T12:39:00Z', '2026-10-02T12:39:00Z');
+      INSERT INTO dropship.dropship_order_economics_snapshots VALUES (50, 1200, 'USD')`));
+    expect((await succeed(45)).transition.current.incident?.reconciled).toBe(false);
+    await pool!.query(qualify(`INSERT INTO dropship.dropship_wallet_ledger
+      (vendor_id, currency, amount_cents, reference_type, reference_id, type, status)
+      VALUES (10, 'USD', -1200, 'order_intake', '50', 'order_debit', 'settled')`));
+    expect((await succeed(50)).transition.current.incident?.reconciled).toBe(true);
+    // Simulate exit after persisting recovery, before the notification insert.
+    const replay = await succeed(52);
+    expect(replay.transition.current.incident).toMatchObject({ startedMs: now.getTime(), reconciled: true });
+    const notices = new PgDropshipNotificationRepository(makeScopedPool(pool!, qualify));
+    const insert = (channel: "email" | "in_app") => notices.send({
+      vendorId: 10, eventType: "dropship_order_intake_recovered", critical: false, channels: [channel],
+      title: "Recovered", payload: { storeConnectionId: 22, startedAt: now.toISOString() },
+      idempotencyKey: `order-intake-health:22:${now.getTime()}:${channel}:resolved`,
+      now: at(52), requestHash: "a".repeat(64),
+    });
+    const attempts = await Promise.all([insert("email"), insert("email")]);
+    expect(attempts.filter(attempt => !attempt.idempotentReplay)).toHaveLength(1);
+    expect((await fail(55)).transition.current.incident).toMatchObject({
+      startedMs: at(55).getTime(), statusDue: false, emailDue: false, reconciled: false,
+    });
+    // Late work for the old generation cannot notify or erase the relapse.
+    expect((await insert("in_app")).events).toEqual([]);
+    await healthRepository.completeResolution({ ...store, startedMs: now.getTime() });
+    expect((await succeed(60)).transition.current.incident).toMatchObject({ startedMs: at(55).getTime() });
+    expect((await succeed(65)).transition.current.incident?.reconciled).toBe(true);
+    await healthRepository.completeResolution({ ...store, startedMs: at(55).getTime() });
+    expect((await succeed(70)).transition.current.incident).toBeNull();
+    expect(await rows(`SELECT channel, status FROM dropship.dropship_notification_events`))
+      .toEqual([{ channel: "email", status: "pending" }]);
   });
 
   it("clears the intake check on the first successful poll and leaves the setup status alone", async () => {

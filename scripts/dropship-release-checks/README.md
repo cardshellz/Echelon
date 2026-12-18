@@ -5,7 +5,9 @@ locked dependencies and local PostgreSQL 17. See the [Stage 0 setup and isolatio
 Use a trusted checkout without environment files. The runner accepts no arguments.
 Only a zero exit with `"passed":true` is a pass. Preserve stdout, stderr and the candidate revision.
 An unexecuted, failed, duplicated, skipped or unknown case, failed guard check or harness failure blocks release.
-The files use `.release.ts` for explicit opt-in while these checks are red.
+The files use `.release.ts` to keep the fixtures inside this runner. The Dropship Stage 0
+workflow invokes it after the isolation rehearsal, inside the same offline container.
+The release runner creates a separate cluster and fails the workflow on any missing or failing case.
 
 | Check | Required outcome |
 | --- | --- |

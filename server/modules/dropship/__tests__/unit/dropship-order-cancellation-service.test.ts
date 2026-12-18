@@ -69,12 +69,53 @@ describe("DropshipOrderCancellationService", () => {
     });
   });
 
+  it.each(["shopify", "ebay"] as const)("does not submit %s without conclusive line ownership", async platform => {
+    const repository = new FakeOrderCancellationRepository([makeCandidate({ platform, onlyDropshipLines: null })]);
+    const marketplaceCancellation = new FakeMarketplaceCancellationProvider(new Error("unexpected dispatch"));
+    const service = new DropshipOrderCancellationService({ repository, marketplaceCancellation, clock: { now: () => now }, logger: noopLogger });
+    expect(await service.processPendingCancellations({ workerId: "worker-1" })).toMatchObject({ succeeded: 0, failed: 1 });
+    expect(marketplaceCancellation.lastInput).toBeNull();
+    expect(repository.failures[0]).toMatchObject({ errorCode: NON_DROPSHIP_LINES_CANCELLATION_CODE, retryable: false });
+  });
+
+  it.each(["receipt", "stale", "lost"] as const)("holds an ambiguous cancellation for review (%s)", async mode => {
+    const repository = new FakeOrderCancellationRepository([makeCandidate({
+      cancellationStatus: mode === "stale" ? "marketplace_cancellation_processing" : "payment_hold_expired",
+    })]);
+    const marketplaceCancellation = new FakeMarketplaceCancellationProvider(mode === "lost"
+      ? new Error("lost reply") : { status: "unconfirmed", externalCancellationId: "request-1", rawResult: {} });
+    const service = new DropshipOrderCancellationService({ repository, marketplaceCancellation, clock: { now: () => now }, logger: noopLogger });
+    expect(await service.processPendingCancellations({ workerId: "worker-1" })).toMatchObject({ succeeded: 0, failed: 1, retrying: 0 });
+    expect(marketplaceCancellation.lastInput === null).toBe(mode === "stale");
+    expect(repository.successes).toHaveLength(0);
+    expect(repository.failures[0]).toMatchObject({
+      errorCode: "DROPSHIP_MARKETPLACE_CANCELLATION_UNCONFIRMED",
+      externalCancellationId: mode === "receipt" ? "request-1" : null,
+      retryable: false,
+    });
+  });
+
+  it.each([
+    ["DROPSHIP_EBAY_ORDER_CANCELLATION_NETWORK_ERROR", undefined],
+    ["DROPSHIP_EBAY_ORDER_CANCELLATION_HTTP_ERROR", 503],
+    ["DROPSHIP_SHOPIFY_ORDER_CANCELLATION_HTTP_ERROR", 500],
+    ["DROPSHIP_SHOPIFY_ORDER_CANCELLATION_INVALID_RESPONSE", undefined],
+  ] as const)("blocks resubmission after %s", async (code, status) => {
+    const repository = new FakeOrderCancellationRepository([makeCandidate()]);
+    const marketplaceCancellation = new FakeMarketplaceCancellationProvider(
+      new DropshipError(code, "provider failure", { status, retryable: true }),
+    );
+    const service = new DropshipOrderCancellationService({ repository, marketplaceCancellation, clock: { now: () => now }, logger: noopLogger });
+    expect(await service.processPendingCancellations({ workerId: "worker-1" })).toMatchObject({ failed: 1, retrying: 0 });
+    expect(repository.failures[0]).toMatchObject({ errorCode: "DROPSHIP_MARKETPLACE_CANCELLATION_UNCONFIRMED" });
+  });
+
   it("records retryable provider failures without marking ops exception", async () => {
     const repository = new FakeOrderCancellationRepository([makeCandidate()]);
     const marketplaceCancellation = new FakeMarketplaceCancellationProvider(new DropshipError(
       "DROPSHIP_SHOPIFY_ORDER_CANCELLATION_HTTP_ERROR",
-      "Shopify order cancellation failed with HTTP 500.",
-      { retryable: true },
+      "Shopify order cancellation failed with HTTP 429.",
+      { status: 429, retryable: true },
     ));
     const service = new DropshipOrderCancellationService({
       repository,
@@ -224,10 +265,9 @@ describe("DropshipOrderCancellationService", () => {
 });
 
 describe("dropship order cancellation helpers", () => {
-  it("refuses only an order known to have non-dropship lines", () => {
+  it("requires positive proof that the order contains only dropship lines", () => {
     expect(() => assertCancellationCoversOnlyDropshipLines(makeCandidate({ onlyDropshipLines: true }))).not.toThrow();
-    // Platforms without the line check keep their behaviour.
-    expect(() => assertCancellationCoversOnlyDropshipLines(makeCandidate({ onlyDropshipLines: null }))).not.toThrow();
+    expect(() => assertCancellationCoversOnlyDropshipLines(makeCandidate({ onlyDropshipLines: null }))).toThrow();
     expect(() => assertCancellationCoversOnlyDropshipLines(makeCandidate({
       platform: "ebay",
       externalOrderId: "05-12345-67890",
@@ -315,7 +355,7 @@ function makeCandidate(
     orderedAt: "2026-05-02T17:55:00.000Z",
     rejectionReason: "Payment hold expired before wallet funds were available.",
     cancellationStatus: "payment_hold_expired",
-    onlyDropshipLines: null,
+    onlyDropshipLines: true,
     ...overrides,
   };
 }

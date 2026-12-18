@@ -1,6 +1,11 @@
 import type { Pool } from "pg";
 import { z } from "zod";
 import type { DropshipMonitorFacts, DropshipMonitorReader } from "../application/dropship-monitor";
+import { HISTORICAL_UNRESOLVED_AUTO_RELOAD_SQL } from "./dropship-auto-reload.sql";
+
+// Covers a worker dying between provider confirmation and the ledger commit.
+// An explicit ambiguous outcome is actionable without waiting for this deadline.
+const UNRESOLVED_RELOAD_MINUTES = 15;
 
 // Mirror listProcessableIntakeIds, recoverStaleProcessingIntakes and expirePaymentHolds.
 // A wallet-triggered hold is actionable from the wallet change, not order receipt.
@@ -35,14 +40,23 @@ const MONITOR_QUERY = `
       AND access_token_ref IS NOT NULL AND refresh_token_ref IS NOT NULL
   )
   SELECT CASE WHEN intake.next_due <= $1::timestamptz THEN intake.next_due END AS "oldestDueAt",
-         poll.oldest_poll AS "oldestPollAt", poll.unpolled AS "unpolledStores"
+         poll.oldest_poll AS "oldestPollAt", poll.unpolled AS "unpolledStores",
+         (SELECT COUNT(*)::integer FROM dropship.dropship_auto_reload_attempts a
+          WHERE (a.status = 'in_flight'
+            AND (a.failure_code IS NOT NULL OR a.created_at <= $1::timestamptz - $3::integer * INTERVAL '1 minute'))
+            OR (${HISTORICAL_UNRESOLVED_AUTO_RELOAD_SQL})
+         ) AS "uncertainPayments"
   FROM intake CROSS JOIN poll`;
 
 export class PgDropshipMonitorReader implements DropshipMonitorReader {
   constructor(private readonly pool: Pool, private readonly staleMinutes: number) {}
 
   async read(observedAt: Date): Promise<DropshipMonitorFacts> {
-    const parameters = [z.date().parse(observedAt), z.number().int().positive().safe().parse(this.staleMinutes)];
+    const parameters = [
+      z.date().parse(observedAt),
+      z.number().int().positive().safe().parse(this.staleMinutes),
+      UNRESOLVED_RELOAD_MINUTES,
+    ];
     const client = await this.pool.connect();
     let committed = false;
     try {

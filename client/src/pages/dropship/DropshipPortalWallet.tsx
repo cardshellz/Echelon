@@ -51,7 +51,6 @@ import {
   BANK_SETTLEMENT_PHRASE,
   EXAMPLE_CARD_TOP_UP_CENTS,
   EXAMPLE_MONTHLY_SPEND_CENTS,
-  EXAMPLE_SHORTFALL,
   FIRST_FILL_EXAMPLE_FLOORS_CENTS,
   activationTopUp,
   cardExpiryState,
@@ -62,7 +61,6 @@ import {
   formatSignedCents,
   formatWholeDollars,
   nextTopUpCents,
-  shortfallExample,
   type WalletSourceRail,
 } from "@/lib/dropship-wallet-guidance";
 import {
@@ -107,6 +105,9 @@ import {
   describeUsdcSourceNote,
   usdcOfferedFor,
   describeMandate,
+  describeOrderChargeExample,
+  describeOrderChargeLimits,
+  describeOrderHold,
   describeMinimumOption,
   describeNegativeBalance,
   depositDefaultCents,
@@ -1015,7 +1016,7 @@ function StepIndicator({ wallet, flow, draft, onSelect }: { wallet: DropshipWall
     } else if (step === "floor" && state === "done") {
       detail = formatWholeDollars(flow.floorCents);
     } else if (step === "backup" && flow.source?.rail === "stripe_card" && state !== "later") {
-      detail = `Backup card · ${describeFundingMethod(flow.source.method)} — the card you top up with is also your backup card. If an order needs more than your balance, the same card pays the shortfall${cardFeeOnTop(wallet.cardFundingFeeBps)}, up to ${formatWholeDollars(wallet.limits.manualFundingMaxCents)} in one payment.`;
+      detail = `Backup card · ${describeFundingMethod(flow.source.method)} — the card you top up with is also your backup card. It can cover order shortfalls${cardFeeOnTop(wallet.cardFundingFeeBps)} within your limits.`;
     } else if (step === "backup" && state === "done" && flow.backup) {
       detail = describeFundingMethodDetailed(flow.backup.method);
     } else if (step === "deposit" && flow.source?.rail === "stripe_card" && flow.backup) {
@@ -1149,14 +1150,14 @@ function SourcePicker({
       ["Fee", "None"],
       ["Speed", `Up to 5 business days to land (our assumption — Stripe gives us no date)`],
       ["Money parked", "Higher reserve recommended, so more of your money sits in the wallet"],
-      ["When an order needs more than your balance", `Your backup card pays the shortfall${cardFeeOnTop(wallet.cardFundingFeeBps)}, up to ${ceiling} in one payment`],
+      ["When an order needs more than your balance", `Your backup card can cover the shortfall${cardFeeOnTop(wallet.cardFundingFeeBps)} if the total fits your limit and the ${ceiling} program limit`],
       ["Best for", "Most sellers: fees stay near zero when the reserve keeps up"],
     ]
     : [
       ["Fee", wallet.cardFundingFeeBps > 0 ? `${fee} on every top-up, on top of the amount` : "None"],
       ["Speed", "Lands at once"],
       ["Money parked", `A lower reserve is fine, so less of your money sits in the wallet${wallet.cardFundingFeeBps > 0 ? ` — the first fill to the reserve is charged ${fee} once` : ""}`],
-      ["When an order needs more than your balance", `The same card pays the shortfall${cardFeeOnTop(wallet.cardFundingFeeBps)}, up to ${ceiling} in one payment`],
+      ["When an order needs more than your balance", `The same card can cover the shortfall${cardFeeOnTop(wallet.cardFundingFeeBps)} if the total fits your limit and the ${ceiling} program limit`],
       ["Best for", "Sellers who would rather park less money and pay the fee"],
     ];
 
@@ -1331,7 +1332,7 @@ function SourceStep({
         <p className="mt-3 text-sm text-zinc-500" data-testid="wallet-usdc-note">{describeUsdcSourceNote(wallet.usdcDeposit)}</p>
       )}
       {shownRail === "stripe_ach" && (
-        <Impact>Routine top-ups are free. While a transfer is landing, orders draw on what has already settled; if an order needs more, your backup card covers the shortfall{cardFeeOnTop(wallet.cardFundingFeeBps)}, up to {formatWholeDollars(wallet.limits.manualFundingMaxCents)} in one payment. A higher minimum in the next step makes that rare.</Impact>
+        <Impact>Routine bank top-ups are free. While a transfer is on the way, your backup card can cover order shortfalls{cardFeeOnTop(wallet.cardFundingFeeBps)} within your limits.</Impact>
       )}
       {shownRail === "stripe_card" && (
         <Impact>
@@ -1402,7 +1403,7 @@ function FloorStep({
   const topUpCents = topUpError ? null : topUpCentsFor(effectiveTopUp, floorCents);
   const boundCents = chargeBoundCents(floorCents, topUpCents);
   const holdMinutes = flow.holdTimeoutMinutes;
-  const example = shortfallExample({ orderCents: EXAMPLE_SHORTFALL.orderCents, availableCents: EXAMPLE_SHORTFALL.availableCents, bps: wallet.cardFundingFeeBps });
+  const example = describeOrderChargeExample({ limitCents: boundCents, chargeCeilingCents: limits.manualFundingMaxCents, cardFundingFeeBps: wallet.cardFundingFeeBps });
   const exampleCardTopUp = quoteWalletFunding({ rail: "stripe_card", creditCents: EXAMPLE_CARD_TOP_UP_CENTS, cardFeeBps: wallet.cardFundingFeeBps });
   const activation = activationTopUp({ sourceRail, floorCents, topUpCents, availableCents: wallet.account.availableBalanceCents, pendingCents: wallet.account.pendingBalanceCents, bps: wallet.cardFundingFeeBps });
 
@@ -1491,20 +1492,18 @@ function FloorStep({
         </p>
         <p data-testid="wallet-guidance-fee">
           {sourceRail === "stripe_ach"
-            ? wallet.cardFundingFeeBps > 0
-              ? `Card fees: $0 on routine top-ups. Only a shortfall is charged ${fee} — for example a ${formatWholeDollars(EXAMPLE_SHORTFALL.orderCents)} order with ${formatWholeDollars(EXAMPLE_SHORTFALL.availableCents)} available charges your backup card ${formatWholeDollars(example.shortfallCents)} + ${formatWholeDollars(example.feeCents)}.`
-              : `Card fees: none. A shortfall goes to your backup card with no fee — for example a ${formatWholeDollars(EXAMPLE_SHORTFALL.orderCents)} order with ${formatWholeDollars(EXAMPLE_SHORTFALL.availableCents)} available charges your backup card ${formatWholeDollars(example.shortfallCents)}.`
+            ? `Routine bank top-ups are free. ${example}`
             : wallet.cardFundingFeeBps > 0
               ? `Card fees: ${fee} of every top-up, whatever reserve you choose. For example a ${formatWholeDollars(exampleCardTopUp.creditCents)} top-up charges ${formatWholeDollars(exampleCardTopUp.chargedCents)}.`
               : `Card fees: none. A ${formatWholeDollars(exampleCardTopUp.creditCents)} top-up charges exactly ${formatWholeDollars(exampleCardTopUp.creditCents)}.`}
         </p>
         <p data-testid="wallet-guidance-activation">
-          {activation.outcome === "top_up" && sourceRail === "stripe_ach" && `On the first daily check after you activate (about midnight UTC): we start a top-up of ${formatWholeDollars(activation.amountCents)} from ${sourceLabel} — free, ${BANK_SETTLEMENT_PHRASE} to land${activation.partial ? "; the most autopay takes in one charge, so the next daily check continues" : ""}. Until it lands, orders are charged to your backup card${cardFeeAt(wallet.cardFundingFeeBps)}. Adding money by card now avoids that.`}
+          {activation.outcome === "top_up" && sourceRail === "stripe_ach" && `On the first daily check after you activate (about midnight UTC): we start a top-up of ${formatWholeDollars(activation.amountCents)} from ${sourceLabel} — free, ${BANK_SETTLEMENT_PHRASE} to land${activation.partial ? "; the most autopay takes in one charge, so the next daily check continues" : ""}. Until then, your backup card can cover shortfalls${cardFeeAt(wallet.cardFundingFeeBps)} within your limits.`}
           {activation.outcome === "top_up" && sourceRail === "stripe_card" && `On the first daily check after you activate (about midnight UTC): we charge ${sourceLabel} ${formatWholeDollars(activation.chargedCents)}${wallet.cardFundingFeeBps > 0 ? ` (${formatWholeDollars(activation.amountCents)} + ${formatWholeDollars(activation.feeCents)} fee)` : " (no fee)"} at once${activation.partial ? "; the most autopay takes in one charge, so the next daily check continues" : ""}.`}
           {activation.outcome === "not_needed" && "On the first daily check after you activate: no top-up — your balance already covers your reserve."}
         </p>
         <p className="text-xs text-zinc-600" data-testid="wallet-floor-limit-note">
-          Routine top-ups never take more than {formatWholeDollars(boundCents)} in one charge ({boundCents === floorCents ? "your reserve" : "your top-up amount"}). An order your balance cannot cover is charged to your backup card for its whole shortfall, up to {formatWholeDollars(limits.manualFundingMaxCents)} in one payment; only an order short by more than that waits for you to add money and is cancelled after {formatDurationMinutes(holdMinutes)}. We email you {formatDurationMinutes(limits.holdExpiryWarningMinutes)} before that.
+          Routine top-ups never take more than {formatWholeDollars(boundCents)} in one charge ({boundCents === floorCents ? "your reserve" : "your top-up amount"}). {describeOrderChargeLimits(boundCents, limits.manualFundingMaxCents)} {describeOrderHold(holdMinutes, limits.holdExpiryWarningMinutes)}
         </p>
       </div>
       {saveNote}
@@ -1619,10 +1618,10 @@ function BackupStep({
     <section className={SECTION} data-testid="wallet-step-backup">
       <h2 className="text-lg font-semibold">Your backup card</h2>
       <p className="mt-1 text-sm text-zinc-600">
-        Bank transfers take days to land. A card lets an order go out when your balance is short: we charge it the shortfall{wallet.cardFundingFeeBps > 0 ? ` plus the ${fee} fee` : " with no fee"} — never to refill the wallet — and accept the order right away, even while a bank top-up is still landing. It is never used for routine top-ups. Keep your minimum high and it may never be used.
+        Bank transfers take days to land. This card can cover an order shortfall while you wait. Routine bank top-ups stay free.
       </p>
       <BackupPicker wallet={wallet} now={now} selectedId={selected?.fundingMethodId ?? null} onSelect={setSelectedId} busy={feedback.busy} onAdd={onAdd} confirmation={confirmation} onCheckAgain={onCheckAgain} />
-      <Impact>While your account is active, we only ever charge this card when an order needs more than your available balance, and only for the shortfall{wallet.cardFundingFeeBps > 0 ? ` plus the ${fee} fee` : ", with no fee"}, whatever its size (up to {formatWholeDollars(wallet.limits.manualFundingMaxCents)} in one payment). If a return fee has taken your balance below zero, the shortfall includes that amount. Your bank top-ups stay free.</Impact>
+      <Impact>We charge this card only for the remaining order shortfall{wallet.cardFundingFeeBps > 0 ? ` plus the agreed ${fee} fee` : " with no fee"}. If the total exceeds your single-charge limit or the {formatWholeDollars(wallet.limits.manualFundingMaxCents)} program limit, we take no partial payment and the order stays on hold. A negative balance increases the shortfall.</Impact>
       {pendingNotice && <PendingStripeNotice purpose={pendingNotice.purpose} onCheckAgain={onCheckAgain} />}
       {saveNote}
       <SectionFeedback {...feedback} />
@@ -2148,7 +2147,7 @@ function ManageView({
             <p className="mt-1 text-amber-900">
               {source?.rail === "stripe_card"
                 ? `Autopay charges your card automatically once you activate, or you can add money now by card (${describeCardFee(wallet.cardFundingFeeBps)}, available at once)${manageUsdcOffered ? " or USDC on Base (no fee)" : ""} to make your tier Active right away.`
-                : `Add money now to make your tier Active before you list: a bank transfer (no fee, ${BANK_SETTLEMENT_PHRASE} to land) counts toward your reserve as soon as it shows as on the way, while any order before it lands uses your backup card${cardFeeOnTop(wallet.cardFundingFeeBps)}. Card (${describeCardFee(wallet.cardFundingFeeBps)})${manageUsdcOffered ? " and USDC on Base (no fee)" : ""} are available for orders once confirmed.`}
+                : `Add money now to make your tier Active before you list: a bank transfer (no fee, ${BANK_SETTLEMENT_PHRASE} to land) counts toward your reserve as soon as it shows as on the way, and your backup card can cover shortfalls${cardFeeOnTop(wallet.cardFundingFeeBps)} within your limits. Card (${describeCardFee(wallet.cardFundingFeeBps)})${manageUsdcOffered ? " and USDC on Base (no fee)" : ""} are available for orders once confirmed.`}
             </p>
             {!addMoneyOpen && (
               <Button
@@ -2221,9 +2220,8 @@ function ManageView({
                 </Badge>
               )}
               <span className="block text-xs text-zinc-500">
-                {source?.rail === "stripe_card"
-                  ? "The same card you top up with."
-                  : `Charged only for the shortfall on an order${cardFeeOnTop(wallet.cardFundingFeeBps)}, up to ${formatWholeDollars(wallet.limits.manualFundingMaxCents)} in one payment — even while a bank top-up is still landing.`}
+                {source?.rail === "stripe_card" && "The same card you top up with. "}
+                {describeOrderChargeLimits(wallet.autoReload?.maxSingleReloadCents ?? null, wallet.limits.manualFundingMaxCents)}
                 {backup?.card && cardExpiryState(backup.card, now) === "expired" && " Add a new backup card before it is needed — an expired card is declined at charge time and selling pauses."}
               </span>
             </PlanRow>

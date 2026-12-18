@@ -5,6 +5,7 @@ const monitorFacts = z.object({
   oldestDueAt: z.date().nullable(),
   oldestPollAt: z.date().nullable(),
   unpolledStores: nonnegativeInteger,
+  uncertainPayments: nonnegativeInteger,
 }).strict();
 
 export const dropshipMonitorSnapshot = z.object({
@@ -37,7 +38,7 @@ export async function observeDropship(
     oldestDueOrderAgeMs: facts.oldestDueAt === null ? null : observedAtMs - facts.oldestDueAt.getTime(),
     oldestPollAgeMs: facts.oldestPollAt === null ? null : observedAtMs - facts.oldestPollAt.getTime(),
     unpolledStores: facts.unpolledStores,
-    // Pending ACH and in-flight reloads do not establish an unresolved provider outcome.
-    uncertainPayments: null,
+    // This signal covers auto-reloads only. A pending ACH is not evidence of a lost response.
+    uncertainPayments: facts.uncertainPayments,
   });
 }

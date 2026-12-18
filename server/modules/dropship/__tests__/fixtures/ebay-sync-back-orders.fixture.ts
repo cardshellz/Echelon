@@ -26,6 +26,16 @@ export const ebaySyncBackOrdersFixtureSql = `
   CREATE TABLE dropship.dropship_marketplace_tracking_pushes (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     intake_id integer NOT NULL REFERENCES dropship.dropship_order_intake(id) ON DELETE CASCADE);
 
+  CREATE TABLE dropship.dropship_order_economics_snapshots (intake_id int PRIMARY KEY REFERENCES dropship.dropship_order_intake(id),
+    vendor_id int, currency text, total_debit_cents bigint, wholesale_subtotal_cents bigint, shipping_cents bigint);
+  CREATE TABLE dropship.dropship_rmas (id int PRIMARY KEY, intake_id int REFERENCES dropship.dropship_order_intake(id),
+    vendor_id int, oms_order_id bigint);
+  CREATE TABLE dropship.dropship_rma_inspections (rma_id int REFERENCES dropship.dropship_rmas(id), outcome text,
+    credit_cents bigint, fee_breakdown jsonb);
+  CREATE SCHEMA returns;
+  CREATE TABLE returns.return_cases (id int PRIMARY KEY, oms_order_id bigint);
+  CREATE TABLE returns.return_case_vendor_settlements (id int PRIMARY KEY, return_case_id int, gross_credit_cents bigint);
+
   CREATE TABLE dropship.dropship_wallet_accounts (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     vendor_id integer NOT NULL UNIQUE REFERENCES dropship.dropship_vendors(id) ON DELETE CASCADE,
     available_balance_cents bigint NOT NULL DEFAULT 0, pending_balance_cents bigint NOT NULL DEFAULT 0,

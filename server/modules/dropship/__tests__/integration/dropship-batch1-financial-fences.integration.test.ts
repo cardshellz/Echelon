@@ -12,6 +12,8 @@ import type { DropshipReturnPolicyService } from "../../application/dropship-ret
 import type { DropshipVendorProvisioningService } from "../../application/dropship-vendor-provisioning-service";
 import { PgDropshipWalletRepository } from "../../infrastructure/dropship-wallet.repository";
 import { PgDropshipUsdcDepositRepository } from "../../infrastructure/dropship-usdc-deposit.repository";
+import { PgDropshipNoInspectionReviewRepository } from "../../infrastructure/dropship-no-inspection-review.repository";
+import { postMarketplaceCancelRefundWithClient } from "../../infrastructure/dropship-marketplace-order-cancel.repository";
 import { PgDropshipReturnRepository } from "../../infrastructure/dropship-return.repository";
 
 vi.mock("../../../../db", () => ({ pool: {}, db: {} }));
@@ -279,6 +281,191 @@ describeWithDb.sequential("Dropship Batch 1 Financial Fences (PostgreSQL 17)", (
     );
     return { vendorId, memberId, storeId: sc.rows[0]!.id };
   }
+
+  async function reserveReload(tag: string) {
+    const { vendorId, memberId } = await createSeededVendor(tag);
+    const repository = new PgDropshipWalletRepository(pool);
+    await repository.getOrCreateWalletAccount({ vendorId, currency: "USD", now: NOW });
+    const providerCustomerId = `cus_${tag}`;
+    const providerPaymentMethodId = `pm_${tag}`;
+    const { fundingMethod } = await repository.upsertFundingMethod({
+      vendorId, rail: "stripe_card", status: "active", providerCustomerId, providerPaymentMethodId,
+      usdcWalletAddress: null, displayLabel: "Test card", isDefault: true, metadata: {}, updatedAt: NOW,
+    });
+    const fundingMethodId = fundingMethod.fundingMethodId;
+    const service = new DropshipWalletService({
+      repository, vendorProvisioning: fakeProvisioning(vendorId, memberId),
+      clock: { now: () => NOW }, logger: silentLogger(),
+    });
+    await pool.query(`
+      INSERT INTO dropship.dropship_auto_reload_settings
+        (vendor_id, funding_method_id, enabled, minimum_balance_cents, max_single_reload_cents, acknowledged_card_fee_bps, acknowledged_at)
+      VALUES ($1,$2,true,10000,12000,300,$3)
+      ON CONFLICT (vendor_id) DO UPDATE SET funding_method_id = $2, enabled = true, minimum_balance_cents = 10000,
+        max_single_reload_cents = 12000, acknowledged_card_fee_bps = 300, acknowledged_at = $3
+    `, [vendorId, fundingMethodId, NOW]);
+    const { autoReload: authorization } = await repository.getOverview({ vendorId, ledgerLimit: 1, now: NOW });
+    if (!authorization) throw new Error("Missing authorization fixture");
+    const request = {
+      vendorId, authorization, fundingMethodId, rail: "stripe_card" as const, currency: "USD",
+      providerCustomerId, providerPaymentMethodId, reason: "minimum_balance" as const,
+      cardFeeBps: 300, intakeId: null, requiredBalanceCents: null,
+      stripeIdempotencyKey: `original-${tag}`, now: NOW,
+      decideReload: () => ({
+        outcome: "reload" as const, creditAmountCents: 10000, cardFeeCents: 300, chargedAmountCents: 10300, refill: null,
+      }),
+    };
+    const claim = await repository.claimAutoReloadAttempt(request);
+    if (claim.outcome !== "claimed") throw new Error("Missing initial reload reservation");
+    const intent = `pi_${tag}`;
+    const credit = {
+      vendorId, fundingMethodId, autoReloadAttemptId: claim.attemptId,
+      rail: "stripe_card", currency: "USD", amountCents: 10000,
+      cardFee: { feeCents: 300, feeBps: 300, chargedCents: 10300 },
+      referenceType: "stripe_payment_intent", referenceId: intent,
+      idempotencyKey: `stripe-funding:${intent}`, status: "settled",
+    };
+    const failure = {
+      vendorId, attemptId: claim.attemptId, claimedAt: NOW, now: NOW, declined: false,
+      failureCode: "DROPSHIP_STRIPE_UNREACHABLE", payment: null, providerPaymentIntentId: null,
+    };
+    return { request, repository, service, claim, credit, failure };
+  }
+
+  it("never reserves a stale decision after a vendor disables auto-reload", async () => {
+    const { repository, request } = await reserveReload("changed");
+    await pool.query("UPDATE dropship.dropship_auto_reload_settings SET enabled = false WHERE vendor_id = $1", [request.vendorId]);
+    expect(await repository.claimAutoReloadAttempt({
+      ...request, now: new Date(NOW.getTime() + 60 * 60_000),
+    })).toEqual({ outcome: "skipped", skipReason: "auto_reload_authorization_changed" });
+  });
+
+  it("keeps a crashed reservation across restarts and reclaims it once under the same request", async () => {
+    const { request, claim } = await reserveReload("reclaim");
+    const restarted = new PgDropshipWalletRepository(pool);
+    const retry = { ...request, now: new Date(NOW.getTime() + 60 * 60_000) };
+    for (const changed of [
+      { stripeIdempotencyKey: "other-order" }, { cardFeeBps: 301 }, { intakeId: 13 },
+      { now: new Date(NOW.getTime() + 24 * 60 * 60_000) },
+    ]) {
+      await expect(restarted.claimAutoReloadAttempt({ ...retry, ...changed })).rejects.toMatchObject({
+        code: "DROPSHIP_AUTO_RELOAD_RECONCILIATION_REQUIRED",
+      });
+    }
+    const results = await Promise.all([restarted.claimAutoReloadAttempt(retry), restarted.claimAutoReloadAttempt(retry)]);
+    expect(results.filter(result => result.outcome === "claimed")).toEqual([claim]);
+    expect(results.filter(result => result.outcome === "skipped")).toHaveLength(1);
+  });
+
+  function reloadFailure(fixture: Awaited<ReturnType<typeof reserveReload>>) {
+    const { request, credit, claim } = fixture;
+    return {
+      vendorId: credit.vendorId, fundingMethodId: credit.fundingMethodId, rail: credit.rail,
+      provider: "stripe", providerEventId: `evt_failed_${credit.referenceId}`,
+      providerPaymentIntentId: credit.referenceId, amountCents: credit.cardFee.chargedCents,
+      currency: credit.currency, autoReload: true, autoReloadAttemptId: claim.attemptId,
+      autoReloadReason: request.reason, idempotencyKey: `failed:${credit.referenceId}`,
+    };
+  }
+
+  it("fences early auto-reload failures, duplicate events and stale workers without posting funds", async () => {
+    const fixture = await reserveReload("failedfirst");
+    const { service, repository, credit, failure, request, claim } = fixture;
+    const event = reloadFailure(fixture);
+    await expect(service.recordWalletFundingFailure({ ...event, amountCents: 1 })).rejects.toMatchObject({
+      code: "DROPSHIP_AUTO_RELOAD_FAILURE_CONFLICT",
+    });
+    await Promise.all([service.recordWalletFundingFailure(event), service.recordWalletFundingFailure(event)]);
+    await repository.failAutoReloadAttempt(failure);
+    for (const status of ["pending", "settled"]) {
+      await expect(service.creditFunding({ ...credit, status })).rejects.toMatchObject({
+        code: "DROPSHIP_AUTO_RELOAD_FAILURE_RECORDED",
+      });
+    }
+    const { rows } = await pool.query(
+      `SELECT a.status, a.wallet_ledger_id, a.provider_payment_intent_id,
+        w.available_balance_cents::int AS balance, w.pending_balance_cents::int AS pending,
+        (SELECT count(*)::int FROM dropship.dropship_audit_events e
+          WHERE e.entity_type = 'stripe_payment_intent' AND e.entity_id = a.provider_payment_intent_id
+          AND e.event_type = 'wallet_auto_reload_provider_failed') AS markers
+       FROM dropship.dropship_auto_reload_attempts a
+       JOIN dropship.dropship_wallet_accounts w ON w.vendor_id = a.vendor_id WHERE a.id = $1`,
+      [claim.attemptId],
+    );
+    expect(rows).toEqual([{
+      status: "failed", wallet_ledger_id: null, provider_payment_intent_id: credit.referenceId,
+      balance: 0, pending: 0, markers: 1,
+    }]);
+    const next = await repository.claimAutoReloadAttempt({ ...request, stripeIdempotencyKey: "independent-after-failure" });
+    expect(next.outcome).toBe("claimed");
+  });
+
+  it("a racing payment failure or a failure after pending credit leaves no spendable balance", async () => {
+    for (const race of [false, true]) {
+      const fixture = await reserveReload(race ? "racingfailure" : "pendingfailure");
+      const { service, credit } = fixture;
+      const event = reloadFailure(fixture);
+      const pending = service.creditFunding({ ...credit, status: "pending" });
+      if (!race) await pending;
+      const [posted, failure] = await Promise.allSettled([pending, service.recordWalletFundingFailure(event)]);
+      expect(failure.status).toBe("fulfilled");
+      if (posted.status === "rejected") expect(posted.reason).toMatchObject({ code: "DROPSHIP_AUTO_RELOAD_FAILURE_RECORDED" });
+      await expect(service.creditFunding(credit)).rejects.toMatchObject({ code: "DROPSHIP_AUTO_RELOAD_FAILURE_RECORDED" });
+      const { rows } = await pool.query(
+        `SELECT available_balance_cents, pending_balance_cents FROM dropship.dropship_wallet_accounts WHERE vendor_id = $1`,
+        [credit.vendorId],
+      );
+      expect(rows).toEqual([{ available_balance_cents: "0", pending_balance_cents: "0" }]);
+    }
+  });
+
+  it("blocks a legacy auto-reload failure by intent even without an attempt ID", async () => {
+    const fixture = await reserveReload("legacyfailed");
+    await fixture.service.recordWalletFundingFailure({ ...reloadFailure(fixture), autoReloadAttemptId: undefined });
+    await expect(fixture.service.creditFunding({ ...fixture.credit, autoReloadAttemptId: undefined }))
+      .rejects.toMatchObject({ code: "DROPSHIP_AUTO_RELOAD_FAILURE_RECORDED" });
+  });
+
+  it("posts a delayed webhook once, rolls back a conflicting credit and ignores a late worker error", async () => {
+    const { repository, service, credit, failure, claim } = await reserveReload("delayed");
+    const mismatch = { ...credit, referenceId: "pi_wrong", idempotencyKey: "stripe-funding:pi_wrong" };
+    await repository.failAutoReloadAttempt(failure);
+    await expect(service.creditFunding({ ...credit, amountCents: 9900, cardFee: undefined })).rejects.toMatchObject({
+      code: "DROPSHIP_AUTO_RELOAD_CREDIT_CONFLICT",
+    });
+    const results = await Promise.all([service.creditFunding(credit), service.creditFunding(credit)]);
+    expect(results.filter(result => !result.idempotentReplay)).toHaveLength(1);
+    await expect(service.creditFunding(mismatch)).rejects.toMatchObject({ code: "DROPSHIP_AUTO_RELOAD_CREDIT_CONFLICT" });
+    await repository.failAutoReloadAttempt(failure);
+    const { rows } = await pool.query(
+      `SELECT a.status, a.failure_code, a.provider_payment_intent_id, w.available_balance_cents::int AS balance
+       FROM dropship.dropship_auto_reload_attempts a
+       JOIN dropship.dropship_wallet_accounts w ON w.vendor_id = a.vendor_id
+       JOIN dropship.dropship_wallet_ledger l ON l.id = a.wallet_ledger_id
+       WHERE a.id = $1`, [claim.attemptId],
+    );
+    expect(rows).toEqual([{
+      status: "succeeded", failure_code: null, provider_payment_intent_id: credit.referenceId, balance: 10000,
+    }]);
+  });
+
+  it("blocks replacement of a historical stale expiry and permits an independent charge after a decline", async () => {
+    const { repository, request, claim } = await reserveReload("historical");
+    const next = { ...request, stripeIdempotencyKey: "historical-next" };
+    await pool.query(
+      `UPDATE dropship.dropship_auto_reload_attempts SET status = 'failed', failure_code = 'STALE_IN_FLIGHT_EXPIRED'
+       WHERE id = $1`, [claim.attemptId],
+    );
+    await expect(repository.claimAutoReloadAttempt(next)).rejects.toMatchObject({
+      code: "DROPSHIP_AUTO_RELOAD_RECONCILIATION_REQUIRED",
+    });
+    await pool.query(
+      `UPDATE dropship.dropship_auto_reload_attempts SET failure_code = 'DROPSHIP_STRIPE_CARD_DECLINED'
+       WHERE id = $1`, [claim.attemptId],
+    );
+    expect(await repository.claimAutoReloadAttempt(request)).toMatchObject({ outcome: "skipped" });
+    expect(await repository.claimAutoReloadAttempt(next)).toMatchObject({ outcome: "claimed" });
+  });
 
   it("enforces single-flight off-session Stripe auto-reload under 3-way concurrent load (DRP-R06)", async () => {
     const { vendorId, memberId } = await createSeededVendor("autoreload");
@@ -594,6 +781,123 @@ describeWithDb.sequential("Dropship Batch 1 Financial Fences (PostgreSQL 17)", (
     expect(replayClaim).toMatchObject({ alreadyProcessed: true, attempts: 1 });
   });
 
+  it.each(["inspection-first", "stop-first", "concurrent", "rollback", "pool-first"] as const)(
+    "serializes a 500-cent inspection and a 1200-cent stop (%s)", async (mode) => {
+      const { vendorId, memberId, storeId } = await createSeededVendor("order-cap-" + mode);
+      const oms = await pool.query(
+        `INSERT INTO oms.oms_orders (channel_id, external_order_id, status) VALUES ($1,$2,'cancelled') RETURNING id`,
+        [channelId, mode],
+      );
+      const omsId = oms.rows[0].id;
+      const intake = await pool.query(
+        `INSERT INTO dropship.dropship_order_intake
+           (channel_id,vendor_id,store_connection_id,platform,external_order_id,status,oms_order_id,accepted_at)
+         VALUES ($1,$2,$3,'ebay',$4,'accepted',$5,$6) RETURNING id`,
+        [channelId, vendorId, storeId, mode, omsId, NOW],
+      );
+      const intakeId = intake.rows[0].id;
+      await pool.query(
+        `INSERT INTO dropship.dropship_order_economics_snapshots
+           (intake_id,vendor_id,store_connection_id,member_id,oms_order_id,currency,retail_subtotal_cents,
+            wholesale_subtotal_cents,shipping_cents,insurance_pool_cents,fees_cents,total_debit_cents,pricing_snapshot)
+         VALUES ($1,$2,$3,$4,$5,'USD',1500,1000,200,0,0,1200,$6)`,
+        [intakeId, vendorId, storeId, memberId, omsId, JSON.stringify({
+          wholesale: { lines: [{ productVariantId: variantId, wholesaleUnitCostCents: 500, quantity: 2 }] },
+        })],
+      );
+      const account = await new PgDropshipWalletRepository(pool).getOrCreateWalletAccount({ vendorId, currency: "USD", now: NOW });
+      await pool.query(
+        `INSERT INTO dropship.dropship_wallet_ledger
+           (wallet_account_id,vendor_id,type,status,amount_cents,reference_type,reference_id,settled_at)
+         VALUES ($1,$2,'order_debit','settled',-1200,'order_intake',$3,$4)`,
+        [account.walletAccountId, vendorId, String(intakeId), NOW],
+      );
+      const rma = await pool.query(
+        `INSERT INTO dropship.dropship_rmas (vendor_id,store_connection_id,intake_id,oms_order_id,status,
+          reason_code,fault_category,return_window_days,requested_at,received_at,updated_at,idempotency_key,request_hash)
+         VALUES ($1,$2,$3,$4,'inspecting','damaged','vendor',30,$5,$5,$5,$6,$7) RETURNING id`,
+        [vendorId, storeId, intakeId, omsId, NOW, "rma-" + mode, "a".repeat(64)],
+      );
+      const rmaId = rma.rows[0].id;
+      const item = await pool.query(
+        `INSERT INTO dropship.dropship_rma_items (rma_id,product_variant_id,source,order_line_index,
+           external_line_item_id,quantity,status,created_at) VALUES ($1,$2,'order',0,'L1',1,'requested',$3) RETURNING id`,
+        [rmaId, variantId, NOW],
+      );
+      const inspect = () => new PgDropshipReturnRepository(pool).processInspection({
+        rmaId, outcome: "approved", faultCategory: "vendor", notes: "Fixture", photos: [],
+        creditCents: 500, feeCents: 0, idempotencyKey: "inspect-" + mode, requestHash: "b".repeat(64),
+        settlement: {
+          creditLedgerType: "return_credit",
+          breakdown: { originalShippingCreditCents: mode === "pool-first" ? 101 : 0 },
+          computed: null, policyVersionId: null, overrideReason: "Fixture",
+        },
+        items: [{ rmaItemId: item.rows[0].id, status: "approved", finalCreditCents: 500, feeCents: 0 }],
+        actor: { actorType: "admin", actorId: "tester" }, now: NOW,
+      });
+      const stop = async (rollback = false) => {
+        const client = await pool.connect();
+        try {
+          await client.query("BEGIN");
+          const result = await postMarketplaceCancelRefundWithClient(client, { vendorId, intakeId, at: NOW });
+          await client.query(rollback ? "ROLLBACK" : "COMMIT");
+          return result;
+        } catch (error) {
+          await client.query("ROLLBACK");
+          throw error;
+        } finally {
+          client.release();
+        }
+      };
+      const conflict = { code: "DROPSHIP_RETURN_CREDIT_EXCEEDS_ORDER_DEBIT" };
+      if (mode === "pool-first") {
+        const reviewRepo = new PgDropshipNoInspectionReviewRepository(pool);
+        const review = await pool.query(
+          `INSERT INTO dropship.dropship_rmas (vendor_id,store_connection_id,intake_id,oms_order_id,status,
+             reason_code,fault_category,return_window_days,requested_at,received_at,updated_at,idempotency_key,request_hash)
+           VALUES ($1,$2,$3,$4,'no_inspection_review','damaged','carrier',30,$5,$5,$5,'pool-first',$6) RETURNING id`,
+          [vendorId, storeId, intakeId, omsId, NOW, "c".repeat(64)],
+        );
+        const reviewId = review.rows[0].id;
+        await pool.query(
+          `INSERT INTO dropship.dropship_rma_items (rma_id,product_variant_id,source,order_line_index,
+             external_line_item_id,quantity,status,created_at) VALUES ($1,$2,'order',0,'L1',1,'requested',$3)`,
+          [reviewId, variantId, NOW],
+        );
+        expect(await reviewRepo.getPoolCreditBasis({ rmaId: reviewId })).toMatchObject({
+          wholesaleProductCents: 500, allocatedShippingCents: 100,
+        });
+        await reviewRepo.approveReview({
+          rmaId: reviewId, vendorId, creditCents: 600, allocatedShippingCents: 100, currency: "USD",
+          reason: "Fixture", policyVersionId: null, idempotencyKey: "approve-pool-first", requestHash: "d".repeat(64),
+          actor: { actorType: "admin", actorId: "tester" }, now: NOW,
+        });
+        // 600 + 500 fits the gross limit. 100 + 101 exceeds the shipping limit alone.
+        await expect(inspect()).rejects.toMatchObject(conflict);
+        expect(await stop()).toMatchObject({ cashCents: 600 });
+      } else if (mode === "concurrent") {
+        const [credit, refund] = await Promise.allSettled([inspect(), stop()]);
+        if (credit.status === "rejected") expect(credit.reason).toMatchObject(conflict);
+        expect(refund).toMatchObject({ status: "fulfilled", value: { cashCents: credit.status === "fulfilled" ? 700 : 1200 } });
+      } else if (mode === "stop-first") {
+        expect(await stop()).toMatchObject({ cashCents: 1200 });
+        await expect(inspect()).rejects.toMatchObject(conflict);
+      } else {
+        if (mode === "rollback") expect(await stop(true)).toMatchObject({ cashCents: 1200 });
+        await inspect();
+        expect(await stop()).toMatchObject({ cashCents: 700 });
+        expect(await inspect()).toMatchObject({ idempotentReplay: true });
+      }
+      expect(await stop()).toMatchObject({ replayed: true });
+      const totals = await pool.query(
+        `SELECT available_balance_cents::int AS balance, SUM(amount_cents)::int AS net
+         FROM dropship.dropship_wallet_accounts a JOIN dropship.dropship_wallet_ledger l ON l.wallet_account_id = a.id
+         WHERE a.id = $1 GROUP BY a.id`, [account.walletAccountId],
+      );
+      expect(totals.rows).toEqual([{ balance: 1200, net: 0 }]);
+    },
+  );
+
   it("enforces member RMA entitlement, pro-rates partial shipping, records carrier pool payouts, and prevents points-to-cash laundering (DRP-R07)", async () => {
     const { vendorId, memberId, storeId } = await createSeededVendor("rma-fences");
     const returnRepo = new PgDropshipReturnRepository(pool);
@@ -684,6 +988,14 @@ describeWithDb.sequential("Dropship Batch 1 Financial Fences (PostgreSQL 17)", (
           },
         }),
       ],
+    );
+
+    const account = await walletRepo.getOrCreateWalletAccount({ vendorId, currency: "USD", now: NOW });
+    await pool.query(
+      `INSERT INTO dropship.dropship_wallet_ledger
+         (wallet_account_id, vendor_id, type, status, amount_cents, reference_type, reference_id, settled_at)
+       VALUES ($1, $2, 'order_debit', 'settled', -2800, 'order_intake', $3, $4)`,
+      [account.walletAccountId, vendorId, String(intakeId1), NOW],
     );
 
     // Member RMA #1 omits `source` (previously defaulted to 'legacy' and bypassed entitlement!).

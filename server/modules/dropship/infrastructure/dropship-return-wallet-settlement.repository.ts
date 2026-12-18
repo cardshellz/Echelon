@@ -1,3 +1,4 @@
+import { planLockedReturnCredit } from "./dropship-order-credit";
 import { DropshipError } from "../domain/errors";
 import type {
   DropshipReturnWalletSettlementPort,
@@ -23,6 +24,30 @@ implements DropshipReturnWalletSettlementPort {
   async post(input: PostDropshipReturnSettlementInput): Promise<DropshipWalletSettlementEntry[]> {
     validateInput(input);
     if (input.grossCreditCents === 0 && input.totalFeeCents === 0) return [];
+
+    if (input.grossCreditCents > 0) {
+      // Returns inserted the settlement in this transaction. Exclude only that
+      // pending row and use its persisted shipping amount and case identity.
+      const result = await input.tx.query<{ oms_order_id: string; original_shipping_credit_cents: string }>(
+        `SELECT rc.oms_order_id, s.original_shipping_credit_cents
+         FROM returns.return_case_vendor_settlements s
+         JOIN returns.return_cases rc ON rc.id = s.return_case_id
+         WHERE s.id = $1 AND rc.id = $2 AND s.vendor_id = $3 AND s.currency = $4 AND s.gross_credit_cents = $5`,
+        [input.vendorSettlementId, input.returnCaseId, input.vendorId, input.currency, input.grossCreditCents],
+      );
+      const settlement = result.rows[0];
+      if (!settlement) throw invalid("Missing matching return settlement.");
+      await planLockedReturnCredit(input.tx, {
+        vendorId: input.vendorId,
+        intakeId: null,
+        omsOrderId: positiveInteger(settlement.oms_order_id, "OMS order"),
+        creditCents: input.grossCreditCents,
+        shippingCents: nonNegativeInteger(settlement.original_shipping_credit_cents, "shipping credit"),
+        currency: input.currency,
+        allowRewards: false,
+        excludeSettlementId: input.vendorSettlementId,
+      });
+    }
 
     let account = await getOrCreateAccount(input.tx, input);
     const entries: DropshipWalletSettlementEntry[] = [];

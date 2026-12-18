@@ -1,6 +1,8 @@
 import type { Pool } from "pg";
 import { pool as defaultPool } from "../../../db";
 import { DropshipError } from "../domain/errors";
+import { PgDropshipOrderProcessingRepository } from "./dropship-order-processing.repository";
+import type { DropshipClock } from "../application/dropship-ports";
 import type { NormalizedDropshipOrderPayload } from "../application/dropship-order-intake-service";
 import type {
   DropshipOrderAcceptanceWorkflowContext,
@@ -17,7 +19,10 @@ interface OrderAcceptanceContextRow {
 }
 
 export class PgDropshipOrderAcceptanceWorkflowRepository implements DropshipOrderAcceptanceWorkflowRepository {
-  constructor(private readonly dbPool: Pool = defaultPool) {}
+  constructor(
+    private readonly dbPool: Pool = defaultPool,
+    private readonly clock: DropshipClock = { now: () => new Date() },
+  ) {}
 
   async loadOrderAcceptanceContext(input: {
     vendorId: number;
@@ -53,13 +58,28 @@ export class PgDropshipOrderAcceptanceWorkflowRepository implements DropshipOrde
       );
     }
 
-    return {
+    const context = {
       intakeId: row.id,
       vendorId: row.vendor_id,
       storeConnectionId: row.store_connection_id,
       defaultWarehouseId: readOrderProcessingDefaultWarehouseId(row.config ?? {}),
       normalizedPayload: row.normalized_payload,
       stagedShippingQuoteSnapshotId: readStagedShippingQuoteSnapshotId(row),
+    };
+    // Staging freezes the original quote. Only new quotes resolve current store listings.
+    if (context.stagedShippingQuoteSnapshotId !== null) return context;
+    const items = await new PgDropshipOrderProcessingRepository(this.dbPool).resolveQuoteItems({
+      intake: context, now: this.clock.now(),
+    });
+    return {
+      ...context,
+      normalizedPayload: {
+        ...context.normalizedPayload,
+        lines: items.map(item => ({
+          ...context.normalizedPayload.lines[item.lineIndex],
+          productVariantId: item.productVariantId,
+        })),
+      },
     };
   }
 }

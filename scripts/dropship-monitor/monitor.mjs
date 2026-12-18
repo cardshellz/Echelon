@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { CHECK_INTERVAL_MS } from "./rehearsal.mjs";
 import { HEARTBEAT_PATH, evaluateHeartbeat } from "./heartbeat.mjs";
+import { ESCALATION_MS, canReconcile, incidentState, pendingPage, transition } from "./policy.mjs";
 
-const ESCALATION_MS = 10 * CHECK_INTERVAL_MS;
 const MAX_CLOCK = 8_640_000_000_000_000 - ESCALATION_MS;
 const isTime = at => Number.isSafeInteger(at) && at >= 0 && at <= MAX_CLOCK;
 
@@ -99,8 +99,7 @@ export function status(db) {
     FROM monitor LEFT JOIN incidents ON resolved IS NULL AND superseded_by IS NULL
   `).get();
   const incident = row.id === null ? null : row;
-  let state = sampled === null ? "unknown" : health_streak ? "healthy" : "suspect";
-  if (incident) state = health_streak === 2 ? "awaiting_reconciliation" : "open";
+  const state = incidentState(sampled, health_streak, incident);
   const mode = new URL(target).pathname === HEARTBEAT_PATH ? "archon" : "portal";
   const result = { mode, sampled, state, incident, health_streak };
   if (mode === "portal") return result;
@@ -139,23 +138,18 @@ async function observe(db, now, probe, clock) {
   if (previous.sampled !== null && now < previous.sampled + CHECK_INTERVAL_MS) return null;
 
   const action = await sampleProbe(db, previous, now, probe, clock);
-  const healthy = action === "HEALTHY";
-  const streak = healthy ? Math.min(previous.health_streak + 1, 2) : 0;
+  const { target } = db.prepare("SELECT target FROM monitor").get();
+  const { id, streak, event } = transition(previous, action, new URL(target).host, now);
   db.prepare("UPDATE monitor SET sampled=?, health_streak=?").run(now, streak);
-  let id = previous.incident?.id ?? null;
-  const relapse = previous.incident?.rearmed === 1 && previous.health_streak === 0;
-  if (!healthy && (previous.state === "suspect" || relapse)) {
-    const { target } = db.prepare("SELECT target FROM monitor").get();
-    const prefix = previous.mode === "archon" ? "g06w-" : "g06-";
-    id = prefix + new URL(target).host + "-" + now;
-    if (relapse) {
+  if (event === "OPEN" || event === "RELAPSE") {
+    if (event === "RELAPSE") {
       // Link the previous generation without fabricating human reconciliation.
       db.prepare("UPDATE incidents SET superseded_by=? WHERE id=?").run(id, previous.incident.id);
     }
     db.prepare("INSERT INTO incidents(id,opened) VALUES (?,?)").run(id, now);
-    if (relapse) record(db, now, "RELAPSE", id, "monitor", previous.incident.id);
+    if (event === "RELAPSE") record(db, now, "RELAPSE", id, "monitor", previous.incident.id);
     else record(db, now, "OPEN", id);
-  } else if (streak === 2 && previous.incident?.rearmed === 0) {
+  } else if (event === "REARMED") {
     db.prepare("UPDATE incidents SET rearmed=1 WHERE id=?").run(id);
     record(db, now, "REARMED", id);
   }
@@ -163,21 +157,10 @@ async function observe(db, now, probe, clock) {
   return action;
 }
 
-function pendingPage(incident, route, now, cause) {
-  if (!incident || incident.acknowledged !== null || incident.resolved !== null) return null;
-  if (route === "primary" && incident.primary_received !== null) return null;
-  if (route === "backup" && (incident.backup_received !== null || now < incident.opened + ESCALATION_MS)) return null;
-  return Object.freeze({
-    id: incident.id + "-" + route, incidentId: incident.id, route,
-    severity: "P1", cause, openedAtMs: incident.opened,
-  });
-}
-
 async function dispatch(db, now, route, deliver) {
   const { incident, sampled, mode } = status(db);
   if (sampled !== now) return null;
-  const cause = mode === "archon" ? "ARCHON_HEARTBEAT_FAILED" : "PROCESS_LIVENESS_FAILED";
-  const page = pendingPage(incident, route, now, cause);
+  const page = pendingPage(incident, route, now, mode);
   if (!page) return null;
   let action;
   try {
@@ -223,8 +206,7 @@ export function respond(db, command, id, actor, evidence, now) {
         record(db, now, "ACK", id, actor, evidence);
       }
     } else {
-      if (incident.acknowledged === null || now < incident.acknowledged ||
-          before.state !== "awaiting_reconciliation" || now >= before.sampled + CHECK_INTERVAL_MS) {
+      if (!canReconcile(before, now)) {
         throw new Error("RECONCILIATION_BLOCKED");
       }
       db.prepare("UPDATE incidents SET resolved=? WHERE id=?").run(now, id);

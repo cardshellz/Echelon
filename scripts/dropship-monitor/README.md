@@ -1,5 +1,7 @@
 # G06 · External portal and Archon checks
 
+For the scheduled Worker option, see [the independent Worker runbook](./worker/README.md). It checks both targets in one SQLite Durable Object and ships disabled. Use separate state and receivers for drills. Running both implementations against production simultaneously can duplicate alerts.
+
 ## Safe local verification
 
 Run from the repository root with Node 24.19.0. No npm install, secrets or deployed endpoints are needed.

@@ -32,6 +32,18 @@ describe.skipIf(!guarded).sequential("dropship monitor aggregates (PostgreSQL)",
       );
       CREATE TEMP TABLE dropship_order_acceptance_stages (intake_id integer, state text);
       CREATE TEMP TABLE dropship_wallet_accounts (vendor_id integer, updated_at timestamptz);
+      CREATE TEMP TABLE dropship_auto_reload_attempts (
+        status text, failure_code text, created_at timestamptz, wallet_ledger_id integer, vendor_id integer,
+        funding_method_id integer, currency text, credit_amount_cents bigint, provider_payment_intent_id text,
+        id bigint GENERATED ALWAYS AS IDENTITY
+      );
+      CREATE TEMP TABLE dropship_audit_events (
+        vendor_id integer, entity_type text, entity_id text, event_type text, payload jsonb
+      );
+      CREATE TEMP TABLE dropship_wallet_ledger (
+        vendor_id integer, funding_method_id integer, currency text, reference_type text, reference_id text,
+        type text, amount_cents bigint, status text
+      );
     `);
     // Only redirect the schema qualifier. Run the real transaction and bound statement on this session.
     const isolated = {
@@ -62,8 +74,49 @@ describe.skipIf(!guarded).sequential("dropship monitor aggregates (PostgreSQL)",
     `, [now]);
     expect(await observeDropship(reader, () => now)).toEqual({
       version: 1, observedAtMs: now.getTime(), oldestDueOrderAgeMs: null,
-      oldestPollAgeMs: 12 * minute, unpolledStores: 1, uncertainPayments: null,
+      oldestPollAgeMs: 12 * minute, unpolledStores: 1, uncertainPayments: 0,
     });
+  });
+
+  it("counts ambiguous and stale reloads without counting ordinary processing or resolved attempts", async () => {
+    await pool.query(`
+      INSERT INTO pg_temp.dropship_auto_reload_attempts (status, failure_code, created_at) VALUES
+        ('in_flight','LOST_RESPONSE',$1), ('in_flight',NULL,$1::timestamptz - INTERVAL '15 minutes'),
+        ('in_flight',NULL,$1::timestamptz - INTERVAL '14 minutes 59 seconds'),
+        ('processing',NULL,$1::timestamptz - INTERVAL '1 day'), ('failed','DROPSHIP_STRIPE_CARD_DECLINED',$1), ('succeeded',NULL,$1)
+    `, [now]);
+    expect((await observeDropship(reader, () => now)).uncertainPayments).toBe(2);
+    await pool.query("UPDATE pg_temp.dropship_auto_reload_attempts SET status = 'succeeded' WHERE status = 'in_flight'");
+    expect((await observeDropship(reader, () => now)).uncertainPayments).toBe(0);
+  });
+
+  it("keeps a failed historical charge visible until the exact vendor, method and credit match", async () => {
+    await pool.query(`
+      INSERT INTO pg_temp.dropship_auto_reload_attempts VALUES
+        ('failed','LOST_RESPONSE',$1,NULL,42,9,'USD',10000,'pi_test')
+    `, [now]);
+    await pool.query(`
+      INSERT INTO pg_temp.dropship_wallet_ledger VALUES
+        (43,9,'USD','stripe_payment_intent','pi_test','funding',10000,'settled'),
+        (42,9,'USD','stripe_payment_intent','pi_test','funding',9999,'settled')
+    `);
+    expect((await observeDropship(reader, () => now)).uncertainPayments).toBe(1);
+    await pool.query("UPDATE pg_temp.dropship_wallet_ledger SET amount_cents = 10000 WHERE vendor_id = 42");
+    expect((await observeDropship(reader, () => now)).uncertainPayments).toBe(0);
+  });
+
+  it("accepts provider failure only when the intent, vendor and reservation match the durable event", async () => {
+    const { rows } = await pool.query(
+      `INSERT INTO pg_temp.dropship_auto_reload_attempts (status, failure_code, created_at, vendor_id, provider_payment_intent_id)
+       VALUES ('failed','DROPSHIP_AUTO_RELOAD_PROVIDER_FAILED',$1,42,'pi_declined') RETURNING id`, [now],
+    );
+    expect((await observeDropship(reader, () => now)).uncertainPayments).toBe(1);
+    await pool.query(
+      `INSERT INTO pg_temp.dropship_audit_events VALUES
+       (42,'stripe_payment_intent','pi_declined','wallet_auto_reload_provider_failed',jsonb_build_object('attemptId', $1::bigint))`,
+      [rows[0].id],
+    );
+    expect((await observeDropship(reader, () => now)).uncertainPayments).toBe(0);
   });
 
   it.each([

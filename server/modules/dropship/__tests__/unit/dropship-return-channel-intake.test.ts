@@ -326,6 +326,22 @@ describe("DropshipReturnIntakeService", () => {
     expect(bySku).toEqual([{ productVariantId: 777, quantity: 2 }]);
   });
 
+  it("does not substitute the first matching SKU for another or unknown line", () => {
+    const order = { ...makeOrderReference(), lines: [
+      { externalLineItemId: "one", sku: "SAME", productVariantId: 1 },
+      { externalLineItemId: "two", sku: "SAME", productVariantId: 2 },
+    ] };
+    const map = (ids: (string | null)[]) => mapDraftItemsToOrder({
+      order, draft: makeDraft({ items: ids.map((externalLineItemId, index) => ({
+        channelLineId: String(index), externalLineItemId, sku: "SAME", quantity: 1,
+      })) }),
+    });
+    expect(map(["two"])).toEqual([{ productVariantId: 2, quantity: 1 }]);
+    expect(map(["missing"])).toEqual([]);
+    expect(map([null])).toEqual([]);
+    expect(map(["one", null])).toEqual([]);
+  });
+
   it("builds deterministic idempotency keys and RMA numbers", () => {
     expect(buildReturnIntakeIdempotencyKey({ storeConnectionId: 5, channelReturnId: "ret-1" }))
       .toBe("dropship:return-intake:5:ret-1");

@@ -59,6 +59,7 @@ import {
   describeHoldTimeLine,
   describeIntro,
   describeMandate,
+  describeOrderChargeLimits,
   describeAdvanceStanding,
   describeNegativeBalance,
   describePendingBalance,
@@ -476,13 +477,16 @@ describe("copy", () => {
     const lines = describeMandate(terms);
     expect(lines).toHaveLength(6);
     expect(lines[0]).toBe("Debit Chase ending in 1234 whenever an order takes your balance below your reserve of $250, and at the daily check: your top-up amount of $250 (your reserve), or more if that alone would not bring you back to $250. No fee. Money already on its way counts, so the same gap is not debited twice.");
-    expect(lines[1]).toContain("While your account is active, charge Visa ending in 4242 only when an order needs more than your available balance: the shortfall plus the 3% card fee, whatever its size (up to $5,000)");
-    expect(lines[1]).toContain("even while a bank top-up is still landing or your autopay source cannot be charged");
-    expect(lines[1]).toContain("a $75 order with $20 available charges $55 + $1.65");
+    expect(lines[1]).toContain("Charge only the remaining order shortfall plus the agreed 3% card fee.");
+    expect(lines[1]).toContain("A pending bank transfer counts only if you qualify for an advance.");
+    expect(lines[1]).toContain("A $75 order with $20 available charges $55 + $1.65 fee");
     expect(lines[1]).toContain("If a return fee has taken your balance below zero, the shortfall includes that amount.");
-    expect(lines[2]).toBe("Routine top-ups never take more than $500 in one charge — the larger of your reserve and your top-up amount. A held order is different: your backup card is charged its whole shortfall, up to $5,000, the most any single payment may be. An order short by more than $5,000 is not charged: it waits for you to add money and is cancelled if still unpaid after 48 hours. We email you 2 hours before that.");
+    expect(lines[2]).toContain("The full order shortfall plus any agreed card fee must fit your $500 single-charge limit and the $5,000 program limit.");
+    expect(lines[2]).toContain("If it exceeds a limit, we take no partial payment.");
+    expect(lines[2]).toContain("The .ops payment hold expires after 48 hours. We email you 2 hours before it expires.");
+    expect(lines[2]).toContain("Check the marketplace separately for cancellation status.");
     expect(lines[3]).toContain("first daily check after you activate (about midnight UTC)");
-    expect(lines[3]).toContain("Adding money by card now avoids that");
+    expect(lines[3]).toContain("You can add money by card now");
     expect(lines[3]).toContain("debits Chase ending in 1234 for your top-up amount ($250), or more if that alone would not reach $250");
     expect(lines[4]).toContain("before it lands");
     expect(lines[4]).toContain("We do not retry");
@@ -499,17 +503,28 @@ describe("copy", () => {
     expect(chosen[2]).toContain("Routine top-ups never take more than $400 in one charge");
   });
 
+  it("checks the full example including fees against both limits and never promises cancellation", () => {
+    for (const limits of [{ limitCents: 5664 }, { chargeCeilingCents: 5664 }]) {
+      const mandate = describeMandate({ ...terms, ...limits });
+      expect(mandate[1]).toContain("would need $56.65. That exceeds a limit");
+      expect(mandate[1]).toContain("without a card charge");
+      expect(mandate.join(" ")).not.toMatch(/is cancelled|whatever its size|goes out at once/);
+    }
+    expect(describeMandate({ ...terms, limitCents: 5665 })[1]).toContain("charges $55 + $1.65 fee");
+    expect(describeOrderChargeLimits(null, 500000)).toContain("must fit the $5,000 program limit");
+  });
+
   it("words the card mandate with the routine top-up's fee and the bank-return clause", () => {
     const lines = describeMandate({ ...terms, sourceRail: "stripe_card", sourceLabel: "Visa ending in 4242", floorCents: 10_000, limitCents: 25_000 });
     expect(lines[0]).toBe("Charge Visa ending in 4242, plus the 3% fee, whenever an order takes your balance below your reserve of $100, and at the daily check: your top-up amount of $100 (your reserve), or more if that alone would not bring you back to $100 ($100 + $3 = $103 for a routine top-up).");
     expect(lines[1]).toContain("Visa ending in 4242 is also your backup card");
-    expect(lines[1]).toContain("whatever its size (up to $5,000)");
+    expect(lines[2]).toContain("your $250 single-charge limit and the $5,000 program limit");
     expect(lines[1]).toContain("If a return fee has taken your balance below zero, the shortfall includes that amount.");
     expect(lines[3]).toContain("charges Visa ending in 4242 your top-up amount ($100), or more if that alone would not reach $100");
     expect(lines[4]).toContain("or a bank transfer you started is returned before it lands");
-    expect(describePlanSentence({ ...terms, sourceRail: "stripe_card", sourceLabel: "Visa ending in 4242", floorCents: 10_000 })).toBe("In one sentence: you keep a $100 reserve in your wallet, topped up by $100 from your Visa ending in 4242 at 3%; the same card covers any shortfall.");
-    expect(describePlanSentence(terms)).toBe("In one sentence: you keep a $250 reserve in your wallet; when an order takes it lower, autopay pulls $250 from your bank for free, and your Visa ending in 4242 covers any shortfall plus 3%.");
-    expect(describePlanSentence({ ...terms, topUpCents: 40_000 })).toContain("autopay pulls $400 from your bank for free");
+    expect(describePlanSentence({ ...terms, sourceRail: "stripe_card", sourceLabel: "Visa ending in 4242", floorCents: 10_000 })).toBe("Your reserve is $100. Autopay pulls $100 from Visa ending in 4242 at 3%. Visa ending in 4242 can cover order shortfalls within your limits.");
+    expect(describePlanSentence(terms)).toBe("Your reserve is $250. Autopay pulls $250 from your bank for free. Visa ending in 4242 can cover order shortfalls within your limits.");
+    expect(describePlanSentence({ ...terms, topUpCents: 40_000 })).toContain("Autopay pulls $400 from your bank for free");
   });
 
   it("pins the rules page: six topics, each a lead and its detail, quoting only the values the server enforces", () => {
@@ -529,8 +544,8 @@ describe("copy", () => {
     expect(intro.topics[1].detail).toBe("Your reserve decides your tier: $50 for the Pack tier (singles, packs and inner packs), or $500 for the Case tier, which adds cases. A tier turns on once your balance also reaches its amount; bank transfers on their way count. After that it stays on while your reserve covers it, even if an order briefly takes your balance lower, because autopay tops it back up. If Card Shellz raises a tier's amount, vendors already in the tier keep it for 14 days after the notice; raise your reserve before then to keep it.");
     expect(intro.topics[2].detail).toBe("You choose the reserve you keep — at least $50, or $500 for the Case tier. Whenever an order takes your balance below it, and at a daily check, autopay pulls a top-up from your bank account or card: your top-up amount, which is your reserve unless you set another, or more if that alone would not reach your reserve. Money already on its way counts, so the same gap is never pulled twice. Routine top-ups never take more than the larger of your reserve and your top-up amount in one charge. You can also add money yourself at any time.");
     expect(intro.topics[3].detail).toBe("A bank account costs nothing and takes up to 5 business days to land (our estimate). A card lands at once and costs 3% on top of the amount, whether autopay charged it, you added money yourself, or it covered an order. USDC costs nothing." + REWARDS_RULE);
-    expect(intro.topics[4].detail).toBe("Money that has landed pays for orders first. A bank transfer still on its way can pay too, once the account it comes from qualifies — a business account, a balance we could read when it was linked, and one earlier transfer from it landed — for a 1% fee on the amount used, at most $500 outstanding at a time. If an order still needs more than your balance, we charge your backup card for the whole difference plus 3%, up to $5,000 in one payment, and send the order out. An order the card cannot cover waits 48 hours for you to add money, then is cancelled.");
-    expect(intro.topics[5].detail).toBe("Selling pauses: your listings show no stock, and orders already waiting are cancelled after your hold time (48 hours). We email you, and we do not retry the charge ourselves. A payment your bank takes back after it landed is taken out of your wallet the same way. Selling starts again on its own once your balance is back at your reserve.");
+    expect(intro.topics[4].detail).toBe("Money that has landed pays for orders first. A bank transfer still on its way can pay too, once the account it comes from qualifies — a business account, a balance we could read when it was linked, and one earlier transfer from it landed — for a 1% fee on the amount used, at most $500 outstanding at a time. Your backup card can cover only the remaining shortfall plus 3%. The total must fit your single-charge limit and the $5,000 program limit. Otherwise we take no partial payment and the order waits 48 hours for you to add money.");
+    expect(intro.topics[5].detail).toBe("Selling pauses and your listings show no stock. The .ops payment hold expires after 48 hours. Check the marketplace separately for cancellation status. We email you, and we do not retry the charge ourselves. A payment your bank takes back after it landed is taken out of your wallet the same way. Selling starts again on its own once your balance is back at your reserve.");
     // USDC is named only where a deposit address exists, and never with a timing claim: nothing in the code watches the chain.
     const noUsdc = describeIntro({ cardFundingFeeBps: 300, usdcOffered: false, holdTimeoutMinutes: 2_880, limits });
     expect(noUsdc.topics[3].detail).not.toContain("USDC");
@@ -548,7 +563,7 @@ describe("copy", () => {
     expect(other.topics[3].detail).toContain("costs 2.5% on top of the amount");
     expect(other.topics[4].detail).toContain("for a 1.5% fee on the amount used, at most $1,000 outstanding at a time");
     expect(other.topics[4].detail).toContain("waits 12 hours for you to add money");
-    expect(other.topics[5].detail).toContain("after your hold time (12 hours)");
+    expect(other.topics[5].detail).toContain("The .ops payment hold expires after 12 hours");
     // The old vocabulary is gone from the rules page.
     const whole = [intro.lede, ...intro.topics.flatMap((topic) => [topic.lead, topic.detail])].join(" ");
     expect(whole).not.toMatch(/single top-up limit|Never charge more than|step 5|floor|auto-reload|backstop/);
@@ -558,17 +573,17 @@ describe("copy", () => {
     const off = describeIntro({ cardFundingFeeBps: 300, usdcOffered: true, holdTimeoutMinutes: 2_880, limits: { ...limits, rewardsRateBankBps: 0, rewardsRateUsdcBps: 0, rewardsRateCardBps: 0 } });
     expect([off.lede, ...off.topics.flatMap((topic) => [topic.lead, topic.detail])].join(" ")).not.toMatch(/reward/i);
     expect(noUsdc.topics[3].detail).toContain(" A bank transfer earns 1% in rewards points when it lands; a card charge earns none.");
-    expect(describeActivationTopUp({ cardFundingFeeBps: 300 })).toBe("Your first automatic top-up runs on the first daily check after you activate (about midnight UTC). Until it lands, orders are charged to your backup card at 3%. Adding money by card now avoids that.");
-    expect(describeHoldTimeLine(120)).toContain("for orders held from now on");
-    expect(describeHoldTimeLine(120)).toContain("We email you 2 hours before.");
+    expect(describeActivationTopUp({ cardFundingFeeBps: 300 })).toBe("Your first automatic top-up runs on the first daily check after you activate (about midnight UTC). Until then, your backup card can cover order shortfalls at 3% within your limits. You can add money by card now.");
+    expect(describeHoldTimeLine(120)).toContain("to orders held from now on");
+    expect(describeHoldTimeLine(120)).toContain("We email you 2 hours before it expires.");
     expect(describePendingBalance(25_000)).toBe("$250 on the way — a bank transfer takes up to 5 business days (our assumption) to land; this money cannot pay orders yet.");
     expect(describePendingBalance(25_000, advance({ headroomCents: 20_000 }))).toBe("$250 on the way — a bank transfer takes up to 5 business days (our assumption) to land; up to $200 of it can pay for orders now, for a 1% fee on the amount used.");
     expect(describePendingBalance(25_000, advance({ headroomCents: 40_000 }))).toContain("up to $250 of it can pay for orders now");
     expect(describePendingBalance(25_000, advance({ headroomCents: 0 }))).toContain("this money cannot pay orders yet.");
-    expect(describeRoleGap("backupCard", { holdTimeoutMinutes: 2_880, holdExpiryWarningMinutes: 120 })).toContain("we email you 2 hours before");
+    expect(describeRoleGap("backupCard", { holdTimeoutMinutes: 2_880, holdExpiryWarningMinutes: 120 })).toContain("We email you 2 hours before");
     expect(describeRoleGap("backupCard", { holdTimeoutMinutes: 2_880, holdExpiryWarningMinutes: 120 })).not.toContain("ending in");
     expect(describeRoleGap("source", { holdTimeoutMinutes: 2_880, holdExpiryWarningMinutes: 120 })).toContain("Autopay source needed");
-    expect(describeRoleGap("source", { holdTimeoutMinutes: 2_880, holdExpiryWarningMinutes: 120 })).toContain("Held orders are still covered by your backup card.");
+    expect(describeRoleGap("source", { holdTimeoutMinutes: 2_880, holdExpiryWarningMinutes: 120 })).toContain("Your backup card can cover shortfalls within your limits.");
   });
 
   it("says why a source is preselected, and claims a half-finished setup only when there is one", () => {
@@ -1044,11 +1059,11 @@ describe("the add-money step's terms per way to pay", () => {
       "Takes up to 5 business days (our assumption) to land, and counts toward your reserve as soon as it shows as on the way.",
       "Earns 1% in rewards points once it lands.",
       "A business bank account can qualify to pay for orders while a transfer is still on the way; a personal account pays only once the money lands.",
-      "While it is on the way, an order it cannot pay for is charged to Visa ending in 4242 for the shortfall plus 3%.",
+      "While it is on the way, Visa ending in 4242 can cover the remaining order shortfall plus 3% within your limits.",
       WALLET_CLOSURE_REFUND_FEE_SENTENCE,
     ]);
     // A zero card fee drops the fee clause rather than promising "plus 0%".
-    expect(describeDepositRail({ ...bank, advance: null, cardFundingFeeBps: 0 })[4]).toBe("While it is on the way, an order it cannot pay for is charged to Visa ending in 4242 for the shortfall.");
+    expect(describeDepositRail({ ...bank, advance: null, cardFundingFeeBps: 0 })[4]).toBe("While it is on the way, Visa ending in 4242 can cover the remaining order shortfall within your limits.");
     // A bank rate of zero while the card earns: the bullet says so; the program off: no bullet.
     expect(describeDepositRail({ ...bank, advance: null, rewardsRates: { rewardsRateBankBps: 0, rewardsRateUsdcBps: 0, rewardsRateCardBps: 100 } })[2]).toBe("Earns no rewards points.");
     expect(describeDepositRail({ ...bank, advance: null, rewardsRates: { rewardsRateBankBps: 0, rewardsRateUsdcBps: 0, rewardsRateCardBps: 0 } })).toHaveLength(5);
@@ -1091,19 +1106,19 @@ describe("no card fee (funding design phase 7)", () => {
 
   it("words the bank and card mandates, the plan sentence and the activation lines without a fee", () => {
     const bank = describeMandate(free);
-    expect(bank[1]).toContain("the shortfall with no card fee, whatever its size (up to $5,000)");
-    expect(bank[1]).toContain("a $75 order with $20 available charges $55.");
+    expect(bank[1]).toContain("the remaining order shortfall with no card fee");
+    expect(bank[1]).toContain("A $75 order with $20 available charges $55.");
     expect(bank[5]).toContain("Card charges carry no fee today, and that is the rate you agree to for automatic top-ups and covers; if Card Shellz ever adds a fee, we ask you to confirm before charging one.");
     const card = describeMandate({ ...free, sourceRail: "stripe_card", sourceLabel: "Visa ending in 4242", floorCents: 10_000, limitCents: 25_000 });
     expect(card[0]).toBe("Charge Visa ending in 4242, with no fee, whenever an order takes your balance below your reserve of $100, and at the daily check: your top-up amount of $100 (your reserve), or more if that alone would not bring you back to $100.");
-    expect(card[1]).toContain("is charged the shortfall, whatever its size (up to $5,000), and goes out at once; the next routine top-up then brings the balance back to $100 (no fee)");
+    expect(card[1]).toContain("Charge only the remaining order shortfall with no card fee.");
     expect([...bank, ...card].join(" ")).not.toMatch(/0%|plus 0|\$0\.00 fee/);
-    expect(describePlanSentence(free)).toBe("In one sentence: you keep a $250 reserve in your wallet; when an order takes it lower, autopay pulls $250 from your bank for free, and your Visa ending in 4242 covers any shortfall.");
-    expect(describePlanSentence({ ...free, sourceRail: "stripe_card", sourceLabel: "Visa ending in 4242", floorCents: 10_000 })).toBe("In one sentence: you keep a $100 reserve in your wallet, topped up by $100 from your Visa ending in 4242 with no fee; the same card covers any shortfall.");
-    expect(describeActivationTopUp({ cardFundingFeeBps: 0 })).toContain("orders are charged to your backup card with no fee.");
+    expect(describePlanSentence(free)).toBe("Your reserve is $250. Autopay pulls $250 from your bank for free. Visa ending in 4242 can cover order shortfalls within your limits.");
+    expect(describePlanSentence({ ...free, sourceRail: "stripe_card", sourceLabel: "Visa ending in 4242", floorCents: 10_000 })).toBe("Your reserve is $100. Autopay pulls $100 from Visa ending in 4242 with no fee. Visa ending in 4242 can cover order shortfalls within your limits.");
+    expect(describeActivationTopUp({ cardFundingFeeBps: 0 })).toContain("your backup card can cover order shortfalls with no fee within your limits.");
     expect(describeActivationQuote({ terms: { ...free, sourceRail: "stripe_card", sourceLabel: "Visa ending in 4242", floorCents: 10_000 }, availableCents: 0, pendingCents: 0 }))
       .toBe("Balance now $0, so the first daily check after you activate charges $100 to Visa ending in 4242 (no fee), landing at once.");
-    expect(describeActivationQuote({ terms: free, availableCents: 0, pendingCents: 0 })).toContain("any shortfall goes to Visa ending in 4242 with no fee.");
+    expect(describeActivationQuote({ terms: free, availableCents: 0, pendingCents: 0 })).toContain("Visa ending in 4242 can cover shortfalls with no fee within your limits.");
     expect(describeNegativeBalance({ availableCents: -1_250, advance: null, limitCents: 50_000, cardFundingFeeBps: 0 })).toContain("(order plus the amount below zero).");
   });
 

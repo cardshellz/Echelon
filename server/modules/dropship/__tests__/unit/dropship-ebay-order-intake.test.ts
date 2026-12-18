@@ -365,7 +365,7 @@ describe("EbayDropshipOrderIntakeProvider", () => {
     expect(result.orders.map((order) => order.externalOrderId)).toEqual(["11-11111-11111"]);
   });
 
-  it("names the eBay order and the field when a dropship order cannot be read", async () => {
+  it("preserves the sale and original evidence without inventing cents for invalid retail data", async () => {
     const unreadable = {
       ...makeEbayOrder(),
       pricingSummary: { ...makeEbayOrder().pricingSummary, total: { value: "not-money", currency: "USD" } },
@@ -382,22 +382,15 @@ describe("EbayDropshipOrderIntakeProvider", () => {
       now: () => new Date("2026-05-03T15:30:00.000Z"),
     });
 
-    const failure = await provider.fetchOrders({
+    const batch = await provider.fetchOrders({
       connection: makeProviderConnection(),
       since: new Date("2026-05-03T15:15:00.000Z"),
       until: new Date("2026-05-03T15:30:00.000Z"),
-    }).then(() => null, (error: unknown) => error);
-
-    expect(failure).toBeInstanceOf(DropshipError);
-    expect(failure).toMatchObject({
-      code: "DROPSHIP_EBAY_ORDER_MONEY_INVALID",
-      context: expect.objectContaining({
-        externalOrderId: "11-11111-11111",
-        field: "pricingSummary.total",
-        retryable: false,
-      }),
     });
-    expect((failure as DropshipError).message).toContain("(eBay order 11-11111-11111, field pricingSummary.total)");
+    expect(batch.orders).toHaveLength(1);
+    expect(batch.orders[0].input.normalizedPayload.totals).toBeUndefined();
+    expect(batch.orders[0].input.rawPayload).toMatchObject({ pricingSummary: unreadable.pricingSummary });
+    expect(batch.orders[0].input.normalizedPayload.lines).toHaveLength(1);
   });
 });
 
@@ -626,6 +619,7 @@ describe("DropshipEbayOrderIntakePollService", () => {
       }),
     ]);
     expect(healthService.successes).toHaveLength(1);
+    expect(healthService.successes[0]).toMatchObject({ hadOrderConflict: true });
     expect(logger.warn).toHaveBeenCalledTimes(1);
   });
 

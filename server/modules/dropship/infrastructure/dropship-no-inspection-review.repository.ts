@@ -1,4 +1,6 @@
-import { readIntegerCents } from "@shared/money-read";
+import { allocateOriginalShipping } from "../domain/order-credit";
+import { planLockedReturnCredit } from "./dropship-order-credit";
+import { readIntegerCents, sumCents } from "@shared/money-read";
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
 import type {
@@ -8,7 +10,6 @@ import type {
 import { DropshipError } from "../domain/errors";
 import {
   assertNoCanonicalSettlementOvercreditForRma,
-  assertNoOrderDebitOvercreditForRma,
 } from "./dropship-return.repository";
 import { insertNoInspectionPoolCreditLedgerWithClient } from "./dropship-wallet-ledger.writer";
 
@@ -56,11 +57,12 @@ export class PgDropshipNoInspectionReviewRepository implements DropshipNoInspect
     // pricing-snapshot parsing as the inspection settlement path
     // (dropship-return.repository getOrderEconomics).
     const economics = await this.dbPool.query<{
+      wholesale_subtotal_cents: string | number;
       shipping_cents: string | number;
       currency: string;
       pricing_snapshot: Record<string, unknown> | null;
     }>(
-      `SELECT e.shipping_cents, e.currency, e.pricing_snapshot
+      `SELECT e.wholesale_subtotal_cents, e.shipping_cents, e.currency, e.pricing_snapshot
        FROM dropship.dropship_rmas r
        JOIN dropship.dropship_order_economics_snapshots e ON e.intake_id = r.intake_id
        WHERE r.id = $1
@@ -106,12 +108,18 @@ export class PgDropshipNoInspectionReviewRepository implements DropshipNoInspect
         );
       }
       const quantity = requireSafeInteger(item.quantity, "rma item quantity");
-      wholesaleProductCents += unitCost * quantity;
+      wholesaleProductCents = sumCents([
+        wholesaleProductCents,
+        readIntegerCents(BigInt(unitCost) * BigInt(quantity), "pool item subtotal"),
+      ], "pool wholesale subtotal");
     }
 
     return {
       wholesaleProductCents,
-      allocatedShippingCents: requireSafeInteger(econRow.shipping_cents, "shipping_cents"),
+      allocatedShippingCents: allocateOriginalShipping(
+        wholesaleProductCents, readIntegerCents(econRow.wholesale_subtotal_cents, "wholesale subtotal"),
+        readIntegerCents(econRow.shipping_cents, "shipping"),
+      ),
       currency: econRow.currency,
     };
   }
@@ -120,6 +128,7 @@ export class PgDropshipNoInspectionReviewRepository implements DropshipNoInspect
     rmaId: number;
     vendorId: number;
     creditCents: number;
+    allocatedShippingCents: number;
     currency: string;
     reason: string | null;
     policyVersionId: number | null;
@@ -138,15 +147,16 @@ export class PgDropshipNoInspectionReviewRepository implements DropshipNoInspect
       await client.query("BEGIN");
       const locked = await client.query<{
         id: number;
+        vendor_id: number;
         intake_id: number | null;
         oms_order_id: string | number | null;
         status: string;
       }>(
-        `SELECT id, intake_id, oms_order_id, status FROM dropship.dropship_rmas WHERE id = $1 LIMIT 1 FOR UPDATE`,
+        `SELECT id, vendor_id, intake_id, oms_order_id, status FROM dropship.dropship_rmas WHERE id = $1 LIMIT 1 FOR UPDATE`,
         [input.rmaId],
       );
       const rma = locked.rows[0];
-      if (!rma) {
+      if (!rma || rma.vendor_id !== input.vendorId) {
         throw new DropshipError(
           "DROPSHIP_RMA_NOT_FOUND",
           "Dropship RMA was not found for no-inspection approval.",
@@ -190,12 +200,14 @@ export class PgDropshipNoInspectionReviewRepository implements DropshipNoInspect
         intakeId: rma.intake_id,
         omsOrderId: rma.oms_order_id === null ? null : Number(rma.oms_order_id),
       });
-      await assertNoOrderDebitOvercreditForRma(client, {
-        rmaId: input.rmaId,
+      await planLockedReturnCredit(client, {
+        vendorId: input.vendorId,
+        currency: input.currency,
+        allowRewards: false,
         intakeId: rma.intake_id,
         omsOrderId: rma.oms_order_id === null ? null : Number(rma.oms_order_id),
-        requestedCreditCents: input.creditCents,
-        requestedShippingCreditCents: 0,
+        creditCents: input.creditCents,
+        shippingCents: input.allocatedShippingCents,
       });
 
       // 1. Vendor wallet credit from the pool (insurance_pool_credit).
@@ -204,7 +216,7 @@ export class PgDropshipNoInspectionReviewRepository implements DropshipNoInspect
         currency: input.currency,
         now: input.now,
       });
-      const nextAvailable = account.availableBalanceCents + input.creditCents;
+      const nextAvailable = sumCents([account.availableBalanceCents, input.creditCents], "pool payout balance", true);
       await client.query(
         `UPDATE dropship.dropship_wallet_accounts
          SET available_balance_cents = $2, updated_at = $3
@@ -224,6 +236,7 @@ export class PgDropshipNoInspectionReviewRepository implements DropshipNoInspect
           rmaId: input.rmaId,
           source: "insurance_pool",
           noInspection: true,
+          originalShippingCreditCents: input.allocatedShippingCents,
           policyVersionId: input.policyVersionId,
           approvedBy: input.actor.actorId,
         },
@@ -305,6 +318,7 @@ export class PgDropshipNoInspectionReviewRepository implements DropshipNoInspect
             previousStatus: "no_inspection_review",
             status: "credited",
             creditCents: input.creditCents,
+            originalShippingCreditCents: input.allocatedShippingCents,
             currency: input.currency,
             walletLedgerEntryId,
             poolLedgerEntryId,

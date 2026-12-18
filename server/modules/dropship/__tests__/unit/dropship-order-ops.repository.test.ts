@@ -451,6 +451,25 @@ describe("PgDropshipOrderOpsRepository", () => {
     });
   });
 
+  it("blocks a staff retry when the earlier cancellation outcome is unconfirmed", async () => {
+    const query = vi.fn(async (sql: string, _params?: unknown[]) => {
+      if (sql === "BEGIN" || sql === "ROLLBACK") return { rows: [] };
+      if (sql.includes("FOR UPDATE")) return { rows: [makeActionRow({
+        status: "exception", cancellation_status: "marketplace_cancellation_failed",
+      })] };
+      if (sql.includes("FROM dropship.dropship_audit_events")) return { rows: [
+        { payload: { errorCode: "DROPSHIP_MARKETPLACE_CANCELLATION_UNCONFIRMED" } },
+      ] };
+      throw new Error("Unexpected statement");
+    });
+    const repository = new PgDropshipOrderOpsRepository(makePool(makeClient(query)));
+    await expect(repository.retryMarketplaceCancellation(makeCancellationRetryInput())).rejects.toMatchObject({
+      code: "DROPSHIP_ORDER_OPS_CANCELLATION_STATUS_NOT_RETRYABLE",
+    });
+    expect(query.mock.calls.map(([sql]) => sql)).toContain("ROLLBACK");
+    expect(query.mock.calls.some(([sql]) => sql.trim().startsWith("UPDATE"))).toBe(false);
+  });
+
   it("moves failed marketplace cancellations to retrying without clearing cancellation context", async () => {
     const query = vi.fn(async (sql: string, _params?: unknown[]) => {
       const sqlText = String(sql);

@@ -69,7 +69,7 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
       // for platforms this check does not cover.
       const result = await client.query<ClaimedCancellationCandidateRow>(
         `WITH candidates AS (
-           SELECT oi.id,
+           SELECT oi.id, oi.cancellation_status AS previous_cancellation_status,
                   CASE
                     WHEN oi.platform <> 'ebay' THEN NULL
                     WHEN jsonb_typeof(oi.raw_payload->'lineItems') IS DISTINCT FROM 'array' THEN false
@@ -138,7 +138,7 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
                    oi.external_order_id, oi.external_order_number, oi.source_order_id,
                    oi.normalized_payload->>'orderedAt' AS ordered_at,
                    oi.rejection_reason,
-                   oi.cancellation_status,
+                   candidates.previous_cancellation_status AS cancellation_status,
                    candidates.only_dropship_lines`,
         [
           input.now,
@@ -239,6 +239,7 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
           previousCancellationStatus: input.candidate.cancellationStatus,
           cancellationStatus,
           errorCode: input.errorCode,
+          externalCancellationId: input.externalCancellationId ?? null,
           errorMessage: input.errorMessage,
           retryable: input.retryable,
           exhaustedRetries,

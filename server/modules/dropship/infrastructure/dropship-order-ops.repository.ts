@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
 import { DropshipError } from "../domain/errors";
+import { UNCONFIRMED_CANCELLATION } from "../domain/remote-cancellation";
 import { isDropshipStoreConnectionLaunchReady } from "../domain/store-connection";
 import type { DropshipOrderIntakeStatus, NormalizedDropshipOrderPayload } from "../application/dropship-order-intake-service";
 import type { DropshipOrderOpsCancellationStatus } from "../application/dropship-order-ops-dtos";
@@ -558,6 +559,13 @@ export class PgDropshipOrderOpsRepository implements DropshipOrderOpsRepository 
       }
 
       const failureAudit = await loadLatestCancellationFailureAudit(client, input.intakeId);
+      if (failureAudit?.errorCode === UNCONFIRMED_CANCELLATION) {
+        throw new DropshipError(
+          "DROPSHIP_ORDER_OPS_CANCELLATION_STATUS_NOT_RETRYABLE",
+          "Check the original cancellation with the marketplace. Resubmitting could request a second refund.",
+          { intakeId: input.intakeId, retryable: false },
+        );
+      }
       const retryRejectionReason = rejectionReasonForCancellationRetry(existing, failureAudit);
       const updated = await client.query<ActionIntakeRow>(
         `UPDATE dropship.dropship_order_intake

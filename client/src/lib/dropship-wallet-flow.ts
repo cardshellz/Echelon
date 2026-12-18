@@ -1149,7 +1149,7 @@ export interface WalletTerms {
  * check after activation.
  */
 export function describeActivationTopUp(terms: Pick<WalletTerms, "cardFundingFeeBps">): string {
-  return `Your first automatic top-up runs on the first daily check after you activate (about midnight UTC). Until it lands, orders are charged to your backup card${cardFeeAt(terms.cardFundingFeeBps)}. Adding money by card now avoids that.`;
+  return `Your first automatic top-up runs on the first daily check after you activate (about midnight UTC). Until then, your backup card can cover order shortfalls${cardFeeAt(terms.cardFundingFeeBps)} within your limits. You can add money by card now.`;
 }
 
 /** The activation line for a given balance, in the words of what the code does today. */
@@ -1174,7 +1174,7 @@ export function describeActivationQuote(input: {
   const more = result.partial ? " — the most autopay takes in one charge; the next daily check continues" : "";
   return terms.sourceRail === "stripe_card"
     ? `Balance now ${formatWholeDollars(input.availableCents)}, so the first daily check after you activate charges ${formatWholeDollars(result.chargedCents)} to ${terms.sourceLabel} (${terms.cardFundingFeeBps > 0 ? `${formatWholeDollars(result.amountCents)} plus ${formatWholeDollars(result.feeCents)} fee` : "no fee"}${more}), landing at once.`
-    : `Balance now ${formatWholeDollars(input.availableCents)}, so the first daily check after you activate starts a ${formatWholeDollars(result.amountCents)} bank transfer from ${terms.sourceLabel}${more} (no fee; ${BANK_SETTLEMENT_PHRASE} to land). Until it lands, any shortfall goes to ${terms.backupLabel}${cardFeeAt(terms.cardFundingFeeBps)}.`;
+    : `Balance now ${formatWholeDollars(input.availableCents)}, so the first daily check after you activate starts a ${formatWholeDollars(result.amountCents)} bank transfer from ${terms.sourceLabel}${more} (no fee; ${BANK_SETTLEMENT_PHRASE} to land). Until it lands, ${terms.backupLabel} can cover shortfalls${cardFeeAt(terms.cardFundingFeeBps)} within your limits.`;
 }
 
 /** One topic of the intro: the lead sentence, set in bold, and the detail under it. */
@@ -1249,11 +1249,11 @@ export function describeIntro(input: {
       },
       {
         lead: "Orders while a transfer lands, and your backup card.",
-        detail: `Money that has landed pays for orders first. A bank transfer still on its way can pay too, once the account it comes from qualifies — a business account, a balance we could read when it was linked, and one earlier transfer from it landed — for a ${advanceFee} fee on the amount used, at most ${advanceCap} outstanding at a time. If an order still needs more than your balance, we charge your backup card for the whole difference plus ${fee}, up to ${ceiling} in one payment, and send the order out. An order the card cannot cover waits ${hold} for you to add money, then is cancelled.`,
+        detail: `Money that has landed pays for orders first. A bank transfer still on its way can pay too, once the account it comes from qualifies — a business account, a balance we could read when it was linked, and one earlier transfer from it landed — for a ${advanceFee} fee on the amount used, at most ${advanceCap} outstanding at a time. Your backup card can cover only the remaining shortfall${cardFeeOnTop(input.cardFundingFeeBps)}. The total must fit your single-charge limit and the ${ceiling} program limit. Otherwise we take no partial payment and the order waits ${hold} for you to add money.`,
       },
       {
         lead: "If a payment fails or is taken back.",
-        detail: `Selling pauses: your listings show no stock, and orders already waiting are cancelled after your hold time (${hold}). We email you, and we do not retry the charge ourselves. A payment your bank takes back after it landed is taken out of your wallet the same way. Selling starts again on its own once your balance is back at your reserve.`,
+        detail: `Selling pauses and your listings show no stock. The .ops payment hold expires after ${hold}. Check the marketplace separately for cancellation status. We email you, and we do not retry the charge ourselves. A payment your bank takes back after it landed is taken out of your wallet the same way. Selling starts again on its own once your balance is back at your reserve.`,
       },
     ],
   };
@@ -1267,6 +1267,28 @@ function topUpForTerms(terms: Pick<WalletTerms, "floorCents" | "topUpCents">): {
   return { cents, isMinimum: cents === terms.floorCents };
 }
 
+export function describeOrderChargeLimits(singleLimitCents: number | null, programLimitCents: number): string {
+  const program = formatWholeDollars(programLimitCents);
+  const limits = singleLimitCents === null
+    ? `the ${program} program limit`
+    : `your ${formatWholeDollars(singleLimitCents)} single-charge limit and the ${program} program limit`;
+  return `The full order shortfall plus any agreed card fee must fit ${limits}. If it exceeds a limit, we take no partial payment. The order stays on hold until you add money or the hold expires.`;
+}
+
+export function describeOrderHold(holdMinutes: number, warningMinutes: number): string {
+  return `The .ops payment hold expires after ${formatDurationMinutes(holdMinutes)}. We email you ${formatDurationMinutes(warningMinutes)} before it expires. Check the marketplace separately for cancellation status.`;
+}
+
+/** Show whether the example itself fits the served limits, down to the cent. */
+export function describeOrderChargeExample(terms: Pick<WalletTerms, "limitCents" | "chargeCeilingCents" | "cardFundingFeeBps">): string {
+  const example = shortfallExample({ ...EXAMPLE_SHORTFALL, bps: terms.cardFundingFeeBps });
+  const order = `A ${formatWholeDollars(EXAMPLE_SHORTFALL.orderCents)} order with ${formatWholeDollars(EXAMPLE_SHORTFALL.availableCents)} available`;
+  if (example.chargedCents > Math.min(terms.limitCents, terms.chargeCeilingCents)) {
+    return `${order} would need ${formatWholeDollars(example.chargedCents)}. That exceeds a limit, so the order stays on hold without a card charge.`;
+  }
+  return `${order} charges ${formatWholeDollars(example.shortfallCents)}${terms.cardFundingFeeBps > 0 ? ` + ${formatWholeDollars(example.feeCents)} fee` : ""}.`;
+}
+
 /** The standing authorization, one numbered line per charge it allows. */
 export function describeMandate(terms: WalletTerms): string[] {
   assertCents(terms.floorCents, "floorCents");
@@ -1275,15 +1297,10 @@ export function describeMandate(terms: WalletTerms): string[] {
   const fee = formatFeeRate(terms.cardFundingFeeBps);
   const minimum = formatWholeDollars(terms.floorCents);
   const bound = formatWholeDollars(terms.limitCents);
-  const ceiling = formatWholeDollars(terms.chargeCeilingCents);
   const topUp = topUpForTerms(terms);
   const topUpText = `${formatWholeDollars(topUp.cents)}${topUp.isMinimum ? " (your reserve)" : ""}`;
-  const hold = formatDurationMinutes(terms.holdTimeoutMinutes);
-  const warning = formatDurationMinutes(terms.holdExpiryWarningMinutes);
-  const example = shortfallExample({ orderCents: EXAMPLE_SHORTFALL.orderCents, availableCents: EXAMPLE_SHORTFALL.availableCents, bps: terms.cardFundingFeeBps });
-  const exampleText = `a ${formatWholeDollars(EXAMPLE_SHORTFALL.orderCents)} order with ${formatWholeDollars(EXAMPLE_SHORTFALL.availableCents)} available charges ${formatWholeDollars(example.shortfallCents)}${terms.cardFundingFeeBps > 0 ? ` + ${formatWholeDollars(example.feeCents)}` : ""}`;
-  const belowZero = "If a return fee has taken your balance below zero, the shortfall includes that amount.";
-  const boundLine = `Routine top-ups never take more than ${bound} in one charge — the larger of your reserve and your top-up amount. A held order is different: your backup card is charged its whole shortfall, up to ${ceiling}, the most any single payment may be. An order short by more than ${ceiling} is not charged: it waits for you to add money and is cancelled if still unpaid after ${hold}. We email you ${warning} before that.`;
+  const orderCharge = `Charge only the remaining order shortfall${terms.cardFundingFeeBps > 0 ? ` plus the agreed ${fee} card fee` : " with no card fee"}. ${describeOrderChargeExample(terms)} If a return fee has taken your balance below zero, the shortfall includes that amount.`;
+  const boundLine = `Routine top-ups never take more than ${bound} in one charge. ${describeOrderChargeLimits(terms.limitCents, terms.chargeCeilingCents)} ${describeOrderHold(terms.holdTimeoutMinutes, terms.holdExpiryWarningMinutes)}`;
   const termsLine = `While your account is active, autopay stays on; the source, reserve, top-up amount and backup card can be changed at any time in Wallet. ${terms.cardFundingFeeBps > 0 ? `The ${fee} card fee is the rate you agree to today for automatic top-ups and covers; if Card Shellz ever raises it, we ask you to confirm before charging those at the higher rate.` : "Card charges carry no fee today, and that is the rate you agree to for automatic top-ups and covers; if Card Shellz ever adds a fee, we ask you to confirm before charging one."} Money you add yourself shows the current fee on Stripe's page before you pay. ${WALLET_CLOSURE_REFUND_FEE_SENTENCE}`;
 
   if (terms.sourceRail === "stripe_card") {
@@ -1292,7 +1309,7 @@ export function describeMandate(terms: WalletTerms): string[] {
       terms.cardFundingFeeBps > 0
         ? `Charge ${terms.sourceLabel}, plus the ${fee} fee, whenever an order takes your balance below your reserve of ${minimum}, and at the daily check: your top-up amount of ${topUpText}, or more if that alone would not bring you back to ${minimum} (${formatWholeDollars(topUp.cents)} + ${formatWholeDollars(fill)} = ${formatWholeDollars(topUp.cents + fill)} for a routine top-up).`
         : `Charge ${terms.sourceLabel}, with no fee, whenever an order takes your balance below your reserve of ${minimum}, and at the daily check: your top-up amount of ${topUpText}, or more if that alone would not bring you back to ${minimum}.`,
-      `${terms.sourceLabel} is also your backup card: while your account is active, an order needing more than your available balance is charged the shortfall${cardFeeOnTop(terms.cardFundingFeeBps)}, whatever its size (up to ${ceiling}), and goes out at once; the next routine top-up then brings the balance back to ${minimum}${terms.cardFundingFeeBps > 0 ? ` (also plus ${fee})` : " (no fee)"}. Example: ${exampleText}. ${belowZero}`,
+      `${terms.sourceLabel} is also your backup card. ${orderCharge}`,
       boundLine,
       `${describeActivationTopUp(terms)} Once it runs, it charges ${terms.sourceLabel} your top-up amount (${formatWholeDollars(topUp.cents)}), or more if that alone would not reach ${minimum} — unless you add money first.`,
       `Pause selling if a charge is declined, or a bank transfer you started is returned before it lands, and resume on its own once your balance is back to ${minimum}. We do not retry the failed charge ourselves; if a top-up fails for any other reason, we email you.`,
@@ -1301,7 +1318,7 @@ export function describeMandate(terms: WalletTerms): string[] {
   }
   return [
     `Debit ${terms.sourceLabel} whenever an order takes your balance below your reserve of ${minimum}, and at the daily check: your top-up amount of ${topUpText}, or more if that alone would not bring you back to ${minimum}. No fee. Money already on its way counts, so the same gap is not debited twice.`,
-    `While your account is active, charge ${terms.backupLabel} only when an order needs more than your available balance: the shortfall${terms.cardFundingFeeBps > 0 ? ` plus the ${fee} card fee` : " with no card fee"}, whatever its size (up to ${ceiling}), and accept the order at once — even while a bank top-up is still landing or your autopay source cannot be charged. Example: ${exampleText}. Money still on its way counts only through the pending-transfer advance, when your account qualifies for it. ${belowZero}`,
+    `Use ${terms.backupLabel} as your backup card while your account is active. ${orderCharge} A pending bank transfer counts only if you qualify for an advance.`,
     boundLine,
     `${describeActivationTopUp(terms)} Once it runs, it debits ${terms.sourceLabel} for your top-up amount (${formatWholeDollars(topUp.cents)}), or more if that alone would not reach ${minimum}, and that transfer takes ${BANK_SETTLEMENT_PHRASE} to land; a bank transfer you start now helps once it lands.`,
     `Pause selling if a top-up is declined or a bank transfer is returned before it lands, and resume on its own once settled money brings your balance back to ${minimum}. We do not retry the failed charge ourselves; if a top-up fails for any other reason, we email you.`,
@@ -1310,12 +1327,12 @@ export function describeMandate(terms: WalletTerms): string[] {
 }
 
 export function describePlanSentence(terms: WalletTerms): string {
-  const fee = formatFeeRate(terms.cardFundingFeeBps);
   const minimum = formatWholeDollars(terms.floorCents);
   const topUp = formatWholeDollars(topUpForTerms(terms).cents);
-  return terms.sourceRail === "stripe_card"
-    ? `In one sentence: you keep a ${minimum} reserve in your wallet, topped up by ${topUp} from your ${terms.sourceLabel}${cardFeeAt(terms.cardFundingFeeBps)}; the same card covers any shortfall.`
-    : `In one sentence: you keep a ${minimum} reserve in your wallet; when an order takes it lower, autopay pulls ${topUp} from your bank for free, and your ${terms.backupLabel} covers any shortfall${cardFeeOnTop(terms.cardFundingFeeBps)}.`;
+  const source = terms.sourceRail === "stripe_card"
+    ? `${terms.sourceLabel}${cardFeeAt(terms.cardFundingFeeBps)}`
+    : "your bank for free";
+  return `Your reserve is ${minimum}. Autopay pulls ${topUp} from ${source}. ${terms.backupLabel} can cover order shortfalls within your limits.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1544,7 +1561,7 @@ export function describeDepositRail(input: DepositRailNotesInput): string[] {
     `Takes ${BANK_SETTLEMENT_PHRASE} to land, and counts toward your reserve as soon as it shows as on the way.`,
     ...rewardsNotes,
     describeDepositCredit(input),
-    `While it is on the way, an order it cannot pay for is charged to ${input.backupLabel} for the shortfall${feeClause}.`,
+    `While it is on the way, ${input.backupLabel} can cover the remaining order shortfall${feeClause} within your limits.`,
     WALLET_CLOSURE_REFUND_FEE_SENTENCE,
   ];
 }
@@ -1584,7 +1601,7 @@ function describeDepositCredit(input: DepositRailNotesInput): string {
 
 /** Copy for the Limits editor's hold-time line: the hold is CardShellz's setting, shown so the vendor knows the deadline their held orders get. */
 export function describeHoldTimeLine(holdExpiryWarningMinutes: number): string {
-  return `How long a waiting order stays open before it is cancelled. Set by CardShellz for every wallet, for orders held from now on — an order already waiting keeps the deadline it was given. We email you ${formatDurationMinutes(holdExpiryWarningMinutes)} before.`;
+  return `This .ops deadline applies to orders held from now on. Existing holds keep their original deadline. We email you ${formatDurationMinutes(holdExpiryWarningMinutes)} before it expires. Check the marketplace separately for cancellation status.`;
 }
 
 /**
@@ -1682,9 +1699,9 @@ export function describeNegativeBalance(input: {
 /** The role-warning texts (spec §2.8); they name no card label, because the view does not identify the archived card. */
 export function describeRoleGap(gap: "backupCard" | "source", input: { holdTimeoutMinutes: number; holdExpiryWarningMinutes: number }): string {
   if (gap === "backupCard") {
-    return `Backup card needed — your backup card was removed at Stripe or can no longer be charged. Until you choose one, an order your balance cannot cover waits for you to add money and is cancelled after ${formatDurationMinutes(input.holdTimeoutMinutes)} (we email you ${formatDurationMinutes(input.holdExpiryWarningMinutes)} before).`;
+    return `Backup card needed. Until you choose one, orders your balance cannot cover wait for you to add money. ${describeOrderHold(input.holdTimeoutMinutes, input.holdExpiryWarningMinutes)}`;
   }
-  return "Autopay source needed — your autopay source was removed at Stripe or can no longer be charged, so routine top-ups are not running. Held orders are still covered by your backup card. Choose another source.";
+  return "Autopay source needed — your autopay source was removed at Stripe or can no longer be charged, so routine top-ups are not running. Your backup card can cover shortfalls within your limits. Choose another source.";
 }
 
 /**

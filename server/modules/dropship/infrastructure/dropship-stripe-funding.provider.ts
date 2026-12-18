@@ -900,6 +900,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
   }
 
   async createStripeAutoReloadPaymentIntent(input: {
+    autoReloadAttemptId?: number;
     vendorId: number;
     fundingMethodId: number;
     rail: DropshipStripeFundingSetupRail;
@@ -922,6 +923,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
       requested_rail: input.rail,
       requested_provider_payment_method_id: input.providerPaymentMethodId,
       auto_reload: "true",
+      ...(input.autoReloadAttemptId ? { auto_reload_attempt_id: String(input.autoReloadAttemptId) } : {}),
       auto_reload_reason: input.reason,
       intake_id: input.intakeId ? String(input.intakeId) : "",
       required_balance_cents: input.requiredBalanceCents ? String(input.requiredBalanceCents) : "",
@@ -953,6 +955,21 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
           lastPaymentErrorCode: paymentIntent.last_payment_error?.code ?? null,
         },
       );
+    }
+    // A succeeded status without the quoted funds received is insufficient.
+    // Compare all identity fields supplied by the SDK, including expanded ids.
+    const expectedCharge = input.amountCents + (input.cardFee?.feeCents ?? 0);
+    if (paymentIntent.amount !== expectedCharge
+        || (status === "settled" && paymentIntent.amount_received !== expectedCharge)
+        || paymentIntent.currency !== input.currency.toLowerCase()
+        || (paymentIntent.customer !== undefined && idFromExpandable(paymentIntent.customer) !== input.providerCustomerId)
+        || (paymentIntent.payment_method !== undefined
+          && idFromExpandable(paymentIntent.payment_method) !== input.providerPaymentMethodId)
+        || (paymentIntent.metadata !== undefined
+          && Object.entries(metadata).some(([key, value]) => (paymentIntent.metadata?.[key] ?? "") !== value))) {
+      throw new DropshipError("DROPSHIP_STRIPE_AUTO_RELOAD_RESPONSE_MISMATCH",
+        "Stripe returned a payment that does not match the reserved request.",
+        { vendorId: input.vendorId, providerPaymentIntentId: paymentIntent.id });
     }
     return {
       providerPaymentIntentId: paymentIntent.id,
@@ -1144,12 +1161,21 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     const vendorId = parsePositiveInteger(metadata.dropship_vendor_id ?? metadata.vendor_id, "dropship_vendor_id");
     const fundingMethodId = parseOptionalPositiveInteger(metadata.funding_method_id, "funding_method_id");
     const rail = railFromMetadata(metadata.requested_rail);
+    const autoReloadAttemptId = parseOptionalPositiveInteger(metadata.auto_reload_attempt_id, "auto_reload_attempt_id");
+    if (autoReloadAttemptId !== null && (
+      metadata.auto_reload !== "true" || !autoReloadReasonFromMetadata(metadata.auto_reload_reason)
+      || !fundingMethodId || (rail !== "stripe_card" && rail !== "stripe_ach")
+    )) {
+      throw new DropshipError("DROPSHIP_STRIPE_WEBHOOK_METADATA_INVALID",
+        "Auto-reload failure lacks its reservation identity.", { vendorId, autoReloadAttemptId });
+    }
     return {
       kind: "wallet_funding_failed",
       providerEventId: event.id,
       eventType: event.type,
       failure: {
         vendorId,
+        autoReloadAttemptId: autoReloadAttemptId ?? undefined,
         fundingMethodId,
         rail,
         amountCents: amountCentsForPaymentIntentFailure(paymentIntent),
@@ -1309,6 +1335,17 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     }
 
     const status = event.type === "payment_intent.succeeded" ? "settled" : "pending";
+    const autoReloadAttemptId = parseOptionalPositiveInteger(metadata.auto_reload_attempt_id, "auto_reload_attempt_id");
+    if (autoReloadAttemptId !== null && (
+      metadata.auto_reload !== "true" || !autoReloadReasonFromMetadata(metadata.auto_reload_reason)
+      || !fundingMethodId || metadata.requested_rail !== rail
+      || metadata.requested_provider_payment_method_id !== paymentMethodId || paymentMethod.id !== paymentMethodId
+      || (status === "settled" && paymentIntent.amount_received !== paymentIntent.amount)
+    )) {
+      throw new DropshipError("DROPSHIP_STRIPE_WEBHOOK_METADATA_INVALID",
+        "Auto-reload webhook does not match the requested funding method or amount.",
+        { vendorId, autoReloadAttemptId, providerPaymentIntentId: paymentIntent.id });
+    }
     const chargedCents = amountForPaymentIntent(paymentIntent, status);
     const cardFee = cardFeeFromMetadata({ metadata, rail, paymentIntentId: paymentIntent.id, chargedCents });
     const amountCents = cardFee ? chargedCents - cardFee.feeCents : chargedCents;
@@ -1338,6 +1375,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
       fundingCredit: {
         vendorId,
         walletAccountId: undefined,
+        autoReloadAttemptId: autoReloadAttemptId ?? undefined,
         rail,
         status,
         amountCents,
@@ -1351,6 +1389,12 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
           providerEventId: event.id,
           eventType: event.type,
           paymentIntentStatus: paymentIntent.status,
+          ...(metadata.auto_reload === "true" ? {
+            autoReload: true,
+            autoReloadReason: autoReloadReasonFromMetadata(metadata.auto_reload_reason),
+            intakeId: parseOptionalPositiveInteger(metadata.intake_id, "intake_id"),
+            requiredBalanceCents: parseOptionalPositiveInteger(metadata.required_balance_cents, "required_balance_cents"),
+          } : {}),
           fundingMethodId,
           providerPaymentMethodId: paymentMethod.id,
         },

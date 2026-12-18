@@ -245,6 +245,7 @@ export class DropshipEbayOrderIntakePollService {
             context: { vendorId: connection.vendorId, storeConnectionId: connection.storeConnectionId, linesParked: facts.linesParked },
           });
         }
+        const priorConflicts = result.ordersConflicted;
         for (const order of fetched.orders) {
           try {
             const intake = await this.deps.orderIntakeService.recordMarketplaceOrder(order.input);
@@ -287,6 +288,8 @@ export class DropshipEbayOrderIntakePollService {
           storeConnectionId: connection.storeConnectionId,
           platform: connection.platform,
           syncedThrough: now,
+          // Repeated immutable conflicts may have no new audit row.
+          ...(result.ordersConflicted > priorConflicts ? { hadOrderConflict: true } : {}),
         });
         result.storesSucceeded += 1;
         await this.startSalesLedgerSafely(connection, now);

@@ -293,7 +293,7 @@ export type DropshipCardBackstopDecision =
   | { outcome: "not_needed" }
   | {
       outcome: "charge";
-      /** What the wallet must receive: the gap, plus a refill toward the minimum within the vendor's single-charge bound, never above the program ceiling. */
+      /** Only the order shortfall. Routine reserve maintenance is a separate mandate. */
       amountCents: number;
       gapCents: number;
       backToMinimumCents: number;
@@ -301,17 +301,9 @@ export type DropshipCardBackstopDecision =
   | { outcome: "ceiling_below_gap"; gapCents: number; ceilingCents: number };
 
 /**
- * The card charge for an order the balance cannot cover (funding design
- * phase 7: "the whole shortfall, whatever its size").
- *
- * The gap is always covered: an order the vendor sold goes out. Beyond the
- * gap the charge also brings the balance back toward the minimum, and only
- * that refill part is shaped by the vendor's single-charge bound, which is a
- * promise about routine top-ups, not about orders. The one ceiling is the
- * program's limit on any single payment (the policy's manual funding
- * maximum): a gap above it is not charged and the order waits. Before phase 7
- * the bound capped the whole charge, so a large order sat held with a card
- * that could have paid for it.
+ * The held order either fits both limits in full or stays held. The caller
+ * checks the final quote, including any authorized fee, against both limits.
+ * backToMinimumCents remains diagnostic only for existing callers.
  */
 export function decideCardBackstopCharge(input: {
   availableBalanceCents: number;
@@ -331,19 +323,18 @@ export function decideCardBackstopCharge(input: {
     assertCents(input.chargeCeilingCents, "chargeCeilingCents");
   }
   const gapCents = input.requiredBalanceCents - input.availableBalanceCents;
+  assertInteger(gapCents, "gapCents");
   if (gapCents <= 0) {
     return { outcome: "not_needed" };
   }
-  if (input.chargeCeilingCents !== null && gapCents > input.chargeCeilingCents) {
-    return { outcome: "ceiling_below_gap", gapCents, ceilingCents: input.chargeCeilingCents };
+  const ceilingCents = Math.min(input.chargeCeilingCents ?? Number.MAX_SAFE_INTEGER,
+    input.singleChargeLimitCents ?? Number.MAX_SAFE_INTEGER);
+  if (gapCents > ceilingCents) {
+    return { outcome: "ceiling_below_gap", gapCents, ceilingCents };
   }
   const backToMinimumCents = Math.max(input.minimumBalanceCents, input.requiredBalanceCents) - input.availableBalanceCents;
-  // The bound shapes only the refill beyond the gap; the gap itself is never cut.
-  const refillCents = input.singleChargeLimitCents === null
-    ? backToMinimumCents
-    : Math.max(gapCents, Math.min(backToMinimumCents, input.singleChargeLimitCents));
-  const amountCents = input.chargeCeilingCents === null ? refillCents : Math.min(refillCents, input.chargeCeilingCents);
-  return { outcome: "charge", amountCents, gapCents, backToMinimumCents };
+  assertCents(backToMinimumCents, "backToMinimumCents");
+  return { outcome: "charge", amountCents: gapCents, gapCents, backToMinimumCents };
 }
 
 function assessSource(source: DropshipAdvanceSource): DropshipAdvanceSourceStanding {

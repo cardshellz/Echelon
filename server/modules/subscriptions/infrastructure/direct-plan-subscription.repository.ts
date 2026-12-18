@@ -1,7 +1,9 @@
 import { randomUUID } from "crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { Pool, PoolClient } from "pg";
 import { parseDecimalCents, readIntegerCents, scaleCentsByRate } from "../../../../shared/money-read";
 import { pool as defaultPool } from "../../../db";
+import { getPostgresPoolSnapshot } from "../../../infrastructure/postgres-pool-observability";
 
 export interface RawDropshipBillingOptionRow {
   option_id: string;
@@ -51,17 +53,22 @@ export type LockedMemberCheckoutState =
       status: "ready";
       prepared: PreparedDirectSubscriptionCheckout;
       persistStripeCustomerId: (stripeCustomerId: string) => Promise<string>;
+      assertCheckoutCurrent: () => Promise<boolean>;
     }
+  | { status: "busy" }
   | { status: "option_not_found" }
   | { status: "already_active" };
 
 export interface UpsertDirectStripeSubscriptionInput {
+  /** Compare with the row observed before the provider read. Null means no row yet. */
+  observedVersion?: string | null;
+  failedBillingCount?: number;
   memberId: string;
   planId: string;
   billingOptionId: string | null;
   billingInterval: "monthly" | "yearly";
   mappedStatus: "active" | "pending_cancellation" | "cancelled";
-  billingStatus: "current" | "past_due" | "unpaid";
+  billingStatus: "current" | "past_due" | "unpaid" | "paused";
   cycleStart: Date;
   cycleEnd: Date | null;
   cancelAtPeriodEnd: boolean;
@@ -106,6 +113,7 @@ export interface DirectPlanSubscriptionRepository {
   withLockedMemberCheckout<T>(
     input: {
       normalizedEmail: string;
+      eligible: (option: RawDropshipBillingOptionRow) => boolean;
       billingOptionId: string;
       now: Date;
     },
@@ -114,10 +122,7 @@ export interface DirectPlanSubscriptionRepository {
   upsertDirectStripeSubscription(
     input: UpsertDirectStripeSubscriptionInput,
   ): Promise<UpsertDirectStripeSubscriptionResult | null>;
-  recordDirectStripeInvoiceOutcome(input: {
-    stripeSubscriptionId: string;
-    succeeded: boolean;
-  }): Promise<void>;
+  readDirectStripeSubscriptionVersion(stripeSubscriptionId: string): Promise<string | null>;
 }
 
 function normalizeNumericVariantId(raw: string | null | undefined): string | null {
@@ -188,26 +193,26 @@ export function computeWholesaleSheetPriceCents(input: {
 }
 
 export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptionRepository {
-  private stripeColumnsEnsured = false;
-
   constructor(private readonly dbPool: Pool = defaultPool) {}
 
-  private async ensureMemberSubscriptionStripeColumns(
-    client: Pick<PoolClient, "query">,
-  ): Promise<void> {
-    if (this.stripeColumnsEnsured) return;
-    await client.query(`
-      ALTER TABLE membership.member_subscriptions
-        ADD COLUMN IF NOT EXISTS billing_provider text NOT NULL DEFAULT 'shopify';
-      ALTER TABLE membership.member_subscriptions
-        ADD COLUMN IF NOT EXISTS stripe_subscription_id text;
-      ALTER TABLE membership.member_subscriptions
-        ADD COLUMN IF NOT EXISTS stripe_customer_id text;
-      CREATE UNIQUE INDEX IF NOT EXISTS uq_member_subscriptions_stripe_subscription_id
-        ON membership.member_subscriptions (stripe_subscription_id)
-        WHERE stripe_subscription_id IS NOT NULL;
-    `);
-    this.stripeColumnsEnsured = true;
+  // Shellz Club owns membership.*. Check its release prerequisites without
+  // requesting DDL locks or caching a result from an uncommitted transaction.
+  private async assertStripeSchemaReady(client: PoolClient): Promise<void> {
+    await client.query(
+      `SELECT billing_provider, stripe_subscription_id, stripe_customer_id
+       FROM membership.member_subscriptions LIMIT 0`,
+    );
+    const result = await client.query<{ ready: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM pg_index i
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+         WHERE i.indrelid = 'membership.member_subscriptions'::regclass
+           AND i.indisvalid AND i.indisunique AND i.indnkeyatts = 1
+           AND a.attname = 'stripe_subscription_id'
+           AND (i.indpred IS NULL OR pg_get_expr(i.indpred, i.indrelid) = '(stripe_subscription_id IS NOT NULL)')
+       ) AS ready`,
+    );
+    if (!result.rows[0]?.ready) throw new Error("DIRECT_SUBSCRIPTION_STRIPE_UNIQUENESS_REQUIRED");
   }
 
   private async queryDropshipBillingOptions(
@@ -216,8 +221,7 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
     const settingsRes = await client
       .query<{ dropship_channel_id: number | null }>(
         `SELECT dropship_channel_id FROM public.app_settings LIMIT 1`,
-      )
-      .catch(() => ({ rows: [] as Array<{ dropship_channel_id: number | null }> }));
+      );
     const configuredChannelId = settingsRes.rows[0]?.dropship_channel_id ?? null;
 
     const optionsRes = await client.query<{
@@ -279,8 +283,7 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
          JOIN channels.channels c ON c.id = pca.channel_id
          WHERE pca.plan_id = ANY($1::varchar[])`,
         [planIds],
-      )
-      .catch(() => ({ rows: [] }));
+      );
 
     const legacyGateConfigured = configuredChannelId !== null || channelRes.rows.length > 0;
 
@@ -293,7 +296,7 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
         return String(c.provider || "").toLowerCase() === "dropship";
       });
       const canonicalEnabled =
-        dropshipRows.length > 0 ? dropshipRows.some((r) => r.enabled === true) : null;
+        dropshipRows.length > 0 ? dropshipRows.every((r) => r.enabled === true) : null;
 
       return {
         ...row,
@@ -381,10 +384,9 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
       .query<RawVariantOverrideRow>(
         `SELECT variant_id, override_type, fixed_price::text, discount_percent::text, is_active
          FROM membership.plan_variant_overrides
-         WHERE plan_id = $1 AND is_active = true`,
+         WHERE plan_id = $1 AND is_active = true ORDER BY variant_id`,
         [activeSf.plan_id],
-      )
-      .catch(() => ({ rows: [] as RawVariantOverrideRow[] }));
+      );
 
     return {
       memberId: member.id,
@@ -405,10 +407,8 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
   }> {
     const client = await this.dbPool.connect();
     try {
-      const [rawOptions, discountContext] = await Promise.all([
-        this.queryDropshipBillingOptions(client),
-        this.queryStorefrontDiscountContext(client, input.verifiedEmail, input.now),
-      ]);
+      const rawOptions = await this.queryDropshipBillingOptions(client);
+      const discountContext = await this.queryStorefrontDiscountContext(client, input.verifiedEmail, input.now);
       return { rawOptions, discountContext };
     } finally {
       client.release();
@@ -418,34 +418,48 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
   async withLockedMemberCheckout<T>(
     input: {
       normalizedEmail: string;
+      eligible: (option: RawDropshipBillingOptionRow) => boolean;
       billingOptionId: string;
       now: Date;
     },
     callback: (state: LockedMemberCheckoutState) => Promise<T>,
   ): Promise<T> {
     const client = await this.dbPool.connect();
-    let committed = false;
+    let inTransaction = false;
+    let locked = false;
+    let acquisitionPending = false;
+    let discard = false;
+    const leaseLost = () => { discard = true; };
+    client.on("error", leaseLost);
     try {
-      await client.query("BEGIN");
-      await this.ensureMemberSubscriptionStripeColumns(client);
-      // Serialize concurrent checkout starts for the same email (including brand-new emails
-      // before any membership.members row exists) so retries and simultaneous Monthly/Annual
-      // clicks cannot race.
-      await client.query(
-        `SELECT pg_advisory_xact_lock(hashtext('dropship_direct_sub_checkout'), hashtext($1))`,
+      // Keep a slot available for unrelated operations. A contending request
+      // returns immediately instead of waiting in the pool for provider I/O.
+      const { maximumConnections, checkedOutConnections } = getPostgresPoolSnapshot(this.dbPool);
+      if (maximumConnections !== null && maximumConnections > 1 && checkedOutConnections >= maximumConnections) {
+        return await callback({ status: "busy" });
+      }
+      acquisitionPending = true;
+      const lease = await client.query<{ locked: boolean }>(
+        `SELECT pg_try_advisory_lock(hashtext('dropship_direct_sub_checkout'), hashtext($1)) AS locked`,
         [input.normalizedEmail],
       );
-
+      acquisitionPending = false;
+      if (lease.rows[0]?.locked !== true) return await callback({ status: "busy" });
+      locked = true;
+      await this.assertStripeSchemaReady(client);
+      await client.query("BEGIN");
+      inTransaction = true;
+      await client.query("SET LOCAL lock_timeout = '2s'");
       const rawOptions = await this.queryDropshipBillingOptions(client);
       const matched = rawOptions.find((o) => o.option_id === input.billingOptionId);
-      if (!matched) {
+      if (!matched || !input.eligible(matched)) {
         await client.query("ROLLBACK");
-        committed = true;
+        inTransaction = false;
         return await callback({ status: "option_not_found" });
       }
 
-      const existingRes = await client.query<{ id: string; stripe_customer_id: string | null }>(
-        `SELECT id, stripe_customer_id
+      const existingRes = await client.query<{ id: string; stripe_customer_id: string | null; status: string }>(
+        `SELECT id, stripe_customer_id, status
          FROM membership.members
          WHERE LOWER(email) = LOWER($1)
          LIMIT 1
@@ -456,6 +470,11 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
       let memberId: string;
       let existingStripeCustomerId: string | null = null;
       if (existingRes.rows[0]) {
+        if (["suspended", "disabled", "closed"].includes(existingRes.rows[0].status)) {
+          await client.query("ROLLBACK");
+          inTransaction = false;
+          return await callback({ status: "option_not_found" });
+        }
         memberId = existingRes.rows[0].id;
         existingStripeCustomerId = existingRes.rows[0].stripe_customer_id;
       } else {
@@ -502,28 +521,31 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
       }
 
       const targetExclusivityGroup = matched.exclusivity_group || "dropship";
-      const existingGroupSub = await client.query<{ id: string }>(
-        `SELECT ms.id
-         FROM membership.member_subscriptions ms
-         JOIN membership.plans p ON p.id = ms.plan_id
-         WHERE ms.member_id = $1
-           AND ms.status IN ('active', 'pending_downgrade', 'pending_cancellation')
-           AND COALESCE(NULLIF(TRIM(to_jsonb(p)->>'exclusivity_group'), ''), 'storefront_membership') = $2
-           AND (
-             ms.cycle_ends_at IS NULL
-             OR ms.cycle_ends_at > $3
-             OR (
-               COALESCE(ms.shopify_contract_id, ms.shopify_subscription_contract_gid) IS NOT NULL
-               AND ms.status = 'active'
-               AND ms.cancelled_at IS NULL
+      const hasExistingSubscription = async (): Promise<boolean> => {
+        const existingGroupSub = await client.query<{ id: string }>(
+          `SELECT ms.id
+           FROM membership.member_subscriptions ms
+           JOIN membership.plans p ON p.id = ms.plan_id
+           WHERE ms.member_id = $1
+             AND ms.status IN ('active', 'pending_downgrade', 'pending_cancellation')
+             AND COALESCE(NULLIF(TRIM(to_jsonb(p)->>'exclusivity_group'), ''), 'storefront_membership') = $2
+             AND (
+               ms.cycle_ends_at IS NULL
+               OR ms.cycle_ends_at > $3
+               OR (
+                 COALESCE(ms.shopify_contract_id, ms.shopify_subscription_contract_gid) IS NOT NULL
+                 AND ms.status = 'active'
+                 AND ms.cancelled_at IS NULL
+               )
              )
-           )
-         LIMIT 1`,
-        [memberId, targetExclusivityGroup, input.now],
-      );
-      if (existingGroupSub.rows.length > 0) {
+           LIMIT 1`,
+          [memberId, targetExclusivityGroup, input.now],
+        );
+        return existingGroupSub.rows.length > 0;
+      };
+      if (await hasExistingSubscription()) {
         await client.query("ROLLBACK");
-        committed = true;
+        inTransaction = false;
         return await callback({ status: "already_active" });
       }
 
@@ -533,7 +555,10 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
         input.now,
       );
 
-      let didPersistStripeCustomer = false;
+      // Commit the member identity before using it as a Stripe idempotency
+      // key. Only the checkout-specific session lease survives provider I/O.
+      await client.query("COMMIT");
+      inTransaction = false;
       const persistStripeCustomerId = async (stripeCustomerId: string): Promise<string> => {
         const updated = await client.query<{ stripe_customer_id: string }>(
           `UPDATE membership.members
@@ -542,46 +567,56 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
            RETURNING stripe_customer_id`,
           [memberId, stripeCustomerId],
         );
-        const authoritative = updated.rows[0]?.stripe_customer_id || stripeCustomerId;
-        existingStripeCustomerId = authoritative;
-        didPersistStripeCustomer = true;
+        const authoritative = updated.rows[0]?.stripe_customer_id;
+        if (!authoritative) throw new Error("DIRECT_SUBSCRIPTION_CUSTOMER_NOT_PERSISTED");
         return authoritative;
       };
-
-      let result: T;
-      try {
-        result = await callback({
-          status: "ready",
-          prepared: {
-            memberId,
-            existingStripeCustomerId,
-            option: matched,
-            discountContext,
-          },
-          persistStripeCustomerId,
-        });
-      } catch (callbackError) {
-        if (didPersistStripeCustomer) {
-          await client.query("COMMIT").catch(async () => {
-            await client.query("ROLLBACK").catch(() => undefined);
-          });
-        } else {
-          await client.query("ROLLBACK").catch(() => undefined);
+      const assertCheckoutCurrent = async (): Promise<boolean> => {
+        if (discard) throw new Error("DIRECT_SUBSCRIPTION_CHECKOUT_LEASE_LOST");
+        const member = await client.query<{ id: string }>(
+          `SELECT id FROM membership.members WHERE id = $1 AND LOWER(email) = LOWER($2)
+           AND LOWER(status) NOT IN ('suspended', 'disabled', 'closed')`,
+          [memberId, input.normalizedEmail],
+        );
+        if (!member.rows[0] || await hasExistingSubscription()) return false;
+        const currentDiscount = await this.queryStorefrontDiscountContext(client, input.normalizedEmail, input.now);
+        // Customer creation is expected here. A price source change is not.
+        if (!isDeepStrictEqual({ ...discountContext, memberId, stripeCustomerId: currentDiscount.stripeCustomerId }, currentDiscount)) {
+          return false;
         }
-        committed = true;
-        throw callbackError;
-      }
-
-      await client.query("COMMIT");
-      committed = true;
+        const options = await this.queryDropshipBillingOptions(client);
+        return options.some(option => option.option_id === matched.option_id
+          && option.plan_id === matched.plan_id && option.price_cents === matched.price_cents
+          && option.billing_interval === matched.billing_interval && option.currency === matched.currency
+          && input.eligible(option));
+      };
+      const result = await callback({
+        status: "ready",
+        prepared: { memberId, existingStripeCustomerId, option: matched, discountContext },
+        persistStripeCustomerId, assertCheckoutCurrent,
+      });
+      if (discard) throw new Error("DIRECT_SUBSCRIPTION_CHECKOUT_LEASE_LOST");
       return result;
     } catch (error) {
-      if (!committed) {
-        await client.query("ROLLBACK").catch(() => undefined);
-      }
+      if (acquisitionPending) discard = true;
       throw error;
     } finally {
-      client.release();
+      try {
+        if (inTransaction) await client.query("ROLLBACK");
+        if (locked && !discard) {
+          const released = await client.query<{ unlocked: boolean }>(
+            `SELECT pg_advisory_unlock(hashtext('dropship_direct_sub_checkout'), hashtext($1)) AS unlocked`,
+            [input.normalizedEmail],
+          );
+          if (!released.rows[0]?.unlocked) throw new Error("DIRECT_SUBSCRIPTION_CHECKOUT_UNLOCK_FAILED");
+        }
+      } catch (cleanupError) {
+        discard = true;
+        throw cleanupError;
+      } finally {
+        client.removeListener("error", leaseLost);
+        client.release(discard);
+      }
     }
   }
 
@@ -591,7 +626,7 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
-      await this.ensureMemberSubscriptionStripeColumns(client);
+      await this.assertStripeSchemaReady(client);
 
       const memberRes = await client.query<{ id: string; email: string }>(
         `SELECT id, email FROM membership.members WHERE id = $1 LIMIT 1 FOR UPDATE`,
@@ -603,8 +638,10 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
         return null;
       }
 
-      const existingByStripeId = await client.query<{ id: string }>(
-        `SELECT id
+      const existingByStripeId = await client.query<{
+        id: string; member_id: string; plan_id: string; status: string; version: string; stripe_customer_id: string | null;
+      }>(
+        `SELECT id, member_id, plan_id, status, xmin::text AS version, stripe_customer_id
          FROM membership.member_subscriptions
          WHERE stripe_subscription_id = $1
          LIMIT 1
@@ -612,13 +649,26 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
         [input.stripeSubscriptionId],
       );
 
-      if (existingByStripeId.rows[0]) {
-        const memberSubscriptionId = existingByStripeId.rows[0].id;
+      const current = existingByStripeId.rows[0];
+      if (input.observedVersion !== undefined && input.observedVersion !== (current?.version ?? null)) {
+        // Another worker applied newer evidence while Stripe was being read.
+        // Fail this delivery so the sender retries against a fresh snapshot.
+        throw new Error("DIRECT_SUBSCRIPTION_PROVIDER_SNAPSHOT_STALE");
+      }
+      if (current) {
+        if (current.member_id !== member.id || current.plan_id !== input.planId
+            || (current.stripe_customer_id && input.stripeCustomerId && current.stripe_customer_id !== input.stripeCustomerId)) {
+          throw new Error("DIRECT_SUBSCRIPTION_IDENTITY_MISMATCH");
+        }
+        if (["cancelled", "expired"].includes(current.status) && input.mappedStatus !== "cancelled") {
+          await client.query("COMMIT");
+          return { outcome: "ignored_cancelled_untracked", memberId: member.id, memberEmail: member.email };
+        }
+        const memberSubscriptionId = current.id;
         if (input.stripeCustomerId) {
           await client.query(
             `UPDATE membership.members
-             SET stripe_customer_id = COALESCE(stripe_customer_id, $2),
-                 status = 'active'
+             SET stripe_customer_id = COALESCE(stripe_customer_id, $2)
              WHERE id = $1`,
             [member.id, input.stripeCustomerId],
           );
@@ -633,7 +683,8 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
                amount_paid_cents = $7,
                billing_status = $8,
                stripe_customer_id = COALESCE($9, stripe_customer_id),
-               cancelled_at = CASE WHEN $2 = 'cancelled' THEN COALESCE(cancelled_at, NOW()) ELSE NULL END
+               cancelled_at = CASE WHEN $2 = 'cancelled' THEN COALESCE(cancelled_at, $10) ELSE NULL END,
+               failed_billing_count = COALESCE($11, failed_billing_count)
            WHERE id = $1`,
           [
             memberSubscriptionId,
@@ -645,6 +696,8 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
             input.unitAmountCents,
             input.billingStatus,
             input.stripeCustomerId,
+            input.now,
+            input.failedBillingCount ?? null,
           ],
         );
         await client.query("COMMIT");
@@ -752,8 +805,7 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
         await client.query(
           `UPDATE membership.members
            SET stripe_customer_id = COALESCE(stripe_customer_id, $2),
-               stripe_subscription_id = $3,
-               status = 'active'
+               stripe_subscription_id = $3
            WHERE id = $1`,
           [member.id, input.stripeCustomerId, input.stripeSubscriptionId],
         );
@@ -763,9 +815,9 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
         `INSERT INTO membership.member_subscriptions (
            member_id, plan_id, plan_billing_option_id, status, billing_interval,
            cycle_started_at, cycle_ends_at, next_billing_date, amount_paid_cents,
-           billing_provider, stripe_subscription_id, stripe_customer_id, billing_status
+           billing_provider, stripe_subscription_id, stripe_customer_id, billing_status, failed_billing_count
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'stripe', $10, $11, $12)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'stripe', $10, $11, $12, $13)
          RETURNING id`,
         [
           member.id,
@@ -780,6 +832,7 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
           input.stripeSubscriptionId,
           input.stripeCustomerId,
           input.billingStatus,
+          input.failedBillingCount ?? 0,
         ],
       );
       const memberSubscriptionId = insertedSub.rows[0]!.id;
@@ -800,27 +853,13 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
     }
   }
 
-  async recordDirectStripeInvoiceOutcome(input: {
-    stripeSubscriptionId: string;
-    succeeded: boolean;
-  }): Promise<void> {
-    if (input.succeeded) {
-      await this.dbPool.query(
-        `UPDATE membership.member_subscriptions
-         SET failed_billing_count = 0,
-             billing_status = 'current'
-         WHERE stripe_subscription_id = $1`,
-        [input.stripeSubscriptionId],
-      );
-      return;
-    }
-
-    await this.dbPool.query(
-      `UPDATE membership.member_subscriptions
-       SET failed_billing_count = COALESCE(failed_billing_count, 0) + 1,
-           billing_status = 'past_due'
-       WHERE stripe_subscription_id = $1`,
-      [input.stripeSubscriptionId],
+  async readDirectStripeSubscriptionVersion(stripeSubscriptionId: string): Promise<string | null> {
+    // xmin is used for equality across a single provider read, never as an
+    // ordered event sequence or as a durable identifier.
+    const result = await this.dbPool.query<{ version: string }>(
+      `SELECT xmin::text AS version FROM membership.member_subscriptions WHERE stripe_subscription_id = $1`,
+      [stripeSubscriptionId],
     );
+    return result.rows[0]?.version ?? null;
   }
 }

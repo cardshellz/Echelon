@@ -16,7 +16,7 @@ export interface DropshipMarketplaceOrderCancellationRequest {
 }
 
 export interface DropshipMarketplaceOrderCancellationResult {
-  status: "cancelled" | "already_cancelled";
+  status: "cancelled" | "already_cancelled" | "unconfirmed";
   externalCancellationId: string | null;
   rawResult: Record<string, unknown>;
 }

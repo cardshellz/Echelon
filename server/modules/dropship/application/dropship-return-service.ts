@@ -1,3 +1,4 @@
+import { allocateOriginalShipping } from "../domain/order-credit";
 import { createHash } from "crypto";
 import { z } from "zod";
 import { DROPSHIP_DEFAULT_RETURN_WINDOW_DAYS } from "../../../../shared/schema/dropship.schema";
@@ -1211,15 +1212,9 @@ export class DropshipReturnService {
       (sum, line) => sum + line.wholesaleUnitCostCents * line.acceptedQuantity,
       0,
     );
-    const proRatedShippingCents =
-      acceptedProductCents > 0 &&
-      snapshot.wholesaleSubtotalCents > 0 &&
-      acceptedProductCents < snapshot.wholesaleSubtotalCents
-        ? Number(
-            (BigInt(snapshot.shippingCents) * BigInt(acceptedProductCents)) /
-              BigInt(snapshot.wholesaleSubtotalCents),
-          )
-        : snapshot.shippingCents;
+    const proRatedShippingCents = allocateOriginalShipping(
+      acceptedProductCents, snapshot.wholesaleSubtotalCents, snapshot.shippingCents,
+    );
     const computed = computeDropshipReturnSettlement({
       faultCategory: input.faultCategory,
       acceptedLines,

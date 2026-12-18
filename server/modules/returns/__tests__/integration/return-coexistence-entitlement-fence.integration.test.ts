@@ -361,6 +361,17 @@ describe.skipIf(!enabled).sequential(
         ],
       );
 
+      // The economics snapshot alone does not prove the wallet paid.
+      await testPool.query(
+        `WITH account AS (
+           INSERT INTO dropship.dropship_wallet_accounts (vendor_id) VALUES ($1) RETURNING id
+         )
+         INSERT INTO dropship.dropship_wallet_ledger
+           (wallet_account_id, vendor_id, type, status, amount_cents, reference_type, reference_id, settled_at)
+         SELECT id, $1, 'order_debit', 'settled', $2, 'order_intake', '401', $3 FROM account`,
+        [VENDOR_ID, -(qty * 600 + 400 + 50), TEST_NOW],
+      );
+
       return {
         omsOrderId: 100,
         wmsOrderId: 201,
@@ -758,6 +769,7 @@ describe.skipIf(!enabled).sequential(
           rmaId: rmaId1,
           vendorId: VENDOR_ID,
           creditCents: 1000,
+          allocatedShippingCents: 400,
           currency: "USD",
           reason: "Attempt duplicate no-inspection credit",
           policyVersionId: null,
@@ -771,7 +783,7 @@ describe.skipIf(!enabled).sequential(
       });
 
       const ledgerAfterDirection1 = await testPool.query<{ count: number }>(
-        `SELECT COUNT(*)::int AS count FROM dropship.dropship_wallet_ledger WHERE vendor_id = $1`,
+        `SELECT COUNT(*)::int AS count FROM dropship.dropship_wallet_ledger WHERE vendor_id = $1 AND type <> 'order_debit'`,
         [VENDOR_ID],
       );
       expect(ledgerAfterDirection1.rows[0].count).toBe(1);
@@ -854,7 +866,7 @@ describe.skipIf(!enabled).sequential(
       expect(canonicalSettlementCount.rows[0].count).toBe(0);
 
       const ledgerAfterDirection2 = await testPool.query<{ count: number }>(
-        `SELECT COUNT(*)::int AS count FROM dropship.dropship_wallet_ledger WHERE vendor_id = $1`,
+        `SELECT COUNT(*)::int AS count FROM dropship.dropship_wallet_ledger WHERE vendor_id = $1 AND type <> 'order_debit'`,
         [VENDOR_ID],
       );
       expect(ledgerAfterDirection2.rows[0].count).toBe(1);

@@ -1,4 +1,6 @@
-import { readIntegerCents } from "@shared/money-read";
+import { assertReturnAllowed, planLockedReturnCredit } from "./dropship-order-credit";
+import type { ReturnCreditSplit } from "../domain/order-credit";
+import { readIntegerCents, sumCents } from "@shared/money-read";
 import { createHash } from "crypto";
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
@@ -648,6 +650,7 @@ export class PgDropshipReturnRepository implements DropshipReturnRepository {
         reason: input.notes ?? null,
       });
 
+      let split: ReturnCreditSplit | null = null;
       if (input.outcome === "approved") {
         const rejectedItemIds = new Set(
           input.items
@@ -660,16 +663,17 @@ export class PgDropshipReturnRepository implements DropshipReturnRepository {
           omsOrderId: rma.oms_order_id === null ? null : Number(rma.oms_order_id),
           rejectedRmaItemIds: rejectedItemIds,
         });
-        await assertNoOrderDebitOvercreditForRma(client, {
-          rmaId: input.rmaId,
-          intakeId: rma.intake_id,
-          omsOrderId: rma.oms_order_id === null ? null : Number(rma.oms_order_id),
-          requestedCreditCents: input.creditCents,
-          requestedShippingCreditCents:
-            typeof input.settlement.breakdown.originalShippingCreditCents === "number"
-              ? input.settlement.breakdown.originalShippingCreditCents
-              : 0,
-        });
+        if (input.creditCents > 0) {
+          split = await planLockedReturnCredit(client, {
+            vendorId: rma.vendor_id,
+            intakeId: rma.intake_id,
+            omsOrderId: rma.oms_order_id === null ? null : Number(rma.oms_order_id),
+            currency: "USD",
+            creditCents: input.creditCents,
+            shippingCents: readIntegerCents(input.settlement.breakdown.originalShippingCreditCents ?? 0, "shipping credit"),
+            allowRewards: true,
+          });
+        }
       }
 
       const inspection = await insertInspection(client, {
@@ -688,6 +692,7 @@ export class PgDropshipReturnRepository implements DropshipReturnRepository {
       });
       await updateInspectionItems(client, input.rmaId, input.items);
       const walletLedger = await recordWalletAdjustmentsForInspection(client, {
+        split,
         vendorId: rma.vendor_id,
         rmaId: input.rmaId,
         intakeId: rma.intake_id,
@@ -1340,6 +1345,7 @@ async function updateInspectionItems(
 async function recordWalletAdjustmentsForInspection(
   client: PoolClient,
   input: {
+    split: ReturnCreditSplit | null;
     vendorId: number;
     rmaId: number;
     intakeId: number | null;
@@ -1362,15 +1368,10 @@ async function recordWalletAdjustmentsForInspection(
   });
   const entries: DropshipWalletLedgerRecord[] = [];
   if (input.creditCents > 0) {
-    const split = await planReverseWaterfallReturnCredit(client, {
-      vendorId: input.vendorId,
-      intakeId: input.intakeId,
-      rmaId: input.rmaId,
-      creditCents: input.creditCents,
-    });
+    const split = requiredRow(input.split, "Return credit requires an order credit decision.");
 
     if (split.cashCents > 0) {
-      const nextAvailable = account.availableBalanceCents + split.cashCents;
+      const nextAvailable = sumCents([account.availableBalanceCents, split.cashCents], "return balance", true);
       account = await updateWalletAccountBalance(client, {
         walletAccountId: account.walletAccountId,
         vendorId: input.vendorId,
@@ -1454,7 +1455,7 @@ async function recordWalletAdjustmentsForInspection(
         cause: "rewards_reinstated",
         now: input.now,
       });
-      const nextRewards = beforeRewards + split.rewardsCents;
+      const nextRewards = sumCents([beforeRewards, split.rewardsCents], "return rewards");
       await client.query(
         `UPDATE dropship.dropship_wallet_accounts
          SET rewards_balance_cents = $3,
@@ -1505,7 +1506,7 @@ async function recordWalletAdjustmentsForInspection(
     // D5: negative balances are ALLOWED. Fees net against the same-RMA credit
     // first; any remainder drives the wallet negative and rides the scheduled
     // collection sweep. There is no insufficient-funds hard-fail here.
-    const nextAvailable = account.availableBalanceCents - input.feeCents;
+    const nextAvailable = sumCents([account.availableBalanceCents, -input.feeCents], "return fee balance", true);
     account = await updateWalletAccountBalance(client, {
       walletAccountId: account.walletAccountId,
       vendorId: input.vendorId,
@@ -1815,10 +1816,11 @@ async function lockIntakeAndAssertEntitlementForCreate(
   if (input.intakeId) {
     const locked = await client.query<{
       id: number;
+      cancellation_status: string | null;
       oms_order_id: string | number | null;
       normalized_payload: Record<string, unknown> | null;
     }>(
-      `SELECT id, oms_order_id, normalized_payload
+      `SELECT id, cancellation_status, oms_order_id, normalized_payload
        FROM dropship.dropship_order_intake
        WHERE id = $1
          AND vendor_id = $2
@@ -1834,6 +1836,7 @@ async function lockIntakeAndAssertEntitlementForCreate(
         { vendorId: input.vendorId, intakeId: input.intakeId },
       );
     }
+    assertReturnAllowed(row.id, row.cancellation_status);
     lockedIntake = {
       id: row.id,
       omsOrderId: row.oms_order_id === null ? null : safeInteger(row.oms_order_id, "oms_order_id"),
@@ -2172,242 +2175,6 @@ export async function assertNoCanonicalSettlementOvercreditForRma(
       },
     );
   }
-}
-
-export async function assertNoOrderDebitOvercreditForRma(
-  client: PoolClient,
-  input: {
-    rmaId: number;
-    intakeId: number | null;
-    omsOrderId: number | null;
-    requestedCreditCents: number;
-    requestedShippingCreditCents: number;
-  },
-): Promise<void> {
-  if (input.intakeId === null || input.requestedCreditCents <= 0) {
-    return;
-  }
-  const hasEconomicsTable = await client.query<{ rel: string | null }>(
-    `SELECT to_regclass('dropship.dropship_order_economics_snapshots')::text AS rel`,
-  );
-  if (!hasEconomicsTable.rows[0]?.rel) {
-    return;
-  }
-
-  await client.query(
-    `SELECT id FROM dropship.dropship_order_intake WHERE id = $1 FOR UPDATE`,
-    [input.intakeId],
-  );
-
-  const econ = await client.query<{
-    wholesale_subtotal_cents: string | number;
-    shipping_cents: string | number;
-  }>(
-    `SELECT wholesale_subtotal_cents, shipping_cents
-     FROM dropship.dropship_order_economics_snapshots
-     WHERE intake_id = $1
-     LIMIT 1`,
-    [input.intakeId],
-  );
-  const econRow = econ.rows[0];
-  if (!econRow) {
-    return;
-  }
-  const wholesaleSubtotalCents = readIntegerCents(
-    econRow.wholesale_subtotal_cents,
-    "wholesale_subtotal_cents",
-    true,
-  );
-  const shippingCents = readIntegerCents(
-    econRow.shipping_cents,
-    "shipping_cents",
-    true,
-  );
-  const maxOrderCreditCents = wholesaleSubtotalCents + shippingCents;
-
-  const priorRmaCredits = await client.query<{
-    total_credit_cents: string | number;
-    total_shipping_credit_cents: string | number;
-  }>(
-    `SELECT
-       COALESCE(SUM(ins.credit_cents), 0)::bigint AS total_credit_cents,
-       COALESCE(SUM(
-         CASE
-           WHEN (ins.fee_breakdown->>'originalShippingCreditCents') ~ '^[0-9]+$'
-             THEN (ins.fee_breakdown->>'originalShippingCreditCents')::bigint
-           ELSE 0
-         END
-       ), 0)::bigint AS total_shipping_credit_cents
-     FROM dropship.dropship_rma_inspections ins
-     JOIN dropship.dropship_rmas r ON r.id = ins.rma_id
-     WHERE r.intake_id = $1
-       AND r.id <> $2
-       AND ins.outcome = 'approved'`,
-    [input.intakeId, input.rmaId],
-  );
-
-  const priorNoInspection = await client.query<{ total_credit_cents: string | number }>(
-    `SELECT COALESCE(SUM(wl.amount_cents), 0)::bigint AS total_credit_cents
-     FROM dropship.dropship_wallet_ledger wl
-     JOIN dropship.dropship_rmas r ON wl.reference_id = (r.id::text || ':no-inspection-credit')
-     WHERE wl.reference_type = 'dropship_rma_no_inspection'
-       AND wl.status = 'settled'
-       AND r.intake_id = $1
-       AND r.id <> $2`,
-    [input.intakeId, input.rmaId],
-  );
-
-  let canonicalCreditsCents = 0;
-  if (input.omsOrderId !== null) {
-    const hasCanonicalTable = await client.query<{ rel: string | null }>(
-      `SELECT to_regclass('returns.return_case_vendor_settlements')::text AS rel`,
-    );
-    if (hasCanonicalTable.rows[0]?.rel) {
-      const canonical = await client.query<{ total_credit_cents: string | number }>(
-        `SELECT COALESCE(SUM(rcvs.gross_credit_cents), 0)::bigint AS total_credit_cents
-         FROM returns.return_case_vendor_settlements rcvs
-         JOIN returns.return_cases rc ON rc.id = rcvs.return_case_id
-         WHERE rc.oms_order_id = $1`,
-        [input.omsOrderId],
-      );
-      canonicalCreditsCents = readIntegerCents(
-        canonical.rows[0]?.total_credit_cents ?? 0,
-        "canonical_credits_cents",
-        true,
-      );
-    }
-  }
-
-  const alreadyCreditedTotalCents =
-    readIntegerCents(priorRmaCredits.rows[0]?.total_credit_cents ?? 0, "prior_rma_credits", true) +
-    readIntegerCents(priorNoInspection.rows[0]?.total_credit_cents ?? 0, "prior_no_inspection_credits", true) +
-    canonicalCreditsCents;
-  const alreadyCreditedShippingCents = readIntegerCents(
-    priorRmaCredits.rows[0]?.total_shipping_credit_cents ?? 0,
-    "prior_shipping_credits",
-    true,
-  );
-
-  if (
-    alreadyCreditedTotalCents + input.requestedCreditCents > maxOrderCreditCents ||
-    alreadyCreditedShippingCents + input.requestedShippingCreditCents > shippingCents
-  ) {
-    throw new DropshipError(
-      "DROPSHIP_RETURN_CREDIT_EXCEEDS_ORDER_DEBIT",
-      "Cumulative return credits exceed the original wholesale and shipping debited for this order.",
-      {
-        rmaId: input.rmaId,
-        intakeId: input.intakeId,
-        maxOrderCreditCents,
-        maxShippingCreditCents: shippingCents,
-        alreadyCreditedTotalCents,
-        alreadyCreditedShippingCents,
-        requestedCreditCents: input.requestedCreditCents,
-        requestedShippingCreditCents: input.requestedShippingCreditCents,
-      },
-    );
-  }
-}
-
-async function planReverseWaterfallReturnCredit(
-  client: PoolClient,
-  input: {
-    vendorId: number;
-    intakeId: number | null;
-    rmaId: number;
-    creditCents: number;
-  },
-): Promise<{
-  cashCents: number;
-  rewardsCents: number;
-  rewardsSpentLedgerEntryId: number | null;
-}> {
-  if (input.intakeId === null || input.creditCents <= 0) {
-    return { cashCents: input.creditCents, rewardsCents: 0, rewardsSpentLedgerEntryId: null };
-  }
-
-  const orderDebits = await client.query<{
-    id: number;
-    type: string;
-    amount_cents: string | number;
-  }>(
-    `SELECT id, type, amount_cents
-     FROM dropship.dropship_wallet_ledger
-     WHERE vendor_id = $1
-       AND status = 'settled'
-       AND reference_id = $2
-       AND (
-         (reference_type = 'order_intake' AND type = 'order_debit')
-         OR (reference_type = 'order_intake_rewards' AND type = 'rewards_spent')
-       )
-     ORDER BY id ASC`,
-    [input.vendorId, String(input.intakeId)],
-  );
-
-  let originalCashPaidCents = 0;
-  let originalRewardsSpentCents = 0;
-  let rewardsSpentLedgerEntryId: number | null = null;
-  for (const row of orderDebits.rows) {
-    const absAmount = Math.abs(readIntegerCents(row.amount_cents, "order_debit_amount", true));
-    if (row.type === "order_debit") {
-      originalCashPaidCents += absAmount;
-    } else if (row.type === "rewards_spent") {
-      originalRewardsSpentCents += absAmount;
-      rewardsSpentLedgerEntryId = row.id;
-    }
-  }
-
-  if (originalRewardsSpentCents <= 0 || rewardsSpentLedgerEntryId === null) {
-    return { cashCents: input.creditCents, rewardsCents: 0, rewardsSpentLedgerEntryId: null };
-  }
-
-  const priorReturnRows = await client.query<{
-    type: string;
-    amount_cents: string | number;
-  }>(
-    `SELECT wl.type, wl.amount_cents
-     FROM dropship.dropship_wallet_ledger wl
-     LEFT JOIN dropship.dropship_rmas r
-       ON wl.reference_type IN ('dropship_rma', 'dropship_rma_no_inspection')
-      AND split_part(wl.reference_id, ':', 1) = r.id::text
-     WHERE wl.vendor_id = $1
-       AND wl.status = 'settled'
-       AND wl.type IN ('return_credit', 'insurance_pool_credit', 'refund_credit', 'rewards_reinstated')
-       AND (
-         r.intake_id = $2
-         OR wl.metadata->>'intakeId' = $3
-       )`,
-    [input.vendorId, input.intakeId, String(input.intakeId)],
-  );
-
-  let priorCashCreditedCents = 0;
-  let priorRewardsReinstatedCents = 0;
-  for (const row of priorReturnRows.rows) {
-    const amount = readIntegerCents(row.amount_cents, "prior_return_amount", true);
-    if (amount <= 0) continue;
-    if (row.type === "rewards_reinstated") {
-      priorRewardsReinstatedCents += amount;
-    } else {
-      priorCashCreditedCents += amount;
-    }
-  }
-
-  const remainingCashEntitlementCents = Math.max(originalCashPaidCents - priorCashCreditedCents, 0);
-  const remainingRewardsEntitlementCents = Math.max(
-    originalRewardsSpentCents - priorRewardsReinstatedCents,
-    0,
-  );
-  const initialCashCents = Math.min(input.creditCents, remainingCashEntitlementCents);
-  const rewardsCents = Math.min(
-    input.creditCents - initialCashCents,
-    remainingRewardsEntitlementCents,
-  );
-  const residualCents = input.creditCents - initialCashCents - rewardsCents;
-  return {
-    cashCents: initialCashCents + residualCents,
-    rewardsCents,
-    rewardsSpentLedgerEntryId: rewardsCents > 0 ? rewardsSpentLedgerEntryId : null,
-  };
 }
 
 async function recordReturnAuditEvent(

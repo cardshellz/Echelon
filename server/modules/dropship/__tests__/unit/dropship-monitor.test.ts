@@ -16,24 +16,26 @@ vi.mock("../../../../db", () => ({ createSideChannelPool: mock.createPool }));
 vi.mock("../../../../platform/observability/logger", () => ({ logger: { error: mock.error } }));
 
 const now = new Date("2026-12-01T12:00:00Z");
-const empty = { oldestDueAt: null, oldestPollAt: null, unpolledStores: 0 };
+const empty = { oldestDueAt: null, oldestPollAt: null, unpolledStores: 0, uncertainPayments: 0 };
 const path = "/api/internal/dropship/monitor";
 const token = createHash("sha256").update("monitor fixture only").digest("hex");
 const authorization = "Bearer " + token;
 const host = "app.example.test";
 
 describe("dropship monitor observations", () => {
-  it("distinguishes an empty queue, just-due work, a missing poll and unavailable financial evidence", async () => {
-    const read = vi.fn().mockResolvedValue({ ...empty, oldestDueAt: now, unpolledStores: 2 });
+  it("distinguishes just-due work, missing polls and uncertain reloads", async () => {
+    const read = vi.fn().mockResolvedValue({ ...empty, oldestDueAt: now, unpolledStores: 2, uncertainPayments: 1 });
     expect(await observeDropship({ read }, () => now)).toEqual({
       version: 1, observedAtMs: now.getTime(), oldestDueOrderAgeMs: 0,
-      oldestPollAgeMs: null, unpolledStores: 2, uncertainPayments: null,
+      oldestPollAgeMs: null, unpolledStores: 2, uncertainPayments: 1,
     });
     expect(read).toHaveBeenCalledWith(now);
   });
 
   it.each([-1, 0.5, null, "1", Number.MAX_SAFE_INTEGER + 1])("rejects invalid count %s", async (count) => {
     const read = vi.fn().mockResolvedValue({ ...empty, unpolledStores: count });
+    await expect(observeDropship({ read }, () => now)).rejects.toThrow();
+    read.mockResolvedValue({ ...empty, uncertainPayments: count });
     await expect(observeDropship({ read }, () => now)).rejects.toThrow();
   });
 
@@ -145,7 +147,7 @@ describe("authenticated dropship monitor HTTP boundary", () => {
     expect(result.headers["set-cookie"]).toBeUndefined();
     expect(JSON.parse(result.body)).toEqual({
       version: 1, observedAtMs: expect.any(Number), oldestDueOrderAgeMs: null,
-      oldestPollAgeMs: null, unpolledStores: 0, uncertainPayments: null,
+      oldestPollAgeMs: null, unpolledStores: 0, uncertainPayments: 0,
     });
     expect(mock.createPool).toHaveBeenCalledWith(expect.objectContaining({ max: 1, statementTimeoutMs: 2_000 }));
     expect(mock.query.mock.calls.map(call => call[0])).toEqual(["BEGIN READ ONLY", expect.stringContaining("SELECT MIN"), "COMMIT"]);

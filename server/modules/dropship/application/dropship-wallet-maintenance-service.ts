@@ -399,6 +399,15 @@ export class DropshipWalletMaintenanceService {
     }
 
     const skipReason = reload.skipReason ?? "unknown";
+    if (skipReason === "auto_reload_already_in_flight") {
+      // A concurrent order worker may still own the payment. Never prompt the
+      // vendor to add money while that payment can still settle.
+      return this.recordReloadError({
+        run, now: input.now, workerId: input.workerId,
+        error: new DropshipError("DROPSHIP_AUTO_RELOAD_IN_FLIGHT",
+          "A wallet reload is already reserved.", { classification: "transient" }),
+      });
+    }
     if (NOT_NEEDED_SKIP_REASONS.has(skipReason)) {
       // The routine case for a healthy wallet; the wallet service already
       // logged the no-op, so nothing more is written here.
