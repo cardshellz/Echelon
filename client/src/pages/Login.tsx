@@ -168,13 +168,13 @@ export default function Login() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-900 flex items-center justify-center p-4">
+    <div className="ec-staff-type min-h-screen bg-slate-900 flex items-center justify-center p-4">
       <Card className="w-full max-w-md border-slate-800 bg-slate-950 text-slate-50 shadow-2xl">
         <CardHeader className="space-y-1 flex flex-col items-center text-center pb-8">
           <div className="h-16 w-16 bg-primary/20 rounded-2xl flex items-center justify-center mb-4">
             <Box className="h-10 w-10 text-primary" />
           </div>
-          <CardTitle className="text-3xl font-bold tracking-tight">Echelon</CardTitle>
+          <CardTitle role="heading" aria-level={1} className="text-3xl font-bold">Echelon</CardTitle>
           <CardDescription className="text-slate-400">
             {view === "signin" && "Enter your Picker ID or scan badge"}
             {view === "forgot" && "Request a single-use 15-minute password reset link"}

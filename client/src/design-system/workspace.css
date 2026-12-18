@@ -16,7 +16,6 @@
   .ec-page-header h1 {
     font-size: var(--ec-title);
     font-weight: 660;
-    letter-spacing: -.046em;
     line-height: 1.18;
     text-wrap: balance;
   }
@@ -43,7 +42,6 @@
   .ec-panel-header h2 {
     font-size: var(--ec-section);
     font-weight: 640;
-    letter-spacing: -.032em;
     line-height: 1.35;
   }
 

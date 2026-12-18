@@ -7,7 +7,7 @@ export function StaffPasswordChange() {
   const {refetch,logout}=useAuth();
   const [current,setCurrent]=useState(""),[password,setPassword]=useState(""),[confirmation,setConfirmation]=useState("");
   const [busy,setBusy]=useState(false),[error,setError]=useState("");
-  return <main className="max-w-lg mx-auto p-6 space-y-4"><h1 className="text-2xl font-semibold">Change your staff password</h1>
+  return <main className="ec-staff-type max-w-lg mx-auto p-6 space-y-4"><h1 className="text-2xl font-semibold">Change your staff password</h1>
     <p>Choose a new password before using staff functions. Other staff sessions will end. You will sign in again afterward.</p>
     <form className="space-y-4" onSubmit={async event=>{
       event.preventDefault();if(busy)return;

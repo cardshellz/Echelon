@@ -5,7 +5,7 @@ import { PageHeader, StatusPill, WorkspacePanel } from "@/components/ui/workspac
 import { formatWorkspaceStatus } from "@/features/purchasing/purchase-workspace-format";
 import { useProcurementSearch } from "@/hooks/use-procurement-navigation";
 import type { ProcurementWorkspace, WorkspaceActionId, WorkspaceOwner } from "@shared/procurement/workspace";
-import { OrderBalances } from "./OrderBalances";
+import { balanceDetail, OrderBalances } from "./OrderBalances";
 import { lineName, OrderCostLines, summaryId } from "./OrderCostLines";
 import { ActionLink, actionsFor, OwnerLink } from "./OrderWorkspaceLinks";
 import { perPiece, priceDifference, progressTone, quantity, type LineCost } from "./order-progress";
@@ -101,56 +101,63 @@ function OrderReview({ view, costs }: { view: ProcurementWorkspace; costs: Map<s
     const invoice = bill.invoiceIds.length === 1 ? invoices.get(bill.invoiceIds[0]) : undefined;
     return [{ line, cost, bill, invoice, reason: reasons.join(" · ") }];
   });
-  const issues = view.exceptions.filter(issue => !completion ||
-    ![completion.physical, completion.financial, completion.costing].some(section => section.detail === issue.message));
+  // Only suppress an exception if its detail is already visible in the summary.
+  const visibleDetails = completion ? [
+    completion.costing.detail,
+    balanceDetail(completion.physical),
+    balanceDetail(completion.financial),
+  ] : [];
+  const issues = view.exceptions.filter(issue => !visibleDetails.includes(issue.message));
   const issueActions = actionsFor(view, "exceptions");
   const showIssues = !!(issues.length || differences.length || issueActions);
   return (
     <div className="ec-order-review">
       {showIssues && (
-        <section aria-label="Needs attention" className="flex items-start gap-3">
-          <TriangleAlert aria-hidden="true" className="mt-1 size-5 shrink-0 text-[var(--ec-attention)]" />
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center justify-between gap-x-3">
-              <h2 className="font-semibold">Needs attention</h2>
-              {issueActions}
-            </div>
-            <ul className="mt-1 divide-y text-sm">
-              {differences.map(({ line, cost, bill, invoice, reason }) => (
-                <li key={line.id} className="flex flex-wrap items-center justify-between gap-x-3 py-1">
-                  <div className="min-w-0">
-                    <strong className="font-semibold text-[var(--ec-attention)]">{reason}</strong>
-                    {" · "}{lineName(line)}
-                    <p className="mt-1 tabular-nums text-muted-foreground">
-                      {bill.priceVariance && bill.differenceCents
-                        ? <>PO {perPiece(cost.orderCents, line.orderedPieces, order.currency)} · Billed {perPiece(bill.billedCents, bill.billedPieces, order.currency)} per piece</>
-                        : <>{quantity(bill.billedPieces)} invoiced · {quantity(line.receivedPieces)} received</>}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-x-4">
-                    <Button type="button" variant="link" className="min-h-11 px-0" onClick={() => revealProduct(line.id)}
-                      aria-label={"Compare " + lineName(line)}>Compare line</Button>
-                    {invoice?.href && <OwnerLink href={invoice.href} focus={"compare-" + line.id}>Open {invoice.number}</OwnerLink>}
-                  </div>
-                </li>
-              ))}
-              <ExceptionList view={view} issues={issues} />
-            </ul>
+        <section aria-label="Needs attention">
+          <div className="ec-review-heading">
+            <h2 className="flex items-center gap-2 font-semibold">
+              <TriangleAlert aria-hidden="true" className="size-4 shrink-0 text-[var(--ec-attention)]" />
+              Needs attention
+            </h2>
+            {issueActions}
           </div>
+          <ul className="min-w-0 divide-y">
+            {differences.map(({ line, cost, bill, invoice, reason }) => (
+              <li key={line.id} className="flex flex-wrap items-center justify-between gap-x-3">
+                <div className="min-w-0">
+                  <strong className="font-semibold text-[var(--ec-attention)]">{reason}</strong>
+                  {" · "}{lineName(line)}
+                  <p className="tabular-nums text-muted-foreground">
+                    {bill.priceVariance && bill.differenceCents
+                      ? <>PO {perPiece(cost.orderCents, line.orderedPieces, order.currency)} · Billed {perPiece(bill.billedCents, bill.billedPieces, order.currency)} per piece</>
+                      : <>{quantity(bill.billedPieces)} invoiced · {quantity(line.receivedPieces)} received</>}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-4">
+                  <Button type="button" variant="link" className="min-h-11 px-0" onClick={() => revealProduct(line.id)}
+                    aria-label={"Compare " + lineName(line)}>Compare line</Button>
+                  {invoice?.href && <OwnerLink href={invoice.href} focus={"compare-" + line.id}>Open {invoice.number}</OwnerLink>}
+                </div>
+              </li>
+            ))}
+            <ExceptionList view={view} issues={issues} />
+          </ul>
         </section>
       )}
-      <section aria-label="Costing" className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-        <div className="min-w-0 flex-1 basis-64 space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="font-semibold">Receipt costing</h2>
-            {stage && <StatusPill tone={progressTone[stage.state]}>{stage.label}</StatusPill>}
-          </div>
-          <p className="text-sm text-muted-foreground">{stage?.detail ?? "Pending cost requests · " + quantity(view.costing.pendingCount)}</p>
-          {view.lineCosts?.landedIssue && <p className="text-sm text-[var(--ec-attention)]">
-            Landed estimates unavailable. {view.lineCosts.landedIssue}
-          </p>}
+      <section aria-label="Costing">
+        <div className="ec-review-heading">
+          <h2 className="font-semibold">Receipt costing</h2>
+          {stage && <StatusPill tone={progressTone[stage.state]}>{stage.label}</StatusPill>}
         </div>
-        {view.lineCosts?.landedIssue ? actionsFor(view, "shipments", "costing") : actionsFor(view, "costing")}
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3">
+          <div className="min-w-0 flex-1 basis-64">
+            <p className="text-muted-foreground">{stage?.detail ?? "Pending cost requests · " + quantity(view.costing.pendingCount)}</p>
+            {view.lineCosts?.landedIssue && <p className="text-[var(--ec-attention)]">
+              Landed estimates unavailable. {view.lineCosts.landedIssue}
+            </p>}
+          </div>
+          {view.lineCosts?.landedIssue ? actionsFor(view, "shipments", "costing") : actionsFor(view, "costing")}
+        </div>
       </section>
     </div>
   );
@@ -174,13 +181,13 @@ export function OrderWorkspace({ view }: { view: ProcurementWorkspace }) {
   }, []);
 
   return (
-    <div ref={region} tabIndex={-1} className="ec-order-overview space-y-4 outline-none [overflow-wrap:anywhere]" data-testid="procurement-order-workspace">
+    <div ref={region} tabIndex={-1} className="ec-order-overview outline-none [overflow-wrap:anywhere]" data-testid="procurement-order-workspace">
       <PageHeader title={order.vendorName || order.poNumber}
         description={order.vendorName ? order.poNumber : "Supplier unavailable"}
         status={view.completion && <StatusPill tone={progressTone[view.completion.state]}>{view.completion.label}</StatusPill>}
         primaryAction={primary ? <ActionLink action={primary} primary /> : undefined} />
       <div role={view.completion ? "region" : undefined} aria-label={view.completion ? "Order progress" : undefined}
-        className="space-y-4">
+        className="ec-order-progress">
         <OrderBalances view={view} />
         <OrderReview view={view} costs={costs} />
       </div>

@@ -1,4 +1,5 @@
 import { staffAuthorityFixture } from "./fixtures/staff-authority.fixture";
+import { expectStaffHeading } from "./fixtures/staff-typography";
 import { expect, test, type Page } from "@playwright/test";
 import {
   ORDER_EDIT_CATALOG_HEADER,
@@ -869,6 +870,8 @@ test("review groups each SKU and rolls financial detail up without hiding the ve
   });
   await chooseOrder(page);
   const items = page.getByRole("region", { name: "Items in your order", exact: true });
+  await expectStaffHeading(page.getByRole("heading", { name: "Order #60000" }), "section");
+  await expect(items).toHaveCSS("font-family", /Echelon Geist/);
   await expect(items.getByRole("listitem")).toHaveCount(2);
   await expect(items.getByText("Qty 4", { exact: true })).toBeVisible();
   await expect(items.getByText("$37.00", { exact: true })).toBeVisible();
