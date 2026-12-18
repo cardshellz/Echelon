@@ -57,7 +57,7 @@
       "remaining": "Refresh the manifest, explain historical entries and verify dependencies, worker completion and theme assets. The local restore matched 111 tables and sequences. Prove independent recovery from a candidate backup and time it.",
       "finding": "Three applications release independently. The review is a source snapshot and production parity is unknown.",
       "evidence": "docs/dropship/stage-0.md#g01",
-      "revision": "Echelon #2234 from dea1b44d / Archon #358 2108cd0e / Club #305 d881f014",
+      "revision": "Echelon #2234 / Archon #358 39804321 / Club #305 dc5bb408",
       "reviewer": "Owner"
     },
     {
@@ -100,7 +100,7 @@
         "server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts#L223-L241"
       ],
       "updated": "2026-12-18",
-      "progress": "The original 30 release checks passed locally and on GitHub at 5e771dcc, up from 8 on 15f995cb. The unchanged release suite runs inside the offline container. Both wallet layouts passed all 44 cases. Seven layout-specific skips had passing counterparts in the focused browser run.",
+      "progress": "The original 30 release checks and both vendor-switch cases passed locally and on GitHub at 0b9a8c0c. Both wallet layouts passed all 44 cases. The nine original skipped scenarios ran again with 11 passes and seven intentional layout exclusions. A separate PostgreSQL test expected an eBay receipt to prove cancellation. The corrected test verifies review and no repeat submission.",
       "remaining": "Review GitHub results on every head, remaining account races and the P08 memory failure. Keep the release hold until the remaining gates have evidence.",
       "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
@@ -135,7 +135,7 @@
         "archon/server/sync/api-client.ts#L416-L443"
       ],
       "updated": "2026-12-18",
-      "progress": "The local independent Worker persisted notifications, retried lost receipts and paired simultaneous portal and Archon failures. Forty monitor cases passed. No independent receiver or physical iPhone participated.",
+      "progress": "Forty local Worker, receiver and monitor tests passed. The paired drill exercised four loopback SQLite queues, 72 synthetic probes, three restarts and backup delivery after ten minutes. A lost receipt can produce two internal alerts across receivers. No remote host or physical iPhone participated.",
       "remaining": "Prove external hosting and operator ingress, locked iPhone delivery, a separate route to the owner, total loss, public status publishing, Shopify grants and eBay sandbox. Keep vendor delivery off during drills.",
       "finding": "The eBay worker runs its own stale check. A stopped worker cannot report its outage from that callback. External monitoring and app permissions remain unverified.",
       "guides": [
@@ -338,7 +338,7 @@
       "progress": "The two-tab fixture reproduced stale identity and wallet exposure on bfa4875c. Both Chrome journeys passed three repeats with cross-tab locking, a delayed reply and explicit reopening. The API checks the displayed member against the session on protected requests.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md#g03",
-      "revision": "Echelon #2234 from dea1b44d / Archon #358 2108cd0e / Club #305 d881f014",
+      "revision": "Echelon #2234 / Archon #358 39804321 / Club #305 dc5bb408",
       "remaining": "Check real cookie revocation, Back navigation, single sign-on, legacy clients without the member header, concurrent server writes and reused proofs before closing."
     },
     {
@@ -572,7 +572,7 @@
       "progress": "The revised arrivals test passed all 13 cases under each of three Windows PostgreSQL locales. Nine unmodified catalog-read runs passed with at most 60.5 MiB growth. Two simultaneous reads showed 129.7 MiB combined growth.",
       "remaining": "Check Linux parity, profile retained memory and realistic concurrency. The earlier intermittent single-read heap failure remains unexplained.",
       "updated": "2026-12-18",
-      "revision": "Echelon #2234 from dea1b44d / Archon #358 2108cd0e / Club #305 d881f014",
+      "revision": "Echelon #2234 / Archon #358 39804321 / Club #305 dc5bb408",
       "evidence": "docs/dropship/stage-0.md#g03 · docs/dropship/stage-0-p08-drill.md"
     },
     {
@@ -924,7 +924,7 @@
       "progress": "The three OMS regression cases now pass. Archon persists incident generations, retries, owner responses and a fresh page after relapse. Simulated providers verified the five-minute reminder and ten-minute backup.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md#g06",
-      "revision": "Echelon #2234 from dea1b44d / Archon #358 2108cd0e / Club #305 d881f014",
+      "revision": "Echelon #2234 / Archon #358 39804321 / Club #305 dc5bb408",
       "remaining": "Verify locked-phone receipt, alternate phone method, total loss, recovery and contact when the owner is unavailable. Complete lower-priority routing. The old OMS channel still has per-process state."
     },
     {
@@ -1128,7 +1128,7 @@
         "eBay API lifecycle"
       ],
       "reviewer": "Owner",
-      "progress": "A Shopify job or eBay cancellation request is unconfirmed. Uncertain outcomes and a stale worker enter review without a blind retry. Expiry notices distinguish the .ops hold from store status.",
+      "progress": "An eBay request receipt is retained in the audit record. The PostgreSQL test verifies the stopped OMS order, unconfirmed marketplace state and no repeat submission. A Shopify job is also unconfirmed. Expiry notices distinguish the .ops hold from store status.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
       "revision": "Echelon #2234 / Archon #358 / Club #305",

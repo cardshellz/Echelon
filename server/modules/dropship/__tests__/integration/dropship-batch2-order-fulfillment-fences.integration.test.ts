@@ -466,7 +466,7 @@ describeWithDb.sequential("Dropship Batch 2 Order & Fulfillment Fences (PostgreS
     }
   }
 
-  it("DRP-R07 & DRP-R12: expires staged payment_hold, cancels staged OMS order, and fires eBay cancellation with default cancelReason", async () => {
+  it("DRP-R07 & DRP-R12: expires the hold, stops the staged OMS order and keeps an unconfirmed eBay cancellation for review", async () => {
     const seeded = await seedVendorAndStore("hold-exp");
     const staged = await seedReleasedCanonicalPaymentHold(
       seeded,
@@ -553,23 +553,46 @@ describeWithDb.sequential("Dropship Batch 2 Order & Fulfillment Fences (PostgreS
     expect(summary).toEqual({
       claimed: 1,
       attempted: 1,
-      succeeded: 1,
+      succeeded: 0,
       retrying: 0,
-      failed: 0,
+      failed: 1,
     });
     expect(ebayPayloads).toEqual([{
       legacyOrderId: "05-EBAY-HOLD-EXP-1",
       cancelReason: DEFAULT_EBAY_ORDER_CANCEL_REASON,
     }]);
 
-    const finalIntake = await pool.query<{ status: string; cancellation_status: string }>(
-      `SELECT status, cancellation_status FROM dropship.dropship_order_intake WHERE id = $1`,
+    // The local stop is final. A remote request receipt alone cannot prove
+    // cancellation, authorize a buyer refund or justify another submission.
+    const finalIntake = await pool.query<{
+      status: string; cancellation_status: string; marketplace_cancelled_at: Date | null;
+    }>(
+      `SELECT status, cancellation_status, marketplace_cancelled_at FROM dropship.dropship_order_intake WHERE id = $1`,
       [staged.intakeId],
     );
     expect(finalIntake.rows[0]).toEqual({
-      status: "cancelled",
-      cancellation_status: "marketplace_cancelled",
+      status: "exception",
+      cancellation_status: "marketplace_cancellation_failed",
+      marketplace_cancelled_at: null,
     });
+    const audit = await pool.query<{ severity: string; payload: Record<string, unknown> }>(
+      `SELECT severity, payload FROM dropship.dropship_audit_events
+       WHERE entity_type = 'dropship_order_intake' AND entity_id = $1
+         AND event_type = 'order_marketplace_cancellation_failed'`,
+      [String(staged.intakeId)],
+    );
+    expect(audit.rows).toEqual([{
+      severity: "error",
+      payload: expect.objectContaining({
+        errorCode: "DROPSHIP_MARKETPLACE_CANCELLATION_UNCONFIRMED",
+        externalCancellationId: "EBAY-CANCEL-901",
+        retryable: false,
+        nextCancellationAttemptAt: null,
+      }),
+    }]);
+    expect(await cancelService.processPendingCancellations({ limit: 10, workerId: "cancel-worker-2" }))
+      .toMatchObject({ claimed: 0, attempted: 0 });
+    expect(ebayPayloads).toHaveLength(1);
   });
 
   it("DRP-R07: never claims an order with a finalized stage or settled wallet debit for outbound cancellation", async () => {
