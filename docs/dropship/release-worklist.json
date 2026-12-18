@@ -57,7 +57,7 @@
       "remaining": "Refresh the manifest on release candidates. Explain historical entries, prove restore, theme asset parity, external dependencies and completion of each worker.",
       "finding": "Three applications release independently. The review is a source snapshot and production parity is unknown.",
       "evidence": "docs/dropship/stage-0.md#g01",
-      "revision": "Echelon candidate from 3a502c93 / Archon #358 monitor 8da2eb1c / Club #305 d881f014",
+      "revision": "Echelon #2234 from dea1b44d / Archon #358 2108cd0e / Club #305 d881f014",
       "reviewer": "Owner"
     },
     {
@@ -77,11 +77,11 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1410"
       ],
       "updated": "2026-12-18",
-      "progress": "The follow-up isolated run passed 313 tests across 13 files. All 24 network challenges were blocked, with zero unexpected blocks. Live eBay authorization selects production.",
+      "progress": "The follow-up isolated run passed 313 tests across 13 files. All 24 network challenges were blocked, with zero unexpected blocks. Live eBay authorization selects production. GitHub job 155190815866 matched the local run.",
       "remaining": "Confirm isolation on each CI head. Prove separate connected test stores, provider sandboxes, delivery sinks and recorded dispatches before any connected tests.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
       "evidence": "docs/dropship/stage-0.md#g02",
-      "revision": "Echelon candidate from 3a502c93 / Archon #358 monitor 8da2eb1c / Club #305 d881f014",
+      "revision": "Echelon #2234 from dea1b44d / Archon #358 2108cd0e / Club #305 d881f014",
       "reviewer": "Owner"
     },
     {
@@ -100,11 +100,11 @@
         "server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts#L223-L241"
       ],
       "updated": "2026-12-18",
-      "progress": "The isolated release suite improved from 6 to 8 of 30 passing. The 22 failures include payment retries, return credits, Shopify mixed orders, cancellation, fulfillment, subscriptions and vendor notices. The separate U01 Chrome reproduction now passes.",
+      "progress": "The isolated release suite improved from 6 to 8 of 30 passing. The 22 failures include payment retries, return credits, Shopify mixed orders, cancellation, fulfillment, subscriptions and vendor notices. The separate U01 Chrome reproduction now passes. GitHub job 155190816915 found a test-only Promise helper missing on Node 20. Replaced the helper without changing assertions.",
       "remaining": "Review CI on both follow-up drafts and Club #305. Fix and rerun the 22 safety cases. Complete P08 memory and U01 cross-tab checks. CI green alone cannot release the product.",
       "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
       "evidence": "docs/dropship/stage-0.md#g03",
-      "revision": "Echelon candidate from 3a502c93 / Archon #358 monitor 8da2eb1c / Club #305 d881f014",
+      "revision": "Echelon #2234 from dea1b44d / Archon #358 2108cd0e / Club #305 d881f014",
       "reviewer": "Owner"
     },
     {
@@ -135,7 +135,7 @@
         "archon/server/sync/api-client.ts#L416-L443"
       ],
       "updated": "2026-12-18",
-      "progress": "Built opt-in Archon monitoring, owner phone enrollment, backup heartbeat and durable receiver. A synthetic outage, acknowledgment, recovery and relapse generated two distinct backup receipts. The public health check now returns the expected JSON. No live page, paid service or marketing SMS.",
+      "progress": "GitHub job 155192005908 passed all 34 Archon tests. A synthetic relapse generated a new alert. Stopping both local listeners reached separate primary receivers at minute two and backups at minute twelve. The process health check returned JSON. No live delivery.",
       "remaining": "Prove receipt on a locked phone, a separate phone route, independent hosting, full outage and acknowledgment, status publishing, Shopify permissions and eBay sandbox. Keep customer delivery off.",
       "finding": "The eBay worker runs its own stale check. A stopped worker cannot report its outage from that callback. External monitoring and app permissions remain unverified.",
       "guides": [
@@ -146,7 +146,7 @@
         "Twilio toll-free use cases"
       ],
       "evidence": "docs/dropship/stage-0.md#g06",
-      "revision": "Echelon candidate from 3a502c93 / Archon #358 monitor 8da2eb1c / Club #305 d881f014",
+      "revision": "Echelon #2234 from dea1b44d / Archon #358 2108cd0e / Club #305 d881f014",
       "reviewer": "Owner"
     },
     {
@@ -170,7 +170,7 @@
       "remaining": "Verify paired releases, stale clients and direct refusal in isolation. Finish G05. Do not call a live reset endpoint.",
       "finding": "Club targets non-free plans. Echelon can clear listing links, credentials and funds without proving marketplace withdrawal. Reset options can be preselected.",
       "evidence": "docs/dropship/stage-0.md#g04",
-      "revision": "Echelon candidate from 3a502c93 / Archon #358 monitor 8da2eb1c / Club #305 d881f014",
+      "revision": "Echelon #2234 from dea1b44d / Archon #358 2108cd0e / Club #305 d881f014",
       "reviewer": "Owner"
     },
     {
@@ -330,7 +330,7 @@
       "progress": "The original account-switch Chrome case exposed four prior-vendor values. It now passes including three repeats. The new session cache rejects stale authentication responses and shields content on unconfirmed logout.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md#g03",
-      "revision": "Echelon candidate from 3a502c93 / Archon #358 monitor 8da2eb1c / Club #305 d881f014",
+      "revision": "Echelon #2234 from dea1b44d / Archon #358 2108cd0e / Club #305 d881f014",
       "remaining": "Check other tabs, changed cookies, server request races, revoked credentials and shared-device sign-out before closing."
     },
     {
@@ -556,7 +556,7 @@
       "progress": "The revised arrivals test passed all 13 cases under each of three Windows PostgreSQL locales. Nine unmodified catalog-read runs passed with at most 60.5 MiB growth. Two simultaneous reads showed 129.7 MiB combined growth.",
       "remaining": "Check Linux parity, profile retained memory and realistic concurrency. The earlier intermittent single-read heap failure remains unexplained.",
       "updated": "2026-12-18",
-      "revision": "Echelon candidate from 3a502c93 / Archon #358 monitor 8da2eb1c / Club #305 d881f014",
+      "revision": "Echelon #2234 from dea1b44d / Archon #358 2108cd0e / Club #305 d881f014",
       "evidence": "docs/dropship/stage-0.md#g03 · docs/dropship/stage-0-p08-drill.md"
     },
     {
@@ -821,9 +821,9 @@
       "finding": "Process heartbeats and five-minute operational checks do not prove end-to-end progress. The vendor poller checks its own health and stale selection requires a previous attempt.",
       "reviewer": "Owner",
       "updated": "2026-12-18",
-      "progress": "The opt-in probe reports overdue intake and eligible eBay import cursor ages. The watchdog checks completed cycles. The owner screen labels unresolved payment monitoring unknown.",
+      "progress": "The opt-in probe reports overdue intake and eligible eBay import cursor ages. The watchdog checks completed cycles. The owner screen labels unresolved payment monitoring unknown. Alternating portal failures no longer mask a continuous loss of the internal report.",
       "remaining": "Add trustworthy payment, Shopify, fulfillment, stock and delivery signals. Verify fair polling, independent hosting and loss of all applications.",
-      "revision": "Echelon candidate from 3a502c93 / Archon #358 monitor 8da2eb1c / Club #305 d881f014",
+      "revision": "Echelon #2234 from dea1b44d / Archon #358 2108cd0e / Club #305 d881f014",
       "evidence": "docs/dropship/stage-0.md#g06"
     },
     {
@@ -904,7 +904,7 @@
       "progress": "The three OMS regression cases now pass. Archon persists incident generations, retries, owner responses and a fresh page after relapse. Simulated providers verified the five-minute reminder and ten-minute backup.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md#g06",
-      "revision": "Echelon candidate from 3a502c93 / Archon #358 monitor 8da2eb1c / Club #305 d881f014",
+      "revision": "Echelon #2234 from dea1b44d / Archon #358 2108cd0e / Club #305 d881f014",
       "remaining": "Verify locked-phone receipt, alternate phone method, total loss, recovery and contact when the owner is unavailable. Complete lower-priority routing. The old OMS channel still has per-process state."
     },
     {

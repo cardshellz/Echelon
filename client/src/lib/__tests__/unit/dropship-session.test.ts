@@ -13,6 +13,18 @@ const other = { ...principal, authIdentityId: 2, memberId: "second", cardShellzE
 const proof = { method: "email_mfa" as const, verifiedAt: timestamp, expiresAt: "2026-12-18T13:00:00.000Z" };
 const key = ["/api/dropship/settings"];
 
+// The unit workflow runs Node 20. Keep request ordering under the test's
+// control without depending on newer Promise APIs or elapsed time.
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((onResolve, onReject) => {
+    resolve = onResolve;
+    reject = onReject;
+  });
+  return { promise, resolve, reject };
+}
+
 async function signedIn() {
   const session = new DropshipSession();
   await session.refresh(0, async () => ({ principal, sensitiveProofs: { connect_store: proof } }));
@@ -25,7 +37,7 @@ describe("vendor session isolation", () => {
     const first = session.snapshot();
     expect(first.cache).not.toBe(queryClient);
     first.cache.setQueryData(key, "private");
-    const response = Promise.withResolvers<string>();
+    const response = deferred<string>();
     const late = first.cache.fetchQuery({ queryKey: ["orders"], queryFn: () => response.promise })
       .catch(error => isCancelledError(error));
 
@@ -55,7 +67,7 @@ describe("vendor session isolation", () => {
 
   it("clears immediately on delayed logout, blocks sign-in on failure and permits a confirmed retry", async () => {
     const session = await signedIn();
-    const reply = Promise.withResolvers<{ success: boolean }>();
+    const reply = deferred<{ success: boolean }>();
     const pending = session.signOut(session.snapshot().generation, () => reply.promise);
     expect(session.snapshot()).toMatchObject({ principal: null, sensitiveProofs: {}, logoutState: "pending" });
     const duplicate = vi.fn();
@@ -75,8 +87,8 @@ describe("vendor session isolation", () => {
 
   it("ignores a delayed auth/me and blocks simultaneous session replacements", async () => {
     const session = new DropshipSession();
-    const stale = Promise.withResolvers<{ principal: DropshipSessionPrincipal }>();
-    const login = Promise.withResolvers<{ principal: DropshipSessionPrincipal }>();
+    const stale = deferred<{ principal: DropshipSessionPrincipal }>();
+    const login = deferred<{ principal: DropshipSessionPrincipal }>();
     const read = session.refresh(0, () => stale.promise);
     const signingIn = session.signIn(0, () => login.promise);
     await expect(session.signIn(0, async () => ({ principal }))).rejects.toThrow();
