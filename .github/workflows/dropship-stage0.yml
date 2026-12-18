@@ -31,6 +31,8 @@ jobs:
           node-version: 24
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node --test scripts/dropship-stage0/verify-network.test.mjs scripts/dropship-stage0/check-worklist.test.mjs
+      - name: Verify vendor isolation in offline Chrome across tabs and delayed wallet reads
+        run: node node_modules/@playwright/test/cli.js test -c test/dropship-stage0/u01.config.ts --forbid-only
       - name: Verify kernel isolation and rehearse with disposable PostgreSQL 17
         # Use the same pinned image as the CI PostgreSQL services. Bypass its
         # entrypoint so only the rehearsal can initialize a database.

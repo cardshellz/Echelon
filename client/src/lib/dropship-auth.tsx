@@ -1,4 +1,5 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { attachPortalSession } from "./dropship-browser-session";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { DropshipSession, type LogoutState } from "./dropship-session";
 import {
@@ -154,6 +155,7 @@ const DropshipAuthContext = createContext<DropshipAuthContextValue | null>(null)
 
 export function DropshipAuthProvider({ children }: { children: React.ReactNode }) {
   const [session] = useState(() => new DropshipSession());
+  useLayoutEffect(() => attachPortalSession(window, session, readSession), [session]);
   const { principal, sensitiveProofs, isLoading, logoutState, cache, generation } =
     useSyncExternalStore(session.subscribe, session.snapshot, session.snapshot);
   const [passkeysSupported, setPasskeysSupported] = useState(false);
@@ -387,11 +389,14 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
   );
 }
 
+// A suspended document must not wait indefinitely with a blank portal.
+const SESSION_CHECK_TIMEOUT_MS = 15_000;
+
 function readSession() {
   return dropshipJson<{
     principal?: DropshipSessionPrincipal | null;
     sensitiveProofs?: Partial<Record<DropshipSensitiveAction, DropshipSensitiveProof>>;
-  }>("/api/dropship/auth/me", { method: "GET" });
+  }>("/api/dropship/auth/me", { method: "GET", signal: AbortSignal.timeout(SESSION_CHECK_TIMEOUT_MS) });
 }
 
 export function useDropshipAuth() {
@@ -416,10 +421,12 @@ async function dropshipJson<T = unknown>(
   options: {
     method: "GET" | "POST";
     body?: unknown;
+    signal?: AbortSignal;
   },
 ): Promise<T> {
   const response = await fetch(url, {
     method: options.method,
+    signal: options.signal,
     headers: options.body ? { "Content-Type": "application/json" } : undefined,
     body: options.body ? JSON.stringify(options.body) : undefined,
     credentials: "include",

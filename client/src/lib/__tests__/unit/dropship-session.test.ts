@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { isCancelledError } from "@tanstack/react-query";
 import { DropshipSession } from "../../dropship-session";
+import { portalTransport } from "../../dropship-browser-session";
 import type { DropshipSessionPrincipal } from "../../dropship-auth";
 import { queryClient } from "../../queryClient";
 
@@ -32,6 +33,80 @@ async function signedIn() {
 }
 
 describe("vendor session isolation", () => {
+  const origin = "https://portal.invalid";
+  const wallet = "/api/dropship/wallet";
+
+  it("pins only vendor traffic to the displayed member and prevents forwarded credentials", async () => {
+    const session = await signedIn();
+    const calls: RequestInit[] = [];
+    const fetcher = portalTransport(origin, session, async (_url, init) => {
+      calls.push(init ?? {});
+      return new Response(null, { status: 204 });
+    });
+    await fetcher(wallet, { method: "POST", headers: { "X-Dropship-Member-Id": "second", "Idempotency-Key": "one" } });
+    await fetcher(new Request(origin + wallet, { headers: { "Idempotency-Key": "two" } }));
+    await fetcher("https://other.invalid" + wallet);
+    await fetcher("/api/dropship/admin/wallet/manual-credit");
+    await fetcher("/api/staff");
+    expect(calls.map(call => new Headers(call.headers).get("X-Dropship-Member-Id")))
+      .toEqual(["first", "first", null, null, null]);
+    expect(calls.slice(0, 2).map(call => new Headers(call.headers).get("Idempotency-Key"))).toEqual(["one", "two"]);
+    expect(calls[0]).toMatchObject({ method: "POST", redirect: "error" });
+  });
+
+  it("permits anonymous sign-in but refuses a wallet write without a member", async () => {
+    const session = new DropshipSession();
+    const send = vi.fn().mockResolvedValue(new Response("{}"));
+    const fetcher = portalTransport(origin, session, send);
+    await fetcher("/api/dropship/auth/me");
+    await expect(fetcher(wallet, { method: "PUT" })).rejects.toThrow("Vendor session required");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([401, 409])("locks on confirmed session loss (%s) and blocks reads, writes and old completions", async status => {
+    const session = await signedIn();
+    const initial = session.snapshot();
+    initial.cache.setQueryData(key, "old");
+    const reply = deferred<Response>();
+    const pending = portalTransport(origin, session, () => reply.promise)(wallet);
+    const send = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 409 }))
+      .mockResolvedValueOnce(new Response(null, { status, headers: { "X-Dropship-Session-Changed": "1" } }));
+    const fetcher = portalTransport(origin, session, send);
+    expect((await fetcher(wallet)).status).toBe(409);
+    expect(session.snapshot()).toBe(initial);
+    await expect(fetcher(wallet)).rejects.toThrow("Vendor session changed");
+    expect(session.snapshot()).toMatchObject({ principal: null, sensitiveProofs: {}, logoutState: "changed" });
+    expect(initial.cache.getQueryData(key)).toBeUndefined();
+    await expect(fetcher(wallet, { method: "PUT" })).rejects.toThrow("Vendor session changed");
+    expect(send).toHaveBeenCalledTimes(2);
+    reply.resolve(new Response("old"));
+    await expect(pending).rejects.toThrow("Vendor session changed");
+  });
+
+  it("never unlocks from a stale login or sign-out if a peer tab changes account", async () => {
+    const guest = new DropshipSession();
+    const login = deferred<{ principal: DropshipSessionPrincipal }>();
+    const a = guest.signIn(0, () => login.promise);
+    guest.lockForAccountChange();
+    login.resolve({ principal });
+    await expect(a).rejects.toThrow("Vendor session changed");
+    expect(guest.snapshot()).toMatchObject({ principal: null, logoutState: "changed" });
+    const session = await signedIn();
+    const peer = await signedIn();
+    const stop = session.onLocalAuthChange(() => peer.lockForAccountChange());
+    const logout = deferred<{ success: boolean }>();
+    const b = session.signOut(session.snapshot().generation, () => logout.promise);
+    expect(peer.snapshot()).toMatchObject({ principal: null, logoutState: "changed" });
+    expect(session.logoutMemberId).toBe("first");
+    session.lockForAccountChange();
+    logout.resolve({ success: true });
+    await b;
+    stop();
+    expect(session.snapshot()).toMatchObject({ principal: null, logoutState: "changed" });
+    expect(session.logoutMemberId).toBeNull();
+  });
+
   it("separates the staff cache and cancels reads even if the vendor transport ignores abort", async () => {
     const session = await signedIn();
     const first = session.snapshot();

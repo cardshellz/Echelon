@@ -7,7 +7,7 @@ import type {
 type Proofs = Partial<Record<DropshipSensitiveAction, DropshipSensitiveProof>>;
 type SessionResponse = { principal: DropshipSessionPrincipal; sensitiveProofs?: Proofs };
 type SessionRead = { principal?: DropshipSessionPrincipal | null; sensitiveProofs?: Proofs };
-export type LogoutState = "idle" | "pending" | "failed";
+export type LogoutState = "idle" | "pending" | "failed" | "changed";
 
 function portalCache(): QueryClient {
   // Inherit the application's retry and refetch rules, never its cache.
@@ -47,6 +47,29 @@ export class DropshipSession {
   private readonly listeners = new Set<() => void>();
   private readSequence = 0;
   private signingIn = false;
+  private signingOutMember: string | null = null;
+  private readonly changes = new Set<() => void>();
+
+  onLocalAuthChange(listener: () => void) {
+    this.changes.add(listener);
+    return () => { this.changes.delete(listener); };
+  }
+
+  private announceAuthChange() {
+    this.changes.forEach(notify => notify());
+  }
+
+  // A peer can invalidate access but never supply an identity or a proof.
+  // Retire this document until the user explicitly opens a fresh portal.
+  lockForAccountChange() {
+    if (this.current.logoutState === "changed") return;
+    this.signingOutMember = null;
+    this.replace(null, {}, "changed");
+  }
+
+  get logoutMemberId() {
+    return this.signingOutMember;
+  }
 
   snapshot = () => this.current;
   subscribe = (listener: () => void) => {
@@ -98,8 +121,11 @@ export class DropshipSession {
     }
     this.signingIn = true;
     this.readSequence++;
+    this.announceAuthChange();
     try {
       const data = await request();
+      this.announceAuthChange();
+      if (generation !== this.current.generation) throw new Error("Vendor session changed");
       assertPrincipal(data.principal);
       this.replace(data.principal, data.sensitiveProofs ?? {});
       return data.principal;
@@ -110,15 +136,24 @@ export class DropshipSession {
   }
 
   async signOut(generation: number, request: () => Promise<{ success: boolean }>) {
-    if (generation !== this.current.generation || this.signingIn || this.current.logoutState === "pending") return;
+    if (generation !== this.current.generation || this.signingIn ||
+        !["idle", "failed"].includes(this.current.logoutState)) return;
     // Hide private state immediately. Do not offer another login until the
     // server confirms that the session cookie can no longer resume this user.
+    this.signingOutMember = this.current.principal?.memberId ?? this.signingOutMember;
     this.replace(null, {}, "pending");
+    const pendingGeneration = this.current.generation;
+    this.announceAuthChange();
     try {
       const result = await request();
+      if (pendingGeneration !== this.current.generation) return;
+      if (result?.success === true) {
+        this.signingOutMember = null;
+        this.announceAuthChange();
+      }
       this.publish({ logoutState: result?.success === true ? "idle" : "failed" });
     } catch {
-      this.publish({ logoutState: "failed" });
+      if (pendingGeneration === this.current.generation) this.publish({ logoutState: "failed" });
     }
   }
 
@@ -142,6 +177,7 @@ export class DropshipSession {
     }
     // Passkey registration issues a new authentication timestamp.
     if (!sameSession(previous, principal)) {
+      this.announceAuthChange();
       this.replace(principal, {});
       return;
     }

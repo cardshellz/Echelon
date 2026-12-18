@@ -14,7 +14,7 @@ import { DropshipError } from "../../domain/errors";
 import { SmtpDropshipAuthEmailSender } from "../../infrastructure/dropship-auth-email.sender";
 import { PgDropshipAuthIdentityRepository } from "../../infrastructure/dropship-auth.repository";
 import { createDropshipVendorProvisioningServiceFromEnv } from "../../infrastructure/dropship-vendor-provisioning.factory";
-import { buildBootstrapEmailSensitiveProofs } from "./dropship-auth.routes";
+import { buildBootstrapEmailSensitiveProofs, requireExpectedDropshipMember } from "./dropship-auth.routes";
 
 const CHALLENGE_TTL_MS = 10 * 60 * 1000;
 const VERIFIED_CHECKOUT_EMAIL_TTL_MS = 2 * 60 * 60 * 1000;
@@ -115,7 +115,7 @@ export function registerDropshipDirectSubscriptionRoutes(
     return secret;
   };
 
-  app.get("/api/dropship/subscription/options", subscriptionRateLimiter, async (req, res) => {
+  app.get("/api/dropship/subscription/options", requireExpectedDropshipMember, subscriptionRateLimiter, async (req, res) => {
     try {
       const requestedEmail = typeof req.query.email === "string" ? req.query.email.trim() : undefined;
       const verifiedEmail = resolveVerifiedEmailForRequest(req, requestedEmail, clock.now());
@@ -126,7 +126,7 @@ export function registerDropshipDirectSubscriptionRoutes(
     }
   });
 
-  app.post("/api/dropship/subscription/verify/start", subscriptionRateLimiter, async (req, res) => {
+  app.post("/api/dropship/subscription/verify/start", requireExpectedDropshipMember, subscriptionRateLimiter, async (req, res) => {
     try {
       const input = parseRequestBody(verifyStartSchema, req.body);
       const normalizedEmail = normalizeCardShellzEmail(input.email);
@@ -171,7 +171,7 @@ export function registerDropshipDirectSubscriptionRoutes(
     }
   });
 
-  app.post("/api/dropship/subscription/verify/complete", subscriptionRateLimiter, async (req, res) => {
+  app.post("/api/dropship/subscription/verify/complete", requireExpectedDropshipMember, subscriptionRateLimiter, async (req, res) => {
     try {
       const input = parseRequestBody(verifyCompleteSchema, req.body);
       const normalizedEmail = normalizeCardShellzEmail(input.email);
@@ -237,7 +237,7 @@ export function registerDropshipDirectSubscriptionRoutes(
     }
   });
 
-  app.post("/api/dropship/subscription/checkout/start", subscriptionRateLimiter, async (req, res) => {
+  app.post("/api/dropship/subscription/checkout/start", requireExpectedDropshipMember, subscriptionRateLimiter, async (req, res) => {
     try {
       const input = parseRequestBody(checkoutStartSchema, req.body);
       const normalizedEmail = normalizeCardShellzEmail(input.email);
@@ -266,7 +266,7 @@ export function registerDropshipDirectSubscriptionRoutes(
     }
   });
 
-  app.post("/api/dropship/subscription/checkout/confirm", subscriptionRateLimiter, async (req, res) => {
+  app.post("/api/dropship/subscription/checkout/confirm", requireExpectedDropshipMember, subscriptionRateLimiter, async (req, res) => {
     try {
       const input = parseRequestBody(checkoutConfirmSchema, req.body);
       const now = clock.now();

@@ -49,6 +49,14 @@ export default function DropshipPortalRouter() {
 
 function PortalRoutes() {
   const { logoutState, logout } = useDropshipAuth();
+  if (logoutState === "changed") {
+    return (
+      <main className="mx-auto max-w-md space-y-4 p-6">
+        <p role="alert">Your account session changed. This tab is locked to protect your data.</p>
+        <Button onClick={() => window.location.replace(dropshipPortalPath("/home"))}>Reopen .ops</Button>
+      </main>
+    );
+  }
   if (logoutState === "pending") {
     return <p role="status" className="p-6 text-center">Signing out…</p>;
   }

@@ -101,7 +101,7 @@
       ],
       "updated": "2026-12-18",
       "progress": "The original 30 release checks passed locally and on GitHub at 5e771dcc, up from 8 on 15f995cb. The unchanged release suite runs inside the offline container. Both wallet layouts passed all 44 cases. Seven layout-specific skips had passing counterparts in the focused browser run.",
-      "remaining": "Review GitHub results on every head, the account-switch case across tabs and the P08 memory failure. Keep the release hold until the remaining gates have evidence.",
+      "remaining": "Review GitHub results on every head, remaining account races and the P08 memory failure. Keep the release hold until the remaining gates have evidence.",
       "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
       "revision": "Echelon #2234 / Archon #358 / Club #305",
@@ -166,7 +166,7 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1470-L1567"
       ],
       "updated": "2026-12-18",
-      "progress": "Club draft d881f014 passed 26 lifecycle tests including a rejected legacy RESET request. Echelon refused the retired operation in isolated tests. The earlier Club implementation is unsafe with a legacy client.",
+      "progress": "Club draft dc5bb408 passed 15 member QA database tests including a rejected legacy RESET request and three subscription expiry cases. Echelon refused the retired operation in isolation. The earlier Club implementation is unsafe with a legacy client.",
       "remaining": "Verify both candidate releases, HTTP rejection for both client generations and fresh, separate fixtures. Never attempt a real reset.",
       "finding": "Club targets non-free plans. Echelon can clear listing links, credentials and funds without proving marketplace withdrawal. Reset options can be preselected.",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
@@ -335,11 +335,11 @@
       ],
       "finding": "In a same-tab account switch, the next seller saw the prior seller’s business, order and wallet balance during a slow refresh. The client also dismisses sign-out errors.",
       "reviewer": "Owner",
-      "progress": "The original account-switch Chrome case exposed four prior-vendor values. It now passes including three repeats. The new session cache rejects stale authentication responses and shields content on unconfirmed logout.",
+      "progress": "The two-tab fixture reproduced stale identity and wallet exposure on bfa4875c. Both Chrome journeys passed three repeats with cross-tab locking, a delayed reply and explicit reopening. The API checks the displayed member against the session on protected requests.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md#g03",
       "revision": "Echelon #2234 from dea1b44d / Archon #358 2108cd0e / Club #305 d881f014",
-      "remaining": "Check other tabs, changed cookies, server request races, revoked credentials and shared-device sign-out before closing."
+      "remaining": "Check real cookie revocation, Back navigation, single sign-on, legacy clients without the member header, concurrent server writes and reused proofs before closing."
     },
     {
       "id": "B02",
