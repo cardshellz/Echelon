@@ -12379,6 +12379,20 @@ END $$;
 
 
 --
+-- Name: protect_ap_invoice_revisions(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.protect_ap_invoice_revisions() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+BEGIN
+  RAISE EXCEPTION 'Invoice revisions are immutable' USING ERRCODE = '23514';
+END;
+$$;
+
+
+--
 -- Name: protect_cost_report_delivery(); Type: FUNCTION; Schema: procurement; Owner: -
 --
 
@@ -12728,24 +12742,66 @@ END $$;
 
 
 --
+-- Name: require_signed_freight_revision(); Type: FUNCTION; Schema: procurement; Owner: -
+--
+
+CREATE FUNCTION procurement.require_signed_freight_revision() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM procurement.ap_invoice_revisions r
+    JOIN procurement.vendor_invoices i ON i.id=r.invoice_id
+    JOIN procurement.inbound_freight_costs c ON c.vendor_invoice_id=i.id
+      AND c.inbound_shipment_id=i.inbound_shipment_id AND c.vendor_id=i.vendor_id
+    JOIN procurement.vendor_invoice_lines l ON l.vendor_invoice_id=i.id AND l.freight_cost_id=c.id
+    WHERE r.invoice_id=NEW.vendor_invoice_id AND r.write_xid=pg_current_xact_id()
+      AND i.approved_by=r.actor_id AND i.approved_at IS NOT NULL AND i.status IN ('approved','partially_paid','paid')
+      AND i.currency='USD' AND c.currency='USD' AND c.tax_type_id IS NULL AND c.cost_type NOT IN ('tax','duty')
+      AND i.invoiced_amount_cents>0 AND i.invoiced_amount_cents=(
+        SELECT sum(s.line_total_cents) FROM procurement.vendor_invoice_lines s WHERE s.vendor_invoice_id=i.id)
+      AND l.id=NEW.id AND c.id=NEW.freight_cost_id AND c.actual_cents=l.line_total_cents
+      AND l.qty_invoiced=1 AND l.purchase_order_line_id IS NULL AND l.product_variant_id IS NULL
+      AND l.cost_component_evidence IS NULL AND l.unit_cost_mills=l.line_total_cents::numeric*100
+      AND l.unit_cost_cents=l.line_total_cents AND l.line_total_cents=NEW.line_total_cents
+      AND NOT EXISTS (SELECT 1 FROM procurement.vendor_invoice_lines alt WHERE alt.freight_cost_id=c.id AND alt.id<>l.id)
+      AND r.after_state->'lines' @> jsonb_build_array(jsonb_build_object(
+        'id',l.id,'freightCostId',c.id,'lineTotalCents',l.line_total_cents))
+  ) THEN
+    RAISE EXCEPTION 'Signed shipment line requires an approved invoice revision' USING ERRCODE='23514';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+
+--
 -- Name: require_vendor_invoice_unit_cost_mills(); Type: FUNCTION; Schema: procurement; Owner: -
 --
 
 CREATE FUNCTION procurement.require_vendor_invoice_unit_cost_mills() RETURNS trigger
     LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
     AS $$
 BEGIN
+  IF NEW.unit_cost_mills < 0 AND NEW.qty_invoiced = 1
+    AND NEW.freight_cost_id IS NOT NULL AND NEW.purchase_order_line_id IS NULL
+    AND NEW.product_variant_id IS NULL AND NEW.cost_component_evidence IS NULL
+    AND NEW.unit_cost_cents = NEW.line_total_cents
+    AND NEW.unit_cost_mills = NEW.unit_cost_cents::numeric * 100 THEN
+    RETURN NEW;
+  END IF;
   IF NEW.unit_cost_mills IS NULL OR NEW.unit_cost_mills < 0 THEN
     RAISE EXCEPTION 'vendor_invoice_lines.unit_cost_mills is required and must be non-negative'
       USING ERRCODE = '23514';
   END IF;
-
   IF NEW.unit_cost_cents < 0 OR NEW.unit_cost_cents::numeric <>
     floor((NEW.unit_cost_mills::numeric + 50) / 100) THEN
     RAISE EXCEPTION 'vendor invoice unit-cost cents and mills disagree'
       USING ERRCODE = '23514';
   END IF;
-
   RETURN NEW;
 END;
 $$;
@@ -15821,6 +15877,37 @@ BEGIN
   RETURN NEW;
 END;
 $$;
+
+
+--
+-- Name: capture_order_picking_assignment_revision(); Type: FUNCTION; Schema: wms; Owner: -
+--
+
+CREATE FUNCTION wms.capture_order_picking_assignment_revision() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$
+BEGIN
+  INSERT INTO wms.order_picking_assignment_revisions AS current_revision (order_id, revision)
+  VALUES (NEW.id, 1)
+  ON CONFLICT (order_id) DO UPDATE SET revision = current_revision.revision + 1;
+  RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: current_order_picking_assignment_revision(integer); Type: FUNCTION; Schema: wms; Owner: -
+--
+
+CREATE FUNCTION wms.current_order_picking_assignment_revision(id integer) RETURNS text
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog'
+    AS $_$
+  SELECT COALESCE(to_jsonb(o)->>'picking_assignment_revision', r.revision::text, '0')
+  FROM wms.orders o LEFT JOIN wms.order_picking_assignment_revisions r ON r.order_id = o.id
+  WHERE o.id = $1;
+$_$;
 
 
 --
@@ -35247,6 +35334,67 @@ ALTER TABLE operations.control_tower_work_items ALTER COLUMN id ADD GENERATED AL
 
 
 --
+-- Name: ap_invoice_revision_alert_refresh; Type: TABLE; Schema: procurement; Owner: -
+--
+
+CREATE TABLE procurement.ap_invoice_revision_alert_refresh (
+    revision_id bigint NOT NULL,
+    purchase_order_id integer NOT NULL,
+    available_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT ap_invoice_revision_alert_refresh_purchase_order_id_check CHECK ((purchase_order_id > 0))
+);
+
+
+--
+-- Name: ap_invoice_revisions; Type: TABLE; Schema: procurement; Owner: -
+--
+
+CREATE TABLE procurement.ap_invoice_revisions (
+    id bigint NOT NULL,
+    invoice_id integer NOT NULL,
+    previous_id bigint,
+    actor_id text NOT NULL,
+    approved_at timestamp with time zone NOT NULL,
+    write_xid xid8 DEFAULT pg_current_xact_id() NOT NULL,
+    command_key text NOT NULL,
+    reason text NOT NULL,
+    evidence_reference text NOT NULL,
+    source_version text NOT NULL,
+    preview jsonb NOT NULL,
+    before_state jsonb NOT NULL,
+    after_state jsonb NOT NULL,
+    retired_payment_id integer,
+    first_recorded_payment_id integer,
+    second_recorded_payment_id integer,
+    CONSTRAINT ap_invoice_revisions_actor_id_check CHECK (((length(btrim(actor_id)) >= 1) AND (length(btrim(actor_id)) <= 100))),
+    CONSTRAINT ap_invoice_revisions_after_state_check CHECK (((jsonb_typeof(after_state) = 'object'::text) AND (after_state ?& ARRAY['invoice'::text, 'lines'::text, 'charges'::text, 'payments'::text, 'applications'::text]))),
+    CONSTRAINT ap_invoice_revisions_before_state_check CHECK (((jsonb_typeof(before_state) = 'object'::text) AND (before_state ?& ARRAY['invoice'::text, 'lines'::text, 'charges'::text, 'payments'::text, 'applications'::text]))),
+    CONSTRAINT ap_invoice_revisions_check CHECK (((jsonb_typeof(preview) = 'object'::text) AND (preview ?& ARRAY['invoiceId'::text, 'previewVersion'::text, 'before'::text, 'after'::text, 'changes'::text, 'impact'::text]) AND (((preview ->> 'invoiceId'::text) = (invoice_id)::text) IS TRUE) AND (((preview ->> 'previewVersion'::text) ~ '^[0-9a-f]{64}$'::text) IS TRUE))),
+    CONSTRAINT ap_invoice_revisions_check1 CHECK (((first_recorded_payment_id IS NOT NULL) OR ((retired_payment_id IS NULL) AND (second_recorded_payment_id IS NULL)))),
+    CONSTRAINT ap_invoice_revisions_check2 CHECK (((first_recorded_payment_id <> second_recorded_payment_id) AND (retired_payment_id <> first_recorded_payment_id) AND (retired_payment_id <> second_recorded_payment_id))),
+    CONSTRAINT ap_invoice_revisions_check3 CHECK (((previous_id IS NULL) OR (previous_id < id))),
+    CONSTRAINT ap_invoice_revisions_command_key_check CHECK (((length(command_key) >= 8) AND (length(command_key) <= 200))),
+    CONSTRAINT ap_invoice_revisions_evidence_reference_check CHECK (((length(btrim(evidence_reference)) >= 1) AND (length(btrim(evidence_reference)) <= 200))),
+    CONSTRAINT ap_invoice_revisions_reason_check CHECK (((length(btrim(reason)) >= 1) AND (length(btrim(reason)) <= 500))),
+    CONSTRAINT ap_invoice_revisions_source_version_check CHECK ((source_version ~ '^[0-9a-f]{64}$'::text))
+);
+
+
+--
+-- Name: ap_invoice_revisions_id_seq; Type: SEQUENCE; Schema: procurement; Owner: -
+--
+
+ALTER TABLE procurement.ap_invoice_revisions ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME procurement.ap_invoice_revisions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: ap_invoice_transition_reviews; Type: TABLE; Schema: procurement; Owner: -
 --
 
@@ -45477,6 +45625,17 @@ ALTER TABLE wms.order_items ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
 
 
 --
+-- Name: order_picking_assignment_revisions; Type: TABLE; Schema: wms; Owner: -
+--
+
+CREATE TABLE wms.order_picking_assignment_revisions (
+    order_id integer NOT NULL,
+    revision bigint NOT NULL,
+    CONSTRAINT order_picking_assignment_revisions_revision_check CHECK ((revision > 0))
+);
+
+
+--
 -- Name: orders_id_seq; Type: SEQUENCE; Schema: wms; Owner: -
 --
 
@@ -46093,6 +46252,8 @@ CREATE TABLE wms.picking_commands (
     created_at timestamp with time zone NOT NULL,
     committed_at timestamp with time zone,
     completed_at timestamp with time zone,
+    assignment_revision bigint,
+    CONSTRAINT picking_commands_assignment_revision_check CHECK ((assignment_revision >= 0)),
     CONSTRAINT picking_commands_attempt_count_check CHECK ((attempt_count >= 0)),
     CONSTRAINT picking_commands_before_item_check CHECK ((jsonb_typeof(before_item) = 'object'::text)),
     CONSTRAINT picking_commands_check CHECK (((physical_receipt IS NULL) = (committed_at IS NULL))),
@@ -53938,6 +54099,46 @@ ALTER TABLE ONLY operations.control_tower_work_items
 
 
 --
+-- Name: ap_invoice_revision_alert_refresh ap_invoice_revision_alert_refresh_pkey; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.ap_invoice_revision_alert_refresh
+    ADD CONSTRAINT ap_invoice_revision_alert_refresh_pkey PRIMARY KEY (revision_id, purchase_order_id);
+
+
+--
+-- Name: ap_invoice_revisions ap_invoice_revisions_invoice_id_actor_id_command_key_key; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.ap_invoice_revisions
+    ADD CONSTRAINT ap_invoice_revisions_invoice_id_actor_id_command_key_key UNIQUE (invoice_id, actor_id, command_key);
+
+
+--
+-- Name: ap_invoice_revisions ap_invoice_revisions_invoice_id_id_key; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.ap_invoice_revisions
+    ADD CONSTRAINT ap_invoice_revisions_invoice_id_id_key UNIQUE (invoice_id, id);
+
+
+--
+-- Name: ap_invoice_revisions ap_invoice_revisions_pkey; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.ap_invoice_revisions
+    ADD CONSTRAINT ap_invoice_revisions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: ap_invoice_revisions ap_invoice_revisions_retired_payment_id_key; Type: CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.ap_invoice_revisions
+    ADD CONSTRAINT ap_invoice_revisions_retired_payment_id_key UNIQUE (retired_payment_id);
+
+
+--
 -- Name: ap_invoice_transition_reviews ap_invoice_transition_reviews_invoice_id_actor_id_action_co_key; Type: CONSTRAINT; Schema: procurement; Owner: -
 --
 
@@ -57231,6 +57432,14 @@ ALTER TABLE ONLY wms.order_build_demands
 
 ALTER TABLE ONLY wms.order_items
     ADD CONSTRAINT order_items_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: order_picking_assignment_revisions order_picking_assignment_revisions_pkey; Type: CONSTRAINT; Schema: wms; Owner: -
+--
+
+ALTER TABLE ONLY wms.order_picking_assignment_revisions
+    ADD CONSTRAINT order_picking_assignment_revisions_pkey PRIMARY KEY (order_id);
 
 
 --
@@ -62969,6 +63178,20 @@ CREATE INDEX idx_control_tower_work_items_search ON operations.control_tower_wor
 --
 
 CREATE INDEX idx_control_tower_work_items_source ON operations.control_tower_work_items USING btree (source_namespace, source_type, source_status, source_updated_at DESC);
+
+
+--
+-- Name: ap_invoice_revision_alert_refresh_due_idx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE INDEX ap_invoice_revision_alert_refresh_due_idx ON procurement.ap_invoice_revision_alert_refresh USING btree (available_at, revision_id, purchase_order_id);
+
+
+--
+-- Name: ap_invoice_revision_successor_uidx; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE UNIQUE INDEX ap_invoice_revision_successor_uidx ON procurement.ap_invoice_revisions USING btree (invoice_id, COALESCE(previous_id, (0)::bigint));
 
 
 --
@@ -71006,6 +71229,13 @@ CREATE TRIGGER control_tower_observations_immutable_guard BEFORE DELETE OR UPDAT
 
 
 --
+-- Name: ap_invoice_revisions ap_invoice_revision_immutable; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE TRIGGER ap_invoice_revision_immutable BEFORE DELETE OR UPDATE OR TRUNCATE ON procurement.ap_invoice_revisions FOR EACH STATEMENT EXECUTE FUNCTION procurement.protect_ap_invoice_revisions();
+
+
+--
 -- Name: ap_invoice_transition_reviews ap_invoice_transition_history_immutable; Type: TRIGGER; Schema: procurement; Owner: -
 --
 
@@ -71059,6 +71289,13 @@ CREATE TRIGGER ap_payment_no_truncate BEFORE TRUNCATE ON procurement.ap_payments
 --
 
 CREATE TRIGGER ap_payments_graph_lock BEFORE DELETE OR UPDATE ON procurement.ap_payments FOR EACH STATEMENT EXECUTE FUNCTION procurement.lock_ap_payment_graph();
+
+
+--
+-- Name: vendor_invoice_lines ap_signed_freight_revision; Type: TRIGGER; Schema: procurement; Owner: -
+--
+
+CREATE CONSTRAINT TRIGGER ap_signed_freight_revision AFTER INSERT OR UPDATE OF vendor_invoice_id, freight_cost_id, purchase_order_line_id, product_variant_id, qty_invoiced, unit_cost_mills, unit_cost_cents, line_total_cents, cost_component_evidence ON procurement.vendor_invoice_lines DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (((new.unit_cost_mills < 0) OR (new.unit_cost_cents < 0) OR (new.line_total_cents < 0))) EXECUTE FUNCTION procurement.require_signed_freight_revision();
 
 
 --
@@ -73418,6 +73655,13 @@ CREATE TRIGGER aa_cutover_writer_admission BEFORE INSERT OR DELETE OR UPDATE OR 
 --
 
 CREATE TRIGGER applied_label_replacement_immutable BEFORE DELETE OR UPDATE ON wms.ebay_label_replacement_work FOR EACH ROW EXECUTE FUNCTION wms.protect_applied_label_replacement();
+
+
+--
+-- Name: orders capture_order_picking_assignment_revision; Type: TRIGGER; Schema: wms; Owner: -
+--
+
+CREATE TRIGGER capture_order_picking_assignment_revision AFTER UPDATE OF assigned_picker_id, started_at, warehouse_id ON wms.orders FOR EACH ROW WHEN ((((new.assigned_picker_id)::text IS DISTINCT FROM (old.assigned_picker_id)::text) OR (new.started_at IS DISTINCT FROM old.started_at) OR (new.warehouse_id IS DISTINCT FROM old.warehouse_id))) EXECUTE FUNCTION wms.capture_order_picking_assignment_revision();
 
 
 --
@@ -81744,6 +81988,54 @@ ALTER TABLE ONLY operations.control_tower_observations
 
 ALTER TABLE ONLY operations.control_tower_work_items
     ADD CONSTRAINT control_tower_work_items_last_source_run_id_fkey FOREIGN KEY (last_source_run_id) REFERENCES operations.control_tower_source_runs(id) ON DELETE SET NULL;
+
+
+--
+-- Name: ap_invoice_revision_alert_refresh ap_invoice_revision_alert_refresh_revision_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.ap_invoice_revision_alert_refresh
+    ADD CONSTRAINT ap_invoice_revision_alert_refresh_revision_id_fkey FOREIGN KEY (revision_id) REFERENCES procurement.ap_invoice_revisions(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: ap_invoice_revisions ap_invoice_revisions_first_recorded_payment_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.ap_invoice_revisions
+    ADD CONSTRAINT ap_invoice_revisions_first_recorded_payment_id_fkey FOREIGN KEY (first_recorded_payment_id) REFERENCES procurement.ap_payments(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: ap_invoice_revisions ap_invoice_revisions_invoice_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.ap_invoice_revisions
+    ADD CONSTRAINT ap_invoice_revisions_invoice_id_fkey FOREIGN KEY (invoice_id) REFERENCES procurement.vendor_invoices(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: ap_invoice_revisions ap_invoice_revisions_invoice_id_previous_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.ap_invoice_revisions
+    ADD CONSTRAINT ap_invoice_revisions_invoice_id_previous_id_fkey FOREIGN KEY (invoice_id, previous_id) REFERENCES procurement.ap_invoice_revisions(invoice_id, id) ON DELETE RESTRICT;
+
+
+--
+-- Name: ap_invoice_revisions ap_invoice_revisions_retired_payment_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.ap_invoice_revisions
+    ADD CONSTRAINT ap_invoice_revisions_retired_payment_id_fkey FOREIGN KEY (retired_payment_id) REFERENCES procurement.ap_payments(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: ap_invoice_revisions ap_invoice_revisions_second_recorded_payment_id_fkey; Type: FK CONSTRAINT; Schema: procurement; Owner: -
+--
+
+ALTER TABLE ONLY procurement.ap_invoice_revisions
+    ADD CONSTRAINT ap_invoice_revisions_second_recorded_payment_id_fkey FOREIGN KEY (second_recorded_payment_id) REFERENCES procurement.ap_payments(id) ON DELETE RESTRICT;
 
 
 --

@@ -624,6 +624,8 @@
   "900000086000022220002_procurement_charge_controls.sql",
   "900000087000022220003_procurement_valuation_approvals.sql",
   "900000088000022240001_procurement_completion_history.sql",
+  "900000089000022260001_ap_invoice_revisions.sql",
+  "900000091000022290001_online_picker_assignment_fence.sql",
   "backfill-order-lines.sql",
   "backfill-stub-lines.sql"
 ]
