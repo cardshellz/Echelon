@@ -4,8 +4,8 @@ import { dropshipPortalPath, useDropshipAuth } from "@/lib/dropship-auth";
 
 export function OpsRouteSuspenseFallback({ fullScreen = false }: { fullScreen?: boolean }) {
   return (
-    <div className={`flex items-center justify-center ${fullScreen ? "min-h-screen bg-zinc-50" : "py-16"}`}>
-      <div className="h-8 w-8 animate-spin rounded-full border-b-2 border-emerald-600" />
+    <div className={`flex items-center justify-center ${fullScreen ? "min-h-screen bg-background" : "py-16"}`}>
+      <div role="status" aria-label="Loading" className="h-8 w-8 animate-spin rounded-full border-b-2 border-primary" />
     </div>
   );
 }
