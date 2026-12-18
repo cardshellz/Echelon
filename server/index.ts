@@ -48,6 +48,7 @@ import { randomUUID, timingSafeEqual } from "crypto";
 import { registerRoutes } from "./routes";
 import { serveStatic } from "./static";
 import { createOpsPortalHostBoundaryMiddleware } from "./ops-portal-host-boundary";
+import { registerLivenessRoute } from "./platform/http/liveness";
 import { createServer } from "http";
 import { setupWebSocket } from "./websocket";
 // REMOVED: order-sync-listener deleted (Phase 3 - duplicate path eliminated)
@@ -252,6 +253,7 @@ const sessionMiddleware = session({
 });
 
 app.use(createOpsPortalHostBoundaryMiddleware());
+registerLivenessRoute(app);
 app.use(sessionMiddleware);
 app.use(createStaffSessionGate());
 app.use(restrictProcurementAgents);

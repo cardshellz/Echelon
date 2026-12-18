@@ -201,16 +201,37 @@ export function registerDropshipAdminVendorLifecycleRoutes(
     },
   );
 
+  app.get(
+    "/api/dropship/admin/vendors/:vendorId/reset-test-preview",
+    requirePermission("dropship", "manage_operations"),
+    async (req, res) => {
+      res.set("Cache-Control", "no-store");
+      try {
+        const preview = await service.previewTestReset({
+          vendorId: parseResetVendorId(req.params.vendorId),
+        });
+        return res.json(preview);
+      } catch (error) {
+        return sendLifecycleError(res, error);
+      }
+    },
+  );
+
   app.post(
     "/api/dropship/admin/vendors/:vendorId/reset-test",
     createDropshipFinanceStepUpMiddleware("reset_test", financeStepUpDeps),
     async (req, res) => {
       try {
+        const { cancelOpenTestOrdersAndRmas, wipeTestWalletBalance } = req.body ?? {};
+        if ((cancelOpenTestOrdersAndRmas !== undefined && typeof cancelOpenTestOrdersAndRmas !== "boolean")
+          || (wipeTestWalletBalance !== undefined && typeof wipeTestWalletBalance !== "boolean")) {
+          throw new DropshipError("DROPSHIP_INVALID_VENDOR_LIFECYCLE_REQUEST", "Reset flags must be boolean.", { retryable: false });
+        }
         const result = await service.resetTestVendor({
-          vendorId: parsePositiveInteger(req.params.vendorId, "vendorId"),
+          vendorId: parseResetVendorId(req.params.vendorId),
           confirmation: req.body?.confirmation,
-          cancelOpenTestOrdersAndRmas: req.body?.cancelOpenTestOrdersAndRmas === true,
-          wipeTestWalletBalance: req.body?.wipeTestWalletBalance === true,
+          cancelOpenTestOrdersAndRmas: cancelOpenTestOrdersAndRmas === true,
+          wipeTestWalletBalance: wipeTestWalletBalance === true,
           reason: req.body?.reason,
           idempotencyKey: extractIdempotencyKey(req),
           actor: { actorType: "admin", actorId: sessionUser(req)?.id },
@@ -244,6 +265,15 @@ function extractIdempotencyKey(req: Request): string {
   const headerKey = req.header("Idempotency-Key")?.trim();
   const bodyKey = typeof req.body?.idempotencyKey === "string" ? req.body.idempotencyKey.trim() : "";
   return headerKey || bodyKey;
+}
+
+function parseResetVendorId(raw: unknown): number {
+  if (typeof raw !== "string" || !/^[1-9][0-9]*$/.test(raw)) {
+    throw new DropshipError("DROPSHIP_INVALID_VENDOR_ID", "vendorId must be a positive integer.", {
+      field: "vendorId", retryable: false,
+    });
+  }
+  return Number(raw);
 }
 
 function parsePositiveInteger(raw: unknown, field: string): number {
@@ -291,6 +321,7 @@ function parseStatusQuery(
 
 const CONFLICT_CODES = new Set([
   "DROPSHIP_IDEMPOTENCY_CONFLICT",
+  "DROPSHIP_VENDOR_TEST_RESET_DISABLED",
   "DROPSHIP_VENDOR_CLOSE_BLOCKED",
   "DROPSHIP_VENDOR_PAUSE_INVALID_STATE",
   "DROPSHIP_VENDOR_CLOSED_IMMUTABLE",

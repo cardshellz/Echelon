@@ -169,8 +169,6 @@ test("a change kept after the browser's Back is still there when Next or the rai
 });
 
 test("a save in flight is not asked about when leaving, the store stays put meanwhile, and its outcome shows when the vendor comes back from Publish", async ({ page }, testInfo) => {
-  // From 640 px a Store defaults editor opens in place, so the bar and the rail stay in reach during a save.
-  test.skip(testInfo.project.name === "mobile", "Below 640 px the editor is a sheet that covers the page's ways off.");
   const store = MARZ.storeConnectionId;
   const state = await openCatalog(page, `${CATALOG_PATH}/choose`, { liveSummary: true,
     listingSetups: { [store]: listingSetupWithAnotherShippingPolicy(store) } });
@@ -211,10 +209,16 @@ test("a save in flight is not asked about when leaving, the store stays put mean
   // Another store would drop the draft and the save's answer with it, so the picker waits.
   await expect(storeSelect).toBeDisabled();
 
-  // A change being saved is not "unsaved": Next goes on at once and the save keeps going.
-  await page.getByRole("link", { name: "Next: Publish" }).click();
+  // The phone sheet covers Next. The rail visit above left Publish one browser Back away.
+  if (testInfo.project.name === "mobile") {
+    await expect(policyEditor(page)).toHaveAttribute("data-surface", "sheet");
+    await page.goBack();
+  } else {
+    await page.getByRole("link", { name: "Next: Publish" }).click();
+  }
   await expect(page).toHaveURL(`${CATALOG_PATH}/publish`);
   await expect(dialog).toHaveCount(0);
+  await expect(storeSelect).toBeDisabled();
   release();
   await expect(storeSelect).toBeEnabled();
 

@@ -79,8 +79,35 @@ export const adminSetQaTestModeInputSchema = z.object({
   actor: dropshipAdminVendorLifecycleActorSchema,
 }).strict();
 
+const testResetVendorId = positiveIntSchema.max(2_147_483_647); // PostgreSQL integer
+const testResetPreviewInputSchema = z.object({ vendorId: testResetVendorId }).strict();
+const resetCount = z.number().int().nonnegative().safe();
+const testResetFactsSchema = z.object({
+  vendorId: testResetVendorId,
+  isQaTestAccount: z.boolean(),
+  storeCount: resetCount,
+  listingCount: resetCount,
+  pendingEndCount: resetCount,
+  inFlightOrderCount: resetCount,
+  unsettledStopCount: resetCount,
+  unmatchedLineCount: resetCount,
+  openRmaCount: resetCount,
+  availableBalanceCents: z.number().int().safe(),
+  pendingBalanceCents: z.number().int().safe(),
+  rewardsBalanceCents: z.number().int().safe(),
+  hasPendingSettlement: z.boolean(),
+}).strict();
+
+export type TestResetFacts = z.infer<typeof testResetFactsSchema>;
+
+export interface TestResetPreview {
+  vendorId: number;
+  canReset: false;
+  blockers: Array<{ code: string; message: string; count?: number }>;
+}
+
 export const adminResetTestVendorInputSchema = z.object({
-  vendorId: positiveIntSchema,
+  vendorId: testResetVendorId,
   confirmation: z.literal("RESET"),
   cancelOpenTestOrdersAndRmas: z.boolean().default(false),
   wipeTestWalletBalance: z.boolean().default(false),
@@ -268,6 +295,7 @@ export interface DropshipAdminVendorLifecycleRepository {
   ): Promise<DropshipQueuedWalletSettlementReconcileResult>;
   closeVendor(input: AdminCloseVendorInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
   setQaTestMode(input: AdminSetQaTestModeInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
+  readTestResetFacts(vendorId: number, now: Date): Promise<TestResetFacts>;
   resetTestVendor(input: AdminResetTestVendorInput & { now: Date }): Promise<DropshipAdminVendorLifecycleMutationResult>;
 }
 
@@ -339,11 +367,31 @@ export class DropshipAdminVendorLifecycleService {
     return result;
   }
 
+  async previewTestReset(input: unknown): Promise<TestResetPreview> {
+    const { vendorId } = parseOrThrow(testResetPreviewInputSchema, input);
+    const result = testResetFactsSchema.safeParse(
+      await this.deps.repository.readTestResetFacts(vendorId, this.deps.clock.now()),
+    );
+    if (!result.success || result.data.vendorId !== vendorId) {
+      throw new Error("Partner reset review returned invalid local evidence.");
+    }
+    return buildTestResetPreview(result.data);
+  }
+
   async resetTestVendor(input: unknown): Promise<DropshipAdminVendorLifecycleMutationResult> {
     const parsed = parseOrThrow(adminResetTestVendorInputSchema, input);
-    const result = await this.deps.repository.resetTestVendor({ ...parsed, now: this.deps.clock.now() });
-    this.logMutation(result, parsed.actor.actorId);
-    return result;
+    try {
+      const result = await this.deps.repository.resetTestVendor({ ...parsed, now: this.deps.clock.now() });
+      this.logMutation(result, parsed.actor.actorId);
+      return result;
+    } catch (error) {
+      this.deps.logger.warn({
+        code: error instanceof DropshipError ? error.code : "DROPSHIP_RESET_LOOKUP_FAILED",
+        message: "Partner reset request refused.",
+        context: { vendorId: parsed.vendorId, actorId: parsed.actor.actorId ?? null },
+      });
+      throw error;
+    }
   }
 
   async reconcileQueuedWalletSettlements(
@@ -399,6 +447,31 @@ export const systemDropshipAdminVendorLifecycleClock: DropshipClock = {
 
 export function makeDropshipAdminVendorLifecycleLogger(): DropshipLogger {
   return createDropshipPlatformLogger("dropship.admin_vendor_lifecycle");
+}
+
+function buildTestResetPreview(facts: TestResetFacts): TestResetPreview {
+  const blockers: TestResetPreview["blockers"] = [{
+    code: "RESET_DISABLED",
+    message: "Use a new QA account. Local records cannot prove which objects are test data or confirm final order import and marketplace withdrawal.",
+  }];
+  function reportCount(code: string, count: number, message: string): void {
+    if (count > 0) blockers.push({ code, count, message });
+  }
+  if (!facts.isQaTestAccount) {
+    blockers.push({ code: "NOT_QA", message: "This partner is not designated for QA." });
+  }
+  reportCount("STORES", facts.storeCount, "Store records. Keep credentials available until final orders are imported and reconciled.");
+  reportCount("LISTINGS", facts.listingCount, "Local listings, including ended or failed rows. Verify ownership and remote withdrawal of every offer, including shared offers.");
+  reportCount("PENDING_ENDS", facts.pendingEndCount, "Pending or failed listing withdrawals. Review each marketplace response.");
+  reportCount("ORDERS", facts.inFlightOrderCount, "In-flight orders. Resolve each order in Dropship Orders.");
+  reportCount("UNSETTLED_STOPS", facts.unsettledStopCount, "Cancelled OMS orders without a completed intake stop. Reconcile shipments, sales and wallet refunds with Operations.");
+  reportCount("UNMATCHED_LINES", facts.unmatchedLineCount, "Unmatched marketplace order lines. Verify order import before changing listings.");
+  reportCount("RETURNS", facts.openRmaCount, "Returns not marked closed. Check each outcome and verify credits.");
+  if (facts.availableBalanceCents !== 0 || facts.pendingBalanceCents !== 0
+    || facts.rewardsBalanceCents !== 0 || facts.hasPendingSettlement) {
+    blockers.push({ code: "WALLET", message: "Ask Finance to reconcile outstanding cash, deposits, rewards or pending settlements." });
+  }
+  return { vendorId: facts.vendorId, canReset: false, blockers };
 }
 
 function parseOrThrow<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, raw: unknown): T {

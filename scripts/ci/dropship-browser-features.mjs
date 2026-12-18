@@ -30,7 +30,7 @@ export const DROPSHIP_BROWSER_FEATURES = Object.freeze({
   ], ["dropship-cost-change-policy", "dropship-cost-changes"]),
   wallet: feature("Wallet and funding", ["dropship-wallet"], ["dropship-wallet"]),
   orders: feature("Dropship orders", ["dropship-orders"], ["dropship-orders"]),
-  finance: feature("Dropship finance", ["dropship-finance"], ["dropship-finance"]),
+  finance: feature("Dropship finance and QA safety", ["dropship-finance", "dropship-policy-qa-preview"], ["dropship-finance", "dropship-qa-preview"]),
   onboarding: feature("Dropship onboarding", ["dropship-onboarding"], ["dropship-onboarding"]),
   "shipping-estimates": feature("Shipping estimates", ["dropship-shipping-estimate"], ["dropship-shipping-estimate"]),
   "shipping-configuration": feature("Shipping configuration", ["shared-shipping-configuration"], ["shared-shipping-configuration"]),

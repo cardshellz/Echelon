@@ -1,0 +1,82 @@
+// Loaded by Node before the Vitest fork imports a test, adapter or SDK.
+const { AsyncLocalStorage } = require("node:async_hooks");
+const { appendFileSync } = require("node:fs");
+const { syncBuiltinESMExports } = require("node:module");
+const net = require("node:net");
+const dns = require("node:dns");
+
+const host = "127.0.0.1";
+const database = new URL(process.env.ECHELON_TEST_DATABASE_URL);
+const audit = process.env.STAGE0_AUDIT;
+if (database.hostname !== host || !database.port || database.protocol !== "postgresql:"
+    || database.username !== "stage0" || database.pathname !== "/stage0" || database.search
+    || database.hash || !audit || process.env.ECHELON_TEST_DATABASE_DISPOSABLE !== "true") {
+  throw new Error("STAGE0_INVALID_DATABASE");
+}
+const databasePort = Number(database.port);
+const listeners = new Set();
+const probes = new AsyncLocalStorage();
+const record = event => appendFileSync(audit, JSON.stringify(event) + "\n");
+function deny(transport) {
+  const probe = probes.getStore();
+  record({ decision: "denied", transport, probe: probe?.name ?? null });
+  probe?.attempts.push(transport);
+  throw Object.assign(new Error("STAGE0_EGRESS_DENIED " + transport), { code: "STAGE0_EGRESS_DENIED" });
+}
+function block(target, keys, transport) {
+  for (const key of keys) {
+    if (typeof target[key] === "function") target[key] = function blocked() { return deny(transport); };
+  }
+}
+
+// Only this fork's own ephemeral HTTP fixtures and the runner's database are reachable.
+// Do not delegate the original mutable options, DNS lookup override or socket path.
+const listen = net.Server.prototype.listen;
+net.Server.prototype.listen = function (port, address, callback) {
+  if (port !== 0 || address !== host) return deny("listen");
+  this.prependOnceListener("listening", () => {
+    const assignedPort = this.address().port;
+    listeners.add(assignedPort);
+    this.once("close", () => listeners.delete(assignedPort));
+  });
+  return listen.call(this, 0, host, callback);
+};
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...args) {
+  const [options, second, third] = Array.isArray(args[0]) ? args[0] : args;
+  const object = typeof options === "object" && options !== null;
+  const port = Number(object ? options.port : options);
+  const address = object ? options.host : second;
+  const callback = object ? second : third;
+  if (address !== host || options?.path || (port !== databasePort && !listeners.has(port))) return deny("tcp");
+  record({ decision: "local", transport: port === databasePort ? "postgres" : "fixture" });
+  return connect.call(this, port, host, callback);
+};
+const originalFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const request = new Request(input, init);
+  const url = new URL(request.url);
+  if (url.protocol !== "http:" || url.hostname !== host || !listeners.has(Number(url.port))) return deny("fetch");
+  return originalFetch(request, { redirect: "error" });
+};
+
+for (const module of ["http", "https"]) block(require("node:" + module), ["get", "request"], module);
+block(require("node:http2"), ["connect"], "http2");
+block(require("node:tls"), ["connect"], "tls");
+block(require("node:dgram").Socket.prototype, ["send", "sendto", "connect"], "udp");
+for (const resolver of [dns, dns.promises, dns.Resolver.prototype, dns.promises.Resolver.prototype]) {
+  block(resolver, Object.getOwnPropertyNames(resolver).filter(key => /^(resolve|reverse|lookupService)/.test(key)), "dns");
+}
+const lookup = dns.lookup;
+dns.lookup = (name, ...args) => name === host ? lookup(name, ...args) : deny("dns");
+block(dns.promises, ["lookup"], "dns");
+block(require("node:child_process"), ["exec", "execFile", "spawn", "execSync", "execFileSync", "spawnSync", "fork"], "child");
+block(require("node:worker_threads"), ["Worker"], "worker");
+block(globalThis, ["WebSocket", "EventSource"], "websocket");
+syncBuiltinESMExports();
+Object.defineProperty(globalThis, "stage0Guard", {
+  value: Object.freeze({
+    probe: (name, attempts, run) => probes.run({ name, attempts }, run),
+  }),
+});
+record({ decision: "installed" });

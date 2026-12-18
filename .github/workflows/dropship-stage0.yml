@@ -1,0 +1,51 @@
+name: Dropship Stage 0
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: dropship-stage0-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline:
+    name: Dropship isolated rehearsal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate migration identities before dependency setup
+        run: node scripts/migrations/check-migrations.mjs --ci
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: node --test scripts/dropship-stage0/verify-network.test.mjs scripts/dropship-stage0/check-worklist.test.mjs
+      - name: Verify kernel isolation and rehearse with disposable PostgreSQL 17
+        # Use the same pinned image as the CI PostgreSQL services. Bypass its
+        # entrypoint so only the rehearsal can initialize a database.
+        env:
+          POSTGRES_IMAGE: mirror.gcr.io/library/postgres:17@sha256:2c8b5bd9fc09bfde001dd6a6f7cd19294a20be098d555b64c945a1de8a233a49
+        run: |
+          git rev-parse HEAD
+          docker run --rm --network=none --user=postgres --cap-drop=ALL \
+            --security-opt=no-new-privileges --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=1g \
+            --mount "type=bind,src=$(realpath "$(command -v node)"),dst=/usr/local/bin/node,readonly" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/workspace,readonly" \
+            --workdir /workspace --entrypoint /bin/sh "$POSTGRES_IMAGE" -ec '
+              node scripts/dropship-stage0/verify-network.mjs
+              node --test --test-concurrency=1 scripts/dropship-monitor/*.test.mjs test/dropship-stage0/review.test.mjs
+              node scripts/dropship-stage0/run.mjs
+              node scripts/dropship-stage0/verify-network.mjs
+            '
