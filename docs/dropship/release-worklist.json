@@ -53,11 +53,11 @@
         "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L195-L211"
       ],
       "updated": "2026-12-18",
-      "progress": "Checked Echelon v3700 at 3a502c93 after #2232 merged. Club v1629 at 3233a6af and Archon v516 at ff3354ab predate their drafts. The vendor portal returned no-store 200 JSON. Earlier evidence matched 626 Echelon migration hashes and 132 Club tags.",
-      "remaining": "Refresh the manifest, explain historical entries and verify dependencies, worker completion and theme assets. The local restore matched 111 tables and sequences. Prove independent recovery from a candidate backup and time it.",
+      "progress": "18 Dec release snapshot showed Echelon v3702 (e7284994), Club v1629 (3233a6af) and Archon v521 (261258fb). A fresh PostgreSQL 17.11 cluster restored 111 tables and sequences after the source stopped. Provisioning through verification took 13.076 s. Both clusters rejected six invalid writes. Same host and synthetic data only.",
+      "remaining": "Verify recovery from a representative backup off-host, release dependencies, migrations and worker completion on the launch revisions. A running process alone is insufficient.",
       "finding": "Three applications release independently. The review is a source snapshot and production parity is unknown.",
-      "evidence": "docs/dropship/stage-0.md#g01",
-      "revision": "Echelon #2234 / Archon #358 39804321 / Club #305 dc5bb408",
+      "evidence": "Stage 0 evidence bundle · G01-release-snapshot.json · G01-two-cluster-restore.json",
+      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
       "reviewer": "Owner"
     },
     {
@@ -77,11 +77,11 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1410"
       ],
       "updated": "2026-12-18",
-      "progress": "The expanded guarded local run passed 587 checks in 26 files. All 24 network challenges were denied, with zero unexpected blocks. Three separately isolated accounting files passed 33 tests.",
-      "remaining": "Require the kernel-isolated GitHub run on this head. Prove isolated providers, sinks, shipping and no live egress before any connected test.",
+      "progress": "The expanded local suite passed 587 tests in 26 files on the prior candidate. The latest guarded rehearsal, including legacy wipe refusal, passed 330 cases across 13 files. All 24 expected egress attempts were blocked with zero unexpected blocks. Provider and dispatch isolation is a separate check.",
+      "remaining": "Verify provider sandboxes and vendor store permissions, trapped messages, no-ship routing and live egress prevention before connected tests.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
       "reviewer": "Owner"
     },
     {
@@ -100,11 +100,11 @@
         "server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts#L223-L241"
       ],
       "updated": "2026-12-18",
-      "progress": "The original 30 release checks and both vendor-switch cases passed locally and on GitHub at 0b9a8c0c. Both wallet layouts passed all 44 cases. The nine original skipped scenarios ran again with 11 passes and seven intentional layout exclusions. A separate PostgreSQL test expected an eBay receipt to prove cancellation. The corrected test verifies review and no repeat submission.",
-      "remaining": "Review GitHub results on every head, remaining account races and the P08 memory failure. Keep the release hold until the remaining gates have evidence.",
+      "progress": "All 30 original checks pass locally and in CI, up from eight. The workflow also requires both offline Chrome account changes. The wallet passed 44 desktop and phone cases. All nine original skips are accounted for. Two tests now pass on both layouts and seven pass on their intended layout. All 18 workflows passed on the prior revisions. Each new head needs its own run.",
+      "remaining": "Review checks on each candidate, account races and the remaining P08 concurrency and variability risk.",
       "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
       "reviewer": "Owner"
     },
     {
@@ -135,18 +135,20 @@
         "archon/server/sync/api-client.ts#L416-L443"
       ],
       "updated": "2026-12-18",
-      "progress": "Forty local Worker, receiver and monitor tests passed. The paired drill exercised four loopback SQLite queues, 72 synthetic probes, three restarts and backup delivery after ten minutes. A lost receipt can produce two internal alerts across receivers. No remote host or physical iPhone participated.",
-      "remaining": "Prove external hosting and operator ingress, locked iPhone delivery, a separate route to the owner, total loss, public status publishing, Shopify grants and eBay sandbox. Keep vendor delivery off during drills.",
+      "progress": "Recommended Grafana Cloud Free with two one-minute checks and owner-only escalation. Eight local k6 cases and four Prometheus scenarios passed. Archon passed 39 checks, including the five-minute reminder after failed backup, owner role loss and overdue delivery. Node, receiver and Worker passed 42 tests including recovery gaps. No external activation or phone enrollment.",
+      "remaining": "Verify Free account limits, separate hosting, dedicated heartbeat secret, owner-only iPhone push and ACK, a separate call at ten minutes, total loss, failure of either route, replay, relapse and public status. Confirm Shopify and eBay test permissions. No customer delivery during drills.",
       "finding": "The eBay worker runs its own stale check. A stopped worker cannot report its outage from that callback. External monitoring and app permissions remain unverified.",
       "guides": [
         "Shopify approvals",
         "Customer data access",
         "eBay API lifecycle",
         "eBay request headers",
-        "Twilio toll-free use cases"
+        "Twilio toll-free use cases",
+        "Grafana Cloud Free limits",
+        "iPhone acknowledgment"
       ],
-      "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md · scripts/dropship-monitor/worker/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "evidence": "scripts/dropship-monitor/grafana/README.md · Archon docs/dropship-monitor.md",
+      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
       "reviewer": "Owner"
     },
     {
@@ -166,11 +168,11 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1470-L1567"
       ],
       "updated": "2026-12-18",
-      "progress": "Club draft dc5bb408 passed 15 member QA database tests including a rejected legacy RESET request and three subscription expiry cases. Echelon refused the retired operation in isolation. The earlier Club implementation is unsafe with a legacy client.",
-      "remaining": "Verify both candidate releases, HTTP rejection for both client generations and fresh, separate fixtures. Never attempt a real reset.",
+      "progress": "The Echelon rehearsal proved valid staff step-up still returns 409 on retired writes. No change to either fixture or refund call occurred. Club rejected missing and revoked sessions with 401 and authenticated RESET with 409. Club passed 42 local route and lifecycle tests with synthetic accounts and a read-only application connection.",
+      "remaining": "Confirm the paired builds, global middleware, deployed sessions, worker retirement and rollback protection in a disposable environment. Never issue a production wipe.",
       "finding": "Club targets non-free plans. Echelon can clear listing links, credentials and funds without proving marketplace withdrawal. Reset options can be preselected.",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
       "reviewer": "Owner"
     },
     {
@@ -189,12 +191,12 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1719-L1757",
         "server/modules/dropship/infrastructure/dropship-marketplace-order-cancel.repository.ts#L545-L588"
       ],
-      "updated": "2026-12-17",
-      "progress": "Two historical commands match two audits. One record lacks wallet fields. One accepted stop has no matching ledger references, OMS order or warehouse result in the available searches. Both historical eBay listings showed out of stock.",
-      "remaining": "Check seller-side withdrawal and late orders, historical warehouse and .ops wallet evidence, and the older record format. No corrective transaction is justified by these counts alone.",
+      "updated": "2026-12-18",
+      "progress": "The 18 Dec read-only follow-up found one stopped intake, zero alternate OMS links, zero linked warehouse claims or shipments and zero matching wallet debit keys. Two historical listings had no confirmed end timestamp and neither had a retained sync cursor later than the last reset. No matching late sale line was found locally. The listings cannot be attributed to a specific reset.",
+      "remaining": "Confirm withdrawal and any later orders from original seller records. Verify the stop with independent warehouse, carrier and .ops payment history. No new listings, buyer prices or corrective transactions are requested.",
       "finding": "The optional warehouse stop can happen before reset replay detection. A later rollback cannot undo that external action.",
-      "evidence": "docs/dropship/stage-0.md#g05",
-      "revision": "Echelon #2232 / Club #305 d881f014d511 / Theme 2cae00d5c51a",
+      "evidence": "scripts/dropship-reset-audit/follow-up.sql · restricted G05 aggregate report",
+      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
       "reviewer": "Owner"
     },
     {
@@ -216,7 +218,7 @@
       "progress": "Disabled options no longer appear or start direct checkout in the isolated subscription checks. Club still needs per-option storefront variant and access checks. A plan label alone cannot establish eligibility.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "remaining": "Exercise enabled and disabled plans on both purchase paths against the paired membership schema."
     },
     {
@@ -238,7 +240,7 @@
       "progress": "Direct checkout commits local preparation before Stripe and uses an email-scoped lease. An unrelated database read now succeeds while checkout waits.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "remaining": "Verify Club-owned schema and run paired concurrent checkout, lease loss and provider recovery tests. The direct lease does not serialize a separate Club process."
     },
     {
@@ -277,7 +279,7 @@
       "progress": "Lost reply, failed wallet posting and restored balance pass. An immutable request and receipt guard the same attempt. Uncertain historical attempts hold replacement charges for review.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "remaining": "Reconcile historical uncertain attempts. Verify remote state, cutoff recovery and concurrent scheduled and held-order reloads in an isolated provider account."
     },
     {
@@ -299,7 +301,7 @@
       "progress": "The auto-reload failure marker blocks a contradictory late credit under the wallet lock. The isolated failure-first and replay tests pass.",
       "remaining": "Exercise other funding paths and cumulative withdrawals, partial disputes, reversals and wins against authoritative provider state.",
       "updated": "2026-12-18",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md"
     },
     {
@@ -338,7 +340,7 @@
       "progress": "The two-tab fixture reproduced stale identity and wallet exposure on bfa4875c. Both Chrome journeys passed three repeats with cross-tab locking, a delayed reply and explicit reopening. The API checks the displayed member against the session on protected requests.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md#g03",
-      "revision": "Echelon #2234 / Archon #358 39804321 / Club #305 dc5bb408",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "remaining": "Check real cookie revocation, Back navigation, single sign-on, legacy clients without the member header, concurrent server writes and reused proofs before closing."
     },
     {
@@ -381,8 +383,8 @@
       "progress": "A paid renewal conflicting with an expired or cancelled local row now fails the webhook for review. The service rechecks identity and version before checkout recovery. The paired Club draft adds provider ownership and concurrency checks to local expiry.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
-      "remaining": "Exercise remote event reordering, duplicate memberships and entitlement convergence with both apps."
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
+      "remaining": "Review historical active-provider and terminal-local conflicts, compensating reads after a missed webhook, delayed Shopify renewals and duplicate purchase prevention across both applications."
     },
     {
       "id": "F02",
@@ -407,7 +409,7 @@
       "progress": "A $50 held order with $20 available and a $100 reserve requests $30 of principal. An acknowledged fee must fit both limits. A settings change before reservation blocks the old decision. The wallet explains the terms.",
       "remaining": "Verify the signed vendor mandate and order state at charge time under concurrent holds. Prove card designation, backstop authorization and fee evidence on both entry paths.",
       "updated": "2026-12-18",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md"
     },
     {
@@ -450,7 +452,7 @@
       "progress": "The shared intake lock and per-tender limits cover cancellation, inspected returns, no-inspection approval and canonical settlement. Both stop-then-return reproductions now pass with concurrency and rollback regressions.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "remaining": "Check production-shaped historical ledger and shipping evidence, partial claims and rollback in a restored disposable copy. Keep ambiguous records for review."
     },
     {
@@ -532,7 +534,7 @@
       "progress": "Invalid optional eBay retail precision no longer prevents import of a valid sale or cancellation. The raw order remains intact and the warning excludes values.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "remaining": "Verify durable quarantine, independent processing and replay for invalid required data and failed writes."
     },
     {
@@ -569,10 +571,10 @@
       ],
       "finding": "The catalog memory check exceeded 64 MiB twice in three runs. A locale-sensitive arrivals suite changed results across isolated PostgreSQL clusters. A leak is unproven.",
       "reviewer": "Owner",
-      "progress": "The revised arrivals test passed all 13 cases under each of three Windows PostgreSQL locales. Nine unmodified catalog-read runs passed with at most 60.5 MiB growth. Two simultaneous reads showed 129.7 MiB combined growth.",
-      "remaining": "Check Linux parity, profile retained memory and realistic concurrency. The earlier intermittent single-read heap failure remains unexplained.",
+      "progress": "Removing empty PostgreSQL array parsing reduced observed 30,000-size catalog page heap growth from 44.1–48.8 MiB to 19.9–20.0 MiB in two candidate runs. Both passed all seven cases under the existing budgets. ID reads varied from 14.7 to 56.9 MiB. Locale coverage is recorded separately.",
+      "remaining": "Check Linux parity, retained memory, peak and realistic concurrency. Earlier intermittent growth remains unexplained. Keep the same budget.",
       "updated": "2026-12-18",
-      "revision": "Echelon #2234 / Archon #358 39804321 / Club #305 dc5bb408",
+      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
       "evidence": "docs/dropship/stage-0.md#g03 · docs/dropship/stage-0-p08-drill.md"
     },
     {
@@ -596,7 +598,7 @@
       "progress": "eBay intake excludes completed demand and requires an explicitly unstarted line. The shipped, partial and open control cases passed.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "remaining": "Recheck quantities at acceptance and warehouse release. Verify a line edited after ingestion and surface partial holds."
     },
     {
@@ -664,7 +666,7 @@
       "progress": "Manual acceptance reuses the processing repository before quoting and preserves the frozen quote for staged work. Ambiguous listing matches fail closed.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "remaining": "Race manual and automated paths at staging and again after funding, verifying a single order and debit."
     },
     {
@@ -839,9 +841,9 @@
       "finding": "Process heartbeats and five-minute operational checks do not prove end-to-end progress. The vendor poller checks its own health and stale selection requires a previous attempt.",
       "reviewer": "Owner",
       "updated": "2026-12-18",
-      "progress": "Echelon reports unresolved auto-reloads including historical ambiguous failures. The independent Worker checks portal health and completed Archon observations.",
+      "progress": "Echelon reports uncertain auto-reloads. Archon now signals a missing owner or overdue critical alert delivery. The Grafana candidate checks portal process liveness and the protected Archon heartbeat. Local verification only.",
       "remaining": "Add full payment, Shopify, fulfillment, dispatch and fair per-store monitoring. Verify a real independent alarm and delivery.",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md · scripts/dropship-monitor/worker/README.md"
     },
     {
@@ -866,7 +868,7 @@
       "progress": "The exact marketplace line ID wins over shared SKUs. Missing and ambiguous matches require review. The original two-line case passed.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "remaining": "Prove cumulative returned-unit limits, immutable accepted prices and complete identity through both credit paths."
     },
     {
@@ -897,7 +899,7 @@
       "progress": "Mixed orders reached neither simulated provider. Unknown ownership is refused, which holds Shopify cancellations for review until current ownership is provable.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "remaining": "Require current complete order reads, exclusive seller authorization and pre-dispatch stop checks for both platforms. The eBay check still relies on captured listing evidence. Validate outage-adjusted deadlines before activation."
     },
     {
@@ -924,7 +926,7 @@
       "progress": "The three OMS regression cases now pass. Archon persists incident generations, retries, owner responses and a fresh page after relapse. Simulated providers verified the five-minute reminder and ten-minute backup.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md#g06",
-      "revision": "Echelon #2234 / Archon #358 39804321 / Club #305 dc5bb408",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "remaining": "Verify locked-phone receipt, alternate phone method, total loss, recovery and contact when the owner is unavailable. Complete lower-priority routing. The old OMS channel still has per-process state."
     },
     {
@@ -989,9 +991,9 @@
       "finding": "The eBay thresholds are environment defaults. Wallet policy bounds can allow a warning interval rejected by the running notification service.",
       "reviewer": "Owner",
       "progress": "An isolated failure stayed quiet and a rejected notice did not halt polling. Configuration and audit history remain unverified.",
-      "updated": "2026-12-17",
+      "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md#g03",
-      "revision": "Echelon #2232 · isolated review"
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6"
     },
     {
       "id": "N04",
@@ -1014,7 +1016,7 @@
       "progress": "Order-intake opening and recovery retries use stable channel keys. A stale recovery is refused after a relapse.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "remaining": "Verify ambiguous mail handoff and operator retry without duplicate external delivery, including stores that stop polling."
     },
     {
@@ -1059,7 +1061,7 @@
       "progress": "Configurable Echelon eBay thresholds default to 10 minutes for in-app status and 30 for email. Incident history survives flaps and requires two distinct healthy checks plus reconciliation.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "remaining": "Add the admin threshold editor, independent public status and proof of vendor delivery, resolution and suppression. Keep simulated notices separate from production."
     },
     {
@@ -1131,7 +1133,7 @@
       "progress": "An eBay request receipt is retained in the audit record. The PostgreSQL test verifies the stopped OMS order, unconfirmed marketplace state and no repeat submission. A Shopify job is also unconfirmed. Expiry notices distinguish the .ops hold from store status.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 / Club #305",
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
       "remaining": "Implement independent final-order confirmation, supported provider operations and vendor recovery notices. Verify the job, outbound retry and current seller permissions."
     },
     {
@@ -1429,7 +1431,7 @@
   ],
   "updated": "2026-12-18",
   "releaseDecision": "Live testing on hold.",
-  "summary": "Stage 0 · 30 of 30 release checks passed locally · Live testing on hold",
+  "summary": "Stage 0 · Independent alarm rehearsed locally · Recheck each candidate · Live testing on hold",
   "guides": {
     "Shopify approvals": "https://shopify.dev/docs/apps/launch/distribution",
     "Customer data access": "https://shopify.dev/docs/apps/launch/protected-customer-data",
@@ -1439,6 +1441,8 @@
     "eBay seller impact": "https://www.ebay.com/help/selling/getting-paid/cancelling-transaction?id=4136",
     "eBay API lifecycle": "https://developer.ebay.com/develop/get-started/api-deprecation-status",
     "eBay request headers": "https://developer.ebay.com/devzone/post-order/concepts/MakingACall.html",
-    "Twilio toll-free use cases": "https://help.twilio.com/articles/13264118705051-Required-Information-for-Toll-Free-Verification"
+    "Twilio toll-free use cases": "https://help.twilio.com/articles/13264118705051-Required-Information-for-Toll-Free-Verification",
+    "Grafana Cloud Free limits": "https://grafana.com/pricing/",
+    "iPhone acknowledgment": "https://grafana.com/docs/grafana-cloud/platform/mobile-app/irm/respond-to-alerts/"
   }
 }

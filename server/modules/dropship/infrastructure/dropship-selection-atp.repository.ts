@@ -273,8 +273,10 @@ export class PgDropshipSelectionAtpRepository implements DropshipSelectionAtpRep
            pv.units_per_variant,
            pv.uom_type,
            pv.is_active AS variant_is_active,
-           COALESCE(line_data.product_line_ids, ARRAY[]::int[]) AS product_line_ids,
-           COALESCE(line_data.product_line_names, ARRAY[]::text[]) AS product_line_names,
+           -- Leave missing aggregates NULL so pg skips two array parses per ungrouped size.
+           -- mapVendorCatalogCandidateRow supplies the empty arrays at the boundary.
+           line_data.product_line_ids,
+           line_data.product_line_names,
            -- One primary-key probe per size: whether this vendor picked it (one-time picks; no rules read).
            EXISTS (
              SELECT 1

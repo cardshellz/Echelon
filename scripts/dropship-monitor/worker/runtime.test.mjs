@@ -353,7 +353,32 @@ test("late callbacks cannot backfill observations or reconcile on stale health",
   assert.equal(h.gets, 8);
   assert.equal((await h.operator()).portal.slot, base + 3 * minute);
   await h.sample(5);
+  assert.equal((await h.operator()).portal.health_streak, 1);
+  await h.respond("reconcile", id, 409);
+  await h.sample(6);
   await h.respond("reconcile", id);
+});
+
+test("a late good heartbeat cannot bridge a skipped slot even under two minutes apart", async t => {
+  const h = await harness(t);
+  await h.operator({ command: "init" });
+  const good = h.archon;
+  h.archon = () => new Response(null, { status: 503 });
+  await h.sample(0);
+  await h.sample(1);
+  const { id } = (await h.operator()).archon.incident;
+  await h.respond("ack", id, 200, "archon");
+  h.now = base + 3 * minute - 1;
+  await h.start();
+  h.archon = () => json({ version: 1, sequence: 1, completedAtMs: h.now });
+  await h.sample(2);
+  assert.equal((await h.operator()).archon.health_streak, 1);
+  h.archon = good;
+  await h.sample(4);
+  assert.equal((await h.operator()).archon.incident.rearmed, 0);
+  await h.respond("reconcile", id, 409, "archon");
+  await h.sample(5);
+  await h.respond("reconcile", id, 200, "archon");
 });
 
 async function simultaneousLoss(t, receive) {

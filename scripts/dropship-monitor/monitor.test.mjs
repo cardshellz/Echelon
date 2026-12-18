@@ -242,6 +242,32 @@ test("renewed impact before reconciliation gets a fresh durable page and escalat
   assert.equal((await answer(renewed.id, 18, "reconcile")).after.incident, null);
 });
 
+test("recovery needs adjacent checks after restart, without disarming a prior recovery", async t => {
+  let db;
+  t.after(() => db?.close());
+  const path = storePath(t);
+  const reopen = (initialize = false) => openStore(path, env.G06_HEALTH_URL, { initialize, routes: configuration(env) });
+  db = reopen(true);
+  const sample = (at, healthy) => tick(db, { probe: async () => healthy, deliver: async () => true }, at);
+  await sample(0, false);
+  const { id } = (await sample(minute, false)).incident;
+  await respond(db, "ack", id, "owner", "OPS-7", minute);
+  await sample(2 * minute, true);
+  db.close();
+  db = reopen();
+  const gap = await sample(4 * minute, true);
+  assert.equal(gap.health_streak, 1);
+  assert.equal(gap.incident.rearmed, 0);
+  const reconcile = at => respond(db, "reconcile", id, "owner", "OPS-7", at);
+  await assert.rejects(reconcile(4 * minute), /RECONCILIATION_BLOCKED/);
+  assert.equal((await sample(6 * minute - 1, true)).state, "awaiting_reconciliation");
+  const nextDay = 24 * 60 * minute;
+  assert.equal((await sample(nextDay, true)).incident.rearmed, 1);
+  await assert.rejects(reconcile(nextDay), /RECONCILIATION_BLOCKED/);
+  await sample(nextDay + minute, false);
+  assert.notEqual((await sample(nextDay + 2 * minute, false)).incident.id, id);
+});
+
 test("one good sample cannot rearm, one bad sample cannot consume a rearmed generation", async t => {
   const db = openStore(":memory:", env.G06_HEALTH_URL, { initialize: true, routes: configuration(env) });
   t.after(() => db.close());

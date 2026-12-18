@@ -123,7 +123,7 @@ export class Store {
   observe(before, config, result, slot, now) {
     const { mode, incident } = before;
     const { action, heartbeat = before.heartbeat } = result;
-    const { event, id, streak } = transition(before, action, config.health.host, now);
+    const { event, id, streak } = transition(before, action, config.health.host, now, slot);
     this.sql.exec(`UPDATE monitor SET sampled=?, slot=?, health_streak=?, action=?, sequence=?, completed=?
       WHERE mode=?`, now, slot, streak, action, heartbeat?.sequence ?? null, heartbeat?.completedAtMs ?? null, mode);
     if (event === "RELAPSE") {

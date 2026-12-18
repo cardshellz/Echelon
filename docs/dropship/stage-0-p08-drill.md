@@ -77,3 +77,9 @@ SELECT version(), datlocprovider, datcollate, datctype, pg_encoding_to_char(enco
        lower('ΚΑΡΤΕΣ'), lower('İSTANBUL'), lower('ÉCOLE')
 FROM pg_database WHERE datname = current_database();
 ```
+
+## Follow-up on 18 December · reducing per-size work
+
+[The candidate projection](../../server/modules/dropship/infrastructure/dropship-selection-atp.repository.ts#L276) leaves missing product line arrays null. PostgreSQL's Node driver skips the two array parsers for nulls. The existing [mapper](../../server/modules/dropship/infrastructure/dropship-selection-atp.repository.ts#L402) supplies the empty arrays. [Assertions](../../server/modules/dropship/__tests__/integration/dropship-vendor-catalog-read.integration.test.ts#L146) check both populated and ungrouped sizes.
+
+In separate guarded PostgreSQL runs the 30,000-size page showed 48.8, 44.1 and 44.1 MiB of heap growth before the change and 19.9 and 20.0 MiB afterwards. Both candidate runs passed all seven cases including the unchanged 64 MiB and five-second limits. The slowest candidate read took 4,055 ms. ID reads varied from 14.7 to 56.9 MiB and summary reads from 16.8 to 19.7 MiB on the candidate. These are process deltas in synthetic fixtures. They do not prove the original intermittent cause, a safe concurrency limit or a production memory bound.

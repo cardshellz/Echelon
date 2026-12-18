@@ -6,6 +6,20 @@
 
 [Release worklist](release-worklist.json) · [Archon #358](https://github.com/cardshellz/archon/pull/358) · [Club #305](https://github.com/cardshellz/shellz-club-app/pull/305) · [P08 catalog drill](stage-0-p08-drill.md)
 
+### Follow-up · independent alarm and release verification
+
+The [updated worklist](release-worklist.json) supersedes the earlier observations below. All 18 workflows on Echelon 2d188c38, Archon 39804321 and Club dc5bb408 passed. Check the new draft revisions separately. Keep connected testing on hold.
+
+| Gate | New observation on 18 December | Remaining limit |
+| --- | --- | --- |
+| G01 | Read-only release and process snapshots showed Echelon v3702 at e7284994, Archon v521 at 261258fb and Club v1629 at 3233a6af. Web processes and Echelon inventory capture showed up. An isolated PostgreSQL 17.11 exercise stopped the source before initializing a separate cluster. Provisioning through verification took 13.076 seconds, including 1.221 seconds to restore. All 111 tables and sequences matched and both clusters rejected six invalid writes. | Synthetic data on one host. Verify a representative backup off-host and actual worker completion. |
+| G02 and G03 | The local guarded rehearsal passed 330 cases in 13 files with 24 intentional denials and zero unexpected denials. [Catalog checks](stage-0-p08-drill.md) exercise missing and populated line arrays. | Verify the exact deployment, provider isolation, shipping sink and remaining memory variation. |
+| G04 | [Echelon HTTP and database](../../server/modules/dropship/__tests__/integration/dropship-admin-reset-review.integration.test.ts) refused legacy retries and interrupted commands even after valid step-up. [Club HTTP](https://github.com/cardshellz/shellz-club-app/blob/7b80dfcfdd412ee47cddf4e8d2347f5e860a73eb/server/routes/members-qa.integration.test.ts#L150) refused authenticated wipes and rejected revoked sessions. | Echelon synthetic grants and Club in-memory sessions. Prove rollout, rollback and old worker retirement independently. |
+| G05 | [Additional aggregate checks](../../scripts/dropship-reset-audit/README.md#missing-links-and-late-sales) followed alternate OMS, warehouse claims, debit keys and store-matched sales. One historical stopped intake had no additional linked evidence. Neither listing had a retained import cursor after the last reset. | Missing local sales cannot exclude unimported orders. Establish listing identity, withdrawal and later orders with the seller and independently verify warehouse, carrier and payment history. No new listing, buyer price or corrective movement needed. |
+| G06 | [Grafana Cloud Free](../../scripts/dropship-monitor/grafana/README.md) is the recommended independent service for a drill. Eight k6 loopback cases, four synthetic rule scenarios and 42 local Node, receiver and Worker tests passed. [Archon](https://github.com/cardshellz/archon/blob/684998b4ad248782bd1db4f249965e3660e0e888/docs/dropship-monitor.md) passed 39 checks, including an overdue P1 signal, lost owner access and reminder after failed fallback. | No Grafana activation, physical phone receipt or acknowledgment. Check hosted rule behavior, provider permissions, shared outage, escalation, recovery and public status before sign-off. |
+
+### Earlier 18 December snapshot
+
 | Gate | Current evidence and work left |
 | --- | --- |
 | G01 | [Echelon #2232](https://github.com/cardshellz/Echelon/pull/2232) merged at `3a502c93`. Read-only Heroku release metadata showed Echelon v3700 at that prefix, Club v1629 at `3233a6af` and Archon v516 at `ff3354ab`. Verify worker outcomes, restore and dependency parity again before release. |

@@ -11,9 +11,15 @@ export function incidentState(sampled, healthStreak, incident) {
 
 // Two consecutive misses open a generation. Recovery rearms even if a human
 // has not reconciled. A single subsequent miss must not consume that rearm.
-export function transition(previous, action, host, now) {
+export function transition(previous, action, host, now, slot = null) {
   const healthy = action === "HEALTHY";
-  const streak = healthy ? Math.min(previous.health_streak + 1, RECOVERY_THRESHOLD) : 0;
+  // Node schedules from the last start, so allow jitter until a full check is
+  // missed. Workers have explicit slots even when a callback starts late.
+  const adjacent = slot === null
+    ? previous.sampled !== null && now - previous.sampled < 2 * CHECK_INTERVAL_MS
+    : previous.slot !== null && slot - previous.slot === CHECK_INTERVAL_MS;
+  const priorGood = adjacent ? previous.health_streak : 0;
+  const streak = healthy ? Math.min(priorGood + 1, RECOVERY_THRESHOLD) : 0;
   const prior = previous.incident;
   const relapse = prior?.rearmed === 1 && previous.health_streak === 0;
   if (!healthy && (previous.state === "suspect" || relapse)) {

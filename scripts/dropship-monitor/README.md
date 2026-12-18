@@ -1,5 +1,7 @@
 # G06 · External portal and Archon checks
 
+[Grafana Cloud Free](./grafana/README.md) is the proposed hosted option for an owner-only drill. The two scripts and alert rule are tested offline. No external account or delivery is configured by these files.
+
 For the scheduled Worker option, see [the independent Worker runbook](./worker/README.md). It checks both targets in one SQLite Durable Object and ships disabled. Use separate state and receivers for drills. Running both implementations against production simultaneously can duplicate alerts.
 
 ## Safe local verification
@@ -50,7 +52,7 @@ Archon records a cycle even if the portal observation failed. Check the portal a
 
 [The service](./service.mjs) checks immediately when due and then every 60 seconds from the prior sample start. [The monitor](./monitor.mjs) commits one active P1 on the second consecutive miss. A restart uses the last recorded sample and pending routes. Missed time is never counted as additional probes. An unacknowledged incident triggers backup on the first sample at least ten minutes after opening, before retrying any failed primary. Scheduling delays, probe timeout or host downtime can delay actual receipt.
 
-Two good checks move an incident to `awaiting_reconciliation` and rearm paging. One miss blocks reconciliation. Two consecutive misses before reconciliation open a fresh generation with a new ID, route keys and ten-minute escalation timer. The prior row retains receipts and acknowledgment, with `superseded_by` linking to the new ID. A `RELAPSE` event links back to the prior ID. A late acknowledgment or reconciliation for the old ID fails. Review all linked generations before reconciling the current one.
+Two good checks with starts less than two minutes apart move an incident to `awaiting_reconciliation` and rearm paging. One miss blocks reconciliation. Two consecutive misses before reconciliation open a fresh generation with a new ID, route keys and ten-minute escalation timer. The prior row retains receipts and acknowledgment, with `superseded_by` linking to the new ID. A `RELAPSE` event links back to the prior ID. A late acknowledgment or reconciliation for the old ID fails. Review all linked generations before reconciling the current one.
 
 Both staff receivers must support authenticated HTTPS POST, durable idempotency and HTTP 200 JSON receipts. Example synthetic primary payload follows.
 
