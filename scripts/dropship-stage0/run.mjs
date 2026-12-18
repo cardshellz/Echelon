@@ -8,6 +8,8 @@ const root = realpathSync(resolve(import.meta.dirname, "../.."));
 const required = [
   "test/dropship-stage0/isolation.stage0.mjs",
   "server/modules/dropship/__tests__/integration/dropship-admin-reset-review.integration.test.ts",
+  "test/dropship-stage0/dropship-monitor.integration.test.ts",
+  "server/modules/oms/__tests__/unit/oms-ops-alert.service.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-admin-vendor-lifecycle.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-admin-worker-ops.routes.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-worker-ops-service.test.ts",

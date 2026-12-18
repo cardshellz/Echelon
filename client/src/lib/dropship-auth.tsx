@@ -1,4 +1,7 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { attachPortalSession } from "./dropship-browser-session";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { DropshipSession, type LogoutState } from "./dropship-session";
 import {
   browserSupportsWebAuthn,
   platformAuthenticatorIsAvailable,
@@ -106,6 +109,7 @@ interface DropshipAuthContextValue {
   passkeysSupported: boolean;
   platformPasskeyAvailable: boolean;
   refetch: () => Promise<void>;
+  logoutState: LogoutState;
   logout: () => Promise<void>;
   lookupAuthEmail: (email: string) => Promise<DropshipAuthEmailStatus>;
   startBootstrap: (email: string) => Promise<void>;
@@ -150,11 +154,10 @@ interface DropshipAuthContextValue {
 const DropshipAuthContext = createContext<DropshipAuthContextValue | null>(null);
 
 export function DropshipAuthProvider({ children }: { children: React.ReactNode }) {
-  const [principal, setPrincipal] = useState<DropshipSessionPrincipal | null>(null);
-  const [sensitiveProofs, setSensitiveProofs] = useState<
-    Partial<Record<DropshipSensitiveAction, DropshipSensitiveProof>>
-  >({});
-  const [isLoading, setIsLoading] = useState(true);
+  const [session] = useState(() => new DropshipSession());
+  useLayoutEffect(() => attachPortalSession(window, session, readSession), [session]);
+  const { principal, sensitiveProofs, isLoading, logoutState, cache, generation } =
+    useSyncExternalStore(session.subscribe, session.snapshot, session.snapshot);
   const [passkeysSupported, setPasskeysSupported] = useState(false);
   const [platformPasskeyAvailable, setPlatformPasskeyAvailable] = useState(false);
 
@@ -165,25 +168,13 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
       .catch(() => setPlatformPasskeyAvailable(false));
   }, []);
 
-  const refetch = useCallback(async () => {
-    try {
-      const data = await dropshipJson<{
-        principal?: DropshipSessionPrincipal;
-        sensitiveProofs?: Partial<Record<DropshipSensitiveAction, DropshipSensitiveProof>>;
-      }>("/api/dropship/auth/me", { method: "GET" });
-      setPrincipal(data.principal ?? null);
-      setSensitiveProofs(data.sensitiveProofs ?? {});
-    } catch {
-      setPrincipal(null);
-      setSensitiveProofs({});
-    } finally {
-      setIsLoading(false);
-    }
-  }, []);
+  const refetch = useCallback(() => session.refresh(generation, readSession), [session, generation]);
 
   useEffect(() => {
-    refetch();
-  }, [refetch]);
+    // An SSO or checkout return can start signing in before this effect runs.
+    // Bootstrap only once, never on a subsequent generation change.
+    void session.refresh(0, readSession);
+  }, [session]);
 
   const value = useMemo<DropshipAuthContextValue>(() => ({
     principal,
@@ -193,11 +184,9 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
     passkeysSupported,
     platformPasskeyAvailable,
     refetch,
-    logout: async () => {
-      await dropshipJson("/api/dropship/auth/logout", { method: "POST" }).catch(() => undefined);
-      setPrincipal(null);
-      setSensitiveProofs({});
-    },
+    logoutState,
+    logout: () => session.signOut(generation, () =>
+      dropshipJson<{ success: boolean }>("/api/dropship/auth/logout", { method: "POST" })),
     lookupAuthEmail: async (email: string) => {
       return await dropshipJson<DropshipAuthEmailStatus>("/api/dropship/auth/email/status", {
         method: "POST",
@@ -213,8 +202,8 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
         },
       });
     },
-    completeBootstrap: async (input) => {
-      const data = await dropshipJson<{
+    completeBootstrap: (input) => session.signIn(generation, async () => {
+      return dropshipJson<{
         principal: DropshipSessionPrincipal;
         sensitiveProofs?: Partial<Record<DropshipSensitiveAction, DropshipSensitiveProof>>;
       }>(
@@ -224,34 +213,25 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
           body: input,
         },
       );
-      setPrincipal(data.principal);
-      setSensitiveProofs(data.sensitiveProofs ?? {});
-      return data.principal;
-    },
-    loginWithPassword: async (input) => {
-      const data = await dropshipJson<{ principal: DropshipSessionPrincipal }>(
+    }),
+    loginWithPassword: (input) => session.signIn(generation, async () => {
+      return dropshipJson<{ principal: DropshipSessionPrincipal }>(
         "/api/dropship/auth/login/password",
         {
           method: "POST",
           body: input,
         },
       );
-      setPrincipal(data.principal);
-      setSensitiveProofs({});
-      return data.principal;
-    },
-    exchangeSsoHandoff: async (token: string) => {
-      const data = await dropshipJson<{ principal: DropshipSessionPrincipal }>(
+    }),
+    exchangeSsoHandoff: (token: string) => session.signIn(generation, async () => {
+      return dropshipJson<{ principal: DropshipSessionPrincipal }>(
         "/api/dropship/auth/sso/exchange",
         {
           method: "POST",
           body: { token },
         },
       );
-      setPrincipal(data.principal);
-      setSensitiveProofs({});
-      return data.principal;
-    },
+    }),
     startPasswordReset: async (email: string) => {
       await dropshipJson("/api/dropship/auth/password-reset/start", {
         method: "POST",
@@ -261,19 +241,16 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
         },
       });
     },
-    completePasswordReset: async (input) => {
-      const data = await dropshipJson<{ principal: DropshipSessionPrincipal }>(
+    completePasswordReset: (input) => session.signIn(generation, async () => {
+      return dropshipJson<{ principal: DropshipSessionPrincipal }>(
         "/api/dropship/auth/password-reset/complete",
         {
           method: "POST",
           body: input,
         },
       );
-      setPrincipal(data.principal);
-      setSensitiveProofs({});
-      return data.principal;
-    },
-    loginWithPasskey: async (email?: string) => {
+    }),
+    loginWithPasskey: (email?: string) => session.signIn(generation, async () => {
       const start = await dropshipJson<{ options: PublicKeyCredentialRequestOptionsJSON }>(
         "/api/dropship/auth/login/passkey/start",
         {
@@ -282,18 +259,16 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
         },
       );
       const response = await startAuthentication({ optionsJSON: start.options });
-      const data = await dropshipJson<{ principal: DropshipSessionPrincipal }>(
+      return dropshipJson<{ principal: DropshipSessionPrincipal }>(
         "/api/dropship/auth/login/passkey/complete",
         {
           method: "POST",
           body: { response },
         },
       );
-      setPrincipal(data.principal);
-      setSensitiveProofs({});
-      return data.principal;
-    },
+    }),
     startEmailStepUp: async (action) => {
+      session.assertActive(generation);
       await dropshipJson("/api/dropship/auth/sensitive-actions/challenge/start", {
         method: "POST",
         body: {
@@ -303,6 +278,7 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
       });
     },
     verifyEmailStepUp: async (input) => {
+      session.assertActive(generation);
       const proof = await dropshipJson<DropshipSensitiveProof & { action: DropshipSensitiveAction }>(
         "/api/dropship/auth/sensitive-actions/challenge/verify",
         {
@@ -310,18 +286,17 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
           body: input,
         },
       );
-      setSensitiveProofs((current) => ({
-        ...current,
-        [proof.action]: proof,
-      }));
+      session.recordProof(generation, proof.action, proof);
       return proof;
     },
     registerPasskey: async () => {
+      session.assertActive(generation);
       const start = await dropshipJson<{ options: PublicKeyCredentialCreationOptionsJSON }>(
         "/api/dropship/auth/passkeys/register/start",
         { method: "POST" },
       );
       const response = await startRegistration({ optionsJSON: start.options });
+      session.assertActive(generation);
       const data = await dropshipJson<{ principal: DropshipSessionPrincipal }>(
         "/api/dropship/auth/passkeys/register/complete",
         {
@@ -329,10 +304,11 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
           body: { response },
         },
       );
-      setPrincipal(data.principal);
+      session.updatePrincipal(generation, data.principal);
       return data.principal;
     },
     verifyPasskeyStepUp: async (action) => {
+      session.assertActive(generation);
       const start = await dropshipJson<{ options: PublicKeyCredentialRequestOptionsJSON }>(
         "/api/dropship/auth/sensitive-actions/passkey/start",
         {
@@ -341,6 +317,7 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
         },
       );
       const response = await startAuthentication({ optionsJSON: start.options });
+      session.assertActive(generation);
       const proof = await dropshipJson<DropshipSensitiveProof & { action: DropshipSensitiveAction }>(
         "/api/dropship/auth/sensitive-actions/passkey/verify",
         {
@@ -348,10 +325,7 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
           body: { action, response },
         },
       );
-      setSensitiveProofs((current) => ({
-        ...current,
-        [proof.action]: proof,
-      }));
+      session.recordProof(generation, proof.action, proof);
       return proof;
     },
     getSubscriptionOptions: async (email?: string) => {
@@ -385,19 +359,19 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
         },
       );
     },
-    confirmSubscriptionCheckout: async (sessionId: string) => {
-      const data = await dropshipJson<{
+    confirmSubscriptionCheckout: (sessionId: string) => session.signIn(generation, async () => {
+      return dropshipJson<{
         principal: DropshipSessionPrincipal;
         sensitiveProofs?: Partial<Record<DropshipSensitiveAction, DropshipSensitiveProof>>;
       }>("/api/dropship/subscription/checkout/confirm", {
         method: "POST",
         body: { sessionId },
       });
-      setPrincipal(data.principal);
-      setSensitiveProofs(data.sensitiveProofs ?? {});
-      return data.principal;
-    },
+    }),
   }), [
+    session,
+    generation,
+    logoutState,
     isLoading,
     passkeysSupported,
     platformPasskeyAvailable,
@@ -408,9 +382,21 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
 
   return (
     <DropshipAuthContext.Provider value={value}>
-      {children}
+      <QueryClientProvider key={generation} client={cache}>
+        {children}
+      </QueryClientProvider>
     </DropshipAuthContext.Provider>
   );
+}
+
+// A suspended document must not wait indefinitely with a blank portal.
+const SESSION_CHECK_TIMEOUT_MS = 15_000;
+
+function readSession() {
+  return dropshipJson<{
+    principal?: DropshipSessionPrincipal | null;
+    sensitiveProofs?: Partial<Record<DropshipSensitiveAction, DropshipSensitiveProof>>;
+  }>("/api/dropship/auth/me", { method: "GET", signal: AbortSignal.timeout(SESSION_CHECK_TIMEOUT_MS) });
 }
 
 export function useDropshipAuth() {
@@ -435,13 +421,16 @@ async function dropshipJson<T = unknown>(
   options: {
     method: "GET" | "POST";
     body?: unknown;
+    signal?: AbortSignal;
   },
 ): Promise<T> {
   const response = await fetch(url, {
     method: options.method,
+    signal: options.signal,
     headers: options.body ? { "Content-Type": "application/json" } : undefined,
     body: options.body ? JSON.stringify(options.body) : undefined,
     credentials: "include",
+    cache: "no-store",
   });
 
   if (!response.ok) {

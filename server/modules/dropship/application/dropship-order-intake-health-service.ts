@@ -5,8 +5,9 @@ import type {
   DropshipOrderIntakeMode,
 } from "../domain/dropship-order-intake-health";
 import { DROPSHIP_NOTIFICATION_EVENTS } from "./dropship-notification-events";
-import { sendDropshipNotificationSafely } from "./dropship-notification-dispatch";
 import type {
+  DropshipNotificationDeliveryChannel,
+  DropshipNotificationSenderInput,
   DropshipClock,
   DropshipLogger,
   DropshipNotificationSender,
@@ -33,12 +34,19 @@ export interface DropshipOrderIntakeHealthRepositoryResult {
 }
 
 export interface DropshipOrderIntakeHealthRepository {
+  completeResolution?(input: {
+    vendorId: number;
+    storeConnectionId: number;
+    platform: string;
+    startedMs: number;
+  }): Promise<void>;
   recordPollSucceeded(input: {
     vendorId: number;
     storeConnectionId: number;
     platform: string;
     mode: DropshipOrderIntakeMode;
     syncedThrough: Date;
+    hadOrderConflict?: boolean;
     now: Date;
     policy: DropshipOrderIntakeHealthPolicy;
   }): Promise<DropshipOrderIntakeHealthRepositoryResult>;
@@ -68,7 +76,11 @@ export interface DropshipOrderIntakeHealthRepository {
 
 export interface DropshipOrderIntakeHealthServiceDependencies {
   repository: DropshipOrderIntakeHealthRepository;
-  notificationSender?: DropshipNotificationSender;
+  notificationSender?: DropshipNotificationSender & {
+    listEventsByKey?(input: { vendorId: number; idempotencyKey: string }): Promise<{
+      channel: string; status: string;
+    }[]>;
+  };
   clock: DropshipClock;
   logger: DropshipLogger;
   policy: DropshipOrderIntakeHealthPolicy;
@@ -82,12 +94,14 @@ export class DropshipOrderIntakeHealthService {
     storeConnectionId: number;
     platform: string;
     syncedThrough: Date;
+    hadOrderConflict?: boolean;
   }): Promise<DropshipOrderIntakeHealthRepositoryResult> {
     const parsed = z.object({
       vendorId: positiveIdSchema,
       storeConnectionId: positiveIdSchema,
       platform: platformSchema,
       syncedThrough: z.date(),
+      hadOrderConflict: z.boolean().optional(),
     }).strict().parse(input);
     const result = await this.deps.repository.recordPollSucceeded({
       ...parsed,
@@ -180,88 +194,117 @@ export class DropshipOrderIntakeHealthService {
   }
 
   private async notifyTransition(result: DropshipOrderIntakeHealthRepositoryResult): Promise<void> {
-    if (!result.transition.transitioned) return;
-    const currentStatus = result.transition.current.status;
-    const previousStatus = result.transition.previousStatus;
-    if (currentStatus === "warning") return;
-    if (currentStatus === "healthy" && previousStatus !== "degraded" && previousStatus !== "stopped") return;
+    const sender = this.deps.notificationSender;
+    const { current, previousIncident } = result.transition;
+    const incident = current.incident;
+    if (!sender || !incident) return;
+    const context = {
+      vendorId: current.vendorId, storeConnectionId: current.storeConnectionId,
+      platform: current.platform, startedMs: incident.startedMs,
+    };
+    let completed = true;
+    for (const channel of ["in_app", "email"] as const) {
+      const milestone = channel === "in_app" ? "statusDue" : "emailDue";
+      if (!incident[milestone]) continue;
+      if (!sender.listEventsByKey && previousIncident?.startedMs === incident.startedMs && previousIncident[milestone]) {
+        completed = false;
+        continue;
+      }
+      const opening = intakeNotice(result.connection, channel, incident.startedMs, false);
+      const notice = incident.reconciled
+        ? intakeNotice(result.connection, channel, incident.startedMs, true)
+        : opening;
+      if (!await this.dispatchMilestone(sender, opening, notice, channel, context)) completed = false;
+    }
+    // Until the compare-and-clear commits, the next successful observation
+    // can resume the exact same per-channel keys, including after a restart.
+    if (incident.reconciled && completed) {
+      try {
+        await this.deps.repository.completeResolution?.(context);
+      } catch {
+        this.deps.logger.warn({
+          code: "DROPSHIP_ORDER_INTAKE_RESOLUTION_RECORD_FAILED",
+          message: "Order intake resolution will be checked again on the next observation.",
+          context,
+        });
+      }
+    }
+  }
 
-    const notification = transitionNotification(result);
-    await sendDropshipNotificationSafely(this.deps, notification, {
-      code: "DROPSHIP_ORDER_INTAKE_HEALTH_NOTIFICATION_FAILED",
-      message: "Dropship order-intake health changed, but the vendor notification could not be delivered.",
-      context: {
-        vendorId: result.connection.vendorId,
-        storeConnectionId: result.connection.storeConnectionId,
-        platform: result.connection.platform,
-        previousStatus,
-        status: currentStatus,
-      },
-    });
+  private async dispatchMilestone(
+    sender: NonNullable<DropshipOrderIntakeHealthServiceDependencies["notificationSender"]>,
+    opening: DropshipNotificationSenderInput,
+    notice: DropshipNotificationSenderInput,
+    channel: DropshipNotificationDeliveryChannel,
+    context: Record<string, unknown>,
+  ): Promise<boolean> {
+    const { vendorId, idempotencyKey } = notice;
+    const lookup = sender.listEventsByKey?.bind(sender);
+    const attempts = 2;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      try {
+        if (idempotencyKey !== opening.idempotencyKey) {
+          if (!lookup) return false;
+          const openings = await lookup({ vendorId, idempotencyKey: opening.idempotencyKey });
+          const prior = openings.find(row => row.channel === channel);
+          // Never resolve for a channel that didn't receive the opening.
+          if (!prior || prior.status === "failed") return true;
+          if (prior.status !== "delivered") return false;
+        }
+        const existing = await lookup?.({ vendorId, idempotencyKey });
+        if (existing?.length) {
+          if (existing.some(row => row.status !== "delivered")) {
+            this.deps.logger.error({
+              code: "DROPSHIP_ORDER_INTAKE_DELIVERY_REVIEW",
+              message: "Order intake notice delivery is unconfirmed. Check the provider before resending.",
+              context: { ...context, channel, idempotencyKey },
+            });
+          }
+          // A committed insert has an owner. A failed or ambiguous provider
+          // handoff requires review, not another provider call.
+          return true;
+        }
+        await sender.send(notice);
+        return true;
+      } catch {
+        this.deps.logger.warn({
+          code: "DROPSHIP_ORDER_INTAKE_HEALTH_NOTIFICATION_FAILED",
+          message: "Order intake notification could not be confirmed.",
+          context: { ...context, channel, idempotencyKey, attempt },
+        });
+      }
+    }
+    return false;
   }
 }
 
-function transitionNotification(
-  result: DropshipOrderIntakeHealthRepositoryResult,
-): Parameters<DropshipNotificationSender["send"]>[0] {
-  const { connection, transition } = result;
-  const status = transition.current.status;
-  const storeLabel = connection.externalDisplayName ?? connection.shopDomain ?? `${connection.platform} store`;
-  // Words only: `storeLabel` stays as it was because it is part of the payload.
-  const vendorStoreLabel = connection.externalDisplayName ?? connection.shopDomain ?? `your ${vendorPlatformName(connection.platform)} store`;
-  const commonPayload = {
-    vendorId: connection.vendorId,
-    storeConnectionId: connection.storeConnectionId,
-    platform: connection.platform,
-    storeLabel,
-    previousStatus: transition.previousStatus,
-    status,
-    consecutiveFailures: transition.current.consecutiveFailures,
-    lastAttemptAt: transition.current.lastAttemptAt?.toISOString() ?? null,
-    lastSuccessAt: transition.current.lastSuccessAt?.toISOString() ?? null,
-    failureCode: transition.current.lastFailureCode,
-    failureMessage: transition.current.lastFailureMessage,
+function intakeNotice(
+  connection: DropshipOrderIntakeHealthConnectionIdentity,
+  channel: DropshipNotificationDeliveryChannel,
+  startedMs: number,
+  recovered: boolean,
+): DropshipNotificationSenderInput {
+  const { vendorId, storeConnectionId, platform } = connection;
+  // Key and content exclude mutable severity, provider error details, labels
+  // and poll counts. An insertion retry must hash to the same request.
+  const store = `your ${vendorPlatformName(platform)} store (#${storeConnectionId})`;
+  const common = {
+    vendorId, channels: [channel],
+    payload: { vendorId, storeConnectionId, platform, startedAt: new Date(startedMs).toISOString() },
+    idempotencyKey: ["order-intake-health", storeConnectionId, startedMs, channel, recovered ? "resolved" : "delayed"].join(":"),
   };
-  const idempotencyKey = [
-    "order-intake-health",
-    connection.storeConnectionId,
-    status,
-    transition.current.statusChangedAt.toISOString(),
-  ].join(":");
-
-  if (status === "healthy") {
+  if (recovered) {
     return {
-      vendorId: connection.vendorId,
-      eventType: DROPSHIP_NOTIFICATION_EVENTS.ORDER_INTAKE_RECOVERED,
-      critical: false,
-      channels: ["email", "in_app"],
+      ...common, critical: false, eventType: DROPSHIP_NOTIFICATION_EVENTS.ORDER_INTAKE_RECOVERED,
       title: "Orders are coming in again",
-      message: `Orders from ${vendorStoreLabel} are coming in again. Any orders placed while it was down will come through too.`,
-      payload: commonPayload,
-      idempotencyKey,
-    };
-  }
-  if (status === "degraded") {
-    return {
-      vendorId: connection.vendorId,
-      eventType: DROPSHIP_NOTIFICATION_EVENTS.ORDER_INTAKE_DEGRADED,
-      critical: true,
-      channels: ["email", "in_app"],
-      title: "Orders are coming in slowly",
-      message: `We're having trouble reading new orders from ${vendorStoreLabel}. We're still trying, but your orders may be delayed.`,
-      payload: commonPayload,
-      idempotencyKey,
+      message: `Order imports from ${store} have resumed. We checked the delayed orders.`,
     };
   }
   return {
-    vendorId: connection.vendorId,
-    eventType: DROPSHIP_NOTIFICATION_EVENTS.ORDER_INTAKE_STOPPED,
-    critical: true,
-    channels: ["email", "in_app"],
-    title: "Orders aren't coming in",
-    message: `We haven't been able to read new orders from ${vendorStoreLabel}. Orders may not ship until this is fixed. Check your store connection in Settings, or contact Card Shellz support.`,
-    payload: commonPayload,
-    idempotencyKey,
+    ...common, critical: true,
+    eventType: channel === "email" ? DROPSHIP_NOTIFICATION_EVENTS.ORDER_INTAKE_STOPPED : DROPSHIP_NOTIFICATION_EVENTS.ORDER_INTAKE_DEGRADED,
+    title: "Order imports are delayed",
+    message: `We're having trouble reading new orders from ${store}. We'll keep trying and check for delayed orders.`,
   };
 }
 

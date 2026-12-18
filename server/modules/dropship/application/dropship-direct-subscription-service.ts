@@ -59,7 +59,8 @@ function isDropshipOptionEntitled(row: RawDropshipBillingOptionRow): boolean {
     legacyIncludesDropship: row.includes_dropship === true,
     legacyGateConfigured: row.legacy_gate_configured,
   });
-  return decision.includesDropship || row.exclusivity_group === "dropship";
+  // The stacking group controls which plans can coexist, never channel access.
+  return decision.includesDropship;
 }
 
 function parseOptionalMetadataCents(raw: string | undefined): number {
@@ -204,17 +205,23 @@ export class DropshipDirectSubscriptionService {
     const stripe = this.getStripe();
     const now = this.clock.now();
 
-    let detectedLiveStripeSubToSync: Stripe.Subscription | null = null;
-    let detectedStripeCustomerId: string | null = null;
+    const repair: {
+      candidate?: { subscriptionId: string; customerId: string; memberId: string; planId: string };
+    } = {};
 
     try {
       return await this.config.repository.withLockedMemberCheckout(
         {
           normalizedEmail: email,
+          eligible: isDropshipOptionEntitled,
           billingOptionId: input.billingOptionId,
           now,
         },
         async (state) => {
+          if (state.status === "busy") {
+            throw new DropshipError("DROPSHIP_SUBSCRIPTION_CHECKOUT_BUSY",
+              "Checkout is busy. Please retry shortly.", { retryable: true });
+          }
           if (state.status === "already_active") {
             throw new DropshipError(
               "DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE",
@@ -228,6 +235,12 @@ export class DropshipDirectSubscriptionService {
             );
           }
 
+          const requireCurrentOffer = async (): Promise<void> => {
+            if (!await state.assertCheckoutCurrent()) {
+              throw new DropshipError("DROPSHIP_SUBSCRIPTION_OPTION_NOT_FOUND",
+                "The selected billing option changed during checkout.");
+            }
+          };
           const { memberId, existingStripeCustomerId, option: rawMatched, discountContext } =
             state.prepared;
 
@@ -294,8 +307,7 @@ export class DropshipDirectSubscriptionService {
                 ["active", "trialing", "past_due"].includes(s.status),
             );
             if (liveSub) {
-              detectedLiveStripeSubToSync = liveSub;
-              detectedStripeCustomerId = stripeCustomerId;
+              repair.candidate = { subscriptionId: liveSub.id, customerId: stripeCustomerId, memberId, planId: selectedOption.planId };
               throw new DropshipError(
                 "DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE",
                 "This account already holds an active .ops subscription. Sign in to continue.",
@@ -327,12 +339,9 @@ export class DropshipDirectSubscriptionService {
                 Boolean(s.subscription),
             );
             if (completedSamePlan && typeof completedSamePlan.subscription === "string" && typeof stripe.subscriptions?.retrieve === "function") {
-              const completedSub = await stripe.subscriptions
-                .retrieve(completedSamePlan.subscription)
-                .catch(() => null);
+              const completedSub = await stripe.subscriptions.retrieve(completedSamePlan.subscription);
               if (completedSub && ["active", "trialing", "past_due"].includes(completedSub.status)) {
-                detectedLiveStripeSubToSync = completedSub;
-                detectedStripeCustomerId = stripeCustomerId;
+                repair.candidate = { subscriptionId: completedSub.id, customerId: stripeCustomerId, memberId, planId: selectedOption.planId };
                 throw new DropshipError(
                   "DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE",
                   "This account already holds an active .ops subscription. Sign in to continue.",
@@ -374,6 +383,7 @@ export class DropshipDirectSubscriptionService {
             }
 
             if (reusableSession?.url) {
+              await requireCurrentOffer();
               return {
                 checkoutUrl: reusableSession.url,
                 sessionId: reusableSession.id,
@@ -401,6 +411,7 @@ export class DropshipDirectSubscriptionService {
             ? `${selectedOption.planName} (${selectedOption.displayName} — ${selectedOption.discountSourcePlanName} Member Rate)`
             : `${selectedOption.planName} (${selectedOption.displayName})`;
 
+          await requireCurrentOffer();
           const session = await stripe.checkout.sessions.create(
             {
               mode: "subscription",
@@ -445,11 +456,21 @@ export class DropshipDirectSubscriptionService {
         },
       );
     } catch (error) {
-      if (detectedLiveStripeSubToSync) {
+      if (repair.candidate && error instanceof DropshipError && error.code === "DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE") {
+        // The listing was read before the checkout lease was released. Re-read
+        // with a local version guard before trying to repair missing access.
+        const { subscriptionId, customerId, memberId, planId } = repair.candidate;
+        const { subscription, observedVersion } = await this.readCurrentSubscription(subscriptionId);
+        if (stripeObjectId(subscription.customer) !== customerId || subscription.metadata?.member_id !== memberId
+            || subscription.metadata?.plan_id !== planId || !["active", "trialing", "past_due"].includes(subscription.status)) {
+          throw new DropshipError("DROPSHIP_SUBSCRIPTION_STATE_CONFLICT",
+            "Your subscription changed during checkout. Check your membership before trying again.",
+            { retryable: true });
+        }
         await this.activateOrSyncStripeSubscription({
-          stripeSubscription: detectedLiveStripeSubToSync,
-          stripeCustomerId: detectedStripeCustomerId,
-        }).catch(() => undefined);
+          stripeSubscription: subscription, observedVersion,
+          stripeCustomerId: customerId,
+        });
       }
       throw error;
     }
@@ -517,10 +538,11 @@ export class DropshipDirectSubscriptionService {
       );
     }
 
-    const subscription =
-      typeof session.subscription === "string"
-        ? await stripe.subscriptions.retrieve(session.subscription)
-        : session.subscription;
+    const subscriptionId = stripeObjectId(session.subscription);
+    if (!subscriptionId) {
+      throw new DropshipError("DROPSHIP_SUBSCRIPTION_NOT_ACTIVE", "Checkout has no subscription.");
+    }
+    const { subscription, observedVersion } = await this.readCurrentSubscription(subscriptionId);
 
     // Allow "canceled" into activateOrSyncStripeSubscription so that if a previous callback
     // cancelled a duplicate Stripe subscription and crashed before refunding (or already
@@ -534,7 +556,7 @@ export class DropshipDirectSubscriptionService {
     }
 
     const activated = await this.activateOrSyncStripeSubscription({
-      stripeSubscription: subscription,
+      stripeSubscription: subscription, observedVersion,
       stripeCustomerId:
         typeof session.customer === "string" ? session.customer : session.customer?.id ?? null,
       fallbackMetadata: session.metadata ?? {},
@@ -558,9 +580,18 @@ export class DropshipDirectSubscriptionService {
     stripeSubscription: Stripe.Subscription;
     stripeCustomerId: string | null;
     fallbackMetadata?: Record<string, string>;
+    observedVersion?: string | null;
   }): Promise<ActivatedDropshipDirectSubscription> {
     const sub = input.stripeSubscription;
     const meta = { ...(input.fallbackMetadata ?? {}), ...(sub.metadata ?? {}) };
+    const customerId = stripeObjectId(sub.customer);
+    if ((customerId && input.stripeCustomerId && customerId !== input.stripeCustomerId)
+        || meta.type !== DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE
+        || ["member_id", "plan_id", "billing_option_id"].some(field =>
+          input.fallbackMetadata?.[field] && sub.metadata?.[field] && input.fallbackMetadata[field] !== sub.metadata[field])) {
+      throw new DropshipError("DROPSHIP_SUBSCRIPTION_IDENTITY_MISMATCH",
+        "Stripe subscription and checkout identities do not match.", { retryable: false });
+    }
     const memberId = String(meta.member_id || "").trim();
     const planId = String(meta.plan_id || "").trim();
     const billingOptionId = String(meta.billing_option_id || "").trim() || null;
@@ -616,13 +647,17 @@ export class DropshipDirectSubscriptionService {
           ? "pending_cancellation"
           : "active";
     const billingStatus =
-      sub.status === "unpaid"
-        ? "unpaid"
-        : sub.status === "past_due"
-          ? "past_due"
-          : "current";
+      sub.status === "unpaid" || sub.status === "past_due" || sub.status === "paused" ? sub.status : "current";
 
+    // Absolute provider counts are replay-safe. Never increment a counter just
+    // because Stripe delivered another copy of a failed invoice notification.
+    const latestInvoice = typeof sub.latest_invoice === "object" ? sub.latest_invoice : null;
+    const attempts = latestInvoice?.attempt_count;
+    const failedBillingCount = billingStatus === "current" ? 0
+      : typeof attempts === "number" && Number.isSafeInteger(attempts) && attempts >= 0 ? attempts : undefined;
     const upserted = await this.config.repository.upsertDirectStripeSubscription({
+      observedVersion: input.observedVersion,
+      failedBillingCount,
       memberId,
       planId,
       billingOptionId,
@@ -640,6 +675,14 @@ export class DropshipDirectSubscriptionService {
 
     if (!upserted) {
       throw new DropshipError("DROPSHIP_MEMBER_NOT_FOUND", "Member record not found.");
+    }
+
+    // Do not report a successful renewal, reactivate a staff-retired row, or
+    // run duplicate refunds when the two systems disagree on a known ID.
+    if (upserted.outcome === "terminal_state_conflict") {
+      throw new DropshipError("DROPSHIP_SUBSCRIPTION_RECONCILIATION_REQUIRED",
+        "Your billing and membership records disagree. Contact support before purchasing again.",
+        { retryable: true, requiresReview: true });
     }
 
     if (upserted.outcome === "ignored_cancelled_untracked") {
@@ -1070,6 +1113,16 @@ export class DropshipDirectSubscriptionService {
     return { handled: true, action: webhookActionForDuplicateResolution(resolution) };
   }
 
+  private async readCurrentSubscription(subscriptionId: string) {
+    const observedVersion = await this.config.repository.readDirectStripeSubscriptionVersion(subscriptionId);
+    const subscription = await this.getStripe().subscriptions.retrieve(subscriptionId, { expand: ["latest_invoice"] });
+    if (subscription.id !== subscriptionId) {
+      throw new DropshipError("DROPSHIP_SUBSCRIPTION_ID_MISMATCH",
+        "Stripe returned a different subscription.", { retryable: false });
+    }
+    return { subscription, observedVersion };
+  }
+
   async handleVerifiedStripeWebhook(input: {
     rawBody: Buffer;
     signature: string;
@@ -1094,14 +1147,12 @@ export class DropshipDirectSubscriptionService {
       ) {
         return { handled: false, action: "ignored" };
       }
-      const sub =
-        typeof session.subscription === "string"
-          ? await stripe.subscriptions.retrieve(session.subscription)
-          : session.subscription;
+      const subscriptionId = stripeObjectId(session.subscription);
+      if (!subscriptionId) return { handled: false, action: "ignored" };
+      const { subscription: sub, observedVersion } = await this.readCurrentSubscription(subscriptionId);
       const result = await this.activateOrSyncStripeSubscription({
-        stripeSubscription: sub,
-        stripeCustomerId:
-          typeof session.customer === "string" ? session.customer : session.customer?.id ?? null,
+        stripeSubscription: sub, observedVersion,
+        stripeCustomerId: stripeObjectId(session.customer),
         fallbackMetadata: session.metadata ?? {},
       });
       return {
@@ -1116,69 +1167,49 @@ export class DropshipDirectSubscriptionService {
       event.type === "customer.subscription.updated" ||
       event.type === "customer.subscription.deleted"
     ) {
-      const sub = event.data.object as Stripe.Subscription;
-      if (sub.metadata?.type !== DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE) {
+      const delivered = event.data.object as Stripe.Subscription;
+      if (delivered.metadata?.type !== DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE) {
         return { handled: false, action: "ignored" };
       }
-      const result = await this.activateOrSyncStripeSubscription({
-        stripeSubscription: sub,
-        stripeCustomerId: typeof sub.customer === "string" ? sub.customer : sub.customer?.id ?? null,
-      });
-      if (result.deduplicatedAgainstExistingSubscription) {
-        return {
-          handled: true,
-          action: webhookActionForDuplicateResolution(result.duplicateResolution),
-        };
+      const { subscription: sub, observedVersion } = await this.readCurrentSubscription(delivered.id);
+      if (sub.metadata?.type !== DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE
+          || (event.type === "customer.subscription.deleted" && sub.status !== "canceled")) {
+        throw new DropshipError("DROPSHIP_SUBSCRIPTION_STATE_CONFLICT",
+          "Stripe subscription no longer matches the notification.", { retryable: true });
       }
+      const result = await this.activateOrSyncStripeSubscription({
+        stripeSubscription: sub, observedVersion, stripeCustomerId: stripeObjectId(sub.customer),
+      });
       return {
         handled: true,
-        action:
-          event.type === "customer.subscription.deleted"
-            ? "dropship_subscription_cancelled"
-            : "dropship_subscription_updated",
+        action: result.deduplicatedAgainstExistingSubscription
+          ? webhookActionForDuplicateResolution(result.duplicateResolution)
+          : sub.status === "canceled" ? "dropship_subscription_cancelled" : "dropship_subscription_updated",
       };
     }
 
     if (event.type === "invoice.payment_succeeded" || event.type === "invoice.payment_failed") {
-      const invoice = event.data.object as Stripe.Invoice & {
-        subscription?: string | Stripe.Subscription | null;
-      };
-      const rawSubscriptionRef =
-        invoice.parent?.subscription_details?.subscription ?? invoice.subscription ?? null;
-      const subId =
-        typeof rawSubscriptionRef === "string"
-          ? rawSubscriptionRef
-          : rawSubscriptionRef?.id ?? null;
+      const invoice = event.data.object as Stripe.Invoice;
+      const subId = stripeInvoiceSubscriptionId(invoice);
       if (!subId) return { handled: false, action: "ignored" };
-
-      const sub = await stripe.subscriptions.retrieve(subId);
+      const { subscription: sub, observedVersion } = await this.readCurrentSubscription(subId);
       if (sub.metadata?.type !== DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE) {
         return { handled: false, action: "ignored" };
       }
-
+      // A prior invoice may arrive after renewal. The current subscription
+      // and its latest invoice are authoritative, not the notification type.
       const result = await this.activateOrSyncStripeSubscription({
-        stripeSubscription: sub,
-        stripeCustomerId: typeof sub.customer === "string" ? sub.customer : sub.customer?.id ?? null,
+        stripeSubscription: sub, observedVersion, stripeCustomerId: stripeObjectId(sub.customer),
       });
       if (result.deduplicatedAgainstExistingSubscription) {
-        return {
-          handled: true,
-          action: webhookActionForDuplicateResolution(result.duplicateResolution),
-        };
+        return { handled: true, action: webhookActionForDuplicateResolution(result.duplicateResolution) };
       }
-
-      const succeeded = event.type === "invoice.payment_succeeded";
-      await this.config.repository.recordDirectStripeInvoiceOutcome({
-        stripeSubscriptionId: sub.id,
-        succeeded,
-      });
-
-      return {
-        handled: true,
-        action: succeeded
-          ? "dropship_subscription_renewed"
-          : "dropship_subscription_payment_failed",
-      };
+      const latest = typeof sub.latest_invoice === "object" ? sub.latest_invoice : null;
+      const action = latest?.id !== invoice.id ? "dropship_subscription_reconciled"
+        : latest?.status === "paid" ? "dropship_subscription_renewed"
+        : ["unpaid", "past_due"].includes(sub.status) ? "dropship_subscription_payment_failed"
+        : "dropship_subscription_reconciled";
+      return { handled: true, action };
     }
 
     return { handled: false, action: "ignored" };

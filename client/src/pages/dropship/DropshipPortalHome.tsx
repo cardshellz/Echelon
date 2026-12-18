@@ -22,6 +22,7 @@ export default function DropshipPortalHome() {
   if (!principal || (!onboardingQuery.data && !onboardingQuery.error)) {
     return (
       <div className="mx-auto w-full max-w-4xl px-4 py-6 sm:px-6" data-testid="portal-home-loading">
+        <p role="status" className="mb-3 text-sm text-muted-foreground">Loading your portal…</p>
         <Skeleton className="h-40 w-full" />
       </div>
     );

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation } from "wouter";
 import {
@@ -37,8 +37,7 @@ const navItems = [
 
 export function DropshipPortalShell({ children }: { children: React.ReactNode }) {
   const [location, setLocation] = useLocation();
-  const { principal, logout } = useDropshipAuth();
-  const [loggingOut, setLoggingOut] = useState(false);
+  const { principal, logout: signOut } = useDropshipAuth();
   // Leaving through the menu or signing out asks first while a page holds unsaved changes (the Catalog page's
   // step 1 and Listing settings; review DUX2). Outside such a page it leaves at once.
   const leaveGuard = useLeaveGuard();
@@ -54,16 +53,6 @@ export function DropshipPortalShell({ children }: { children: React.ReactNode })
   const showOnboarding = onboardingQuery.data ? isOnboardingVendor(onboardingQuery.data.vendor.status) : false;
   const visibleNavItems = navItems.filter((item) => item.href !== ONBOARDING_NAV_HREF || showOnboarding);
 
-  async function signOut() {
-    setLoggingOut(true);
-    try {
-      await logout();
-      setLocation(dropshipPortalPath("/login"));
-    } finally {
-      setLoggingOut(false);
-    }
-  }
-
   return (
     <main className="min-h-screen bg-zinc-50 text-zinc-950">
       <header className="border-b border-zinc-200 bg-white">
@@ -77,7 +66,7 @@ export function DropshipPortalShell({ children }: { children: React.ReactNode })
               <div className="text-xs text-zinc-500">Dropship portal</div>
             </div>
           </div>
-          <Button variant="outline" size="sm" className="gap-2" disabled={loggingOut} onClick={() => leaveGuard(() => { void signOut(); })}>
+          <Button variant="outline" size="sm" className="gap-2" onClick={() => leaveGuard(() => { void signOut(); })}>
             <LogOut className="h-4 w-4" />
             Sign out
           </Button>

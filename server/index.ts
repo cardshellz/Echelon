@@ -48,6 +48,7 @@ import { randomUUID, timingSafeEqual } from "crypto";
 import { registerRoutes } from "./routes";
 import { serveStatic } from "./static";
 import { createOpsPortalHostBoundaryMiddleware } from "./ops-portal-host-boundary";
+import { registerDropshipMonitorFromEnv } from "./modules/dropship/monitor.api";
 import { registerLivenessRoute } from "./platform/http/liveness";
 import { createServer } from "http";
 import { setupWebSocket } from "./websocket";
@@ -254,6 +255,7 @@ const sessionMiddleware = session({
 
 app.use(createOpsPortalHostBoundaryMiddleware());
 registerLivenessRoute(app);
+registerDropshipMonitorFromEnv(app, httpServer);
 app.use(sessionMiddleware);
 app.use(createStaffSessionGate());
 app.use(restrictProcurementAgents);

@@ -132,6 +132,38 @@ describe("oms-ops-alert.service", () => {
     expect(body.content).toContain("WEBHOOK_RETRY_DEAD");
   });
 
+  it("keeps changing counts together and rearms a cause only on distinct clear observations", async () => {
+    const fetchImpl = vi.fn(async () => new Response(null, { status: 204 }));
+    const send = (time: number, count: number) => {
+      const [first, other] = health().issues;
+      return sendOmsOpsAlert(health({
+        generatedAt: new Date(time).toISOString(),
+        issues: count ? [{ ...first, count }, other] : [other],
+      }), { nowMs: time, webhookUrl: "https://fixture.invalid", fetchImpl });
+    };
+    expect((await send(1000, 1)).sent).toBe(true);
+    expect((await send(2000, 2)).sent).toBe(false);
+    await send(3000, 0);
+    await send(3000, 0);
+    expect((await send(4000, 1)).sent).toBe(false);
+    await send(5000, 0);
+    await send(6000, 0);
+    expect((await send(7000, 1)).sent).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("coalesces concurrent identical sends and does not mark failed delivery as accepted", async () => {
+    const fetchImpl = vi.fn(async () => new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const send = () => sendOmsOpsAlert(health(), {
+      nowMs: 1_000, webhookUrl: "https://fixture.invalid", fetchImpl,
+    });
+    await expect(send()).rejects.toThrow("503");
+    const pair = await Promise.all([send(), send()]);
+    expect(pair.filter(result => result.sent)).toHaveLength(1);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
   it("does not consume cooldown when webhook configuration is missing", async () => {
     const warn = spyLoggerJson("warn");
     const missing = await sendOmsOpsAlert(health(), {

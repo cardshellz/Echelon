@@ -309,6 +309,14 @@ describe("DropshipWalletMaintenanceService", () => {
     expect(notificationSender.sent).toHaveLength(1);
   });
 
+  it("keeps an in-flight order charge off the vendor attention path", async () => {
+    repository.due = [10];
+    reloader.respond = async () => skipped(10, "auto_reload_already_in_flight", 99);
+    expect(await run()).toMatchObject({ retryPendingCount: 1 });
+    expect(notificationSender.sent).toHaveLength(0);
+    expect(repository.runs[0]).toMatchObject({ outcomeCode: "DROPSHIP_AUTO_RELOAD_IN_FLIGHT" });
+  });
+
   it("flags a vendor-side gap as attention and tells the vendor what to change", async () => {
     repository.due = [10, 11];
     reloader.respond = async (input) => input.vendorId === 10

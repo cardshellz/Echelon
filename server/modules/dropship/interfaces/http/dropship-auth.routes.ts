@@ -232,7 +232,7 @@ export function registerDropshipAuthRoutes(
     }
   });
 
-  app.post("/api/dropship/auth/logout", (req, res) => {
+  app.post("/api/dropship/auth/logout", requireExpectedDropshipMember, (req, res) => {
     clearDropshipSession(req);
     req.session.save((error) => {
       if (error) {
@@ -461,13 +461,43 @@ function shouldClearDropshipSessionOnRefreshError(error: unknown): boolean {
   ].includes(error.code);
 }
 
+const EXPECTED_MEMBER_HEADER = "x-dropship-member-id";
+
+// Logout and subscription checkout can also run without a signed-in vendor.
+// If a tab sent a member precondition, do not fall back to anonymous checkout
+// or clear a different member's session when the shared cookie changes.
+export function requireExpectedDropshipMember(req: Request, res: Response, next: NextFunction): void {
+  if (req.headersDistinct[EXPECTED_MEMBER_HEADER] === undefined) {
+    next();
+    return;
+  }
+  requireDropshipAuth(req, res, next);
+}
+
 export function requireDropshipAuth(req: Request, res: Response, next: NextFunction): void {
-  if (!req.session.dropship) {
+  res.set("Cache-Control", "private, no-store");
+  const principal = req.session?.dropship;
+  const expected = req.headersDistinct[EXPECTED_MEMBER_HEADER];
+  if (!principal) {
+    if (expected !== undefined) res.set("X-Dropship-Session-Changed", "1");
     res.status(401).json({
       error: {
         code: "DROPSHIP_AUTH_REQUIRED",
         message: "Dropship authentication is required.",
       },
+    });
+    return;
+  }
+  // The session alone establishes identity. An optional member ID can only
+  // reject a stale request, never select an account or substitute for proof.
+  if (expected !== undefined && (
+    expected.length !== 1 || !expected[0] || expected[0].includes(",") || expected[0] !== principal.memberId
+  )) {
+    const code = "DROPSHIP_SESSION_MEMBER_MISMATCH";
+    platformLogger.warn("dropship.auth", { code, httpStatus: 409, method: req.method });
+    res.set("X-Dropship-Session-Changed", "1");
+    res.status(409).json({
+      error: { code, message: "Your signed-in account changed. Refresh and try again." },
     });
     return;
   }

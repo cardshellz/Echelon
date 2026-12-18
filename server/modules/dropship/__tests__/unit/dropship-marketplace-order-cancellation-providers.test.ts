@@ -12,13 +12,13 @@ import type {
 } from "../../infrastructure/dropship-marketplace-credentials";
 
 describe("dropship marketplace order cancellation providers", () => {
-  it("cancels Shopify orders through GraphQL orderCancel with refund and notification defaults", async () => {
+  it.each([false, true])("does not infer a Shopify order outcome from job done=%s", async done => {
     const credentials = new FakeCredentialRepository(shopifyCredential());
     const fetcher = new FakeFetch([
       jsonResponse({
         data: {
           orderCancel: {
-            job: { id: "gid://shopify/Job/cancel-1", done: false },
+            job: { id: "gid://shopify/Job/cancel-1", done },
             orderCancelUserErrors: [],
             userErrors: [],
           },
@@ -30,7 +30,7 @@ describe("dropship marketplace order cancellation providers", () => {
     const result = await provider.cancelOrder(makeRequest({ platform: "shopify" }));
 
     expect(result).toMatchObject({
-      status: "cancelled",
+      status: "unconfirmed",
       externalCancellationId: "gid://shopify/Job/cancel-1",
     });
     expect(fetcher.calls[0]?.url).toBe("https://vendor-shop.myshopify.com/admin/api/2026-04/graphql.json");
@@ -44,7 +44,7 @@ describe("dropship marketplace order cancellation providers", () => {
     });
   });
 
-  it("cancels eBay orders with connection-level cancellation configuration", async () => {
+  it("uses the connection settings but treats an eBay cancellation ID only as a receipt", async () => {
     const credentials = new FakeCredentialRepository(ebayCredential({
       providerEnvironment: "sandbox",
       config: {
@@ -71,7 +71,7 @@ describe("dropship marketplace order cancellation providers", () => {
     }));
 
     expect(result).toMatchObject({
-      status: "cancelled",
+      status: "unconfirmed",
       externalCancellationId: "cancel-1",
     });
     expect(fetcher.calls[0]?.url).toBe("https://api.sandbox.ebay.com/post-order/v2/cancellation");
@@ -97,7 +97,7 @@ describe("dropship marketplace order cancellation providers", () => {
       externalOrderId: "EBAY-ORDER-1",
     }));
     expect(cancelled).toMatchObject({
-      status: "cancelled",
+      status: "unconfirmed",
       externalCancellationId: "cancel-default-1",
     });
     expect(JSON.parse(String(fetcher.calls[0]?.init.body))).toMatchObject({

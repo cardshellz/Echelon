@@ -11,9 +11,28 @@ import { logger } from "../../../platform/observability/logger";
 
 const LOG_PREFIX = "[OMS Ops Alert]";
 const DEFAULT_COOLDOWN_MS = 30 * 60 * 1000;
+const WEBHOOK_TIMEOUT_MS = 5_000;
 
-let lastAlertSignature: string | null = null;
-let lastAlertAt = 0;
+// The existing OMS webhook is a process-local fallback. Display counts still
+// change, but only a new cause or a recurrence should break the cooldown.
+interface DeliveredIssue {
+  sentAt: number;
+  lastObservation: number;
+  clearOnce: boolean;
+}
+const deliveredIssues = new Map<string, DeliveredIssue>();
+const pendingCodes = new Set<string>();
+
+function observeRecovery(health: OmsOpsHealthSummary, active: ReadonlySet<string>): void {
+  const observed = Date.parse(health.generatedAt);
+  if (!Number.isFinite(observed)) return;
+  for (const [code, previous] of deliveredIssues) {
+    if (observed <= previous.lastObservation) continue;
+    const clear = !active.has(code);
+    if (clear && previous.clearOnce) deliveredIssues.delete(code);
+    else deliveredIssues.set(code, { ...previous, lastObservation: observed, clearOnce: clear });
+  }
+}
 
 function getDefaultDb(): any {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -58,7 +77,11 @@ export function evaluateOmsOpsAlert(
     return { shouldAlert: false, signature, reason: "not_critical", criticalIssues };
   }
 
-  if (signature === lastAlertSignature && nowMs - lastAlertAt < cooldownMs) {
+  const needsPage = criticalIssues.some(({ code }) => {
+    const last = deliveredIssues.get(code);
+    return !pendingCodes.has(code) && (!last || nowMs < last.sentAt || nowMs - last.sentAt >= cooldownMs);
+  });
+  if (!needsPage) {
     return { shouldAlert: false, signature, reason: "cooldown", criticalIssues };
   }
 
@@ -92,6 +115,8 @@ export async function sendOmsOpsAlert(
 ): Promise<OmsOpsAlertSendResult> {
   const nowMs = options.nowMs ?? Date.now();
   const decision = evaluateOmsOpsAlert(health, nowMs, options.cooldownMs ?? DEFAULT_COOLDOWN_MS);
+  const active = new Set(decision.criticalIssues.map(issue => issue.code));
+  observeRecovery(health, active);
 
   if (!decision.shouldAlert) {
     return { sent: false, reason: decision.reason, signature: decision.signature };
@@ -110,18 +135,27 @@ export async function sendOmsOpsAlert(
   }
 
   const fetchImpl = options.fetchImpl ?? fetch;
-  const response = await fetchImpl(webhookUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(buildOmsOpsAlertPayload(health, decision.criticalIssues)),
-  });
-
-  if (!response.ok) {
-    throw new Error(`OMS ops alert webhook returned ${response.status}`);
+  const claimed = [...active].filter(code => !pendingCodes.has(code));
+  for (const code of claimed) pendingCodes.add(code);
+  try {
+    const response = await fetchImpl(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(buildOmsOpsAlertPayload(health, decision.criticalIssues)),
+      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+    });
+    if (!response.ok) throw new Error(`OMS ops alert webhook returned ${response.status}`);
+    const observed = Date.parse(health.generatedAt);
+    for (const code of claimed) {
+      deliveredIssues.set(code, {
+        sentAt: nowMs,
+        lastObservation: Number.isFinite(observed) ? observed : nowMs,
+        clearOnce: false,
+      });
+    }
+  } finally {
+    for (const code of claimed) pendingCodes.delete(code);
   }
-
-  lastAlertSignature = decision.signature;
-  lastAlertAt = nowMs;
   return { sent: true, reason: decision.reason, signature: decision.signature };
 }
 
@@ -135,8 +169,8 @@ export async function runOmsOpsAlertCheck(dbArg: any = getDefaultDb()): Promise<
 }
 
 export function resetOmsOpsAlertStateForTests(): void {
-  lastAlertSignature = null;
-  lastAlertAt = 0;
+  deliveredIssues.clear();
+  pendingCodes.clear();
   resetOmsOpsAlertSchedulerHeartbeatForTests();
 }
 

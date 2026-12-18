@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { openStore, respond, status, tick } from "./monitor.mjs";
@@ -128,6 +129,7 @@ test("lost receipt survives restart, one incident escalates at ten minutes despi
     }
     const page = JSON.parse(req.body);
     assert.equal(page.severity, "P1");
+    assert.equal(page.cause, "PROCESS_LIVENESS_FAILED");
     assert.equal(page.incidentId, id);
     assert.equal(req.headers["Idempotency-Key"], id + "-" + page.route);
     assert.equal(req.headers.Authorization, "Bearer " + env["G06_" + page.route.toUpperCase() + "_TOKEN"]);
@@ -186,4 +188,120 @@ test("overlapping writers cannot count a miss twice or issue another page", asyn
   await tick(db, adapters, minute);
   await tick(db, adapters, minute);
   assert.equal(requests, 1);
+});
+
+test("renewed impact before reconciliation gets a fresh durable page and escalation deadline", async t => {
+  let db;
+  t.after(() => db?.close());
+  const path = storePath(t);
+  const reopen = (initialize = false) => openStore(path, env.G06_HEALTH_URL, { initialize, routes: configuration(env) });
+  db = reopen(true);
+  const pages = [];
+  const sample = (at, healthy = false) => tick(db, {
+    probe: async () => healthy,
+    deliver: async page => {
+      pages.push(page);
+      return pages.length !== 2; // The renewed alert's first receipt is lost.
+    },
+  }, at * minute);
+  const answer = (id, at, command = "ack") => respond(db, command, id, "owner", "OPS-7", at * minute);
+  await sample(1);
+  const first = (await sample(2)).incident.id;
+  await answer(first, 2);
+  await sample(3, true);
+  assert.equal((await sample(4, true)).state, "awaiting_reconciliation");
+  assert.equal((await sample(5)).incident.id, first);
+  assert.equal(pages.length, 1);
+  db.close();
+  db = reopen();
+  const renewed = (await sample(6)).incident;
+  assert.notEqual(renewed.id, first);
+  assert.equal(renewed.opened, 6 * minute);
+  assert.equal(renewed.acknowledged, null);
+  assert.equal(renewed.primary_received, null);
+  assert.equal(renewed.backup_received, null);
+  assert.equal(pages[1].id, renewed.id + "-primary");
+  db.close();
+  db = reopen();
+  await assert.rejects(answer(first, 6), /NOT_ACTIVE/);
+  await assert.rejects(answer(first, 6, "reconcile"), /NOT_ACTIVE/);
+  for (let i = 7; i <= 15; i++) await sample(i);
+  assert.equal(pages.length, 3);
+  assert.deepEqual(pages[2], pages[1]);
+  await sample(16);
+  assert.equal(pages[3].id, renewed.id + "-backup");
+  const prior = db.prepare("SELECT * FROM incidents WHERE id=?").get(first);
+  assert.equal(prior.acknowledged, 2 * minute);
+  assert.equal(prior.primary_received, 2 * minute);
+  assert.equal(prior.superseded_by, renewed.id);
+  assert.equal(prior.resolved, null);
+  assert.equal(db.prepare("SELECT evidence FROM events WHERE action='RELAPSE' AND incident=?").get(renewed.id).evidence, first);
+  await answer(renewed.id, 16);
+  await sample(17, true);
+  await sample(18, true);
+  assert.equal((await answer(renewed.id, 18, "reconcile")).after.incident, null);
+});
+
+test("recovery needs adjacent checks after restart, without disarming a prior recovery", async t => {
+  let db;
+  t.after(() => db?.close());
+  const path = storePath(t);
+  const reopen = (initialize = false) => openStore(path, env.G06_HEALTH_URL, { initialize, routes: configuration(env) });
+  db = reopen(true);
+  const sample = (at, healthy) => tick(db, { probe: async () => healthy, deliver: async () => true }, at);
+  await sample(0, false);
+  const { id } = (await sample(minute, false)).incident;
+  await respond(db, "ack", id, "owner", "OPS-7", minute);
+  await sample(2 * minute, true);
+  db.close();
+  db = reopen();
+  const gap = await sample(4 * minute, true);
+  assert.equal(gap.health_streak, 1);
+  assert.equal(gap.incident.rearmed, 0);
+  const reconcile = at => respond(db, "reconcile", id, "owner", "OPS-7", at);
+  await assert.rejects(reconcile(4 * minute), /RECONCILIATION_BLOCKED/);
+  assert.equal((await sample(6 * minute - 1, true)).state, "awaiting_reconciliation");
+  const nextDay = 24 * 60 * minute;
+  assert.equal((await sample(nextDay, true)).incident.rearmed, 1);
+  await assert.rejects(reconcile(nextDay), /RECONCILIATION_BLOCKED/);
+  await sample(nextDay + minute, false);
+  assert.notEqual((await sample(nextDay + 2 * minute, false)).incident.id, id);
+});
+
+test("one good sample cannot rearm, one bad sample cannot consume a rearmed generation", async t => {
+  const db = openStore(":memory:", env.G06_HEALTH_URL, { initialize: true, routes: configuration(env) });
+  t.after(() => db.close());
+  const pages = [];
+  const adapters = { deliver: async page => { pages.push(page.id); return true; } };
+  const observations = [false, false, true, false, false, true, true, false, true, false, false];
+  for (const [i, healthy] of observations.entries()) {
+    await tick(db, { ...adapters, probe: async () => healthy }, i * minute);
+    if (i < observations.length - 1) assert.ok(pages.length <= 1);
+  }
+  assert.equal(new Set(pages).size, 2);
+});
+
+test("an existing portal store between recovery and a second miss upgrades in place", async t => {
+  let db;
+  t.after(() => db?.close());
+  const path = storePath(t);
+  const legacy = new DatabaseSync(path);
+  legacy.exec(`
+    CREATE TABLE monitor (target TEXT PRIMARY KEY, receiver_digest TEXT, sampled INTEGER, health_streak INTEGER);
+    CREATE TABLE incidents (id TEXT PRIMARY KEY, opened INTEGER UNIQUE, primary_received INTEGER,
+                            backup_received INTEGER, acknowledged INTEGER, resolved INTEGER);
+    CREATE UNIQUE INDEX one_active ON incidents ((1)) WHERE resolved IS NULL;
+    CREATE TABLE events (at INTEGER, actor TEXT, action TEXT, incident TEXT REFERENCES incidents(id), evidence TEXT);
+    INSERT INTO incidents VALUES ('first',120000,120000,NULL,120000,NULL);
+    INSERT INTO events VALUES (120000,'owner','ACK','first','OPS-7'),(180000,'monitor','HEALTHY','first',NULL),
+      (240000,'monitor','HEALTHY','first',NULL),(300000,'monitor','MISS','first',NULL);
+  `);
+  legacy.prepare("INSERT INTO monitor VALUES (?,'fixture',300000,0)").run(env.G06_HEALTH_URL);
+  legacy.close();
+  db = openStore(path, env.G06_HEALTH_URL);
+  assert.equal(status(db).incident.acknowledged, 2 * minute);
+  const result = await tick(db, { probe: async () => false, deliver: async () => true }, 6 * minute);
+  assert.notEqual(result.incident.id, "first");
+  assert.equal(result.incident.primary_received, 6 * minute);
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
 });

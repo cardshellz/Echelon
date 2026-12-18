@@ -1,3 +1,4 @@
+import { sumCents } from "@shared/money-read";
 import { createHash } from "crypto";
 import { z } from "zod";
 import { DropshipError } from "../domain/errors";
@@ -108,6 +109,7 @@ export interface DropshipNoInspectionReviewRepository {
     rmaId: number;
     vendorId: number;
     creditCents: number;
+    allocatedShippingCents: number;
     currency: string;
     reason: string | null;
     policyVersionId: number | null;
@@ -231,7 +233,7 @@ export class DropshipNoInspectionReviewService {
         { rmaId: rma.rmaId },
       );
     }
-    const creditCents = basis.wholesaleProductCents + basis.allocatedShippingCents;
+    const creditCents = sumCents([basis.wholesaleProductCents, basis.allocatedShippingCents], "pool credit");
     if (creditCents <= 0) {
       throw new DropshipError(
         "DROPSHIP_NO_INSPECTION_CREDIT_BASIS_INVALID",
@@ -244,6 +246,7 @@ export class DropshipNoInspectionReviewService {
       rmaId: rma.rmaId,
       vendorId: rma.vendorId,
       creditCents,
+      allocatedShippingCents: basis.allocatedShippingCents,
       currency: basis.currency,
       reason: typeof parsed.reason === "string" ? parsed.reason.trim() || null : null,
       policyVersionId: rma.policyVersionId,

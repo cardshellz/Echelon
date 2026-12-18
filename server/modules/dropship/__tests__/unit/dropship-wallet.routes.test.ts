@@ -585,6 +585,19 @@ describe("dropship wallet routes advance and bank balance (funding design phase 
     });
   }
 
+  it("leaves a conflicting renewal failed in the inbox and signals a retry", async () => {
+    webhookEvent = { kind: "ignored", eventType: "invoice.payment_succeeded", providerEventId: "evt_conflict" };
+    refundHandlerError = new DropshipError(
+      "DROPSHIP_SUBSCRIPTION_RECONCILIATION_REQUIRED", "Billing requires review.", { retryable: true },
+    );
+    const response = await postWebhook();
+    expect(response.status).toBe(503);
+    expect(refundInboxCalls.map(call => call.method)).toEqual([
+      "recordStripeWebhookInbox", "directSubscriptionWebhook", "markStripeWebhookFailed",
+    ]);
+    expect(refundInboxCalls.at(-1)?.input).toEqual({ providerEventId: "evt_conflict", error: refundHandlerError });
+  });
+
   it("dispatches signed refund lifecycle events and retains the refund ID in the inbox", async () => {
     webhookEvent = {
       kind: "subscription_refund_lifecycle", eventType: "refund.updated",

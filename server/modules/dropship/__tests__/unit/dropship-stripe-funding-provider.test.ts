@@ -377,6 +377,25 @@ describe("StripeDropshipFundingProvider", () => {
     });
   });
 
+  it.each([
+    { amount_received: 0 }, { amount_received: 6499 }, { currency: "cad" },
+    { payment_method: "pm_other" }, { customer: "cus_other" }, { metadata: { auto_reload_attempt_id: "75" } },
+  ])("rejects a conflicting confirmation %# before posting", async override => {
+    const stripe = makeStripeDouble();
+    stripe.paymentIntents.create.mockResolvedValueOnce({
+      id: "pi_wrong", status: "succeeded", amount: 6500, amount_received: 6500, currency: "usd", ...override,
+    });
+    const provider = new StripeDropshipFundingProvider({ stripeClient: stripe });
+    await expect(provider.createStripeAutoReloadPaymentIntent({
+      vendorId: 10, fundingMethodId: 99, autoReloadAttemptId: 74, rail: "stripe_card",
+      amountCents: 6500, cardFee: null, currency: "USD", providerCustomerId: "cus_existing",
+      providerPaymentMethodId: "pm_4242", reason: "minimum_balance", intakeId: null,
+      requiredBalanceCents: null, idempotencyKey: "reload-validation", now: new Date("2026-05-03T12:00:00Z"),
+    })).rejects.toMatchObject({
+      code: "DROPSHIP_STRIPE_AUTO_RELOAD_RESPONSE_MISMATCH", context: { providerPaymentIntentId: "pi_wrong" },
+    });
+  });
+
   it("parses verified setup webhooks into sanitized V2 funding methods", async () => {
     const stripe = makeStripeDouble();
     const provider = new StripeDropshipFundingProvider({
@@ -600,6 +619,30 @@ describe("StripeDropshipFundingProvider", () => {
     expect(JSON.stringify(event)).not.toContain("account_number");
   });
 
+  it.each([
+    { auto_reload_attempt_id: "0" }, { auto_reload_attempt_id: "9007199254740992" },
+    { auto_reload: "false" }, { requested_rail: "usdc_base" }, { funding_method_id: "" },
+    { auto_reload_reason: "unexpected" },
+  ])("rejects malformed automatic payment failure metadata %o", async override => {
+    const stripe = makeStripeDouble();
+    const provider = new StripeDropshipFundingProvider({ stripeClient: stripe, webhookSecret: "whsec_test" });
+    stripe.webhooks.constructEvent.mockReturnValueOnce({
+      id: "evt_bad_reload", type: "payment_intent.payment_failed",
+      data: {
+        object: {
+          id: "pi_bad_reload", amount: 1234, currency: "usd", status: "requires_payment_method",
+          metadata: {
+            type: "dropship_wallet_funding", dropship_vendor_id: "10", funding_method_id: "99",
+            requested_rail: "stripe_card", auto_reload: "true", auto_reload_attempt_id: "74",
+            auto_reload_reason: "minimum_balance", ...override,
+          },
+        },
+      },
+    });
+    await expect(provider.parseWebhookEvent({ rawBody: Buffer.from("{}"), signature: "fixture" }))
+      .rejects.toMatchObject({ code: "DROPSHIP_STRIPE_WEBHOOK_METADATA_INVALID" });
+  });
+
   it("parses wallet funding failed webhooks into vendor failure notifications", async () => {
     const stripe = makeStripeDouble();
     const provider = new StripeDropshipFundingProvider({
@@ -623,6 +666,7 @@ describe("StripeDropshipFundingProvider", () => {
             requested_rail: "stripe_card",
             auto_reload: "true",
             auto_reload_reason: "payment_hold",
+            auto_reload_attempt_id: "74",
             intake_id: "456",
           },
           last_payment_error: {
@@ -656,6 +700,7 @@ describe("StripeDropshipFundingProvider", () => {
         failureMessage: "Your card was declined.",
         autoReload: true,
         autoReloadReason: "payment_hold",
+        autoReloadAttemptId: 74,
         intakeId: 456,
         idempotencyKey: "stripe-funding-failed:pi_failed",
       },
@@ -825,6 +870,7 @@ describe("StripeDropshipFundingProvider Stripe failures", () => {
       reason: "payment_hold",
       intakeId: 456,
       requiredBalanceCents: 7500,
+      autoReloadAttemptId: 74,
       idempotencyKey: "dropship-auto-reload:key-2",
       now: new Date("2026-05-03T12:00:00.000Z"),
     });
@@ -832,7 +878,9 @@ describe("StripeDropshipFundingProvider Stripe failures", () => {
     expect(payment).toMatchObject({ providerPaymentIntentId: "pi_auto_2", amountCents: 6695, status: "settled" });
     expect(stripe.paymentIntents.create).toHaveBeenCalledWith(expect.objectContaining({
       amount: 6695,
-      metadata: expect.objectContaining({ wallet_credit_cents: "6500", card_fee_cents: "195", card_fee_bps: "300" }),
+      metadata: expect.objectContaining({
+        auto_reload_attempt_id: "74", wallet_credit_cents: "6500", card_fee_cents: "195", card_fee_bps: "300",
+      }),
     }), { idempotencyKey: "dropship-auto-reload:key-2" });
   });
 
@@ -856,6 +904,27 @@ describe("StripeDropshipFundingProvider Stripe failures", () => {
         cardFee: { feeCents: 300, feeBps: 300, chargedCents: 10_300 },
         referenceId: "pi_fee_1",
         idempotencyKey: "stripe-funding:pi_fee_1",
+      },
+    });
+  });
+
+  it("links a delayed payment webhook back to the original auto-reload reservation", async () => {
+    const stripe = makeStripeDouble();
+    const provider = new StripeDropshipFundingProvider({ stripeClient: stripe, webhookSecret: "whsec_test" });
+    stripe.webhooks.constructEvent.mockReturnValueOnce(walletFundingSucceededEvent({
+      amount: 10000,
+      metadata: {
+        auto_reload: "true", auto_reload_attempt_id: "74", auto_reload_reason: "minimum_balance",
+        requested_provider_payment_method_id: "pm_1",
+      },
+    }));
+    stripe.paymentMethods.retrieve.mockResolvedValueOnce(visaPaymentMethod());
+    const event = await provider.parseWebhookEvent({ rawBody: Buffer.from("{}"), signature: "stripe-signature" });
+    expect(event).toMatchObject({
+      kind: "wallet_funding_recorded",
+      fundingCredit: {
+        autoReloadAttemptId: 74,
+        metadata: { autoReload: true, autoReloadReason: "minimum_balance" },
       },
     });
   });

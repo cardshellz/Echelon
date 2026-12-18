@@ -6,6 +6,7 @@ import type {
   DropshipOrderIntakeHealthRepositoryResult,
 } from "../application/dropship-order-intake-health-service";
 import {
+  intakeIncidentSchema,
   deriveDropshipOrderIntakePollFailed,
   deriveDropshipOrderIntakePollStale,
   deriveDropshipOrderIntakePollSucceeded,
@@ -35,6 +36,7 @@ interface StoreConnectionRow {
 }
 
 interface HealthRow {
+  incident: unknown;
   store_connection_id: number;
   mode: string;
   status: string;
@@ -80,18 +82,40 @@ function heldOnlyByOrderIntakeHealthCondition(storeIdExpr: string): string {
 export class PgDropshipOrderIntakeHealthRepository implements DropshipOrderIntakeHealthRepository {
   constructor(private readonly dbPool: Pool = defaultPool) {}
 
+  async completeResolution(input: {
+    vendorId: number; storeConnectionId: number; platform: string; startedMs: number;
+  }): Promise<void> {
+    await this.withLockedHealth(input.storeConnectionId, async (client, connection, current) => {
+      assertConnectionIdentity(connection, input);
+      if (!current?.incident?.reconciled || current.incident.startedMs !== input.startedMs) return;
+      await client.query(
+        `UPDATE dropship.dropship_store_setup_checks SET details = details - 'incident'
+         WHERE store_connection_id = $1 AND vendor_id = $2 AND check_key = $3
+           AND details->'incident'->>'startedMs' = $4 AND details->'incident'->>'reconciled' = 'true'`,
+        [input.storeConnectionId, input.vendorId, HEALTH_SETUP_CHECK_KEY, String(input.startedMs)],
+      );
+    });
+  }
+
   async recordPollSucceeded(input: {
     vendorId: number;
     storeConnectionId: number;
     platform: string;
     mode: DropshipOrderIntakeMode;
     syncedThrough: Date;
+    hadOrderConflict?: boolean;
     now: Date;
     policy: DropshipOrderIntakeHealthPolicy;
   }): Promise<DropshipOrderIntakeHealthRepositoryResult> {
     return this.withLockedHealth(input.storeConnectionId, async (client, connection, current) => {
       assertConnectionIdentity(connection, input);
+      const incident = current?.incident;
+      const backlogReconciled = !!incident && incident.successfulChecks >= 1 &&
+        await verifyImportBacklog(client, connection, new Date(incident.startedMs));
       const transition = deriveDropshipOrderIntakePollSucceeded({
+        hadOrderConflict: input.hadOrderConflict,
+        syncedThrough: input.syncedThrough,
+        backlogReconciled,
         current,
         vendorId: connection.vendor_id,
         storeConnectionId: connection.id,
@@ -299,11 +323,13 @@ export class PgDropshipOrderIntakeHealthRepository implements DropshipOrderIntak
         `SELECT store_connection_id, mode, status, consecutive_failures,
                 last_attempt_at, last_success_at, last_failure_at,
                 last_failure_code, last_failure_message, status_changed_at,
-                created_at, updated_at
+                created_at, updated_at,
+                (SELECT details->'incident' FROM dropship.dropship_store_setup_checks
+                 WHERE store_connection_id = $1 AND check_key = $2 AND vendor_id = $3) AS incident
          FROM dropship.dropship_store_order_intake_health
          WHERE store_connection_id = $1
          FOR UPDATE`,
-        [storeConnectionId],
+        [storeConnectionId, HEALTH_SETUP_CHECK_KEY, connection.vendor_id],
       );
       const current = healthResult.rows[0]
         ? mapHealthRow(connection, healthResult.rows[0])
@@ -318,6 +344,41 @@ export class PgDropshipOrderIntakeHealthRepository implements DropshipOrderIntak
       client.release();
     }
   }
+}
+
+// Never infer recovery from transport alone. An unresolved immutable conflict,
+// parked line, outstanding intake or unmatched accepted debit keeps the incident open.
+async function verifyImportBacklog(client: PoolClient, store: StoreConnectionRow, since: Date): Promise<boolean> {
+  const result = await client.query<{ reconciled: boolean }>(
+    `SELECT NOT EXISTS (
+       SELECT 1 FROM dropship.dropship_unmatched_marketplace_orders
+       WHERE store_connection_id = $1 AND status = 'open'
+     ) AND NOT EXISTS (
+       SELECT 1 FROM dropship.dropship_audit_events
+       WHERE store_connection_id = $1 AND vendor_id = $2 AND created_at >= $3
+         AND event_type = 'order_intake_immutable_payload_conflict'
+     ) AND NOT EXISTS (
+       SELECT 1 FROM dropship.dropship_order_intake i
+       LEFT JOIN dropship.dropship_order_economics_snapshots e ON e.intake_id = i.id
+       WHERE i.store_connection_id = $1 AND i.vendor_id = $2 AND (
+         i.status IN ('received','processing','retrying','exception','failed','payment_hold')
+         OR i.cancellation_status IN ('marketplace_cancel_stop_pending','marketplace_cancel_review',
+           'marketplace_cancel_after_shipment','marketplace_cancel_unprocessable')
+         OR (i.status = 'accepted' AND i.accepted_at IS NULL)
+         OR (i.status = 'accepted' AND i.accepted_at >= $3 AND (
+           e.total_debit_cents IS NULL OR e.total_debit_cents IS DISTINCT FROM (
+             SELECT -SUM(l.amount_cents) FROM dropship.dropship_wallet_ledger l
+             WHERE l.vendor_id = i.vendor_id AND l.status = 'settled' AND l.currency = e.currency
+               AND l.reference_id = i.id::text AND (
+                 (l.reference_type = 'order_intake' AND l.type = 'order_debit')
+                 OR (l.reference_type = 'order_intake_rewards' AND l.type = 'rewards_spent')
+               )
+           )
+         ))
+       )
+     ) AS reconciled`, [store.id, store.vendor_id, since],
+  );
+  return result.rows[0]?.reconciled === true;
 }
 
 async function persistTransition(
@@ -387,6 +448,7 @@ async function projectSetupCheck(
       presentation.severity,
       presentation.message,
       JSON.stringify({
+        incident: current.incident ?? null,
         mode: current.mode,
         healthStatus: current.status,
         consecutiveFailures: current.consecutiveFailures,
@@ -397,7 +459,7 @@ async function projectSetupCheck(
         statusChangedAt: current.statusChangedAt.toISOString(),
       }),
       current.updatedAt,
-      current.status === "healthy" ? current.updatedAt : null,
+      presentation.status === "passed" ? current.updatedAt : null,
     ],
   );
 }
@@ -472,6 +534,12 @@ function healthPresentation(current: DropshipOrderIntakeHealthRecord): {
   severity: "info" | "warning" | "error" | "blocker";
   message: string;
 } {
+  if (current.status === "healthy" && current.incident?.statusDue && !current.incident.reconciled) {
+    return {
+      status: "failed", severity: "warning",
+      message: "The store is responding again. Delayed orders are still being checked.",
+    };
+  }
   if (current.status === "healthy") {
     return {
       status: "passed",
@@ -544,6 +612,7 @@ function mapHealthRow(
     storeConnectionId: row.store_connection_id,
     platform: connection.platform,
     mode,
+    incident: row.incident == null ? null : intakeIncidentSchema.parse(row.incident),
     status,
     consecutiveFailures: row.consecutive_failures,
     lastAttemptAt: row.last_attempt_at,

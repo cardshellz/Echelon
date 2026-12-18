@@ -5,7 +5,9 @@ locked dependencies and local PostgreSQL 17. See the [Stage 0 setup and isolatio
 Use a trusted checkout without environment files. The runner accepts no arguments.
 Only a zero exit with `"passed":true` is a pass. Preserve stdout, stderr and the candidate revision.
 An unexecuted, failed, duplicated, skipped or unknown case, failed guard check or harness failure blocks release.
-The files use `.release.ts` for explicit opt-in while these checks are red.
+The files use `.release.ts` to keep the fixtures inside this runner. The Dropship Stage 0
+workflow invokes it after the isolation rehearsal, inside the same offline container.
+The release runner creates a separate cluster and fails the workflow on any missing or failing case.
 
 | Check | Required outcome |
 | --- | --- |
@@ -23,9 +25,9 @@ The files use `.release.ts` for explicit opt-in while these checks are red.
 | N03.control, N03.isolation, N04.retry | Keep a transient miss quiet, continue polling after a failed insert and recover the same notice once. |
 | N06.thresholds, N06.flapping, N06.recovery | Request an eBay import banner at 10 minutes and email at 30 minutes. Avoid repeated email. Require two healthy observations and reconciliation before resolving. |
 
-Run the separate [U01 account switch](../../test/dropship-stage0/u01.release.ts) with installed Chrome and Node 24 using
+Repeat the [U01 account switches](../../test/dropship-stage0/u01.release.ts) from the Stage 0 workflow with installed Chrome and Node 24 using
 `node node_modules/@playwright/test/cli.js test -c test/dropship-stage0/u01.config.ts`.
-This check uses an in-memory app bundle without CSS and an offline browser with intercepted requests.
+The checks use an in-memory app bundle without CSS and offline Chrome with intercepted requests. The two-tab case rotates an HTTP-only fixture cookie, withholds a wallet response across sign-out and checks the old tab before and after explicit reopening.
 It must exit zero before release. The server suite cannot substitute for this test.
 The fixtures are in [test/dropship-stage0](../../test/dropship-stage0).
 

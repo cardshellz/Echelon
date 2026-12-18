@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DropshipVendorStandingReason, DropshipVendorStatus } from "../../../../../shared/schema/dropship.schema";
 import { DropshipError } from "../../domain/errors";
 import { decideFundingReversal } from "../../domain/funding-reversal";
@@ -23,6 +23,9 @@ import {
   usdcTransactionReferenceId,
   resolveDropshipCardFundingFeeBps,
   resolveDropshipUsdcBaseDepositAddress,
+  type ClaimDropshipAutoReloadAttemptRepositoryInput,
+  type ClaimDropshipAutoReloadAttemptRepositoryResult,
+  type FailDropshipAutoReloadAttemptRepositoryInput,
   type ConfigureDropshipAutoReloadRepositoryInput,
   type CreateDropshipConfirmedUsdcFundingRepositoryInput,
   type CreateDropshipWalletFundingLedgerInput,
@@ -1195,7 +1198,7 @@ describe("DropshipWalletService", () => {
     });
   });
 
-  it("charges a held order its whole gap even when the vendor's single-charge bound is below it", async () => {
+  it("holds an order that exceeds the vendor's authorized charge", async () => {
     repository.autoReload = makeAutoReloadSetting({
       fundingMethodId: 99,
       minimumBalanceCents: 5000,
@@ -1210,9 +1213,18 @@ describe("DropshipWalletService", () => {
       idempotencyKey: "auto-reload-intake-456",
     });
 
-    // The bound is a promise about routine top-ups; an order the vendor sold goes out.
-    expect(result).toMatchObject({ outcome: "funding_created", fundingMethodId: 99, amountCents: 7500 });
-    expect(repository.ledger[0]).toMatchObject({ amountCents: 7500, fundingMethodId: 99 });
+    expect(result).toMatchObject({ outcome: "skipped", skipReason: "amount_exceeds_funding_ceiling" });
+    expect(repository.ledger).toHaveLength(0);
+    expect(fundingProvider.paymentIntentInputs).toHaveLength(0);
+  });
+
+  it("includes the separately authorized card fee in the single-charge limit", async () => {
+    repository.autoReload = makeAutoReloadSetting({ fundingMethodId: 99, maxSingleReloadCents: 5050 });
+    const result = await service.handleAutoReload({
+      vendorId: 10, reason: "payment_hold", requiredBalanceCents: 5000, intakeId: 456, idempotencyKey: "ceiling-with-fee",
+    });
+    expect(result).toMatchObject({ outcome: "skipped", skipReason: "amount_exceeds_funding_ceiling" });
+    expect(fundingProvider.paymentIntentInputs).toHaveLength(0);
   });
 
   it("holds the order when its gap is above the program's ceiling on a single payment", async () => {
@@ -1342,7 +1354,7 @@ describe("DropshipWalletService", () => {
     expect(free).toMatchObject({ outcome: "funding_created", amountCents: 6500, cardFeeCents: 0, chargedCents: 6500 });
   });
 
-  it("charges the live rate when nothing was acknowledged (a row saved before the acknowledgement was stored)", async () => {
+  it("leaves the held order unpaid if the vendor never authorized the card fee", async () => {
     repository.autoReload = makeAutoReloadSetting({
       fundingMethodId: 99,
       minimumBalanceCents: 5000,
@@ -1358,10 +1370,17 @@ describe("DropshipWalletService", () => {
       intakeId: 457,
       idempotencyKey: "auto-reload-intake-457",
     });
-    expect(fundingProvider.paymentIntentInputs).toEqual([
-      expect.objectContaining({ rail: "stripe_card", amountCents: 6500, cardFee: { feeCents: 195, feeBps: 300 } }),
-    ]);
-    expect(live).toMatchObject({ outcome: "funding_created", amountCents: 6500, cardFeeCents: 195, chargedCents: 6695 });
+    expect(fundingProvider.paymentIntentInputs).toHaveLength(0);
+    expect(live).toMatchObject({ outcome: "skipped", skipReason: "card_fee_authorization_required" });
+  });
+
+  it("blocks fees for scheduled card top-ups without a recorded acknowledgment", async () => {
+    repository.autoReload = makeAutoReloadSetting({ fundingMethodId: 99, acknowledgedAt: null, acknowledgedCardFeeBps: null });
+    const result = await service.handleAutoReload({
+      vendorId: 10, reason: "minimum_balance", idempotencyKey: "scheduled-missing-authorization",
+    });
+    expect(result).toMatchObject({ outcome: "skipped", skipReason: "card_fee_authorization_required" });
+    expect(fundingProvider.paymentIntentInputs).toHaveLength(0);
   });
 
   it("charges a bank reload exactly the reload amount and records no fee", async () => {
@@ -1408,6 +1427,51 @@ describe("DropshipWalletService", () => {
     });
     expect(repository.ledger).toHaveLength(0);
     expect(repository.account.availableBalanceCents).toBe(0);
+  });
+
+  it.each([
+    ["DROPSHIP_STRIPE_CARD_DECLINED", true],
+    ["DROPSHIP_STRIPE_IDEMPOTENCY_CONFLICT", false],
+    ["DROPSHIP_STRIPE_UNREACHABLE", false],
+    ["DROPSHIP_STRIPE_API_ERROR", false],
+  ] as const)("tracks %s without treating ambiguous payments as declines", async (code, declined) => {
+    repository.autoReload = makeAutoReloadSetting({ fundingMethodId: 99 });
+    const error = new DropshipError(code, "synthetic error");
+    vi.spyOn(fundingProvider, "createStripeAutoReloadPaymentIntent").mockRejectedValueOnce(error);
+    await expect(service.handleAutoReload({
+      vendorId: 10, reason: "minimum_balance", idempotencyKey: "reload-failure-test",
+    })).rejects.toBe(error);
+    expect(repository.attemptFailures).toEqual([expect.objectContaining({
+      attemptId: 1, vendorId: 10, failureCode: code, payment: null, declined,
+    })]);
+    expect(repository.ledger).toHaveLength(0);
+  });
+
+  it("reposts a validated payment after rollback without confirming again", async () => {
+    repository.autoReload = makeAutoReloadSetting({ fundingMethodId: 99, minimumBalanceCents: 5000 });
+    const input = { vendorId: 10, reason: "minimum_balance", idempotencyKey: "reload-post-retry" };
+    vi.spyOn(repository, "creditFunding").mockRejectedValueOnce(new Error("rollback"));
+    await expect(service.handleAutoReload(input)).rejects.toThrow("rollback");
+    const { payment } = repository.attemptFailures[0];
+    expect(payment).toMatchObject({ providerPaymentIntentId: "pi_auto_5000", amountCents: 5150 });
+    const claim = repository.claimAutoReloadAttempt.bind(repository);
+    vi.spyOn(repository, "claimAutoReloadAttempt").mockImplementationOnce(async request => {
+      const result = await claim(request);
+      return { ...result, recordedPayment: payment };
+    });
+    await expect(service.handleAutoReload(input)).resolves.toMatchObject({ outcome: "funding_created" });
+    expect(fundingProvider.paymentIntentInputs).toHaveLength(1);
+    expect(repository.account.availableBalanceCents).toBe(5000);
+  });
+
+  it("logs a failed attempt update and preserves the original provider error", async () => {
+    repository.autoReload = makeAutoReloadSetting({ fundingMethodId: 99 });
+    vi.spyOn(fundingProvider, "createStripeAutoReloadPaymentIntent").mockRejectedValueOnce(new Error("reply lost"));
+    vi.spyOn(repository, "failAutoReloadAttempt").mockRejectedValueOnce(new Error("database disconnected"));
+    await expect(service.handleAutoReload({
+      vendorId: 10, reason: "minimum_balance", idempotencyKey: "reload-log-failure",
+    })).rejects.toThrow("reply lost");
+    expect(logs.at(-1)).toMatchObject({ level: "error", code: "DROPSHIP_AUTO_RELOAD_FAILURE_RECORD_FAILED" });
   });
 
   it("quotes the card fee on a manual top-up and hands the provider both amounts", async () => {
@@ -1926,7 +1990,7 @@ describe("DropshipWalletService advance and bank balance (funding design phase 3
     });
   }
 
-  it("charges the card the vendor's limit when it sits between the order gap and back-to-minimum", async () => {
+  it("charges just the order gap when the configured limit would allow more", async () => {
     repository.account = { ...makeAccount(), availableBalanceCents: 2_000 };
     repository.autoReload = makeAutoReloadSetting({ fundingMethodId: 99, minimumBalanceCents: 10_000, maxSingleReloadCents: 4_000 });
 
@@ -1938,9 +2002,8 @@ describe("DropshipWalletService advance and bank balance (funding design phase 3
       idempotencyKey: "auto-reload-intake-456",
     });
 
-    // Gap 3,000; back to minimum 8,000; limit 4,000 wins and still covers the order.
-    expect(result).toMatchObject({ outcome: "funding_created", fundingMethodId: 99, amountCents: 4_000, fundingStatus: "settled" });
-    expect(repository.account.availableBalanceCents).toBe(6_000);
+    expect(result).toMatchObject({ outcome: "funding_created", fundingMethodId: 99, amountCents: 3_000, fundingStatus: "settled" });
+    expect(repository.account.availableBalanceCents).toBe(5_000);
   });
 
   it("composes the vendor's advance position into the wallet view, and reports its absence", async () => {
@@ -2120,6 +2183,22 @@ describe("resolveDropshipAutoReloadFloors", () => {
 });
 
 class FakeWalletRepository implements DropshipWalletRepository {
+  readonly attemptFailures: FailDropshipAutoReloadAttemptRepositoryInput[] = [];
+  async claimAutoReloadAttempt(
+    input: ClaimDropshipAutoReloadAttemptRepositoryInput,
+  ): Promise<ClaimDropshipAutoReloadAttemptRepositoryResult> {
+    const decision = input.decideReload(this.account);
+    if (decision.outcome === "skipped") return decision;
+    return {
+      ...decision, outcome: "claimed", attemptId: 1, requestedAt: input.now,
+      stripeIdempotencyKey: input.stripeIdempotencyKey, recordedPayment: null,
+    };
+  }
+
+  async failAutoReloadAttempt(input: FailDropshipAutoReloadAttemptRepositoryInput): Promise<void> {
+    this.attemptFailures.push(input);
+  }
+
   account: DropshipWalletAccountRecord = makeAccount();
   /** Drives the guard that keeps a live vendor from removing the card backstop. */
   vendorStatus: DropshipVendorStatus | null = "onboarding";
@@ -2819,8 +2898,8 @@ function makeAutoReloadSetting(
     maxSingleReloadCents: 25000,
     topUpAmountCents: null,
     paymentHoldTimeoutMinutes: 2880,
-    acknowledgedCardFeeBps: null,
-    acknowledgedAt: null,
+    acknowledgedCardFeeBps: 300,
+    acknowledgedAt: now,
     spendRewardsFirst: true,
     createdAt: now,
     updatedAt: now,

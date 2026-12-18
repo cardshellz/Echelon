@@ -1,17 +1,14 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { DropshipAuthProvider } from "../../../client/src/lib/dropship-auth";
+import { DropshipPortalProtectedRoute } from "../../../client/src/pages/dropship/DropshipPortalProtectedRoute";
 import DropshipPortalCostChanges from "../../../client/src/pages/dropship/DropshipPortalCostChanges";
 import "../../../client/src/index.css";
 
-// The real Cost changes page under the real auth provider and portal shell;
-// every API call is stubbed by the spec.
-const client = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } });
+// Production waits for the authenticated session and its private query cache
+// before mounting the page. The spec intercepts every API request.
 createRoot(document.getElementById("root")!).render(
-  <QueryClientProvider client={client}>
-    <DropshipAuthProvider>
-      <DropshipPortalCostChanges />
-    </DropshipAuthProvider>
-  </QueryClientProvider>,
+  <DropshipAuthProvider>
+    <DropshipPortalProtectedRoute component={DropshipPortalCostChanges} />
+  </DropshipAuthProvider>,
 );

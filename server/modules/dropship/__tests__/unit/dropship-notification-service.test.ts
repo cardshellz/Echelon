@@ -100,6 +100,26 @@ describe("DropshipNotificationService", () => {
     });
   });
 
+  it("keeps an outage status in-app and never resubmits pending email on replay", async () => {
+    const repository = new FakeNotificationRepository();
+    const emailSender = new FakeEmailSender();
+    const service = makeService(repository, emailSender, []);
+    await service.send({
+      vendorId: 10, eventType: DROPSHIP_NOTIFICATION_EVENTS.ORDER_INTAKE_DEGRADED, channels: ["in_app"],
+      title: "Delayed", critical: true, idempotencyKey: "order-intake-health:22:1000:in_app:delayed",
+    });
+    expect(repository.lastSend?.channels).toEqual(["in_app"]);
+    expect(repository.lastSend?.critical).toBe(true);
+    repository.send = async () => ({
+      events: [makeEvent({ channel: "email", status: "pending" })], idempotentReplay: true,
+    });
+    await service.send({
+      vendorId: 10, eventType: DROPSHIP_NOTIFICATION_EVENTS.ORDER_INTAKE_STOPPED, channels: ["email"],
+      title: "Delayed", critical: true, idempotencyKey: "order-intake-health:22:1000:email:delayed",
+    });
+    expect(emailSender.sent).toHaveLength(0);
+  });
+
   it("keeps critical notifications on email and in-app channels", async () => {
     const repository = new FakeNotificationRepository();
     const emailSender = new FakeEmailSender();

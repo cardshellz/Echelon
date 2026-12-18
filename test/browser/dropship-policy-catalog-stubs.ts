@@ -4000,14 +4000,6 @@ function defaultRunFrames(state: StubState, storeConnectionId: number, targetIds
     { status: "partial", counts: { queued: 0, completed: targets - problems.length, blocked: problems.length }, problems }];
 }
 
-/**
- * Serve the next `openCatalog` with the app's own query client (client/src/lib/queryClient.ts: staleTime Infinity,
- * refetchOnMount "always"), as production serves the portal, instead of the harness's (staleTime 0). Call it first.
- */
-export async function serveAppQueryClient(page: Page): Promise<void> {
-  await page.addInitScript(() => { (window as Window & { __CATALOG_APP_QUERY_CLIENT__?: boolean }).__CATALOG_APP_QUERY_CLIENT__ = true; });
-}
-
 /** Another tab's picks save (or the release follow-up's tidy, FIDELITY-6): its adds and removes, and a new head revision. */
 export function saveFromAnotherTab(state: StubState, change: { add?: readonly number[]; remove?: readonly number[] }): void {
   for (const id of change.remove ?? []) state.picks.delete(id);

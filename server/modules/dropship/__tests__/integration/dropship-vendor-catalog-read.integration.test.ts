@@ -143,6 +143,12 @@ describeDatabase.sequential("vendor catalog reads (PostgreSQL)", () => {
     const page = await service().previewCatalog({ vendorId: VENDOR, selection: "not_selected" });
     expect(page.rows.map((row) => row.selectionDecision.reason)).toEqual(["missing_vendor_include_rule", "disabled_by_vendor_override"]);
     expect(page.summary).toEqual({ matching: 5, matchingSelected: 3 });
+    expect(page.rows.map(({ productVariantId, productLineIds, productLineNames }) => ({
+      productVariantId, productLineIds, productLineNames,
+    }))).toEqual([
+      { productVariantId: 201, productLineIds: [], productLineNames: [] },
+      { productVariantId: 102, productLineIds: [30], productLineNames: ["Line A"] },
+    ]);
 
     // Two products named "Envelope": the same order on every read and across pages.
     const paged = [];

@@ -49,6 +49,7 @@ interface ShopifyUserError {
 }
 
 const DEFAULT_SHOPIFY_GRAPHQL_API_VERSION = "2026-04";
+const CANCELLATION_TIMEOUT_MS = 15_000;
 const SHOPIFY_CANCEL_REASONS = new Set<ShopifyOrderCancelReason>([
   "CUSTOMER",
   "DECLINED",
@@ -101,15 +102,17 @@ export class ShopifyDropshipOrderCancellationProvider implements DropshipMarketp
         { retryable: false, userErrors },
       );
     }
-    const jobId = orderCancel?.job?.id ?? null;
+    const id = orderCancel?.job?.id;
+    const jobId = typeof id === "string" && id.trim().length > 0 ? id : null;
     return {
-      status: "cancelled",
+      // Even done=true only says the job ran. This mutation does not read the resulting order.
+      status: "unconfirmed",
       externalCancellationId: jobId,
       rawResult: {
         provider: "shopify",
         apiVersion: config.apiVersion,
         orderId,
-        jobDone: orderCancel?.job?.done ?? null,
+        jobDone: typeof orderCancel?.job?.done === "boolean" ? orderCancel.job.done : null,
       },
     };
   }
@@ -131,6 +134,8 @@ export class ShopifyDropshipOrderCancellationProvider implements DropshipMarketp
           "X-Shopify-Access-Token": credential.accessToken,
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(CANCELLATION_TIMEOUT_MS),
+        redirect: "error",
       },
     );
     const text = await response.text();

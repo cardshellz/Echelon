@@ -76,9 +76,11 @@ export class EbayDropshipOrderCancellationProvider implements DropshipMarketplac
       path: "/post-order/v2/cancellation",
       body,
     });
-    const externalCancellationId = cancellation.cancelId ?? cancellation.cancellationId ?? null;
+    const id = cancellation?.cancelId ?? cancellation?.cancellationId;
+    const externalCancellationId = typeof id === "string" && id.trim().length > 0 ? id : null;
     return {
-      status: "cancelled",
+      // A cancellation request ID is a receipt, not the resulting marketplace order state.
+      status: "unconfirmed",
       externalCancellationId,
       rawResult: {
         provider: "ebay",
@@ -107,6 +109,7 @@ export class EbayDropshipOrderCancellationProvider implements DropshipMarketplac
         },
         body: JSON.stringify(input.body),
         signal: AbortSignal.timeout(EBAY_ORDER_CANCELLATION_TIMEOUT_MS),
+        redirect: "error",
       });
     } catch (error) {
       throw new DropshipError(

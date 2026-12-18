@@ -23,7 +23,7 @@ async function main([command, ...args], env, clock) {
     if (command !== "run") return log(status(db));
     const adapters = transport(config);
     while (true) {
-      const result = await tick(db, adapters, clock());
+      const result = await tick(db, adapters, clock(), clock);
       log(result);
       await sleep(Math.max(0, result.sampled + CHECK_INTERVAL_MS - clock()));
     }

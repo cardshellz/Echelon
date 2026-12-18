@@ -158,8 +158,10 @@ export class PgDropshipOrderProcessingRepository implements DropshipOrderProcess
     }
   }
 
-  async resolveQuoteItems(input: {
-    intake: DropshipOrderProcessingIntakeRecord;
+  async resolveQuoteItems<T extends Pick<DropshipOrderProcessingIntakeRecord,
+    "intakeId" | "vendorId" | "storeConnectionId" | "normalizedPayload"
+  >>(input: {
+    intake: T;
     now: Date;
   }): Promise<DropshipOrderProcessingQuoteItem[]> {
     const rawLines = input.intake.normalizedPayload.lines;
@@ -558,26 +560,18 @@ function findCandidateForOrderLine(
   candidates: readonly ListingCandidateRow[],
   line: NormalizedDropshipOrderPayload["lines"][number],
 ): ListingCandidateRow | null {
-  if (line.productVariantId) {
-    return candidates.find((candidate) => candidate.product_variant_id === line.productVariantId) ?? null;
-  }
-  if (line.externalOfferId) {
-    return candidates.find((candidate) => candidate.external_offer_id === line.externalOfferId) ?? null;
-  }
-  if (line.externalListingId) {
-    // The current item number first; else one the listing had before a relist (plan v4 §7.3 step 7).
-    return candidates.find((candidate) => candidate.external_listing_id === line.externalListingId)
-      ?? candidates.find((candidate) => (candidate.previous_external_listing_ids ?? []).includes(line.externalListingId as string))
-      ?? null;
-  }
+  // A reused SKU must never select whichever row the database returns first.
   const normalizedSku = line.sku?.trim().toUpperCase();
-  if (normalizedSku) {
-    return candidates.find((candidate) => (
-      candidate.variant_sku?.toUpperCase() === normalizedSku
-      || candidate.product_sku?.toUpperCase() === normalizedSku
-    )) ?? null;
-  }
-  return null;
+  const matches = candidates.filter(candidate => {
+    if (line.productVariantId && candidate.product_variant_id !== line.productVariantId) return false;
+    if (line.externalOfferId && candidate.external_offer_id !== line.externalOfferId) return false;
+    if (line.externalListingId && candidate.external_listing_id !== line.externalListingId
+        && !candidate.previous_external_listing_ids?.includes(line.externalListingId)) return false;
+    if (line.productVariantId || line.externalOfferId || line.externalListingId) return true;
+    return Boolean(normalizedSku && (candidate.variant_sku?.toUpperCase() === normalizedSku
+      || candidate.product_sku?.toUpperCase() === normalizedSku));
+  });
+  return matches.length === 1 ? matches[0] : null;
 }
 
 function assertCandidateCanQuote(

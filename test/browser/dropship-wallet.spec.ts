@@ -369,7 +369,7 @@ test("bank vendor, end to end: intro, bank source, minimum with guidance and a t
   await expect(intro).toContainText("Routine top-ups never take more than the larger of your reserve and your top-up amount in one charge.");
   await expect(intro).toContainText("You can also add money yourself at any time.");
   await expect(intro).toContainText("for a 1% fee on the amount used, at most $500 outstanding at a time");
-  await expect(intro).toContainText("cancelled after your hold time (24 hours)");
+  await expect(intro).toContainText("The .ops payment hold expires after 24 hours. Check the marketplace separately for cancellation status.");
   await expect(intro).toContainText("We email you, and we do not retry the charge ourselves.");
   // No amount the product does not enforce as a rule, no USDC timing claim, no forward reference, and none of the old words.
   await expect(intro).not.toContainText("single top-up limit");
@@ -394,7 +394,7 @@ test("bank vendor, end to end: intro, bank source, minimum with guidance and a t
   await expect(source.getByTestId("wallet-usdc-note")).toContainText("can never be your autopay source");
   await shot(page, "02-source-empty");
   await radio(page, "Top up from", "Bank account").click();
-  await expect(source.getByTestId("wallet-impact")).toContainText("Routine top-ups are free");
+  await expect(source.getByTestId("wallet-impact")).toContainText("Routine bank top-ups are free");
   await source.getByRole("button", { name: "Add a bank account" }).click();
   await expect(source.getByTestId("wallet-verification")).toBeVisible();
   await expect(source.getByRole("status").filter({ hasText: "6-digit code" })).toBeVisible();
@@ -444,7 +444,7 @@ test("bank vendor, end to end: intro, bank source, minimum with guidance and a t
   await expect(floor.getByTestId("wallet-floor-limit-note")).toContainText("Routine top-ups never take more than $1,000 in one charge (your top-up amount)");
   await radio(page, "Top-up amount", "$500").click();
   await expect(floor.getByTestId("wallet-impact")).toContainText("Keeping $500 means routine top-ups are free");
-  await expect(floor.getByTestId("wallet-guidance-fee")).toContainText("Card fees: $0 on routine top-ups. Only a shortfall is charged 3% — for example a $75 order with $20 available charges your backup card $55 + $1.65.");
+  await expect(floor.getByTestId("wallet-guidance-fee")).toContainText("Routine bank top-ups are free. A $75 order with $20 available charges $55 + $1.65 fee.");
   await expect(floor.getByTestId("wallet-guidance-parked")).toContainText("Autopay keeps at least $500 in the wallet, topping up by $500 at a time.");
   await expect(floor.getByTestId("wallet-guidance-activation")).toContainText("$500 from Chase ending in 1234");
   await expect(floor.getByTestId("wallet-guidance-activation")).toContainText("first daily check after you activate");
@@ -473,7 +473,7 @@ test("bank vendor, end to end: intro, bank source, minimum with guidance and a t
   confirmPendingSetup(state, "stripe_card");
   expect(state.codesSent).toEqual(["add_funding_method"]);
   await expect(backup).toContainText("Visa ending in 4242 · expires 12/27 will be your backup card.");
-  await expect(backup.getByTestId("wallet-impact")).toContainText("only for the shortfall plus the 3% fee");
+  await expect(backup.getByTestId("wallet-impact")).toContainText("only for the remaining order shortfall plus the agreed 3% fee");
   await shot(page, "04-backup-added");
   await backup.getByRole("button", { name: "Continue" }).click();
 
@@ -488,13 +488,15 @@ test("bank vendor, end to end: intro, bank source, minimum with guidance and a t
   await expect(summary).toContainText("$800. Routine top-ups never take more than $800 in one charge.");
   await expect(summary).toContainText("24 hours — set by CardShellz for every wallet.");
   const mandate = review.getByTestId("wallet-mandate");
-  for (const phrase of ["your reserve of $500", "your top-up amount of $800", "shortfall", "whatever its size (up to $5,000)", "24 hours", "2 hours", "before it lands",
-    "If a return fee has taken your balance below zero, the shortfall includes that amount.", "Adding money by card now avoids that", "for automatic top-ups and covers", "first daily check after you activate"]) {
+  for (const phrase of ["your reserve of $500", "your top-up amount of $800", "shortfall", "your $800 single-charge limit and the $5,000 program limit", "24 hours", "2 hours", "before it lands",
+    "If a return fee has taken your balance below zero, the shortfall includes that amount.", "You can add money by card now", "for automatic top-ups and covers", "first daily check after you activate"]) {
     await expect(mandate).toContainText(phrase);
   }
   // The single-charge bound is explained in full here, beside the numbers themselves; the intro only states the rule.
-  await expect(mandate).toContainText("Routine top-ups never take more than $800 in one charge — the larger of your reserve and your top-up amount. A held order is different: your backup card is charged its whole shortfall, up to $5,000, the most any single payment may be.");
-  await expect(review.getByTestId("wallet-plan-sentence")).toContainText("you keep a $500 reserve in your wallet; when an order takes it lower, autopay pulls $800 from your bank for free");
+  await expect(mandate).toContainText("If it exceeds a limit, we take no partial payment.");
+  await expect(mandate).toContainText("The .ops payment hold expires after 24 hours. We email you 2 hours before it expires.");
+  await expect(mandate).toContainText("Check the marketplace separately for cancellation status.");
+  await expect(review.getByTestId("wallet-plan-sentence")).toContainText("Your reserve is $500. Autopay pulls $800 from your bank for free");
   await expect(review.getByTestId("wallet-activation-quote")).toContainText("$800 bank transfer");
   await expect(review.getByTestId("wallet-fee-acknowledgement-line")).toContainText("records that you agree to the 3% fee");
   await expect(review.getByRole("checkbox")).toHaveCount(0);
@@ -514,7 +516,7 @@ test("bank vendor, end to end: intro, bank source, minimum with guidance and a t
     "Takes up to 5 business days (our assumption) to land, and counts toward your reserve as soon as it shows as on the way.",
     "Earns 1% in rewards points once it lands.",
     "A business bank account can qualify to pay for orders while a transfer is still on the way; a personal account pays only once the money lands.",
-    "While it is on the way, an order it cannot pay for is charged to Visa ending in 4242 for the shortfall plus 3%.",
+    "While it is on the way, Visa ending in 4242 can cover the remaining order shortfall plus 3% within your limits.",
     "If your account closes with unused cash refunded through Stripe, any non-refundable Stripe processing fees on the refunded balance are deducted from your refund.",
   ]);
   await radio(page, "Pay with", "Card (3% fee)").click();
@@ -591,6 +593,7 @@ test("card vendor: steps 4 and 6 are satisfied rows, the bound is the minimum, a
   await expect(review.getByTestId("wallet-review-summary")).toContainText("$100 — your reserve. Routine top-ups never take more than $100 in one charge.");
   await expect(review.getByTestId("wallet-review-summary")).toContainText("Visa ending in 4242 — also your autopay source");
   await expect(review.getByTestId("wallet-mandate")).toContainText("or a bank transfer you started is returned before it lands");
+  await expect(review.getByTestId("wallet-mandate")).toContainText("your $100 single-charge limit and the $5,000 program limit");
   await expect(review.getByTestId("wallet-mandate")).toContainText("$100 + $3 = $103");
   await expect(page.getByText("(2 × your floor)")).toHaveCount(0);
   await shot(page, "card-05-review");
@@ -650,8 +653,8 @@ test("manage: changing the minimum moves the bound with it, the top-up amount is
 
   // The hold time is CardShellz's setting: shown from the served warning window, never chosen here.
   await expect(plan.getByTestId("wallet-plan-limits")).toContainText("24 hours — set by CardShellz for every wallet.");
-  await expect(plan.getByTestId("wallet-plan-limits")).toContainText("for orders held from now on");
-  await expect(plan.getByTestId("wallet-plan-limits")).toContainText("We email you 2 hours before.");
+  await expect(plan.getByTestId("wallet-plan-limits")).toContainText("to orders held from now on");
+  await expect(plan.getByTestId("wallet-plan-limits")).toContainText("We email you 2 hours before it expires.");
   await expect(plan.getByTestId("wallet-plan-limits").getByRole("button", { name: "Change" })).toHaveCount(0);
 
   // A top-up amount of its own: bigger, fewer pulls, and the bound follows it.
@@ -914,7 +917,7 @@ test("manage: with no card fee, every card surface says so, a fee cut asks the v
   await expect(page.getByRole("button", { name: "Confirm terms" })).toHaveCount(0);
   await expect(page.getByText(/you agreed/)).toHaveCount(0);
   await expect(page.getByText(/3%/)).toHaveCount(0);
-  await expect(manage.getByTestId("wallet-plan-backup-card")).toContainText("Charged only for the shortfall on an order, up to $5,000 in one payment");
+  await expect(manage.getByTestId("wallet-plan-backup-card")).toContainText("your $500 single-charge limit and the $5,000 program limit");
   await expect(page.getByText(/0%/)).toHaveCount(0);
 
   await page.getByRole("button", { name: "Add money" }).click();
@@ -1093,7 +1096,7 @@ test("a vendor whose wallet already holds a card still starts at step 1, with no
   await expect(source.getByTestId("wallet-source-preselection")).toHaveCount(0);
   await expect(source.getByTestId("wallet-source-saved-card"))
     .toHaveText("Amex ending in 6800 is already saved. Choose Card to use it, or add a bank account and pay no fees.");
-  await expect(source.getByTestId("wallet-impact")).toContainText("Routine top-ups are free");
+  await expect(source.getByTestId("wallet-impact")).toContainText("Routine bank top-ups are free");
   // The whole option is the control: a click on the comparison text picks the rail.
   await source.getByTestId("wallet-source-option-card").getByText("Lands at once").click();
   await expect(radio(page, "Top up from", "Card")).toHaveAttribute("aria-checked", "true");

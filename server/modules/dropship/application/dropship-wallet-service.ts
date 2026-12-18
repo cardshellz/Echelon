@@ -12,7 +12,7 @@ import {
 } from "../../../../shared/dropship/wallet-funding-fee";
 import type { DropshipVendorStandingReason, DropshipVendorStatus } from "../../../../shared/schema/dropship.schema";
 import { DropshipError } from "../domain/errors";
-import { standingReasonForFailedFunding } from "../domain/vendor-standing";
+import { isDropshipFundingDeclineError, standingReasonForFailedFunding } from "../domain/vendor-standing";
 import {
   DROPSHIP_DISPUTE_STATUSES,
   DROPSHIP_FUNDING_REVERSAL_STANDING_REASON,
@@ -56,6 +56,8 @@ import type {
 
 const positiveIdSchema = z.number().int().positive();
 const idempotencyKeySchema = z.string().trim().min(8).max(200);
+// dropship_auto_reload_attempts.stripe_idempotency_key is varchar(160).
+const AUTO_RELOAD_KEY_LIMIT = 160;
 const jsonObjectSchema = z.record(z.unknown());
 const usdcBaseTransactionHashSchema = z.string().trim().regex(/^0x[a-fA-F0-9]{64}$/, {
   message: "USDC Base transaction hash must be a 32-byte EVM transaction hash.",
@@ -145,6 +147,7 @@ export const creditDropshipWalletFundingInputSchema = z.object({
   externalTransactionId: z.string().trim().min(1).max(255).optional(),
   metadata: jsonObjectSchema.optional(),
   cardFee: dropshipWalletFundingCardFeeSchema.optional(),
+  autoReloadAttemptId: positiveIdSchema.safe().optional(),
   idempotencyKey: idempotencyKeySchema,
 }).strict().superRefine((input, context) => {
   if (!input.cardFee) return;
@@ -267,6 +270,7 @@ export const handleDropshipAutoReloadInputSchema = z.object({
 });
 
 export const recordDropshipWalletFundingFailureInputSchema = z.object({
+  autoReloadAttemptId: positiveIdSchema.safe().optional(),
   vendorId: positiveIdSchema,
   fundingMethodId: positiveIdSchema.nullable().optional(),
   rail: dropshipWalletFundingRailSchema.nullable().optional(),
@@ -282,7 +286,13 @@ export const recordDropshipWalletFundingFailureInputSchema = z.object({
   autoReloadReason: z.enum(["minimum_balance", "payment_hold"]).nullable().optional(),
   intakeId: positiveIdSchema.nullable().optional(),
   idempotencyKey: idempotencyKeySchema,
-}).strict();
+}).strict().superRefine((input, context) => {
+  if (input.autoReloadAttemptId === undefined) return;
+  if (!input.autoReload || input.provider !== "stripe" || !input.fundingMethodId || !input.autoReloadReason ||
+      !["stripe_card", "stripe_ach"].includes(input.rail ?? "") || input.providerPaymentIntentId.length > 120) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: "Incomplete auto-reload failure identity." });
+  }
+});
 
 export const dropshipDisputeStatusSchema = z.enum(
   DROPSHIP_DISPUTE_STATUSES as [DropshipDisputeStatus, ...DropshipDisputeStatus[]],
@@ -584,6 +594,14 @@ export interface DropshipWalletMutationResult {
 
 export interface FailDropshipPendingFundingRepositoryInput {
   vendorId: number;
+  autoReload?: {
+    attemptId: number | null;
+    fundingMethodId: number | null;
+    reason: string | null;
+    rail: string | null;
+    chargedCents: number;
+    currency: string;
+  };
   referenceType: string;
   referenceId: string;
   failureCode: string | null;
@@ -910,6 +928,7 @@ export interface DropshipWalletFundingProvider {
     now: Date;
   }): Promise<DropshipStripeWalletFundingSession>;
   createStripeAutoReloadPaymentIntent(input: {
+    autoReloadAttemptId?: number;
     vendorId: number;
     fundingMethodId: number;
     rail: DropshipStripeFundingSetupRail;
@@ -1038,16 +1057,13 @@ export interface DropshipWalletRepository {
   ): Promise<DropshipFundingReinstatementRepositoryResult | null>;
   /**
    * Single-flight per-vendor off-session auto-reload fence (DRP-R06).
-   * Locks the vendor's wallet account row, expires abandoned >15m attempts,
-   * re-reads live available/pending balances, and inserts an `in_flight` row
-   * guarded by `dropship_auto_reload_one_inflight_uidx`.
+   * The account lock protects the balance decision and attempt reservation.
+   * An unresolved attempt blocks replacement until reconciliation. A funding
+   * credit completes the reservation inside the ledger transaction.
    */
   claimAutoReloadAttempt?(
     input: ClaimDropshipAutoReloadAttemptRepositoryInput,
   ): Promise<ClaimDropshipAutoReloadAttemptRepositoryResult>;
-  completeAutoReloadAttempt?(
-    input: CompleteDropshipAutoReloadAttemptRepositoryInput,
-  ): Promise<void>;
   failAutoReloadAttempt?(
     input: FailDropshipAutoReloadAttemptRepositoryInput,
   ): Promise<void>;
@@ -1067,11 +1083,17 @@ export interface DropshipWalletRepository {
 
 export interface ClaimDropshipAutoReloadAttemptRepositoryInput {
   vendorId: number;
+  authorization: DropshipAutoReloadSettingRecord;
   fundingMethodId: number;
   rail: "stripe_card" | "stripe_ach";
   reason: HandleDropshipAutoReloadInput["reason"];
   currency: string;
   stripeIdempotencyKey: string;
+  providerCustomerId: string;
+  providerPaymentMethodId: string;
+  intakeId: number | null;
+  requiredBalanceCents: number | null;
+  cardFeeBps: number | null;
   now: Date;
   decideReload: (account: DropshipWalletAccountRecord) =>
     | {
@@ -1088,6 +1110,8 @@ export type ClaimDropshipAutoReloadAttemptRepositoryResult =
   | {
       outcome: "claimed";
       attemptId: number;
+      requestedAt: Date;
+      recordedPayment: unknown;
       stripeIdempotencyKey: string;
       creditAmountCents: number;
       cardFeeCents: number;
@@ -1099,21 +1123,24 @@ export type ClaimDropshipAutoReloadAttemptRepositoryResult =
       skipReason: string;
     };
 
-export interface CompleteDropshipAutoReloadAttemptRepositoryInput {
+export interface FailDropshipAutoReloadAttemptRepositoryInput {
+  vendorId: number;
   attemptId: number;
-  status: "processing" | "succeeded";
-  providerPaymentIntentId: string;
-  walletLedgerId: number;
+  claimedAt: Date;
+  declined: boolean;
+  payment: DropshipStripeAutoReloadPaymentIntent | null;
+  providerPaymentIntentId: string | null;
+  failureCode: string;
   now: Date;
 }
 
-export interface FailDropshipAutoReloadAttemptRepositoryInput {
-  attemptId: number;
-  providerPaymentIntentId?: string | null;
-  failureCode: string;
-  failureMessage: string;
-  now: Date;
-}
+const autoReloadPaymentSchema = z.object({
+  providerPaymentIntentId: z.string().trim().min(1).max(120),
+  status: z.enum(["pending", "settled"]),
+  amountCents: PositiveCentsSchema,
+  currency: CurrencyCodeSchema,
+  externalTransactionId: z.string().trim().min(1).max(255).nullable(),
+}).strict();
 
 export interface RecordDropshipStripeWebhookInboxRepositoryInput {
   providerEventId: string;
@@ -1860,10 +1887,7 @@ export class DropshipWalletService {
       return this.skipAutoReload(parsed, "funding_method_provider_identity_required", wallet.account.currency, chargeMethod.fundingMethodId);
     }
 
-    // The policy in force: the fee rate for the charge and, for a held order,
-    // the ceiling on any single payment. A held order's card charge covers its
-    // whole gap (funding design phase 7); routine reloads keep the vendor's own
-    // bound.
+    // Check the full card charge against both caps again under the wallet lock.
     const chargeRail: "stripe_card" | "stripe_ach" = chargeMethod.rail;
     const limits = await this.walletLimits();
     const chargeCeilingCents = parsed.reason === "payment_hold" ? limits.manualFundingMaxCents : null;
@@ -1883,6 +1907,15 @@ export class DropshipWalletService {
         return { outcome: "skipped" as const, skipReason: amount.skipReason };
       }
       const quote = this.quoteFunding(chargeRail, amount.amountCents, feeBps);
+      if (quote.feeCents > 0 && (setting.acknowledgedCardFeeBps == null || setting.acknowledgedAt == null)) {
+        return { outcome: "skipped" as const, skipReason: "card_fee_authorization_required" };
+      }
+      if (parsed.reason === "payment_hold") {
+        if (quote.chargedCents > limits.manualFundingMaxCents
+            || (setting.maxSingleReloadCents !== null && quote.chargedCents > setting.maxSingleReloadCents)) {
+          return { outcome: "skipped" as const, skipReason: "amount_exceeds_funding_ceiling" };
+        }
+      }
       return {
         outcome: "reload" as const,
         quote,
@@ -1898,53 +1931,64 @@ export class DropshipWalletService {
       return this.skipAutoReload(parsed, initialDecision.skipReason, wallet.account.currency, chargeMethod.fundingMethodId);
     }
 
-    let stripeIdempotencyKey = `dropship-auto-reload:${parsed.idempotencyKey}`;
-    let quote = initialDecision.quote;
-    let refill = initialDecision.refill;
-    let attemptId: number | null = null;
-
-    if (this.deps.repository.claimAutoReloadAttempt) {
-      const claimed = await this.deps.repository.claimAutoReloadAttempt({
-        vendorId: parsed.vendorId,
-        fundingMethodId: chargeMethod.fundingMethodId,
-        rail: chargeMethod.rail,
-        reason: parsed.reason,
-        currency: wallet.account.currency,
-        stripeIdempotencyKey,
-        now,
-        decideReload: (lockedAccount) => {
-          const lockedDecision = decideForBalances(
-            lockedAccount.availableBalanceCents,
-            lockedAccount.pendingBalanceCents,
-          );
-          if (lockedDecision.outcome === "skipped") {
-            return lockedDecision;
-          }
-          return {
-            outcome: "reload",
-            creditAmountCents: lockedDecision.quote.creditCents,
-            cardFeeCents: lockedDecision.quote.feeCents,
-            chargedAmountCents: lockedDecision.quote.chargedCents,
-            refill: lockedDecision.refill,
-          };
-        },
-      });
-      if (claimed.outcome === "skipped") {
-        return this.skipAutoReload(parsed, claimed.skipReason, wallet.account.currency, chargeMethod.fundingMethodId);
-      }
-      attemptId = claimed.attemptId;
-      stripeIdempotencyKey = claimed.stripeIdempotencyKey;
-      quote = this.quoteFunding(chargeMethod.rail, claimed.creditAmountCents, feeBps);
-      refill = claimed.refill;
+    if (!this.deps.repository.claimAutoReloadAttempt || !this.deps.repository.failAutoReloadAttempt) {
+      throw new DropshipError(
+        "DROPSHIP_AUTO_RELOAD_FENCE_REQUIRED",
+        "Cannot confirm an auto-reload without a durable attempt repository.",
+        { vendorId: parsed.vendorId },
+      );
     }
+    // Preserve existing keys. Hash only inputs that cannot fit the attempt table.
+    const key = `dropship-auto-reload:${parsed.idempotencyKey}`;
+    const stripeIdempotencyKey = key.length <= AUTO_RELOAD_KEY_LIMIT
+      ? key : `dropship-auto-reload-long:${hashWalletRequest({ key })}`;
+    const claimed = await this.deps.repository.claimAutoReloadAttempt({
+      vendorId: parsed.vendorId,
+      authorization: setting,
+      fundingMethodId: chargeMethod.fundingMethodId,
+      rail: chargeMethod.rail,
+      reason: parsed.reason,
+      currency: wallet.account.currency,
+      stripeIdempotencyKey,
+      providerCustomerId: chargeMethod.providerCustomerId,
+      providerPaymentMethodId: chargeMethod.providerPaymentMethodId,
+      intakeId: parsed.intakeId ?? null,
+      requiredBalanceCents: parsed.requiredBalanceCents ?? null,
+      cardFeeBps: cardFeeForProvider(initialDecision.quote)?.feeBps ?? null,
+      now,
+      decideReload: (lockedAccount) => {
+        const lockedDecision = decideForBalances(
+          lockedAccount.availableBalanceCents,
+          lockedAccount.pendingBalanceCents,
+        );
+        if (lockedDecision.outcome === "skipped") {
+          return lockedDecision;
+        }
+        return {
+          outcome: "reload",
+          creditAmountCents: lockedDecision.quote.creditCents,
+          cardFeeCents: lockedDecision.quote.feeCents,
+          chargedAmountCents: lockedDecision.quote.chargedCents,
+          refill: lockedDecision.refill,
+        };
+      },
+    });
+    if (claimed.outcome === "skipped") {
+      return this.skipAutoReload(parsed, claimed.skipReason, wallet.account.currency, chargeMethod.fundingMethodId);
+    }
+    const { attemptId, refill } = claimed;
+    const quote = this.quoteFunding(chargeRail, claimed.creditAmountCents, feeBps);
 
     // The reload amount is what the wallet receives; a card is charged that
     // plus the fee. The wallet is credited from the quote, never from what
     // Stripe echoes back, and the two are cross-checked so a charge that does
     // not match the quote is refused rather than booked.
     let recordedPaymentIntentId: string | null = null;
+    let acceptedPayment: DropshipStripeAutoReloadPaymentIntent | null = null;
     try {
-      const paymentIntent = await provider.createStripeAutoReloadPaymentIntent({
+      // If Stripe replied but posting rolled back, retry only the posting.
+      const response = claimed.recordedPayment ?? await provider.createStripeAutoReloadPaymentIntent({
+        autoReloadAttemptId: attemptId,
         vendorId: parsed.vendorId,
         fundingMethodId: chargeMethod.fundingMethodId,
         rail: chargeMethod.rail,
@@ -1956,11 +2000,12 @@ export class DropshipWalletService {
         reason: parsed.reason,
         intakeId: parsed.intakeId ?? null,
         requiredBalanceCents: parsed.requiredBalanceCents ?? null,
-        idempotencyKey: stripeIdempotencyKey,
-        now,
+        idempotencyKey: claimed.stripeIdempotencyKey,
+        now: claimed.requestedAt,
       });
+      const paymentIntent = parseWalletInput(autoReloadPaymentSchema, response);
       recordedPaymentIntentId = paymentIntent.providerPaymentIntentId;
-      if (paymentIntent.amountCents !== quote.chargedCents) {
+      if (paymentIntent.amountCents !== quote.chargedCents || paymentIntent.currency !== wallet.account.currency) {
         throw new DropshipError(
           "DROPSHIP_STRIPE_AUTO_RELOAD_AMOUNT_MISMATCH",
           "Stripe charged an amount that does not match the auto-reload quote.",
@@ -1975,7 +2020,9 @@ export class DropshipWalletService {
           },
         );
       }
+      acceptedPayment = paymentIntent;
       const funding = await this.creditFunding({
+        autoReloadAttemptId: attemptId,
         vendorId: parsed.vendorId,
         fundingMethodId: chargeMethod.fundingMethodId,
         rail: chargeMethod.rail,
@@ -1995,16 +2042,6 @@ export class DropshipWalletService {
         },
         idempotencyKey: `stripe-funding:${paymentIntent.providerPaymentIntentId}`,
       });
-
-      if (attemptId !== null && this.deps.repository.completeAutoReloadAttempt) {
-        await this.deps.repository.completeAutoReloadAttempt({
-          attemptId,
-          status: paymentIntent.status === "settled" ? "succeeded" : "processing",
-          providerPaymentIntentId: paymentIntent.providerPaymentIntentId,
-          walletLedgerId: funding.ledgerEntry.ledgerEntryId,
-          now: this.deps.clock.now(),
-        });
-      }
 
       this.deps.logger.info({
         code: "DROPSHIP_AUTO_RELOAD_FUNDING_CREATED",
@@ -2044,16 +2081,33 @@ export class DropshipWalletService {
         idempotentReplay: funding.idempotentReplay,
       };
     } catch (error) {
-      if (attemptId !== null && this.deps.repository.failAutoReloadAttempt) {
-        const failureCode = error instanceof DropshipError ? error.code : "AUTO_RELOAD_UNEXPECTED_ERROR";
-        const failureMessage = error instanceof Error ? error.message : String(error);
+      const failureCode = error instanceof DropshipError ? error.code : "AUTO_RELOAD_UNEXPECTED_ERROR";
+      const errorIntent = error instanceof DropshipError ? error.context?.providerPaymentIntentId : null;
+      if (!recordedPaymentIntentId && typeof errorIntent === "string" && errorIntent.length <= 120 && errorIntent.trim()) {
+        recordedPaymentIntentId = errorIntent;
+      }
+      const declined = !recordedPaymentIntentId && isDropshipFundingDeclineError(error);
+      try {
         await this.deps.repository.failAutoReloadAttempt({
+          vendorId: parsed.vendorId,
           attemptId,
+          claimedAt: now,
+          declined,
+          payment: acceptedPayment,
           providerPaymentIntentId: recordedPaymentIntentId,
           failureCode,
-          failureMessage,
           now: this.deps.clock.now(),
-        }).catch(() => undefined);
+        });
+      } catch (recordError) {
+        // The committed reservation still fences payment even if the DB is down.
+        this.deps.logger.error({
+          code: "DROPSHIP_AUTO_RELOAD_FAILURE_RECORD_FAILED",
+          message: "Could not record the auto-reload outcome. Reconcile the reserved attempt.",
+          context: {
+            vendorId: parsed.vendorId, attemptId, failureCode,
+            recordingCode: recordError instanceof DropshipError ? recordError.code : "DATABASE_ERROR",
+          },
+        });
       }
       throw error;
     }
@@ -2065,8 +2119,8 @@ export class DropshipWalletService {
    * pending: the pending credit is voided first, so the balance stops counting
    * money that is not coming, and only then is the vendor told. A failure for
    * a payment the wallet never recorded (a card declined at charge time) has
-   * nothing to void and only notifies. A replayed webhook finds the entry
-   * already failed and changes nothing.
+   * nothing to void. A verified auto-reload failure also fences delayed
+   * posting of that PaymentIntent, even if there is no ledger entry yet.
    */
   async recordWalletFundingFailure(input: unknown): Promise<DropshipWalletFundingFailureResult> {
     const parsed = parseWalletInput(recordDropshipWalletFundingFailureInputSchema, input);
@@ -2086,6 +2140,14 @@ export class DropshipWalletService {
     };
     const voided = await this.deps.repository.failPendingFunding({
       vendorId: parsed.vendorId,
+      autoReload: parsed.autoReload ? {
+        attemptId: parsed.autoReloadAttemptId ?? null,
+        fundingMethodId: parsed.fundingMethodId ?? null,
+        reason: parsed.autoReloadReason ?? null,
+        rail: parsed.rail ?? null,
+        chargedCents: parsed.amountCents,
+        currency: parsed.currency,
+      } : undefined,
       referenceType: "stripe_payment_intent",
       referenceId: parsed.providerPaymentIntentId,
       failureCode: parsed.failureCode ?? null,
@@ -2700,8 +2762,8 @@ export class DropshipWalletService {
    * may carry: never above the rate the vendor acknowledged when they turned
    * autopay on. Staff can raise the policy's fee, and the mandate promises the
    * vendor confirms before paying more, so until they re-acknowledge, the rate
-   * they agreed to holds. A lower live rate always applies. A row without an
-   * acknowledgement (saved by an older client) pays the live rate, as before.
+   * they agreed to holds. A lower live rate always applies. Legacy rows use
+   * the live quote to detect a fee and block it until consent is recorded.
    */
   private unattendedFeeBps(
     limits: Pick<DropshipWalletPolicyLimits, "cardFundingFeeBps">,
@@ -2857,16 +2919,6 @@ function normalizeConfirmedUsdcFundingInput(
  * spend pending money, so the backstop measures against the available balance
  * alone and charges the card for the whole gap.
  */
-/**
- * What a reload puts in the wallet.
- *
- * A routine top-up restores the vendor's minimum, counting credits still
- * settling so an ACH reload in flight is not stacked. A held order's backstop
- * charge follows the funding design's card rule (domain/acceptance-funding.ts,
- * decideCardBackstopCharge): back to the minimum, or the vendor's single
- * top-up limit when that is smaller, and never less than the order's gap —
- * pending money does not count, because the order cannot wait for it.
- */
 function calculateAutoReloadAmount(input: {
   availableBalanceCents: number;
   pendingBalanceCents: number;
@@ -2925,6 +2977,8 @@ function calculateAutoReloadAmount(input: {
  * order above the ceiling is already reported by the hold notice).
  */
 const AUTO_RELOAD_SKIPS_NEEDING_ATTENTION: ReadonlySet<string> = new Set([
+  "card_fee_authorization_required",
+  "auto_reload_authorization_changed",
   "funding_provider_not_configured",
   "card_backstop_unavailable",
   "funding_method_required",

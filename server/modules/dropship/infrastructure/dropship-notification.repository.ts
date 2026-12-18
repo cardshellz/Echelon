@@ -1,3 +1,5 @@
+import { DROPSHIP_NOTIFICATION_EVENTS } from "../application/dropship-notification-events";
+import { ORDER_INTAKE_HEALTH_SETUP_CHECK_KEY } from "./dropship-store-setup-blockers";
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
 import { DropshipError } from "../domain/errors";
@@ -63,6 +65,28 @@ export class PgDropshipNotificationRepository implements DropshipNotificationRep
         return { events: replay, idempotentReplay: true };
       }
 
+      if (input.eventType === DROPSHIP_NOTIFICATION_EVENTS.ORDER_INTAKE_RECOVERED) {
+        // A delayed sender can reach the outbox after another process
+        // recorded a relapse. Serialize with the setup-check projection
+        // and verify that this resolution still owns its generation.
+        const storeId = input.payload.storeConnectionId;
+        const startedAt = input.payload.startedAt;
+        const startedMs = typeof startedAt === "string" ? Date.parse(startedAt) : NaN;
+        if (typeof storeId !== "number" || !Number.isSafeInteger(storeId) || storeId < 1 || !Number.isSafeInteger(startedMs)) {
+          throw new DropshipError("DROPSHIP_NOTIFICATION_INVALID_SEND", "Recovery notice lacks a valid store and incident.");
+        }
+        const check = await client.query(
+          `SELECT id FROM dropship.dropship_store_setup_checks
+           WHERE store_connection_id = $1 AND vendor_id = $2 AND check_key = $3
+             AND details->'incident'->>'startedMs' = $4 AND details->'incident'->>'reconciled' = 'true'
+           FOR UPDATE`,
+          [storeId, input.vendorId, ORDER_INTAKE_HEALTH_SETUP_CHECK_KEY, String(startedMs)],
+        );
+        if (!check.rows.length) {
+          await client.query("COMMIT");
+          return { events: [], idempotentReplay: false };
+        }
+      }
       const preference = await getPreferenceWithClient(client, input.vendorId, input.eventType, true);
       const channels = input.channels.filter((channel) => isNotificationChannelEnabled(channel, input.critical, preference));
       const events: DropshipNotificationEventRecord[] = [];

@@ -192,6 +192,15 @@ describe("PgDropshipOrderProcessingRepository", () => {
     expect(candidateSql).toContain("(SELECT er.ended_at FROM dropship.dropship_listing_end_requests er WHERE er.listing_id = dl.id AND er.state = 'ended' ORDER BY er.ended_at DESC, er.id DESC LIMIT 1) AS listing_end_ended_at");
   });
 
+  it("refuses multiple matching listings instead of choosing by database order", async () => {
+    const { repository, query } = makeQuoteRepository({ catalogRules: [] });
+    const result = await query("FROM dropship.dropship_vendor_listings");
+    query.mockResolvedValueOnce({ rows: [...result.rows, ...result.rows] } as typeof result);
+    await expect(repository.resolveQuoteItems({ intake: makeQuoteIntake(), now })).rejects.toMatchObject({
+      code: "DROPSHIP_ORDER_PROCESSING_LINE_LISTING_REQUIRED",
+    });
+  });
+
   it("still refuses a re-sent listing whose size the catalog no longer offers, and logs nothing", async () => {
     const info = vi.spyOn(logger, "info").mockImplementation(() => undefined);
     try {

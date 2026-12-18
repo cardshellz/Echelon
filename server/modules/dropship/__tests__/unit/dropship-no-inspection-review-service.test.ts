@@ -54,6 +54,7 @@ describe("DropshipNoInspectionReviewService", () => {
       rmaId: 42,
       vendorId: 10,
       creditCents: 3899,
+      allocatedShippingCents: 899,
       currency: "USD",
       policyVersionId: 7,
     });
@@ -95,6 +96,7 @@ describe("DropshipNoInspectionReviewService", () => {
       rmaId: 42,
       vendorId: 10,
       creditCents: 3899,
+      allocatedShippingCents: 899,
       currency: "USD",
       reason: null,
       policyVersionId: 7,

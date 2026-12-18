@@ -1,3 +1,6 @@
+import { readIntegerCents } from "@shared/money-read";
+import { remainingOrderCredit } from "../domain/order-credit";
+import { lockOrderCredit } from "./dropship-order-credit";
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
 import type {
@@ -15,7 +18,6 @@ import {
   marketplaceCancelCreditKey,
   marketplaceCancelRewardsCreditKey,
   marketplaceCancelSubjectKey,
-  planMarketplaceCancelRefund,
   type AcceptedCancelOutcome,
   type MarketplaceCancelAction,
   type MarketplaceCancelRefundPlan,
@@ -292,7 +294,6 @@ async function lockPendingStop(client: PoolClient, intakeId: number): Promise<In
   return row.cancellation_status === null || row.cancellation_status === MARKETPLACE_CANCEL_STATUSES.stopPending ? row : null;
 }
 
-interface LedgerRow { id: number; type: string; amount_cents: string | number; wallet_account_id: number | null; currency: string }
 interface AccountRow { id: number; vendor_id: number; available_balance_cents: string | number; pending_balance_cents: string | number;
   rewards_balance_cents: string | number; currency: string }
 
@@ -307,32 +308,26 @@ interface AccountRow { id: number; vendor_id: number; available_balance_cents: s
 export async function postMarketplaceCancelRefundWithClient(client: PoolClient, input: {
   intakeId: number; vendorId: number; at: Date;
 }): Promise<MarketplaceCancelRefundPlan & { replayed: boolean }> {
-  const debits = await client.query<LedgerRow>(`SELECT id, type, amount_cents, wallet_account_id, currency FROM dropship.dropship_wallet_ledger
-    WHERE vendor_id = $1 AND status = 'settled' AND reference_id = $2
-      AND ((reference_type = 'order_intake' AND type = 'order_debit') OR (reference_type = 'order_intake_rewards' AND type = 'rewards_spent')
-        OR (reference_type = 'order_intake_advance_fee' AND type = 'advance_fee'))
-    ORDER BY id`, [input.vendorId, String(input.intakeId)]);
-  const byType = new Map<string, LedgerRow>();
-  for (const row of debits.rows) {
-    if (byType.has(row.type)) throw refundInvalid("The order has more than one debit row of a type.", { intakeId: input.intakeId, type: row.type });
-    byType.set(row.type, row);
-  }
-  const plan = planMarketplaceCancelRefund({
-    orderDebitCents: centsOf(byType.get("order_debit")), advanceFeeCents: centsOf(byType.get("advance_fee")),
-    rewardsSpentCents: centsOf(byType.get("rewards_spent")),
+  const { evidence, byType, currency, accountId: walletAccountId } = await lockOrderCredit(client, {
+    intakeId: input.intakeId, vendorId: input.vendorId, omsOrderId: null,
   });
-  const replay = await client.query<{ id: number }>(`SELECT id FROM dropship.dropship_wallet_ledger WHERE idempotency_key = ANY($1::varchar[])`,
-    [[marketplaceCancelCreditKey(input.intakeId), marketplaceCancelRewardsCreditKey(input.intakeId)]]);
-  if (replay.rows.length > 0) return { ...plan, replayed: true };
+  const plan = remainingOrderCredit(evidence);
+  if (evidence.stopped) {
+    // A partial or mismatched stop is not a safe replay. Never post a
+    // guessed difference or claim that an unverified refund succeeded.
+    const matches = (type: string, cents: number, key: string): boolean => {
+      const row = byType.get(type);
+      if (cents === 0) return !row;
+      return !!row && row.idempotency_key === key && readIntegerCents(row.amount_cents, type) === cents;
+    };
+    if (!matches("refund_credit", plan.cashCents, marketplaceCancelCreditKey(input.intakeId)) ||
+        !matches("rewards_reinstated", plan.rewardsCents, marketplaceCancelRewardsCreditKey(input.intakeId))) {
+      throw refundInvalid("The recorded cancellation refund does not match the outstanding debit.", { intakeId: input.intakeId });
+    }
+    return { ...plan, replayed: true };
+  }
   if (plan.cashCents === 0 && plan.rewardsCents === 0) return { ...plan, replayed: false };
 
-  const accountIds = new Set([...byType.values()].map((row) => row.wallet_account_id));
-  const currencies = new Set([...byType.values()].map((row) => row.currency));
-  if (accountIds.size !== 1 || currencies.size !== 1 || [...accountIds][0] === null) {
-    throw refundInvalid("The order's debit rows do not name one wallet account and currency.", { intakeId: input.intakeId });
-  }
-  const walletAccountId = [...accountIds][0] as number;
-  const currency = [...currencies][0] as string;
   // Any account status: the money is the vendor's whether or not the wallet may be spent from now (a return
   // settlement refuses a closed wallet because it is new money; this gives back money the order took).
   const locked = await client.query<AccountRow>(`SELECT id, vendor_id, available_balance_cents, pending_balance_cents, rewards_balance_cents,
@@ -360,6 +355,7 @@ export async function postMarketplaceCancelRefundWithClient(client: PoolClient, 
     WHERE id = $1 AND vendor_id = $2`, [walletAccountId, input.vendorId, after.availableBalanceCents, after.rewardsBalanceCents, input.at]);
   const metadata = {
     intakeId: input.intakeId, source: "ebay_marketplace_cancel", orderDebitRefundCents: plan.orderDebitRefundCents,
+    priorCashCents: evidence.priorCashCents, priorRewardsCents: evidence.priorRewardsCents,
     advanceFeeRefundCents: plan.advanceFeeRefundCents, rewardsRefundCents: plan.rewardsCents,
     orderDebitLedgerEntryId: byType.get("order_debit")?.id ?? null, advanceFeeLedgerEntryId: byType.get("advance_fee")?.id ?? null,
     rewardsSpentLedgerEntryId: byType.get("rewards_spent")?.id ?? null,
@@ -444,10 +440,6 @@ async function enqueueOutcomeNotice(client: PoolClient, row: IntakeCancelRow, ou
     })
     : marketplaceSyncNotice("order_cancel_not_stopped", marketplaceCancelSubjectKey(row.id), { ...facts, shipped: outcome.notice.shipped });
   await enqueueMarketplaceSyncNoticesWithClient(client, { vendorId: row.vendor_id, storeConnectionId: row.store_connection_id, notices: [notice], createdAt: at });
-}
-
-function centsOf(row: LedgerRow | undefined): number | null {
-  return row ? safeCents(row.amount_cents, `${row.type}.amount_cents`) : null;
 }
 
 function safeCents(value: string | number, field: string): number {

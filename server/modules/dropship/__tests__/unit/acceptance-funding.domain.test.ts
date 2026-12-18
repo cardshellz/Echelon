@@ -359,14 +359,14 @@ describe("decideCardBackstopCharge", () => {
       .toEqual({ outcome: "not_needed" });
   });
 
-  it("charges back to the minimum when the vendor's bound allows it", () => {
+  it("charges only the shortfall even when the vendor has a higher reserve", () => {
     expect(decideCardBackstopCharge({ availableBalanceCents: 2_000, minimumBalanceCents: 10_000, requiredBalanceCents: 5_000, singleChargeLimitCents: 20_000, chargeCeilingCents: 500_000 }))
-      .toEqual({ outcome: "charge", amountCents: 8_000, gapCents: 3_000, backToMinimumCents: 8_000 });
+      .toEqual({ outcome: "charge", amountCents: 3_000, gapCents: 3_000, backToMinimumCents: 8_000 });
   });
 
-  it("refills only up to the vendor's bound when it sits between the gap and back-to-minimum", () => {
+  it("does not consume unused authority between the shortfall and the vendor cap", () => {
     expect(decideCardBackstopCharge({ availableBalanceCents: 2_000, minimumBalanceCents: 10_000, requiredBalanceCents: 5_000, singleChargeLimitCents: 4_000, chargeCeilingCents: 500_000 }))
-      .toEqual({ outcome: "charge", amountCents: 4_000, gapCents: 3_000, backToMinimumCents: 8_000 });
+      .toEqual({ outcome: "charge", amountCents: 3_000, gapCents: 3_000, backToMinimumCents: 8_000 });
   });
 
   it("charges the whole gap when the order is larger than the minimum", () => {
@@ -374,24 +374,23 @@ describe("decideCardBackstopCharge", () => {
       .toEqual({ outcome: "charge", amountCents: 24_000, gapCents: 24_000, backToMinimumCents: 24_000 });
   });
 
-  it("still charges the whole gap when the vendor's bound is below it: the bound is a promise about top-ups, not orders", () => {
+  it("holds when the vendor limit is too low, regardless of reserve", () => {
     expect(decideCardBackstopCharge({ availableBalanceCents: 1_000, minimumBalanceCents: 10_000, requiredBalanceCents: 25_000, singleChargeLimitCents: 20_000, chargeCeilingCents: 500_000 }))
-      .toEqual({ outcome: "charge", amountCents: 24_000, gapCents: 24_000, backToMinimumCents: 24_000 });
-    // A bound below the gap adds no refill on top of it; one above it refills up to the bound.
+      .toEqual({ outcome: "ceiling_below_gap", gapCents: 24_000, ceilingCents: 20_000 });
     expect(decideCardBackstopCharge({ availableBalanceCents: 1_000, minimumBalanceCents: 30_000, requiredBalanceCents: 25_000, singleChargeLimitCents: 20_000, chargeCeilingCents: 500_000 }))
-      .toEqual({ outcome: "charge", amountCents: 24_000, gapCents: 24_000, backToMinimumCents: 29_000 });
+      .toEqual({ outcome: "ceiling_below_gap", gapCents: 24_000, ceilingCents: 20_000 });
     expect(decideCardBackstopCharge({ availableBalanceCents: 1_000, minimumBalanceCents: 30_000, requiredBalanceCents: 25_000, singleChargeLimitCents: 26_000, chargeCeilingCents: 500_000 }))
-      .toEqual({ outcome: "charge", amountCents: 26_000, gapCents: 24_000, backToMinimumCents: 29_000 });
+      .toEqual({ outcome: "charge", amountCents: 24_000, gapCents: 24_000, backToMinimumCents: 29_000 });
   });
 
-  it("holds the order when the gap is above the program's ceiling on a single payment, and trims only the refill otherwise", () => {
+  it("holds the order when the gap is above the program ceiling", () => {
     expect(decideCardBackstopCharge({ availableBalanceCents: 1_000, minimumBalanceCents: 10_000, requiredBalanceCents: 25_000, singleChargeLimitCents: 30_000, chargeCeilingCents: 20_000 }))
       .toEqual({ outcome: "ceiling_below_gap", gapCents: 24_000, ceilingCents: 20_000 });
     expect(decideCardBackstopCharge({ availableBalanceCents: 1_000, minimumBalanceCents: 30_000, requiredBalanceCents: 25_000, singleChargeLimitCents: null, chargeCeilingCents: 26_000 }))
-      .toEqual({ outcome: "charge", amountCents: 26_000, gapCents: 24_000, backToMinimumCents: 29_000 });
+      .toEqual({ outcome: "charge", amountCents: 24_000, gapCents: 24_000, backToMinimumCents: 29_000 });
   });
 
-  it("counts a negative balance in the gap and charges back to minimum without a bound or a ceiling", () => {
+  it("counts a negative balance in the gap without replenishing the reserve", () => {
     expect(decideCardBackstopCharge({ availableBalanceCents: -30_300, minimumBalanceCents: 10_000, requiredBalanceCents: 40_000, singleChargeLimitCents: null, chargeCeilingCents: null }))
       .toEqual({ outcome: "charge", amountCents: 70_300, gapCents: 70_300, backToMinimumCents: 70_300 });
   });

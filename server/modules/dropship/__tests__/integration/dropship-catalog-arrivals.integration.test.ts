@@ -72,6 +72,7 @@ const DAY1 = (time: string) => new Date(`2026-10-24T${time}:00.000Z`);
 const DAY2 = (time: string) => new Date(`2026-10-25T${time}:00.000Z`);
 
 /** The non-ASCII category pairs (rule text → product text) whose match the follow-up re-checks in TypeScript (A10). */
+interface CaseProduct { size: number; product: number; category: string; categoryId: number }
 const NON_ASCII_PRODUCTS = [
   { size: 3101, product: 3100, category: "καρτες", categoryId: 61 },
   { size: 3201, product: 3200, category: "καρτεσ", categoryId: 62 },
@@ -79,6 +80,50 @@ const NON_ASCII_PRODUCTS = [
   { size: 3401, product: 3400, category: "école", categoryId: 64 },
 ] as const;
 const NON_ASCII_RULES = ["ΚΑΡΤΕΣ", "İSTANBUL", "ÉCOLE"] as const;
+
+/**
+ * Independent of migration rows, the follow-up service and locale names. Windows and glibc
+ * can both report UTF-8 but lower dotted I differently. Keep the exact JavaScript target and
+ * require a real final-sigma repair on libc, even on an ASCII-only C cluster.
+ */
+async function conversionExpectations(pool: Pool, products: readonly CaseProduct[]): Promise<{
+  initial: Array<{ id: number; source: string }>;
+  final: Array<{ id: number; source: string }>;
+  inserted: number[];
+  deleted: number[];
+}> {
+  const { rows } = await pool.query<{ rules: string[]; categories: string[]; provider: string }>(
+    `SELECT ARRAY(SELECT lower(item) FROM unnest($1::text[]) WITH ORDINALITY t(item, n) ORDER BY n) AS rules,
+            ARRAY(SELECT lower(item) FROM unnest($2::text[]) WITH ORDINALITY t(item, n) ORDER BY n) AS categories,
+            datlocprovider AS provider
+     FROM pg_database WHERE datname = current_database()`, [[...NON_ASCII_RULES], products.map(row => row.category)]);
+  expect(rows).toHaveLength(1);
+  const { rules, categories, provider } = rows[0]!;
+  expect(rules).toHaveLength(NON_ASCII_RULES.length);
+  expect(categories).toHaveLength(products.length);
+  const jsRules = NON_ASCII_RULES.map(rule => rule.toLowerCase());
+  expect(jsRules).toEqual(["καρτες", "i\u0307stanbul", "école"]);
+  const target = products.filter(row => jsRules.includes(row.category.toLowerCase())).map(row => row.size);
+  expect(target).toEqual([3101, 3401]);
+  const initial = products.filter((_, index) => rules.includes(categories[index]!)).map(row => row.size);
+  const inserted = target.filter(id => !initial.includes(id));
+  const deleted = initial.filter(id => !target.includes(id));
+  if (provider === "c") {
+    // Exercise each disagreement independently, including both deletes on glibc C.UTF-8.
+    const [greek, dottedI, accented] = rules;
+    const school = categories[products.findIndex(row => row.size === 3401)];
+    expect(inserted).toEqual(accented === school ? [3101] : [3101, 3401]);
+    expect(deleted).toEqual([
+      ...(greek === "καρτεσ" ? [3201] : []),
+      ...(dottedI === "istanbul" ? [3301] : []),
+    ]);
+  }
+  return {
+    initial: initial.map(id => ({ id, source: "legacy_broad_rule" })),
+    final: target.map(id => ({ id, source: inserted.includes(id) ? "conversion_repair" : "legacy_broad_rule" })),
+    inserted, deleted,
+  };
+}
 
 /** The tables and columns the notice and the step 1 read need beyond the picks schema (production shapes, reduced). */
 const noticeSchemaSql = `
@@ -117,7 +162,7 @@ const noticeSchemaSql = `
  * sellable), 1400 (1401; moved to Sleeves after the release). Toploaders (51): 2100 (2101). Binders (53): 5300 (5300).
  * The non-ASCII products 3100-3400 (61-64), and eleven Bulk products (59) of 100 sizes each.
  */
-const releaseSeedSql = `
+const releaseSeedSql = (products: readonly CaseProduct[]): string => `
   INSERT INTO catalog.product_categories (id, name) VALUES
     (${ARMALOPE}, 'Armalope'), (${TOPLOADERS}, 'Toploaders'), (${SLEEVES}, 'Sleeves'), (${BINDERS}, 'Binders'),
     (61, 'Kartes 1'), (62, 'Kartes 2'), (63, 'Istanbul'), (64, 'Ecole'), (${BULK}, 'Bulk');
@@ -128,7 +173,7 @@ const releaseSeedSql = `
     (1400, 'P-1400', 'Product 1400', 'Armalope', ${ARMALOPE}, true, 'active', 'sleeves', false),
     (2100, 'P-2100', 'Product 2100', 'Toploaders', ${TOPLOADERS}, true, 'active', 'toploaders', false),
     (5300, 'P-5300', 'Product 5300', 'Binders', ${BINDERS}, true, 'active', 'binders', false),
-    ${NON_ASCII_PRODUCTS.map((row) => `(${row.product}, 'P-${row.product}', 'Product ${row.product}', '${row.category}', ${row.categoryId}, true, 'active', 'sleeves', false)`).join(",\n    ")};
+    ${products.map((row) => `(${row.product}, 'P-${row.product}', 'Product ${row.product}', '${row.category}', ${row.categoryId}, true, 'active', 'sleeves', false)`).join(",\n    ")};
   INSERT INTO catalog.product_variants (id, product_id, sku, name, uom_type, is_active, requires_shipping, track_inventory,
     sales_eligibility, ebay_listing_excluded) VALUES
     (1101, 1100, 'S-1101', 'Size 1101', 'pack', true, true, true, 'sellable', false),
@@ -139,7 +184,7 @@ const releaseSeedSql = `
     (1401, 1400, 'S-1401', 'Size 1401', 'pack', true, true, true, 'sellable', false),
     (2101, 2100, 'S-2101', 'Size 2101', 'pack', true, true, true, 'sellable', false),
     (5300, 5300, 'S-5300', 'Size 5300', 'pack', true, true, true, 'sellable', false),
-    ${NON_ASCII_PRODUCTS.map((row) => `(${row.size}, ${row.product}, 'S-${row.size}', 'Size ${row.size}', 'pack', true, true, true, 'sellable', false)`).join(",\n    ")};
+    ${products.map((row) => `(${row.size}, ${row.product}, 'S-${row.size}', 'Size ${row.size}', 'pack', true, true, true, 'sellable', false)`).join(",\n    ")};
   INSERT INTO catalog.products (id, sku, name, category, category_id, is_active, status, product_type, ebay_listing_excluded)
     SELECT 5900 + g, 'P-BULK-' || g, 'Bulk ' || g, 'Bulk', ${BULK}, true, 'active', 'sleeves', false FROM generate_series(1, 11) g;
   INSERT INTO catalog.product_variants (id, product_id, sku, name, uom_type, is_active, requires_shipping, track_inventory,
@@ -276,7 +321,7 @@ describeDatabase.sequential("the new-items notice and the conversion follow-up (
     try {
       await installPicksMigrationPrerequisites(database.pool);
       await database.pool.query(LISTING_END_REQUESTS_REDUCED_FIXTURE_SQL);
-      await database.pool.query(releaseSeedSql);
+      await database.pool.query(releaseSeedSql(NON_ASCII_PRODUCTS));
     } catch (error) {
       await database.close();
       throw error;
@@ -322,29 +367,9 @@ describeDatabase.sequential("the new-items notice and the conversion follow-up (
   });
 
   it("follows up the release on the real B file: repairs exactly where TypeScript and this cluster's SQL twin disagree, tidies, notices once", async () => {
-    // What the conversion wrote for V3: its SQL twin (this cluster's lower()) decided the non-ASCII categories.
-    const ruleLower = (await pool.query<{ value: string }>("SELECT lower(x) AS value FROM unnest($1::text[]) WITH ORDINALITY u(x, n) ORDER BY n",
-      [[...NON_ASCII_RULES]])).rows.map((row) => row.value);
-    const productLower = (await pool.query<{ value: string }>("SELECT lower(x) AS value FROM unnest($1::text[]) WITH ORDINALITY u(x, n) ORDER BY n",
-      [NON_ASCII_PRODUCTS.map((row) => row.category)])).rows.map((row) => row.value);
-    const sqlMatches = NON_ASCII_PRODUCTS.filter((_, index) => ruleLower.includes(productLower[index]!)).map((row) => row.size);
-    const tsMatches = NON_ASCII_PRODUCTS.filter((row) => NON_ASCII_RULES.some((rule) => rule.trim().toLowerCase() === row.category.trim().toLowerCase()))
-      .map((row) => row.size);
-    expect((await picksOf(V3)).map((pick) => pick.id)).toEqual(sqlMatches);
-    const expectedInserts = tsMatches.filter((size) => !sqlMatches.includes(size));
-    const expectedDeletes = sqlMatches.filter((size) => !tsMatches.includes(size));
-    const provider = (await pool.query<{ provider: string; collate: string }>(
-      "SELECT datlocprovider AS provider, datcollate AS collate FROM pg_database WHERE datname = current_database()")).rows[0]!;
-    if (provider.provider === "c" && /UTF-8/i.test(provider.collate)) {
-      // A glibc C.UTF-8 cluster (CI's postgres:17) lowers character by character: the Greek final sigma and the
-      // dotted capital I disagree with JavaScript, so the follow-up's repair runs here on the real file (FIDELITY-1).
-      expect(expectedInserts).toEqual([3101]);
-      expect(expectedDeletes).toEqual([3201, 3301]);
-    } else if (provider.provider === "c") {
-      // Windows CRT locales still disagree on Greek final sigma, proving the repair path runs on Windows PostgreSQL too.
-      expect(expectedInserts).toContain(3101);
-      expect(expectedDeletes).toContain(3201);
-    }
+    const expected = await conversionExpectations(pool, NON_ASCII_PRODUCTS);
+    expect(await picksOf(V3)).toEqual(expected.initial);
+    const { inserted: expectedInserts, deleted: expectedDeletes } = expected;
 
     // After the release and before the first B tick, Card Shellz adds a size to an included category and moves a product out.
     await addSize(1103, 1100);
@@ -363,12 +388,9 @@ describeDatabase.sequential("the new-items notice and the conversion follow-up (
     expect(conversions).toEqual([V1, V3].map((vendorId) => ({ vendor_id: vendorId, followup_state: "done", notice_state: "sent",
       followup_failures: 0, last_error_code: null, followup_at: now, notice_at: now })));
 
-    // V3: repaired exactly where the matchers disagree, with a WARN and the ids in the audit row; ÉCOLE/école agree here.
+    // Verify every size and its provenance. ASCII-only C must repair 3401 as well.
     const v3After = await picksOf(V3);
-    expect(v3After.map((pick) => pick.id)).toEqual([...sqlMatches.filter((size) => !expectedDeletes.includes(size)), ...expectedInserts]
-      .sort((left, right) => left - right));
-    expect(v3After.filter((pick) => pick.source === "conversion_repair").map((pick) => pick.id)).toEqual(expectedInserts);
-    expect(v3After.find((pick) => pick.id === 3401)?.source).toBe("legacy_broad_rule");
+    expect(v3After).toEqual(expected.final);
     const repaired = linesSince(start).filter((line) => line.action === "dropship.selection.conversion_repaired");
     expect(repaired).toEqual(expectedInserts.length + expectedDeletes.length === 0 ? [] : [expect.objectContaining({ level: "warn",
       fields: expect.objectContaining({ vendor_id: V3, inserted_variant_ids: expectedInserts, deleted_variant_ids: expectedDeletes }) })]);
@@ -700,6 +722,9 @@ const V6 = 506;
 const V7 = 507;
 const V8 = 508;
 const V9 = 509;
+// FUP-1 moves an existing pick. Use identical accented text before the move so SQL
+// always selects it, including on C. The main conversion story still exercises ÉCOLE/école.
+const reviewProducts = NON_ASCII_PRODUCTS.map(row => row.size === 3401 ? { ...row, category: "ÉCOLE" } : row);
 const reviewSeedSql = `
   INSERT INTO dropship.dropship_vendors (id, member_id, status, entitlement_status, email) VALUES
     (${V6}, 'member-${V6}', 'closed', 'lapsed', 'v6@example.test'), (${V7}, 'member-${V7}', 'suspended', 'suspended', 'v7@example.test'),
@@ -786,7 +811,7 @@ describeDatabase.sequential("the B3 review cases on the real B file: release-win
     try {
       await installPicksMigrationPrerequisites(database.pool);
       await database.pool.query(LISTING_END_REQUESTS_REDUCED_FIXTURE_SQL);
-      await database.pool.query(releaseSeedSql);
+      await database.pool.query(releaseSeedSql(reviewProducts));
       await database.pool.query(reviewSeedSql);
     } catch (error) {
       await database.close();
@@ -823,21 +848,12 @@ describeDatabase.sequential("the B3 review cases on the real B file: release-win
   });
 
   it("repairs only sizes the conversion read as they stand: a size created, or a product moved, in the window is never repaired (FUP-1)", async () => {
-    const locale = (await pool.query<{ provider: string; collate: string }>(
-      "SELECT datlocprovider AS provider, datcollate AS collate FROM pg_database WHERE datname = current_database()")).rows[0]!;
-    const cUtf8 = locale.provider === "c" && /UTF-8/i.test(locale.collate);
-    const lowered = async (values: readonly string[]) => (await pool.query<{ value: string }>(
-      "SELECT lower(x) AS value FROM unnest($1::text[]) WITH ORDINALITY u(x, n) ORDER BY n", [[...values]])).rows.map((row) => row.value);
-    if (cUtf8) {
-      // This cluster's lower() disagrees with JavaScript on the pairs used below (A10), so the window edits would be repaired.
-      expect(await lowered(["ΚΑΡΤΕΣ", "İSTANBUL"])).toEqual(["καρτεσ", "istanbul"]);
-      expect(["ΚΑΡΤΕΣ".toLowerCase(), "İSTANBUL".toLowerCase()]).toEqual(["καρτες", "i\u0307stanbul"]);
-    }
-    expect((await picksOf(V3)).find((pick) => pick.id === 3401)).toEqual({ id: 3401, source: "legacy_broad_rule" });
+    const expected = await conversionExpectations(pool, reviewProducts);
+    expect(await picksOf(V3)).toEqual(expected.initial);
+    expect(expected.initial).toContainEqual({ id: 3401, source: "legacy_broad_rule" });
 
-    // After the release and before the first B tick: a new size of the καρτες product (TS true, SQL false, no pick), the
-    // picked école product moved to istanbul (TS false, SQL true, a legacy pick), and Armalope product 1100 moved to
-    // καρτες (TS true, SQL false, unpicked by V3, listed by V1).
+    // Move a legacy pick out of its matching category, move Armalope into a JS match,
+    // and add a size in a JS match. None of these edits belongs to the release snapshot.
     await addSize(3102, 3100);
     await pool.query("UPDATE catalog.products SET category = 'istanbul', category_id = 63 WHERE id = 3400");
     await pool.query("UPDATE catalog.products SET category = 'καρτες', category_id = 61 WHERE id = 1100");
@@ -845,21 +861,13 @@ describeDatabase.sequential("the B3 review cases on the real B file: release-win
     expect(result.outcome).toBe("completed");
     expect(result.followUp).toMatchObject({ conversionsRead: 6, followUpsDone: 6, vendorsFailed: 0, requiresReview: 0 });
 
-    // V3: only the conversion's own disagreements are repaired (3101 in; 3201, 3301 out on C.UTF-8); the window's
-    // edits keep the picks the conversion wrote, and nothing is added to sizes it never decided.
-    const v3 = await picksOf(V3);
-    expect(v3.filter((pick) => [3102, 1101, 1102].includes(pick.id))).toEqual([]);
-    expect(v3.find((pick) => pick.id === 3401)).toEqual({ id: 3401, source: "legacy_broad_rule" });
-    if (cUtf8) {
-      expect(v3).toEqual([{ id: 3101, source: "conversion_repair" }, { id: 3401, source: "legacy_broad_rule" }]);
-    } else if (locale.provider === "c") {
-      expect(v3).toContainEqual({ id: 3101, source: "conversion_repair" });
-    }
+    // Require the exact release snapshot, including every source and no new sizes.
+    expect(await picksOf(V3)).toEqual(expected.final);
     const audit = (await pool.query<{ payload: { repairedInsertedVariantIds: number[]; repairedDeletedVariantIds: number[] } }>(
       `SELECT payload FROM dropship.dropship_audit_events WHERE event_type = 'vendor_selection_conversion_followed_up' AND vendor_id = ${V3}`)).rows;
     expect(audit).toHaveLength(1);
-    for (const id of [3102, 1101, 1102]) expect(audit[0]!.payload.repairedInsertedVariantIds).not.toContain(id);
-    expect(audit[0]!.payload.repairedDeletedVariantIds).not.toContain(3401);
+    expect(audit[0]!.payload.repairedInsertedVariantIds).toEqual(expected.inserted);
+    expect(audit[0]!.payload.repairedDeletedVariantIds).toEqual(expected.deleted);
     // V1 keeps its moved Armalope picks (no repair, offered, listed or not).
     expect((await picksOf(V1)).filter((pick) => pick.id === 1101 || pick.id === 1102))
       .toEqual([{ id: 1101, source: "legacy_broad_rule" }, { id: 1102, source: "legacy_broad_rule" }]);

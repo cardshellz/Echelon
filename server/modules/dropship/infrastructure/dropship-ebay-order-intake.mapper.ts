@@ -1,4 +1,5 @@
 import { DropshipError } from "../domain/errors";
+import { logger } from "../../../platform/observability/logger";
 import type { RecordDropshipOrderIntakeInput } from "../application/dropship-order-intake-service";
 import type { EbayAmount, EbayOrder, EbayOrderLineItem } from "../../channels/ebay-connector.api";
 
@@ -37,7 +38,7 @@ export function buildEbayDropshipOrderIntakeInput(input: {
     normalizedPayload: {
       lines: buildEbayDropshipOrderLines(input.order, input.lineItems),
       shipTo: buildEbayShipTo(input.order),
-      totals: buildEbayTotals(input.order),
+      totals: readOptionalRetail(input.order.orderId, () => buildEbayTotals(input.order)),
       orderedAt: readEbayOrderedAt(input.order),
       marketplaceStatus: `${input.order.orderPaymentStatus}:${input.order.orderFulfillmentStatus}`,
       // The service the buyer paid for. Retained verbatim so fulfillment can honor
@@ -85,7 +86,14 @@ export function shouldRecordEbayDropshipOrder(input: {
   if (input.order.orderFulfillmentStatus === "FULFILLED") {
     return { record: false, reason: "order_already_fulfilled" };
   }
-  return { record: true, lineItems };
+  if (input.order.orderFulfillmentStatus !== "NOT_STARTED" && input.order.orderFulfillmentStatus !== "IN_PROGRESS") {
+    return { record: false, reason: "order_fulfillment_unknown" };
+  }
+  // Ordered quantity is not outstanding quantity after any part of a line ships.
+  // Preserve the entire raw order for cancellation safety, but quote open demand only.
+  const open = lineItems.filter(line => line.lineItemFulfillmentStatus === "NOT_STARTED");
+  if (open.length === 0) return { record: false, reason: "no_verified_open_demand" };
+  return { record: true, lineItems: open };
 }
 
 /** Whether eBay cancelled the order (cancelStatus.cancelState; a request still being decided is not a cancel, plan v2 §7.2). */
@@ -241,16 +249,17 @@ function buildEbayDropshipOrderLines(
     );
   }
 
-  return lineItems.map((item, index) => buildEbayOrderLine(item, index));
+  return lineItems.map((item, index) => buildEbayOrderLine(item, index, order.orderId));
 }
 
 function buildEbayOrderLine(
   item: EbayOrderLineItem,
   index: number,
+  orderId: string,
 ): RecordDropshipOrderIntakeInput["normalizedPayload"]["lines"][number] {
   const quantity = readPositiveInteger(item.quantity, `lineItems.${index}.quantity`);
-  const lineTotalCents = parseEbayMoneyCents(item.lineItemCost, `lineItems.${index}.lineItemCost`);
-  const exactUnitCents = lineTotalCents % quantity === 0
+  const lineTotalCents = readOptionalRetail(orderId, () => parseEbayMoneyCents(item.lineItemCost, `lineItems.${index}.lineItemCost`));
+  const exactUnitCents = lineTotalCents !== undefined && lineTotalCents % quantity === 0
     ? lineTotalCents / quantity
     : undefined;
 
@@ -292,6 +301,20 @@ function buildEbayShipTo(
 function readBuyerShippingServiceCode(order: EbayOrder): string | undefined {
   const shippingStep = order.fulfillmentStartInstructions?.[0]?.shippingStep;
   return readOptionalString(shippingStep?.shippingServiceCode) ?? undefined;
+}
+
+// Keep the original evidence in rawPayload. Retail prices are not vendor obligations.
+// Never substitute zero or round invalid precision into a derived amount.
+function readOptionalRetail<T>(externalOrderId: string, read: () => T): T | undefined {
+  try {
+    return read();
+  } catch (error) {
+    if (!(error instanceof DropshipError) || !["DROPSHIP_EBAY_ORDER_MONEY_INVALID", "DROPSHIP_EBAY_ORDER_MONEY_UNSAFE"].includes(error.code)) throw error;
+    logger.warn("dropship.ebay.retail_omitted", {
+      code: error.code, externalOrderId, field: error.context?.field,
+    });
+    return undefined;
+  }
 }
 
 function buildEbayTotals(

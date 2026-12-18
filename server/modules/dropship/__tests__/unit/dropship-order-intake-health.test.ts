@@ -79,6 +79,25 @@ describe("dropship order-intake health domain", () => {
     });
   });
 
+  it("ignores late overlapping poll successes and holds repeated conflicts for review", () => {
+    const base = { vendorId: 10, storeConnectionId: 22, platform: "ebay", mode: "poll" as const };
+    let current = deriveDropshipOrderIntakePollFailed({
+      ...base, current: makeHealthy(), now, policy, failureCode: "DOWN", failureMessage: "Failed",
+    }).current;
+    function succeed(minutes: number, hadOrderConflict = false) {
+      const syncedThrough = new Date(now.getTime() + minutes * 60_000);
+      current = deriveDropshipOrderIntakePollSucceeded({
+        ...base, current, now: syncedThrough, syncedThrough, hadOrderConflict, backlogReconciled: true,
+      }).current;
+      return current.incident;
+    }
+    expect(succeed(-1)?.successfulChecks).toBe(0);
+    expect(succeed(1)?.successfulChecks).toBe(1);
+    expect(succeed(2, true)?.successfulChecks).toBe(0);
+    expect(succeed(3)?.reconciled).toBe(false);
+    expect(succeed(4)?.reconciled).toBe(false);
+  });
+
   it("detects a missing heartbeat without treating a successful zero-order poll as stale", () => {
     const fresh = deriveDropshipOrderIntakePollStale({
       current: makeHealthy(),
@@ -160,8 +179,12 @@ describe("DropshipOrderIntakeHealthService store recovery", () => {
 });
 
 describe("DropshipOrderIntakeHealthService notifications", () => {
-  it("emails and records an in-app critical alert only when intake becomes degraded", async () => {
+  it("records only the in-app critical notice at the first vendor milestone", async () => {
     const result = makeResult("degraded", "warning", true);
+    const startedMs = now.getTime() - 10 * 60_000;
+    result.transition.current.incident = {
+      startedMs, lastCheckMs: null, successfulChecks: 0, statusDue: true, emailDue: false, reconciled: false,
+    };
     const repository = fakeRepository({ failed: result });
     const notificationSender = { send: vi.fn(async () => ({})) };
     const service = new DropshipOrderIntakeHealthService({
@@ -183,8 +206,8 @@ describe("DropshipOrderIntakeHealthService notifications", () => {
     expect(notificationSender.send).toHaveBeenCalledWith(expect.objectContaining({
       eventType: DROPSHIP_NOTIFICATION_EVENTS.ORDER_INTAKE_DEGRADED,
       critical: true,
-      channels: ["email", "in_app"],
-      idempotencyKey: `order-intake-health:22:degraded:${now.toISOString()}`,
+      channels: ["in_app"],
+      idempotencyKey: `order-intake-health:22:${startedMs}:in_app:delayed`,
     }));
   });
 
@@ -209,7 +232,7 @@ describe("DropshipOrderIntakeHealthService notifications", () => {
     expect(notificationSender.send).not.toHaveBeenCalled();
   });
 
-  it("emails a recovery notice after a degraded or stopped intake returns to healthy", async () => {
+  it("withholds recovery on transport health alone", async () => {
     const notificationSender = { send: vi.fn(async () => ({})) };
     const service = new DropshipOrderIntakeHealthService({
       repository: fakeRepository({ succeeded: makeResult("healthy", "stopped", true) }),
@@ -226,11 +249,7 @@ describe("DropshipOrderIntakeHealthService notifications", () => {
       syncedThrough: now,
     });
 
-    expect(notificationSender.send).toHaveBeenCalledWith(expect.objectContaining({
-      eventType: DROPSHIP_NOTIFICATION_EVENTS.ORDER_INTAKE_RECOVERED,
-      critical: false,
-      channels: ["email", "in_app"],
-    }));
+    expect(notificationSender.send).not.toHaveBeenCalled();
   });
 });
 

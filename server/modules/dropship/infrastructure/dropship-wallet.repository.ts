@@ -1,4 +1,7 @@
 import type { Pool, PoolClient } from "pg";
+import { isDeepStrictEqual } from "node:util";
+import { HISTORICAL_UNRESOLVED_AUTO_RELOAD_SQL } from "./dropship-auto-reload.sql";
+import { decideAutoReloadRecovery } from "../domain/auto-reload-recovery";
 import type { DropshipVendorStatus } from "../../../../shared/schema/dropship.schema";
 import { roundHalfUp } from "../../../../shared/utils/money";
 import { pool as defaultPool } from "../../../db";
@@ -67,7 +70,6 @@ import type {
   UpsertDropshipFundingMethodRepositoryInput,
   ClaimDropshipAutoReloadAttemptRepositoryInput,
   ClaimDropshipAutoReloadAttemptRepositoryResult,
-  CompleteDropshipAutoReloadAttemptRepositoryInput,
   FailDropshipAutoReloadAttemptRepositoryInput,
   RecordDropshipStripeWebhookInboxRepositoryInput,
   DropshipStripeWebhookInboxClaimResult,
@@ -252,6 +254,13 @@ export class PgDropshipWalletRepository
     try {
       await client.query("BEGIN");
       const account = await loadWalletAccountForMutation(client, input);
+      if (input.referenceType === "stripe_payment_intent" && await readAutoReloadFailure(client, input)) {
+        // Webhooks can arrive out of order. A later claim of success after a
+        // verified failure requires reconciliation, even for a legacy intent.
+        throw new DropshipError("DROPSHIP_AUTO_RELOAD_FAILURE_RECORDED",
+          "A failed automatic payment cannot be credited without reconciliation.",
+          { vendorId: input.vendorId, providerPaymentIntentId: input.referenceId, retryable: false });
+      }
       const fundingMethod = await assertFundingMethodCanBeUsed(client, {
         vendorId: input.vendorId,
         fundingMethodId: input.fundingMethodId ?? null,
@@ -286,6 +295,7 @@ export class PgDropshipWalletRepository
             referenceId: input.referenceId,
             requestHash: input.requestHash,
           });
+          await completeAutoReloadWithCredit(client, input, replay);
           await client.query("COMMIT");
           return {
             account,
@@ -328,6 +338,7 @@ export class PgDropshipWalletRepository
             rail: input.rail,
             occurredAt: input.occurredAt,
           });
+          await completeAutoReloadWithCredit(client, input, settled.ledgerEntry);
           await client.query("COMMIT");
           return {
             account: accrued?.account ?? settled.account,
@@ -344,6 +355,7 @@ export class PgDropshipWalletRepository
           referenceId: input.referenceId,
           requestHash: input.requestHash,
         });
+        await completeAutoReloadWithCredit(client, input, replay);
         await client.query("COMMIT");
         return {
           account,
@@ -402,6 +414,7 @@ export class PgDropshipWalletRepository
             occurredAt: input.occurredAt,
           })
         : null;
+      await completeAutoReloadWithCredit(client, input, ledgerEntry);
       await client.query("COMMIT");
       return {
         account: accrued?.account ?? updatedAccount,
@@ -410,7 +423,7 @@ export class PgDropshipWalletRepository
       };
     } catch (error) {
       await rollbackQuietly(client);
-      if (isUniqueViolation(error)) {
+      if (!input.autoReloadAttemptId && isUniqueViolation(error)) {
         const replay = await this.findLedgerReplayAfterUniqueConflict(input);
         if (replay) return replay;
       }
@@ -1274,7 +1287,19 @@ export class PgDropshipWalletRepository
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
+      // Match creditFunding's lock order. Read the ledger in a separate
+      // statement after any concurrent posting has released the account.
+      if (input.autoReload) {
+        const locked = await client.query(
+          "SELECT id FROM dropship.dropship_wallet_accounts WHERE vendor_id = $1 FOR UPDATE", [input.vendorId],
+        );
+        if (locked.rowCount !== 1) {
+          throw new DropshipError("DROPSHIP_WALLET_ACCOUNT_NOT_FOUND",
+            "No wallet for failed automatic payment.", { vendorId: input.vendorId });
+        }
+      }
       const ledgerEntry = await findFundingLedgerByReferenceWithClient(client, input);
+      if (input.autoReload) await recordAutoReloadFailure(client, input, ledgerEntry);
       if (!ledgerEntry) {
         // Nothing was recorded for this payment (a card declined at charge
         // time never reaches the ledger): nothing to void.
@@ -1959,53 +1984,119 @@ export class PgDropshipWalletRepository
         occurredAt: input.now,
       });
 
-      const staleCutoff = new Date(input.now.getTime() - 15 * 60 * 1000);
-      await client.query(
-        `UPDATE dropship.dropship_auto_reload_attempts
-         SET status = 'failed',
-             failure_code = 'STALE_IN_FLIGHT_EXPIRED',
-             failure_message = 'Auto-reload attempt expired without a recorded PaymentIntent.',
-             updated_at = $2
-         WHERE vendor_id = $1
-           AND status = 'in_flight'
-           AND provider_payment_intent_id IS NULL
-           AND created_at <= $3`,
-        [input.vendorId, input.now, staleCutoff],
-      );
-
-      const activeInFlight = await client.query<{ id: string | number }>(
-        `SELECT id
-         FROM dropship.dropship_auto_reload_attempts
-         WHERE vendor_id = $1
-           AND status = 'in_flight'
-         LIMIT 1`,
-        [input.vendorId],
-      );
-      if (activeInFlight.rows[0]) {
-        await client.query("COMMIT");
-        return { outcome: "skipped", skipReason: "auto_reload_already_in_flight" };
-      }
-
-      let effectiveKey = input.stripeIdempotencyKey;
-      const existingKey = await client.query<{ id: string | number; status: string }>(
-        `SELECT id, status
-         FROM dropship.dropship_auto_reload_attempts
-         WHERE stripe_idempotency_key = $1
-         LIMIT 1`,
-        [effectiveKey],
-      );
-      if (existingKey.rows[0]) {
-        if (existingKey.rows[0].status !== "failed") {
-          await client.query("COMMIT");
-          return { outcome: "skipped", skipReason: "auto_reload_already_in_flight" };
-        }
-        effectiveKey = `${effectiveKey}:retry:${Number(existingKey.rows[0].id)}:${input.now.getTime()}`;
-      }
-
       const decision = input.decideReload(lockedAccount);
       if (decision.outcome === "skipped") {
         await client.query("COMMIT");
         return decision;
+      }
+      const method = await assertFundingMethodCanBeUsed(client, input);
+      if (!method || method.rail !== input.rail || method.provider_customer_id !== input.providerCustomerId
+          || method.provider_payment_method_id !== input.providerPaymentMethodId) {
+        throw new DropshipError("DROPSHIP_AUTO_RELOAD_METHOD_CHANGED",
+          "The funding method changed before the auto-reload could be reserved.", { vendorId: input.vendorId });
+      }
+      // Match the configure path's method -> settings lock order. An edit made
+      // after the initial overview must invalidate the old charge decision.
+      const actual = await getAutoReloadSettingWithClient(client, input.vendorId, true);
+      const expected = input.authorization;
+      if (!actual?.enabled || !expected.enabled || actual.vendorId !== expected.vendorId
+          || actual.autoReloadSettingId !== expected.autoReloadSettingId
+          || actual.fundingMethodId !== expected.fundingMethodId
+          || actual.minimumBalanceCents !== expected.minimumBalanceCents
+          || actual.topUpAmountCents !== expected.topUpAmountCents
+          || actual.maxSingleReloadCents !== expected.maxSingleReloadCents
+          || actual.acknowledgedCardFeeBps !== expected.acknowledgedCardFeeBps
+          || actual.acknowledgedAt?.getTime() !== expected.acknowledgedAt?.getTime()
+          || actual.updatedAt.getTime() !== expected.updatedAt.getTime()) {
+        await client.query("COMMIT");
+        return { outcome: "skipped", skipReason: "auto_reload_authorization_changed" };
+      }
+
+      const request = {
+        version: 1,
+        vendorId: input.vendorId,
+        fundingMethodId: input.fundingMethodId,
+        providerCustomerId: input.providerCustomerId,
+        providerPaymentMethodId: input.providerPaymentMethodId,
+        rail: input.rail,
+        currency: input.currency,
+        reason: input.reason,
+        intakeId: input.intakeId,
+        requiredBalanceCents: input.requiredBalanceCents,
+        cardFeeBps: input.cardFeeBps,
+        creditAmountCents: decision.creditAmountCents,
+        cardFeeCents: decision.cardFeeCents,
+        chargedAmountCents: decision.chargedAmountCents,
+        stripeIdempotencyKey: input.stripeIdempotencyKey,
+      };
+      const { rows: [active] } = await client.query<{
+        id: string;
+        created_at: Date;
+        updated_at: Date;
+        provider_payment_intent_id: string | null;
+        stripe_idempotency_key: string;
+        request: unknown;
+        payment: unknown;
+      }>(
+        `SELECT a.id, a.created_at, a.updated_at, a.provider_payment_intent_id, a.stripe_idempotency_key,
+                (SELECT e.payload FROM dropship.dropship_audit_events e
+                 WHERE e.vendor_id = a.vendor_id AND e.entity_type = 'dropship_auto_reload_attempts'
+                   AND e.entity_id = a.id::text AND e.event_type = 'wallet_auto_reload_reserved') AS request,
+                (SELECT e.payload->'payment' FROM dropship.dropship_audit_events e
+                 WHERE e.vendor_id = a.vendor_id AND e.entity_type = 'dropship_auto_reload_attempts'
+                   AND e.entity_id = a.id::text AND e.event_type = 'wallet_auto_reload_unresolved'
+                   AND e.payload->'payment'->>'providerPaymentIntentId' = a.provider_payment_intent_id
+                 ORDER BY e.id DESC LIMIT 1) AS payment
+         FROM dropship.dropship_auto_reload_attempts a
+         WHERE a.vendor_id = $1 AND a.status = 'in_flight'
+         FOR UPDATE OF a`,
+        [input.vendorId],
+      );
+      if (active) {
+        const recovery = decideAutoReloadRecovery({
+          now: input.now,
+          createdAt: active.created_at,
+          lastClaimAt: active.updated_at,
+          sameRequest: active.stripe_idempotency_key === input.stripeIdempotencyKey
+            && isDeepStrictEqual(active.request, request),
+          knownIntent: active.provider_payment_intent_id !== null,
+          hasReceipt: active.payment !== null,
+        });
+        if (recovery === "busy") {
+          await client.query("COMMIT");
+          return { outcome: "skipped", skipReason: "auto_reload_already_in_flight" };
+        }
+        if (recovery === "review") {
+          throw new DropshipError("DROPSHIP_AUTO_RELOAD_RECONCILIATION_REQUIRED",
+            "Reconcile the unresolved payment before another auto-reload.",
+            { vendorId: input.vendorId, attemptId: active.id, classification: "permanent" });
+        }
+        const attemptId = parseAutoReloadAttemptId(active.id);
+        await client.query(
+          `UPDATE dropship.dropship_auto_reload_attempts SET updated_at = $2 WHERE id = $1`,
+          [attemptId, input.now],
+        );
+        await recordWalletAuditEvent(client, {
+          vendorId: input.vendorId, entityType: "dropship_auto_reload_attempts", entityId: active.id,
+          eventType: "wallet_auto_reload_reclaimed", payload: { recovery }, createdAt: input.now,
+        });
+        await client.query("COMMIT");
+        return {
+          ...decision, outcome: "claimed", attemptId, requestedAt: active.created_at,
+          stripeIdempotencyKey: active.stripe_idempotency_key, recordedPayment: active.payment,
+        };
+      }
+
+      const historical = await client.query<{ id: string }>(
+        `SELECT a.id FROM dropship.dropship_auto_reload_attempts a
+         WHERE a.vendor_id = $1 AND (${HISTORICAL_UNRESOLVED_AUTO_RELOAD_SQL})
+         ORDER BY a.id LIMIT 1`,
+        [input.vendorId],
+      );
+      if (historical.rows[0]) {
+        throw new DropshipError("DROPSHIP_AUTO_RELOAD_RECONCILIATION_REQUIRED",
+          "Reconcile the historical payment before another auto-reload.",
+          { vendorId: input.vendorId, attemptId: historical.rows[0].id, classification: "permanent" });
       }
 
       const inserted = await client.query<{ id: string | number }>(
@@ -2013,6 +2104,7 @@ export class PgDropshipWalletRepository
           (vendor_id, funding_method_id, rail, reason, credit_amount_cents, card_fee_cents,
            charged_amount_cents, currency, status, stripe_idempotency_key, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'in_flight', $9, $10, $10)
+         ON CONFLICT (stripe_idempotency_key) DO NOTHING
          RETURNING id`,
         [
           input.vendorId,
@@ -2023,68 +2115,55 @@ export class PgDropshipWalletRepository
           decision.cardFeeCents,
           decision.chargedAmountCents,
           input.currency,
-          effectiveKey,
+          input.stripeIdempotencyKey,
           input.now,
         ],
       );
+      if (!inserted.rows[0]) {
+        // A completed or historically failed key is never replaced with a new key.
+        await client.query("COMMIT");
+        return { outcome: "skipped", skipReason: "auto_reload_already_in_flight" };
+      }
+      const attemptId = parseAutoReloadAttemptId(inserted.rows[0].id);
+      await recordWalletAuditEvent(client, {
+        vendorId: input.vendorId, entityType: "dropship_auto_reload_attempts", entityId: String(attemptId),
+        eventType: "wallet_auto_reload_reserved", payload: request, createdAt: input.now,
+      });
       await client.query("COMMIT");
       return {
-        outcome: "claimed",
-        attemptId: Number(requiredRow(inserted.rows[0], "Auto-reload attempt insert did not return id.").id),
-        stripeIdempotencyKey: effectiveKey,
-        creditAmountCents: decision.creditAmountCents,
-        cardFeeCents: decision.cardFeeCents,
-        chargedAmountCents: decision.chargedAmountCents,
-        refill: decision.refill,
+        ...decision, outcome: "claimed", attemptId, requestedAt: input.now,
+        stripeIdempotencyKey: input.stripeIdempotencyKey, recordedPayment: null,
       };
     } catch (error) {
       await rollbackQuietly(client);
-      if (isUniqueViolation(error)) {
-        return { outcome: "skipped", skipReason: "auto_reload_already_in_flight" };
-      }
       throw error;
     } finally {
       client.release();
     }
   }
 
-  async completeAutoReloadAttempt(
-    input: CompleteDropshipAutoReloadAttemptRepositoryInput,
-  ): Promise<void> {
+  async failAutoReloadAttempt(input: FailDropshipAutoReloadAttemptRepositoryInput): Promise<void> {
+    // Only the current owner can report failure. A concurrent webhook or
+    // newer claim wins over a late timeout. The audit and status write are atomic.
     await this.dbPool.query(
-      `UPDATE dropship.dropship_auto_reload_attempts
-       SET status = $2,
-           provider_payment_intent_id = $3,
-           wallet_ledger_id = $4,
-           updated_at = $5
-       WHERE id = $1`,
+      `WITH changed AS (
+         UPDATE dropship.dropship_auto_reload_attempts
+         SET status = $4, provider_payment_intent_id = COALESCE(provider_payment_intent_id, $5),
+             failure_code = $6, failure_message = $7, updated_at = $8
+         WHERE id = $1 AND vendor_id = $2 AND updated_at = $3 AND status = 'in_flight'
+           AND (provider_payment_intent_id IS NULL OR provider_payment_intent_id = $5)
+         RETURNING vendor_id, id, updated_at
+       )
+       INSERT INTO dropship.dropship_audit_events
+         (vendor_id, entity_type, entity_id, event_type, actor_type, severity, payload, created_at)
+       SELECT vendor_id, 'dropship_auto_reload_attempts', id::text, $9, 'system', 'warning', $10::jsonb, updated_at
+       FROM changed`,
       [
-        input.attemptId,
-        input.status,
-        input.providerPaymentIntentId,
-        input.walletLedgerId,
-        input.now,
-      ],
-    );
-  }
-
-  async failAutoReloadAttempt(
-    input: FailDropshipAutoReloadAttemptRepositoryInput,
-  ): Promise<void> {
-    await this.dbPool.query(
-      `UPDATE dropship.dropship_auto_reload_attempts
-       SET status = 'failed',
-           provider_payment_intent_id = COALESCE($2, provider_payment_intent_id),
-           failure_code = $3,
-           failure_message = $4,
-           updated_at = $5
-       WHERE id = $1`,
-      [
-        input.attemptId,
-        input.providerPaymentIntentId ?? null,
-        input.failureCode,
-        input.failureMessage,
-        input.now,
+        input.attemptId, input.vendorId, input.claimedAt, input.declined ? "failed" : "in_flight",
+        input.providerPaymentIntentId, input.failureCode,
+        input.declined ? "Provider declined the charge." : "Payment requires reconciliation.",
+        input.now, input.declined ? "wallet_auto_reload_declined" : "wallet_auto_reload_unresolved",
+        JSON.stringify({ failureCode: input.failureCode, payment: input.payment }),
       ],
     );
   }
@@ -4070,6 +4149,7 @@ async function listFundingMethodsWithClient(
 async function getAutoReloadSettingWithClient(
   client: PoolClient,
   vendorId: number,
+  lockAuthorization = false,
 ): Promise<DropshipAutoReloadSettingRecord | null> {
   const result = await client.query<AutoReloadRow>(
     `SELECT id, vendor_id, funding_method_id, enabled, minimum_balance_cents,
@@ -4077,7 +4157,7 @@ async function getAutoReloadSettingWithClient(
             acknowledged_card_fee_bps, acknowledged_at, spend_rewards_first, created_at, updated_at
      FROM dropship.dropship_auto_reload_settings
      WHERE vendor_id = $1
-     LIMIT 1`,
+     LIMIT 1 ${lockAuthorization ? "FOR UPDATE" : ""}`,
     [vendorId],
   );
   return result.rows[0] ? mapAutoReloadRow(result.rows[0]) : null;
@@ -4117,6 +4197,101 @@ async function listLedgerWithClient(
     [vendorId, limit],
   );
   return result.rows.map(mapLedgerRow);
+}
+
+// Both sides hold the vendor's wallet lock. The indexed intent marker also
+// covers older Stripe payments that predate auto_reload_attempt_id metadata.
+async function readAutoReloadFailure(
+  client: PoolClient,
+  input: { vendorId: number; referenceId: string },
+): Promise<{ attempt_id: string | null } | undefined> {
+  const result = await client.query<{ attempt_id: string | null }>(
+    `SELECT payload->>'attemptId' AS attempt_id FROM dropship.dropship_audit_events
+     WHERE entity_type = 'stripe_payment_intent' AND entity_id = $1
+       AND event_type = 'wallet_auto_reload_provider_failed' AND vendor_id = $2
+     LIMIT 1`,
+    [input.referenceId, input.vendorId],
+  );
+  return result.rows[0];
+}
+
+async function recordAutoReloadFailure(
+  client: PoolClient,
+  input: FailDropshipPendingFundingRepositoryInput,
+  ledger: DropshipWalletLedgerRecord | null,
+): Promise<void> {
+  const reload = input.autoReload;
+  if (!reload) return;
+  const { attemptId } = reload;
+  const prior = await readAutoReloadFailure(client, input);
+  const conflict = () => new DropshipError("DROPSHIP_AUTO_RELOAD_FAILURE_CONFLICT",
+    "Payment failure does not match the automatic payment reservation.",
+    { vendorId: input.vendorId, attemptId, providerPaymentIntentId: input.referenceId, retryable: false });
+  if (prior) {
+    if (prior.attempt_id !== (attemptId === null ? null : String(attemptId))) throw conflict();
+    return;
+  }
+  if (attemptId !== null) {
+    const changed = await client.query(
+      `UPDATE dropship.dropship_auto_reload_attempts
+       SET status = 'failed', provider_payment_intent_id = $2,
+           failure_code = 'DROPSHIP_AUTO_RELOAD_PROVIDER_FAILED',
+           failure_message = 'Automatic payment failed at provider.', updated_at = $3
+       WHERE id = $1 AND vendor_id = $4 AND funding_method_id = $5 AND rail = $6
+         AND charged_amount_cents = $7 AND currency = $8 AND reason = $9
+         AND (provider_payment_intent_id IS NULL OR provider_payment_intent_id = $2)
+         AND wallet_ledger_id IS NOT DISTINCT FROM $10::integer`,
+      [attemptId, input.referenceId, input.occurredAt, input.vendorId, reload.fundingMethodId,
+        reload.rail, reload.chargedCents, reload.currency, reload.reason, ledger?.ledgerEntryId ?? null],
+    );
+    if (changed.rowCount !== 1) throw conflict();
+  }
+  await recordWalletAuditEvent(client, {
+    vendorId: input.vendorId, entityType: "stripe_payment_intent", entityId: input.referenceId,
+    eventType: "wallet_auto_reload_provider_failed",
+    payload: { ...reload, providerEventId: input.providerEventId, failureCode: input.failureCode,
+      ledgerEntryId: ledger?.ledgerEntryId ?? null, priorLedgerStatus: ledger?.status ?? null },
+    createdAt: input.occurredAt,
+  });
+}
+
+function parseAutoReloadAttemptId(raw: string | number): number {
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new DropshipError("DROPSHIP_AUTO_RELOAD_INVALID_ID", "Invalid auto-reload reservation id.");
+  }
+  return id;
+}
+
+/** Both the synchronous response and a verified webhook enter this same ledger transaction. */
+async function completeAutoReloadWithCredit(
+  client: PoolClient,
+  input: CreateDropshipWalletFundingLedgerInput,
+  ledger: DropshipWalletLedgerRecord,
+): Promise<void> {
+  if (input.autoReloadAttemptId === undefined) return;
+  const result = await client.query(
+    `UPDATE dropship.dropship_auto_reload_attempts
+     SET status = $8, provider_payment_intent_id = $9, wallet_ledger_id = $10,
+         failure_code = NULL, failure_message = NULL, updated_at = $11
+     WHERE id = $1 AND vendor_id = $2 AND funding_method_id = $3 AND rail = $4
+       AND currency = $5 AND credit_amount_cents = $6 AND card_fee_cents = $7
+       AND status IN ('in_flight', 'processing', 'succeeded')
+       AND (provider_payment_intent_id IS NULL OR provider_payment_intent_id = $9)
+       AND (wallet_ledger_id IS NULL OR wallet_ledger_id = $10)
+       AND $12::text = 'stripe_payment_intent'`,
+    [
+      input.autoReloadAttemptId, input.vendorId, input.fundingMethodId, input.rail,
+      input.currency, input.amountCents, input.cardFee?.feeCents ?? 0,
+      ledger.status === "settled" ? "succeeded" : "processing", input.referenceId,
+      ledger.ledgerEntryId, input.occurredAt, input.referenceType,
+    ],
+  );
+  if (result.rowCount !== 1) {
+    throw new DropshipError("DROPSHIP_AUTO_RELOAD_CREDIT_CONFLICT",
+      "Funding credit does not match its auto-reload reservation.",
+      { vendorId: input.vendorId, attemptId: input.autoReloadAttemptId });
+  }
 }
 
 async function recordWalletAuditEvent(

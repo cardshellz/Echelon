@@ -1,6 +1,7 @@
 import { createHash } from "crypto";
 import { z } from "zod";
 import { DropshipError } from "../domain/errors";
+import { cancellationNeedsReview, UNCONFIRMED_CANCELLATION } from "../domain/remote-cancellation";
 import type { DropshipClock, DropshipLogger } from "./dropship-ports";
 import { createDropshipPlatformLogger } from "./dropship-platform-logger";
 import type {
@@ -37,8 +38,7 @@ export interface DropshipOrderCancellationCandidate {
     | "marketplace_cancellation_processing";
   /**
    * Whether every line of the marketplace order sold through one of the
-   * store's dropship listings. `null` when the platform's orders are not
-   * checked this way (only eBay orders are).
+   * store's dropship listings. Unknown ownership must stop dispatch.
    */
   onlyDropshipLines: boolean | null;
 }
@@ -63,6 +63,7 @@ export interface DropshipOrderCancellationRepository {
     now: Date;
     errorCode: string;
     errorMessage: string;
+    externalCancellationId?: string | null;
     retryable: boolean;
   }): Promise<void>;
 }
@@ -103,11 +104,21 @@ export class DropshipOrderCancellationService {
 
     for (const candidate of candidates) {
       result.attempted += 1;
+      let receipt: string | null = null;
+      let submitted = false;
       try {
         assertCancellationCoversOnlyDropshipLines(candidate);
+        if (candidate.cancellationStatus === "marketplace_cancellation_processing") {
+          throw new DropshipError(UNCONFIRMED_CANCELLATION, "Previous worker stopped before recording an outcome. Verify the store before further action.");
+        }
+        submitted = true;
         const cancellation = await this.deps.marketplaceCancellation.cancelOrder(
           buildCancellationRequest(candidate),
         );
+        receipt = cancellation.externalCancellationId;
+        if (cancellation.status !== "cancelled" && cancellation.status !== "already_cancelled") {
+          throw new DropshipError(UNCONFIRMED_CANCELLATION, "The store has not confirmed cancellation. Verify the existing request before further action.");
+        }
         await this.deps.repository.recordMarketplaceCancellationSuccess({
           candidate,
           workerId: parsed.workerId,
@@ -130,13 +141,14 @@ export class DropshipOrderCancellationService {
           },
         });
       } catch (error) {
-        const classified = classifyCancellationError(error);
+        const classified = classifyCancellationError(error, submitted);
         await this.deps.repository.recordMarketplaceCancellationFailure({
           candidate,
           workerId: parsed.workerId,
           now: this.deps.clock.now(),
           errorCode: classified.code,
           errorMessage: classified.message,
+          externalCancellationId: receipt,
           retryable: classified.retryable,
         });
         if (classified.retryable) {
@@ -178,10 +190,10 @@ export function assertCancellationCoversOnlyDropshipLines(
     "intakeId" | "storeConnectionId" | "externalOrderId" | "onlyDropshipLines"
   >,
 ): void {
-  if (candidate.onlyDropshipLines !== false) return;
+  if (candidate.onlyDropshipLines === true) return;
   throw new DropshipError(
     NON_DROPSHIP_LINES_CANCELLATION_CODE,
-    "The marketplace order has lines that are not this store's dropship listings, so Echelon will not cancel it. Review the order.",
+    "Exclusive dropship ownership could not be verified for every line. Review the order without cancelling it.",
     {
       intakeId: candidate.intakeId,
       storeConnectionId: candidate.storeConnectionId,
@@ -267,12 +279,19 @@ function parseProcessCancellationsInput(
   return result.data;
 }
 
-function classifyCancellationError(error: unknown): {
+function classifyCancellationError(error: unknown, submitted: boolean): {
   code: string;
   message: string;
   retryable: boolean;
 } {
   if (error instanceof DropshipError) {
+    if (cancellationNeedsReview(error.code, error.context?.status)) {
+      return {
+        code: UNCONFIRMED_CANCELLATION,
+        message: "Remote outcome unknown. Verify the original request with the marketplace before further action.",
+        retryable: false,
+      };
+    }
     return {
       code: error.code,
       message: error.message,
@@ -280,9 +299,9 @@ function classifyCancellationError(error: unknown): {
     };
   }
   return {
-    code: "DROPSHIP_MARKETPLACE_ORDER_CANCELLATION_UNEXPECTED_ERROR",
-    message: error instanceof Error ? error.message : String(error),
-    retryable: true,
+    code: submitted ? UNCONFIRMED_CANCELLATION : "DROPSHIP_MARKETPLACE_ORDER_CANCELLATION_UNEXPECTED_ERROR",
+    message: submitted ? "Cancellation outcome unknown. Check the marketplace before further action." : "Cancellation could not be prepared.",
+    retryable: !submitted,
   };
 }
 

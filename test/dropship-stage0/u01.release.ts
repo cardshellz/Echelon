@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 import { build } from "esbuild";
 import { fileURLToPath } from "node:url";
 
@@ -69,6 +69,28 @@ function dashboard(id: 1 | 2, availableBalanceCents: number) {
 }
 
 test("U01 | same-tab sign-in never renders the previous vendor's dashboard", async ({ context, page }) => {
+  await exerciseVendorSwitch(context, page);
+});
+
+test("U01 | a second tab shields the previous vendor through logout, cookie rotation and a late wallet read", async ({ context, page }) => {
+  await exerciseVendorSwitch(context, page, await context.newPage());
+});
+
+function watchPrivateData(page: Page, privateText: string[]) {
+  // Record even brief exposures that a retrying negative assertion could miss.
+  return page.evaluateHandle(markers => {
+    const seen = new Set<string>();
+    const check = () => {
+      const text = document.body.textContent ?? "";
+      for (const marker of markers) if (text.includes(marker)) seen.add(marker);
+    };
+    new MutationObserver(check).observe(document.body, { subtree: true, childList: true, characterData: true });
+    check();
+    return seen;
+  }, privateText);
+}
+
+async function exerciseVendorSwitch(context: BrowserContext, page: Page, other?: Page) {
   // The real ops entry runs in memory. No listener, .env, server, or network passthrough.
   const bundle = await build({
     entryPoints: [fileURLToPath(new URL("../../client/src/ops-main.tsx", import.meta.url))],
@@ -77,13 +99,19 @@ test("U01 | same-tab sign-in never renders the previous vendor's dashboard", asy
   });
   const first = dashboard(1, 98765);
   const second = dashboard(2, 1234);
-  let session: typeof first | null = first;
+  const cookieName = "synthetic_u01";
+  await context.addCookies([{ name: cookieName, value: "first", url: origin, httpOnly: true, sameSite: "Lax" }]);
+  let signedOut = false;
+  const logoutResponse = Promise.withResolvers<void>();
+  const walletResponse = Promise.withResolvers<void>();
+  const walletUrl = origin + "/api/dropship/wallet?limit=5";
   const pending = new Set<string>();
   const errors: string[] = [];
   const home = Promise.withResolvers<void>();
   const details = Promise.withResolvers<void>();
 
   page.on("pageerror", error => errors.push(error.message));
+  other?.on("pageerror", error => errors.push(error.message));
   await page.clock.setFixedTime(new Date(timestamp));
   await context.route("**/*", async route => {
     const request = route.request();
@@ -91,16 +119,26 @@ test("U01 | same-tab sign-in never renders the previous vendor's dashboard", asy
     const path = url.pathname + url.search;
     const key = request.method() + " " + path;
     if (url.origin === origin) {
-      if (key === "GET /dropship-portal/dashboard") {
+      if (key === "GET /dropship-portal/dashboard" || key === "GET /dropship-portal/home") {
         return route.fulfill({
           contentType: "text/html",
           body: '<!doctype html><div id="root"></div><script src="/ops.js"></script>',
         });
       }
       if (key === "GET /ops.js") return route.fulfill({ contentType: "text/javascript", body: bundle.outputFiles[0].text });
+      // Use Chrome's cookie jar, not the page that made the request, to resolve the vendor.
+      const headers = await request.allHeaders();
+      const cookie = headers.cookie;
+      const session = cookie === cookieName + "=second" ? second
+        : cookie === cookieName + "=first" && !signedOut ? first : null;
+      if (session && (session.responses.has(path) || key === "POST /api/dropship/auth/logout") &&
+          headers["x-dropship-member-id"] !== session.principal.memberId) {
+        errors.push("Unexpected member precondition on " + key);
+      }
       if (key === "GET /api/dropship/auth/me") return route.fulfill({ json: { principal: session?.principal ?? null, sensitiveProofs: {} } });
       if (session === first && key === "POST /api/dropship/auth/logout") {
-        session = null;
+        if (other) await logoutResponse.promise;
+        signedOut = true;
         return route.fulfill({ json: { success: true } });
       }
       if (!session && key === "POST /api/dropship/auth/email/status" && request.postDataJSON()?.email === second.email) {
@@ -108,12 +146,17 @@ test("U01 | same-tab sign-in never renders the previous vendor's dashboard", asy
       }
       if (!session && key === "POST /api/dropship/auth/login/password") {
         expect(request.postDataJSON()).toEqual({ email: second.email, password });
-        session = second;
-        return route.fulfill({ json: { principal: second.principal } });
+        return route.fulfill({
+          headers: { "Set-Cookie": cookieName + "=second; HttpOnly; SameSite=Lax; Path=/" },
+          json: { principal: second.principal },
+        });
       }
       if (request.method() === "GET" && session?.responses.has(path)) {
         const json = session.responses.get(path);
-        if (session === second) {
+        if (other && request.frame().page() === other && session === first && request.url() === walletUrl) {
+          await walletResponse.promise;
+        }
+        if (session === second && request.frame().page() === page) {
           pending.add(path);
           await (path === onboardingPath ? home.promise : details.promise);
         }
@@ -127,23 +170,35 @@ test("U01 | same-tab sign-in never renders the previous vendor's dashboard", asy
   await page.goto(origin + "/dropship-portal/dashboard");
   const privateText = [first.email, first.businessName, first.externalOrderNumber, first.storeName, "$987.65"];
   for (const marker of privateText) await expect(page.getByText(marker).first()).toBeVisible();
+  const otherWallet = other?.waitForRequest(walletUrl);
+  if (other) {
+    await other.goto(origin + "/dropship-portal/dashboard");
+    await otherWallet;
+    for (const marker of privateText) await expect(other.getByText(marker).first()).toBeVisible();
+    // The overview already shows A's balance. The independent wallet request has yet to complete.
+    await expect(other.getByText("Available not loaded")).toBeVisible();
+    await page.bringToFront();
+  }
+  const logoutStarted = page.waitForRequest(origin + "/api/dropship/auth/logout");
   await page.getByRole("button", { name: "Sign out" }).click();
+  await logoutStarted;
+  if (other) {
+    try {
+      await expect.soft.poll(async () => {
+        const text = await other.locator("body").innerText();
+        return privateText.filter(marker => text.includes(marker));
+      }, { message: "Private data visible in other tab during sign-out" }).toEqual([]);
+    } finally {
+      logoutResponse.resolve();
+    }
+  }
+  const otherExposed = other && await watchPrivateData(other, privateText);
   await page.locator("#dropship-email").fill(second.email);
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   await page.getByRole("button", { name: "Continue with password" }).click();
   await page.locator("#dropship-password").fill(password);
 
-  // Record even brief exposures that a retrying negative assertion could miss.
-  const exposed = await page.evaluateHandle(markers => {
-    const seen = new Set<string>();
-    const check = () => {
-      const text = document.body.textContent ?? "";
-      for (const marker of markers) if (text.includes(marker)) seen.add(marker);
-    };
-    new MutationObserver(check).observe(document.body, { subtree: true, childList: true, characterData: true });
-    check();
-    return seen;
-  }, privateText);
+  const exposed = await watchPrivateData(page, privateText);
   try {
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect.poll(() => pending.has(onboardingPath)).toBe(true);
@@ -161,5 +216,23 @@ test("U01 | same-tab sign-in never renders the previous vendor's dashboard", asy
     await expect(page.getByText(marker).first()).toBeVisible();
   }
   expect(await exposed.evaluate(seen => [...seen]), "Previous vendor data through refresh").toEqual([]);
+  if (other && otherExposed && otherWallet) {
+    expect((await context.cookies(origin)).find(cookie => cookie.name === cookieName)?.value).toBe("second");
+    walletResponse.resolve();
+    // A cancelled read has no response. Wait for a delivered read to finish before checking the DOM.
+    const response = await (await otherWallet).response();
+    await response?.finished();
+    await other.bringToFront();
+    const reopen = other.getByRole("button", { name: "Reopen .ops" });
+    await expect(other.locator("#dropship-email").or(other.getByText(second.email).last()).or(reopen)).toBeVisible();
+    await other.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    expect(await otherExposed.evaluate(seen => [...seen]), "Previous vendor data in other tab").toEqual([]);
+    if (await reopen.isVisible()) {
+      await reopen.click();
+      await expect(other.getByText(second.email).last()).toBeVisible();
+      await expect(other.getByText("Available $12.34")).toBeVisible();
+      for (const marker of privateText) await expect(other.getByText(marker)).toHaveCount(0);
+    }
+  }
   expect(errors).toEqual([]);
-});
+}
