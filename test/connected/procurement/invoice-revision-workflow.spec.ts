@@ -80,3 +80,32 @@ test("review invoice #8, correct the payment record and retain the existing duty
   expect(splits.reduce((sum, row) => sum + BigInt(row.allocated_cents), BigInt(0))).toBe(BigInt(1277253));
   expect(after.lots).toEqual(before.lots);
 });
+
+test("previewing a grouped replacement wire for the corrected bill posts no payment", async ({ page, backend }, info) => {
+  const actor = backend.actors.find(row => row.id === "connected-admin");
+  if (!actor) throw new Error("Missing connected administrator");
+  const { invoiceId } = await backend.control<{ invoiceId: number }>("seed-invoice-line-comparison", { scenario: "stale_product_rate" });
+  await login(page, backend, actor);
+  const before = await state(backend);
+  await page.goto(backend.url + "/ap-invoices/" + invoiceId + "?tab=lines");
+  await page.getByRole("button", { name: "Correct ORIGINAL-WIRE", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Amount (USD)").fill("66,007.25");
+  await dialog.getByLabel("Supporting reference").fill("Synthetic bank confirmation");
+  await dialog.getByLabel("Reason for revision").fill("Verify exact grouped amount on the original wire");
+  await expect(dialog.getByLabel("Payment reference")).toHaveValue("");
+  await dialog.getByRole("button", { name: "Review changes" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("payment reference for the replacement payment");
+  await expect(dialog.getByLabel("Amount (USD)")).toHaveValue("66,007.25");
+  await dialog.getByLabel("Payment reference").fill("SYNTHETIC-WIRE-92");
+  const response = page.waitForResponse(result => result.url().endsWith("/api/vendor-invoices/" + invoiceId + "/revisions/preview"));
+  await dialog.getByRole("button", { name: "Review changes" }).click();
+  const review = await response;
+  expect(review.request().postDataJSON().paymentPlan).toMatchObject({
+    replacePaymentId: 92, payments: [{ totalAmountCents: 6600725, referenceNumber: "SYNTHETIC-WIRE-92" }],
+  });
+  expect(review.status(), await review.text()).toBe(200);
+  await expect(dialog.getByRole("row", { name: /Balance/ })).toContainText("$0.00");
+  await dialog.screenshot({ path: info.outputPath("wire-review.png") });
+  expect(await state(backend)).toEqual(before);
+});

@@ -156,8 +156,14 @@ export function createApPaymentCommandClient(generateKey: () => string, store: R
 }
 /** Reject rounding, exponent syntax, negative amounts and unsafe cents. */
 export function parsePaymentAmount(raw: string): number {
-  const value = raw.trim();
-  if (!/^(?:\d+|\d*\.\d{1,2})$/.test(value)) throw new Error("Enter a nonnegative amount with at most two decimal places.");
+  const input = raw.trim();
+  // A decimal point disambiguates US grouping from a decimal comma. Validate
+  // the complete grouping before removing separators, including pasted amounts.
+  const grouped = /^[1-9]\d{0,2}(?:,\d{3})+\.\d{1,2}$/.test(input);
+  const value = grouped ? input.replace(/,/g, "") : input;
+  if (!/^(?:\d+|\d*\.\d{1,2})$/.test(value)) {
+    throw new Error("Enter a nonnegative amount with at most two decimal places. Use 1000 or 1,000.00.");
+  }
   const [whole, fraction = ""] = value.split(".");
   const amount = BigInt(whole || "0") * BigInt(100) + BigInt(fraction.padEnd(2, "0"));
   if (amount > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("The payment amount exceeds the supported range.");

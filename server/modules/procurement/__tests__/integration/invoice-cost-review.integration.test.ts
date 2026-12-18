@@ -17,7 +17,7 @@ const url = process.env.ECHELON_TEST_DATABASE_URL;
 const integration = url && process.env.ECHELON_TEST_DATABASE_DISPOSABLE === "true" ? describe : describe.skip;
 const NOW = new Date("2026-09-07T12:00:00Z");
 const TABLES = [schema.users, schema.authRoles, schema.authPermissions, schema.authUserRoles, schema.authRolePermissions,
-  schema.vendors, schema.vendorInvoices, schema.supplierCredits, schema.supplierCreditLines,
+  schema.vendors, schema.purchaseOrders, schema.purchaseOrderLines, schema.vendorInvoices, schema.supplierCredits, schema.supplierCreditLines,
   ...supplierReturnReadFixtureTables, schema.supplierCreditApplications, schema.supplierCreditApplicationReversals, schema.purchaseTaxTypes, schema.vendorInvoiceLineTaxes, schema.vendorInvoiceLines];
 
 // The command, advisory lock, version check, audit and durable command repository

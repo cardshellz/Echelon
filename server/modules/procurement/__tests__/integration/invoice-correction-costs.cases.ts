@@ -54,8 +54,8 @@ export function registerInvoiceCorrectionCostCases(fixture: {
     return { sourceVersion: context.sourceVersion, quantityPieces: 100, unitCostMills: 12000, lineTotalCents: 13000,
       ...(context.closedPurchaseOrder ? { closedPurchaseOrderConfirmed: true } : {}), ...overrides };
   }
-  async function post(path: string, body: unknown, key?: string) {
-    const response = await requestLocalHttp(endpoint() + path, { method: "POST", headers: {
+  async function post(path: string, body: unknown, key?: string, lineId?: number) {
+    const response = await requestLocalHttp(endpoint(lineId) + path, { method: "POST", headers: {
       "Content-Type": "application/json", ...(key ? { "Idempotency-Key": key } : {}),
     }, body: JSON.stringify(body) });
     return { status: response.status, body: await response.json(), replayed: response.headers.get("Idempotency-Replayed") };
@@ -122,13 +122,53 @@ export function registerInvoiceCorrectionCostCases(fixture: {
       expect(await snapshot()).toEqual(before);
     });
 
+    it("blocks a stale product rate at both HTTP boundaries and repairs only line eight after explicit review", async () => {
+      actorId = fixture.actorId;
+      await query("INSERT INTO inventory.warehouse_settings(warehouse_code,require_approval) VALUES('DEFAULT',false)");
+      const { varianceLineId } = await seedInvoiceLineComparison(fixture.pool(), "stale_product_rate");
+      const context = await read(varianceLineId);
+      expect(context.current).toMatchObject({ beforeQuantity: 25000, recordedUnitCostMills: 5023, invoiceLineAmountCents: 1250000,
+        beforeCostComponents: { productMills: 125000000 }, beforeMatch: "price_discrepancy" });
+      const previous = await snapshot();
+      const unchanged = await physical();
+      const stale: InvoiceQuantityPreviewRequest = { sourceVersion: context.sourceVersion, quantityPieces: 25000, unitCostMills: 5023,
+        lineTotalCents: 1250000, closedPurchaseOrderConfirmed: true, costComponents: {
+          packagingTreatment: "included_in_product", productMills: 125000000, packagingMills: 0, adjustmentMills: 0,
+        } };
+      const rejection = { status: 422, body: { code: "INVOICE_PRODUCT_PRICE_MISMATCH" } };
+      expect(await post("/preview", stale, undefined, varianceLineId)).toMatchObject(rejection);
+      const corrected = { ...stale, unitCostMills: 5000 };
+      const previewResponse = await post("/preview", corrected, undefined, varianceLineId);
+      expect(previewResponse.status).toBe(200);
+      const preview = invoiceQuantityPreviewSchema.parse(previewResponse.body);
+      expect(preview).toMatchObject({ afterUnitCostMills: 5000, afterMatch: "matched", afterInvoiceAmountCents: 6600725,
+        paidAmountCents: 6020100, afterBalanceCents: 580625, afterCostComponents: { productMills: 125000000 } });
+      const approval = { previewVersion: preview.previewVersion, approvalConfirmed: true, reason: "Reconcile supplier product rate against confirmed totals" };
+      const rejectedKey = randomUUID();
+      const rejected = { ...stale, ...approval };
+      expect(await post("", rejected, rejectedKey, varianceLineId)).toMatchObject(rejection);
+      expect(await post("", rejected, rejectedKey, varianceLineId)).toMatchObject({ ...rejection, replayed: "true" });
+      expect(await snapshot()).toEqual(previous);
+      const key = randomUUID();
+      const body = { ...corrected, ...approval };
+      expect((await post("", body, key, varianceLineId)).status).toBe(200);
+      expect((await read(varianceLineId)).current).toMatchObject({ beforeQuantity: 25000, recordedUnitCostMills: 5000,
+        invoiceLineAmountCents: 1250000, beforeMatch: "matched", invoiceAmountCents: 6600725, paidAmountCents: 6020100,
+        balanceCents: 580625, beforeCostComponents: { productMills: 125000000, packagingMills: 0 } });
+      expect(await physical()).toEqual(unchanged);
+      const saved = await snapshot();
+      expect(await post("", body, key, varianceLineId)).toMatchObject({ status: 200, replayed: "true" });
+      expect(await snapshot()).toEqual(saved);
+    });
+
     async function prepareWithTax() {
       await prepare();
       expect((await read()).tax).toEqual({ configuredTypeCount: 0, entries: [] });
       await query(`INSERT INTO procurement.purchase_tax_types(id,code,name,treatment,revision,created_at,updated_at,updated_by)
         VALUES(1,'VAT','Supplier VAT','recoverable',1,$1,$1,$2)`, [fixture.at, actorId]);
       await query(`INSERT INTO procurement.vendor_invoice_line_taxes(vendor_invoice_line_id,tax_type_id,amount_mills) VALUES(72,1,50000);
-        UPDATE procurement.vendor_invoice_lines SET cost_component_evidence='{"contractVersion":1,"packagingTreatment":"separate","productMills":1150000,"packagingMills":100000,"adjustmentMills":50000,"source":"operator_review"}'::jsonb WHERE id=72`);
+        UPDATE procurement.vendor_invoice_lines SET unit_cost_mills=11500,unit_cost_cents=115,
+          cost_component_evidence='{"contractVersion":1,"packagingTreatment":"separate","productMills":1150000,"packagingMills":100000,"adjustmentMills":50000,"source":"operator_review"}'::jsonb WHERE id=72`);
     }
 
     it("shows existing taxes and preserves them on a quantity-only invoice correction", async () => {
@@ -137,7 +177,7 @@ export function registerInvoiceCorrectionCostCases(fixture: {
       expect(context.tax).toEqual({ configuredTypeCount: 1, entries: [
         { taxTypeId: 1, amountMills: 50000, name: "Supplier VAT", code: "VAT", treatment: "recoverable" },
       ] });
-      const { request } = await reviewed();
+      const { request } = await reviewed({ unitCostMills: 11500 });
       expect((await post("", request, randomUUID())).status).toBe(200);
       const after = await read();
       expect(after.tax).toEqual(context.tax);
@@ -257,7 +297,9 @@ export function registerInvoiceCorrectionCostCases(fixture: {
     });
 
     it("keeps a bill with missing supplier amounts as a durable cost review instead of pricing unknown costs", async () => {
-      await prepare(); const unchanged = await physical(), { preview, request } = await reviewed({ lineTotalCents: 15000 });
+      await prepare();
+      await query("UPDATE procurement.vendor_invoice_lines SET cost_component_evidence=NULL WHERE id=72");
+      const unchanged = await physical(), { preview, request } = await reviewed({ lineTotalCents: 15000, unitCostMills: 15000 });
       expect(preview).toMatchObject({ afterCostComponents: null, costing: { applications: [{ status: "review_required" }, { status: "review_required" }] } });
       expect(preview.costing?.inventoryValues.every(row => row.onHandValueMills.before === row.onHandValueMills.after)).toBe(true);
       expect((await post("", request, randomUUID())).status).toBe(200); expect(await physical()).toEqual(unchanged);
@@ -312,7 +354,7 @@ export function registerInvoiceCorrectionCostCases(fixture: {
     });
 
     it("allows one of two concurrently approved, separately reviewed corrections", async () => {
-      await prepare(); const first = await reviewed(), second = await reviewed({ lineTotalCents: 15000,
+      await prepare(); const first = await reviewed(), second = await reviewed({ lineTotalCents: 15000, unitCostMills: 14000,
         costComponents: { packagingTreatment: "separate", productMills: 1400000, packagingMills: 100000, adjustmentMills: 0 } });
       const results = await Promise.all([post("", first.request, randomUUID()), post("", second.request, randomUUID())]);
       expect(results.map(row => row.status).sort()).toEqual([200, 409]);

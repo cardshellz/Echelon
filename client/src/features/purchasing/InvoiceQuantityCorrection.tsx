@@ -8,7 +8,8 @@ import { z } from "zod";
 import { invoiceQuantityContextSchema, invoiceQuantityPreviewSchema, invoiceQuantityApprovalRequestSchema, invoiceQuantityResultSchema,
   type InvoiceQuantityContext, type InvoiceQuantityPreview, type InvoiceQuantityApprovalRequest, type InvoiceQuantityResult, type InvoiceQuantityPreviewRequest } from "@shared/procurement/invoice-quantity-correction";
 import { createPortal } from "react-dom";
-import { calculatedLineCosts, initialLineCosts, displayMills } from "./invoice-line-costs";
+import { displayMills } from "./invoice-line-costs";
+import { editInvoicePricing, initialInvoicePricing, invoicePricingIssue, savedProductConflict, type PricingEdit } from "./invoice-line-pricing-draft";
 import { ReviewEditor, type ReviewLine } from "./InvoiceLineCostReview";
 import { PurchaseTaxReview } from "./PurchaseTaxReview";
 import { invoiceCostComponentsFromForm } from "@/lib/invoice-cost-review-form";
@@ -104,11 +105,8 @@ function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClos
   const [unresolved, setUnresolved] = useState<Intent | null>(recovery.current.intent);
   const active = useRef<Intent | null>(recovery.current.intent);
   const queryClient = useQueryClient();
-  const [quantity, setQuantity] = useState(String(context.current.beforeQuantity));
-  const [unitPrice, setUnitPrice] = useState(exactMoneyAsInput(context.current.recordedUnitCostMills, 4));
-  const [lineAmount, setLineAmount] = useState(exactMoneyAsInput(context.current.invoiceLineAmountCents, 2));
-  const [includeCosts, setIncludeCosts] = useState(false);
-  const [costForm, setCostForm] = useState(() => initialLineCosts(context));
+  const [pricing, setPricing] = useState(() => initialInvoicePricing(context));
+  const { quantity, unitPrice, lineAmount, includeCosts, form: costForm } = pricing;
   const [costReviewing, setCostReviewing] = useState(false);
   const [costBusy, setCostBusy] = useState(false);
   const [line] = useState(row.invoiceLine);
@@ -160,6 +158,15 @@ function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClos
     },
   });
   const draft = invoiceLineDraft({ quantity, unitPrice, lineAmount }, context.current);
+  const pricingIssue = invoicePricingIssue(context, pricing, draft);
+  function editPricing(edit: PricingEdit) {
+    setPricing(previous => editInvoicePricing(context, previous, edit));
+    setReview(null);
+    setConfirmed(false);
+    setError(null);
+    preview.reset();
+    approve.reset();
+  }
   const costEvidenceMissing = line && includeCosts && draft.valid && !draft.changed
     && (!costFingerprintSchema.safeParse(line.costReviewVersion).success || line.lineTotalCents !== context.current.invoiceLineAmountCents);
   const blocked = !context.canApprove ? "An Administrator with purchasing approval permission must confirm this correction." : context.blockedReason ?? (!supportsEconomics ? "Current financial evidence is unavailable. Reload the invoice before editing." : null);
@@ -171,16 +178,16 @@ function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClos
   const validReason = reason.trim().length >= 10 && reason.trim().length <= 2000;
   const costBlock = costEvidenceMissing ? "Current cost evidence is unavailable. Reload the invoice to check the amounts."
     : line && includeCosts && context.currency !== "USD" ? "This currency requires separate cost review." : null;
-  const canSave = !locked && !blocked && !costBlock && reviewedChange && !!review?.previewVersion && !!review?.costing && validReason && confirmed;
+  const canSave = !locked && !blocked && !costBlock && !pricingIssue && reviewedChange && !!review?.previewVersion && !!review?.costing && validReason && confirmed;
   const guidance = blocked ?? costBlock ?? recovery.current.error ?? (stale ? "Reload the invoice and review its latest values."
     : preview.isPending ? "Reviewing your changes…"
-    : !draft.valid ? draft.message
-    : !draft.changed && !includeCosts ? "No changes to save. Edit the quantity, unit price or line amount above."
+    : pricingIssue ? pricingIssue
+    : draft.valid && !draft.changed && !includeCosts ? "No changes to save. Edit the quantity, unit price or line amount above."
     : !review ? "Review your changes before saving."
     : !validReason ? "Enter a reason of at least 10 characters."
     : !confirmed ? "Confirm the reviewed changes below to enable Save." : null);
   function updatePreview() {
-    if (locked || blocked || costBlock) return;
+    if (locked || blocked || costBlock || pricingIssue) return;
     if (!draft.valid) { setError(draft.message); return; }
     if (!draft.changed && !includeCosts) return;
     try {
@@ -209,16 +216,15 @@ function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClos
   const hasPendingEdit = !draft.valid || draft.changed || includeCosts;
   // A cost-only edit keeps its own approval record and never rematches the bill.
   // A combined correction uses one versioned command, never two successive saves.
-  const costAllowed = !!line && !costBlock && context.canApprove && context.currency === "USD"
-    && row.invoiceStatus !== "voided" && draft.valid && !draft.changed;
-  const costOnly = costAllowed && includeCosts && !impact && !recovery.current.error;
+  // Temporary imbalances must not lock the inputs needed to finish a split.
+  // A cost-only approval is available only once the bill and price are unchanged.
+  const canEditCosts = !!line && context.canApprove && context.currency === "USD" && row.invoiceStatus !== "voided";
+  const costOnly = canEditCosts && !costBlock && draft.valid && !draft.changed && includeCosts && !impact && !recovery.current.error;
   const showDifference = context.poComparison && draft.valid && current.otherInvoicedQuantity === 0
     && draft.quantityPieces === current.orderedQuantity && context.poComparison.lineTotalCents != null
     && draft.lineTotalCents !== context.poComparison.lineTotalCents;
   const isMismatch = current.beforeMatch !== "matched" && current.beforeMatch !== "pending";
-  const hasProposal = !current.beforeCostComponents && context.poComparison?.suggestedCosts;
-  const useCalculation = !includeCosts && !current.beforeCostComponents && (!hasProposal || !draft.valid || draft.changed);
-  const visibleForm = useCalculation ? calculatedLineCosts(draft, tax?.entries ?? []) : costForm;
+  const savedConflict = !pricing.error && pricing.basis === "source" && savedProductConflict(context);
   const controls = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (row.inlineTargetId && (impact || costReviewing)) controls.current?.scrollIntoView({ block: "nearest" });
@@ -231,13 +237,21 @@ function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClos
     {!impact && !costReviewing && <>
     <fieldset disabled={locked || !!blocked} className="space-y-2">
       <div className="grid gap-3 sm:grid-cols-3">
-        <div><Label htmlFor={`invoice-quantity-${context.invoiceLineId}`}>Invoice quantity (pieces)</Label><Input id={`invoice-quantity-${context.invoiceLineId}`} inputMode="numeric" value={quantity} onChange={event => { setQuantity(event.target.value); setReview(null); setConfirmed(false); setError(null); }} /></div>
-        <div><Label htmlFor={`invoice-unit-price-${context.invoiceLineId}`}>Product unit price ({context.currency})</Label><Input id={`invoice-unit-price-${context.invoiceLineId}`} inputMode="decimal" value={unitPrice} onChange={event => { setUnitPrice(event.target.value); setReview(null); setConfirmed(false); setError(null); }} /></div>
-        <div><Label htmlFor={`invoice-line-amount-${context.invoiceLineId}`}>Invoice line amount ({context.currency})</Label><Input id={`invoice-line-amount-${context.invoiceLineId}`} inputMode="decimal" value={lineAmount} onChange={event => { setLineAmount(event.target.value); setReview(null); setConfirmed(false); setError(null); }} /></div>
+        <div><Label htmlFor={`invoice-quantity-${context.invoiceLineId}`}>Invoice quantity (pieces)</Label><Input id={`invoice-quantity-${context.invoiceLineId}`} inputMode="numeric" value={quantity} onChange={event => editPricing({ field: "quantity", value: event.target.value })} /></div>
+        <div><Label htmlFor={`invoice-unit-price-${context.invoiceLineId}`}>Product unit price ({context.currency})</Label><Input id={`invoice-unit-price-${context.invoiceLineId}`} inputMode="decimal" value={unitPrice} disabled={costForm.packagingTreatment === "combined"} onChange={event => editPricing({ field: "unitPrice", value: event.target.value })} /></div>
+        <div><Label htmlFor={`invoice-line-amount-${context.invoiceLineId}`}>Invoice line amount ({context.currency})</Label><Input id={`invoice-line-amount-${context.invoiceLineId}`} inputMode="decimal" value={lineAmount} onChange={event => editPricing({ field: "lineAmount", value: event.target.value })} /></div>
       </div>
+      {savedConflict && current.beforeCostComponents && <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+        <p role="alert" className="ec-bill-issue">
+          {current.beforeQuantity.toLocaleString("en-US")} × {displayMills(BigInt(current.recordedUnitCostMills), context.currency)} = {displayMills(BigInt(current.beforeQuantity) * BigInt(current.recordedUnitCostMills), context.currency)}.
+          {" "}Saved product total {displayMills(BigInt(current.beforeCostComponents.productMills), context.currency)}.
+        </p>
+        <Button type="button" variant="outline" size="sm" className="min-h-11"
+          onClick={() => editPricing({ field: "product", value: costForm.product })}>Use product total</Button>
+      </div>}
       {suggestion !== null && suggestion !== current.beforeQuantity && isMismatch && <div className="flex flex-wrap items-center gap-2">
         <Button type="button" variant="outline" size="sm" className="min-h-11" disabled={quantity === String(suggestion)}
-          onClick={() => { setQuantity(String(suggestion)); setReview(null); setConfirmed(false); setError(null); }}>
+          onClick={() => editPricing({ field: "quantity", value: String(suggestion) })}>
           Use {suggestion.toLocaleString("en-US")} pieces
         </Button>
         <span className="text-xs text-muted-foreground">{context.suggestionReason}</span>
@@ -252,16 +266,12 @@ function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClos
         <strong className="text-foreground">{displayMills((BigInt(draft.lineTotalCents) - BigInt(context.poLineAmountCents)) * BigInt(100), context.currency)} vs PO</strong>}
       {onEditPo && <Button type="button" variant="link" size="sm" className="min-h-11" disabled={locked} onClick={onEditPo}>Edit PO</Button>}
     </div>}
-    <fieldset disabled={locked || (!!blocked && !costAllowed)}>
-      <InvoiceCorrectionSupplierAmounts context={context} draft={draft} enabled={includeCosts} form={visibleForm}
-        disabled={locked || (!!blocked && !costAllowed)}
-        onEnable={value => {
-          setIncludeCosts(value);
-          if (!value) setCostForm(initialLineCosts(context));
-          else if (useCalculation) setCostForm(visibleForm);
-          setError(null);
-        }}
-        onChange={value => { setIncludeCosts(true); setCostForm(value); setError(null); }} />
+    <fieldset disabled={locked || (!!blocked && !canEditCosts)}>
+      <InvoiceCorrectionSupplierAmounts context={context} draft={draft} enabled={includeCosts} form={costForm} priceConflict={savedConflict}
+        disabled={locked || (!!blocked && !canEditCosts)}
+        onEnable={value => editPricing({ field: "include", value })}
+        onProduct={value => editPricing({ field: "product", value })}
+        onChange={value => editPricing({ field: "form", value })} />
     </fieldset>
     {showTax && <div className="flex flex-wrap items-center gap-2 text-sm">
       {tax.entries.map(entry => <span key={entry.taxTypeId}>{entry.name} · {displayMills(BigInt(entry.amountMills), context.currency)}</span>)}
@@ -277,7 +287,7 @@ function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClos
     </div>
     <div ref={controls} className="scroll-mb-5 mt-3 shrink-0 space-y-2 border-t pt-3">
       {costOnly && line ? <ReviewEditor line={line} currency={context.currency} blockedReason={null}
-        embedded={{ form: { ...costForm, reason }, setReason, setReviewing: setCostReviewing }}
+        embedded={{ form: { ...costForm, reason }, pricingIssue, setReason, setReviewing: setCostReviewing }}
         setBusy={busy => { setCostBusy(busy); setBusy(busy); }} onClose={onClose} onSaved={invalidate} onDiscard={onReload} />
       : <>
       {(error || preview.error || approve.error) && <p role="alert" className="text-sm text-destructive">{error ?? approve.error?.message ?? preview.error?.message}</p>}
@@ -290,7 +300,7 @@ function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClos
         <Button variant="outline" aria-label="Close invoice editor" className="min-h-[44px]" disabled={preview.isPending || approve.isPending} onClick={onClose}>Close</Button>
         {!saved && !unresolved && <>
           {review && <Button variant="outline" className="min-h-[44px]" disabled={locked || !!blocked} onClick={() => { setReview(null); setConfirmed(false); setError(null); preview.reset(); }}>Keep editing</Button>}
-          {!review && <Button className="min-h-[44px]" disabled={locked || !!blocked || !!costBlock || !draft.valid || (!draft.changed && !includeCosts)} onClick={updatePreview}>{preview.isPending ? "Reviewing…" : "Review changes"}</Button>}
+          {!review && <Button className="min-h-[44px]" disabled={locked || !!blocked || !!costBlock || !!pricingIssue || !draft.valid || (!draft.changed && !includeCosts)} onClick={updatePreview}>{preview.isPending ? "Reviewing…" : "Review changes"}</Button>}
           {review && <Button className="min-h-11" aria-describedby={guidance ? `invoice-save-guidance-${context.invoiceLineId}` : undefined} disabled={!canSave} onClick={confirm}>{approve.isPending ? "Saving correction…" : "Approve & save invoice"}</Button>}
         </>}
         {unresolved && <Button className="min-h-[44px] flex-1" disabled={approve.isPending} onClick={() => approve.mutate(unresolved)}>{approve.isPending ? "Verifying confirmation…" : "Retry saved confirmation"}</Button>}

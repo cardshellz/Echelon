@@ -142,6 +142,34 @@ databaseTests.sequential("AP invoice line metadata PostgreSQL integrity", () => 
       expect(await fullState()).toEqual(before);
     },
   );
+  it("rejects a direct PATCH with a contradictory product rate before changing any AP or audit rows", async () => {
+    await pool.query("UPDATE procurement.vendor_invoice_lines SET qty_invoiced=25000,unit_cost_cents=50,unit_cost_mills=5023,line_total_cents=1338750 WHERE id=72");
+    const before = await fullState();
+    await expect(updateInvoiceLine(72, { lineTotalCents: 1250000 }, actorId))
+      .rejects.toMatchObject({ statusCode: 422, details: { code: "INVOICE_PRODUCT_PRICE_MISMATCH" } });
+    expect(await fullState()).toEqual(before);
+  });
+
+  it("refuses to discard saved product evidence when a new cent total overflows the four-decimal amount", async () => {
+    await pool.query(`UPDATE procurement.vendor_invoice_lines SET qty_invoiced=100,unit_cost_cents=118,unit_cost_mills=11800,
+      cost_component_evidence='{"contractVersion":1,"source":"operator_review","packagingTreatment":"separate","productMills":1180000,"packagingMills":0,"adjustmentMills":0}'
+      WHERE id=72`);
+    const before = await fullState();
+    await expect(updateInvoiceLine(72, { unitCostMills: Number.MAX_SAFE_INTEGER }, actorId))
+      .rejects.toMatchObject({ statusCode: 422, details: { code: "INVOICE_PRODUCT_AMOUNT_INVALID" } });
+    expect(await fullState()).toEqual(before);
+  });
+
+  it("requires the reviewed editor instead of discarding separately recorded packaging through PATCH", async () => {
+    await pool.query(`UPDATE procurement.vendor_invoice_lines SET cost_component_evidence=
+      '{"contractVersion":1,"source":"purchase_order_import","packagingTreatment":"separate","productMills":1000000,"packagingMills":180000,"adjustmentMills":0}'
+      WHERE id=72`);
+    const before = await fullState();
+    await expect(updateInvoiceLine(72, { lineTotalCents: 10000 }, actorId))
+      .rejects.toMatchObject({ statusCode: 422, details: { code: "INVOICE_PRODUCT_BREAKDOWN_REQUIRED" } });
+    expect(await fullState()).toEqual(before);
+  });
+
   it("rolls back metadata and its timestamp if immutable AP audit insertion fails", async () => {
     const before = await fullState();
     await pool.query(`CREATE FUNCTION procurement.metadata_audit_fail() RETURNS trigger LANGUAGE plpgsql AS $$

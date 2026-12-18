@@ -1,4 +1,5 @@
-import { sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+import { purchaseOrderLines, purchaseOrders, vendorInvoices, vendorInvoiceLines, vendorInvoicePoLinks } from "@shared/schema/procurement.schema";
 import { canonicalJson } from "@shared/utils/canonical-json";
 import type { InvoiceCostComponentEvidence } from "@shared/procurement/invoice-cost-evidence";
 import type { AmendmentTransaction } from "./po-quantity-amendment.repository";
@@ -6,10 +7,25 @@ import { insertAuditEventSql } from "../../../infrastructure/transactional-audit
 
 export async function readInvoiceCostReviewLine(tx: AmendmentTransaction, lineId: number) {
   return (await tx.execute(sql`
-    SELECT line.*,invoice.status AS invoice_status,invoice.currency
+    SELECT line.*,invoice.status AS invoice_status,invoice.currency,source.line_type AS po_line_type,source.pricing_basis AS po_pricing_basis
     FROM procurement.vendor_invoice_lines line JOIN procurement.vendor_invoices invoice ON invoice.id=line.vendor_invoice_id
+    LEFT JOIN procurement.purchase_order_lines source ON source.id=line.purchase_order_line_id
     WHERE line.id=${lineId} FOR UPDATE OF invoice,line
   `)).rows[0];
+}
+
+/** A historical invoice line ID alone cannot establish ownership of a current PO quote. */
+export async function readInvoiceCostReviewQuoteSource(tx: AmendmentTransaction, lineId: number) {
+  const [source] = await tx.select({
+    invoice: vendorInvoices, invoiceLine: vendorInvoiceLines, order: purchaseOrders, orderLine: purchaseOrderLines,
+  }).from(vendorInvoiceLines)
+    .innerJoin(vendorInvoices, eq(vendorInvoices.id, vendorInvoiceLines.vendorInvoiceId))
+    .innerJoin(purchaseOrderLines, eq(purchaseOrderLines.id, vendorInvoiceLines.purchaseOrderLineId))
+    .innerJoin(purchaseOrders, eq(purchaseOrders.id, purchaseOrderLines.purchaseOrderId))
+    .innerJoin(vendorInvoicePoLinks, and(eq(vendorInvoicePoLinks.vendorInvoiceId, vendorInvoices.id),
+      eq(vendorInvoicePoLinks.purchaseOrderId, purchaseOrders.id)))
+    .where(eq(vendorInvoiceLines.id, lineId)).for("share");
+  return source;
 }
 
 export async function persistInvoiceCostComponents(tx: AmendmentTransaction, lineId: number, evidence: InvoiceCostComponentEvidence, at: Date) {

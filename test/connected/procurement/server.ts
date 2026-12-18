@@ -175,6 +175,14 @@ async function main(): Promise<void> {
       try { await workflow.seedSupplierHeaderWorkflow(context.pool); res.json({ ready: true }); }
       catch (error) { next(error); }
     });
+    app.post("/__test/unallocated-invoice-charges", async (req, res, next) => {
+      const parsed = z.object({ scenario: z.enum(["packaging", "tax"]) }).strict().safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: "Unknown invoice charge scenario" });
+      try {
+        await workflow.seedUnallocatedInvoiceCharges(context.pool, parsed.data.scenario);
+        res.json({ ready: true });
+      } catch (error) { next(error); }
+    });
     app.post("/__test/receipt-invoice-workflow", async (_req, res, next) => {
       try { await workflow.seedReceiptInvoiceWorkflow(context.pool); res.json({ ready: true }); }
       catch (error) { next(error); }
@@ -191,10 +199,12 @@ async function main(): Promise<void> {
       try { await workflow.seedApTransitionWorkflow(context.pool); res.json({ ready: true }); }
       catch (error) { next(error); }
     });
-    app.post("/__test/seed-invoice-line-comparison", async (_req, res, next) => {
+    app.post("/__test/seed-invoice-line-comparison", async (req, res, next) => {
+      const parsed = z.object({ scenario: z.enum(["original", "stale_product_rate"]).optional() }).strict().safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: "Unknown invoice comparison scenario" });
       try {
         const { seedInvoiceLineComparison } = await import("../../../server/modules/procurement/__tests__/integration/invoice-line-comparison-fixture");
-        res.json(await seedInvoiceLineComparison(context.pool));
+        res.json(await seedInvoiceLineComparison(context.pool, parsed.data.scenario));
       } catch (error) { next(error); }
     });
     app.post("/__test/expire-sessions", async (_req, res, next) => {

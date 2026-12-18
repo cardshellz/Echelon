@@ -2,8 +2,7 @@ import React from "react";
 import type { InvoiceQuantityContext } from "@shared/procurement/invoice-quantity-correction";
 import type { InvoiceCostReviewForm } from "@/lib/invoice-cost-review-form";
 import type { InvoiceLineDraft } from "./invoice-line-editor";
-import { calculatedLineCosts, displayMills, invoiceRateVariance, lineCostComparison, lineCostSource } from "./invoice-line-costs";
-import { exactMoneyAsInput } from "@/lib/exact-money-input";
+import { displayMills, invoiceRateVariance, lineCostComparison, lineCostSource } from "./invoice-line-costs";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
@@ -16,27 +15,25 @@ interface Props {
   form: InvoiceCostReviewForm;
   enabled: boolean;
   disabled: boolean;
+  priceConflict: boolean;
   onEnable: (value: boolean) => void;
+  onProduct: (value: string) => void;
   onChange: (value: InvoiceCostReviewForm) => void;
 }
 
-export function InvoiceCorrectionSupplierAmounts({ context, draft, enabled, form, disabled, onEnable, onChange }: Props) {
+export function InvoiceCorrectionSupplierAmounts({ context, draft, enabled, form, disabled, priceConflict, onEnable, onProduct, onChange }: Props) {
   const { currency, invoiceLineId, current, poComparison } = context;
   const prefix = "invoice-cost-" + invoiceLineId;
   const proposal = !current.beforeCostComponents && !!poComparison?.suggestedCosts;
   const comparison = lineCostComparison(draft, form);
   const isCombined = form.packagingTreatment === "combined";
-  const needsReview = draft.valid && (draft.lineTotalCents !== current.invoiceLineAmountCents || draft.unitCostMills !== current.recordedUnitCostMills);
+  const requiresSplit = draft.valid && draft.changed && !!form.packagingTreatment;
   const showCharges = !!form.adjustments?.length || !!form.adjustment && !/^0+(\.0+)?$/.test(form.adjustment);
   const calculated = !current.beforeCostComponents && (!proposal || !draft.valid || draft.changed);
   const variance = calculated && !enabled && !context.tax?.entries.length ? invoiceRateVariance(draft, poComparison, current) : null;
   function changeTreatment(value: string) {
     if (value !== "included_in_product" && value !== "combined" && value !== "separate") return;
-    // One goods amount is the full bill only when there are no other charges.
-    const useTotal = value !== "separate" && !showCharges && !form.adjustments?.length
-      && (!form.product || (calculated && form.product === calculatedLineCosts(draft, []).product));
-    const product = useTotal && draft.valid ? exactMoneyAsInput(BigInt(draft.lineTotalCents) * BigInt(100), 4) : form.product;
-    onChange({ ...form, product, packagingTreatment: value, packaging: value === "separate" ? form.packaging : "0", adjustment: form.adjustment || "0" });
+    onChange({ ...form, packagingTreatment: value, packaging: value === "separate" ? form.packaging : "0", adjustment: form.adjustment || "0" });
   }
   return <div className="space-y-2 border-t pt-3">
     <div className="flex flex-wrap items-baseline justify-between gap-1">
@@ -47,13 +44,13 @@ export function InvoiceCorrectionSupplierAmounts({ context, draft, enabled, form
       <div><Label htmlFor={prefix + "-product"}>{isCombined ? "Goods total" : "Product total"} ({currency})</Label>
         <Input id={prefix + "-product"} inputMode="decimal" value={form.product}
           placeholder="Unknown"
-          onChange={event => onChange({ ...form, product: event.target.value })} /></div>
+          onChange={event => onProduct(event.target.value)} /></div>
       {!isCombined && <div><Label htmlFor={prefix + "-packaging"}>Packaging total ({currency})</Label>
         <Input id={prefix + "-packaging"} inputMode="decimal" value={form.packaging} placeholder="Unknown"
           disabled={form.packagingTreatment === "included_in_product"}
           onChange={event => onChange({ ...form, packaging: event.target.value })} /></div>}
       <div className="col-span-2 text-sm sm:col-span-1 sm:pb-2" aria-live="polite">
-        {comparison && (!comparison.complete || comparison.remaining !== BigInt(0))
+        {priceConflict ? <span className="font-medium">Check product price</span> : comparison && (!comparison.complete || comparison.remaining !== BigInt(0))
           ? <span className="font-medium">{comparison.remaining === BigInt(0) ? "Split unconfirmed" : displayMills(comparison.remaining, currency) + " unexplained"}</span>
           : comparison ? "Matches billed total" : "Check the amounts"}
       </div>
@@ -73,12 +70,11 @@ export function InvoiceCorrectionSupplierAmounts({ context, draft, enabled, form
         </SelectContent>
       </Select>
     </div>}
-    {needsReview && current.beforeCostComponents && !enabled && <p role="alert" className="text-sm text-destructive">This change removes the saved breakdown unless you confirm the supplier amounts below.</p>}
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div className="flex min-h-11 items-center gap-2">
-        <Checkbox id={prefix + "-include"} checked={enabled} disabled={disabled} onCheckedChange={value => onEnable(value === true)}
+        <Checkbox id={prefix + "-include"} checked={enabled} disabled={disabled || requiresSplit} onCheckedChange={value => onEnable(value === true)}
           aria-label="Include product and packaging amounts in this correction" />
-        <Label htmlFor={prefix + "-include"}>{proposal && draft.valid && !draft.changed ? "Confirm PO breakdown" : "Include supplier breakdown"}</Label>
+        <Label htmlFor={prefix + "-include"}>{requiresSplit ? "Supplier breakdown included" : proposal && draft.valid && !draft.changed ? "Confirm PO breakdown" : "Include supplier breakdown"}</Label>
       </div>
       {enabled && <details open={showCharges || undefined} className="w-full text-sm">
         <summary className="cursor-pointer">Adjustments and discounts</summary>

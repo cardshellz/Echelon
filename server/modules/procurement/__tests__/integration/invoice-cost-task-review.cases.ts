@@ -27,7 +27,9 @@ export function registerInvoiceCostTaskReviewCases(fixture: {
   const commands = () => createInvoiceCostReviewCommands(createDrizzleFinancialCommandRepository(fixture.database()), () => fixture.at);
   async function source() {
     const row = (await query("SELECT * FROM procurement.vendor_invoice_lines WHERE id=72")).rows[0];
-    return invoiceCostReviewVersion({ id: row.id, qtyInvoiced: row.qty_invoiced, unitCostCents: Number(row.unit_cost_cents), unitCostMills: Number(row.unit_cost_mills), lineTotalCents: Number(row.line_total_cents), costComponentEvidence: row.cost_component_evidence });
+    return invoiceCostReviewVersion({ id: row.id, qtyInvoiced: row.qty_invoiced, unitCostCents: Number(row.unit_cost_cents),
+      unitCostMills: row.unit_cost_mills == null ? null : Number(row.unit_cost_mills),
+      lineTotalCents: Number(row.line_total_cents), costComponentEvidence: row.cost_component_evidence });
   }
   async function input(): Promise<InvoiceCostReview> { return { expectedVersion: await source(), packagingTreatment: "separate", productMills: 1200000, packagingMills: 100000, adjustmentMills: 0, reason: "Final supplier document checked against this product" }; }
   async function prepare() {
@@ -80,7 +82,46 @@ export function registerInvoiceCostTaskReviewCases(fixture: {
       await query("INSERT INTO procurement.vendor_invoice_line_taxes(vendor_invoice_line_id,tax_type_id,amount_mills) VALUES(72,1,50000)");
       const before = await snapshot(), body = await input();
       expect(await post(body, { operation: "/preview" })).toMatchObject({ status: 409, body: { details: { code: "INVOICE_TAX_REVIEW_REQUIRED" } } });
-      expect((await post({ ...body, productMills: 1150000, adjustmentMills: 50000 }, { operation: "/preview" })).status).toBe(200);
+      expect((await post({ ...body, packagingMills: 50000, adjustmentMills: 50000 }, { operation: "/preview" })).status).toBe(200);
+      expect(await snapshot()).toEqual(before);
+    });
+
+    it("accepts independent purchase-case rounding only from the exact linked product quote", async () => {
+      await query(`UPDATE procurement.purchase_order_lines SET order_qty=110, pricing_basis='per_purchase_uom',
+        purchase_uom='case',purchase_uom_quantity=1,pieces_per_purchase_uom=110,quoted_unit_cost_mills=494,
+        unit_cost_cents=0,unit_cost_mills=4,pricing_remainder_mills=54,total_product_cost_cents=5,
+        packaging_cost_cents=0,discount_cents=0,tax_cents=0,line_total_cents=5 WHERE id=21`);
+      await query("UPDATE procurement.vendor_invoices SET invoiced_amount_cents=5,balance_cents=5 WHERE id=71");
+      await query(`UPDATE procurement.vendor_invoice_lines SET qty_invoiced=110,unit_cost_mills=4,unit_cost_cents=0,
+        line_total_cents=5,cost_component_evidence=NULL,product_variant_id=200 WHERE id=72`);
+      const body = { ...await input(), productMills: 500, packagingMills: 0 };
+      const mismatch = { status: 422, body: { details: { code: "INVOICE_PRODUCT_PRICE_MISMATCH" } } };
+      expect(await post(body, { operation: "/preview" })).toMatchObject(mismatch);
+      await query("INSERT INTO procurement.vendor_invoice_po_links(vendor_invoice_id,purchase_order_id,allocated_amount_cents) VALUES(71,10,5)");
+      expect(await post(body, { operation: "/preview" })).toMatchObject({ status: 200 });
+      await query("UPDATE procurement.vendor_invoice_lines SET sku='DIFFERENT-PRODUCT' WHERE id=72");
+      expect(await post(body, { operation: "/preview" })).toMatchObject(mismatch);
+      expect((await query("SELECT cost_component_evidence FROM procurement.vendor_invoice_lines WHERE id=72")).rows[0].cost_component_evidence).toBeNull();
+    });
+
+    it("rejects a balanced split that changes the recorded product price in both preview and approval", async () => {
+      await prepare();
+      const body = await input(), reviewed = await preview()(72, body, fixture.actorId);
+      const conflicting = { ...body, productMills: 1150000, packagingMills: 150000 };
+      const before = await snapshot();
+      const rejection = { status: 422, body: { details: { code: "INVOICE_PRODUCT_PRICE_MISMATCH" } } };
+      expect(await post(conflicting, { operation: "/preview" })).toMatchObject(rejection);
+      expect(await post({ ...conflicting, previewVersion: reviewed.preview.previewVersion })).toMatchObject(rejection);
+      expect(await snapshot()).toEqual(before);
+    });
+
+    it("uses legacy cents only when the authoritative four-decimal rate is absent", async () => {
+      await prepare();
+      await query("UPDATE procurement.vendor_invoice_lines SET unit_cost_mills=NULL WHERE id=72");
+      const body = await input(), before = await snapshot();
+      expect((await post(body, { operation: "/preview" })).status).toBe(200);
+      expect(await post({ ...body, productMills: 1200100, packagingMills: 99900 }, { operation: "/preview" }))
+        .toMatchObject({ status: 422, body: { details: { code: "INVOICE_PRODUCT_PRICE_MISMATCH" } } });
       expect(await snapshot()).toEqual(before);
     });
 

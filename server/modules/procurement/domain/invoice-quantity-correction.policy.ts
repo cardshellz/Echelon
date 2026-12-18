@@ -1,4 +1,4 @@
-import { readIntegerCents, readIntegerMills } from "@shared/money-read";
+import { MILLS_PER_CENT } from "@shared/utils/po-line-pricing";
 import { deriveInvoiceFinancialState } from "./invoice-financial-state";
 import { classifyApPaymentState } from "./ap-payment-state";
 import { centsToMills, millsToCents } from "@shared/utils/money";
@@ -8,6 +8,9 @@ import type { PurchaseApprovalActor } from "../../identity/authority-contracts.a
 import { hasQuantityAmendmentAuthority, type AmendmentFacts } from "./po-quantity-amendment.policy";
 import { evaluatePurchaseOrderInvoiceMatches } from "../application/purchase-order-invoice-match";
 import { invoiceCostComponentEvidenceSchema } from "@shared/procurement/invoice-cost-evidence";
+import { invoiceLinePriceMatches, invoiceProductPriceMatches, invoiceProductPriceMismatch, invoicePurchaseUomPriceMatches,
+  type InvoicePurchaseUomPrice } from "@shared/procurement/invoice-product-pricing";
+import { savedInvoiceTaxReview } from "./purchase-tax";
 import { canonicalJson } from "@shared/utils/canonical-json";
 import type { InvoiceLineTaxSummary } from "@shared/procurement/invoice-quantity-correction";
 import { buildInvoiceLinePoComparison } from "./invoice-line-po-comparison";
@@ -91,7 +94,9 @@ export function reviewedInvoiceAmount(facts: InvoiceCorrectionFacts, lineId: num
   if (total < BigInt(0) || total > BigInt(Number.MAX_SAFE_INTEGER)) throw new InvoiceQuantityCorrectionError("The corrected invoice amount is outside the supported range.", "INVOICE_CORRECTION_AMOUNT_INVALID", 400);
   return Number(total);
 }
-export function previewInvoiceQuantity(facts: InvoiceCorrectionFacts, lineId: number, request: InvoiceQuantityPreviewRequest) {
+// A GET must still describe inconsistent historical evidence so it can be
+// repaired. Both preview and approval use the stricter command path below.
+function invoiceQuantitySnapshot(facts: InvoiceCorrectionFacts, lineId: number, request: InvoiceQuantityPreviewRequest) {
   const { line, invoice, poLine } = sourceLine(facts, lineId);
   const beforeQuantity = invoiceQuantityIdSchema.parse(line.qtyInvoiced);
   const afterQuantity = invoiceQuantityIdSchema.parse(request.quantityPieces);
@@ -110,10 +115,6 @@ export function previewInvoiceQuantity(facts: InvoiceCorrectionFacts, lineId: nu
   const afterCostComponents = request.costComponents === undefined
     ? moneyChanged ? null : beforeCostComponents
     : invoiceCostComponentEvidenceSchema.parse({ contractVersion: 1, ...request.costComponents, source: "operator_review" });
-  if (request.costComponents !== undefined && afterCostComponents !== null
-    && BigInt(afterCostComponents.productMills) + BigInt(afterCostComponents.packagingMills) + BigInt(afterCostComponents.adjustmentMills) !== BigInt(afterAmount) * BigInt(100)) {
-    throw new InvoiceQuantityCorrectionError("Product, packaging and adjustments must equal the corrected invoice line amount exactly.", "INVOICE_CORRECTION_COST_TOTAL_MISMATCH", 422);
-  }
   const beforeAllocation = facts.billing?.purchaseAllocations.find(row => row.purchaseOrderId === facts.header.id)?.amountCents ?? null;
   // A sole link assigning the entire bill follows its corrected whole amount.
   // Partial allocations require the allocation owner; an unspecified link stays unspecified.
@@ -136,7 +137,7 @@ export function previewInvoiceQuantity(facts: InvoiceCorrectionFacts, lineId: nu
     beforeQuantity, afterQuantity, orderedQuantity: recorded(poLine.orderQty, "PO quantity"), receivedQuantity: recorded(poLine.receivedQty ?? 0, "received quantity"),
     otherInvoicedQuantity: Number(otherQuantity), invoiceLineAmountCents: amount,
     invoiceAmountCents: recorded(invoice.invoicedAmountCents, "invoice amount"), paidAmountCents: recorded(invoice.paidAmountCents, "paid amount"), balanceCents: recorded(invoice.balanceCents, "balance"),
-    recordedUnitCostMills: line.unitCostMills === null ? readIntegerMills(BigInt(recorded(line.unitCostCents, "unit price")) * BigInt(100), "recorded unit cost", true) : recorded(line.unitCostMills, "unit price"),
+    recordedUnitCostMills: currentUnitCost,
     beforeAmountPerPiece: invoiceAmountPerPiece(amount, beforeQuantity), afterAmountPerPiece: invoiceAmountPerPiece(afterAmount, afterQuantity),
     afterLineAmountCents: afterAmount, afterInvoiceAmountCents: invoiceAmount, afterBalanceCents: afterFinancials.balanceCents,
     beforeAllocatedToPoCents: beforeAllocation, afterAllocatedToPoCents: afterAllocation,
@@ -146,9 +147,61 @@ export function previewInvoiceQuantity(facts: InvoiceCorrectionFacts, lineId: nu
     beforeCostComponents, afterCostComponents, costComponentsReviewed: request.costComponents !== undefined,
   });
 }
+function orderPrices(facts: InvoiceCorrectionFacts, lineId: number) {
+  const { invoice, line, poLine } = sourceLine(facts, lineId);
+  const poComparison = facts.billing?.invoiceId === invoice.id && facts.billing.purchaseOrderIds.includes(facts.header.id)
+    ? buildInvoiceLinePoComparison({
+      invoice, invoiceLine: line, order: facts.header, orderLine: poLine,
+      allowPoSuggestions: !facts.billing.hasCreditHistory && !facts.billing.hasShipmentCharges,
+      hasLineTaxes: facts.billing.hasLineTaxes !== false,
+      hasOtherBilling: facts.invoiceLines.some(row => row.id !== line.id && row.purchaseOrderLineId === poLine.id),
+    }) : null;
+  let purchaseUomPrice: InvoicePurchaseUomPrice | undefined;
+  if (poLine.pricingBasis === "per_purchase_uom" && poComparison?.unitCostMills != null && poComparison.productCents != null) {
+    const product = BigInt(poComparison.productCents) * BigInt(MILLS_PER_CENT);
+    if (product <= BigInt(Number.MAX_SAFE_INTEGER)
+        && invoicePurchaseUomPriceMatches(poLine.orderQty, poComparison.unitCostMills, Number(product), poLine)) {
+      purchaseUomPrice = { quantityPieces: poLine.orderQty, unitCostMills: poComparison.unitCostMills, productMills: Number(product) };
+    }
+  }
+  return { poComparison, purchaseUomPrice };
+}
+export function previewInvoiceQuantity(facts: InvoiceCorrectionFacts, lineId: number, request: InvoiceQuantityPreviewRequest) {
+  const preview = invoiceQuantitySnapshot(facts, lineId, request);
+  const { line, poLine } = sourceLine(facts, lineId);
+  const quote = poLine.pricingBasis === "per_purchase_uom" ? orderPrices(facts, lineId).purchaseUomPrice : undefined;
+  const rate = request.unitCostMills ?? preview.recordedUnitCostMills;
+  const total = request.lineTotalCents ?? preview.invoiceLineAmountCents;
+  const changedPrice = rate !== preview.recordedUnitCostMills;
+  const components = preview.afterCostComponents;
+  if (components) {
+    if (BigInt(components.productMills) + BigInt(components.packagingMills) + BigInt(components.adjustmentMills) !== BigInt(total) * BigInt(MILLS_PER_CENT)) {
+      throw new InvoiceQuantityCorrectionError("Product, packaging and adjustments must equal the corrected invoice line amount exactly.", "INVOICE_CORRECTION_COST_TOTAL_MISMATCH", 422);
+    }
+    if (components.packagingTreatment === "combined" && changedPrice) {
+      throw new InvoiceQuantityCorrectionError("Confirm the product amount before changing its unit price on a combined goods line.", "INVOICE_PRODUCT_BREAKDOWN_REQUIRED", 422);
+    }
+    if (!invoiceProductPriceMatches(preview.afterQuantity, rate, components, quote)) {
+      throw new InvoiceQuantityCorrectionError(invoiceProductPriceMismatch.message, invoiceProductPriceMismatch.code, 422);
+    }
+    return preview;
+  }
+
+  if (line.costComponentEvidence != null) {
+    if (facts.billing?.tax?.entries.length) throw new InvoiceQuantityCorrectionError(savedInvoiceTaxReview.message, savedInvoiceTaxReview.code);
+    throw new InvoiceQuantityCorrectionError("Include the supplier breakdown when changing a line with saved cost amounts.", "INVOICE_PRODUCT_BREAKDOWN_REQUIRED", 422);
+  }
+  // A quantity-only correction can preserve an unclassified legacy charge.
+  // It must not introduce an unexplained difference on a reconciled line.
+  const wasReconciled = invoiceLinePriceMatches(preview.beforeQuantity, preview.recordedUnitCostMills, preview.invoiceLineAmountCents, quote);
+  if ((wasReconciled || changedPrice || total !== preview.invoiceLineAmountCents) && !invoiceLinePriceMatches(preview.afterQuantity, rate, total, quote)) {
+    throw new InvoiceQuantityCorrectionError(invoiceProductPriceMismatch.message, invoiceProductPriceMismatch.code, 422);
+  }
+  return preview;
+}
 export function invoiceQuantityContext(facts: InvoiceCorrectionFacts, lineId: number, actor: PurchaseApprovalActor, sourceVersion: string) {
   const { line, invoice, poLine } = sourceLine(facts, lineId);
-  const current = previewInvoiceQuantity(facts, lineId, { sourceVersion, quantityPieces: line.qtyInvoiced });
+  const current = invoiceQuantitySnapshot(facts, lineId, { sourceVersion, quantityPieces: line.qtyInvoiced });
   const remaining = BigInt(current.orderedQuantity) - BigInt(current.otherInvoicedQuantity);
   const agreed = current.orderedQuantity > 0 && current.orderedQuantity === current.receivedQuantity;
   const suggestedQuantity = agreed && remaining > BigInt(0) && remaining <= BigInt(2147483647) ? Number(remaining) : null;
@@ -166,15 +219,9 @@ export function invoiceQuantityContext(facts: InvoiceCorrectionFacts, lineId: nu
     poUnitCostMills: poLine.unitCostMills ?? centsToMills(poLine.unitCostCents),
     poLineAmountCents: poLine.lineTotalCents ?? undefined,
     tax: facts.billing?.tax,
-    poComparison: facts.billing?.invoiceId === invoice.id && facts.billing.purchaseOrderIds.includes(facts.header.id)
-      ? buildInvoiceLinePoComparison({
-        invoice, invoiceLine: line, order: facts.header, orderLine: poLine,
-        allowPoSuggestions: !facts.billing.hasCreditHistory && !facts.billing.hasShipmentCharges,
-        hasLineTaxes: facts.billing.hasLineTaxes !== false,
-        hasOtherBilling: facts.invoiceLines.some(row => row.id !== line.id && row.purchaseOrderLineId === poLine.id),
-      }) : null,
+    ...orderPrices(facts, lineId),
     closedPurchaseOrder: isClosedPurchaseOrder(facts),
-    current, suggested: suggestedQuantity === null ? null : previewInvoiceQuantity(facts, lineId, { sourceVersion, quantityPieces: suggestedQuantity }),
+    current, suggested: suggestedQuantity === null ? null : invoiceQuantitySnapshot(facts, lineId, { sourceVersion, quantityPieces: suggestedQuantity }),
   });
 }
 export function planInvoiceQuantityCorrection(facts: InvoiceCorrectionFacts, lineId: number, request: InvoiceQuantityPreviewRequest) {
