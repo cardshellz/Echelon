@@ -4,6 +4,9 @@ import { invoiceQuantityContext, planInvoiceQuantityCorrection, assertInvoiceQua
 import type { InvoiceCorrectionFacts } from "../../domain/invoice-quantity-correction.policy";
 import type { AmendmentFacts } from "../../domain/po-quantity-amendment.policy";
 import type { PurchaseApprovalActor } from "../../../identity/domain/purchase-approval-authority";
+import { invoiceComparisonLines } from "@shared/procurement/__tests__/invoice-line-comparison.fixture";
+import { invoiceLinePoComparisonSchema } from "@shared/procurement/invoice-line-po-comparison";
+import { millsToCents } from "@shared/utils/money";
 
 const version = "a".repeat(64);
 const admin: PurchaseApprovalActor = { userId: "admin-user", active: true, roles: [{ id: 1, name: "Administrator", isSystem: true }], approvalGrantIds: [1], hasScopedApprovalGrant: false };
@@ -110,6 +113,84 @@ function billingFacts(): InvoiceCorrectionFacts {
   return { ...source, billing: { hasCreditHistory: false, invoiceId: 71, purchaseOrderIds: [17], purchaseAllocations: [{ purchaseOrderId: 17, amountCents: null }], allInvoiceLines: structuredClone(source.invoiceLines),
     allocations: [{ invoiceId: 71, amountCents: 669375, paymentStatus: "completed", currency: "USD" }] } };
 }
+
+describe("invoice editor's PO prefill", () => {
+  function lineFacts(index: number) {
+    const source = billingFacts();
+    const item = invoiceComparisonLines[index];
+    const line = { ...source.invoiceLines[0], sku: null, freightCostId: null, productVariantId: null, qtyInvoiced: item.qty,
+      unitCostMills: item.billedRateMills, unitCostCents: millsToCents(item.billedRateMills), lineTotalCents: item.billedCents };
+    return {
+      ...source,
+      header: { ...source.header, vendorId: 5, currency: "USD", status: "closed", discountCents: 0, taxCents: 0 },
+      lines: [{ ...source.lines[0], purchaseOrderId: source.header.id, sku: item.sku, productVariantId: null, expectedReceiveVariantId: null,
+        orderQty: item.qty, receivedQty: item.qty, unitCostMills: item.rateMills, unitCostCents: millsToCents(item.rateMills),
+        lineTotalCents: item.totalCents, totalProductCostCents: item.productCents, packagingCostCents: item.packagingCents, discountCents: 0, taxCents: 0 }],
+      invoices: [{ ...source.invoices[0], vendorId: 5, inboundShipmentId: null, invoicedAmountCents: item.billedCents, paidAmountCents: item.billedCents }],
+      invoiceLines: [line],
+      billing: { ...source.billing!, allInvoiceLines: [line], hasLineTaxes: false, tax: { entries: [], configuredTypeCount: 0 } },
+    } satisfies InvoiceCorrectionFacts;
+  }
+  it("keeps the second line's PO proposal out of confirmed amounts, financial previews and saved input", () => {
+    const source = lineFacts(1);
+    const before = structuredClone(source);
+    const context = invoiceQuantityContext(source, 72, admin, version);
+    expect(context.poComparison?.suggestedCosts).toEqual({
+      contractVersion: 1, source: "purchase_order_import", packagingTreatment: "separate",
+      productMills: 58000000, packagingMills: 5850000, adjustmentMills: 0,
+    });
+    expect(context.current).toMatchObject({ beforeCostComponents: null, afterCostComponents: null, costComponentsReviewed: false });
+    expect(context.suggested?.afterCostComponents).toBeNull();
+    expect(context.tax).toEqual({ configuredTypeCount: 0, entries: [] });
+    expect(source).toEqual(before);
+  });
+  it("does not classify the eighth line's unexplained residual", () => {
+    const context = invoiceQuantityContext(lineFacts(7), 72, admin, version);
+    expect(context.poComparison).toMatchObject({ sku: "SAMPLE-8", unitCostMills: 5000, lineTotalCents: 1250000, suggestedCosts: null });
+    expect(context.current).toMatchObject({ invoiceLineAmountCents: 1338750, recordedUnitCostMills: 5023, beforeMatch: "price_discrepancy" });
+  });
+  it("preserves saved supplier evidence even when its breakdown differs from an equally priced PO", () => {
+    const source = lineFacts(1);
+    const reviewed = { contractVersion: 1, source: "operator_review", packagingTreatment: "combined",
+      productMills: 63850000, packagingMills: 0, adjustmentMills: 0 };
+    source.invoiceLines[0].costComponentEvidence = reviewed;
+    const context = invoiceQuantityContext(source, 72, admin, version);
+    expect(context.current.beforeCostComponents).toEqual(reviewed);
+    expect(context.poComparison?.suggestedCosts).toBeNull();
+  });
+  it("withholds suggestions when tax rows are present or could not be verified", () => {
+    for (const hasLineTaxes of [true, undefined]) {
+      const source = lineFacts(1);
+      const context = invoiceQuantityContext({ ...source, billing: { ...source.billing, hasLineTaxes } }, 72, admin, version);
+      expect(context.poComparison?.suggestedCosts).toBeNull();
+    }
+  });
+  it("withholds the PO split when any amount, quantity or source is uncertain", () => {
+    const source = lineFacts(1);
+    const original = structuredClone(source);
+    const read = (value: InvoiceCorrectionFacts) => invoiceQuantityContext(value, 72, admin, version).poComparison;
+    for (const changes of [
+      { unitCostMills: 581 }, { lineTotalCents: 638499 }, { totalProductCostCents: 579999, packagingCostCents: 58501 },
+      { taxCents: 1 }, { discountCents: 1 }, { receivedQty: 99999 }, { orderQty: 100001 }, { returnedQty: 1 },
+      { packagingCostCents: 0 }, { packagingCostCents: Number.MAX_SAFE_INTEGER }, { status: "cancelled" },
+    ]) expect(read({ ...source, lines: [{ ...source.lines[0], ...changes }] })?.suggestedCosts).toBeNull();
+    const invalid = { ...source.invoiceLines[0], costComponentEvidence: { contractVersion: 99 } };
+    expect(read({ ...source, invoiceLines: [invalid] })?.suggestedCosts).toBeNull();
+    expect(read({ ...source, billing: { ...source.billing, hasShipmentCharges: true } })?.suggestedCosts).toBeNull();
+    expect(read({ ...source, billing: { ...source.billing, hasCreditHistory: true } })?.suggestedCosts).toBeNull();
+    expect(read({ ...source, header: { ...source.header, vendorId: 900 } })).toBeNull();
+    expect(read({ ...source, header: { ...source.header, currency: "CAD" } })).toBeNull();
+    expect(read({ ...source, invoiceLines: [{ ...source.invoiceLines[0], sku: "OTHER-SKU" }] })).toBeNull();
+    expect(source).toEqual(original);
+  });
+  it("rejects untrusted PO suggestions with fractional, mismatched or mislabelled amounts", () => {
+    const comparison = invoiceQuantityContext(lineFacts(1), 72, admin, version).poComparison!;
+    for (const patch of [{ productCents: 1.5 }, { packagingCents: 12 }, { lineTotalCents: Number.MAX_SAFE_INTEGER + 1 },
+      { suggestedCosts: { ...comparison.suggestedCosts, source: "operator_review" } }]) {
+      expect(invoiceLinePoComparisonSchema.safeParse({ ...comparison, ...patch }).success).toBe(false);
+    }
+  });
+});
 const financialRequest = (fields = {}) => invoiceQuantityPreviewRequestSchema.parse({ sourceVersion: version, quantityPieces: 25000, unitCostMills: 5355, lineTotalCents: 1338750, ...fields });
 describe("reviewed invoice line economics", () => {
   it("preserves the supplier piece price, doubles the bill and exposes the resulting unpaid balance without mutating facts", () => {

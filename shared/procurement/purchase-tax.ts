@@ -19,6 +19,14 @@ export const purchaseTaxEntriesSchema = z.array(purchaseTaxEntrySchema).max(30).
   if (new Set(rows.map(row => row.taxTypeId)).size !== rows.length)
     context.addIssue({ code: "custom", message: "Enter each tax type only once on an invoice line." });
 });
+export const invoiceLineTaxSummarySchema = z.object({
+  configuredTypeCount: z.number().int().nonnegative().safe(),
+  entries: z.array(purchaseTaxEntrySchema.extend(purchaseTaxTypeInputSchema.shape)).max(30),
+}).strict().superRefine(({ configuredTypeCount, entries }, context) => {
+  if (entries.length > configuredTypeCount || new Set(entries.map(row => row.taxTypeId)).size !== entries.length)
+    context.addIssue({ code: "custom", message: "Invoice tax entries must each refer to a distinct configured tax type." });
+});
+export type InvoiceLineTaxSummary = z.infer<typeof invoiceLineTaxSummarySchema>;
 export const purchaseTaxEvidenceSchema = z.object({
   taxTypeId: id.nullable(), treatment: z.enum(["inventory", "recoverable", "unclassified"]), amountMills: money,
   source: z.string().min(1).max(120),

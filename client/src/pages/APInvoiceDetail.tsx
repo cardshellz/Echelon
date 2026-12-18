@@ -1,5 +1,6 @@
 import { SupplierHeaderCosts } from "@/features/purchasing/SupplierHeaderCosts";
-import { ReceiptInvoiceCosts } from "@/features/purchasing/ReceiptInvoiceCosts";
+import { InvoiceLines } from "@/features/purchasing/InvoiceLines";
+import type { InvoiceTableLine } from "@/features/purchasing/invoice-line-display";
 import { FreightInvoiceCosts } from "@/features/purchasing/FreightInvoiceCosts";
 import { InvoiceTransitionHistory, InvoiceTransitionReview } from "@/features/purchasing/InvoiceTransitionReview";
 import { InvoiceSettlementReview } from "@/features/purchasing/InvoiceSettlementReview";
@@ -16,17 +17,12 @@ import { formatPaymentAmount, parsePaymentAmount, recordPaymentInputSchema } fro
 import { formatPaymentCalendarDate } from "@shared/procurement/ap-payment-contract";
 import { InvoicePurchaseOrderSelector } from "@/features/purchasing/InvoicePurchaseOrderSelector";
 import { invalidateApPaymentQueries } from "@/features/purchasing/ap-work-list-query";
-import { InvoiceLineCostReview } from "@/features/purchasing/InvoiceLineCostReview";
-import { PurchaseTaxReview } from "@/features/purchasing/PurchaseTaxReview";
 import { invalidatePurchaseCosts } from "@/lib/invalidate-purchase-costs";
 import { InvoiceShipmentReplacement } from "@/features/purchasing/InvoiceShipmentReplacement";
 import { invoiceSourceCapabilitiesSchema } from "@shared/procurement/shipment-billing-ownership";
 import { apInvoiceEditCapabilitySchema } from "@shared/procurement/ap-invoice-capabilities";
 import { useAuth } from "@/lib/auth";
-import { InvoiceQuantityCorrection } from "@/features/purchasing/InvoiceQuantityCorrection";
-import { InvoicePoQuantity } from "@/features/purchasing/InvoicePoQuantity";
 import { centsToDollarString, dollarsToCents, dollarsToMills } from "@shared/utils/money";
-import { formatWorkspaceMills } from "@/features/purchasing/purchase-workspace-format";
 import React, { useEffect, useState, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "wouter";
@@ -73,13 +69,6 @@ import {
 import { format, parseISO } from "date-fns";
 const formatCents = formatPaymentAmount;
 
-function formatUnitCost(mills: number | null | undefined, cents: number | null | undefined): string {
-  // Older freight discounts have signed cents only. Preserve the four-place
-  // unit display even when scaling that amount would exceed safe integers.
-  if (mills == null) return Number.isSafeInteger(cents) ? formatPaymentAmount(cents) + "00" : "Unavailable";
-  return Number.isSafeInteger(mills) ? formatWorkspaceMills(mills, "USD") : "Invalid amount";
-}
-
 function formatDate(d: string | null | undefined) {
   if (!d) return "—";
   try { return format(parseISO(d), "MMM d, yyyy"); } catch { return d; }
@@ -107,15 +96,6 @@ const STATUS_COLORS: Record<string, string> = {
   paid: "bg-green-100 text-green-700",
   disputed: "bg-red-100 text-red-700",
   voided: "bg-slate-100 text-slate-400",
-};
-
-const MATCH_COLORS: Record<string, { label: string; className: string }> = {
-  pending: { label: "Pending", className: "bg-slate-100 text-slate-600" },
-  matched: { label: "Matched", className: "bg-green-100 text-green-700" },
-  po_line_missing: { label: "PO Line Missing", className: "bg-red-100 text-red-700" },
-  qty_discrepancy: { label: "Qty Mismatch", className: "bg-amber-100 text-amber-700" },
-  price_discrepancy: { label: "Price Mismatch", className: "bg-red-100 text-red-700" },
-  over_billed: { label: "Over-billed", className: "bg-red-100 text-red-700" },
 };
 
 const PAYMENT_METHOD_LABELS: Record<string, string> = {
@@ -504,12 +484,12 @@ export default function APInvoiceDetail() {
   // Evidence attachments and reviewed quantity corrections retain their own owners.
   const canManageAttachments = hasPermission("purchasing", "edit") && status !== "voided";
   const canRunMatch = hasPermission("purchasing", "edit") && status !== "voided";
-  const lines: any[] = invoice.lines ?? [];
+  const lines: InvoiceTableLine[] = invoice.lines ?? [];
   const attachments: any[] = invoice.attachments ?? [];
   // The original freight approval accepts positive charge evidence only.
   // Signed corrections to an approved bill belong to the revision review.
   const signedShipmentBill = ["approved", "partially_paid", "paid"].includes(status)
-    && lines.some(line => line.lineTotalCents < 0 || line.unitCostCents < 0 || line.unitCostMills < 0);
+    && lines.some(line => line.lineTotalCents < 0 || line.unitCostCents < 0 || (line.unitCostMills != null && line.unitCostMills < 0));
   const revisionExplainsLock = editCapability.success
     && ["AP_INVOICE_FINANCIAL_HISTORY", "AP_INVOICE_IMMUTABLE"].includes(editCapability.data.code)
     && (revisions.context?.canCorrectPayments || revisions.context?.canReviseCharges);
@@ -678,10 +658,10 @@ export default function APInvoiceDetail() {
       {/* ── Lines Tab ── */}
       {activeTab === "lines" && (
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between py-3">
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 px-4 py-3">
             <CardTitle className="text-sm">Invoice Line Items</CardTitle>
             {(canEdit || (canRunMatch && lines.length > 0)) && (
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 {canEditPoLinks && <Button size="sm" variant="outline" onClick={() => setShowLinkPoDialog(true)}>
                   <Link2 className="h-4 w-4 mr-1" />
                   Link PO
@@ -704,27 +684,27 @@ export default function APInvoiceDetail() {
           {!canEditPoLinks && canEdit && <p role="status" className="px-6 pb-3 text-sm text-muted-foreground">{poLinkUnavailableReason}</p>}
           {/* Linked POs */}
           {invoice.poLinks?.length > 0 && (
-            <div className="px-6 pb-2 flex flex-wrap items-center gap-2">
-              <span className="text-xs text-muted-foreground">POs:</span>
-              {invoice.poLinks.map((link: any) => (
-                <span key={link.id} className="inline-flex items-center gap-1 text-xs bg-muted/60 rounded px-2 py-0.5">
-                  <Link href={procurementNavigation.childHref(`/purchase-orders/${link.purchaseOrderId}`)} className="font-mono text-blue-600 hover:underline">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 pb-2">
+              {invoice.poLinks.map((link: { id: number; purchaseOrderId: number; poNumber: string }) => (
+                <span key={link.id} className="inline-flex flex-wrap items-center gap-3 text-sm">
+                  <Link href={procurementNavigation.childHref(`/purchase-orders/${link.purchaseOrderId}`)} className="inline-flex min-h-11 items-center font-medium text-primary hover:underline">
                     {link.poNumber}
                   </Link>
-                  <Button asChild variant="outline" size="sm" className="ml-1 min-h-[44px]">
-                    <Link href={procurementNavigation.childHref(`/purchase-orders/${link.purchaseOrderId}`, { editPo: true })} aria-label={`Edit PO ${link.poNumber}`}>Edit PO</Link>
-                  </Button>
+                  <Link href={procurementNavigation.childHref(`/purchase-orders/${link.purchaseOrderId}`, { editPo: true })}
+                    className="inline-flex min-h-11 items-center text-primary hover:underline" aria-label={`Edit PO ${link.poNumber}`}>Edit PO</Link>
+                  <Link href={`${procurementNavigation.childHref(`/purchase-orders/${link.purchaseOrderId}?tab=lines`)}&costReview=1`}
+                    className="inline-flex min-h-11 items-center text-primary hover:underline" aria-label={`Receipt costs for ${link.poNumber}`}>Receipt costs</Link>
                   {canEditPoLinks && (
-                    <button
+                    <Button variant="ghost" size="icon"
                       type="button"
-                      className="text-muted-foreground hover:text-red-500 ml-0.5 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+                      className="text-muted-foreground hover:text-destructive"
                       disabled={unlinkPoMutation.isPending || linkPoMutation.isPending}
                       onClick={() => unlinkPoMutation.mutate(link.purchaseOrderId)}
                       title="Unlink PO"
                       aria-label={`Unlink PO ${link.poNumber}`}
                     >
-                      <XCircle className="h-3 w-3" />
-                    </button>
+                      <XCircle className="size-4" aria-hidden="true" />
+                    </Button>
                   )}
                 </span>
               ))}
@@ -736,87 +716,13 @@ export default function APInvoiceDetail() {
                 No line items yet. Click "Link PO" to import lines from a purchase order.
               </p>
             ) : (
-              <div className="overflow-x-auto">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead className="w-8">#</TableHead>
-                      <TableHead>SKU</TableHead>
-                      <TableHead className="hidden md:table-cell">Product</TableHead>
-                      <TableHead className="text-right">Qty Invoiced</TableHead>
-                      <TableHead className="text-right hidden md:table-cell">PO Qty Ordered</TableHead>
-                      <TableHead className="text-right hidden md:table-cell">PO Qty Received</TableHead>
-                      <TableHead className="text-right">Unit Cost</TableHead>
-                      <TableHead className="text-right">Line Total</TableHead>
-                      <TableHead>Match</TableHead>
-                      <TableHead>Cost evidence</TableHead>
-                      {canEdit && <TableHead></TableHead>}
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {lines.map((line: any) => {
-                      const currentMatch = line.currentMatchStatus ?? line.matchStatus;
-                      const match = MATCH_COLORS[currentMatch] ?? MATCH_COLORS.pending;
-                      const deletionUnavailableReason = lineDeletionUnavailableReason(line);
-                      const isShipmentSource = line.freightCostId != null || (sourceCapabilities.success && sourceCapabilities.data.freightSourceLineIds.includes(line.id));
-                      return (
-                        <TableRow key={line.id}>
-                          <TableCell className="text-muted-foreground text-xs">{line.lineNumber}</TableCell>
-                          <TableCell className="font-mono text-xs">{line.sku || "—"}</TableCell>
-                          <TableCell className="hidden md:table-cell text-sm max-w-[200px] truncate">{line.productName || "—"}</TableCell>
-                          <TableCell className="text-right font-mono">
-                            {line.qtyInvoiced}
-                            {line.purchaseOrderLineId != null && <div className="md:hidden mt-1 text-xs text-muted-foreground font-normal font-sans">
-                              <div>PO ordered: <InvoicePoQuantity comparison={line.poQuantities} recordedQuantity={line.qtyOrdered} quantity="ordered" /></div>
-                              <div>PO received: <InvoicePoQuantity comparison={line.poQuantities} recordedQuantity={line.qtyReceived} quantity="received" /></div>
-                            </div>}
-                          </TableCell>
-                          <TableCell className="text-right font-mono text-muted-foreground hidden md:table-cell">
-                            <InvoicePoQuantity comparison={line.poQuantities} recordedQuantity={line.qtyOrdered} quantity="ordered" />
-                          </TableCell>
-                          <TableCell className="text-right font-mono text-muted-foreground hidden md:table-cell">
-                            <InvoicePoQuantity comparison={line.poQuantities} recordedQuantity={line.qtyReceived} quantity="received" />
-                          </TableCell>
-                          <TableCell className="text-right font-mono text-sm">{formatUnitCost(line.unitCostMills, line.unitCostCents)}</TableCell>
-                          <TableCell className="text-right font-mono font-medium">{formatCents(line.lineTotalCents)}</TableCell>
-                          <TableCell>
-                            <span className={`text-xs px-1.5 py-0.5 rounded ${match.className}`}>{match.label}</span>
-                            <InvoiceQuantityCorrection lineId={line.id} lineNumber={line.lineNumber} needsCorrection={["qty_discrepancy", "over_billed", "price_discrepancy"].includes(currentMatch)} allowMatched={line.purchaseOrderLineId != null && invoice.status !== "voided"} onSaved={invalidate} />
-                          </TableCell>
-                          <TableCell><div className="flex flex-wrap gap-2"><InvoiceLineCostReview line={line} invoiceId={invoice.id} currency={invoice.currency} invoiceStatus={invoice.status} onSaved={invalidate} />
-                            {line.purchaseOrderLineId && <ReceiptInvoiceCosts purchaseOrderLineId={line.purchaseOrderLineId} />}
-                            {line.purchaseOrderLineId && invoice.status !== "voided" && <PurchaseTaxReview target={{ kind: "invoice_line", id: line.id }} label="Tax amounts" />}</div></TableCell>
-                          {canEdit && (
-                            <TableCell>
-                              <Button size="sm" variant="ghost" className="min-h-[44px] min-w-[44px] text-muted-foreground"
-                                aria-label={`Remove invoice line ${line.lineNumber}`}
-                                title={deletionUnavailableReason ?? "Remove invoice line"}
-                                onClick={() => deleteLineMutation.mutate(line.id)}
-                                disabled={deleteLineMutation.isPending || deletionUnavailableReason !== null}
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </Button>
-                              {isShipmentSource && <p className="min-w-[150px] text-xs text-muted-foreground">Shipment source retained. Review voiding and replacing the invoice to correct its source.</p>}
-                            </TableCell>
-                          )}
-                        </TableRow>
-                      );
-                    })}
-                    {/* Summary row */}
-                    <TableRow className="bg-muted/30 font-medium">
-                      <TableCell colSpan={3} className="hidden md:table-cell" />
-                      <TableCell className="text-right font-mono">{lines.reduce((s: number, l: any) => s + l.qtyInvoiced, 0)}</TableCell>
-                      <TableCell className="hidden md:table-cell" />
-                      <TableCell className="hidden md:table-cell" />
-                      <TableCell />
-                      <TableCell className="text-right font-mono">{formatCents(lines.reduce((s: number, l: any) => s + Number(l.lineTotalCents), 0))}</TableCell>
-                      <TableCell />
-                      <TableCell />
-                      {canEdit && <TableCell />}
-                    </TableRow>
-                  </TableBody>
-                </Table>
-              </div>
+              <InvoiceLines lines={lines} invoiceId={invoice.id} invoiceStatus={status} currency={invoice.currency}
+                onSaved={invalidate} removal={canEdit ? {
+                  pending: deleteLineMutation.isPending,
+                  unavailableReason: lineDeletionUnavailableReason,
+                  freightSourceLineIds: sourceCapabilities.success ? sourceCapabilities.data.freightSourceLineIds : [],
+                  onRemove: (lineId) => deleteLineMutation.mutate(lineId),
+                } : null} />
             )}
           </CardContent>
         </Card>

@@ -1,10 +1,14 @@
 import React from "react";
 import type { InvoiceCorrectionCostImpact as Impact } from "@shared/procurement/invoice-correction-cost-impact";
+import type { InvoiceQuantityPreview } from "@shared/procurement/invoice-quantity-correction";
+import { InvoiceSupplierBreakdown } from "./InvoiceSupplierBreakdown";
 import { exactMoneyAsInput } from "@/lib/exact-money-input";
 import { useProcurementNavigation } from "@/hooks/use-procurement-navigation";
 import { costDestinationRows } from "./cost-destination-presentation";
 
-export function InvoiceCorrectionCostImpact({ impact, currency, purchaseOrderId, approved }: { impact: Impact; currency: string; purchaseOrderId: number; approved: boolean }) {
+export function InvoiceCorrectionCostImpact({ impact, currency, purchaseOrderId, approved, preview }: {
+  impact: Impact; currency: string; purchaseOrderId: number; approved: boolean; preview: InvoiceQuantityPreview;
+}) {
   const navigation = useProcurementNavigation();
   const money = (value: number | null) => value === null ? "Not verified" : `${value % 100 === 0
     ? exactMoneyAsInput(BigInt(value) / BigInt(100), 2) : exactMoneyAsInput(value, 4)} ${currency}`;
@@ -15,7 +19,9 @@ export function InvoiceCorrectionCostImpact({ impact, currency, purchaseOrderId,
   const issues = [...new Map(impact.applications.flatMap(row => row.issues).map(issue => [issue.code + issue.message, issue])).values()];
   const posted = !impact.needsReview;
   const waitingForReceipt = impact.applications.every(row => row.status === "pending_finalization");
-  return <section aria-label="Invoice inventory cost changes" className="space-y-2 rounded border p-3 text-sm">
+  return <>
+    <InvoiceSupplierBreakdown preview={preview} currency={currency} />
+    <section aria-label="Invoice inventory cost changes" className="space-y-2 rounded border p-3 text-sm">
     <h3 className="font-semibold">Inventory and order costs</h3>
     {rows.length > 0 ? <table className="w-full table-fixed" aria-label="Inventory cost changes">
       <thead><tr className="border-b"><th className="w-[46%] py-2 text-left">What changes</th><th className="text-right p-2">Before</th><th className="text-right py-2">After</th></tr></thead>
@@ -36,5 +42,6 @@ export function InvoiceCorrectionCostImpact({ impact, currency, purchaseOrderId,
       <ul className="mt-2 space-y-1">{impact.inventoryValues.filter(lot => lot.originalLotTotalMills.before !== lot.originalLotTotalMills.after).map(lot => <li key={lot.lotId}>{lot.lotNumber}: {money(lot.originalLotTotalMills.before)} → {money(lot.originalLotTotalMills.after)}</li>)}</ul>
     </details>}
     <p className="text-xs text-muted-foreground">Stock counts, receipts, shipments and cash payments do not change. Order rows show cost basis; they do not establish a sale or a new expense.</p>
-  </section>;
+    </section>
+  </>;
 }

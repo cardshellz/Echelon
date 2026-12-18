@@ -9,11 +9,14 @@ import { hasQuantityAmendmentAuthority, type AmendmentFacts } from "./po-quantit
 import { evaluatePurchaseOrderInvoiceMatches } from "../application/purchase-order-invoice-match";
 import { invoiceCostComponentEvidenceSchema } from "@shared/procurement/invoice-cost-evidence";
 import { canonicalJson } from "@shared/utils/canonical-json";
+import type { InvoiceLineTaxSummary } from "@shared/procurement/invoice-quantity-correction";
+import { buildInvoiceLinePoComparison } from "./invoice-line-po-comparison";
 
 export class InvoiceQuantityCorrectionError extends Error {
   constructor(message: string, readonly code: string, readonly statusCode = 409) { super(message); this.name = "InvoiceQuantityCorrectionError"; }
 }
 export type InvoiceCorrectionFacts = AmendmentFacts & { billing?: {
+  hasLineTaxes?: boolean; tax?: InvoiceLineTaxSummary;
   hasCreditHistory: boolean; hasShipmentCharges?: boolean; invoiceId: number; purchaseOrderIds: number[]; purchaseAllocations: { purchaseOrderId: number; amountCents: number | null }[]; allInvoiceLines: AmendmentFacts["invoiceLines"];
   allocations: { invoiceId: number; amountCents: number; paymentStatus: string; currency: string | null }[];
 } };
@@ -144,7 +147,7 @@ export function previewInvoiceQuantity(facts: InvoiceCorrectionFacts, lineId: nu
   });
 }
 export function invoiceQuantityContext(facts: InvoiceCorrectionFacts, lineId: number, actor: PurchaseApprovalActor, sourceVersion: string) {
-  const { line, invoice } = sourceLine(facts, lineId);
+  const { line, invoice, poLine } = sourceLine(facts, lineId);
   const current = previewInvoiceQuantity(facts, lineId, { sourceVersion, quantityPieces: line.qtyInvoiced });
   const remaining = BigInt(current.orderedQuantity) - BigInt(current.otherInvoicedQuantity);
   const agreed = current.orderedQuantity > 0 && current.orderedQuantity === current.receivedQuantity;
@@ -160,8 +163,16 @@ export function invoiceQuantityContext(facts: InvoiceCorrectionFacts, lineId: nu
     invoiceId: invoice.id, invoiceLineId: line.id, purchaseOrderId: facts.header.id, lineNumber: line.lineNumber, name: line.productName || line.sku || `Line ${line.lineNumber}`, currency: invoice.currency,
     sourceVersion, canApprove: hasQuantityAmendmentAuthority(actor), blockedReason: blocked,
     suggestedQuantity, suggestionReason,
-    poUnitCostMills: sourceLine(facts, lineId).poLine.unitCostMills ?? centsToMills(sourceLine(facts, lineId).poLine.unitCostCents),
-    poLineAmountCents: sourceLine(facts, lineId).poLine.lineTotalCents,
+    poUnitCostMills: poLine.unitCostMills ?? centsToMills(poLine.unitCostCents),
+    poLineAmountCents: poLine.lineTotalCents ?? undefined,
+    tax: facts.billing?.tax,
+    poComparison: facts.billing?.invoiceId === invoice.id && facts.billing.purchaseOrderIds.includes(facts.header.id)
+      ? buildInvoiceLinePoComparison({
+        invoice, invoiceLine: line, order: facts.header, orderLine: poLine,
+        allowPoSuggestions: !facts.billing.hasCreditHistory && !facts.billing.hasShipmentCharges,
+        hasLineTaxes: facts.billing.hasLineTaxes !== false,
+        hasOtherBilling: facts.invoiceLines.some(row => row.id !== line.id && row.purchaseOrderLineId === poLine.id),
+      }) : null,
     closedPurchaseOrder: isClosedPurchaseOrder(facts),
     current, suggested: suggestedQuantity === null ? null : previewInvoiceQuantity(facts, lineId, { sourceVersion, quantityPieces: suggestedQuantity }),
   });

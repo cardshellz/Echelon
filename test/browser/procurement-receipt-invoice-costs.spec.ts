@@ -56,6 +56,7 @@ async function setup(
 ) {
   const failures = await installFixtures(page),
     writes: Array<{ key: string; body: unknown }> = [];
+  let costsApplied = options.saved ?? false;
   let lost = options.lost,
     denial = options.denial,
     stale = options.stale,
@@ -169,6 +170,10 @@ async function setup(
         },
       });
     if (lost) return route.abort("failed");
+    if (measured.unassignedInvoicePieces === 0) {
+      costsApplied = true;
+      context.costs = measured.after;
+    }
     return route.fulfill({ json: { auditEventId: 421, preview: measured } });
   });
   await page.route("**/api/vendor-invoices/71", (route) =>
@@ -202,10 +207,38 @@ async function setup(
       },
     }),
   );
+  await page.route("**/api/purchase-orders/17/shipment-costs", (route) =>
+    route.fulfill({ json: {
+      summary: {
+        currency: "USD", shipmentCount: 0, chargeCount: 0, freightCents: 0, dutyCents: 0, otherCents: 0, totalCents: 0,
+        poAmountCents: 10000, combinedCostCents: 10000, estimatedCents: 0, unallocatedChargeCount: 0, unsupportedCurrencyCount: 0,
+        appliedLines: 0, reviewLines: 0, pendingLines: 0, inventoryCosting: "no_costs",
+      },
+      supplier: { freightCents: 0, dutyCents: 0 },
+      totals: { freightCents: 0, dutyCents: 0, combinedCostCents: 10000 }, lines: [],
+      supplierCosts: { lines: [{
+        purchaseOrderId: context.purchaseOrderId, purchaseOrderLineId: context.purchaseOrderLineId, sku: "Test goods",
+        components: ["product", "packaging"].map(component => ({
+          component, status: "applied", sourceEvidence: costsApplied ? "confirmed" : "estimated",
+          sourceCurrent: true, sourceRevisionId: 1, applicationId: 1, issues: [],
+        })),
+        invoices: context.invoices.map(({ invoiceId, invoiceNumber, id }) => ({ invoiceId, invoiceNumber, lineId: id, lineNumber: 1 })),
+        receipts: receipts.map(({ receiptId, receiptNumber }) => ({ receiptId, receiptNumber, status: "closed" })),
+        receiptCosting: {
+          receipts: context.costs, provisionalPieces: costsApplied ? 0 : 200, unassignedInvoicePieces: costsApplied ? 0 : 200,
+        },
+        lots: [],
+      }] },
+    } }),
+  );
   await page.goto("/ap-invoices/71?tab=lines");
-  await page
-    .getByRole("button", { name: "Receipt invoice costs", exact: true })
-    .click();
+  await expect(page.getByRole("button", { name: "Receipt invoice costs", exact: true })).toHaveCount(0);
+  await page.getByRole("link", { name: "Receipt costs for TEST-PO-17", exact: true }).click();
+  await expect(page).toHaveURL(/purchase-orders\/17\?.*costReview=1/);
+  if (options.saved) await page.getByTestId("completed-costs").locator("summary").first().click();
+  await page.getByRole("button", {
+    name: options.saved ? "View receipt costs and approvals" : "Review receipt costs", exact: true,
+  }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toBeVisible();
   await expect(
@@ -274,6 +307,9 @@ test("assigns distinct invoices with compact before/after and one approval", asy
   await expect(proof.dialog.getByRole("status")).toContainText(
     "Assignment approved and saved",
   );
+  // The task disappears on refetch. The approved result must survive the transition.
+  await expect(page.getByTestId("completed-costs")).toBeAttached();
+  await expect(proof.dialog.getByRole("button", { name: "Done", exact: true })).toBeVisible();
   expect(proof.writes).toHaveLength(1);
   expect(proof.writes[0].key).toMatch(/^[0-9a-f-]{36}$/);
   expect(proof.failures).toEqual([]);
@@ -343,7 +379,7 @@ test("preserves the reviewed key after a lost response and reopening", async ({
     .first()
     .click();
   await page
-    .getByRole("button", { name: "Receipt invoice costs", exact: true })
+    .getByRole("button", { name: "Review receipt costs", exact: true })
     .click();
   await expect(
     proof.dialog.getByRole("button", {

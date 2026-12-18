@@ -1,26 +1,67 @@
-import { and, asc, eq, exists, getTableColumns } from "drizzle-orm";
-import { ZodError } from "zod";
+import { and, asc, eq, exists, getTableColumns, ne } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
+import { z, ZodError } from "zod";
 import { buildInvoicePoQuantities, type InvoicePoQuantities } from "@shared/procurement/invoice-po-quantities";
-import { purchaseOrderLines, vendorInvoiceLines, vendorInvoicePoLinks } from "@shared/schema";
+import type { InvoiceLinePoComparison } from "@shared/procurement/invoice-line-po-comparison";
+import { purchaseOrders, purchaseOrderLines, vendorInvoices, vendorInvoiceLines, vendorInvoiceLineTaxes, vendorInvoicePoLinks } from "@shared/schema";
 import type { VendorInvoiceLine } from "@shared/schema/procurement.schema";
-import { db } from "../../../db";
+import { buildInvoiceLinePoComparison } from "../domain/invoice-line-po-comparison";
+import type { db } from "../../../db";
 import { logger } from "../../../platform/observability/logger";
 
-type InvoiceLineWithPoQuantities = VendorInvoiceLine & { poQuantities: InvoicePoQuantities };
+type InvoiceLineWithPoQuantities = VendorInvoiceLine & {
+  poQuantities: InvoicePoQuantities;
+  poComparison: InvoiceLinePoComparison | null;
+};
 
-/** One SQL snapshot supplies both comparison counts; reading never repairs invoice records. */
-export async function getInvoiceLinesWithPoQuantities(invoiceId: number, client: Pick<typeof db, "select"> = db): Promise<InvoiceLineWithPoQuantities[]> {
+/** Read each invoice line once. A PO link is required even when the historical
+ * invoice line still names a PO line. Tax and other billing checks cannot fan out the rows. */
+export async function getInvoiceLinesWithPoQuantities(
+  invoiceId: number, client: Pick<typeof db, "select">, allowPoSuggestions: boolean,
+): Promise<InvoiceLineWithPoQuantities[]> {
   try {
+    const otherLine = alias(vendorInvoiceLines, "other_line");
+    const otherInvoice = alias(vendorInvoices, "other_invoice");
     const rows = await client.select({
       invoiceLine: getTableColumns(vendorInvoiceLines),
+      invoice: {
+        id: vendorInvoices.id, vendorId: vendorInvoices.vendorId, status: vendorInvoices.status,
+        currency: vendorInvoices.currency, inboundShipmentId: vendorInvoices.inboundShipmentId,
+      },
+      order: {
+        id: purchaseOrders.id, vendorId: purchaseOrders.vendorId, status: purchaseOrders.status,
+        physicalStatus: purchaseOrders.physicalStatus, currency: purchaseOrders.currency,
+        discountCents: purchaseOrders.discountCents, taxCents: purchaseOrders.taxCents,
+      },
       purchaseOrderLine: {
         id: purchaseOrderLines.id,
         purchaseOrderId: purchaseOrderLines.purchaseOrderId,
         orderQty: purchaseOrderLines.orderQty,
         receivedQty: purchaseOrderLines.receivedQty,
+        sku: purchaseOrderLines.sku,
+        productVariantId: purchaseOrderLines.productVariantId,
+        expectedReceiveVariantId: purchaseOrderLines.expectedReceiveVariantId,
+        lineType: purchaseOrderLines.lineType,
+        status: purchaseOrderLines.status,
+        returnedQty: purchaseOrderLines.returnedQty,
+        cancelledQty: purchaseOrderLines.cancelledQty,
+        unitCostCents: purchaseOrderLines.unitCostCents,
+        unitCostMills: purchaseOrderLines.unitCostMills,
+        lineTotalCents: purchaseOrderLines.lineTotalCents,
+        totalProductCostCents: purchaseOrderLines.totalProductCostCents,
+        packagingCostCents: purchaseOrderLines.packagingCostCents,
+        discountCents: purchaseOrderLines.discountCents,
+        taxCents: purchaseOrderLines.taxCents,
       },
+      hasLineTaxes: exists(client.select({ id: vendorInvoiceLineTaxes.id }).from(vendorInvoiceLineTaxes)
+        .where(eq(vendorInvoiceLineTaxes.vendorInvoiceLineId, vendorInvoiceLines.id))),
+      hasOtherBilling: exists(client.select({ id: otherLine.id }).from(otherLine)
+        .innerJoin(otherInvoice, eq(otherInvoice.id, otherLine.vendorInvoiceId))
+        .where(and(eq(otherLine.purchaseOrderLineId, purchaseOrderLines.id),
+          ne(otherLine.id, vendorInvoiceLines.id), ne(otherInvoice.status, "voided")))),
     })
       .from(vendorInvoiceLines)
+      .innerJoin(vendorInvoices, eq(vendorInvoices.id, vendorInvoiceLines.vendorInvoiceId))
       .leftJoin(purchaseOrderLines, and(
         eq(purchaseOrderLines.id, vendorInvoiceLines.purchaseOrderLineId),
         exists(client.select({ id: vendorInvoicePoLinks.id }).from(vendorInvoicePoLinks).where(and(
@@ -28,12 +69,17 @@ export async function getInvoiceLinesWithPoQuantities(invoiceId: number, client:
           eq(vendorInvoicePoLinks.purchaseOrderId, purchaseOrderLines.purchaseOrderId),
         ))),
       ))
+      .leftJoin(purchaseOrders, eq(purchaseOrders.id, purchaseOrderLines.purchaseOrderId))
       .where(eq(vendorInvoiceLines.vendorInvoiceId, invoiceId))
       .orderBy(asc(vendorInvoiceLines.lineNumber));
 
-    return rows.map(({ invoiceLine, purchaseOrderLine }) => ({
+    return rows.map(({ invoiceLine, purchaseOrderLine, invoice, order, hasLineTaxes, hasOtherBilling }) => ({
       ...invoiceLine,
       poQuantities: buildInvoicePoQuantities(invoiceLine.purchaseOrderLineId, purchaseOrderLine),
+      poComparison: order && purchaseOrderLine ? buildInvoiceLinePoComparison({
+        invoice, invoiceLine, order, orderLine: purchaseOrderLine, allowPoSuggestions,
+        hasLineTaxes: z.boolean().parse(hasLineTaxes), hasOtherBilling: z.boolean().parse(hasOtherBilling),
+      }) : null,
     }));
   } catch (error) {
     logger.error("procurement.invoice_po_quantities_read", {

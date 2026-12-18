@@ -1,6 +1,9 @@
 import { z } from "zod";
 import { invoiceCostComponentEvidenceSchema, invoiceCostComponentFields, validateInvoiceCostPackaging } from "./invoice-cost-evidence";
 import { invoiceCorrectionCostImpactSchema } from "./invoice-correction-cost-impact";
+import { invoiceLinePoComparisonSchema } from "./invoice-line-po-comparison";
+import { invoiceLineTaxSummarySchema } from "./purchase-tax";
+export type { InvoiceLineTaxSummary } from "./purchase-tax";
 
 export const invoiceQuantityIdSchema = z.number().int().positive().max(2_147_483_647);
 const count = z.number().int().nonnegative().safe();
@@ -83,6 +86,8 @@ export const invoiceQuantityContextSchema = z.object({
   suggested: invoiceQuantityPreviewSchema.nullable(),
   poUnitCostMills: money.optional(),
   poLineAmountCents: money.optional(),
+  poComparison: invoiceLinePoComparisonSchema.nullable().optional(),
+  tax: invoiceLineTaxSummarySchema.optional(),
   closedPurchaseOrder: z.boolean().optional(),
 }).strict();
 export const invoiceQuantityResultSchema = z.object({

@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { readIntegerCents, readIntegerMills } from "@shared/money-read";
+import { invoiceAdjustmentAmounts } from "@shared/procurement/invoice-cost-adjustments";
+import type { InvoiceCostComponentEvidence } from "@shared/procurement/invoice-cost-evidence";
 import { purchaseTaxEvidenceSchema, type PurchaseTaxEvidence } from "@shared/procurement/purchase-tax";
 import { allocateCentsFromNumericBasis } from "./shipment-allocation-basis";
 
@@ -7,6 +9,24 @@ export class PurchaseTaxError extends Error {
   constructor(message: string, readonly code = "PURCHASE_TAX_REVIEW_REQUIRED", readonly statusCode = 409) {
     super(message); this.name = "PurchaseTaxError";
   }
+}
+
+export const savedInvoiceTaxReview = {
+  code: "INVOICE_TAX_REVIEW_REQUIRED",
+  message: "Keep the recorded taxes in the billed adjustments. To change tax amounts or treatment, use the tax review for this line.",
+} as const;
+
+/** Tax is already part of the billed adjustment. A balancing product amount
+ * alone cannot prove that the saved tax classification survived the edit. */
+export function invoiceAdjustmentsCoverTax(
+  components: Pick<InvoiceCostComponentEvidence, "adjustmentMills" | "adjustments"> | null | undefined,
+  taxes: readonly { amountMills: number }[],
+): boolean {
+  if (!components) return false;
+  const taxTotal = taxes.reduce((sum, row) => sum + BigInt(readIntegerMills(row.amountMills, "invoice tax")), BigInt(0));
+  if (taxTotal > BigInt(Number.MAX_SAFE_INTEGER)) return false;
+  const other = invoiceAdjustmentAmounts(components.adjustments).totalMills;
+  return BigInt(readIntegerMills(components.adjustmentMills, "billed adjustments", true)) === taxTotal + BigInt(other);
 }
 
 /** Match the existing purchasing correction owners' monotonic version time.

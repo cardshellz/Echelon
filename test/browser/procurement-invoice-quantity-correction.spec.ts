@@ -153,11 +153,21 @@ async function setup(page: Page, options: { canApprove?: boolean; stale?: boolea
   await page.goto("/ap-invoices/71?tab=lines");
   if (options.openModal !== false) {
     await page.getByRole("button", { name: "Edit invoice line for line 1", exact: true }).click();
-    await expect(page.getByRole("dialog")).toBeVisible();
+    await expect(page.getByRole("region", { name: /^Edit invoice line \d+$/ })).toBeVisible();
     await expect(page.getByLabel("Invoice quantity (pieces)")).toBeVisible();
-    if (options.canApprove !== false && !options.alreadyCorrected && !options.disagree && !options.skipInitialReview) await page.getByRole("button", { name: "Review changes", exact: true }).click();
+    if (options.canApprove !== false && !options.alreadyCorrected && !options.disagree && !options.skipInitialReview) {
+      await chooseSuggestedQuantity(page);
+      await page.getByRole("button", { name: "Review changes", exact: true }).click();
+    }
   }
   return { failures, invoice, commands, previews, poCommands, poPreviews, poContextReads, releaseAcknowledgement: () => { acknowledged = true; } };
+}
+async function chooseSuggestedQuantity(page: Page) {
+  await page.getByRole("button", { name: /^Use [\d,]+ pieces$/ }).click();
+}
+async function confirmCorrection(page: Page) {
+  await page.getByLabel("Why are you changing it?").fill("Checked quantity and pricing against the supplier invoice");
+  await approval(page).check();
 }
 const approval = (page: Page) => page.getByRole("checkbox", { name: "I reviewed these invoice changes." });
 const impactRow = (page: Page, name: string) => page.getByRole("table", { name: "Invoice changes" }).getByRole("row").filter({ has: page.getByRole("rowheader", { name, exact: true }) });
@@ -173,7 +183,7 @@ for (const recorded of [false, true]) {
       return route.fulfill({ status: 403, ...(recorded ? { headers: { "Idempotency-Replayed": "false" } } : {}),
         json: { code: "INVOICE_QUANTITY_ADMIN_REQUIRED", error: "Current administrator approval is required" } });
     });
-    await approval(page).check();
+    await confirmCorrection(page);
     await page.getByRole("button", { name: "Approve & save invoice", exact: true }).click();
     const retry = page.getByRole("button", { name: "Retry saved confirmation", exact: true });
     const reload = page.getByRole("button", { name: "Reload invoice and review again", exact: true });
@@ -194,18 +204,25 @@ for (const recorded of [false, true]) {
 
 test("prefills the correction and clearly shows quantity and financial impact before approval", async ({ page }, testInfo) => {
   const proof = await setup(page, { skipInitialReview: true });
+  await expect(page.getByLabel("Invoice quantity (pieces)")).toHaveValue("12500");
+  await expect(page.getByRole("button", { name: "Review changes", exact: true })).toBeDisabled();
+  expect(proof.previews).toEqual([]);
+  await chooseSuggestedQuantity(page);
   await expect(page.getByLabel("Invoice quantity (pieces)")).toHaveValue("25000");
-  await expect(page.getByLabel("Unit price (USD)")).toHaveValue("0.5023");
+  await expect(page.getByLabel("Product unit price (USD)")).toHaveValue("0.5023");
   await page.getByRole("button", { name: "Review changes", exact: true }).click();
   await expect(impactRow(page, "Invoice quantity")).toHaveText("Invoice quantity12,50025,000");
+  const changes = page.getByRole("table", { name: "Invoice changes", exact: true });
+  await expect(changes.getByRole("columnheader", { name: "Current" })).toBeVisible();
+  await expect(changes).toHaveCSS("display", "table");
   await expect(impactRow(page, "Line amount per piece")).toHaveText("Line amount per piece$0.535500$0.267750");
   await expect(impactRow(page, "Invoice line amount")).toHaveCount(0);
-  await expect(page.getByLabel("Unit price (USD)")).toHaveCount(0);
+  await expect(page.getByLabel("Product unit price (USD)")).toHaveCount(0);
   await expect(page.getByRole("group", { name: "Invoice after changes", exact: true })).toContainText("Paid $6,693.75");
-  await expect(page.getByRole("dialog")).not.toContainText("Packaging treatment");
+  await expect(page.getByRole("region", { name: /^Edit invoice line \d+$/ })).not.toContainText("Packaging treatment");
   await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toBeDisabled();
   expect(proof.commands).toEqual([]);
-  await approval(page).check();
+  await confirmCorrection(page);
   await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toBeEnabled();
   await page.screenshot({ path: testInfo.outputPath("invoice-quantity-before-after.png"), fullPage: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
@@ -223,6 +240,7 @@ test("prefills the correction and clearly shows quantity and financial impact be
 test("corrects the invoice and supplier amounts together with one approval on a mobile screen", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const proof = await setup(page, { knownSupplierCosts: true, skipInitialReview: true });
+  await chooseSuggestedQuantity(page);
   await page.getByLabel("Invoice line amount (USD)").fill("13387.50");
   await page.getByRole("checkbox", { name: "Include product and packaging amounts in this correction" }).check();
   await expect(page.getByLabel("Product total (USD)")).toHaveValue("6278.7500");
@@ -232,7 +250,7 @@ test("corrects the invoice and supplier amounts together with one approval on a 
   await page.getByRole("button", { name: "Review changes", exact: true }).click();
   await expect(page.getByRole("table", { name: "Inventory cost changes", exact: true })).toContainText("12557.50 USD");
   await expect(page.getByRole("table", { name: "Inventory cost changes", exact: true })).toContainText("830.00 USD");
-  await approval(page).check();
+  await confirmCorrection(page);
   await page.getByRole("button", { name: "Approve & save invoice", exact: true }).click();
   await expect(page.getByText("Supplier costs are posted.", { exact: true })).toBeVisible();
   await expect(page.getByRole("status").filter({ hasText: "Approval record #901" })).toBeVisible();
@@ -240,32 +258,33 @@ test("corrects the invoice and supplier amounts together with one approval on a 
   expect(proof.commands[0].body).toMatchObject({ previewVersion: invoicePreviewVersion, quantityPieces: 25000, lineTotalCents: 1338750,
     costComponents: { packagingTreatment: "separate", productMills: 125575000, packagingMills: 8300000, adjustmentMills: 0 } });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-  await page.getByRole("dialog").screenshot({ path: testInfo.outputPath("invoice-and-inventory-costs-mobile.png") });
+  await page.getByRole("region", { name: /^Edit invoice line \d+$/ }).screenshot({ path: testInfo.outputPath("invoice-and-inventory-costs-mobile.png") });
   expect(proof.failures).toEqual([]);
 });
 
 for (const omitted of ["costing", "previewVersion"] as const) {
   test(`refuses a document-only preview missing ${omitted}`, async ({ page }) => {
     const proof = await setup(page, { skipInitialReview: true, omitInvoicePreview: omitted });
+    await chooseSuggestedQuantity(page);
     await page.getByRole("button", { name: "Review changes", exact: true }).click();
-    await expect(page.getByRole("alert")).toContainText("inventory cost preview is unavailable");
-    await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toBeDisabled();
+    await expect(page.getByRole("region", { name: /^Edit invoice line \d+$/ }).getByRole("alert")).toContainText("inventory cost preview is unavailable");
+    await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toHaveCount(0);
     expect(proof.commands).toEqual([]);
   });
 }
 
 test("allows an override only after updating the preview and rechecking confirmation", async ({ page }) => {
   const proof = await setup(page);
-  await approval(page).check();
+  await confirmCorrection(page);
   await page.getByRole("button", { name: "Keep editing", exact: true }).click();
   await page.getByLabel("Invoice quantity (pieces)").fill("20000");
-  await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toHaveCount(0);
   await expect(approval(page)).toHaveCount(0);
   await page.getByRole("button", { name: "Review changes", exact: true }).click();
   await expect(impactRow(page, "Invoice quantity")).toHaveText("Invoice quantity12,50020,000");
   await expect(approval(page)).not.toBeChecked();
   await expect(page.getByText("After this change, 1 invoice line(s) on this PO still need review.")).toBeVisible();
-  await approval(page).check();
+  await confirmCorrection(page);
   await page.getByRole("button", { name: "Approve & save invoice", exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: "Invoice correction approved and saved" })).toBeVisible();
   expect(proof.previews.at(-1)).toEqual({ sourceVersion: initialVersion, quantityPieces: 20000, unitCostMills: 5023, lineTotalCents: 669375 });
@@ -274,22 +293,22 @@ test("allows an override only after updating the preview and rechecking confirma
 
 test("keeps inspection available but prevents nonadmins from changing the quantity", async ({ page }) => {
   const proof = await setup(page, { canApprove: false });
-  await expect(page.getByRole("alert")).toContainText("An Administrator");
+  await expect(page.getByRole("region", { name: /^Edit invoice line \d+$/ }).getByRole("alert")).toContainText("An Administrator");
   await expect(page.getByLabel("Invoice quantity (pieces)")).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toHaveCount(0);
   expect(proof.commands).toEqual([]); expect(proof.previews).toEqual([]); expect(proof.failures).toEqual([]);
 });
 
 test("retries a lost acknowledgement with the same exact confirmation", async ({ page }) => {
   const proof = await setup(page, { loss: "once" });
-  await approval(page).check(); await page.getByRole("button", { name: "Approve & save invoice", exact: true }).click();
+  await confirmCorrection(page); await page.getByRole("button", { name: "Approve & save invoice", exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: "Invoice correction approved and saved" })).toBeVisible();
   expect(proof.commands).toHaveLength(2); expect(proof.commands[0]).toEqual(proof.commands[1]); expect(proof.failures).toEqual([]);
 });
 
 test("recovers a saved confirmation after reload even when the committed change already cleared the mismatch", async ({ page }) => {
   const proof = await setup(page, { loss: "untilReleased" });
-  await approval(page).check(); await page.getByRole("button", { name: "Approve & save invoice", exact: true }).click();
+  await confirmCorrection(page); await page.getByRole("button", { name: "Approve & save invoice", exact: true }).click();
   await expect.poll(() => proof.commands.length).toBe(1);
   await page.reload(); proof.releaseAcknowledgement();
   await page.getByRole("button", { name: "Verify invoice correction for line 1" }).click();
@@ -301,14 +320,15 @@ test("recovers a saved confirmation after reload even when the committed change 
 
 test("requires explicit reload after a stale source response and keeps the reviewed values visible", async ({ page }) => {
   const proof = await setup(page, { stale: true });
-  await approval(page).check(); await page.getByRole("button", { name: "Approve & save invoice", exact: true }).click();
-  await expect(page.getByRole("alert")).toContainText("Reload and review");
+  await confirmCorrection(page); await page.getByRole("button", { name: "Approve & save invoice", exact: true }).click();
+  await expect(page.getByRole("region", { name: /^Edit invoice line \d+$/ }).getByRole("alert")).toContainText("Reload and review");
   await expect(impactRow(page, "Invoice quantity")).toHaveText("Invoice quantity12,50025,000");
   await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toBeDisabled();
   await page.getByRole("button", { name: "Reload invoice and review again" }).click();
   await page.getByRole("button", { name: "Edit invoice line for line 1", exact: true }).click();
+  await chooseSuggestedQuantity(page);
   await page.getByRole("button", { name: "Review changes", exact: true }).click();
-  await approval(page).check(); await page.getByRole("button", { name: "Approve & save invoice", exact: true }).click();
+  await confirmCorrection(page); await page.getByRole("button", { name: "Approve & save invoice", exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: "Invoice correction approved and saved" })).toBeVisible();
   expect(proof.commands.map(({ body }) => body.sourceVersion)).toEqual([initialVersion, nextVersion]);
   expect(proof.commands[0].key).not.toBe(proof.commands[1].key); expect(proof.failures).toEqual([]);
@@ -325,7 +345,7 @@ test("does not invent a default when the PO and receipt disagree", async ({ page
   const proof = await setup(page, { disagree: true });
   await expect(page.getByLabel("Invoice quantity (pieces)")).toHaveValue("12500");
   await expect(page.getByText("The PO and received quantities differ. Check the supplier invoice before choosing a quantity.")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toHaveCount(0);
   expect(proof.commands).toEqual([]); expect(proof.failures).toEqual([]);
 });
 
@@ -333,7 +353,7 @@ test("keeps the confirmation action visible within a short screen while details 
   await page.setViewportSize({ width: page.viewportSize()!.width, height: 560 });
   const proof = await setup(page);
   const confirm = page.getByRole("button", { name: "Approve & save invoice", exact: true });
-  // Wait for the dialog's entry animation before measuring the touch target.
+  // The reviewed values and confirmation controls must fit on short screens.
   await expect.poll(async () => (await confirm.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
   const box = await confirm.boundingBox();
   expect(box).not.toBeNull();
@@ -354,8 +374,8 @@ test("blocks a corrupt browser confirmation receipt instead of silently creating
   await page.evaluate((key) => sessionStorage.setItem(key, "broken receipt"), receiptKey);
   await page.getByRole("button", { name: "Close invoice editor", exact: true }).click();
   await page.getByRole("button", { name: "Edit invoice line for line 1", exact: true }).click();
-  await expect(page.getByRole("alert")).toContainText("saved confirmation could not be read");
-  await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toBeDisabled();
+  await expect(page.getByRole("region", { name: /^Edit invoice line \d+$/ }).getByRole("alert")).toContainText("saved confirmation could not be read");
+  await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toHaveCount(0);
   expect(proof.commands).toEqual([]); expect(proof.failures).toEqual([]);
 });
 
@@ -408,9 +428,9 @@ for (const omitted of ["impact", "previewVersion"] as const) {
   });
 }
 
-test("switches the invoice quantity dialog straight to the PO editor with visible actions", async ({ page }, testInfo) => {
+test("switches the inline invoice editor straight to the PO editor with visible actions", async ({ page }, testInfo) => {
   const proof = await setup(page, { skipInitialReview: true });
-  const editPo = page.getByRole("dialog").getByRole("button", { name: "Edit PO", exact: true });
+  const editPo = page.getByRole("region", { name: /^Edit invoice line \d+$/ }).getByRole("button", { name: "Edit PO", exact: true });
   await expect(editPo).toBeVisible();
   await expect.poll(async () => (await editPo.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
   await editPo.click();
@@ -477,23 +497,25 @@ test("rejects a mismatched invoice-line context before exposing its PO edit acti
       beforeMatch: "qty_discrepancy", afterMatch: "qty_discrepancy", remainingIssues: [], warnings: [] }, suggested: null,
   } }));
   await page.getByRole("button", { name: "Edit invoice line for line 1", exact: true }).click();
-  await expect(page.getByRole("dialog").getByRole("alert")).toContainText("does not match this invoice line");
-  await expect(page.getByRole("dialog").getByRole("button", { name: "Edit PO", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("region", { name: /^Edit invoice line \d+$/ }).getByRole("alert")).toContainText("does not match this invoice line");
+  await expect(page.getByRole("region", { name: /^Edit invoice line \d+$/ }).getByRole("button", { name: "Edit PO", exact: true })).toHaveCount(0);
   expect(proof.poContextReads).toEqual([]); expect(proof.poCommands).toEqual([]); expect(proof.commands).toEqual([]);
   expect(proof.failures).toEqual([]);
 });
 
 test("reviews a paid invoice amount correction on a closed PO and shows the resulting balance", async ({ page }, testInfo) => {
   const proof = await setup(page, { closedPo: true, poRate: 5000, poAllocation: 669375, skipInitialReview: true });
-  await page.getByLabel("Unit price (USD)").fill("0.5355");
+  await chooseSuggestedQuantity(page);
+  await page.getByLabel("Product unit price (USD)").fill("0.5355");
   await page.getByLabel("Invoice line amount (USD)").fill("13387.50");
   await page.getByRole("button", { name: "Review changes", exact: true }).click();
   await expect(impactRow(page, "Invoice line amount")).toHaveText("Invoice line amount$6,693.75$13,387.50");
   await expect(impactRow(page, "Balance")).toHaveText("Balance$0.00$6,693.75");
   await expect(impactRow(page, "Match result")).toHaveText("Match resultPrice mismatchPrice mismatch");
   await expect(impactRow(page, "Allocated to this PO")).toHaveText("Allocated to this PO$6,693.75$13,387.50");
+  await page.getByLabel("Why are you changing it?").fill("Confirmed the corrected amount on the supplier invoice");
   await page.getByRole("checkbox", { name: "I approve these invoice changes on the closed PO." }).check();
-  await page.getByRole("dialog").screenshot({ path: testInfo.outputPath("invoice-amount-correction.png") });
+  await page.getByRole("region", { name: /^Edit invoice line \d+$/ }).screenshot({ path: testInfo.outputPath("invoice-amount-correction.png") });
   await page.getByRole("button", { name: "Approve & save invoice", exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: "Invoice correction approved and saved" })).toBeVisible();
   expect(proof.commands[0].body).toMatchObject({ quantityPieces: 25000, unitCostMills: 5355, lineTotalCents: 1338750, closedPurchaseOrderConfirmed: true });
@@ -516,30 +538,31 @@ test("explains unchanged saved invoice values without submitting a no-op review"
   const proof = await setup(page, { alreadyCorrected: true, closedPo: true, poRate: 5000 });
   await expect(page.getByRole("status").filter({ hasText: "No changes to save" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Review changes", exact: true })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toHaveCount(0);
   await page.getByLabel("Invoice line amount (USD)").fill("013387.5");
   await expect(page.getByRole("status").filter({ hasText: "No changes to save" })).toBeVisible();
   expect(proof.previews).toEqual([]); expect(proof.commands).toEqual([]);
-  await page.getByRole("dialog").screenshot({ path: testInfo.outputPath("saved-invoice-no-changes.png") });
+  await page.getByRole("region", { name: /^Edit invoice line \d+$/ }).screenshot({ path: testInfo.outputPath("saved-invoice-no-changes.png") });
   expect(proof.failures).toEqual([]);
 });
 
 test("allows manual unit-price edits after quantity and billed amount were already corrected", async ({ page }, testInfo) => {
   const proof = await setup(page, { alreadyCorrected: true, closedPo: true, poRate: 5000 });
-  await page.getByLabel("Unit price (USD)").fill("0.5355");
+  await page.getByLabel("Product unit price (USD)").fill("0.5355");
   await expect(page.getByRole("status").filter({ hasText: "Review your changes before saving" })).toBeVisible();
   await page.getByRole("button", { name: "Review changes", exact: true }).click();
   await expect(impactRow(page, "Unit price")).toHaveText("Unit price0.5023 USD0.5355 USD");
   await expect(impactRow(page, "Unit price")).toBeInViewport({ ratio: 1 });
   await expect(page.getByRole("group", { name: "Invoice after changes", exact: true })).toBeInViewport({ ratio: 1 });
-  await expect(page.getByLabel("Unit price (USD)")).toHaveCount(0);
+  await expect(page.getByLabel("Product unit price (USD)")).toHaveCount(0);
   await expect(impactRow(page, "Invoice line amount")).toHaveCount(0);
   await expect(page.getByRole("table", { name: "Invoice changes" }).getByRole("row")).toHaveCount(3);
   await expect(page.getByRole("group", { name: "Invoice after changes", exact: true })).toContainText("Total $13,387.50");
   await expect(page.getByRole("checkbox", { name: "I approve these invoice changes on the closed PO." })).toBeInViewport();
+  await page.getByLabel("Why are you changing it?").fill("Confirmed the corrected amount on the supplier invoice");
   await page.getByRole("checkbox", { name: "I approve these invoice changes on the closed PO." }).check();
   await expect(page.getByRole("button", { name: "Approve & save invoice", exact: true })).toBeEnabled();
-  await page.getByRole("dialog").screenshot({ path: testInfo.outputPath("manual-invoice-edit-review.png") });
+  await page.getByRole("region", { name: /^Edit invoice line \d+$/ }).screenshot({ path: testInfo.outputPath("manual-invoice-edit-review.png") });
   await page.getByRole("button", { name: "Approve & save invoice", exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: "Invoice correction approved and saved" })).toBeVisible();
   expect(proof.commands).toHaveLength(1); expect(proof.commands[0].body).toMatchObject({ quantityPieces: 25000, unitCostMills: 5355, lineTotalCents: 1338750, closedPurchaseOrderConfirmed: true });

@@ -1,7 +1,7 @@
 import { invoiceQuantityIdSchema, type InvoiceQuantityPreview } from "@shared/procurement/invoice-quantity-correction";
 import { parseExactMoneyInput } from "@/lib/exact-money-input";
 
-type InvoiceLineDraft =
+export type InvoiceLineDraft =
   | { valid: true; quantityPieces: number; unitCostMills: number; lineTotalCents: number; changed: boolean }
   | { valid: false; message: string };
 

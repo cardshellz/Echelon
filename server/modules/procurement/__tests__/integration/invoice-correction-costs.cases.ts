@@ -5,6 +5,7 @@ import express from "express";
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { requestLocalHttp } from "../../../../__tests__/helpers/local-http";
+import { seedInvoiceLineComparison } from "./invoice-line-comparison-fixture";
 import { invoiceQuantityContextSchema, invoiceQuantityPreviewSchema, invoiceQuantityResultSchema,
   type InvoiceQuantityApprovalRequest, type InvoiceQuantityPreviewRequest } from "@shared/procurement/invoice-quantity-correction";
 import { createInvoiceQuantityCorrectionService } from "../../application/invoice-quantity-correction.service";
@@ -20,7 +21,8 @@ export function registerInvoiceCorrectionCostCases(fixture: {
   receive: () => Promise<unknown>; consume: () => Promise<unknown>;
 }) {
   const query = (text: string, values?: unknown[]) => fixture.pool().query(text, values);
-  let server: Server, endpoint: string, actorId: string;
+  let server: Server, actorId: string;
+  const endpoint = (lineId = 72) => `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/vendor-invoice-lines/${lineId}/quantity-correction`;
   async function prepare(paid = false) {
     actorId = fixture.actorId;
     await fixture.receive();
@@ -42,8 +44,8 @@ export function registerInvoiceCorrectionCostCases(fixture: {
         allocations: [{ vendorInvoiceId: 71, appliedAmountCents: 13000 }] }, { now: fixture.at });
     }
   }
-  async function read() {
-    const response = await requestLocalHttp(endpoint);
+  async function read(lineId?: number) {
+    const response = await requestLocalHttp(endpoint(lineId));
     expect(response.status).toBe(200);
     return invoiceQuantityContextSchema.parse(await response.json());
   }
@@ -53,7 +55,7 @@ export function registerInvoiceCorrectionCostCases(fixture: {
       ...(context.closedPurchaseOrder ? { closedPurchaseOrderConfirmed: true } : {}), ...overrides };
   }
   async function post(path: string, body: unknown, key?: string) {
-    const response = await requestLocalHttp(endpoint + path, { method: "POST", headers: {
+    const response = await requestLocalHttp(endpoint() + path, { method: "POST", headers: {
       "Content-Type": "application/json", ...(key ? { "Idempotency-Key": key } : {}),
     }, body: JSON.stringify(body) });
     return { status: response.status, body: await response.json(), replayed: response.headers.get("Idempotency-Replayed") };
@@ -68,7 +70,7 @@ export function registerInvoiceCorrectionCostCases(fixture: {
     return { preview, request };
   }
   async function snapshot() {
-    const tables = ["procurement.vendor_invoices", "procurement.vendor_invoice_lines", "procurement.vendor_invoice_po_links",
+    const tables = ["procurement.vendor_invoices", "procurement.vendor_invoice_lines", "procurement.vendor_invoice_po_links", "procurement.vendor_invoice_line_taxes",
       "procurement.purchase_orders", "procurement.purchase_order_lines", "procurement.receiving_orders", "procurement.receiving_lines",
       "procurement.po_receipts", "procurement.po_events", "procurement.po_status_history", "procurement.po_exceptions",
       "inventory.inventory_lots", "inventory.inventory_transactions", "oms.order_item_costs", "procurement.ap_payments",
@@ -97,9 +99,80 @@ export function registerInvoiceCorrectionCostCases(fixture: {
       registerInvoiceQuantityCorrectionRoutes(app, createInvoiceQuantityCorrectionService(fixture.database(), () => fixture.at));
       server = createServer(app);
       await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
-      endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/vendor-invoice-lines/72/quantity-correction`;
     });
     afterAll(async () => { if (server) await new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done())); });
+
+    it("opens the matched and disputed lines of one closed PO over HTTP without changing financial or inventory history", async () => {
+      actorId = fixture.actorId;
+      await query("INSERT INTO inventory.warehouse_settings(warehouse_code,require_approval) VALUES('DEFAULT',false)");
+      const { matchedLineId, varianceLineId } = await seedInvoiceLineComparison(fixture.pool());
+      const before = await snapshot();
+      const matched = await read(matchedLineId);
+      const variance = await read(varianceLineId);
+      for (const context of [matched, variance]) {
+        expect(context).toMatchObject({ closedPurchaseOrder: true, canApprove: true, blockedReason: null,
+          tax: { configuredTypeCount: 0, entries: [] },
+          current: { invoiceAmountCents: 6689475, paidAmountCents: 6020100, balanceCents: 669375,
+            beforeCostComponents: null, afterCostComponents: null, costComponentsReviewed: false } });
+      }
+      expect(matched).toMatchObject({ lineNumber: 2, current: { beforeQuantity: 100000, invoiceLineAmountCents: 638500, beforeMatch: "matched" },
+        poComparison: { sku: "SAMPLE-2", suggestedCosts: { source: "purchase_order_import", productMills: 58000000, packagingMills: 5850000 } } });
+      expect(variance).toMatchObject({ lineNumber: 8, current: { beforeQuantity: 25000, invoiceLineAmountCents: 1338750, beforeMatch: "price_discrepancy" },
+        poComparison: { sku: "SAMPLE-8", lineTotalCents: 1250000, suggestedCosts: null } });
+      expect(await snapshot()).toEqual(before);
+    });
+
+    async function prepareWithTax() {
+      await prepare();
+      expect((await read()).tax).toEqual({ configuredTypeCount: 0, entries: [] });
+      await query(`INSERT INTO procurement.purchase_tax_types(id,code,name,treatment,revision,created_at,updated_at,updated_by)
+        VALUES(1,'VAT','Supplier VAT','recoverable',1,$1,$1,$2)`, [fixture.at, actorId]);
+      await query(`INSERT INTO procurement.vendor_invoice_line_taxes(vendor_invoice_line_id,tax_type_id,amount_mills) VALUES(72,1,50000);
+        UPDATE procurement.vendor_invoice_lines SET cost_component_evidence='{"contractVersion":1,"packagingTreatment":"separate","productMills":1150000,"packagingMills":100000,"adjustmentMills":50000,"source":"operator_review"}'::jsonb WHERE id=72`);
+    }
+
+    it("shows existing taxes and preserves them on a quantity-only invoice correction", async () => {
+      await prepareWithTax();
+      const context = await read();
+      expect(context.tax).toEqual({ configuredTypeCount: 1, entries: [
+        { taxTypeId: 1, amountMills: 50000, name: "Supplier VAT", code: "VAT", treatment: "recoverable" },
+      ] });
+      const { request } = await reviewed();
+      expect((await post("", request, randomUUID())).status).toBe(200);
+      const after = await read();
+      expect(after.tax).toEqual(context.tax);
+      expect(after.current.beforeCostComponents).toEqual(context.current.beforeCostComponents);
+      expect(after.current.beforeQuantity).toBe(100);
+    });
+
+    it("keeps legacy invoice metadata editable but routes changes to taxable economics through review", async () => {
+      await prepareWithTax();
+      await query("UPDATE procurement.vendor_invoices SET status='received',approved_at=NULL,approved_by=NULL WHERE id=71");
+      const { updateInvoiceLine } = await import("../../application/ap-ledger.service");
+      const metadata = await updateInvoiceLine(72, { notes: "Retain the confirmed amounts" }, actorId);
+      expect(metadata).toMatchObject({ notes: "Retain the confirmed amounts", costComponentEvidence: { adjustmentMills: 50000 } });
+      const before = await snapshot();
+      await expect(updateInvoiceLine(72, { qtyInvoiced: 100, lineTotalCents: 13000 }, actorId)).rejects
+        .toMatchObject({ statusCode: 409, details: { code: "INVOICE_TAX_REVIEW_REQUIRED" } });
+      expect(await snapshot()).toEqual(before);
+    });
+
+    it("refuses to erase recorded tax on amount or breakdown edits and invalidates stale approvals", async () => {
+      await prepareWithTax();
+      const before = await snapshot();
+      for (const body of [await draft({ lineTotalCents: 13500 }), await draft({ costComponents: {
+        packagingTreatment: "separate", productMills: 1200000, packagingMills: 100000, adjustmentMills: 0,
+      } })]) {
+        expect(await post("/preview", body)).toMatchObject({ status: 409, body: { code: "INVOICE_TAX_REVIEW_REQUIRED" } });
+      }
+      const { request } = await reviewed({ lineTotalCents: 13500, costComponents: {
+        packagingTreatment: "separate", productMills: 1200000, packagingMills: 100000, adjustmentMills: 50000,
+      } });
+      expect(await snapshot()).toEqual(before);
+      await query("UPDATE procurement.purchase_tax_types SET treatment='inventory',revision=2 WHERE id=1");
+      expect(await post("", request, randomUUID())).toMatchObject({ status: 409, body: { code: "INVOICE_QUANTITY_STALE" } });
+      expect(await snapshot()).toEqual(before);
+    });
 
     it("measures the exact stock cost change and rolls back every preview write", async () => {
       await prepare(); const before = await snapshot(), result = await reviewed();

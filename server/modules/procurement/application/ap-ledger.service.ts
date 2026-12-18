@@ -25,6 +25,7 @@ import { summarizeInvoiceCostReconciliation } from "../domain/invoice-cost-recon
 import { costFingerprint, costInteger, lockInventoryCostGraph } from "../../inventory/cost-evidence.repository.api";
 import { reconcilePurchaseCostEvidence } from "./purchase-cost-application.service";
 import { getInvoiceLinesWithPoQuantities } from "../infrastructure/invoice-po-quantities.repository";
+import { readInvoiceLineTaxSummary } from "../infrastructure/purchase-tax-evidence.repository";
 import { readInvoiceSettlements } from "../infrastructure/ap-invoice-settlement.repository";
 import { confirmedVariance } from "../domain/procurement-variance-policy";
 import { currentInvoiceLineStatus } from "../domain/ap-invoice-settlement";
@@ -1226,7 +1227,6 @@ export async function getInvoiceById(id: number, actorId?: string) {
       .orderBy(desc(apPayments.paymentDate));
 
     const overrideHistory = await readDisputeOverrideHistory(tx, actorId, invoice.id, payments);
-    const lines = await getInvoiceLinesWithPoQuantities(invoice.id, tx);
 
     const attachments = await tx
       .select()
@@ -1238,6 +1238,7 @@ export async function getInvoiceById(id: number, actorId?: string) {
     const replacementDetail = await readInvoiceReplacementDetail(tx, id);
     const sourceCapabilities = await readInvoiceSourceCapabilities(tx, id);
     const hasSupplierCreditHistory = await hasInvoiceCreditHistory(tx, id);
+    const lines = await getInvoiceLinesWithPoQuantities(invoice.id, tx, sourceCapabilities.purchaseOrderLinks.allowed && !hasSupplierCreditHistory);
     const match = (await readInvoiceSettlements(tx, [invoice])).get(id)!;
     const currentLines = new Map(match.lines.map(row => [row.invoiceLineId, row]));
     return { ...invoice, ...settlement, ...replacementDetail, match, sourceCapabilities, hasSupplierCreditHistory, capabilities: { edit: invoiceEditCapability({ ...invoice, hasPaymentHistory: payments.length > 0 }) },
@@ -3169,6 +3170,12 @@ export async function updateInvoiceLine(lineId: number, data: {
     // and unchanged form echoes must also preserve legacy null/stale mirrors.
     // Only an actual economic change follows the existing repricing path.
     if (economicsChanged) {
+      // The generic edit has no reviewed tax or component inputs. It cannot
+      // reconstruct the split of a PO line with separately classified taxes.
+      if (existing.purchaseOrderLineId != null && (await readInvoiceLineTaxSummary(tx, normalizedLineId)).entries.length) {
+        throw new ApLedgerError("This line has recorded taxes. Use the reviewed invoice line correction to preserve the tax breakdown.", 409,
+          { code: "INVOICE_TAX_REVIEW_REQUIRED", lineId: normalizedLineId });
+      }
       const normalizedCost = suppliedCents === undefined && suppliedMills === undefined
         ? normalizeUnitCost({
           unitCostCents: existing.unitCostCents,

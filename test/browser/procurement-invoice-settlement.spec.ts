@@ -73,7 +73,7 @@ test("invoice approval requires an explicit supplier price decision", async ({ p
   await page.getByRole("button", { name: "Approve", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("button", { name: "Review changes" }).click();
-  await expect(dialog).toContainText("Ordered $2.00 · Invoiced $2.10 · +$0.10 per unit");
+  await expect(dialog).toContainText("Product prices · Ordered $2.00 · Invoiced $2.10 · +$0.10 per unit");
   await expect(dialog).toContainText("20 unmatched · $42.00 held");
   const approve = dialog.getByRole("button", { name: "Approve invoice" });
   await expect(approve).toBeDisabled();

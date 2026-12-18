@@ -47,16 +47,28 @@ async function setup(page: Page, options: { target?: PurchaseTaxTarget; canAppro
     await page.route("**/api/vendor-invoices/71", route => route.fulfill({ json: { id: 71, invoiceNumber: "TAX-INVOICE", vendorId: 2, status: "approved", currency: "USD", invoicedAmountCents: 12000, paidAmountCents: 0, balanceCents: 12000,
       lines: [{ id: 72, lineNumber: 1, purchaseOrderLineId: 18, productName: "Test goods", qtyInvoiced: 100, qtyOrdered: 100, qtyReceived: 100, unitCostCents: 110, unitCostMills: 11000, lineTotalCents: 12000, costComponentEvidence: components }],
       poLinks: [{ purchaseOrderId: 17, poNumber: "TEST-PO-17" }], attachments: [], payments: [] } }));
-    await page.goto("/ap-invoices/71?tab=lines"); await page.getByRole("button", { name: "Tax amounts", exact: true }).click();
+    await page.route("**/api/vendor-invoice-lines/72/quantity-correction", route => route.fulfill({ json: {
+      invoiceId: 71, invoiceLineId: 72, purchaseOrderId: 17, lineNumber: 1, name: "Test goods", currency: "USD", sourceVersion,
+      canApprove: true, blockedReason: null, tax: { configuredTypeCount: 2, entries: [] },
+      suggestedQuantity: null, suggestionReason: "Check the supplier invoice.", suggested: null,
+      current: { invoiceId: 71, invoiceLineId: 72, purchaseOrderId: 17, sourceVersion, beforeQuantity: 100, afterQuantity: 100, orderedQuantity: 100, receivedQuantity: 100,
+        otherInvoicedQuantity: 0, invoiceLineAmountCents: 12000, invoiceAmountCents: 12000, paidAmountCents: 0, balanceCents: 12000, recordedUnitCostMills: 11000,
+        afterLineAmountCents: 12000, afterInvoiceAmountCents: 12000, afterBalanceCents: 12000, beforeAmountPerPiece: "1.200000", afterAmountPerPiece: "1.200000",
+        beforeCostComponents: components, beforeMatch: "matched", afterMatch: "matched", remainingIssues: [], warnings: [] },
+    } }));
+    await page.goto("/ap-invoices/71?tab=lines");
+    await page.getByRole("button", { name: "Edit invoice line for line 1" }).click();
+    await page.getByRole("button", { name: "Add tax", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Tax treatment" })).toBeVisible();
   } else {
     await page.route("**/api/inbound-shipments/42", route => route.fulfill({ json: { id: 42, shipmentNumber: "TAX-SHIPMENT", status: "closed", mode: "air", lines: [], costs: [{ id: 31, costType: "duty", actualCents: 1000, currency: "USD", taxTypeId: 1 }], statusHistory: [] } }));
     await page.goto("/shipments/42?tab=costs"); await page.getByRole("button", { name: "Tax treatment", exact: true }).filter({ visible: true }).click();
   }
-  const dialog = page.getByRole("dialog"); await expect(dialog).toBeVisible();
+  const dialog = page.getByRole("dialog").or(page.getByRole("region", { name: /^Edit invoice line \d+$/ })); await expect(dialog).toBeVisible();
   return { dialog, failures, writes, release: () => { lost = false; denial = undefined; } };
 }
 async function approve(page: Page) {
-  const dialog = page.getByRole("dialog"); await dialog.getByLabel("Reason / supporting reference").fill("Supplier tax eligibility and amounts verified");
+  const dialog = page.getByRole("dialog").or(page.getByRole("region", { name: /^Edit invoice line \d+$/ })); await dialog.getByLabel("Reason / supporting reference").fill("Supplier tax eligibility and amounts verified");
   await dialog.getByLabel("I reviewed the tax treatment and the cost changes.").check();
   await dialog.getByRole("button", { name: "Approve & update costs", exact: true }).click();
 }

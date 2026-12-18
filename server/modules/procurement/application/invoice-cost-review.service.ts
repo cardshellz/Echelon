@@ -15,6 +15,8 @@ import { MoneyInputError } from "@shared/money-read";
 import { isApprovedCostInvoiceStatus } from "@shared/procurement/purchase-cost-authority";
 import { readInvoiceCorrectionInventoryValues } from "./invoice-correction-cost-values";
 import { readInvoiceCostReviewLine, persistInvoiceCostComponents, recordInvoiceCostReview } from "../infrastructure/invoice-cost-review.repository";
+import { readInvoiceLineTaxSummary } from "../infrastructure/purchase-tax-evidence.repository";
+import { invoiceAdjustmentsCoverTax, savedInvoiceTaxReview } from "../domain/purchase-tax";
 
 import type { AmendmentTransaction } from "../infrastructure/po-quantity-amendment.repository";
 
@@ -23,7 +25,7 @@ type ReviewExecution =
   | { kind: "approval"; commandKey: string }
   // Tax/origin commands bind their own complete preview and authority. They
   // stage components before their existing owner applies the complete change.
-  | { kind: "nested" };
+  | { kind: "nested"; replacingTaxes?: true };
 
 /** Shared transactional component review. New standalone approvals require the
  * measured preview; nested tax/origin commands keep their owning approval. */
@@ -48,6 +50,12 @@ export async function reviewInvoiceCostComponentsInTransaction(tx: AmendmentTran
     throw new ApLedgerError("Product, packaging and adjustments must equal the recorded invoice line total exactly.", 422, { code: "INVOICE_COST_COMPONENT_TOTAL_MISMATCH" });
   }
   if (!Number.isFinite(now.getTime())) throw new Error("Invalid cost-review clock");
+  // Only the tax change command checks and replaces the complete tax set.
+  // Other callers, including origin repair, must preserve it exactly.
+  const taxes = execution.kind === "nested" && execution.replacingTaxes ? [] : (await readInvoiceLineTaxSummary(tx, lineId)).entries;
+  if (taxes.length && !invoiceAdjustmentsCoverTax(review, taxes)) {
+    throw new ApLedgerError(savedInvoiceTaxReview.message, 409, { code: savedInvoiceTaxReview.code });
+  }
   const captureImpact = execution.kind !== "nested";
   const purchaseLineId = line.purchase_order_line_id == null ? null : costInteger(line.purchase_order_line_id, "purchaseOrderLineId", 1);
   const before = captureImpact && purchaseLineId !== null ? await readPoAmendmentDependencies(tx, [purchaseLineId]) : null;
@@ -77,7 +85,7 @@ export async function reviewInvoiceCostComponentsInTransaction(tx: AmendmentTran
     previewVersion: costFingerprint({ reviewContract: 2, expectedVersion: review.expectedVersion,
       // Settlement progress does not change approved costing authority.
       invoiceAuthority: isApprovedCostInvoiceStatus(line.invoice_status) ? "approved" : line.invoice_status,
-      currency: line.currency, authority, after, before, impact, inventoryValues,
+      currency: line.currency, authority, after, before, impact, inventoryValues, ...(taxes.length ? { taxes } : {}),
       sources: application?.costSources.map(row => row.contract) ?? [],
       outcomes: application?.costApplications.map(row => ({ status: row.status, issues: row.issues })) ?? [],
     }),
