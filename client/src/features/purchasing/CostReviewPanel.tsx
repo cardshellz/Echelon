@@ -1,4 +1,3 @@
-import { ReceiptInvoiceCosts } from "./ReceiptInvoiceCosts";
 import { SupplierHeaderCosts } from "./SupplierHeaderCosts";
 import React, { useState } from "react";
 import { Link } from "wouter";
@@ -38,9 +37,16 @@ function InvoiceTaskActions({ task, group, openReview }: { task: CostReviewTask;
   return null;
 }
 
+function ReceiptAssignmentAction({ purchaseOrderLineId, openReview, label }: {
+  purchaseOrderLineId: number; openReview: OpenCostReview; label: string;
+}) {
+  return <Button type="button" size="sm" variant="outline"
+    onClick={() => openReview({ kind: "receipt_invoice", purchaseOrderLineId })}>{label}</Button>;
+}
+
 function TaskAction({ task, group, navigation, showShipmentUpdates, openReview }: { task: CostReviewTask; group: CostReviewGroup; navigation: ProcurementNavigation; showShipmentUpdates: boolean; openReview: OpenCostReview }) {
   const line = group.supplier;
-  if (task.action === "receipt_invoice" && line) return <ReceiptInvoiceCosts purchaseOrderLineId={line.purchaseOrderLineId} label="Review receipt costs" />;
+  if (task.action === "receipt_invoice" && line) return <ReceiptAssignmentAction purchaseOrderLineId={line.purchaseOrderLineId} openReview={openReview} label="Review receipt costs" />;
   if (task.action === "tax_treatment" && group.purchaseOrderId !== null) return <PurchaseTaxReview target={{ kind: "purchase_order", id: group.purchaseOrderId }} label="Choose tax treatment" />;
   if (task.action === "header_amounts" && group.purchaseOrderId !== null) return <div className="flex flex-wrap gap-2">
     {(line?.invoices.length ? [...new Set(line.invoices.map(row => row.invoiceId))] : []).map(id => <SupplierHeaderCosts key={id} target={{ kind: "invoice", id }} />)}
@@ -71,7 +77,8 @@ function CostReviewProduct({ group, navigation, showShipmentUpdates = true, upda
   return <article className="rounded-lg border p-3 space-y-3 min-w-0" data-testid={`cost-review-${group.key}`}>
     <div className="space-y-3" data-testid={group.supplier && purchaseLineNeedsCostReview(group.supplier) ? `supplier-cost-line-${group.supplier.purchaseOrderLineId}` : undefined}>
     <div className="flex flex-wrap items-baseline justify-between gap-1"><h4 className="font-semibold break-words">{group.sku ?? "Product without a saved SKU"}</h4>
-      {group.supplier && hasReceiptInvoiceCostDestinations(group.supplier) && !group.tasks.some(task => task.action === "receipt_invoice") && <ReceiptInvoiceCosts purchaseOrderLineId={group.supplier.purchaseOrderLineId} />}
+      {group.supplier && hasReceiptInvoiceCostDestinations(group.supplier) && !group.tasks.some(task => task.action === "receipt_invoice") &&
+        <ReceiptAssignmentAction purchaseOrderLineId={group.supplier.purchaseOrderLineId} openReview={openReview} label="Receipt invoice costs" />}
       {group.purchaseOrderId !== null && <span className="text-xs text-muted-foreground">{group.poNumber ?? `PO #${group.purchaseOrderId}`}</span>}</div>
     {group.tasks.map(task => <div key={task.id} className="border-t pt-3 space-y-2" data-testid={`cost-task-${task.id}`}>
       <h5 className="font-medium">{task.title}</h5><p className="text-sm">{task.explanation}</p>
@@ -111,7 +118,8 @@ function CompletedCosts({ groups, navigation, openReview }: { groups: CostReview
     <div className="mt-3 space-y-3">{completed.map(group => <div key={group.key} className="border-t pt-3 space-y-2" data-testid={group.supplier && !purchaseLineNeedsCostReview(group.supplier) ? `supplier-cost-line-${group.supplier.purchaseOrderLineId}` : undefined}><strong>{group.sku ?? "Product"}</strong>
       {group.supplier && !purchaseLineNeedsCostReview(group.supplier) && <>
         <p className="text-green-800 dark:text-green-300">Supplier costs applied. No further approval is needed.</p>
-        {hasReceiptInvoiceCostDestinations(group.supplier) && <ReceiptInvoiceCosts purchaseOrderLineId={group.supplier.purchaseOrderLineId} label="View receipt costs and approvals" />}
+        {hasReceiptInvoiceCostDestinations(group.supplier) &&
+          <ReceiptAssignmentAction purchaseOrderLineId={group.supplier.purchaseOrderLineId} openReview={openReview} label="View receipt costs and approvals" />}
         <SupplierReturnCompletion line={group.supplier} />
         {group.supplier.components.flatMap(component => component.postingReceipt ? [<p key={component.component} className="text-xs">{component.component === "product" ? "Product" : "Packaging"}: {formatShipmentExceptionAmount(component.postingReceipt.amountMills, group.supplier?.reviewFacts?.currency ?? "USD")} · Applied by {component.postingReceipt.actorName} · {new Date(component.postingReceipt.recordedAt).toLocaleString()}</p>] : [])}
         {group.supplier.originRepairs?.map(repair => <p key={repair.id} className="text-xs">Receipt link repaired · Approved by {repair.actorName} · {new Date(repair.recordedAt).toLocaleString()} · {repair.reason}</p>)}

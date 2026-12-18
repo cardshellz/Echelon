@@ -73,6 +73,17 @@ export function registerInvoiceCostTaskReviewCases(fixture: {
       expect(supplierCostReviewTasks(status.lines[0]).map(task => task.action)).toEqual(["invoice_amounts"]);
       expect(await snapshot()).toEqual(before);
     });
+    it("prevents a cost-only review from concealing previously recorded tax inside the product amount", async () => {
+      await prepare();
+      await query(`INSERT INTO procurement.purchase_tax_types(id,code,name,treatment,revision,created_at,updated_at,updated_by)
+        VALUES(1,'VAT','Supplier VAT','recoverable',1,$1,$1,$2)`, [fixture.at, fixture.actorId]);
+      await query("INSERT INTO procurement.vendor_invoice_line_taxes(vendor_invoice_line_id,tax_type_id,amount_mills) VALUES(72,1,50000)");
+      const before = await snapshot(), body = await input();
+      expect(await post(body, { operation: "/preview" })).toMatchObject({ status: 409, body: { details: { code: "INVOICE_TAX_REVIEW_REQUIRED" } } });
+      expect((await post({ ...body, productMills: 1150000, adjustmentMills: 50000 }, { operation: "/preview" })).status).toBe(200);
+      expect(await snapshot()).toEqual(before);
+    });
+
     it("previews the existing cost owner and rolls back invoice, audit, inventory and order writes", async () => {
       await prepare(); const before = await snapshot(), body = await input();
       const result = await preview()(72, body, fixture.actorId);

@@ -1,4 +1,6 @@
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, Info } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { WorkspacePanel } from "@/components/ui/workspace";
 import { formatWorkspaceMills } from "@/features/purchasing/purchase-workspace-format";
 import type { ProcurementWorkspace } from "@shared/procurement/workspace";
@@ -61,12 +63,12 @@ function CostLine({ line, cost, currency, invoices }: {
   const difference = cost && priceDifference(cost, currency);
   const quantityDiffers = bill && line.orderedPieces !== null && bill.billedPieces !== line.orderedPieces;
   return (
-    <li>
+    <li data-variance={difference || bill?.unmatchedPieces ? "true" : undefined}>
       <OrderDetail id={line.id}>
         <summary id={summaryId(line.id)} className="ec-unit-row cursor-pointer rounded-sm focus-visible:outline-offset-2">
           <span className="ec-product">
             <span className="block font-medium">{lineName(line)}</span>
-            {line.productName && line.sku && <span className="block text-sm text-muted-foreground">{line.sku}</span>}
+            {line.productName && line.sku && <span className="ec-product-sku">{line.sku}</span>}
             {difference && <span className="block text-sm font-medium text-[var(--ec-attention)]">{difference}</span>}
             {!!bill?.unmatchedPieces && <span className="block text-sm font-medium text-[var(--ec-attention)]">
               {quantity(bill.unmatchedPieces)} pieces billed without a matching receipt
@@ -90,18 +92,34 @@ function CostLine({ line, cost, currency, invoices }: {
   );
 }
 
+function CostGuide() {
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <Button type="button" variant="ghost" size="icon" className="size-11 text-muted-foreground" aria-label="How unit costs are calculated">
+          <Info aria-hidden="true" className="size-4" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent aria-label="How unit costs are calculated" align="end" collisionPadding={12} className="space-y-2 text-sm">
+        <p>PO and billed prices use the line total divided by pieces. Expand a product to compare the recorded rates.</p>
+        <p>Estimated landed costs include allocated charges. A dash means the cost is unavailable.</p>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 export function OrderCostLines({ view, costs }: { view: ProcurementWorkspace; costs: Map<string, LineCost> }) {
   const { lines, currency } = view.order;
   const invoices = new Map(view.sources.invoices.map(invoice => [invoice.id, invoice]));
   const adjustment = view.lineCosts?.adjustmentCents;
   return (
-    <WorkspacePanel title={view.lineCosts ? "Unit costs" : "Order lines"} action={actionsFor(view, "review", "edit", "approve", "dispatch")}>
+    <WorkspacePanel title={view.lineCosts ? "Unit costs" : "Order lines"} className="ec-order-lines" action={<>
+      {view.lineCosts && lines.length > 0 && <CostGuide />}
+      {actionsFor(view, "review", "edit", "approve", "dispatch")}
+    </>}>
       {!lines.length && <p className="text-sm text-muted-foreground">No lines on this order.</p>}
       {!!lines.length && <div className="ec-unit-comparison" data-costs={!!view.lineCosts}>
-        {view.lineCosts && <p className="mb-3 text-sm text-muted-foreground">
-          Prices use line totals divided by pieces. Landed estimates include allocated charges. A dash means unavailable.
-        </p>}
-        {adjustment != null && adjustment !== 0 && <p className="mb-3 text-sm">
+        {adjustment != null && adjustment !== 0 && <p className="mb-2 text-sm">
           Order adjustments outside these estimates · {money(adjustment, currency)}
         </p>}
         <div aria-hidden="true" className="ec-unit-row ec-unit-head">

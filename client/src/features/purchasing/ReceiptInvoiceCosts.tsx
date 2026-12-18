@@ -1,5 +1,5 @@
 import { receiptInvoiceApprovalHistorySchema } from "@shared/procurement/receipt-invoice-costs";
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import {
@@ -726,19 +726,29 @@ function Editor({
 export function ReceiptInvoiceCosts({
   purchaseOrderLineId,
   label = "Receipt invoice costs",
+  open: controlledOpen,
+  onOpenChange,
+  hideTrigger = false,
 }: {
   purchaseOrderLineId: number;
   label?: string;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  hideTrigger?: boolean;
 }) {
   const { user } = useAuth();
-  const [open, setOpen] = useState(false),
+  // An approval can immediately move a receipt into Completed. The panel
+  // controls the dialog outside the task list, each mount with a fresh query.
+  const requestId = useId();
+  const [internalOpen, setOpen] = useState(false),
     [busy, setBusy] = useState(false),
-    [epoch, setEpoch] = useState(0),
-    [requestId, setRequestId] = useState("");
+    [epoch, setEpoch] = useState(0);
+  const open = controlledOpen ?? internalOpen;
   const url = `${endpoint}/${purchaseOrderLineId}`;
   const query = useQuery({
     queryKey: [url, user?.id, requestId, epoch],
     enabled: open && !!user?.id,
+    gcTime: 0,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     queryFn: async () => {
@@ -752,15 +762,15 @@ export function ReceiptInvoiceCosts({
   });
   function changeOpen(next: boolean) {
     if (busy) return;
-    if (next) setRequestId(crypto.randomUUID());
     setOpen(next);
+    onOpenChange?.(next);
     if (!next) setEpoch((value) => value + 1);
   }
   return (
     <>
-      <Button size="sm" variant="outline" onClick={() => changeOpen(true)}>
+      {!hideTrigger && <Button size="sm" variant="outline" onClick={() => changeOpen(true)}>
         {label}
-      </Button>
+      </Button>}
       <Dialog open={open} onOpenChange={changeOpen}>
         <DialogContent
           className="flex max-h-[92dvh] flex-col overflow-hidden sm:max-w-2xl"

@@ -30,9 +30,11 @@ test("classified invoice adjustments and a receipt credit retain exact costs, or
   expect(original.lots.filter(row => row.po_line_id === 21).map(row => String(row.product_total_cost_mills))).toEqual(["250000", "300000"]);
 
   await page.goto(`${backend.url}/ap-invoices/71?tab=lines`);
-  await page.getByRole("button", { name: /^Review costs for/ }).first().click();
-  let dialog = page.getByRole("dialog");
+  await page.getByRole("button", { name: /^Edit invoice line for line/ }).first().click();
+  let dialog = page.getByRole("region", { name: /^Edit invoice line \d+$/ });
+  await dialog.getByRole("checkbox", { name: "Include product and packaging amounts in this correction" }).check();
   await dialog.getByLabel(/^Product total/).fill("26");
+  await dialog.getByText("Adjustments and discounts", { exact: true }).click();
   await dialog.getByLabel(/^Billed adjustments total/).fill("-1");
   await dialog.getByRole("button", { name: "Classify a billed adjustment", exact: true }).click();
   await dialog.getByLabel("Adjustment reference", { exact: true }).first().fill("Supplier discount");

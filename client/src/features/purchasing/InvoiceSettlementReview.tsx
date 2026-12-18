@@ -25,7 +25,7 @@ export function InvoiceSettlementReview({ match, approved, accepted = false, cur
         {row.basis === "missing_link" && <p>Review the missing purchase order link before paying this line.</p>}
         {row.heldQty > 0 && <p>{row.heldQty.toLocaleString()} unmatched · {formatIntegerCents(row.heldCents, currency)} held on this line</p>}
         {row.differenceMills !== null && row.differenceMills !== 0 && row.orderUnitMills !== null &&
-          <p>Ordered {price(row.orderUnitMills)} · Invoiced {price(row.invoiceUnitMills)} · {row.differenceMills > 0 ? "+" : "−"}{price(Math.abs(row.differenceMills))} per unit</p>}
+          <p>{row.basis === "accepted" ? "Product prices" : "Recorded unit prices"} · Ordered {price(row.orderUnitMills)} · Invoiced {price(row.invoiceUnitMills)} · {row.differenceMills > 0 ? "+" : "−"}{price(Math.abs(row.differenceMills))} per unit</p>}
       </li>)}
     </ul>}
     {match.hasPriceVariance && <p className="text-muted-foreground">{accepted ? "Supplier prices accepted. " : ""}The original purchase order prices stay unchanged.</p>}

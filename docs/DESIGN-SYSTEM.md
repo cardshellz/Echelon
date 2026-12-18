@@ -14,7 +14,15 @@ Run `npm run design:preview` to open the [component example](../client/src/desig
 
 The shell calls [useStaffTheme](../client/src/design-system/use-staff-theme.ts) once. Its document scope includes Radix portals and resets when the shell unmounts. Only the authenticated shell activates it. Login, the customer account embed, returns portal and vendor app share controls with legacy defaults. Keep their [entry points](../client/src/App.tsx) independent. Verify them when changing a default. The preview can toggle the `dark` class on the root. It does not persist preferences.
 
-The shared CSS bridges the existing Tailwind HSL channels to the workspace variables. Add a color once, with a readable foreground and a dark equivalent. Use semantic classes such as `text-muted-foreground` or `bg-primary`. The local Inter Latin variable font is distributed under its [OFL license](../client/src/design-system/Inter-LICENSE.txt). System fonts provide fallback glyphs.
+The shared CSS bridges the existing Tailwind HSL channels to the workspace variables. Add a color once, with a readable foreground and a dark equivalent. Use semantic classes such as `text-muted-foreground` or `bg-primary`.
+
+## Staff typography
+
+[The theme](../client/src/design-system/theme.css) owns the local [Geist variable font](../client/src/design-system/Geist.woff2) (Latin, normal, weights 100–900). Keep the [OFL license](../client/public/Geist-LICENSE.txt) in the public assets so it ships with the font. System fonts cover missing glyphs and unavailable assets. Text and controls inherit Geist with tabular digits. Keep monospaced identifiers where needed.
+
+Use a level-one heading for the page title and lower levels for sections. The theme assigns `--ec-title-tracking` (−0.018em) and `--ec-section-tracking` (−0.012em) to these headings, including shared cards and dialogs. Avoid local font imports and tracking overrides. Tightly tracked legacy headings use the same tokens. Uppercase labels can retain explicit wide spacing.
+
+The staff shell covers the whole document, including portaled controls. Sign-in, password changes and access notices use `ec-staff-type` on their own container to adopt typography without activating the rest of the shell. Keep this scope off customer and vendor pages.
 
 ## Building a screen
 

@@ -119,6 +119,13 @@ describe("AP invoice purchase navigation", () => {
     expect(new URL(purchaseLink!.href, "https://echelon.test").pathname).toBe("/purchase-orders/99");
     expect(navigationAt(purchaseLink!.href).purchaseId).toBe(17);
     expect(navigationAt(purchaseLink!.href).backHref).toBe(invoiceHref);
+
+    const receiptCosts = links.find(link => link.text === "Receipt costs");
+    expect(receiptCosts).toBeDefined();
+    const costsUrl = new URL(receiptCosts!.href, "https://echelon.test");
+    expect(costsUrl.pathname).toBe("/purchase-orders/99");
+    expect(costsUrl.searchParams.get("costReview")).toBe("1");
+    expect(navigationAt(receiptCosts!.href)).toMatchObject({ purchaseId: 17, tab: "lines", backHref: invoiceHref });
   });
 
   it("carries the invoice return path and purchase context on the source shipment link", () => {

@@ -25,13 +25,14 @@ import { reconciliationDestinations } from "@shared/procurement/cost-reconciliat
 import { z } from "zod";
 import { canonicalJson } from "@shared/utils/canonical-json";
 
-type ReviewLine = {
+export type ReviewLine = {
   id: number;
   lineNumber: number;
   sku: string | null;
   lineTotalCents: number;
   costReviewVersion?: string;
   costComponentEvidence?: unknown;
+  poComparison?: import("@shared/procurement/invoice-line-po-comparison").InvoiceLinePoComparison | null;
 };
 type ReviewIntent = { key: string; body: InvoiceCostReview };
 
@@ -70,13 +71,15 @@ export function InvoiceCostImpactReview({ preview, currency }: { preview: Invoic
   </section>;
 }
 
-function ReviewEditor({ line, currency, blockedReason, onSaved, onDiscard, onClose, setBusy }: {
+export function ReviewEditor({ line, currency, blockedReason, onSaved, onDiscard, onClose, setBusy, embedded }: {
+  embedded?: { form: InvoiceCostReviewForm; setReason: (value: string) => void; setReviewing: (reviewing: boolean) => void; };
   line: ReviewLine; currency: string; blockedReason: string | null;
   onSaved: () => void; onDiscard: () => void; onClose: () => void; setBusy: (value: boolean) => void;
 }) {
   // The editor receives a frozen row snapshot. Refetches cannot silently replace
   // the version or amounts on which an in-progress review was based.
-  const [form, setForm] = useState<InvoiceCostReviewForm>(() => invoiceCostReviewForm(line.costComponentEvidence));
+  const [ownForm, setForm] = useState<InvoiceCostReviewForm>(() => invoiceCostReviewForm(line.costComponentEvidence ?? line.poComparison?.suggestedCosts));
+  const form = embedded?.form ?? ownForm;
   const queryClient = useQueryClient();
   const [validationError, setValidationError] = useState<string | null>(null);
   const [unresolved, setUnresolved] = useState<ReviewIntent | null>(null);
@@ -94,7 +97,7 @@ function ReviewEditor({ line, currency, blockedReason, onSaved, onDiscard, onClo
       return result;
     },
     onMutate: () => setBusy(true),
-    onSuccess: (result, body) => setReviewed({ body, ...result }),
+    onSuccess: (result, body) => { setReviewed({ body, ...result }); embedded?.setReviewing(true); },
     onSettled: () => setBusy(false),
   });
   const store = useRef(createFinancialCommandIntentStore(() => crypto.randomUUID()));
@@ -157,12 +160,17 @@ function ReviewEditor({ line, currency, blockedReason, onSaved, onDiscard, onClo
   }
   return <form onSubmit={submit} className="space-y-4">
     {blockedReason && <p className="text-sm text-muted-foreground">{blockedReason}</p>}
-    {!reviewed && !saved && <>
+    {embedded && !reviewed && !saved && <div>
+      <Label htmlFor={prefix + "-reference"}>Notes / supplier invoice reference</Label>
+      <Input id={prefix + "-reference"} disabled={locked || stale} maxLength={2000} value={form.reason} onChange={event => { embedded.setReason(event.target.value); setValidationError(null); }} />
+    </div>}
+    {!embedded && !reviewed && !saved && <>
     <div className="grid gap-2 rounded border bg-muted/30 p-3 sm:grid-cols-2">
       <div><p className="text-xs text-muted-foreground">Amount on the invoice</p><p className="font-mono font-semibold">{validTotal ? exactMoneyAsInput(line.lineTotalCents, 2) : "Unavailable"} {currency}</p></div>
       <div><p className="text-xs text-muted-foreground">Total entered below</p><p className="font-mono font-semibold">{componentTotal === null ? "Enter the amounts below" : `${exactMoneyAsInput(componentTotal, 4)} ${currency}`}</p></div>
     </div>
-    {!known && !saved && <p className="text-sm text-amber-700 dark:text-amber-300">The product and packaging amounts are missing. Check the supplier's invoice. Enter totals for this whole line, using 0 for amounts not charged.</p>}
+    {!known && line.poComparison?.suggestedCosts && <p className="text-sm">Suggested from the PO. Confirm the breakdown against the supplier invoice.</p>}
+    {!known && !line.poComparison?.suggestedCosts && !saved && <p className="text-sm text-amber-700 dark:text-amber-300">The product and packaging amounts are missing. Check the supplier's invoice. Enter totals for this whole line, using 0 for amounts not charged.</p>}
     <fieldset disabled={locked || stale || reviewed !== null} className="grid gap-3 sm:grid-cols-2">
       <div className="sm:col-span-2"><Label htmlFor={`${prefix}-treatment`}>Is packaging included in the product price?</Label><Select value={form.packagingTreatment} onValueChange={(value) => field("packagingTreatment", value)} disabled={locked || stale}><SelectTrigger id={`${prefix}-treatment`}><SelectValue placeholder="Check how the supplier billed packaging" /></SelectTrigger><SelectContent><SelectItem value="separate">No, packaging is charged separately</SelectItem><SelectItem value="included_in_product">Yes, packaging is included</SelectItem><SelectItem value="combined">One goods total; the split is not shown</SelectItem></SelectContent></Select></div>
       <div><Label htmlFor={`${prefix}-product`}>{form.packagingTreatment === "combined" ? "Goods total" : "Product total"} ({currency})</Label><Input id={`${prefix}-product`} inputMode="decimal" value={form.product} onChange={(event) => field("product", event.target.value)} /></div>
@@ -181,10 +189,10 @@ function ReviewEditor({ line, currency, blockedReason, onSaved, onDiscard, onClo
     {saved && <ReviewResult result={saved} />}
     <div className="flex flex-wrap gap-2">
       {!blockedReason && !saved && <Button type="submit" disabled={locked || stale}>{mutation.isPending ? "Applying costs…" : preview.isPending ? "Loading cost changes…" : reviewed ? "Approve and apply costs" : "Review cost changes"}</Button>}
-      {reviewed && !saved && <Button type="button" variant="outline" disabled={locked || stale} onClick={() => setReviewed(null)}>Edit amounts</Button>}
+      {reviewed && !saved && <Button type="button" variant="outline" disabled={locked || stale} onClick={() => { setReviewed(null); embedded?.setReviewing(false); }}>Edit amounts</Button>}
       {stale && <Button type="button" variant="outline" onClick={onDiscard}>Discard review and reload invoice</Button>}
       {unresolved && <Button type="button" variant="outline" disabled={mutation.isPending} onClick={() => { setBusy(true); mutation.mutate(unresolved); }}>Retry saved request</Button>}
-      <Button type="button" variant="outline" disabled={mutation.isPending || unresolved !== null} onClick={onClose}>Close review</Button>
+      <Button type="button" variant="outline" disabled={preview.isPending || mutation.isPending || unresolved !== null} onClick={onClose}>Close review</Button>
     </div>
   </form>;
 }

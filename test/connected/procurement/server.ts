@@ -191,6 +191,12 @@ async function main(): Promise<void> {
       try { await workflow.seedApTransitionWorkflow(context.pool); res.json({ ready: true }); }
       catch (error) { next(error); }
     });
+    app.post("/__test/seed-invoice-line-comparison", async (_req, res, next) => {
+      try {
+        const { seedInvoiceLineComparison } = await import("../../../server/modules/procurement/__tests__/integration/invoice-line-comparison-fixture");
+        res.json(await seedInvoiceLineComparison(context.pool));
+      } catch (error) { next(error); }
+    });
     app.post("/__test/expire-sessions", async (_req, res, next) => {
       try { await pool.query("DELETE FROM identity.session"); res.json({ expired: true }); }
       catch (error) { next(error); }

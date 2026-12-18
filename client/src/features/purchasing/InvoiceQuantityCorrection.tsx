@@ -1,12 +1,17 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLocation, useSearch } from "wouter";
-import { INVOICE_CORRECTION_QUERY_PARAM } from "@/lib/procurement-navigation";
+import { costFingerprintSchema } from "@shared/procurement/cost-source-contracts";
+import { INVOICE_CORRECTION_QUERY_PARAM, INVOICE_COST_QUERY_PARAM } from "@/lib/procurement-navigation";
 import { useProcurementNavigation } from "@/hooks/use-procurement-navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { invoiceQuantityContextSchema, invoiceQuantityPreviewSchema, invoiceQuantityApprovalRequestSchema, invoiceQuantityResultSchema,
   type InvoiceQuantityContext, type InvoiceQuantityPreview, type InvoiceQuantityApprovalRequest, type InvoiceQuantityResult, type InvoiceQuantityPreviewRequest } from "@shared/procurement/invoice-quantity-correction";
-import { invoiceCostComponentsFromForm, invoiceCostReviewForm, type InvoiceCostReviewForm } from "@/lib/invoice-cost-review-form";
+import { createPortal } from "react-dom";
+import { calculatedLineCosts, initialLineCosts, displayMills } from "./invoice-line-costs";
+import { ReviewEditor, type ReviewLine } from "./InvoiceLineCostReview";
+import { PurchaseTaxReview } from "./PurchaseTaxReview";
+import { invoiceCostComponentsFromForm } from "@/lib/invoice-cost-review-form";
 import { invoiceCorrectionMatchesRequest } from "@/lib/invoice-correction-review";
 import { InvoiceCorrectionSupplierAmounts } from "./InvoiceCorrectionSupplierAmounts";
 import { InvoiceCorrectionCostImpact } from "./InvoiceCorrectionCostImpact";
@@ -63,14 +68,25 @@ export function InvoiceQuantityImpact({ preview, currency, approved = false }: {
     </div>
     <p className="text-xs text-muted-foreground">Billed amount per piece after saving: {perPiece(preview.afterAmountPerPiece)}. This is the complete line amount divided by quantity.</p>
     <p className="text-xs text-muted-foreground">{moneyChanged ? "Invoice totals and balance are recalculated. " : ""}Payments, PO quantities and received stock counts stay unchanged.</p>
-    {preview.costing && <InvoiceCorrectionCostImpact impact={preview.costing} currency={currency} purchaseOrderId={preview.purchaseOrderId} approved={approved} />}
+    {preview.beforeCostComponents && !preview.afterCostComponents && <p className="text-sm text-destructive">This change clears the prior cost breakdown. Inventory costs require a fresh review.</p>}
+    {preview.costing && <InvoiceCorrectionCostImpact preview={preview} impact={preview.costing} currency={currency} purchaseOrderId={preview.purchaseOrderId} approved={approved} />}
     {preview.closedPurchaseOrder && <p className="text-sm">The PO stays closed.</p>}
     {preview.otherInvoicedQuantity > 0 && <p className="text-sm">Other invoice lines already cover {preview.otherInvoicedQuantity.toLocaleString("en-US")} pieces.</p>}
     {preview.remainingIssues.length > 0 && <p className="text-sm text-amber-800 dark:text-amber-300">After this change, {preview.remainingIssues.length} invoice line(s) on this PO still need review.</p>}
     {preview.warnings.length > 0 && <details className="rounded border p-2 text-sm"><summary className="cursor-pointer">Cost and inventory details</summary><ul className="mt-2 list-disc space-y-1 pl-5">{preview.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul></details>}
   </div>;
 }
-function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClose, onEditPo }: {
+interface InvoiceRowActions {
+  invoiceLine?: ReviewLine;
+  invoiceCurrency?: string;
+  invoiceId?: number;
+  invoiceStatus?: string;
+  removeAction?: React.ReactNode;
+  inlineTargetId?: string;
+}
+
+function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClose, onEditPo, row, invalidate }: {
+  row: InvoiceRowActions; invalidate: () => void;
   loaded: InvoiceQuantityContext; storageKey: string; onSaved: () => void; setBusy: (value: boolean) => void; onReload: () => void; onClose: () => void; onEditPo?: () => void;
 }) {
   const [context] = useState(loaded); // Freeze the evidence being reviewed until an explicit reload.
@@ -88,14 +104,23 @@ function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClos
   const [unresolved, setUnresolved] = useState<Intent | null>(recovery.current.intent);
   const active = useRef<Intent | null>(recovery.current.intent);
   const queryClient = useQueryClient();
-  const [quantity, setQuantity] = useState(String(context.suggestedQuantity ?? context.current.beforeQuantity));
+  const [quantity, setQuantity] = useState(String(context.current.beforeQuantity));
   const [unitPrice, setUnitPrice] = useState(exactMoneyAsInput(context.current.recordedUnitCostMills, 4));
   const [lineAmount, setLineAmount] = useState(exactMoneyAsInput(context.current.invoiceLineAmountCents, 2));
   const [includeCosts, setIncludeCosts] = useState(false);
-  const [costForm, setCostForm] = useState(() => invoiceCostReviewForm(context.current.beforeCostComponents));
+  const [costForm, setCostForm] = useState(() => initialLineCosts(context));
+  const [costReviewing, setCostReviewing] = useState(false);
+  const [costBusy, setCostBusy] = useState(false);
+  const [line] = useState(row.invoiceLine);
+  const userId = useAuth().user?.id;
+  const [taxOpen, setTaxOpen] = useState(() => {
+    if (recovery.current?.intent || recovery.current?.error) return false;
+    try { return sessionStorage.getItem(`purchase-tax:${userId}:invoice_line:${context.invoiceLineId}`) !== null; }
+    catch { return false; }
+  });
   const supportsEconomics = context.current.afterLineAmountCents !== undefined && context.current.afterInvoiceAmountCents !== undefined && context.current.afterBalanceCents !== undefined;
   const confirmationLabel = context.closedPurchaseOrder ? "I approve these invoice changes on the closed PO." : "I reviewed these invoice changes.";
-  const [reason, setReason] = useState(context.suggestedQuantity === null ? "" : "Correct the invoice line using the supplier quantity and amount.");
+  const [reason, setReason] = useState("");
   const [review, setReview] = useState<InvoiceQuantityPreview | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -134,16 +159,20 @@ function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClos
       if (failure instanceof FinancialCommandRequestError && [403, 409].includes(failure.status ?? 0)) setStale(true);
     },
   });
-  const blocked = !context.canApprove ? "An Administrator with purchasing approval permission must confirm this correction." : context.blockedReason ?? (!supportsEconomics ? "Current financial evidence is unavailable. Reload the invoice before editing." : null);
-  const locked = preview.isPending || approve.isPending || unresolved !== null || saved !== null || stale || recovery.current.error !== null;
-  const impact = saved?.preview ?? unresolved?.preview ?? review;
   const draft = invoiceLineDraft({ quantity, unitPrice, lineAmount }, context.current);
+  const costEvidenceMissing = line && includeCosts && draft.valid && !draft.changed
+    && (!costFingerprintSchema.safeParse(line.costReviewVersion).success || line.lineTotalCents !== context.current.invoiceLineAmountCents);
+  const blocked = !context.canApprove ? "An Administrator with purchasing approval permission must confirm this correction." : context.blockedReason ?? (!supportsEconomics ? "Current financial evidence is unavailable. Reload the invoice before editing." : null);
+  const locked = costBusy || preview.isPending || approve.isPending || unresolved !== null || saved !== null || stale || recovery.current.error !== null;
+  const impact = saved?.preview ?? unresolved?.preview ?? review;
   const reviewedChange = !!review && (review.afterQuantity !== review.beforeQuantity
     || (review.afterLineAmountCents ?? review.invoiceLineAmountCents) !== review.invoiceLineAmountCents
     || (review.afterUnitCostMills ?? review.recordedUnitCostMills) !== review.recordedUnitCostMills || review.costComponentsReviewed === true);
   const validReason = reason.trim().length >= 10 && reason.trim().length <= 2000;
-  const canSave = !locked && !blocked && reviewedChange && !!review?.previewVersion && !!review?.costing && validReason && confirmed;
-  const guidance = blocked ?? recovery.current.error ?? (stale ? "Reload the invoice and review its latest values."
+  const costBlock = costEvidenceMissing ? "Current cost evidence is unavailable. Reload the invoice to check the amounts."
+    : line && includeCosts && context.currency !== "USD" ? "This currency requires separate cost review." : null;
+  const canSave = !locked && !blocked && !costBlock && reviewedChange && !!review?.previewVersion && !!review?.costing && validReason && confirmed;
+  const guidance = blocked ?? costBlock ?? recovery.current.error ?? (stale ? "Reload the invoice and review its latest values."
     : preview.isPending ? "Reviewing your changes…"
     : !draft.valid ? draft.message
     : !draft.changed && !includeCosts ? "No changes to save. Edit the quantity, unit price or line amount above."
@@ -151,7 +180,7 @@ function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClos
     : !validReason ? "Enter a reason of at least 10 characters."
     : !confirmed ? "Confirm the reviewed changes below to enable Save." : null);
   function updatePreview() {
-    if (locked || blocked) return;
+    if (locked || blocked || costBlock) return;
     if (!draft.valid) { setError(draft.message); return; }
     if (!draft.changed && !includeCosts) return;
     try {
@@ -173,77 +202,134 @@ function QuantityEditor({ loaded, storageKey, onSaved, setBusy, onReload, onClos
       sessionStorage.setItem(storageKey, JSON.stringify(intent)); active.current = intent; setUnresolved(intent); setError(null); approve.mutate(intent);
     } catch { setError("Include a reason of at least 10 characters. Session storage must be available for safe confirmation retries."); }
   }
+  const current = context.current;
+  const suggestion = context.suggestedQuantity;
+  const tax = context.tax;
+  const showTax = !!tax && (tax.entries.length > 0 || tax.configuredTypeCount > 0);
+  const hasPendingEdit = !draft.valid || draft.changed || includeCosts;
+  // A cost-only edit keeps its own approval record and never rematches the bill.
+  // A combined correction uses one versioned command, never two successive saves.
+  const costAllowed = !!line && !costBlock && context.canApprove && context.currency === "USD"
+    && row.invoiceStatus !== "voided" && draft.valid && !draft.changed;
+  const costOnly = costAllowed && includeCosts && !impact && !recovery.current.error;
+  const showDifference = context.poComparison && draft.valid && current.otherInvoicedQuantity === 0
+    && draft.quantityPieces === current.orderedQuantity && context.poComparison.lineTotalCents != null
+    && draft.lineTotalCents !== context.poComparison.lineTotalCents;
+  const isMismatch = current.beforeMatch !== "matched" && current.beforeMatch !== "pending";
+  const hasProposal = !current.beforeCostComponents && context.poComparison?.suggestedCosts;
+  const useCalculation = !includeCosts && !current.beforeCostComponents && (!hasProposal || !draft.valid || draft.changed);
+  const visibleForm = useCalculation ? calculatedLineCosts(draft, tax?.entries ?? []) : costForm;
+  const controls = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (row.inlineTargetId && (impact || costReviewing)) controls.current?.scrollIntoView({ block: "nearest" });
+  }, [row.inlineTargetId, impact, costReviewing]);
+  if (taxOpen) return <PurchaseTaxReview target={{ kind: "invoice_line", id: context.invoiceLineId }}
+    embedded={{ proposal: context.poComparison?.suggestedCosts, lineTotalCents: current.invoiceLineAmountCents, onBusy: setBusy, close: onClose }} />;
   return <div className="flex min-h-0 flex-col">
-    <div className="min-h-0 space-y-4 overflow-y-auto pr-1">
+    <div className={impact && row.inlineTargetId ? "ec-invoice-impact min-h-0 space-y-3 overflow-y-auto" : "min-h-0 space-y-3 overflow-y-auto"}>
     {(blocked || recovery.current.error) && <p role="alert" className="text-sm text-destructive">{blocked ?? recovery.current.error}</p>}
-    {!impact && onEditPo && <div className="flex flex-wrap items-center justify-between gap-2 rounded border bg-muted/50 p-3">
-      <p className="text-sm">Edit ordered quantities and prices on the PO.</p><Button variant="outline" className="min-h-[44px]" disabled={locked} onClick={onEditPo}>Edit PO</Button>
-    </div>}
-    {!impact && <fieldset disabled={locked || !!blocked} className="space-y-3">
+    {!impact && !costReviewing && <>
+    <fieldset disabled={locked || !!blocked} className="space-y-2">
       <div className="grid gap-3 sm:grid-cols-3">
         <div><Label htmlFor={`invoice-quantity-${context.invoiceLineId}`}>Invoice quantity (pieces)</Label><Input id={`invoice-quantity-${context.invoiceLineId}`} inputMode="numeric" value={quantity} onChange={event => { setQuantity(event.target.value); setReview(null); setConfirmed(false); setError(null); }} /></div>
-        <div><Label htmlFor={`invoice-unit-price-${context.invoiceLineId}`}>Unit price ({context.currency})</Label><Input id={`invoice-unit-price-${context.invoiceLineId}`} inputMode="decimal" value={unitPrice} onChange={event => { setUnitPrice(event.target.value); setReview(null); setConfirmed(false); setError(null); }} /></div>
+        <div><Label htmlFor={`invoice-unit-price-${context.invoiceLineId}`}>Product unit price ({context.currency})</Label><Input id={`invoice-unit-price-${context.invoiceLineId}`} inputMode="decimal" value={unitPrice} onChange={event => { setUnitPrice(event.target.value); setReview(null); setConfirmed(false); setError(null); }} /></div>
         <div><Label htmlFor={`invoice-line-amount-${context.invoiceLineId}`}>Invoice line amount ({context.currency})</Label><Input id={`invoice-line-amount-${context.invoiceLineId}`} inputMode="decimal" value={lineAmount} onChange={event => { setLineAmount(event.target.value); setReview(null); setConfirmed(false); setError(null); }} /></div>
       </div>
-      <p className="text-xs text-muted-foreground">{context.suggestionReason} Check the complete billed line amount against the supplier invoice.</p>
-      {context.poUnitCostMills !== undefined && <p className="text-xs text-muted-foreground">PO unit price: {exactMoneyAsInput(context.poUnitCostMills, 4)} {context.currency}{context.poLineAmountCents !== undefined && ` · PO line amount: ${exactMoneyAsInput(context.poLineAmountCents, 2)} ${context.currency}`}</p>}
-      <InvoiceCorrectionSupplierAmounts id={context.invoiceLineId} currency={context.currency} enabled={includeCosts} form={costForm}
-        lineTotalCents={draft.valid ? draft.lineTotalCents : null}
-        onEnable={enabled => { setIncludeCosts(enabled); setReview(null); setConfirmed(false); setError(null); }}
-        onField={(name: keyof InvoiceCostReviewForm, value: string) => { setCostForm(current => ({ ...current, [name]: value })); setReview(null); setConfirmed(false); setError(null); }}
-        onFillFullProductFromLineTotal={draft.valid ? () => {
-          setIncludeCosts(true);
-          setCostForm(current => ({
-            ...current,
-            packagingTreatment: "included_in_product",
-            product: exactMoneyAsInput(draft.lineTotalCents, 2),
-            packaging: "0",
-            adjustment: "0",
-          }));
-          setReview(null);
-          setConfirmed(false);
+      {suggestion !== null && suggestion !== current.beforeQuantity && isMismatch && <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" variant="outline" size="sm" className="min-h-11" disabled={quantity === String(suggestion)}
+          onClick={() => { setQuantity(String(suggestion)); setReview(null); setConfirmed(false); setError(null); }}>
+          Use {suggestion.toLocaleString("en-US")} pieces
+        </Button>
+        <span className="text-xs text-muted-foreground">{context.suggestionReason}</span>
+      </div>}
+      {suggestion === null && isMismatch && <p className="text-xs text-muted-foreground">{context.suggestionReason}</p>}
+    </fieldset>
+    {(isMismatch || showDifference) && <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+      <span>Ordered {current.orderedQuantity.toLocaleString("en-US")} · Received {current.receivedQuantity.toLocaleString("en-US")}</span>
+      {context.poUnitCostMills != null && <span>PO rate {displayMills(BigInt(context.poUnitCostMills), context.currency)}</span>}
+      {context.poLineAmountCents != null && <span>PO total {amount(context.poLineAmountCents, context.currency)}</span>}
+      {showDifference && draft.valid && context.poLineAmountCents != null &&
+        <strong className="text-foreground">{displayMills((BigInt(draft.lineTotalCents) - BigInt(context.poLineAmountCents)) * BigInt(100), context.currency)} vs PO</strong>}
+      {onEditPo && <Button type="button" variant="link" size="sm" className="min-h-11" disabled={locked} onClick={onEditPo}>Edit PO</Button>}
+    </div>}
+    <fieldset disabled={locked || (!!blocked && !costAllowed)}>
+      <InvoiceCorrectionSupplierAmounts context={context} draft={draft} enabled={includeCosts} form={visibleForm}
+        disabled={locked || (!!blocked && !costAllowed)}
+        onEnable={value => {
+          setIncludeCosts(value);
+          if (!value) setCostForm(initialLineCosts(context));
+          else if (useCalculation) setCostForm(visibleForm);
           setError(null);
-        } : undefined} />
-    </fieldset>}
-    {impact ? <InvoiceQuantityImpact preview={impact} currency={context.currency} approved={saved !== null} />
-      : <p className="rounded bg-muted p-2 text-sm">PO ordered: <strong>{context.current.orderedQuantity.toLocaleString("en-US")}</strong> pieces · Received: <strong>{context.current.receivedQuantity.toLocaleString("en-US")}</strong> pieces</p>}
+        }}
+        onChange={value => { setIncludeCosts(true); setCostForm(value); setError(null); }} />
+    </fieldset>
+    {showTax && <div className="flex flex-wrap items-center gap-2 text-sm">
+      {tax.entries.map(entry => <span key={entry.taxTypeId}>{entry.name} · {displayMills(BigInt(entry.amountMills), context.currency)}</span>)}
+      <Button type="button" size="sm" variant="link" className="min-h-11" disabled={locked || hasPendingEdit} onClick={() => setTaxOpen(true)}>
+        {tax.entries.length ? "Edit tax" : "Add tax"}
+      </Button>
+      {hasPendingEdit && <span className="text-xs text-muted-foreground">Finish this edit before changing tax.</span>}
+    </div>}
+    {!hasPendingEdit && !locked && row.removeAction}
+    </>}
+    {impact && <InvoiceQuantityImpact preview={impact} currency={context.currency} approved={saved !== null} />}
     {saved && <p role="status" className="rounded border border-green-300 bg-green-50 p-3 font-semibold text-green-900">Invoice correction approved and saved. {matchNames[saved.preview.afterMatch]}. Approval record #{saved.auditEventId}.</p>}
     </div>
-    <div className="mt-4 shrink-0 space-y-3 border-t pt-3">
+    <div ref={controls} className="scroll-mb-5 mt-3 shrink-0 space-y-2 border-t pt-3">
+      {costOnly && line ? <ReviewEditor line={line} currency={context.currency} blockedReason={null}
+        embedded={{ form: { ...costForm, reason }, setReason, setReviewing: setCostReviewing }}
+        setBusy={busy => { setCostBusy(busy); setBusy(busy); }} onClose={onClose} onSaved={invalidate} onDiscard={onReload} />
+      : <>
       {(error || preview.error || approve.error) && <p role="alert" className="text-sm text-destructive">{error ?? approve.error?.message ?? preview.error?.message}</p>}
       {!saved && !unresolved && <>
-        <div><Label htmlFor={`invoice-quantity-reason-${context.invoiceLineId}`}>Why are you changing it?</Label><Input id={`invoice-quantity-reason-${context.invoiceLineId}`} value={reason} maxLength={2000} disabled={locked || !!blocked} onChange={(event) => { setReason(event.target.value); setConfirmed(false); }} /></div>
-        {guidance && <p id={`invoice-save-guidance-${context.invoiceLineId}`} role="status" className="text-sm text-muted-foreground">{guidance}</p>}
+        {review && <div><Label htmlFor={`invoice-quantity-reason-${context.invoiceLineId}`}>Why are you changing it?</Label><Input id={`invoice-quantity-reason-${context.invoiceLineId}`} value={reason} maxLength={2000} disabled={locked || !!blocked} onChange={(event) => { setReason(event.target.value); setConfirmed(false); }} /></div>}
+        {guidance && !blocked && !recovery.current.error && <p id={`invoice-save-guidance-${context.invoiceLineId}`} role="status" className={hasPendingEdit ? "text-sm text-muted-foreground" : "sr-only"}>{guidance}</p>}
         {review && <div className="flex items-start gap-2"><Checkbox id={`invoice-quantity-confirm-${context.invoiceLineId}`} checked={confirmed} disabled={locked || !!blocked || !reviewedChange || !validReason} onCheckedChange={(checked) => setConfirmed(checked === true)} /><Label htmlFor={`invoice-quantity-confirm-${context.invoiceLineId}`}>{confirmationLabel}</Label></div>}
       </>}
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap justify-end gap-2">
         <Button variant="outline" aria-label="Close invoice editor" className="min-h-[44px]" disabled={preview.isPending || approve.isPending} onClick={onClose}>Close</Button>
         {!saved && !unresolved && <>
           {review && <Button variant="outline" className="min-h-[44px]" disabled={locked || !!blocked} onClick={() => { setReview(null); setConfirmed(false); setError(null); preview.reset(); }}>Keep editing</Button>}
-          {!review && <Button className="min-h-[44px]" disabled={locked || !!blocked || !draft.valid || (!draft.changed && !includeCosts)} onClick={updatePreview}>{preview.isPending ? "Reviewing…" : "Review changes"}</Button>}
-          <Button className="min-h-[44px] flex-1 bg-green-700 text-white hover:bg-green-800" aria-describedby={guidance ? `invoice-save-guidance-${context.invoiceLineId}` : undefined} disabled={!canSave} onClick={confirm}>{approve.isPending ? "Saving correction…" : "Approve & save invoice"}</Button>
+          {!review && <Button className="min-h-[44px]" disabled={locked || !!blocked || !!costBlock || !draft.valid || (!draft.changed && !includeCosts)} onClick={updatePreview}>{preview.isPending ? "Reviewing…" : "Review changes"}</Button>}
+          {review && <Button className="min-h-11" aria-describedby={guidance ? `invoice-save-guidance-${context.invoiceLineId}` : undefined} disabled={!canSave} onClick={confirm}>{approve.isPending ? "Saving correction…" : "Approve & save invoice"}</Button>}
         </>}
         {unresolved && <Button className="min-h-[44px] flex-1" disabled={approve.isPending} onClick={() => approve.mutate(unresolved)}>{approve.isPending ? "Verifying confirmation…" : "Retry saved confirmation"}</Button>}
       </div>
       {stale && !unresolved && <Button className="mt-2 w-full" variant="outline" onClick={onReload}>Reload invoice and review again</Button>}
+      </>}
     </div>
   </div>;
 }
-export function InvoiceQuantityCorrection({ lineId, lineNumber, needsCorrection, onSaved, allowMatched = false, buttonLabel, open: controlledOpen, onOpenChange, hideTrigger = false }: {
+export function InvoiceQuantityCorrection({ lineId, lineNumber, needsCorrection, onSaved, allowMatched = false, buttonLabel, open: controlledOpen, onOpenChange, hideTrigger = false, ...row }: InvoiceRowActions & {
   lineId: number; lineNumber: number; needsCorrection: boolean; allowMatched?: boolean; onSaved: () => void; buttonLabel?: string;
   open?: boolean; onOpenChange?: (open: boolean) => void; hideTrigger?: boolean;
 }) {
   const { user } = useAuth();
   const [path, navigate] = useLocation();
   const search = useSearch();
-  const requests = new URLSearchParams(search).getAll(INVOICE_CORRECTION_QUERY_PARAM);
-  const requestedCorrection = requests.length === 1 && requests[0] === String(lineId);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [host, setHost] = useState<HTMLElement | null>(null);
+  const params = new URLSearchParams(search);
+  // Older links to cost evidence must land in the same editor. Refuse ambiguous targets.
+  const corrections = params.getAll(INVOICE_CORRECTION_QUERY_PARAM);
+  const costs = params.getAll(INVOICE_COST_QUERY_PARAM);
+  const requestedCorrection = corrections.length + costs.length === 1 &&
+    (corrections[0] === String(lineId) || (!!row.inlineTargetId && costs[0] === String(lineId)));
   const procurementNavigation = useProcurementNavigation();
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [internalOpen, setOpen] = useState(requestedCorrection), [busy, setBusy] = useState(false);
   const open = controlledOpen ?? internalOpen;
   const [editorEpoch, setEditorEpoch] = useState(0);
+  useLayoutEffect(() => {
+    if (open && row.inlineTargetId) setHost(document.getElementById(row.inlineTargetId));
+  }, [open, row.inlineTargetId]);
+  useLayoutEffect(() => {
+    if (open && host) {
+      host.querySelector<HTMLElement>("[role=region]")?.focus({ preventScroll: true });
+      host.scrollIntoView({ block: "nearest" });
+    }
+  }, [host, open]);
   useEffect(() => { if (requestedCorrection) setOpen(true); }, [requestedCorrection]);
   function changeOpen(value: boolean) {
     if (busy) return;
@@ -251,29 +337,38 @@ export function InvoiceQuantityCorrection({ lineId, lineNumber, needsCorrection,
     onOpenChange?.(value);
     if (!value) {
       setEditorEpoch(epoch => epoch + 1);
-      if (requestedCorrection) { const params = new URLSearchParams(search); params.delete(INVOICE_CORRECTION_QUERY_PARAM); navigate(`${path}${params.size ? `?${params.toString()}` : ""}`, { replace: true }); }
+      trigger.current?.focus({ preventScroll: true });
+      if (requestedCorrection) {
+        params.delete(INVOICE_CORRECTION_QUERY_PARAM);
+        params.delete(INVOICE_COST_QUERY_PARAM);
+        navigate(`${path}${params.size ? `?${params.toString()}` : ""}`, { replace: true });
+      }
     }
   }
   const storageKey = `invoice-quantity-correction:${user?.id}:${lineId}`;
   const [pendingReceipt, setPendingReceipt] = useState(() => { try { return sessionStorage.getItem(storageKey) !== null; } catch { return false; } });
-  const context = useQuery({ queryKey: [`/api/vendor-invoice-lines/${lineId}/quantity-correction`, editorEpoch], enabled: open,
+  const context = useQuery({ queryKey: [`/api/vendor-invoice-lines/${lineId}/quantity-correction`, user?.id, editorEpoch], enabled: open, gcTime: 0, refetchOnWindowFocus: false, retry: false,
     queryFn: async () => {
       const loaded = invoiceQuantityContextSchema.parse(await financialCommandFetchJson(`/api/vendor-invoice-lines/${lineId}/quantity-correction`, { credentials: "include" }));
-      if (loaded.invoiceLineId !== lineId) throw new Error("The loaded correction does not match this invoice line. Reload the invoice.");
+      if (loaded.invoiceLineId !== lineId || (row.invoiceCurrency && loaded.currency !== row.invoiceCurrency) || (row.invoiceId !== undefined && loaded.invoiceId !== row.invoiceId)
+        || loaded.current.invoiceId !== loaded.invoiceId || loaded.current.invoiceLineId !== lineId
+        || loaded.current.purchaseOrderId !== loaded.purchaseOrderId || loaded.current.sourceVersion !== loaded.sourceVersion) throw new Error("The loaded correction does not match this invoice line. Reload the invoice.");
       return loaded;
     } });
+  useLayoutEffect(() => {
+    if (open && context.data && host) host.scrollIntoView({ block: "nearest" });
+  }, [open, host, context.data?.invoiceLineId]);
   const editPoHref = context.data ? procurementNavigation.childHref(`/purchase-orders/${context.data.purchaseOrderId}`, { editPo: true }) : null;
   function reload() { changeOpen(false); onSaved(); }
   // A committed correction can clear the mismatch before the browser receives
   // its response. Keep its saved command accessible for verification after reload.
-  if (!needsCorrection && !allowMatched && !pendingReceipt && !open) return null;
-  return <>
-    {!hideTrigger && <Button size="sm" variant="outline" className="min-h-[36px] whitespace-normal text-xs" onClick={() => changeOpen(true)} aria-label={`${pendingReceipt && !needsCorrection ? "Verify invoice correction" : buttonLabel ?? "Edit invoice line"} for line ${lineNumber}`}>{pendingReceipt && !needsCorrection ? "Verify invoice correction" : buttonLabel ?? "Edit invoice line"}</Button>}
-    <Dialog open={open} onOpenChange={changeOpen}><DialogContent className="flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-2xl" onEscapeKeyDown={(event) => { if (busy) event.preventDefault(); }} onInteractOutside={(event) => { if (busy) event.preventDefault(); }}>
-      <DialogHeader><DialogTitle>Edit invoice line · Line {context.data?.lineNumber ?? lineNumber}</DialogTitle><DialogDescription>{context.data && <span className="mb-1 block line-clamp-2 font-medium">{context.data.name}</span>}Edit the quantity, unit price and amount. Review changes before saving.</DialogDescription></DialogHeader>
+  const available = needsCorrection || allowMatched || pendingReceipt || open;
+  const label = pendingReceipt ? "Verify invoice correction" : buttonLabel ?? "Edit invoice line";
+  const inline = !!row.inlineTargetId;
+  const body = <>
       {context.isLoading && <p>Loading the invoice and PO quantities…</p>}
       {context.error && <p role="alert">{context.error.message}</p>}
-      {context.data && <QuantityEditor key={`${lineId}:${editorEpoch}`} loaded={context.data} storageKey={storageKey} onSaved={() => {
+      {context.data && <QuantityEditor key={`${lineId}:${editorEpoch}`} loaded={context.data} row={row} invalidate={onSaved} storageKey={storageKey} onSaved={() => {
         setPendingReceipt(false);
         const poRoot = `/api/purchase-orders/${context.data.purchaseOrderId}`;
         // Matching is recomputed across the PO, including its other invoices.
@@ -288,6 +383,21 @@ export function InvoiceQuantityCorrection({ lineId, lineNumber, needsCorrection,
         toast({ title: "Invoice correction saved", description: "Invoice matching and balance were checked. Payments and stock stay unchanged." }); onSaved();
       }} setBusy={setBusy} onReload={reload} onClose={() => changeOpen(false)} onEditPo={editPoHref ? () => navigate(editPoHref) : undefined} />}
       {!context.data && <Button variant="outline" disabled={busy} onClick={() => changeOpen(false)}>Close</Button>}
-    </DialogContent></Dialog>
+  </>;
+  return <>
+    {available && !hideTrigger && <Button ref={trigger} type="button" size="sm" variant={inline ? "link" : "outline"}
+      className={inline ? "max-w-full whitespace-normal px-1 min-h-11" : "min-h-11"} aria-expanded={inline ? open : undefined} aria-controls={row.inlineTargetId} disabled={busy}
+      onClick={() => changeOpen(!open)} aria-label={open ? `Close line ${lineNumber}` : `${label} for line ${lineNumber}`}>
+      {open ? "Close" : inline && !pendingReceipt ? "Edit line" : label}
+    </Button>}
+    {inline ? open && host && createPortal(
+      <section role="region" tabIndex={-1} aria-label={`Edit invoice line ${lineNumber}`} className="space-y-3 bg-muted/40 p-3 text-left text-sm font-normal text-foreground sm:p-4">
+        <h3 className="sr-only">Edit invoice line · Line {lineNumber}</h3>
+        {body}
+      </section>, host) : (
+    <Dialog open={open} onOpenChange={changeOpen}><DialogContent className="flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-2xl" onEscapeKeyDown={(event) => { if (busy) event.preventDefault(); }} onInteractOutside={(event) => { if (busy) event.preventDefault(); }}>
+      <DialogHeader><DialogTitle>Edit invoice line · Line {context.data?.lineNumber ?? lineNumber}</DialogTitle><DialogDescription>{context.data && <span className="mb-1 block line-clamp-2 font-medium">{context.data.name}</span>}Edit the quantity, unit price and amount. Review changes before saving.</DialogDescription></DialogHeader>
+      {body}
+    </DialogContent></Dialog>)}
   </>;
 }

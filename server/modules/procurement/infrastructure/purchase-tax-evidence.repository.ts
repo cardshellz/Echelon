@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { readIntegerCents, readIntegerMills } from "@shared/money-read";
-import { purchaseTaxTypeSchema, type PurchaseTaxEvidence, type PurchaseTaxType } from "@shared/procurement/purchase-tax";
+import { invoiceLineTaxSummarySchema, purchaseTaxTypeSchema, type PurchaseTaxEvidence, type PurchaseTaxType } from "@shared/procurement/purchase-tax";
 import { costInteger, type CostEvidenceTransaction } from "../../inventory/cost-evidence.repository.api";
 import { allocatePurchaseTax, PurchaseTaxError } from "../domain/purchase-tax";
 
@@ -50,6 +50,22 @@ export async function readPoTaxEvidence(tx: CostEvidenceTransaction, purchaseOrd
     }
   }
   return result;
+}
+
+/** The editor needs its own saved taxes and whether tax entry is available.
+ * Only the tax owner loads the full catalogue and approval history. */
+export async function readInvoiceLineTaxSummary(tx: CostEvidenceTransaction, lineId: number) {
+  const rows = (await tx.execute(sql`SELECT config.type_count,tax.tax_type_id,tax.amount_mills,kind.code,kind.name,kind.treatment
+    FROM (SELECT count(*)::int AS type_count FROM procurement.purchase_tax_types) config
+    LEFT JOIN procurement.vendor_invoice_line_taxes tax ON tax.vendor_invoice_line_id=${costInteger(lineId, "invoiceLineId", 1)}
+    LEFT JOIN procurement.purchase_tax_types kind ON kind.id=tax.tax_type_id ORDER BY tax.tax_type_id`)).rows;
+  return invoiceLineTaxSummarySchema.parse({
+    configuredTypeCount: rows[0]?.type_count,
+    entries: rows.filter(row => row.tax_type_id !== null).map(row => ({
+      taxTypeId: row.tax_type_id, code: row.code, name: row.name, treatment: row.treatment,
+      amountMills: costInteger(row.amount_mills, "invoice tax"),
+    })),
+  });
 }
 
 export async function readInvoiceTaxEvidence(tx: CostEvidenceTransaction, invoiceLineIds: readonly number[]) {
