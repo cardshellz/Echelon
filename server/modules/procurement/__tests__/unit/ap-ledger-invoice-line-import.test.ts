@@ -212,6 +212,47 @@ describe("AP ledger invoice line imports", () => {
     expect(mocks.db.insert).toHaveBeenCalledWith(tables.auditEvents);
   });
 
+  it("rejects a product subtotal inconsistent with its PO price before inserting an invoice line", async () => {
+    const source = { id: 205, lineType: "product", status: "open", orderQty: 25000,
+      unitCostCents: 50, unitCostMills: 5023, totalProductCostCents: 1250000, packagingCostCents: 0, lineTotalCents: 1250000 };
+    configureImport(importSelectResults([source], [], 1250000), null);
+    const { importLinesFromPO } = await import("../../application/ap-ledger.service");
+    await expect(importLinesFromPO(55, 7, "ops-user")).rejects.toMatchObject({
+      statusCode: 422, details: { code: "INVOICE_PRODUCT_PRICE_MISMATCH", purchaseOrderLineId: 205 },
+    });
+    expect(mocks.db.insert).not.toHaveBeenCalledWith(tables.vendorInvoiceLines);
+  });
+
+  it("accepts a normalized extended quote and checks only the product part of the PO amount", async () => {
+    const source = { id: 206, lineType: "product", status: "open", orderQty: 150,
+      unitCostCents: 67, unitCostMills: 6667, totalProductCostCents: 10000, packagingCostCents: 1800, lineTotalCents: 11800 };
+    configureImport(importSelectResults([source], [], 11800), { id: 306, purchaseOrderLineId: 206 });
+    const { importLinesFromPO } = await import("../../application/ap-ledger.service");
+    await importLinesFromPO(55, 7, "ops-user");
+    const index = mocks.db.insert.mock.calls.findIndex(([table]) => table === tables.vendorInvoiceLines);
+    expect(mocks.db.insert.mock.results[index].value.values).toHaveBeenCalledWith(expect.objectContaining({
+      unitCostMills: 6667, lineTotalCents: 11800,
+      costComponentEvidence: expect.objectContaining({ productMills: 1000000, packagingMills: 180000 }),
+    }));
+  });
+
+  it("preserves the normalized case price and product cents without inventing an adjustment", async () => {
+    // The case quote of $0.0494 rounds to five cents. Its per-piece rate
+    // rounds to $0.0004, which on its own would extend to only four cents.
+    const source = { id: 207, lineType: "product", status: "open", orderQty: 110,
+      pricingBasis: "per_purchase_uom", purchaseUom: "case", purchaseUomQuantity: 1, piecesPerPurchaseUom: 110,
+      quotedUnitCostMills: 494, pricingRemainderMills: 54, unitCostCents: 0, unitCostMills: 4,
+      totalProductCostCents: 5, packagingCostCents: 0, lineTotalCents: 5 };
+    configureImport(importSelectResults([source], [], 5), { id: 307, purchaseOrderLineId: 207 });
+    const { importLinesFromPO } = await import("../../application/ap-ledger.service");
+    await importLinesFromPO(55, 7, "ops-user");
+    const index = mocks.db.insert.mock.calls.findIndex(([table]) => table === tables.vendorInvoiceLines);
+    expect(mocks.db.insert.mock.results[index].value.values).toHaveBeenCalledWith(expect.objectContaining({
+      unitCostMills: 4, lineTotalCents: 5,
+      costComponentEvidence: expect.objectContaining({ productMills: 500, packagingMills: 0, adjustmentMills: 0 }),
+    }));
+  });
+
   it("uses the PO line expected receive variant on imported invoice lines", async () => {
     const poLines = [{
       id: 201,

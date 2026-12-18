@@ -241,12 +241,13 @@ test("corrects the invoice and supplier amounts together with one approval on a 
   await page.setViewportSize({ width: 390, height: 844 });
   const proof = await setup(page, { knownSupplierCosts: true, skipInitialReview: true });
   await chooseSuggestedQuantity(page);
-  await page.getByLabel("Invoice line amount (USD)").fill("13387.50");
-  await page.getByRole("checkbox", { name: "Include product and packaging amounts in this correction" }).check();
+  await expect(page.getByRole("checkbox", { name: "Include product and packaging amounts in this correction" })).toBeChecked();
   await expect(page.getByLabel("Product total (USD)")).toHaveValue("6278.7500");
   await expect(page.getByLabel("Packaging total (USD)")).toHaveValue("415.0000");
   await page.getByLabel("Product total (USD)").fill("12557.50");
+  await expect(page.getByLabel("Product unit price (USD)")).toHaveValue("0.5023");
   await page.getByLabel("Packaging total (USD)").fill("830.00");
+  await expect(page.getByLabel("Invoice line amount (USD)")).toHaveValue("13387.50");
   await page.getByRole("button", { name: "Review changes", exact: true }).click();
   await expect(page.getByRole("table", { name: "Inventory cost changes", exact: true })).toContainText("12557.50 USD");
   await expect(page.getByRole("table", { name: "Inventory cost changes", exact: true })).toContainText("830.00 USD");
@@ -577,6 +578,10 @@ test("identifies invalid money and a missing reason before issuing a financial c
   await expect(page.getByRole("button", { name: "Review changes", exact: true })).toBeDisabled();
   expect(proof.previews).toEqual([]);
   await page.getByLabel("Invoice line amount (USD)").fill("13337.50");
+  await expect(page.getByRole("button", { name: "Review changes", exact: true })).toBeDisabled();
+  await expect(page.getByText(/include the supplier breakdown to explain/)).toBeVisible();
+  expect(proof.previews).toEqual([]);
+  await page.getByLabel("Product unit price (USD)").fill("0.5335");
   await page.getByRole("button", { name: "Review changes", exact: true }).click();
   await page.getByLabel("Why are you changing it?").fill("");
   await expect(page.getByRole("status").filter({ hasText: "Enter a reason" })).toBeVisible();

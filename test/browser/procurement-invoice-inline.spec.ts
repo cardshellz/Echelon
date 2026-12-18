@@ -88,6 +88,15 @@ test("a closed 11-line purchase suggests ten PO breakdowns and leaves only the h
   await page.screenshot({path: info.outputPath("price-exception.png")});
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   expect(reads).toEqual([102, 108]);
+  // Selecting a treatment alone cannot erase the unclassified $830.
+  const breakdown = holder.getByRole("checkbox", { name: "Include product and packaging amounts in this correction" });
+  await breakdown.check();
+  await holder.getByLabel("Is packaging included in the product price?", { exact: true }).click();
+  await page.getByRole("option", { name: "Yes, packaging is included", exact: true }).click();
+  await expect(holder.getByLabel("Invoice line amount (USD)")).toHaveValue("13387.50");
+  await expect(holder.getByText("$830.00 unexplained")).toBeVisible();
+  await expect(holder.getByRole("button", { name: "Review cost changes" })).toBeDisabled();
+  await breakdown.uncheck();
   await holder.getByLabel("Packaging total (USD)").fill("830.00");
   const note = holder.getByLabel("Notes / supplier invoice reference");
   await note.fill("Check supplier invoice before approval");

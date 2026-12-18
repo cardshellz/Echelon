@@ -12,6 +12,15 @@ databaseTests.sequential("Shared-invoice PO financial context refresh (real Post
   beforeEach(() => fixture.seed());
   afterAll(() => fixture.stop());
 
+  it("rolls back the complete invoice if a later PO product amount conflicts with its rate", async () => {
+    await fixture.pool.query("UPDATE procurement.purchase_order_lines SET unit_cost_mills=200100, unit_cost_cents=2001 WHERE id=22");
+    const before = await fixture.snapshot();
+    await expect(fixture.createInvoice([10, 20])).rejects.toMatchObject({
+      statusCode: 422, details: { code: "INVOICE_PRODUCT_PRICE_MISMATCH", purchaseOrderLineId: 22 },
+    });
+    expect(await fixture.snapshot()).toEqual(before);
+  });
+
   it("refreshes every linked PO after linking and importing a second PO", async () => {
     const invoiceId = await fixture.createInvoice([10]);
     await fixture.service.linkPoToInvoice(invoiceId, 20, undefined, "Add the second PO", REFRESH_ACTOR);

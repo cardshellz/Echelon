@@ -27,6 +27,9 @@ describe("invoice line comparison", () => {
     expect(invoiceLineDisplay(holder, "USD")).toMatchObject({
       sku: "HOLDER", unit: "$0.5355", amount: "$13,387.50", variance: "+$887.50 vs PO", needsCorrection: true, issue: null,
     });
+    expect(invoiceLineDisplay({ ...holder, lineTotalCents: 1250000 }, "USD")).toMatchObject({
+      unit: "$0.5000", variance: null, issue: "Product price $0.5023 vs PO $0.5000",
+    });
     expect(invoiceLineDisplay({ ...holder, lineTotalCents: 1249999 }, "USD").variance).toBe("-$0.01 vs PO");
     expect(invoiceLineDisplay({ ...holder, qtyInvoiced: 12500 }, "USD")).toMatchObject({ variance: null, issue: "Price Mismatch" });
   });

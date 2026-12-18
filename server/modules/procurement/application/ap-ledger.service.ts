@@ -1,4 +1,7 @@
 import { readIntegerCents, readIntegerMills } from "@shared/money-read";
+import { MILLS_PER_CENT } from "@shared/utils/po-line-pricing";
+import { invoiceLinePriceMatches, invoiceProductCents, invoiceProductPriceMismatch, invoicePurchaseUomPriceMatches } from "@shared/procurement/invoice-product-pricing";
+import { invoiceQuantityIdSchema } from "@shared/procurement/invoice-quantity-correction";
 import { invoiceCostComponentEvidenceSchema, type InvoiceCostComponentEvidence } from "@shared/procurement/invoice-cost-evidence";
 import { insertAuditEventDrizzle } from "../../../infrastructure/transactional-audit";
 import { hasInvoiceCreditHistory, SupplierCreditEvidenceError, assertInvoiceHasNoCreditHistory, assertInvoiceSettlementEvidence, readInvoiceCreditAmount, readVerifiedInvoiceSettlementProjections } from "../infrastructure/supplier-credit-settlement.repository";
@@ -208,25 +211,26 @@ function normalizeUnitCost(input: {
   unitCostCents?: unknown;
   unitCostMills?: unknown;
 }): { unitCostCents: number; unitCostMills: number } {
-  if (input.unitCostCents === undefined && input.unitCostMills === undefined) {
-    throw new ApLedgerError("unitCostCents or unitCostMills is required", 400, {
-      code: "AP_UNIT_COST_REQUIRED",
-    });
+  const suppliedCents = input.unitCostCents === undefined ? undefined : requireNonnegativeInteger(input.unitCostCents, "unitCostCents");
+  let unitCostMills: number;
+  if (input.unitCostMills === undefined) {
+    if (suppliedCents === undefined)
+      throw new ApLedgerError("unitCostCents or unitCostMills is required", 400, { code: "AP_UNIT_COST_REQUIRED" });
+    if (BigInt(suppliedCents) * BigInt(MILLS_PER_CENT) > BigInt(Number.MAX_SAFE_INTEGER))
+      throw new ApLedgerError("The unit price exceeds four-decimal invoice precision.", 422,
+        { code: "INVOICE_PRODUCT_AMOUNT_INVALID", field: "unitCostCents" });
+    unitCostMills = centsToMills(suppliedCents);
+  } else {
+    unitCostMills = requireNonnegativeInteger(input.unitCostMills, "unitCostMills");
   }
-  const unitCostMills = input.unitCostMills === undefined
-    ? centsToMills(requireNonnegativeInteger(input.unitCostCents, "unitCostCents"))
-    : requireNonnegativeInteger(input.unitCostMills, "unitCostMills");
   const unitCostCents = millsToCents(unitCostMills);
-  if (input.unitCostCents !== undefined) {
-    const suppliedCents = requireNonnegativeInteger(input.unitCostCents, "unitCostCents");
-    if (suppliedCents !== unitCostCents) {
-      throw new ApLedgerError("unitCostCents and unitCostMills disagree", 400, {
-        code: "AP_UNIT_COST_PRECISION_MISMATCH",
-        suppliedCents,
-        expectedCents: unitCostCents,
-        unitCostMills,
-      });
-    }
+  if (suppliedCents !== undefined && suppliedCents !== unitCostCents) {
+    throw new ApLedgerError("unitCostCents and unitCostMills disagree", 400, {
+      code: "AP_UNIT_COST_PRECISION_MISMATCH",
+      suppliedCents,
+      expectedCents: unitCostCents,
+      unitCostMills,
+    });
   }
   return { unitCostCents, unitCostMills };
 }
@@ -733,7 +737,7 @@ async function requireLinkedPoLine(
   client: ApLedgerDbClient,
   invoiceId: number,
   purchaseOrderLineId: number,
-): Promise<void> {
+): Promise<string> {
   const [lineReference] = await client
     .select({ purchaseOrderId: purchaseOrderLines.purchaseOrderId })
     .from(purchaseOrderLines)
@@ -756,7 +760,7 @@ async function requireLinkedPoLine(
     });
   }
   const [poLine] = await client
-    .select({ purchaseOrderId: purchaseOrderLines.purchaseOrderId })
+    .select({ purchaseOrderId: purchaseOrderLines.purchaseOrderId, lineType: purchaseOrderLines.lineType })
     .from(purchaseOrderLines)
     .where(eq(purchaseOrderLines.id, purchaseOrderLineId))
     .for("share");
@@ -786,6 +790,7 @@ async function requireLinkedPoLine(
       },
     );
   }
+  return poLine.lineType;
 }
 
 async function runPoFinancialDetectionHooks(poId: number): Promise<void> {
@@ -2826,7 +2831,8 @@ async function importLinesFromPOWithClient(
     .select()
     .from(purchaseOrderLines)
     .where(eq(purchaseOrderLines.purchaseOrderId, purchaseOrderId))
-    .orderBy(asc(purchaseOrderLines.lineNumber));
+    .orderBy(asc(purchaseOrderLines.lineNumber))
+    .for("share");
 
   if (poLines.length === 0) return [];
 
@@ -2861,6 +2867,17 @@ async function importLinesFromPOWithClient(
     const unitCostMills = readIntegerMills(pol.unitCostMills ?? centsToMills(readIntegerCents(pol.unitCostCents ?? 0, "unit cost")), "unit cost", true);
     const unitCostCents = millsToCents(unitCostMills);
     const qty = pol.orderQty;
+    // PO prices may be quotes for an entire order. Check the normalized
+    // product amount only. The gross bill can also include other charges.
+    const productMills = pol.lineType === "product" && pol.totalProductCostCents != null
+      ? costInteger((BigInt(costInteger(pol.totalProductCostCents, "po.productCents")) * BigInt(MILLS_PER_CENT)).toString(), "invoice.productMills")
+      : null;
+    if (productMills !== null && (!invoiceQuantityIdSchema.safeParse(qty).success || unitCostMills < 0
+      || (!invoiceLinePriceMatches(qty, unitCostMills, pol.totalProductCostCents)
+        && !invoicePurchaseUomPriceMatches(qty, unitCostMills, productMills, pol)))) {
+      throw new ApLedgerError("The PO product total and price disagree. Review the PO line before importing it.", 422,
+        { code: invoiceProductPriceMismatch.code, purchaseOrderLineId: pol.id });
+    }
     // Use the actual PO line total — it includes discounts + tax, no recomputation
     const lineTotal = pol.lineTotalCents != null
       ? readIntegerCents(pol.lineTotalCents, "line total", true)
@@ -2881,9 +2898,9 @@ async function importLinesFromPOWithClient(
         unitCostCents,
         unitCostMills,
         lineTotalCents: lineTotal,
-        costComponentEvidence: pol.lineType === "product" && pol.totalProductCostCents != null && pol.packagingCostCents != null ? {
+        costComponentEvidence: productMills != null && pol.packagingCostCents != null ? {
           contractVersion: 1, packagingTreatment: "separate", source: "purchase_order_import",
-          productMills: costInteger((BigInt(costInteger(pol.totalProductCostCents, "po.productCents")) * BigInt(100)).toString(), "invoice.productMills"),
+          productMills,
           packagingMills: costInteger((BigInt(costInteger(pol.packagingCostCents, "po.packagingCents")) * BigInt(100)).toString(), "invoice.packagingMills"),
           adjustmentMills: costInteger(((BigInt(costInteger(lineTotal, "lineTotal")) - BigInt(costInteger(pol.totalProductCostCents, "po.productCents")) - BigInt(costInteger(pol.packagingCostCents, "po.packagingCents"))) * BigInt(100)).toString(), "invoice.adjustmentMills", -Number.MAX_SAFE_INTEGER),
         } : null,
@@ -2978,9 +2995,16 @@ export async function addInvoiceLine(invoiceId: number, data: {
   const productVariantId = data.productVariantId === undefined
     ? undefined
     : requirePositiveInteger(data.productVariantId, "productVariantId");
-  const qtyInvoiced = requirePositiveInteger(data.qtyInvoiced, "qtyInvoiced");
+  if (!invoiceQuantityIdSchema.safeParse(data.qtyInvoiced).success)
+    throw new ApLedgerError("Enter a positive whole invoice quantity within the supported range.", 400,
+      { code: "AP_INPUT_POSITIVE_INTEGER_REQUIRED", field: "qtyInvoiced" });
+  const qtyInvoiced = data.qtyInvoiced;
+  for (const field of ["unitCostCents", "unitCostMills"] as const) {
+    if (data[field] !== undefined && !Number.isSafeInteger(data[field]))
+      throw new ApLedgerError("Enter the unit price as an integer amount.", 400, { code: "AP_INPUT_NONNEGATIVE_INTEGER_REQUIRED", field });
+  }
   const { unitCostCents, unitCostMills } = normalizeUnitCost(data);
-  const lineTotalCents = computeLineTotalCentsFromMills(unitCostMills, qtyInvoiced);
+  const lineTotalCents = invoiceProductTotal(unitCostMills, qtyInvoiced);
   const sku = normalizeOptionalText(data.sku, "sku", 100);
   const productName = normalizeOptionalText(data.productName, "productName", 10_000);
   const description = normalizeOptionalText(data.description, "description", 10_000);
@@ -3076,6 +3100,16 @@ export function recomputeUnambiguousInvoiceLineCostEvidence(
   };
 }
 
+function invoiceProductTotal(unitCostMills: number, quantity: number): number {
+  try {
+    return invoiceProductCents(unitCostMills, quantity);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    throw new ApLedgerError("The product amount is outside the supported invoice range.", 422,
+      { code: "INVOICE_PRODUCT_AMOUNT_INVALID" });
+  }
+}
+
 export async function updateInvoiceLine(lineId: number, data: {
   qtyInvoiced?: number;
   unitCostCents?: number;
@@ -3098,7 +3132,7 @@ export async function updateInvoiceLine(lineId: number, data: {
     const value = data[field];
     if (value === undefined) continue;
     const positive = field === "qtyInvoiced";
-    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < (positive ? 1 : 0)) {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || (positive ? !invoiceQuantityIdSchema.safeParse(value).success : value < 0)) {
       throw new ApLedgerError(
         `${field} must be a ${positive ? "positive" : "non-negative"} safe integer number`,
         400,
@@ -3131,13 +3165,8 @@ export async function updateInvoiceLine(lineId: number, data: {
     }
 
     await lockEditableInvoice(tx, lineReference.vendorInvoiceId);
-    if (lineReference.purchaseOrderLineId != null) {
-      await requireLinkedPoLine(
-        tx,
-        lineReference.vendorInvoiceId,
-        lineReference.purchaseOrderLineId,
-      );
-    }
+    const poLineType = lineReference.purchaseOrderLineId == null ? null
+      : await requireLinkedPoLine(tx, lineReference.vendorInvoiceId, lineReference.purchaseOrderLineId);
     const [existing] = await tx
       .select()
       .from(vendorInvoiceLines)
@@ -3151,6 +3180,9 @@ export async function updateInvoiceLine(lineId: number, data: {
     }
 
     const qtyInvoiced = data.qtyInvoiced ?? existing.qtyInvoiced;
+    if (existing.vendorInvoiceId !== lineReference.vendorInvoiceId || existing.purchaseOrderLineId !== lineReference.purchaseOrderLineId)
+      throw new ApLedgerError("The invoice line source changed. Reload the invoice before editing.", 409,
+        { code: "AP_INVOICE_LINE_SOURCE_CHANGED", lineId: normalizedLineId });
     const suppliedCents = data.unitCostCents;
     const suppliedMills = data.unitCostMills;
     const unchangedMills = suppliedMills === undefined
@@ -3183,13 +3215,31 @@ export async function updateInvoiceLine(lineId: number, data: {
         })
         : normalizeUnitCost({ unitCostCents: suppliedCents, unitCostMills: suppliedMills });
       const oldUnitMills = existing.unitCostMills ?? centsToMills(existing.unitCostCents);
-      const oldUnitExtendedCents = computeLineTotalCentsFromMills(oldUnitMills, existing.qtyInvoiced);
+      const oldUnitExtendedCents = invoiceProductTotal(oldUnitMills, existing.qtyInvoiced);
       if (data.lineTotalCents === undefined && oldUnitExtendedCents !== existing.lineTotalCents) {
         throw new ApLedgerError("This invoice line contains an extended amount that its unit price does not explain. Supply the reviewed line total with an economic edit.", 422,
           { code: "AP_INVOICE_EXTENDED_TOTAL_REQUIRED", existingLineTotalCents: existing.lineTotalCents });
       }
       const nextLineTotalCents =
-        data.lineTotalCents ?? computeLineTotalCentsFromMills(normalizedCost.unitCostMills, qtyInvoiced);
+        data.lineTotalCents ?? invoiceProductTotal(normalizedCost.unitCostMills, qtyInvoiced);
+      if (poLineType === "product" && existing.freightCostId == null) {
+        // PATCH cannot represent a supplier split. Do not remove charges or
+        // use an unexplained gross amount to overwrite an item's product price.
+        if (existing.costComponentEvidence != null) {
+          const evidence = invoiceCostComponentEvidenceSchema.safeParse(existing.costComponentEvidence);
+          if (!evidence.success || evidence.data.packagingTreatment === "combined" || evidence.data.packagingMills !== 0
+            || evidence.data.adjustmentMills !== 0 || evidence.data.adjustments?.length) {
+            throw new ApLedgerError("Use the reviewed invoice line correction to preserve the supplier breakdown.", 422,
+              { code: "INVOICE_PRODUCT_BREAKDOWN_REQUIRED", lineId: normalizedLineId });
+          }
+          if (BigInt(nextLineTotalCents) * BigInt(MILLS_PER_CENT) > BigInt(Number.MAX_SAFE_INTEGER))
+            throw new ApLedgerError("The product total exceeds the precision of the saved supplier breakdown.", 422,
+              { code: "INVOICE_PRODUCT_AMOUNT_INVALID", lineId: normalizedLineId });
+        }
+        if (!invoiceLinePriceMatches(qtyInvoiced, normalizedCost.unitCostMills, nextLineTotalCents))
+          throw new ApLedgerError(invoiceProductPriceMismatch.message, 422,
+            { code: invoiceProductPriceMismatch.code, lineId: normalizedLineId });
+      }
       Object.assign(updates, {
         qtyInvoiced,
         unitCostCents: normalizedCost.unitCostCents,

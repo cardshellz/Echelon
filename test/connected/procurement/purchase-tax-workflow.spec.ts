@@ -48,6 +48,7 @@ async function receivePurchase(page: Page, backend: Backend, purchaseOrderId: nu
 test("admin configures tax once, reviews actual invoice tax and receives the saved cost without changing the bill", async ({ page, backend }, info) => {
   const admin = backend.actors.find(actor => actor.id === "connected-admin");
   if (!admin) throw new Error("Missing connected administrator");
+  await backend.control("unallocated-invoice-charges", { scenario: "tax" });
   await login(page, backend, admin);
   const original = await state(backend);
 

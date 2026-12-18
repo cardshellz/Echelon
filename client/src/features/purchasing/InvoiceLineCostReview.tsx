@@ -72,7 +72,7 @@ export function InvoiceCostImpactReview({ preview, currency }: { preview: Invoic
 }
 
 export function ReviewEditor({ line, currency, blockedReason, onSaved, onDiscard, onClose, setBusy, embedded }: {
-  embedded?: { form: InvoiceCostReviewForm; setReason: (value: string) => void; setReviewing: (reviewing: boolean) => void; };
+  embedded?: { form: InvoiceCostReviewForm; pricingIssue: string | null; setReason: (value: string) => void; setReviewing: (reviewing: boolean) => void; };
   line: ReviewLine; currency: string; blockedReason: string | null;
   onSaved: () => void; onDiscard: () => void; onClose: () => void; setBusy: (value: boolean) => void;
 }) {
@@ -147,7 +147,7 @@ export function ReviewEditor({ line, currency, blockedReason, onSaved, onDiscard
   }
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (locked || stale) return;
+    if (locked || stale || embedded?.pricingIssue) return;
     try {
       if (!reviewed) {
         const body = invoiceCostReviewFromForm(form, line.costReviewVersion ?? "", line.lineTotalCents);
@@ -160,6 +160,7 @@ export function ReviewEditor({ line, currency, blockedReason, onSaved, onDiscard
   }
   return <form onSubmit={submit} className="space-y-4">
     {blockedReason && <p className="text-sm text-muted-foreground">{blockedReason}</p>}
+    {embedded?.pricingIssue && <p className="text-sm text-muted-foreground" role="status">{embedded.pricingIssue}</p>}
     {embedded && !reviewed && !saved && <div>
       <Label htmlFor={prefix + "-reference"}>Notes / supplier invoice reference</Label>
       <Input id={prefix + "-reference"} disabled={locked || stale} maxLength={2000} value={form.reason} onChange={event => { embedded.setReason(event.target.value); setValidationError(null); }} />
@@ -188,7 +189,7 @@ export function ReviewEditor({ line, currency, blockedReason, onSaved, onDiscard
     {(validationError || failure) && <p role="alert" className="text-sm text-destructive">{validationError ?? failure?.message}</p>}
     {saved && <ReviewResult result={saved} />}
     <div className="flex flex-wrap gap-2">
-      {!blockedReason && !saved && <Button type="submit" disabled={locked || stale}>{mutation.isPending ? "Applying costs…" : preview.isPending ? "Loading cost changes…" : reviewed ? "Approve and apply costs" : "Review cost changes"}</Button>}
+      {!blockedReason && !saved && <Button type="submit" disabled={locked || stale || !!embedded?.pricingIssue}>{mutation.isPending ? "Applying costs…" : preview.isPending ? "Loading cost changes…" : reviewed ? "Approve and apply costs" : "Review cost changes"}</Button>}
       {reviewed && !saved && <Button type="button" variant="outline" disabled={locked || stale} onClick={() => { setReviewed(null); embedded?.setReviewing(false); }}>Edit amounts</Button>}
       {stale && <Button type="button" variant="outline" onClick={onDiscard}>Discard review and reload invoice</Button>}
       {unresolved && <Button type="button" variant="outline" disabled={mutation.isPending} onClick={() => { setBusy(true); mutation.mutate(unresolved); }}>Retry saved request</Button>}

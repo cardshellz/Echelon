@@ -314,8 +314,8 @@ export function registerReceiptInvoiceCostCases(fixture: {
       const invoice = (await query("SELECT * FROM procurement.vendor_invoice_lines WHERE id=72")).rows[0];
       const request = { expectedVersion: invoiceCostReviewVersion({ id: 72, qtyInvoiced: Number(invoice.qty_invoiced), unitCostCents: Number(invoice.unit_cost_cents),
         unitCostMills: invoice.unit_cost_mills === null ? null : Number(invoice.unit_cost_mills), lineTotalCents: Number(invoice.line_total_cents), costComponentEvidence: invoice.cost_component_evidence }),
-        packagingTreatment: "separate" as const, productMills: 1300000, packagingMills: 100000, adjustmentMills: -100000,
-        adjustments: [{ key: "discount", label: "Supplier goods discount", category: "discount" as const, amountMills: -200000, destination: "product" as const },
+        packagingTreatment: "separate" as const, productMills: 1200000, packagingMills: 100000, adjustmentMills: 0,
+        adjustments: [{ key: "discount", label: "Supplier goods discount", category: "discount" as const, amountMills: -100000, destination: "product" as const },
           { key: "outside", label: "Billed service outside inventory", category: "other" as const, amountMills: 100000, destination: "excluded" as const }], reason: "Checked supplier billed discount and excluded service" };
       const before = await state(), counts = await physical();
       const measured = await createInvoiceCostReviewPreviewService(fixture.database(), () => fixture.at)(72, request, fixture.actorId);
