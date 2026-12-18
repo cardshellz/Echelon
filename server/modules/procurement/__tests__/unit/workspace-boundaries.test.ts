@@ -75,7 +75,15 @@ function allowed(file: string, source: string, symbol: string, typeOnly: boolean
       || (source === "../identity/command-authority.api" && (typeOnly || symbol === "readCommandAuthorityActor"))
       || (source === "../identity/purchase-approval-authority.api" && typeOnly);
   }
-  if (file === "application/workspace/snapshot.ts" && source === "application/ap-completion") return symbol === "readWorkspaceApEvidence";
+  if (file === "application/workspace/snapshot.ts" && source === "@shared/utils/money") {
+    return symbol === "centsToMills";
+  }
+  if (file === "application/workspace/snapshot.ts" && source === "application/ap-completion") {
+    return ["readWorkspaceApEvidence", "projectWorkspaceBilling"].includes(symbol);
+  }
+  if (file === "application/workspace/snapshot.ts" && source === "application/workspace-landed-costs") {
+    return symbol === "readWorkspaceLandedCosts";
+  }
   if (source.startsWith("infrastructure/workspace/")) {
     return file === "application/workspace/snapshot.ts" && (typeOnly || source !== "infrastructure/workspace/read");
   }

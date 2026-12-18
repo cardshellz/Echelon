@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { installFixtures, po, receipt } from "./procurement-fixtures";
 import { costLinkRepair } from "../fixtures/cost-link-repair";
 import {
@@ -257,14 +257,22 @@ async function install(
   });
   return { failures, commands };
 }
+
+// The receipt workspace can still be visible as its correction dialog opens.
+const receiptCorrection = (page: Page) =>
+  page.getByRole("dialog", { name: "Correct receipt and shipment", exact: true });
+const shipmentEditor = (page: Page) =>
+  page.getByRole("dialog", { name: "Edit shipment", exact: true });
+
 async function openFromReceipt(page: Page) {
   await page.goto("/receiving?open=31");
   await page
     .getByRole("button", { name: "Correct received quantities", exact: true })
     .click();
+  return receiptCorrection(page);
 }
-async function review(page: Page, combined = false) {
-  const dialog = page.getByRole("dialog").last();
+
+async function review(dialog: Locator, combined = false) {
   await dialog.getByLabel("Shipment TEST-SHIP-42").fill("2000");
   await dialog.getByLabel(/TEST-RECEIPT-31/).fill("2000");
   await dialog
@@ -280,14 +288,14 @@ async function review(page: Page, combined = false) {
       exact: true,
     }),
   ).toBeEnabled();
-  return dialog;
 }
+
 test("a receipt correction and its saved approval are visible from shipment and receipt", async ({
   page,
 }, info) => {
   const { failures, commands } = await install(page);
-  await openFromReceipt(page);
-  const dialog = await review(page);
+  const dialog = await openFromReceipt(page);
+  await review(dialog);
   await expect(dialog.getByRole("table")).toContainText("$0.250000");
   await expect(dialog.getByRole("table")).toContainText("$0.025000");
   const approve = dialog.getByRole("button", {
@@ -321,7 +329,7 @@ test("a receipt correction and its saved approval are visible from shipment and 
       .filter({ visible: true })
       .first()
       .click();
-    const view = page.getByRole("dialog").last();
+    const view = url.startsWith("/shipments") ? shipmentEditor(page) : receiptCorrection(page);
     await expect(view.getByLabel("Shipment TEST-SHIP-42")).toHaveValue("2000");
     if (url.startsWith("/shipments")) {
       await expect(view).toContainText("2,000 pieces received (saved)");
@@ -337,9 +345,10 @@ for (const entry of ["receipt", "combined"] as const)
     page,
   }) => {
     const { commands, failures } = await install(page, { loseResponse: true });
-    if (entry === "receipt") await openFromReceipt(page);
-    else await openCombinedFromShipment(page);
-    const dialog = await review(page, entry === "combined");
+    const dialog = entry === "receipt"
+      ? await openFromReceipt(page)
+      : await openCombinedFromShipment(page);
+    await review(dialog, entry === "combined");
     await dialog
       .getByRole("button", {
         name:
@@ -378,14 +387,15 @@ for (const entry of ["receipt", "combined"] as const)
 test("view access does not expose approval to a non-admin", async ({
   page,
 }) => {
-  const { commands } = await install(page, { admin: false });
-  await openFromReceipt(page);
-  const dialog = page.getByRole("dialog");
+  const { commands, failures } = await install(page, { admin: false });
+  const dialog = await openFromReceipt(page);
   await expect(dialog).toContainText("An active Administrator must approve");
   await expect(
     dialog.getByRole("button", { name: "Review changes", exact: true }),
   ).toBeDisabled();
+  await expect(dialog.getByRole("button", { name: /^Approve/ })).toHaveCount(0);
   expect(commands).toEqual([]);
+  expect(failures).toEqual([]);
 });
 
 test("shipment edit reviews and saves shipped pieces while the correct receipt stays read-only", async ({
@@ -402,7 +412,7 @@ test("shipment edit reviews and saves shipped pieces while the correct receipt s
   await page
     .getByRole("button", { name: "Edit shipment", exact: true })
     .click();
-  const dialog = page.getByRole("dialog").last();
+  const dialog = shipmentEditor(page);
   await expect(dialog).toContainText("2,000 pieces received (saved)");
   await expect(dialog.getByLabel(/TEST-RECEIPT-31/)).toHaveCount(0);
   await expect(
@@ -453,7 +463,7 @@ async function openCombinedFromShipment(page: Page) {
   await page
     .getByRole("button", { name: "Edit shipment", exact: true })
     .click();
-  const dialog = page.getByRole("dialog").last();
+  const dialog = shipmentEditor(page);
   await dialog
     .getByRole("checkbox", {
       name: "Also correct received quantities",
@@ -478,7 +488,10 @@ test("PO cost review opens the affected shipment's history repair in place", asy
       exact: true,
     })
     .click();
-  const dialog = page.getByRole("dialog").last();
+  const dialog = page.getByRole("dialog", {
+    name: "Review receipt and stock links",
+    exact: true,
+  });
   await expect(dialog).toBeVisible();
   await expect(
     dialog.getByRole("checkbox", {
@@ -589,15 +602,11 @@ test("one approval restores reviewed transfer and repacking links with quantity 
     costLinksConfirmed: true,
   });
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
-  await openFromReceipt(page);
-  await page
-    .getByRole("dialog")
-    .last()
+  const history = await openFromReceipt(page);
+  await history
     .getByText("Previous corrections and approvals (1)")
     .click();
-  await expect(page.getByRole("dialog").last()).toContainText(
-    "Cost links restored",
-  );
+  await expect(history).toContainText("Cost links restored");
   expect(failures).toEqual([]);
 });
 
@@ -609,7 +618,7 @@ test("shipment and receipt stay in one draft, review and administrator approval"
   await page
     .getByRole("button", { name: "Edit shipment", exact: true })
     .click();
-  const dialog = page.getByRole("dialog").last();
+  const dialog = shipmentEditor(page);
   await dialog.getByLabel("Shipment TEST-SHIP-42").fill("2000");
   await dialog
     .getByLabel("Reason / document reference")
@@ -698,13 +707,8 @@ test("shipment and receipt stay in one draft, review and administrator approval"
   expect(commands).toHaveLength(1);
   expect(commands[0].body).toEqual(correctionInput);
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
-  await openFromReceipt(page);
-  await expect(
-    page
-      .getByRole("dialog")
-      .last()
-      .getByLabel(/TEST-RECEIPT-31/),
-  ).toHaveValue("2000");
+  const saved = await openFromReceipt(page);
+  await expect(saved.getByLabel(/TEST-RECEIPT-31/)).toHaveValue("2000");
   expect(failures).toEqual([]);
 });
 
@@ -716,9 +720,9 @@ test("missing stock history allows one combined approval without an expense choi
   await page
     .getByRole("button", { name: "Edit shipment", exact: true })
     .click();
-  const dialog = page.getByRole("dialog").last();
+  const dialog = shipmentEditor(page);
   await dialog.getByLabel("Also correct received quantities").check();
-  await review(page, true);
+  await review(dialog, true);
   await expect(dialog.getByRole("radio")).toHaveCount(0);
   await expect(dialog).not.toContainText(
     "Where does the unlinked historical cost belong?",
@@ -748,14 +752,10 @@ test("missing stock history allows one combined approval without an expense choi
   expect(commands).toHaveLength(1);
   expect(commands[0].body).toEqual(correctionInput);
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
-  await openFromReceipt(page);
-  await page
-    .getByRole("dialog")
-    .last()
+  const history = await openFromReceipt(page);
+  await history
     .getByText("Previous corrections and approvals (1)")
     .click();
-  await expect(page.getByRole("dialog").last()).toContainText(
-    "Shipment costs not yet assigned",
-  );
+  await expect(history).toContainText("Shipment costs not yet assigned");
   expect(failures).toEqual([]);
 });

@@ -12,19 +12,29 @@
       "get": {
         "operationId": "getProcurementOrder",
         "summary": "Read the order workspace",
-        "description": "Requires purchasing:view. The snapshot, actions and strong ETag reflect the current actor and effective policy. No query parameters or request body.",
-        "parameters": [{"$ref": "#/components/parameters/OrderId"}],
+        "description": "Requires purchasing:view. The snapshot, actions and strong ETag reflect the current actor, effective policy and selected representation. Staff may request line costs after approval, including on closed orders. Draft, pending approval and cancelled orders, agent reads and requests without the exact preference retain the default representation. No query parameters or request body.",
+        "parameters": [
+          {"$ref": "#/components/parameters/OrderId"},
+          {"$ref": "#/components/parameters/PreferLineCosts"}
+        ],
         "responses": {
           "200": {
             "description": "Current order and permitted actions.",
             "headers": {
               "Cache-Control": {"$ref": "#/components/headers/Private"},
-              "ETag": {"$ref": "#/components/headers/Version"}
+              "ETag": {"$ref": "#/components/headers/Version"},
+              "Vary": {"$ref": "#/components/headers/VaryPrefer"},
+              "Preference-Applied": {"$ref": "#/components/headers/LineCostsApplied"}
             },
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OrderWorkspace"}}}
           },
           "304": {
-            "description": "An HTTP cache validator matches the current representation. No response body."
+            "description": "An HTTP cache validator matches the selected order representation. No response body.",
+            "headers": {
+              "ETag": {"$ref": "#/components/headers/Version"},
+              "Vary": {"$ref": "#/components/headers/VaryPrefer"},
+              "Preference-Applied": {"$ref": "#/components/headers/LineCostsApplied"}
+            }
           },
           "400": {"$ref": "#/components/responses/Invalid"},
           "401": {"$ref": "#/components/responses/Unauthenticated"},
@@ -108,6 +118,13 @@
     },
     "parameters": {
       "OrderId": {"name": "id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/Id"}},
+      "PreferLineCosts": {
+        "name": "Prefer",
+        "in": "header",
+        "required": false,
+        "description": "Send the single supported value to request staff line comparisons. Other values are ignored. Check Preference-Applied to determine whether the representation includes lineCosts.",
+        "schema": {"$ref": "#/components/schemas/LineCostPreference"}
+      },
       "RecoveryKey": {
         "name": "key",
         "in": "path",
@@ -139,6 +156,16 @@
         "required": true,
         "description": "Strong validator containing the quoted version in this response.",
         "schema": {"$ref": "#/components/schemas/ETag"}
+      },
+      "VaryPrefer": {
+        "required": true,
+        "description": "The order representation varies by the Prefer request header.",
+        "schema": {"type": "string", "pattern": "(?:^|,)\\s*Prefer\\s*(?:,|$)"}
+      },
+      "LineCostsApplied": {
+        "required": false,
+        "description": "Present exactly when the selected representation includes lineCosts, including on a matching 304 response.",
+        "schema": {"$ref": "#/components/schemas/LineCostPreference"}
       },
       "Replay": {
         "required": true,
@@ -245,6 +272,12 @@
       "Digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
       "ETag": {"type": "string", "pattern": "^\"[a-f0-9]{64}\"$"},
       "Count": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+      "LineCostPreference": {"type": "string", "const": "include=\"line-costs\""},
+      "SignedAmount": {"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991},
+      "OptionalAmount": {
+        "anyOf": [{"$ref": "#/components/schemas/SignedAmount"}, {"type": "null"}],
+        "description": "A null amount has no reliable value. Zero is a recorded amount."
+      },
       "Metric": {
         "anyOf": [{"$ref": "#/components/schemas/Count"}, {"type": "null"}],
         "description": "Null means unavailable or not proven. Do not substitute zero."
@@ -625,6 +658,78 @@
         },
         "description": "Invoke the documented approval command with the required headers and reviewed terms."
       },
+      "WorkspaceLineBilling": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["invoiceIds", "billedPieces", "unmatchedPieces", "billedCents", "unitMills", "differenceCents", "priceVariance"],
+        "properties": {
+          "invoiceIds": {
+            "type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/components/schemas/Id"},
+            "description": "IDs of the non-voided source invoices contributing to this purchase line."
+          },
+          "billedPieces": {"$ref": "#/components/schemas/Count"},
+          "unmatchedPieces": {
+            "$ref": "#/components/schemas/Count",
+            "description": "Invoiced pieces not matched to accepted goods by AP. Cannot exceed the billed pieces. This is not a cash balance."
+          },
+          "billedCents": {
+            "$ref": "#/components/schemas/SignedAmount",
+            "description": "Full invoiced amount attributed to this line, including held amounts and reviewed header shares. It does not indicate payment authorization."
+          },
+          "unitMills": {
+            "$ref": "#/components/schemas/OptionalAmount",
+            "description": "Recorded invoice unit price in ten-thousandths of a US dollar per piece. Null when contributing rates differ."
+          },
+          "differenceCents": {
+            "$ref": "#/components/schemas/OptionalAmount",
+            "description": "Billed cents minus order line cents for equal positive quantities. A positive value means billed above order. Null if the totals cannot be compared."
+          },
+          "priceVariance": {
+            "type": "boolean",
+            "description": "A recorded unit rate differs from the order rate or comparable line totals differ."
+          }
+        }
+      },
+      "WorkspaceLandedLine": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["totalCents", "pieces"],
+        "properties": {
+          "totalCents": {"$ref": "#/components/schemas/SignedAmount"},
+          "pieces": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+        },
+        "description": "Estimated landed amount in USD cents and the corresponding base-piece quantity. This estimate does not establish inventory valuation or final cost approval."
+      },
+      "WorkspaceLineCost": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["lineId", "orderCents", "unitMills", "billing", "landed"],
+        "properties": {
+          "lineId": {"$ref": "#/components/schemas/Id"},
+          "orderCents": {"$ref": "#/components/schemas/OptionalAmount", "description": "Recorded purchase line total in USD cents."},
+          "unitMills": {"$ref": "#/components/schemas/OptionalAmount", "description": "Recorded order unit price in ten-thousandths of a US dollar per piece."},
+          "billing": {"anyOf": [{"$ref": "#/components/schemas/WorkspaceLineBilling"}, {"type": "null"}]},
+          "landed": {"anyOf": [{"$ref": "#/components/schemas/WorkspaceLandedLine"}, {"type": "null"}]}
+        }
+      },
+      "WorkspaceLineCosts": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["lines", "landedIssue", "adjustmentCents"],
+        "properties": {
+          "lines": {
+            "type": "array", "uniqueItems": true, "items": {"$ref": "#/components/schemas/WorkspaceLineCost"},
+            "description": "One entry per product line, matched by lineId. Null billing or landed data means the corresponding evidence is unavailable."
+          },
+          "landedIssue": {"anyOf": [{"$ref": "#/components/schemas/Label"}, {"type": "null"}]},
+          "adjustmentCents": {
+            "$ref": "#/components/schemas/OptionalAmount",
+            "description": "Order adjustments and unallocated non-product lines in USD cents excluded from the product estimates. Null if unavailable."
+          }
+        },
+        "if": {"properties": {"landedIssue": {"type": "string"}}},
+        "then": {"properties": {"lines": {"type": "array", "items": {"type": "object", "properties": {"landed": {"type": "null"}}}}}}
+      },
       "HumanWorkspace": {
         "type": "object",
         "additionalProperties": false,
@@ -646,6 +751,7 @@
           "balances": {"$ref": "#/components/schemas/Balances"},
           "costing": {"$ref": "#/components/schemas/Costing"},
           "completion": {"$ref": "#/components/schemas/OrderCompletion"},
+          "lineCosts": {"$ref": "#/components/schemas/WorkspaceLineCosts"},
           "exceptions": {"type": "array", "items": {"$ref": "#/components/schemas/Exception"}},
           "sources": {"$ref": "#/components/schemas/HumanSources"},
           "actions": {
@@ -655,6 +761,14 @@
             "uniqueItems": true
           },
           "primaryActionId": {"$ref": "#/components/schemas/ActionId"}
+        },
+        "dependentSchemas": {
+          "lineCosts": {
+            "properties": {
+              "approvalReview": {"type": "null"},
+              "order": {"type": "object", "properties": {"status": {"not": {"enum": ["draft", "pending_approval", "cancelled"]}}}}
+            }
+          }
         },
         "if": {
           "properties": {

@@ -35,7 +35,7 @@ export default function ProcurementOrder() {
 
   // A failed refresh must not leave previously authorized data or links visible.
   return (
-    <div className="mx-auto w-full max-w-6xl space-y-6 px-4 pb-10 pt-3 sm:px-6 lg:px-10">
+    <div className="mx-auto w-full max-w-6xl space-y-4 px-4 pb-10 pt-3 sm:px-6 lg:px-10">
       <nav aria-label="Order navigation" className="flex flex-wrap items-center justify-between gap-x-3 border-b pb-2">
         <Link href={back} className="inline-flex min-h-11 items-center gap-1 rounded-sm text-sm font-medium text-primary hover:underline">
           <ChevronLeft aria-hidden="true" className="size-4" />

@@ -24,12 +24,12 @@ export interface VerifiedOrderCompletion {
 
 /** Read the order and decision together so the displayed balances and the gate
  * use the same AP owner assessment. Never accept settlement data from a caller. */
-export async function readWorkspaceWithCompletion(tx: Transaction, id: number, inspected?: CloseMatch) {
-  const workspace = await readWorkspaceSettlement(tx, id);
+export async function readWorkspaceWithCompletion(tx: Transaction, id: number, inspected?: CloseMatch, includeLineCosts = false) {
+  const workspace = await readWorkspaceSettlement(tx, id, includeLineCosts);
   if (!workspace) return null;
   const { snapshot, ap } = workspace;
   const decision = await completeSnapshot(tx, snapshot, inspected, ap);
-  return { snapshot, decision };
+  return { snapshot, decision, lineCosts: workspace.lineCosts };
 }
 
 /** The caller supplies a single consistent snapshot. No approval, correction,
