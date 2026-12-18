@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { allocatePurchaseTax, purchaseTaxAmounts, purchaseTaxApprovalTime } from "../../domain/purchase-tax";
+import { allocatePurchaseTax, invoiceAdjustmentsCoverTax, purchaseTaxAmounts, purchaseTaxApprovalTime } from "../../domain/purchase-tax";
 import { resolvePurchaseCostSource } from "../../domain/purchase-cost-source";
-import { purchaseTaxEntriesSchema, purchaseTaxDocumentSchema, purchaseTaxTypeInputSchema } from "@shared/procurement/purchase-tax";
+import { invoiceLineTaxSummarySchema, purchaseTaxEntriesSchema, purchaseTaxDocumentSchema, purchaseTaxTypeInputSchema } from "@shared/procurement/purchase-tax";
 import { shipmentCostCreateSchema } from "@shared/procurement/shipment-cost-command";
 
 const tax = (treatment: "inventory" | "recoverable" | "unclassified", amountMills = 10000) => ({ taxTypeId: treatment === "unclassified" ? null : 1, treatment, amountMills, source: "test-tax" });
@@ -19,6 +19,26 @@ function invoiced(treatment: "inventory" | "recoverable") {
 }
 
 describe("shared purchase tax treatment", () => {
+  it("separates named taxes from other signed adjustments, even when their net is zero", () => {
+    const taxes = [tax("inventory", 2500), { ...tax("recoverable", 3500), taxTypeId: 2 }];
+    const components = { adjustmentMills: 0, adjustments: [
+      { key: "promo", label: "Promotion", category: "discount" as const, amountMills: -6000, destination: "product" as const },
+    ] };
+    expect(invoiceAdjustmentsCoverTax(components, taxes)).toBe(true);
+    expect(invoiceAdjustmentsCoverTax({ adjustmentMills: 0 }, taxes)).toBe(false);
+    expect(invoiceAdjustmentsCoverTax(null, taxes)).toBe(false);
+    expect(invoiceAdjustmentsCoverTax({ adjustmentMills: 0 }, [tax("inventory", 0)])).toBe(true);
+    expect(invoiceAdjustmentsCoverTax({ adjustmentMills: 0 }, [tax("inventory", Number.MAX_SAFE_INTEGER), tax("recoverable", 100)])).toBe(false);
+  });
+
+  it("rejects unconfigured, duplicate, fractional-cent or invalid invoice tax summaries", () => {
+    const entry = { taxTypeId: 1, code: "VAT", name: "VAT", treatment: "recoverable", amountMills: 100 };
+    expect(invoiceLineTaxSummarySchema.safeParse({ configuredTypeCount: 0, entries: [entry] }).success).toBe(false);
+    expect(invoiceLineTaxSummarySchema.safeParse({ configuredTypeCount: 2, entries: [entry, entry] }).success).toBe(false);
+    for (const amountMills of [1, -100, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(invoiceLineTaxSummarySchema.safeParse({ configuredTypeCount: 1, entries: [{ ...entry, amountMills }] }).success).toBe(false);
+    }
+  });
   it("uses the injected clock and preserves monotonic source versions without mutating dates", () => {
     const now = new Date("2026-11-01T10:00:00Z"), later = new Date("2026-11-01T10:00:01Z");
     expect(purchaseTaxApprovalTime(now, [null, later.toISOString()]).toISOString()).toBe("2026-11-01T10:00:01.001Z");

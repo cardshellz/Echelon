@@ -8,6 +8,7 @@ import { readInvoiceQuantitySource, persistInvoiceQuantityCorrection, recordInvo
 import { assertInvoiceQuantityAuthority, invoiceQuantityContext, planInvoiceQuantityCorrection, InvoiceQuantityCorrectionError } from "../domain/invoice-quantity-correction.policy";
 import { applyInvoiceCorrectionCosts, readInvoiceCorrectionCostDependencies } from "./invoice-correction-costs.service";
 import { readInvoiceCorrectionInventoryValues } from "./invoice-correction-cost-values";
+import { invoiceAdjustmentsCoverTax, savedInvoiceTaxReview } from "../domain/purchase-tax";
 import { CostEvidenceError, costFingerprint } from "../../inventory/cost-evidence-values.api";
 import { PoQuantityAmendmentError } from "../domain/po-quantity-amendment.policy";
 import type { InvoiceQuantityPreview } from "@shared/procurement/invoice-quantity-correction";
@@ -34,6 +35,12 @@ export function createInvoiceQuantityCorrectionService(database: AmendmentDataba
     commandKey: string, reason: string, closedPurchaseOrderConfirmed: boolean) {
     const line = source.facts.invoiceLines.find(row => row.id === preview.invoiceLineId)!;
     if (line.purchaseOrderLineId === null) throw new InvoiceQuantityCorrectionError("The invoice line needs a purchase source before costing.", "INVOICE_QUANTITY_LINK_MISSING");
+    const taxes = source.facts.billing.tax.entries;
+    const replacesComponents = preview.costComponentsReviewed || preview.afterLineAmountCents !== preview.invoiceLineAmountCents
+      || preview.afterUnitCostMills !== preview.recordedUnitCostMills;
+    if (taxes.length && replacesComponents && !invoiceAdjustmentsCoverTax(preview.afterCostComponents, taxes)) {
+      throw new InvoiceQuantityCorrectionError(savedInvoiceTaxReview.message, savedInvoiceTaxReview.code);
+    }
     const before = await readInvoiceCorrectionCostDependencies(tx, line.purchaseOrderLineId);
     const beforeValues = await readInvoiceCorrectionInventoryValues(tx, before);
     const at = invoiceQuantityCorrectionTime(source, clock());

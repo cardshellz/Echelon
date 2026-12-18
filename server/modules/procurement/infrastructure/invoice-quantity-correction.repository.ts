@@ -1,4 +1,5 @@
 import { hasInvoiceCreditHistory } from "./supplier-credit-settlement.repository";
+import { readInvoiceLineTaxSummary } from "./purchase-tax-evidence.repository";
 import { createHash } from "node:crypto";
 import { canonicalJson } from "@shared/utils/canonical-json";
 import { and, eq } from "drizzle-orm";
@@ -27,7 +28,11 @@ export async function readInvoiceQuantitySource(tx: AmendmentTransaction, lineId
     .where(eq(vendorInvoiceLines.id, lineId));
   if (!identity) throw new InvoiceQuantityCorrectionError("This invoice line needs a linked PO before its quantity can be corrected.", "INVOICE_QUANTITY_LINK_MISSING");
   const source = await readQuantityAmendmentSource(tx, identity.purchaseOrderId, actorId);
-  return readInvoiceBillingSource(tx, source, lineId);
+  const reviewed = await readInvoiceBillingSource(tx, source, lineId);
+  const tax = await readInvoiceLineTaxSummary(tx, lineId);
+  const billing = { ...reviewed.facts.billing, hasLineTaxes: tax.entries.length > 0, tax };
+  return { ...reviewed, facts: { ...reviewed.facts, billing },
+    sourceVersion: createHash("sha256").update(canonicalJson({ sourceVersion: reviewed.sourceVersion, tax })).digest("hex") };
 }
 /** Complete document and allocation evidence, shared by correction and variance approval. */
 export async function readInvoiceBillingSource(tx: AmendmentTransaction, source: Awaited<ReturnType<typeof readQuantityAmendmentSource>>, lineId: number) {

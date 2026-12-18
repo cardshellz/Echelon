@@ -50,9 +50,13 @@ test("admin assigns two invoice prices to separate receipts without changing cou
   expect(received.receiptInvoiceApprovals).toEqual([]);
 
   await page.goto(`${backend.url}/ap-invoices/71?tab=lines`);
-  await page
-    .getByRole("button", { name: "Receipt invoice costs", exact: true })
-    .first()
+  await expect(page.getByRole("button", { name: "Receipt invoice costs", exact: true })).toHaveCount(0);
+  const receiptCosts = page.getByRole("link", { name: "Receipt costs for CONNECTED-PO-A", exact: true });
+  await expect(receiptCosts).toHaveCount(1);
+  await receiptCosts.click();
+  await expect(page).toHaveURL(/purchase-orders\/11\?.*costReview=1/);
+  await page.getByTestId("cost-review-purchase:21")
+    .getByRole("button", { name: "Review receipt costs", exact: true })
     .click();
   const dialog = page.getByRole("dialog");
   await dialog

@@ -3,6 +3,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as schema from "@shared/schema";
+import { seedInvoiceLineComparison } from "./invoice-line-comparison-fixture";
 import { fixtureForeignKeys, fixtureTable, qualifiedTable } from "./shipment-line-fixture";
 import { validatePostgresTestEnvironment } from "../../../../../scripts/ci/postgres-tests";
 import { logger } from "../../../../platform/observability/logger";
@@ -77,6 +78,47 @@ databaseTests.sequential("invoice current PO comparison PostgreSQL guarantees", 
     return records;
   }
 
+  it("reads eleven closed-order products, suggests ten exact PO splits and leaves the price variance unclassified", async () => {
+    const { invoiceId } = await seedInvoiceLineComparison(pool!);
+    const before = await financialRecords();
+    const invoice = await getInvoiceById(invoiceId);
+    expect(invoice).toMatchObject({ status: "partially_paid", invoicedAmountCents: 6689475, paidAmountCents: 6020100, balanceCents: 669375 });
+    expect(invoice?.lines).toHaveLength(11);
+    expect(invoice?.lines.filter(line => line.poComparison?.suggestedCosts)).toHaveLength(10);
+    expect(invoice?.lines.every(line => line.sku === null && line.costComponentEvidence === null)).toBe(true);
+    expect(invoice?.lines[1].poComparison).toMatchObject({
+      sku: "SAMPLE-2", lineTotalCents: 638500, unitCostMills: 580,
+      suggestedCosts: { source: "purchase_order_import", productMills: 58000000, packagingMills: 5850000, adjustmentMills: 0 },
+    });
+    expect(invoice?.lines[7]).toMatchObject({
+      unitCostMills: 5023, lineTotalCents: 1338750, currentMatchStatus: "price_discrepancy",
+      poComparison: { sku: "SAMPLE-8", unitCostMills: 5000, lineTotalCents: 1250000, suggestedCosts: null },
+    });
+    expect(await financialRecords()).toEqual(before);
+  });
+
+  it("never suggests a split over another active bill or explicit invoice taxes", async () => {
+    await pool!.query(`
+      UPDATE procurement.purchase_order_lines SET order_qty=12500,received_qty=12500,total_product_cost_cents=627875,
+        packaging_cost_cents=41500,line_total_cents=669375 WHERE id=21;
+      INSERT INTO procurement.vendor_invoices(id,invoice_number,vendor_id,status,invoiced_amount_cents,balance_cents)
+        VALUES(90,'OTHER-BILL',5,'received',669375,669375);
+      INSERT INTO procurement.vendor_invoice_po_links(id,vendor_invoice_id,purchase_order_id) VALUES(91,90,10);
+      INSERT INTO procurement.vendor_invoice_lines(id,vendor_invoice_id,purchase_order_line_id,line_number,qty_invoiced,unit_cost_cents,unit_cost_mills,line_total_cents)
+        VALUES(92,90,21,1,12500,50,5023,669375);
+    `);
+    const read = async () => (await getInvoiceById(71))?.lines[0].poComparison?.suggestedCosts;
+    expect(await read()).toBeNull();
+    await pool!.query("UPDATE procurement.vendor_invoices SET status='voided' WHERE id=90");
+    expect(await read()).toMatchObject({ productMills: 62787500, packagingMills: 4150000 });
+    await pool!.query(`
+      INSERT INTO procurement.purchase_tax_types(id,code,name,treatment,revision,created_at,updated_at,updated_by)
+        VALUES(1,'TAX','Test tax','inventory',1,'2026-01-01','2026-01-01','tester');
+      INSERT INTO procurement.vendor_invoice_line_taxes(vendor_invoice_line_id,tax_type_id,amount_mills) VALUES(72,1,10000)
+    `);
+    expect(await read()).toBeNull();
+  });
+
   it("reads current PO counts without changing the billed quantity, historical snapshots, amounts, status or payments", async () => {
     const before = await financialRecords();
     const invoice = await getInvoiceById(71);
@@ -110,8 +152,10 @@ databaseTests.sequential("invoice current PO comparison PostgreSQL guarantees", 
 
   it("distinguishes a missing PO link from a line that was never linked to a PO", async () => {
     await pool!.query("DELETE FROM procurement.vendor_invoice_po_links WHERE id=73");
+    expect((await getInvoiceById(71))?.lines[0].poComparison).toBeNull();
     expect((await getInvoiceById(71))?.lines[0].poQuantities).toEqual({ status: "unavailable" });
     await pool!.query("UPDATE procurement.vendor_invoice_lines SET purchase_order_line_id=NULL WHERE id=72");
+    expect((await getInvoiceById(71))?.lines[0].poComparison).toBeNull();
     expect((await getInvoiceById(71))?.lines[0].poQuantities).toEqual({ status: "unlinked" });
   });
 

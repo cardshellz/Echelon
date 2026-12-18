@@ -11,7 +11,7 @@ interface TaxWorkflowState {
 const state = (backend: Backend) => backend.control<TaxWorkflowState>("workflow-state");
 
 async function approveTaxChange(page: Page) {
-  const dialog = page.getByRole("dialog");
+  const dialog = page.getByRole("dialog").or(page.getByRole("region", { name: /^Edit invoice line \d+$/ }));
   await dialog.getByLabel("Reason / supporting reference", { exact: true })
     .fill("Verified the connected supplier tax document and treatment");
   await dialog.getByLabel("I reviewed the tax treatment and the cost changes.", { exact: true }).check();
@@ -71,8 +71,10 @@ test("admin configures tax once, reviews actual invoice tax and receives the sav
   expect(configured.taxApprovals).toHaveLength(1);
 
   await page.goto(backend.url + "/ap-invoices/71?tab=lines");
-  await page.getByRole("button", { name: "Tax amounts", exact: true }).first().click();
-  dialog = page.getByRole("dialog");
+  await page.getByRole("button", { name: /^Edit invoice line for line/ }).first().click();
+  dialog = page.getByRole("region", { name: /^Edit invoice line \d+$/ });
+  await dialog.getByRole("button", { name: "Add tax", exact: true }).click();
+  await expect(dialog.getByRole("heading", { name: "Tax treatment" })).toBeVisible();
   await dialog.getByRole("button", { name: "Add tax", exact: true }).click();
   await dialog.getByLabel("Tax type", { exact: true }).selectOption(String(configured.taxTypes[0].id));
   await dialog.getByLabel("Tax amount", { exact: true }).fill("5.00");

@@ -1,3 +1,4 @@
+import type { InvoiceCostComponentEvidence } from "@shared/procurement/invoice-cost-evidence";
 import { useRef, useState } from "react";
 import { invoiceAdjustmentAmounts } from "@shared/procurement/invoice-cost-adjustments";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -52,7 +53,7 @@ function TaxImpact({ preview }: { preview: PurchaseTaxPreview }) {
   </div>;
 }
 
-function TaxEditor({ loaded, storageKey, setBusy, close, reload }: { loaded: PurchaseTaxContext; storageKey: string; setBusy: (busy: boolean) => void; close: () => void; reload: () => void }) {
+function TaxEditor({ loaded, storageKey, setBusy, close, reload, proposal }: { proposal?: InvoiceCostComponentEvidence | null; loaded: PurchaseTaxContext; storageKey: string; setBusy: (busy: boolean) => void; close: () => void; reload: () => void }) {
   const [context] = useState(loaded), queryClient = useQueryClient();
   const recovery = useRef<{ intent: Intent | null; error: string | null } | null>(null);
   if (recovery.current === null) {
@@ -73,9 +74,10 @@ function TaxEditor({ loaded, storageKey, setBusy, close, reload }: { loaded: Pur
   const [typeId, setTypeId] = useState(current && "taxTypeId" in current && current.taxTypeId !== null ? String(current.taxTypeId) : "");
   const [lineTypes, setLineTypes] = useState(current?.kind === "purchase_order" ? current.lineTypes : []);
   const [taxes, setTaxes] = useState(context.invoice?.taxes.map(tax => ({ typeId: String(tax.taxTypeId), amount: exactMoneyAsInput(tax.amountMills, 4) })) ?? []);
-  const [product, setProduct] = useState(context.invoice?.components ? exactMoneyAsInput(context.invoice.components.productMills, 4) : "");
-  const [packaging, setPackaging] = useState(context.invoice?.components ? exactMoneyAsInput(context.invoice.components.packagingMills, 4) : "");
-  const [packagingTreatment, setPackagingTreatment] = useState(context.invoice?.components?.packagingTreatment ?? "");
+  const split = context.invoice?.components ?? proposal;
+  const [product, setProduct] = useState(split ? exactMoneyAsInput(split.productMills, 4) : "");
+  const [packaging, setPackaging] = useState(split ? exactMoneyAsInput(split.packagingMills, 4) : "");
+  const [packagingTreatment, setPackagingTreatment] = useState(split?.packagingTreatment ?? "");
   const [productOverridden, setProductOverridden] = useState(false);
   function draft(): PurchaseTaxChange {
     const target = context.target;
@@ -91,10 +93,10 @@ function TaxEditor({ loaded, storageKey, setBusy, close, reload }: { loaded: Pur
   }
   function changeTaxes(next: typeof taxes) {
     setTaxes(next);
-    if (productOverridden || context.invoice?.components == null) return;
+    if (productOverridden || !context.invoice || !split) return;
     try {
       const total = next.reduce((sum, tax) => sum + BigInt(parseExactMoneyInput(tax.amount, 4)), BigInt(0));
-      const remainder = BigInt(context.invoice.totalCents) * BigInt(100) - BigInt(parseExactMoneyInput(packaging, 4)) - total - BigInt(invoiceAdjustmentAmounts(context.invoice.components.adjustments).totalMills);
+      const remainder = BigInt(context.invoice.totalCents) * BigInt(100) - BigInt(parseExactMoneyInput(packaging, 4)) - total - BigInt(invoiceAdjustmentAmounts(split.adjustments).totalMills);
       if (remainder >= BigInt(0)) setProduct(exactMoneyAsInput(remainder, 4));
     } catch { /* Incomplete form input is validated before preview. */ }
   }
@@ -144,6 +146,7 @@ function TaxEditor({ loaded, storageKey, setBusy, close, reload }: { loaded: Pur
           <div><Label htmlFor="purchase-tax-treatment">How this tax is recorded</Label><select id="purchase-tax-treatment" className="w-full rounded border bg-background p-2" value={treatment} onChange={event => setTreatment(event.target.value)}><option value="">Choose a treatment</option><option value="inventory">Include in inventory cost</option><option value="recoverable">Record separately as recoverable tax</option></select></div>
           <p className="text-sm text-muted-foreground">Changing a saved treatment reviews every linked purchase, invoice and shipment. Existing costs are updated through the same costing flow.</p>
         </> : context.target.kind === "invoice_line" ? <>
+          {!context.invoice?.components && proposal && <p>Suggested from PO · Confirm against the supplier invoice.</p>}
           <p>Billed line amount: <strong>{context.invoice ? `${exactMoneyAsInput(context.invoice.totalCents, 2)} ${context.invoice.currency}` : "Not verified"}</strong>. Product, packaging and tax must equal this amount.</p>
           <div className="grid gap-3 sm:grid-cols-2"><div><Label htmlFor="tax-product">{packagingTreatment === "combined" ? "Goods total" : "Product total"}</Label><Input id="tax-product" inputMode="decimal" value={product} onChange={event => { setProductOverridden(true); setProduct(event.target.value); }} /></div>
             {packagingTreatment !== "combined" && <div><Label htmlFor="tax-packaging">Packaging total</Label><Input id="tax-packaging" inputMode="decimal" value={packaging} onChange={event => setPackaging(event.target.value)} /></div>}</div>
@@ -193,9 +196,17 @@ export function PurchaseTaxApprovalHistory({ purchaseOrderId }: { purchaseOrderI
   </section>;
 }
 
-export function PurchaseTaxReview({ target, label = "Review tax treatment" }: { target: PurchaseTaxTarget; label?: string }) {
-  const [open, setOpen] = useState(false), [busy, setBusy] = useState(false), [epoch, setEpoch] = useState(0);
-  const [requestId, setRequestId] = useState<string | null>(null);
+interface EmbeddedTaxReview {
+  proposal?: InvoiceCostComponentEvidence | null;
+  lineTotalCents: number;
+  close: () => void;
+  onBusy: (busy: boolean) => void;
+}
+export function PurchaseTaxReview({ target, label = "Review tax treatment", embedded }: {
+  target: PurchaseTaxTarget; label?: string; embedded?: EmbeddedTaxReview;
+}) {
+  const [open, setOpen] = useState(!!embedded), [busy, setBusy] = useState(false), [epoch, setEpoch] = useState(0);
+  const [requestId, setRequestId] = useState<string | null>(() => embedded ? crypto.randomUUID() : null);
   const { user } = useAuth();
   const url = `/api/purchasing/tax-review/${target.kind}/${target.id ?? "new"}`;
   // Each opening gets a fresh, actor-bound before image. A refetch after save
@@ -203,10 +214,18 @@ export function PurchaseTaxReview({ target, label = "Review tax treatment" }: { 
   const context = useQuery({ queryKey: [url, user?.id, requestId, epoch], enabled: open && requestId !== null && !!user?.id,
     refetchOnWindowFocus: false, refetchOnReconnect: false, queryFn: async () => {
     const result = purchaseTaxContextSchema.parse(await financialCommandFetchJson(url, { method: "GET" }));
-    if (canonicalJson(result.target) !== canonicalJson(target)) throw new Error("The tax review does not match this document.");
+    if (canonicalJson(result.target) !== canonicalJson(target) || (embedded && result.invoice?.totalCents !== embedded.lineTotalCents)) throw new Error("The tax review does not match this document.");
     return result;
   } });
   const changeOpen = (value: boolean) => { if (busy) return; if (value) setRequestId(crypto.randomUUID()); setOpen(value); if (!value) setEpoch(value => value + 1); };
+  if (embedded) return <div className="space-y-3">
+    <h4 className="font-semibold">Tax treatment</h4>
+    {context.isPending && <p role="status">Loading tax settings…</p>}
+    {context.error && <p role="alert">{context.error.message}</p>}
+    {context.data ? <TaxEditor key={epoch} loaded={context.data} storageKey={`purchase-tax:${user?.id}:${target.kind}:${target.id ?? "new"}`}
+      proposal={embedded.proposal} setBusy={embedded.onBusy} close={embedded.close} reload={() => setEpoch(value => value + 1)} />
+      : <Button variant="outline" onClick={embedded.close}>Close</Button>}
+  </div>;
   return <><Button variant="outline" size="sm" onClick={() => changeOpen(true)}>{label}</Button>
     <Dialog open={open} onOpenChange={changeOpen}><DialogContent className="flex max-h-[92dvh] flex-col overflow-hidden sm:max-w-2xl" onEscapeKeyDown={event => { if (busy) event.preventDefault(); }} onInteractOutside={event => { if (busy) event.preventDefault(); }}>
       <DialogHeader><DialogTitle>{target.kind === "tax_type" ? target.id === null ? "Add tax type" : "Change tax type" : "Tax treatment"}</DialogTitle><DialogDescription>Review what belongs in inventory and what is recorded separately, then approve one cost update.</DialogDescription></DialogHeader>

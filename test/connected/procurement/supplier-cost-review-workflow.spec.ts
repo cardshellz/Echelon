@@ -30,12 +30,14 @@ test("one reviewed supplier split updates stock components and retains the appro
   expect(String(ownedLots[0].product_total_cost_mills)).toBe("250000");
   expect(String(ownedLots[0].packaging_total_cost_mills)).toBe("0");
   await page.goto(`${backend.url}/ap-invoices/71?tab=lines`);
-  await page.getByRole("button", { name: "Review costs for PACK", exact: true }).first().click();
-  const dialog = page.getByRole("dialog");
+  await page.getByRole("button", { name: /^Edit invoice line for line/ }).first().click();
+  const dialog = page.getByRole("region", { name: /^Edit invoice line \d+$/ });
+  await dialog.getByRole("checkbox", { name: "Include product and packaging amounts in this correction" }).check();
   await dialog.getByLabel("Is packaging included in the product price?", { exact: true }).click();
   await page.getByRole("option", { name: "No, packaging is charged separately", exact: true }).click();
   await dialog.getByLabel(/^Product total/).fill("20.0000");
   await dialog.getByLabel(/^Packaging total/).fill("5.0000");
+  await dialog.getByText("Adjustments and discounts", { exact: true }).click();
   await dialog.getByLabel(/^Billed adjustments total/).fill("0");
   await dialog.getByLabel("Notes / supplier invoice reference", { exact: true }).fill("Supplier confirms $20 goods and $5 packaging for this receipt.");
   await dialog.getByRole("button", { name: "Review cost changes", exact: true }).click();

@@ -1,4 +1,109 @@
 @layer components {
+  /* Invoice comparisons reflow in place so the same editor and focus target
+     stay mounted when the available workspace width changes. */
+  .ec-bill-comparison {
+    container-type: inline-size;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ec-bill-table {
+    table-layout: fixed;
+  }
+
+  .ec-bill-table > thead > tr > th {
+    border-top: 1px solid var(--ec-rule);
+    width: 5.75rem;
+  }
+
+  .ec-bill-table > thead > tr > th:first-child {
+    width: auto;
+  }
+
+  .ec-bill-table > thead > tr > th:nth-child(5) { width: 6.5rem; }
+  .ec-bill-table > thead > tr > th:nth-child(6) { width: 7.75rem; }
+  .ec-bill-table > thead > tr > th:last-child { width: 6.5rem; }
+
+  .ec-bill-table > :is(thead, tbody, tfoot) > tr > :is(th, td):first-child { padding-inline-start: 1rem; }
+
+  .ec-bill-line > td,
+  .ec-bill-table > tfoot > tr > td {
+    overflow-wrap: anywhere;
+    padding-block: .4375rem;
+    line-height: 1.35;
+  }
+
+  .ec-bill-line[data-variance] > td:first-child {
+    box-shadow: inset 3px 0 var(--ec-attention);
+  }
+
+  .ec-bill-issue {
+    font-size: var(--ec-caption);
+    color: var(--ec-attention);
+    font-weight: 550;
+  }
+
+  /* Keep the change summary and approval controls together on short screens. */
+  .ec-invoice-impact { max-block-size: clamp(9rem, 100dvh - 25rem, 35rem); }
+
+  .ec-bill-caption,
+  .ec-bill-expansion:has(> td > div:empty) {
+    display: none;
+  }
+
+  .ec-bill-table > tbody > .ec-bill-expansion > td:first-child { padding: 0; }
+
+  @container (max-width: 51rem) {
+    .ec-bill-table,
+    .ec-bill-table > :is(tbody, tfoot),
+    .ec-bill-expansion,
+    .ec-bill-expansion > td {
+      display: block;
+      width: 100%;
+    }
+
+    .ec-bill-table > thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+
+    .ec-bill-line,
+    .ec-bill-table > tfoot > tr {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      align-items: center;
+      padding: .625rem .875rem;
+      gap: .5rem;
+    }
+
+    .ec-bill-line > td,
+    .ec-bill-table > tfoot > tr > td {
+      grid-column: span 2;
+      padding: 0;
+    }
+
+    .ec-bill-table > :is(thead, tbody, tfoot) > tr > :is(th, td):first-child { padding-inline-start: 0; }
+
+    .ec-bill-line[data-variance] > td:first-child { box-shadow: none; }
+    .ec-bill-line[data-variance] { box-shadow: inset 3px 0 var(--ec-attention); }
+    .ec-bill-line .ec-bill-product { grid-column: 1 / 5; }
+    .ec-bill-line .ec-bill-action { grid-column: 5 / -1; grid-row: 1; }
+    .ec-bill-line .ec-bill-amount { grid-column: 4 / -1; }
+    .ec-bill-line .ec-bill-unit { grid-column: 1 / 4; text-align: left; }
+    .ec-bill-line .ec-bill-count { text-align: left; }
+    .ec-bill-line .ec-bill-order { text-align: center; }
+
+    .ec-bill-caption {
+      display: block;
+      font-size: var(--ec-caption);
+      color: var(--ec-muted);
+    }
+
+    .ec-bill-table > tfoot > tr > td:empty { display: none; }
+  }
+
   /* Density follows the workspace width, including beside an open sidebar. */
   .ec-order-overview {
     --ec-title: 1.5rem;

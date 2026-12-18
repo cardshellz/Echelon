@@ -39,10 +39,11 @@ test("combined goods and classified header shares update the correct receipt wit
     ...draft, previewVersion: assignment.previewVersion, reason: "Verified each original receipt and supplier invoice", approvalConfirmed: true } })).status()).toBe(200);
 
   await page.goto(`${backend.url}/ap-invoices/71?tab=lines`);
-  await page.getByRole("button", { name: /^Review costs for/ }).first().click();
-  let dialog = page.getByRole("dialog");
+  await page.getByRole("button", { name: /^Edit invoice line for line/ }).first().click();
+  let dialog = page.getByRole("region", { name: /^Edit invoice line \d+$/ });
+  await dialog.getByRole("checkbox", { name: "Include product and packaging amounts in this correction" }).check();
   await dialog.getByRole("combobox", { name: "Is packaging included in the product price?", exact: true }).click();
-  await page.getByRole("option", { name: "One goods total; the split is not shown", exact: true }).click();
+  await page.getByRole("option", { name: "One goods total, split unknown", exact: true }).click();
   await expect(dialog.getByLabel(/^Goods total/)).toHaveValue("25.0000");
   await dialog.getByLabel("Notes / supplier invoice reference", { exact: true }).fill("The invoice shows one goods total without a separate packaging split");
   await dialog.getByRole("button", { name: "Review cost changes", exact: true }).click();
