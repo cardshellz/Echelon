@@ -199,9 +199,13 @@ function OlderRulesSheetBody(props: OlderRulesSheetBodyProps) {
     return () => { mounted.current = false; };
   }, []);
 
-  // The one-time notice (11e1, D19, D25): the step's mount read, shared by key, so the sheet reads nothing more for it. Its
-  // words and [Got it] show only where the sheet finds the store already moved (the lib decides where).
-  const noticeRead = useQuery(conversionNoticeQueryOptions(storeConnectionId));
+  // This sheet shares the step's notice. Reuse a fresh read instead of the
+  // app-wide "always" refetch on navigation. Stale notices still refresh,
+  // and a move detected on page zero explicitly invalidates this key below.
+  const noticeRead = useQuery({
+    ...conversionNoticeQueryOptions(storeConnectionId),
+    refetchOnMount: true,
+  });
   const gotIt = useConversionNoticeGotIt(storeConnectionId);
   const noticeId = noticeRead.data?.notice?.conversionId ?? null;
   const noticeModel = conversionNoticeModel({ data: noticeRead.data, error: noticeRead.error },

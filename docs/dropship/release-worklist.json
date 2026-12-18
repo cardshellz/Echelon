@@ -100,7 +100,7 @@
         "server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts#L223-L241"
       ],
       "updated": "2026-12-18",
-      "progress": "The isolated release suite improved from 6 to 8 of 30 passing. The 22 failures include payment retries, return credits, Shopify mixed orders, cancellation, fulfillment, subscriptions and vendor notices. The separate U01 Chrome reproduction now passes. GitHub job 155190816915 found a test-only Promise helper missing on Node 20. Replaced the helper without changing assertions.",
+      "progress": "The isolated release suite improved from 6 to 8 of 30 passing. The 22 failures include payment retries, return credits, Shopify mixed orders, cancellation, fulfillment, subscriptions and vendor notices. The separate U01 Chrome reproduction and Node 20 rerun passed. Browser run 50312844493 found 17 failures. The protected fixtures now wait for auth through the real portal guard. Rerun full coverage.",
       "remaining": "Review CI on both follow-up drafts and Club #305. Fix and rerun the 22 safety cases. Complete P08 memory and U01 cross-tab checks. CI green alone cannot release the product.",
       "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
       "evidence": "docs/dropship/stage-0.md#g03",
@@ -135,7 +135,7 @@
         "archon/server/sync/api-client.ts#L416-L443"
       ],
       "updated": "2026-12-18",
-      "progress": "GitHub job 155192005908 passed all 34 Archon tests. A synthetic relapse generated a new alert. Stopping both local listeners reached separate primary receivers at minute two and backups at minute twelve. The process health check returned JSON. No live delivery.",
+      "progress": "Archon #358 passed all six workflows, including 34 monitor tests. A synthetic relapse generated a new alert. Stopping both local listeners reached separate primary receivers at minute two and backups at minute twelve. The process health check returned JSON. No live delivery.",
       "remaining": "Prove receipt on a locked phone, a separate phone route, independent hosting, full outage and acknowledgment, status publishing, Shopify permissions and eBay sandbox. Keep customer delivery off.",
       "finding": "The eBay worker runs its own stale check. A stopped worker cannot report its outage from that callback. External monitoring and app permissions remain unverified.",
       "guides": [

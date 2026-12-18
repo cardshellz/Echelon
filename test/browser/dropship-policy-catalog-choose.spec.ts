@@ -15,7 +15,6 @@ import {
   pageNewerThanServerAnswer,
   saveFromAnotherTab,
   step,
-  serveAppQueryClient,
   type ChooseRowFact,
   type StubState,
 } from "./dropship-policy-catalog-stubs";
@@ -620,8 +619,7 @@ test("J24 (verify V8) Load more fails: the page says so beside the button, the m
 });
 
 test("J27 (verify round) with the app's own cache: after a save, a filter read before it is read again, so Saved as selected lists the size just added", async ({ page }) => {
-  // The app's client never treats a read as stale on its own (staleTime Infinity), unlike the harness's.
-  await serveAppQueryClient(page);
+  // The real session client inherits the application's infinite stale time.
   const state = await openCatalog(page, CHOOSE_PATH, { chooseRows: [ROW_FACT, SECOND] });
   await showOption(page, "Saved as selected");
   await expect(row(page, 101)).toBeVisible();
@@ -661,7 +659,6 @@ async function unsureSaveThatWentThrough(page: Page, state: StubState) {
 
 test("J28 (review round 1 CLI-1, TST-2; stage 1's J17) a save with no sure answer, then Undo: the page reads the saved choices again and shows the save that went through", async ({ page }) => {
   // Production's cache (staleTime Infinity): nothing is read again by itself.
-  await serveAppQueryClient(page);
   const state = await openCatalog(page, CHOOSE_PATH, { chooseRows: [ROW_FACT, SECOND],
     changeAnswers: ["drop-after-commit", "server-error", "server-error"] });
   await unsureSaveThatWentThrough(page, state);
@@ -713,7 +710,6 @@ test("J30 (review round 1 TST-2; stage 1's J22) a save with no sure answer, anot
 });
 
 test("J31 (review round 1 CLI-1) a save with no sure answer, then Discard and leave: the count reads again at once, and step 1 shows the save when the vendor comes back", async ({ page }) => {
-  await serveAppQueryClient(page);
   const state = await openCatalog(page, CHOOSE_PATH, { chooseRows: [ROW_FACT, SECOND],
     changeAnswers: ["drop-after-commit", "server-error", "server-error"] });
   await unsureSaveThatWentThrough(page, state);

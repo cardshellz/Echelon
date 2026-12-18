@@ -44,7 +44,7 @@ const DropshipPortalReturns = lazyOpsPage(() => import("@/pages/dropship/Dropshi
 const DropshipPortalSettings = lazyOpsPage(() => import("@/pages/dropship/DropshipPortalSettings"));
 const DropshipPortalWallet = lazyOpsPage(() => import("@/pages/dropship/DropshipPortalWallet"));
 
-function DropshipPortalProtectedRoute({ component: Component }: { component: React.ComponentType }) {
+export function DropshipPortalProtectedRoute({ component: Component }: { component: React.ComponentType }) {
   const { isAuthenticated, isLoading } = useDropshipAuth();
 
   if (isLoading) {
