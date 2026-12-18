@@ -6,7 +6,7 @@
 
 [Release worklist](release-worklist.json) · [Archon #358](https://github.com/cardshellz/archon/pull/358) · [Club #305](https://github.com/cardshellz/shellz-club-app/pull/305) · [P08 catalog drill](stage-0-p08-drill.md)
 
-### Follow-up · independent alarm and release verification
+### Follow-up · Archon-OS only and release verification
 
 The [updated worklist](release-worklist.json) supersedes the earlier observations below. All 18 workflows on Echelon 2d188c38, Archon 39804321 and Club dc5bb408 passed. Check the new draft revisions separately. Keep connected testing on hold.
 
@@ -16,9 +16,13 @@ The [updated worklist](release-worklist.json) supersedes the earlier observation
 | G02 and G03 | The local guarded rehearsal passed 330 cases in 13 files with 24 intentional denials and zero unexpected denials. [Catalog checks](stage-0-p08-drill.md) exercise missing and populated line arrays. | Verify the exact deployment, provider isolation, shipping sink and remaining memory variation. |
 | G04 | [Echelon HTTP and database](../../server/modules/dropship/__tests__/integration/dropship-admin-reset-review.integration.test.ts) refused legacy retries and interrupted commands even after valid step-up. [Club HTTP](https://github.com/cardshellz/shellz-club-app/blob/7b80dfcfdd412ee47cddf4e8d2347f5e860a73eb/server/routes/members-qa.integration.test.ts#L150) refused authenticated wipes and rejected revoked sessions. | Echelon synthetic grants and Club in-memory sessions. Prove rollout, rollback and old worker retirement independently. |
 | G05 | [Additional aggregate checks](../../scripts/dropship-reset-audit/README.md#missing-links-and-late-sales) followed alternate OMS, warehouse claims, debit keys and store-matched sales. One historical stopped intake had no additional linked evidence. Neither listing had a retained import cursor after the last reset. | Missing local sales cannot exclude unimported orders. Establish listing identity, withdrawal and later orders with the seller and independently verify warehouse, carrier and payment history. No new listing, buyer price or corrective movement needed. |
-| G06 | [Grafana Cloud Free](../../scripts/dropship-monitor/grafana/README.md) is the recommended independent service for a drill. Eight k6 loopback cases, four synthetic rule scenarios and 42 local Node, receiver and Worker tests passed. [Archon](https://github.com/cardshellz/archon/blob/684998b4ad248782bd1db4f249965e3660e0e888/docs/dropship-monitor.md) passed 39 checks, including an overdue P1 signal, lost owner access and reminder after failed fallback. | No Grafana activation, physical phone receipt or acknowledgment. Check hosted rule behavior, provider permissions, shared outage, escalation, recovery and public status before sign-off. |
+| G06 | **Archon-OS only, by owner decision.** [Archon](https://github.com/cardshellz/archon/blob/0e00ccc167b5fb27fa8ba0a1fc7afa448ab8d7b2/docs/dropship-monitor.md) passed 39 local cases, including failed delivery, authorization, reminder, acknowledgment and recurrence. External monitoring is removed from scope. Leave optional receivers and external schedulers off. | Prove Web Push to the locked iPhone from an isolated Archon build. There is no alternate call. A stopped Archon or regional outage can silence alerts. Keep marketplace access checks and customer status work separate. |
+
+The 18:12 UTC read-only queue snapshot showed zero connected stores, open intake, listing work and reloads flagged by the draft predicate. Eight sampled scheduler groups reported completions without failures. These can be idle callbacks. This is insufficient evidence of a successful import or full financial reconciliation.
 
 ### Earlier 18 December snapshot
+
+Historical references below to external monitoring or alternate delivery are superseded by the Archon-only decision.
 
 | Gate | Current evidence and work left |
 | --- | --- |
@@ -70,7 +74,7 @@ Local tests passed for Archon (34, synthetic PostgreSQL and mocked providers) an
 
 The [listing conversion case](../../test/browser/dropship-policy-listing-settings-convert.spec.ts#L1214) separately reproduced a redundant read in the product. After the guard correction there were still three notice requests. The [sheet observer](../../client/src/pages/dropship/listing-settings/OlderRulesSheet.tsx#L202) now uses the notice's freshness interval when mounting. It preserves the first step read and the explicit invalidation after detection of a move. All eight wallet returns and all 22 focused finance, order and onboarding cases passed in local desktop and mobile Chrome.
 
-**Owner setup.** The owner confirmed an iPhone and no separate always-on machine. Enroll from the installed Home Screen app on an approved isolated HTTPS origin and prove locked-device delivery. Keep the backup hosting gate open. No external account, hosting change or billable plan has been approved. The existing SQLite service needs persistent storage outside the shared failure domain.
+**Owner setup.** Use the installed Archon Home Screen app on the owner’s iPhone and verify a locked-device push, acknowledgment, five-minute reminder and recurrence in an approved isolated build. No additional monitoring service is planned.
 
 ## Historical record · 17 December 2026
 
@@ -196,7 +200,7 @@ Obtain seller-side evidence for both listings, later orders and final import, th
 
 | Owner | Evidence required before connected tests |
 | --- | --- |
-| Platform and Operations | The owner is the sole reviewer and intended recipient. Test an independent primary and alternate delivery route to that person. Confirm status hosting, acknowledgment during total loss and deduplication across restarts. No customer messages in drills. |
+| Platform and Operations | The owner is the sole reviewer and recipient. Test Archon alerts, acknowledgment, recovery and deduplication across restarts. No customer messages in drills. |
 | Shopify integration owner | Independent merchant test shops, distribution review and protected customer data authorization, granted order and address permissions, install, uninstall, renewal and token lifecycle evidence. [OAuth scopes requested](../../server/modules/dropship/infrastructure/dropship-marketplace-oauth.providers.ts#L42) cannot establish those grants. P02 must check the plan's 1 January 2027 token milestone before new installs. |
 | eBay integration owner | Verify sandbox seller, access and headers, supported cancellation endpoint, idempotent read-back, mixed-cart refusal and seller safeguards before C05. [The current provider](../../server/modules/dropship/infrastructure/dropship-ebay-order-cancellation.provider.ts#L71) reports cancelled from the POST result. Track the plan's 30 June 2027 migration milestone. |
 | Release | Collect owner sign-off, tested revisions and independent provider evidence. Neither draft is deployed. During rollback keep legacy wipe endpoints blocked. Earlier releases include destructive actions. |

@@ -9,7 +9,7 @@
     {
       "stage": 0,
       "name": "Contain risk and prove the baseline",
-      "exit": "Isolated test targets, pinned builds, reset protection and an external alarm. No live actions."
+      "exit": "Isolated test targets, pinned builds, reset protection and Archon-OS owner alerts. No live actions."
     },
     {
       "stage": 1,
@@ -53,11 +53,11 @@
         "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L195-L211"
       ],
       "updated": "2026-12-18",
-      "progress": "18 Dec release snapshot showed Echelon v3702 (e7284994), Club v1629 (3233a6af) and Archon v521 (261258fb). A fresh PostgreSQL 17.11 cluster restored 111 tables and sequences after the source stopped. Provisioning through verification took 13.076 s. Both clusters rejected six invalid writes. Same host and synthetic data only.",
+      "progress": "18 Dec release snapshot showed Echelon v3702 (e7284994), Club v1629 (3233a6af) and Archon v521 (261258fb). A fresh PostgreSQL 17.11 cluster restored 111 tables and sequences after the source stopped. Provisioning through verification took 13.076 s. Both clusters rejected six invalid writes. Same host and synthetic data only. A separate read-only snapshot showed zero connected stores, zero open intake or listing work and zero reloads flagged by the new monitor. Eight scheduler groups reported completed callbacks with no recorded failures in the sample.",
       "remaining": "Verify recovery from a representative backup off-host, release dependencies, migrations and worker completion on the launch revisions. A running process alone is insufficient.",
       "finding": "Three applications release independently. The review is a source snapshot and production parity is unknown.",
-      "evidence": "Stage 0 evidence bundle · G01-release-snapshot.json · G01-two-cluster-restore.json",
-      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
+      "evidence": "Stage 0 evidence bundle · G01-release-snapshot.json · G01-two-cluster-restore.json · G01-queues.json",
+      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
       "reviewer": "Owner"
     },
     {
@@ -81,7 +81,7 @@
       "remaining": "Verify provider sandboxes and vendor store permissions, trapped messages, no-ship routing and live egress prevention before connected tests.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
+      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
       "reviewer": "Owner"
     },
     {
@@ -104,20 +104,20 @@
       "remaining": "Review checks on each candidate, account races and the remaining P08 concurrency and variability risk.",
       "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
+      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
       "reviewer": "Owner"
     },
     {
       "id": "G06",
       "stage": 0,
-      "title": "Prove Archon-OS and phone alerts, check provider access",
+      "title": "Verify Archon-OS owner alerts and provider access",
       "lead": "Platform",
       "status": "Evidence needed",
       "dependencies": [
         "G01"
       ],
-      "work": "Use Archon-OS for dropship monitoring and incidents. Alert the owner’s phone immediately on critical impact. Run a small in-house backup check and status page outside the shared hosting region. Keep staff alerts separate from marketing. No monitoring subscription or Discord dependency. Check Shopify distribution, data access, test shops, eBay sandbox credentials, headers and supported APIs.",
-      "passCondition": "Prove phone delivery and owner acknowledgment with Echelon and Archon-OS both offline. Confirm one incident after replay and a different phone method after 10 minutes without acknowledgment. Record provider blockers and owners. Schedule Shopify token work ahead of 1 Jan 2027 and eBay migration ahead of 30 Jun 2027.",
+      "work": "Use Archon-OS alone. Check cardshellz.io and Echelon's read-only report. Notify the owner by Archon Web Push. Keep customer notices and marketing separate. Review Shopify distribution, grants, test shops, eBay sandbox credentials and API deadlines.",
+      "passCondition": "Verify a locked iPhone receives a critical Archon alert, an unacknowledged incident gets a five-minute reminder, acknowledgment stops repeats and recurrence pages again. Confirm no customer sends. Record provider blockers and owners. Schedule Shopify token work ahead of 1 Jan 2027 and eBay migration ahead of 30 Jun 2027.",
       "source": [
         "server/modules/dropship/infrastructure/dropship-ebay-order-intake-runner.ts#L43-L70",
         "server/modules/dropship/infrastructure/dropship-marketplace-oauth.providers.ts#L42-L49",
@@ -135,20 +135,18 @@
         "archon/server/sync/api-client.ts#L416-L443"
       ],
       "updated": "2026-12-18",
-      "progress": "Recommended Grafana Cloud Free with two one-minute checks and owner-only escalation. Eight local k6 cases and four Prometheus scenarios passed. Archon passed 39 checks, including the five-minute reminder after failed backup, owner role loss and overdue delivery. Node, receiver and Worker passed 42 tests including recovery gaps. No external activation or phone enrollment.",
-      "remaining": "Verify Free account limits, separate hosting, dedicated heartbeat secret, owner-only iPhone push and ACK, a separate call at ten minutes, total loss, failure of either route, replay, relapse and public status. Confirm Shopify and eBay test permissions. No customer delivery during drills.",
-      "finding": "The eBay worker runs its own stale check. A stopped worker cannot report its outage from that callback. External monitoring and app permissions remain unverified.",
+      "progress": "Owner chose Archon-OS only on 18 December. External monitoring is out of scope. Archon passed 39 local tests including reminder delivery after failed fallback, loss of the owner role, stale readings and relapse. Device delivery remains unverified.",
+      "remaining": "Verify the Archon build, iPhone delivery, owner acknowledgment and recovery in isolation. Check Shopify grants and eBay test access. Do not send vendor notices. No external monitoring account or separate host is required.",
+      "finding": "Archon can monitor Echelon while Archon is running. A shared hosting outage or a stopped Archon process can silence alerts.",
       "guides": [
         "Shopify approvals",
         "Customer data access",
         "eBay API lifecycle",
         "eBay request headers",
-        "Twilio toll-free use cases",
-        "Grafana Cloud Free limits",
-        "iPhone acknowledgment"
+        "Twilio toll-free use cases"
       ],
-      "evidence": "scripts/dropship-monitor/grafana/README.md · Archon docs/dropship-monitor.md",
-      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
+      "evidence": "archon/docs/dropship-monitor.md · archon/server/dropship-monitor/monitor.postgres.test.ts",
+      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
       "reviewer": "Owner"
     },
     {
@@ -172,7 +170,7 @@
       "remaining": "Confirm the paired builds, global middleware, deployed sessions, worker retirement and rollback protection in a disposable environment. Never issue a production wipe.",
       "finding": "Club targets non-free plans. Echelon can clear listing links, credentials and funds without proving marketplace withdrawal. Reset options can be preselected.",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
+      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
       "reviewer": "Owner"
     },
     {
@@ -196,7 +194,7 @@
       "remaining": "Confirm withdrawal and any later orders from original seller records. Verify the stop with independent warehouse, carrier and .ops payment history. No new listings, buyer prices or corrective transactions are requested.",
       "finding": "The optional warehouse stop can happen before reset replay detection. A later rollback cannot undo that external action.",
       "evidence": "scripts/dropship-reset-audit/follow-up.sql · restricted G05 aggregate report",
-      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
+      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
       "reviewer": "Owner"
     },
     {
@@ -574,7 +572,7 @@
       "progress": "Removing empty PostgreSQL array parsing reduced observed 30,000-size catalog page heap growth from 44.1–48.8 MiB to 19.9–20.0 MiB in two candidate runs. Both passed all seven cases under the existing budgets. ID reads varied from 14.7 to 56.9 MiB. Locale coverage is recorded separately.",
       "remaining": "Check Linux parity, retained memory, peak and realistic concurrency. Earlier intermittent growth remains unexplained. Keep the same budget.",
       "updated": "2026-12-18",
-      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
+      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
       "evidence": "docs/dropship/stage-0.md#g03 · docs/dropship/stage-0-p08-drill.md"
     },
     {
@@ -831,8 +829,8 @@
       "dependencies": [
         "G06"
       ],
-      "work": "Add an Archon-OS job with its own schedule and read-only credentials. Monitor portal, database, provider events, wallet, stock, each store, orders, warehouse, shipping, credits and message delivery. Measure oldest pending and last success independently. Include new stores and fair scheduling across failed stores. Reconcile runtime catalog schedules with worker defaults before setting stale-work thresholds. An independent backup must verify Archon completes fresh monitoring cycles, check portal availability and alert the owner if monitoring stops.",
-      "passCondition": "Stop a worker while the portal stays healthy, then lose the entire stack. Detect both externally. With 25 persistent failing stores and a new one, prove bounded intake for healthy stores and identify never-polled stores. Verify missed monitor samples trigger a warning outside both applications. Stall the monitoring job while the Archon UI still works. Detect stale or repeated heartbeats.",
+      "work": "Add an Archon-OS job with its own schedule and read-only credentials. Monitor portal, database, provider events, wallet, stock, each store, orders, warehouse, shipping, credits and message delivery. Measure oldest pending and last success independently. Include new stores and fair scheduling across failed stores. Reconcile runtime catalog schedules with worker defaults before setting stale-work thresholds.",
+      "passCondition": "Stop an Echelon worker while the portal stays healthy and detect stale work from Archon. With 25 persistent failing stores and a new one, prove bounded intake for healthy stores and identify never-polled stores. Check stale observations in the Archon console and verify catch-up after restart.",
       "source": [
         "server/modules/dropship/infrastructure/dropship-process-heartbeat.ts#L123-L162",
         "server/modules/dropship/infrastructure/dropship-order-intake-health.repository.ts#L150-L178",
@@ -841,9 +839,9 @@
       "finding": "Process heartbeats and five-minute operational checks do not prove end-to-end progress. The vendor poller checks its own health and stale selection requires a previous attempt.",
       "reviewer": "Owner",
       "updated": "2026-12-18",
-      "progress": "Echelon reports uncertain auto-reloads. Archon now signals a missing owner or overdue critical alert delivery. The Grafana candidate checks portal process liveness and the protected Archon heartbeat. Local verification only.",
-      "remaining": "Add full payment, Shopify, fulfillment, dispatch and fair per-store monitoring. Verify a real independent alarm and delivery.",
-      "revision": "Echelon #2234 / Archon #358 684998b4 / Club #305 7b80dfcf",
+      "progress": "Echelon reports uncertain auto-reloads. Archon checks portal health and aggregate operations. Authenticated heartbeat diagnostics can signal a missing owner or overdue critical alert delivery. External monitoring was dropped by owner decision.",
+      "remaining": "Verify store fairness, payment, Shopify, warehouse and shipping coverage, and actual delivery to the owner. A shared outage can silence Archon.",
+      "revision": "Echelon #2234 / Archon #358 0e00ccc1 / Club #305 7b80dfcf",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md · scripts/dropship-monitor/worker/README.md"
     },
     {
@@ -911,7 +909,7 @@
       "dependencies": [
         "N01"
       ],
-      "work": "Use one durable incident ID across replicas. At P1, notify the phone immediately alongside Archon-OS. Target a response within 5 minutes. Use another phone method if unacknowledged at 10 minutes, sooner on confirmed failure. Preserve P2 push, P3 grouped review and P4 digest. Record the owner’s first explicit acknowledgment. Resolve and reopen explicitly. Keep SMS outside campaigns. Prove an independent fallback for alert service failure.",
+      "work": "Persist one incident across replicas. Notify the owner through Archon Web Push at P1 opening and remind after five minutes without acknowledgment. Preserve P2 push, P3 grouped review and P4 digest. Keep staff incidents separate from campaigns. Track acknowledgment, resolution and recurrence.",
       "passCondition": "Simulate duplicate workers, changing counts, missing endpoints, restart, failed delivery and recurrence. Prove one incident per ongoing cause and a fresh page on recurrence. Only authenticated owner acknowledgment for this incident stops escalation. Reads, technical receipts and another member’s click must never silence it. Test with quiet hours, a full campaign queue and a failed alert provider. Verify that a recurrence before reconciliation prompts renewed attention.",
       "source": [
         "server/modules/oms/application/oms-ops-alert.service.ts#L41-L65",
@@ -923,11 +921,11 @@
       ],
       "finding": "At review, OMS coupled alert identity to changing counts and cooldown. The synthetic alert path suppressed a recurrence after recovery. The general Archon feed allowed another workspace member to overwrite an acknowledgment.",
       "reviewer": "Owner",
-      "progress": "The three OMS regression cases now pass. Archon persists incident generations, retries, owner responses and a fresh page after relapse. Simulated providers verified the five-minute reminder and ten-minute backup.",
+      "progress": "Archon persists incident generations and explicit responses. Simulated delivery proved retries and a new alert after recovery and relapse. The optional alternate receiver is outside the selected Archon-only configuration.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md#g06",
       "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
-      "remaining": "Verify locked-phone receipt, alternate phone method, total loss, recovery and contact when the owner is unavailable. Complete lower-priority routing. The old OMS channel still has per-process state."
+      "remaining": "Verify physical iPhone receipt, recovery after restarting Archon, and lower-priority routing. An unreachable device or unavailable Archon can prevent delivery."
     },
     {
       "id": "O09",
@@ -1378,8 +1376,8 @@
       "dependencies": [
         "V02"
       ],
-      "work": "Use production-like capacity and fail an instance, then all workers, database, marketplaces, payment responses, inventory and email. Exercise rolling deployment, restore a point-in-time backup and resume safely from recorded events. Shut down Archon-OS during an Echelon outage. Exercise the independent phone route, including loss of the first phone method. Simulate loss of the shared Heroku region. Verify backup delivery and merge incident history after recovery.",
-      "passCondition": "Show an independent alert and status page during total loss, safe retries, outage-adjusted holds, no silent data gaps and no duplicate effects. Record recovery time, oldest delayed work and acknowledgment evidence for each failure. Record alert arrival on the owner’s device, fallback timing, explicit acknowledgment during the outage and one reconciled history in Archon-OS after restoration.",
+      "work": "Use production-like capacity and fail an instance, then all workers, database, marketplaces, payment responses, inventory and email. Exercise rolling deployment, restore a point-in-time backup and resume safely from recorded events. Rehearse interruption of Archon and Echelon in isolation. Record the alert gap, verify recovery and reconcile affected work when service returns.",
+      "passCondition": "Verify safe retries, outage-adjusted holds, gap detection on restart and no duplicate effects. Record recovery time, delayed work, and Archon alert and acknowledgment evidence where available. Never assume notification during Archon downtime.",
       "source": [
         "server/index.ts#L729-L735",
         "server/modules/dropship/infrastructure/dropship-order-processing-runner.ts#L209-L255",
@@ -1431,7 +1429,7 @@
   ],
   "updated": "2026-12-18",
   "releaseDecision": "Live testing on hold.",
-  "summary": "Stage 0 · Independent alarm rehearsed locally · Recheck each candidate · Live testing on hold",
+  "summary": "Stage 0 · Archon-OS only · Account wipe safeguards tested · Live testing on hold",
   "guides": {
     "Shopify approvals": "https://shopify.dev/docs/apps/launch/distribution",
     "Customer data access": "https://shopify.dev/docs/apps/launch/protected-customer-data",
@@ -1441,8 +1439,6 @@
     "eBay seller impact": "https://www.ebay.com/help/selling/getting-paid/cancelling-transaction?id=4136",
     "eBay API lifecycle": "https://developer.ebay.com/develop/get-started/api-deprecation-status",
     "eBay request headers": "https://developer.ebay.com/devzone/post-order/concepts/MakingACall.html",
-    "Twilio toll-free use cases": "https://help.twilio.com/articles/13264118705051-Required-Information-for-Toll-Free-Verification",
-    "Grafana Cloud Free limits": "https://grafana.com/pricing/",
-    "iPhone acknowledgment": "https://grafana.com/docs/grafana-cloud/platform/mobile-app/irm/respond-to-alerts/"
+    "Twilio toll-free use cases": "https://help.twilio.com/articles/13264118705051-Required-Information-for-Toll-Free-Verification"
   }
 }

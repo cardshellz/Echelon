@@ -1,6 +1,6 @@
 # G06 · External portal and Archon checks
 
-[Grafana Cloud Free](./grafana/README.md) is the proposed hosted option for an owner-only drill. The two scripts and alert rule are tested offline. No external account or delivery is configured by these files.
+**Archived alternatives.** The owner selected Archon-OS as the only monitor. Keep the standalone Node service, receiver and Worker disabled. The material below documents earlier isolated experiments.
 
 For the scheduled Worker option, see [the independent Worker runbook](./worker/README.md). It checks both targets in one SQLite Durable Object and ships disabled. Use separate state and receivers for drills. Running both implementations against production simultaneously can duplicate alerts.
 
