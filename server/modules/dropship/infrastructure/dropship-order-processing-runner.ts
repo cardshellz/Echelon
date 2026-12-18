@@ -1,4 +1,5 @@
 import { buildSchedulerFailureContext } from "../../../infrastructure/scheduler-failure-context";
+import { staleProcessingMinutesFromEnv } from "./dropship-order-processing-config";
 import { startDropshipWorkerSchedule } from "./dropship-worker-schedule";
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
@@ -64,7 +65,6 @@ interface DropshipOrderProcessingSweepService {
 const DROPSHIP_ORDER_PROCESSING_WORKER_LOCK_ID = 736205;
 const DEFAULT_INTERVAL_MS = 10_000;
 const DEFAULT_BATCH_SIZE = 10;
-const DEFAULT_STALE_PROCESSING_MINUTES = 30;
 
 export class PgDropshipOrderProcessingQueueRepository implements DropshipOrderProcessingQueueRepository {
   constructor(private readonly dbPool: Pool = defaultPool) {}
@@ -203,7 +203,7 @@ export async function runDropshipOrderProcessingSweep(input: {
   const repository = input.repository ?? new PgDropshipOrderProcessingQueueRepository();
   const batchSize = input.batchSize ?? envPositiveInteger("DROPSHIP_ORDER_PROCESSING_WORKER_BATCH_SIZE", DEFAULT_BATCH_SIZE);
   const staleProcessingMinutes = input.staleProcessingMinutes
-    ?? envPositiveInteger("DROPSHIP_ORDER_PROCESSING_STALE_PROCESSING_MINUTES", DEFAULT_STALE_PROCESSING_MINUTES);
+    ?? staleProcessingMinutesFromEnv(process.env);
   const workerId = input.workerId ?? defaultWorkerId();
   const now = input.now ?? new Date();
   const paymentHoldExpirationService = input.paymentHoldExpirationService

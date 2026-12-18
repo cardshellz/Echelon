@@ -1,5 +1,28 @@
 # Dropship launch record · Stage 0
 
+## Current decision · 18 December 2026
+
+**Keep connected testing on hold.** Only isolated fixtures are authorized for these drills. The owner is the sole reviewer. None of the six gates is signed off. The dated 17 December record below preserves the original observations. The following results supersede its build, health and test status.
+
+[Release worklist](release-worklist.json) · [Archon #358](https://github.com/cardshellz/archon/pull/358) · [Club #305](https://github.com/cardshellz/shellz-club-app/pull/305) · [P08 catalog drill](stage-0-p08-drill.md)
+
+| Gate | Current evidence and work left |
+| --- | --- |
+| G01 | [Echelon #2232](https://github.com/cardshellz/Echelon/pull/2232) merged at `3a502c93`. Read-only Heroku release metadata showed Echelon v3700 at that prefix, Club v1629 at `3233a6af` and Archon v516 at `ff3354ab`. Verify worker outcomes, restore and dependency parity again before release. |
+| G02 | [Guarded rehearsal](../../scripts/dropship-stage0/run.mjs) passed 313 tests in 13 files. All 24 intentional network attempts were denied, zero unexpected blocks. Store, provider and dispatch isolation need separate evidence. |
+| G03 | [Release checks](../../scripts/dropship-release-checks/run.mjs) still exited 1. Eight passed and 22 failed out of 30. All three N02 cases passed after [per-code cooldown and recovery](../../server/modules/oms/application/oms-ops-alert.service.ts#L26). This legacy fallback is process-local. Payment retries, return overcredits, Shopify mixed-order handling, cancellation, fulfillment, notices and subscriptions remain unsafe to test live. Run ordinary CI on each draft as well. |
+| G04 | The Echelon retirement of destructive resets is in the merged build. Club `d881f014` remains a draft. Verify refusal on both sides with fresh disposable accounts. Never invoke a production reset. |
+| G05 | No new seller withdrawal, warehouse or ledger evidence. Keep both historical records open. No corrective transaction is authorized. |
+| G06 | A read-only request to cardshellz.io/api/health returned HTTP 200, no-store and `{"ok":true}`. That proves process liveness for one observation. No phone receipt, independent host, external status publishing or provider access has been proven. |
+
+**Account switching.** [DropshipSession](../../client/src/lib/dropship-session.ts#L42) replaces private query state when the principal changes. [Portal routing](../../client/src/pages/dropship/DropshipPortalRouter.tsx#L70) blocks access during uncertain logout. The original [offline Chrome reproduction](../../test/dropship-stage0/u01.release.ts#L155) passed, including three repeats. Verify cookie changes in other tabs and concurrent server requests. The [P08 changes](stage-0-p08-drill.md) cover test portability only. The previous single-read memory failure is unresolved.
+
+**In-house alerts.** The [read-only repository](../../server/modules/dropship/infrastructure/dropship-monitor.repository.ts#L41) reports due intake and eligible eBay cursors. [observeDropship](../../server/modules/dropship/application/dropship-monitor.ts#L26) leaves uncertain payments unknown. [Archon monitoring](https://github.com/cardshellz/archon/blob/8da2eb1ce6ee270acef248c35dd6caa9e4f16e30/docs/dropship-monitor.md) is opt-in. It uses owner Web Push and durable incident generations. An unacknowledged P1 schedules a five-minute reminder and ten-minute alternate, sooner on push failure. The [watchdog](../../scripts/dropship-monitor/README.md) validates completed cycles and the [receiver](../../scripts/dropship-monitor/receiver/README.md) queues pages independently. Run both away from the applications. A queue receipt cannot establish human acknowledgment.
+
+Local tests passed for Archon (33, synthetic PostgreSQL and mocked providers) and the independent monitor and receiver (25). A loopback drill through the Echelon HTTP routes, Archon and the receiver recorded two distinct backup receipts after failure, acknowledgment, recovery and relapse. An acknowledgment for generation one was rejected during generation two. The drill used a simulated source for the Echelon aggregates and a fake email provider. No real phone, vendor alert, SMS campaign or public post participated. Prove independent phone escalation during total loss and add payment, Shopify and fulfillment signals. Keep vendor notification thresholds separate.
+
+## Historical record · 17 December 2026
+
 **17 December 2026 · Live testing on hold.** Use new synthetic accounts in isolated systems. Do not follow the old walkthrough's step 3.3, charge a card, post a listing, send a customer notice, cancel a vendor order or release a shipment. The changes described here are review candidates. The deployed releases below predate these safeguards.
 
 [Release worklist](release-worklist.json) · [Isolation guide](../../scripts/dropship-stage0/README.md) · [Outage drill](../../scripts/dropship-monitor/README.md)
