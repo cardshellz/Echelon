@@ -552,6 +552,17 @@ function answer(overrides: Partial<SelectionChangeAnswer>): SelectionChangeAnswe
 }
 
 describe("the save question and the saved line (§13; PLAN-C v4.1 §11)", () => {
+  it("states the exact shop, action and pending outcome for Shopify removals", () => {
+    const shopifyWithdrawal = { hash: "b".repeat(64), stores: [
+      { storeConnectionId: 3, shop: "test.myshopify.com", count: 2 },
+    ] };
+    const next = preview({ shopifyWithdrawal, effects: [storeEffects(3, "Test Shop", { platform: "shopify", goesToZero: 2 })] });
+    expect(describeChooseConfirm(next).join(" ")).toMatch(/test.myshopify.com.*2 managed Shopify products.*Draft/);
+    expect(describeChooseConfirm(next).join(" ")).not.toMatch(/quantity 0|eBay/);
+    expect(describeChooseConfirmButton(next)).toBe("Save and take off sale on Shopify");
+    expect(describeChooseSaved(answer({ shopifyWithdrawal }))).toContain("Shopify removals queued");
+  });
+
   it("Q1 counts, then each store's quantity 0 and resumes in the server's order, then every store; no line says a listing is not ended", () => {
     expect(describeChooseConfirm(preview({ alreadySelected: 2, alreadyNotSelected: 1 }))).toEqual([
       "3 added · 2 removed · 3 were already as you chose",

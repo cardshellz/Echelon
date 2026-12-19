@@ -68,6 +68,7 @@ export class ShopifyDropshipOrderCancellationProvider implements DropshipMarketp
 
   async cancelOrder(
     input: DropshipMarketplaceOrderCancellationRequest,
+    assertAuthorized: () => Promise<void>,
   ): Promise<DropshipMarketplaceOrderCancellationResult> {
     const credential = await this.credentials.loadForStoreConnection({
       vendorId: input.vendorId,
@@ -77,6 +78,7 @@ export class ShopifyDropshipOrderCancellationProvider implements DropshipMarketp
     assertShopifyCredential(credential);
     const config = parseShopifyCancellationConfig(credential.config);
     const orderId = toShopifyOrderGid(input.externalOrderId);
+    await assertAuthorized();
     const response = await this.callGraphql(credential, config.apiVersion, {
       query: ORDER_CANCEL_MUTATION,
       variables: {

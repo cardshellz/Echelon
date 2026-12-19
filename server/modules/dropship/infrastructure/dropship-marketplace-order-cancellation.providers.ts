@@ -16,6 +16,7 @@ export class DropshipMarketplaceOrderCancellationProviderRouter implements Drops
 
   async cancelOrder(
     input: DropshipMarketplaceOrderCancellationRequest,
+    assertAuthorized: () => Promise<void>,
   ): Promise<DropshipMarketplaceOrderCancellationResult> {
     const provider = this.providers[input.platform];
     if (!provider) {
@@ -25,7 +26,7 @@ export class DropshipMarketplaceOrderCancellationProviderRouter implements Drops
         { platform: input.platform, retryable: false },
       );
     }
-    return provider.cancelOrder(input);
+    return provider.cancelOrder(input, assertAuthorized);
   }
 }
 

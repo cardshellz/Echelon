@@ -19,6 +19,17 @@ export function formatChooseCount(value: number): string {
 /** The selection cap as the words print it ("10,000"); the server's cap, so the words never drift from it. */
 const CAP_WORDS = formatChooseCount(SELECTION_CHANGE_CAP);
 
+/** Stage 0 Shopify withdrawal consent. This is a request, with verification still pending. */
+export const SHOPIFY_SELECTION_WORDS = Object.freeze({
+  confirm: (shop: string, count: number) =>
+    `On ${shop}, take ${formatChooseCount(count)} managed Shopify ${count === 1 ? "product" : "products"} off sale across all channels. `
+    + "Card Shellz will verify ownership and set active products to Draft. Products stay in Shopify. Check Settings for any removals that need review.",
+  repick: (shop: string) => `On ${shop}, check Shopify before selling again. Saving a selection does not publish drafts.`,
+  button: "Save and take off sale on Shopify",
+  combinedButton: "Save and take off sale on Shopify and eBay",
+  queued: "Shopify removals queued. Products may still be on sale until verified.",
+});
+
 /** The How column's words, by `ChooseHow`. */
 const HOW_WORDS = Object.freeze({
   // Interim (step 1 PROPOSAL): a size marked to add, not saved yet.
@@ -271,7 +282,7 @@ export const CHOOSE_WORDS = Object.freeze({
   // Stage 3/5 (step 1 plan S2-5): PROPOSED. Replaces stage 1's "…in another tab…": a follow-up tidy can change them too (FIDELITY-6).
   stale: "Your saved choices changed after this page loaded. Review them and save again.",
   // Stage 3/5 (step 1 plan S2-5): PROPOSED. On the second question after the effects moved.
-  effectsChanged: "Something on eBay changed while you were deciding. Check the new numbers and save again.",
+  effectsChanged: "Your store listings changed while you were deciding. Check the details and save again.",
   // Stage 3/5 (step 1 plan S2-5): PROPOSED. While the page sends the same save again during an update.
   paused: "Saving is paused for a few minutes while Card Shellz updates the site. Your changes are kept, and saving will try again by itself.",
   // Stage 3/5 (step 1 plan S2-5): PROPOSED. After the paused window (FIDELITY-7).

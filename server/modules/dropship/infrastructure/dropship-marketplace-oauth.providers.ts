@@ -1,6 +1,10 @@
 import { createHmac, timingSafeEqual } from "crypto";
+import { z } from "zod";
+import {
+  requestShopifyAdmin, resolveShopifyAdminVersion, shopifyAccessToken, shopifyDomain, shopifyShop,
+} from "./dropship-shopify-admin";
 import { DropshipError } from "../domain/errors";
-import { normalizeShopifyShopDomain, type DropshipSupportedStorePlatform } from "../domain/store-connection";
+import type { DropshipSupportedStorePlatform } from "../domain/store-connection";
 import type {
   CompleteOAuthQuery,
   DropshipMarketplaceOAuthProvider,
@@ -43,6 +47,7 @@ const SHOPIFY_SCOPES = [
   "read_orders",
   "write_orders",
   "write_products",
+  "read_publications",
   "write_inventory",
   "read_locations",
   "write_fulfillments",
@@ -221,7 +226,8 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
     apiKey: string;
     apiSecret: string;
     redirectUri: string;
-  }) {}
+    apiVersion?: string;
+  }, private readonly fetchImpl: typeof fetch = fetch) {}
 
   static fromEnv(): ShopifyDropshipOAuthProvider {
     const apiKey = firstConfiguredProcessEnv(["DROPSHIP_SHOPIFY_API_KEY", "SHOPIFY_API_KEY"]);
@@ -234,11 +240,13 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
       throw new DropshipError("DROPSHIP_SHOPIFY_OAUTH_NOT_CONFIGURED", "Shopify OAuth environment variables are missing.");
     }
 
-    return new ShopifyDropshipOAuthProvider({ apiKey, apiSecret, redirectUri });
+    return new ShopifyDropshipOAuthProvider({
+      apiKey, apiSecret, redirectUri, apiVersion: resolveShopifyAdminVersion(undefined, process.env),
+    });
   }
 
   createAuthorizationUrl(input: Parameters<DropshipMarketplaceOAuthProvider["createAuthorizationUrl"]>[0]): DropshipStoreConnectionOAuthStart {
-    if (!input.shopDomain) {
+    if (!input.shopDomain || !shopifyDomain.safeParse(input.shopDomain).success) {
       throw new DropshipError("DROPSHIP_SHOP_DOMAIN_REQUIRED", "Shopify shop domain is required.");
     }
 
@@ -264,17 +272,17 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
     shopDomain: string | null;
     query: CompleteOAuthQuery;
   }): Promise<DropshipStoreConnectionTokenGrant> {
-    const shopDomain = normalizeShopifyShopDomain(input.query.shop || input.shopDomain || "");
-    if (input.shopDomain && shopDomain !== input.shopDomain) {
-      throw new DropshipError("DROPSHIP_STORE_OAUTH_STATE_MISMATCH", "Shopify shop does not match authorization state.", {
-        stateShopDomain: input.shopDomain,
-        callbackShopDomain: shopDomain,
-      });
+    const shopDomain = input.shopDomain;
+    if (!shopDomain || !shopifyDomain.safeParse(shopDomain).success || input.query.shop !== shopDomain
+      || !input.code || input.code !== input.query.code) {
+      throw new DropshipError("DROPSHIP_STORE_OAUTH_STATE_MISMATCH", "Shopify callback does not match authorization state.");
     }
     verifyShopifyHmac(input.query, this.config.apiSecret);
+    const apiVersion = resolveShopifyAdminVersion(this.config.apiVersion, {});
 
-    const response = await fetch(`https://${shopDomain}/admin/oauth/access_token`, {
+    const response = await this.fetchImpl(`https://${shopDomain}/admin/oauth/access_token`, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",
@@ -285,22 +293,37 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
         code: input.code,
       }),
       signal: AbortSignal.timeout(15_000),
-    });
+    }).catch(() => null);
 
-    const tokenData = await parseProviderJson(response, "DROPSHIP_SHOPIFY_TOKEN_EXCHANGE_FAILED");
-    const accessToken = requiredString(tokenData.access_token, "DROPSHIP_SHOPIFY_TOKEN_EXCHANGE_FAILED", "access_token");
+    // Never propagate OAuth response bodies, which may contain access tokens.
+    const token = z.object({ access_token: shopifyAccessToken, scope: z.string().optional() })
+      .safeParse(response?.ok ? await response.json().catch(() => null) : null);
+    if (!token.success) {
+      throw new DropshipError("DROPSHIP_SHOPIFY_TOKEN_EXCHANGE_FAILED", "Shopify token exchange failed.", {
+        status: response?.status,
+      });
+    }
+    const accessToken = token.data.access_token;
+    const identity = z.object({ shop: shopifyShop }).safeParse(await requestShopifyAdmin({
+      shopDomain, accessToken, apiVersion, fetchImpl: this.fetchImpl,
+    }, "query DropshipShopIdentity { shop { id myshopifyDomain } }"));
+    if (!identity.success || identity.data.shop.myshopifyDomain !== shopDomain) {
+      throw new DropshipError("DROPSHIP_SHOPIFY_SHOP_IDENTITY_INVALID", "Shopify did not verify the authorized shop.");
+    }
 
     return {
       accessToken,
       refreshToken: null,
       accessTokenExpiresAt: null,
-      externalAccountId: shopDomain,
+      // Keep the decimal identifier as text, including values above Number.MAX_SAFE_INTEGER.
+      externalAccountId: identity.data.shop.id.slice("gid://shopify/Shop/".length),
       providerEnvironment: "production",
-      externalAccountIdentityScheme: "shop_domain",
+      externalAccountIdentityScheme: "provider_user_id",
+      providerAccountUsername: null,
       externalDisplayName: shopDomain,
       tokenMetadata: {
         provider: "shopify",
-        scope: optionalString(tokenData.scope),
+        scope: optionalString(token.data.scope),
       },
     };
   }

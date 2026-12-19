@@ -6,6 +6,7 @@ import {
 import {
   completeDropshipStoreConnectionOAuthInputSchema,
   disconnectDropshipStoreConnectionInputSchema,
+  recheckDropshipWithdrawalInputSchema,
   startDropshipStoreConnectionOAuthInputSchema,
 } from "../../application/dropship-store-connection-dtos";
 import { DropshipError } from "../../domain/errors";
@@ -96,21 +97,25 @@ export function registerDropshipStoreConnectionRoutes(
     },
   );
 
-  app.post(
-    "/api/dropship/store-connections/:storeConnectionId/disconnect",
-    requireDropshipAuth,
-    requireDropshipSensitiveActionProof("disconnect_store"),
-    async (req, res) => {
-      try {
-        const storeConnectionId = parsePositiveInteger(req.params.storeConnectionId, "storeConnectionId");
-        const input = parseBody(disconnectDropshipStoreConnectionInputSchema, req.body);
-        const connection = await service.disconnect(req.session.dropship!.memberId, storeConnectionId, input);
-        return res.json({ connection });
-      } catch (error) {
-        return sendDropshipStoreConnectionError(res, error);
-      }
-    },
-  );
+  for (const action of ["disconnect", "recheck-withdrawal"] as const) {
+    app.post(
+      "/api/dropship/store-connections/:storeConnectionId/" + action,
+      requireDropshipAuth,
+      requireDropshipSensitiveActionProof("disconnect_store"),
+      async (req, res) => {
+        try {
+          const storeConnectionId = parsePositiveInteger(req.params.storeConnectionId, "storeConnectionId");
+          const input = action === "recheck-withdrawal"
+            ? parseBody(recheckDropshipWithdrawalInputSchema, req.body)
+            : parseBody(disconnectDropshipStoreConnectionInputSchema, req.body);
+          const connection = await service.disconnect(req.session.dropship!.memberId, storeConnectionId, input);
+          return res.json({ connection });
+        } catch (error) {
+          return sendDropshipStoreConnectionError(res, error);
+        }
+      },
+    );
+  }
 }
 
 function parseBody<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, body: unknown): T {
@@ -196,6 +201,11 @@ function statusForDropshipStoreConnectionError(code: string): number {
     case "DROPSHIP_VENDOR_NOT_CONNECTABLE":
     case "DROPSHIP_STORE_OAUTH_SESSION_MISMATCH":
       return 403;
+    case "DROPSHIP_SHOPIFY_REFRESH_IDENTITY_UNVERIFIED":
+    case "DROPSHIP_SHOPIFY_SHOP_IDENTITY_INVALID":
+    case "DROPSHIP_WITHDRAWAL_CONFLICT":
+    case "DROPSHIP_WITHDRAWAL_CONSENT_REQUIRED":
+      return 409;
     case "DROPSHIP_STORE_CONNECTION_NOT_FOUND":
       return 404;
     case "DROPSHIP_STORE_OAUTH_ACCOUNT_MISMATCH":
@@ -212,6 +222,11 @@ function statusForDropshipStoreConnectionError(code: string): number {
     case "DROPSHIP_TOKEN_VAULT_NOT_CONFIGURED":
     case "DROPSHIP_TOKEN_KEY_INVALID":
     case "DROPSHIP_EBAY_TOKEN_EXCHANGE_FAILED":
+    case "DROPSHIP_SHOPIFY_TRANSPORT_FAILED":
+    case "DROPSHIP_SHOPIFY_HTTP_ERROR":
+    case "DROPSHIP_SHOPIFY_GRAPHQL_ERROR":
+    case "DROPSHIP_SHOPIFY_RESPONSE_INVALID":
+    case "DROPSHIP_SHOPIFY_API_VERSION_INVALID":
     case "DROPSHIP_SHOPIFY_TOKEN_EXCHANGE_FAILED":
       return 503;
     default:

@@ -69,6 +69,7 @@ describe("Shopify dropship app uninstall webhook route", () => {
       critical: true,
       channels: ["email", "in_app"],
       title: "Store disconnected",
+      message: expect.stringContaining("Set any remaining Card Shellz products to Draft"),
       idempotencyKey: "shopify-uninstall:22:webhook-1",
       payload: {
         vendorId: 10,
@@ -207,7 +208,7 @@ function buildApp(
 
 function startServer(app: Express): Promise<{ url: string; close: () => Promise<void> }> {
   return new Promise((resolve) => {
-    const server = http.createServer(app).listen(0, () => {
+    const server = http.createServer(app).listen(0, "127.0.0.1", () => {
       const { port } = server.address() as AddressInfo;
       resolve({
         url: `http://127.0.0.1:${port}`,

@@ -18,6 +18,7 @@ export const dropshipOpsOrderIntakeStatusSchema = z.enum([
 export const dropshipOpsOrderCancellationStatusSchema = z.enum([
   "payment_hold_expired",
   "order_intake_rejected",
+  "store_recovery_review",
   "marketplace_cancellation_processing",
   "marketplace_cancellation_retrying",
   "marketplace_cancellation_failed",
@@ -31,7 +32,7 @@ export const dropshipOpsActorSchema = z.object({
 
 export const listDropshipOrderOpsIntakesInputSchema = z.object({
   statuses: z.array(dropshipOpsOrderIntakeStatusSchema).min(1).max(9).optional(),
-  cancellationStatuses: z.array(dropshipOpsOrderCancellationStatusSchema).min(1).max(6).optional(),
+  cancellationStatuses: z.array(dropshipOpsOrderCancellationStatusSchema).min(1).max(dropshipOpsOrderCancellationStatusSchema.options.length).optional(),
   vendorId: positiveIdSchema.optional(),
   storeConnectionId: positiveIdSchema.optional(),
   search: z.string().trim().min(1).max(255).optional(),

@@ -225,7 +225,7 @@ interface Harness {
   sent: DropshipNotificationSenderInput[];
 }
 
-function harness(rows: StoredRow[] = [endingRow()], options: { dryRun?: boolean; dedupe?: boolean; clock?: () => Date;
+function harness(rows: StoredRow[] = [endingRow()], options: { withdrawNext?: () => Promise<void>; dryRun?: boolean; dedupe?: boolean; clock?: () => Date;
   timer?: () => number } = {}): Harness {
   const order: string[] = [];
   const repository = new MemoryRepository(rows);
@@ -235,6 +235,7 @@ function harness(rows: StoredRow[] = [endingRow()], options: { dryRun?: boolean;
   const keys = new Set<string>();
   const log = (level: string) => (action: string, fields: Record<string, unknown>) => { logs.push({ level, action, fields }); };
   const service = new DropshipListingEndService({
+    withdrawNext: options.withdrawNext,
     repository, provider, clock: { now: options.clock ?? (() => NOW) }, timer: options.timer ?? (() => 0), dryRun: options.dryRun ?? false,
     log: { debug: log("debug"), info: log("info"), warn: log("warn"), error: log("error") },
     notificationSender: { send: async (input) => {
@@ -257,15 +258,26 @@ describe("gates (§5.2; TST-9)", () => {
     ["older_process", {}, { olderProcess: true }],
     ["version_settling", {}, { settled: false }],
   ] as const)("%s: claims nothing and works no ending row", async (gate, options, state) => {
-    const h = harness([endingRow(), endingRow({ id: 2, state: "pending", version: 1, resolvedIdentity: null })], options);
+    let withdrawals = 0;
+    const h = harness([endingRow(), endingRow({ id: 2, state: "pending", version: 1, resolvedIdentity: null })],
+      { ...options, withdrawNext: async () => { withdrawals += 1; } });
     Object.assign(h.repository, state);
     h.repository.claimResult = () => { throw new Error("must not claim"); };
     const result = await h.service.runTick();
     expect(result).toMatchObject({ outcome: "gated", gate, claimed: 0 });
+    expect(withdrawals).toBe(0);
     noProviderCall(h);
     expect(h.repository.calls.filter((call) => call.startsWith("claim") || call === "read")).toEqual([]);
     expect(h.repository.row().state).toBe("ending");
     expect(h.logs.find((line) => line.action === "dropship.listing_end.gate_closed")).toMatchObject({ level: "debug", fields: { gate } });
+  });
+
+  it("also services a planned removal when no legacy eBay ends are due", async () => {
+    let withdrawals = 0;
+    const h = harness([], { withdrawNext: async () => { withdrawals += 1; } });
+    expect((await h.service.runTick()).outcome).toBe("completed");
+    expect(withdrawals).toBe(1);
+    noProviderCall(h);
   });
 
   it("opens when DRY_RUN is off, no older process reported and version 3 settled", async () => {

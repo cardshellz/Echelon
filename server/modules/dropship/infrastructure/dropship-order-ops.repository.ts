@@ -1,7 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
 import { DropshipError } from "../domain/errors";
-import { UNCONFIRMED_CANCELLATION } from "../domain/remote-cancellation";
+import { manualRetryAuthorization } from "../domain/order-cancellation-authorization";
 import { isDropshipStoreConnectionLaunchReady } from "../domain/store-connection";
 import type { DropshipOrderIntakeStatus, NormalizedDropshipOrderPayload } from "../application/dropship-order-intake-service";
 import type { DropshipOrderOpsCancellationStatus } from "../application/dropship-order-ops-dtos";
@@ -177,6 +177,7 @@ interface ActionIntakeRow {
   payment_hold_expires_at: Date | null;
   rejection_reason: string | null;
   cancellation_status: string | null;
+  cancellation_attempt_count: number;
   updated_at: Date;
 }
 
@@ -194,11 +195,8 @@ const RETRYABLE_OPS_STATUSES = new Set<DropshipOrderIntakeStatus>(["failed", "ex
 const DEFAULT_ORDER_OPS_STALE_PROCESSING_MINUTES = 30;
 const MARKETPLACE_CANCELLATION_FAILED_STATUS = "marketplace_cancellation_failed";
 const MARKETPLACE_CANCELLATION_RETRYING_STATUS = "marketplace_cancellation_retrying";
-const MARKETPLACE_CANCELLATION_FAILURE_REASON_PREFIX = "Marketplace cancellation failed:";
-const PAYMENT_HOLD_EXPIRED_REASON = "Payment hold expired before wallet funds were available.";
 /** Wallet accounts default to USD (dropship_wallet_accounts.currency); a vendor without an account reads the same. */
 const DEFAULT_WALLET_CURRENCY = "USD";
-const ORDER_INTAKE_REJECTED_CANCELLATION_REASON = "Order intake was rejected before marketplace cancellation completed.";
 const EXCEPTION_ACTIONABLE_STATUSES = new Set<DropshipOrderIntakeStatus>([
   "received",
   "retrying",
@@ -453,6 +451,15 @@ export class PgDropshipOrderOpsRepository implements DropshipOrderOpsRepository 
         );
       }
 
+      // Generic intake retry clears cancellation state and could charge a sale
+      // already refused or submitted to the marketplace.
+      if (existing.cancellation_status !== null) {
+        throw new DropshipError(
+          "DROPSHIP_ORDER_OPS_STATUS_NOT_RETRYABLE",
+          "Review the existing cancellation or recovery hold before processing this order.",
+          { intakeId: input.intakeId, cancellationStatus: existing.cancellation_status },
+        );
+      }
       if (existing.status === "retrying") {
         await client.query("COMMIT");
         return mapActionResult(existing, existing.status, true);
@@ -546,7 +553,7 @@ export class PgDropshipOrderOpsRepository implements DropshipOrderOpsRepository 
         );
       }
 
-      if (existing.cancellation_status !== MARKETPLACE_CANCELLATION_FAILED_STATUS) {
+      if (existing.status !== "exception" || existing.cancellation_status !== MARKETPLACE_CANCELLATION_FAILED_STATUS) {
         throw new DropshipError(
           "DROPSHIP_ORDER_OPS_CANCELLATION_STATUS_NOT_RETRYABLE",
           "Dropship marketplace cancellation status cannot be retried by ops.",
@@ -558,15 +565,18 @@ export class PgDropshipOrderOpsRepository implements DropshipOrderOpsRepository 
         );
       }
 
-      const failureAudit = await loadLatestCancellationFailureAudit(client, input.intakeId);
-      if (failureAudit?.errorCode === UNCONFIRMED_CANCELLATION) {
+      const failureAudit = await loadLatestCancellationFailureAudit(client, existing);
+      const authorization = manualRetryAuthorization({
+        failure: failureAudit, externalOrderId: existing.external_order_id, attemptCount: existing.cancellation_attempt_count,
+      });
+      if (!authorization) {
         throw new DropshipError(
           "DROPSHIP_ORDER_OPS_CANCELLATION_STATUS_NOT_RETRYABLE",
           "Check the original cancellation with the marketplace. Resubmitting could request a second refund.",
           { intakeId: input.intakeId, retryable: false },
         );
       }
-      const retryRejectionReason = rejectionReasonForCancellationRetry(existing, failureAudit);
+      const retryRejectionReason = authorization.rejectionReason;
       const updated = await client.query<ActionIntakeRow>(
         `UPDATE dropship.dropship_order_intake
          SET status = 'cancelled',
@@ -595,6 +605,9 @@ export class PgDropshipOrderOpsRepository implements DropshipOrderOpsRepository 
           previousCancellationStatus: existing.cancellation_status,
           previousRejectionReason: existing.rejection_reason,
           restoredRejectionReason: retryRejectionReason,
+          cancellationStatus: MARKETPLACE_CANCELLATION_RETRYING_STATUS,
+          attemptCount: existing.cancellation_attempt_count,
+          authorization,
           latestFailureAudit: failureAudit,
           reason: input.reason ?? null,
         },
@@ -1007,7 +1020,7 @@ async function loadActionIntakeForUpdate(
 ): Promise<ActionIntakeRow | null> {
   const result = await client.query<ActionIntakeRow>(
     `SELECT id, vendor_id, store_connection_id, external_order_id, status,
-            payment_hold_expires_at, rejection_reason, cancellation_status, updated_at
+            payment_hold_expires_at, rejection_reason, cancellation_status, cancellation_attempt_count, updated_at
      FROM dropship.dropship_order_intake
      WHERE id = $1
      LIMIT 1
@@ -1333,42 +1346,28 @@ function mapCancellationActionResult(
 
 async function loadLatestCancellationFailureAudit(
   client: PoolClient,
-  intakeId: number,
+  intake: ActionIntakeRow,
 ): Promise<Record<string, unknown> | null> {
   const result = await client.query<{ payload: Record<string, unknown> | null }>(
     `SELECT payload
      FROM dropship.dropship_audit_events
      WHERE entity_type = 'dropship_order_intake'
        AND entity_id = $1
+       AND vendor_id = $2 AND store_connection_id = $3
+       AND actor_type = 'job'
        AND event_type = 'order_marketplace_cancellation_failed'
-     ORDER BY created_at DESC, id DESC
+       AND EXISTS (
+         SELECT 1 FROM dropship.dropship_store_connections sc
+         WHERE sc.id = $3 AND sc.vendor_id = $2
+           AND sc.status = 'connected' AND sc.setup_status = 'ready'
+           AND sc.access_token_ref IS NOT NULL
+           AND (sc.platform <> 'ebay' OR sc.refresh_token_ref IS NOT NULL)
+       )
+     ORDER BY id DESC
      LIMIT 1`,
-    [String(intakeId)],
+    [String(intake.id), intake.vendor_id, intake.store_connection_id],
   );
   return result.rows[0]?.payload ?? null;
-}
-
-function rejectionReasonForCancellationRetry(
-  existing: Pick<ActionIntakeRow, "rejection_reason">,
-  latestFailureAudit: Record<string, unknown> | null,
-): string | null {
-  if (
-    existing.rejection_reason
-    && !existing.rejection_reason.startsWith(MARKETPLACE_CANCELLATION_FAILURE_REASON_PREFIX)
-  ) {
-    return existing.rejection_reason;
-  }
-
-  const previousCancellationStatus = typeof latestFailureAudit?.previousCancellationStatus === "string"
-    ? latestFailureAudit.previousCancellationStatus
-    : null;
-  if (previousCancellationStatus === "payment_hold_expired") {
-    return PAYMENT_HOLD_EXPIRED_REASON;
-  }
-  if (previousCancellationStatus === "order_intake_rejected") {
-    return ORDER_INTAKE_REJECTED_CANCELLATION_REASON;
-  }
-  return existing.rejection_reason;
 }
 
 function orderOpsStaleProcessingMinutes(): number {

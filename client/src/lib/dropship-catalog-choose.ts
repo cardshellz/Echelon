@@ -42,7 +42,7 @@ import {
 } from "@shared/dropship/vendor-selection-changes";
 import { CATALOG_PAGE_CLIENT_VERSION } from "./dropship-catalog-publish";
 import { DROPSHIP_SITE_UPDATING_CODE, DropshipApiError } from "./dropship-ops-surface";
-import { CHOOSE_WORDS } from "./dropship-catalog-choose-words";
+import { CHOOSE_WORDS, SHOPIFY_SELECTION_WORDS } from "./dropship-catalog-choose-words";
 
 /** The leave guard's id for step 1's unsaved changes; not a Listing settings id (`listing-settings:`). */
 export const CHOOSE_GUARD_ID = "catalog-choose";
@@ -821,7 +821,17 @@ export function chooseEverything(categories: { categories: readonly { rowCount: 
 export function describeChooseConfirm(preview: SelectionChangePreviewAnswer): string[] {
   const counts = CHOOSE_WORDS.confirmCounts(preview.toAdd, preview.toRemove, preview.alreadySelected + preview.alreadyNotSelected);
   const lines: string[] = [];
+  for (const { shop, count } of preview.shopifyWithdrawal?.stores ?? []) {
+    lines.push(SHOPIFY_SELECTION_WORDS.confirm(shop, count));
+  }
   for (const store of preview.effects) {
+    if (store.platform === "shopify") {
+      if (store.goesToZero && !preview.shopifyWithdrawal?.stores.some(row => row.storeConnectionId === store.storeConnectionId)) {
+        lines.push(CHOOSE_WORDS.confirmZero(store.storeName, store.goesToZero));
+      }
+      if (store.startsSelling) lines.push(SHOPIFY_SELECTION_WORDS.repick(store.storeName));
+      continue;
+    }
     if (store.ends > 0) {
       lines.push(store.storeConnected ? CHOOSE_WORDS.confirmEnd(store.storeName, store.ends)
         : CHOOSE_WORDS.confirmEndWaitsForStore(store.storeName, store.ends));
@@ -845,6 +855,7 @@ export function describeChooseConfirm(preview: SelectionChangePreviewAnswer): st
  */
 export function describeChooseConfirmButton(preview: SelectionChangePreviewAnswer): string {
   const ends = preview.ends.listingIds.length;
+  if (preview.shopifyWithdrawal) return ends ? SHOPIFY_SELECTION_WORDS.combinedButton : SHOPIFY_SELECTION_WORDS.button;
   return ends > 0 ? CHOOSE_WORDS.saveEndButton(ends) : CHOOSE_WORDS.confirmSave;
 }
 
@@ -857,10 +868,12 @@ export function describeChooseConfirmButton(preview: SelectionChangePreviewAnswe
  * size was no longer offered.
  */
 export function describeChooseSaved(answer: SelectionChangeAnswer): string {
-  const zero = answer.effects.reduce((sum, store) => sum + store.goesToZero, 0);
+  const zero = answer.effects.reduce((sum, store) => sum + (store.platform === "shopify" ? 0 : store.goesToZero), 0);
   const ended = answer.ends.listingIds.length;
-  const parts = [answer.drifted ? CHOOSE_WORDS.savedDrift(zero + ended) : CHOOSE_WORDS.saved(answer.toAdd, answer.toRemove)];
+  const parts = [answer.drifted && !answer.shopifyWithdrawal
+    ? CHOOSE_WORDS.savedDrift(zero + ended) : CHOOSE_WORDS.saved(answer.toAdd, answer.toRemove)];
   if (ended > 0) parts.push(CHOOSE_WORDS.savedEnding(ended));
+  if (answer.shopifyWithdrawal) parts.push(SHOPIFY_SELECTION_WORDS.queued);
   if (answer.skipped.count > 0) parts.push(CHOOSE_WORDS.skipped(answer.skipped.count));
   return parts.join(" ");
 }

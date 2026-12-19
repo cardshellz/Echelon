@@ -111,6 +111,7 @@ describe("PgDropshipMarketplaceCredentialRepository token vault configuration", 
         eventType: "dropship_store_needs_reauth",
         critical: true,
         title: "Reconnect your store",
+        message: expect.stringContaining("Listings may still be on sale"),
         idempotencyKey: "store-auth-health:22:needs_reauth:2026-05-05T12:00:00.000Z",
       }),
     ]);

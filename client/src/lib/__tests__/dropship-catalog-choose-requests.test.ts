@@ -252,6 +252,16 @@ describe("reads (§12.2)", () => {
 });
 
 describe("the save (§12.4)", () => {
+  it("sends a Shopify removal hash only after confirmation", async () => {
+    const shopifyWithdrawal = { hash: HASH_B, stores: [{ storeConnectionId: 2, shop: "vendor.myshopify.com", count: 1 }] };
+    const approved = harness({ previews: [preview({ shopifyWithdrawal })], posts: [{ answer: answer({ shopifyWithdrawal }), replay: false }] });
+    expect((await runChooseSave(approved.deps, { changes: CHANGES, pending: null })).kind).toBe("saved");
+    expect(approved.posted[0]?.expectedShopifyWithdrawalHash).toBe(HASH_B);
+    const cancelled = harness({ previews: [preview({ shopifyWithdrawal })], confirms: [false] });
+    expect((await runChooseSave(cancelled.deps, { changes: CHANGES, pending: null })).kind).toBe("cancelled");
+    expect(cancelled.posted).toEqual([]);
+  });
+
   it("S1 preview, question, save: both bodies carry clientVersion 3, the base revision and every id; the save adds the key, the confirmed hash and the ends echo", async () => {
     const run = harness({ previews: [preview()], posts: [{ answer: answer(), replay: false }] });
     const outcome = await runChooseSave(run.deps, { changes: CHANGES, pending: null });

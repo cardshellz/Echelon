@@ -172,7 +172,7 @@ describe("catalog step 1 words", () => {
     expect(CHOOSE_WORDS.savingStill).toBe("Still saving… eBay updates are in progress. Your changes are kept.");
     expect(CHOOSE_WORDS.busy).toBe("Saving is busy right now. Your changes are kept; try again in a minute.");
     expect(CHOOSE_WORDS.stale).toBe("Your saved choices changed after this page loaded. Review them and save again.");
-    expect(CHOOSE_WORDS.effectsChanged).toBe("Something on eBay changed while you were deciding. Check the new numbers and save again.");
+    expect(CHOOSE_WORDS.effectsChanged).toBe("Your store listings changed while you were deciding. Check the details and save again.");
     expect(CHOOSE_WORDS.paused).toBe("Saving is paused for a few minutes while Card Shellz updates the site. Your changes are kept, and saving will try again by itself.");
     expect(CHOOSE_WORDS.pausedStill).toBe("Saving is still paused while Card Shellz updates the site. Your changes are kept; press Save again in a few minutes.");
     // The same words on both sides, so an answer the page shows as-is never contradicts the page's own line.

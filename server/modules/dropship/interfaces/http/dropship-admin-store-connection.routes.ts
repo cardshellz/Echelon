@@ -5,6 +5,7 @@ import type { DropshipStoreConnectionService } from "../../application/dropship-
 import type { DropshipStoreWebhookRepairService } from "../../application/dropship-store-webhook-repair-service";
 import {
   disconnectDropshipStoreConnectionInputSchema,
+  recheckDropshipWithdrawalInputSchema,
   repairDropshipStoreWebhooksRequestSchema,
   updateDropshipStoreOrderProcessingConfigInputSchema,
 } from "../../application/dropship-store-connection-dtos";
@@ -65,28 +66,34 @@ export function registerDropshipAdminStoreConnectionRoutes(
     },
   );
 
-  app.post(
-    "/api/dropship/admin/store-connections/:storeConnectionId/disconnect",
-    requirePermission("dropship", "manage_operations"),
-    async (req, res) => {
-      try {
-        const storeConnectionId = parsePositiveInteger(req.params.storeConnectionId, "storeConnectionId");
-        const input = parseBody(disconnectDropshipStoreConnectionInputSchema, req.body);
-        const connection = await service.disconnectForAdmin({
-          storeConnectionId,
-          reason: input.reason,
-          idempotencyKey: input.idempotencyKey,
-          actor: {
-            actorType: "admin",
-            actorId: sessionUser(req)?.id,
-          },
-        });
-        return res.json({ connection });
-      } catch (error) {
-        return sendDropshipAdminStoreConnectionError(res, error);
-      }
-    },
-  );
+  for (const action of ["disconnect", "recheck-withdrawal"] as const) {
+    app.post(
+      "/api/dropship/admin/store-connections/:storeConnectionId/" + action,
+      requirePermission("dropship", "manage_operations"),
+      async (req, res) => {
+        try {
+          const storeConnectionId = parsePositiveInteger(req.params.storeConnectionId, "storeConnectionId");
+          const input = action === "recheck-withdrawal"
+            ? parseBody(recheckDropshipWithdrawalInputSchema, req.body)
+            : parseBody(disconnectDropshipStoreConnectionInputSchema, req.body);
+          const connection = await service.disconnectForAdmin({
+            withdrawManagedListings: input.withdrawManagedListings,
+            recheckWithdrawalId: input.recheckWithdrawalId,
+            storeConnectionId,
+            reason: input.reason,
+            idempotencyKey: input.idempotencyKey,
+            actor: {
+              actorType: "admin",
+              actorId: sessionUser(req)?.id,
+            },
+          });
+          return res.json({ connection });
+        } catch (error) {
+          return sendDropshipAdminStoreConnectionError(res, error);
+        }
+      },
+    );
+  }
 
   app.post(
     "/api/dropship/admin/store-connections/:storeConnectionId/shopify-webhooks/repair",
@@ -158,6 +165,9 @@ function statusForDropshipAdminStoreConnectionError(code: string): number {
     case "DROPSHIP_STORE_WEBHOOK_REPAIR_PLATFORM_UNSUPPORTED":
     case "DROPSHIP_SHOPIFY_SHOP_DOMAIN_REQUIRED":
       return 400;
+    case "DROPSHIP_WITHDRAWAL_CONFLICT":
+    case "DROPSHIP_WITHDRAWAL_CONSENT_REQUIRED":
+      return 409;
     case "DROPSHIP_STORE_CONNECTION_NOT_FOUND":
       return 404;
     case "DROPSHIP_STORE_CONNECTION_NOT_CONNECTED":

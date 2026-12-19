@@ -451,14 +451,18 @@ describe("PgDropshipOrderOpsRepository", () => {
     });
   });
 
-  it("blocks a staff retry when the earlier cancellation outcome is unconfirmed", async () => {
+  it.each([
+    { errorCode: "DROPSHIP_MARKETPLACE_CANCELLATION_UNCONFIRMED" },
+    { errorCode: "DROPSHIP_EBAY_ORDER_CANCELLATION_CONFIG_REQUIRED", previousCancellationStatus: "order_intake_rejected" },
+    null,
+  ])("blocks a staff retry without a verified original decision and safe failure (%j)", async (payload) => {
     const query = vi.fn(async (sql: string, _params?: unknown[]) => {
       if (sql === "BEGIN" || sql === "ROLLBACK") return { rows: [] };
       if (sql.includes("FOR UPDATE")) return { rows: [makeActionRow({
         status: "exception", cancellation_status: "marketplace_cancellation_failed",
       })] };
       if (sql.includes("FROM dropship.dropship_audit_events")) return { rows: [
-        { payload: { errorCode: "DROPSHIP_MARKETPLACE_CANCELLATION_UNCONFIRMED" } },
+        { payload },
       ] };
       throw new Error("Unexpected statement");
     });
@@ -482,7 +486,8 @@ describe("PgDropshipOrderOpsRepository", () => {
             makeActionRow({
               status: "exception",
               cancellation_status: "marketplace_cancellation_failed",
-              rejection_reason: "Marketplace cancellation failed: DROPSHIP_EBAY_LISTING_CONFIG_REQUIRED - missing cancel reason",
+              cancellation_attempt_count: 1,
+              rejection_reason: "Marketplace cancellation failed: DROPSHIP_EBAY_ORDER_CANCELLATION_CONFIG_REQUIRED - missing cancel reason",
             }),
           ],
         };
@@ -492,7 +497,13 @@ describe("PgDropshipOrderOpsRepository", () => {
           rows: [{
             payload: {
               previousCancellationStatus: "order_intake_rejected",
-              errorCode: "DROPSHIP_EBAY_LISTING_CONFIG_REQUIRED",
+              externalOrderId: "ORDER-42",
+              externalCancellationId: null,
+              cancellationStatus: "marketplace_cancellation_failed",
+              attemptCount: 1,
+              safeToResubmit: true,
+              authorization: { reason: "order_intake_rejected", rejectionReason: "Vendor declined" },
+              errorCode: "DROPSHIP_EBAY_ORDER_CANCELLATION_CONFIG_REQUIRED",
             },
           }],
         };
@@ -503,7 +514,7 @@ describe("PgDropshipOrderOpsRepository", () => {
             makeActionRow({
               status: "cancelled",
               cancellation_status: "marketplace_cancellation_retrying",
-              rejection_reason: "Order intake was rejected before marketplace cancellation completed.",
+              rejection_reason: "Vendor declined",
               updated_at: now,
             }),
           ],
@@ -534,7 +545,7 @@ describe("PgDropshipOrderOpsRepository", () => {
     expect(updateCall?.[1]).toEqual([
       42,
       "marketplace_cancellation_retrying",
-      "Order intake was rejected before marketplace cancellation completed.",
+      "Vendor declined",
       now,
     ]);
 
@@ -547,7 +558,7 @@ describe("PgDropshipOrderOpsRepository", () => {
       idempotencyKey: "admin-retry-cancel-42",
       previousStatus: "exception",
       previousCancellationStatus: "marketplace_cancellation_failed",
-      restoredRejectionReason: "Order intake was rejected before marketplace cancellation completed.",
+      restoredRejectionReason: "Vendor declined",
       reason: "cancel reason config repaired",
     });
   });

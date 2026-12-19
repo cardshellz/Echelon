@@ -313,7 +313,7 @@ export class PgDropshipListingEndRepository implements DropshipListingEndReposit
    * The claim's check (j) again, right before a withdraw (review WRK-3): the same read on the resolved identity, in a
    * short read-only transaction of its own (no row lock; the remote work holds none across eBay calls).
    */
-  async readSharedWith(input: { row: ListingEndRow; identity: ListingEndResolvedIdentity }): Promise<"dropship_listing" | "card_shellz_channel" | null> {
+  async readSharedWith(input: { row: Pick<ListingEndRow, "listingId">; identity: ListingEndResolvedIdentity }): Promise<"dropship_listing" | "card_shellz_channel" | null> {
     const { row, identity } = input;
     return this.transaction((client) => this.readSharedWithClient(client, { listingId: row.listingId, accountId: identity.accountId,
       environment: identity.environment === "sandbox" ? "sandbox" : "production", offerId: identity.externalVariantId,

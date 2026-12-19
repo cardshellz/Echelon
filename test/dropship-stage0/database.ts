@@ -1,7 +1,9 @@
 import pg from "pg";
 import { readFileSync } from "node:fs";
 
-export function releasePool(name: "stage0" | "stage0_fixtures"): pg.Pool {
+export function releasePool(
+  name: "stage0" | "stage0_fixtures" | "stage0_ebay_sync" | "stage0_fulfillment",
+): pg.Pool {
   if (!("stage0Guard" in globalThis) || process.env.ECHELON_TEST_DATABASE_DISPOSABLE !== "true") {
     throw new Error("Use the isolated release runner");
   }

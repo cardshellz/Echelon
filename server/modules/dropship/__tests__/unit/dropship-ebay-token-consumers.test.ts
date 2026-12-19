@@ -256,7 +256,7 @@ async function runConsumer(name: ConsumerName, repo: DropshipMarketplaceCredenti
       ...identity, intakeId: 1, platform: "ebay", externalOrderId: "order-1",
       externalOrderNumber: null, sourceOrderId: null, orderedAt: null,
       reason: "payment_hold_expired", idempotencyKey: "cancel-1",
-    });
+    }, async () => {});
   }
   const preflight = { compatible: true, fulfillmentPolicyId: "fulfillment-policy", capabilityEvidenceHash: "hash", originWarehouseId: 1, issues: [] };
   const location = { merchantLocationKey: policyConfig.merchantLocationKey, name: "Card Shellz", originWarehouseId: 1, action: "unchanged" as const };

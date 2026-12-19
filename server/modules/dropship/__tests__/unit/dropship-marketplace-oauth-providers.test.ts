@@ -330,6 +330,7 @@ describe("ShopifyDropshipOAuthProvider", () => {
 
     expect(url.origin).toBe("https://vendor.myshopify.com");
     expect(url.searchParams.get("client_id")).toBe("dropship-shopify-key");
+    expect(url.searchParams.get("scope")?.split(",")).toContain("read_publications");
     expect(url.searchParams.get("redirect_uri")).toBe(
       "https://cardshellz.io/api/dropship/store-connections/oauth/callback",
     );
@@ -392,17 +393,19 @@ describe("ShopifyDropshipOAuthProvider", () => {
   });
 
   it("accepts Shopify OAuth callbacks signed over the complete provider query", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
       new Response(JSON.stringify({
         access_token: "shopify-access-token",
         scope: "read_orders,write_orders",
       }), { status: 200 }),
-    );
+    ).mockResolvedValueOnce(Response.json({ data: {
+      shop: { id: "gid://shopify/Shop/9007199254740993", myshopifyDomain: "vendor.myshopify.com" },
+    } }));
     const provider = new ShopifyDropshipOAuthProvider({
       apiKey: "shopify-key",
       apiSecret: "shopify-secret",
       redirectUri: "https://cardshellz.io/api/dropship/store-connections/oauth/callback",
-    });
+    }, fetchMock);
     const signedQuery = {
       code: "auth-code",
       host: "admin.shopify.com/store/vendor",
@@ -424,7 +427,8 @@ describe("ShopifyDropshipOAuthProvider", () => {
     expect(result).toMatchObject({
       accessToken: "shopify-access-token",
       refreshToken: null,
-      externalAccountId: "vendor.myshopify.com",
+      externalAccountId: "9007199254740993",
+      externalAccountIdentityScheme: "provider_user_id",
       externalDisplayName: "vendor.myshopify.com",
       tokenMetadata: {
         provider: "shopify",
@@ -433,8 +437,29 @@ describe("ShopifyDropshipOAuthProvider", () => {
     });
     expect(fetchMock).toHaveBeenCalledWith(
       "https://vendor.myshopify.com/admin/oauth/access_token",
-      expect.objectContaining({ method: "POST" }),
+      expect.objectContaining({ method: "POST", redirect: "error" }),
     );
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "https://vendor.myshopify.com/admin/api/2026-04/graphql.json",
+      expect.objectContaining({ method: "POST", redirect: "error",
+        headers: expect.objectContaining({ "X-Shopify-Access-Token": "shopify-access-token" }),
+        body: expect.stringContaining("shop { id myshopifyDomain }") }));
+  });
+
+  it.each([
+    { id: "gid://shopify/Shop/10", myshopifyDomain: "other.myshopify.com" },
+    { id: "gid://shopify/Product/10", myshopifyDomain: "vendor.myshopify.com" },
+    { id: "gid://shopify/Shop/0", myshopifyDomain: "vendor.myshopify.com" },
+    null,
+  ])("refuses unverified Shopify identity %j", async shop => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ access_token: "fake-token" }))
+      .mockResolvedValueOnce(Response.json({ data: { shop } }));
+    const provider = new ShopifyDropshipOAuthProvider({
+      apiKey: "test", apiSecret: "test", redirectUri: "https://example.invalid",
+    }, fetchMock);
+    const signed = { code: "auth-code", state: "state", shop: "vendor.myshopify.com" };
+    await expect(provider.exchangeCode({
+      code: signed.code, shopDomain: signed.shop, query: { ...signed, hmac: signShopifyOAuthQuery(signed, "test") },
+    })).rejects.toMatchObject({ code: "DROPSHIP_SHOPIFY_SHOP_IDENTITY_INVALID" });
   });
 });
 

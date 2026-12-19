@@ -44,6 +44,7 @@ export interface CanonicalSelectionChangeSave extends CanonicalSelectionChange {
    */
   expectedEnds: { listingIds: number[]; hiddenRemovedIds: number[] } | null;
   expectedOtherEntriesHash: string | null;
+  expectedShopifyWithdrawalHash?: string;
 }
 
 /**
@@ -77,6 +78,7 @@ export function parseSelectionChangeBody(body: unknown): CanonicalSelectionChang
       listingIds: uniqueAscending(expectedEnds.listingIds), hiddenRemovedIds: uniqueAscending(expectedEnds.hiddenRemovedIds),
     },
     expectedOtherEntriesHash: expectedOtherEntriesHash ?? null,
+    ...(parsed.data.expectedShopifyWithdrawalHash && { expectedShopifyWithdrawalHash: parsed.data.expectedShopifyWithdrawalHash }),
   };
 }
 
@@ -98,6 +100,7 @@ export function hashSelectionChangeRequest(change: CanonicalSelectionChangeSave)
     expectedEffectsHash: change.expectedEffectsHash,
     ...(change.expectedEnds === null ? {} : { expectedEnds: change.expectedEnds }),
     ...(change.expectedOtherEntriesHash === null ? {} : { expectedOtherEntriesHash: change.expectedOtherEntriesHash }),
+    ...(change.expectedShopifyWithdrawalHash && { expectedShopifyWithdrawalHash: change.expectedShopifyWithdrawalHash }),
   };
   return createHash("sha256").update(JSON.stringify(canonicalForm)).digest("hex");
 }

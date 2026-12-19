@@ -9,6 +9,7 @@ import {
   DropshipOrderIntakeService,
   evaluateDropshipOrderIntakeEligibility,
   hashDropshipOrderIntakePayload,
+  revalidateOrderIntakeEligibility,
   type DropshipOrderIntakeRecord,
   type DropshipOrderIntakeRepository,
   type DropshipOrderIntakeRepositoryInput,
@@ -91,7 +92,7 @@ describe("DropshipOrderIntakeService", () => {
 
   it("still rejects an operator pause and every other non-active vendor status at intake", () => {
     expect(evaluateDropshipOrderIntakeEligibility(makeContext({ vendorStatus: "paused", vendorStandingReason: "funding_returned" })))
-      .toEqual({ status: "received", rejectionReason: null });
+      .toEqual({ status: "received", rejectionReason: null, rejectionBasis: null });
     for (const context of [
       { vendorStatus: "paused", vendorStandingReason: "operator" },
       { vendorStatus: "paused", vendorStandingReason: null },
@@ -100,25 +101,27 @@ describe("DropshipOrderIntakeService", () => {
     ]) {
       expect(evaluateDropshipOrderIntakeEligibility(makeContext(context))).toEqual({
         status: "rejected",
+        rejectionBasis: "vendor_status",
         rejectionReason: `Vendor status ${context.vendorStatus} does not allow new dropship order intake.`,
       });
     }
   });
 
-  it("records disconnected store orders as rejected intake for audit visibility", async () => {
+  it.each(["needs_reauth", "disconnected", "refresh_failed", "grace_period", "paused", "unknown"] as const)("holds %s store orders for review without queuing cancellation", async (storeStatus) => {
     repository.context = {
       ...repository.context,
-      storeStatus: "needs_reauth",
+      storeStatus,
     };
 
     const result = await service.recordMarketplaceOrder(makeInput());
 
     expect(result.intake.status).toBe("rejected");
-    expect(result.intake.rejectionReason).toContain("needs_reauth");
-    expect(result.intake.cancellationStatus).toBe("order_intake_rejected");
+    expect(result.intake.rejectionReason).toContain(storeStatus);
+    expect(result.intake.cancellationStatus).toBe("store_recovery_review");
     expect(repository.lastRecordInput).toMatchObject({
       status: "rejected",
-      cancellationStatus: "order_intake_rejected",
+      cancellationStatus: "store_recovery_review",
+      rejectionBasis: "store_unavailable",
     });
     expect(notificationSender.sent[0]).toMatchObject({
       eventType: "dropship_order_intake_rejected",
@@ -137,7 +140,7 @@ describe("DropshipOrderIntakeService", () => {
 
     expect(result.intake.status).toBe("rejected");
     expect(result.intake.rejectionReason).toBe("Store connection is not launch-ready for dropship order intake.");
-    expect(result.intake.cancellationStatus).toBe("order_intake_rejected");
+    expect(result.intake.cancellationStatus).toBe("store_recovery_review");
     expect(notificationSender.sent[0]).toMatchObject({
       eventType: "dropship_order_intake_rejected",
       critical: true,
@@ -186,6 +189,7 @@ describe("DropshipOrderIntakeService", () => {
 describe("dropship order intake eligibility", () => {
   it("allows only active vendors, active entitlements, and launch-ready stores", () => {
     expect(evaluateDropshipOrderIntakeEligibility(makeContext())).toEqual({
+      rejectionBasis: null,
       status: "received",
       rejectionReason: null,
     });
@@ -203,9 +207,45 @@ describe("dropship order intake eligibility", () => {
     })).toMatchObject({ status: "rejected" });
   });
 
-  it("marks only rejected intake for marketplace cancellation", () => {
+  it("holds stale admission decisions in both directions without authorizing cancellation", () => {
+    const received: DropshipOrderIntakeRepositoryInput = {
+      ...makeInput(), status: "received", rejectionReason: null, rejectionBasis: null,
+      cancellationStatus: null, payloadHash: "fixture", receivedAt: now,
+    };
+    const held = { status: "rejected", rejectionBasis: "eligibility_changed", cancellationStatus: "store_recovery_review" };
+    expect(revalidateOrderIntakeEligibility(received, makeContext())).toEqual(received);
+    for (const change of [{ storeStatus: "grace_period" }, { storeLaunchReady: false },
+      { vendorStatus: "suspended" }, { entitlementStatus: "lapsed" }]) {
+      const current = makeContext(change);
+      expect(revalidateOrderIntakeEligibility(received, current)).toMatchObject(held);
+      const rejected = evaluateDropshipOrderIntakeEligibility(current);
+      const previous = { ...received, ...rejected,
+        cancellationStatus: cancellationStatusForOrderIntakeEligibility(rejected.status, rejected.rejectionBasis) };
+      expect(revalidateOrderIntakeEligibility(previous, current)).toEqual(previous);
+      expect(revalidateOrderIntakeEligibility(previous, makeContext())).toMatchObject(held);
+    }
+    expect(revalidateOrderIntakeEligibility({ ...received, cancellationStatus: "order_intake_rejected" }, makeContext()))
+      .toMatchObject(held);
+  });
+
+  it("refuses missing or mismatched store identity before persisting intake", () => {
+    const admission: DropshipOrderIntakeRepositoryInput = {
+      ...makeInput(), status: "received", rejectionReason: null, cancellationStatus: null, payloadHash: "fixture", receivedAt: now,
+    };
+    for (const context of [null, makeContext({ vendorId: 11 }), makeContext({ storeConnectionId: 23 }), makeContext({ platform: "ebay" })]) {
+      expect(() => revalidateOrderIntakeEligibility(admission, context))
+        .toThrowError(expect.objectContaining({ code: "DROPSHIP_ORDER_INTAKE_STORE_CHANGED" }));
+    }
+  });
+
+  it("requires a non-connection admission decision before queuing cancellation", () => {
+    for (const basis of ["vendor_status", "entitlement"] as const) {
+      expect(cancellationStatusForOrderIntakeEligibility("rejected", basis)).toBe("order_intake_rejected");
+    }
+    expect(evaluateDropshipOrderIntakeEligibility(makeContext({ vendorStatus: "paused", storeStatus: "disconnected" })))
+      .toMatchObject({ rejectionBasis: "store_unavailable" });
     expect(cancellationStatusForOrderIntakeEligibility("received")).toBeNull();
-    expect(cancellationStatusForOrderIntakeEligibility("rejected")).toBe("order_intake_rejected");
+    expect(cancellationStatusForOrderIntakeEligibility("rejected")).toBe("store_recovery_review");
   });
 });
 

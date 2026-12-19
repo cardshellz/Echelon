@@ -55,7 +55,8 @@ export async function withCluster(directory, env, run) {
     if (fields[3] !== String(port) || fields[5] !== host || fields[7]?.trim() !== "ready") {
       throw new Error("Unverified PostgreSQL listener");
     }
-    // Test processes own two disposable databases but must never receive a superuser login.
+    // Some migrations require fixed schema names. Give each non-transactional suite
+    // its own empty database without granting test processes CREATEDB or superuser.
     // Feed generated hexadecimal credentials through stdin only, never argv.
     const psql = join(bin, process.platform === "win32" ? "psql.exe" : "psql");
     execFileSync(psql, ["-X", "-w", "-v", "ON_ERROR_STOP=1", "-h", host, "-p", String(port), "-U", owner, "-d", "postgres"], {
@@ -64,6 +65,8 @@ export async function withCluster(directory, env, run) {
         "CREATE ROLE stage0 LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '" + password + "';",
         "CREATE DATABASE stage0 OWNER stage0;",
         "CREATE DATABASE stage0_fixtures OWNER stage0;",
+        "CREATE DATABASE stage0_ebay_sync OWNER stage0;",
+        "CREATE DATABASE stage0_fulfillment OWNER stage0;",
       ].join("\n"),
     });
     const url = "postgresql://stage0:" + password + "@" + host + ":" + port + "/stage0";

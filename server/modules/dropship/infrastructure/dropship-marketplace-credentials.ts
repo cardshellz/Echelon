@@ -540,7 +540,7 @@ export class PgDropshipMarketplaceCredentialRepository implements DropshipMarket
       critical: true,
       channels: ["email", "in_app"],
       title: "Reconnect your store",
-      message: `Your ${vendorPlatformName(input.platform)} store needs to be reconnected. Until then, new orders, listing updates and tracking can't go through.`,
+      message: `Your ${vendorPlatformName(input.platform)} store needs to be reconnected. Listings may still be on sale. Check open orders in your store now. Reconnect in .ops Settings to resume order imports, listing updates and tracking, or take the affected listings off sale in your store.`,
       payload: {
         vendorId: input.vendorId,
         storeConnectionId: input.storeConnectionId,

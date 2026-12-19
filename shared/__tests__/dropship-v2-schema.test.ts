@@ -21,6 +21,9 @@ import {
   dropshipEbayListingPolicyOverrides,
   dropshipSourcePlatformEnum,
   dropshipStoreConnections,
+  dropshipStoreWithdrawals,
+  dropshipStoreWithdrawalItems,
+  dropshipWithdrawalRechecks,
   dropshipVendorSelectionRuleSetRevisions,
   dropshipVendorSelectionRules,
   dropshipVendorListings,
@@ -584,6 +587,67 @@ describe("Dropship V2 schema contract", () => {
 function comparableSql(sql: string): string {
   return sql.replace(/\s+/g, " ").replace(/\s*([()])\s*/g, "$1").trim();
 }
+
+describe("Store withdrawal schema", () => {
+  const ddl = readFileSync(
+    resolve(process.cwd(), "scripts/dropship-stage0/pending/dropship_store_withdrawal.sql"), "utf8",
+  );
+  const tables = [dropshipStoreWithdrawals, dropshipStoreWithdrawalItems, dropshipWithdrawalRechecks]
+    .map((table) => getTableConfig(table));
+  const dialect = new PgDialect();
+  const names = (columns: readonly { name: string }[]) => columns.map((column) => column.name).join(",");
+  const normalize = (sql: string) => comparableSql(sql).replace(/\s*,\s*/g, ",");
+
+  it("matches all withdrawal tables, columns, keys, defaults and checks in both directions", () => {
+    const definitions = [...ddl.matchAll(/CREATE TABLE (\w+\.\w+) \(([\s\S]*?)\r?\n\);/g)];
+    expect(definitions.map((match) => match[1])).toEqual(tables.map((table) => `${table.schema}.${table.name}`));
+
+    for (const [index, table] of tables.entries()) {
+      // The pending SQL uses one column or table constraint per line. Lift inline
+      // CHECKs and REFERENCES into the same list as table-level constraints.
+      const body = definitions[index]![2]!.replace(/\s+REFERENCES /g, " REFERENCES ");
+      const expected = body.trim().split(/,\r?\n/).flatMap((line) => {
+        const [column, reference] = line.trim().split(/ (?=CHECK \(|REFERENCES )/, 2);
+        if (!reference || column!.startsWith("CONSTRAINT ")) return [line.trim()];
+        return [column!, reference.startsWith("CHECK") ? reference : `FOREIGN KEY(${column!.split(" ")[0]}) ${reference}`];
+      });
+      const actual = [
+        ...table.columns.map((column) => {
+          const type = column.getSQLType().replace("timestamp with time zone", "timestamptz");
+          const identity = column.generatedIdentity ? ` GENERATED ${column.generatedIdentity.type.toUpperCase()} AS IDENTITY` : "";
+          const required = column.notNull && !column.primary ? " NOT NULL" : "";
+          const initial = column.default === undefined ? "" : ` DEFAULT ${column.default}`;
+          return `${column.name} ${type}${identity}${column.primary ? " PRIMARY KEY" : required}${initial}`;
+        }),
+        ...table.primaryKeys.map((key) => `PRIMARY KEY(${names(key.columns)})`),
+        ...table.uniqueConstraints.map((key) => `UNIQUE(${names(key.columns)})`),
+        ...table.foreignKeys.map((key) => {
+          const ref = key.reference();
+          const target = getTableConfig(ref.foreignTable);
+          expect([key.onUpdate, key.onDelete]).toEqual(["no action", "no action"]);
+          const prefix = ref.columns.length > 1 ? `CONSTRAINT ${key.getName()} ` : "";
+          return `${prefix}FOREIGN KEY(${names(ref.columns)}) REFERENCES ${target.schema}.${target.name}(${names(ref.foreignColumns)})`;
+        }),
+        ...table.checks.map((check) => {
+          const expression = dialect.sqlToQuery(check.value).sql
+            .replaceAll(`"${table.schema}"."${table.name}".`, "").replace(/"(\w+)"/g, "$1");
+          return `CHECK (${expression})`;
+        }),
+      ];
+      expect(actual.map(normalize).sort(), table.name).toEqual(expected.map(normalize).sort());
+    }
+  });
+
+  it("matches every index including uniqueness, column order and partial predicates", () => {
+    const actual = tables.flatMap((table) => table.indexes.map(({ config }) => {
+      const columns = config.columns.map((column) => "name" in column ? column.name : "").join(",");
+      const predicate = config.where ? ` WHERE ${dialect.sqlToQuery(config.where).sql}` : "";
+      return `CREATE ${config.unique ? "UNIQUE " : ""}INDEX ${config.name} ON ${table.schema}.${table.name}(${columns})${predicate};`;
+    }));
+    const expected = ddl.match(/CREATE (?:UNIQUE )?INDEX [^;]+;/g) ?? [];
+    expect(actual.map(normalize).sort()).toEqual(expected.map(normalize).sort());
+  });
+});
 
 describe("Dropship V2 prototype retirement contract", () => {
   it("does not keep Phase 0 startup DDL or route registration live", () => {

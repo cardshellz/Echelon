@@ -257,6 +257,8 @@ describe("every §14 code's answer (SAFETY-14, TESTS-9)", () => {
       level: "debug", errorClass: "permanent", retryAfter: false, log: { current_revision_id: 43 } },
     { label: "effects changed", code: SELECTION_CHANGE_ERROR_CODES.effectsChanged, status: 409, context: { classification: "permanent" },
       level: "debug", errorClass: "permanent", retryAfter: false },
+    { label: "Shopify removal under verification", code: "DROPSHIP_WITHDRAWAL_CONFLICT", status: 409, context: { classification: "permanent" },
+      level: "debug", errorClass: "permanent", retryAfter: false },
     { label: "busy", code: SELECTION_CHANGE_ERROR_CODES.busy, status: 409, context: { classification: "transient", retryable: true },
       level: "debug", errorClass: "transient", retryAfter: false },
     { label: "too large", code: SELECTION_CHANGE_ERROR_CODES.tooLarge, status: 422, context: { classification: "permanent" },
@@ -362,6 +364,7 @@ describe("every §14 code's answer (SAFETY-14, TESTS-9)", () => {
       [SELECTION_CHANGE_ERROR_CODES.keyConflict]: 409,
       [SELECTION_CHANGE_ERROR_CODES.revisionConflict]: 409,
       [SELECTION_CHANGE_ERROR_CODES.effectsChanged]: 409,
+      DROPSHIP_WITHDRAWAL_CONFLICT: 409,
       [SELECTION_CHANGE_ERROR_CODES.busy]: 409,
       [SELECTION_CHANGE_ERROR_CODES.tooLarge]: 422,
       // PR C (PLAN-C v4.1 §4.1, §4.2): an older page reloads; a removal too large has its own 422.

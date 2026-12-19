@@ -670,6 +670,7 @@ export function statusForDropshipVendorCatalogError(code: string): number {
   }
   if (
     code === SELECTION_CHANGE_ERROR_CODES.revisionConflict
+    || code === "DROPSHIP_WITHDRAWAL_CONFLICT"
     || code === SELECTION_CHANGE_ERROR_CODES.effectsChanged
     // A DropshipError the save throws after its retries (SAFETY-3): a plain lock timeout, 40P01 or 40001 never reaches the 500.
     || code === SELECTION_CHANGE_ERROR_CODES.busy

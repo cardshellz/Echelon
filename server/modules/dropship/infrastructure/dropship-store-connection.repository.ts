@@ -1,3 +1,4 @@
+import { queueWithdrawal, withdrawalSummary, withdrawalSummarySql } from "./dropship-withdrawal-queue";
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
 import type {
@@ -21,6 +22,7 @@ import { ensureDefaultListingConfigWithClient } from "./dropship-listing-config.
 import { hasOpenStoreSetupBlockers } from "./dropship-store-setup-blockers";
 
 interface StoreConnectionRow {
+  withdrawal?: unknown;
   id: number;
   vendor_id: number;
   platform: DropshipSupportedStorePlatform;
@@ -115,8 +117,8 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
                 external_display_name, shop_domain,
                 access_token_ref, refresh_token_ref, token_expires_at, status, setup_status,
                 disconnect_reason, disconnected_at, grace_ends_at, last_sync_at, last_order_sync_at,
-                last_inventory_sync_at, config, created_at, updated_at
-         FROM dropship.dropship_store_connections
+                last_inventory_sync_at, config, created_at, updated_at, ${withdrawalSummarySql}
+         FROM dropship.dropship_store_connections sc
          WHERE vendor_id = $1
          ORDER BY created_at DESC, id DESC`,
         [vendorId],
@@ -137,7 +139,7 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
               sc.refresh_token_ref, sc.token_expires_at,
               sc.status, sc.setup_status, sc.disconnect_reason, sc.disconnected_at,
               sc.grace_ends_at, sc.last_sync_at, sc.last_order_sync_at, sc.last_inventory_sync_at,
-              sc.config, sc.created_at, sc.updated_at,
+              sc.config, sc.created_at, sc.updated_at, ${withdrawalSummarySql},
               v.member_id AS vendor_member_id,
               v.business_name AS vendor_business_name,
               v.email AS vendor_email,
@@ -538,6 +540,8 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
   }
 
   async disconnectStore(input: {
+    withdrawManagedListings?: boolean;
+    recheckWithdrawalId?: number;
     vendorId: number;
     storeConnectionId: number;
     reason: string;
@@ -561,6 +565,16 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
       if (existing.status === "disconnected" || existing.status === "grace_period") {
         await client.query("COMMIT");
         return mapStoreConnectionRow(existing);
+      }
+
+      const withdrawal = await queueWithdrawal(client, {
+        store: existing, recheckWithdrawalId: input.recheckWithdrawalId, now: input.disconnectedAt, reason: input.reason, key: input.idempotencyKey,
+        actor: { actorType: "vendor", actorId: String(input.vendorId) }, consent: input.withdrawManagedListings === true,
+        graceMs: input.graceEndsAt.getTime() - input.disconnectedAt.getTime(),
+      });
+      if (withdrawal) {
+        await client.query("COMMIT");
+        return { ...mapStoreConnectionRow(existing), withdrawal };
       }
 
       const result = await client.query<StoreConnectionRow>(
@@ -609,6 +623,8 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
   }
 
   async disconnectStoreForAdmin(input: {
+    withdrawManagedListings?: boolean;
+    recheckWithdrawalId?: number;
     storeConnectionId: number;
     reason: string;
     disconnectedAt: Date;
@@ -641,6 +657,16 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
       if (existing.status === "disconnected" || existing.status === "grace_period") {
         await client.query("COMMIT");
         return mapStoreConnectionRow(existing);
+      }
+
+      const withdrawal = await queueWithdrawal(client, {
+        store: existing, recheckWithdrawalId: input.recheckWithdrawalId, now: input.disconnectedAt, reason: input.reason, key: input.idempotencyKey,
+        actor: input.actor, consent: input.withdrawManagedListings === true,
+        graceMs: input.graceEndsAt.getTime() - input.disconnectedAt.getTime(),
+      });
+      if (withdrawal) {
+        await client.query("COMMIT");
+        return { ...mapStoreConnectionRow(existing), withdrawal };
       }
 
       const result = await client.query<StoreConnectionRow>(
@@ -1322,6 +1348,7 @@ async function resolveStoreAuthHealthCheck(
 
 function mapStoreConnectionRow(row: StoreConnectionRow): DropshipStoreConnectionProfile {
   return {
+    ...(row.withdrawal ? { withdrawal: withdrawalSummary.parse(row.withdrawal) } : {}),
     storeConnectionId: row.id,
     vendorId: row.vendor_id,
     platform: row.platform,

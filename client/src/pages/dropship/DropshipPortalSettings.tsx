@@ -4,6 +4,10 @@ import type React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, Bell, CheckCircle2, Fingerprint, KeyRound, Mail, Plug, RefreshCw, Settings, Store, Wallet } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -13,6 +17,13 @@ import { Skeleton } from "@/components/ui/skeleton";
 import {
   buildStoreConnectionOAuthStartInput,
   buildStoreConnectionDisconnectInput,
+  canSubmitWithdrawal,
+  SELECTION_RECHECK_CONSENT,
+  STORE_WITHDRAWAL_CONSENT,
+  withdrawalActionLabel,
+  matchesWithdrawalConsent,
+  storeWithdrawalProgress,
+  storeWithdrawalRefreshInterval,
   createDropshipIdempotencyKey,
   fetchJson,
   formatCents,
@@ -89,7 +100,8 @@ export default function DropshipPortalSettings() {
   const [emailChallengeAction, setEmailChallengeAction] = useState<DropshipSensitiveAction | null>(null);
   const [verificationCode, setVerificationCode] = useState("");
   const [pendingStoreAction, setPendingStoreAction] = useState<PendingStoreAction>(null);
-  const [disconnectTargetId, setDisconnectTargetId] = useState<number | null>(null);
+  const [disconnectTarget, setDisconnectTarget] = useState<DropshipStoreConnectionProfileResponse | null>(null);
+  const disconnectTargetId = disconnectTarget?.storeConnectionId ?? null;
   const [reauthorizeTargetId, setReauthorizeTargetId] = useState<number | null>(null);
   const [reauthorizeIntent, setReauthorizeIntent] = useState<DropshipStoreOAuthIntent>("refresh_connection");
   const [reauthorizeConfirmation, setReauthorizeConfirmation] = useState<{
@@ -106,6 +118,7 @@ export default function DropshipPortalSettings() {
   const storeConnectionsQuery = useQuery<DropshipStoreConnectionListResponse>({
     queryKey: ["/api/dropship/store-connections"],
     queryFn: () => fetchJson<DropshipStoreConnectionListResponse>("/api/dropship/store-connections"),
+    refetchInterval: query => storeWithdrawalRefreshInterval(query.state.data?.connections),
   });
   const settings = settingsQuery.data?.settings;
   const storeConnections = storeConnectionsQuery.data?.connections ?? [];
@@ -122,6 +135,8 @@ export default function DropshipPortalSettings() {
   const verificationConnection = verificationTargetId === null
     ? null
     : storeConnections.find((connection) => connection.storeConnectionId === verificationTargetId) ?? null;
+  // Keep the proof's label bound to the original request even while the live card refreshes.
+  const verificationSubject = emailChallengeAction === "disconnect_store" ? disconnectTarget : verificationConnection;
   const confirmationConnection = reauthorizeConfirmation === null
     ? null
     : storeConnections.find((connection) => (
@@ -143,8 +158,9 @@ export default function DropshipPortalSettings() {
     verifyCodeAction: PendingStoreAction;
     sentMessage: string;
     codeRequiredMessage: string;
+    freshProof?: boolean;
   }): Promise<boolean> {
-    if (hasActiveProof(input.action)) return true;
+    if (!input.freshProof && hasActiveProof(input.action)) return true;
 
     if (principal?.hasPasskey) {
       return runStoreAction(input.passkeyAction, async () => {
@@ -180,29 +196,52 @@ export default function DropshipPortalSettings() {
     return verified;
   }
 
-  async function ensureDisconnectProof(): Promise<boolean> {
+  async function ensureDisconnectProof(connection: DropshipStoreConnectionProfileResponse): Promise<boolean> {
+    const recheck = connection.withdrawal?.state === "review";
     return ensureSensitiveActionProof({
+      freshProof: recheck,
       action: "disconnect_store",
       passkeyAction: "disconnect-passkey-proof",
       sendCodeAction: "disconnect-send-code",
       verifyCodeAction: "disconnect-verify-code",
-      sentMessage: "Verification code sent. Enter it below, then retry the disconnect.",
-      codeRequiredMessage: "Enter the 6-digit verification code before disconnecting.",
+      sentMessage: "Verification code sent. Enter it below to confirm your selected action.",
+      codeRequiredMessage: "Enter the 6-digit verification code before continuing.",
     });
   }
 
   async function disconnectStore(connection: DropshipStoreConnectionProfileResponse): Promise<void> {
-    setDisconnectTargetId(connection.storeConnectionId);
-    if (!await ensureDisconnectProof()) return;
+    if (!canDisconnectStoreConnection(connection) || !canSubmitWithdrawal(connection.withdrawal)) {
+      cancelSensitiveActionVerification();
+      setError("Refresh this store and check its current removal status before continuing.");
+      return;
+    }
+    setDisconnectTarget(connection);
+    if (!await ensureDisconnectProof(connection)) return;
     try {
       await runStoreAction("disconnect", async () => {
+        const live = queryClient.getQueryData<DropshipStoreConnectionListResponse>(["/api/dropship/store-connections"])
+          ?.connections.find(store => store.storeConnectionId === connection.storeConnectionId);
+        if (!matchesWithdrawalConsent(live, connection)) {
+          throw new Error("The store changed. Review the current store before continuing.");
+        }
         const response = await postJson<DropshipStoreConnectionDisconnectResponse>(
-          `/api/dropship/store-connections/${connection.storeConnectionId}/disconnect`,
+          `/api/dropship/store-connections/${connection.storeConnectionId}/${connection.withdrawal ? "recheck-withdrawal" : "disconnect"}`,
           buildStoreConnectionDisconnectInput({
-            reason: `Vendor portal disconnect request for ${connectionDisplayName(connection)}.`,
+            withdrawManagedListings: true,
+            withdrawal: connection.withdrawal,
+            reason: connection.withdrawal
+              ? `Vendor requested a recheck of ${connection.withdrawal.scope} request #${connection.withdrawal.requestId}.`
+              : `Vendor portal disconnect request for ${connectionDisplayName(connection)}.`,
             idempotencyKey: createDropshipIdempotencyKey(`store-disconnect:${connection.storeConnectionId}`),
           }),
         );
+        // Keep the pending guard and polling active even if the follow-up GET is interrupted.
+        queryClient.setQueryData<DropshipStoreConnectionListResponse>(["/api/dropship/store-connections"], current =>
+          current && {
+            ...current,
+            connections: current.connections.map(store =>
+              store.storeConnectionId === response.connection.storeConnectionId ? response.connection : store),
+          });
         await Promise.all([
           storeConnectionsQuery.refetch(),
           queryClient.invalidateQueries({ queryKey: ["/api/dropship/settings"] }),
@@ -210,10 +249,12 @@ export default function DropshipPortalSettings() {
         ]);
         setEmailChallengeAction(null);
         setVerificationCode("");
-        setMessage(disconnectedMessage(connectionDisplayName(response.connection), response.connection.status));
+        // The live card owns progress, so the action banner cannot repeat an outdated count.
+        setMessage(response.connection.withdrawal ? "" :
+          disconnectedMessage(connectionDisplayName(response.connection), response.connection.status));
       });
     } finally {
-      setDisconnectTargetId(null);
+      setDisconnectTarget(null);
     }
   }
 
@@ -284,7 +325,7 @@ export default function DropshipPortalSettings() {
   function cancelSensitiveActionVerification(): void {
     setEmailChallengeAction(null);
     setVerificationCode("");
-    setDisconnectTargetId(null);
+    setDisconnectTarget(null);
     setReauthorizeTargetId(null);
     setError("");
   }
@@ -296,7 +337,12 @@ export default function DropshipPortalSettings() {
       return;
     }
     if (emailChallengeAction === "disconnect_store") {
-      await disconnectStore(verificationConnection);
+      if (!disconnectTarget || !matchesWithdrawalConsent(verificationConnection, disconnectTarget)) {
+        cancelSensitiveActionVerification();
+        setError("The store changed. Review the current store before continuing.");
+        return;
+      }
+      await disconnectStore(disconnectTarget);
       return;
     }
     await reauthorizeStore(verificationConnection, reauthorizeIntent);
@@ -385,10 +431,10 @@ export default function DropshipPortalSettings() {
               </Alert>
             )}
 
-            {emailChallengeAction && verificationConnection && (
+            {emailChallengeAction && verificationSubject && (
               <SensitiveActionVerificationPanel
                 emailChallengeAction={emailChallengeAction}
-                connection={verificationConnection}
+                connection={verificationSubject}
                 intent={reauthorizeIntent}
                 onCancel={cancelSensitiveActionVerification}
                 onConfirm={confirmSensitiveActionVerification}
@@ -566,7 +612,7 @@ function StoreConnectionsPanel({
   );
 }
 
-function StoreConnectionCard({
+export function StoreConnectionCard({
   connection,
   disconnectTargetId,
   emailChallengeAction,
@@ -587,13 +633,16 @@ function StoreConnectionCard({
   reauthorizeTargetId: number | null;
   setupChecks: DropshipStoreConnectionSetupCheck[];
 }) {
+  const [confirmingWithdrawal, setConfirmingWithdrawal] = useState<DropshipStoreConnectionProfileResponse | null>(null);
   const isDisconnectTarget = disconnectTargetId === connection.storeConnectionId;
   const isReauthorizeTarget = reauthorizeTargetId === connection.storeConnectionId;
   const canDisconnect = canDisconnectStoreConnection(connection);
   const canRefresh = canRefreshStoreConnection(connection);
   const canChange = canChangeStoreConnection(connection);
   const actionSelectionLocked = storeActionButtonsLocked(emailChallengeAction, pendingStoreAction);
-  const disconnectDisabled = !canDisconnect || actionSelectionLocked;
+  const recheck = connection.withdrawal?.state === "review";
+  const selection = connection.withdrawal?.scope === "selection";
+  const disconnectDisabled = !canDisconnect || !canSubmitWithdrawal(connection.withdrawal) || actionSelectionLocked;
   const reauthorizeDisabled = actionSelectionLocked;
   const openSetupChecks = setupChecks.filter((check) => !check.resolvedAt);
 
@@ -622,6 +671,14 @@ function StoreConnectionCard({
         <ConnectionFact label="Last stock update" value={formatDateTime(connection.lastInventorySyncAt)} />
       </div>
 
+      {connection.withdrawal && (
+        <div role="status" className="mt-4 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">
+          {storeWithdrawalProgress(connection.withdrawal)}
+          {recheck && canSubmitWithdrawal(connection.withdrawal) && (selection
+            ? " Check the selected listings in your store, then recheck this removal."
+            : " Review your marketplace listings and orders, then recheck the disconnect. Contact Card Shellz if you need help.")}
+        </div>
+      )}
       {/* The stored disconnect reason is the system's or staff's text; the vendor sees what happened. */}
       {connection.disconnectReason && (connection.status === "grace_period" || connection.status === "disconnected") && (
         <div className="mt-4 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
@@ -677,13 +734,33 @@ function StoreConnectionCard({
             variant="destructive"
             className="h-auto min-h-10 w-full gap-2 whitespace-normal text-center sm:col-span-2"
             disabled={disconnectDisabled}
-            onClick={() => onDisconnect(connection)}
+            onClick={() => setConfirmingWithdrawal(connection)}
           >
             {disconnectButtonIcon({ isDisconnectTarget, pendingStoreAction })}
-            {disconnectButtonLabel({ isDisconnectTarget, pendingStoreAction })}
+            {connection.withdrawal ? withdrawalActionLabel(connection.withdrawal)
+              : disconnectButtonLabel({ isDisconnectTarget, pendingStoreAction })}
           </Button>
         )}
       </div>
+      {confirmingWithdrawal && !disconnectDisabled && matchesWithdrawalConsent(connection, confirmingWithdrawal) && (
+        <AlertDialog open onOpenChange={open => { if (!open) setConfirmingWithdrawal(null); }}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>
+                {connection.withdrawal ? `${withdrawalActionLabel(connection.withdrawal)} for` : "Take managed listings off sale and disconnect"} {connectionDisplayName(connection)}?
+              </AlertDialogTitle>
+              <AlertDialogDescription>{selection ? SELECTION_RECHECK_CONSENT : STORE_WITHDRAWAL_CONSENT}</AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                onClick={() => { setConfirmingWithdrawal(null); onDisconnect(confirmingWithdrawal); }}>
+                {connection.withdrawal ? withdrawalActionLabel(connection.withdrawal) : "Take off sale and disconnect"}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
       {!canDisconnect && (
         <p className="mt-2 text-xs text-zinc-500">
           {connection.status === "grace_period" ? "This store is already being disconnected." : "This store is already disconnected."}
@@ -710,9 +787,16 @@ export function storeVerificationActionContent(input: {
 } {
   const storeName = connectionDisplayName(input.connection);
   if (input.emailChallengeAction === "disconnect_store") {
+    if (input.connection.withdrawal) {
+      const action = withdrawalActionLabel(input.connection.withdrawal);
+      return {
+        actionLabel: `${action} for ${storeName}${input.connection.withdrawal.scope === "selection" ? ". The store stays connected." : ""}`,
+        confirmLabel: `Verify and ${action.toLowerCase()}`,
+      };
+    }
     return {
-      actionLabel: `Disconnect ${storeName}`,
-      confirmLabel: `Verify and disconnect ${storeName}`,
+      actionLabel: `Take managed listings off sale and disconnect ${storeName}`,
+      confirmLabel: `Verify and continue disconnecting ${storeName}`,
     };
   }
   return {
@@ -755,7 +839,8 @@ export function SensitiveActionVerificationPanel({
       </div>
       <div className="mt-4 flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
         <div className="space-y-2">
-          <Label>{sensitiveActionVerificationLabel(emailChallengeAction)}</Label>
+          <Label>{emailChallengeAction === "disconnect_store" && connection.withdrawal?.scope === "selection"
+            ? "Listing removal verification code" : sensitiveActionVerificationLabel(emailChallengeAction)}</Label>
           <InputOTP
             maxLength={6}
             value={verificationCode}
@@ -820,7 +905,8 @@ export function canRefreshStoreConnection(connection: DropshipStoreConnectionPro
 }
 
 export function canChangeStoreConnection(connection: DropshipStoreConnectionProfileResponse): boolean {
-  return ["connected", "needs_reauth", "refresh_failed", "grace_period", "disconnected"].includes(connection.status);
+  return !connection.withdrawal
+    && ["connected", "needs_reauth", "refresh_failed", "grace_period", "disconnected"].includes(connection.status);
 }
 
 function connectionDisplayName(connection: DropshipStoreConnectionProfileResponse): string {

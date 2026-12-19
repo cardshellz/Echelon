@@ -24,5 +24,6 @@ export interface DropshipMarketplaceOrderCancellationResult {
 export interface DropshipMarketplaceOrderCancellationProvider {
   cancelOrder(
     input: DropshipMarketplaceOrderCancellationRequest,
+    assertAuthorized: () => Promise<void>,
   ): Promise<DropshipMarketplaceOrderCancellationResult>;
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { DropshipError } from "../../domain/errors";
-import { startDropshipStoreConnectionOAuthInputSchema } from "../../application/dropship-store-connection-dtos";
+import { disconnectDropshipStoreConnectionInputSchema, recheckDropshipWithdrawalInputSchema, startDropshipStoreConnectionOAuthInputSchema } from "../../application/dropship-store-connection-dtos";
 import { parseDropshipOAuthCallbackQuery } from "../../interfaces/http/dropship-store-connection.routes";
 
 vi.hoisted(() => {
@@ -52,5 +52,20 @@ describe("dropship store connection routes", () => {
       shop: "vendor.myshopify.com",
       state: ["signed-state", "other-state"],
     })).toThrowError(DropshipError);
+  });
+});
+
+describe("store removal commands", () => {
+  const confirm = { reason:"review request", confirmed:true, withdrawManagedListings:true, idempotencyKey:"request-123" };
+  it("keeps rechecks and disconnect commands disjoint",()=>{
+    const recheck = {...confirm,recheckWithdrawalId:42};
+    expect(disconnectDropshipStoreConnectionInputSchema.safeParse(confirm).success).toBe(true);
+    expect(disconnectDropshipStoreConnectionInputSchema.safeParse(recheck).success).toBe(false);
+    expect(recheckDropshipWithdrawalInputSchema.safeParse(recheck).success).toBe(true);
+    expect(recheckDropshipWithdrawalInputSchema.safeParse(confirm).success).toBe(false);
+    expect(recheckDropshipWithdrawalInputSchema.safeParse({...recheck,withdrawManagedListings:false}).success).toBe(false);
+  });
+  it.each([-1,0,1.5,2147483648,"42",null])("rejects invalid recheck IDs (%s)",recheckWithdrawalId=>{
+    expect(recheckDropshipWithdrawalInputSchema.safeParse({...confirm,recheckWithdrawalId}).success).toBe(false);
   });
 });

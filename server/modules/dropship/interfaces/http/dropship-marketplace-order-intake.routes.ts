@@ -247,7 +247,7 @@ async function notifyShopifyStoreUninstalled(input: {
     critical: true,
     channels: ["email", "in_app"],
     title: "Store disconnected",
-    message: `Your Shopify store ${input.shopDomain} was disconnected because the Card Shellz app was uninstalled from it. New orders and listing updates are paused.`,
+    message: `Your Shopify store ${input.shopDomain} was disconnected when the Card Shellz app was uninstalled. Listings may still be on sale. Check your Shopify products and open orders now. Set any remaining Card Shellz products to Draft to stop new sales.`,
     payload: {
       vendorId: input.vendorId,
       storeConnectionId: input.storeConnectionId,

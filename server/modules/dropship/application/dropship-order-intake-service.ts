@@ -120,9 +120,12 @@ export interface DropshipOrderIntakeStoreContext {
   platform: DropshipSourcePlatform;
 }
 
+type IntakeRejectionBasis = "vendor_status" | "entitlement" | "store_unavailable" | "eligibility_changed";
+
 export interface DropshipOrderIntakeRepositoryInput extends RecordDropshipOrderIntakeInput {
   payloadHash: string;
   status: "received" | "rejected";
+  rejectionBasis?: IntakeRejectionBasis | null;
   rejectionReason: string | null;
   cancellationStatus: string | null;
   receivedAt: Date;
@@ -156,6 +159,8 @@ export class DropshipOrderIntakeService {
 
   async recordMarketplaceOrder(input: unknown): Promise<DropshipOrderIntakeRepositoryResult> {
     const parsed = parseOrderIntakeInput(input);
+    // Include interruptions that commit while the initial eligibility read is in flight.
+    const receivedAt = this.deps.clock.now();
     const context = await this.deps.repository.loadStoreContext({
       vendorId: parsed.vendorId,
       storeConnectionId: parsed.storeConnectionId,
@@ -190,8 +195,9 @@ export class DropshipOrderIntakeService {
       payloadHash,
       status: eligibility.status,
       rejectionReason: eligibility.rejectionReason,
-      cancellationStatus: cancellationStatusForOrderIntakeEligibility(eligibility.status),
-      receivedAt: this.deps.clock.now(),
+      rejectionBasis: eligibility.rejectionBasis,
+      cancellationStatus: cancellationStatusForOrderIntakeEligibility(eligibility.status, eligibility.rejectionBasis),
+      receivedAt,
     });
 
     this.deps.logger.info({
@@ -257,41 +263,79 @@ export class DropshipOrderIntakeService {
 
 export function evaluateDropshipOrderIntakeEligibility(
   context: DropshipOrderIntakeStoreContext,
-): { status: "received" | "rejected"; rejectionReason: string | null } {
-  // A vendor paused for a funding reason still receives the order: it is a
-  // race against the zero-quantity hold and waits under the payment hold
-  // rather than being refused (see vendorOrderAdmissionFor).
-  if (vendorOrderAdmissionFor({ status: context.vendorStatus, standingReason: context.vendorStandingReason }) === "reject") {
-    return {
-      status: "rejected",
-      rejectionReason: `Vendor status ${context.vendorStatus} does not allow new dropship order intake.`,
-    };
-  }
-  if (context.entitlementStatus !== "active") {
-    return {
-      status: "rejected",
-      rejectionReason: `Entitlement status ${context.entitlementStatus} does not allow new dropship order intake.`,
-    };
-  }
+): { status: "received" | "rejected"; rejectionReason: string | null; rejectionBasis: IntakeRejectionBasis | null } {
+  // Connection loss never authorizes an outbound cancellation. Hold even if
+  // another admission check would also fail during the outage.
   if (context.storeStatus !== "connected") {
     return {
       status: "rejected",
+      rejectionBasis: "store_unavailable",
       rejectionReason: `Store connection status ${context.storeStatus} does not allow new dropship order intake.`,
     };
   }
   if (!context.storeLaunchReady) {
     return {
       status: "rejected",
+      rejectionBasis: "store_unavailable",
       rejectionReason: "Store connection is not launch-ready for dropship order intake.",
     };
   }
-  return { status: "received", rejectionReason: null };
+  // A vendor paused for a funding reason still receives the order: it is a
+  // race against the zero-quantity hold and waits under the payment hold
+  // rather than being refused (see vendorOrderAdmissionFor).
+  if (vendorOrderAdmissionFor({ status: context.vendorStatus, standingReason: context.vendorStandingReason }) === "reject") {
+    return {
+      status: "rejected",
+      rejectionBasis: "vendor_status",
+      rejectionReason: `Vendor status ${context.vendorStatus} does not allow new dropship order intake.`,
+    };
+  }
+  if (context.entitlementStatus !== "active") {
+    return {
+      status: "rejected",
+      rejectionBasis: "entitlement",
+      rejectionReason: `Entitlement status ${context.entitlementStatus} does not allow new dropship order intake.`,
+    };
+  }
+  return { status: "received", rejectionReason: null, rejectionBasis: null };
 }
 
 export function cancellationStatusForOrderIntakeEligibility(
   status: "received" | "rejected",
+  basis?: IntakeRejectionBasis | null,
 ): string | null {
-  return status === "rejected" ? "order_intake_rejected" : null;
+  if (status === "received") return null;
+  return basis === "vendor_status" || basis === "entitlement" ? "order_intake_rejected" : "store_recovery_review";
+}
+
+/**
+ * Called under the store and vendor locks before an insert or edit. A change
+ * between admission and persistence must not turn into permission to fulfill
+ * or cancel an order. Keep the order visible for review in either direction.
+ */
+export function revalidateOrderIntakeEligibility(
+  input: DropshipOrderIntakeRepositoryInput,
+  context: DropshipOrderIntakeStoreContext | null,
+): DropshipOrderIntakeRepositoryInput {
+  if (!context || context.vendorId !== input.vendorId || context.storeConnectionId !== input.storeConnectionId
+    || context.platform !== input.platform) {
+    throw new DropshipError("DROPSHIP_ORDER_INTAKE_STORE_CHANGED",
+      "Store identity changed during order intake. Verify the store before retrying.",
+      { vendorId: input.vendorId, storeConnectionId: input.storeConnectionId });
+  }
+  const current = evaluateDropshipOrderIntakeEligibility(context);
+  const cancellationStatus = cancellationStatusForOrderIntakeEligibility(current.status, current.rejectionBasis);
+  if (input.status === current.status && input.rejectionReason === current.rejectionReason
+    && (input.rejectionBasis ?? null) === current.rejectionBasis && input.cancellationStatus === cancellationStatus) {
+    return input;
+  }
+  return {
+    ...input,
+    status: "rejected",
+    rejectionBasis: "eligibility_changed",
+    rejectionReason: "Store or vendor eligibility changed while receiving this order. Review it before taking action.",
+    cancellationStatus: cancellationStatusForOrderIntakeEligibility("rejected", "eligibility_changed"),
+  };
 }
 
 export function hashDropshipOrderIntakePayload(input: {

@@ -101,6 +101,101 @@ describe("DropshipPortalSettings store lifecycle actions", () => {
     expect(markup).not.toContain("Verify and reconnect");
   });
 
+  it.each([
+    ["pending", "disconnect"], ["review", "disconnect"], ["pending", "selection"], ["review", "selection"],
+  ] as const)("protects the active connection during %s for %s in both views", async (state, scope) => {
+    vi.stubGlobal("React", React);
+    const { canChangeStoreConnection, StoreConnectionCard } = await import("../DropshipPortalSettings");
+    const { StoreConnectionsTable } = await import("../../dropship-admin/StoreConnectionOpsTab");
+    const { storeWithdrawalRefreshInterval } = await import("@/lib/dropship-ops-surface");
+    const connection = {
+      ...makeConnection("connected"),
+      withdrawal: { state, scope, requestId: 42, total: 5, confirmed: 3, review: state === "review" ? 2 : 0 },
+    };
+    expect(canChangeStoreConnection(connection)).toBe(false);
+    expect(storeWithdrawalRefreshInterval([connection])).toBe(state === "pending" ? 15_000 : false);
+    expect(storeWithdrawalRefreshInterval([makeConnection("connected")])).toBe(false);
+    const vendor = renderToStaticMarkup(React.createElement(StoreConnectionCard, {
+      connection, disconnectTargetId: null, emailChallengeAction: null, pendingStoreAction: null,
+      onDisconnect: vi.fn(), onReauthorize: vi.fn(), reauthorizeIntent: "refresh_connection",
+      reauthorizeTargetId: null, setupChecks: [],
+    }));
+    expect(vendor).not.toContain("Change eBay store");
+    const admin = renderToStaticMarkup(React.createElement(StoreConnectionsTable, {
+      connections: [{
+        ...connection,
+        vendor: { vendorId: 10, memberId: "ten", businessName: null, email: null, status: "active", entitlementStatus: "active" },
+        listingConfig: { isConfigured: false, isActive: false, listingMode: null, inventoryMode: null, priceMode: null,
+          requiredConfigKeys: [], requiredProductFields: [], updatedAt: null },
+        setupCheckSummary: { openCount: 0, errorCount: 0, warningCount: 0 },
+      }],
+      disablingConnectionId: null, isLoading: false, onDisableStoreConnection: vi.fn(), onOpenWarehouseConfig: vi.fn(),
+      onOpenListingModeConfig: vi.fn(), onRepairShopifyWebhooks: vi.fn(), repairingWebhookConnectionId: null,
+      savingWarehouseConnectionId: null, savingListingModeConnectionId: null, total: 1,
+    }));
+    for (const view of [admin, vendor]) {
+      expect(view).toContain("3 of 5 listings confirmed off sale. 2 remaining.");
+      if (scope === "selection") {
+        expect(view).toContain("This removal keeps the store connected.");
+        expect(view).not.toContain("Recheck disconnect");
+        expect(view).not.toContain("Disable store");
+        expect(view).not.toContain("Disconnect in progress");
+      } else {
+        expect(view).toContain("The store stays connected for order checks.");
+      }
+      const action = scope === "selection"
+        ? state === "pending" ? "Removal in progress" : "Recheck removal #42"
+        : state === "pending" ? "Disconnect in progress" : "Recheck disconnect";
+      const button = view.split("<button").slice(1).map(part => part.split("</button>")[0]).find(body => body.includes(action));
+      expect(button).toBeDefined();
+      if (state === "pending") {
+        expect(button).toContain(' disabled=""');
+        expect(view).not.toContain("Recheck disconnect");
+      } else {
+        expect(view).toContain("Awaiting review: 2.");
+        expect(button).not.toContain(' disabled=""');
+      }
+    }
+  });
+
+  it("rejects consent after an account change or a concurrent disconnect", async () => {
+    const { matchesWithdrawalConsent } = await import("@/lib/dropship-ops-surface");
+    const confirmed = makeConnection("connected");
+    expect(matchesWithdrawalConsent({ ...confirmed }, confirmed)).toBe(true);
+    expect(matchesWithdrawalConsent(undefined, confirmed)).toBe(false);
+    expect(matchesWithdrawalConsent({ ...confirmed, externalAccountId: "swapped" }, confirmed)).toBe(false);
+    expect(matchesWithdrawalConsent({ ...confirmed, withdrawal: {
+      state: "pending", total: 2, confirmed: 1, review: 0,
+    } }, confirmed)).toBe(false);
+  });
+
+  it("keeps final order checks separate from listing confirmation", async () => {
+    const { storeWithdrawalProgress } = await import("@/lib/dropship-ops-surface");
+    const detail = storeWithdrawalProgress({ state: "review", total: 4, confirmed: 4, review: 0 });
+    expect(detail).toContain("Disconnect needs review.");
+    expect(detail).toContain("All 4 listings are confirmed off sale");
+    expect(detail).toContain("final order and store checks");
+  });
+
+  it("binds the confirmation and verification text to the specific removal", async () => {
+    const { matchesWithdrawalConsent, SELECTION_RECHECK_CONSENT } = await import("@/lib/dropship-ops-surface");
+    const { storeVerificationActionContent } = await import("../DropshipPortalSettings");
+    const withdrawal = { state: "review", scope: "selection", requestId: 42, total: 1, confirmed: 0, review: 1 } as const;
+    const confirmed = { ...makeConnection("connected"), withdrawal };
+    expect(matchesWithdrawalConsent({ ...confirmed }, confirmed)).toBe(true);
+    expect(matchesWithdrawalConsent({ ...confirmed, withdrawal: { ...withdrawal, requestId: 43 } }, confirmed)).toBe(false);
+    expect(matchesWithdrawalConsent({ ...confirmed, withdrawal: { ...withdrawal, scope: "disconnect" } }, confirmed)).toBe(false);
+    expect(matchesWithdrawalConsent({ ...confirmed, withdrawal: null }, confirmed)).toBe(false);
+    expect(matchesWithdrawalConsent({ ...confirmed, withdrawal: { ...withdrawal, state: "pending" } }, confirmed)).toBe(false);
+    expect(SELECTION_RECHECK_CONSENT).toContain("cannot disconnect");
+    expect(storeVerificationActionContent({
+      connection: confirmed, emailChallengeAction: "disconnect_store", intent: "refresh_connection",
+    })).toEqual({
+      actionLabel: "Recheck removal #42 for marz_cards. The store stays connected.",
+      confirmLabel: "Verify and recheck removal #42",
+    });
+  });
+
   it("locks every ordinary store action while one verification challenge is active", async () => {
     vi.stubGlobal("React", React);
     const { storeActionButtonsLocked } = await import("../DropshipPortalSettings");
@@ -129,8 +224,8 @@ describe("DropshipPortalSettings store lifecycle actions", () => {
       emailChallengeAction: "disconnect_store",
       intent: "refresh_connection",
     })).toEqual({
-      actionLabel: "Disconnect marz_cards",
-      confirmLabel: "Verify and disconnect marz_cards",
+      actionLabel: "Take managed listings off sale and disconnect marz_cards",
+      confirmLabel: "Verify and continue disconnecting marz_cards",
     });
   });
 });

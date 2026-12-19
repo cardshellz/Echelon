@@ -1,3 +1,4 @@
+import { releasePool } from "../../../../../test/dropship-stage0/database";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { config } from "dotenv";
@@ -81,7 +82,7 @@ describeWithDb.sequential("Dropship Batch 2 Order & Fulfillment Fences (PostgreS
     if (!TEST_DB_URL || !DISPOSABLE || [process.env.DATABASE_URL, process.env.EXTERNAL_DATABASE_URL].includes(TEST_DB_URL)) {
       throw new Error("Batch 2 fulfillment fence tests require an explicitly disposable PostgreSQL database.");
     }
-    pool = new pg.Pool({
+    pool = "stage0Guard" in globalThis ? releasePool("stage0_fulfillment") : new pg.Pool({
       connectionString: TEST_DB_URL,
       max: 8,
       ssl: /localhost|127\.0\.0\.1/.test(TEST_DB_URL) ? false : { rejectUnauthorized: false },
