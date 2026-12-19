@@ -52,12 +52,12 @@
         "server/index.ts#L983-L997",
         "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L195-L211"
       ],
-      "updated": "2026-12-18",
-      "progress": "Heroku showed Echelon v3704 web and inventory capture, Club v1630 web and Archon v524 web up on 18 Dec. Recovered Club journal 0019. Its four member deletion rules match the current database. The previous comparison matched 626 active Echelon hashes and 132 Club tags. A same-host PostgreSQL 17 restore matched 111 objects.",
-      "remaining": "Resolve three historical Club tags and two Echelon backfills without digests using archives or a documented exception review. Check legacy deletion rules, worker outcomes, Archon readiness and an off-host restore.",
+      "updated": "2026-12-19",
+      "progress": "Dec 19 at 13:52 UTC, both merge commits matched main and the deployed versions. Echelon v3705 web and inventory capture and Club v1631 web were up. No runtime file changed in either follow-up. Dec 18 checks covered Archon v524, 626 Echelon and 88 Archon digests, 132 Club tags and a 111-object same-host restore.",
+      "remaining": "Obtain archives or document the residual risk for three Club tags and two Echelon backfills. Verify legacy deletion rules, actual worker outcomes and recovery off-host.",
       "finding": "Three applications release independently. The review is a source snapshot and production parity is unknown.",
-      "evidence": "Stage 0 evidence bundle · G01-migrations.md · G01-two-cluster-restore.json · Stage-0-history.md",
-      "revision": "18 Dec releases · Echelon bd3c101e · Club 484e6ce3 · Archon 44647a1b · Follow-up CI tracked separately",
+      "evidence": "Private Stage 0 release evidence · Dec 19 review",
+      "revision": "Echelon #2237 v3705 3b06d098 · Club #306 v1631 c4f4a4dc · Archon v524 44647a1b last checked Dec 18",
       "reviewer": "Owner"
     },
     {
@@ -76,12 +76,12 @@
         "server/modules/dropship/infrastructure/dropship-order-processing-runner.ts#L291-L305",
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1410"
       ],
-      "updated": "2026-12-18",
-      "progress": "Echelon passed 340 local cases in 14 files with 25 deliberate denials and zero unexpected ones. The new HTTP and SMTP tests exercise success and wrong destinations. Club #306 ran 16 real route cases on a fresh PostgreSQL 17 database in GitHub with only loopback available. Existing hosted Club staging is unsuitable for these drills.",
-      "remaining": "Keep tests disposable. Prove sandbox grants, vendor-store ownership, approved test funding, no-ship and message capture in the connected test environment. No production fallback.",
+      "updated": "2026-12-19",
+      "progress": "1,531 tests passed across 65 files, plus 30 separate release checks. Both TypeScript checks passed. The guard blocked 25 planned attempts with no unexpected denials or missing probes. Provider responses were simulated with a loopback-only PostgreSQL fixture. External isolation and delivery remain unverified.",
+      "remaining": "Use fresh fixtures. Verify a dedicated Shopify development store, eBay sandbox, provider test funding and a no-ship destination. Prove permission boundaries and joint end-to-end isolation.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
-      "evidence": "Stage 0 evidence bundle · Stage-0-history.md · scripts/dropship-stage0/README.md · Club #306",
-      "revision": "18 Dec releases · Echelon bd3c101e · Club 484e6ce3 · Archon 44647a1b · Follow-up CI tracked separately",
+      "evidence": "docs/dropship/stage0-recovery.md · Private isolated run results",
+      "revision": "Echelon 332899e93 · local code, pending migration and hosted CI",
       "reviewer": "Owner"
     },
     {
@@ -99,12 +99,12 @@
         "server/modules/marketplace-listings/__tests__/unit/listing-update-http.test.ts#L91-L94",
         "server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts#L223-L241"
       ],
-      "updated": "2026-12-18",
-      "progress": "The earlier three PRs merged. Their final PR heads passed 18 workflows. The 30 local release checks still pass. Verify each updated draft separately.",
-      "remaining": "Check all follow-up CI jobs and the P08 concurrency and memory risk. Retain the earlier browser layout evidence as historical.",
+      "updated": "2026-12-19",
+      "progress": "The original reconnect test reproduced a false cancellation. The corrected case produces zero requests. The guarded launcher now requires cancellation, listing removal, selection, OAuth and settings tests. 1,531 tests passed across 65 files, plus 30 separate release checks. Both TypeScript checks passed. The guard blocked 25 planned attempts with no unexpected denials or missing probes.",
+      "remaining": "Register the migration to the owning draft and verify hosted CI on that revision. Resolve the P08 concurrency and memory risk. Keep live testing on hold.",
       "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
-      "evidence": "Stage 0 evidence bundle · Stage-0-verification.md · G03-current-layouts.json",
-      "revision": "18 Dec releases · Echelon bd3c101e · Club 484e6ce3 · Archon 44647a1b · Follow-up CI tracked separately",
+      "evidence": "docs/dropship/stage0-recovery.md · Private isolated run results",
+      "revision": "Echelon 332899e93 · local code, pending migration and hosted CI",
       "reviewer": "Owner"
     },
     {
@@ -134,9 +134,9 @@
         "archon/server/jobs/carrier-tracking-sync.ts#L59-L80",
         "archon/server/sync/api-client.ts#L416-L443"
       ],
-      "updated": "2026-12-18",
-      "progress": "Owner chose Archon-OS only on 18 December. External monitoring is out of scope. Archon passed 39 tests locally and on GitHub including reminder delivery after failed fallback, loss of the owner role, stale readings and relapse. Device delivery remains unverified.",
-      "remaining": "Check Web Push delivery to the owner, acknowledgment and recovery in an isolated Archon build. Confirm Shopify and eBay test permissions. Keep customer delivery off. No external service setup.",
+      "updated": "2026-12-19",
+      "progress": "Archon-OS only. Deployed v524 contains the monitor. The migration and structural checks passed. On Dec 18 at 20:36 UTC there were zero cycles and zero devices. The enable setting was empty or absent and both sides lacked the monitor token. Owner phone delivery was inactive in that sample. Earlier Archon tests covered 39 cases.",
+      "remaining": "Authorize and configure the owner-only monitoring connection, enroll the iPhone and verify receipt, reminder, acknowledgment, recovery and relapse with customer delivery off. A shared outage can silence both apps.",
       "finding": "Archon can monitor Echelon while Archon is running. A shared hosting outage or a stopped Archon process can silence alerts.",
       "guides": [
         "Shopify approvals",
@@ -145,8 +145,8 @@
         "eBay request headers",
         "Twilio toll-free use cases"
       ],
-      "evidence": "archon/docs/dropship-monitor.md · archon/server/dropship-monitor/monitor.postgres.test.ts",
-      "revision": "18 Dec releases · Echelon bd3c101e · Club 484e6ce3 · Archon 44647a1b · Follow-up CI tracked separately",
+      "evidence": "Private Stage 0 release evidence · Dec 19 review",
+      "revision": "Echelon #2237 v3705 3b06d098 · Club #306 v1631 c4f4a4dc · Archon v524 44647a1b last checked Dec 18",
       "reviewer": "Owner"
     },
     {
@@ -165,12 +165,12 @@
         "client/src/pages/dropship-admin/PartnerLifecycleOpsTab.tsx#L325-L350",
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1470-L1567"
       ],
-      "updated": "2026-12-18",
-      "progress": "Current Heroku release revisions contain both retirement paths. No older web process appeared in the sample. Club #306 refused all five reset attempts in the first offline CI rehearsal. Echelon refuses new writes after valid staff step-up. No production command was issued.",
-      "remaining": "Verify the full session and middleware paths in isolation. Exclude old workers and unsafe rollback targets. Club v1629 accepts the retired command. Never verify by trying a production wipe.",
+      "updated": "2026-12-19",
+      "progress": "Verified the merged releases still include the retired reset paths. Club used PostgreSQL sessions and browser origin checks in CI. Seven reset attempts produced two 401s, two 403s and three 409s. Revoked session removal was verified. Echelon refused new writes after valid finance step-up. Neither run touched a live account.",
+      "remaining": "Verify Echelon's full staff session path, deployed browser behavior, old-worker exclusion and rollback enforcement. Club v1629 accepts the retired command. Never issue a production wipe.",
       "finding": "Club targets non-free plans. Echelon can clear listing links, credentials and funds without proving marketplace withdrawal. Reset options can be preselected.",
-      "evidence": "Stage 0 evidence bundle · Stage-0-history.md · Club #306 · scripts/dropship-reset-audit/README.md",
-      "revision": "18 Dec releases · Echelon bd3c101e · Club 484e6ce3 · Archon 44647a1b · Follow-up CI tracked separately",
+      "evidence": "Private Stage 0 release evidence · Dec 19 review",
+      "revision": "Echelon #2237 v3705 3b06d098 · Club #306 v1631 c4f4a4dc · Archon v524 44647a1b last checked Dec 18",
       "reviewer": "Owner"
     },
     {
@@ -189,12 +189,12 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1719-L1757",
         "server/modules/dropship/infrastructure/dropship-marketplace-order-cancel.repository.ts#L545-L588"
       ],
-      "updated": "2026-12-18",
-      "progress": "Both locally ended eBay items share one reset clock. The seller connection was disconnected at a later reset. The earlier matching order has reconciled .ops principal, a dispatch timestamp and completed tracking. A different test-marked intake lacked an item ID. An admin recorded its return as received before the verified reset closure. No linked debit, inspection or return credit was found for that case.",
-      "remaining": "Verify seller status and any later orders independently. Confirm the stopped order and return against original test or warehouse evidence. Missing fields cannot establish physical receipt or justify a corrective entry.",
+      "updated": "2026-12-19",
+      "progress": "Dec 19 seller review matched nine of ten intakes by order and item. The accepted .ops order was delivered and its debit reconciled. Six reset-cancelled rows and one failed import were delivered. One other reset row was canceled on eBay. None of the ten met the cancellation queue status conditions. Seller Hub showed both original items active. With owner approval, both were ended manually. eBay confirmed each and the other 181 item numbers remained active. No sale of either item appeared after Dec 14.",
+      "remaining": "Both withdrawals are closed. Track automated withdrawal at P09. Confirm whether the eight nonaccepted records were independent seller orders and whether a parcel arrived for the Aug 8 receipt. No replays, billing, shipping or cancellation from old flags.",
       "finding": "The optional warehouse stop can happen before reset replay detection. A later rollback cannot undo that external action.",
-      "evidence": "Stage 0 evidence bundle · Stage-0-history.md · scripts/dropship-reset-audit/README.md · Private aggregate review",
-      "revision": "18 Dec releases · Echelon bd3c101e · Club 484e6ce3 · Archon 44647a1b · Follow-up CI tracked separately",
+      "evidence": "Private Stage 0 release evidence · Dec 19 review",
+      "revision": "Echelon #2237 v3705 3b06d098 · Club #306 v1631 c4f4a4dc · Archon v524 44647a1b last checked Dec 18",
       "reviewer": "Owner"
     },
     {
@@ -763,6 +763,35 @@
       "reviewer": "Owner"
     },
     {
+      "id": "P09",
+      "stage": 2,
+      "title": "Confirm marketplace withdrawal before closing a store",
+      "lead": "Catalog",
+      "status": "In progress",
+      "dependencies": [
+        "P01",
+        "P02",
+        "P05",
+        "P06"
+      ],
+      "work": "For a planned disconnect, confirm the vendor’s choice about .ops listings and freeze new publication. Queue only verified managed items. Read back each marketplace and reconcile any sales during withdrawal. Show confirmed and unresolved counts. If authorization is revoked, stop using it immediately. Track outstanding items and provide scoped manual instructions. An outage or a listing change never authorizes order cancellation.",
+      "passCondition": "Prove withdrawal and readback on a dedicated eBay sandbox and an external Shopify development store. Exercise a lost response, restart, access revoked, delayed sale, relist, vendor edits, shared product and outage. No duplicate or wrong-store writes, missed orders or cancellation. No false success for a still-live listing. Verify one actionable vendor summary for unresolved items and an internal Archon alert.",
+      "source": [
+        "server/modules/dropship/infrastructure/dropship-withdrawal-queue.ts#L1",
+        "server/modules/dropship/infrastructure/dropship-withdrawal.repository.ts#L1",
+        "server/modules/dropship/infrastructure/dropship-ebay-withdrawal.provider.ts#L58",
+        "server/modules/dropship/infrastructure/dropship-shopify-withdrawal.provider.ts#L127",
+        "server/modules/dropship/__tests__/integration/dropship-withdrawal.integration.test.ts#L1"
+      ],
+      "updated": "2026-12-19",
+      "revision": "Echelon 332899e93 · local code, pending migration and hosted CI",
+      "reviewer": "Owner",
+      "evidence": "docs/dropship/stage0-recovery.md · Private isolated run results",
+      "finding": "Two locally ended listings remained active until removed manually. The reviewed store disconnect path did not require marketplace confirmation before credential removal.",
+      "progress": "Local code now requests consent, prevents conflicting pushes and queues individual eBay withdrawals or Shopify drafts. On lost replies, it reads the marketplace before allowing completion. Settings shows progress and scoped rechecks. Unresolved orders, ownership and access stop disconnection.",
+      "remaining": "Verify isolated seller credentials, final order capture, manual relisting, access revocation, shared ownership and off-sale readback on both vendor platforms. Prove worker operation, alert delivery and historical identity resolution before launch."
+    },
+    {
       "id": "O06",
       "stage": 2,
       "title": "Verify warehouse reservations and shipping destinations under contention",
@@ -886,7 +915,8 @@
         "server/modules/dropship/infrastructure/dropship-order-cancellation.repository.ts#L70-L88",
         "server/modules/dropship/application/dropship-order-cancellation-service.ts#L175-L191",
         "server/modules/dropship/infrastructure/dropship-shopify-order-cancellation.provider.ts#L78-L114",
-        "server/modules/dropship/application/dropship-order-cancellation-service.ts#L175-L191"
+        "server/modules/dropship/application/dropship-order-cancellation-service.ts#L175-L191",
+        "server/modules/dropship/__tests__/integration/dropship-ebay-order-intake-recovery.integration.test.ts#L447"
       ],
       "finding": "The eBay check uses saved items. Shopify receives an unknown ownership result that passes the current guard. A simulated mixed Shopify order reached the mock provider.",
       "guides": [
@@ -894,10 +924,10 @@
         "eBay whole-order scope"
       ],
       "reviewer": "Owner",
-      "progress": "Mixed orders reached neither simulated provider. Unknown ownership is refused, which holds Shopify cancellations for review until current ownership is provable.",
-      "updated": "2026-12-18",
-      "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
-      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
+      "progress": "The isolated mixed eBay and Shopify cases reached neither provider. Reconnect, revoked authority, superseded attempts and a newly settled debit were checked. Live ownership evidence remains a separate gate.",
+      "updated": "2026-12-19",
+      "evidence": "docs/dropship/stage0-recovery.md · Private isolated run results",
+      "revision": "Echelon 332899e93 · local code, pending migration and hosted CI",
       "remaining": "Require current complete order reads, exclusive seller authorization and pre-dispatch stop checks for both platforms. The eBay check still relies on captured listing evidence. Validate outage-adjusted deadlines before activation."
     },
     {
@@ -1067,7 +1097,7 @@
       "stage": 3,
       "title": "Protect deadlines across downtime",
       "lead": "Payments",
-      "status": "Planned",
+      "status": "In progress",
       "dependencies": [
         "F02",
         "N01",
@@ -1078,10 +1108,16 @@
       "source": [
         "server/modules/dropship/infrastructure/dropship-order-processing-runner.ts#L209-L249",
         "server/modules/dropship/infrastructure/dropship-payment-hold-expiration.repository.ts#L54-L106",
-        "server/modules/dropship/infrastructure/dropship-order-processing-runner.ts#L131-L151"
+        "server/modules/dropship/infrastructure/dropship-order-processing-runner.ts#L131-L151",
+        "server/modules/dropship/domain/order-cancellation-authorization.ts#L35"
       ],
       "finding": "Expiry runs before funding retries. A due hold can be cancelled before a wallet recheck. The local recovery probe reproduced expiry after a missed interval.",
-      "reviewer": "Owner"
+      "reviewer": "Owner",
+      "updated": "2026-12-19",
+      "revision": "Echelon 332899e93 · local code, pending migration and hosted CI",
+      "evidence": "docs/dropship/stage0-recovery.md · Private isolated run results",
+      "progress": "The previously failing synthetic reconnect now keeps the order in store recovery review. Identical replay is held, changed payloads conflict and manual cancellation retry requires evidence. This does not establish deadline protection.",
+      "remaining": "Verify safe disposition of held orders. Exercise outage-adjusted payment deadlines, delayed deposits and overlapping outages before enabling time-based cancellation."
     },
     {
       "id": "O10",
@@ -1415,7 +1451,8 @@
       "status": "Planned",
       "dependencies": [
         "V03",
-        "V04"
+        "V04",
+        "P09"
       ],
       "work": "Before any live pilot, sign the exact build, owners, provider evidence, destinations, caps, cutoffs and rollback drill. Rehearse pausing writes per store and operation while preserving evidence, inbound capture and safe recovery.",
       "passCondition": "Prove both automatic and staff-triggered work honor pauses. After separate authorization reconcile the first capped orders through delivery and any adjustments. Expand only with no duplicate, wrong-store, unmanaged stock or money exceptions.",
@@ -1428,9 +1465,9 @@
       "reviewer": "Owner"
     }
   ],
-  "updated": "2026-12-18",
-  "releaseDecision": "Live testing on hold.",
-  "summary": "Stage 0 · Historical order and return traced · Isolated testing only",
+  "updated": "2026-12-19",
+  "releaseDecision": "Isolated tests only. No live stores, payments, shipping or order actions. Owner sign-off remains open.",
+  "summary": "Stage 0 · Reconnect and removal safeguards passed 1,531 isolated tests and 30 release checks · Connected testing on hold",
   "guides": {
     "Shopify approvals": "https://shopify.dev/docs/apps/launch/distribution",
     "Customer data access": "https://shopify.dev/docs/apps/launch/protected-customer-data",
