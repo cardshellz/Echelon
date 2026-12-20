@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MAX_EBAY_CATEGORY_NAME_LENGTH, MAX_EBAY_CATEGORY_PATH_DEPTH } from "../../../../../shared/dropship/ebay-category-rules";
 import { MAX_DESCRIPTION_TEXT_LENGTH, MAX_TEMPLATE_TEXT_LENGTH } from "../../../../../shared/dropship/listing-content";
 import {
@@ -23,10 +23,10 @@ import {
   listingConversionChildKey,
   listingSettingChildKey,
 } from "../../domain/listing-setting-values";
+import * as listingColumns from "../../infrastructure/dropship-listing-setting-shared.repository";
 import {
   LISTING_SETTING_VALUE_COLUMN_TYPES,
   PRODUCT_LISTING_SETTING_VALUE_COLUMNS,
-  productValuesToColumns,
   type ListingSettingWriteScope,
 } from "../../infrastructure/dropship-listing-setting-shared.repository";
 import {
@@ -113,7 +113,7 @@ interface LedgerRow {
 
 /** What PostgreSQL hands back for a revision's value columns: jsonb arrays parsed again, every other column as written. */
 function storedColumns(values: ProductListingSettingValues): Record<string, unknown> {
-  return JSON.parse(JSON.stringify(productValuesToColumns(values))) as Record<string, unknown>;
+  return JSON.parse(JSON.stringify(listingColumns.productValuesToColumns(values))) as Record<string, unknown>;
 }
 
 function currentRow(productId: number, revisionId: number, values: ProductListingSettingValues): Record<string, unknown> {
@@ -331,7 +331,7 @@ describe("saveProductListingSettingWithClient", () => {
     ]);
     expect(client.calls[0].params).toEqual([VENDOR, KEY]);
     expect(client.calls[1].params).toEqual([VENDOR, STORE, [PRODUCT]]);
-    const columns = productValuesToColumns(after);
+    const columns = listingColumns.productValuesToColumns(after);
     expect(client.calls[2].params).toEqual([
       VENDOR, STORE, PRODUCT, 31,
       ...PRODUCT_LISTING_SETTING_VALUE_COLUMNS.map((column) => {
@@ -682,6 +682,40 @@ describe("saveProductListingSettingsBulkWithClient", () => {
     expect(result.changed.map((entry) => entry.productId)).toEqual(ids);
     expect(new Set(result.changed.map((entry) => entry.revisionId)).size).toBe(ids.length);
     expect(result.unchangedProductIds).toEqual([]);
+  });
+
+  it("prepares only the pending revision batch plus one lookahead and stops on a failed second insert", async () => {
+    const client = new ScriptedClient();
+    const columns = storedColumns(largestValues());
+    // As above, enough data for at least three inserts. The last batch must never be prepared.
+    const targets = Array.from({ length: 250 }, (_, index) => {
+      const productId = index + 1;
+      const expectedRevisionId = productId + 100_000;
+      client.current.set(productId, { product_id: productId, revision_id: expectedRevisionId, ...columns, created_at: EARLIER });
+      return { productId, expectedRevisionId };
+    });
+    const failure = new Error("second revision insert failed");
+    const query = client.query.bind(client);
+    const mapped = vi.spyOn(listingColumns, "productValuesToColumns");
+    try {
+      let inserts = 0;
+      let submitted = 0;
+      client.query = async <T>(text: string, params: unknown[] = []) => {
+        if (normalize(text) === SQL.bulkRevisionInsert) {
+          submitted += (JSON.parse(String(params[7])) as unknown[]).length;
+          expect(mapped.mock.calls.length).toBeLessThanOrEqual(submitted + 1);
+          inserts += 1;
+          if (inserts === 2) throw failure;
+        }
+        return query<T>(text, params);
+      };
+      await expect(saveProductListingSettingsBulkWithClient(asClient(client), SCOPE,
+        bulkInput(targets, { storeShelf: { mode: "none" } }))).rejects.toBe(failure);
+      expect(mapped.mock.calls.length).toBeLessThan(targets.length);
+      expect(client.writtenTables()).toEqual(["dropship.dropship_product_listing_setting_requests", REVISIONS_TABLE]);
+    } finally {
+      mapped.mockRestore();
+    }
   });
 
   it("audits only the changed settings, texts by digest", async () => {

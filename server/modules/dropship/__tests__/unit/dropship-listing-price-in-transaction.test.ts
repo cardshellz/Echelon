@@ -52,6 +52,46 @@ describe("saveListingPriceInTransaction", () => {
     };
   });
 
+  it("keeps only one authorization read in flight on the transaction client", async () => {
+    let active = 0;
+    let peak = 0;
+    async function track<T>(read: Promise<T>): Promise<T> {
+      active += 1;
+      peak = Math.max(peak, active);
+      try {
+        return await read;
+      } finally {
+        active -= 1;
+      }
+    }
+    const catalog = tx.catalog;
+    const tracked: Catalog = {
+      loadStoreContext: (input) => track(catalog.loadStoreContext(input)),
+      listCatalogCandidates: (ids) => track(catalog.listCatalogCandidates(ids)),
+      listCatalogExposureRules: () => track(catalog.listCatalogExposureRules()),
+      listPickedVariantIds: (vendorId, ids) => track(catalog.listPickedVariantIds(vendorId, ids)),
+      listVariantOverrides: (input) => track(catalog.listVariantOverrides(input)),
+      listExistingListings: (input) => track(catalog.listExistingListings(input)),
+      listPricingPolicies: () => track(catalog.listPricingPolicies()),
+    };
+    await saveListingPriceInTransaction({ ...tx, catalog: tracked }, TARGET, save({ priceCents: 1499 }), PARENT_HASH, NOW);
+    expect(peak).toBe(1);
+    for (const read of Object.values(catalog)) expect(read).toHaveBeenCalledTimes(1);
+    expect(tx.save).toHaveBeenCalledTimes(1);
+  });
+
+  const reads = ["listCatalogCandidates", "listCatalogExposureRules", "listPickedVariantIds",
+    "listVariantOverrides", "listExistingListings", "listPricingPolicies"] as const;
+  it.each(reads)("stops authorization at the first rejected read (%s)", async (failed) => {
+    const failure = new Error("authorization read failed");
+    vi.mocked(tx.catalog[failed]).mockRejectedValueOnce(failure);
+    await expect(saveListingPriceInTransaction(tx, TARGET, save({ priceCents: 1499 }), PARENT_HASH, NOW)).rejects.toBe(failure);
+    for (const later of reads.slice(reads.indexOf(failed) + 1)) expect(tx.catalog[later]).not.toHaveBeenCalled();
+    expect(tx.loadReplay).not.toHaveBeenCalled();
+    expect(tx.loadSaved).not.toHaveBeenCalled();
+    expect(tx.save).not.toHaveBeenCalled();
+  });
+
   it("refuses inherit that would leave a priced size with no price, before any write", async () => {
     candidate.defaultRetailPriceCents = null;
     vi.mocked(tx.loadSaved).mockResolvedValue(saved({ revisionId: 4, overridePriceCents: 1499, pricingMode: "fixed" }));

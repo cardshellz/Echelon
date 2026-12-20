@@ -224,11 +224,9 @@ const ebayValueBytes = (ebay: EbayRowValues) => Buffer.byteLength([ebay.category
  * Opt-in heap diagnostics (`DROPSHIP_W6_HEAP_DIAGNOSTICS=1`), off in CI: the
  * forced collections below, W6's live-heap runs (the inputs of plan 3.10's
  * rule, which judges the live heap and needs the forced collections) and
- * W6's diagnostic runs. They add over half a minute of 10,000-product runs
- * that assert nothing about the heap, and setting a V8 flag after start is
- * documented as unpredictable, which a one-off measurement accepts and a
- * permanent suite need not. 9d's measurements of the rule were taken with
- * them on; in CI the stop-rule line logs the allocated figures only.
+ * W6's diagnostic runs. The isolated --bulk-memory run checks retained heap on
+ * the six text edges and the combined text + eBay edit. Regular CI logs the
+ * allocated figures without forcing garbage collection.
  */
 const HEAP_DIAGNOSTICS = process.env.DROPSHIP_W6_HEAP_DIAGNOSTICS === "1";
 
@@ -236,8 +234,7 @@ const HEAP_DIAGNOSTICS = process.env.DROPSHIP_W6_HEAP_DIAGNOSTICS === "1";
  * With the diagnostics on, a full collection before each measurement, so its
  * baseline is the live heap and not an earlier case's garbage. The runner
  * starts Node without --expose-gc; V8 exposes `gc` to a new context once the
- * flag is set. Off, or when that fails, there is no collection and the
- * numbers stay indicative, as they always are: nothing asserts them.
+ * flag is set. An unavailable collector must fail a requested live check.
  */
 const collectGarbage: (() => void) | null = HEAP_DIAGNOSTICS ? (() => {
   try {
@@ -1650,6 +1647,8 @@ describeDatabase.sequential("listing-settings writes on PostgreSQL (plan PR 9)",
      * - (d1), (d2) the same bytes set by the patch on 10,000 products with nothing stored.
      * A string with any character above U+00FF is held at two bytes per character, so the U+2019 edges are the heap's worst.
      */
+    const LIMIT_MIB = 128;
+    const BYTES_PER_MIB = 1_048_576;
     const P9_TEXT = `${"a".repeat(3_999)}’`;
     const P9_PRODUCT_BYTES = 2 * Buffer.byteLength(P9_TEXT, "utf8");
     const P9_PRODUCTS = Math.floor(MAX_BULK_TEXT_BYTES / P9_PRODUCT_BYTES);
@@ -1753,6 +1752,14 @@ describeDatabase.sequential("listing-settings writes on PostgreSQL (plan PR 9)",
         return answer;
       }, extra);
 
+      // Compare raw bytes. Rounding the diagnostic to one decimal place could hide a small overrun.
+      // The combined case has its own ceiling check and does not change the text-only sizing formula.
+      if (probe && (edge === COMBINED_EDGE || TEXT_EDGES.includes(edge))) {
+        const peak = probe.peakBytes();
+        if (peak === null) throw new Error(`No live heap sample for ${edge.label}`);
+        expect(peak - liveStart, edge.label).toBeLessThanOrEqual(LIMIT_MIB * BYTES_PER_MIB);
+      }
+
       expect(result).toMatchObject({ outcome: "changed", productCount: edge.products, changedProductCount: edge.products, clearedSizeCount: 0 });
       expect(log.info).toHaveBeenCalledWith("dropship.listing_settings.products_bulk_saved", expect.objectContaining({
         text_bytes: textBytes, product_count: edge.products, changed_count: edge.products }));
@@ -1803,7 +1810,6 @@ describeDatabase.sequential("listing-settings writes on PostgreSQL (plan PR 9)",
     }
 
     it("computes the heavy-write stop rule from this run's measurements (plan 3.10; logged, not asserted)", () => {
-      const LIMIT_MIB = 128;
       /** P9's budget and the rule's ceiling: the rule never raises the budget above it. */
       const CEILING_BYTES = 30_000_000;
       const allocatedOf = (label: string) => measurements.find((entry) => entry.measurement === label)?.heapUsedPeakDeltaMiB ?? null;

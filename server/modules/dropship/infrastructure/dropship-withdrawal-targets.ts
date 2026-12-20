@@ -17,6 +17,7 @@ export const requestSchema = z.object({
   version: key,
   scope: z.enum(["disconnect", "selection"]),
   state: z.enum(["pending", "review", "finished"]),
+  next_at: z.date(),
   platform: z.enum(["ebay", "shopify"]),
   account_id: z.string(),
   environment: z.string(),

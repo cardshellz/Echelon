@@ -40,7 +40,7 @@ export function createDropshipListingEndServiceFromEnv(environment: NodeJS.Proce
   return new DropshipListingEndService({
     withdrawNext: async () => {
       withdrawals ??= new DropshipWithdrawalService({
-        repo: new PgWithdrawalRepository(pool),
+        repo: new PgWithdrawalRepository(pool, systemDropshipListingPreviewClock),
         clock: systemDropshipListingPreviewClock,
         logger: createDropshipPlatformLogger("dropship.withdrawal"),
         notifications: createDropshipNotificationServiceFromEnv(),

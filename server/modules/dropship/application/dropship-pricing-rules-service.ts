@@ -120,11 +120,11 @@ export class DropshipPricingRulesService {
     if (!groupEdit.allowed) throw olderGroupRulesClosed(storeConnectionId, "pricing", groupEdit);
     const selected = await loadSelectedCandidates(tx, now);
     const ids = selected.map((row) => row.productVariantId);
-    const [saved, listings, costs, guardrails] = await Promise.all([
-      tx.catalog.listSavedListingPrices({ vendorId: tx.vendorId, storeConnectionId, productVariantIds: ids }),
-      tx.catalog.listExistingListings({ storeConnectionId, productVariantIds: ids }),
-      tx.costs.loadProductCosts({ vendorId: tx.vendorId, productVariantIds: ids }), tx.catalog.listPricingPolicies(),
-    ]);
+    // The catalog and cost readers share one client. Keep the cost read's savepoint exclusive to that read.
+    const saved = await tx.catalog.listSavedListingPrices({ vendorId: tx.vendorId, storeConnectionId, productVariantIds: ids });
+    const listings = await tx.catalog.listExistingListings({ storeConnectionId, productVariantIds: ids });
+    const costs = await tx.costs.loadProductCosts({ vendorId: tx.vendorId, productVariantIds: ids });
+    const guardrails = await tx.catalog.listPricingPolicies();
     const layers = await tx.loadRuleLayers(selected);
     const savedById = new Map(saved.map((row) => [row.productVariantId, row]));
     const listingById = new Map(listings.map((row) => [row.productVariantId, row]));

@@ -19,6 +19,17 @@ server test paths with forward slashes, for example
 node scripts/dropship-stage0/run.mjs server/modules/dropship/__tests__/unit/dropship-ebay-listing-end.adapter.test.ts
 ```
 
+To include the full listing-settings PostgreSQL suite and its opt-in heap measurements, run
+`node scripts/dropship-stage0/run.mjs --bulk-memory`. The same network probes, no-skip rule
+and disposable database restrictions apply. A missing live sample or more than 128 MiB
+of retained growth fails the six text cases and the combined 10,000-product edit with
+30,000,000 text bytes and typical eBay settings. Measurements follow forced collection
+at revision inserts and commit. Allocation spikes during serialization, process RSS
+and concurrent workers require separate capacity checks. Regular CI uses the deterministic
+writer test to check that only the current batch and one lookahead record are serialized.
+The isolated Linux workflow adds the full measurements on manual runs, when a PR
+touches the listed settings paths, runner or workflow, or if the diff is unavailable.
+
 The launcher creates a fresh SCRAM-authenticated loopback cluster. It checks the
 postmaster's port, listener and readiness, provisions an unprivileged test login and
 two empty databases, then starts Vitest with an explicit environment. The credential
@@ -77,6 +88,32 @@ Retain the checked-out revision and the successful job log with two
 `STAGE0_NETWORK` records surrounding `STAGE0_REHEARSAL`. The standalone
 `node --test scripts/dropship-stage0/verify-network.test.mjs` command tests
 the policy and a loopback control. It cannot supply that job evidence.
+
+## Compare rollback sources before scheduling a release
+
+Use Node 24.2 or later and a trusted copy of `check-rollback.mjs` outside the candidate.
+Run each comparison in the corresponding local repository with both commits available.
+The first SHA must be the full revision that passed the current rehearsal, obtained from
+the release record. The second is the proposed target. Never substitute an unverified
+revision as the reference. Do not execute the candidate to perform this comparison.
+
+```sh
+node "$TRUSTED_STAGE0/check-rollback.mjs" echelon "$TESTED_ECHELON_SHA" "$TARGET_ECHELON_SHA"
+node "$TRUSTED_STAGE0/check-rollback.mjs" club "$TESTED_CLUB_SHA" "$TARGET_CLUB_SHA"
+```
+
+The script reads Git objects without fetching. It compares the protected source trees and
+requires the Echelon #2238 or Club #305 merge in both histories. Changed or missing
+entries or older history block the comparison (exit 1). Missing Git objects, invalid
+arguments or a failed lookup also stop the check (nonzero). Keep the current controls
+in place and rehearse a forward repair when any check fails. A match (exit 0) covers
+only the paths listed in `scope`. Record the JSON with the release evidence.
+
+This comparison cannot verify that either SHA was actually tested, authenticate a built
+artifact, enforce permissions on the hosting platform or validate configuration and
+in-flight calls. It never approves a deployment. Follow the
+[rollback procedure](../../docs/dropship/stage0-recovery.md#rollback-and-recovery)
+even on a match.
 
 ## Limits
 
