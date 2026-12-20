@@ -91,6 +91,19 @@ awaits the six reads in sequence and stops on the first error. The regression ob
 six simultaneous reads before and one after. All ten targeted size-price cases passed
 with deprecation tracing enabled and the original warning disappeared.
 
+A separate warning came from `DropshipPricingRulesService.buildImpact` during a
+profile review. The catalog and cost readers get the same client in
+`PgDropshipPricingRulesRepository.execute`. The four price, listing, cost and policy
+reads now run in sequence. This keeps the cost reader's savepoint local to its work.
+Both the review and apply regressions failed before the fix. All 19 targeted PostgreSQL
+cases passed without the warning afterward.
+
+The isolated Windows worker also ran both combined edit cases with the two V8 limits
+from `scripts/start-web.sh` (384 MiB old space and 16 MiB semi-space). Retained growth
+was 101.4 MiB. The worker reported a high-water resident set of 406,288 KiB, or
+396.8 MiB. Its baseline includes the test runner and excludes the web app and its
+background jobs. This cannot establish headroom under concurrent production traffic.
+
 ## Rollback and recovery
 
 **Block a return to Echelon v3705 or earlier and Club v1629 or earlier.** In isolated

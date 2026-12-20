@@ -49,6 +49,36 @@ describe("store pricing review and approval", () => {
     const result = await review();
     return service.applyForMember("member-1", 22, { reviewId: result.reviewId, reviewHash: result.reviewHash, idempotencyKey: "apply-1" });
   }
+  it("serializes impact reads on the transaction client for review and apply", async () => {
+    candidates = candidates.slice(0, 2);
+    const events: string[] = [];
+    async function track<T>(name: string, result: T): Promise<T> {
+      events.push(name);
+      // A second read started in the same turn would precede this completion.
+      await Promise.resolve();
+      events.push(name + " done");
+      return result;
+    }
+    vi.mocked(tx.catalog.listSavedListingPrices).mockImplementation(() => track("prices", settings));
+    vi.mocked(tx.catalog.listExistingListings).mockImplementation(() => track("listings", []));
+    vi.mocked(tx.costs.loadProductCosts).mockImplementation(({ productVariantIds }) =>
+      track("costs", new Map(productVariantIds.map((id) => [id, currentCost]))));
+    vi.mocked(tx.catalog.listPricingPolicies).mockImplementation(() => track("policies", []));
+    const sequence = ["prices", "prices done", "listings", "listings done", "costs", "costs done", "policies", "policies done"];
+    await expect(apply()).resolves.toEqual({ revisionId: 1, idempotentReplay: false });
+    expect(events).toEqual([...sequence, ...sequence]);
+    expect(stored!.rows.map(row => [row.productVariantId, row.priceCents])).toEqual([[1, 1152], [2, 1152]]);
+  });
+  it("stops impact reads before loading costs and policies if the listings read fails", async () => {
+    candidates = candidates.slice(0, 1);
+    const failure = new Error("listing read failed");
+    vi.mocked(tx.catalog.listExistingListings).mockRejectedValueOnce(failure);
+    await expect(review()).rejects.toBe(failure);
+    expect(tx.costs.loadProductCosts).not.toHaveBeenCalled();
+    expect(tx.catalog.listPricingPolicies).not.toHaveBeenCalled();
+    expect(tx.loadRuleLayers).not.toHaveBeenCalled();
+    expect(tx.storeReview).not.toHaveBeenCalled();
+  });
   it("reviews all 1,000 selected listings and returns only a 50-row page", async () => {
     const result = await review();
     expect(result.summary).toEqual({ total: 1000, changed: 1000, preserved: 0, blocked: 0 });
