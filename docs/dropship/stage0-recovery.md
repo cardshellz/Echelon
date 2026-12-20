@@ -79,6 +79,18 @@ retained-growth limit using unrounded bytes. These samples can miss synchronous 
 during a join. They do not cap process RSS. P08 still needs sustained concurrent load
 with the full pricing and packaging dependencies on the deployment platform.
 
+A separate disposable PostgreSQL fault test injected a database exception into batch
+two after observing 2,208 revisions and one request. Both directions of `EXCEPT ALL`
+matched the original contents of all four tables after rollback. The same key then
+committed five batches with one ledger entry, 10,000 changed products and 10,000
+audits. Replay returned the same request ID with no write statements.
+
+The same suite exposed a PostgreSQL driver warning on size-price saves. The price
+transaction builds its reader from one guarded client. `authorizeListingPrice` now
+awaits the six reads in sequence and stops on the first error. The regression observed
+six simultaneous reads before and one after. All ten targeted size-price cases passed
+with deprecation tracing enabled and the original warning disappeared.
+
 ## Rollback and recovery
 
 **Block a return to Echelon v3705 or earlier and Club v1629 or earlier.** In isolated

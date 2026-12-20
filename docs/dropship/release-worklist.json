@@ -81,7 +81,7 @@
       "remaining": "Use fresh fixtures. Verify a dedicated Shopify development store, eBay sandbox, provider test funding and a no-ship destination. Prove permission boundaries and joint end-to-end isolation.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
       "evidence": "docs/dropship/stage0-recovery.md · December 20 isolated checks",
-      "revision": "Echelon follow-up to #2238 · codex/dropship-bulk-memory-rollback",
+      "revision": "Echelon draft #2239",
       "reviewer": "Owner"
     },
     {
@@ -100,11 +100,11 @@
         "server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts#L223-L241"
       ],
       "updated": "2026-12-20",
-      "progress": "All eight workflows passed on d72078b35 before PR #2238 merged. The follow-up passed 30 release checks, server test type checking and 1,977 guarded tests. The memory regression caught all 250 records being mapped ahead of the first batch. The withdrawal regression caught an expired claim receiving a send grant.",
+      "progress": "All eight workflows passed on d72078b35 before PR #2238 merged. The follow-up passed 30 release checks, server test type checking and 1,977 guarded tests. The memory regression caught all 250 records being mapped ahead of the first batch. The withdrawal regression caught an expired claim receiving a send grant. Six simultaneous price authorization reads on one PostgreSQL client now run one at a time. All 10 targeted size-price cases passed without the earlier driver warning. CI discovery now passes after restoring the standard rehearsal command.",
       "remaining": "Require the hosted checks on the follow-up revision. Verify P08 under production-like concurrent load. Review any skipped coverage and obtain owner sign-off.",
       "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
       "evidence": "docs/dropship/stage0-recovery.md · December 20 isolated checks",
-      "revision": "Echelon follow-up to #2238 · codex/dropship-bulk-memory-rollback",
+      "revision": "Echelon draft #2239",
       "reviewer": "Owner"
     },
     {
@@ -170,7 +170,7 @@
       "remaining": "Enforce rollback restrictions outside the candidate, verify denial at the direct origin and deployed browsers, and rehearse draining stale workers and restoring protected code. A manual platform rollback bypasses the local comparison. Never run an account wipe.",
       "finding": "Club targets non-free plans. Echelon can clear listing links, credentials and funds without proving marketplace withdrawal. Reset options can be preselected.",
       "evidence": "docs/dropship/stage0-recovery.md · December 20 isolated checks",
-      "revision": "Echelon follow-up to #2238 · codex/dropship-bulk-memory-rollback · Club #306 v1631",
+      "revision": "Echelon draft #2239 · Club #306 v1631",
       "reviewer": "Owner"
     },
     {
@@ -569,10 +569,10 @@
       ],
       "finding": "The catalog memory check exceeded 64 MiB twice in three runs. A locale-sensitive arrivals suite changed results across isolated PostgreSQL clusters. A leak is unproven.",
       "reviewer": "Owner",
-      "progress": "Reproduced a 67,435,608-byte heap increase on a 30,000-size ID read. After processing decisions one at a time and capping retained IDs, three fresh isolated runs passed the original 64 MiB and 5 s limits. The largest serial increase was 46.8 MiB. Four overlapping reads reached 96.99 MiB combined. Reads sharing the pricing transaction now run in sequence. Hosted PostgreSQL on 8b01b4eae passed all seven catalog cases. The 30,000-size page used 24.3 MiB of additional heap in that run. The combined edit of 10,000 products and 30,000,000 text bytes measured 140.1 and 124.3 MiB before the fix. Both new runs retained 102.0 MiB. Temporary allocation reached 266.4 MiB. All six text cases and the combined edit now assert the 128 MiB retained-growth ceiling in the opt-in run.",
+      "progress": "Reproduced a 67,435,608-byte heap increase on a 30,000-size ID read. After processing decisions one at a time and capping retained IDs, three fresh isolated runs passed the original 64 MiB and 5 s limits. The largest serial increase was 46.8 MiB. Four overlapping reads reached 96.99 MiB combined. Reads sharing the pricing transaction now run in sequence. Hosted PostgreSQL on 8b01b4eae passed all seven catalog cases. The 30,000-size page used 24.3 MiB of additional heap in that run. The combined edit of 10,000 products and 30,000,000 text bytes measured 140.1 and 124.3 MiB before the fix. Both new runs retained 102.0 MiB. Temporary allocation reached 266.4 MiB. All six text cases and the combined edit now assert the 128 MiB retained-growth ceiling in the opt-in run. A forced failure on the second insert restored all four tables exactly. A retry saved 10,000 linked revisions with one ledger row. The same key then replayed with zero writes.",
       "remaining": "Verify Linux results, simultaneous sellers, sustained throughput, full pricing and packaging dependencies and worker memory headroom. Retained heap is only one part of process memory.",
       "updated": "2026-12-20",
-      "revision": "Echelon follow-up to #2238 · codex/dropship-bulk-memory-rollback",
+      "revision": "Echelon draft #2239",
       "evidence": "docs/dropship/stage0-recovery.md · December 20 isolated checks"
     },
     {
@@ -784,7 +784,7 @@
         "server/modules/dropship/__tests__/integration/dropship-withdrawal.integration.test.ts#L1"
       ],
       "updated": "2026-12-20",
-      "revision": "Echelon follow-up to #2238 · codex/dropship-bulk-memory-rollback",
+      "revision": "Echelon draft #2239",
       "reviewer": "Owner",
       "evidence": "docs/dropship/stage0-recovery.md · December 20 isolated checks",
       "finding": "Two locally ended listings remained active until removed manually. The reviewed store disconnect path did not require marketplace confirmation before credential removal.",

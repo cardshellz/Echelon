@@ -136,15 +136,17 @@ async function authorizeListingPrice(tx: ListingPriceTransaction, target: Listin
   if (!["connected", "needs_reauth", "refresh_failed"].includes(context.storeStatus)) {
     throw new DropshipError("DROPSHIP_LISTING_STORE_BLOCKED", "This store is not available for listing-price changes.");
   }
-  const [candidates, rules, pickedIds, overrides, listings, policies] = await Promise.all([
-    tx.catalog.listCatalogCandidates([target.productVariantId]),
-    tx.catalog.listCatalogExposureRules(), tx.catalog.listPickedVariantIds(tx.vendorId, [target.productVariantId]),
-    tx.catalog.listVariantOverrides({ vendorId: tx.vendorId, productVariantIds: [target.productVariantId] }),
-    tx.catalog.listExistingListings({ storeConnectionId: target.storeConnectionId, productVariantIds: [target.productVariantId] }),
-    // Every answer needs the limits, not only a save: an `inherit` size whose
-    // rule price a blocking limit refuses is on its retail price (L1).
-    tx.catalog.listPricingPolicies(),
-  ]);
+  // All reads share one transaction client. Await each so a failure leaves no queries queued ahead of rollback.
+  const candidates = await tx.catalog.listCatalogCandidates([target.productVariantId]);
+  const rules = await tx.catalog.listCatalogExposureRules();
+  const pickedIds = await tx.catalog.listPickedVariantIds(tx.vendorId, [target.productVariantId]);
+  const overrides = await tx.catalog.listVariantOverrides({ vendorId: tx.vendorId, productVariantIds: [target.productVariantId] });
+  const listings = await tx.catalog.listExistingListings({
+    storeConnectionId: target.storeConnectionId, productVariantIds: [target.productVariantId],
+  });
+  // Every answer needs the limits, not only a save: an `inherit` size whose
+  // rule price a blocking limit refuses is on its retail price (L1).
+  const policies = await tx.catalog.listPricingPolicies();
   const candidate = candidates.find((row) => row.productVariantId === target.productVariantId);
   if (!candidate) throw new DropshipError("DROPSHIP_LISTING_PRICE_NOT_AVAILABLE", "Listing price is not available for this item.");
   const exposure = evaluateDropshipCatalogExposure(candidate, rules, now);
