@@ -100,7 +100,7 @@
         "server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts#L223-L241"
       ],
       "updated": "2026-12-20",
-      "progress": "The reconnect regression now makes zero cancellation requests. Stale eBay polls and changed product ownership block disconnect. Shopify checks earlier unfinished orders. Read-only rechecks on both platforms catch republishing. The migration rolled back after a forced fault, applied once, then applied zero changes. Local and hosted builds both produced 627 active migrations and 818 tables. The opening draft exposed design, SQL and browser failures. The fixes include separate counts for quantities and eBay endings. The expanded local run passed 1,590 tests in 70 files, plus 30 release checks.",
+      "progress": "The reconnect regression now makes zero cancellation requests. Stale eBay polls and changed product ownership block disconnect. Shopify checks earlier unfinished orders. Read-only rechecks on both platforms catch republishing. The migration rolled back after a forced fault, applied once, then applied zero changes. Local and hosted builds both produced 627 active migrations and 818 tables. The opening draft exposed design, SQL and browser failures. The fixes include separate counts for quantities and eBay endings. The expanded local run passed 1,590 tests in 70 files, plus 30 release checks. The older membership fixture needed the withdrawal and backlog tables. Its three cases passed locally with the original 72-hour grace and credential purge assertions.",
       "remaining": "Review hosted checks and all skips on the exact release commit, including the migration and catalog coverage. Verify P08 capacity before accepting this gate.",
       "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
       "evidence": "docs/dropship/stage0-recovery.md · PR #2238 checks",
@@ -189,12 +189,12 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1719-L1757",
         "server/modules/dropship/infrastructure/dropship-marketplace-order-cancel.repository.ts#L545-L588"
       ],
-      "updated": "2026-12-19",
-      "progress": "Dec 19 seller review matched nine of ten intakes by order and item. The accepted .ops order was delivered and its debit reconciled. Six reset-cancelled rows and one failed import were delivered. One other reset row was canceled on eBay. None of the ten met the cancellation queue status conditions. Seller Hub showed both original items active. With owner approval, both were ended manually. eBay confirmed each and the other 181 item numbers remained active. No sale of either item appeared after Dec 14.",
-      "remaining": "Both withdrawals are closed. Track automated withdrawal at P09. Confirm whether the eight nonaccepted records were independent seller orders and whether a parcel arrived for the Aug 8 receipt. No replays, billing, shipping or cancellation from old flags.",
+      "updated": "2026-12-20",
+      "progress": "The owner confirmed no physical return. A scoped read-only lookup tied the received status to one explicitly test-labeled intake. Its return is closed without tracking or a credit timestamp. No adjustment was made. The accepted sale matched its debit and delivery. Both approved listings were ended manually. Seven of the eight nonaccepted orders were delivered and one was canceled on the marketplace. No linked .ops debit, warehouse order or tracking push was found for those eight.",
+      "remaining": "Determine whether any of the eight nonaccepted records were .ops fulfillment obligations. Automatic removal is tracked under P09. Do not replay, bill, ship or cancel from the old flags.",
       "finding": "The optional warehouse stop can happen before reset replay detection. A later rollback cannot undo that external action.",
-      "evidence": "Private Stage 0 release evidence · Dec 19 review",
-      "revision": "Echelon #2237 v3705 3b06d098 · Club #306 v1631 c4f4a4dc · Archon v524 44647a1b last checked Dec 18",
+      "evidence": "Private seller review and December 20 owner confirmation · docs/dropship/stage0-recovery.md",
+      "revision": "December 20 targeted read-only review · December 19 seller history",
       "reviewer": "Owner"
     },
     {
@@ -569,8 +569,8 @@
       ],
       "finding": "The catalog memory check exceeded 64 MiB twice in three runs. A locale-sensitive arrivals suite changed results across isolated PostgreSQL clusters. A leak is unproven.",
       "reviewer": "Owner",
-      "progress": "Reproduced a 67,435,608-byte heap increase on a 30,000-size ID read. After processing decisions one at a time and capping retained IDs, three fresh isolated runs passed the original 64 MiB and 5 s limits. The largest serial increase was 46.8 MiB. Four overlapping reads reached 96.99 MiB combined. Reads sharing the pricing transaction now run in sequence.",
-      "remaining": "Verify Linux results on the same revision, full pricing and package dependencies, sustained throughput and worker headroom. The short post-GC samples do not establish long-run stability. The repository still loads the full candidate set.",
+      "progress": "Reproduced a 67,435,608-byte heap increase on a 30,000-size ID read. After processing decisions one at a time and capping retained IDs, three fresh isolated runs passed the original 64 MiB and 5 s limits. The largest serial increase was 46.8 MiB. Four overlapping reads reached 96.99 MiB combined. Reads sharing the pricing transaction now run in sequence. Hosted PostgreSQL on 8b01b4eae passed all seven catalog cases. The 30,000-size page used 24.3 MiB of additional heap in that run.",
+      "remaining": "Verify retained memory with full production pricing and packaging dependencies, sustained traffic, Linux concurrency and worker headroom.",
       "updated": "2026-12-20",
       "revision": "Echelon draft #2238 · recovery branch",
       "evidence": "docs/dropship/stage0-recovery.md · PR #2238 checks · docs/dropship/stage-0-p08-drill.md"
@@ -788,7 +788,7 @@
       "reviewer": "Owner",
       "evidence": "docs/dropship/stage0-recovery.md · Private isolated run results",
       "finding": "Two locally ended listings remained active until removed manually. The reviewed store disconnect path did not require marketplace confirmation before credential removal.",
-      "progress": "Local code now requests consent, prevents conflicting pushes and queues individual eBay withdrawals or Shopify drafts. On lost replies, it reads the marketplace before allowing completion. Settings shows progress and scoped rechecks. Unresolved orders, ownership and access stop disconnection. Rechecks now inspect confirmed listings again without a new send. Shopify includes unfinished orders that predate disconnect within its order access. Changed eBay poll evidence prevents completion. Nine offline Chrome scenarios covered consent, polling, stale requests and mobile confirmation with long store names.",
+      "progress": "Local code now requests consent, prevents conflicting pushes and queues individual eBay withdrawals or Shopify drafts. On lost replies, it reads the marketplace before allowing completion. Settings shows progress and scoped rechecks. Unresolved orders, ownership and access stop disconnection. Rechecks now inspect confirmed listings again without a new send. Shopify includes unfinished orders that predate disconnect within its order access. Changed eBay poll evidence prevents completion. Nine offline Chrome scenarios covered consent, polling, stale requests and mobile confirmation with long store names. All 80 listing-end integration cases passed locally after adding Shopify identity and consent to the mixed-platform fixture. Replay and re-selection before send preserve the seller’s choice.",
       "remaining": "Verify isolated seller credentials, final order capture, manual relisting, access revocation, shared ownership and off-sale readback on both vendor platforms. Prove worker operation, alert delivery and historical identity resolution before launch."
     },
     {
