@@ -190,8 +190,8 @@
         "server/modules/dropship/infrastructure/dropship-marketplace-order-cancel.repository.ts#L545-L588"
       ],
       "updated": "2026-12-20",
-      "progress": "The owner confirmed no physical return. A scoped read-only lookup tied the received status to one explicitly test-labeled intake. Its return is closed without tracking or a credit timestamp. No adjustment was made. The accepted sale matched its debit and delivery. Both approved listings were ended manually. Seven of the eight nonaccepted orders were delivered and one was canceled on the marketplace. No linked .ops debit, warehouse order or tracking push was found for those eight.",
-      "remaining": "Determine whether any of the eight nonaccepted records were .ops fulfillment obligations. Automatic removal is tracked under P09. Do not replay, bill, ship or cancel from the old flags.",
+      "progress": "Historical review complete for 10 of 10 records. The owner confirmed that all eight nonaccepted orders were independent seller orders. Seven were delivered and one showed canceled on the marketplace. No linked .ops debit, warehouse order or tracking push was found for those eight. The owner confirmed the separate test return was a status change only. The accepted .ops sale matched its debit and delivery. Both approved listings were ended manually. No adjustment or replay is indicated.",
+      "remaining": "Formal sign-off depends on G04, including deployed reset protection and rollback controls. Keep marketplace withdrawal testing under P09. No further seller-history answers are needed.",
       "finding": "The optional warehouse stop can happen before reset replay detection. A later rollback cannot undo that external action.",
       "evidence": "Private seller review and December 20 owner confirmation · docs/dropship/stage0-recovery.md",
       "revision": "December 20 targeted read-only review · December 19 seller history",
@@ -1467,7 +1467,7 @@
   ],
   "updated": "2026-12-20",
   "releaseDecision": "Isolated tests only. No live stores, payments, shipping or order actions. Owner sign-off remains open.",
-  "summary": "Stage 0 · Draft #2238 · Migration registered · Connected testing on hold",
+  "summary": "Stage 0 · Draft #2238 · 10 of 10 historical records resolved · Connected testing on hold",
   "guides": {
     "Shopify approvals": "https://shopify.dev/docs/apps/launch/distribution",
     "Customer data access": "https://shopify.dev/docs/apps/launch/protected-customer-data",
