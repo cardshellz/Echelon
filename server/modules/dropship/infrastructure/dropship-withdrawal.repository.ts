@@ -139,7 +139,7 @@ async function nextAction(
     action:
       w.platform === "shopify"
         ? { kind: "orders", targets }
-        : local({ kind: "confirmed", code: "FINAL_POLL_RECORDED" }),
+        : { kind: "ebayPoll", cutoffMs: cutoff, targets },
     attempts,
   };
 }
@@ -201,7 +201,7 @@ export class PgWithdrawalRepository implements WithdrawalRepository {
         return false;
       const saved = await c.query(
         `UPDATE dropship.dropship_store_withdrawal_items SET sent_at=$3
-        WHERE request_id=$1 AND listing_id=$2 AND sent_at IS NULL AND state='pending'`,
+        WHERE request_id=$1 AND listing_id=$2 AND sent_at IS NULL AND NOT verification_only AND state='pending'`,
         [claim.id, action.target.listingId, now],
       );
       if (saved.rowCount !== 1) return false;
@@ -228,11 +228,14 @@ export class PgWithdrawalRepository implements WithdrawalRepository {
       }
       if (listingId !== null) {
         const state = outcome.kind === "retry" ? "pending" : outcome.kind;
+        // Observing an already-ended listing needs no send. Never let a later
+        // retry or review turn that confirmation into permission to write.
         const update = await c.query(
           `UPDATE dropship.dropship_store_withdrawal_items
-          SET state=$3,attempts=attempts+1,checked_at=$4,last_code=$5
+          SET state=$3,attempts=attempts+1,checked_at=$4,last_code=$5,
+            verification_only=verification_only OR $6::boolean
           WHERE request_id=$1 AND listing_id=$2 AND state='pending'`,
-          [w.id, listingId, state, now, outcome.code],
+          [w.id, listingId, state, now, outcome.code, state === "confirmed"],
         );
         if (update.rowCount !== 1) throw new Error("WITHDRAWAL_CLAIM_LOST");
         if (state === "confirmed") {
@@ -258,13 +261,15 @@ export class PgWithdrawalRepository implements WithdrawalRepository {
         return;
       }
       if (outcome.kind === "confirmed" && w.scope === "disconnect") {
+        // Both marketplaces must still match the complete set observed at claim time.
+        // The eBay poll must cover the late-sale window even if a health update
+        // replaced the setup check between these two transactions.
+        const expected = action.kind === "orders" || action.kind === "ebayPoll" ? action.targets : null;
         const targets = await readTargets(c, w, null);
-        const changed =
-          !targets.length ||
-          (await newExposure(c, w)) ||
-          (action.kind === "orders" && !isDeepStrictEqual(action.targets, targets));
+        const changed = !targets.length || !isDeepStrictEqual(expected, targets) || (await newExposure(c, w));
         if (changed) outcome = { kind: "review", code: "FINAL_IDENTITY_CHANGED" };
-        else if (w.platform === "ebay" && !(await hasCleanPoll(c, w, store, w.started_at.getTime(), now)))
+        else if (w.platform === "ebay" &&
+          (action.kind !== "ebayPoll" || !(await hasCleanPoll(c, w, store, action.cutoffMs, now))))
           outcome = { kind: "review", code: "FINAL_POLL_CHANGED" };
         else if (await hasOutstandingStoreWork(c, store, w.started_at))
           outcome = { kind: "review", code: "ORDERS_NEED_REVIEW" };
@@ -283,9 +288,9 @@ export class PgWithdrawalRepository implements WithdrawalRepository {
       }
       await c.query(
         `UPDATE dropship.dropship_store_withdrawals SET state=$2,last_code=$3,next_at=$4,updated_at=$5,
-          check_attempts=check_attempts+1,finished_at=CASE WHEN $2='finished' THEN $5::timestamptz ELSE NULL END
+          check_attempts=check_attempts+1,finished_at=$6
           WHERE id=$1`,
-        [w.id, state, outcome.code, due, now],
+        [w.id, state, outcome.code, due, now, state === "finished" ? now : null],
       );
       await this.audit(c, claim, "listing_withdrawal_" + state, now, {
         from: "pending",

@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { DROPSHIP_BROWSER_FEATURES } from "../../../scripts/ci/dropship-browser-features.mjs";
 import { CI_GUARD_TEST_FILES } from "../../../scripts/ci/guard-test-manifest.mjs";
 import { POSTGRES_TEST_FILES } from "../../../scripts/ci/postgres-test-manifest";
+import { STAGE0_INTEGRATION_FILES } from "../../../scripts/dropship-stage0/integration-manifest";
 
 const REPO_ROOT = process.cwd();
 
@@ -52,6 +53,7 @@ export function findOrphanedDropshipTests(input: {
   guardFiles: ReadonlySet<string>;
   contractsFiles: ReadonlySet<string>;
   postgresFiles: ReadonlySet<string>;
+  stage0Files: ReadonlySet<string>;
   browserSpecFiles: ReadonlySet<string>;
 }): string[] {
   return input.allTestFiles.filter((file) => {
@@ -61,6 +63,7 @@ export function findOrphanedDropshipTests(input: {
     if (input.guardFiles.has(file)) return false;
     if (input.contractsFiles.has(file)) return false;
     if (input.postgresFiles.has(file)) return false;
+    if (input.stage0Files.has(file)) return false;
     if (input.browserSpecFiles.has(file)) return false;
     return true;
   });
@@ -72,6 +75,7 @@ describe("DRP-R17 — Zero-Orphan Dropship CI Discovery & LF Normalization Ratch
   const contractsSet = new Set(contractsList);
   const guardSet = new Set<string>(CI_GUARD_TEST_FILES);
   const postgresSet = new Set<string>(POSTGRES_TEST_FILES);
+  const stage0Set = new Set<string>(STAGE0_INTEGRATION_FILES);
   const browserSet = new Set<string>(
     Object.values(DROPSHIP_BROWSER_FEATURES).flatMap((group: { tests: readonly string[] }) => [...group.tests]),
   );
@@ -104,11 +108,31 @@ describe("DRP-R17 — Zero-Orphan Dropship CI Discovery & LF Normalization Ratch
     expect(ciWorkflow).toContain("run: npx tsc -p tsconfig.tests.browser.json");
   });
 
+  it("dispatches every isolated integration suite in the pull request rehearsal", () => {
+    const source = (file: string) => readFileSync(path.join(REPO_ROOT, file), "utf8");
+    const workflow = source(".github/workflows/dropship-stage0.yml");
+    expect(workflow).toMatch(/^on:\r?\n  pull_request:$/m);
+    expect(workflow).toMatch(/^ +node scripts\/dropship-stage0\/run\.mjs$/m);
+    const runner = source("scripts/dropship-stage0/run.mjs");
+    expect(runner).toContain('import { STAGE0_INTEGRATION_FILES } from "./integration-manifest.ts"');
+    expect(runner).toMatch(/const required = \[[^\]]*\n  \.\.\.STAGE0_INTEGRATION_FILES,/);
+    expect(runner).toContain("const files = [...new Set([...required, ...additional])]");
+    expect(runner).toContain("STAGE0_FILES: JSON.stringify(files)");
+    expect(source("scripts/dropship-stage0/vitest.config.mjs")).toContain("include: JSON.parse(process.env.STAGE0_FILES)");
+    expect(stage0Set.size).toBeGreaterThan(0);
+    expect(stage0Set.size).toBe(STAGE0_INTEGRATION_FILES.length);
+    for (const file of stage0Set) {
+      expect(file).toMatch(/^server\/modules\/dropship\/__tests__\/integration\/[\w-]+\.integration\.test\.ts$/);
+      expect(existsSync(path.join(REPO_ROOT, file)), file).toBe(true);
+    }
+  });
+
   it("proves prohibited unscheduled Dropship test paths fail and permitted scheduled paths pass", () => {
     const base = {
       guardFiles: guardSet,
       contractsFiles: contractsSet,
       postgresFiles: postgresSet,
+      stage0Files: stage0Set,
       browserSpecFiles: browserSet,
     };
     // Prohibited examples: missing 'unit' in path and absent from contracts/postgres/browser manifests.
@@ -127,13 +151,14 @@ describe("DRP-R17 — Zero-Orphan Dropship CI Discovery & LF Normalization Ratch
       "client/src/pages/dropship/__tests__/DropshipUnscheduled.test.ts",
     ]);
 
-    // Permitted examples: auto-discovered unit path, registered PG integration path, and registered contract path.
+    // Include examples from the unit, PostgreSQL, isolated Stage 0 and contract lanes.
     expect(
       findOrphanedDropshipTests({
         ...base,
         allTestFiles: [
           "server/modules/dropship/__tests__/unit/new-pure-domain.test.ts",
           "server/modules/dropship/__tests__/integration/dropship-schema.integration.test.ts",
+          "server/modules/dropship/__tests__/integration/dropship-withdrawal.integration.test.ts",
           "shared/dropship/__tests__/wallet-funding-fee.test.ts",
         ],
       }),
@@ -147,13 +172,15 @@ describe("DRP-R17 — Zero-Orphan Dropship CI Discovery & LF Normalization Ratch
       guardFiles: guardSet,
       contractsFiles: contractsSet,
       postgresFiles: postgresSet,
+      stage0Files: stage0Set,
       browserSpecFiles: browserSet,
     });
     expect(
       orphaned,
       `Dropship test/spec file(s) discovered on disk that execute in NO CI workflow! ` +
         `Place pure unit tests under __tests__/unit/*.test.ts, register PostgreSQL suites in ` +
-        `scripts/ci/postgres-test-manifest.ts, register UI/shared contracts in .github/workflows/ci.yml, ` +
+        `scripts/ci/postgres-test-manifest.ts, isolated suites in scripts/dropship-stage0/integration-manifest.ts, ` +
+        `register UI/shared contracts in .github/workflows/ci.yml, ` +
         `or register browser specs in scripts/ci/dropship-browser-features.mjs:\n` +
         orphaned.join("\n"),
     ).toEqual([]);

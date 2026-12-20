@@ -1022,7 +1022,7 @@ function StoreConnectionsTable({
                     {formatStatus(connection.status)}
                   </Badge>
                   {connection.withdrawal && (
-                    <p role="status" className="mt-2 min-w-44 whitespace-normal text-xs text-amber-900">
+                    <p role="status" className="mt-2 min-w-44 whitespace-normal text-xs text-foreground">
                       {storeWithdrawalProgress(connection.withdrawal)}
                     </p>
                   )}

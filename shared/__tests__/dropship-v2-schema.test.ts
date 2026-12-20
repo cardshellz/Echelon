@@ -590,7 +590,7 @@ function comparableSql(sql: string): string {
 
 describe("Store withdrawal schema", () => {
   const ddl = readFileSync(
-    resolve(process.cwd(), "scripts/dropship-stage0/pending/dropship_store_withdrawal.sql"), "utf8",
+    resolve(process.cwd(), "migrations/900000092000022380001_dropship_store_withdrawal.sql"), "utf8",
   );
   const tables = [dropshipStoreWithdrawals, dropshipStoreWithdrawalItems, dropshipWithdrawalRechecks]
     .map((table) => getTableConfig(table));
@@ -603,7 +603,7 @@ describe("Store withdrawal schema", () => {
     expect(definitions.map((match) => match[1])).toEqual(tables.map((table) => `${table.schema}.${table.name}`));
 
     for (const [index, table] of tables.entries()) {
-      // The pending SQL uses one column or table constraint per line. Lift inline
+      // The withdrawal SQL uses one column or table constraint per line. Lift inline
       // CHECKs and REFERENCES into the same list as table-level constraints.
       const body = definitions[index]![2]!.replace(/\s+REFERENCES /g, " REFERENCES ");
       const expected = body.trim().split(/,\r?\n/).flatMap((line) => {

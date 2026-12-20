@@ -271,7 +271,9 @@ export const CHOOSE_WORDS = Object.freeze({
   // Stage 3/5 (step 1 plan S2-5): PROPOSED. After a save, from the server's answer.
   saved: (added: number, removed: number) => `Saved. ${formatChooseCount(added)} added, ${formatChooseCount(removed)} removed.`,
   // Stage 3/5 (step 1 plan S2-5): PROPOSED. A removal-only save whose effects moved between the question and the save (§7.5).
-  savedDrift: (n: number) => `Saved. A few listings changed on eBay while you were deciding; ${listingsAre(n)} set to quantity 0.`,
+  savedDrift: (n: number) => n > 0
+    ? `Saved. Your store listings changed while you were deciding. ${listingsAre(n)} set to quantity 0.`
+    : "Saved. Your store listings changed while you were deciding.",
   // After `saved` or `savedDrift` when the save ended any eBay listing (the answer's `ends.listingIds`).
   // Stage 4 (step 1 plan S2-5): PROPOSED.
   savedEnding: (n: number) => `${ebayListings(n)} ${n === 1 ? "is" : "are"} being ended.`,

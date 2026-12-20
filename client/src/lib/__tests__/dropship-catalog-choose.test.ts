@@ -587,7 +587,7 @@ describe("the save question and the saved line (§13; PLAN-C v4.1 §11)", () => 
   it("Q3 the saved line from the server's answer; drift, ends and skipped sizes are said, in that order", () => {
     expect(describeChooseSaved(answer({}))).toBe("Saved. 3 added, 2 removed.");
     expect(describeChooseSaved(answer({ drifted: true, effectsHash: "b".repeat(64) })))
-      .toBe("Saved. A few listings changed on eBay while you were deciding; 12 listings are set to quantity 0.");
+      .toBe("Saved. Your store listings changed while you were deciding. 12 listings are set to quantity 0.");
     expect(describeChooseSaved(answer({ skipped: { count: 2, first: [5, 6] } })))
       .toBe("Saved. 3 added, 2 removed. 2 are no longer offered by Card Shellz and were skipped.");
     // PR C: the ends follow B's line, then the skipped sizes.
@@ -595,12 +595,12 @@ describe("the save question and the saved line (§13; PLAN-C v4.1 §11)", () => 
     expect(describeChooseSaved(answer({ ...ending, toAdd: 0, toRemove: 1 }))).toBe("Saved. 0 added, 1 removed. 1 eBay listing is being ended.");
     expect(describeChooseSaved(answer({ ...ending, toAdd: 1, toRemove: 1, skipped: { count: 1, first: [7] } })))
       .toBe("Saved. 1 added, 1 removed. 1 eBay listing is being ended. 1 is no longer offered by Card Shellz and was skipped.");
-    // Drift counts the listings set to quantity 0 and the ends (both stop selling, FID-14), then says the ends.
+    // Each listing should count once. Only the legacy Shopify listing goes to zero.
     const drifted = answer({ toAdd: 0, toRemove: 3, drifted: true, effectsHash: "b".repeat(64),
       ends: endsOf({ listingIds: [5_000_101, 5_000_102], otherSizes: 1 }),
-      effects: [storeEffects(1, "Card Corner", { ends: 2 }), storeEffects(3, "Test Shop", { goesToZero: 1 })] });
+      effects: [storeEffects(1, "Card Corner", { ends: 2 }), storeEffects(3, "Test Shop", { platform: "shopify", goesToZero: 1 })] });
     expect(describeChooseSaved(drifted))
-      .toBe("Saved. A few listings changed on eBay while you were deciding; 3 listings are set to quantity 0. 2 eBay listings are being ended.");
+      .toBe("Saved. Your store listings changed while you were deciding. 1 listing is set to quantity 0. 2 eBay listings are being ended.");
     // An answer PR B stored (no ends, defaulted) reads as before.
     expect(describeChooseSaved(answer({ ends: emptySelectionChangeEnds() }))).toBe("Saved. 3 added, 2 removed.");
   });

@@ -428,6 +428,12 @@
   "dropship.dropship_store_setup_checks": [
     "modules/dropship"
   ],
+  "dropship.dropship_store_withdrawal_items": [
+    "modules/dropship"
+  ],
+  "dropship.dropship_store_withdrawals": [
+    "modules/dropship"
+  ],
   "dropship.dropship_stripe_webhook_inbox": [
     "modules/dropship"
   ],
@@ -480,6 +486,9 @@
     "modules/dropship"
   ],
   "dropship.dropship_wallet_rewards_lots": [
+    "modules/dropship"
+  ],
+  "dropship.dropship_withdrawal_rechecks": [
     "modules/dropship"
   ],
   "dropship.dropship_zone_rules": [

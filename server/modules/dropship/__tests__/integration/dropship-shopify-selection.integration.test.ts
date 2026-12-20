@@ -48,7 +48,7 @@ async function fixture(test: (client: pg.PoolClient) => Promise<void>): Promise<
       INSERT INTO dropship.dropship_listing_push_jobs VALUES (1,10,'completed');
       INSERT INTO dropship.dropship_listing_push_job_items VALUES (501,1,11,'completed',NULL),(502,1,12,'completed',NULL);
     `);
-    await client.query(readFileSync("scripts/dropship-stage0/pending/dropship_store_withdrawal.sql", "utf8"));
+    await client.query(readFileSync("migrations/900000092000022380001_dropship_store_withdrawal.sql", "utf8"));
     await test(client);
   } finally {
     try { await client.query("ROLLBACK"); } finally { client.release(); await pool.end(); }

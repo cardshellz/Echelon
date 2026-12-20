@@ -60,11 +60,15 @@ export async function checkRecentShopifyOrders(
   const products = new Set(targets.map(row => row.externalListingId));
   const variants = new Set(targets.map(row => row.externalOfferId));
   const skus = new Set(targets.map(row => row.sku.toUpperCase()));
+  // An unpaid order can predate disconnect and have no local intake yet.
+  // Include unfinished orders throughout the grant, even if archived. Keep
+  // every new order so its terminal status can be checked against its lines.
+  const filter = `created_at:>='${since.toISOString()}' OR NOT fulfillment_status:fulfilled`;
   const cursors = new Set<string>();
   let after: string | null = null;
   for (let index = 0; index < MAX_PAGES; index++) {
     const result = page.safeParse(await requestShopifyAdmin(session, recentOrders, {
-      filter: `created_at:>='${since.toISOString()}'`, after, orders: ORDERS_PER_PAGE, lines: LINES_PER_ORDER,
+      filter, after, orders: ORDERS_PER_PAGE, lines: LINES_PER_ORDER,
     }));
     if (!result.success) return incomplete;
     const { shop, orders } = result.data;
@@ -75,7 +79,7 @@ export async function checkRecentShopifyOrders(
       // Never infer completion from an archived/closed order, payment or a
       // cancellation request. Local fulfillment checks still run separately.
       const created = Date.parse(order.createdAt);
-      if (!(created >= since.getTime() && created <= now.getTime())) return incomplete;
+      if (!Number.isFinite(created) || created > now.getTime()) return incomplete;
       if (order.cancelledAt !== null) {
         const cancelled = Date.parse(order.cancelledAt);
         if (order.fulfillable || !(cancelled >= created && cancelled <= now.getTime())) return incomplete;

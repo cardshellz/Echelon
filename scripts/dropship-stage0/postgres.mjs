@@ -67,6 +67,7 @@ export async function withCluster(directory, env, run) {
         "CREATE DATABASE stage0_fixtures OWNER stage0;",
         "CREATE DATABASE stage0_ebay_sync OWNER stage0;",
         "CREATE DATABASE stage0_fulfillment OWNER stage0;",
+        "CREATE DATABASE stage0_identity OWNER stage0;",
       ].join("\n"),
     });
     const url = "postgresql://stage0:" + password + "@" + host + ":" + port + "/stage0";

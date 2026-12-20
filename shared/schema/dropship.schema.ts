@@ -2397,6 +2397,7 @@ export const dropshipStoreWithdrawalItems = dropshipSchema.table("dropship_store
   state: text("state", { enum: ["pending", "review", "confirmed", "superseded"] }).notNull(),
   attempts: integer("attempts").notNull().default(0),
   sentAt: timestamp("sent_at", { withTimezone: true }),
+  verificationOnly: boolean("verification_only").notNull().default(false),
   checkedAt: timestamp("checked_at", { withTimezone: true }),
   lastCode: varchar("last_code", { length: 100 }),
 }, (table) => [
@@ -2414,7 +2415,8 @@ export const dropshipStoreWithdrawalItems = dropshipSchema.table("dropship_store
   check("dropship_store_withdrawal_items_state_check",
     sql`${table.state} IN ('pending','review','confirmed','superseded')`),
   check("dropship_store_withdrawal_items_attempts_check", sql`${table.attempts} >= 0`),
-  check("dropship_store_withdrawal_items_check", sql`${table.state} <> 'confirmed' OR ${table.checkedAt} IS NOT NULL`),
+  check("dropship_store_withdrawal_items_check",
+    sql`${table.state} <> 'confirmed' OR (${table.checkedAt} IS NOT NULL AND ${table.verificationOnly})`),
 ]);
 
 export const dropshipWithdrawalRechecks = dropshipSchema.table("dropship_withdrawal_rechecks", {

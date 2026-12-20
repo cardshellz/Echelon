@@ -14,6 +14,7 @@ export interface WithdrawalClaim {
     | { kind: "notify"; count: number; scope: "selection" | "disconnect" }
     | { kind: "completed"; current: boolean }
     | { kind: "item"; target: WithdrawalTarget }
+    | { kind: "ebayPoll"; cutoffMs: number; targets: readonly WithdrawalTarget[] }
     | { kind: "orders"; targets: readonly WithdrawalTarget[] }
     | { kind: "local"; listingId: number | null; result: WithdrawalResult };
 }
@@ -121,6 +122,7 @@ export class DropshipWithdrawalService {
   private async execute(claim: WithdrawalClaim): Promise<WithdrawalResult> {
     const { action } = claim;
     if (action.kind === "local") return action.result;
+    if (action.kind === "ebayPoll") return { kind: "confirmed", code: "FINAL_POLL_RECORDED" };
     if (action.kind === "orders") {
       const [target] = action.targets;
       const provider = target && this.deps.providers[target.platform];

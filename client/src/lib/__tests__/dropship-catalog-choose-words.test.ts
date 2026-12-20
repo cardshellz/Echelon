@@ -167,8 +167,8 @@ describe("catalog step 1 words", () => {
     expect(CHOOSE_WORDS.skipped(1)).toBe("1 is no longer offered by Card Shellz and was skipped.");
     expect(CHOOSE_WORDS.saved(3, 9)).toBe("Saved. 3 added, 9 removed.");
     expect(CHOOSE_WORDS.saved(1_121, 0)).toBe("Saved. 1,121 added, 0 removed.");
-    expect(CHOOSE_WORDS.savedDrift(12)).toBe("Saved. A few listings changed on eBay while you were deciding; 12 listings are set to quantity 0.");
-    expect(CHOOSE_WORDS.savedDrift(1)).toBe("Saved. A few listings changed on eBay while you were deciding; 1 listing is set to quantity 0.");
+    expect(CHOOSE_WORDS.savedDrift(12)).toBe("Saved. Your store listings changed while you were deciding. 12 listings are set to quantity 0.");
+    expect(CHOOSE_WORDS.savedDrift(1)).toBe("Saved. Your store listings changed while you were deciding. 1 listing is set to quantity 0.");
     expect(CHOOSE_WORDS.savingStill).toBe("Still saving… eBay updates are in progress. Your changes are kept.");
     expect(CHOOSE_WORDS.busy).toBe("Saving is busy right now. Your changes are kept; try again in a minute.");
     expect(CHOOSE_WORDS.stale).toBe("Your saved choices changed after this page loaded. Review them and save again.");

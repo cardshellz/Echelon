@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { STAGE0_INTEGRATION_FILES } from "./integration-manifest.ts";
 import { withCluster } from "./postgres.mjs";
 
 const root = realpathSync(resolve(import.meta.dirname, "../.."));
@@ -21,13 +22,11 @@ const required = [
   "server/modules/shipping-engine/__tests__/unit/shipstation-return-label.adapter.test.ts",
   "server/modules/marketplace-listings/__tests__/unit/listing-update-http.test.ts",
   // Reconnection and planned marketplace removal must pass in isolation before staging.
-  "server/modules/dropship/__tests__/integration/dropship-withdrawal.integration.test.ts",
+  ...STAGE0_INTEGRATION_FILES,
   "server/modules/dropship/__tests__/integration/dropship-ebay-sync-back-orders.integration.test.ts",
   "server/modules/dropship/__tests__/integration/dropship-batch2-order-fulfillment-fences.integration.test.ts",
   "shared/__tests__/dropship-v2-schema.test.ts",
-  "server/modules/dropship/__tests__/integration/dropship-shopify-selection.integration.test.ts",
   "server/modules/dropship/__tests__/integration/dropship-ebay-order-intake-recovery.integration.test.ts",
-  "server/modules/dropship/__tests__/integration/dropship-ebay-withdrawal.integration.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-listing-end.factory.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-listing-end-service.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-marketplace-oauth-providers.test.ts",

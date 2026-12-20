@@ -49,10 +49,11 @@ CREATE TABLE dropship.dropship_store_withdrawal_items (
   state text NOT NULL CHECK (state IN ('pending','review','confirmed','superseded')),
   attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   sent_at timestamptz,
+  verification_only boolean NOT NULL DEFAULT false,
   checked_at timestamptz,
   last_code varchar(100),
   PRIMARY KEY(request_id,listing_id),
-  CHECK (state <> 'confirmed' OR checked_at IS NOT NULL)
+  CHECK (state <> 'confirmed' OR (checked_at IS NOT NULL AND verification_only))
 );
 CREATE UNIQUE INDEX dropship_withdrawal_one_active_item ON dropship.dropship_store_withdrawal_items(listing_id)
   WHERE state IN ('pending','review');

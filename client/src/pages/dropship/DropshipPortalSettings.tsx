@@ -672,7 +672,7 @@ export function StoreConnectionCard({
       </div>
 
       {connection.withdrawal && (
-        <div role="status" className="mt-4 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">
+        <div role="status" className="mt-4 rounded-md border bg-muted/30 p-3 text-sm text-foreground">
           {storeWithdrawalProgress(connection.withdrawal)}
           {recheck && canSubmitWithdrawal(connection.withdrawal) && (selection
             ? " Check the selected listings in your store, then recheck this removal."

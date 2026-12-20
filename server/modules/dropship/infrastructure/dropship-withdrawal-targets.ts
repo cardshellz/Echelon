@@ -70,6 +70,7 @@ const itemSchema = z.object({
   push_job_item_id: key,
   intent: z.unknown(),
   sent_at: z.date().nullable(),
+  verification_only: z.boolean(),
   marketplace_issue_codes: z.array(z.string()),
   stable: z.literal(true),
   unique_scope: z.literal(true),
@@ -85,7 +86,7 @@ export async function readTargets(
   const rows = await client.query(
     `
     SELECT wi.listing_id, pv.product_id, wi.product_variant_id, wi.external_listing_id, wi.external_offer_id,
-      wi.sent_at, wi.push_job_item_id, pi.job_id, pi.result->'listingIntent' AS intent, l.marketplace_issue_codes,
+      wi.sent_at, wi.verification_only, wi.push_job_item_id, pi.job_id, pi.result->'listingIntent' AS intent, l.marketplace_issue_codes,
       (l.vendor_id=$2 AND l.store_connection_id=$3 AND l.platform=$4
         AND l.external_listing_id=wi.external_listing_id AND l.external_offer_id=wi.external_offer_id
         AND (wi.state <> 'confirmed' OR (l.status='ended' AND l.pushed_quantity=0))
@@ -153,7 +154,7 @@ export async function readTargets(
       sku,
       lastPushJobId: i.job_id,
       lastPushJobItemId: i.push_job_item_id,
-      verifyOnly: i.sent_at !== null,
+      verifyOnly: i.sent_at !== null || i.verification_only,
     });
   }
   return targets;

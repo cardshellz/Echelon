@@ -208,11 +208,12 @@ describe("Shopify disconnect order check", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(7);
   });
 
-  it("queries the full store once per page with a lower bound and no customer details", async () => {
+  it("checks new orders and all accessible unfinished orders on every page without customer details", async () => {
     const { provider, bodies } = harness(orders(unrelated, "cursor"), orders());
     expect((await provider.checkOrders(target, since, [target])).kind).toBe("confirmed");
-    expect(bodies()[0].variables).toMatchObject({ after: null, filter: "created_at:>='2026-10-12T00:00:00.000Z'" });
-    expect(bodies()[1].variables.after).toBe("cursor");
+    const filter = "created_at:>='2026-10-12T00:00:00.000Z' OR NOT fulfillment_status:fulfilled";
+    expect(bodies()[0].variables).toMatchObject({ after: null, filter });
+    expect(bodies()[1].variables).toMatchObject({ after: "cursor", filter });
     expect(JSON.stringify(bodies())).not.toMatch(/mutation|customer|email|address/i);
   });
 
@@ -224,6 +225,31 @@ describe("Shopify disconnect order check", () => {
     const { provider } = harness(orders(unrelated, "cursor"), orders(item));
     expect((await provider.checkOrders(target, since, [target, { ...target, listingId: 99, sku: "CARD-2" }])).code)
       .toBe("SHOPIFY_RECENT_ORDER_FOUND");
+  });
+
+  it("holds earlier managed orders awaiting payment even when intake has not seen them", async () => {
+    const earlier = { createdAt: "2026-10-11T23:59:59Z", fulfillable: false, displayFulfillmentStatus: "ON_HOLD" };
+    const { provider, fetchImpl } = harness();
+    // Model the provider's search boundary. A date-only query hides this order.
+    fetchImpl.mockImplementationOnce(async (_, init) => {
+      const { filter } = JSON.parse(String(init?.body)).variables;
+      const matches = filter.includes("OR NOT fulfillment_status:fulfilled");
+      const response = orders({ ...unrelated, product: { id: target.externalListingId } }, null, false, earlier);
+      if (!matches) response.data.orders.nodes = [];
+      return Response.json(response);
+    });
+    expect(await provider.checkOrders(target, since, [target])).toEqual({
+      kind: "review", code: "SHOPIFY_RECENT_ORDER_FOUND",
+    });
+  });
+
+  it("permits unrelated earlier orders but rejects future timestamps", async () => {
+    const { provider } = harness(
+      orders(unrelated, null, false, { createdAt: "2026-10-11T12:00:00Z" }),
+      orders(unrelated, null, false, { createdAt: "2026-10-15T00:00:01Z" }),
+    );
+    expect((await provider.checkOrders(target, since, [target])).kind).toBe("confirmed");
+    expect((await provider.checkOrders(target, since, [target])).code).toBe("SHOPIFY_ORDER_SCAN_INCOMPLETE");
   });
 
   it("blocks an incomplete line scan, repeated cursors, wrong account and inaccessible history", async () => {

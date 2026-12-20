@@ -234,10 +234,14 @@ async function recheckWithdrawal(
       [existing.id, input.key, now],
     );
     if (recheck.rowCount === 1) {
-      // Manual recheck may read a disputed send, but must never clear its durable send marker.
+      // A merchant may republish during review. Reinspect all confirmed disconnect
+      // items, keeping both send reservations and prior read-only confirmations.
+      // Selection rechecks remain limited to their unresolved items.
       await client.query(
-        `UPDATE dropship.dropship_store_withdrawal_items SET state='pending',attempts=0
-        WHERE request_id=$1 AND state='review'`,
+        `UPDATE dropship.dropship_store_withdrawal_items i SET state='pending',attempts=0
+        FROM dropship.dropship_store_withdrawals w
+        WHERE i.request_id=$1 AND w.id=i.request_id
+          AND (i.state='review' OR (w.scope='disconnect' AND i.state='confirmed'))`,
         [existing.id],
       );
       await client.query(

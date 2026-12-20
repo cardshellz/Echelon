@@ -41,7 +41,7 @@ const HIDDEN: ChooseRowFact = { ...ROW_FACT, productVariantId: 105, variantName:
 
 // PLAN-C v4.1 §11's words, as the page prints them (client/src/lib/dropship-catalog-choose-words.ts).
 const CONFIRM_SCOPE = "Your choice applies to all your stores.";
-const EFFECTS_CHANGED = "Something on eBay changed while you were deciding. Check the new numbers and save again.";
+const EFFECTS_CHANGED = "Your store listings changed while you were deciding. Check the details and save again.";
 const PAUSED = "Saving is paused for a few minutes while Card Shellz updates the site. Your changes are kept, and saving will try again by itself.";
 const TOO_MANY_REMOVED = "That's too many items to change at once. Remove fewer products in one save.";
 /** A save sent again on the paused schedule waits 2 s first (§12.4): room for it and the answer. */
@@ -246,9 +246,9 @@ test("E5b one fewer end between the question and the save: it saves at once and 
     CONFIRM_SCOPE]);
   await confirmWith(page, "End 2 listings and save");
 
-  // Fewer than confirmed goes through (D41), and the drift line counts the end (FID-14).
+  // Fewer than confirmed goes through. The end is reported once.
   await expect(status(page)).toHaveText(
-    "Saved. A few listings changed on eBay while you were deciding; 1 listing is set to quantity 0. 1 eBay listing is being ended.");
+    "Saved. Your store listings changed while you were deciding. 1 eBay listing is being ended.");
   expect(state.changePreviews).toHaveLength(1);
   expect(state.changeCalls.map((call) => call.status)).toEqual([201]);
   expect(state.listingEnds).toEqual([end(MARZ, 102, "pending", 701)]);

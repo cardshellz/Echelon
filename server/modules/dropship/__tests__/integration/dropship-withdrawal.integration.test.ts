@@ -9,7 +9,7 @@ vi.mock("../../../../db", () => ({ pool: {} }));
 
 const url = process.env.ECHELON_TEST_DATABASE_URL;
 const disposable = process.env.ECHELON_TEST_DATABASE_DISPOSABLE === "true";
-const migration = "scripts/dropship-stage0/pending/dropship_store_withdrawal.sql";
+const migration = "migrations/900000092000022380001_dropship_store_withdrawal.sql";
 const first = Date.parse("2026-12-19T15:00:00Z");
 const graceMs = 72 * 60 * 60 * 1000;
 
@@ -204,6 +204,35 @@ describe.skipIf(!disposable || !url).sequential("planned marketplace withdrawal 
     expect((await profile()).withdrawal?.state).toBe("pending");
   });
 
+  it.each([
+    ["setup check", "FINAL_POLL_CHANGED"],
+    ["sync cursor", "FINAL_POLL_CHANGED"],
+    ["listing identity", "FINAL_IDENTITY_CHANGED"],
+  ] as const)("keeps the store connected when the eBay %s changes after the final claim", async (evidence, code) => {
+    await start();
+    time += 30_000;
+    await service.tick();
+    time += 60_000;
+    await recordPoll();
+    const claim = await repository.claim(clock.now());
+    if (!claim) throw new Error("Expected final eBay claim");
+    expect(claim.action).toMatchObject({ kind: "ebayPoll", cutoffMs: time });
+
+    // An earlier poll still postdates the disconnect request but misses the end of the late-sale window.
+    const early = new Date(time - 1);
+    if (evidence === "setup check") {
+      await query("UPDATE dropship.dropship_store_setup_checks SET last_checked_at=$1", [early]);
+    } else if (evidence === "sync cursor") {
+      await query("UPDATE dropship.dropship_store_connections SET last_order_sync_at=$1", [early]);
+    } else {
+      await query("UPDATE catalog.product_variants SET product_id=99 WHERE id=4");
+    }
+    await repository.settle(claim, { kind: "confirmed", code: "FINAL_POLL_RECORDED" }, clock.now(), clock.now());
+    expect(await profile()).toMatchObject({ status: "connected", withdrawal: { state: "review" } });
+    expect((await query("SELECT last_code FROM dropship.dropship_store_withdrawals")).rows).toEqual([{ last_code: code }]);
+    expect(withdraw).toHaveBeenCalledTimes(1);
+  });
+
   it("does not close after local evidence of a relist invalidates the remote receipt", async () => {
     await start();
     await service.tick();
@@ -352,14 +381,79 @@ describe.skipIf(!disposable || !url).sequential("planned marketplace withdrawal 
     },
   );
 
+  async function addSecondListing() {
+    await query(`
+      INSERT INTO catalog.product_variants VALUES(9,10);
+      INSERT INTO dropship.dropship_vendor_listings
+        (id,vendor_id,store_connection_id,product_variant_id,platform,external_listing_id,external_offer_id,status,pushed_quantity)
+        SELECT 8,1,2,9,platform,'item-2','offer-2','active',100 FROM dropship.dropship_store_connections;
+      INSERT INTO dropship.dropship_listing_push_job_items VALUES(11,8,6,9,'completed',
+        '{"listingIntent":{"sku":"fixture-2","marketplaceConfig":{"marketplaceId":"EBAY_US"}},
+          "push":{"externalListingId":"item-2","externalOfferId":"offer-2"}}')`);
+  }
+
+  it.each(["ebay", "shopify"])("re-inspects previously confirmed %s listings without another send", async platform => {
+    if (platform === "shopify") await shopify();
+    await addSecondListing();
+    await query("INSERT INTO dropship.dropship_unmatched_marketplace_orders VALUES(1,2,'open')");
+    // Listing 3 was already off sale. Listing 8 required a send reservation.
+    withdraw.mockResolvedValueOnce({ kind: "confirmed", code: "ALREADY_OFF_SALE" });
+    await start();
+    await service.tick();
+    await service.tick();
+    time += 60_000;
+    if (platform === "ebay") await recordPoll();
+    await service.tick();
+    const request = (await profile()).withdrawal!;
+    expect(request).toMatchObject({ state: "review", confirmed: 2 });
+    await query("DELETE FROM dropship.dropship_unmatched_marketplace_orders");
+    const recheck = (key: string) => stores.disconnectStore({
+      ...args(), idempotencyKey: key, recheckWithdrawalId: request.requestId,
+    });
+    expect((await recheck("check-again")).withdrawal).toMatchObject({ state: "pending", confirmed: 0 });
+    withdraw.mockClear();
+    const grants: boolean[] = [];
+    withdraw.mockImplementation(async (target, grant) => {
+      grants.push(await grant());
+      return target.listingId === 3
+        ? { kind: "review", code: "REPUBLISHED" }
+        : { kind: "confirmed", code: "OFF_SALE" };
+    });
+    await service.tick();
+    await service.tick();
+    await service.tick();
+    expect(await profile()).toMatchObject({ status: "connected", withdrawal: { state: "review", review: 1 } });
+    // A fresh review must not erase the original confirmation or allow a later write.
+    expect((await recheck("check-again")).withdrawal?.state).toBe("review");
+    await recheck("check-once-more");
+    const claim = await repository.claim(clock.now());
+    if (claim?.action.kind !== "item") throw new Error("Expected a listing recheck");
+    expect(claim.action.target).toMatchObject({ listingId: 3, verifyOnly: true });
+    // Even if a caller drops the read-only flag, the database must deny the send.
+    expect(await repository.authorizeSend({
+      ...claim, action: { kind: "item", target: { ...claim.action.target, verifyOnly: false } },
+    }, clock.now())).toBe(false);
+    expect(withdraw.mock.calls.map(([target]) => [target.listingId, target.verifyOnly]))
+      .toEqual([[3, true], [8, true]]);
+    expect(grants).toEqual([false, false]);
+    expect((await query(`SELECT listing_id,sent_at FROM dropship.dropship_store_withdrawal_items
+      ORDER BY listing_id`)).rows).toEqual([{ listing_id: 3, sent_at: null }, { listing_id: 8, sent_at: new Date(first) }]);
+  });
+
   it("cannot turn a Shopify selection recheck into a disconnect, including after a stale browser retry", async () => {
     await shopify();
+    await addSecondListing();
     await start();
-    await query(
-      "UPDATE dropship.dropship_store_withdrawals SET scope='selection',state='review'; UPDATE dropship.dropship_store_withdrawal_items SET state='review',sent_at=now()",
-    );
+    await query("UPDATE dropship.dropship_store_withdrawals SET scope='selection'");
+    withdraw.mockImplementationOnce(async (_target, grant) => {
+      await grant();
+      return { kind: "review", code: "READBACK_UNCERTAIN" };
+    });
+    await service.tick();
+    await service.tick();
+    await service.tick();
     const request = (await profile()).withdrawal!;
-    expect(request.scope).toBe("selection");
+    expect(request).toMatchObject({ state: "review", scope: "selection", confirmed: 1, review: 1 });
     const recheck = () =>
       stores.disconnectStore({
         ...args(),
@@ -367,7 +461,8 @@ describe.skipIf(!disposable || !url).sequential("planned marketplace withdrawal 
         recheckWithdrawalId: request.requestId,
       });
     await expect(start()).rejects.toMatchObject({ code: "DROPSHIP_WITHDRAWAL_CONFLICT" });
-    await recheck();
+    expect((await recheck()).withdrawal).toMatchObject({ state: "pending", confirmed: 1, review: 0 });
+    withdraw.mockClear();
     withdraw.mockImplementationOnce(async (target, grant) => {
       expect(target.verifyOnly).toBe(true);
       expect(await grant()).toBe(false);
@@ -376,6 +471,8 @@ describe.skipIf(!disposable || !url).sequential("planned marketplace withdrawal 
     await service.tick();
     await service.tick();
     await expect(recheck()).rejects.toMatchObject({ code: "DROPSHIP_WITHDRAWAL_CONFLICT" });
+    expect(withdraw).toHaveBeenCalledTimes(1);
+    expect(withdraw.mock.calls[0][0]).toMatchObject({ listingId: 3, verifyOnly: true });
     expect((await profile()).status).toBe("connected");
     expect((await profile()).withdrawal).toBeUndefined();
     expect(checkOrders).not.toHaveBeenCalled();

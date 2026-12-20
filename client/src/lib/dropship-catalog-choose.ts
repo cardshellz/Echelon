@@ -859,19 +859,13 @@ export function describeChooseConfirmButton(preview: SelectionChangePreviewAnswe
   return ends > 0 ? CHOOSE_WORDS.saveEndButton(ends) : CHOOSE_WORDS.confirmSave;
 }
 
-/**
- * The bar after a save, from the server's answer: `saved`, or `savedDrift`
- * when the effects moved between the question and the save (a change with
- * no adds goes through, §7.5), counting the listings set to quantity 0 and
- * the eBay listings ended (both stop selling, FID-14); then `savedEnding`
- * when the save ended any eBay listing (PR C); then `skipped` when any added
- * size was no longer offered.
- */
+// Older answers can zero a Shopify listing. Keep those quantities separate
+// from eBay ends and managed Shopify withdrawals queued for verification.
 export function describeChooseSaved(answer: SelectionChangeAnswer): string {
-  const zero = answer.effects.reduce((sum, store) => sum + (store.platform === "shopify" ? 0 : store.goesToZero), 0);
+  const zero = answer.effects.reduce((sum, store) => sum + store.goesToZero, 0);
   const ended = answer.ends.listingIds.length;
   const parts = [answer.drifted && !answer.shopifyWithdrawal
-    ? CHOOSE_WORDS.savedDrift(zero + ended) : CHOOSE_WORDS.saved(answer.toAdd, answer.toRemove)];
+    ? CHOOSE_WORDS.savedDrift(zero) : CHOOSE_WORDS.saved(answer.toAdd, answer.toRemove)];
   if (ended > 0) parts.push(CHOOSE_WORDS.savedEnding(ended));
   if (answer.shopifyWithdrawal) parts.push(SHOPIFY_SELECTION_WORDS.queued);
   if (answer.skipped.count > 0) parts.push(CHOOSE_WORDS.skipped(answer.skipped.count));
