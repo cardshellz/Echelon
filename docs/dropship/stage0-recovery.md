@@ -37,6 +37,12 @@ Paths in the table after the first reference are relative to `server/modules/dro
 - A 30,000-size catalog ID read exceeded the 64 MiB threshold by 326,744 bytes. `DropshipSelectionAtpService` now iterates decisions, retains one page or capped ID sets and counts every match. The pricing transaction reads candidates and overrides sequentially. Three fresh local diagnostic runs passed the unchanged 5 s and 64 MiB serial checks (largest increase 46.8 MiB, slowest 3.52 s).
 - Across 27 short batches, two pages plus two category reads increased sampled heap by 95.87 to 96.99 MiB combined, above the one prior comparison of 84.00 to 89.53 MiB. Sampling can miss peaks. Post-GC differences stayed within 0.42 MiB in the three runs. Candidates are still fully materialized. The diagnostic used mock ATP and listing tiers with optional production pricing and package checks omitted. Keep P08 open for a sustained Linux capacity drill with the full dependencies.
 
+## Offline browser checks
+
+Local Chrome rendered the actual components with synthetic API responses at 1440 and 390 pixels. All nine vendor cases passed after correcting the clipped confirmation button and grid overflow with an unbroken store name. Both marketplace flows required consent, polled for progress and offered a recheck. The stale Shopify selection challenge made no verification or removal request. The OTP field now has a programmatically associated label.
+
+The staff partners tab passed eight permission and width combinations. It made 24 preview reads and no writes. Incorrect partner identity, an unsafe reset flag and denied access did not enable a wipe. The deployed app, real marketplace permissions and iPhone Safari remain unverified.
+
 ## Review the new database writers
 
 Only `modules/dropship` owns writes to the request, item and recheck tables. The [writer manifest](../../scripts/writer-ratchet/baseline.json) adds no writers to existing tables. The [discovery guard](../../server/__tests__/unit/dropship-ci-discovery-ratchet.test.ts) now checks that the separate integration suites run inside the isolated workflow, outside the regular PostgreSQL shards. The [first check with the updated manifest](https://github.com/cardshellz/Echelon/actions/runs/50629663241/job/156225346680) failed because the original PR body omitted the required explanation. The draft now records both reasons. Review the result on the new pull request event.

@@ -14,6 +14,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
+import { cn } from "@/lib/utils";
 import {
   buildStoreConnectionOAuthStartInput,
   buildStoreConnectionDisconnectInput,
@@ -427,7 +428,7 @@ export default function DropshipPortalSettings() {
             {message && (
               <Alert className="mt-5 border-emerald-200 bg-emerald-50 text-emerald-900">
                 <CheckCircle2 className="h-4 w-4" />
-                <AlertDescription>{message}</AlertDescription>
+                <AlertDescription className="[overflow-wrap:anywhere]">{message}</AlertDescription>
               </Alert>
             )}
 
@@ -548,7 +549,7 @@ function StoreConnectionsPanel({
     return (
       <section className="mt-5 rounded-md border border-zinc-200 bg-white p-4">
         <Skeleton className="h-6 w-48" />
-        <div className="mt-4 grid gap-4 lg:grid-cols-2">
+        <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
           <Skeleton className="h-48 w-full" />
           <Skeleton className="h-48 w-full" />
         </div>
@@ -574,7 +575,7 @@ function StoreConnectionsPanel({
       </div>
 
       {connections.length ? (
-        <div className="mt-4 grid gap-4 lg:grid-cols-2">
+        <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
           {connections.map((connection) => (
             <StoreConnectionCard
               key={connection.storeConnectionId}
@@ -647,14 +648,14 @@ export function StoreConnectionCard({
   const openSetupChecks = setupChecks.filter((check) => !check.resolvedAt);
 
   return (
-    <div className="rounded-md border border-zinc-200 p-4">
+    <div className="min-w-0 rounded-md border border-zinc-200 p-4 [overflow-wrap:anywhere]">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <Store className="h-4 w-4 text-zinc-500" />
             <div className="min-w-0">
               <div className="text-xs uppercase text-zinc-500">Connected store</div>
-              <h3 className="truncate font-semibold">{connectionDisplayName(connection)}</h3>
+              <h3 className="font-semibold">{connectionDisplayName(connection)}</h3>
             </div>
           </div>
           <p className="mt-1 text-sm text-zinc-500">{connectedStoreIdentityDetail(connection)}</p>
@@ -746,7 +747,7 @@ export function StoreConnectionCard({
         <AlertDialog open onOpenChange={open => { if (!open) setConfirmingWithdrawal(null); }}>
           <AlertDialogContent>
             <AlertDialogHeader>
-              <AlertDialogTitle>
+              <AlertDialogTitle className="min-w-0 [overflow-wrap:anywhere]">
                 {connection.withdrawal ? `${withdrawalActionLabel(connection.withdrawal)} for` : "Take managed listings off sale and disconnect"} {connectionDisplayName(connection)}?
               </AlertDialogTitle>
               <AlertDialogDescription>{selection ? SELECTION_RECHECK_CONSENT : STORE_WITHDRAWAL_CONSENT}</AlertDialogDescription>
@@ -834,14 +835,15 @@ export function SensitiveActionVerificationPanel({
           Enter the 6-digit verification code sent to your email. This code authorizes only the selected action below.
         </p>
       </div>
-      <div className="mt-4 rounded-md border border-violet-200 bg-violet-50 p-3 text-sm text-violet-950">
+      <div className="mt-4 rounded-md border border-violet-200 bg-violet-50 p-3 text-sm text-violet-950 [overflow-wrap:anywhere]">
         <span className="font-medium">Selected action:</span> {content.actionLabel}
       </div>
       <div className="mt-4 flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
         <div className="space-y-2">
-          <Label>{emailChallengeAction === "disconnect_store" && connection.withdrawal?.scope === "selection"
+          <Label htmlFor="store-action-code">{emailChallengeAction === "disconnect_store" && connection.withdrawal?.scope === "selection"
             ? "Listing removal verification code" : sensitiveActionVerificationLabel(emailChallengeAction)}</Label>
           <InputOTP
+            id="store-action-code"
             maxLength={6}
             value={verificationCode}
             onChange={onVerificationCodeChange}
@@ -854,14 +856,17 @@ export function SensitiveActionVerificationPanel({
             </InputOTPGroup>
           </InputOTP>
         </div>
-        <div className="flex flex-col-reverse gap-2 sm:flex-row lg:justify-end">
+        <div className="flex min-w-0 flex-col-reverse gap-2 sm:flex-row lg:justify-end">
           <Button type="button" variant="outline" disabled={pending} onClick={onCancel}>
             Cancel
           </Button>
           <Button
             type="button"
             variant={emailChallengeAction === "disconnect_store" ? "destructive" : "default"}
-            className={emailChallengeAction === "connect_store" ? "bg-[#C060E0] hover:bg-[#a94bc9]" : undefined}
+            className={cn(
+              "h-auto min-h-10 min-w-0 whitespace-normal [overflow-wrap:anywhere]",
+              emailChallengeAction === "connect_store" && "bg-[#C060E0] hover:bg-[#a94bc9]",
+            )}
             disabled={pending || verificationCode.length !== 6}
             onClick={onConfirm}
           >

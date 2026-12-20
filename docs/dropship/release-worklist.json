@@ -52,8 +52,8 @@
         "server/index.ts#L983-L997",
         "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts#L195-L211"
       ],
-      "updated": "2026-12-19",
-      "progress": "Dec 19 at 13:52 UTC, both merge commits matched main and the deployed versions. Echelon v3705 web and inventory capture and Club v1631 web were up. No runtime file changed in either follow-up. Dec 18 checks covered Archon v524, 626 Echelon and 88 Archon digests, 132 Club tags and a 111-object same-host restore.",
+      "updated": "2026-12-20",
+      "progress": "Dec 19 at 13:52 UTC, both merge commits matched main and the deployed versions. Echelon v3705 web and inventory capture and Club v1631 web were up. No runtime file changed in either follow-up. Dec 18 checks covered Archon v524, 626 Echelon and 88 Archon digests, 132 Club tags and a 111-object same-host restore. A targeted local history review found no original SQL for three manual Club tags. The two Echelon backfills still lack execution hashes.",
       "remaining": "Obtain archives or document the residual risk for three Club tags and two Echelon backfills. Verify legacy deletion rules, actual worker outcomes and recovery off-host.",
       "finding": "Three applications release independently. The review is a source snapshot and production parity is unknown.",
       "evidence": "Private Stage 0 release evidence · Dec 19 review",
@@ -166,7 +166,7 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1470-L1567"
       ],
       "updated": "2026-12-20",
-      "progress": "The Club PostgreSQL and origin checks refused seven reset attempts. A fresh Echelon PostgreSQL staff login went through permissions, finance step-up and session revocation. The authorized request returned 409 with one vendor lookup, zero reset commands and zero refunds. The revoked cookie returned 401. Only synthetic records were used.",
+      "progress": "The Club PostgreSQL and origin checks refused seven reset attempts. A fresh Echelon PostgreSQL staff login went through permissions, finance step-up and session revocation. The authorized request returned 409 with one vendor lookup, zero reset commands and zero refunds. The revoked cookie returned 401. Only synthetic records were used. All eight offline Chrome permission and layout cases passed. The browser made 24 preview reads and no writes.",
       "remaining": "Verify deployed browser behavior, exclusion of old workers and rollback enforcement. Club v1629 accepts the retired command. Never issue a production wipe.",
       "finding": "Club targets non-free plans. Echelon can clear listing links, credentials and funds without proving marketplace withdrawal. Reset options can be preselected.",
       "evidence": "docs/dropship/stage0-recovery.md · PR #2238 checks",
@@ -788,7 +788,7 @@
       "reviewer": "Owner",
       "evidence": "docs/dropship/stage0-recovery.md · Private isolated run results",
       "finding": "Two locally ended listings remained active until removed manually. The reviewed store disconnect path did not require marketplace confirmation before credential removal.",
-      "progress": "Local code now requests consent, prevents conflicting pushes and queues individual eBay withdrawals or Shopify drafts. On lost replies, it reads the marketplace before allowing completion. Settings shows progress and scoped rechecks. Unresolved orders, ownership and access stop disconnection. Rechecks now inspect confirmed listings again without a new send. Shopify includes unfinished orders that predate disconnect within its order access. Changed eBay poll evidence prevents completion.",
+      "progress": "Local code now requests consent, prevents conflicting pushes and queues individual eBay withdrawals or Shopify drafts. On lost replies, it reads the marketplace before allowing completion. Settings shows progress and scoped rechecks. Unresolved orders, ownership and access stop disconnection. Rechecks now inspect confirmed listings again without a new send. Shopify includes unfinished orders that predate disconnect within its order access. Changed eBay poll evidence prevents completion. Nine offline Chrome scenarios covered consent, polling, stale requests and mobile confirmation with long store names.",
       "remaining": "Verify isolated seller credentials, final order capture, manual relisting, access revocation, shared ownership and off-sale readback on both vendor platforms. Prove worker operation, alert delivery and historical identity resolution before launch."
     },
     {

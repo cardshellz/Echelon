@@ -95,6 +95,10 @@ describe("DropshipPortalSettings store lifecycle actions", () => {
     }));
 
     expect(markup).toContain("verification code sent to your email");
+    expect(markup).toMatch(/<label[^>]*for="store-action-code"/);
+    expect(markup).toMatch(/<input[^>]*id="store-action-code"/);
+    // The shared Button defaults to nowrap. The complete action must fit on a phone.
+    expect(markup).toMatch(/<button[^>]*whitespace-normal[^>]*>Verify and connect a different eBay store/);
     expect(markup).toContain("Selected action:");
     expect(markup).toContain("Connect a different eBay store: marz_cards");
     expect(markup).toContain("Verify and connect a different eBay store");
