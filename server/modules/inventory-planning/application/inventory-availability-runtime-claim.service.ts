@@ -132,7 +132,14 @@ export type ClaimSupplyRefreshOutcome =
  */
 export async function refreshCanonicalClaimSupply(
   context: InventoryAvailabilityRuntimeClaimContext,
-  input: { orderId: number; claimId: string; actor: string; reason: string; pickingAssignmentRevision?: string },
+  input: {
+    orderId: number;
+    claimId: string;
+    actor: string;
+    reason: string;
+    pickingAssignmentRevision?: string;
+    requireOpenOrder?: true;
+  },
 ): Promise<ClaimSupplyRefreshOutcome> {
   try {
     const result = await context.canonical.replaceOrderClaim({
@@ -142,6 +149,7 @@ export async function refreshCanonicalClaimSupply(
       actor: input.actor,
       reason: input.reason,
       refreshSupply: true,
+      ...(input.requireOpenOrder === true ? { requireOpenOrder: true as const } : {}),
       ...(input.pickingAssignmentRevision === undefined ? {} : { pickingAssignmentRevision: input.pickingAssignmentRevision }),
     });
     return {
@@ -542,6 +550,7 @@ export class AuthorityAwareReservationService implements ReservationServiceContr
         claimId: cursor.claimId,
         actor: canonicalActor(userId),
         reason: "Re-reserve short order from newly available stock",
+        requireOpenOrder: true,
       });
     });
   }

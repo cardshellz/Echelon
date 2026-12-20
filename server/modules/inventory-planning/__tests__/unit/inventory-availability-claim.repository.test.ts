@@ -147,9 +147,34 @@ function directClaimPlan(requestedQty = 3, revision = 1) {
   };
 }
 
+function shortClaimPlan() {
+  const opening = directClaimPlan();
+  return {
+    ...opening,
+    status: "partial" as const,
+    lines: [{ ...opening.lines[0], plannedQty: "2", shortfallQty: "1" }],
+    resourceClaims: [{ ...opening.resourceClaims[0], claimedQty: "2" }],
+    fulfillmentGroups: [{ ...opening.fulfillmentGroups[0],
+      lineAllocations: [{ ...opening.fulfillmentGroups[0].lineAllocations[0], plannedQty: "2" }] }],
+  };
+}
+
+interface ReplacementOrderState {
+  warehouse_status?: string;
+  on_hold?: number;
+  order_edit_operation_id?: string;
+}
+
 function createClaimReplacementPool(
   oldPlan: Omit<ReturnType<typeof directClaimPlan>, "status"> & { status: "satisfied" | "partial" } = directClaimPlan(),
-  options: { currentRequestedQty?: number; pickedTargetQty?: string; cycleCountShortage?: boolean; assignmentRevision?: string } = {},
+  options: {
+    currentRequestedQty?: number;
+    pickedTargetQty?: string;
+    cycleCountShortage?: boolean;
+    assignmentRevision?: string;
+    initialOrder?: ReplacementOrderState;
+    lockedOrder?: ReplacementOrderState;
+  } = {},
 ) {
   let snapshotInventoryReads = 0;
   const pickedQty = options.pickedTargetQty ?? "0";
@@ -192,7 +217,8 @@ function createClaimReplacementPool(
     }
     if (sql.includes("SELECT wms.current_order_picking_assignment_revision($1) AS revision")) return { rows: [{ revision: options.assignmentRevision }] };
     if (sql.includes("FROM wms.orders")) {
-      return { rows: [{ order_id: 70, warehouse_id: 1, warehouse_status: "ready", on_hold: 0 }] };
+      const order = { order_id: 70, warehouse_id: 1, warehouse_status: "ready", on_hold: 0, ...options.initialOrder };
+      return { rows: [sql.includes("FOR UPDATE") ? { ...order, ...options.lockedOrder } : order] };
     }
     if (sql.includes("FROM wms.order_items")) {
       return { rows: [{
@@ -2551,7 +2577,8 @@ describe("PostgresInventoryAvailabilityClaimRepository", () => {
     }));
   });
 
-  it.each([false, true])("replays a saved replacement receipt without new reservation writes (picker refresh: %s)", async refreshSupply => {
+  it.each(["demand", "picker", "scheduled"])("replays a saved %s receipt from before the admission checks", async mode => {
+    const refreshSupply = mode !== "demand";
     const command = {
       orderId: 70,
       expectedClaimId: "9",
@@ -2578,7 +2605,7 @@ describe("PostgresInventoryAvailabilityClaimRepository", () => {
       idempotentReplay: false,
     };
     const fake = createPool(async (text) => {
-      if (text.startsWith("BEGIN") || text === "COMMIT") return { rows: [] };
+      if (text.startsWith("BEGIN") || text === "COMMIT" || text === "ROLLBACK") return { rows: [] };
       if (text.includes("FROM inventory.availability_claim_commands")) {
         return { rows: [{ command_type: "replace", request_hash: hash(command), result_payload: persisted }] };
       }
@@ -2587,7 +2614,9 @@ describe("PostgresInventoryAvailabilityClaimRepository", () => {
     const writer = createInventoryWriter();
     const repository = new PostgresInventoryAvailabilityClaimRepository(writer, fake.pool, () => FIXED_TIME);
 
-    await expect(repository.replaceOrderClaim(refreshSupply ? { ...command, pickingAssignmentRevision: "4" } : command)).resolves.toEqual({
+    const admission = mode === "scheduled" ? { requireOpenOrder: true as const }
+      : mode === "picker" ? { pickingAssignmentRevision: "4" } : {};
+    await expect(repository.replaceOrderClaim({ ...command, ...admission })).resolves.toEqual({
       ...persisted,
       idempotentReplay: true,
     });
@@ -2595,17 +2624,73 @@ describe("PostgresInventoryAvailabilityClaimRepository", () => {
     expect(writer.reserveResource).not.toHaveBeenCalled();
   });
 
-  it.each(["4", "5", undefined])("fences new refresh writes under the order lock (expected assignment %s)", async expected => {
-    const opening = directClaimPlan();
-    const partial = {
-      ...opening,
-      status: "partial" as const,
-      lines: [{ ...opening.lines[0], plannedQty: "2", shortfallQty: "1" }],
-      resourceClaims: [{ ...opening.resourceClaims[0], claimedQty: "2" }],
-      fulfillmentGroups: [{ ...opening.fulfillmentGroups[0],
-        lineAllocations: [{ ...opening.fulfillmentGroups[0].lineAllocations[0], plannedQty: "2" }] }],
+  describe("scheduled supply refresh", () => {
+    const intent = {
+      orderId: 70, expectedClaimId: "9", idempotencyKey: "refresh:70:9",
+      actor: "system", reason: "New stock is available", refreshSupply: true as const,
     };
-    const fake = createClaimReplacementPool(partial, { currentRequestedQty: 3, assignmentRevision: "5" });
+    const scheduled = { ...intent, requireOpenOrder: true as const };
+
+    describe.each(["initial", "locked"])("on the %s order read", phase => {
+      it.each([
+        { reason: "held", state: { on_hold: 1 }, onHold: true },
+        { reason: "being edited", state: { order_edit_operation_id: "00000000-0000-4000-8000-000000000001" }, onHold: true },
+        { reason: "pending", state: { warehouse_status: "pending" }, onHold: false },
+        { reason: "ready to ship", state: { warehouse_status: "ready_to_ship" }, onHold: false },
+        { reason: "partially shipped", state: { warehouse_status: "partially_shipped" }, onHold: false },
+        { reason: "shipped", state: { warehouse_status: "shipped" }, onHold: false },
+        { reason: "cancelled", state: { warehouse_status: "cancelled" }, onHold: false },
+        { reason: "in an unknown state", state: { warehouse_status: "unknown" }, onHold: false },
+      ])("rejects an order that is $reason before any writes", async ({ state, onHold }) => {
+        const fake = createClaimReplacementPool(shortClaimPlan(), {
+          currentRequestedQty: 3,
+          ...(phase === "initial" ? { initialOrder: state } : { lockedOrder: state }),
+        });
+        const writer = createInventoryWriter();
+        const repository = new PostgresInventoryAvailabilityClaimRepository(writer, fake.pool, () => FIXED_TIME);
+
+        await expect(repository.replaceOrderClaim(scheduled)).rejects.toMatchObject({
+          code: "REPLACEMENT_ORDER_NOT_CLAIMABLE",
+          context: { orderId: 70, warehouseStatus: "warehouse_status" in state ? state.warehouse_status : "ready", onHold },
+        });
+        const statements = fake.query.mock.calls.map(([sql]) => sql);
+        const orderLocks = statements.filter(sql => sql.includes("FROM wms.orders")).map(sql => sql.includes("FOR UPDATE"));
+        expect(orderLocks).toEqual(phase === "initial" ? [false] : [false, true]);
+        expect(statements.some(sql => /^\s*(INSERT INTO|UPDATE|DELETE FROM)\s+/mi.test(sql))).toBe(false);
+        expect(writer.releaseResources).not.toHaveBeenCalled();
+        expect(writer.reserveResource).not.toHaveBeenCalled();
+        expect(statements.at(-1)).toBe("ROLLBACK");
+        expect(fake.release).toHaveBeenCalledOnce();
+      });
+    });
+
+    it.each(["ready", "in_progress"])("refreshes an eligible %s order without changing receipt identity", async status => {
+      const fake = createClaimReplacementPool(shortClaimPlan(), {
+        currentRequestedQty: 3, initialOrder: { warehouse_status: status },
+      });
+      const writer = createInventoryWriter();
+      const repository = new PostgresInventoryAvailabilityClaimRepository(writer, fake.pool, () => FIXED_TIME);
+      await expect(repository.replaceOrderClaim(scheduled)).resolves.toMatchObject({ outcome: "replaced" });
+      expect(writer.reserveResource).toHaveBeenCalledOnce();
+      expect(writer.releaseResources).toHaveBeenCalledOnce();
+      const receipt = fake.query.mock.calls.find(([sql]) => sql.includes("INSERT INTO inventory.availability_claim_commands"));
+      expect(receipt?.[1]?.[3]).toBe(hash(intent));
+      expect(JSON.parse(String(receipt?.[1]?.[5]))).toEqual(intent);
+      expect(fake.query.mock.calls.at(-1)?.[0]).toBe("COMMIT");
+    });
+  });
+
+  it.each([
+    { expected: "4", status: "ready" },
+    { expected: "5", status: "ready" },
+    { expected: undefined, status: "ready" },
+    // A picker can still record a confirmed shipment with outstanding demand.
+    { expected: "5", status: "shipped" },
+  ])("fences refresh writes on a $status order (expected assignment $expected)", async ({ expected, status }) => {
+    const fake = createClaimReplacementPool(shortClaimPlan(), {
+      currentRequestedQty: 3, assignmentRevision: "5",
+      initialOrder: { warehouse_status: status },
+    });
     const writer = createInventoryWriter();
     const repository = new PostgresInventoryAvailabilityClaimRepository(writer, fake.pool, () => FIXED_TIME);
     const result = repository.replaceOrderClaim({
