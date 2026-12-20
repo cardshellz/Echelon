@@ -30,6 +30,19 @@ const activeCandidate: DropshipCatalogVariantCandidate = {
 };
 
 describe("dropship catalog exposure domain", () => {
+  it("lets unsaved rules win without recording an ID, ignoring expired and unrelated rules", () => {
+    const rules: DropshipCatalogExposureRule[] = [
+      { id: 10, scopeType: "catalog", action: "include" },
+      { id: 3, scopeType: "product_line", productLineId: 30, action: "include" },
+      { scopeType: "catalog", action: "exclude" },
+      { id: 4, scopeType: "catalog", action: "include", endsAt: now },
+      { id: 5, scopeType: "variant", productVariantId: 21, action: "include" },
+    ];
+    expect(evaluateDropshipCatalogExposure(activeCandidate, rules, now)).toEqual({
+      exposed: false, reason: "excluded_by_admin_rule", includeRuleIds: [10, 3], excludeRuleIds: [],
+    });
+  });
+
   it("requires at least one include rule before exposing a variant", () => {
     const decision = evaluateDropshipCatalogExposure(activeCandidate, [], now);
 

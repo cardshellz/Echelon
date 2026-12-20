@@ -66,19 +66,19 @@ export function evaluateDropshipCatalogExposure(
     };
   }
 
-  const effectiveRules = rules.filter((rule) => isDropshipCatalogExposureRuleEffective(rule, now));
-  const includeRuleIds = effectiveRules
-    .filter((rule) => rule.action === "include" && dropshipCatalogRuleMatchesVariant(rule, candidate))
-    .map((rule) => rule.id)
-    .filter((id): id is number => typeof id === "number");
-  const excludeRuleIds = effectiveRules
-    .filter((rule) => rule.action === "exclude" && dropshipCatalogRuleMatchesVariant(rule, candidate))
-    .map((rule) => rule.id)
-    .filter((id): id is number => typeof id === "number");
-
-  const winningRule = effectiveRules
-    .filter((rule) => dropshipCatalogRuleMatchesVariant(rule, candidate))
-    .at(-1);
+  const includeRuleIds: number[] = [];
+  const excludeRuleIds: number[] = [];
+  let winningRule: DropshipCatalogExposureRule | undefined;
+  for (const rule of rules) {
+    if (!isDropshipCatalogExposureRuleEffective(rule, now) || !dropshipCatalogRuleMatchesVariant(rule, candidate)) {
+      continue;
+    }
+    // The last matching rule wins, even when a preview rule has no saved ID.
+    winningRule = rule;
+    if (typeof rule.id !== "number") continue;
+    if (rule.action === "include") includeRuleIds.push(rule.id);
+    if (rule.action === "exclude") excludeRuleIds.push(rule.id);
+  }
 
   if (winningRule?.action === "exclude") {
     return {

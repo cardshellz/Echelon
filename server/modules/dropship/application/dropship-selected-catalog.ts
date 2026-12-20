@@ -39,8 +39,9 @@ async function* selectedCandidateBatches(tx: SelectedCatalogReader, now: Date): 
     const ids = await tx.listVariantIds(afterId, SELECTED_CATALOG_BATCH_SIZE);
     if (!ids.length) return;
     if (ids.some((id, index) => id <= (index === 0 ? afterId : ids[index - 1]))) throw new Error("Pricing catalog cursor did not advance.");
-    const [candidates, overrides] = await Promise.all([tx.catalog.listCatalogCandidates(ids),
-      tx.catalog.listVariantOverrides({ vendorId: tx.vendorId, productVariantIds: ids })]);
+    // Both repository reads share the transaction's single PostgreSQL client.
+    const candidates = await tx.catalog.listCatalogCandidates(ids);
+    const overrides = await tx.catalog.listVariantOverrides({ vendorId: tx.vendorId, productVariantIds: ids });
     const overrideById = new Map(overrides.map((row) => [row.productVariantId, row]));
     const selected: DropshipListingCatalogCandidate[] = [];
     for (const candidate of candidates) {
