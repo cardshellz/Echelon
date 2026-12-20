@@ -100,7 +100,7 @@
         "server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts#L223-L241"
       ],
       "updated": "2026-12-20",
-      "progress": "The reconnect regression now makes zero cancellation requests. Stale eBay polls and changed product ownership block disconnect. Shopify checks earlier unfinished orders. Read-only rechecks on both platforms catch republishing. The registered migration rolled back after a forced fault, applied once, then applied zero changes. The opening draft exposed design, SQL and browser failures. The fixes include separate counts for quantities and eBay endings. The expanded local run passed 1,590 tests in 70 files, plus 30 release checks.",
+      "progress": "The reconnect regression now makes zero cancellation requests. Stale eBay polls and changed product ownership block disconnect. Shopify checks earlier unfinished orders. Read-only rechecks on both platforms catch republishing. The migration rolled back after a forced fault, applied once, then applied zero changes. Local and hosted builds both produced 627 active migrations and 818 tables. The opening draft exposed design, SQL and browser failures. The fixes include separate counts for quantities and eBay endings. The expanded local run passed 1,590 tests in 70 files, plus 30 release checks.",
       "remaining": "Review hosted checks and all skips on the exact release commit, including the migration and catalog coverage. Verify P08 capacity before accepting this gate.",
       "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
       "evidence": "docs/dropship/stage0-recovery.md · PR #2238 checks",
