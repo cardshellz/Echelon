@@ -113,11 +113,17 @@ export const canonicalAvailabilityClaimReplacementCommandSchema = z.object({
    * units that were never recorded as picked.
    */
   refreshSupply: z.literal(true).optional(),
+  /** Scheduler only. Recheck warehouse eligibility under the order lock. */
+  requireOpenOrder: z.literal(true).optional(),
   /** Internal admission fence for a refresh triggered by a prepared warehouse scan. */
   pickingAssignmentRevision: nonnegativeBigintString.optional(),
 }).strict().refine(command => command.pickingAssignmentRevision === undefined || command.refreshSupply === true, {
   path: ["pickingAssignmentRevision"],
   message: "The picker assignment fence applies only to supply refresh",
+}).refine(command => command.requireOpenOrder === undefined
+  || (command.refreshSupply === true && command.pickingAssignmentRevision === undefined), {
+  path: ["requireOpenOrder"],
+  message: "An open order is required only for a scheduled supply refresh without a picker assignment",
 });
 
 /**

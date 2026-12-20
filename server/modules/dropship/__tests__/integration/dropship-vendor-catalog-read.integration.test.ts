@@ -1,7 +1,11 @@
 import { performance } from "node:perf_hooks";
-import type { Pool } from "pg";
+import pg, { type Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { DropshipSelectionAtpService } from "../../application/dropship-selection-atp-service";
+import {
+  DropshipSelectionAtpService,
+  type DropshipSelectionAtpServiceDependencies,
+} from "../../application/dropship-selection-atp-service";
+import { createPgCatalogPackageReadinessReader } from "../../infrastructure/dropship-catalog-package-readiness.reader";
 import { PgDropshipSelectionAtpRepository } from "../../infrastructure/dropship-selection-atp.repository";
 import { PgDropshipVendorProvisioningRepository } from "../../infrastructure/dropship-vendor-provisioning.repository";
 import { readHeadSelectionRevisionId } from "../../infrastructure/dropship-listing-push-run.repository";
@@ -14,7 +18,7 @@ import {
   createInventoryCutoverTestDatabase,
   type InventoryCutoverTestDatabase,
 } from "../../../inventory/__tests__/fixtures/inventory-cutover-database";
-import { listingPushRunsBaseFixtureSql, seedPicks } from "../fixtures/listing-push-runs.fixture";
+import { listingPushRunsBaseFixtureSql, removePicks, seedPicks } from "../fixtures/listing-push-runs.fixture";
 
 /**
  * The vendor catalog reads against a real PostgreSQL (step 1 plan S2-5 §4.8,
@@ -41,10 +45,36 @@ const PERF_TIMEOUT_MS = 120_000;
 const READ_TIME_CEILING_MS = 5_000;
 const READ_HEAP_CEILING_BYTES = 64 * 1024 * 1024;
 
+/** Count rows crossing from pg into Node, including package reads. This does not measure scans inside PostgreSQL. */
+async function countReadRows<T>(pool: Pool, read: () => Promise<T>): Promise<{ answer: T; rows: number }> {
+  const poolQuery = vi.spyOn(pool, "query");
+  const clientQuery = vi.spyOn(pg.Client.prototype, "query");
+  try {
+    const answer = await read();
+    // Pool.query delegates to Client.query with a callback, so only the outer call returns a promise.
+    // Explicit transactions instead use the promise form of Client.query directly.
+    const calls = [...poolQuery.mock.results, ...clientQuery.mock.results];
+    const results: unknown[] = await Promise.all(calls.map(call => call.value));
+    let rows = 0;
+    for (const result of results) {
+      if (result === undefined) continue;
+      if (!result || typeof result !== "object" || !("rows" in result) || !Array.isArray(result.rows)) {
+        throw new Error("Unexpected pg query result in catalog read measurement");
+      }
+      rows += result.rows.length;
+    }
+    return { answer, rows };
+  } finally {
+    clientQuery.mockRestore();
+    poolQuery.mockRestore();
+  }
+}
+
 /** The catalog tables the candidate SQL joins that the shared fixture does not create (production names, reduced). */
 const catalogReadFixtureSql = `
   ${listingPushRunsBaseFixtureSql()}
-  ALTER TABLE catalog.product_variants ADD COLUMN position integer NOT NULL DEFAULT 0;
+  ALTER TABLE catalog.product_variants ADD COLUMN position integer DEFAULT 0,
+    ADD COLUMN length_mm numeric(10,2), ADD COLUMN width_mm numeric(10,2), ADD COLUMN height_mm numeric(10,2);
   CREATE TABLE catalog.product_categories (id integer PRIMARY KEY, name varchar(100) NOT NULL);
   ALTER TABLE catalog.products ADD CONSTRAINT products_category_fk FOREIGN KEY (category_id)
     REFERENCES catalog.product_categories(id) ON DELETE SET NULL;
@@ -52,21 +82,42 @@ const catalogReadFixtureSql = `
   -- 0086's override columns the catalog read selects (the shared fixture keeps only what the push path reads).
   ALTER TABLE dropship.dropship_vendor_variant_overrides ADD COLUMN notes text,
     ADD COLUMN created_at timestamptz NOT NULL DEFAULT now(), ADD COLUMN updated_at timestamptz NOT NULL DEFAULT now();
+  CREATE UNIQUE INDEX dropship_variant_override_vendor_variant_idx
+    ON dropship.dropship_vendor_variant_overrides (vendor_id, product_variant_id);
 `;
 
 describeDatabase.sequential("vendor catalog reads (PostgreSQL)", () => {
   let database: InventoryCutoverTestDatabase | undefined;
   let pool: Pool;
 
-  const service = () => new DropshipSelectionAtpService({
+  const service = (dependencies: Partial<DropshipSelectionAtpServiceDependencies> = {}) => new DropshipSelectionAtpService({
     clock: { now: () => NOW },
     logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
     repository: new PgDropshipSelectionAtpRepository(pool),
     atp: { getVariantAtp: async (targets) => ({ authority: "canonical", quantities: new Map(targets.map((target) => [target.productVariantId, 4])) }) },
     listingTiers: { resolveForVendor: async () => ({ eligibility: listingTiers }) },
-    // `selection=new` is the arrivals suite's (dropship-catalog-arrivals.integration.test.ts); no read here sends it.
     newItems: { listNewVariantIds: async () => { throw new Error("not used"); } },
+    ...dependencies,
   });
+
+  // Exercise the seller route's package check on both paths. Stock, notice IDs and prices
+  // are deterministic inputs here so a wrong ID or order is visible in the complete response.
+  function sellerCatalog(mode: "reference" | "bounded"): DropshipSelectionAtpService {
+    const repository = new PgDropshipSelectionAtpRepository(pool);
+    return service({
+      repository,
+      catalogReads: mode === "bounded" ? repository : undefined,
+      packageReadiness: createPgCatalogPackageReadinessReader(pool),
+      newItems: { listNewVariantIds: async () => [101, 201, 202, 501] },
+      atp: { getVariantAtp: async (targets) => ({
+        authority: "legacy",
+        quantities: new Map(targets.map(({ productVariantId }) => [productVariantId, productVariantId === 201 ? 0 : 4])),
+      }) },
+      pricing: { loadPagePricing: async ({ vendorId, productVariantIds }) => new Map(productVariantIds.map(id => [
+        id, { unitCostCents: vendorId === VENDOR ? 750 : 800, retailPriceCents: 1000 },
+      ])) },
+    });
+  }
 
   beforeAll(async () => {
     database = await createInventoryCutoverTestDatabase(databaseUrl, disposable, catalogReadFixtureSql);
@@ -130,6 +181,173 @@ describeDatabase.sequential("vendor catalog reads (PostgreSQL)", () => {
 
   const ids = async (input: Record<string, unknown>) => (await service().previewCatalog({ vendorId: VENDOR, limit: 200, ...input }))
     .rows.map((row) => row.productVariantId);
+
+  it("matches every seller page after exposure, package checks and selection, including the first empty page", async () => {
+    await seedSmallCatalog();
+    await pool.query(`
+      UPDATE catalog.product_variants SET weight_grams = 1, length_mm = 1, width_mm = 1, height_mm = 1 WHERE id = 201;
+      UPDATE catalog.product_variants SET uom_type = 'case' WHERE id = 301;
+      INSERT INTO catalog.product_variants
+        (id, product_id, sku, name, position, weight_grams, length_mm, width_mm, height_mm, track_inventory, is_active)
+      VALUES
+        (202, 2, 'NO-WEIGHT', 'A', 0, 0, 1, 1, 1, true, true),
+        (203, 2, 'NO-LENGTH', 'B', 0, 1, NULL, 1, 1, true, true),
+        (204, 2, 'NO-WIDTH', 'C', 0, 1, 1, -1, 1, true, true),
+        (205, 2, 'NO-HEIGHT', 'D', 0, 1, 1, 1, 0, true, true),
+        (206, 2, 'NO-POSITION', 'E', NULL, 1, 1, 1, 1, NULL, true),
+        (207, 2, 'UNTRACKED', 'F', 0, 1, 1, 1, 1, false, true),
+        (208, 2, 'INACTIVE', 'G', 0, 1, 1, 1, 1, true, false),
+        (209, 2, 'TIE', 'Pack of 50', 0, 1, 1, 1, 1, true, true);
+      INSERT INTO catalog.product_lines (id, name) VALUES (31, 'Another line');
+      INSERT INTO catalog.product_line_products (product_id, product_line_id) VALUES (1, 31);
+      INSERT INTO dropship.dropship_vendor_variant_overrides (vendor_id, product_variant_id, marketplace_quantity_cap)
+        VALUES (${VENDOR}, 101, 2);
+    `);
+    const reference = sellerCatalog("reference");
+    const bounded = sellerCatalog("bounded");
+    for (const vendorId of [VENDOR, OTHER_VENDOR]) {
+      expect(await bounded.listCatalogCategories({ vendorId })).toEqual(await reference.listCatalogCategories({ vendorId }));
+      for (const filter of [
+        {}, { selection: "selected" }, { selectedOnly: true, selection: "not_selected" }, { selection: "new" },
+        { selectedOnly: true }, { categoryId: 5, search: "env" }, { category: "loose" },
+        { productLineId: 30 }, { productLineIds: [31, 32] }, { productId: 2 }, { search: "absent" },
+      ]) {
+        const input = { vendorId, includeFacets: false, ...filter };
+        const all = await reference.previewCatalog(input);
+        const limit = 2;
+        for (let page = 1; page <= Math.ceil(all.total / limit) + 1; page += 1) {
+          const actual = await bounded.previewCatalog({ ...input, limit, page });
+          expect(actual, JSON.stringify({ ...input, page })).toEqual({
+            ...all, limit, page, rows: all.rows.slice((page - 1) * limit, page * limit),
+          });
+        }
+      }
+    }
+    const page = await bounded.previewCatalog({ vendorId: VENDOR, includeFacets: false });
+    expect(page.rows.map(row => row.productVariantId)).toEqual([301, 101, 201, 209, 102, 206, 401]);
+    expect(page.summary).toEqual({ matching: 7, matchingSelected: 3 });
+    expect(page.rows[1]).toMatchObject({ productLineIds: [31, 30], availableQuantity: 2, unitCostCents: 750,
+      retailPriceCents: 1000, selectionDecision: { marketplaceQuantity: 2, quantityCapApplied: true } });
+    expect(page.rows[2]).toMatchObject({ outOfStock: true, availableQuantity: 0 });
+    expect(page.rows[4]?.selectionDecision).toMatchObject({ picked: true, selected: false, reason: "disabled_by_vendor_override" });
+    const other = await bounded.previewCatalog({ vendorId: OTHER_VENDOR, includeFacets: false });
+    expect(other.rows.map(row => row.productVariantId)).toEqual([201, 209, 206]);
+    expect(await bounded.listCatalogIds({ vendorId: VENDOR, purpose: "add" })).toEqual({
+      selectedIds: [101, 301, 401], notSelectedIds: [201, 206, 209], total: 6,
+    });
+    const facetsInput = { vendorId: VENDOR, categoryId: 5, includeFacets: true };
+    expect(await bounded.previewCatalog(facetsInput)).toEqual(await reference.previewCatalog(facetsInput));
+  });
+
+  it("honors rule order, JS category normalization and exact effective dates before paging and grouping", async () => {
+    await seedSmallCatalog();
+    // The admitted first row must survive composite text and array escaping on the second query.
+    await pool.query("UPDATE catalog.products SET category = $1 WHERE id = 3", ['Binder, "bound" (single) \\ archive']);
+    await pool.query(`
+      UPDATE catalog.products SET category = 'école' WHERE id = 4;
+      INSERT INTO dropship.dropship_catalog_rules (scope_type, action, priority, category)
+        VALUES ('category', 'exclude', 10, '  ÉCOLE  '), ('category', 'exclude', 10, ' sUpPlIeS ');
+      INSERT INTO dropship.dropship_catalog_rules (scope_type, action, priority, product_line_id)
+        VALUES ('product_line', 'include', 20, 30);
+      INSERT INTO dropship.dropship_catalog_rules (scope_type, action, priority, product_id)
+        VALUES ('product', 'exclude', 15, 1);
+    `);
+    await pool.query(`INSERT INTO dropship.dropship_catalog_rules
+      (scope_type, action, priority, product_variant_id, starts_at, ends_at, is_active) VALUES
+      ('variant', 'exclude', 20, 101, $1, NULL, true),
+      ('variant', 'exclude', 20, 102, NULL, $1, true),
+      ('variant', 'exclude', 30, 301, $1::timestamptz + interval '1 millisecond', NULL, true),
+      ('variant', 'exclude', 30, 301, NULL, NULL, false)`, [NOW]);
+    const input = { vendorId: VENDOR, includeFacets: false, page: 2, limit: 1 };
+    const bounded = sellerCatalog("bounded");
+    const page = await bounded.previewCatalog(input);
+    expect(page).toEqual(await sellerCatalog("reference").previewCatalog(input));
+    expect(page).toMatchObject({ total: 2, summary: { matching: 2, matchingSelected: 1 }, rows: [{ productVariantId: 102 }] });
+    expect(await bounded.listCatalogCategories({ vendorId: VENDOR })).toEqual({
+      categories: [
+        { categoryId: 6, name: "Binders", rowCount: 1, selectedCount: 1 },
+        { categoryId: 5, name: "Supplies", rowCount: 1, selectedCount: 0 },
+      ],
+      uncategorizedCount: 0,
+    });
+    await pool.query("UPDATE dropship.dropship_catalog_rules SET is_active = false");
+    expect(await bounded.previewCatalog(input)).toMatchObject({ rows: [], total: 0, summary: { matching: 0, matchingSelected: 0 } });
+    expect(await bounded.listCatalogCategories({ vendorId: VENDOR })).toEqual({ categories: [], uncategorizedCount: 0 });
+  });
+
+  it("refreshes picks, overrides, packages and category names between reads for both sellers", async () => {
+    await seedSmallCatalog();
+    const bounded = sellerCatalog("bounded");
+    const read = async (vendorId: number) => {
+      const page = await bounded.previewCatalog({ vendorId, includeFacets: false, categoryId: 5 });
+      const { categories } = await bounded.listCatalogCategories({ vendorId });
+      const category = categories.find(item => item.categoryId === 5);
+      expect(category?.rowCount ?? 0).toBe(page.total);
+      expect(category?.selectedCount ?? 0).toBe(page.summary.matchingSelected);
+      return page.rows.map(row => [row.productVariantId, row.selectionDecision.selected, row.categoryName]);
+    };
+    expect(await read(VENDOR)).toEqual([[101, true, "Supplies"], [102, false, "Supplies"]]);
+    expect(await read(OTHER_VENDOR)).toEqual([]);
+    await savePicks(OTHER_VENDOR, [102]);
+    await removePicks(pool, VENDOR, [101]);
+    await pool.query(`
+      UPDATE catalog.product_categories SET name = 'Renamed' WHERE id = 5;
+      UPDATE dropship.dropship_vendor_variant_overrides SET enabled_override = true WHERE product_variant_id = 102;
+      UPDATE catalog.product_variants SET weight_grams = 1, length_mm = 1, width_mm = 1, height_mm = 1 WHERE id = 201;
+    `);
+    const refreshed = [[201, false, "Renamed"], [102, true, "Renamed"]];
+    expect(await Promise.all([read(VENDOR), read(OTHER_VENDOR)])).toEqual([refreshed, refreshed]);
+    await pool.query("UPDATE catalog.product_variants SET height_mm = NULL WHERE id = 201");
+    expect(await read(VENDOR)).toEqual([[102, true, "Renamed"]]);
+  });
+
+  it("keeps a single snapshot when another connection removes a pick between counting and loading the page", async () => {
+    await seedSmallCatalog();
+    const repository = new PgDropshipSelectionAtpRepository(pool);
+    const catalog = service({
+      repository,
+      packageReadiness: createPgCatalogPackageReadinessReader(pool),
+      catalogReads: {
+        withCatalogSnapshot: (filter, read) => repository.withCatalogSnapshot(filter, snapshot => read({
+          rules: snapshot.rules,
+          listGroups: groupBy => snapshot.listGroups(groupBy),
+          loadPage: async input => {
+            // The snapshot's client is still checked out. Commit a real removal on a second client.
+            await removePicks(pool, VENDOR, [301]);
+            return snapshot.loadPage(input);
+          },
+        })),
+      },
+    });
+    const input = { vendorId: VENDOR, selection: "selected", includeFacets: false, limit: 1 };
+    expect(await catalog.previewCatalog(input)).toMatchObject({ total: 3, rows: [{ productVariantId: 301 }] });
+    expect(await sellerCatalog("bounded").previewCatalog(input)).toMatchObject({ total: 2, rows: [{ productVariantId: 101 }] });
+  });
+
+  it("rejects an invalid off-page unit and closes the failed snapshot before a retry", async () => {
+    await seedSmallCatalog();
+    // Only the reduced fixture permits this corruption. The production UOM constraint forbids it.
+    await pool.query("UPDATE catalog.product_variants SET uom_type = 'unknown' WHERE id = 401");
+    const catalog = sellerCatalog("bounded");
+    const request = { vendorId: VENDOR, includeFacets: false, limit: 1 };
+    const failure = { code: "DROPSHIP_CATALOG_VARIANT_UOM_TYPE_INVALID", context: { productVariantId: 401 } };
+    await expect(catalog.previewCatalog(request)).rejects.toMatchObject(failure);
+    await expect(catalog.listCatalogCategories({ vendorId: VENDOR })).rejects.toMatchObject(failure);
+    expect(pool.idleCount).toBe(pool.totalCount);
+    if (!database) throw new Error("Missing disposable catalog fixture");
+    const observer = new pg.Client({ connectionString: database.connectionString });
+    await observer.connect();
+    try {
+      const open = await observer.query(`SELECT pid FROM pg_stat_activity
+        WHERE datname = current_database() AND backend_type = 'client backend'
+          AND pid <> pg_backend_pid() AND xact_start IS NOT NULL`);
+      expect(open.rows).toEqual([]);
+    } finally {
+      await observer.end();
+    }
+    await pool.query("UPDATE catalog.product_variants SET uom_type = 'pack' WHERE id = 401");
+    expect(await catalog.previewCatalog(request)).toMatchObject({ total: 4, rows: [{ productVariantId: 301 }] });
+  });
 
   it("filters by selection three ways in a stable order; not_selected holds a picked size turned off (TESTS2, CRIT C12)", async () => {
     await seedSmallCatalog();
@@ -240,8 +458,8 @@ describeDatabase.sequential("vendor catalog reads (PostgreSQL)", () => {
     await pool.query(`INSERT INTO catalog.products (id, sku, name, category, category_id)
       SELECT p, 'P' || p, 'Product ' || lpad(p::text, 5, '0'), 'Category ' || (1 + p % 20), 1 + p % 20
       FROM generate_series(1, $1::int / 10) AS p`, [PERF_SIZES]);
-    await pool.query(`INSERT INTO catalog.product_variants (id, product_id, sku, name, position)
-      SELECT g, 1 + (g - 1) / 10, 'SKU-' || g, 'Size ' || ((g - 1) % 10), (g - 1) % 10
+    await pool.query(`INSERT INTO catalog.product_variants (id, product_id, sku, name, position, weight_grams, length_mm, width_mm, height_mm)
+      SELECT g, 1 + (g - 1) / 10, 'SKU-' || g, 'Size ' || ((g - 1) % 10), (g - 1) % 10, 1, 1, 1, 1
       FROM generate_series(1, $1::int) AS g`, [PERF_SIZES]);
     await pool.query(`INSERT INTO dropship.dropship_vendor_listings (vendor_id, store_connection_id, product_variant_id, platform, status, external_listing_id)
       SELECT ${VENDOR}, ${STORE}, g, 'ebay', 'active', 'EBAY-' || g FROM generate_series(1, 2000) AS g`);
@@ -285,6 +503,44 @@ describeDatabase.sequential("vendor catalog reads (PostgreSQL)", () => {
     // One category at a time stays under the cap.
     expect((await service().listCatalogIds({ vendorId: OTHER_VENDOR, purpose: "add", categoryId: 3 })).notSelectedIds)
       .toHaveLength(PERF_SIZES / 20);
+
+    // The full-app workload has one seller with every pick and one with none. Both must
+    // transfer only the requested page or the grouped counts plus rule and summary metadata.
+    const bounded = sellerCatalog("bounded");
+    const limit = 200;
+    const categoryCount = 20;
+    const metadataRows = 2; // one catalog include rule and at most one extra group for the page summary
+    for (const vendorId of [VENDOR, OTHER_VENDOR]) {
+      const selected = vendorId === VENDOR;
+      const request = {
+        vendorId, includeFacets: false, limit, page: PERF_SIZES / limit, selection: selected ? "selected" : "not_selected",
+      };
+      const page = await measure(`seller ${vendorId} last page`, () => countReadRows(pool, () => bounded.previewCatalog(request)));
+      const groups = await measure(`seller ${vendorId} categories`, () =>
+        countReadRows(pool, () => bounded.listCatalogCategories({ vendorId })));
+      process.stdout.write(`[pg-record] seller ${vendorId} rows returned: page ${page.rows}, categories ${groups.rows}\n`);
+      expect(page.rows).toBeGreaterThanOrEqual(limit);
+      expect(page.rows).toBeLessThanOrEqual(limit + metadataRows);
+      expect(groups.rows).toBeGreaterThanOrEqual(categoryCount);
+      expect(groups.rows).toBeLessThanOrEqual(categoryCount + metadataRows);
+      const reference = sellerCatalog("reference");
+      const oldPage = await countReadRows(pool, () => reference.previewCatalog(request));
+      const oldGroups = await countReadRows(pool, () => reference.listCatalogCategories({ vendorId }));
+      process.stdout.write(`[pg-record] seller ${vendorId} reference rows: page ${oldPage.rows}, categories ${oldGroups.rows}\n`);
+      expect(page.rows).toBeLessThan(oldPage.rows);
+      expect(groups.rows).toBeLessThan(oldGroups.rows);
+      expect(page.answer).toEqual(oldPage.answer);
+      expect(groups.answer).toEqual(oldGroups.answer);
+      expect(page.answer.rows.map(row => row.productVariantId)).toEqual(
+        Array.from({ length: limit }, (_, index) => PERF_SIZES - limit + index + 1));
+      expect(page.answer.total).toBe(PERF_SIZES);
+      expect(page.answer.summary).toEqual({ matching: PERF_SIZES, matchingSelected: selected ? PERF_SIZES : 0 });
+      expect(groups.answer.categories).toHaveLength(categoryCount);
+      for (const group of groups.answer.categories) {
+        expect(group.rowCount).toBe(PERF_SIZES / categoryCount);
+        expect(group.selectedCount).toBe(selected ? PERF_SIZES / categoryCount : 0);
+      }
+    }
   }, PERF_TIMEOUT_MS);
 });
 

@@ -283,6 +283,30 @@ describe("oms-flow-reconciliation.service", () => {
     warn.mockRestore();
   });
 
+  it("reports a failed short-claim scan without refreshing orders or blocking pick corrections", async () => {
+    const error = spyLoggerJson("error");
+    resetOmsFlowReconciliationSchedulerHeartbeatForTests();
+    try {
+      const { execute } = checkDb({}, (_query, text) => {
+        if (text.includes("FROM inventory.availability_claims")) throw new Error("candidate scan failed");
+        return sampleRows([]);
+      });
+      const refreshShortClaimSupply = vi.fn();
+      const retryConfirmedPicks = vi.fn().mockResolvedValue({ resolved: 0, waiting: 0 });
+      await runOmsFlowReconciliation({ execute }, {
+        ...flowDependencies(undefined, { reserveOrder: vi.fn(), releaseOrderReservation: vi.fn(), refreshShortClaimSupply }),
+        pickCorrections: { retryConfirmedPicks },
+      });
+      expect(getOmsFlowReconciliationSchedulerHeartbeat().lastError)
+        .toBe("partial: refreshShortClaims: candidate scan failed");
+      expect(refreshShortClaimSupply).not.toHaveBeenCalled();
+      expect(retryConfirmedPicks).toHaveBeenCalledTimes(1);
+    } finally {
+      resetOmsFlowReconciliationSchedulerHeartbeatForTests();
+      error.mockRestore();
+    }
+  });
+
   it("uses the scoped commercial cancellation owner for financial-finality reconciliation", () => {
     const refundedFinancialStatusGuards = OMS_FLOW_RECONCILIATION_SRC.match(
       /omsWarehouseCancellationSql\("oo"/g,

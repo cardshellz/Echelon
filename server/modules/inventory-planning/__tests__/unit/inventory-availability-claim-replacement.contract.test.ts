@@ -53,6 +53,20 @@ describe("canonical availability claim replacement contract", () => {
     expect(schema.safeParse({ ...intent, refreshSupply: true, pickingAssignmentRevision: "-1" }).success).toBe(false);
   });
 
+  it("accepts the scheduled open-order requirement only for supply refresh without a picker fence", () => {
+    const intent = {
+      orderId: 70, expectedClaimId: "9", idempotencyKey: "refresh:70:9", actor: "system", reason: "Refresh short claim",
+    };
+    const schema = canonicalAvailabilityClaimReplacementCommandSchema;
+    const scheduled = { ...intent, refreshSupply: true, requireOpenOrder: true };
+    expect(schema.parse(scheduled)).toEqual(scheduled);
+    expect(schema.safeParse({ ...intent, requireOpenOrder: true }).success).toBe(false);
+    expect(schema.safeParse({ ...scheduled, pickingAssignmentRevision: "0" }).success).toBe(false);
+    for (const invalid of [false, 1, "true", null]) {
+      expect(schema.safeParse({ ...scheduled, requireOpenOrder: invalid }).success).toBe(false);
+    }
+  });
+
   it("returns both immutable predecessor identity and the complete successor plan", () => {
     const result = canonicalAvailabilityClaimReplacementResultSchema.parse({
       outcome: "replaced",

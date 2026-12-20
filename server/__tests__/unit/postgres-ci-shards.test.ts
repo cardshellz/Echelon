@@ -71,6 +71,8 @@ describe("PostgreSQL CI coverage and isolation", () => {
       "server/modules/oms/__tests__/integration/shopify-paid-event-replay.integration.test.ts",
       "server/modules/catalog/__tests__/integration/shopify-product-connection.integration.test.ts",
       "server/modules/oms/__tests__/integration/package-reconciliation.integration.test.ts",
+      // Exercise the short-claim scan against PostgreSQL's integer warehouse location flag.
+      "server/modules/oms/__tests__/integration/refresh-short-claims.integration.test.ts",
       "server/modules/procurement/__tests__/integration/shipment-cost-read-batching.integration.test.ts",
       "server/modules/shipping/__tests__/integration/package-dimensions.integration.test.ts",
       "server/modules/shipping/__tests__/integration/package-history.integration.test.ts",

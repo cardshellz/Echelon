@@ -19,6 +19,7 @@ import type { ReservationServiceContract } from "../../../channels/application/r
 import { OrderEditOmsSynchronizer } from "../../../order-edits/infrastructure/order-edit-oms-synchronizer";
 import { baseline } from "../../../order-edits/__tests__/fixtures/order-edit-service.fixture";
 import { WmsSyncService } from "../../application/wms-sync.service";
+import { refreshShortClaims, resetShortClaimRefreshStateForTests } from "../../application/oms-flow-reconciliation.service";
 import { settledRefundEditFixture } from "../../../order-edits/__tests__/fixtures/settled-refund-edit.fixture";
 
 const database = vi.hoisted(() => ({
@@ -230,6 +231,97 @@ suite.sequential("existing shipment inventory demand reconciliation", () => {
       ).rows[0].count,
     };
   }
+
+  describe("scheduled short-claim refresh", () => {
+    const orderId = 3;
+    const sweep = () => refreshShortClaims(database.current, {
+      reservation: reservations,
+      fulfillmentAuthority: {
+        ensureLegacyShipment: vi.fn(),
+        recordPhysicalPackage: vi.fn(),
+        materializeAndActivatePackageAllocationCommercialFulfillment: vi.fn(),
+        projectPhysicalPackage: vi.fn(),
+        runDueBatch: vi.fn(),
+      },
+    });
+
+    beforeEach(async () => {
+      // Opening and order 2 own four packs. Reserve all sixteen remaining
+      // packs, then receive the missing seventeenth through the real ledger.
+      await context.pool.query(`
+        INSERT INTO wms.orders(id,warehouse_id,warehouse_status,on_hold,created_at)
+          VALUES(3,1,'ready',0,'2026-10-21');
+        INSERT INTO wms.order_items(id,order_id,sku,product_id,catalog_product_id,inventory_tracking,
+          quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping)
+          VALUES(31,3,'P5',101,20,true,17,0,0,'pending',false,1);
+      `);
+      await reservations.reserveOrder(orderId);
+      await context.transaction(client => context.ledger.postInsideTransaction(client, {
+        contractVersion: "inventory_quantity_v1", kind: "receive", idempotencyKey: "short-claim-receipt",
+        actor: "operator", reason: "Receive last pack for the short order", occurredAt: now.toISOString(),
+        reference: { type: "test", id: "short-claim-receipt" }, reversesCommandId: null,
+        movements: [{ inventoryLotId: 4, inventoryLevelId: 10, warehouseLocationId: 100,
+          warehouseId: 1, productVariantId: 101, delta: { onHand: 1, reserved: 0, picked: 0, packed: 0 } }],
+      }));
+      expect(await evidence()).toMatchObject({
+        claims: [{ status: "active", planned: "16", short: "1" }],
+        custody: { levels: [{ variant_qty: 21, reserved_qty: 20 }] },
+        replacements: 0,
+      });
+    });
+    afterEach(resetShortClaimRefreshStateForTests);
+
+    async function evidence() {
+      const claims = await context.pool.query(`
+        SELECT c.id, c.supersedes_claim_id, c.status, l.planned_qty::text AS planned, l.shortfall_qty::text AS short
+        FROM inventory.availability_claims c
+        JOIN inventory.availability_claim_lines l ON l.claim_id = c.id
+        WHERE c.order_id = $1 ORDER BY c.revision`, [orderId]);
+      const commands = await context.pool.query<{ count: number }>(`
+        SELECT count(*)::int AS count FROM inventory.availability_claim_commands
+        WHERE order_id = $1 AND command_type = 'replace'`, [orderId]);
+      return { claims: claims.rows, custody: await context.state(), replacements: commands.rows[0].count };
+    }
+
+    it.each([
+      ["manual hold", 1, null, "ready"],
+      ["editing", 0, operationId, "in_progress"],
+      ["no longer ready", 0, null, "pending"],
+    ] as const)("declines an order that changed after the candidate scan (%s)", async (_, held, edit, status) => {
+      const before = await evidence();
+      const refresh = reservations.refreshShortClaimSupply.bind(reservations);
+      // Commit the competing change after candidate selection but before
+      // the real canonical replacement reads and locks this order.
+      const attempt = vi.spyOn(reservations, "refreshShortClaimSupply").mockImplementationOnce(async id => {
+        await context.pool.query(`
+          UPDATE wms.orders SET on_hold=$2, order_edit_operation_id=$3, warehouse_status=$4 WHERE id=$1
+        `, [id, held, edit, status]);
+        return refresh(id);
+      });
+      expect(await sweep()).toEqual({ refreshed: 0, declined: 1, failed: 0 });
+      expect(attempt).toHaveBeenCalledWith(orderId);
+      expect(await evidence()).toEqual(before);
+    });
+
+    it("reserves the receipt once and leaves the replacement unchanged on the next sweep", async () => {
+      const before = await evidence();
+      expect(await sweep()).toEqual({ refreshed: 1, declined: 0, failed: 0 });
+      const after = await evidence();
+      expect(after).toMatchObject({
+        claims: [
+          { id: before.claims[0].id, status: "superseded" },
+          { supersedes_claim_id: before.claims[0].id, status: "active", planned: "17", short: "0" },
+        ],
+        custody: {
+          levels: [{ variant_qty: 21, reserved_qty: 21 }],
+          lots: [{ qty_on_hand: 21, qty_reserved: 21 }],
+        },
+        replacements: 1,
+      });
+      expect(await sweep()).toEqual({ refreshed: 0, declined: 0, failed: 0 });
+      expect(await evidence()).toEqual(after);
+    });
+  });
 
   it.each(["pending", "awaiting_3pl", "cancelled"])(
     "does not reserve inventory for an order in %s status",

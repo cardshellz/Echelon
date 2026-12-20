@@ -4,6 +4,7 @@ import type { ClaimPlanDto } from "@shared/types/inventory-availability-planner"
 import type { ReservationServiceContract } from "../../../channels/application/reservation.service";
 import {
   AuthorityAwareReservationService,
+  refreshCanonicalClaimSupply,
   type InventoryAvailabilityRuntimeClaimContext,
   type InventoryAvailabilityRuntimeClaimExecutor,
 } from "../../application/inventory-availability-runtime-claim.service";
@@ -11,7 +12,7 @@ import {
 describe("AuthorityAwareReservationService.refreshShortClaimSupply", () => {
   const activeClaim = vi.fn(async () => ({ claimId: "70", revision: 3, status: "active" as const, plan: {} as any }));
 
-  it("replaces the active claim with a supply refresh keyed by that claim", async () => {
+  it("requires an open order for the scheduled refresh keyed by the active claim", async () => {
     const replaceOrderClaim = vi.fn(async () => ({ replacementClaim: { claimId: "71" }, idempotentReplay: false }));
     const service = new AuthorityAwareReservationService(executor({
       authority: "canonical", canonical: { replaceOrderClaim } as any, getLatestClaim: activeClaim,
@@ -19,10 +20,38 @@ describe("AuthorityAwareReservationService.refreshShortClaimSupply", () => {
     await expect(service.refreshShortClaimSupply(42)).resolves.toEqual({
       outcome: "refreshed", claimId: "71", idempotentReplay: false,
     });
-    expect(replaceOrderClaim).toHaveBeenCalledWith(expect.objectContaining({
-      orderId: 42, expectedClaimId: "70", refreshSupply: true,
+    expect(replaceOrderClaim).toHaveBeenCalledWith({
+      orderId: 42, expectedClaimId: "70", refreshSupply: true, requireOpenOrder: true,
+      actor: "system:inventory-reservation-runtime",
+      reason: "Re-reserve short order from newly available stock",
       idempotencyKey: expect.stringMatching(/^inventory-runtime:refresh-claim-supply:[0-9a-f]{64}$/),
+    });
+  });
+
+  it("reports an order that lost eligibility as an expected decline", async () => {
+    const code = "REPLACEMENT_ORDER_NOT_CLAIMABLE";
+    const replaceOrderClaim = vi.fn(async () => { throw Object.assign(new Error("Order is held"), { code }); });
+    const service = new AuthorityAwareReservationService(executor({
+      authority: "canonical", canonical: { replaceOrderClaim }, getLatestClaim: activeClaim,
     }));
+    await expect(service.refreshShortClaimSupply(42)).resolves.toEqual({
+      outcome: "declined", code, message: "Order is held",
+    });
+    expect(replaceOrderClaim).toHaveBeenCalledOnce();
+  });
+
+  it.each(["0", undefined])("leaves a direct picker refresh independent of scheduler eligibility (revision %s)", async revision => {
+    const replaceOrderClaim = vi.fn<InventoryAvailabilityRuntimeClaimContext["canonical"]["replaceOrderClaim"]>()
+      .mockRejectedValue(Object.assign(new Error("No supply"), { code: "CLAIM_SUPPLY_REFRESH_NO_IMPROVEMENT" }));
+    const runtime = executor({ authority: "canonical", canonical: { replaceOrderClaim } });
+    await runtime.execute(context => refreshCanonicalClaimSupply(context, {
+      orderId: 42, claimId: "70", actor: "picker", reason: "Refresh before picking", pickingAssignmentRevision: revision,
+    }));
+    expect(replaceOrderClaim.mock.calls[0][0]).toStrictEqual({
+      orderId: 42, expectedClaimId: "70", refreshSupply: true, actor: "picker", reason: "Refresh before picking",
+      idempotencyKey: expect.stringMatching(/^inventory-runtime:refresh-claim-supply:[0-9a-f]{64}$/),
+      ...(revision === undefined ? {} : { pickingAssignmentRevision: revision }),
+    });
   });
 
   it("uses the same key for the same claim so a retried refresh replays", async () => {

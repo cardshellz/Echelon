@@ -12,6 +12,7 @@ import {
 import { canonicalJson } from "@shared/utils/canonical-json";
 import { assertPickingAssignmentRevision } from "../../../wms/picking-execution.api";
 import {
+  isOpenForScheduledSupplyRefresh,
   rejectSupplyRefreshBeforePlanning,
   rejectSupplyRefreshPlan,
   type ClaimLineBalance,
@@ -234,7 +235,7 @@ export async function executeReplaceOrderClaim(
   const expectedClaimId = positiveBigInt(command.expectedClaimId, "replacement.expectedClaimId");
   // Admission evidence is not the reservation intent. Preserve receipt replay for
   // a completed refresh, including receipts saved before the fence existed.
-  const { pickingAssignmentRevision, ...replacementIntent } = command;
+  const { pickingAssignmentRevision, requireOpenOrder, ...replacementIntent } = command;
   const requestHash = hash(replacementIntent);
   const occurredAt = deps.clock();
   if (Number.isNaN(occurredAt.getTime())) {
@@ -277,11 +278,12 @@ export async function executeReplaceOrderClaim(
       }
 
       const preliminaryOrder = await loadOrder(client, command.orderId, false);
-      if (!orderClaimable(preliminaryOrder, command.refreshSupply === true)) {
+      if (!orderClaimable(preliminaryOrder, command.refreshSupply === true)
+        || (requireOpenOrder && !isOpenForScheduledSupplyRefresh(preliminaryOrder))) {
         throw new InventoryAvailabilityClaimRepositoryError(
           "REPLACEMENT_ORDER_NOT_CLAIMABLE",
-          "A terminal order or an order without remaining claimable demand must use canonical release or cancellation.",
-          { orderId: command.orderId, warehouseStatus: preliminaryOrder.warehouseStatus },
+          "The order is ineligible for this claim replacement or has no remaining claimable demand.",
+          { orderId: command.orderId, warehouseStatus: preliminaryOrder.warehouseStatus, onHold: preliminaryOrder.onHold },
         );
       }
       const preliminaryClaimProducts = await loadClaimProductIds(client, preliminaryClaim);
@@ -322,11 +324,12 @@ export async function executeReplaceOrderClaim(
         );
         assertPickingAssignmentRevision(pickingAssignmentRevision, assignment.rows[0]?.revision);
       }
-      if (!orderClaimable(lockedOrder, command.refreshSupply === true)) {
+      if (!orderClaimable(lockedOrder, command.refreshSupply === true)
+        || (requireOpenOrder && !isOpenForScheduledSupplyRefresh(lockedOrder))) {
         throw new InventoryAvailabilityClaimRepositoryError(
           "REPLACEMENT_ORDER_NOT_CLAIMABLE",
-          "The order became terminal or lost all claimable demand while replacement locks were being acquired.",
-          { orderId: command.orderId, warehouseStatus: lockedOrder.warehouseStatus },
+          "The locked order is ineligible for this claim replacement or has no remaining claimable demand.",
+          { orderId: command.orderId, warehouseStatus: lockedOrder.warehouseStatus, onHold: lockedOrder.onHold },
         );
       }
       const claim = await loadActiveClaim(client, command.orderId, true);

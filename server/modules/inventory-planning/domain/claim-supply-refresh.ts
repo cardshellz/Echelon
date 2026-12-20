@@ -2,12 +2,17 @@
  * Supply refresh: re-plan a claim whose order demand is unchanged but which was
  * planned short because stock was missing when the order was claimed.
  *
- * Nothing re-plans such a claim on its own (replacement normally requires a
- * demand change), so a line claimed at 0 stays at 0 and every pick on it fails
- * with CLAIM_LINE_PICK_OVERAGE even after stock arrives.
- *
- * Pure rules only; the repository owns locking and persistence.
+ * A background scan can discover new supply. Only the locked order can
+ * authorize the replacement. Picker corrections have separate admission rules.
  */
+
+/** A hold includes an order edit in progress. Reject unfamiliar statuses. */
+export function isOpenForScheduledSupplyRefresh(order: {
+  readonly warehouseStatus: string;
+  readonly onHold: boolean;
+}): boolean {
+  return order.onHold === false && (order.warehouseStatus === "ready" || order.warehouseStatus === "in_progress");
+}
 
 export interface ClaimLineBalance {
   lineKey: string;
