@@ -295,10 +295,10 @@ export class DropshipCatalogArrivalsService {
 
   /**
    * The catalog GET's `selection=new` (§11.4): the size ids `readNewItems`
-   * counts, at the caller's time (the catalog read's own clock, so its rows
-   * and these ids are decided at one time), in `categoryId` alone when given.
-   * A category whose name could not be read is left out, as `readNewItems`
-   * leaves it out, so the rows always equal the notice's counts (TESTS-8).
+   * counts at the supplied time, in `categoryId` alone when given. Exclude
+   * unreadable category names just as the notice does. Grouped pages fetch
+   * these IDs before acquiring their catalog snapshot and recheck exposure
+   * against the rules in that snapshot. A newly excluded size stays hidden.
    * Ascending. Read only.
    */
   async listNewVariantIds(input: unknown): Promise<number[]> {

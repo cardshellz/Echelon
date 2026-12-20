@@ -362,11 +362,13 @@ export class DropshipSelectionAtpService {
     reader: DropshipCatalogSnapshotReader,
   ): Promise<CatalogPage> {
     const selection = resolveCatalogSelectionFilter(parsed);
-    const now = this.deps.clock.now();
     // Arrivals can itself borrow a pool client. Finish it before opening
     // the snapshot so concurrent catalog readers cannot starve the pool.
-    const newIds = await this.newVariantIdsFor(selection, parsed, now);
+    const newIds = await this.newVariantIdsFor(selection, parsed);
     return reader.withCatalogSnapshot(parsed, async (snapshot) => {
+      // Scheduled rules can change while waiting for arrivals, a connection
+      // or the rules themselves. Pin one instant for grouping and rechecking.
+      const now = this.deps.clock.now();
       const groupBy = catalogGroupFilter(snapshot.rules, now, newIds, false);
       const groups = await snapshot.listGroups(groupBy);
       const keys: string[] = [];
@@ -489,8 +491,8 @@ export class DropshipSelectionAtpService {
   async listCatalogCategories(input: unknown): Promise<DropshipCatalogCategoriesAnswer> {
     const parsed = listDropshipVendorCatalogCategoriesInputSchema.parse(input);
     if (this.deps.catalogReads) {
-      const now = this.deps.clock.now();
       return this.deps.catalogReads.withCatalogSnapshot(parsed, async (snapshot) => {
+        const now = this.deps.clock.now();
         const groups = await snapshot.listGroups(catalogGroupFilter(snapshot.rules, now, NO_NEW_VARIANT_IDS, true));
         return countCategories(exposedGroups(groups, snapshot.rules, now));
       });
@@ -529,19 +531,19 @@ export class DropshipSelectionAtpService {
 
   /**
    * `selection=new` only (§11.4): the notice's new sizes for the vendor, in
-   * the filter's category when it names one, at the read's own time. Every
-   * other filter reads nothing more.
+   * the filter's category when it names one. Candidate scans already have
+   * a decision time. Grouped reads fetch arrivals before their snapshot.
    */
   private async newVariantIdsFor(
     selection: DropshipCatalogSelectionFilter,
     filter: Pick<DropshipVendorCatalogCandidateFilter, "vendorId" | "categoryId">,
-    now: Date,
+    decisionTime?: Date,
   ): Promise<ReadonlySet<number>> {
     if (selection !== "new") return NO_NEW_VARIANT_IDS;
     return new Set(await this.deps.newItems.listNewVariantIds({
       vendorId: filter.vendorId,
       categoryId: filter.categoryId ?? null,
-      now,
+      now: decisionTime ?? this.deps.clock.now(),
     }));
   }
 

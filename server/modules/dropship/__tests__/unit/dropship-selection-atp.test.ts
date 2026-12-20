@@ -355,7 +355,14 @@ describe("catalog snapshot decisions", () => {
     { id: 3, scopeType: "product", action: "exclude", productId: 10, endsAt: now },
   ];
 
-  function fixture(groups: DropshipCatalogGroup[], page: Awaited<ReturnType<DropshipCatalogSnapshot["loadPage"]>>) {
+  function fixture(
+    groups: DropshipCatalogGroup[],
+    page: Awaited<ReturnType<DropshipCatalogSnapshot["loadPage"]>>,
+    requestTime: Date = now,
+  ) {
+    let currentTime = requestTime;
+    const clock = { now: vi.fn(() => currentTime) };
+    const newItems = new FakeNewItemsReader();
     const repository = new FakeDropshipSelectionAtpRepository();
     const listGroups = vi.fn<DropshipCatalogSnapshot["listGroups"]>(async () => groups);
     const loadPage = vi.fn<DropshipCatalogSnapshot["loadPage"]>(async () => page);
@@ -363,26 +370,55 @@ describe("catalog snapshot decisions", () => {
     const loadPagePricing = vi.fn(async () => new Map([[20, { unitCostCents: 750, retailPriceCents: 1000 }]]));
     const listCompleteVariantIds = vi.fn(async () => { throw new Error("unexpected package scan"); });
     const service = new DropshipSelectionAtpService({
-      clock: { now: () => now },
+      clock,
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
       repository,
       atp,
       packageReadiness: { listCompleteVariantIds },
       pricing: { loadPagePricing },
       listingTiers: { resolveForVendor: async () => ({ eligibility: catalogListingTiers }) },
-      newItems: new FakeNewItemsReader(),
+      newItems,
       catalogReads: {
         withCatalogSnapshot: async (filter, read) => {
           expect(filter.vendorId).toBe(1);
+          // The production adapter has obtained a connection and read the rules before this callback.
+          currentTime = now;
           return read({ rules, listGroups, loadPage });
         },
       },
     });
-    return { service, listGroups, loadPage, repository, listCompleteVariantIds, atp, loadPagePricing };
+    return { service, listGroups, loadPage, repository, listCompleteVariantIds, atp, loadPagePricing, clock, newItems };
   }
 
   const request = { vendorId: 1, selection: "selected", includeFacets: false, limit: 1 };
   const row = { candidate, packageComplete: false, override: null };
+
+  it.each(["all", "new", "categories"])("applies an exclusion activated while waiting for the %s snapshot", async (read) => {
+    const requestTime = new Date(now.getTime() - 1);
+    const size = { ...unpicked, productId: 11, productVariantId: 22 };
+    const harness = fixture(
+      [{ ...complete, candidate: size, count: 1 }],
+      [{ candidate: size, packageComplete: true, override: null }],
+      requestTime,
+    );
+    harness.newItems.ids = [size.productVariantId];
+    if (read === "categories") {
+      expect(await harness.service.listCatalogCategories({ vendorId: 1 })).toEqual({
+        categories: [], uncategorizedCount: 0,
+      });
+    } else {
+      expect(await harness.service.previewCatalog({ ...request, selection: read })).toMatchObject({
+        rows: [], total: 0, summary: { matching: 0, matchingSelected: 0 },
+      });
+    }
+    expect(harness.newItems.inputs).toEqual(read === "new"
+      ? [{ vendorId: 1, categoryId: null, now: requestTime }]
+      : []);
+    expect(harness.clock.now).toHaveBeenCalledTimes(read === "new" ? 2 : 1);
+    expect(harness.listGroups.mock.calls[0][0]).toMatchObject({ variantIds: [22], productIds: [] });
+    expect(harness.loadPage).not.toHaveBeenCalled();
+    expect(harness.loadPagePricing).not.toHaveBeenCalled();
+  });
 
   it("counts whole groups before paging and enriches only the returned size", async () => {
     const harness = fixture([
