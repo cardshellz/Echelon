@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { dropshipVendorStatusEnum } from "../../../../../shared/schema/dropship.schema";
 import {
   DROPSHIP_CATALOG_ACCESS_BLOCKED_VENDOR_STATUSES,
@@ -8,7 +8,9 @@ import type { DropshipCatalogExposureRule } from "../../domain/catalog-exposure"
 import {
   DropshipSelectionAtpService,
   type DropshipAtpProvider,
+  type DropshipCatalogGroup,
   type DropshipCatalogNewItemsReader,
+  type DropshipCatalogSnapshot,
   type DropshipSelectionAtpRepository,
   type DropshipVendorCatalogCandidate,
   type DropshipVendorProfile,
@@ -340,6 +342,105 @@ const catalogListingTiers = {
     alreadyOn: false, reserveShortfallCents: 40_000, balanceShortfallCents: 38_000, upcoming: null,
   },
 };
+
+describe("catalog snapshot decisions", () => {
+  const picked: DropshipCatalogGroup = {
+    candidate, key: "picked", count: 100, packageComplete: false, enabledOverride: null,
+  };
+  const unpicked = { ...candidate, productVariantId: 21, picked: false };
+  const complete = { ...picked, key: "complete", count: 40, packageComplete: true, candidate: unpicked };
+  const rules: DropshipCatalogExposureRule[] = [
+    { id: 1, scopeType: "catalog", action: "include" },
+    { id: 2, scopeType: "variant", action: "exclude", productVariantId: 22, startsAt: now },
+    { id: 3, scopeType: "product", action: "exclude", productId: 10, endsAt: now },
+  ];
+
+  function fixture(groups: DropshipCatalogGroup[], page: Awaited<ReturnType<DropshipCatalogSnapshot["loadPage"]>>) {
+    const repository = new FakeDropshipSelectionAtpRepository();
+    const listGroups = vi.fn<DropshipCatalogSnapshot["listGroups"]>(async () => groups);
+    const loadPage = vi.fn<DropshipCatalogSnapshot["loadPage"]>(async () => page);
+    const atp = new FakeAtpProvider();
+    const loadPagePricing = vi.fn(async () => new Map([[20, { unitCostCents: 750, retailPriceCents: 1000 }]]));
+    const listCompleteVariantIds = vi.fn(async () => { throw new Error("unexpected package scan"); });
+    const service = new DropshipSelectionAtpService({
+      clock: { now: () => now },
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      repository,
+      atp,
+      packageReadiness: { listCompleteVariantIds },
+      pricing: { loadPagePricing },
+      listingTiers: { resolveForVendor: async () => ({ eligibility: catalogListingTiers }) },
+      newItems: new FakeNewItemsReader(),
+      catalogReads: {
+        withCatalogSnapshot: async (filter, read) => {
+          expect(filter.vendorId).toBe(1);
+          return read({ rules, listGroups, loadPage });
+        },
+      },
+    });
+    return { service, listGroups, loadPage, repository, listCompleteVariantIds, atp, loadPagePricing };
+  }
+
+  const request = { vendorId: 1, selection: "selected", includeFacets: false, limit: 1 };
+  const row = { candidate, packageComplete: false, override: null };
+
+  it("counts whole groups before paging and enriches only the returned size", async () => {
+    const harness = fixture([
+      picked, complete,
+      { ...picked, key: "disabled", count: 3, enabledOverride: false },
+      { ...complete, key: "incomplete", packageComplete: false },
+      { ...picked, key: "hidden", candidate: { ...candidate, productVariantId: 22 } },
+    ], [row]);
+    const page = await harness.service.previewCatalog({ ...request, page: 100 });
+    expect(page).toMatchObject({
+      summary: { matching: 143, matchingSelected: 100 }, total: 100,
+      rows: [{ productVariantId: 20, unitCostCents: 750, retailPriceCents: 1000 }],
+    });
+    expect(harness.listGroups).toHaveBeenCalledWith({
+      variantIds: [22], productIds: [], productLineIds: [], includeCategoryText: false,
+      includeCategoryCounts: false, newVariantIds: [],
+    });
+    expect(harness.loadPage).toHaveBeenCalledWith({
+      groupBy: harness.listGroups.mock.calls[0][0], groupKeys: ["picked"], offset: 99, limit: 1,
+    });
+    expect(harness.atp.requestedVariantIds).toEqual([[20]]);
+    expect(harness.loadPagePricing).toHaveBeenCalledWith({ vendorId: 1, productVariantIds: [20] });
+    expect(harness.repository.candidateFilters).toEqual([]);
+    expect(harness.listCompleteVariantIds).not.toHaveBeenCalled();
+  });
+
+  it("keeps exact past-end totals and uncategorized counts without loading any page", async () => {
+    const harness = fixture([
+      picked, complete,
+      { ...complete, key: "loose", count: 7, candidate: { ...unpicked, categoryId: null, categoryName: null } },
+    ], []);
+    expect(await harness.service.previewCatalog({ ...request, page: 101 })).toMatchObject({
+      summary: { matching: 147, matchingSelected: 100 }, total: 100, rows: [],
+    });
+    expect(await harness.service.listCatalogCategories({ vendorId: 1 })).toEqual({
+      categories: [{ categoryId: 5, name: "Supplies", rowCount: 140, selectedCount: 100 }],
+      uncategorizedCount: 7,
+    });
+    expect(harness.loadPage).not.toHaveBeenCalled();
+    expect(harness.loadPagePricing).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { fault: "missing size", page: [] },
+    { fault: "extra size", page: [row, row] },
+    { fault: "admin exclusion", page: [{ ...row, candidate: { ...candidate, productVariantId: 22 } }] },
+    { fault: "missing package", page: [{ ...row, candidate: unpicked }] },
+    { fault: "lost pick", page: [{ ...row, candidate: unpicked, packageComplete: true }] },
+    { fault: "override", page: [{ ...row, override: { productVariantId: 20, enabledOverride: false } }] },
+  ])("rejects a page with a $fault before looking up cost or stock", async ({ page }) => {
+    const harness = fixture([picked], page);
+    await expect(harness.service.previewCatalog(request)).rejects.toMatchObject({
+      code: "DROPSHIP_SELECTION_COUNT_INCONSISTENT", context: { classification: "fatal" },
+    });
+    expect(harness.loadPagePricing).not.toHaveBeenCalled();
+    expect(harness.atp.requestedVariantIds).toEqual([]);
+  });
+});
 
 function makeSelectionRuleRecord(
   input: Partial<DropshipVendorSelectionRuleRecord> & Pick<DropshipVendorSelectionRuleRecord, "id" | "scopeType" | "action">,

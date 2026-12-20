@@ -4,6 +4,14 @@ import type { DropshipCatalogPackageReadinessReader } from "../application/drops
 
 type Queryable = Pick<Pool, "query"> | Pick<PoolClient, "query">;
 
+/** Binds pv = catalog.product_variants. Shared with grouped catalog reads. */
+export const CATALOG_PACKAGE_COMPLETE_SQL = `(
+  COALESCE(pv.weight_grams, 0) > 0
+  AND COALESCE(pv.length_mm, 0) > 0
+  AND COALESCE(pv.width_mm, 0) > 0
+  AND COALESCE(pv.height_mm, 0) > 0
+)`;
+
 /**
  * Checks whether catalog variants have complete shipping package data
  * (`weight_grams > 0` and positive `length_mm × width_mm × height_mm`) so
@@ -20,13 +28,10 @@ export function createPgCatalogPackageReadinessReader(
       }
       const uniqueIds = [...new Set(productVariantIds)];
       const result = await queryable.query<{ id: number }>(
-        `SELECT id
-         FROM catalog.product_variants
-         WHERE id = ANY($1::int[])
-           AND COALESCE(weight_grams, 0) > 0
-           AND COALESCE(length_mm, 0) > 0
-           AND COALESCE(width_mm, 0) > 0
-           AND COALESCE(height_mm, 0) > 0`,
+        `SELECT pv.id
+         FROM catalog.product_variants pv
+         WHERE pv.id = ANY($1::int[])
+           AND ${CATALOG_PACKAGE_COMPLETE_SQL}`,
         [uniqueIds],
       );
       return new Set(result.rows.map((row) => row.id));

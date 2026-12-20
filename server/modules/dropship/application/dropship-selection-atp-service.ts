@@ -1,5 +1,6 @@
 import {
   evaluateDropshipCatalogExposure,
+  isDropshipCatalogExposureRuleEffective,
   type DropshipCatalogExposureDecision,
   type DropshipCatalogExposureRule,
   type DropshipCatalogVariantCandidate,
@@ -27,6 +28,7 @@ import {
   resolveCatalogSelectionFilter,
   type DropshipVendorCatalogCandidateFilter,
   type ListDropshipVendorSelectionRulesInput,
+  type PreviewDropshipVendorCatalogInput,
 } from "./dropship-selection-dtos";
 import { CATALOG_READ_WORDS } from "../domain/catalog-read-words";
 import { isCatalogAccessBlockedVendorStatus } from "../domain/vendor-standing";
@@ -190,10 +192,62 @@ export interface DropshipCatalogPackageReadinessReader {
   listCompleteVariantIds(productVariantIds: readonly number[]): Promise<ReadonlySet<number>>;
 }
 
+/**
+ * One group shares every input to exposure, selection, package eligibility
+ * and the new-items filter. The opaque key is valid only in this snapshot.
+ * The candidate contains only the line ids and category read by active
+ * rules. It is never returned as a catalog row.
+ */
+export interface DropshipCatalogGroup {
+  key: string;
+  count: number;
+  candidate: DropshipCatalogVariantCandidate & {
+    categoryId: number | null;
+    categoryName: string | null;
+    picked: boolean;
+  };
+  enabledOverride: boolean | null;
+  packageComplete: boolean;
+}
+
+export interface DropshipCatalogGroupFilter {
+  productIds: readonly number[];
+  variantIds: readonly number[];
+  productLineIds: readonly number[];
+  includeCategoryText: boolean;
+  includeCategoryCounts: boolean;
+  newVariantIds: readonly number[];
+}
+
+export interface DropshipCatalogSnapshot {
+  rules: readonly DropshipCatalogExposureRule[];
+  listGroups(groupBy: DropshipCatalogGroupFilter): Promise<DropshipCatalogGroup[]>;
+  loadPage(input: {
+    groupBy: DropshipCatalogGroupFilter;
+    /** Null only if the application admitted every group in this snapshot. */
+    groupKeys: readonly string[] | null;
+    offset: number;
+    limit: number;
+  }): Promise<{
+    candidate: DropshipVendorCatalogCandidate;
+    packageComplete: boolean;
+    override: DropshipVendorVariantOverride | null;
+  }[]>;
+}
+
+export interface DropshipCatalogSnapshotReader {
+  withCatalogSnapshot<T>(
+    filter: DropshipVendorCatalogCandidateFilter,
+    read: (snapshot: DropshipCatalogSnapshot) => Promise<T>,
+  ): Promise<T>;
+}
+
 export interface DropshipSelectionAtpServiceDependencies {
   clock: DropshipClock;
   logger: DropshipLogger;
   repository: DropshipSelectionAtpRepository;
+  /** Opt in only for a data source that reads the same package facts as packageReadiness. */
+  catalogReads?: DropshipCatalogSnapshotReader;
   atp: DropshipAtpProvider;
   /** Which of the vendor's listing tiers are on sale, for the catalog rows. */
   listingTiers: { resolveForVendor(vendorId: number): Promise<{ eligibility: DropshipListingTierEligibility }> };
@@ -244,42 +298,9 @@ export class DropshipSelectionAtpService {
     summary: DropshipCatalogReadSummary;
   }> {
     const parsed = previewDropshipVendorCatalogInputSchema.parse(input);
-    const facetFilter: DropshipVendorCatalogCandidateFilter = { vendorId: parsed.vendorId, search: parsed.search };
-    const [decided, facetCandidates] = await Promise.all([
-      this.decideCatalogRows(parsed),
-      // The facets apply search only (today's behaviour); one scan fewer when the page reads no facets (TESTS9).
-      parsed.includeFacets ? this.deps.repository.listVendorCatalogCandidates(facetFilter) : Promise.resolve(null),
-    ]);
-    const facetCompleteIds = facetCandidates !== null && this.deps.packageReadiness
-      ? await this.deps.packageReadiness.listCompleteVariantIds(
-        facetCandidates.filter((candidate) => !candidate.picked).map((candidate) => candidate.productVariantId),
-      )
-      : null;
-    const facets = facetCandidates === null
-      ? null
-      : buildCatalogFacets(facetCandidates.filter((candidate) => {
-        if (facetCompleteIds !== null && !candidate.picked && !facetCompleteIds.has(candidate.productVariantId)) {
-          return false;
-        }
-        return evaluateDropshipCatalogExposure(candidate, decided.adminRules, decided.now).exposed;
-      }));
-
-    const selection = resolveCatalogSelectionFilter(parsed);
-    const newIds = await this.newVariantIdsFor(selection, parsed, decided.now);
-    const start = (parsed.page - 1) * parsed.limit;
-    const pageRows: DecidedCatalogRow[] = [];
-    let matching = 0;
-    let matchingSelected = 0;
-    let total = 0;
-    for (const row of decided.exposedRows) {
-      // Summary counts ignore the selection filter. Only the requested page
-      // needs to retain decisions for the subsequent stock and price reads.
-      matching += 1;
-      if (row.selected) matchingSelected += 1;
-      if (!matchesSelection(row, selection, newIds)) continue;
-      if (total >= start && pageRows.length < parsed.limit) pageRows.push(row);
-      total += 1;
-    }
+    const { pageRows, total, summary, facets } = this.deps.catalogReads && !parsed.includeFacets
+      ? await this.readGroupedPage(parsed, this.deps.catalogReads)
+      : await this.readCandidatePage(parsed);
 
     // Exposure and selection never read stock: only marketplaceQuantity depends
     // on rawAtpUnits (domain/vendor-selection.ts). So the filter, total and page
@@ -332,8 +353,89 @@ export class DropshipSelectionAtpService {
       page: parsed.page,
       limit: parsed.limit,
       facets,
-      summary: { matching, matchingSelected },
+      summary,
     };
+  }
+
+  private async readGroupedPage(
+    parsed: PreviewDropshipVendorCatalogInput,
+    reader: DropshipCatalogSnapshotReader,
+  ): Promise<CatalogPage> {
+    const selection = resolveCatalogSelectionFilter(parsed);
+    const now = this.deps.clock.now();
+    // Arrivals can itself borrow a pool client. Finish it before opening
+    // the snapshot so concurrent catalog readers cannot starve the pool.
+    const newIds = await this.newVariantIdsFor(selection, parsed, now);
+    return reader.withCatalogSnapshot(parsed, async (snapshot) => {
+      const groupBy = catalogGroupFilter(snapshot.rules, now, newIds, false);
+      const groups = await snapshot.listGroups(groupBy);
+      const keys: string[] = [];
+      const summary = { matching: 0, matchingSelected: 0 };
+      let total = 0;
+      for (const group of exposedGroups(groups, snapshot.rules, now)) {
+        summary.matching += group.count;
+        if (group.selected) summary.matchingSelected += group.count;
+        if (!matchesSelection(group, selection, newIds)) continue;
+        keys.push(group.key);
+        total += group.count;
+      }
+
+      const offset = (parsed.page - 1) * parsed.limit;
+      const pageRows: DecidedCatalogRow[] = [];
+      if (offset < total) {
+        const rows = await snapshot.loadPage({
+          groupBy, groupKeys: keys.length === groups.length ? null : keys, offset, limit: parsed.limit,
+        });
+        // Fail closed on any disagreement. The actual rows, with all their
+        // product lines, must pass the same domain decision before pricing.
+        if (rows.length !== Math.min(parsed.limit, total - offset)) throw inconsistentCatalogPage();
+        for (const { candidate, packageComplete, override } of rows) {
+          const decision = decideExposedRow(candidate, snapshot.rules, now, override, packageComplete);
+          if (!decision || !matchesSelection({ candidate, ...decision }, selection, newIds)) {
+            throw inconsistentCatalogPage();
+          }
+          pageRows.push({ candidate, override, ...decision });
+        }
+      }
+      return { pageRows, summary, total, facets: null };
+    });
+  }
+
+  /** The legacy facets require a separate, search-only catalog. Also supports adapters without snapshot reads. */
+  private async readCandidatePage(parsed: PreviewDropshipVendorCatalogInput): Promise<CatalogPage> {
+    const facetFilter: DropshipVendorCatalogCandidateFilter = { vendorId: parsed.vendorId, search: parsed.search };
+    const [decided, facetCandidates] = await Promise.all([
+      this.decideCatalogRows(parsed),
+      parsed.includeFacets ? this.deps.repository.listVendorCatalogCandidates(facetFilter) : Promise.resolve(null),
+    ]);
+    const facetCompleteIds = facetCandidates !== null && this.deps.packageReadiness
+      ? await this.deps.packageReadiness.listCompleteVariantIds(
+        facetCandidates.filter((candidate) => !candidate.picked).map((candidate) => candidate.productVariantId),
+      )
+      : null;
+    const facets = facetCandidates === null
+      ? null
+      : buildCatalogFacets(facetCandidates.filter((candidate) => {
+        if (facetCompleteIds !== null && !candidate.picked && !facetCompleteIds.has(candidate.productVariantId)) {
+          return false;
+        }
+        return evaluateDropshipCatalogExposure(candidate, decided.adminRules, decided.now).exposed;
+      }));
+
+    const selection = resolveCatalogSelectionFilter(parsed);
+    const newIds = await this.newVariantIdsFor(selection, parsed, decided.now);
+    const start = (parsed.page - 1) * parsed.limit;
+    const pageRows: DecidedCatalogRow[] = [];
+    const summary = { matching: 0, matchingSelected: 0 };
+    let total = 0;
+    for (const row of decided.exposedRows) {
+      summary.matching += 1;
+      if (row.selected) summary.matchingSelected += 1;
+      if (!matchesSelection(row, selection, newIds)) continue;
+      if (total >= start && pageRows.length < parsed.limit) pageRows.push(row);
+      total += 1;
+    }
+    return { pageRows, summary, total, facets };
   }
 
   /**
@@ -386,28 +488,15 @@ export class DropshipSelectionAtpService {
    */
   async listCatalogCategories(input: unknown): Promise<DropshipCatalogCategoriesAnswer> {
     const parsed = listDropshipVendorCatalogCategoriesInputSchema.parse(input);
-    const decided = await this.decideCatalogRows({ vendorId: parsed.vendorId });
-    const byId = new Map<number, { categoryId: number; name: string; rowCount: number; selectedCount: number }>();
-    let uncategorizedCount = 0;
-    for (const { candidate, selected } of decided.exposedRows) {
-      if (candidate.categoryId === null) {
-        uncategorizedCount += 1;
-        continue;
-      }
-      const entry = byId.get(candidate.categoryId) ?? {
-        categoryId: candidate.categoryId,
-        name: candidate.categoryName ?? candidate.category?.trim() ?? "",
-        rowCount: 0,
-        selectedCount: 0,
-      };
-      entry.rowCount += 1;
-      if (selected) entry.selectedCount += 1;
-      byId.set(candidate.categoryId, entry);
+    if (this.deps.catalogReads) {
+      const now = this.deps.clock.now();
+      return this.deps.catalogReads.withCatalogSnapshot(parsed, async (snapshot) => {
+        const groups = await snapshot.listGroups(catalogGroupFilter(snapshot.rules, now, NO_NEW_VARIANT_IDS, true));
+        return countCategories(exposedGroups(groups, snapshot.rules, now));
+      });
     }
-    const categories = [...byId.values()].sort((left, right) => (
-      left.name.localeCompare(right.name) || left.categoryId - right.categoryId
-    ));
-    return { categories, uncategorizedCount };
+    const decided = await this.decideCatalogRows({ vendorId: parsed.vendorId });
+    return countCategories(decided.exposedRows);
   }
 
   /**
@@ -504,11 +593,104 @@ export class DropshipSelectionAtpService {
 interface DecidedCatalogRow {
   candidate: DropshipVendorCatalogCandidate;
   adminExposureDecision: DropshipCatalogExposureDecision;
-  override: DropshipVendorVariantOverrideRecord | null;
+  override: DropshipVendorVariantOverride | null;
   selected: boolean;
 }
 
+interface CatalogPage {
+  pageRows: DecidedCatalogRow[];
+  summary: DropshipCatalogReadSummary;
+  total: number;
+  facets: DropshipVendorCatalogFacets | null;
+}
+
 const NO_NEW_VARIANT_IDS: ReadonlySet<number> = new Set();
+
+/**
+ * An id that no effective rule targets cannot change a decision. Keep
+ * category text verbatim for the domain's JS normalization. Stock and the
+ * quantity cap affect display only, so neither belongs in the grouping.
+ */
+function catalogGroupFilter(
+  rules: readonly DropshipCatalogExposureRule[],
+  now: Date,
+  newIds: ReadonlySet<number>,
+  includeCategoryCounts: boolean,
+): DropshipCatalogGroupFilter {
+  const effective = rules.filter((rule) => isDropshipCatalogExposureRuleEffective(rule, now));
+  return {
+    productIds: effective.flatMap((rule) => rule.productId ?? []),
+    variantIds: effective.flatMap((rule) => rule.productVariantId ?? []),
+    productLineIds: effective.flatMap((rule) => rule.productLineId ?? []),
+    includeCategoryText: effective.some((rule) => rule.scopeType === "category"),
+    includeCategoryCounts,
+    newVariantIds: [...newIds],
+  };
+}
+
+function inconsistentCatalogPage(): DropshipError {
+  return new DropshipError(
+    "DROPSHIP_SELECTION_COUNT_INCONSISTENT",
+    "Catalog decisions did not match the requested page.",
+    { classification: "fatal" },
+  );
+}
+
+function* exposedGroups(
+  groups: readonly DropshipCatalogGroup[],
+  rules: readonly DropshipCatalogExposureRule[],
+  now: Date,
+): IterableIterator<DropshipCatalogGroup & { selected: boolean }> {
+  for (const group of groups) {
+    const override = { productVariantId: group.candidate.productVariantId, enabledOverride: group.enabledOverride };
+    const decision = decideExposedRow(group.candidate, rules, now, override, group.packageComplete);
+    if (decision) yield { ...group, selected: decision.selected };
+  }
+}
+
+function countCategories(rows: Iterable<{
+  candidate: Pick<DropshipVendorCatalogCandidate, "categoryId" | "categoryName" | "category">;
+  selected: boolean;
+  count?: number;
+}>): DropshipCatalogCategoriesAnswer {
+  const byId = new Map<number, DropshipCatalogCategoriesAnswer["categories"][number]>();
+  let uncategorizedCount = 0;
+  for (const { candidate, selected, count = 1 } of rows) {
+    if (candidate.categoryId === null) {
+      uncategorizedCount += count;
+      continue;
+    }
+    const entry = byId.get(candidate.categoryId) ?? {
+      categoryId: candidate.categoryId,
+      name: candidate.categoryName ?? candidate.category?.trim() ?? "",
+      rowCount: 0,
+      selectedCount: 0,
+    };
+    entry.rowCount += count;
+    if (selected) entry.selectedCount += count;
+    byId.set(candidate.categoryId, entry);
+  }
+  const categories = [...byId.values()].sort((left, right) => (
+    left.name.localeCompare(right.name) || left.categoryId - right.categoryId
+  ));
+  return { categories, uncategorizedCount };
+}
+
+function decideExposedRow(
+  candidate: DropshipCatalogVariantCandidate & { picked: boolean },
+  adminRules: readonly DropshipCatalogExposureRule[],
+  now: Date,
+  override: DropshipVendorVariantOverride | null,
+  packageComplete: boolean,
+): Pick<DecidedCatalogRow, "adminExposureDecision" | "selected"> | null {
+  if (!candidate.picked && !packageComplete) return null;
+  const adminExposureDecision = evaluateDropshipCatalogExposure(candidate, adminRules, now);
+  if (!adminExposureDecision.exposed) return null;
+  const { selected } = evaluateDropshipVendorCatalogSelection({
+    candidate, adminExposureDecision, picked: candidate.picked, rawAtpUnits: 0, override,
+  });
+  return { adminExposureDecision, selected };
+}
 
 /** Evaluate each size once. Consumers retain only a page, capped IDs or category counts. */
 function* exposedCatalogRows(
@@ -519,18 +701,10 @@ function* exposedCatalogRows(
   completePackageIds: ReadonlySet<number> | null,
 ): IterableIterator<DecidedCatalogRow> {
   for (const candidate of candidates) {
-    if (completePackageIds !== null && !candidate.picked && !completePackageIds.has(candidate.productVariantId)) continue;
-    const adminExposureDecision = evaluateDropshipCatalogExposure(candidate, adminRules, now);
-    if (!adminExposureDecision.exposed) continue;
     const override = overridesByVariantId.get(candidate.productVariantId) ?? null;
-    const selected = evaluateDropshipVendorCatalogSelection({
-      candidate,
-      adminExposureDecision,
-      picked: candidate.picked,
-      rawAtpUnits: 0,
-      override,
-    }).selected;
-    yield { candidate, adminExposureDecision, override, selected };
+    const complete = completePackageIds === null || completePackageIds.has(candidate.productVariantId);
+    const decision = decideExposedRow(candidate, adminRules, now, override, complete);
+    if (decision) yield { candidate, override, ...decision };
   }
 }
 
@@ -541,7 +715,7 @@ function* exposedCatalogRows(
  * a size picked since the notice was read is no longer new (§11.4).
  */
 function matchesSelection(
-  row: DecidedCatalogRow,
+  row: { candidate: { productVariantId: number }; selected: boolean },
   selection: DropshipCatalogSelectionFilter,
   newIds: ReadonlySet<number>,
 ): boolean {

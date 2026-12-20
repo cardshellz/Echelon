@@ -420,11 +420,13 @@ function parseOptionalIdQuery(value: unknown, parameter: string): number | undef
 function createDropshipSelectionAtpServiceFromEnv(): DropshipSelectionAtpService {
   const logger = platformDropshipLogger("dropship.vendor_selection");
   const productCosts = new PgShellzClubProductCostAdapter(pool, undefined, true, systemDropshipSelectionAtpClock);
+  const repository = new PgDropshipSelectionAtpRepository(pool);
   return new DropshipSelectionAtpService({
     clock: systemDropshipSelectionAtpClock,
     // The platform JSON logger (CLAUDE.md §10), not console: the selection save's replaced/replayed events.
     logger,
-    repository: new PgDropshipSelectionAtpRepository(),
+    repository,
+    catalogReads: repository,
     // Dropship quantity is the Dropship OMS channel's Channel Allocation result
     // (handoff Option B), computed over the authority-aware ATP reader.
     atp: new ChannelAllocationDropshipAtpProvider({

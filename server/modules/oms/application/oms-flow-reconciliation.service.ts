@@ -1152,7 +1152,7 @@ export async function refreshShortClaims(
               AND il.variant_qty - il.reserved_qty > 0
               AND wl.warehouse_id IS NOT NULL
               AND COALESCE(wl.location_type, 'pick') NOT IN ('receiving', 'staging', 'quarantine')
-              AND wl.is_active = true
+              AND wl.is_active = 1
               AND wl.cycle_count_freeze_id IS NULL
               AND (o.warehouse_id IS NULL OR wl.warehouse_id = o.warehouse_id)
           )
