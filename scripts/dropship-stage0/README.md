@@ -37,6 +37,11 @@ other cases by name. [sustained.mjs](./sustained.mjs) requires the exact case, w
 guard and PostgreSQL-only audit. It reads both heap flags from
 [start-web.sh](../start-web.sh). Missing flags or a different launch format stop the run.
 
+[The parent process](./sustained-receipts.mjs) separately validates the ordered JSON
+records from the worker. It requires all three memory samples, 14 distinct saved
+requests, the complete product and text counts, and the refusal on edit three.
+A missing or extra record or a decreasing process high-water mark fails the run.
+
 One process alternates two shelves over two warmups and twelve measured edits.
 Each edit must change 10,000 products and account for 30,000,000 bytes of stored
 text. The first measured write must reject a competing edit before connection

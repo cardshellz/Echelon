@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { STAGE0_INTEGRATION_FILES } from "./integration-manifest.ts";
 import { withCluster } from "./postgres.mjs";
+import { verifyMeasurements } from "./sustained-receipts.mjs";
 import { suite, title, verifySustained } from "./sustained.mjs";
 
 const root = realpathSync(resolve(import.meta.dirname, "../.."));
@@ -111,7 +112,8 @@ async function rehearse(files, sustained = false) {
         "--configLoader", "native", "--config", "scripts/dropship-stage0/vitest.config.mjs",
         ...(sustained ? ["--testNamePattern", title + "$"] : []),
       ], {
-        cwd: root, stdio: "inherit", windowsHide: true,
+        cwd: root, stdio: sustained ? ["ignore", "pipe", "inherit"] : "inherit",
+        encoding: "utf8", windowsHide: true,
         env: {
           ...env, ...database, NODE_ENV: "test", DISABLE_SCHEDULERS: "true", CI: "true",
           ...(bulkMemory || sustained ? { DROPSHIP_W6_HEAP_DIAGNOSTICS: "1" } : {}),
@@ -119,11 +121,14 @@ async function rehearse(files, sustained = false) {
           STAGE0_FILES: JSON.stringify(files), STAGE0_AUDIT: audit, STAGE0_REPORT: report,
         },
       });
+      if (sustained && result.stdout) process.stdout.write(result.stdout);
       if (result.error) throw result.error;
       if (result.status !== 0) throw new Error("Stage 0 Vitest run failed");
       const events = readFileSync(audit, "utf8").trim().split(/\r?\n/).map(line => JSON.parse(line));
       const results = JSON.parse(readFileSync(report, "utf8"));
-      if (sustained) console.log(JSON.stringify(verifySustained(results, events, root)));
+      if (sustained) console.log(JSON.stringify({
+        ...verifySustained(results, events, root), ...verifyMeasurements(result.stdout),
+      }));
       else verify(results, events, files);
     });
   } finally {

@@ -156,6 +156,30 @@ cooldown. The 77-file rehearsal passed 2,095 tests before the separate fork.
 Keep the memory issue open until the combined case is repeatable within the
 budget and there is evidence for the whole web process.
 
+### Follow-up experiments and receipt checks
+
+The [parent verifier](../../scripts/dropship-stage0/sustained-receipts.mjs)
+requires two warmups, twelve measured edits, fourteen distinct request IDs,
+three checkpoints, the full product and text volume and a rejected overlap.
+It checks both the high-water RSS and retained heap. The revised normal
+runner passed 1,159 tests in 45 files. The separate writer run passed at
+438,228 KiB high-water RSS. These tests overlap the earlier extended run.
+
+The current 8 MiB writer and experimental 4 MiB and buffered 8 MiB writers
+each rolled back the second-insert failure exactly across four tables in
+disposable PostgreSQL. Retrying committed one request covering 10,000 linked
+products. The same key replayed without writes in all three cases.
+
+Holding the production heap flags fixed, the 4 MiB diagnostic completed
+66 edits and 3,277 reads in 608 seconds. Peak RSS was 491.55 MiB, leaving
+20.45 MiB below the entire process budget. Separately, reducing the old-space
+limit to 288 MiB completed 66 edits at 433.53 MiB but three page reads took
+at least five seconds. The 8 MiB buffer experiment completed 66 edits and 3,610 reads. Peak resident memory reached 473.25 MiB with 0 reads at or above five seconds. No memory strategy has been adopted in production.
+
+The runs shared a host with other diagnostics. Use these observations to choose the next experiment.
+They do not establish causation. Full application capacity, shared database effects
+and safe operating limits remain unverified. Keep customer testing on hold.
+
 ## Rollback and recovery
 
 **Block a return to Echelon v3706 or earlier and Club v1629 or earlier.**

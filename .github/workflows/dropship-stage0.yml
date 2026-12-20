@@ -48,7 +48,8 @@ jobs:
             'server/modules/dropship/application/dropship-listing-products-bulk-service.ts' \
             'server/modules/dropship/__tests__/*/*listing*setting*' \
             'shared/dropship/*listing*setting*' scripts/dropship-stage0/run.mjs \
-            scripts/dropship-stage0/sustained.mjs scripts/dropship-stage0/vitest.config.mjs \
+            scripts/dropship-stage0/sustained.mjs scripts/dropship-stage0/sustained-receipts.mjs \
+            scripts/dropship-stage0/vitest.config.mjs \
             scripts/start-web.sh .github/workflows/dropship-stage0.yml; then
             check_bulk=
           fi
