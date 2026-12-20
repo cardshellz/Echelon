@@ -51,9 +51,11 @@ const required = [
   "client/src/lib/__tests__/dropship-ops-surface.test.ts",
   "client/src/pages/dropship/__tests__/DropshipPortalSettings.test.ts",
 ];
-// Opt in explicitly. Never inherit diagnostic settings or database credentials from the caller.
-const bulkMemory = process.argv[2] === "--bulk-memory";
-const additional = process.argv.slice(bulkMemory ? 3 : 2);
+// CI keeps the same entry point and selects extra coverage with one explicit switch.
+// Do not forward the caller's environment or skip positional test files in CI.
+const bulkArgument = process.argv[2] === "--bulk-memory";
+const bulkMemory = bulkArgument || process.env.STAGE0_CHECK_BULK_MEMORY === "1";
+const additional = process.argv.slice(bulkArgument ? 3 : 2);
 if (bulkMemory) {
   additional.push("server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts");
 }
