@@ -146,6 +146,10 @@ class FakeChangeRepository implements DropshipSelectionChangeRepository {
     const pending: Array<{ op: string; input: unknown }> = [];
     const tx: DropshipSelectionChangeTransaction = {
       ...this.readsFor(attempt, pending),
+      writeShopifySelection: async (input) => {
+        this.log("writeShopifySelection", attempt);
+        pending.push({ op: "writeShopifySelection", input });
+      },
       findRevisionByKey: async (lookup) => { this.log("findRevisionByKey", attempt); pending.push({ op: "find", input: lookup }); return this.stored; },
       readWritesGate: async (gateInput) => { this.log("readWritesGate", attempt); this.gateInputs.push(gateInput); return this.gate; },
       insertRevision: async (revision) => { this.log("insertRevision", attempt); pending.push({ op: "insertRevision", input: revision }); return this.nextRevisionId; },
@@ -244,6 +248,42 @@ async function saveBody(patch: Partial<Body> = {}, setupFacts?: SelectionChangeP
 }
 
 describe("the preview (§8.2)", () => {
+  it("binds Shopify consent to the exact shop, publication and explicitly removed picks", async () => {
+    const { service, repository } = setup();
+    const row = {
+      vendorId: VENDOR, storeId: 23, shop: "vendor.myshopify.com", account: "888", environment: "production",
+      status: "connected", scheme: "provider_user_id", verifiedAt: NOW, listingId: 801, variantId: 101,
+      sku: "SIZE-101", productId: 1101, externalListingId: "gid://shopify/Product/48",
+      externalOfferId: "gid://shopify/ProductVariant/49", pushItemId: 3,
+    };
+    const base = facts();
+    const stores = [...base.effects.stores, { ...base.effects.stores[0]!, platform: "shopify", storeConnectionId: 23,
+      listings: [listing(801, 101), listing(805, 105)] }];
+    const scope = facts({ effects: { ...base.effects, stores }, shopifyListings: [row, { ...row, variantId: 105, listingId: 805 }] });
+    repository.defaultFacts = scope;
+    const body = await saveBody({}, scope);
+    const { idempotencyKey: _key, expectedEffectsHash: _hash, ...previewBody } = changeBody();
+    const preview = await service.preview({ vendorId: VENDOR, body: previewBody });
+    expect(preview.shopifyWithdrawal?.stores).toEqual([{ shop: row.shop, storeConnectionId: 23, count: 1 }]);
+    expect(JSON.stringify(preview.shopifyWithdrawal)).not.toContain(row.externalListingId);
+    const save = (extra = {}) => service.applyChange({ vendorId: VENDOR, actor: ACTOR, body: { ...body, ...extra } });
+    await expect(save()).rejects.toMatchObject({ code: "DROPSHIP_SELECTION_PAGE_OUTDATED" });
+    const consent = { expectedShopifyWithdrawalHash: preview.shopifyWithdrawal!.hash };
+    for (const patch of [{ account: "999" }, { pushItemId: 4 }, { externalOfferId: "gid://shopify/ProductVariant/50" }]) {
+      repository.defaultFacts = { ...scope, shopifyListings: [{ ...row, ...patch }] };
+      await expect(save(consent)).rejects.toMatchObject({ code: "DROPSHIP_SELECTION_EFFECTS_CHANGED" });
+    }
+    expect(repository.committedOps()).toEqual([]);
+    repository.defaultFacts = scope;
+    const { answer } = await save(consent);
+    expect(answer.shopifyWithdrawal).toEqual(preview.shopifyWithdrawal);
+    expect(repository.committedInput("writeShopifySelection")).toMatchObject({
+      vendorId: VENDOR, actor: ACTOR, removals: [row], repickedIds: [102], revisionId: 42,
+    });
+    expect(hashSelectionChangeRequest(parseSelectionChangeBody(body))).not.toBe(
+      hashSelectionChangeRequest(parseSelectionChangeBody({ ...body, ...consent })));
+  });
+
   it("plans, counts and prices the change in one read-only snapshot, and never opens a save", async () => {
     const { service, repository } = setup();
     const { idempotencyKey: _key, expectedEffectsHash: _hash, ...body } = changeBody();

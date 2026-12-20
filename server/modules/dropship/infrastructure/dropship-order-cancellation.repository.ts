@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { cancellationAuthorization, canResubmitCancellationFailure } from "../domain/order-cancellation-authorization";
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
 import type {
@@ -48,7 +50,82 @@ interface CancellationActionRow extends CancellationCandidateRow {
 
 interface ClaimedCancellationCandidateRow extends CancellationCandidateRow {
   only_dropship_lines: boolean | null;
+  prior_attempts: number;
+  uninterrupted: boolean;
+  payment_hold_expires_at: Date | null;
+  authorization_event: unknown;
 }
+
+// Keep claim and dispatch aligned. CASE prevents reading non-array line items as arrays.
+// Only eBay currently provides enough evidence to verify every line of a whole-order cancellation.
+const CANCELLATION_EVIDENCE_SQL = `
+  oi.received_at IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM dropship.dropship_audit_events interruption
+    WHERE interruption.store_connection_id = oi.store_connection_id
+      AND interruption.vendor_id = oi.vendor_id
+      AND interruption.created_at >= oi.received_at
+      AND interruption.event_type IN (
+        'store_connection_disconnect_started', 'store_connection_admin_disconnect_started',
+        'store_connection_disconnect_completed', 'store_connection_reconnected',
+        'shopify_app_uninstalled', 'store_auth_failure_recorded',
+        'order_intake_health_degraded', 'order_intake_health_stopped'
+      )
+  ) AS uninterrupted,
+  (SELECT jsonb_build_object('eventType', a.event_type, 'actorType', a.actor_type, 'payload', a.payload)
+   FROM dropship.dropship_audit_events a
+   WHERE a.entity_type = 'dropship_order_intake'
+     AND a.entity_id = oi.id::text
+     AND a.vendor_id = oi.vendor_id AND a.store_connection_id = oi.store_connection_id
+     AND a.event_type IN ('order_intake_rejected', 'order_vendor_rejected', 'order_payment_hold_expired',
+       'order_payment_hold_rejected_on_suspension', 'order_marketplace_cancellation_retry_scheduled',
+       'order_marketplace_cancellation_retry_requested', 'order_marketplace_cancellation_failed',
+       'order_marketplace_cancellation_succeeded')
+   ORDER BY a.id DESC LIMIT 1) AS authorization_event,
+  CASE
+    WHEN oi.platform <> 'ebay' THEN NULL
+    WHEN jsonb_typeof(oi.raw_payload->'lineItems') IS DISTINCT FROM 'array' THEN false
+    WHEN jsonb_array_length(oi.raw_payload->'lineItems') = 0 THEN false
+    ELSE NOT EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements(oi.raw_payload->'lineItems') AS line_item
+      WHERE jsonb_typeof(line_item->'legacyItemId') IS DISTINCT FROM 'string'
+        OR btrim(line_item->>'legacyItemId') = ''
+        OR NOT EXISTS (
+          SELECT 1
+          FROM dropship.dropship_vendor_listings dl
+          WHERE dl.store_connection_id = oi.store_connection_id
+            AND dl.vendor_id = oi.vendor_id
+            AND dl.platform = oi.platform
+            AND dl.external_listing_id = line_item->>'legacyItemId'
+        )
+    )
+  END AS only_dropship_lines`;
+
+const CANCELLATION_ELIGIBILITY_SQL = `
+(
+    oi.oms_order_id IS NULL
+    OR EXISTS (
+      SELECT 1
+      FROM dropship.dropship_order_acceptance_stages st
+      WHERE st.intake_id = oi.id
+        AND st.oms_order_id = oi.oms_order_id
+        AND st.state IN ('prepared', 'inventory_released', 'expired')
+    )
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM dropship.dropship_wallet_ledger wl
+    WHERE wl.reference_type IN ('order_intake', 'order_intake_rewards')
+      AND wl.reference_id = oi.id::text
+      AND wl.type IN ('order_debit', 'rewards_spent')
+      AND wl.status = 'settled'
+  )
+  AND oi.accepted_at IS NULL AND oi.marketplace_cancelled_at IS NULL
+  AND sc.platform = oi.platform
+  AND sc.status = 'connected'
+  AND sc.setup_status = 'ready'
+  AND sc.access_token_ref IS NOT NULL
+  AND (sc.platform <> 'ebay' OR sc.refresh_token_ref IS NOT NULL)`;
 
 export class PgDropshipOrderCancellationRepository implements DropshipOrderCancellationRepository {
   constructor(private readonly dbPool: Pool = defaultPool) {}
@@ -61,56 +138,15 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
-      // only_dropship_lines: for eBay, whether every line of the eBay order (the
-      // whole order, as recorded in raw_payload) sold through one of this store's
-      // dropship listings. eBay cancels whole orders, so the service refuses to
-      // cancel one that also sells the vendor's own items. A CASE fixes the order
-      // of the checks: jsonb_array_length fails on anything but an array. NULL
-      // for platforms this check does not cover.
       const result = await client.query<ClaimedCancellationCandidateRow>(
         `WITH candidates AS (
            SELECT oi.id, oi.cancellation_status AS previous_cancellation_status,
-                  CASE
-                    WHEN oi.platform <> 'ebay' THEN NULL
-                    WHEN jsonb_typeof(oi.raw_payload->'lineItems') IS DISTINCT FROM 'array' THEN false
-                    WHEN jsonb_array_length(oi.raw_payload->'lineItems') = 0 THEN false
-                    ELSE NOT EXISTS (
-                      SELECT 1
-                      FROM jsonb_array_elements(oi.raw_payload->'lineItems') AS line_item
-                      WHERE NOT EXISTS (
-                        SELECT 1
-                        FROM dropship.dropship_vendor_listings dl
-                        WHERE dl.store_connection_id = oi.store_connection_id
-                          AND dl.vendor_id = oi.vendor_id
-                          AND dl.external_listing_id = line_item->>'legacyItemId'
-                      )
-                    )
-                  END AS only_dropship_lines
+                  oi.cancellation_attempt_count AS prior_attempts,
+                  ${CANCELLATION_EVIDENCE_SQL}
            FROM dropship.dropship_order_intake oi
            INNER JOIN dropship.dropship_store_connections sc ON sc.id = oi.store_connection_id
              AND sc.vendor_id = oi.vendor_id
-           WHERE (
-               oi.oms_order_id IS NULL
-               OR EXISTS (
-                 SELECT 1
-                 FROM dropship.dropship_order_acceptance_stages st
-                 WHERE st.intake_id = oi.id
-                   AND st.oms_order_id = oi.oms_order_id
-                   AND st.state IN ('prepared', 'inventory_released', 'expired')
-               )
-             )
-             AND NOT EXISTS (
-               SELECT 1
-               FROM dropship.dropship_wallet_ledger wl
-               WHERE wl.reference_type IN ('order_intake', 'order_intake_rewards')
-                 AND wl.reference_id = oi.id::text
-                 AND wl.type IN ('order_debit', 'rewards_spent')
-                 AND wl.status = 'settled'
-             )
-             AND sc.status = 'connected'
-             AND sc.setup_status = 'ready'
-             AND sc.access_token_ref IS NOT NULL
-             AND (sc.platform <> 'ebay' OR sc.refresh_token_ref IS NOT NULL)
+           WHERE ${CANCELLATION_ELIGIBILITY_SQL}
              AND (
                 (
                   oi.status IN ('cancelled', 'rejected')
@@ -139,7 +175,8 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
                    oi.normalized_payload->>'orderedAt' AS ordered_at,
                    oi.rejection_reason,
                    candidates.previous_cancellation_status AS cancellation_status,
-                   candidates.only_dropship_lines`,
+                   oi.payment_hold_expires_at, candidates.prior_attempts, candidates.uninterrupted,
+                   candidates.authorization_event, candidates.only_dropship_lines`,
         [
           input.now,
           CLAIMABLE_CANCELLATION_STATUSES,
@@ -149,7 +186,49 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
         ],
       );
       await client.query("COMMIT");
-      return result.rows.map(mapCancellationCandidateRow);
+      return result.rows.map(row => mapCancellationCandidateRow(row, input.now));
+    } catch (error) {
+      await rollbackQuietly(client);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async isDispatchAuthorized(candidate: DropshipOrderCancellationCandidate, now: Date): Promise<boolean> {
+    if (!candidate.authorization || candidate.onlyDropshipLines !== true
+      || candidate.cancellationStatus === CANCELLATION_PROCESSING_STATUS
+      || !Number.isSafeInteger(candidate.attemptCount) || candidate.attemptCount < 1) return false;
+
+    const client = await this.dbPool.connect();
+    try {
+      await client.query("BEGIN");
+      // Read evidence in a fresh statement after any concurrent reconnect commits its audit.
+      // Keep network I/O outside the transaction. A stale claim never renews its own lease.
+      await client.query(
+        "SELECT id FROM dropship.dropship_store_connections WHERE id = $1 FOR UPDATE",
+        [candidate.storeConnectionId],
+      );
+      await client.query("SELECT id FROM dropship.dropship_order_intake WHERE id = $1 FOR UPDATE", [candidate.intakeId]);
+      const result = await client.query<ClaimedCancellationCandidateRow>(
+        `SELECT oi.id, oi.vendor_id, oi.store_connection_id, oi.platform, oi.external_order_id,
+                oi.external_order_number, oi.source_order_id, oi.normalized_payload->>'orderedAt' AS ordered_at,
+                oi.rejection_reason, oi.payment_hold_expires_at, oi.cancellation_attempt_count - 1 AS prior_attempts,
+                $1::text AS cancellation_status, ${CANCELLATION_EVIDENCE_SQL}
+         FROM dropship.dropship_order_intake oi
+         JOIN dropship.dropship_store_connections sc ON sc.id = oi.store_connection_id AND sc.vendor_id = oi.vendor_id
+         WHERE oi.id = $2 AND oi.store_connection_id = $3
+           AND oi.cancellation_status = $4 AND oi.cancellation_attempt_count = $5
+           AND oi.updated_at > $6::timestamptz - ($7::text)::interval
+           AND oi.status IN ('cancelled', 'rejected')
+           AND ${CANCELLATION_ELIGIBILITY_SQL}`,
+        [candidate.cancellationStatus, candidate.intakeId, candidate.storeConnectionId,
+          CANCELLATION_PROCESSING_STATUS, candidate.attemptCount, now, `${STALE_CANCELLATION_PROCESSING_MINUTES} minutes`],
+      );
+      const live = result.rows[0];
+      const authorized = !!live && isDeepStrictEqual(mapCancellationCandidateRow(live, now), candidate);
+      await client.query("COMMIT");
+      return authorized;
     } catch (error) {
       await rollbackQuietly(client);
       throw error;
@@ -160,17 +239,21 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
 
   async recordMarketplaceCancellationSuccess(
     input: Parameters<DropshipOrderCancellationRepository["recordMarketplaceCancellationSuccess"]>[0],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
       const row = await updateCancellationOutcome(client, {
-        intakeId: input.candidate.intakeId,
+        candidate: input.candidate,
         cancellationStatus: CANCELLATION_SUCCEEDED_STATUS,
         status: "cancelled",
         rejectionReason: input.candidate.rejectionReason,
         now: input.now,
       });
+      if (!row) {
+        await client.query("ROLLBACK");
+        return false;
+      }
       await recordCancellationAuditEvent(client, {
         row,
         workerId: input.workerId,
@@ -179,6 +262,7 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
         payload: {
           previousCancellationStatus: input.candidate.cancellationStatus,
           cancellationStatus: CANCELLATION_SUCCEEDED_STATUS,
+          attemptCount: input.candidate.attemptCount,
           marketplaceStatus: input.result.status,
           externalCancellationId: input.result.externalCancellationId,
           rawResult: input.result.rawResult,
@@ -186,6 +270,7 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
         occurredAt: input.now,
       });
       await client.query("COMMIT");
+      return true;
     } catch (error) {
       await rollbackQuietly(client);
       throw error;
@@ -196,19 +281,13 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
 
   async recordMarketplaceCancellationFailure(
     input: Parameters<DropshipOrderCancellationRepository["recordMarketplaceCancellationFailure"]>[0],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
-      const currentAttemptResult = await client.query<{ cancellation_attempt_count: number | null }>(
-        `SELECT cancellation_attempt_count
-         FROM dropship.dropship_order_intake
-         WHERE id = $1
-           AND cancellation_status = $2
-         FOR UPDATE`,
-        [input.candidate.intakeId, CANCELLATION_PROCESSING_STATUS],
-      );
-      const attemptCount = Math.max(1, Number(currentAttemptResult.rows[0]?.cancellation_attempt_count ?? 1));
+      const attemptCount = input.candidate.attemptCount;
+      const safeToResubmit = input.candidate.authorization != null && input.externalCancellationId == null
+        && canResubmitCancellationFailure(input.errorCode, input.httpStatus);
       const exhaustedRetries = input.retryable && attemptCount >= MAX_MARKETPLACE_CANCELLATION_ATTEMPTS;
       const shouldRetry = input.retryable && !exhaustedRetries;
       const cancellationStatus = shouldRetry ? CANCELLATION_RETRYING_STATUS : CANCELLATION_FAILED_STATUS;
@@ -221,13 +300,17 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
         : buildCancellationFailureReason(input.errorCode, input.errorMessage);
 
       const row = await updateCancellationOutcome(client, {
-        intakeId: input.candidate.intakeId,
+        candidate: input.candidate,
         cancellationStatus,
         status,
         rejectionReason,
         nextCancellationAttemptAt,
         now: input.now,
       });
+      if (!row) {
+        await client.query("ROLLBACK");
+        return false;
+      }
       await recordCancellationAuditEvent(client, {
         row,
         workerId: input.workerId,
@@ -244,11 +327,16 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
           retryable: input.retryable,
           exhaustedRetries,
           attemptCount,
+          authorization: safeToResubmit ? input.candidate.authorization : null,
+          safeToResubmit,
+          httpStatus: input.httpStatus ?? null,
+          previousRejectionReason: input.candidate.rejectionReason,
           nextCancellationAttemptAt: nextCancellationAttemptAt?.toISOString() ?? null,
         },
         occurredAt: input.now,
       });
       await client.query("COMMIT");
+      return true;
     } catch (error) {
       await rollbackQuietly(client);
       throw error;
@@ -261,14 +349,14 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
 async function updateCancellationOutcome(
   client: PoolClient,
   input: {
-    intakeId: number;
+    candidate: DropshipOrderCancellationCandidate;
     status: "cancelled" | "exception";
     cancellationStatus: string;
     rejectionReason: string | null;
     nextCancellationAttemptAt?: Date | null;
     now: Date;
   },
-): Promise<CancellationActionRow> {
+): Promise<CancellationActionRow | null> {
   const result = await client.query<CancellationActionRow>(
     `UPDATE dropship.dropship_order_intake AS oi
      SET status = $2,
@@ -277,27 +365,30 @@ async function updateCancellationOutcome(
          next_cancellation_attempt_at = $5,
          updated_at = $6
      WHERE oi.id = $1
-       AND oi.cancellation_status = $7
+       AND oi.cancellation_status = $7 AND oi.cancellation_attempt_count = $8
+       AND oi.vendor_id = $9 AND oi.store_connection_id = $10 AND oi.external_order_id = $11
+       AND oi.status IN ('cancelled', 'rejected')
+       AND oi.accepted_at IS NULL AND oi.marketplace_cancelled_at IS NULL
      RETURNING oi.id, oi.vendor_id, oi.store_connection_id, oi.platform,
                oi.external_order_id, oi.external_order_number, oi.source_order_id,
                oi.normalized_payload->>'orderedAt' AS ordered_at,
                oi.rejection_reason,
                oi.status, oi.cancellation_status, oi.cancellation_attempt_count`,
     [
-      input.intakeId,
+      input.candidate.intakeId,
       input.status,
       input.cancellationStatus,
       input.rejectionReason,
       input.nextCancellationAttemptAt ?? null,
       input.now,
       CANCELLATION_PROCESSING_STATUS,
+      input.candidate.attemptCount,
+      input.candidate.vendorId,
+      input.candidate.storeConnectionId,
+      input.candidate.externalOrderId,
     ],
   );
-  const row = result.rows[0];
-  if (!row) {
-    throw new Error(`Dropship marketplace cancellation outcome update failed for intake ${input.intakeId}.`);
-  }
-  return row;
+  return result.rows[0] ?? null;
 }
 
 async function recordCancellationAuditEvent(
@@ -337,9 +428,10 @@ async function recordCancellationAuditEvent(
   );
 }
 
-function mapCancellationCandidateRow(row: ClaimedCancellationCandidateRow): DropshipOrderCancellationCandidate {
+function mapCancellationCandidateRow(row: ClaimedCancellationCandidateRow, now: Date): DropshipOrderCancellationCandidate {
   return {
     intakeId: row.id,
+    attemptCount: row.prior_attempts + 1,
     vendorId: row.vendor_id,
     storeConnectionId: row.store_connection_id,
     platform: row.platform,
@@ -350,6 +442,17 @@ function mapCancellationCandidateRow(row: ClaimedCancellationCandidateRow): Drop
     rejectionReason: row.rejection_reason,
     cancellationStatus: row.cancellation_status,
     onlyDropshipLines: row.only_dropship_lines,
+    // A recorded interruption can change seller authority or deadlines. Do
+    // not reuse the pre-interruption decision, even after a successful reconnect.
+    authorization: row.uninterrupted !== true ? null : cancellationAuthorization({
+      externalOrderId: row.external_order_id,
+      cancellationStatus: row.cancellation_status,
+      rejectionReason: row.rejection_reason,
+      priorAttempts: row.prior_attempts,
+      event: row.authorization_event,
+      paymentHoldExpiresAt: row.payment_hold_expires_at,
+      now,
+    }),
   };
 }
 

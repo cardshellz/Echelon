@@ -454,6 +454,47 @@ describe("DropshipStoreConnectionService", () => {
     });
   });
 
+  it.each([
+    { externalAccountId: null }, { externalAccountIdentityScheme: null }, { externalAccountVerifiedAt: null },
+    { shopDomain: "different.myshopify.com" }, { externalAccountId: "vendor.myshopify.com" },
+  ])("refuses to adopt a different or unverified Shopify identity on refresh %j", async overrides => {
+    repository.connections = [makeConnection({
+      storeConnectionId: 21, status: "needs_reauth", platform: "shopify", shopDomain: "vendor.myshopify.com",
+      providerEnvironment: "production", externalAccountId: "200", ...overrides,
+    })];
+    shopifyOAuthProvider.providerEnvironment = "production";
+    shopifyOAuthProvider.externalAccountId = "200";
+    await service.startOAuth("member-1", {
+      platform: "shopify", intent: "refresh_connection", shopDomain: "vendor.myshopify.com", storeConnectionId: 21,
+    });
+    await expect(service.completeOAuthCallback({
+      state: "signed", code: "auth-code", platform: "shopify", shop: "vendor.myshopify.com",
+    })).rejects.toMatchObject({ code: "DROPSHIP_SHOPIFY_REFRESH_IDENTITY_UNVERIFIED" });
+    expect(repository.lastConnectInput).toBeNull();
+  });
+
+  it.each(["200", "201"])("requires an exact numeric Shopify identity for refresh, received %s", async account => {
+    repository.connections = [makeConnection({
+      storeConnectionId: 21, status: "needs_reauth", platform: "shopify", shopDomain: "vendor.myshopify.com",
+      providerEnvironment: "production", externalAccountId: "200",
+    })];
+    shopifyOAuthProvider.providerEnvironment = "production";
+    shopifyOAuthProvider.externalAccountId = account;
+    await service.startOAuth("member-1", {
+      platform: "shopify", intent: "refresh_connection", shopDomain: "vendor.myshopify.com", storeConnectionId: 21,
+    });
+    const callback = service.completeOAuthCallback({
+      state: "signed", code: "auth-code", platform: "shopify", shop: "vendor.myshopify.com",
+    });
+    if (account === "200") {
+      await expect(callback).resolves.toMatchObject({ connection: { storeConnectionId: 21 } });
+      expect(repository.lastConnectInput).toMatchObject({ externalAccountId: "200", externalAccountVerifiedAt: now });
+    } else {
+      await expect(callback).rejects.toMatchObject({ code: "DROPSHIP_STORE_OAUTH_ACCOUNT_MISMATCH" });
+      expect(repository.lastConnectInput).toBeNull();
+    }
+  });
+
   it("allows OAuth to repair an unhealthy existing store connection", async () => {
     repository.connections = [makeConnection({ storeConnectionId: 21, status: "needs_reauth" })];
 

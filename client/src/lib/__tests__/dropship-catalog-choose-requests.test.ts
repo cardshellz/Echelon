@@ -252,6 +252,16 @@ describe("reads (§12.2)", () => {
 });
 
 describe("the save (§12.4)", () => {
+  it("sends a Shopify removal hash only after confirmation", async () => {
+    const shopifyWithdrawal = { hash: HASH_B, stores: [{ storeConnectionId: 2, shop: "vendor.myshopify.com", count: 1 }] };
+    const approved = harness({ previews: [preview({ shopifyWithdrawal })], posts: [{ answer: answer({ shopifyWithdrawal }), replay: false }] });
+    expect((await runChooseSave(approved.deps, { changes: CHANGES, pending: null })).kind).toBe("saved");
+    expect(approved.posted[0]?.expectedShopifyWithdrawalHash).toBe(HASH_B);
+    const cancelled = harness({ previews: [preview({ shopifyWithdrawal })], confirms: [false] });
+    expect((await runChooseSave(cancelled.deps, { changes: CHANGES, pending: null })).kind).toBe("cancelled");
+    expect(cancelled.posted).toEqual([]);
+  });
+
   it("S1 preview, question, save: both bodies carry clientVersion 3, the base revision and every id; the save adds the key, the confirmed hash and the ends echo", async () => {
     const run = harness({ previews: [preview()], posts: [{ answer: answer(), replay: false }] });
     const outcome = await runChooseSave(run.deps, { changes: CHANGES, pending: null });
@@ -462,16 +472,16 @@ describe("the save (§12.4)", () => {
     expect(outdated.calls).toEqual(["preview"]);
   });
 
-  it("S16 savedDrift: a removal whose effects moved went through; the bar says so with the save's quantity-0 and end count, then the ends", async () => {
+  it("S16 savedDrift: a removal whose effects moved went through; the bar separates quantity changes from ends", async () => {
     const drifted = answer({ toAdd: 0, toRemove: 3, drifted: true, effectsHash: HASH_B,
       effects: [{ storeConnectionId: 1, storeName: "Card Corner", platform: "ebay", goesToZero: 2, startsSelling: 0, ends: 0,
         storeConnected: true }], ends: { listingIds: [], hiddenRemovedIds: [], otherSizes: 0, stillEnding: 0, endReview: 0, endedReAdd: 0 } });
     const run = harness({ previews: [preview({ toAdd: 0, toRemove: 3 })], posts: [{ answer: drifted, replay: false }] });
     const outcome = await runChooseSave(run.deps, { changes: changes([], [101, 102, 103]), pending: null });
     expect(describeChooseSaveOutcome(outcome)).toEqual({
-      kind: "saved", message: "Saved. A few listings changed on eBay while you were deciding; 2 listings are set to quantity 0.",
+      kind: "saved", message: "Saved. Your store listings changed while you were deciding. 2 listings are set to quantity 0.",
     });
-    // PR C (PLAN-C v4.1 §11, FID-14): fewer ends than confirmed went through; the drift line counts them, then savedEnding.
+    // Fewer ends than confirmed went through. Ending a listing is a separate outcome.
     const fewer = answer({ toAdd: 0, toRemove: 2, drifted: true, effectsHash: HASH_B,
       effects: [{ storeConnectionId: 1, storeName: "Card Corner", platform: "ebay", goesToZero: 0, startsSelling: 0, ends: 1, storeConnected: true }] });
     const second = harness({ previews: [preview({ toAdd: 0, toRemove: 2, ends: { ...preview().ends, listingIds: [501, 502] } })],
@@ -479,7 +489,7 @@ describe("the save (§12.4)", () => {
     const fewerOutcome = await runChooseSave(second.deps, { changes: changes([], [101, 102]), pending: null });
     expect(second.posted[0].expectedEnds).toEqual({ listingIds: [501, 502], hiddenRemovedIds: [] });
     expect(describeChooseSaveOutcome(fewerOutcome)).toEqual({
-      kind: "saved", message: "Saved. A few listings changed on eBay while you were deciding; 1 listing is set to quantity 0. 1 eBay listing is being ended.",
+      kind: "saved", message: "Saved. Your store listings changed while you were deciding. 1 eBay listing is being ended.",
     });
   });
 

@@ -31,6 +31,14 @@ import {
 import { vendorPlatformName } from "../domain/vendor-platform-name";
 
 export interface DropshipStoreConnectionProfile {
+  withdrawal?: {
+    requestId: number;
+    scope: "selection" | "disconnect";
+    state: "pending" | "review";
+    total: number;
+    confirmed: number;
+    review: number;
+  } | null;
   storeConnectionId: number;
   vendorId: number;
   platform: DropshipSupportedStorePlatform;
@@ -277,6 +285,8 @@ export interface DropshipStoreConnectionRepository {
     failedAt: Date;
   }): Promise<DropshipStoreConnectionProfile>;
   disconnectStore(input: {
+    withdrawManagedListings?: boolean;
+    recheckWithdrawalId?: number;
     vendorId: number;
     storeConnectionId: number;
     reason: string;
@@ -285,6 +295,8 @@ export interface DropshipStoreConnectionRepository {
     idempotencyKey: string;
   }): Promise<DropshipStoreConnectionProfile>;
   disconnectStoreForAdmin(input: {
+    withdrawManagedListings?: boolean;
+    recheckWithdrawalId?: number;
     storeConnectionId: number;
     reason: string;
     disconnectedAt: Date;
@@ -635,6 +647,7 @@ export class DropshipStoreConnectionService {
         intent,
         platform,
         targetConnection,
+        shopDomain: state.shopDomain,
         grant,
       });
     } catch (error) {
@@ -751,12 +764,16 @@ export class DropshipStoreConnectionService {
   }
 
   async disconnect(memberId: string, storeConnectionId: number, input: {
+    withdrawManagedListings?: boolean;
+    recheckWithdrawalId?: number;
     reason: string;
     idempotencyKey: string;
   }): Promise<DropshipStoreConnectionProfile> {
     const vendor = (await this.deps.vendorProvisioning.provisionForMember(memberId)).vendor;
     const disconnectedAt = this.deps.clock.now();
     const connection = await this.deps.repository.disconnectStore({
+      withdrawManagedListings: input.withdrawManagedListings,
+      recheckWithdrawalId: input.recheckWithdrawalId,
       vendorId: vendor.vendorId,
       storeConnectionId,
       reason: input.reason,
@@ -766,8 +783,8 @@ export class DropshipStoreConnectionService {
     });
 
     this.deps.logger.info({
-      code: "DROPSHIP_STORE_DISCONNECT_STARTED",
-      message: "Dropship store connection moved into disconnect grace.",
+      code: connection.withdrawal ? "DROPSHIP_STORE_WITHDRAWAL_PENDING" : "DROPSHIP_STORE_DISCONNECT_STARTED",
+      message: connection.withdrawal ? "Managed listings require verification." : "Dropship store connection moved into disconnect grace.",
       context: {
         vendorId: vendor.vendorId,
         storeConnectionId,
@@ -775,6 +792,7 @@ export class DropshipStoreConnectionService {
       },
     });
 
+    if (connection.withdrawal) return connection;
     if (isFreshDisconnect(connection, disconnectedAt)) {
       await this.notifyStoreDisconnectStarted({
         connection,
@@ -787,6 +805,8 @@ export class DropshipStoreConnectionService {
   }
 
   async disconnectForAdmin(input: {
+    withdrawManagedListings?: boolean;
+    recheckWithdrawalId?: number;
     storeConnectionId: number;
     reason: string;
     idempotencyKey: string;
@@ -797,6 +817,8 @@ export class DropshipStoreConnectionService {
   }): Promise<DropshipStoreConnectionProfile> {
     const disconnectedAt = this.deps.clock.now();
     const connection = await this.deps.repository.disconnectStoreForAdmin({
+      withdrawManagedListings: input.withdrawManagedListings,
+      recheckWithdrawalId: input.recheckWithdrawalId,
       storeConnectionId: input.storeConnectionId,
       reason: input.reason,
       disconnectedAt,
@@ -806,8 +828,8 @@ export class DropshipStoreConnectionService {
     });
 
     this.deps.logger.info({
-      code: "DROPSHIP_ADMIN_STORE_DISCONNECT_STARTED",
-      message: "Admin moved dropship store connection into disconnect grace.",
+      code: connection.withdrawal ? "DROPSHIP_STORE_WITHDRAWAL_PENDING" : "DROPSHIP_ADMIN_STORE_DISCONNECT_STARTED",
+      message: connection.withdrawal ? "Managed listings require verification." : "Admin moved dropship store connection into disconnect grace.",
       context: {
         vendorId: connection.vendorId,
         storeConnectionId: input.storeConnectionId,
@@ -817,6 +839,7 @@ export class DropshipStoreConnectionService {
       },
     });
 
+    if (connection.withdrawal) return connection;
     if (isFreshDisconnect(connection, disconnectedAt)) {
       await this.notifyStoreDisconnectStarted({
         connection,
@@ -1356,6 +1379,7 @@ function assertOAuthGrantMatchesIntent(input: {
   intent: DropshipStoreOAuthIntent;
   platform: DropshipSupportedStorePlatform;
   targetConnection: DropshipStoreConnectionProfile | null;
+  shopDomain: string | null;
   grant: DropshipStoreConnectionTokenGrant;
 }): void {
   if (input.intent !== "refresh_connection" || !input.targetConnection) {
@@ -1371,6 +1395,18 @@ function assertOAuthGrantMatchesIntent(input: {
         actualPlatform: input.platform,
       },
     );
+  }
+  // A refresh must never turn a domain-only Shopify connection into proof
+  // that its historical listings belong to the newly authenticated shop.
+  if (input.platform === "shopify" && (
+    !input.targetConnection.shopDomain || input.targetConnection.shopDomain !== input.shopDomain
+    || input.targetConnection.providerEnvironment !== "production"
+    || input.targetConnection.externalAccountIdentityScheme !== "provider_user_id"
+    || !/^[1-9][0-9]*$/.test(input.targetConnection.externalAccountId ?? "")
+    || !Number.isFinite(input.targetConnection.externalAccountVerifiedAt?.getTime())
+  )) {
+    throw new DropshipError("DROPSHIP_SHOPIFY_REFRESH_IDENTITY_UNVERIFIED",
+      "Shopify refresh requires a verified shop identity and the same shop domain.");
   }
   if (
     input.targetConnection.providerEnvironment !== null

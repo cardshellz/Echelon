@@ -124,6 +124,8 @@ export const selectionChangeRequestSchema = z.object({
    */
   expectedEnds: z.object({ listingIds: endIdList, hiddenRemovedIds: endIdList }).strict().optional(),
   expectedOtherEntriesHash: sha256Hex.optional(),
+  /** Echoed only after the explicit Shopify draft confirmation. */
+  expectedShopifyWithdrawalHash: sha256Hex.optional(),
 }).strict().refine(atLeastOneId, AT_LEAST_ONE_ID);
 export type SelectionChangeRequest = z.infer<typeof selectionChangeRequestSchema>;
 
@@ -176,6 +178,12 @@ export function emptySelectionChangeEnds(): SelectionChangeEnds {
 }
 
 const plannedFields = {
+  shopifyWithdrawal: z.object({
+    hash: sha256Hex,
+    stores: z.array(z.object({
+      storeConnectionId: id, shop: z.string().min(1), count: id,
+    })).min(1),
+  }).optional(),
   /** Sizes this change picks / unpicks. */
   toAdd: count,
   toRemove: count,

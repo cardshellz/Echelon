@@ -1,3 +1,4 @@
+import { releasePool } from "../../../../../test/dropship-stage0/database";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -44,17 +45,23 @@ const T0 = new Date("2026-10-22T12:00:00.000Z");
 const minutes = (count: number) => new Date(T0.getTime() + count * 60_000);
 
 describeDatabase.sequential("eBay sync-back order fixes (PostgreSQL)", () => {
-  let database: InventoryCutoverTestDatabase;
+  let database: InventoryCutoverTestDatabase | undefined;
   let pool: Pool;
 
   beforeAll(async () => {
-    database = await createInventoryCutoverTestDatabase(databaseUrl, disposable, ebaySyncBackOrdersFixtureSql);
-    pool = database.pool;
+    if ("stage0Guard" in globalThis) {
+      pool = releasePool("stage0_ebay_sync");
+      await pool.query(ebaySyncBackOrdersFixtureSql);
+    } else {
+      database = await createInventoryCutoverTestDatabase(databaseUrl, disposable, ebaySyncBackOrdersFixtureSql);
+      pool = database.pool;
+    }
     await installEbaySyncBackSchema(pool);
   });
 
   afterAll(async () => {
-    await database?.close();
+    if (database) await database.close();
+    else await pool?.end();
   });
 
   beforeEach(async () => {

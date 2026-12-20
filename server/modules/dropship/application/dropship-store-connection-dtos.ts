@@ -53,7 +53,16 @@ export type CompleteDropshipStoreConnectionOAuthInput = z.infer<
 export const disconnectDropshipStoreConnectionInputSchema = z.object({
   reason: z.string().trim().min(1).max(500),
   confirmed: z.literal(true),
+  withdrawManagedListings: z.literal(true).optional(),
+  recheckWithdrawalId: z.never().optional(),
   idempotencyKey: z.string().trim().min(8).max(200),
+});
+
+// Use a separate URL for this command so an older process cannot silently
+// discard an unfamiliar recheck field and initiate a disconnect instead.
+export const recheckDropshipWithdrawalInputSchema = disconnectDropshipStoreConnectionInputSchema.extend({
+  withdrawManagedListings: z.literal(true),
+  recheckWithdrawalId: z.number().int().positive().max(2_147_483_647),
 });
 
 export type DisconnectDropshipStoreConnectionInput = z.infer<

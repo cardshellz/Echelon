@@ -184,6 +184,8 @@ export interface ListingEndJobLog {
 }
 
 export interface DropshipListingEndServiceDependencies {
+  /** Runs under the same scheduler lock and dry-run / process-version gates. */
+  withdrawNext?: () => Promise<void>;
   repository: DropshipListingEndRepository;
   provider: DropshipListingEndProvider;
   notificationSender?: DropshipNotificationSender;
@@ -279,6 +281,7 @@ export class DropshipListingEndService {
         await this.runEntry(entry, state);
       }
       await this.notifyVendors(state, facts.storeNames);
+      await this.deps.withdrawNext?.();
       result.elapsedMs = this.deps.timer() - started;
       if (result.claimed + result.ended + result.failed + result.superseded > 0) {
         this.deps.log.info("dropship.listing_end.tick_completed", { outcome: "completed", ...countsOf(result) });

@@ -27,7 +27,7 @@ describe("dropship marketplace order cancellation providers", () => {
     ]);
     const provider = new ShopifyDropshipOrderCancellationProvider(credentials, fetcher.fetch);
 
-    const result = await provider.cancelOrder(makeRequest({ platform: "shopify" }));
+    const result = await provider.cancelOrder(makeRequest({ platform: "shopify" }), async () => {});
 
     expect(result).toMatchObject({
       status: "unconfirmed",
@@ -68,7 +68,7 @@ describe("dropship marketplace order cancellation providers", () => {
       platform: "ebay",
       externalOrderId: "EBAY-ORDER-1",
       sourceOrderId: "LEGACY-ORDER-1",
-    }));
+    }), async () => {});
 
     expect(result).toMatchObject({
       status: "unconfirmed",
@@ -95,7 +95,7 @@ describe("dropship marketplace order cancellation providers", () => {
     const cancelled = await provider.cancelOrder(makeRequest({
       platform: "ebay",
       externalOrderId: "EBAY-ORDER-1",
-    }));
+    }), async () => {});
     expect(cancelled).toMatchObject({
       status: "unconfirmed",
       externalCancellationId: "cancel-default-1",
@@ -114,7 +114,7 @@ describe("dropship marketplace order cancellation providers", () => {
     await expect(blankProvider.cancelOrder(makeRequest({
       platform: "ebay",
       externalOrderId: "EBAY-ORDER-1",
-    }))).rejects.toMatchObject({ code: "DROPSHIP_EBAY_ORDER_CANCELLATION_CONFIG_REQUIRED" });
+    }), async () => {})).rejects.toMatchObject({ code: "DROPSHIP_EBAY_ORDER_CANCELLATION_CONFIG_REQUIRED" });
     expect(blankFetcher.calls).toHaveLength(0);
   });
 
@@ -130,7 +130,7 @@ describe("dropship marketplace order cancellation providers", () => {
     await expect(provider.cancelOrder(makeRequest({
       platform: "ebay",
       externalOrderId: "EBAY-ORDER-1",
-    }))).rejects.toMatchObject({ code: "DROPSHIP_EBAY_ORDER_CANCELLATION_HTTP_ERROR" });
+    }), async () => {})).rejects.toMatchObject({ code: "DROPSHIP_EBAY_ORDER_CANCELLATION_HTTP_ERROR" });
 
     expect(credentials.authFailures).toHaveLength(0);
   });

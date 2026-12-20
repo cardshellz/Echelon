@@ -1,3 +1,4 @@
+import { revalidateOrderIntakeEligibility } from "../application/dropship-order-intake-service";
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
 import type { DropshipSourcePlatform } from "../../../../shared/schema/dropship.schema";
@@ -71,26 +72,7 @@ export class PgDropshipOrderIntakeRepository implements DropshipOrderIntakeRepos
   }): Promise<DropshipOrderIntakeStoreContext | null> {
     const client = await this.dbPool.connect();
     try {
-      const result = await client.query<StoreContextRow>(
-        `SELECT
-           v.id AS vendor_id,
-           v.status AS vendor_status,
-            v.standing_reason AS vendor_standing_reason,
-            v.entitlement_status,
-            sc.id AS store_connection_id,
-            sc.status AS store_status,
-            sc.setup_status,
-            sc.access_token_ref,
-            sc.refresh_token_ref,
-            sc.platform
-         FROM dropship.dropship_vendors v
-         INNER JOIN dropship.dropship_store_connections sc ON sc.vendor_id = v.id
-         WHERE v.id = $1
-           AND sc.id = $2
-         LIMIT 1`,
-        [input.vendorId, input.storeConnectionId],
-      );
-      return mapStoreContextRow(result.rows[0]);
+      return await readStoreContext(client, input, false);
     } finally {
       client.release();
     }
@@ -142,10 +124,42 @@ export class PgDropshipOrderIntakeRepository implements DropshipOrderIntakeRepos
   }
 }
 
+async function readStoreContext(
+  client: PoolClient,
+  input: { vendorId: number; storeConnectionId: number },
+  lockForIntake: boolean,
+): Promise<DropshipOrderIntakeStoreContext | null> {
+  const result = await client.query<StoreContextRow>(
+    `SELECT
+       v.id AS vendor_id,
+       v.status AS vendor_status,
+       v.standing_reason AS vendor_standing_reason,
+       v.entitlement_status,
+       sc.id AS store_connection_id,
+       sc.status AS store_status,
+       sc.setup_status,
+       sc.access_token_ref,
+       sc.refresh_token_ref,
+       sc.platform
+     FROM dropship.dropship_vendors v
+     INNER JOIN dropship.dropship_store_connections sc ON sc.vendor_id = v.id
+     WHERE v.id = $1
+       AND sc.id = $2
+     LIMIT 1
+     ${lockForIntake ? "FOR SHARE OF v, sc" : ""}`,
+    [input.vendorId, input.storeConnectionId],
+  );
+  return mapStoreContextRow(result.rows[0]);
+}
+
 async function recordMarketplaceIntakeWithClient(
   client: PoolClient,
-  input: DropshipOrderIntakeRepositoryInput,
+  admission: DropshipOrderIntakeRepositoryInput,
 ): Promise<DropshipOrderIntakeRepositoryResult> {
+  // Store transitions serialize with admission. Take these locks before the
+  // intake row and retain them until the order and audit event commit.
+  const context = await readStoreContext(client, admission, true);
+  const input = revalidateOrderIntakeEligibility(admission, context);
   const channelId = await resolveDropshipOmsChannelIdWithClient(client);
   const existing = await findExistingIntakeWithClient(client, input, true);
   if (existing) {
@@ -443,6 +457,9 @@ async function recordOrderIntakeAuditEvent(
         externalOrderNumber: input.intake.externalOrderNumber,
         status: input.intake.status,
         rejectionReason: input.intake.rejectionReason,
+        cancellationStatus: input.intake.cancellationStatus,
+        // Replay must never grant a different authorization to an older rejection.
+        ...(input.eventType === "order_intake_rejected" ? { rejectionBasis: input.input.rejectionBasis ?? null } : {}),
       }),
       input.createdAt,
     ],

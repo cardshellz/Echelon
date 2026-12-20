@@ -373,12 +373,15 @@ function shopifyCancellation(vendorId: number, storeConnectionId: number) {
 
 it("C05.shopify never treats an unfinished Shopify job as cancellation confirmation", async () => {
   const { provider, transport } = shopifyCancellation(1, 2);
+  const confirmClaim = vi.fn(async () => undefined);
   const result = await provider.cancelOrder({
     vendorId: 1, storeConnectionId: 2, intakeId: 3, platform: "shopify", externalOrderId: "4567",
     externalOrderNumber: null, sourceOrderId: null, orderedAt: null,
     reason: "payment_hold_expired", idempotencyKey: "fixture-background-job",
-  });
+  }, confirmClaim);
+  expect(confirmClaim).toHaveBeenCalledTimes(1);
   expect(transport).toHaveBeenCalledTimes(1);
+  expect(confirmClaim.mock.invocationCallOrder[0]).toBeLessThan(transport.mock.invocationCallOrder[0]);
   expect(["pending", "unconfirmed", "unknown"]).toContain(result.status);
 });
 

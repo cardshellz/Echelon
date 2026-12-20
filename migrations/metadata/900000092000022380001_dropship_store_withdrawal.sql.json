@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "migration": "900000092000022380001_dropship_store_withdrawal.sql",
+  "generation": 92,
+  "pr": 2238,
+  "ordinal": 1,
+  "after": [
+    "900000091000022290001_online_picker_assignment_fence.sql"
+  ]
+}

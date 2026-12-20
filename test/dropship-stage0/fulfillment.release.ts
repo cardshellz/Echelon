@@ -155,12 +155,15 @@ it("O03.accept quotes the same vendor-owned variant as the worker before staging
 it("C05.pending an empty HTTP 202 is not a final cancellation", async () => {
   const transport = vi.fn(async () => new Response(null, { status: 202 }));
   const provider = new EbayDropshipOrderCancellationProvider(credentials, transport, clock);
+  const confirmClaim = vi.fn(async () => undefined);
   const result = await provider.cancelOrder({
     intakeId: 12, vendorId: 10, storeConnectionId: 22, platform: "ebay", externalOrderId: sale().orderId,
     externalOrderNumber: null, sourceOrderId: null, orderedAt: sale().creationDate, reason: "payment_hold_expired",
     idempotencyKey: "offline-cancel-12",
-  });
+  }, confirmClaim);
+  expect(confirmClaim).toHaveBeenCalledTimes(1);
   expect(transport).toHaveBeenCalledTimes(1);
+  expect(confirmClaim.mock.invocationCallOrder[0]).toBeLessThan(transport.mock.invocationCallOrder[0]);
   expect(["pending", "unconfirmed", "unknown"]).toContain(result.status);
 });
 

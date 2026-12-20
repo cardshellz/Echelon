@@ -43,6 +43,7 @@ export type DropshipOpsOrderIntakeStatus =
 export type DropshipOrderCancellationStatus =
   | "payment_hold_expired"
   | "order_intake_rejected"
+  | "store_recovery_review"
   | "marketplace_cancellation_processing"
   | "marketplace_cancellation_retrying"
   | "marketplace_cancellation_failed"
@@ -96,6 +97,7 @@ export const allDropshipOrderCancellationStatuses: DropshipOrderCancellationStat
   [
     "payment_hold_expired",
     "order_intake_rejected",
+    "store_recovery_review",
     "marketplace_cancellation_processing",
     "marketplace_cancellation_retrying",
     "marketplace_cancellation_failed",
@@ -370,6 +372,8 @@ export interface DropshipStoreConnectionListResponse {
 export interface DropshipStoreConnectionDisconnectInput {
   reason: string;
   confirmed: true;
+  withdrawManagedListings: true;
+  recheckWithdrawalId?: number;
   idempotencyKey: string;
 }
 
@@ -1476,7 +1480,17 @@ export interface DropshipAdminOrderOpsProcessResponse {
   retryable: boolean;
 }
 
+export interface StoreWithdrawalProgress {
+  scope?: "selection" | "disconnect";
+  requestId?: number;
+  state: "pending" | "review";
+  total: number;
+  confirmed: number;
+  review: number;
+}
+
 export interface DropshipStoreConnectionProfileResponse {
+  withdrawal?: StoreWithdrawalProgress | null;
   storeConnectionId: number;
   vendorId: number;
   platform: DropshipStorePlatform;
@@ -3687,9 +3701,10 @@ export function orderCancellationRetryEligibility(
 }
 
 export function orderIntakeRetryEligibility(
-  intake: Pick<DropshipAdminOrderOpsIntakeListItem, "status" | "updatedAt">,
+  intake: Pick<DropshipAdminOrderOpsIntakeListItem, "status" | "updatedAt"> & { cancellationStatus?: string | null },
   now: Date = new Date(),
 ): DropshipOrderIntakeRetryEligibility {
+  if (intake.cancellationStatus != null) return { canRetry: false, reason: "status_not_retryable" };
   if (intake.status === "failed" || intake.status === "exception") {
     return { canRetry: true, reason: "retryable_status" };
   }
@@ -4468,13 +4483,74 @@ export function buildStoreConnectionOAuthStartInput(input: {
   };
 }
 
+const STORE_WITHDRAWAL_REFRESH_MS = 15_000;
+const MAX_WITHDRAWAL_REQUEST_ID = 2_147_483_647; // PostgreSQL integer identity, also enforced by the disconnect DTO.
+
+export function storeWithdrawalRefreshInterval(connections?: DropshipStoreConnectionProfileResponse[]): number | false {
+  return connections?.some(connection => connection.withdrawal?.state === "pending")
+    ? STORE_WITHDRAWAL_REFRESH_MS : false;
+}
+
+// Earlier responses carry counts only. They are safe to display but cannot identify a recheck.
+export function canSubmitWithdrawal(progress?: StoreWithdrawalProgress | null): boolean {
+  return progress == null || (progress.state === "review"
+    && (progress.scope === "selection" || progress.scope === "disconnect")
+    && typeof progress.requestId === "number" && Number.isInteger(progress.requestId)
+    && progress.requestId > 0 && progress.requestId <= MAX_WITHDRAWAL_REQUEST_ID);
+}
+
+/** Consent for a specific store cannot follow a replaced account or an intervening request. */
+export function matchesWithdrawalConsent(
+  store: DropshipStoreConnectionProfileResponse | undefined,
+  confirmed: DropshipStoreConnectionProfileResponse,
+): boolean {
+  return !!store && store.storeConnectionId === confirmed.storeConnectionId && store.vendorId === confirmed.vendorId
+    && store.platform === confirmed.platform && store.externalAccountId === confirmed.externalAccountId
+    && store.shopDomain === confirmed.shopDomain && store.status === confirmed.status
+    && canSubmitWithdrawal(store.withdrawal) && store.withdrawal?.state === confirmed.withdrawal?.state
+    && store.withdrawal?.scope === confirmed.withdrawal?.scope
+    && store.withdrawal?.requestId === confirmed.withdrawal?.requestId;
+}
+
+export function withdrawalActionLabel(progress: StoreWithdrawalProgress): string {
+  if (progress.state === "pending") return progress.scope === "selection" ? "Removal in progress" : "Disconnect in progress";
+  if (!canSubmitWithdrawal(progress)) return "Refresh to recheck";
+  return progress.scope === "selection" ? `Recheck removal #${progress.requestId}` : "Recheck disconnect";
+}
+
+export function storeWithdrawalProgress(progress: StoreWithdrawalProgress): string {
+  const remaining = progress.total - progress.confirmed;
+  const review = progress.review > 0 ? ` Awaiting review: ${progress.review}.` : "";
+  if (progress.scope === "selection") {
+    const title = progress.state === "review" ? "Listing removal needs review." : "Listing removal in progress.";
+    return `${title} ${progress.confirmed} of ${progress.total} listings confirmed off sale. ${remaining} remaining.${review} This removal keeps the store connected.`;
+  }
+  const state = progress.state === "review" ? "Disconnect needs review." : "Disconnect in progress.";
+  if (remaining === 0) {
+    return `${state} All ${progress.total} listings are confirmed off sale. The store stays connected until final order and store checks are complete.`;
+  }
+  return `${state} ${progress.confirmed} of ${progress.total} listings confirmed off sale. ${remaining} remaining.${review} The store stays connected for order checks.`;
+}
+
+export const STORE_WITHDRAWAL_CONSENT =
+  "Card Shellz will take the listings it manages off sale on this store. The store stays connected for order checks until removal is confirmed. If a listing needs review, disconnection will wait.";
+
+export const SELECTION_RECHECK_CONSENT =
+  "Card Shellz will recheck only the listings in this removal request and take any remaining eligible listings off sale. This cannot disconnect your store.";
+
 export function buildStoreConnectionDisconnectInput(input: {
   reason: string;
   idempotencyKey: string;
+  withdrawManagedListings: true;
+  withdrawal?: StoreWithdrawalProgress | null;
 }): DropshipStoreConnectionDisconnectInput {
+  if (input.withdrawManagedListings !== true) throw new Error("Confirm removal of managed listings before disconnecting.");
+  if (!canSubmitWithdrawal(input.withdrawal)) throw new Error("Refresh the store before rechecking this removal.");
   return {
     reason: requiredTrimmedString(input.reason, "reason", 500),
     confirmed: true,
+    withdrawManagedListings: true,
+    ...(input.withdrawal && { recheckWithdrawalId: input.withdrawal.requestId }),
     idempotencyKey: normalizeIdempotencyKey(input.idempotencyKey),
   };
 }

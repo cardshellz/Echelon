@@ -2334,6 +2334,101 @@ export const dropshipListingEndRequests = dropshipSchema.table("dropship_listing
   check("dropship_end_staff_key_chk", sql`(${table.staffAction} IS NULL) = (${table.staffActionKey} IS NULL)`),
 ]);
 
+// Keep these declarations aligned with dropship_store_withdrawal.sql. Its two
+// push guards are SQL triggers and must be installed by the migration.
+export const dropshipStoreWithdrawals = dropshipSchema.table("dropship_store_withdrawals", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  vendorId: integer("vendor_id").notNull(),
+  storeConnectionId: integer("store_connection_id").notNull(),
+  platform: text("platform", { enum: ["ebay", "shopify"] }).notNull(),
+  accountId: text("account_id").notNull(),
+  environment: text("environment").notNull(),
+  shopDomain: text("shop_domain"),
+  scope: text("scope", { enum: ["disconnect", "selection"] }).notNull(),
+  requestKey: varchar("request_key", { length: 240 }).notNull(),
+  actorType: text("actor_type", { enum: ["vendor", "admin", "system", "user", "service"] }).notNull(),
+  actorId: text("actor_id").notNull(),
+  reason: varchar("reason", { length: 500 }).notNull(),
+  graceMs: bigint("grace_ms", { mode: "bigint" }).notNull(),
+  state: text("state", { enum: ["pending", "review", "finished"] }).notNull(),
+  checkAttempts: integer("check_attempts").notNull().default(0),
+  version: integer("version").notNull().default(0),
+  nextAt: timestamp("next_at", { withTimezone: true }).notNull(),
+  lastCode: varchar("last_code", { length: 100 }),
+  startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+  finishedAt: timestamp("finished_at", { withTimezone: true }),
+  notifiedAt: timestamp("notified_at", { withTimezone: true }),
+  completionNotifiedAt: timestamp("completion_notified_at", { withTimezone: true }),
+}, (table) => [
+  foreignKey({ name: "dropship_store_withdrawals_vendor_id_fkey",
+    columns: [table.vendorId], foreignColumns: [dropshipVendors.id] }),
+  foreignKey({ name: "dropship_withdrawal_store_owner_fk",
+    columns: [table.storeConnectionId, table.vendorId],
+    foreignColumns: [dropshipStoreConnections.id, dropshipStoreConnections.vendorId] }),
+  // PostgreSQL truncates the generated four-column constraint name.
+  unique("dropship_store_withdrawals_vendor_id_store_connection_id_sc_key")
+    .on(table.vendorId, table.storeConnectionId, table.scope, table.requestKey),
+  uniqueIndex("dropship_withdrawal_one_disconnect").on(table.storeConnectionId)
+    .where(sql`scope = 'disconnect' AND state <> 'finished'`),
+  index("dropship_withdrawal_due").on(table.nextAt, table.id).where(sql`state = 'pending'`),
+  index("dropship_withdrawal_review").on(table.nextAt, table.id)
+    .where(sql`state = 'review' AND notified_at IS NULL`),
+  index("dropship_withdrawal_completion").on(table.nextAt, table.id)
+    .where(sql`state = 'finished' AND scope = 'disconnect' AND completion_notified_at IS NULL`),
+  check("dropship_store_withdrawals_platform_check", sql`${table.platform} IN ('ebay','shopify')`),
+  check("dropship_store_withdrawals_scope_check", sql`${table.scope} IN ('disconnect','selection')`),
+  check("dropship_store_withdrawals_actor_type_check",
+    sql`${table.actorType} IN ('vendor','admin','system','user','service')`),
+  check("dropship_store_withdrawals_grace_ms_check", sql`${table.graceMs} >= 0`),
+  check("dropship_store_withdrawals_state_check", sql`${table.state} IN ('pending','review','finished')`),
+  check("dropship_store_withdrawals_check_attempts_check", sql`${table.checkAttempts} >= 0`),
+  check("dropship_store_withdrawals_version_check", sql`${table.version} >= 0`),
+  check("dropship_store_withdrawals_check", sql`(${table.state} = 'finished') = (${table.finishedAt} IS NOT NULL)`),
+]);
+
+export const dropshipStoreWithdrawalItems = dropshipSchema.table("dropship_store_withdrawal_items", {
+  requestId: integer("request_id").notNull(),
+  listingId: integer("listing_id").notNull(),
+  productVariantId: integer("product_variant_id").notNull(),
+  externalListingId: text("external_listing_id"),
+  externalOfferId: text("external_offer_id"),
+  pushJobItemId: integer("push_job_item_id"),
+  state: text("state", { enum: ["pending", "review", "confirmed", "superseded"] }).notNull(),
+  attempts: integer("attempts").notNull().default(0),
+  sentAt: timestamp("sent_at", { withTimezone: true }),
+  verificationOnly: boolean("verification_only").notNull().default(false),
+  checkedAt: timestamp("checked_at", { withTimezone: true }),
+  lastCode: varchar("last_code", { length: 100 }),
+}, (table) => [
+  primaryKey({ name: "dropship_store_withdrawal_items_pkey", columns: [table.requestId, table.listingId] }),
+  foreignKey({ name: "dropship_store_withdrawal_items_request_id_fkey",
+    columns: [table.requestId], foreignColumns: [dropshipStoreWithdrawals.id] }),
+  foreignKey({ name: "dropship_store_withdrawal_items_listing_id_fkey",
+    columns: [table.listingId], foreignColumns: [dropshipVendorListings.id] }),
+  foreignKey({ name: "dropship_store_withdrawal_items_product_variant_id_fkey",
+    columns: [table.productVariantId], foreignColumns: [productVariants.id] }),
+  foreignKey({ name: "dropship_store_withdrawal_items_push_job_item_id_fkey",
+    columns: [table.pushJobItemId], foreignColumns: [dropshipListingPushJobItems.id] }),
+  uniqueIndex("dropship_withdrawal_one_active_item").on(table.listingId).where(sql`state IN ('pending','review')`),
+  index("dropship_withdrawal_listing").on(table.listingId, table.requestId),
+  check("dropship_store_withdrawal_items_state_check",
+    sql`${table.state} IN ('pending','review','confirmed','superseded')`),
+  check("dropship_store_withdrawal_items_attempts_check", sql`${table.attempts} >= 0`),
+  check("dropship_store_withdrawal_items_check",
+    sql`${table.state} <> 'confirmed' OR (${table.checkedAt} IS NOT NULL AND ${table.verificationOnly})`),
+]);
+
+export const dropshipWithdrawalRechecks = dropshipSchema.table("dropship_withdrawal_rechecks", {
+  requestId: integer("request_id").notNull(),
+  commandKey: varchar("command_key", { length: 240 }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+}, (table) => [
+  primaryKey({ name: "dropship_withdrawal_rechecks_pkey", columns: [table.requestId, table.commandKey] }),
+  foreignKey({ name: "dropship_withdrawal_rechecks_request_id_fkey",
+    columns: [table.requestId], foreignColumns: [dropshipStoreWithdrawals.id] }),
+]);
+
 export const dropshipWalletAccounts = dropshipSchema.table(
   "dropship_wallet_accounts",
   {

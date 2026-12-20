@@ -17,6 +17,7 @@ import { catalogVersionAtLeastSettled, hasLiveOlderCatalogProcess } from "./drop
 import { selectedCatalogReaderForTransaction } from "./dropship-selected-catalog.reader";
 import { readDropshipSelectionEffectsFacts } from "./dropship-selection-effects.reader";
 import { lockVendorSelection } from "./dropship-vendor-selection-lock";
+import { readShopifySelection, writeShopifySelection } from "./dropship-shopify-selection";
 
 /**
  * Step 1's picks save in PostgreSQL (PLAN-B v4.1 §8.2, §8.3). The service
@@ -80,16 +81,17 @@ export class PgDropshipSelectionChangeRepository implements DropshipSelectionCha
   }
 }
 
-function selectionChangeReads(client: Queryable): DropshipSelectionChangeReads {
+function selectionChangeReads(client: Queryable, lock = false): DropshipSelectionChangeReads {
   return {
     readHeadRevisionId: ({ vendorId }) => readHeadSelectionRevisionId(client, vendorId),
-    readPlanFacts: (input) => readSelectionChangePlanFacts(client, input),
+    readPlanFacts: (input) => readSelectionChangePlanFacts(client, input, lock),
   };
 }
 
-function selectionChangeTransaction(client: Queryable): DropshipSelectionChangeTransaction {
+function selectionChangeTransaction(client: PoolClient): DropshipSelectionChangeTransaction {
   return {
-    ...selectionChangeReads(client),
+    ...selectionChangeReads(client, true),
+    writeShopifySelection: input => writeShopifySelection(client, input),
 
     async findRevisionByKey({ vendorId, idempotencyKey }): Promise<StoredSelectionChangeRevision | null> {
       const found = await client.query<{ id: number; request_hash: string; request_kind: string; result: unknown }>(
@@ -266,7 +268,7 @@ async function readPendingListingEnds(client: Queryable, vendorId: number, produ
  */
 async function readSelectionChangePlanFacts(client: Queryable, input: {
   vendorId: number; touchedIds: readonly number[]; removedIds: readonly number[]; addedIds: readonly number[]; now: Date;
-}): Promise<SelectionChangePlanFacts> {
+}, lock: boolean): Promise<SelectionChangePlanFacts> {
   const effects = await readDropshipSelectionEffectsFacts(client, {
     vendorId: input.vendorId, productVariantIds: input.touchedIds, removedIds: input.removedIds,
   });
@@ -292,7 +294,10 @@ async function readSelectionChangePlanFacts(client: Queryable, input: {
   const addedProductIds = [...new Set(effects.candidates.filter((candidate) => added.has(candidate.productVariantId))
     .map((candidate) => candidate.productId))].sort((left, right) => left - right);
   const pendingEnds = await readPendingListingEnds(client, input.vendorId, addedProductIds);
+  const shopifyListings = effects.stores.some(store => store.platform === "shopify")
+    ? await readShopifySelection(client, input.vendorId, input.removedIds, lock) : [];
   return {
+    shopifyListings,
     pickedBefore: effects.pickedBefore,
     offered,
     selectedBefore,

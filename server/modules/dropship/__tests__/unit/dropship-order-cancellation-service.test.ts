@@ -69,6 +69,29 @@ describe("DropshipOrderCancellationService", () => {
     });
   });
 
+  it("refuses an invalidated claim before invoking the provider", async () => {
+    const repository = new FakeOrderCancellationRepository([makeCandidate()]);
+    repository.isDispatchAuthorized = async () => false;
+    const marketplaceCancellation = new FakeMarketplaceCancellationProvider(new Error("unexpected dispatch"));
+    const service = new DropshipOrderCancellationService({ repository, marketplaceCancellation, clock: { now: () => now }, logger: noopLogger });
+    expect(await service.processPendingCancellations({ workerId: "worker-1" })).toMatchObject({ failed: 1, retrying: 0 });
+    expect(marketplaceCancellation.lastInput).toBeNull();
+    expect(repository.failures[0]).toMatchObject({ errorCode: "DROPSHIP_ORDER_CANCELLATION_AUTHORIZATION_REQUIRED", retryable: false });
+  });
+
+  it.each(["success", "failure"])("reports a lost claim without retrying a late %s outcome", async mode => {
+    const repository = new FakeOrderCancellationRepository([makeCandidate()]);
+    repository.recordMarketplaceCancellationSuccess = async () => false;
+    repository.recordMarketplaceCancellationFailure = async () => false;
+    const marketplaceCancellation = new FakeMarketplaceCancellationProvider(mode === "success"
+      ? { status: "cancelled", externalCancellationId: "late", rawResult: {} }
+      : new DropshipError("DROPSHIP_EBAY_ORDER_CANCELLATION_HTTP_ERROR", "Busy", { status: 429, retryable: true }));
+    const logs: DropshipLogEvent[] = [];
+    const service = new DropshipOrderCancellationService({ repository, marketplaceCancellation, clock: { now: () => now }, logger: captureLogger(logs) });
+    expect(await service.processPendingCancellations({ workerId: "worker-1" })).toMatchObject({ failed: 1, succeeded: 0, retrying: 0 });
+    expect(logs).toEqual([expect.objectContaining({ code: "DROPSHIP_MARKETPLACE_CANCELLATION_CLAIM_LOST" })]);
+  });
+
   it.each(["shopify", "ebay"] as const)("does not submit %s without conclusive line ownership", async platform => {
     const repository = new FakeOrderCancellationRepository([makeCandidate({ platform, onlyDropshipLines: null })]);
     const marketplaceCancellation = new FakeMarketplaceCancellationProvider(new Error("unexpected dispatch"));
@@ -110,6 +133,17 @@ describe("DropshipOrderCancellationService", () => {
     expect(repository.failures[0]).toMatchObject({ errorCode: "DROPSHIP_MARKETPLACE_CANCELLATION_UNCONFIRMED" });
   });
 
+  it.each([
+    ["DROPSHIP_EBAY_ORDER_CANCELLATION_HTTP_ERROR", 401],
+    ["DROPSHIP_UNKNOWN_TRANSIENT", undefined],
+  ] as const)("requires review after an ambiguous or access-related failure (%s)", async (code, status) => {
+    const repository = new FakeOrderCancellationRepository([makeCandidate({ platform: "ebay" })]);
+    const marketplaceCancellation = new FakeMarketplaceCancellationProvider(new DropshipError(code, "failed", { retryable: true, status }));
+    const service = new DropshipOrderCancellationService({ repository, marketplaceCancellation, clock: { now: () => now }, logger: noopLogger });
+    expect(await service.processPendingCancellations({ workerId: "worker-1" })).toMatchObject({ failed: 1, retrying: 0 });
+    expect(repository.failures[0]).toMatchObject({ errorCode: code, retryable: false });
+  });
+
   it("records retryable provider failures without marking ops exception", async () => {
     const repository = new FakeOrderCancellationRepository([makeCandidate()]);
     const marketplaceCancellation = new FakeMarketplaceCancellationProvider(new DropshipError(
@@ -133,10 +167,29 @@ describe("DropshipOrderCancellationService", () => {
     });
   });
 
-  it("cancels rejected marketplace intake with the rejected-intake reason", async () => {
+  it.each([
+    ["order_intake_rejected", "Store connection status needs_reauth does not allow new dropship order intake."],
+    ["order_intake_rejected", "Store connection is not launch-ready for dropship order intake."],
+    ["marketplace_cancellation_retrying", "Store connection status disconnected does not allow new dropship order intake."],
+    ["marketplace_cancellation_retrying", "Marketplace cancellation failed: config missing"],
+    ["marketplace_cancellation_retrying", "Order intake was rejected before marketplace cancellation completed."],
+    ["marketplace_cancellation_retrying", null],
+    ["payment_hold_expired", "Payment hold expired before wallet funds were available."],
+  ] as const)("requires positive authorization for %s even on fully owned orders (%s)", async (cancellationStatus, rejectionReason) => {
+    const candidate = makeCandidate({ cancellationStatus, rejectionReason, authorization: null });
+    const repository = new FakeOrderCancellationRepository([candidate]);
+    const marketplaceCancellation = new FakeMarketplaceCancellationProvider(new Error("unexpected dispatch"));
+    const service = new DropshipOrderCancellationService({ repository, marketplaceCancellation, clock: { now: () => now }, logger: noopLogger });
+    expect(await service.processPendingCancellations({ workerId: "worker-1" })).toMatchObject({ succeeded: 0, failed: 1, retrying: 0 });
+    expect(marketplaceCancellation.lastInput).toBeNull();
+    expect(repository.failures[0]).toMatchObject({ errorCode: "DROPSHIP_ORDER_CANCELLATION_AUTHORIZATION_REQUIRED", retryable: false });
+  });
+
+  it("cancels audited vendor rejection with the rejected-intake reason", async () => {
     const candidate = makeCandidate({
       cancellationStatus: "order_intake_rejected",
-      rejectionReason: "Store connection status needs_reauth does not allow new dropship order intake.",
+      rejectionReason: "Vendor declined",
+      authorization: { reason: "order_intake_rejected", rejectionReason: "Vendor declined" },
     });
     const repository = new FakeOrderCancellationRepository([candidate]);
     const marketplaceCancellation = new FakeMarketplaceCancellationProvider({
@@ -290,10 +343,11 @@ describe("dropship order cancellation helpers", () => {
     expect(buildCancellationRequest(makeCandidate({
       cancellationStatus: "marketplace_cancellation_retrying",
       rejectionReason: "Payment hold expired before wallet funds were available.",
-    }))).toMatchObject({ reason: "payment_hold_expired" });
+    }))).toMatchObject({ reason: "payment_hold_expired", idempotencyKey: deriveOrderCancellationIdempotencyKey(makeCandidate()) });
     expect(buildCancellationRequest(makeCandidate({
       cancellationStatus: "marketplace_cancellation_retrying",
-      rejectionReason: "Store connection status needs_reauth does not allow new dropship order intake.",
+      rejectionReason: "Vendor declined",
+      authorization: { reason: "order_intake_rejected", rejectionReason: "Vendor declined" },
     }))).toMatchObject({ reason: "order_intake_rejected" });
   });
 });
@@ -312,16 +366,20 @@ class FakeOrderCancellationRepository implements DropshipOrderCancellationReposi
     return this.candidates;
   }
 
+  async isDispatchAuthorized(): Promise<boolean> { return true; }
+
   async recordMarketplaceCancellationSuccess(
     input: Parameters<DropshipOrderCancellationRepository["recordMarketplaceCancellationSuccess"]>[0],
-  ): Promise<void> {
+  ): Promise<boolean> {
     this.successes.push(input);
+    return true;
   }
 
   async recordMarketplaceCancellationFailure(
     input: Parameters<DropshipOrderCancellationRepository["recordMarketplaceCancellationFailure"]>[0],
-  ): Promise<void> {
+  ): Promise<boolean> {
     this.failures.push(input);
+    return true;
   }
 }
 
@@ -346,6 +404,7 @@ function makeCandidate(
 ): DropshipOrderCancellationCandidate {
   return {
     intakeId: 1,
+    attemptCount: 1,
     vendorId: 10,
     storeConnectionId: 22,
     platform: "shopify",
@@ -355,6 +414,7 @@ function makeCandidate(
     orderedAt: "2026-05-02T17:55:00.000Z",
     rejectionReason: "Payment hold expired before wallet funds were available.",
     cancellationStatus: "payment_hold_expired",
+    authorization: { reason: "payment_hold_expired", rejectionReason: "Payment hold expired before wallet funds were available." },
     onlyDropshipLines: true,
     ...overrides,
   };

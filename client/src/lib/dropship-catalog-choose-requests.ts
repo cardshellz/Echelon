@@ -437,6 +437,7 @@ export async function runChooseSave(deps: ChooseSaveDeps, input: ChooseSaveInput
           // PR C (PLAN-C v4.1 §4.6): the confirmed ends, echoed, so the save never ends more than the vendor saw.
           expectedEnds: { listingIds: preview.ends.listingIds, hiddenRemovedIds: preview.ends.hiddenRemovedIds },
           expectedOtherEntriesHash: preview.otherEntriesHash,
+          ...(preview.shopifyWithdrawal && { expectedShopifyWithdrawalHash: preview.shopifyWithdrawal.hash }),
         }),
         changesKey,
         confirmed: preview,

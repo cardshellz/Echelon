@@ -39,7 +39,7 @@ const CONFIRM_SCOPE = "Your choice applies to all your stores.";
 const STALE = "Your saved choices changed after this page loaded. Review them and save again.";
 const SAVING_STILL = "Still saving… eBay updates are in progress. Your changes are kept.";
 const PAUSED = "Saving is paused for a few minutes while Card Shellz updates the site. Your changes are kept, and saving will try again by itself.";
-const EFFECTS_CHANGED = "Something on eBay changed while you were deciding. Check the new numbers and save again.";
+const EFFECTS_CHANGED = "Your store listings changed while you were deciding. Check the details and save again.";
 const RETIRED = "This page was updated, so your last changes weren't saved. Reload it and make them again.";
 /** A save sent again on the busy or paused schedule waits 2 s, 4 s, 8 s between sends (§12.4): room for three. */
 const RETRY_TIMEOUT_MS = 25_000;
@@ -445,7 +445,7 @@ test("C10 over the cap: Uncheck all 10,050 is too many at once; narrowed to one 
   await expect(confirmLines(page)).toHaveText(["0 added · 9,000 removed",
     "On Test Shop: 3 listings are set to quantity 0, so buyers can't buy them.", CONFIRM_SCOPE]);
   await confirmSave(page);
-  await expect(status(page)).toHaveText("Saved. A few listings changed on eBay while you were deciding; 2 listings are set to quantity 0.");
+  await expect(status(page)).toHaveText("Saved. Your store listings changed while you were deciding. 2 listings are set to quantity 0.");
   expect(state.changeCalls.map((call) => call.status)).toEqual([201]);
   expect(sentIds(state, 0, "remove")).toEqual(ids(sleeves));
   expect(state.picks.size).toBe(1_050);

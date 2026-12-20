@@ -57,6 +57,7 @@ export class EbayDropshipOrderCancellationProvider implements DropshipMarketplac
 
   async cancelOrder(
     input: DropshipMarketplaceOrderCancellationRequest,
+    assertAuthorized: () => Promise<void>,
   ): Promise<DropshipMarketplaceOrderCancellationResult> {
     const credential = await this.tokenOwner.loadFreshForStoreConnection({
       vendorId: input.vendorId,
@@ -69,6 +70,7 @@ export class EbayDropshipOrderCancellationProvider implements DropshipMarketplac
     };
 
     const body = buildEbayCancellationPayload(input, config);
+    await assertAuthorized();
     const cancellation = await this.requestEbay<EbayCancellationResponse>({
       credential,
       config,

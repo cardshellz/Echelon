@@ -54,6 +54,13 @@ import {
   buildAdminStoreConnectionsUrl,
   buildAdminStoreWebhookRepairInput,
   buildStoreConnectionDisconnectInput,
+  canSubmitWithdrawal,
+  SELECTION_RECHECK_CONSENT,
+  STORE_WITHDRAWAL_CONSENT,
+  withdrawalActionLabel,
+  matchesWithdrawalConsent,
+  storeWithdrawalProgress,
+  storeWithdrawalRefreshInterval,
   buildStoreListingModeChangeInput,
   buildStoreOrderProcessingConfigInput,
   createDropshipIdempotencyKey,
@@ -150,6 +157,7 @@ function StoreConnectionOpsTab() {
   const storeConnectionsQuery =
     useQuery<DropshipAdminStoreConnectionListResponse>({
       queryKey: [storeConnectionsUrl],
+      refetchInterval: query => storeWithdrawalRefreshInterval(query.state.data?.items),
       queryFn: () =>
         fetchJson<DropshipAdminStoreConnectionListResponse>(
           storeConnectionsUrl,
@@ -307,32 +315,51 @@ function StoreConnectionOpsTab() {
   function openDisableStoreDialog(
     connection: DropshipAdminStoreConnectionListItem,
   ) {
+    if (!canSubmitWithdrawal(connection.withdrawal)) return;
     setDisableTarget(connection);
     setDisableReason(
-      `Disabled by Card Shellz admin for ${storeConnectionDisplayName(connection)}.`,
+      connection.withdrawal
+        ? `Admin requested a recheck of ${connection.withdrawal.scope} request #${connection.withdrawal.requestId}.`
+        : `Disabled by Card Shellz admin for ${storeConnectionDisplayName(connection)}.`,
     );
     setError("");
     setMessage("");
   }
 
   async function confirmDisableStoreConnection() {
-    if (!disableTarget) return;
+    if (!disableTarget || disablingConnectionId !== null) return;
+    const live = connections.find(store => store.storeConnectionId === disableTarget.storeConnectionId);
+    if (!matchesWithdrawalConsent(live, disableTarget) || storeConnectionIsDisabled(disableTarget)) {
+      setDisableTarget(null);
+      setError("The store connection changed. Review the current store before continuing.");
+      return;
+    }
     setDisablingConnectionId(disableTarget.storeConnectionId);
     setError("");
     setMessage("");
     try {
-      await postJson<DropshipStoreConnectionDisconnectResponse>(
-        `/api/dropship/admin/store-connections/${disableTarget.storeConnectionId}/disconnect`,
+      const response = await postJson<DropshipStoreConnectionDisconnectResponse>(
+        `/api/dropship/admin/store-connections/${disableTarget.storeConnectionId}/${disableTarget.withdrawal ? "recheck-withdrawal" : "disconnect"}`,
         buildStoreConnectionDisconnectInput({
+          withdrawManagedListings: true,
+          withdrawal: disableTarget.withdrawal,
           reason: disableReason,
           idempotencyKey: createDropshipIdempotencyKey(
             `admin-store-${disableTarget.storeConnectionId}-disconnect`,
           ),
         }),
       );
-      setMessage(
-        `${storeConnectionDisplayName(disableTarget)} was disabled. Intake and listing pushes are paused during the disconnect grace period.`,
-      );
+      // A failed refresh cannot revert the consented operation to an actionable stale row.
+      queryClient.setQueryData<DropshipAdminStoreConnectionListResponse>([storeConnectionsUrl], current =>
+        current && {
+          ...current,
+          items: current.items.map(store => store.storeConnectionId === response.connection.storeConnectionId
+            ? { ...store, ...response.connection } : store),
+        });
+      const disabled = storeConnectionIsDisabled({ ...disableTarget, ...response.connection });
+      setMessage(disabled
+        ? `${storeConnectionDisplayName(disableTarget)} was disabled. Intake and listing pushes are paused.`
+        : "");
       setDisableTarget(null);
       await Promise.all([
         storeConnectionsQuery.refetch(),
@@ -516,9 +543,7 @@ function StoreConnectionOpsTab() {
 
       <StoreConnectionsTable
         connections={connections}
-        isLoading={
-          storeConnectionsQuery.isLoading || storeConnectionsQuery.isFetching
-        }
+        isLoading={storeConnectionsQuery.isLoading}
         onDisableStoreConnection={openDisableStoreDialog}
         onOpenWarehouseConfig={openWarehouseConfigDialog}
         onOpenListingModeConfig={openListingModeDialog}
@@ -793,11 +818,13 @@ function StoreConnectionOpsTab() {
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Disable store connection</DialogTitle>
+            <DialogTitle>
+              {disableTarget?.withdrawal ? withdrawalActionLabel(disableTarget.withdrawal) : "Take managed listings off sale and disable store"}
+            </DialogTitle>
             <DialogDescription>
-              This moves the store into disconnect grace, clears marketplace
-              tokens, and pauses dropship intake and listing pushes for this
-              store.
+              {disableTarget?.withdrawal?.scope === "selection"
+                ? SELECTION_RECHECK_CONSENT
+                : `${STORE_WITHDRAWAL_CONSENT} After disconnection, intake and listing pushes pause.`}
             </DialogDescription>
           </DialogHeader>
           {disableTarget && (
@@ -825,10 +852,6 @@ function StoreConnectionOpsTab() {
                   className="mt-2 min-h-28"
                   maxLength={500}
                 />
-                <div className="mt-1 text-xs text-muted-foreground">
-                  This reason is saved to audit history and included in the
-                  vendor notification.
-                </div>
               </div>
             </div>
           )}
@@ -850,7 +873,8 @@ function StoreConnectionOpsTab() {
               }
               onClick={confirmDisableStoreConnection}
             >
-              {disablingConnectionId !== null ? "Disabling" : "Disable store"}
+              {disablingConnectionId !== null ? "Submitting" : disableTarget?.withdrawal
+                ? withdrawalActionLabel(disableTarget.withdrawal) : "Take off sale and disable store"}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -997,6 +1021,11 @@ function StoreConnectionsTable({
                   >
                     {formatStatus(connection.status)}
                   </Badge>
+                  {connection.withdrawal && (
+                    <p role="status" className="mt-2 min-w-44 whitespace-normal text-xs text-foreground">
+                      {storeWithdrawalProgress(connection.withdrawal)}
+                    </p>
+                  )}
                 </TableCell>
                 <TableCell>
                   <StoreConnectionStatusPill
@@ -1095,7 +1124,7 @@ function StoreConnectionsTable({
                       variant="outline"
                       size="sm"
                       className="h-9 gap-2 border-rose-200 text-rose-700 hover:bg-rose-50 hover:text-rose-800"
-                      disabled={disabled || disablingConnectionId !== null}
+                      disabled={disabled || !canSubmitWithdrawal(connection.withdrawal) || disablingConnectionId !== null}
                       onClick={() => onDisableStoreConnection(connection)}
                     >
                       <ShieldAlert
@@ -1108,8 +1137,8 @@ function StoreConnectionsTable({
                       {disabled
                         ? "Disabled"
                         : disablingConnectionId === connection.storeConnectionId
-                          ? "Disabling"
-                          : "Disable store"}
+                          ? "Submitting"
+                          : connection.withdrawal ? withdrawalActionLabel(connection.withdrawal) : "Disable store"}
                     </Button>
                   </div>
                 </TableCell>

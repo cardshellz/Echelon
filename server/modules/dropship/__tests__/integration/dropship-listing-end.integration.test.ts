@@ -51,6 +51,7 @@ import { B_STORED_ANSWER } from "../fixtures/vendor-selection-changes-b.fixture"
 import {
   LISTING_END_FIXTURE_AT,
   LISTING_END_MIGRATION_FILE,
+  applyStoreWithdrawalMigration,
   applyThroughReleaseExecutor,
   createListingEndDatabase,
   insertListingEndRequests,
@@ -480,6 +481,8 @@ const LISTED_SIZES = [30011, 30012, 30013, 30021, 30022, 30031, 30032, 30041, 30
  * listing 30011. Vendor 44 turned size 30022 off (still listed in step 1: "Turned off for you").
  */
 const SAVE_SEED_SQL = `
+  ALTER TABLE dropship.dropship_store_connections ADD COLUMN shop_domain varchar(255),
+    ADD COLUMN external_account_identity_scheme varchar(40), ADD COLUMN external_account_verified_at timestamptz;
   -- What step 1's list reads beyond the picks schema (production shapes: catalog.schema.ts).
   CREATE TABLE catalog.product_categories (id integer PRIMARY KEY, name varchar(100) NOT NULL);
   ALTER TABLE catalog.product_variants ADD COLUMN position integer NOT NULL DEFAULT 0;
@@ -541,7 +544,9 @@ const SAVE_SEED_SQL = `
     SELECT 100 + g, g, 'ebay', 'connected', 'seller-' || g, 'production', 'Store ' || (100 + g)
     FROM unnest(ARRAY[${SAVE_VENDORS.join(", ")}]) g;
   INSERT INTO dropship.dropship_store_connections (id, vendor_id, platform, status, external_account_id, provider_environment,
-    external_display_name) VALUES (240, 40, 'shopify', 'connected', 'shop-40', 'production', 'Shop 240');
+    external_display_name, shop_domain, external_account_identity_scheme, external_account_verified_at)
+    VALUES (240, 40, 'shopify', 'connected', '240', 'production', 'Shop 240', 'shop-240.myshopify.com',
+      'provider_user_id', '2026-10-25T11:00:00Z');
   INSERT INTO dropship.dropship_store_listing_configs (store_connection_id, platform, listing_mode, inventory_mode, is_active)
     SELECT id, platform, 'live', 'managed_quantity_sync', true FROM dropship.dropship_store_connections;
   INSERT INTO dropship.dropship_vendor_listings (vendor_id, store_connection_id, product_variant_id, platform, external_listing_id,
@@ -618,6 +623,7 @@ function saveBodyOf(request: SaveRequest, preview: SelectionChangePreviewAnswer)
     add: { productVariantIds: request.add ?? [] }, remove: { productVariantIds: request.remove ?? [] },
     idempotencyKey: request.key ?? `catalog-selection:${request.vendorId}:c3-${saveKeySeq += 1}`,
     expectedEffectsHash: preview.effectsHash,
+    ...(preview.shopifyWithdrawal && { expectedShopifyWithdrawalHash: preview.shopifyWithdrawal.hash }),
     expectedEnds: { listingIds: preview.ends.listingIds, hiddenRemovedIds: preview.ends.hiddenRemovedIds },
     expectedOtherEntriesHash: preview.otherEntriesHash,
   };
@@ -683,6 +689,7 @@ describeDatabase.sequential("dropship listing end requests: the picks save (Post
   beforeAll(async () => {
     db = await createListingEndDatabase({ seed: SAVE_SEED_SQL });
     pool = db.pool;
+    await applyStoreWithdrawalMigration(pool);
     // Version 2 settled with no older process: picks writes are open (PICKS_WRITES_CODE_VERSION; release readiness).
     await writeProcessHeartbeat(pool, { processKey: "web.1:c3", catalogCodeVersion: 2 });
     await pool.query(`UPDATE dropship.dropship_catalog_code_versions SET first_seen_at = clock_timestamp() - interval '10 minutes'
@@ -705,6 +712,10 @@ describeDatabase.sequential("dropship listing end requests: the picks save (Post
     // Save 1 removes 3001 wholly: both removed sizes end, the hidden size's listing ends with its product and its pick goes.
     const removal = { vendorId: 40, remove: [30011, 30012] };
     const preview = await previewSave(pool, h, removal);
+    expect(preview.shopifyWithdrawal).toEqual({
+      hash: expect.stringMatching(/^[a-f0-9]{64}$/),
+      stores: [{ storeConnectionId: 240, shop: "shop-240.myshopify.com", count: 1 }],
+    });
     const firstEnds = [listingOf(140, 30011), listingOf(140, 30012), listingOf(140, 30013)];
     expect(preview).toMatchObject({ toRemove: 2, ends: { listingIds: firstEnds, hiddenRemovedIds: [30013], otherSizes: 1 },
       effects: [{ storeConnectionId: 140, ends: 3 }, { storeConnectionId: 240, ends: 0 }] });
@@ -721,9 +732,20 @@ describeDatabase.sequential("dropship listing end requests: the picks save (Post
     // The identity eBay is asked to end: the listing's ids and the store's account, frozen at the request.
     expect(afterFirst.ends[0]!.requestedIdentity).toEqual({ externalListingId: "L-40-30011", externalOfferId: "O-40-30011",
       externalAccountId: "seller-40", providerEnvironment: "production" });
-    // The Shopify listing of 30011 is never ended.
+    // Shopify gets a separate selection withdrawal, never an eBay end request.
     expect(afterFirst.ends.some((end) => end.storeConnectionId === 240)).toBe(false);
-    expect(afterFirst.audits.slice(-5)).toEqual(["vendor_selection_picks_changed", "listing_end_requested", "listing_end_requested",
+    const shopifyRows = async () => (await pool.query(`
+      SELECT w.store_connection_id, w.scope, w.request_key, w.state AS request_state,
+             i.listing_id, i.product_variant_id, i.state AS item_state, i.sent_at
+      FROM dropship.dropship_store_withdrawals w
+      JOIN dropship.dropship_store_withdrawal_items i ON i.request_id=w.id
+      WHERE w.vendor_id=40`)).rows;
+    const pending = {
+      store_connection_id: 240, scope: "selection", request_key: `shopify-selection:${first.answer.revisionId}`,
+      request_state: "pending", listing_id: listingOf(240, 30011), product_variant_id: 30011, item_state: "pending", sent_at: null,
+    };
+    expect(await shopifyRows()).toEqual([pending]);
+    expect(afterFirst.audits.slice(-6)).toEqual(["vendor_selection_picks_changed", "listing_withdrawal_requested", "listing_end_requested", "listing_end_requested",
       "listing_end_requested", "vendor_selection_ends_recorded"]);
     // FID-1: the hidden pick left with the count.
     expect(await pickCountOf(pool, first.answer.revisionId)).toEqual({ pickCount: 1, picks: 1 });
@@ -765,10 +787,12 @@ describeDatabase.sequential("dropship listing end requests: the picks save (Post
     expect(audited).toBe(1);
     expect(failingHarness.sleeps).toEqual([]);
     expect(await vendorWrites(pool, 40)).toEqual(afterFirst);
+    expect(await shopifyRows()).toEqual([pending]);
 
     const saved = await applySave(h, 40, saveBodyOf({ ...second, key: "catalog-selection:40:rolled-back" }, secondPreview));
     expect(saved.idempotentReplay).toBe(false);
     const afterSecond = await vendorWrites(pool, 40);
+    expect(await shopifyRows()).toEqual([{ ...pending, request_state: "finished", item_state: "superseded" }]);
     expect(afterSecond.picks).toEqual([30011]);
     expect(afterSecond.ends.map((end) => [end.listingId, end.reason, end.state, end.code, end.decided, end.due, end.version])).toEqual([
       [firstEnds[0], "size_removed", "superseded", LISTING_END_SUPERSEDED_BY_SELECTION, true, false, 2],
@@ -778,7 +802,7 @@ describeDatabase.sequential("dropship listing end requests: the picks save (Post
       [secondEnds[1], "product_removed", "pending", null, false, true, 1],
     ]);
     expect(afterSecond.audits.slice(afterFirst.audits.length)).toEqual(["vendor_selection_picks_changed", "listing_end_superseded",
-      "listing_end_superseded", "listing_end_requested", "listing_end_requested", "vendor_selection_ends_recorded"]);
+      "listing_end_superseded", "listing_withdrawal_superseded", "listing_end_requested", "listing_end_requested", "vendor_selection_ends_recorded"]);
     expect(await pickCountOf(pool, saved.answer.revisionId)).toEqual({ pickCount: 1, picks: 1 });
     const superseded = (await pool.query(`SELECT payload FROM dropship.dropship_audit_events
       WHERE vendor_id = 40 AND event_type = 'listing_end_superseded' ORDER BY id LIMIT 1`)).rows[0]!.payload;

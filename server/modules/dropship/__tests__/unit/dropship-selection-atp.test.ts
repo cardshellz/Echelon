@@ -469,6 +469,17 @@ describe("DropshipSelectionAtpService catalog reads (S2-5 §4.8)", () => {
     expect(page.rows).toHaveLength(1);
   });
 
+  it("counts all matches past a filtered page and preserves the summary beyond the last page", async () => {
+    const { service } = catalog();
+    const input = { vendorId: 1, selection: "selected", limit: 1, includeFacets: false };
+    const second = await service.previewCatalog({ ...input, page: 2 });
+    expect(second.rows.map(row => row.productVariantId)).toEqual([23]);
+    expect(second.total).toBe(2);
+    expect(await service.previewCatalog({ ...input, page: 3 })).toMatchObject({
+      rows: [], total: 2, summary: { matching: 4, matchingSelected: 2 },
+    });
+  });
+
   it("passes the category id to the scan, and skips the facet scan when the page asks for no facets (TESTS9)", async () => {
     const { repository, service } = catalog();
 
@@ -522,6 +533,21 @@ describe("DropshipSelectionAtpService catalog reads (S2-5 §4.8)", () => {
     // Exactly at the cap is allowed.
     repository.candidates = repository.candidates.slice(0, 10_000);
     expect((await service.listCatalogIds({ vendorId: 1, purpose: "add" })).notSelectedIds).toHaveLength(10_000);
+  });
+
+  it("counts both sides beyond the cap and reports the exact size of the requested list", async () => {
+    const repository = new FakeDropshipSelectionAtpRepository();
+    repository.catalogRules = [{ id: 1, scopeType: "catalog", action: "include" }];
+    repository.candidates = Array.from({ length: 20_007 }, (_, index) => ({
+      ...candidate, productVariantId: index + 1, picked: index < 10_005,
+    }));
+    const service = makeService(repository, new FakeAtpProvider());
+    for (const [purpose, needed] of [["add", 10_002], ["remove", 10_005]] as const) {
+      await expect(service.listCatalogIds({ vendorId: 1, purpose })).rejects.toMatchObject({
+        code: "DROPSHIP_CATALOG_IDS_TOO_MANY",
+        context: { total: 20_007, needed, limit: 10_000, retryable: false },
+      });
+    }
   });
 
   it("counts every exposed size by category id, ignoring search and filters, with no-id sizes apart (D26)", async () => {

@@ -1,3 +1,8 @@
+import { DropshipWithdrawalService } from "../application/dropship-withdrawal-service";
+import { createDropshipPlatformLogger } from "../application/dropship-platform-logger";
+import { PgWithdrawalRepository } from "./dropship-withdrawal.repository";
+import { createEbayWithdrawalProvider } from "./dropship-ebay-withdrawal.provider";
+import { createShopifyWithdrawalProvider } from "./dropship-shopify-withdrawal.provider";
 import { performance } from "node:perf_hooks";
 import { pool } from "../../../db";
 import { logger } from "../../../platform/observability/logger";
@@ -30,7 +35,19 @@ const platformJobLog: ListingEndJobLog = {
  */
 export function createDropshipListingEndServiceFromEnv(environment: NodeJS.ProcessEnv = process.env): DropshipListingEndService {
   const credentialRepository = createDropshipMarketplaceCredentialRepositoryFromEnv();
+  // Initialize only after the dry-run and version gates have opened.
+  let withdrawals: DropshipWithdrawalService | undefined;
   return new DropshipListingEndService({
+    withdrawNext: async () => {
+      withdrawals ??= new DropshipWithdrawalService({
+        repo: new PgWithdrawalRepository(pool),
+        clock: systemDropshipListingPreviewClock,
+        logger: createDropshipPlatformLogger("dropship.withdrawal"),
+        notifications: createDropshipNotificationServiceFromEnv(),
+        providers: { ebay: createEbayWithdrawalProvider(), shopify: createShopifyWithdrawalProvider() },
+      });
+      await withdrawals.tick();
+    },
     repository: new PgDropshipListingEndRepository(pool),
     provider: new DropshipEbayListingEndAdapter({
       credentials: RefreshingDropshipEbayRegistrationCredentialProvider.fromEnv(credentialRepository),

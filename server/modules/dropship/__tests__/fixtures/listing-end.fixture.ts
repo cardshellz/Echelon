@@ -30,6 +30,18 @@ export function listingEndMigrationSql(): string {
   return readFileSync(resolve(process.cwd(), "migrations", LISTING_END_MIGRATION_FILE), "utf8");
 }
 
+/** Only the mixed-platform picks fixture needs the Shopify withdrawal journal. */
+export async function applyStoreWithdrawalMigration(pool: Pool): Promise<void> {
+  const file = "900000092000022380001_dropship_store_withdrawal.sql";
+  const sql = readFileSync(resolve(process.cwd(), "migrations", file), "utf8");
+  const client = await pool.connect();
+  try {
+    await applyThroughReleaseExecutor(client, file, sql);
+  } finally {
+    client.release();
+  }
+}
+
 /** The executor's options for one file; a case that holds a lock passes its own (shorter) lock timeout and attempts. */
 export interface ListingEndMigrationRun {
   maxAttempts?: number;

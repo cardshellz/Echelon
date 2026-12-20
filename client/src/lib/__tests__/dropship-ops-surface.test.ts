@@ -1991,25 +1991,63 @@ describe("dropship ops surface client helpers", () => {
     expect(
       buildStoreConnectionDisconnectInput({
         reason: " vendor requested disconnect ",
+        withdrawManagedListings: true,
         idempotencyKey: "disconnect-store-1",
       }),
     ).toEqual({
       reason: "vendor requested disconnect",
       confirmed: true,
+      withdrawManagedListings: true,
       idempotencyKey: "disconnect-store-1",
     });
     expect(() =>
       buildStoreConnectionDisconnectInput({
         reason: " ",
+        withdrawManagedListings: true,
         idempotencyKey: "disconnect-store-2",
       }),
     ).toThrow("reason is required.");
     expect(() =>
       buildStoreConnectionDisconnectInput({
         reason: "valid reason",
+        withdrawManagedListings: true,
         idempotencyKey: "short",
       }),
     ).toThrow("idempotencyKey must be between 8 and 200 characters.");
+  });
+
+  it.each([undefined, false, "true"])("refuses disconnect without affirmative withdrawal consent %o", value => {
+    expect(() => buildStoreConnectionDisconnectInput({
+      reason: "disconnect", idempotencyKey: "disconnect-store-3", withdrawManagedListings: value as true,
+    })).toThrow("Confirm removal of managed listings");
+  });
+
+  it.each(["selection", "disconnect"] as const)("targets only the reviewed %s request", scope => {
+    expect(buildStoreConnectionDisconnectInput({
+      reason: "recheck request", idempotencyKey: "recheck-request-5", withdrawManagedListings: true,
+      withdrawal: { scope, state: "review", requestId: 5, total: 1, confirmed: 0, review: 1 },
+    })).toEqual({
+      reason: "recheck request", idempotencyKey: "recheck-request-5", withdrawManagedListings: true,
+      confirmed: true, recheckWithdrawalId: 5,
+    });
+  });
+
+  it.each([undefined, 0, -1, 1.1, 2_147_483_648, Number.MAX_SAFE_INTEGER + 1, NaN])("rejects unbound review ID %s", requestId => {
+    expect(() => buildStoreConnectionDisconnectInput({
+      reason: "recheck request", idempotencyKey: "recheck-request-5", withdrawManagedListings: true,
+      withdrawal: { scope: "selection", state: "review", requestId, total: 1, confirmed: 0, review: 1 },
+    })).toThrow("Refresh the store");
+  });
+
+  it("never falls back to a disconnect for a pending or legacy review", () => {
+    const input = { reason: "recheck request", idempotencyKey: "recheck-request-5", withdrawManagedListings: true } as const;
+    const progress = { total: 1, confirmed: 0, review: 1 };
+    expect(() => buildStoreConnectionDisconnectInput({
+      ...input, withdrawal: { ...progress, state: "pending", scope: "disconnect", requestId: 5 },
+    })).toThrow("Refresh the store");
+    expect(() => buildStoreConnectionDisconnectInput({
+      ...input, withdrawal: { ...progress, state: "review" },
+    })).toThrow("Refresh the store");
   });
 
   it("validates and normalizes customer-facing connection branding", () => {

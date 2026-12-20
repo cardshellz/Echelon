@@ -266,9 +266,20 @@ export class DropshipSelectionAtpService {
 
     const selection = resolveCatalogSelectionFilter(parsed);
     const newIds = await this.newVariantIdsFor(selection, parsed, decided.now);
-    const filteredRows = filterBySelection(decided.exposedRows, selection, newIds);
     const start = (parsed.page - 1) * parsed.limit;
-    const pageRows = filteredRows.slice(start, start + parsed.limit);
+    const pageRows: DecidedCatalogRow[] = [];
+    let matching = 0;
+    let matchingSelected = 0;
+    let total = 0;
+    for (const row of decided.exposedRows) {
+      // Summary counts ignore the selection filter. Only the requested page
+      // needs to retain decisions for the subsequent stock and price reads.
+      matching += 1;
+      if (row.selected) matchingSelected += 1;
+      if (!matchesSelection(row, selection, newIds)) continue;
+      if (total >= start && pageRows.length < parsed.limit) pageRows.push(row);
+      total += 1;
+    }
 
     // Exposure and selection never read stock: only marketplaceQuantity depends
     // on rawAtpUnits (domain/vendor-selection.ts). So the filter, total and page
@@ -317,11 +328,11 @@ export class DropshipSelectionAtpService {
 
     return {
       rows,
-      total: filteredRows.length,
+      total,
       page: parsed.page,
       limit: parsed.limit,
       facets,
-      summary: summarizeCatalogRows(decided.exposedRows),
+      summary: { matching, matchingSelected },
     };
   }
 
@@ -337,24 +348,33 @@ export class DropshipSelectionAtpService {
     const decided = await this.decideCatalogRows(parsed);
     const selection = resolveCatalogSelectionFilter(parsed);
     const newIds = await this.newVariantIdsFor(selection, parsed, decided.now);
-    const changeable = filterBySelection(decided.exposedRows, selection, newIds)
-      .filter((row) => row.override?.enabledOverride !== false);
-    const selectedIds = changeable.filter((row) => row.selected).map((row) => row.candidate.productVariantId);
-    const notSelectedIds = changeable.filter((row) => !row.selected).map((row) => row.candidate.productVariantId);
-    const needed = parsed.purpose === "add" ? notSelectedIds.length : selectedIds.length;
+    const selectedIds: number[] = [];
+    const notSelectedIds: number[] = [];
+    let selectedCount = 0;
+    let notSelectedCount = 0;
+    for (const row of decided.exposedRows) {
+      if (row.override?.enabledOverride === false || !matchesSelection(row, selection, newIds)) continue;
+      // Count past the cap for the exact refusal context, without collecting
+      // the rest of an ID list that cannot be returned.
+      if (row.selected) selectedCount += 1;
+      else notSelectedCount += 1;
+      const ids = row.selected ? selectedIds : notSelectedIds;
+      if (ids.length < DROPSHIP_CATALOG_SELECTION_CAP) ids.push(row.candidate.productVariantId);
+    }
+    const total = selectedCount + notSelectedCount;
+    const needed = parsed.purpose === "add" ? notSelectedCount : selectedCount;
     if (needed > DROPSHIP_CATALOG_SELECTION_CAP) {
       throw new DropshipError(DROPSHIP_CATALOG_READ_ERROR_CODES.idsTooMany, CATALOG_READ_WORDS.idsTooMany, {
-        total: changeable.length,
+        total,
         needed,
         limit: DROPSHIP_CATALOG_SELECTION_CAP,
         retryable: false,
       });
     }
-    const capped = (ids: number[]) => (ids.length > DROPSHIP_CATALOG_SELECTION_CAP ? null : sortAscending(ids));
     return {
-      selectedIds: capped(selectedIds),
-      notSelectedIds: capped(notSelectedIds),
-      total: changeable.length,
+      selectedIds: selectedCount > DROPSHIP_CATALOG_SELECTION_CAP ? null : selectedIds.sort((a, b) => a - b),
+      notSelectedIds: notSelectedCount > DROPSHIP_CATALOG_SELECTION_CAP ? null : notSelectedIds.sort((a, b) => a - b),
+      total,
     };
   }
 
@@ -445,7 +465,7 @@ export class DropshipSelectionAtpService {
   private async decideCatalogRows(filter: DropshipVendorCatalogCandidateFilter): Promise<{
     now: Date;
     adminRules: DropshipCatalogExposureRule[];
-    exposedRows: DecidedCatalogRow[];
+    exposedRows: IterableIterator<DecidedCatalogRow>;
   }> {
     const candidateFilter: DropshipVendorCatalogCandidateFilter = {
       vendorId: filter.vendorId,
@@ -461,37 +481,23 @@ export class DropshipSelectionAtpService {
       this.deps.repository.listVendorCatalogCandidates(candidateFilter),
     ]);
     const now = this.deps.clock.now();
-    const unpickedVariantIds = candidates
-      .filter((candidate) => !candidate.picked)
-      .map((candidate) => candidate.productVariantId);
+    const variantIds = new Set<number>();
+    const unpickedVariantIds = new Set<number>();
+    for (const candidate of candidates) {
+      variantIds.add(candidate.productVariantId);
+      if (this.deps.packageReadiness && !candidate.picked) unpickedVariantIds.add(candidate.productVariantId);
+    }
     const [overrideRows, completePackageIds] = await Promise.all([
       this.deps.repository.listVariantOverrides({
         vendorId: filter.vendorId,
-        productVariantIds: uniqueNumbers(candidates.map((candidate) => candidate.productVariantId)),
+        productVariantIds: [...variantIds],
       }),
-      this.deps.packageReadiness && unpickedVariantIds.length > 0
-        ? this.deps.packageReadiness.listCompleteVariantIds(uniqueNumbers(unpickedVariantIds))
+      this.deps.packageReadiness && unpickedVariantIds.size > 0
+        ? this.deps.packageReadiness.listCompleteVariantIds([...unpickedVariantIds])
         : Promise.resolve(null),
     ]);
     const overridesByVariantId = new Map(overrideRows.map((override) => [override.productVariantId, override]));
-    const exposedRows: DecidedCatalogRow[] = [];
-    for (const candidate of candidates) {
-      if (completePackageIds !== null && !candidate.picked && !completePackageIds.has(candidate.productVariantId)) {
-        continue;
-      }
-      const adminExposureDecision = evaluateDropshipCatalogExposure(candidate, adminRules, now);
-      if (!adminExposureDecision.exposed) continue;
-      const override = overridesByVariantId.get(candidate.productVariantId) ?? null;
-      const selected = evaluateDropshipVendorCatalogSelection({
-        candidate,
-        adminExposureDecision,
-        picked: candidate.picked,
-        rawAtpUnits: 0,
-        override,
-      }).selected;
-      exposedRows.push({ candidate, adminExposureDecision, override, selected });
-    }
-    return { now, adminRules, exposedRows };
+    return { now, adminRules, exposedRows: exposedCatalogRows(candidates, adminRules, now, overridesByVariantId, completePackageIds) };
   }
 }
 
@@ -504,30 +510,45 @@ interface DecidedCatalogRow {
 
 const NO_NEW_VARIANT_IDS: ReadonlySet<number> = new Set();
 
+/** Evaluate each size once. Consumers retain only a page, capped IDs or category counts. */
+function* exposedCatalogRows(
+  candidates: readonly DropshipVendorCatalogCandidate[],
+  adminRules: readonly DropshipCatalogExposureRule[],
+  now: Date,
+  overridesByVariantId: ReadonlyMap<number, DropshipVendorVariantOverrideRecord>,
+  completePackageIds: ReadonlySet<number> | null,
+): IterableIterator<DecidedCatalogRow> {
+  for (const candidate of candidates) {
+    if (completePackageIds !== null && !candidate.picked && !completePackageIds.has(candidate.productVariantId)) continue;
+    const adminExposureDecision = evaluateDropshipCatalogExposure(candidate, adminRules, now);
+    if (!adminExposureDecision.exposed) continue;
+    const override = overridesByVariantId.get(candidate.productVariantId) ?? null;
+    const selected = evaluateDropshipVendorCatalogSelection({
+      candidate,
+      adminExposureDecision,
+      picked: candidate.picked,
+      rawAtpUnits: 0,
+      override,
+    }).selected;
+    yield { candidate, adminExposureDecision, override, selected };
+  }
+}
+
 /**
  * `not_selected` is every exposed row that is not selected for any reason,
  * a size turned off by the vendor's override included (TESTS2). `new` is the
  * exposed rows among the notice's new sizes (`newIds`) that are not selected:
  * a size picked since the notice was read is no longer new (§11.4).
  */
-function filterBySelection(
-  rows: readonly DecidedCatalogRow[],
+function matchesSelection(
+  row: DecidedCatalogRow,
   selection: DropshipCatalogSelectionFilter,
   newIds: ReadonlySet<number>,
-): DecidedCatalogRow[] {
-  if (selection === "selected") return rows.filter((row) => row.selected);
-  if (selection === "not_selected") return rows.filter((row) => !row.selected);
-  if (selection === "new") return rows.filter((row) => !row.selected && newIds.has(row.candidate.productVariantId));
-  return [...rows];
-}
-
-/** The filter's counts apart from the selection filter: what matches, and how much of it is selected. */
-function summarizeCatalogRows(rows: readonly DecidedCatalogRow[]): DropshipCatalogReadSummary {
-  return { matching: rows.length, matchingSelected: rows.filter((row) => row.selected).length };
-}
-
-function sortAscending(values: readonly number[]): number[] {
-  return [...values].sort((left, right) => left - right);
+): boolean {
+  if (selection === "selected") return row.selected;
+  if (selection === "not_selected") return !row.selected;
+  if (selection === "new") return !row.selected && newIds.has(row.candidate.productVariantId);
+  return true;
 }
 
 type CatalogFacetCandidate = Pick<
@@ -592,7 +613,3 @@ function sortFacetsByLabel<T extends { label: string }>(facets: T[]): T[] {
 export const systemDropshipSelectionAtpClock: DropshipClock = {
   now: () => new Date(),
 };
-
-function uniqueNumbers(values: readonly number[]): number[] {
-  return [...new Set(values)];
-}

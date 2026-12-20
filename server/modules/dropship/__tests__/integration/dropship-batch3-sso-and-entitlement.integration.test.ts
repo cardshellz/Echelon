@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { config } from "dotenv";
+import { migration } from "../../../../../test/dropship-stage0/database";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ShellzClubEntitlementAdapter } from "../../infrastructure/shellz-club-entitlement.adapter";
@@ -35,6 +36,7 @@ const MIGRATIONS = [
   "0087_dropship_auth_identity.sql",
   "0092_dropship_store_connection_token_vault.sql",
   "0094_dropship_listing_connection_config.sql",
+  "0096_dropship_marketplace_tracking_pushes.sql",
   "0097_dropship_returns_notifications.sql",
   "0099_dropship_funding_method_identity.sql",
   "0103_dropship_usdc_funding_method_identity.sql",
@@ -199,7 +201,8 @@ describeWithDb.sequential("Dropship Batch 3 SSO, Canonical Membership & Grace Li
         id bigint PRIMARY KEY GENERATED ALWAYS AS IDENTITY,
         channel_id integer NOT NULL REFERENCES channels.channels(id),
         external_order_id varchar(128) NOT NULL,
-        status varchar(32) NOT NULL DEFAULT 'pending'
+        status varchar(32) NOT NULL DEFAULT 'pending',
+        fulfillment_status varchar(32)
       );
       CREATE TABLE IF NOT EXISTS wms.orders (
         id integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY,
@@ -224,7 +227,20 @@ describeWithDb.sequential("Dropship Batch 3 SSO, Canonical Membership & Grace Li
       CREATE UNIQUE INDEX IF NOT EXISTS dropship_store_conn_owner_identity_idx
         ON dropship.dropship_store_connections (id, vendor_id);
     `);
-    await pool.query(readFileSync(resolve(process.cwd(), "migrations", "0728_dropship_listing_config_revision.sql"), "utf8"));
+    // The no-listings path also checks the import backlog. This membership
+    // fixture omits the publication invalidation triggers required by the full
+    // sync-back migration. Keep the real unmatched-order constraints.
+    await pool.query(migration(
+      "900000027000019000001_dropship_ebay_sync_back.sql",
+      "CREATE TABLE dropship.dropship_unmatched_marketplace_orders (",
+      "CREATE INDEX dropship_unmatched_open_item_idx",
+    ));
+    for (const file of [
+      "0728_dropship_listing_config_revision.sql",
+      "900000092000022380001_dropship_store_withdrawal.sql",
+    ]) {
+      await pool.query(readFileSync(resolve(process.cwd(), "migrations", file), "utf8"));
+    }
 
     const chRes = await pool.query<{ id: number }>(
       `INSERT INTO channels.channels (name, type, provider, status)
@@ -508,6 +524,8 @@ describeWithDb.sequential("Dropship Batch 3 SSO, Canonical Membership & Grace Li
     });
     expect(disconnectedInGrace.status).toBe("grace_period");
     expect(disconnectedInGrace.launchReady).toBe(false);
+    expect(disconnectedInGrace.graceEndsAt).toEqual(graceEndsAt);
+    expect(disconnectedInGrace.withdrawal).toBeUndefined();
 
     const loadedDuringGrace = await credentialRepo.loadForStoreConnection({
       vendorId: activeVendor.vendorId,

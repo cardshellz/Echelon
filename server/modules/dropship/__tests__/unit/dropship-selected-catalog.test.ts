@@ -82,6 +82,34 @@ function syntheticCatalog(count: number): DropshipListingCatalogCandidate[] {
 const productIdsOf = (candidates: readonly DropshipListingCatalogCandidate[]) =>
   [...new Set(candidates.map((candidate) => candidate.productId))].sort((left, right) => left - right);
 
+describe("single-client selected catalog reads", () => {
+  it("finishes the candidate query before reading overrides on the same transaction", async () => {
+    const { reader } = readerOver({ candidates: syntheticCatalog(1) });
+    const { listCatalogCandidates, listVariantOverrides } = reader.catalog;
+    let candidateQueryActive = false;
+    reader.catalog.listCatalogCandidates = async ids => {
+      candidateQueryActive = true;
+      try {
+        return await listCatalogCandidates(ids);
+      } finally {
+        candidateQueryActive = false;
+      }
+    };
+    reader.catalog.listVariantOverrides = async input => {
+      if (candidateQueryActive) throw new Error("Concurrent query on transaction client");
+      return listVariantOverrides(input);
+    };
+    expect(await countSelectedVariants(reader, GOLDEN_PREVIEW_NOW)).toEqual({ selected: 1, selectedAmong: 0 });
+  });
+
+  it("does not dispatch a second query after the first fails", async () => {
+    const { reader, calls } = readerOver({ candidates: syntheticCatalog(1) });
+    reader.catalog.listCatalogCandidates = async () => { throw new Error("candidate read failed"); };
+    await expect(countSelectedVariants(reader, GOLDEN_PREVIEW_NOW)).rejects.toThrow("candidate read failed");
+    expect(calls.some(call => call.startsWith("overrides:"))).toBe(false);
+  });
+});
+
 describe("loadSelectedProductIds (plan PR 9, 10.1)", () => {
   it.each([
     ["the golden catalog, every size chosen", {}],

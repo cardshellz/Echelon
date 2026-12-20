@@ -135,7 +135,7 @@ export class PgDropshipOrderIntakeHealthRepository implements DropshipOrderIntak
         [connection.id, input.syncedThrough, input.now],
       );
       await persistTransition(client, transition);
-      await projectSetupCheck(client, transition);
+      await projectSetupCheck(client, transition, input.hadOrderConflict === true);
       await auditTransition(client, transition);
       return makeResult(connection, transition);
     });
@@ -348,7 +348,7 @@ export class PgDropshipOrderIntakeHealthRepository implements DropshipOrderIntak
 
 // Never infer recovery from transport alone. An unresolved immutable conflict,
 // parked line, outstanding intake or unmatched accepted debit keeps the incident open.
-async function verifyImportBacklog(client: PoolClient, store: StoreConnectionRow, since: Date): Promise<boolean> {
+export async function verifyImportBacklog(client: PoolClient, store: Pick<StoreConnectionRow, "id" | "vendor_id">, since: Date): Promise<boolean> {
   const result = await client.query<{ reconciled: boolean }>(
     `SELECT NOT EXISTS (
        SELECT 1 FROM dropship.dropship_unmatched_marketplace_orders
@@ -424,6 +424,7 @@ async function persistTransition(
 async function projectSetupCheck(
   client: PoolClient,
   transition: DropshipOrderIntakeHealthTransition,
+  hadOrderConflict?: boolean,
 ): Promise<void> {
   const current = transition.current;
   const presentation = healthPresentation(current);
@@ -449,6 +450,9 @@ async function projectSetupCheck(
       presentation.message,
       JSON.stringify({
         incident: current.incident ?? null,
+        // A poll can advance its cursor despite a repeated immutable conflict.
+        // A disconnect needs explicit evidence of a clean final poll.
+        hadOrderConflict,
         mode: current.mode,
         healthStatus: current.status,
         consecutiveFailures: current.consecutiveFailures,

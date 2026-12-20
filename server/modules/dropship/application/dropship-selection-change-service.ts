@@ -18,6 +18,7 @@ import {
 import { isArchivedCatalogMember } from "../../marketplace-listings/listing-member-lifecycle.api";
 import { DropshipError } from "../domain/errors";
 import { isReservedSelectionIdempotencyKey } from "../domain/selection-release";
+import { previewShopifyRemoval, type ShopifyRemovalRow, type ShopifySelectionWrite } from "../domain/shopify-selection-withdrawal";
 import {
   planSelectionChange,
   refuseGrowthOverCap,
@@ -118,7 +119,7 @@ export const SELECTION_CHANGE_WORDS = {
   // PROPOSED (Stage 3/5, step 1 plan S2-5)
   stale: "Your saved choices changed after this page loaded. Review them and save again.",
   // PROPOSED (Stage 3/5, step 1 plan S2-5)
-  effectsChanged: "Something on eBay changed while you were deciding. Check the new numbers and save again.",
+  effectsChanged: "Your store listings changed while you were deciding. Check the details and save again.",
   // PROPOSED (Stage 3/5, step 1 plan S2-5)
   keyConflict: "This save's request key was already used for a different change. Press Save again.",
   /** §13 overCapAdd, with the count filled in. */
@@ -163,6 +164,7 @@ export interface SelectionChangePlanFacts {
   /** PR C (§4.2 item 5): the `pending` ends of the products of the added sizes (the supersede candidates). */
   pendingEnds: readonly PendingListingEnd[];
   effects: SelectionChangeEffectsFacts;
+  shopifyListings?: readonly ShopifyRemovalRow[];
 }
 
 /** The reads of a preview and of a save, in the caller's snapshot. */
@@ -221,6 +223,7 @@ export interface ListingEndAuditRow {
 
 /** One save's transaction. The repository has already begun it and taken the vendor's selection lock. */
 export interface DropshipSelectionChangeTransaction extends DropshipSelectionChangeReads {
+  writeShopifySelection(input: ShopifySelectionWrite): Promise<void>;
   findRevisionByKey(input: { vendorId: number; idempotencyKey: string }): Promise<StoredSelectionChangeRevision | null>;
   /** The release readiness reads (HBR): an older process reported within the grace; this version first ran a settle ago. */
   readWritesGate(input: { version: number; graceMs: number; settleMs: number }): Promise<{
@@ -405,9 +408,15 @@ export class DropshipSelectionChangeService {
       expectedEffectsHash: change.expectedEffectsHash, actualEffectsHash: planned.effects.effectsHash, addIds: change.addIds,
       expectedEnds, actualEnds: planned.effects.ends,
     });
-    if (comparison.outcome === "changed") {
+    // The eBay drift rule permits some smaller removals. Shopify requires
+    // exact consent even when a different product leaves the same count.
+    if (planned.shopifyWithdrawal && !change.expectedShopifyWithdrawalHash) {
+      throw new DropshipError(SELECTION_CHANGE_ERROR_CODES.pageOutdated, SELECTION_CHANGE_WORDS.pageOutdated,
+        { vendorId, classification: "permanent", retryable: false });
+    }
+    if (comparison.outcome === "changed" || planned.shopifyWithdrawal?.hash !== change.expectedShopifyWithdrawalHash) {
       throw new DropshipError(SELECTION_CHANGE_ERROR_CODES.effectsChanged, SELECTION_CHANGE_WORDS.effectsChanged, {
-        vendorId, expectedEffectsHash: comparison.expectedEffectsHash, actualEffectsHash: comparison.actualEffectsHash,
+        vendorId, expectedEffectsHash: change.expectedEffectsHash, actualEffectsHash: planned.effects.effectsHash,
         effects: planned.effects.stores, classification: "permanent", retryable: false,
       });
     }
@@ -441,6 +450,10 @@ export class DropshipSelectionChangeService {
     // (review DB-5; BUILD-NOTES R-C3-2). Under the vendor lock only this save writes `pending` rows, so a count off the
     // plan is an invariant break: rolled back and planned again.
     const superseded = await this.supersedeListingEnds(tx, { vendorId, actor: input.actor, revisionId, ends: planned.ends, now: input.now });
+    if (planned.shopifyRemovals.length || (insertIds.length && facts.effects.stores.some(store => store.platform === "shopify"))) {
+      await tx.writeShopifySelection({ vendorId, actor: input.actor, revisionId, now: input.now,
+        repickedIds: insertIds, removals: planned.shopifyRemovals });
+    }
 
     // Step 8: the gated writes. A no-op change writes the revision and audit only and takes no gate. One delete for
     // the removed sizes and the hidden picks of wholly removed products.
@@ -512,6 +525,7 @@ export class DropshipSelectionChangeService {
         selected_before: answer.selectedBefore,
         selected_after: answer.selectedAfter,
         effects: answer.effects,
+        ...(answer.shopifyWithdrawal && { shopify_removals: answer.shopifyWithdrawal.stores.reduce((sum, store) => sum + store.count, 0) }),
         drift: answer.drifted,
         // PR C: the eBay listings the save ends, the ends it took back and the hidden picks removed with a product.
         ends: answer.ends.listingIds.length,
@@ -530,6 +544,8 @@ interface AttemptOutcome {
 }
 
 interface PlannedChange {
+  shopifyRemovals: ShopifyRemovalRow[];
+  shopifyWithdrawal: SelectionChangePreviewAnswer["shopifyWithdrawal"];
   plan: SelectionChangePlan;
   selectedAfter: number;
   growsOverCap: boolean;
@@ -562,7 +578,15 @@ function planFromFacts(change: CanonicalSelectionChange, facts: SelectionChangeP
   const effects = decideSelectionEffects({
     now, insertIds: plan.insertIds, deleteIds: [...plan.deleteIds, ...ends.hiddenRemovedIds], ...facts.effects, ends,
   });
+  // Only explicitly removed picks. Hidden siblings removed by eBay's product
+  // rule and already-unselected sizes never authorize a Shopify mutation.
+  const explicit = new Set(plan.deleteIds);
+  if (explicit.size && facts.effects.stores.some(store => store.platform === "shopify") && !facts.shopifyListings) {
+    throw new DropshipError("DROPSHIP_WITHDRAWAL_CONFLICT", "Could not verify Shopify products. Refresh and save again.");
+  }
+  const shopifyRemovals = (facts.shopifyListings ?? []).filter(row => explicit.has(row.variantId));
   return {
+    shopifyRemovals, shopifyWithdrawal: previewShopifyRemoval(shopifyRemovals),
     plan,
     selectedAfter,
     growsOverCap: refuseGrowthOverCap({ before: facts.selectedBefore, after: selectedAfter, cap: SELECTION_CHANGE_CAP }),
@@ -574,6 +598,7 @@ function planFromFacts(change: CanonicalSelectionChange, facts: SelectionChangeP
 
 function plannedAnswer(planned: PlannedChange): Omit<SelectionChangePreviewAnswer, "headRevisionId" | "refused"> {
   return {
+    ...(planned.shopifyWithdrawal && { shopifyWithdrawal: planned.shopifyWithdrawal }),
     toAdd: planned.plan.insertIds.length,
     toRemove: planned.plan.deleteIds.length,
     alreadySelected: planned.plan.alreadySelected.length,
@@ -597,6 +622,7 @@ function plannedAnswer(planned: PlannedChange): Omit<SelectionChangePreviewAnswe
 function auditPayload(change: CanonicalSelectionChangeSave, planned: PlannedChange, comparison: SelectionEffectsComparison,
   selectedBefore: number, revisionId: number): Record<string, unknown> {
   return {
+    ...(planned.shopifyWithdrawal && { shopifyWithdrawal: planned.shopifyWithdrawal }),
     revisionId,
     idempotencyKey: change.idempotencyKey,
     expectedRevisionId: change.expectedRevisionId,
