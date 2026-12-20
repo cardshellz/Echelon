@@ -89,7 +89,7 @@ const SQL = {
     SELECT $1, $2, x.product_id, x.previous_revision_id, $3,
     ${PRODUCT_LISTING_SETTING_VALUE_COLUMNS.map((column) => `x.${column}`).join(", ")},
     x.child_key, $4, $5, $6, $7
-    FROM jsonb_to_recordset($8::jsonb) AS x(product_id integer, previous_revision_id integer,
+    FROM jsonb_to_recordset(convert_from($8::bytea,'UTF8')::jsonb) AS x(product_id integer, previous_revision_id integer,
     ${PRODUCT_LISTING_SETTING_VALUE_COLUMNS.map((column) => `${column} ${LISTING_SETTING_VALUE_COLUMN_TYPES[column]}`).join(", ")},
     child_key text)
     RETURNING id, product_id`),
@@ -127,6 +127,7 @@ function currentRow(productId: number, revisionId: number, values: ProductListin
  */
 class ScriptedClient {
   calls: Call[] = [];
+  onRevisionPayload?: (payload: Buffer) => Promise<void>;
   current = new Map<number, Record<string, unknown>>();
   revisionsByKey = new Map<string, Record<string, unknown>>();
   ledger: LedgerRow | null = null;
@@ -135,7 +136,15 @@ class ScriptedClient {
 
   async query<T>(text: string, params: unknown[] = []): Promise<{ rows: T[] }> {
     const sql = normalize(text);
-    this.calls.push({ sql, params });
+    if (sql === SQL.bulkRevisionInsert) {
+      const payload = params[7];
+      if (!Buffer.isBuffer(payload)) throw new Error("Expected a UTF-8 revision buffer.");
+      await this.onRevisionPayload?.(payload);
+      // The writer may reuse its storage once query resolves. Retain a snapshot for later assertions.
+      this.calls.push({ sql, params: [...params.slice(0, 7), Buffer.from(payload)] });
+    } else {
+      this.calls.push({ sql, params });
+    }
     if (sql.startsWith("SELECT r.id AS revision_id")) {
       const stored = this.revisionsByKey.get(String(params[1]));
       return rows<T>(stored ? [stored] : []);
@@ -541,6 +550,92 @@ describe("saveProductListingSettingsBulkWithClient", () => {
     expect(JSON.stringify(error.context)).not.toMatch(/VENDOR-TYPED-TEXT|secret vendor words/);
   });
 
+  it("sends the original JSON bytes for a single Unicode record in an exact-sized buffer", async () => {
+    const client = new ScriptedClient();
+    const before = storedValues();
+    client.current.set(PRODUCT, currentRow(PRODUCT, 11, before));
+    const textAbove = { mode: "own", text: '漢字 🃏 café e\u0301 "quoted" \\ path\nnext\tline' } as const;
+    const expected = Buffer.from(JSON.stringify([{
+      product_id: PRODUCT, previous_revision_id: 11,
+      ...listingColumns.productValuesToColumns({ ...before, textAbove }),
+      child_key: listingSettingChildKey(KEY, "product", PRODUCT),
+    }]), "utf8");
+    client.onRevisionPayload = async (payload) => {
+      expect(payload.buffer.byteLength).toBe(expected.length);
+      expect(payload.equals(expected)).toBe(true);
+    };
+    await saveProductListingSettingsBulkWithClient(asClient(client), SCOPE,
+      bulkInput([{ productId: PRODUCT, expectedRevisionId: 11 }], { textAbove }));
+    expect(client.callTo(`INSERT INTO ${REVISIONS_TABLE}`).sql).toBe(SQL.bulkRevisionInsert);
+  });
+
+  it("keeps overlapping writes in separate buffers", async () => {
+    const buffers: Buffer[] = [];
+    const targets = products(Array.from({ length: 50 }, (_, index) => index + 1));
+    const saves = ["first", "other"].map((text) => {
+      const client = new ScriptedClient();
+      client.onRevisionPayload = async (payload) => {
+        buffers.push(payload);
+        const snapshot = Buffer.from(payload);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(payload.equals(snapshot)).toBe(true);
+      };
+      const scope = { ...SCOPE, requestKey: `${KEY}-${text}` };
+      return saveProductListingSettingsBulkWithClient(asClient(client), scope,
+        bulkInput(targets, { textAbove: { mode: "own", text } }));
+    });
+    await Promise.all(saves);
+    expect(buffers).toHaveLength(2);
+    expect(buffers[0].buffer).not.toBe(buffers[1].buffer);
+  });
+
+  it.each([
+    { spare: 1, statements: 1 },
+    { spare: 0, statements: 2 },
+  ])("keeps the original conservative comma budget with $spare byte(s) spare", async ({ spare, statements }) => {
+    const client = new ScriptedClient();
+    const patch = { storeShelf: { mode: "none" } } as const;
+    const columns = listingColumns.productValuesToColumns({ ...EMPTY_PRODUCT_LISTING_SETTING_VALUES, ...patch });
+    const records = [1, 2].map((id) => ({
+      product_id: id, previous_revision_id: null, ...columns, child_key: listingSettingChildKey(KEY, "product", id),
+    }));
+    // Pad only the column mapper's first result to put this pair exactly on either side of the split.
+    const emptyPair = JSON.stringify([{ ...records[0], body_text: "" }, records[1]]);
+    const padding = "a".repeat(MAX_PAYLOAD_BYTES - Buffer.byteLength(emptyPair) - spare);
+    const mapped = vi.spyOn(listingColumns, "productValuesToColumns").mockReturnValueOnce({ ...columns, body_text: padding });
+    try {
+      await saveProductListingSettingsBulkWithClient(asClient(client), SCOPE, bulkInput(products([2, 1]), patch));
+      const inserts = client.calls.filter((call) => call.sql === SQL.bulkRevisionInsert);
+      expect(inserts).toHaveLength(statements);
+      const expected = [{ ...records[0], body_text: padding }, records[1]];
+      const batches = statements === 1 ? [expected] : expected.map((record) => [record]);
+      for (const [index, batch] of batches.entries()) {
+        const bytes = inserts[index].params[7] as Buffer;
+        expect(bytes.equals(Buffer.from(JSON.stringify(batch), "utf8"))).toBe(true);
+      }
+    } finally {
+      mapped.mockRestore();
+    }
+  });
+
+  it("rejects a mapped record too large for one statement without sending its contents", async () => {
+    const client = new ScriptedClient();
+    const columns = listingColumns.productValuesToColumns(EMPTY_PRODUCT_LISTING_SETTING_VALUES);
+    const mapped = vi.spyOn(listingColumns, "productValuesToColumns").mockReturnValueOnce({
+      ...columns, body_text: "漢".repeat(Math.ceil(MAX_PAYLOAD_BYTES / 3)),
+    });
+    try {
+      const error = await caught(saveProductListingSettingsBulkWithClient(asClient(client), SCOPE,
+        bulkInput(products([PRODUCT]), { storeShelf: { mode: "none" } })));
+      expect(error.code).toBe("DROPSHIP_LISTING_SETTINGS_INVARIANT_FAILED");
+      expect(error.context).toEqual({ productId: PRODUCT, partBytes: expect.any(Number), retryable: false, classification: "fatal" });
+      expect(error.context?.partBytes).toBeGreaterThan(MAX_PAYLOAD_BYTES);
+      expect(client.writtenTables()).toEqual(["dropship.dropship_product_listing_setting_requests"]);
+    } finally {
+      mapped.mockRestore();
+    }
+  });
+
   it("writes 10,000 products with four statements: ledger, revisions, current rows, audit", async () => {
     const client = new ScriptedClient();
     const ids = Array.from({ length: 10_000 }, (_, index) => index + 1);
@@ -695,19 +790,26 @@ describe("saveProductListingSettingsBulkWithClient", () => {
       return { productId, expectedRevisionId };
     });
     const failure = new Error("second revision insert failed");
-    const query = client.query.bind(client);
     const mapped = vi.spyOn(listingColumns, "productValuesToColumns");
     try {
       let inserts = 0;
       let submitted = 0;
-      client.query = async <T>(text: string, params: unknown[] = []) => {
-        if (normalize(text) === SQL.bulkRevisionInsert) {
-          submitted += (JSON.parse(String(params[7])) as unknown[]).length;
-          expect(mapped.mock.calls.length).toBeLessThanOrEqual(submitted + 1);
-          inserts += 1;
-          if (inserts === 2) throw failure;
+      let first: Buffer | undefined;
+      client.onRevisionPayload = async (payload) => {
+        submitted += (JSON.parse(payload.toString("utf8")) as unknown[]).length;
+        expect(mapped.mock.calls.length).toBeLessThanOrEqual(submitted + 1);
+        inserts += 1;
+        if (first) {
+          expect(payload.buffer).toBe(first.buffer);
+          throw failure;
         }
-        return query<T>(text, params);
+        first = payload;
+        expect(payload.buffer.byteLength).toBe(MAX_PAYLOAD_BYTES);
+        const snapshot = Buffer.from(payload);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(inserts).toBe(1);
+        expect(payload.equals(snapshot)).toBe(true);
+        expect(mapped.mock.calls.length).toBeLessThanOrEqual(submitted + 1);
       };
       await expect(saveProductListingSettingsBulkWithClient(asClient(client), SCOPE,
         bulkInput(targets, { storeShelf: { mode: "none" } }))).rejects.toBe(failure);
@@ -873,7 +975,7 @@ describe("saveProductListingSettingsBulkWithClient", () => {
     const query = client.query.bind(client);
     client.query = async <T>(text: string, params: unknown[] = []) => {
       const result = await query<T>(text, params);
-      return normalize(text).includes("jsonb_to_recordset($8::jsonb)") ? { rows: result.rows.slice(1) } : result;
+      return normalize(text) === SQL.bulkRevisionInsert ? { rows: result.rows.slice(1) } : result;
     };
 
     const error = await caught(saveProductListingSettingsBulkWithClient(asClient(client), SCOPE,

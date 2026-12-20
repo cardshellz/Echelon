@@ -29,6 +29,7 @@ import {
   EMPTY_LISTING_SETTING_LAYERS,
   type ListingSettingLayers,
 } from "../application/dropship-listing-setting-layers";
+import { CATALOG_RETAIL_CACHE_CTE } from "./dropship-catalog-retail.sql";
 import { loadListingRulePrices } from "./dropship-rule-price.loader";
 import { readResolvedListingContents } from "./dropship-listing-content.reader";
 import { readListingSettingLayers } from "./dropship-listing-setting-layers.reader";
@@ -366,32 +367,7 @@ export class PgDropshipListingPreviewRepository implements DropshipListingPrevie
     const client = await this.dbPool.connect();
     try {
       const result = await client.query<CandidateRow>(
-        `WITH batch AS (
-           SELECT pv.id, pv.shopify_variant_id, pv.sku
-           FROM catalog.product_variants pv
-           WHERE pv.id = ANY($1::int[])
-         ),
-         -- The Card Shellz retail price from the Shopify variant cache: the
-         -- size's own Shopify variant first, else a variant with the same SKU
-         -- in any case. Matched once per batch (an index lookup and one hash
-         -- join), not with a scan of the whole cache for every size. Among
-         -- several SKU matches the lowest Shopify id wins, so the price never
-         -- depends on the query plan.
-         retail_matches AS (
-           SELECT b.id AS product_variant_id, 0 AS match_rank, sv.id AS shopify_variant_id, sv.price
-           FROM batch b
-           INNER JOIN public.shopify_variants sv ON sv.id::text = b.shopify_variant_id::text
-           UNION ALL
-           SELECT b.id, 1, sv.id, sv.price
-           FROM batch b
-           INNER JOIN public.shopify_variants sv ON UPPER(sv.sku) = UPPER(b.sku)
-           WHERE NULLIF(BTRIM(b.sku), '') IS NOT NULL
-         ),
-         retail_cache AS (
-           SELECT DISTINCT ON (product_variant_id) product_variant_id, price
-           FROM retail_matches
-           ORDER BY product_variant_id, match_rank, shopify_variant_id
-         )
+        `${CATALOG_RETAIL_CACHE_CTE}
          SELECT
            p.id AS product_id,
            pv.id AS product_variant_id,

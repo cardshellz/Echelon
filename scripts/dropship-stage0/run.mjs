@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { STAGE0_INTEGRATION_FILES } from "./integration-manifest.ts";
 import { withCluster } from "./postgres.mjs";
+import { verifyMeasurements } from "./sustained-receipts.mjs";
+import { suite, title, verifySustained } from "./sustained.mjs";
 
 const root = realpathSync(resolve(import.meta.dirname, "../.."));
 const required = [
@@ -53,11 +55,13 @@ const required = [
 ];
 // CI keeps the same entry point and selects extra coverage with one explicit switch.
 // Do not forward the caller's environment or skip positional test files in CI.
+const sustainedOnly = process.argv[2] === "--sustained";
+if (sustainedOnly && process.argv.length !== 3) throw new Error("--sustained takes no other arguments");
 const bulkArgument = process.argv[2] === "--bulk-memory";
 const bulkMemory = bulkArgument || process.env.STAGE0_CHECK_BULK_MEMORY === "1";
-const additional = process.argv.slice(bulkArgument ? 3 : 2);
+const additional = process.argv.slice(bulkArgument || sustainedOnly ? 3 : 2);
 if (bulkMemory) {
-  additional.push("server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts");
+  additional.push(suite);
 }
 for (const path of additional) {
   if (!/^server\/modules\/[\w-]+\/__tests__\/(unit|integration)\/[\w.-]+\.test\.ts$/.test(path)
@@ -68,7 +72,7 @@ for (const name of [".env", ".env.local", ".env.test", ".env.test.local"]) {
   if (existsSync(join(root, name))) throw new Error("Use a clean checkout without environment files");
 }
 
-function verify(report, events) {
+function verify(report, events, files) {
   const completed = new Set(report.testResults.filter(result =>
     result.status === "passed" && result.assertionResults.length > 0
     && result.assertionResults.every(test => test.status === "passed")
@@ -94,33 +98,47 @@ function verify(report, events) {
   }
 }
 
-const directory = mkdtempSync(join(tmpdir(), "dropship-stage0-"));
-const audit = join(directory, "audit.jsonl");
-const report = join(directory, "results.json");
-const env = { TEMP: directory, TMP: directory, TMPDIR: directory, TZ: "UTC" };
-if (process.platform === "win32") env.SystemRoot = process.env.SystemRoot;
-try {
-  writeFileSync(audit, "", { flag: "wx" });
-  await withCluster(directory, env, async database => {
-    const result = spawnSync(process.execPath, [
-      join(root, "node_modules/vitest/vitest.mjs"), "run",
-      "--configLoader", "native", "--config", "scripts/dropship-stage0/vitest.config.mjs",
-    ], {
-      cwd: root, stdio: "inherit", windowsHide: true,
-      env: {
-        ...env, ...database, NODE_ENV: "test", DISABLE_SCHEDULERS: "true", CI: "true",
-        ...(bulkMemory ? { DROPSHIP_W6_HEAP_DIAGNOSTICS: "1" } : {}),
-        STAGE0_FILES: JSON.stringify(files), STAGE0_AUDIT: audit, STAGE0_REPORT: report,
-      },
+async function rehearse(files, sustained = false) {
+  const directory = mkdtempSync(join(tmpdir(), "dropship-stage0-"));
+  const audit = join(directory, "audit.jsonl");
+  const report = join(directory, "results.json");
+  const env = { TEMP: directory, TMP: directory, TMPDIR: directory, TZ: "UTC" };
+  if (process.platform === "win32") env.SystemRoot = process.env.SystemRoot;
+  try {
+    writeFileSync(audit, "", { flag: "wx" });
+    await withCluster(directory, env, async database => {
+      const result = spawnSync(process.execPath, [
+        join(root, "node_modules/vitest/vitest.mjs"), "run",
+        "--configLoader", "native", "--config", "scripts/dropship-stage0/vitest.config.mjs",
+        ...(sustained ? ["--testNamePattern", title + "$"] : []),
+      ], {
+        cwd: root, stdio: sustained ? ["ignore", "pipe", "inherit"] : "inherit",
+        encoding: "utf8", windowsHide: true,
+        env: {
+          ...env, ...database, NODE_ENV: "test", DISABLE_SCHEDULERS: "true", CI: "true",
+          ...(bulkMemory || sustained ? { DROPSHIP_W6_HEAP_DIAGNOSTICS: "1" } : {}),
+          ...(sustained ? { DROPSHIP_W6_SUSTAINED: "1" } : {}),
+          STAGE0_FILES: JSON.stringify(files), STAGE0_AUDIT: audit, STAGE0_REPORT: report,
+        },
+      });
+      if (sustained && result.stdout) process.stdout.write(result.stdout);
+      if (result.error) throw result.error;
+      if (result.status !== 0) throw new Error("Stage 0 Vitest run failed");
+      const events = readFileSync(audit, "utf8").trim().split(/\r?\n/).map(line => JSON.parse(line));
+      const results = JSON.parse(readFileSync(report, "utf8"));
+      if (sustained) console.log(JSON.stringify({
+        ...verifySustained(results, events, root), ...verifyMeasurements(result.stdout),
+      }));
+      else verify(results, events, files);
     });
-    if (result.error) throw result.error;
-    if (result.status !== 0) throw new Error("Stage 0 Vitest run failed");
-    const events = readFileSync(audit, "utf8").trim().split(/\r?\n/).map(line => JSON.parse(line));
-    verify(JSON.parse(readFileSync(report, "utf8")), events);
-  });
-} finally {
-  if (existsSync(join(directory, "data/postmaster.pid"))) {
-    throw new Error("PostgreSQL may still be running, inspect " + directory);
+  } finally {
+    if (existsSync(join(directory, "data/postmaster.pid"))) {
+      throw new Error("PostgreSQL may still be running, inspect " + directory);
+    }
+    rmSync(directory, { recursive: true, maxRetries: 3 });
   }
-  rmSync(directory, { recursive: true, maxRetries: 3 });
 }
+
+if (!sustainedOnly) await rehearse(files);
+// Recreate the cluster and worker so the preceding suite cannot affect memory or WAL measurements.
+if (sustainedOnly || bulkMemory) await rehearse([suite], true);

@@ -104,9 +104,86 @@ was 101.4 MiB. The worker reported a high-water resident set of 406,288 KiB, or
 396.8 MiB. Its baseline includes the test runner and excludes the web app and its
 background jobs. This cannot establish headroom under concurrent production traffic.
 
+## Build and load controls
+
+Echelon #2239 merged as `82f0947a`. The December 20 18:24 UTC read of the last
+1,000 releases per app showed Echelon v3707 and Club v1631 current. The platform
+still listed 98 Echelon releases through v3706 and 32 Club releases through v1629
+as eligible for rollback. These are inventory counts. Only selected versions
+were exercised. Eligibility can change after a deploy or artifact expiration.
+
+Echelon [preflight](../../.github/workflows/ci.yml) and
+[buildAll](../../script/build.ts) require the
+[offline contract](../../scripts/dropship-stage0/check-build.mjs).
+Restoring the v3705 cancellation path or the v3706 withdrawal repository
+stopped a local build and left a marker in the previous output intact.
+Changing the deadline check to allow equality also failed the verifier. The protected build succeeded. Club draft #307
+requires a 409 refusal for both a fresh lifecycle reset and the admin POST,
+and a read-only CHECK. Its five workflows passed at `9cfa8264`. Reusing a
+compiled artifact, or dropping both hooks, bypasses these checks.
+
+In two disposable PostgreSQL 17 rehearsals, the migration entry points from
+Echelon v3699, v3705 and Club v1629 each succeeded against a prepopulated
+journal, failed with a stale password (28P01), then succeeded with the new
+password. Two sessions remained usable after the change until explicitly
+terminated. The exercise verified the migration clients with TLS and synthetic
+credentials. It did not exercise the hosting platform, full release wrappers or
+live jobs. Keep all deployment and connected-test approvals separate.
+
+The [sustained test](../../scripts/dropship-stage0/README.md) runs after the
+full listing suite on affected changes. The isolated Windows one-reader trial
+completed 14 full edits and 124 reads in 122 seconds with 446.4 MiB peak RSS.
+Reads used a separate fixture database on the same cluster. The 512 MiB figure
+is a comparison with the entire web budget. No hard process cap, other web routes
+or production jobs were present.
+
+**P08 remains blocked.** Four continuous readers and the same 14 edits passed
+once in 125 seconds with 702 reads and a peak of 476.70 MiB. A separate
+ten-minute attempt stopped issuing work after 69.252 seconds because process
+high-water RSS reached 531,280 KiB (518.83 MiB). Sampled RSS alone topped out
+at 492.12 MiB, which would have missed this failure. Outstanding calls drained.
+The eight committed edits accounted for 80,000 revisions and 80,000 audit rows.
+All 402 reads completed in under five seconds. The post-drain heap after
+collection was 44.95 MiB versus 45.13 MiB at baseline. The run demonstrates
+peak pressure. It cannot establish long-term retention or safe web capacity.
+The automated sustained job exercises the writer alone. Keep the combined
+capacity result separate even if the job passes.
+
+A second instrumented four-reader attempt reached 538,988 KiB (526.36 MiB)
+during revision insertion. The writer-only fork passed at 460,016 KiB
+(449.23 MiB) with 0.42 MiB additional heap after collection from warmup to
+cooldown. The 77-file rehearsal passed 2,095 tests before the separate fork.
+Keep the memory issue open until the combined case is repeatable within the
+budget and there is evidence for the whole web process.
+
+### Follow-up experiments and receipt checks
+
+The [parent verifier](../../scripts/dropship-stage0/sustained-receipts.mjs)
+requires two warmups, twelve measured edits, fourteen distinct request IDs,
+three checkpoints, the full product and text volume and a rejected overlap.
+It checks both the high-water RSS and retained heap. The revised normal
+runner passed 1,159 tests in 45 files. The separate writer run passed at
+438,228 KiB high-water RSS. These tests overlap the earlier extended run.
+
+The current 8 MiB writer and experimental 4 MiB and buffered 8 MiB writers
+each rolled back the second-insert failure exactly across four tables in
+disposable PostgreSQL. Retrying committed one request covering 10,000 linked
+products. The same key replayed without writes in all three cases.
+
+Holding the production heap flags fixed, the 4 MiB diagnostic completed
+66 edits and 3,277 reads in 608 seconds. Peak RSS was 491.55 MiB, leaving
+20.45 MiB below the entire process budget. Separately, reducing the old-space
+limit to 288 MiB completed 66 edits at 433.53 MiB but three page reads took
+at least five seconds. The 8 MiB buffer experiment completed 66 edits and 3,610 reads. Peak resident memory reached 473.25 MiB with 0 reads at or above five seconds. No memory strategy has been adopted in production.
+
+The runs shared a host with other diagnostics. Use these observations to choose the next experiment.
+They do not establish causation. Full application capacity, shared database effects
+and safe operating limits remain unverified. Keep customer testing on hold.
+
 ## Rollback and recovery
 
-**Block a return to Echelon v3705 or earlier and Club v1629 or earlier.** In isolated
+**Block a return to Echelon v3706 or earlier and Club v1629 or earlier.**
+Echelon v3706 predates #2239's expired withdrawal claim fix. In isolated
 tests the v3705 cancellation code requested one simulated cancellation after reconnect.
 Its disconnect code entered grace with a pending removal. Echelon v3699 attempted
 a simulated OMS stop before a conflicting command rolled back. Club v1629 attempted
@@ -127,6 +204,15 @@ the calls. The Club v1631 lifecycle and route matched the exercised protected so
    identity and last clean order polls. Heroku can restore an earlier configuration
    while retaining the database. Check [Heroku release behavior](https://devcenter.heroku.com/articles/releases#rollback).
    A manual platform rollback can bypass this repository's source comparison.
+   Review release eligibility and current process release IDs for every app.
+   Exclude old artifacts, copied builds and any release with unverified origins.
+   A version number alone cannot establish safety. Check that older artifacts
+   have expired or are denied, and confirm who can deploy or roll back.
+   If changing database access, first inventory every consumer, verify a safe
+   build and a forward recovery build, and plan an approved maintenance window.
+   Verify new connections, drain old sessions and confirm stale logins fail.
+   Never give the replacement login to an unreviewed build. Keep historical
+   migration records intact.
 4. Reconcile unknown marketplace outcomes by reading the target. A committed send
    reservation permits verification only. In `PgWithdrawalRepository`, `resume` now
    checks both version and deadline. `authorizeSend` rechecks the clock after waits

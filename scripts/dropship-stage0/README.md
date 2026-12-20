@@ -30,6 +30,27 @@ writer test to check that only the current batch and one lookahead record are se
 The isolated Linux workflow adds the full measurements on manual runs, when a PR
 touches the listed settings paths, runner or workflow, or if the diff is unavailable.
 
+The bulk option also runs one targeted sustained case in a second, fresh cluster
+after the complete suite passes. For that case alone, use
+`node scripts/dropship-stage0/run.mjs --sustained`. The targeted run excludes the
+other cases by name. [sustained.mjs](./sustained.mjs) requires the exact case, worker
+guard and PostgreSQL-only audit. It reads both heap flags from
+[start-web.sh](../start-web.sh). Missing flags or a different launch format stop the run.
+
+[The parent process](./sustained-receipts.mjs) separately validates the ordered JSON
+records from the worker. It requires all three memory samples, 14 distinct saved
+requests, the complete product and text counts, and the refusal on edit three.
+A missing or extra record or a decreasing process high-water mark fails the run.
+
+One process alternates two shelves over two warmups and twelve measured edits.
+Each edit must change 10,000 products and account for 30,000,000 bytes of stored
+text. The first measured write must reject a competing edit before connection
+checkout. Collection occurs at the baseline, after warmup and after cooldown.
+A worker high-water mark above the entire 512 MiB web budget or retained heap
+growth above the 128 MiB single-edit budget from warmup to cooldown fails the case.
+The latter is an additional regression threshold. Neither threshold establishes
+available capacity for the web server, concurrent readers or background jobs.
+
 The launcher creates a fresh SCRAM-authenticated loopback cluster. It checks the
 postmaster's port, listener and readiness, provisions an unprivileged test login and
 two empty databases, then starts Vitest with an explicit environment. The credential
@@ -89,6 +110,16 @@ Retain the checked-out revision and the successful job log with two
 `node --test scripts/dropship-stage0/verify-network.test.mjs` command tests
 the policy and a loopback control. It cannot supply that job evidence.
 
+## Before creating a new build
+
+With the locked dependencies installed, run `node scripts/dropship-stage0/check-build.mjs`.
+The required CI preflight and [build script](../../script/build.ts) each run this
+check. The [offline contract](../../test/dropship-stage0/rollback-build.contract.ts)
+checks a fresh retired reset, withdrawn cancellation permission, a mixed order
+an expired withdrawal lookup on send and settlement, and a lost Shopify send grant. The worker uses synthetic dependencies with no
+inherited database or marketplace credentials. A missing, skipped or duplicate
+receipt, worker error or timeout stops the build before it replaces existing output.
+
 ## Compare rollback sources before scheduling a release
 
 Use Node 24.2 or later and a trusted copy of `check-rollback.mjs` outside the candidate.
@@ -103,7 +134,8 @@ node "$TRUSTED_STAGE0/check-rollback.mjs" club "$TESTED_CLUB_SHA" "$TARGET_CLUB_
 ```
 
 The script reads Git objects without fetching. It compares the protected source trees and
-requires the Echelon #2238 or Club #305 merge in both histories. Changed or missing
+requires the Echelon #2239 or Club #305 merge in both histories. Both sides must
+also contain their build verifier, fixtures and CI workflow. Changed or missing
 entries or older history block the comparison (exit 1). Missing Git objects, invalid
 arguments or a failed lookup also stop the check (nonzero). Keep the current controls
 in place and rehearse a forward repair when any check fails. A match (exit 0) covers
