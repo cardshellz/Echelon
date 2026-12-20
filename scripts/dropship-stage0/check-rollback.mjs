@@ -2,17 +2,21 @@ import { execFileSync } from "node:child_process";
 
 // Run from a trusted checkout, separately from the candidate. Never execute candidate
 // code or fetch missing objects. Tree IDs include modes, names and all child entries.
-const common = ["Procfile", "package.json", "package-lock.json", "server/index.ts", "migrations"];
+const common = ["Procfile", "package.json", "package-lock.json", "server/index.ts", "migrations",
+  "script/build.ts", ".github/workflows/ci.yml"];
 const scope = new Map([
-  ["echelon", [...common, "scripts/release.sh", "scripts/migrations", "server/modules/dropship",
+  ["echelon", [...common, "scripts/release.sh", "scripts/start-web.sh", "scripts/migrations",
+    "scripts/dropship-stage0/check-build.mjs", "test/dropship-stage0/rollback-build.contract.ts", "test/dropship-stage0/rollback-build.offline.ts",
+    "server/modules/dropship",
     "shared/dropship", "client/src/pages/dropship"]],
   ["club", [...common, "server/application/member-account-lifecycle.ts", "server/routes/members.ts",
-    "server/routes.ts", "shared"]],
+    "scripts/dropship-stage0/verify-reset.mjs", "scripts/dropship-stage0/reset-contract.test.ts",
+    "scripts/dropship-stage0/reset.vitest.config.mjs", "server/migrate.ts", "server/routes.ts", "shared"]],
 ]);
-// Earliest merges with reconnection protection (#2238) and retired Club resets (#305).
+// Earliest merges with withdrawal lease protection (#2239) and retired Club resets (#305).
 // Ancestors alone do not detect a later revert. Compare the protected sources as well.
 const requiredMerge = new Map([
-  ["echelon", "e2b09f60a21e363d600fcd1c1b35d5912dd42974"],
+  ["echelon", "82f0947a1ff6156a274009d3863821f6a583c89c"],
   ["club", "484e6ce38f23ce939e147dcd16f57d1ac2fb8629"],
 ]);
 const commitId = /^[0-9a-f]{40}$/;

@@ -23,6 +23,18 @@ for (const [app, critical] of [["echelon", "server/modules/dropship"], ["club", 
       assert.equal(result.deploymentAuthorized, false);
     }
   });
+  test(app + " rejects even identical sources missing the mandatory build checks", () => {
+    const hook = app === "echelon" ? "scripts/dropship-stage0/check-build.mjs" : "scripts/dropship-stage0/verify-reset.mjs";
+    for (const path of ["script/build.ts", ".github/workflows/ci.yml", hook]) {
+      const result = compareRollback([app, tested, candidate], (commit, paths) => {
+        const files = same(commit, paths);
+        files.entries.delete(path);
+        return files;
+      });
+      assert.equal(result.code, "REHEARSAL_REQUIRED");
+      assert.deepEqual(result.missing, [path]);
+    }
+  });
   test(app + " never accepts two equally old revisions", () => {
     const result = compareRollback([app, tested, candidate], (...args) => ({ ...same(...args), includesMerge: false }));
     assert.equal(result.code, "REHEARSAL_REQUIRED");

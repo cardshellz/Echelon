@@ -1,6 +1,7 @@
 import { build as esbuild } from "esbuild";
 import { build as viteBuild } from "vite";
 import { rm, readFile } from "fs/promises";
+import { execFileSync } from "node:child_process";
 
 // server deps to bundle to reduce openat(2) syscalls
 // which helps cold start times
@@ -35,6 +36,10 @@ const allowlist = [
 ];
 
 async function buildAll() {
+  // Block a build that re-enables retired dropship writes before touching existing artifacts.
+  const env: NodeJS.ProcessEnv = { NODE_ENV: "production" };
+  if (process.platform === "win32") env.SystemRoot = process.env.SystemRoot;
+  execFileSync(process.execPath, ["scripts/dropship-stage0/check-build.mjs"], { env, stdio: "inherit", windowsHide: true });
   await rm("dist", { recursive: true, force: true });
 
   console.log("building client...");

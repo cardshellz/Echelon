@@ -43,6 +43,8 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
+      - name: Rehearse Dropship rollback safeguards
+        run: node scripts/dropship-stage0/check-build.mjs
       - name: Check the shared design system against the merge base
         env:
           DESIGN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

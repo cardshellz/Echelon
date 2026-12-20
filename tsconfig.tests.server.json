@@ -4,6 +4,7 @@
   "include": [
     "server/**/*",
     "shared/**/*",
+    "test/dropship-stage0/rollback-build.*.ts",
     "scripts/verify-preserved-reward-staging.ts",
     "scripts/warm-customer-order-actions.ts",
     "scripts/backfill-shipping-package-history.ts",

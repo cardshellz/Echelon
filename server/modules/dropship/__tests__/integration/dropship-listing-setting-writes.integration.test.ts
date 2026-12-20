@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
-import { setFlagsFromString } from "node:v8";
+import { getHeapStatistics, setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { config } from "dotenv";
 import pg, { type Pool, type PoolClient } from "pg";
@@ -1569,9 +1569,10 @@ describeDatabase.sequential("listing-settings writes on PostgreSQL (plan PR 9)",
     const MISSING_PRODUCT = 999_999;
     const bulkKey = (label: string) => `products-bulk:${label}`;
     /** One service over one gate, as the factory builds them; a second instance stands for a second dyno (R13). */
-    const bulk = (repositoryPool: Pool = scopedPool(), heavyWrites = new ListingSettingHeavyWriteGate()) => new DropshipListingProductsBulkService({
-      repository: new PgDropshipListingSettingWritesRepository(repositoryPool), ebay: fakeEbay, heavyWrites, clock: { now: () => NOW },
-      timer: () => performance.now(), log });
+    const bulk = (repositoryPool: Pool = scopedPool(), heavyWrites = new ListingSettingHeavyWriteGate(), ebay: ListingSettingEbayPort = fakeEbay) =>
+      new DropshipListingProductsBulkService({
+        repository: new PgDropshipListingSettingWritesRepository(repositoryPool), ebay, heavyWrites, clock: { now: () => NOW },
+        timer: () => performance.now(), log });
     const own = (text: string) => ({ mode: "own", text });
 
     async function ledgerRows(): Promise<number> {
@@ -1776,6 +1777,149 @@ describeDatabase.sequential("listing-settings writes on PostgreSQL (plan PR 9)",
         [result.requestId, ebay.category.categoryId, ebay.shipping.id, ebay.returns.id, ebay.payment.id]);
         expect(carried.rows[0]).toEqual({ n: edge.products });
       }
+    }
+
+    // Register only in the isolated Stage 0 fork. The stop-rule runs force GC inside a write, which
+    // would hide allocation pressure here. Collect only at the three boundaries, on a fresh event-loop turn.
+    if (process.env.DROPSHIP_W6_SUSTAINED === "1") {
+      // This is the entire web process budget from scripts/start-web.sh. A test fork that
+      // exceeds it fails the rehearsal. Fitting here alone cannot prove capacity in production.
+      const WEB_PROCESS_LIMIT_KIB = 512 * 1024;
+      const WARMUPS = 2;
+      const WORKLOAD = 12;
+      const EDITS = WARMUPS + WORKLOAD;
+      const shelves = [EBAY_TYPICAL.shelves[0], EBAY_TYPICAL_OTHER_SHELF.shelves[0]];
+      const sample = () => ({ ...process.memoryUsage(), maxRSSKiB: process.resourceUsage().maxRSS });
+      const flags = process.execArgv.filter((flag) => /^--max-(old|semi)-space-size=/.test(flag));
+
+      const retained = async (phase: "baseline" | "warmup" | "cooldown"): Promise<number> => {
+        if (!collectGarbage) throw new Error("Sustained W6 requires heap diagnostics and an available collector");
+        await new Promise<void>((done) => setImmediate(done));
+        collectGarbage();
+        const memory = sample();
+        process.stdout.write(`${JSON.stringify({ measurement: "w6_sustained_retained", phase, memory,
+          flags, heapLimitBytes: getHeapStatistics().heap_size_limit })}\n`);
+        expect(memory.maxRSSKiB).toBeGreaterThan(0);
+        expect(memory.maxRSSKiB).toBeLessThanOrEqual(WEB_PROCESS_LIMIT_KIB);
+        return memory.heapUsed;
+      };
+
+      // Return only the current revision ids for the next compare-and-set. Check all predecessors,
+      // texts and shelves in PostgreSQL so the harness never loads another copy of the 30 MB payload.
+      const committedRevisions = async (requestId: number, key: string, productIds: readonly number[],
+        previous: ReadonlyMap<number, number>, shelf: typeof shelves[number]): Promise<Map<number, number>> => {
+        const saved = await execute(`SELECT array_agg(r.id ORDER BY r.product_id) AS ids,
+            sum(octet_length(r.text_above) + octet_length(r.text_below)) AS bytes
+          FROM dropship.dropship_product_listing_setting_requests q
+          JOIN dropship.dropship_product_listing_setting_revisions r ON r.request_id = q.id
+          JOIN dropship.dropship_product_listing_settings s ON s.revision_id = r.id
+          JOIN unnest($1::int[], $2::int[]) p(product_id, previous_id)
+            ON p.product_id = r.product_id AND p.previous_id = r.previous_revision_id
+          WHERE q.id = $3 AND q.idempotency_key = $4 AND q.vendor_id = $5 AND q.store_connection_id = $6
+            AND q.operation = 'product_settings_bulk' AND q.product_count = cardinality($1::int[])
+            AND r.text_above_mode = 'own' AND r.text_below_mode = 'own' AND r.text_above = $7 AND r.text_below = $7
+            AND r.shelf_mode = 'own' AND r.shelf_ids = $8::jsonb AND r.shelf_names = $9::jsonb
+            AND r.ebay_category_id = $10 AND r.fulfillment_policy_id = $11 AND r.return_policy_id = $12 AND r.payment_policy_id = $13`,
+        [productIds, productIds.map((id) => previous.get(id)), requestId, key, VENDOR, STORE, CAP_TWO_BYTE,
+          JSON.stringify([shelf.id]), JSON.stringify([shelf.name]), EBAY_TYPICAL.category.categoryId, EBAY_TYPICAL.shipping.id,
+          EBAY_TYPICAL.returns.id, EBAY_TYPICAL.payment.id]);
+        const ids: unknown = saved.rows[0].ids;
+        if (!Array.isArray(ids) || ids.length !== productIds.length ||
+          !ids.every((id: unknown): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0)) {
+          throw new Error(`W6 request ${requestId} did not advance every expected product revision`);
+        }
+        expect(saved.rows[0].bytes).toBe(String(MAX_BULK_TEXT_BYTES));
+        return new Map(productIds.map((id, index) => [id, ids[index]]));
+      };
+
+      it("sustains W6 combined edits on one worker and store", async () => {
+        if (!("stage0Guard" in globalThis)) throw new Error("Sustained W6 requires the Stage 0 network guard");
+        // Match scripts/start-web.sh. A run with Vitest's default worker limits is not comparable.
+        expect(flags).toEqual(["--max-old-space-size=384", "--max-semi-space-size=16"]);
+        expect(MAX_LISTING_SETTING_BULK_PRODUCTS).toBe(10_000);
+        expect(textBytesOf(COMBINED_EDGE)).toBe(30_000_000);
+        const productIds = await seedCatalogProducts(EDGE_FIRST_PRODUCT, COMBINED_EDGE.products);
+        let revisions = await seedSettingRows(productIds, EBAY_TYPICAL_OTHER_SHELF, CAP_TWO_BYTE);
+        await analyzeSettings();
+        const initialWrites = await allWrites();
+        const counter: StatementCounter = { statements: 0 };
+        let iteration = 0;
+        let busyRejected = false;
+        let probing = false;
+        let samplePeak: typeof sample;
+        const db = scopedPool(counter, async (sql) => {
+          samplePeak();
+          if (iteration !== WARMUPS + 1 || busyRejected ||
+            !sql.startsWith("INSERT INTO dropship.dropship_product_listing_setting_revisions")) return;
+          // The first revision batch is ready and still held. A reset skips the read-only eBay
+          // preflight, so this second full-sized call must fail before opening any connection.
+          probing = true;
+          try {
+            const busy = await expectDropshipError(service.saveBulkForMember(MEMBER, STORE, {
+              idempotencyKey: bulkKey("sustained-busy"), products: named(productIds, revisions), patch: { storeShelf: { mode: "none" } },
+            }), "DROPSHIP_LISTING_SETTINGS_BUSY");
+            expect(busy.context).toMatchObject({ reason: "heavy_write_in_progress", classification: "transient", retryable: true });
+            busyRejected = true;
+          } finally {
+            probing = false;
+          }
+        });
+        const checkedPool = { ...db, connect: async () => {
+          if (probing) throw new Error("Contending W6 tried to open a write transaction");
+          return db.connect();
+        } } as unknown as Pool;
+        const service = bulk(checkedPool, new ListingSettingHeavyWriteGate(), {
+          ...fakeEbay,
+          listStoreShelves: async () => {
+            ebayCalls.push("shelves");
+            return shelves.map(({ id, name }) => ({ categoryId: id, categoryName: name.split(":")[1], path: name, level: 2 }));
+          },
+        });
+
+        let warmHeapBytes: number | undefined;
+        await retained("baseline");
+        for (iteration = 1; iteration <= EDITS; iteration++) {
+          const shelf = shelves[(iteration - 1) % shelves.length];
+          const idempotencyKey = bulkKey(`sustained-${iteration}`);
+          const before = counter.statements;
+          const start = sample();
+          const peak = { ...start };
+          samplePeak = () => {
+            const now = sample();
+            for (const field of ["heapUsed", "heapTotal", "rss", "arrayBuffers", "external", "maxRSSKiB"] as const) {
+              peak[field] = Math.max(peak[field], now[field]);
+            }
+            return now;
+          };
+          const timer = setInterval(samplePeak, HEAP_SAMPLE_INTERVAL_MS);
+          const started = performance.now();
+          const answer = await service.saveBulkForMember(MEMBER, STORE, {
+            idempotencyKey, products: named(productIds, revisions), patch: { storeShelf: { mode: "own", shelfIds: [shelf.id] } },
+          }).finally(() => clearInterval(timer));
+          const elapsedMs = Math.round(performance.now() - started);
+          const end = samplePeak();
+          expect(answer).toMatchObject({ outcome: "changed", productCount: productIds.length,
+            changedProductCount: productIds.length, clearedSizeCount: 0 });
+          expect(log.info).toHaveBeenLastCalledWith("dropship.listing_settings.products_bulk_saved", expect.objectContaining({
+            request_id: answer.requestId, request_key: idempotencyKey, text_bytes: MAX_BULK_TEXT_BYTES,
+            product_count: productIds.length, changed_count: productIds.length,
+          }));
+          revisions = await committedRevisions(answer.requestId, idempotencyKey, productIds, revisions, shelf);
+          if (iteration === WARMUPS + 1) expect(busyRejected).toBe(true);
+          process.stdout.write(`${JSON.stringify({ measurement: "w6_sustained_edit",
+            phase: iteration <= WARMUPS ? "warmup" : "workload", iteration, requestId: answer.requestId,
+            products: productIds.length, textBytes: MAX_BULK_TEXT_BYTES, statements: counter.statements - before, elapsedMs,
+            busyRejected: iteration === WARMUPS + 1 && busyRejected, start, peak, end })}\n`);
+          if (iteration === WARMUPS) warmHeapBytes = await retained("warmup");
+        }
+        if (warmHeapBytes === undefined) throw new Error("Missing sustained warmup sample");
+        const cooldownBytes = await retained("cooldown");
+        expect(cooldownBytes - warmHeapBytes).toBeLessThanOrEqual(LIMIT_MIB * BYTES_PER_MIB);
+        expect(ebayCalls).toEqual(Array(EDITS).fill("shelves"));
+        expect(await ledgerRows()).toBe(EDITS);
+        expect(await allWrites()).toEqual({ ...initialWrites,
+          productRevisions: initialWrites.productRevisions + EDITS * productIds.length, audit: initialWrites.audit + EDITS * productIds.length });
+      }, EDITS * BULK_TEST_TIMEOUT_MS);
     }
 
     for (const edge of NO_TEXT_RUNS) {
