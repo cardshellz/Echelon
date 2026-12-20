@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { config } from "dotenv";
 import pg, { type Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createPgCatalogPagePricingReader } from "../../infrastructure/dropship-catalog-page-pricing.reader";
 import { PgDropshipListingPreviewRepository } from "../../infrastructure/dropship-listing-preview.repository";
 
 vi.mock("../../../../db", () => ({ pool: {}, db: {} }));
@@ -67,6 +68,24 @@ describeDatabase.sequential("catalog candidate retail price PostgreSQL guarantee
     const candidates = await repository().listCatalogCandidates(ids);
     return Object.fromEntries(candidates.map((row) => [row.productVariantId, row.defaultRetailPriceCents]));
   }
+  async function pagePrices(ids: number[], statements: Array<{ sql: string; values?: unknown[] }> = []) {
+    const warn = vi.fn();
+    const query = (sql: string, values?: unknown[]) => {
+      statements.push({ sql, values });
+      return execute(sql, values);
+    };
+    const reader = createPgCatalogPagePricingReader({ query } as unknown as Pool, {
+      loadProductCosts: async () => new Map(ids.map(id => [id, {
+        status: "available" as const, unitCostCents: 750, planId: "10", source: "variant_fixed_price" as const,
+        overrideId: String(id), issue: null, retailPriceCents: null, discountBps: null,
+      }])),
+    }, { warn });
+    const prices = await reader.loadPagePricing({ vendorId: 10, productVariantIds: ids });
+    expect(warn).not.toHaveBeenCalled();
+    expect([...prices.values()].every(row => row.unitCostCents === 750)).toBe(true);
+    return Object.fromEntries([...prices].map(([id, price]) => [id, price.retailPriceCents]));
+  }
+
   async function perSizeRetailById(ids: number[]) {
     const rows = (await execute(PER_SIZE_RETAIL_SQL, [ids])).rows as Array<{ id: number; retail_cents: string | null }>;
     return Object.fromEntries(rows.map((row) => [row.id, row.retail_cents === null ? null : Number(row.retail_cents)]));
@@ -89,7 +108,7 @@ describeDatabase.sequential("catalog candidate retail price PostgreSQL guarantee
       CREATE TABLE catalog.product_variants (id integer PRIMARY KEY, product_id integer NOT NULL REFERENCES catalog.products(id),
         sku varchar(100), name text NOT NULL, gtin text, mpn text, weight_grams numeric(10,2),
         is_active boolean NOT NULL DEFAULT true, units_per_variant integer NOT NULL DEFAULT 1,
-        uom_type varchar(30) NOT NULL DEFAULT 'pack', price_cents integer, shopify_variant_id varchar(100),
+        uom_type varchar(30) NOT NULL DEFAULT 'pack', price_cents bigint, shopify_variant_id varchar(100),
         requires_shipping boolean NOT NULL DEFAULT true, track_inventory boolean DEFAULT true,
         sales_eligibility varchar(30) NOT NULL DEFAULT 'sellable');
       CREATE TABLE catalog.product_line_products (product_id integer NOT NULL, product_line_id integer NOT NULL);
@@ -137,6 +156,7 @@ describeDatabase.sequential("catalog candidate retail price PostgreSQL guarantee
       1: 101, 2: 202, 3: 777, 4: 404, 5: 500, 6: 606, 7: null, 8: null, 9: 909, 10: 1001, 11: null, 12: 1212,
     });
     expect(await retailById(ids)).toEqual(await perSizeRetailById(ids));
+    expect(await pagePrices(ids)).toEqual(await perSizeRetailById(ids));
     // The sellable filter still applies after the batch's prices are found.
     expect(await retailById([13])).toEqual({});
   });
@@ -149,6 +169,25 @@ describeDatabase.sequential("catalog candidate retail price PostgreSQL guarantee
         ('w2', 'p', 'DUP-2', 2.00), ('w0', 'p', 'Dup-2', 0.50);
     `);
     expect(await retailById([1, 2])).toEqual({ 1: 100, 2: 50 });
+    expect(await pagePrices([1, 2])).toEqual({ 1: 100, 2: 50 });
+  });
+
+  it("preserves fixed costs and returns only in-range retail cents with bigint catalog prices", async () => {
+    await execute(`
+      INSERT INTO catalog.product_variants (id, product_id, name, shopify_variant_id, price_cents) VALUES
+        (1, 1, 'fixed override', 's1', 777), (2, 1, 'catalog zero', NULL, 0),
+        (3, 1, 'catalog maximum', NULL, 2147483647), (4, 1, 'catalog overflow', NULL, 2147483648),
+        (5, 1, 'negative fallback', NULL, -1), (6, 1, 'cache overflow', 's6', 123),
+        (7, 1, 'cache maximum', 's7', NULL), (8, 1, 'negative cache', 's8', 123),
+        (9, 1, 'cache zero', 's9', 123), (10, 1, 'no price', NULL, NULL);
+      INSERT INTO public.shopify_variants (id, product_id, price) VALUES
+        ('s1', 'p', 10.00), ('s6', 'p', 21474836.48), ('s7', 'p', 21474836.47),
+        ('s8', 'p', -0.01), ('s9', 'p', 0.00);
+    `);
+    expect(await pagePrices([1,2,3,4,5,6,7,8,9,10])).toEqual({
+      1: 1000, 2: 0, 3: 2147483647, 4: null, 5: null,
+      6: null, 7: 2147483647, 8: null, 9: 0, 10: null,
+    });
   });
 
   it("finds a batch's prices without scanning the cache once per size", async () => {
@@ -167,12 +206,16 @@ describeDatabase.sequential("catalog candidate retail price PostgreSQL guarantee
     const candidates = await repository(statements).listCatalogCandidates(ids);
     expect(candidates).toHaveLength(250);
     expect(candidates.every((row) => row.defaultRetailPriceCents === (row.productVariantId % 2 === 0 ? 100 : 200))).toBe(true);
-    const [read] = statements;
-    const explained = await execute(`EXPLAIN (ANALYZE, FORMAT JSON) ${read.sql}`, read.values);
-    const nodes = planNodes((explained.rows[0]["QUERY PLAN"] as Array<{ Plan: PlanNode }>)[0].Plan);
-    const cacheScans = nodes.filter((node) => node["Relation Name"] === "shopify_variants");
-    expect(cacheScans.length).toBeGreaterThan(0);
-    // A sequential scan of the cache may run once per batch, never once per size.
-    expect(cacheScans.filter((node) => node["Node Type"] === "Seq Scan" && (node["Actual Loops"] ?? 1) > 1)).toEqual([]);
+    const page = ids.slice(0, 200);
+    expect(await pagePrices(page, statements)).toEqual(Object.fromEntries(page.map(id => [id, id % 2 === 0 ? 100 : 200])));
+    expect(statements).toHaveLength(2);
+    for (const read of statements) {
+      const explained = await execute(`EXPLAIN (ANALYZE, FORMAT JSON) ${read.sql}`, read.values);
+      const nodes = planNodes((explained.rows[0]["QUERY PLAN"] as Array<{ Plan: PlanNode }>)[0].Plan);
+      const cacheScans = nodes.filter((node) => node["Relation Name"] === "shopify_variants");
+      expect(cacheScans.length).toBeGreaterThan(0);
+      // A sequential scan of the cache may run once per batch, never once per size.
+      expect(cacheScans.filter((node) => node["Node Type"] === "Seq Scan" && (node["Actual Loops"] ?? 1) > 1)).toEqual([]);
+    }
   });
 });

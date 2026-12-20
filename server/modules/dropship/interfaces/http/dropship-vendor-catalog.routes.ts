@@ -31,6 +31,7 @@ import { ChannelAllocationDropshipAtpProvider } from "../../infrastructure/drops
 import { createDropshipListingTierServiceFromEnv } from "../../infrastructure/dropship-listing-tier.factory";
 import { resolveDropshipOmsChannelIdWithClient } from "../../infrastructure/dropship-order-intake.repository";
 import { PgDropshipSelectionAtpRepository } from "../../infrastructure/dropship-selection-atp.repository";
+import { createPgCatalogPagePricingReader } from "../../infrastructure/dropship-catalog-page-pricing.reader";
 import { createPgCatalogPackageReadinessReader } from "../../infrastructure/dropship-catalog-package-readiness.reader";
 import { PgDropshipSelectionChangeRepository } from "../../infrastructure/dropship-selection-change.repository";
 import { platformDropshipLogger } from "../../infrastructure/dropship-listing-push-run.factory";
@@ -435,59 +436,7 @@ function createDropshipSelectionAtpServiceFromEnv(): DropshipSelectionAtpService
     // `selection=new` reads the new-items notice's own rule (PLAN-B v4.1 §11.4).
     newItems: createDropshipCatalogArrivalsServiceFromEnv(),
     packageReadiness: createPgCatalogPackageReadinessReader(pool),
-    pricing: {
-      async loadPagePricing({ vendorId, productVariantIds }) {
-        const result = new Map<number, { unitCostCents: number | null; retailPriceCents: number | null }>();
-        if (productVariantIds.length === 0) return result;
-        try {
-          const [costs, retailRows] = await Promise.all([
-            productCosts.loadProductCosts({ vendorId, productVariantIds }).catch(() => new Map()),
-            pool.query<{ id: number; retail_cents: number | null }>(
-              `SELECT pv.id,
-                 CASE
-                   WHEN COALESCE((ROUND(rc.price::numeric * 100))::bigint, pv.price_cents::bigint) BETWEEN 0 AND 2147483647
-                     THEN COALESCE((ROUND(rc.price::numeric * 100))::int, pv.price_cents)
-                   ELSE NULL
-                 END AS retail_cents
-               FROM catalog.product_variants pv
-               LEFT JOIN LATERAL (
-                 SELECT sv.price FROM public.shopify_variants sv
-                 WHERE (pv.shopify_variant_id IS NOT NULL AND sv.id::text = pv.shopify_variant_id::text)
-                    OR (NULLIF(BTRIM(pv.sku), '') IS NOT NULL AND UPPER(sv.sku) = UPPER(pv.sku))
-                 ORDER BY CASE WHEN sv.id::text = pv.shopify_variant_id::text THEN 0 ELSE 1 END
-                 LIMIT 1
-               ) rc ON true
-               WHERE pv.id = ANY($1::int[])`,
-              [productVariantIds],
-            ).then((res) => res.rows).catch(() => []),
-          ]);
-          const retailById = new Map<number, number | null>();
-          for (const row of retailRows) {
-            retailById.set(
-              row.id,
-              typeof row.retail_cents === "number" && Number.isSafeInteger(row.retail_cents) && row.retail_cents >= 0
-                ? row.retail_cents
-                : null,
-            );
-          }
-          for (const variantId of productVariantIds) {
-            const cost = costs.get(variantId);
-            const fallbackRetail = retailById.get(variantId) ?? null;
-            result.set(variantId, {
-              unitCostCents: cost?.status === "available" ? (cost.unitCostCents ?? null) : null,
-              retailPriceCents: cost?.retailPriceCents ?? fallbackRetail,
-            });
-          }
-        } catch (err) {
-          logger.warn({
-            code: "DROPSHIP_CATALOG_PAGE_PRICING_UNAVAILABLE",
-            message: "Catalog page cost/retail preview could not be loaded; rendering rows without pricing columns.",
-            context: { vendorId, error: err instanceof Error ? err.message : String(err) },
-          });
-        }
-        return result;
-      },
-    },
+    pricing: createPgCatalogPagePricingReader(pool, productCosts, logger),
   });
 }
 
