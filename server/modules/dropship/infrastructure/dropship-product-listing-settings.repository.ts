@@ -74,10 +74,8 @@ const MAX_REPORTED_CONFLICTS = 100;
 const MAX_REPORTED_ISSUES = 10;
 /**
  * UTF-8 bytes of record JSON one bulk revision insert carries (plan PR 9, P9
- * (c)). Joining the parts can briefly need two copies of the statement
- * (up to 32 MiB for two-byte strings). Only the joined JSON and at most
- * one lookahead record are needed while the insert is in flight.
- * PostgreSQL refuses a jsonb array whose
+ * (c)). One writer-local buffer holds the statement, with at most one
+ * more record serialized for lookahead. PostgreSQL refuses a jsonb array whose
  * elements total more than 268,435,455 bytes (54000), far above this. A
  * product at the stored contract's largest values (20,000-character
  * main text, 4,000-character text above and below, 3-byte characters) is a
@@ -87,6 +85,13 @@ const MAX_REPORTED_ISSUES = 10;
  * the same number.
  */
 export const MAX_BULK_REVISION_PAYLOAD_BYTES = 8 * 1024 * 1024;
+/**
+ * Reserve space for each record after the first without mapping it early.
+ * The stored contract allows 28,000 text, 2,600 category, 1,080 shelf and
+ * 900 policy code units. Even at six JSON bytes per unit (\uXXXX), 256 KiB
+ * leaves over 60 KiB for field names, fixed values, ids and punctuation.
+ */
+const REVISION_RECORD_RESERVE_BYTES = 256 * 1024;
 const REQUEST_HASH_PATTERN = /^[a-f0-9]{64}$/;
 /** W6's and W12's operations; W7's `price_change_apply` has its own request schema below. */
 const BULK_OPERATIONS = ["product_settings_bulk", "category_settings_clear"] as const satisfies readonly ProductListingSettingsBulkInput["operation"][];
@@ -162,7 +167,7 @@ const BULK_REVISION_INSERT_SQL = `INSERT INTO dropship.dropship_product_listing_
      SELECT $1, $2, x.product_id, x.previous_revision_id, $3,
             ${PRODUCT_LISTING_SETTING_VALUE_COLUMNS.map((column) => `x.${column}`).join(", ")},
             x.child_key, $4, $5, $6, $7
-     FROM jsonb_to_recordset($8::jsonb) AS x(product_id integer, previous_revision_id integer,
+     FROM jsonb_to_recordset(convert_from($8::bytea,'UTF8')::jsonb) AS x(product_id integer, previous_revision_id integer,
        ${PRODUCT_LISTING_SETTING_VALUE_COLUMNS.map((column) => `${column} ${LISTING_SETTING_VALUE_COLUMN_TYPES[column]}`).join(", ")},
        child_key text)
      RETURNING id, product_id`;
@@ -540,10 +545,11 @@ async function insertBulkRevisions(
 ): Promise<Array<{ productId: number; revisionId: number }>> {
   const revisionIds = new Map<number, number>();
   let returnedCount = 0;
-  for (const recordsJson of bulkRevisionPayloads(changes, childKey)) {
+  // Each view borrows the same buffer. Await the query before advancing the generator.
+  for (const recordsUtf8 of bulkRevisionPayloads(changes, childKey)) {
     const inserted = await client.query<{ id: unknown; product_id: unknown }>(BULK_REVISION_INSERT_SQL, [
       scope.vendorId, scope.storeConnectionId, stamp.requestId, stamp.requestHash, scope.actor.actorType, scope.actor.actorId,
-      stamp.now, recordsJson,
+      stamp.now, recordsUtf8,
     ]);
     returnedCount += inserted.rows.length;
     for (const row of inserted.rows) revisionIds.set(returnedId(row.product_id), returnedId(row.id));
@@ -565,18 +571,14 @@ async function insertBulkRevisions(
 function* bulkRevisionPayloads(
   changes: readonly ProductChange[],
   childKey: (productId: number) => string,
-): Generator<string> {
+): Generator<Buffer> {
+  const OPEN = "[".charCodeAt(0);
+  const CLOSE = "]".charCodeAt(0);
+  const COMMA = ",".charCodeAt(0);
   const BRACKETS_BYTES = 2;
-  const parts: string[] = [];
-  let bytes = BRACKETS_BYTES;
-
-  function takePayload(): string {
-    const payload = `[${parts.join(",")}]`;
-    // A generator suspends at yield for the whole query. Drop the pieces before suspending, including on the last insert.
-    parts.length = 0;
-    bytes = BRACKETS_BYTES;
-    return payload;
-  }
+  const FIRST_RECORD_OFFSET = 1;
+  let bytes: Buffer | undefined;
+  let offset = FIRST_RECORD_OFFSET;
 
   for (const change of changes) {
     const part = JSON.stringify({
@@ -585,13 +587,39 @@ function* bulkRevisionPayloads(
       ...productValuesToColumns(change.after),
       child_key: childKey(change.productId),
     });
-    // Each part after the first adds a comma; counting one for every part keeps the bound safe.
-    const partBytes = Buffer.byteLength(part, "utf8") + 1;
-    if (parts.length > 0 && bytes + partBytes > MAX_BULK_REVISION_PAYLOAD_BYTES) yield takePayload();
-    parts.push(part);
-    bytes += partBytes;
+    const partBytes = Buffer.byteLength(part, "utf8");
+    if (partBytes + BRACKETS_BYTES > MAX_BULK_REVISION_PAYLOAD_BYTES) {
+      throw listingSettingsInvariantFailed("A revision record exceeds the payload limit.", { productId: change.productId, partBytes });
+    }
+    if (!bytes) {
+      const reserve = (changes.length - 1) * REVISION_RECORD_RESERVE_BYTES;
+      bytes = Buffer.alloc(Math.min(MAX_BULK_REVISION_PAYLOAD_BYTES, partBytes + BRACKETS_BYTES + reserve));
+      bytes[0] = OPEN;
+    }
+    // Offset counts the opening bracket instead of the first comma. Preserve
+    // the prior budget of both brackets plus one comma per record.
+    const budget = BRACKETS_BYTES + offset + partBytes + 1;
+    if (offset > FIRST_RECORD_OFFSET && budget > MAX_BULK_REVISION_PAYLOAD_BYTES) {
+      bytes[offset++] = CLOSE;
+      yield bytes.subarray(0, offset);
+      offset = FIRST_RECORD_OFFSET;
+    }
+    if (offset > FIRST_RECORD_OFFSET) bytes[offset++] = COMMA;
+    if (offset + partBytes >= bytes.length) {
+      throw listingSettingsInvariantFailed("A revision and its closing bracket exceed the reserved space.", {
+        productId: change.productId, partBytes, offset, capacity: bytes.length,
+      });
+    }
+    const written = bytes.write(part, offset, partBytes, "utf8");
+    if (written !== partBytes) {
+      throw listingSettingsInvariantFailed("Incomplete UTF-8 revision record.", { productId: change.productId, partBytes, written });
+    }
+    offset += written;
   }
-  if (parts.length > 0) yield takePayload();
+  if (bytes) {
+    bytes[offset++] = CLOSE;
+    yield bytes.subarray(0, offset);
+  }
 }
 
 // ---------------------------------------------------------------------------
