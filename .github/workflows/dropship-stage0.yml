@@ -16,7 +16,7 @@ jobs:
   offline:
     name: Dropship isolated rehearsal
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,18 +37,30 @@ jobs:
         # Use the same pinned image as the CI PostgreSQL services. Bypass its
         # entrypoint so only the rehearsal can initialize a database.
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           POSTGRES_IMAGE: mirror.gcr.io/library/postgres:17@sha256:2c8b5bd9fc09bfde001dd6a6f7cd19294a20be098d555b64c945a1de8a233a49
         run: |
           git rev-parse HEAD
+          # Default to measuring on manual runs or when the comparison cannot be made.
+          check_bulk=1
+          if [ -n "$BASE_SHA" ] && git diff --quiet "$BASE_SHA" HEAD -- \
+            'server/modules/dropship/*/*listing*setting*' \
+            'server/modules/dropship/application/dropship-listing-products-bulk-service.ts' \
+            'server/modules/dropship/__tests__/*/*listing*setting*' \
+            'shared/dropship/*listing*setting*' scripts/dropship-stage0/run.mjs \
+            .github/workflows/dropship-stage0.yml; then
+            check_bulk=
+          fi
           docker run --rm --network=none --user=postgres --cap-drop=ALL \
             --security-opt=no-new-privileges --read-only \
-            --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=1g \
+            --env CHECK_BULK_MEMORY="$check_bulk" \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=3g \
             --mount "type=bind,src=$(realpath "$(command -v node)"),dst=/usr/local/bin/node,readonly" \
             --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/workspace,readonly" \
             --workdir /workspace --entrypoint /bin/sh "$POSTGRES_IMAGE" -ec '
               node scripts/dropship-stage0/verify-network.mjs
               node --test --test-concurrency=1 scripts/dropship-monitor/*.test.mjs scripts/dropship-monitor/receiver/*.test.mjs test/dropship-stage0/*.test.mjs
-              node scripts/dropship-stage0/run.mjs
+              node scripts/dropship-stage0/run.mjs ${CHECK_BULK_MEMORY:+--bulk-memory}
               node scripts/dropship-release-checks/run.mjs
               node scripts/dropship-stage0/verify-network.mjs
             '

@@ -51,7 +51,12 @@ const required = [
   "client/src/lib/__tests__/dropship-ops-surface.test.ts",
   "client/src/pages/dropship/__tests__/DropshipPortalSettings.test.ts",
 ];
-const additional = process.argv.slice(2);
+// Opt in explicitly. Never inherit diagnostic settings or database credentials from the caller.
+const bulkMemory = process.argv[2] === "--bulk-memory";
+const additional = process.argv.slice(bulkMemory ? 3 : 2);
+if (bulkMemory) {
+  additional.push("server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts");
+}
 for (const path of additional) {
   if (!/^server\/modules\/[\w-]+\/__tests__\/(unit|integration)\/[\w.-]+\.test\.ts$/.test(path)
       || realpathSync(join(root, path)) !== join(root, path)) throw new Error("Invalid Stage 0 test path");
@@ -102,6 +107,7 @@ try {
       cwd: root, stdio: "inherit", windowsHide: true,
       env: {
         ...env, ...database, NODE_ENV: "test", DISABLE_SCHEDULERS: "true", CI: "true",
+        ...(bulkMemory ? { DROPSHIP_W6_HEAP_DIAGNOSTICS: "1" } : {}),
         STAGE0_FILES: JSON.stringify(files), STAGE0_AUDIT: audit, STAGE0_REPORT: report,
       },
     });

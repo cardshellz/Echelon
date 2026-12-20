@@ -1,6 +1,7 @@
 import { hasOutstandingStoreWork } from "./dropship-withdrawal-orders";
 import type { Pool, PoolClient } from "pg";
 import { isDeepStrictEqual } from "node:util";
+import type { DropshipClock } from "../application/dropship-ports";
 import type { WithdrawalClaim, WithdrawalRepository } from "../application/dropship-withdrawal-service";
 import type { WithdrawalResult, WithdrawalTarget } from "../application/dropship-withdrawal-provider";
 import { auditWithdrawal, managedListingPredicate } from "./dropship-withdrawal-queue";
@@ -28,13 +29,16 @@ async function lockStore(c: PoolClient, storeId: number): Promise<StoreRow> {
   return storeSchema.parse(result.rows[0]);
 }
 
-async function resume(c: PoolClient, claim: WithdrawalClaim) {
+async function resume(c: PoolClient, claim: WithdrawalClaim, now: Date) {
   // Always take the store lock first, including rechecks and settlement.
   const store = await lockStore(c, claim.storeId);
+  // At the lease deadline claim() may already issue the next version. Expiry
+  // alone ends this worker's authority, even when the replacement is offline.
   const locked = await c.query(
     `SELECT * FROM dropship.dropship_store_withdrawals
-    WHERE id=$1 AND version=$2 AND state='pending' AND store_connection_id=$3 AND vendor_id=$4 FOR UPDATE`,
-    [claim.id, claim.version, claim.storeId, claim.vendorId],
+    WHERE id=$1 AND version=$2 AND state='pending' AND store_connection_id=$3 AND vendor_id=$4
+      AND next_at>$5 FOR UPDATE`,
+    [claim.id, claim.version, claim.storeId, claim.vendorId, now],
   );
   return locked.rowCount ? { store, w: requestSchema.parse(locked.rows[0]) } : null;
 }
@@ -145,7 +149,7 @@ async function nextAction(
 }
 
 export class PgWithdrawalRepository implements WithdrawalRepository {
-  constructor(private readonly pool: Pool) {}
+  constructor(private readonly pool: Pool, private readonly clock: DropshipClock) {}
   private async transaction<T>(work: (c: PoolClient) => Promise<T>): Promise<T> {
     const c = await this.pool.connect();
     try {
@@ -195,28 +199,33 @@ export class PgWithdrawalRepository implements WithdrawalRepository {
   async authorizeSend(claim: WithdrawalClaim, now: Date): Promise<boolean> {
     const action = claim.action;
     if (action.kind !== "item" || action.target.verifyOnly) return false;
-    return this.transaction(async (c) => {
-      const current = await resume(c, claim);
+    const deadline = await this.transaction(async (c) => {
+      const current = await resume(c, claim, now);
       if (!current || !eligible(current.w, current.store) || !(await unchanged(c, current.w, action.target)))
-        return false;
+        return null;
+      // Pool and row lock waits may have consumed the rest of the lease.
+      const reservedAt = this.clock.now();
+      if (!(reservedAt < current.w.next_at)) return null;
       const saved = await c.query(
         `UPDATE dropship.dropship_store_withdrawal_items SET sent_at=$3
         WHERE request_id=$1 AND listing_id=$2 AND sent_at IS NULL AND NOT verification_only AND state='pending'`,
-        [claim.id, action.target.listingId, now],
+        [claim.id, action.target.listingId, reservedAt],
       );
-      if (saved.rowCount !== 1) return false;
-      await this.audit(c, claim, "listing_withdrawal_send_reserved", now, {
+      if (saved.rowCount !== 1) return null;
+      await this.audit(c, claim, "listing_withdrawal_send_reserved", reservedAt, {
         listingId: action.target.listingId,
         from: "pending",
         to: "verify_only",
       });
-      return true;
+      return current.w.next_at;
     });
+    // A late commit leaves a durable verification-only marker, never a new send grant.
+    return deadline !== null && this.clock.now() < deadline;
   }
 
   async settle(claim: WithdrawalClaim, result: WithdrawalResult, now: Date, due: Date): Promise<void> {
     await this.transaction(async (c) => {
-      const current = await resume(c, claim);
+      const current = await resume(c, claim, now);
       if (!current) return;
       const { w, store } = current;
       const action = claim.action;
@@ -227,6 +236,7 @@ export class PgWithdrawalRepository implements WithdrawalRepository {
         outcome = { kind: "review", code: "WITHDRAWAL_SCOPE_CHANGED" };
       }
       if (listingId !== null) {
+        if (!(this.clock.now() < w.next_at)) return;
         const state = outcome.kind === "retry" ? "pending" : outcome.kind;
         // Observing an already-ended listing needs no send. Never let a later
         // retry or review turn that confirmation into permission to write.
@@ -247,7 +257,8 @@ export class PgWithdrawalRepository implements WithdrawalRepository {
           );
           if (saved.rowCount !== 1) throw new Error("WITHDRAWAL_LISTING_MOVED");
         }
-        await c.query(`UPDATE dropship.dropship_store_withdrawals SET next_at=$2,updated_at=$3 WHERE id=$1`, [
+        // Retire the version whenever next_at becomes a retry time instead of a lease deadline.
+        await c.query(`UPDATE dropship.dropship_store_withdrawals SET version=version+1,next_at=$2,updated_at=$3 WHERE id=$1`, [
           w.id,
           due,
           now,
@@ -274,6 +285,8 @@ export class PgWithdrawalRepository implements WithdrawalRepository {
         else if (await hasOutstandingStoreWork(c, store, w.started_at))
           outcome = { kind: "review", code: "ORDERS_NEED_REVIEW" };
       }
+      // Final identity and order checks may also have waited for locks.
+      if (!(this.clock.now() < w.next_at)) return;
       const state = outcome.kind === "confirmed" ? "finished" : outcome.kind === "retry" ? "pending" : "review";
       if (state === "finished" && w.scope === "disconnect") {
         const saved = await c.query(
@@ -288,7 +301,7 @@ export class PgWithdrawalRepository implements WithdrawalRepository {
       }
       await c.query(
         `UPDATE dropship.dropship_store_withdrawals SET state=$2,last_code=$3,next_at=$4,updated_at=$5,
-          check_attempts=check_attempts+1,finished_at=$6
+          version=version+1,check_attempts=check_attempts+1,finished_at=$6
           WHERE id=$1`,
         [w.id, state, outcome.code, due, now, state === "finished" ? now : null],
       );

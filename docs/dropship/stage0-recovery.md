@@ -1,6 +1,6 @@
 # Stage 0 · Reconnection and marketplace listing removal
 
-**Connected testing is on hold.** The first local rehearsal covered Echelon commit `332899e93` on `codex/dropship-recovery-withdrawal`, based on `3b06d098c`. [Draft PR #2238](https://github.com/cardshellz/Echelon/pull/2238) owns the migration. The branch remains under review.
+**Connected testing is on hold.** The first local rehearsal covered Echelon commit `332899e93` on `codex/dropship-recovery-withdrawal`, based on `3b06d098c`. [PR #2238](https://github.com/cardshellz/Echelon/pull/2238) merged at `e2b09f60a` and owns the migration. The subsequent memory and withdrawal changes require their own review.
 
 ## What changed
 
@@ -52,6 +52,66 @@ Only `modules/dropship` owns writes to the request, item and recheck tables. The
 The [PostgreSQL job on 8b01b4eae](https://github.com/cardshellz/Echelon/actions/runs/50630407102/job/156228339108) passed all seven vendor catalog checks, including the page over 30,000 sizes. The same job failed the membership disconnect scenario because the older isolated fixture lacked the withdrawal tables. The fixture now installs the tracking and withdrawal migrations and the unmatched-order table with its actual constraints. The three isolated membership tests passed locally. The grace test checks the exact deadline, absence of a queued removal for an empty store, continued token access during grace and credential purge at expiry.
 
 The [mixed-platform listing test](https://github.com/cardshellz/Echelon/actions/runs/50630407102/job/156228339091) failed on a missing Shopify domain. The test database now includes the seller identity fields and installs the withdrawal migration through the release executor. The save echoes the preview hash. The test checks that a Shopify removal is queued once, stays unchanged on replay and is superseded when the vendor reselects the item before send. The eBay end requests and audit sequence are still checked. All 80 listing-end cases passed in a separate guarded PostgreSQL 17 cluster. Only that disposable fixture role had permission to create its per-suite databases.
+
+## Bulk listing edits
+
+`saveProductListingSettingsBulkWithClient` validates and locks the product set before writing.
+`insertBulkRevisions` now projects each change as it builds one bounded payload.
+`bulkRevisionPayloads` discards the per-row strings before the query suspends. The writer
+keeps the 8 MiB UTF-8 statement limit, revision ordering, child keys, audited fields and
+the surrounding transaction. The unit regression stopped on the second insert and used
+to see all 250 mapped rows when the first query could require at most 89.
+
+Run [the isolated memory check](../../scripts/dropship-stage0/README.md) with
+`node scripts/dropship-stage0/run.mjs --bulk-memory`. PostgreSQL 17.11 on Windows,
+Node 24.19.0, 10,000 products, 30,000,000 stored text bytes and 157 bytes of eBay
+values per row gave the following observations. Each measurement used a fresh cluster.
+
+| Version | Retained growth at inserts and commit | Sampled allocation peak |
+| --- | ---: | ---: |
+| Original diagnostic on #2238 | 140.1 MiB | 240.5 MiB |
+| Repeat before the change | 124.3 MiB | 324.5 MiB |
+| Streaming writer | 102.0 MiB | 266.4 MiB |
+| Streaming writer in the expanded rehearsal | 102.0 MiB | 262.2 MiB |
+
+The opt-in tests now check the combined edit and all six text cases against the 128 MiB
+retained-growth limit using unrounded bytes. These samples can miss synchronous peaks
+during a join. They do not cap process RSS. P08 still needs sustained concurrent load
+with the full pricing and packaging dependencies on the deployment platform.
+
+## Rollback and recovery
+
+**Block a return to Echelon v3705 or earlier and Club v1629 or earlier.** In isolated
+tests the v3705 cancellation code requested one simulated cancellation after reconnect.
+Its disconnect code entered grace with a pending removal. Echelon v3699 attempted
+a simulated OMS stop before a conflicting command rolled back. Club v1629 attempted
+a simulated subscription cancellation before a deliberately failed deletion. Even
+a failed provider response left a canceled local status. Retired handlers avoided
+the calls. The Club v1631 lifecycle and route matched the exercised protected source.
+
+1. Prefer a forward repair preserving retired resets, reconnect controls, withdrawal
+   tables and worker checks. Run the [source comparison](../../scripts/dropship-stage0/README.md#compare-rollback-sources-before-scheduling-a-release)
+   on both repositories. An older migration runner accepted the newer database with
+   zero migrations applied. This step cannot rely on release SQL to reject old code.
+2. Before switching versions, verify enforced ingress denial of both legacy reset routes
+   including the direct origin. Block incompatible staff and scheduled writes, drain
+   all web and worker processes with older code, and account for in-flight calls.
+   Keep the controls in place throughout recovery. If these conditions cannot be
+   established, stop the switch and review affected work without replaying it.
+3. Verify the candidate artifact, environment, schema hashes, dispatch gates, queues,
+   identity and last clean order polls. Heroku can restore an earlier configuration
+   while retaining the database. Check [Heroku release behavior](https://devcenter.heroku.com/articles/releases#rollback).
+   A manual platform rollback can bypass this repository's source comparison.
+4. Reconcile unknown marketplace outcomes by reading the target. A committed send
+   reservation permits verification only. In `PgWithdrawalRepository`, `resume` now
+   checks both version and deadline. `authorizeSend` rechecks the clock after waits
+   and commit. `settle` checks again before applying an outcome and advances the
+   version on retry. A retry timestamp cannot reauthorize an expired claim.
+5. Confirm release identities for every running process and verify real worker health
+   separately. On December 20 around 14:40 UTC, Heroku reported Echelon v3706 web and
+   inventory capture, Club v1631 web and Archon v528 web up with matching release IDs.
+   This snapshot predates the follow-up fixes and cannot prove permanent exclusion of
+   a stale process. No production rollback or destructive reset was attempted.
 
 ## Before a connected test
 

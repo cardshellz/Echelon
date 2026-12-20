@@ -57,9 +57,12 @@ test("PR rehearsal retains the repository's pinned PostgreSQL image and both che
   const image = workflow("ci").match(/image: (mirror\.gcr\.io\/library\/postgres:17@sha256:[a-f0-9]{64})/)[1];
   const job = workflow("dropship-stage0");
   assert.ok(job.includes("POSTGRES_IMAGE: " + image));
+  assert.ok(job.includes('check_bulk=1'));
+  assert.ok(job.includes('--env CHECK_BULK_MEMORY="$check_bulk"'));
+  assert.ok(job.includes('server/modules/dropship/*/*listing*setting*'));
   assert.match(job, /docker run --rm --network=none --user=postgres --cap-drop=ALL/);
   assert.match(job, /--security-opt=no-new-privileges --read-only/);
   assert.match(job, /--entrypoint \/bin\/sh "\$POSTGRES_IMAGE" -ec/);
   assert.deepEqual([...job.matchAll(/^ +node scripts\/dropship-stage0\/(.+)$/gm)].map(match => match[1]),
-    ["verify-network.mjs", "run.mjs", "verify-network.mjs"]);
+    ["verify-network.mjs", "run.mjs ${CHECK_BULK_MEMORY:+--bulk-memory}", "verify-network.mjs"]);
 });

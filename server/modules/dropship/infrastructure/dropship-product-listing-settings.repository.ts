@@ -74,11 +74,10 @@ const MAX_REPORTED_CONFLICTS = 100;
 const MAX_REPORTED_ISSUES = 10;
 /**
  * UTF-8 bytes of record JSON one bulk revision insert carries (plan PR 9, P9
- * (c)). The writer holds one statement's JSON at a time, as its parts and
- * then the joined text, so this bounds the JSON in the heap at about two
- * chunks whatever the product count: up to 32 MiB, since a string with any
- * character above U+00FF is held at two bytes per character (the earlier
- * 64 MiB allowed about 256 MiB). PostgreSQL refuses a jsonb array whose
+ * (c)). Joining the parts can briefly need two copies of the statement
+ * (up to 32 MiB for two-byte strings). Only the joined JSON and at most
+ * one lookahead record are needed while the insert is in flight.
+ * PostgreSQL refuses a jsonb array whose
  * elements total more than 268,435,455 bytes (54000), far above this. A
  * product at the stored contract's largest values (20,000-character
  * main text, 4,000-character text above and below, 3-byte characters) is a
@@ -539,15 +538,9 @@ async function insertBulkRevisions(
   changes: readonly ProductChange[],
   childKey: (productId: number) => string,
 ): Promise<Array<{ productId: number; revisionId: number }>> {
-  const records = changes.map((change) => ({
-    product_id: change.productId,
-    previous_revision_id: change.before?.revisionId ?? null,
-    ...productValuesToColumns(change.after),
-    child_key: childKey(change.productId),
-  }));
   const revisionIds = new Map<number, number>();
   let returnedCount = 0;
-  for (const recordsJson of jsonArrayChunks(records, MAX_BULK_REVISION_PAYLOAD_BYTES)) {
+  for (const recordsJson of bulkRevisionPayloads(changes, childKey)) {
     const inserted = await client.query<{ id: unknown; product_id: unknown }>(BULK_REVISION_INSERT_SQL, [
       scope.vendorId, scope.storeConnectionId, stamp.requestId, stamp.requestHash, scope.actor.actorType, scope.actor.actorId,
       stamp.now, recordsJson,
@@ -565,28 +558,40 @@ async function insertBulkRevisions(
 }
 
 /**
- * The records as JSON array texts of at most `maxBytes` UTF-8 bytes each, in
- * order, built one chunk at a time so only one chunk's text is held. A record
- * is never split; one larger than `maxBytes` (none is, under the stored
- * contract) goes alone.
+ * Map each change to columns only when serializing it. The next record's
+ * UTF-8 size decides whether it fits the current statement. No record is
+ * split (even the largest allowed record fits a statement).
  */
-function* jsonArrayChunks(records: readonly unknown[], maxBytes: number): Generator<string> {
+function* bulkRevisionPayloads(
+  changes: readonly ProductChange[],
+  childKey: (productId: number) => string,
+): Generator<string> {
   const BRACKETS_BYTES = 2;
-  let parts: string[] = [];
+  const parts: string[] = [];
   let bytes = BRACKETS_BYTES;
-  for (const record of records) {
-    const part = JSON.stringify(record);
+
+  function takePayload(): string {
+    const payload = `[${parts.join(",")}]`;
+    // A generator suspends at yield for the whole query. Drop the pieces before suspending, including on the last insert.
+    parts.length = 0;
+    bytes = BRACKETS_BYTES;
+    return payload;
+  }
+
+  for (const change of changes) {
+    const part = JSON.stringify({
+      product_id: change.productId,
+      previous_revision_id: change.before?.revisionId ?? null,
+      ...productValuesToColumns(change.after),
+      child_key: childKey(change.productId),
+    });
     // Each part after the first adds a comma; counting one for every part keeps the bound safe.
     const partBytes = Buffer.byteLength(part, "utf8") + 1;
-    if (parts.length > 0 && bytes + partBytes > maxBytes) {
-      yield `[${parts.join(",")}]`;
-      parts = [];
-      bytes = BRACKETS_BYTES;
-    }
+    if (parts.length > 0 && bytes + partBytes > MAX_BULK_REVISION_PAYLOAD_BYTES) yield takePayload();
     parts.push(part);
     bytes += partBytes;
   }
-  if (parts.length > 0) yield `[${parts.join(",")}]`;
+  if (parts.length > 0) yield takePayload();
 }
 
 // ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ const disposable = process.env.ECHELON_TEST_DATABASE_DISPOSABLE === "true";
 const migration = "migrations/900000092000022380001_dropship_store_withdrawal.sql";
 const first = Date.parse("2026-12-19T15:00:00Z");
 const graceMs = 72 * 60 * 60 * 1000;
+const maxPoolConnections = 5;
 
 describe.skipIf(!disposable || !url).sequential("planned marketplace withdrawal with PostgreSQL", () => {
   let pool: pg.Pool;
@@ -20,6 +21,7 @@ describe.skipIf(!disposable || !url).sequential("planned marketplace withdrawal 
   let stores: PgDropshipStoreConnectionRepository;
   let time = first;
   const clock = { now: () => new Date(time) };
+  let afterQuery: ((sql: string) => void) | undefined;
   const notify = vi.fn();
   const withdraw = vi.fn<WithdrawalProvider["withdraw"]>();
   const checkOrders = vi.fn<NonNullable<WithdrawalProvider["checkOrders"]>>();
@@ -46,7 +48,7 @@ describe.skipIf(!disposable || !url).sequential("planned marketplace withdrawal 
     pool = new pg.Pool({
       connectionString: url,
       ssl: false,
-      max: 5,
+      max: maxPoolConnections,
       statement_timeout: 5000,
       connectionTimeoutMillis: 3000,
     });
@@ -87,13 +89,17 @@ describe.skipIf(!disposable || !url).sequential("planned marketplace withdrawal 
       connect: async () => {
         const c = await pool.connect();
         return {
-          query: (text: string, values?: unknown[]) => c.query(qualify(text), values),
+          query: async (text: string, values?: unknown[]) => {
+            const result = await c.query(qualify(text), values);
+            afterQuery?.(text);
+            return result;
+          },
           release: () => c.release(),
         };
       },
     } as unknown as pg.Pool;
     stores = new PgDropshipStoreConnectionRepository(scoped);
-    repository = new PgWithdrawalRepository(scoped);
+    repository = new PgWithdrawalRepository(scoped, clock);
     service = new DropshipWithdrawalService({
       repo: repository,
       providers: { ebay: provider, shopify: provider },
@@ -107,6 +113,7 @@ describe.skipIf(!disposable || !url).sequential("planned marketplace withdrawal 
   });
   beforeEach(async () => {
     time = first;
+    afterQuery = undefined;
     notify.mockReset();
     withdraw.mockReset().mockImplementation(async (_target, grant) => {
       if (!(await grant())) return { kind: "review", code: "LOST_CLAIM" };
@@ -266,6 +273,201 @@ describe.skipIf(!disposable || !url).sequential("planned marketplace withdrawal 
     await service.tick();
     await repository.settle(claim!, { kind: "review", code: "STALE" }, clock.now(), clock.now());
     expect((await profile()).withdrawal?.confirmed).toBe(1);
+  });
+
+  async function leaseDeadlineMs(): Promise<number> {
+    const result = await query("SELECT next_at FROM dropship.dropship_store_withdrawals");
+    expect(result.rowCount).toBe(1);
+    return result.rows[0].next_at.getTime();
+  }
+
+  // Advance the injected clock as a real PostgreSQL response arrives, avoiding sleeps or timing races.
+  function expireOnResponse(statement: string, deadline: number) {
+    afterQuery = (sql) => {
+      if (!sql.includes(statement)) return;
+      time = deadline;
+      afterQuery = undefined;
+    };
+  }
+
+  it("denies a send and a late outcome at lease expiry even before another worker claims", async () => {
+    await start();
+    const claim = await repository.claim(clock.now());
+    if (claim?.action.kind !== "item") throw new Error("Expected an initial listing claim");
+    time = await leaseDeadlineMs();
+    expect(await repository.authorizeSend(claim, clock.now())).toBe(false);
+    await repository.settle(claim, { kind: "confirmed", code: "EXPIRED" }, clock.now(), clock.now());
+    expect((await query(`SELECT state,sent_at,checked_at,attempts FROM dropship.dropship_store_withdrawal_items`)).rows)
+      .toEqual([{ state: "pending", sent_at: null, checked_at: null, attempts: 0 }]);
+    expect((await query("SELECT event_type FROM dropship.dropship_audit_events")).rows)
+      .toEqual([{ event_type: "listing_withdrawal_requested" }]);
+    await service.tick();
+    expect(withdraw).toHaveBeenCalledTimes(1);
+    expect((await profile()).withdrawal?.confirmed).toBe(1);
+  });
+
+  it("denies a reservation queued for a database connection past the deadline", async () => {
+    await start();
+    const claim = await repository.claim(clock.now());
+    if (claim?.action.kind !== "item") throw new Error("Expected a listing claim");
+    const deadline = await leaseDeadlineMs();
+    const held: pg.PoolClient[] = [];
+    let grant: Promise<boolean>;
+    try {
+      while (held.length < maxPoolConnections) held.push(await pool.connect());
+      grant = repository.authorizeSend(claim, clock.now());
+      expect(pool.waitingCount).toBe(1);
+      time = deadline;
+    } finally {
+      for (const client of held) client.release();
+    }
+    expect(await grant).toBe(false);
+    expect((await query("SELECT sent_at FROM dropship.dropship_store_withdrawal_items")).rows)
+      .toEqual([{ sent_at: null }]);
+  });
+
+  it.each(["send", "settle"])("rechecks the lease after obtaining listing locks before %s", async (operation) => {
+    await start();
+    const claim = await repository.claim(clock.now());
+    if (claim?.action.kind !== "item") throw new Error("Expected a listing claim");
+    const deadline = await leaseDeadlineMs();
+    expireOnResponse("FOR UPDATE OF l,wi", deadline);
+    if (operation === "send") {
+      expect(await repository.authorizeSend(claim, clock.now())).toBe(false);
+    } else {
+      await repository.settle(claim, { kind: "confirmed", code: "LATE_LOCK" }, clock.now(), clock.now());
+    }
+    expect(time).toBe(deadline);
+    expect((await query("SELECT state,sent_at,checked_at FROM dropship.dropship_store_withdrawal_items")).rows)
+      .toEqual([{ state: "pending", sent_at: null, checked_at: null }]);
+    expect((await query("SELECT event_type FROM dropship.dropship_audit_events")).rows)
+      .toEqual([{ event_type: "listing_withdrawal_requested" }]);
+  });
+
+  it("keeps the committed reservation but denies the provider when commit consumes the lease", async () => {
+    await start();
+    const grants: boolean[] = [];
+    withdraw.mockImplementationOnce(async (_target, grant) => {
+      expireOnResponse("COMMIT", await leaseDeadlineMs());
+      grants.push(await grant());
+      return { kind: "review", code: "SEND_DENIED" };
+    });
+    await service.tick();
+    expect(grants).toEqual([false]);
+    expect((await query("SELECT state,sent_at,checked_at FROM dropship.dropship_store_withdrawal_items")).rows)
+      .toEqual([{ state: "pending", sent_at: new Date(first), checked_at: null }]);
+    const retry = await repository.claim(clock.now());
+    if (retry?.action.kind !== "item") throw new Error("Expected a read-only recovery claim");
+    expect(retry.action.target.verifyOnly).toBe(true);
+    expect(await repository.authorizeSend(retry, clock.now())).toBe(false);
+    expect((await query(`SELECT 1 FROM dropship.dropship_audit_events
+      WHERE event_type='listing_withdrawal_send_reserved'`)).rowCount).toBe(1);
+  });
+
+  it("keeps the store connected if the final order read consumes the lease", async () => {
+    await start();
+    await service.tick();
+    time += 60_000;
+    await recordPoll();
+    const claim = await repository.claim(clock.now());
+    if (claim?.action.kind !== "ebayPoll") throw new Error("Expected the final order check");
+    const deadline = await leaseDeadlineMs();
+    expireOnResponse("FROM dropship.dropship_marketplace_tracking_pushes", deadline);
+    await repository.settle(claim, { kind: "confirmed", code: "FINAL_POLL_RECORDED" }, clock.now(), clock.now());
+    expect(time).toBe(deadline);
+    expect(await profile()).toMatchObject({ status: "connected", withdrawal: { state: "pending", confirmed: 1 } });
+    expect((await query("SELECT finished_at FROM dropship.dropship_store_withdrawals")).rows)
+      .toEqual([{ finished_at: null }]);
+  });
+
+  it("does not let a settled claim reuse the retry delay as a fresh lease", async () => {
+    await start();
+    const claim = await repository.claim(clock.now());
+    if (claim?.action.kind !== "item") throw new Error("Expected a listing claim");
+    const retryAt = new Date(time + 30_000);
+    await repository.settle(claim, { kind: "retry", code: "READ_TIMEOUT" }, clock.now(), retryAt);
+    expect(await repository.authorizeSend(claim, clock.now())).toBe(false);
+    await repository.settle(claim, { kind: "confirmed", code: "STALE" }, clock.now(), clock.now());
+    expect(await repository.claim(clock.now())).toBeNull();
+    time = retryAt.getTime();
+    await service.tick();
+    expect(withdraw).toHaveBeenCalledTimes(1);
+    expect((await profile()).withdrawal?.confirmed).toBe(1);
+  });
+
+  it("retains the send marker after expiry and waits for a paid unfulfilled order on restart", async () => {
+    await start();
+    const claim = await repository.claim(clock.now());
+    if (claim?.action.kind !== "item") throw new Error("Expected a listing claim");
+    expect(await repository.authorizeSend(claim, clock.now())).toBe(true);
+    time += 121_000;
+    await repository.settle(claim, { kind: "confirmed", code: "LATE_RESPONSE" }, clock.now(), clock.now());
+    expect((await query("SELECT state,sent_at,checked_at FROM dropship.dropship_store_withdrawal_items")).rows)
+      .toEqual([{ state: "pending", sent_at: new Date(first), checked_at: null }]);
+    await query("INSERT INTO dropship.dropship_order_intake VALUES(1,2,'accepted',$1,11,12,13,NULL,$1)", [clock.now()]);
+    await query(`
+      INSERT INTO dropship.dropship_order_economics_snapshots VALUES(11,345,'USD');
+      INSERT INTO dropship.dropship_wallet_ledger VALUES(1,'settled','USD','11','order_intake','order_debit',-345);
+      INSERT INTO oms.oms_orders VALUES(13,12,'partial')`);
+    const grants: boolean[] = [];
+    withdraw.mockImplementationOnce(async (_target, grant) => {
+      grants.push(await grant());
+      return { kind: "confirmed", code: "OBSERVED_OFF_SALE" };
+    });
+    await service.tick();
+    expect(withdraw).toHaveBeenCalledTimes(1);
+    expect(withdraw.mock.calls[0][0].verifyOnly).toBe(true);
+    expect(grants).toEqual([false]);
+    time += 60_000;
+    await recordPoll();
+    await service.tick();
+    expect(await profile()).toMatchObject({ status: "connected", withdrawal: { state: "review", confirmed: 1 } });
+    expect((await query("SELECT last_code FROM dropship.dropship_store_withdrawals")).rows)
+      .toEqual([{ last_code: "ORDERS_NEED_REVIEW" }]);
+    expect((await query("SELECT status,amount_cents FROM dropship.dropship_wallet_ledger")).rows)
+      .toEqual([{ status: "settled", amount_cents: -345 }]);
+    expect((await query(`SELECT 1 FROM dropship.dropship_audit_events
+      WHERE event_type='listing_withdrawal_send_reserved'`)).rowCount).toBe(1);
+  });
+
+  it("requires a fresh Shopify order check when the final response outlives its lease", async () => {
+    await shopify();
+    await start();
+    await service.tick();
+    time += 60_000;
+    checkOrders.mockImplementationOnce(async () => {
+      time += 121_000;
+      return { kind: "confirmed", code: "LATE_ORDER_CHECK" };
+    });
+    await service.tick();
+    expect(await profile()).toMatchObject({ status: "connected", withdrawal: { state: "pending" } });
+    checkOrders.mockResolvedValueOnce({ kind: "review", code: "RECENT_SALE" });
+    await service.tick();
+    expect(checkOrders).toHaveBeenCalledTimes(2);
+    expect(withdraw).toHaveBeenCalledTimes(1);
+    expect(await profile()).toMatchObject({ status: "connected", withdrawal: { state: "review" } });
+  });
+
+  it("rolls back a legacy failed push requeue while the disconnect awaits review", async () => {
+    await query(`INSERT INTO dropship.dropship_listing_push_jobs VALUES(8,1,2,'failed');
+      INSERT INTO dropship.dropship_listing_push_job_items VALUES(9,3,8,4,'failed','{}')`);
+    await start();
+    withdraw.mockResolvedValueOnce({ kind: "review", code: "REMOTE_UNCERTAIN" });
+    await service.tick();
+    await service.tick();
+    expect((await profile()).withdrawal?.state).toBe("review");
+    // Exercise the status transitions and listing timestamp in one implicit transaction, in
+    // the order used by dropship-listing-push-ops.repository.ts for a live listing.
+    await expect(query(`
+      UPDATE dropship.dropship_listing_push_job_items SET status='queued' WHERE id=9 AND status='failed';
+      UPDATE dropship.dropship_vendor_listings SET updated_at='2026-12-19T15:00:00Z' WHERE id=3;
+      UPDATE dropship.dropship_listing_push_jobs SET status='queued' WHERE id=8 AND status='failed'`))
+      .rejects.toMatchObject({ code: "23514", message: "DROPSHIP_STORE_WITHDRAWAL_PENDING" });
+    expect((await query(`SELECT j.status AS job,i.status AS item,l.status AS listing,l.updated_at
+      FROM dropship.dropship_listing_push_jobs j JOIN dropship.dropship_listing_push_job_items i ON i.job_id=j.id
+      JOIN dropship.dropship_vendor_listings l ON l.id=i.listing_id WHERE j.id=8`)).rows)
+      .toEqual([{ job: "failed", item: "failed", listing: "active", updated_at: null }]);
+    expect(await profile()).toMatchObject({ status: "connected", withdrawal: { state: "review", review: 1 } });
   });
 
   it("revalidates the exact seller at send and never claims a changed store as finished", async () => {
