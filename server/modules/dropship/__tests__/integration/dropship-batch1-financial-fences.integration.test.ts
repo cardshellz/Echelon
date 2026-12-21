@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { config } from "dotenv";
+import express from "express";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -8,13 +10,15 @@ import {
   type DropshipWalletFundingProvider,
 } from "../../application/dropship-wallet-service";
 import { DropshipReturnService } from "../../application/dropship-return-service";
-import type { DropshipReturnPolicyService } from "../../application/dropship-return-policy-service";
+import type { DropshipNoInspectionReviewService } from "../../application/dropship-no-inspection-review-service";
+import { DropshipReturnPolicyService } from "../../application/dropship-return-policy-service";
 import type { DropshipVendorProvisioningService } from "../../application/dropship-vendor-provisioning-service";
 import { PgDropshipWalletRepository } from "../../infrastructure/dropship-wallet.repository";
 import { PgDropshipUsdcDepositRepository } from "../../infrastructure/dropship-usdc-deposit.repository";
 import { PgDropshipNoInspectionReviewRepository } from "../../infrastructure/dropship-no-inspection-review.repository";
 import { postMarketplaceCancelRefundWithClient } from "../../infrastructure/dropship-marketplace-order-cancel.repository";
 import { PgDropshipReturnRepository } from "../../infrastructure/dropship-return.repository";
+import { PgDropshipReturnPolicyRepository } from "../../infrastructure/dropship-return-policy.repository";
 
 vi.mock("../../../../db", () => ({ pool: {}, db: {} }));
 config({ path: resolve(process.cwd(), ".env.test") });
@@ -503,6 +507,7 @@ describeWithDb.sequential("Dropship Batch 1 Financial Fences (PostgreSQL 17)", (
       detachPaymentMethod: async () => ({ outcome: "detached" }),
       createStripeSetupSession: async () => { throw new Error("unused"); },
       createStripeWalletFundingSession: async () => { throw new Error("unused"); },
+      readWalletCheckout: async () => { throw new Error("unused"); },
       readBankBalance: async () => ({ status: "failed", reason: "unused" }),
       createStripeAutoReloadPaymentIntent: async (req) => {
         stripeCalls += 1;
@@ -897,6 +902,136 @@ describeWithDb.sequential("Dropship Batch 1 Financial Fences (PostgreSQL 17)", (
       expect(totals.rows).toEqual([{ balance: 1200, net: 0 }]);
     },
   );
+
+  it("U07 persists only the selected repeated variant once across concurrent retries and redacts all vendor responses", async () => {
+    const { vendorId, memberId, storeId } = await createSeededVendor("portal-return");
+    let at = NOW;
+    const clock = { now: () => at };
+    const returnPolicyService = new DropshipReturnPolicyService({
+      repository: new PgDropshipReturnPolicyRepository(pool), clock, logger: silentLogger(),
+    });
+    const service = new DropshipReturnService({
+      vendorProvisioning: fakeProvisioning(vendorId, memberId),
+      repository: new PgDropshipReturnRepository(pool),
+      returnPolicyService,
+      clock, logger: silentLogger(),
+    });
+    await pool.query(
+      `INSERT INTO dropship.dropship_return_policies (vendor_id, store_connection_id, effective_from)
+       VALUES ($1, $2, $3)`, [vendorId, storeId, NOW],
+    );
+    const oms = await pool.query<{ id: string }>(
+      `INSERT INTO oms.oms_orders (channel_id, external_order_id, status)
+       VALUES ($1, 'U07', 'shipped') RETURNING id`, [channelId],
+    );
+    const lines = [2, 3].map((quantity, index) => ({
+      externalLineItemId: `U07-line-${index}`, productVariantId: variantId, quantity,
+    }));
+    const intake = await pool.query<{ id: number }>(
+      `INSERT INTO dropship.dropship_order_intake
+         (channel_id, vendor_id, store_connection_id, platform, external_order_id,
+          status, oms_order_id, accepted_at, normalized_payload)
+       VALUES ($1, $2, $3, 'ebay', 'U07', 'accepted', $4, $5, $6) RETURNING id`,
+      [channelId, vendorId, storeId, oms.rows[0]!.id, NOW, JSON.stringify({ lines })],
+    );
+    const intakeId = intake.rows[0]!.id;
+    const item = { orderLineIndex: 1, productVariantId: variantId, quantity: 2 };
+    const request = { intakeId, items: [item], idempotencyKey: "portal-rma-u07" };
+    await service.createRmaForMember(memberId, {
+      intakeId, items: [{ ...item, quantity: 1 }], idempotencyKey: "prior-partial-u07",
+    });
+
+    const { registerDropshipReturnRoutes } = await import("../../interfaces/http/dropship-return.routes");
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      Object.assign(req, { session: { dropship: { memberId } } });
+      next();
+    });
+    registerDropshipReturnRoutes(app, service, {} as DropshipNoInspectionReviewService);
+    const server = createServer(app);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing test server address");
+      const url = `http://127.0.0.1:${address.port}/api/dropship/returns`;
+      const post = async (body: typeof request) => {
+        const response = await fetch(url, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+        });
+        return { status: response.status, body: await response.json() };
+      };
+      // Both attempts consume the last two units. A racing replay must find
+      // the first commit even when no returnable quantity remains.
+      const responses = await Promise.all([post(request), post(request)]);
+      expect(responses.map((r) => r.status).sort()).toEqual([200, 201]);
+      const created = responses.find((r) => r.status === 201)!.body;
+      expect(created).toMatchObject({
+        idempotentReplay: false,
+        rma: { intakeId, items: [{ ...item, source: "order", externalLineItemId: "U07-line-1" }] },
+      });
+      expect(JSON.stringify(created)).not.toMatch(/idempotencyKey|requestHash|noInspectionEvidence/);
+      expect(responses.find((r) => r.status === 200)!.body).toEqual({ ...created, idempotentReplay: true });
+      const rmaId = created.rma.rmaId;
+      await pool.query(
+        `INSERT INTO dropship.dropship_rma_inspections
+          (rma_id, outcome, photos, fee_breakdown, inspected_by, idempotency_key, request_hash, created_at)
+         VALUES ($1, 'approved', $2, $3, 'staff-private', 'inspection-private', $4, $5)`,
+        [rmaId, JSON.stringify([{ metadata: "photo-private" }]),
+          JSON.stringify({ finalFeeCents: 0, overrideReason: "override-private" }), "a".repeat(64), NOW],
+      );
+      const replay = await post(request);
+      const detail = await fetch(`${url}/${rmaId}`);
+      expect(detail.status).toBe(200);
+      expect(replay).toEqual({ status: 200, body: { ...await detail.json(), idempotentReplay: true } });
+      expect(replay.body.rma.inspections).toMatchObject([{ photos: [{}], feeBreakdown: { finalFeeCents: 0 } }]);
+      expect(JSON.stringify(replay.body)).not.toMatch(/-private|inspectedBy|idempotencyKey|requestHash|noInspectionEvidence/);
+      expect(await post({ ...request, items: [{ ...item, orderLineIndex: 0 }] })).toMatchObject({
+        status: 409, body: { error: { code: "DROPSHIP_RMA_IDEMPOTENCY_CONFLICT" } },
+      });
+      expect(await post({ ...request, idempotencyKey: "overclaim-u07", items: [{ ...item, quantity: 1 }] })).toMatchObject({
+        status: 409, body: { error: { code: "DROPSHIP_RETURN_QUANTITY_EXCEEDED" } },
+      });
+      // The response to a committed request can arrive after a policy change
+      // or after the window closes. Only that exact request may still replay.
+      at = new Date("2026-12-29T15:00:00.001Z");
+      expect(await post(request)).toEqual(replay);
+      const firstLine = { ...request, items: [{ ...item, orderLineIndex: 0 }] };
+      expect(await post(firstLine)).toMatchObject({
+        status: 409, body: { error: { code: "DROPSHIP_RMA_IDEMPOTENCY_CONFLICT" } },
+      });
+      expect(await post({ ...firstLine, idempotencyKey: "expired-u07" })).toMatchObject({
+        status: 409, body: { error: { code: "DROPSHIP_RETURN_WINDOW_EXPIRED" } },
+      });
+      await pool.query(
+        `INSERT INTO dropship.dropship_return_policies
+          (vendor_id, store_connection_id, effective_from, priority, return_window_days)
+         VALUES ($1, $2, $3, 1, 45)`, [vendorId, storeId, at],
+      );
+      expect(await returnPolicyService.resolveReturnPolicy({ vendorId, storeConnectionId: storeId, at }))
+        .toMatchObject({ returnWindowDays: 45 });
+      expect(await post(request)).toEqual(replay);
+      const persisted = await pool.query(
+        `SELECT r.idempotency_key, ri.order_line_index, ri.quantity
+         FROM dropship.dropship_rmas r JOIN dropship.dropship_rma_items ri ON ri.rma_id = r.id
+         WHERE r.intake_id = $1 ORDER BY r.id`, [intakeId],
+      );
+      expect(persisted.rows).toEqual([
+        { idempotency_key: "prior-partial-u07", order_line_index: 1, quantity: 1 },
+        { idempotency_key: request.idempotencyKey, order_line_index: 1, quantity: 2 },
+      ]);
+      const events = await pool.query(
+        `SELECT actor_id FROM dropship.dropship_audit_events
+         WHERE vendor_id = $1 AND event_type = 'rma_created' AND entity_id = $2`, [vendorId, String(rmaId)],
+      );
+      expect(events.rows).toEqual([{ actor_id: memberId }]);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
 
   it("enforces member RMA entitlement, pro-rates partial shipping, records carrier pool payouts, and prevents points-to-cash laundering (DRP-R07)", async () => {
     const { vendorId, memberId, storeId } = await createSeededVendor("rma-fences");

@@ -26,6 +26,8 @@ import {
   vendorNotificationChannelLabel,
   vendorNotificationEventLabel,
   vendorOrderStatusLabel,
+  vendorIntakeLabel,
+  vendorCancellationLabel,
   vendorPaymentFailureLine,
   vendorPlatformName,
   vendorReturnFaultLabel,
@@ -241,5 +243,25 @@ describe("waiting for stock (owner report)", () => {
     expect(vendorListingPreviewStatusLabel("blocked")).toBe("Can't list yet");
     expect(vendorListingPreviewStatusLabel("ready", { platform: "ebay", blockers: [] })).toBe("Ready");
     expect(vendorListingPreviewStatusLabel("warning", { platform: "ebay", blockers: [] })).toBe("Check this");
+  });
+});
+
+describe("marketplace cancellation is independent of local fulfillment", () => {
+  it("distinguishes a closed intake from a confirmed cancellation", () => {
+    expect(vendorIntakeLabel("cancelled")).toBe("Closed for fulfillment");
+    expect(vendorIntakeLabel("accepted")).toBe("Accepted");
+    expect(vendorCancellationLabel(null, "ebay")).toBeNull();
+  });
+  it.each([
+    ["order_intake_rejected", "Cancellation requested on eBay."],
+    ["payment_hold_expired", "Cancellation requested on eBay."],
+    ["marketplace_cancellation_processing", "Cancellation in progress on eBay."],
+    ["marketplace_cancellation_retrying", "Retrying cancellation on eBay."],
+    ["marketplace_cancelled", "Cancellation confirmed on eBay."],
+    ["marketplace_cancellation_failed", "Cancellation failed. Check the order on eBay and cancel it there if still open."],
+    ["store_recovery_review", "Check the order on eBay. Cancellation is under review."],
+    ["unknown", "Cancellation unconfirmed. Check the order on eBay."],
+  ])("labels %s", (status, expected) => {
+    expect(vendorCancellationLabel(status, "ebay")).toBe(expected);
   });
 });

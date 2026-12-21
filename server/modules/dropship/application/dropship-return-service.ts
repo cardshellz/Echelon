@@ -76,12 +76,12 @@ export type DropshipRmaInspectionOutcome = z.infer<
 const rmaItemInputSchema = z
   .object({
     source: z.enum(["legacy", "order", "manual_exception"]).default("legacy"),
-    orderLineIndex: z.number().int().nonnegative().nullable().optional(),
+    orderLineIndex: z.number().int().safe().nonnegative().nullable().optional(),
     externalLineItemId: shortNullableStringSchema,
     productVariantId: positiveIdSchema.nullable().optional(),
     manualDescription: z.string().trim().min(1).max(500).nullable().optional(),
     exceptionReason: z.string().trim().min(1).max(2000).nullable().optional(),
-    quantity: z.number().int().positive(),
+    quantity: z.number().int().safe().positive(),
     status: z.literal("requested").default("requested"),
   })
   .strict()
@@ -579,6 +579,10 @@ export interface DropshipReturnPolicyCommandContext {
 
 export interface DropshipReturnRepository {
   listRmas(input: ListDropshipRmasInput): Promise<DropshipRmaListResult>;
+  findRmaForReplay(input: {
+    vendorId: number;
+    idempotencyKey: string;
+  }): Promise<DropshipRmaDetail | null>;
   getRma(input: {
     rmaId: number;
     vendorId?: number;
@@ -817,6 +821,40 @@ export class DropshipReturnService {
       );
     }
     assertMemberRmaOrderIsAccepted(parsed, orderReference);
+    const memberRequest = {
+      ...parsed,
+      items: normalizeMemberRmaItemsAgainstOrder(parsed, orderReference),
+      storeConnectionId: orderReference.storeConnectionId,
+      omsOrderId: orderReference.omsOrderId,
+      vendorId: vendor.vendor.vendorId,
+      actor: { actorType: "vendor", actorId: memberId },
+    };
+    // Only a committed, vendor-scoped match can bypass today's policy. Use
+    // the window recorded at creation when reconstructing the original hash.
+    // Never pass this historical window to a write, even if the row vanishes.
+    const committed = await this.deps.repository.findRmaForReplay({
+      vendorId: memberRequest.vendorId,
+      idempotencyKey: parsed.idempotencyKey,
+    });
+    if (committed) {
+      const original = parseReturnInput(
+        createDropshipRmaInputSchema,
+        { ...memberRequest, returnWindowDays: committed.returnWindowDays },
+        "DROPSHIP_RETURN_CREATE_INVALID_INPUT",
+      );
+      if (
+        committed.vendorId !== memberRequest.vendorId ||
+        committed.intakeId !== parsed.intakeId ||
+        committed.idempotencyKey !== parsed.idempotencyKey ||
+        committed.requestHash !== hashDropshipRmaCreate(original)
+      ) {
+        throw new DropshipError(
+          "DROPSHIP_RMA_IDEMPOTENCY_CONFLICT",
+          "Dropship return idempotency key was reused with a different request.",
+        );
+      }
+      return { rma: committed, idempotentReplay: true };
+    }
     const resolvedPolicy = this.deps.returnPolicyService
       ? await this.deps.returnPolicyService.resolveReturnPolicy({
           vendorId: vendor.vendor.vendorId,
@@ -848,20 +886,11 @@ export class DropshipReturnService {
       now,
       returnWindowDays,
     );
-    const normalizedItems = normalizeMemberRmaItemsAgainstOrder(
-      parsed,
-      orderReference,
-    );
     return this.createRmaWithNow(
       {
-        ...parsed,
-        items: normalizedItems,
-        storeConnectionId: orderReference.storeConnectionId,
-        omsOrderId: orderReference.omsOrderId,
+        ...memberRequest,
         returnWindowDays,
         policyVersionId: resolvedPolicy?.policyId ?? null,
-        vendorId: vendor.vendor.vendorId,
-        actor: { actorType: "vendor", actorId: memberId },
       },
       now,
     );
@@ -1573,12 +1602,8 @@ function normalizeMemberRmaItemsAgainstOrder(
   }
   assertMemberRmaItemsMatchOrder(input, orderReference);
 
-  // Track allocated quantities per line so multi-line orders with the same
-  // variant map deterministically onto concrete orderLineIndex rows, ensuring
-  // every member RMA item enters persistence with source = 'order' (DRP-R07).
-  const remainingByLineIndex = new Map<number, number>(
-    orderReference.lines.map((line) => [line.lineIndex, line.quantity]),
-  );
+  // One item per normalized line, as required by dropship_rma_item_order_line_idx.
+  const selectedLines = new Set<number>();
 
   return input.items.map((item) => {
     if (item.source === "manual_exception") {
@@ -1589,27 +1614,20 @@ function normalizeMemberRmaItemsAgainstOrder(
       );
     }
 
-    let matchedLine =
-      item.orderLineIndex != null
-        ? orderReference.lines.find((line) => line.lineIndex === item.orderLineIndex)
-        : undefined;
-
-    if (!matchedLine && item.externalLineItemId) {
+    // Explicit identities are binding. Only older clients that supplied neither
+    // identifier may select a line implicitly by variant.
+    let matchedLine: DropshipRmaOrderReference["lines"][number] | undefined;
+    if (item.orderLineIndex != null) {
+      matchedLine = orderReference.lines.find((line) => line.lineIndex === item.orderLineIndex);
+    } else if (item.externalLineItemId) {
       matchedLine = orderReference.lines.find(
         (line) => line.externalLineItemId === item.externalLineItemId,
       );
-    }
-
-    if (!matchedLine && item.productVariantId != null) {
-      matchedLine =
-        orderReference.lines.find(
-          (line) =>
-            line.productVariantId === item.productVariantId &&
-            (remainingByLineIndex.get(line.lineIndex) ?? 0) >= item.quantity,
-        ) ??
-        orderReference.lines.find(
-          (line) => line.productVariantId === item.productVariantId,
-        );
+    } else if (item.productVariantId != null) {
+      matchedLine = orderReference.lines.find(
+        (line) => line.productVariantId === item.productVariantId &&
+          !selectedLines.has(line.lineIndex) && line.quantity >= item.quantity,
+      );
     }
 
     if (!matchedLine) {
@@ -1624,11 +1642,21 @@ function normalizeMemberRmaItemsAgainstOrder(
       );
     }
 
-    if (
-      item.productVariantId != null &&
-      matchedLine.productVariantId !== null &&
-      item.productVariantId !== matchedLine.productVariantId
-    ) {
+    if (selectedLines.has(matchedLine.lineIndex)) {
+      throw new DropshipError(
+        "DROPSHIP_RETURN_CREATE_INVALID_INPUT",
+        "An order line can only appear once on an RMA.",
+        { intakeId: input.intakeId, orderLineIndex: matchedLine.lineIndex },
+      );
+    }
+    if (item.externalLineItemId != null && item.externalLineItemId !== matchedLine.externalLineItemId) {
+      throw new DropshipError(
+        "DROPSHIP_RETURN_CREATE_INVALID_INPUT",
+        "RMA item marketplace line identifier does not match the selected order line.",
+        { intakeId: input.intakeId, orderLineIndex: matchedLine.lineIndex },
+      );
+    }
+    if (item.productVariantId != null && item.productVariantId !== matchedLine.productVariantId) {
       throw new DropshipError(
         "DROPSHIP_RETURN_CREATE_INVALID_INPUT",
         "RMA item product variant does not match the selected order line.",
@@ -1641,8 +1669,7 @@ function normalizeMemberRmaItemsAgainstOrder(
       );
     }
 
-    const currentRemaining = remainingByLineIndex.get(matchedLine.lineIndex) ?? 0;
-    if (item.quantity > currentRemaining) {
+    if (item.quantity > matchedLine.quantity) {
       throw new DropshipError(
         "DROPSHIP_RETURN_CREATE_INVALID_INPUT",
         "RMA item quantity exceeds the linked dropship order line quantity.",
@@ -1650,18 +1677,18 @@ function normalizeMemberRmaItemsAgainstOrder(
           intakeId: input.intakeId,
           orderLineIndex: matchedLine.lineIndex,
           requestedQuantity: item.quantity,
-          remainingQuantity: currentRemaining,
+          remainingQuantity: matchedLine.quantity,
         },
       );
     }
-    remainingByLineIndex.set(matchedLine.lineIndex, currentRemaining - item.quantity);
+    selectedLines.add(matchedLine.lineIndex);
 
     return {
       ...item,
       source: "order" as const,
       orderLineIndex: matchedLine.lineIndex,
-      externalLineItemId: item.externalLineItemId ?? matchedLine.externalLineItemId,
-      productVariantId: item.productVariantId ?? matchedLine.productVariantId,
+      externalLineItemId: matchedLine.externalLineItemId,
+      productVariantId: matchedLine.productVariantId,
     };
   });
 }

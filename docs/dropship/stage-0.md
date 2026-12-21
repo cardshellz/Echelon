@@ -1,6 +1,55 @@
 # Dropship launch record · Stage 0
 
-## Current decision · 18 December 2026
+## Portal regression rerun · 21 December 2026
+
+**Only offline owner review is ready.** All five failures reproduced against the v3708 source at 75ed86a36. Each now passes locally. The candidate is separate from Stage 2 draft #2241. Hosted checks, owner review and deployment of these changes remain open. Keep connected testing on hold.
+
+| Check | Original failure | Local result on the repair |
+| --- | --- | --- |
+| [U04](../../test/dropship-stage0/portal/orders.release.ts#L104) | The rejection dialog had no verification field. | Enter a code without leaving the dialog. The reason survives a challenge. Retrying an uncertain request reuses its key. The marketplace result is separate. |
+| [U05](../../test/dropship-stage0/portal/confirm-deposit.cjs#L33) | A 1,000-cent order debit confirmed an unrelated deposit. | Only a matching Checkout and posted credit count. [Database checks](../../server/modules/dropship/__tests__/integration/dropship-wallet-deposit.integration.test.ts) include disputes, reinstatement and late bank failure. Stripe was simulated. |
+| [U06](../../test/dropship-stage0/portal/orders.release.ts#L246) | The countdown stayed at 1d 3h after 29 hours. | Both Orders displays expire. Dashboard catches up on resume. Rewards and the remaining funding calculation still need Stage 4 review. |
+| [U07](../../test/dropship-stage0/portal/returns.release.ts#L104) | An identical second line was lost. Retries used a new key and errors were hidden. | The selected line, key and inline feedback survive sheet reopen while mounted. [PostgreSQL and HTTP](../../server/modules/dropship/__tests__/integration/dropship-batch1-financial-fences.integration.test.ts#L906) verified one return and one audit, redaction and replay after expiry. A full page reload clears the draft. |
+| [U08](../../test/dropship-stage0/portal/statement.release.ts#L19) | Two equal debits were indistinguishable. | Each opens the correct owned order. [Database checks](../../server/modules/dropship/__tests__/integration/dropship-wallet-orders.integration.test.ts) reject ambiguous or unrelated links and confirm the fixture balance. Period reporting stays in Stage 4. |
+
+The final rerun passed six wallet checks, 11 offline Chrome exercises and two account-switch cases. The guarded rehearsal passed 1,163 tests in 47 files, with 25 planned denials and zero unexpected attempts. All 30 original automated release checks passed. The suites overlap. No connected provider, delivery, customer, payment or shipping outcome was tested.
+
+## Deployment · 21 December 2026, 12:35 UTC
+
+[Club #307](https://github.com/cardshellz/shellz-club-app/pull/307) merged as 00c3b830. Heroku built this commit, ran all three reset checks and released v1632. Five PR workflows and four main workflows passed. [Main CI](https://github.com/cardshellz/shellz-club-app/actions/runs/50801718348) passed 1,893 tests. The [isolated Club rehearsal](https://github.com/cardshellz/shellz-club-app/actions/runs/50662501591/job/156328209325) recorded 18 passes including seven refused RESET requests. Do not exercise RESET against a real account. No live rollback was attempted.
+
+Echelon v3708 contains the tested #2240 tree. Its [own rehearsal](https://github.com/cardshellz/Echelon/actions/runs/50670851137/job/156354316037) recorded 1,302 guarded passes, 25 planned denials, no unexpected attempts, 30 release checks and two offline browser passes. Archon v530 includes #358. The owner monitor remains off. Club, Archon, Echelon and cardshellz.io returned HTTP 200. Process and database checks do not establish provider health.
+
+The previous baseline and #2241 results below remain historical. The Stage 2 catalog and warehouse draft was excluded from this deployment. The reviewed portal files are identical across the two Echelon revisions. The five interface checks were still failing at deployment time. The local rerun above supersedes that result for this branch only. The private owner walkthrough covers synthetic Orders and Returns. Keep connected testing on hold.
+
+## Stage 0 scope and evidence · 21 December 2026 UTC
+
+**Hold connected testing.** The [worklist](release-worklist.json) is the current decision record. The dated notes below are historical. A green CI run alone cannot clear a gate. The owner is the sole reviewer.
+
+| Gate | Evidence | Remaining work |
+| --- | --- | --- |
+| G01 · Baseline verified | Echelon v3708, Club v1631 and Archon v528 matched the observed running releases. Storefront acquisition passed on theme main e376c724. Read-only PostgreSQL 17.11 samples reported en_US.UTF-8 and no open Echelon intake, push or listing-end work. | The owner accepted five missing historical execution records for this baseline only. Never replay scripts to replace the evidence. Verify old amounts and order lines independently before relying on them. Published theme parity and business outcomes remain unproven. |
+| G02 · Target isolation | 1,159 guarded cases in 45 files, 25 planned blocks and zero unexpected attempts. | No verified provider test targets. Keep existing Club staging excluded. Establish sandbox, funding, no-ship, mail and paging destinations and reconcile dispatch counts for staff and scheduled paths. |
+| G03 · Regression record | URL fixture, 30 release checks and two account-switch tests passed. Nine browser skips and 22 diagnostic skips are accounted for. | All five subsequent portal checks passed locally. Hosted checks on this revision, coverage reconciliation and owner acceptance of the original register are outstanding. |
+| G04 · Wipes retired | Current reset code refuses destructive commands. Build and rollback guards passed in isolation. | G02 is open. Heroku still lists prebuilt Echelon v3698/v3699 and Club v1629. Verify incompatible builds cannot reach current data. Do not roll back production as a test. |
+| G05 · History reconciled | [All ten dispositions](stage0-recovery.md) stand. Three fresh replay and refusal checks passed. Never resume an old reset. | Await G04. No further seller-history answers, compensating writes or order replays are needed. |
+| G06 · Owner alerts | 39 simulated Archon checks passed. The monitor was disabled and there were no enrolled devices or sampled cycles. | Isolate the owner push path and verify receipt on a locked iPhone, a five-minute reminder, acknowledgment, recovery and recurrence. Keep customer messages off. |
+
+### Reproduce the portal checks
+
+Use Node 24, locked dependencies and Chrome. The [isolated workflow](../../.github/workflows/dropship-stage0.yml) runs these checks in addition to the 30 existing release checks. Use only the guarded database runner for the PostgreSQL fixtures.
+
+```sh
+node --import tsx --test test/dropship-stage0/portal/confirm-deposit.cjs test/dropship-stage0/portal/statement.cjs
+node node_modules/@playwright/test/cli.js test -c test/dropship-stage0/portal/portal.config.ts --forbid-only
+node node_modules/@playwright/test/cli.js test -c test/dropship-stage0/u01.config.ts --forbid-only
+node scripts/dropship-stage0/run.mjs
+node scripts/dropship-release-checks/run.mjs
+```
+
+**Scope.** Keep seller sessions in Stage 1 (U01). Stage 2 owns catalog capacity (P08), automatic listing withdrawal (P09) and warehouse contention (O06). The 512 MiB failure still blocks that workload. Stage 3 owns ongoing worker coverage and vendor alerts (N01–N06). Stage 4 owns the outstanding interface fixes. Stage 5 owns shutdown, failover, off-host restoration (V03) and historical money reconciliation (V04). The Shopify and eBay integration owners have review checkpoints of 23 December 2026 (P02) and 15 June 2027 (C05) ahead of the existing plan dates. These are worklist dates. No provider authorization or delivery was inferred.
+
+## Previous decision · 18 December 2026
 
 **Keep connected testing on hold.** Only isolated fixtures are authorized for these drills. The owner is the sole reviewer. None of the six gates is signed off. The dated 17 December record below preserves the original observations. The following results supersede its build, health and test status.
 

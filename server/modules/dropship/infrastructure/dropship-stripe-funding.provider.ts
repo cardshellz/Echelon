@@ -2,6 +2,8 @@ import Stripe from "stripe";
 import { formatFeeRate } from "../../../../shared/dropship/wallet-funding-fee";
 import { readIntegerCents } from "../../../../shared/money-read";
 import { DropshipError } from "../domain/errors";
+import { walletDepositAttemptSchema } from "../../../../shared/dropship/wallet-deposit";
+import type { WalletCheckout } from "../domain/wallet-deposit";
 import { isDuplicateSubscriptionRefundEvent } from "../domain/direct-subscription-refund";
 import {
   FUNDING_METHOD_ACCOUNT_HOLDER_TYPE_KEY,
@@ -37,6 +39,8 @@ import type {
 const STRIPE_API_VERSION = "2024-12-18.acacia";
 const STRIPE_FUNDING_SETUP_TYPE = "dropship_funding_setup";
 const STRIPE_WALLET_FUNDING_TYPE = "dropship_wallet_funding";
+// One bounded Stripe request per status check. Retrying belongs to the caller.
+const CHECKOUT_READ_TIMEOUT_MS = 8_000;
 /**
  * Fee breakdown carried on every card PaymentIntent. The webhook re-derives
  * the wallet credit from these rather than from the charged amount, so the
@@ -793,6 +797,46 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
       providerSessionId: session.id,
       providerCustomerId: customerId,
       expiresAt: typeof session.expires_at === "number" ? new Date(session.expires_at * 1000) : null,
+    };
+  }
+
+  async readWalletCheckout(input: { memberId: string; providerSessionId: string }): Promise<WalletCheckout | null> {
+    const session = await this.callStripe("checkout.sessions.retrieve", async () => {
+      try {
+        return await this.getStripe().checkout.sessions.retrieve(input.providerSessionId, { expand: ["payment_intent"] }, {
+          timeout: CHECKOUT_READ_TIMEOUT_MS, maxNetworkRetries: 0,
+        });
+      } catch (error) {
+        // A missing session and another member's session are indistinguishable.
+        if (error instanceof Stripe.errors.StripeError && error.code === "resource_missing") return null;
+        throw error;
+      }
+    });
+    const metadata = session?.metadata;
+    if (!session || session.id !== input.providerSessionId || session.mode !== "payment"
+      || metadata?.type !== STRIPE_WALLET_FUNDING_TYPE || metadata.member_id !== input.memberId) return null;
+
+    const vendorId = parsePositiveInteger(metadata.dropship_vendor_id, "dropship_vendor_id");
+    const rail = metadata.requested_rail;
+    const chargedCents = readIntegerCents(session.amount_total, "checkout.amount_total");
+    const providerPaymentIntentId = idFromExpandable(session.payment_intent);
+    if ((rail !== "stripe_card" && rail !== "stripe_ach") || !session.status
+      || (session.payment_intent !== null && !providerPaymentIntentId?.startsWith("pi_"))) {
+      throw new DropshipError("DROPSHIP_DEPOSIT_INCONSISTENT", "Invalid checkout details.");
+    }
+    const fee = cardFeeFromMetadata({
+      metadata, rail, paymentIntentId: providerPaymentIntentId ?? session.id, chargedCents,
+    });
+    const cardFeeCents = fee?.feeCents ?? 0;
+    const attempt = walletDepositAttemptSchema.parse({
+      providerSessionId: session.id, rail, amountCents: chargedCents - cardFeeCents,
+      cardFeeCents, chargedCents, currency: session.currency?.toUpperCase(),
+    });
+    const intent = typeof session.payment_intent === "object" ? session.payment_intent : null;
+    return {
+      attempt, vendorId, providerPaymentIntentId, status: session.status,
+      paid: session.payment_status === "paid" && (!intent || intent.status === "succeeded"),
+      intentCancelled: intent?.status === "canceled" && session.payment_status === "unpaid",
     };
   }
 

@@ -111,6 +111,81 @@ describe("DropshipWalletService", () => {
     });
   }
 
+  describe("member checkout confirmation", () => {
+    const attempt = {
+      providerSessionId: "cs_test_card", rail: "stripe_card", currency: "USD",
+      amountCents: 25_000, cardFeeCents: 750, chargedCents: 25_750,
+    } as const;
+    const checkout = {
+      attempt, vendorId: 10, providerPaymentIntentId: "pi_card", status: "complete", paid: true, intentCancelled: false,
+    } as const;
+    const credit = {
+      referenceId: "pi_card", status: "settled" as const, amountCents: 25_000, cardFeeCents: 750,
+      chargedCents: 25_750, currency: "USD", rail: "stripe_card", disputes: [], reversedAfterFailure: false,
+    };
+    const read = () => service.getDepositStatusForMember("member-1", attempt.providerSessionId);
+
+    it("requires a valid checkout, its original member, and current vendor membership", async () => {
+      await expect(service.getDepositStatusForMember("member-1", "cs_1/invalid")).rejects.toMatchObject({
+        code: "DROPSHIP_WALLET_INVALID_INPUT",
+      });
+      expect(fundingProvider.readWalletCheckout).not.toHaveBeenCalled();
+      fundingProvider.readWalletCheckout.mockResolvedValueOnce(null).mockResolvedValueOnce(checkout);
+      await expect(read()).rejects.toMatchObject({ code: "DROPSHIP_DEPOSIT_NOT_FOUND" });
+      expect(repository.readDepositCredit).not.toHaveBeenCalled();
+      expect(fundingProvider.readWalletCheckout).toHaveBeenCalledWith({
+        memberId: "member-1", providerSessionId: "cs_test_card",
+      });
+      repository.readDepositCredit.mockResolvedValue(null);
+      await expect(read()).rejects.toMatchObject({ code: "DROPSHIP_DEPOSIT_NOT_FOUND" });
+      expect(repository.readDepositCredit).toHaveBeenCalledWith({
+        vendorId: 10, memberId: "member-1", providerPaymentIntentId: "pi_card",
+      });
+    });
+
+    it("waits for a matching posted credit, reports disputes, and never credits on a repeated read", async () => {
+      const write = vi.spyOn(repository, "creditFunding");
+      fundingProvider.readWalletCheckout.mockResolvedValue(checkout);
+      repository.readDepositCredit.mockResolvedValueOnce({ credit: null })
+        .mockResolvedValueOnce({ credit: { ...credit, status: "pending" } })
+        .mockResolvedValueOnce({ credit })
+        .mockResolvedValueOnce({ credit })
+        .mockResolvedValueOnce({ credit: { ...credit, disputes: [{ reinstated: true }, { reinstated: false }] } })
+        .mockResolvedValueOnce({ credit: { ...credit, disputes: [{ reinstated: true }] } })
+        .mockResolvedValueOnce({ credit: { ...credit, disputes: [{ reinstated: true }], reversedAfterFailure: true } })
+        .mockResolvedValueOnce({ credit: { ...credit, status: "failed" } });
+      for (const status of ["pending", "processing", "settled", "settled", "reversed", "settled", "reversed", "failed"]) {
+        expect(await read()).toEqual({ attempt, status });
+      }
+      expect(write).not.toHaveBeenCalled();
+    });
+
+    it("requires actual expiry or cancellation and paid checkout evidence for settlement", async () => {
+      const open = { ...checkout, paid: false, providerPaymentIntentId: null };
+      fundingProvider.readWalletCheckout.mockResolvedValueOnce({ ...open, status: "open" })
+        .mockResolvedValueOnce({ ...open, status: "expired" })
+        .mockResolvedValueOnce({ ...checkout, paid: false, intentCancelled: true })
+        .mockResolvedValueOnce({ ...checkout, paid: false });
+      repository.readDepositCredit.mockResolvedValueOnce({ credit: null })
+        .mockResolvedValueOnce({ credit: null }).mockResolvedValueOnce({ credit: null }).mockResolvedValueOnce({ credit });
+      expect(await read()).toEqual({ attempt, status: "pending" });
+      expect(await read()).toEqual({ attempt, status: "cancelled" });
+      expect(await read()).toEqual({ attempt, status: "cancelled" });
+      expect(await read()).toEqual({ attempt, status: "pending" });
+    });
+
+    it("refuses to settle a different intent, amount, charge, fee, rail or currency", async () => {
+      fundingProvider.readWalletCheckout.mockResolvedValue(checkout);
+      for (const change of [
+        { referenceId: "pi_other" }, { amountCents: 25_001 }, { chargedCents: 25_751 },
+        { cardFeeCents: 749 }, { rail: "stripe_ach" }, { currency: "EUR" },
+      ]) {
+        repository.readDepositCredit.mockResolvedValueOnce({ credit: { ...credit, ...change } });
+        await expect(read()).rejects.toMatchObject({ code: "DROPSHIP_DEPOSIT_INCONSISTENT" });
+      }
+    });
+  });
+
   it("credits settled card funding into available balance idempotently", async () => {
     const first = await service.creditFunding({
       vendorId: 10,
@@ -1869,6 +1944,7 @@ class FakeNotificationSender {
 }
 
 class FakeFundingProvider implements DropshipWalletFundingProvider {
+  readWalletCheckout = vi.fn<DropshipWalletFundingProvider["readWalletCheckout"]>();
   /** Both rails live: the wallet service never reads this, only the readiness page does. */
   async readRailAvailability(): Promise<DropshipStripeRailAvailability> {
     return { outcome: "read", accountId: "acct_test", cardPayments: "active", achPayments: "active", reason: null };
@@ -2183,6 +2259,7 @@ describe("resolveDropshipAutoReloadFloors", () => {
 });
 
 class FakeWalletRepository implements DropshipWalletRepository {
+  readDepositCredit = vi.fn<DropshipWalletRepository["readDepositCredit"]>();
   readonly attemptFailures: FailDropshipAutoReloadAttemptRepositoryInput[] = [];
   async claimAutoReloadAttempt(
     input: ClaimDropshipAutoReloadAttemptRepositoryInput,

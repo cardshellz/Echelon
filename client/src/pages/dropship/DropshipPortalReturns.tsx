@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, Eye, Package, Plus, ReceiptText, RotateCcw, Search, Trash2, Truck, Wallet } from "lucide-react";
@@ -25,6 +25,7 @@ import {
   buildQueryUrl,
   buildPortalReturnCreateInput,
   createDropshipIdempotencyKey,
+  DropshipApiError,
   fetchJson,
   formatCents,
   formatDateTime,
@@ -32,9 +33,7 @@ import {
   type DropshipOrderDetailLine,
   type DropshipOrderListItem,
   type DropshipOrderListResponse,
-  type DropshipPortalReturnCreateResponse,
-  type DropshipReturnDetail,
-  type DropshipReturnDetailResponse,
+  type DropshipPortalReturnCreateInput,
   type DropshipReturnFaultCategory,
   type DropshipReturnListItem,
   type DropshipReturnListResponse,
@@ -43,6 +42,11 @@ import type {
   DropshipVendorOrderDetail,
   DropshipVendorOrderDetailResponse,
 } from "@shared/dropship/vendor-order-detail";
+import {
+  dropshipVendorReturnCreateResponseSchema,
+  dropshipVendorReturnDetailResponseSchema,
+  type DropshipVendorReturnDetailResponse,
+} from "@shared/dropship/vendor-portal-redaction";
 import { Textarea } from "@/components/ui/textarea";
 import {
   vendorErrorMessage,
@@ -109,6 +113,25 @@ function createInitialReturnItem(): PortalReturnCreateItemFormState {
   };
 }
 
+function buildReturnSubmission(
+  form: PortalReturnCreateFormState,
+  previous: DropshipPortalReturnCreateInput | null,
+): DropshipPortalReturnCreateInput {
+  const input = buildPortalReturnCreateInput({
+    ...form,
+    idempotencyKey: previous?.idempotencyKey ?? createDropshipIdempotencyKey("portal-rma-create"),
+    items: form.items
+      .filter((item) => !returnItemFormIsBlank(item))
+      .map((item) => ({ ...item, status: "requested" })),
+  });
+  // Compare the exact normalized wire body, excluding client row IDs and
+  // whitespace-only edits. A corrected submission needs its own key.
+  if (previous && JSON.stringify(input) !== JSON.stringify(previous)) {
+    return { ...input, idempotencyKey: createDropshipIdempotencyKey("portal-rma-create") };
+  }
+  return input;
+}
+
 export default function DropshipPortalReturns() {
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
@@ -118,6 +141,9 @@ export default function DropshipPortalReturns() {
   const [createOpen, setCreateOpen] = useState(false);
   const [createForm, setCreateForm] = useState<PortalReturnCreateFormState>(() => createInitialReturnCreateForm());
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const inFlight = useRef(false);
+  const [lastSubmission, setLastSubmission] = useState<DropshipPortalReturnCreateInput | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const returnsUrl = useMemo(() => buildQueryUrl("/api/dropship/returns", {
@@ -153,52 +179,61 @@ export default function DropshipPortalReturns() {
     },
     enabled: createOpen && selectedCreateIntakeId !== null,
   });
-  const returnDetailQuery = useQuery<DropshipReturnDetailResponse>({
+  const returnDetailQuery = useQuery<DropshipVendorReturnDetailResponse>({
     queryKey: ["dropship-return-detail", selectedRmaId],
-    queryFn: () => {
+    queryFn: async () => {
       if (selectedRmaId === null) throw new Error("Missing selected RMA.");
-      return fetchJson<DropshipReturnDetailResponse>(`/api/dropship/returns/${selectedRmaId}`);
+      return dropshipVendorReturnDetailResponseSchema.parse(
+        await fetchJson<unknown>(`/api/dropship/returns/${selectedRmaId}`),
+      );
     },
     enabled: selectedRmaId !== null,
   });
 
   async function submitReturn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (inFlight.current) return;
+    let input: DropshipPortalReturnCreateInput;
+    try {
+      input = unconfirmed && lastSubmission ? lastSubmission : buildReturnSubmission(createForm, lastSubmission);
+    } catch (validationError) {
+      setError(vendorErrorMessage(validationError, "Choose an order and at least one item with a positive whole quantity."));
+      return;
+    }
+
+    inFlight.current = true;
+    setLastSubmission(input);
     setIsSubmitting(true);
     setMessage("");
     setError("");
     try {
-      const items = createForm.items
-        .filter((item) => !returnItemFormIsBlank(item))
-        .map((item) => ({
-          productVariantId: item.productVariantId,
-          quantity: item.quantity,
-          status: "requested",
-        }));
-      const input = buildPortalReturnCreateInput({
-        idempotencyKey: createDropshipIdempotencyKey("portal-rma-create"),
-        intakeId: createForm.intakeId,
-        reasonCode: createForm.reasonCode,
-        faultCategory: createForm.faultCategory,
-        labelSource: createForm.labelSource,
-        returnTrackingNumber: createForm.returnTrackingNumber,
-        vendorNotes: createForm.vendorNotes,
-        items,
-      });
-      const response = await postJson<DropshipPortalReturnCreateResponse>("/api/dropship/returns", input);
+      const response = dropshipVendorReturnCreateResponseSchema.parse(
+        await postJson<unknown>("/api/dropship/returns", input),
+      );
+      setLastSubmission(null);
+      setUnconfirmed(false);
       setCreateForm(createInitialReturnCreateForm());
       setCreateOpen(false);
       setMessage(`Return ${response.rma.rmaNumber} submitted.`);
       setSelectedRmaId(response.rma.rmaId);
-      await Promise.all([
-        returnsQuery.refetch(),
-        queryClient.invalidateQueries({ queryKey: ["dropship-return-detail", response.rma.rmaId] }),
-      ]);
+      queryClient.setQueryData(["dropship-return-detail", response.rma.rmaId], { rma: response.rma });
     } catch (submitError) {
-      setError(vendorErrorMessage(submitError, "We couldn't submit your return. Check the order and quantities, then try again."));
+      // A transport error, malformed success or server failure can follow a
+      // commit. Keep the exact request until the server confirms the outcome.
+      const rejected = submitError instanceof DropshipApiError && submitError.status >= 400 && submitError.status < 500;
+      setUnconfirmed(!rejected);
+      setError(rejected
+        ? vendorErrorMessage(submitError, "We couldn't submit your return. Check the order and quantities, then try again.", {
+          DROPSHIP_RETURN_QUANTITY_EXCEEDED: "This item has fewer units available to return. Check earlier returns and reduce the quantity.",
+          DROPSHIP_RMA_IDEMPOTENCY_CONFLICT: "Check your existing returns before submitting another request.",
+        })
+        : "We couldn't confirm your return. Submit again to check the same request before making changes.");
+      return;
     } finally {
+      inFlight.current = false;
       setIsSubmitting(false);
     }
+    await returnsQuery.refetch();
   }
 
   function updateCreateForm<K extends keyof PortalReturnCreateFormState>(
@@ -268,10 +303,9 @@ export default function DropshipPortalReturns() {
           <div className="flex flex-col gap-2 sm:flex-row">
             <Button
               type="button"
-              className="gap-2 bg-[#C060E0] hover:bg-[#a94bc9]"
+              className="gap-2"
               onClick={() => {
                 setCreateOpen(true);
-                setError("");
                 setMessage("");
               }}
             >
@@ -302,13 +336,6 @@ export default function DropshipPortalReturns() {
           <Alert className="mt-5 border-emerald-200 bg-emerald-50 text-emerald-900">
             <ReceiptText className="h-4 w-4" />
             <AlertDescription>{message}</AlertDescription>
-          </Alert>
-        )}
-
-        {error && (
-          <Alert variant="destructive" className="mt-5">
-            <AlertCircle className="h-4 w-4" />
-            <AlertDescription>{error}</AlertDescription>
           </Alert>
         )}
 
@@ -353,7 +380,9 @@ export default function DropshipPortalReturns() {
           )}
         </div>
         <CreateReturnSheet
+          error={error}
           form={createForm}
+          unconfirmed={unconfirmed}
           isSubmitting={isSubmitting}
           isOrderDetailLoading={createOrderDetailQuery.isLoading}
           isOrdersLoading={orderPickerQuery.isLoading}
@@ -362,10 +391,7 @@ export default function DropshipPortalReturns() {
           onItemChange={updateCreateReturnItem}
           onItemPatch={patchCreateReturnItem}
           onOpenChange={(open) => {
-            setCreateOpen(open);
-            if (!open && !isSubmitting) {
-              setError("");
-            }
+            if (!inFlight.current) setCreateOpen(open);
           }}
           onRemoveItem={removeCreateReturnItem}
           onResetItems={resetCreateReturnItems}
@@ -391,7 +417,9 @@ export default function DropshipPortalReturns() {
 }
 
 function CreateReturnSheet({
+  error,
   form,
+  unconfirmed,
   isSubmitting,
   isOrderDetailLoading,
   isOrdersLoading,
@@ -409,7 +437,9 @@ function CreateReturnSheet({
   ordersError,
   open,
 }: {
+  error: string;
   form: PortalReturnCreateFormState;
+  unconfirmed: boolean;
   isSubmitting: boolean;
   isOrderDetailLoading: boolean;
   isOrdersLoading: boolean;
@@ -431,6 +461,7 @@ function CreateReturnSheet({
   ordersError: unknown;
   open: boolean;
 }) {
+  const readOnly = isSubmitting || unconfirmed;
   const selectableLines = orderDetail?.lines.filter((line) => line.productVariantId !== null) ?? [];
   const selectedLineIndexes = new Set(form.items.map((item) => item.orderLineIndex).filter(Boolean));
 
@@ -451,7 +482,7 @@ function CreateReturnSheet({
                 onChange("intakeId", value);
                 onResetItems();
               }}
-              disabled={isOrdersLoading}
+              disabled={readOnly || isOrdersLoading}
             >
               <SelectTrigger id="portal-rma-order">
                 <SelectValue placeholder={isOrdersLoading ? "Loading orders" : "Select accepted order"} />
@@ -480,6 +511,7 @@ function CreateReturnSheet({
               <Label htmlFor="portal-return-tracking">Return tracking</Label>
               <Input
                 id="portal-return-tracking"
+                disabled={readOnly}
                 value={form.returnTrackingNumber}
                 onChange={(event) => onChange("returnTrackingNumber", event.target.value)}
                 maxLength={255}
@@ -489,6 +521,7 @@ function CreateReturnSheet({
               <Label htmlFor="portal-rma-reason">Reason</Label>
               <Input
                 id="portal-rma-reason"
+                disabled={readOnly}
                 value={form.reasonCode}
                 onChange={(event) => onChange("reasonCode", event.target.value)}
                 maxLength={255}
@@ -498,6 +531,7 @@ function CreateReturnSheet({
               <Label htmlFor="portal-rma-fault">Whose fault</Label>
               <Select
                 value={form.faultCategory}
+                disabled={readOnly}
                 onValueChange={(value) => onChange("faultCategory", value as DropshipReturnFaultCategory | "none")}
               >
                 <SelectTrigger id="portal-rma-fault">
@@ -516,6 +550,7 @@ function CreateReturnSheet({
               <Label htmlFor="portal-rma-label-source">Who provides the return label</Label>
               <Input
                 id="portal-rma-label-source"
+                disabled={readOnly}
                 value={form.labelSource}
                 onChange={(event) => onChange("labelSource", event.target.value)}
                 maxLength={255}
@@ -531,7 +566,7 @@ function CreateReturnSheet({
                 <Label>Return items</Label>
                 <p className="mt-1 text-sm text-zinc-500">Add each item from the order that's coming back.</p>
               </div>
-              <Button type="button" variant="outline" className="gap-2" onClick={onAddItem}>
+              <Button type="button" variant="outline" className="gap-2" onClick={onAddItem} disabled={readOnly}>
                 <Plus className="h-4 w-4" />
                 Add line
               </Button>
@@ -557,6 +592,7 @@ function CreateReturnSheet({
                       size="icon"
                       title="Remove item"
                       aria-label="Remove item"
+                      disabled={readOnly}
                       onClick={() => onRemoveItem(item.clientId)}
                     >
                       <Trash2 className="h-4 w-4" />
@@ -585,7 +621,7 @@ function CreateReturnSheet({
                             quantity: typeof line?.quantity === "number" ? String(line.quantity) : "",
                           });
                         }}
-                        disabled={!form.intakeId || isOrderDetailLoading || selectableLines.length === 0}
+                        disabled={readOnly || !form.intakeId || isOrderDetailLoading || selectableLines.length === 0}
                       >
                         <SelectTrigger id={`portal-rma-line-${item.clientId}`}>
                           <SelectValue placeholder={isOrderDetailLoading ? "Loading items" : "Choose an item"} />
@@ -604,6 +640,7 @@ function CreateReturnSheet({
                       <Label htmlFor={`portal-rma-quantity-${item.clientId}`}>Qty</Label>
                       <Input
                         id={`portal-rma-quantity-${item.clientId}`}
+                        disabled={readOnly}
                         inputMode="numeric"
                         value={item.quantity}
                         onChange={(event) => onItemChange(item.clientId, "quantity", event.target.value)}
@@ -619,6 +656,7 @@ function CreateReturnSheet({
             <Label htmlFor="portal-rma-notes">Notes</Label>
             <Textarea
               id="portal-rma-notes"
+              disabled={readOnly}
               value={form.vendorNotes}
               onChange={(event) => onChange("vendorNotes", event.target.value)}
               maxLength={5000}
@@ -626,11 +664,18 @@ function CreateReturnSheet({
             />
           </div>
 
+          {error && (
+            <Alert variant="destructive">
+              <AlertCircle className="h-4 w-4" />
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+
           <div className="flex justify-end gap-2">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={isSubmitting}>
               Cancel
             </Button>
-            <Button type="submit" className="bg-[#C060E0] hover:bg-[#a94bc9]" disabled={isSubmitting}>
+            <Button type="submit" disabled={isSubmitting}>
               {isSubmitting ? "Submitting..." : "Submit return"}
             </Button>
           </div>
@@ -651,7 +696,7 @@ function ReturnDetailSheet({
   isLoading: boolean;
   onOpenChange: (open: boolean) => void;
   open: boolean;
-  rma: DropshipReturnDetail | null;
+  rma: DropshipVendorReturnDetailResponse["rma"] | null;
 }) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -715,7 +760,9 @@ function ReturnDetailSheet({
                       {rma.items.map((item, index) => (
                         <TableRow key={item.rmaItemId}>
                           <TableCell>
-                            <div className="font-medium">Item {index + 1}</div>
+                            <div className="font-medium">
+                              {item.orderLineIndex === null ? `Item ${index + 1}` : `Order line ${item.orderLineIndex + 1}`}
+                            </div>
                           </TableCell>
                           <TableCell><Badge variant="outline" className={statusTone(item.status)}>{vendorReturnStatusLabel(item.status)}</Badge></TableCell>
                           <TableCell className="text-right font-mono">{item.quantity}</TableCell>
@@ -890,7 +937,7 @@ function orderLineOptionLabel(line: DropshipOrderDetailLine): string {
   const price = typeof line.unitRetailPriceCents === "number"
     ? ` - ${formatCents(line.unitRetailPriceCents)} each`
     : "";
-  return `${label} - Qty ${line.quantity}${price}`;
+  return `Line ${line.lineIndex + 1} - ${label} - Qty ${line.quantity}${price}`;
 }
 
 function DetailField({ label, value }: { label: string; value: string }) {

@@ -8,6 +8,7 @@
   "include": [
     "test/browser/dropship-*.ts",
     "test/browser/fixtures/dropship-*.tsx",
+    "test/dropship-stage0/portal/**/*.ts",
     "shared/**/*"
   ]
 }

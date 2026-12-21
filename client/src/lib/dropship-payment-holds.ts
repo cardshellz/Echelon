@@ -46,6 +46,19 @@ export function isWaitingOnPayment(order: Pick<DropshipOrderListItem, "status">)
   return order.status === PAYMENT_HOLD_STATUS;
 }
 
+export function orderHoldDeadline(order: DropshipOrderListItem): string | null {
+  return order.paymentHold?.expiresAt ?? order.paymentHoldExpiresAt;
+}
+
+const deadlineFormatter = new Intl.DateTimeFormat("en-US", {
+  month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+});
+
+export function formatHoldDeadline(iso: string | null | undefined): string | null {
+  if (!iso || !Number.isFinite(Date.parse(iso))) return null;
+  return deadlineFormatter.format(new Date(iso));
+}
+
 /**
  * Time left until `target`, as a vendor reads it: "2d 3h", "3h 5m", "12m",
  * "under a minute", or "past due" once it has gone. Null without a deadline.
@@ -93,7 +106,7 @@ export function describePaymentHoldSummary(
     deadline: remaining === null
       ? null
       : remaining === "past due"
-        ? `The first one is past its deadline and will be cancelled.`
+        ? `The first one is past its deadline. Check its marketplace status.`
         : `The first one is cancelled in ${remaining} if it is not paid.`,
     needsFunds,
   };
@@ -106,7 +119,7 @@ export function describePaymentHoldSummary(
 export function describeHeldOrder(order: DropshipOrderListItem, now: Date): string | null {
   if (!isWaitingOnPayment(order)) return null;
   const amount = order.paymentHold ? `Needs ${formatCents(order.paymentHold.totalDebitCents)}` : "Waiting on payment";
-  const remaining = formatTimeUntil(order.paymentHold?.expiresAt ?? order.paymentHoldExpiresAt, now);
+  const remaining = formatTimeUntil(orderHoldDeadline(order), now);
   if (remaining === null) return amount;
   return remaining === "past due" ? `${amount} · past due` : `${amount} · cancels in ${remaining}`;
 }

@@ -7,6 +7,7 @@ import { createDropshipReturnServiceFromEnv } from "../../infrastructure/dropshi
 import { createDropshipNoInspectionReviewServiceFromEnv } from "../../infrastructure/dropship-no-inspection-review.factory";
 import { requireDropshipAuth } from "./dropship-auth.routes";
 import {
+  dropshipVendorReturnCreateResponseSchema,
   dropshipVendorReturnDetailResponseSchema,
   dropshipVendorReturnListResponseSchema,
 } from "../../../../../shared/dropship/vendor-portal-redaction";
@@ -58,8 +59,28 @@ export function registerDropshipReturnRoutes(
         ...req.body,
         idempotencyKey: resolveIdempotencyKey(req),
       });
-      return res.status(result.idempotentReplay ? 200 : 201).json(result);
+      const response = dropshipVendorReturnCreateResponseSchema.safeParse(result);
+      if (!response.success) {
+        logger.error("DROPSHIP_VENDOR_RETURN_CREATE_CONTRACT_INVALID", {
+          code: "DROPSHIP_VENDOR_RETURN_CREATE_CONTRACT_INVALID",
+          message: "Return creation did not fit the vendor contract.",
+          context: {
+            memberId: req.session.dropship!.memberId,
+            issues: response.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })),
+          },
+        });
+        return res.status(500).json({
+          error: { code: "DROPSHIP_RETURN_INTERNAL_ERROR", message: "Dropship return request failed." },
+        });
+      }
+      return res.status(response.data.idempotentReplay ? 200 : 201).json(response.data);
     } catch (error) {
+      // Validation and conflict contexts contain order and request internals.
+      if (error instanceof DropshipError) {
+        return res.status(statusForDropshipReturnError(error.code)).json({
+          error: { code: error.code, message: "Dropship return request failed." },
+        });
+      }
       return sendDropshipReturnError(res, error);
     }
   });

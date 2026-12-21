@@ -18,6 +18,7 @@
  */
 
 import { z } from "zod";
+import { walletOrderLinkSchema, type WalletOrderLink } from "../../../shared/dropship/wallet-order-link";
 
 // ---------------------------------------------------------------------------
 // The adapted shape the page reads (spec §4.1)
@@ -93,6 +94,7 @@ export type WalletLedgerReason =
 
 export interface WalletLedgerEntry {
   ledgerEntryId: number;
+  orderLink?: WalletOrderLink | null;
   type: string;
   status: string;
   amountCents: number;
@@ -373,6 +375,7 @@ const ledgerReasonSchema = z.enum([
 
 const rawLedgerEntrySchema = z.object({
   ledgerEntryId: z.number().int(),
+  orderLink: walletOrderLinkSchema.nullable().optional(),
   type: z.string(),
   status: z.string(),
   amountCents: signedCents,
@@ -813,6 +816,7 @@ export function adaptWalletView(raw: unknown): DropshipWalletView {
     if (!entry.reason) fallbacks.add("ledger_reason_derived");
     return {
       ledgerEntryId: entry.ledgerEntryId,
+      orderLink: entry.orderLink ?? null,
       type: entry.type,
       status: entry.status,
       amountCents: entry.amountCents,

@@ -22,6 +22,43 @@ const failure = {
   pauseVendor: null,
 };
 
+describe("PgDropshipWalletRepository.readDepositCredit", () => {
+  it("reads only the member's own intent and associated disputes in one snapshot", async () => {
+    const row = {
+      reference_id: "pi_ach_1", status: "settled", amount_cents: "25000", currency: "USD",
+      metadata: { rail: "stripe_ach" }, failed_reversal_id: null, reversal_id: 90, reinstatement_id: 91,
+    };
+    const query = vi.fn(async (_sql: string, _params?: unknown[]) => ({
+      rows: [row, { ...row, reversal_id: 92, reinstatement_id: null }],
+    }));
+    const result = await new PgDropshipWalletRepository(makePool(query)).readDepositCredit({
+      vendorId: 10, memberId: "member-1", providerPaymentIntentId: "pi_ach_1",
+    });
+    expect(query).toHaveBeenCalledTimes(1);
+    const [sql, values] = query.mock.calls[0];
+    expect(values).toEqual([10, "member-1", "pi_ach_1", "stripe_dispute", "stripe_dispute_reinstated", "stripe_payment_failed"]);
+    expect(sql).toContain("v.id = $1 AND v.member_id::text = $2");
+    expect(sql).toContain("c.vendor_id = v.id AND c.type = 'funding'");
+    expect(sql).toContain("c.reference_type = 'stripe_payment_intent' AND c.reference_id = $3");
+    expect(sql).toContain("r.metadata->>'fundingLedgerEntryId' = c.id::text");
+    expect(sql).toContain("i.reference_id = r.reference_id");
+    expect(sql).toContain("f.reference_type = $6 AND f.reference_id = c.id::text");
+    expect(sql).not.toMatch(/INSERT|UPDATE|DELETE|LIMIT/);
+    expect(result?.credit).toEqual({
+      referenceId: "pi_ach_1", status: "settled", amountCents: 25_000, currency: "USD",
+      rail: "stripe_ach", cardFeeCents: 0, chargedCents: 25_000,
+      reversedAfterFailure: false, disputes: [{ reinstated: true }, { reinstated: false }],
+    });
+  });
+
+  it("distinguishes unauthorized access from an owned checkout without a posted credit", async () => {
+    const input = { memberId: "member-1", vendorId: 10, providerPaymentIntentId: null };
+    const read = (rows: unknown[]) => new PgDropshipWalletRepository(makePool(async () => ({ rows }))).readDepositCredit(input);
+    expect(await read([])).toBeNull();
+    expect(await read([{ reference_id: null }])).toEqual({ credit: null });
+  });
+});
+
 describe("PgDropshipWalletRepository.failPendingFunding", () => {
   it("voids the pending credit, lowers the pending balance, and audits it in one transaction", async () => {
     const statements: string[] = [];

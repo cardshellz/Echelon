@@ -255,13 +255,28 @@ export class PgDropshipReturnRepository implements DropshipReturnRepository {
     };
   }
 
+  async findRmaForReplay(input: {
+    vendorId: number;
+    idempotencyKey: string;
+  }): Promise<DropshipRmaDetail | null> {
+    const replay = await findRmaByIdempotencyKeyWithClient(
+      this.dbPool, input.vendorId, input.idempotencyKey, false,
+    );
+    if (!replay) return null;
+    return requiredRow(
+      await this.getRma({ rmaId: replay.id, vendorId: input.vendorId }),
+      "Dropship RMA replay detail was not found.",
+    );
+  }
+
   async getRma(input: {
     rmaId: number;
     vendorId?: number;
   }): Promise<DropshipRmaDetail | null> {
     const client = await this.dbPool.connect();
     try {
-      return getRmaDetailWithClient(client, input);
+      // Keep the checkout through the item, inspection and ledger reads.
+      return await getRmaDetailWithClient(client, input);
     } finally {
       client.release();
     }
@@ -363,6 +378,11 @@ export class PgDropshipReturnRepository implements DropshipReturnRepository {
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
+      // An absent row cannot be locked with FOR UPDATE. Wait for an in-flight
+      // request with this vendor/key before checking replay or remaining units.
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+        `dropship:rma:create:${input.vendorId}:${input.idempotencyKey}`,
+      ]);
       const replay = await findRmaByIdempotencyKeyWithClient(
         client,
         input.vendorId,
@@ -1037,11 +1057,9 @@ async function getRmaDetailWithClient(
   );
   const row = result.rows[0];
   if (!row) return null;
-  const [items, inspections, walletLedger] = await Promise.all([
-    listRmaItemsWithClient(client, input.rmaId),
-    listRmaInspectionsWithClient(client, input.rmaId),
-    listRmaWalletLedgerWithClient(client, row.vendor_id, input.rmaId),
-  ]);
+  const items = await listRmaItemsWithClient(client, input.rmaId);
+  const inspections = await listRmaInspectionsWithClient(client, input.rmaId);
+  const walletLedger = await listRmaWalletLedgerWithClient(client, row.vendor_id, input.rmaId);
   return {
     ...mapRmaListRow(row),
     labelSource: row.label_source ?? null,
@@ -1109,7 +1127,7 @@ async function listRmaWalletLedgerWithClient(
 }
 
 async function findRmaByIdempotencyKeyWithClient(
-  client: PoolClient,
+  client: Pool | PoolClient,
   vendorId: number,
   idempotencyKey: string,
   forUpdate: boolean,
@@ -2009,14 +2027,18 @@ async function lockIntakeAndAssertEntitlementForCreate(
   for (const item of orderItems) {
     const extId = normalizeDropshipLineIdentity(item.externalLineItemId);
     const variantId = item.productVariantId ?? null;
-    const matchedBucket =
-      (item.orderLineIndex != null && item.orderLineIndex >= 0 && item.orderLineIndex < buckets.length
-        ? buckets[item.orderLineIndex]
-        : undefined) ??
-      (extId !== null ? buckets.find((bucket) => bucket.externalLineId === extId) : undefined) ??
-      (variantId !== null ? buckets.find((bucket) => bucket.productVariantId === variantId) : undefined);
+    // Recheck the selected identity against the locked payload. A stale line
+    // index must never spend the entitlement of another matching variant.
+    const matchedBucket = item.orderLineIndex != null
+      ? buckets[item.orderLineIndex]
+      : (extId !== null ? buckets.find((bucket) => bucket.externalLineId === extId) : undefined) ??
+        (variantId !== null ? buckets.find((bucket) => bucket.productVariantId === variantId) : undefined);
 
-    if (!matchedBucket) {
+    if (!matchedBucket ||
+        (item.orderLineIndex != null && (
+          (variantId !== null && variantId !== matchedBucket.productVariantId) ||
+          (extId !== null && extId !== matchedBucket.externalLineId)
+        ))) {
       throw new DropshipError(
         "DROPSHIP_RETURN_QUANTITY_EXCEEDED",
         "Requested return item could not be matched to a returnable source order line.",

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { pickVendorOrderAuditPayload } from "./vendor-order-detail";
+import { directWalletOrderId, returnOrderSource, walletOrderLinkSchema } from "./wallet-order-link";
 
 const integerSchema = z.number().int().safe();
 const signedCentsSchema = z.number().int().safe();
@@ -126,6 +127,8 @@ export function pickVendorWalletLedgerMetadata(
 
 export const vendorRedactedWalletLedgerEntrySchema = z.object({
   ledgerEntryId: integerSchema,
+  referenceId: z.unknown().optional(),
+  orderLink: walletOrderLinkSchema.nullable().optional(),
   type: z.string(),
   status: z.string(),
   amountCents: signedCentsSchema,
@@ -154,6 +157,17 @@ export const vendorRedactedWalletLedgerEntrySchema = z.object({
   metadata: z.unknown().transform(pickVendorWalletLedgerMetadata),
   createdAt: instantSchema,
   settledAt: instantSchema.nullable(),
+}).transform(({ referenceId, orderLink, ...row }) => {
+  // The member read supplies an explicit null for an unresolved link. Never
+  // fall back to a reference in that case. Older direct rows may lack the
+  // enrichment, but their canonical intake reference is already a public ID.
+  const reference = { ...row, referenceId };
+  const intakeId = directWalletOrderId(reference);
+  if (intakeId !== null) {
+    const resolved = orderLink === undefined ? { intakeId, orderNumber: null } : orderLink;
+    return { ...row, orderLink: resolved?.intakeId === intakeId ? resolved : null };
+  }
+  return { ...row, orderLink: returnOrderSource(reference) ? orderLink ?? null : null };
 });
 
 const vendorFundingMethodSchema = z.object({
@@ -318,8 +332,9 @@ const vendorRmaItemSchema = z.object({
 });
 
 /**
- * Strips `inspectedBy` (staff identity), `idempotencyKey`, and `requestHash`
- * from RMA inspections sent to vendors.
+ * The portal counts photos. Keep the array shape without exposing private
+ * attachment metadata. Only public totals belong in the fee breakdown,
+ * which can also hold staff override reasons and per-line cost evidence.
  */
 const vendorRmaInspectionSchema = z.object({
   rmaInspectionId: integerSchema,
@@ -327,17 +342,25 @@ const vendorRmaInspectionSchema = z.object({
   outcome: z.string(),
   faultCategory: z.string().nullable(),
   notes: z.string().nullable(),
-  photos: z.array(z.record(z.unknown())),
+  photos: z.array(z.object({})),
   creditCents: nonNegativeCentsSchema,
   feeCents: nonNegativeCentsSchema,
-  feeBreakdown: z.record(z.unknown()),
+  feeBreakdown: z.object({
+    productCreditCents: nonNegativeCentsSchema.optional(),
+    originalShippingCreditCents: nonNegativeCentsSchema.optional(),
+    grossCreditCents: nonNegativeCentsSchema.optional(),
+    totalFeeCents: nonNegativeCentsSchema.optional(),
+    netSettlementCents: signedCentsSchema.optional(),
+    finalCreditCents: nonNegativeCentsSchema.optional(),
+    finalFeeCents: nonNegativeCentsSchema.optional(),
+  }),
   createdAt: instantSchema,
 });
 
 /**
  * Strips `idempotencyKey`, `requestHash`, `noInspectionEvidence`, staff `inspectedBy`,
  * and unredacted wallet ledger internals (`externalTransactionId`, raw `metadata`)
- * from `GET /api/dropship/returns/:rmaId`.
+ * from vendor return detail, creation and replay.
  */
 export const dropshipVendorReturnDetailResponseSchema = z.object({
   rma: vendorRmaListItemSchema.extend({
@@ -349,3 +372,10 @@ export const dropshipVendorReturnDetailResponseSchema = z.object({
     walletLedger: z.array(vendorRedactedWalletLedgerEntrySchema),
   }),
 });
+
+export const dropshipVendorReturnCreateResponseSchema = dropshipVendorReturnDetailResponseSchema.extend({
+  idempotentReplay: z.boolean(),
+});
+
+export type DropshipVendorReturnCreateResponse = z.infer<typeof dropshipVendorReturnCreateResponseSchema>;
+export type DropshipVendorReturnDetailResponse = z.infer<typeof dropshipVendorReturnDetailResponseSchema>;

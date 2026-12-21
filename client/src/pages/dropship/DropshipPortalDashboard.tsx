@@ -39,6 +39,7 @@ import {
   PAYMENT_HOLD_STATUS,
   PAYMENT_HOLD_SUMMARY_PATH,
   describeHeldOrder,
+  orderHoldDeadline,
   describePaymentHoldSummary,
   type PaymentHoldNotice,
 } from "@/lib/dropship-payment-holds";
@@ -55,13 +56,16 @@ import {
   vendorLedgerEntryLabel,
   vendorLedgerStatusLabel,
   vendorMarketplaceOrderLabel,
-  vendorOrderStatusLabel,
+  vendorIntakeLabel,
+  vendorCancellationLabel,
   vendorPlatformName,
   vendorStepStatusLabel,
   vendorStoreConnectionLine,
   vendorStoreReadinessDetail,
   vendorStoreStatusLabel,
 } from "@/lib/dropship-vendor-labels";
+import { usePaymentHoldClock } from "@/lib/use-payment-hold-clock";
+import { PaymentHoldDeadline } from "./PaymentHoldDeadline";
 import { DropshipPortalShell } from "./DropshipPortalShell";
 
 type DropshipWalletLedgerEntry = DropshipWalletResponse["wallet"]["recentLedger"][number];
@@ -111,8 +115,7 @@ export default function DropshipPortalDashboard() {
     queryFn: () => fetchJson<DropshipPaymentHoldSummaryResponse>(PAYMENT_HOLD_SUMMARY_PATH),
     enabled: !!principal,
   });
-  // One clock reading per data load so every countdown on the page agrees.
-  const now = useMemo(() => new Date(), [holdSummaryQuery.data, ordersQuery.data]);
+  const now = usePaymentHoldClock(ordersQuery, holdSummaryQuery);
   const holdNotice = holdSummaryQuery.data
     ? describePaymentHoldSummary(holdSummaryQuery.data.summary, now, {
       pausedForFunding: onboardingQuery.data ? isPausedForFunding(onboardingQuery.data.vendor) : false,
@@ -168,6 +171,7 @@ export default function DropshipPortalDashboard() {
         {holdNotice && (
           <PaymentHoldPanel
             notice={holdNotice}
+            deadline={holdSummaryQuery.data?.summary.earliestExpiresAt}
             onAddFunds={() => setLocation(dropshipPortalPath("/wallet"))}
             onViewOrders={() => setLocation(`${dropshipPortalPath("/orders")}?status=${PAYMENT_HOLD_STATUS}`)}
           />
@@ -355,10 +359,12 @@ function VendorStandingPanel({
 }
 
 function PaymentHoldPanel({
+  deadline,
   notice,
   onAddFunds,
   onViewOrders,
 }: {
+  deadline: string | null | undefined;
   notice: PaymentHoldNotice;
   onAddFunds: () => void;
   onViewOrders: () => void;
@@ -378,6 +384,7 @@ function PaymentHoldPanel({
           </h2>
           <p className="mt-1 text-sm" data-testid="dashboard-payment-hold-detail">{notice.needs} {notice.action}</p>
           {notice.deadline && <p className="mt-1 text-sm">{notice.deadline}</p>}
+          <PaymentHoldDeadline date={deadline} />
         </div>
         <div className="flex flex-wrap gap-2">
           {notice.needsFunds && (
@@ -653,8 +660,10 @@ function RecentOrderRow({ order, now }: { order: DropshipOrderListItem; now: Dat
         <div className="flex flex-wrap items-center gap-2">
           <div className="truncate font-medium">{order.externalOrderNumber || order.externalOrderId}</div>
           <Badge variant="outline" className={statusTone(order.status)}>
-            {vendorOrderStatusLabel(order.status)}
+            {vendorIntakeLabel(order.status)}
           </Badge>
+          {order.cancellationStatus && <span className="text-xs">{vendorCancellationLabel(order.cancellationStatus, order.platform)}</span>}
+          {heldDetail && <PaymentHoldDeadline date={orderHoldDeadline(order)} />}
           {heldDetail && <span className="text-xs font-medium text-amber-800" data-testid="recent-order-hold-detail">{heldDetail}</span>}
         </div>
         <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-sm text-zinc-500">

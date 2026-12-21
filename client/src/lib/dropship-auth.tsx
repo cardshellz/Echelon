@@ -130,7 +130,7 @@ interface DropshipAuthContextValue {
     password: string;
   }) => Promise<DropshipSessionPrincipal>;
   loginWithPasskey: (email?: string) => Promise<DropshipSessionPrincipal>;
-  startEmailStepUp: (action: DropshipSensitiveAction) => Promise<void>;
+  startEmailStepUp: (action: DropshipSensitiveAction) => Promise<number | null>;
   verifyEmailStepUp: (input: {
     action: DropshipSensitiveAction;
     verificationCode: string;
@@ -269,13 +269,17 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
     }),
     startEmailStepUp: async (action) => {
       session.assertActive(generation);
-      await dropshipJson("/api/dropship/auth/sensitive-actions/challenge/start", {
+      const challenge = await dropshipJson<{ method: string; expiresAt?: string }>("/api/dropship/auth/sensitive-actions/challenge/start", {
         method: "POST",
         body: {
           action,
           idempotencyKey: createIdempotencyKey(action),
         },
       });
+      session.assertActive(generation);
+      const expiresAt = challenge?.method === "email_mfa" && typeof challenge.expiresAt === "string"
+        ? Date.parse(challenge.expiresAt) : NaN;
+      return Number.isFinite(expiresAt) ? expiresAt : null;
     },
     verifyEmailStepUp: async (input) => {
       session.assertActive(generation);
@@ -286,6 +290,7 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
           body: input,
         },
       );
+      if (proof.action !== input.action || proof.method !== "email_mfa") throw new Error("Unexpected email proof");
       session.recordProof(generation, proof.action, proof);
       return proof;
     },
@@ -325,6 +330,7 @@ export function DropshipAuthProvider({ children }: { children: React.ReactNode }
           body: { action, response },
         },
       );
+      if (proof.action !== action || proof.method !== "passkey") throw new Error("Unexpected passkey proof");
       session.recordProof(generation, proof.action, proof);
       return proof;
     },

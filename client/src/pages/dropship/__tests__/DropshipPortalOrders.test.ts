@@ -84,8 +84,8 @@ describe("DropshipPortalOrders contract", () => {
     expect(occurrences).toBe(2);
   });
 
-  it("reads one clock per data load so every countdown on the page agrees", () => {
-    expect(source).toContain("const now = useMemo(() => new Date(), [holdSummaryQuery.data, ordersQuery.data]);");
+  it("uses a shared clock so every countdown on the page agrees", () => {
+    expect(source).toContain("const now = usePaymentHoldClock(ordersQuery, holdSummaryQuery);");
     expect(source).not.toMatch(/describeHeldOrder\([^)]*new Date\(\)/);
   });
 });

@@ -7,6 +7,42 @@ import {
 } from "../../infrastructure/dropship-stripe-funding.provider";
 
 describe("StripeDropshipFundingProvider", () => {
+  it("reads one owned wallet checkout without charging, preserving the exact credit and fee", async () => {
+    const stripe = makeStripeDouble();
+    const session = {
+      id: "cs_test_one", mode: "payment", payment_intent: "pi_card", status: "complete", payment_status: "paid",
+      amount_total: 25_750, currency: "usd",
+      metadata: {
+        type: "dropship_wallet_funding", dropship_vendor_id: "10", member_id: "member-1",
+        requested_rail: "stripe_card", wallet_credit_cents: "25000", card_fee_cents: "750", card_fee_bps: "300",
+      },
+    };
+    const retrieve = vi.fn().mockResolvedValue(session);
+    stripe.checkout.sessions.retrieve = retrieve;
+    const provider = new StripeDropshipFundingProvider({ stripeClient: stripe });
+    const input = { memberId: "member-1", providerSessionId: session.id };
+    expect(await provider.readWalletCheckout(input)).toEqual({
+      attempt: {
+        providerSessionId: "cs_test_one", rail: "stripe_card", currency: "USD",
+        amountCents: 25_000, cardFeeCents: 750, chargedCents: 25_750,
+      },
+      vendorId: 10, providerPaymentIntentId: "pi_card", status: "complete", paid: true, intentCancelled: false,
+    });
+    expect(retrieve).toHaveBeenCalledExactlyOnceWith(session.id, { expand: ["payment_intent"] }, { timeout: 8_000, maxNetworkRetries: 0 });
+    retrieve.mockResolvedValueOnce({
+      ...session, payment_intent: { id: "pi_card", status: "canceled" }, payment_status: "unpaid",
+    });
+    expect(await provider.readWalletCheckout(input)).toMatchObject({ paid: false, intentCancelled: true });
+    expect(await provider.readWalletCheckout({ ...input, memberId: "member-2" })).toBeNull();
+    expect(await provider.readWalletCheckout({ ...input, providerSessionId: "cs_test_other" })).toBeNull();
+    retrieve.mockResolvedValueOnce({ ...session, metadata: { ...session.metadata, type: "other" } });
+    expect(await provider.readWalletCheckout(input)).toBeNull();
+    retrieve.mockResolvedValueOnce({ ...session, amount_total: 25_751 });
+    await expect(provider.readWalletCheckout(input)).rejects.toMatchObject({ code: "DROPSHIP_STRIPE_WEBHOOK_METADATA_INVALID" });
+    expect(stripe.checkout.sessions.create).not.toHaveBeenCalled();
+    expect(stripe.paymentIntents.create).not.toHaveBeenCalled();
+  });
+
   it("routes signed duplicate subscription refund events without funding payloads", async () => {
     const stripe = new Stripe("sk_test_local_fixture");
     const secret = "whsec_test";
