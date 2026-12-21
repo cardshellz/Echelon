@@ -18,8 +18,10 @@ ran locally. An empty database recorded 606 baseline entries and applied 21
 new migrations. Replay applied zero. Stores, order intake and wallet ledger
 were empty. The real monitor query returned an empty snapshot over HTTPS.
 A separate privilege test denied 16 database connections and six monitor
-operations. The compiled Echelon app passed seven private probes with one
-loopback listener and no unexpected transport events.
+operations. The compiled Echelon app passed eight private probes with one
+loopback listener and no unexpected transport events. A signed uninstall
+for a stale Shop ID returned 403 without revoking the credential. The
+connection stayed active and no uninstall audit event was recorded.
 
 Club passed 18 local integration cases and Archon passed 21 simulated checks.
 These results do not establish isolated deployments. Shared Club staging

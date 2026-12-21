@@ -87,7 +87,9 @@ node scripts/dropship-stage0/run-host.mjs
   fresh database, a generated session secret, no inherited app configuration
   and the transport guard. Verify health, the portal shell, authenticated
   monitor and refusals for a missing token, another host, staff and WebSocket
-  access. The HTTP requests simulate a local TLS terminator. No tunnel opens.
+  access. A signed uninstall for a matching domain but a different stored
+  Shop ID must leave the connection and token intact without an uninstall
+  audit event. The HTTP requests simulate a local TLS terminator. No tunnel opens.
   The process is stopped before audit reconciliation and database cleanup.
 
 The Linux workflow builds before entering the network-disabled container.

@@ -51,7 +51,7 @@ export function registerDropshipMarketplaceOrderIntakeRoutes(
   } = {},
 ): void {
   const orderIntakeService = deps.orderIntakeService ?? createDropshipOrderIntakeServiceFromEnv();
-  const sourceRepository = deps.sourceRepository ?? new PgDropshipOrderIntakeSourceRepository();
+  const sourceRepository = deps.sourceRepository ?? new PgDropshipOrderIntakeSourceRepository(undefined, deps.env);
   const notificationSender = deps.notificationSender ?? createDropshipNotificationServiceFromEnv();
   const clock = deps.clock ?? { now: () => new Date() };
   const webhook = { env: deps.env ?? process.env, liveSecrets: deps.shopifyWebhookSecrets, clock, reader: deps.sandboxOrderReader };
@@ -186,7 +186,7 @@ async function handleShopifyAppUninstalledWebhook(
   },
 ): Promise<Response> {
   try {
-    const { payload } = authenticateShopifyWebhook(req, input.webhook, "uninstall");
+    const { payload, sandboxShopId } = authenticateShopifyWebhook(req, input.webhook, "uninstall");
     const shopDomain = normalizeShopifyShopDomain(
       req.get("x-shopify-shop-domain")
         ?? readString(payload.myshopify_domain)
@@ -195,6 +195,7 @@ async function handleShopifyAppUninstalledWebhook(
     const occurredAt = input.webhook.clock.now();
     const result = await input.sourceRepository.markShopifyStoreUninstalled({
       shopDomain,
+      ...(sandboxShopId === null ? {} : { sandboxShopId }),
       occurredAt,
       webhookId: req.get("x-shopify-webhook-id") ?? null,
     });
@@ -302,6 +303,7 @@ function statusForDropshipMarketplaceOrderIntakeError(code: string): number {
     case "DROPSHIP_SHOPIFY_WEBHOOK_UNAUTHORIZED":
       return 401;
     case "DROPSHIP_SANDBOX_SHOP_INVALID":
+    case "DROPSHIP_SANDBOX_GRANT_INVALID":
     case "DROPSHIP_SANDBOX_ORDER_INVALID":
       return 403;
     case "DROPSHIP_SHOP_DOMAIN_REQUIRED":

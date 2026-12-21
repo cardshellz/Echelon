@@ -1,12 +1,14 @@
 import { createHmac } from "crypto";
 import http from "http";
 import { AddressInfo } from "net";
+import type { Pool } from "pg";
 import express, { type Express } from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerDropshipMarketplaceOrderIntakeRoutes } from "../../interfaces/http/dropship-marketplace-order-intake.routes";
 import type { DropshipNotificationSenderInput } from "../../application/dropship-ports";
 import type { SandboxOrderReader } from "../../infrastructure/dropship-shopify-sandbox-order";
 import type { DropshipMarketplaceStoreCredentials } from "../../infrastructure/dropship-marketplace-credentials";
+import { PgDropshipOrderIntakeSourceRepository } from "../../infrastructure/dropship-order-intake-source.repository";
 import type {
   DropshipOrderIntakeSourceRepository,
   DropshipOrderIntakeSourceStoreConnection,
@@ -359,10 +361,61 @@ describe("sandbox Shopify inbound isolation", () => {
     "permits uninstall with a matching signed shop ID for %s", async (domain, id) => {
       const result = await post("app/uninstalled", { id, myshopify_domain: domain }, { "x-shopify-shop-domain": domain });
       expect(result.status).toBe(200);
-      expect(source.lastUninstallInput?.shopDomain).toBe(domain);
+      expect(source.lastUninstallInput).toMatchObject({ shopDomain: domain, sandboxShopId: String(id) });
       expect(sender.sent).toHaveLength(1);
     },
   );
+});
+
+describe("locked Shopify uninstall grant", () => {
+  const shopDomain = "shop-a.myshopify.com";
+  const env = { DROPSHIP_REQUIRE_SANDBOX: "true", DROPSHIP_SHOPIFY_SANDBOX_SHOPS: shopDomain + ":10,shop-b.myshopify.com:20" };
+  const liveInput = { shopDomain, occurredAt: now, webhookId: "fixture-uninstall" };
+  const input = { ...liveInput, sandboxShopId: "10" };
+  const row = {
+    id: 22, vendor_id: 10, platform: "shopify", shop_domain: shopDomain, status: "connected",
+    external_account_id: "10", provider_environment: "production", external_account_identity_scheme: "provider_user_id",
+    external_account_verified_at: now, config: { tokenMetadata: { partnerDevelopment: true } },
+  };
+
+  function harness(overrides: Record<string, unknown>, environment: NodeJS.ProcessEnv = env) {
+    const query = vi.fn(async (sql: string) => ({ rows: sql.startsWith("SELECT") ? [{ ...row, ...overrides }] : [] }));
+    const release = vi.fn();
+    const connect = vi.fn(async () => ({ query, release }));
+    const repository = new PgDropshipOrderIntakeSourceRepository({ connect } as unknown as Pool, environment);
+    const statements = () => query.mock.calls.map(([sql]) => sql.split(/\s/)[0]);
+    return { repository, connect, query, statements, release };
+  }
+
+  it.each([liveInput, { ...input, sandboxShopId: "20" }])("requires the signed shop ID before checkout (%#)", async request => {
+    const { repository, connect } = harness({});
+    await expect(repository.markShopifyStoreUninstalled(request)).rejects.toMatchObject({ code: "DROPSHIP_SANDBOX_SHOP_INVALID" });
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { external_account_id: "20" }, { external_account_id: null }, { external_account_identity_scheme: null },
+    { external_account_verified_at: null }, { external_account_verified_at: new Date(now.getTime() + 1) },
+    { provider_environment: null }, { config: null }, { config: { tokenMetadata: { partnerDevelopment: false } } },
+  ])("rolls back without disconnect, token deletion or audit on a stale grant (%#)", async overrides => {
+    const { repository, statements, query, release } = harness(overrides);
+    await expect(repository.markShopifyStoreUninstalled(input)).rejects.toMatchObject({ code: "DROPSHIP_SANDBOX_GRANT_INVALID" });
+    expect(statements()).toEqual(["BEGIN", "SELECT", "ROLLBACK"]);
+    expect(query.mock.calls[1][0]).toMatch(/external_account_id[\s\S]*external_account_verified_at[\s\S]*FOR UPDATE/);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("disconnects only after validating the locked development grant", async () => {
+    const { repository, statements } = harness({});
+    await expect(repository.markShopifyStoreUninstalled(input)).resolves.toMatchObject({ changed: true, storeConnectionId: 22 });
+    expect(statements()).toEqual(["BEGIN", "SELECT", "UPDATE", "DELETE", "INSERT", "COMMIT"]);
+  });
+
+  it("preserves live uninstall for legacy stores without development proof", async () => {
+    const { repository, statements } = harness({ external_account_id: null, config: null }, {});
+    await expect(repository.markShopifyStoreUninstalled(liveInput)).resolves.toMatchObject({ changed: true });
+    expect(statements()).toEqual(["BEGIN", "SELECT", "UPDATE", "DELETE", "INSERT", "COMMIT"]);
+  });
 });
 
 class FakeDropshipOrderIntakeSourceRepository implements DropshipOrderIntakeSourceRepository {
