@@ -1,163 +1,247 @@
+import { isDeepStrictEqual } from "node:util";
 import { expect, it, vi } from "vitest";
 import { createShipStationPushHandlers } from "../../../server/modules/oms/shipstation/shipstation-push-shipment";
+import { pushShipmentThroughEngine } from "../../../server/modules/orders/application/shipment-push-payload";
+import { createShipStationEngine } from "../../../server/modules/shipping/adapters/shipstation.adapter";
 import { createShipStationApiRequester } from "../../../server/modules/shipping/shipstation-http-client.api";
-import { createShipStationReturnLabelAdapter } from "../../../server/modules/shipping-engine/infrastructure/shipstation-return-label.adapter";
-import { scriptedSink } from "./scripted-sink.mjs";
+import { SyncRecoveryService } from "../../../server/modules/sync/application/sync-recovery.service";
+import { registerOmsRoutes } from "../../../server/routes/oms.routes";
+import { trackedSink } from "./scripted-sink.mjs";
+import "./shipping-labels.mjs";
 
-// Keep the OMS handler, routing resolver, wire serializer and HTTP requester.
-// Replace locks, lookup results and local writes. Never bootstrap a WMS runtime.
-const { queued, resolved } = vi.hoisted(() => ({ queued: vi.fn(), resolved: vi.fn() }));
+// Keep WMS assembly, OMS push, routing, serialization and the HTTP requester.
+// Substitute DB rows and mutations, the advisory lock and provider lookups.
+const { db, queued, resolved, rollup, completed } = vi.hoisted(() => ({
+  db: { execute: vi.fn(), transaction: vi.fn() },
+  queued: vi.fn(), resolved: vi.fn(), rollup: vi.fn(), completed: vi.fn(),
+}));
+vi.mock("../../../server/db", () => ({ db }));
 vi.mock("../../../server/modules/wms/outbound-shipment-mutations.api", () => ({
   markOutboundShipmentQueuedAfterShipStationPushInWms: queued,
 }));
-vi.mock("../../../server/modules/oms/application/shipstation-order-adoption", () => ({
+vi.mock("../../../server/modules/shipping/shipstation-provider-reconciliation.api", () =>
+  import("../../../server/modules/shipping/domain/shipstation-provider-contents.domain"));
+vi.mock("../../../server/modules/oms/application/shipstation-order-adoption", async importOriginal => ({
+  ...await importOriginal(),
   resolveShipStationHandoffCommands: resolved,
 }));
 vi.mock("../../../server/modules/cartonization/pack-plan.api", () => ({ maybeGetPackInstruction: async () => null }));
-vi.mock("../../../server/modules/orders/shipment-rollup-and-context.api", () => ({
-  recomputeOrderStatusFromShipments: vi.fn(),
+vi.mock("../../../server/modules/orders/shipment-rollup-and-context.api", async () => ({
+  pushShipmentThroughEngine: (await import("../../../server/modules/orders/application/shipment-push-payload")).pushShipmentThroughEngine,
+  recomputeOrderStatusFromShipments: rollup,
 }));
 vi.mock("../../../server/modules/order-edits/oms-coordination.api", () => ({}));
 vi.mock("../../../server/modules/oms/application/channel-merchandise-dispatch.service", () => ({}));
-vi.mock("../../../server/modules/shipping/engine-and-reconcile.api", () =>
-  import("../../../server/modules/shipping/adapters/shipstation/shipstation-push-serializer"));
+vi.mock("../../../server/modules/shipping/engine-and-reconcile.api", async () => ({
+  ...await import("../../../server/modules/shipping/adapters/shipstation.adapter"),
+  ...await import("../../../server/modules/shipping/adapters/shipstation/shipstation-push-serializer"),
+}));
 
-const shipment = {
-  shipmentId: 42, orderId: 1, orderNumber: "STAGE0-1", orderPlacedAt: "2026-10-01T00:00:00Z",
-  channelId: 7, warehouseId: 6, fulfillmentOrderId: "stage0-order", onHold: true, isPartialShipment: false,
-  customer: { name: "Synthetic", email: "buyer@stage0.invalid" },
-  externalOrderId: null, sortRank: null,
-  shippingAddress: { name: "Synthetic", company: null, street2: null, street1: "1 Example Road", city: "Albany", state: "NY", postalCode: "12207", country: "US" },
-  items: [{ itemId: 2, shipmentItemId: 3, sku: "STAGE0", name: "Fixture", quantity: 1, unitPriceCents: 100 }],
-  financials: { currency: "USD", amountPaidCents: 100, taxCents: 0, shippingCents: 0, discountCents: 0, totalCents: 100, nonShippingTotalCents: 100 },
-};
+// Do not load unrelated route services, production auth or Shopify workers.
+vi.mock("../../../server/routes/middleware", () => ({ requireAuth: vi.fn(), requirePermission: () => vi.fn() }));
+vi.mock("../../../server/modules/identity", () => ({}));
+vi.mock("../../../server/modules/oms/shipstation-execution.api", () => ({}));
+vi.mock("../../../server/modules/oms/operations-observability.api", () => ({}));
+vi.mock("../../../server/modules/oms/webhook-retry.api", () => ({}));
+vi.mock("../../../server/modules/oms/channel-fulfillment-authority.api", () => ({}));
+vi.mock("../../../server/modules/orders/reconciliation-and-repair.api", () => ({ runReconciliationNow: async () => ({ reconciled: 0 }) }));
+vi.mock("../../../server/modules/sync/infrastructure/shopify-bridge-wrapper", () => ({
+  backfillShopifyOrders: async () => ({ attempted: 0, bridged: 0, failed: 0 }),
+}));
+vi.mock("../../../server/infrastructure/scheduler-run-registry", () => ({
+  runBootCatchUpIfBehind: async () => {}, recordRunCompleted: completed,
+}));
+
 const orderOrigin = "https://ssapi.shipstation.com";
+const orderKey = "echelon-wms-shp-42";
 const orderRequest = {
   url: orderOrigin + "/orders/createorder", method: "POST",
   headers: { authorization: "Basic " + Buffer.from("stage0:fixture").toString("base64") },
+  async accept(request) {
+    const body = await request.json();
+    return body.orderStatus === "on_hold" && body.advancedOptions?.storeId === 700
+      && body.advancedOptions.warehouseId === 600 && body.customerEmail === "buyer@stage0.invalid"
+      && isDeepStrictEqual(body.shipTo, {
+        name: "Synthetic", company: "", street1: "1 Example Road", street2: "", city: "Albany",
+        state: "NY", postalCode: "12207", country: "US", phone: "",
+      });
+  },
   async reply(request) {
     const body = await request.json();
-    expect(queued).not.toHaveBeenCalled();
-    expect(resolved).not.toHaveBeenCalled();
+    expectNoHandoff();
     expect(body).toMatchObject({
-      orderKey: "echelon-wms-shp-42", orderNumber: "STAGE0-1", orderStatus: "on_hold",
-      customerEmail: "buyer@stage0.invalid", items: [{ sku: "STAGE0", quantity: 1, lineItemKey: "wms-item-3" }],
-      advancedOptions: { storeId: 700, warehouseId: 600 },
+      orderKey, orderNumber: "STAGE0-1", items: [{ sku: "STAGE0", quantity: 1, lineItemKey: "wms-item-3" }],
+      advancedOptions: { customField2: "wms_order_id:1|shipment_id:42" },
     });
     expect(body).not.toHaveProperty("orderId");
     return Response.json({ orderId: 901 });
   },
 };
 
-function dispatch(sink, { origin = orderOrigin, blocked = false } = {}) {
+function fixture(sink, {
+  scheduled = false, origin = orderOrigin, blocked = false, storeId = 700, warehouseId = 600,
+  onHold = 1, held = false, requiresReview = false, existingOrder = null,
+} = {}) {
   queued.mockReset().mockResolvedValue(true);
   resolved.mockReset();
-  const db = {
-    execute: vi.fn().mockResolvedValueOnce({ rows: [] }) // No existing shipment link.
-      .mockResolvedValueOnce({ rows: [{ shipping_config: { shipstation: { storeId: 700 } } }] })
-      .mockResolvedValueOnce({ rows: [{ shipping_config: { shipstation: { warehouseId: 600 } } }] }),
-    transaction: async work => work({}),
-  };
+  rollup.mockReset();
+  completed.mockReset();
+  db.transaction.mockReset().mockImplementation(async work => work({}));
+  db.execute.mockReset().mockRejectedValue(new Error("STAGE0_UNEXPECTED_WMS_QUERY"));
+  if (scheduled) db.execute.mockResolvedValueOnce({ rows: [{ id: 42 }] });
+  db.execute
+    .mockResolvedValueOnce({ rows: [{
+      shipment_id: 42, shipment_status: "planned", held, requires_review: requiresReview,
+      wms_order_id: 1, order_number: "STAGE0-1", order_placed_at: "2026-10-01T00:00:00Z",
+      channel_id: 7, warehouse_id: 6, oms_fulfillment_order_id: "stage0-order", on_hold: onHold,
+      customer_name: "Synthetic", customer_email: "buyer@stage0.invalid",
+      shipping_name: "Synthetic", shipping_address: "1 Example Road", shipping_city: "Albany",
+      shipping_state: "NY", shipping_postal_code: "12207", shipping_country: "US",
+      amount_paid_cents: 100, total_cents: 100, currency: "USD",
+    }] })
+    .mockResolvedValueOnce({ rows: [{
+      order_item_id: 2, shipment_item_id: 3, sku: "STAGE0", name: "Fixture", qty: 1, unit_price_cents: 100,
+    }] })
+    .mockResolvedValueOnce({ rows: [{ cnt: 1, order_shippable_qty: 1, non_shipping_total_cents: 0 }] })
+    .mockResolvedValueOnce({ rows: [] }) // No existing shipment link.
+    .mockResolvedValueOnce({ rows: [{ shipping_config: { shipstation: { storeId } } }] })
+    .mockResolvedValueOnce({ rows: [{ shipping_config: { shipstation: { warehouseId } } }] });
   const apiRequest = createShipStationApiRequester({
     buildUrl: path => origin + path, getAuthHeader: () => orderRequest.headers.authorization,
     fetch: sink.fetch, requestTimeoutMs: 5000,
   });
   const handlers = createShipStationPushHandlers({
-    db, apiRequest, withShipmentPushLock: async (_id, work) => work(), getOrderByKey: async () => null,
+    db, apiRequest, withShipmentPushLock: async (_id, work) => work(), getOrderByKey: async () => existingOrder,
   }, async () => ({ blocked, reason: blocked ? "oms_cancelled" : null }));
-  return handlers.upsertShipmentFromPayload(shipment);
+  return createShipStationEngine({ ...handlers, isConfigured: () => true });
 }
 
-it("queues a synthetic held shipment only after one captured order handoff", async () => {
-  const sink = scriptedSink(orderRequest);
-  await expect(dispatch(sink)).resolves.toEqual({
-    shipstationOrderId: 901, orderKey: "echelon-wms-shp-42", alreadyExisted: false,
-  });
-  sink.verify("captured");
+function expectNoHandoff() {
+  expect(db.transaction).not.toHaveBeenCalled();
+  expect(queued).not.toHaveBeenCalled();
+  expect(resolved).not.toHaveBeenCalled();
+  expect(rollup).not.toHaveBeenCalled();
+}
+
+function expectOneHandoff() {
+  expect(db.transaction).toHaveBeenCalledTimes(1);
   expect(queued).toHaveBeenCalledExactlyOnceWith({}, expect.objectContaining({
-    shipmentId: 42, shipstationOrderId: 901, orderKey: "echelon-wms-shp-42",
+    shipmentId: 42, shipstationOrderId: 901, orderKey,
   }));
   expect(resolved).toHaveBeenCalledExactlyOnceWith({}, 42, "provider handoff persisted");
+  expect(rollup).toHaveBeenCalledExactlyOnceWith(db, 1);
+}
+
+const engineRef = { engine: "shipstation", engineOrderRef: "901", engineShipmentRef: orderKey };
+
+it("queues a synthetic order on hold only after one captured order handoff", async () => {
+  const sink = trackedSink("warehouse", orderRequest);
+  await expect(pushShipmentThroughEngine(db, fixture(sink), 42)).resolves.toEqual({ engineRef, alreadyExisted: false });
+  sink.verify("captured");
+  expectOneHandoff();
 });
 
 it("refuses an unexpected dispatch origin without marking the shipment queued", async () => {
-  const sink = scriptedSink(orderRequest);
-  await expect(dispatch(sink, { origin: orderOrigin + ".invalid" })).rejects.toThrow("STAGE0_WRONG_TARGET");
+  const sink = trackedSink("warehouse", orderRequest);
+  const engine = fixture(sink, { origin: orderOrigin + ".invalid" });
+  await expect(pushShipmentThroughEngine(db, engine, 42)).rejects.toThrow("STAGE0_WRONG_TARGET");
   sink.verify("wrong_target");
-  expect(queued).not.toHaveBeenCalled();
-  expect(resolved).not.toHaveBeenCalled();
+  expectNoHandoff();
 });
 
-it("stops cancelled OMS work before any handoff", async () => {
-  const sink = scriptedSink();
-  await expect(dispatch(sink, { blocked: true })).rejects.toMatchObject({ context: { field: "oms.status" } });
+it.each([
+  ["cancelled", { blocked: true }, { field: "oms.status" }],
+  ["held", { held: true }, { guardCode: "SHIPMENT_HELD" }],
+  ["review", { requiresReview: true }, { guardCode: "SHIPMENT_REQUIRES_REVIEW" }],
+])("stops a shipment before handoff (%s)", async (reason, options, context) => {
+  const sink = trackedSink("warehouse-" + reason);
+  await expect(pushShipmentThroughEngine(db, fixture(sink, options), 42)).rejects.toMatchObject({ context });
   sink.verify();
-  expect(queued).not.toHaveBeenCalled();
-  expect(resolved).not.toHaveBeenCalled();
+  expectNoHandoff();
 });
 
-const address = { name: "Synthetic", city: "Albany", state: "NY", postalCode: "12207", countryCode: "US", phone: "5550101000" };
-const labelInput = {
-  externalShipmentId: "stage0-box-1", orderNumber: "STAGE0-1", rmaNumber: "RMA-1",
-  carrierId: "se-101", serviceCode: "ups_ground",
-  shipFrom: { ...address, addressLine1: "1 Example Road" },
-  shipTo: { ...address, addressLine1: "2 Example Road" },
-  parcel: { weightGrams: 500, dimensionsInches: { length: 12, width: 8, height: 4 } },
-};
-const labelHeaders = { "api-key": "stage0-label-fixture" };
-const labelStep = {
-  method: "POST", url: "https://api.shipstation.com/v2/labels", headers: labelHeaders,
-  async reply(request) {
-    const body = await request.json();
-    expect(body).toMatchObject({
-      is_return_label: true, rma_number: "RMA-1",
-      shipment: {
-        external_shipment_id: "stage0-box-1", shipment_number: "STAGE0-1",
-        ship_from: { address_line1: "1 Example Road" }, ship_to: { address_line1: "2 Example Road" },
-        packages: [{ weight: { value: 1.1, unit: "pound" } }],
-      },
+it("refuses replay when the order key matches but the provider metadata names another shipment", async () => {
+  const sink = trackedSink("warehouse-replay");
+  const engine = fixture(sink, { existingOrder: {
+    orderId: 901, orderKey, orderNumber: "STAGE0-1", orderStatus: "on_hold",
+    advancedOptions: { customField2: "wms_order_id:1|shipment_id:43" },
+    items: [{ lineItemKey: "wms-item-3", quantity: 1 }],
+  } });
+  await expect(pushShipmentThroughEngine(db, engine, 42)).rejects.toMatchObject({
+    context: { field: "provider_order_identity", value: "wms_metadata_mismatch" },
+  });
+  sink.verify();
+  expectNoHandoff();
+});
+
+it("does not replay a rate-limited create or record a completed handoff", async () => {
+  const sink = trackedSink("warehouse-retry", { ...orderRequest, reply: () => new Response(null, { status: 429 }) });
+  await expect(pushShipmentThroughEngine(db, fixture(sink), 42)).rejects.toMatchObject({
+    context: { code: "SS_RATE_LIMITED", attempt: 0, replaySafe: false },
+  });
+  sink.verify("captured");
+  expectNoHandoff();
+});
+
+// Exercise the registered handler after authentication. No server or socket is opened.
+async function staffPush(engine, accepted) {
+  const app = { post: vi.fn(), get: vi.fn(), locals: { services: { shippingEngine: engine } } };
+  registerOmsRoutes(app);
+  const routes = app.post.mock.calls.filter(([path]) => path === "/api/oms/shipments/:id/push");
+  expect(routes).toHaveLength(1);
+  const response = { status: vi.fn().mockReturnThis(), json: vi.fn() };
+  await routes[0].at(-1)({ app, params: { id: "42" } }, response);
+  if (accepted) {
+    expect(response.status).not.toHaveBeenCalled();
+    expect(response.json).toHaveBeenCalledExactlyOnceWith({ success: true, engineRef, shipstationOrderId: 901, orderKey });
+  } else {
+    expect(response.status).toHaveBeenCalledExactlyOnceWith(500);
+    expect(response.json).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ error: "STAGE0_WRONG_TARGET" }));
+  }
+}
+
+async function scheduledPush(engine, accepted) {
+  const service = new SyncRecoveryService(db, {
+    shippingEngine: engine, oms: {}, wmsSync: { backfillUnsynced: async () => 0 },
+  });
+  const run = vi.spyOn(service, "runAll");
+  vi.useFakeTimers({ now: new Date("2026-10-01T00:00:00Z") });
+  const bootDelayMs = 100;
+  const intervalMinutes = 1;
+  const handle = service.startScheduled(intervalMinutes, bootDelayMs);
+  try {
+    await vi.advanceTimersByTimeAsync(bootDelayMs + intervalMinutes * 60_000);
+    expect(run).toHaveBeenCalledTimes(1);
+    // Complete the single shipment's backfill delay before checking the scheduler stamp.
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(run.mock.results[0].value).resolves.toMatchObject({
+      allOk: accepted,
+      stages: expect.arrayContaining([expect.objectContaining({
+        name: "wms_to_shipstation", ok: accepted,
+        data: { checked: 1, pushed: accepted ? 1 : 0, failed: accepted ? 0 : 1 },
+      })]),
     });
-    return Response.json({
-      label_id: "se-201", shipment_id: "se-301", external_shipment_id: "stage0-box-1",
-      status: "completed", is_return_label: true, is_international: false, rma_number: "RMA-1",
-      carrier_id: "se-101", service_code: "ups_ground", tracking_number: "STAGE0-TRACK", trackable: true,
-      voided: false, label_format: "pdf", label_layout: "4x6", charge_event: "carrier_default",
-      created_at: "2026-10-01T00:00:00Z", shipment_cost: { currency: "usd", amount: "4.25" },
-      insurance_cost: { currency: "usd", amount: "0.10" },
-      label_download: { href: "https://api.shipstation.com/v2/downloads/stage0/fixture/label.pdf" },
-      packages: [{ ...body.shipment.packages[0], tracking_number: "STAGE0-TRACK" }],
-    });
-  },
-};
+    if (accepted) expect(completed).toHaveBeenCalledExactlyOnceWith(db, "sync_recovery");
+    else expect(completed).not.toHaveBeenCalled();
+  } finally {
+    handle.stop();
+    run.mockRestore();
+    vi.useRealTimers();
+  }
+}
 
-it("verifies a synthetic return label with a separate shipment read and no PDF download", async () => {
-  const wireAddress = {
-    name: "Synthetic", city_locality: "Albany", state_province: "NY", postal_code: "12207",
-    country_code: "US", phone: "5550101000",
-  };
-  const sink = scriptedSink(labelStep, {
-    url: "https://api.shipstation.com/v2/shipments/se-301", method: "GET", headers: labelHeaders,
-    reply: () => Response.json({
-      shipment_id: "se-301", shipment_number: "STAGE0-1", external_shipment_id: "stage0-box-1",
-      carrier_id: "se-101", service_code: "ups_ground",
-      ship_from: { ...wireAddress, address_line1: "1 Example Road" },
-      ship_to: { ...wireAddress, address_line1: "2 Example Road" },
-      packages: [{ package_code: "package", weight: { value: "1.10", unit: "pound" },
-        dimensions: { unit: "inch", length: 12, width: 8, height: 4 } }],
-    }),
+for (const [source, push] of [["staff", staffPush], ["scheduled", scheduledPush]]) {
+  it.each([
+    ["accepts only the fixture order on hold", {}, true],
+    ["blocks a different warehouse", { warehouseId: 601 }, false],
+    ["blocks a missing warehouse mapping that falls back to defaults", { warehouseId: null }, false],
+    ["blocks a different store", { storeId: 701 }, false],
+    ["blocks an order awaiting shipment", { onHold: 0 }, false],
+  ])(source + " handoff sink %s", async (_case, options, accepted) => {
+    const sink = trackedSink(source + "-warehouse", orderRequest);
+    await push(fixture(sink, { ...options, scheduled: source === "scheduled" }), accepted);
+    sink.verify(accepted ? "captured" : "wrong_target");
+    if (accepted) expectOneHandoff();
+    else expectNoHandoff();
   });
-  const provider = createShipStationReturnLabelAdapter({ apiKey: "stage0-label-fixture", fetchFn: sink.fetch });
-  await expect(provider.purchase(labelInput)).resolves.toMatchObject({
-    shipmentId: "se-301", labelId: "se-201", amountCents: 435, currency: "USD",
-  });
-  sink.verify("captured", "captured");
-});
-
-it("refuses a wrong label identity without replaying an ambiguous purchase", async () => {
-  const sink = scriptedSink(labelStep);
-  const provider = createShipStationReturnLabelAdapter({ apiKey: "wrong-fixture", fetchFn: sink.fetch });
-  await expect(provider.purchase(labelInput)).rejects.toMatchObject({
-    code: "RETURN_LABEL_TRANSPORT_FAILED", outcome: "unknown",
-  });
-  sink.verify("wrong_identity");
-});
+}

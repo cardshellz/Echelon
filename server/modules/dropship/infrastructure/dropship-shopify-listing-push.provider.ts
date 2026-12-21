@@ -1,4 +1,5 @@
 import { DropshipError } from "../domain/errors";
+import { loadShopifyCredential } from "./dropship-shopify-credential";
 import type {
   DropshipMarketplaceListingPushProvider,
   DropshipMarketplaceListingPushRequest,
@@ -37,18 +38,13 @@ export class ShopifyDropshipListingPushProvider implements DropshipMarketplaceLi
   }
 
   async pushListing(input: DropshipMarketplaceListingPushRequest): Promise<DropshipMarketplaceListingPushResult> {
-    const credential = await this.credentials.loadForStoreConnection({
-      vendorId: input.vendorId,
-      storeConnectionId: input.storeConnectionId,
-      platform: "shopify",
-    });
-    assertShopifyCredential(credential);
+    const credential = await loadShopifyCredential(this.credentials, input);
 
     const apiVersion = resolveShopifyApiVersion(credential);
     try {
       return await this.listingConnector.pushProductSet({
         credentials: {
-          shopDomain: credential.shopDomain!,
+          shopDomain: credential.shopDomain,
           accessToken: credential.accessToken,
           apiVersion,
         },
@@ -114,20 +110,6 @@ export class ShopifyDropshipListingPushProvider implements DropshipMarketplaceLi
 
       throw error;
     }
-  }
-}
-
-function assertShopifyCredential(credential: DropshipMarketplaceStoreCredentials): void {
-  if (credential.platform !== "shopify") {
-    throw new DropshipError("DROPSHIP_SHOPIFY_CREDENTIAL_PLATFORM_MISMATCH", "Shopify credential platform mismatch.", {
-      platform: credential.platform,
-      retryable: false,
-    });
-  }
-  if (!credential.shopDomain?.trim()) {
-    throw new DropshipError("DROPSHIP_SHOPIFY_SHOP_DOMAIN_REQUIRED", "Shopify shop domain is required.", {
-      retryable: false,
-    });
   }
 }
 

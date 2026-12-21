@@ -46,6 +46,7 @@ export async function withMailSink(run) {
           state = "data";
           socket.write("250 Recipient OK\r\n");
         } else if (state === "recipient" && line.startsWith("RCPT TO:")) {
+          globalThis.stage0Guard.receipt("mail", "SMTP", "wrong_target");
           receipts.push({ status: "recipient_refused" });
           return socket.end("550 Recipient refused\r\n");
         } else if (state === "data" && line === "DATA") {
@@ -55,6 +56,7 @@ export async function withMailSink(run) {
           if (line !== ".") lines.push(line);
           else {
             state = "done";
+            globalThis.stage0Guard.receipt("mail", "SMTP", "captured");
             receipts.push({ status: "accepted", data: lines.join("\r\n") });
             socket.write("250 Captured locally\r\n");
           }

@@ -108,6 +108,7 @@ const health = {
 it("denies a misrouted page and sends the retry to an owned HTTP sink", async () => {
   const sent = [];
   const server = createServer((request, response) => {
+    guard.receipt("page", request.method, request.url === "/page" ? "captured" : "unexpected");
     sent.push([request.method, request.url]);
     response.end();
   });

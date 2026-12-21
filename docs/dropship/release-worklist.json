@@ -69,7 +69,7 @@
       "stage": 0,
       "title": "Isolate every external side effect",
       "lead": "Release",
-      "status": "Evidence needed",
+      "status": "In progress",
       "dependencies": [
         "G01"
       ],
@@ -81,15 +81,15 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1410"
       ],
       "updated": "2026-12-21",
-      "progress": "The deployed Echelon source passed 1,302 hosted tests in 46 files, with 25 planned blocks and zero unexpected attempts. Club passed 18 isolated cases including seven refused resets. The separate Stage 2 Echelon draft ran 1,159 tests. No verified provider targets. Existing Club staging remains excluded.",
-      "remaining": "Verify independent Shopify development shops, an eBay sandbox seller, test funding and no-ship, mail and paging destinations. Verify wrong-target refusal on staff and scheduled paths and reconcile dispatch counts before any connected test.",
+      "progress": "The standard G02 run passed 1,225 guarded cases. It reconciled 44 captured requests, 21 receiver refusals, 12 pre-dispatch stops and 25 planned network blocks with zero unexpected attempts. Six Shopify wrong-owner cases failed before the fix and all 88 targeted checks now pass. The automatic reload posted once after a lost reply. Staff refund replay did not dispatch again. These are local fixtures. No provider sandbox is certified.",
+      "remaining": "Verify two Shopify development stores, an eBay sandbox seller, Stripe test funding and webhooks, isolated application origins and the shipping, mail and paging receivers. Reconcile staff and scheduled attempts with independent destination records. Exclude existing Club staging. No production connections.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
-      "evidence": "Stage-0-deployment.json · Stage-0-history.md · Stage-0-setup.html",
-      "revision": "Echelon #2240 5edd16440 → 75ed86a36 · Club #307 9cfa8264 → 00c3b830",
+      "evidence": "scripts/dropship-stage0/README.md · scripts/dropship-stage0/dispatch-audit.mjs · test/dropship-stage0/isolation/ · Stage-0-G02-results.json · Stage-0-setup.html",
+      "revision": "Echelon codex/dropship-stage0-isolation on 4076f1d55 · Club #307 at 00c3b830",
       "reviewer": "Owner",
       "guides": [
-        "Isolated CI rehearsal",
-        "Deployed Echelon rehearsal",
+        "Echelon #2242 · merged",
+        "Portal rehearsal on #2242",
         "Club isolated reset rehearsal"
       ]
     },
@@ -109,14 +109,15 @@
         "server/modules/dropship/__tests__/integration/dropship-listing-setting-writes.integration.test.ts#L223-L241"
       ],
       "updated": "2026-12-21",
-      "progress": "Reproduced three browser and two wallet failures on 75ed86a36 before editing. All five now pass locally. Passed 11 offline portal cases, six wallet assertions, two vendor-switch cases, 30 release checks and 1,163 guarded tests across 47 files. All 25 planned denials matched, with no unexpected attempts. The five cases now run in CI.",
-      "remaining": "Run hosted CI on the repair, confirm coverage against the original register including the reviewed skips and obtain owner review. G03 remains open. Broader U04–U08 acceptance stays in Stage 4.",
+      "progress": "Reproduced three browser and two wallet failures on 75ed86a36 before editing. All five now pass locally. Passed 11 offline portal cases, six wallet assertions, two vendor-switch cases, 30 release checks and 1,163 guarded tests across 47 files. All 25 planned denials matched, with no unexpected attempts. The five cases now run in CI. PR #2242 merged as 4076f1d55 and Heroku reported v3709 current. 8 of 8 pre-merge GitHub workflows passed. Hosted rehearsal passed 1,306 tests across 48 files, six wallet checks, 11 portal and two vendor-switch cases, 30 release checks and the sustained edit drill. All 25 intended network denials matched. No unexpected attempts. Both post-merge workflows passed for 4076f1d55.",
+      "remaining": "Check the original 17 December register against the failing and passing examples and owner review. Keep further seller experience work in Stage 4. Post-merge check evidence is separate from the PR runs.",
       "finding": "Some review tests pass when the unsafe behavior occurs. The reviewed Echelon URL fixture and Club container run also failed.",
-      "evidence": "docs/dropship/stage-0.md · Portal regression rerun and original register at 00b72d3d5 lines 71–80 · .github/workflows/dropship-stage0.yml lines 33–40 · Stage-0-portal-results.json",
-      "revision": "Echelon codex/dropship-stage0-portal on 75ed86a36 · local rerun",
+      "evidence": "docs/dropship/stage-0.md · Portal regression rerun and original register at 00b72d3d5 lines 71–80 · .github/workflows/dropship-stage0.yml lines 33–40 · Stage-0-portal-results.json · Stage-0-PR-2242.json · Stage-0-merge-and-scope.json",
+      "revision": "Echelon #2242 · tested 16e64a158 · merged 4076f1d55 · release v3709",
       "reviewer": "Owner",
       "guides": [
-        "Isolated CI rehearsal",
+        "Echelon #2242 · merged",
+        "Portal rehearsal on #2242",
         "Original review register",
         "Club isolated job",
         "Storefront acquisition on theme main"
@@ -846,7 +847,7 @@
       "evidence": "server/modules/oms/__tests__/integration/wms-sync-existing-shipment-claim.integration.test.ts lines 235–325",
       "updated": "2026-12-21",
       "revision": "Echelon #2241 at 68a7fa787",
-      "remaining": "Complete the concurrent two-seller and warehouse destination checks here. No live reservation is authorized."
+      "remaining": "Complete the concurrent two-seller and warehouse destination checks here. No live reservation is authorized. Validate provider order IDs before marking a warehouse handoff complete. The current ShipStation response is cast at shipstation-http.client.ts line 229. An invalid success response has not been reproduced."
     },
     {
       "id": "O07",
@@ -1057,7 +1058,8 @@
       "progress": "An isolated failure stayed quiet and a rejected notice did not halt polling. Configuration and audit history remain unverified.",
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md#g03",
-      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6"
+      "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
+      "remaining": "Scope note. The owner selected Archon-only monitoring. Test continued monitoring when Echelon is down and Archon remains available. For a shared outage, record the blind interval and reconcile on restart under V03."
     },
     {
       "id": "N04",
@@ -1081,7 +1083,7 @@
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
       "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
-      "remaining": "Verify ambiguous mail handoff and operator retry without duplicate external delivery, including stores that stop polling."
+      "remaining": "Verify ambiguous mail handoff and operator retry without duplicate external delivery, including stores that stop polling. Scope note. The phone receives Archon Web Push. Verify independent handling of owner and customer deliveries inside Archon. No second monitoring service is approved."
     },
     {
       "id": "N05",
@@ -1126,7 +1128,7 @@
       "updated": "2026-12-18",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
       "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
-      "remaining": "Add the admin threshold editor, independent public status and proof of vendor delivery, resolution and suppression. Keep simulated notices separate from production."
+      "remaining": "Add the admin threshold editor, independent public status and proof of vendor delivery, resolution and suppression. Keep simulated notices separate from production. Scope note. Preserve separate public status, affected-vendor notices and customer thresholds. Public status hosting is unverified. Avoid promising live updates during a shared outage."
     },
     {
       "id": "C04",
@@ -1289,8 +1291,12 @@
       "progress": "The rejection dialog now accepts its own code and retains the reason. Offline Chrome covered expiry, resend, passkey, cancellation, retry identity and a changed order. The simulated rejection shows a cancellation request separately from marketplace confirmation.",
       "remaining": "Verify real-device accessibility and terminal marketplace outcomes on isolated targets. No connected cancellation was attempted.",
       "evidence": "test/dropship-stage0/portal/orders.release.ts lines 104–245 and 290 onward · Stage-0-portal-results.json",
-      "revision": "Echelon codex/dropship-stage0-portal on 75ed86a36 · local rerun",
-      "updated": "2026-12-21"
+      "revision": "Echelon #2242 · tested 16e64a158 · merged 4076f1d55 · release v3709",
+      "updated": "2026-12-21",
+      "guides": [
+        "Echelon #2242 · merged",
+        "Portal rehearsal on #2242"
+      ]
     },
     {
       "id": "U05",
@@ -1314,9 +1320,11 @@
       "progress": "An unrelated debit no longer confirms a deposit. The read-only status check matches the seller, checkout, intent and settled credit. Guarded tests cover stale data, dispute reinstatement and a later bank failure. The portal offers a bounded retry.",
       "evidence": "test/dropship-stage0/portal/confirm-deposit.cjs lines 28–39 · dropship-wallet-deposit.integration.test.ts · test/browser/dropship-wallet.spec.ts · Stage-0-portal-results.json",
       "updated": "2026-12-21",
-      "revision": "Echelon codex/dropship-stage0-portal on 75ed86a36 · local rerun",
+      "revision": "Echelon #2242 · tested 16e64a158 · merged 4076f1d55 · release v3709",
       "remaining": "Complete the two-tab and duplicate callback journey with an isolated Stripe account. Confirm onboarding recovery and actual provider timing.",
       "guides": [
+        "Echelon #2242 · merged",
+        "Portal rehearsal on #2242",
         "Stripe return decision"
       ]
     },
@@ -1341,8 +1349,12 @@
       "progress": "The order row and banner expire after the simulated 29 hours. The dashboard catches up on visibility and focus changes. No funding rules were changed.",
       "remaining": "Confirm the remaining cash request uses only eligible rewards, including the 40 dollar shortfall in the acceptance case.",
       "evidence": "test/dropship-stage0/portal/orders.release.ts lines 246–289 · Stage-0-portal-results.json",
-      "revision": "Echelon codex/dropship-stage0-portal on 75ed86a36 · local rerun",
-      "updated": "2026-12-21"
+      "revision": "Echelon #2242 · tested 16e64a158 · merged 4076f1d55 · release v3709",
+      "updated": "2026-12-21",
+      "guides": [
+        "Echelon #2242 · merged",
+        "Portal rehearsal on #2242"
+      ]
     },
     {
       "id": "U07",
@@ -1365,8 +1377,12 @@
       "progress": "Repeated variants retain the selected line. Closing and reopening the sheet on the same page keeps the unchanged retry key. The database test verified one return and one audit, no extra unit, redacted responses and safe replay after expiry or policy change.",
       "remaining": "Obtain reviewer acceptance. Verify the complete isolated seller journey. Refreshing the whole page ends the in-memory draft, so check existing returns before starting a new request.",
       "evidence": "test/dropship-stage0/portal/returns.release.ts lines 104 onward · dropship-batch1-financial-fences.integration.test.ts lines 906–1015 · Stage-0-portal-results.json",
-      "revision": "Echelon codex/dropship-stage0-portal on 75ed86a36 · local rerun",
-      "updated": "2026-12-21"
+      "revision": "Echelon #2242 · tested 16e64a158 · merged 4076f1d55 · release v3709",
+      "updated": "2026-12-21",
+      "guides": [
+        "Echelon #2242 · merged",
+        "Portal rehearsal on #2242"
+      ]
     },
     {
       "id": "U09",
@@ -1410,8 +1426,12 @@
       "progress": "Equal debits now open different owned orders, including orders outside the first page. The isolated ledger balances a fee and partial credit. Ambiguous, retail and mismatched vendor links stay empty.",
       "remaining": "Complete split-shipment, advance-fee detail and full-period reconciliation against posted entries. No live statement was sampled.",
       "evidence": "test/dropship-stage0/portal/statement.cjs lines 46 onward · statement.release.ts line 19 · dropship-wallet-orders.integration.test.ts · Stage-0-portal-results.json",
-      "revision": "Echelon codex/dropship-stage0-portal on 75ed86a36 · local rerun",
-      "updated": "2026-12-21"
+      "revision": "Echelon #2242 · tested 16e64a158 · merged 4076f1d55 · release v3709",
+      "updated": "2026-12-21",
+      "guides": [
+        "Echelon #2242 · merged",
+        "Portal rehearsal on #2242"
+      ]
     },
     {
       "id": "U10",
@@ -1532,8 +1552,8 @@
     }
   ],
   "updated": "2026-12-21",
-  "releaseDecision": "Only the offline owner walkthrough is ready. Connected testing remains on hold. No live money, stores, shipments or customer messages. The portal repair has not been deployed.",
-  "summary": "Stage 0 · All five portal regressions pass locally · 1 of 6 gates verified · Connected testing on hold",
+  "releaseDecision": "Connected testing remains on hold. PR #2242 is live as Echelon v3709. G02 now checks staff and scheduled test traffic separately. Real sandbox destinations still require verification. Only use the offline walkthrough.",
+  "summary": "Stage 0 · G02 test isolation in progress · 1 of 6 gates verified",
   "guides": {
     "Shopify approvals": "https://shopify.dev/docs/apps/launch/distribution",
     "Customer data access": "https://shopify.dev/docs/apps/launch/protected-customer-data",
@@ -1564,6 +1584,8 @@
     "Club reset safeguard #307": "https://github.com/cardshellz/shellz-club-app/pull/307",
     "Club main CI": "https://github.com/cardshellz/shellz-club-app/actions/runs/50801718348",
     "Club isolated reset rehearsal": "https://github.com/cardshellz/shellz-club-app/actions/runs/50662501591/job/156328209325",
-    "Deployed Echelon rehearsal": "https://github.com/cardshellz/Echelon/actions/runs/50670851137/job/156354316037"
+    "Deployed Echelon rehearsal": "https://github.com/cardshellz/Echelon/actions/runs/50670851137/job/156354316037",
+    "Portal rehearsal on #2242": "https://github.com/cardshellz/Echelon/actions/runs/50813431644/job/156817182548",
+    "Echelon #2242 · merged": "https://github.com/cardshellz/Echelon/pull/2242"
   }
 }

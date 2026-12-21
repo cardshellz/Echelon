@@ -53,8 +53,8 @@ available capacity for the web server, concurrent readers or background jobs.
 
 The launcher creates a fresh SCRAM-authenticated loopback cluster. It checks the
 postmaster's port, listener and readiness, provisions an unprivileged test login and
-two empty databases, then starts Vitest with an explicit environment. The credential
-repository fixture uses a separate database from the other suites. No production data,
+fresh databases, then starts Vitest with an explicit environment. Funding,
+credential, fulfillment, identity and eBay sync fixtures have dedicated databases. No production data,
 provider credentials or application boot process are required. Ordinary completion and
 test failures stop the cluster and remove the temporary workspace. If the launcher is
 forcibly terminated, verify the matching temporary cluster's status before cleanup.
@@ -76,7 +76,8 @@ A failed shutdown leaves its directory intact.
   the real marketplace credential reader with a fake cipher.
 * [Provider fixtures](../../test/dropship-stage0/isolation/providers.stage0.mjs) additionally
   exercise the Stripe SDK, Shopify draft submission, eBay sandbox inventory,
-  [warehouse handoff and label requests](../../test/dropship-stage0/isolation/shipping.mjs)
+  [warehouse handoff](../../test/dropship-stage0/isolation/shipping.mjs),
+  [return labels](../../test/dropship-stage0/isolation/shipping-labels.mjs)
   and a local SMTP receiver. The injected HTTP transport requires the scripted
   URL, method and identity. Tests reject misroutes at the sink. This checks
   request construction and failure handling without proving any deployed
@@ -86,6 +87,39 @@ A failed shutdown leaves its directory intact.
   refusals, even if a caller caught the exception. Archive stdout and the revision
   together. Temporary event records contain transport names and probe labels only.
   Stripe attempts to start `uname` before HTTPS, so two denials are expected there.
+
+## G02 · Verify destinations and request counts
+
+[The parent audit](./dispatch-audit.mjs) reconciles each refusal against its
+probe and transport, and each simulated delivery against its route, method and
+outcome. The expected counts live outside the fixtures. Missing, duplicated,
+unrecognized and substituted records fail the run, including a staff request
+substituted for a scheduled request. Twelve pre-dispatch checks also require
+explicit proof that their receivers saw no requests. The audit stores no URL, token, recipient,
+customer data or request body. Run the negative controls with
+`node --test test/dropship-stage0/dispatch-audit.test.mjs`.
+
+* [Marketplace sweeps](../../test/dropship-stage0/isolation/marketplace-dispatch.mjs)
+  run both Shopify and eBay through a staff sweep and a manually started
+  schedule. Wrong store and vendor credentials must stop before any request.
+  The fixture also refuses an incorrect destination and verifies no repeat
+  dispatch when a new worker sees an already completed claim. Locks and claim
+  storage in these tests are simulated.
+* [Wallet maintenance and staff refunds](../../test/dropship-stage0/isolation/funding-dispatch.mjs)
+  use the Stripe SDK with an injected receiver and real repositories in the
+  disposable funding database. A lost confirmation followed by a retry produces
+  two requests with the same key and one credit. A refused refund must roll
+  back and an exact replay after success must not issue a second refund.
+* Staff and scheduled shipping checks reject wrong warehouses, missing
+  mappings, wrong stores and shippable orders at the fixture. A held or
+  cancelled shipment must stop before the transport. A label recovery uses
+  reads after the original purchase. The shipping database is simulated.
+
+`fixtures.captured` counts received requests, including reads, retries and error
+responses. `fixtures.refused` counts wrong destinations or identities at the
+receiver. `blocked` counts separately planned low-level transport refusals.
+None of these proves a real provider account is a sandbox. Do not route
+credentials or production queues through this launcher.
 
 ## Linux network isolation
 

@@ -1,4 +1,5 @@
 import { DropshipError } from "../domain/errors";
+import { loadShopifyCredential } from "./dropship-shopify-credential";
 import type {
   DropshipReturnIntakeFetchResult,
   DropshipReturnIntakeProvider,
@@ -122,12 +123,7 @@ export class ShopifyDropshipReturnIntakeProvider implements DropshipReturnIntake
     since: Date;
     until: Date;
   }): Promise<DropshipReturnIntakeFetchResult> {
-    const credential = await this.credentials.loadForStoreConnection({
-      vendorId: input.connection.vendorId,
-      storeConnectionId: input.connection.storeConnectionId,
-      platform: "shopify",
-    });
-    assertShopifyCredential(credential);
+    const credential = await loadShopifyCredential(this.credentials, input.connection);
     const apiVersion = resolveShopifyApiVersion(credential.config);
 
     const returnNodes = await this.fetchAllReturns({
@@ -264,20 +260,6 @@ export class ShopifyDropshipReturnIntakeProvider implements DropshipReturnIntake
       "Shopify return intake retry attempts were exhausted.",
       { retryable: true },
     );
-  }
-}
-
-function assertShopifyCredential(credential: DropshipMarketplaceStoreCredentials): void {
-  if (credential.platform !== "shopify") {
-    throw new DropshipError("DROPSHIP_SHOPIFY_CREDENTIAL_PLATFORM_MISMATCH", "Shopify credential platform mismatch.", {
-      platform: credential.platform,
-      retryable: false,
-    });
-  }
-  if (!credential.shopDomain?.trim()) {
-    throw new DropshipError("DROPSHIP_SHOPIFY_SHOP_DOMAIN_REQUIRED", "Shopify shop domain is required.", {
-      retryable: false,
-    });
   }
 }
 

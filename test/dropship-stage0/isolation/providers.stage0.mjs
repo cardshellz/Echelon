@@ -6,7 +6,9 @@ import { DropshipNotificationService } from "../../../server/modules/dropship/ap
 import { SmtpDropshipNotificationEmailSender } from "../../../server/modules/dropship/infrastructure/dropship-notification-email.sender";
 import { ShopifyDropshipListingPushProvider } from "../../../server/modules/dropship/infrastructure/dropship-shopify-listing-push.provider";
 import { StripeDropshipFundingProvider } from "../../../server/modules/dropship/infrastructure/dropship-stripe-funding.provider";
-import { scriptedSink } from "./scripted-sink.mjs";
+import { trackedSink } from "./scripted-sink.mjs";
+import { registerFundingDispatchTests } from "./funding-dispatch.mjs";
+import "./marketplace-dispatch.mjs";
 import { withMailSink } from "./smtp-sink.mjs";
 import "./shipping.mjs";
 
@@ -88,7 +90,7 @@ it("captures one Stripe SDK confirmation, checks the reserved identity and refus
       });
     },
   };
-  const sink = scriptedSink(step, step);
+  const sink = trackedSink("payment", step, step);
   function confirm(key) {
     const stripeClient = new Stripe(key, {
       maxNetworkRetries: 0, telemetry: false, httpClient: Stripe.createFetchHttpClient(sink.fetch),
@@ -123,7 +125,7 @@ it("captures only a draft Shopify product at the fixture shop and refuses anothe
       } } } });
     },
   };
-  const sink = scriptedSink(step, step);
+  const sink = trackedSink("shopify", step, step);
   function push(shopDomain) {
     const provider = new ShopifyDropshipListingPushProvider({
       loadForStoreConnection: async input => {
@@ -163,7 +165,7 @@ it("captures a sandbox eBay inventory write and refuses production routing", asy
     headers: { authorization: "Bearer fixture-seller", "x-ebay-c-marketplace-id": "EBAY_US" },
     reply: () => new Response(null, { status: 204 }),
   };
-  const sink = scriptedSink(step, step);
+  const sink = trackedSink("ebay", step, step);
   const auth = { getAccessToken: vi.fn(async () => "fixture-seller") };
   function remove(environment) {
     const api = new EbayApiClient(auth, 202, environment, {
@@ -176,3 +178,6 @@ it("captures a sandbox eBay inventory write and refuses production routing", asy
   expect(auth.getAccessToken.mock.calls).toEqual([[202], [202]]);
   sink.verify("captured", "wrong_target");
 });
+
+// The Stripe SDK's platform-level uname lookup is covered by the first Stripe case above.
+registerFundingDispatchTests();
