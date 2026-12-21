@@ -38,6 +38,7 @@ suite("corrective picking durable PostgreSQL workflow", () => {
   let database: InventoryCutoverTestDatabase;
   let db: ReturnType<typeof drizzle>;
   let correctionId: number;
+  let clockTime: Date;
   beforeAll(async () => {
     database = await createInventoryCutoverTestDatabase(url, disposable,
       foundation + readFileSync("migrations/0703_corrective_picking.sql", "utf8"));
@@ -45,6 +46,7 @@ suite("corrective picking durable PostgreSQL workflow", () => {
   });
   afterAll(async () => { await database?.close(); });
   beforeEach(async () => {
+    clockTime = now;
     await database.pool.query(`TRUNCATE wms.orders,wms.physical_shipments,wms.test_pick_movements RESTART IDENTITY CASCADE;
       INSERT INTO wms.orders VALUES(1,'#TEST','shipped',0);
       INSERT INTO wms.order_items VALUES(10,1,'P5','Pack of five','12345','A-01',3,1);
@@ -59,7 +61,7 @@ suite("corrective picking durable PostgreSQL workflow", () => {
       declaredQuantity: quantity, pickedQuantity: item.rows[0].picked_quantity as number, occurredAt: now });
   });
   const read = () => readPickCorrection(db, correctionId);
-  function service(fail = false, clock: () => Date = () => now) {
+  function service(fail = false, clock: () => Date = () => clockTime) {
     const pick = vi.fn(async ({ correction, targetQuantity, actor }: Parameters<ConstructorParameters<typeof PickCorrectionService>[1]>[0]) => {
       await db.transaction(async tx => {
         await tx.execute(sql`SELECT id FROM wms.orders WHERE id=1 FOR UPDATE`);
@@ -78,6 +80,10 @@ suite("corrective picking durable PostgreSQL workflow", () => {
   const answer = (answer: "yes" | "no", revision = 1) => ({ answer, expectedRevision: revision, commandId: randomUUID() });
   const scan = (pickedQuantity: number, revision = 2, barcode = "12345") => ({ pickedQuantity, expectedRevision: revision, barcode, commandId: randomUUID() });
   const movements = async () => (await database.pool.query("SELECT quantity FROM wms.test_pick_movements ORDER BY id")).rows;
+  const runBackground = (sut: PickCorrectionService) => {
+    clockTime = new Date(clockTime.getTime() + 31_000);
+    return sut.retryConfirmedPicks(10);
+  };
 
   it("No saves work, moves no stock and survives the old shipment event", async () => {
     const { service: sut, pick } = service();
@@ -87,10 +93,13 @@ suite("corrective picking durable PostgreSQL workflow", () => {
     expect(pick).not.toHaveBeenCalled(); expect(await movements()).toEqual([]);
     await expect(assertNoOpenPickCorrection(db, 10)).rejects.toMatchObject({ code: "PICK_CORRECTION_REQUIRED" });
   });
-  it("uses the confirmation owner without requiring a bin for an explicitly non-stock item", async () => {
+  it.each([
+    { sku: "P5", inventoryTracking: false, catalogProductId: 5 },
+    { sku: "UNKNOWN", inventoryTracking: null, catalogProductId: null },
+  ])("uses the confirmation owner without requiring a bin for non-stock line $sku", async item => {
     await database.pool.query("UPDATE wms.order_items SET location='UNASSIGNED' WHERE id=10");
     const storage = {
-      getOrderItemById: vi.fn(async () => ({ id: 10, quantity: 3, inventoryTracking: false, catalogProductId: 5 })),
+      getOrderItemById: vi.fn(async () => ({ id: 10, quantity: 3, ...item })),
       getOrderById: vi.fn(async () => ({ warehouseId: 1 })),
       getAllWarehouseLocations: vi.fn(async () => []),
     };
@@ -98,17 +107,23 @@ suite("corrective picking durable PostgreSQL workflow", () => {
       await database.pool.query("UPDATE wms.order_items SET picked_quantity=3 WHERE id=10");
       return { success: true as const, item: { pickedQuantity: 3 }, inventory: {} };
     });
-    const sut = createPickCorrectionService(db, storage, { pickItem } as any, () => now);
-    await expect(sut.answer(correctionId, answer("yes"), "picker")).resolves.toMatchObject({ state: "resolved" });
+    const sut = createPickCorrectionService(db, storage, { pickItem } as any, () => clockTime);
+    await expect(sut.answer(correctionId, answer("yes"), "picker")).resolves.toMatchObject({ state: "picking_required", answer: "yes" });
+    expect(pickItem).not.toHaveBeenCalled();
+    expect(await runBackground(sut)).toEqual({ resolved: 1, waiting: 0 });
     expect(storage.getAllWarehouseLocations).not.toHaveBeenCalled();
     expect(pickItem).toHaveBeenCalledWith(10, expect.objectContaining({ warehouseLocationId: undefined,
       pickCorrectionId: correctionId, pickCorrectionRevision: 2 }));
     expect(await movements()).toEqual([]);
   });
   it("Yes records only missing units and concurrent replay never doubles the movement", async () => {
-    const { service: sut } = service(); const command = answer("yes");
+    const { service: sut, pick } = service(); const command = answer("yes");
     await Promise.all([sut.answer(correctionId, command, "picker"), sut.answer(correctionId, command, "picker")]);
+    expect(pick).not.toHaveBeenCalled();
+    expect(await sut.list()).toEqual([]);
+    await Promise.all([runBackground(sut), sut.retryConfirmedPicks(10)]);
     await sut.answer(correctionId, command, "picker");
+    expect(pick).toHaveBeenCalledOnce();
     expect(await read()).toMatchObject({ pickedQuantity: 3, state: "resolved" });
     expect(await movements()).toEqual([{ quantity: 2 }]);
     await expect(assertNoOpenPickCorrection(db, 10)).resolves.toBeUndefined();
@@ -134,11 +149,12 @@ suite("corrective picking durable PostgreSQL workflow", () => {
   });
   it("rolls back failed movement but retains the Yes and supports retry after sign-in", async () => {
     const { service: broken } = service(true);
-    await expect(broken.answer(correctionId, answer("yes"), "picker")).rejects.toThrow("injected");
+    await broken.answer(correctionId, answer("yes"), "picker");
+    expect(await runBackground(broken)).toEqual({ resolved: 0, waiting: 1 });
     expect(await read()).toMatchObject({ state: "picking_required", answer: "yes", pickedQuantity: 1, reviewReason: "injected stock-owner failure" });
     expect(await movements()).toEqual([]);
-    const { service: repaired } = service();
-    await repaired.answer(correctionId, answer("yes", (await read()).revision), "picker");
+    const { service: repaired } = service(false, () => new Date(clockTime.getTime() + 31 * 60_000));
+    expect(await repaired.retryConfirmedPicks(10)).toEqual({ resolved: 1, waiting: 0 });
     expect(await movements()).toEqual([{ quantity: 2 }]);
   });
   // 2026-10-02: a held pre-order line shipped through ShipStation. "Yes" could
@@ -156,7 +172,8 @@ suite("corrective picking durable PostgreSQL workflow", () => {
   it("Yes on a held line of a shipped, held order is saved, retires both holds and records the pick", async () => {
     const heldShipment = await holdShippedLine(true);
     const { service: sut } = service(); const command = answer("yes");
-    expect(await sut.answer(correctionId, command, "picker")).toMatchObject({ state: "resolved", pickedQuantity: 3 });
+    expect(await sut.answer(correctionId, command, "picker")).toMatchObject({ state: "picking_required", pickedQuantity: 1 });
+    expect(await runBackground(sut)).toEqual({ resolved: 1, waiting: 0 });
     expect(await holds()).toEqual({ order_hold: 0, line_hold: false });
     // The held shipment never reached ShipStation; it is closed, never re-sent.
     expect((await database.pool.query("SELECT status,held,voided_reason FROM wms.outbound_shipments WHERE id=$1", [heldShipment])).rows[0])
@@ -172,7 +189,8 @@ suite("corrective picking durable PostgreSQL workflow", () => {
   it("a Yes whose inventory step fails is still saved and its holds stay retired", async () => {
     await holdShippedLine(true);
     const { service: broken } = service(true);
-    await expect(broken.answer(correctionId, answer("yes"), "picker")).rejects.toThrow("injected");
+    await broken.answer(correctionId, answer("yes"), "picker");
+    expect(await runBackground(broken)).toEqual({ resolved: 0, waiting: 1 });
     expect(await read()).toMatchObject({ state: "picking_required", answer: "yes", reviewReason: "injected stock-owner failure" });
     expect(await holds()).toEqual({ order_hold: 0, line_hold: false });
     expect(await movements()).toEqual([]);
@@ -180,7 +198,8 @@ suite("corrective picking durable PostgreSQL workflow", () => {
   it("a held order that has not fully shipped keeps its hold, but the confirmed units are recorded", async () => {
     await database.pool.query("UPDATE wms.orders SET warehouse_status='partially_shipped',on_hold=1 WHERE id=1");
     const { service: sut } = service();
-    expect(await sut.answer(correctionId, answer("yes"), "picker")).toMatchObject({ state: "resolved" });
+    await sut.answer(correctionId, answer("yes"), "picker");
+    expect(await runBackground(sut)).toEqual({ resolved: 1, waiting: 0 });
     expect(await holds()).toEqual({ order_hold: 1, line_hold: false });
     expect(await movements()).toEqual([{ quantity: 2 }]);
   });
@@ -209,7 +228,8 @@ suite("corrective picking durable PostgreSQL workflow", () => {
   });
   it("takes a saved Yes off the gun, retries it as the system, and posts once the books allow", async () => {
     const { service: broken } = service(true);
-    await expect(broken.answer(correctionId, answer("yes"), "picker")).rejects.toThrow("injected");
+    await broken.answer(correctionId, answer("yes"), "picker");
+    expect(await runBackground(broken)).toEqual({ resolved: 0, waiting: 1 });
     const saved = await read();
     // The picker's part is done: the card no longer appears on the gun.
     expect(await broken.list()).toEqual([]);
@@ -235,7 +255,8 @@ suite("corrective picking durable PostgreSQL workflow", () => {
   });
   it("a system retry also retires holds left on a Yes saved before holds were retired", async () => {
     const { service: broken } = service(true);
-    await expect(broken.answer(correctionId, answer("yes"), "picker")).rejects.toThrow("injected");
+    await broken.answer(correctionId, answer("yes"), "picker");
+    expect(await runBackground(broken)).toEqual({ resolved: 0, waiting: 1 });
     // Simulate a Yes saved by the earlier release, which never retired holds.
     await holdShippedLine(true);
     const { service: repaired } = service(false, () => new Date(now.getTime() + 31 * 60 * 1000));
@@ -273,7 +294,7 @@ suite("corrective picking durable PostgreSQL workflow", () => {
   it("does not apply an old Yes to a newer package declaration", async () => {
     await database.pool.query("UPDATE wms.order_items SET quantity=4 WHERE id=10");
     const { service: sut } = service(true); const command = answer("yes");
-    await expect(sut.answer(correctionId, command, "picker")).rejects.toThrow();
+    await sut.answer(correctionId, command, "picker");
     await observe(4);
     await expect(sut.answer(correctionId, command, "picker")).rejects.toMatchObject({ code: "CORRECTION_CHANGED" });
     expect(await movements()).toEqual([]);
@@ -293,9 +314,9 @@ suite("corrective picking durable PostgreSQL workflow", () => {
       const { service: later } = service();
       await later.answer(correctionId, answer("no", (await read()).revision), "picker");
       await owner(input);
-    }, () => now);
-    await expect(interrupted.answer(correctionId, answer("yes"), "picker"))
-      .rejects.toMatchObject({ code: "CORRECTION_CHANGED" });
+    }, () => clockTime);
+    await interrupted.answer(correctionId, answer("yes"), "picker");
+    expect(await runBackground(interrupted)).toEqual({ resolved: 0, waiting: 1 });
     expect(await read()).toMatchObject({ state: "picking_required", answer: "no", reviewReason: null });
     expect(await movements()).toEqual([]);
   });

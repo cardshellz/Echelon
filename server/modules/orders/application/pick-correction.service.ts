@@ -3,6 +3,7 @@ import {
   answerPickCorrectionSchema, canTakeOverPickCorrection, completeCorrectivePickSchema,
   normalizeScanCode, takeOverPickCorrectionSchema, type PickCorrection,
 } from "@shared/pick-corrections";
+import { isUnmappedOrderLine } from "@shared/unmapped-order-line";
 import {
   correctionHash, PickCorrectionError, readPickCorrection, readPickCorrections,
   recordCorrectionEvent, resolveCorrectivePick, savePickCorrectionAnswer, savePickCorrectionReview,
@@ -27,6 +28,9 @@ type HoldPolicy = "record_despite_hold" | "refuse_held_order";
  * most this often bounds the work and keeps a stuck card from flooding logs.
  */
 export const CONFIRMED_PICK_RETRY_INTERVAL_MS = 30 * 60 * 1000;
+// Leave a short lease on a fresh/claimed answer so concurrent workers do not
+// start the same inventory operation. A crashed attempt remains recoverable.
+const CONFIRMED_PICK_ATTEMPT_LEASE_MS = 30_000;
 const RETRY_ACTOR = "system:pick-correction-retry";
 
 export interface CorrectionDatabase extends CorrectionExecutor {
@@ -85,15 +89,14 @@ export class PickCorrectionService {
         actor, action: command.answer === "yes" ? "pick_confirmed_by_operator" : "corrective_pick_requested",
         before, after, occurredAt: this.clock() });
       if (command.answer === "yes") await this.retireHoldsOnShippedUnits(tx, after, actor, command.commandId);
+      if (command.answer === "no" && after.pickedQuantity >= after.declaredQuantity) {
+        await resolveCorrectivePick(tx, id, actor, this.clock());
+      }
       return readPickCorrection(tx, id);
     });
-    // The answer and any retired holds are already committed above, so an
-    // inventory failure here cannot undo the Yes or bring the question back.
-    if (command.answer === "yes" && correction.state !== "resolved" && correction.pickedQuantity < correction.declaredQuantity) {
-      await this.applyPick(correction, correction.declaredQuantity, actor, "missed_pick_confirmation");
-    }
-    await this.finishIfPicked(id, actor);
-    return readPickCorrection(this.db, id);
+    // A saved Yes is the durable work item. The picker can continue as soon
+    // as the answer commits, even if inventory is locked or needs review.
+    return correction;
   }
 
   /** Moves an idle "No" (corrective scan not done) to the requesting picker. */
@@ -210,15 +213,20 @@ export class PickCorrectionService {
    * holds are re-applied idempotently, then the pick is attempted as the picker
    * who confirmed it (the physical act is theirs; only the retry is automatic).
    */
-  async retryConfirmedPick(id: number): Promise<PickCorrection> {
-    const correction = await this.db.transaction(async tx => {
+  private async retryConfirmedPick(id: number, due: {
+    freshAnswerBefore: Date; lastAttemptBefore: Date;
+  }): Promise<PickCorrection> {
+    const { correction, claimed } = await this.db.transaction(async tx => {
       const current = await this.lock(tx, id, "record_despite_hold");
-      if (current.state !== "picking_required" || current.answer !== "yes" || current.assignedPickerId === null) return current;
+      const cutoff = current.reviewReason === null ? due.freshAnswerBefore : due.lastAttemptBefore;
+      if (current.state !== "picking_required" || current.answer !== "yes" || current.assignedPickerId === null
+        || current.updatedAt.getTime() > cutoff.getTime()) return { correction: current, claimed: false };
       // Yes answers saved before holds were retired on confirmation still carry them.
       await this.retireHoldsOnShippedUnits(tx, current, RETRY_ACTOR, `retry:${id}:${current.revision}`);
-      return readPickCorrection(tx, id);
+      await touchPickCorrectionRetry(tx, id, this.clock());
+      return { correction: current, claimed: true };
     });
-    if (correction.state !== "picking_required" || correction.answer !== "yes" || correction.assignedPickerId === null) return correction;
+    if (!claimed || correction.assignedPickerId === null) return correction;
     if (correction.pickedQuantity < correction.declaredQuantity) {
       await this.applyPick(correction, correction.declaredQuantity, correction.assignedPickerId,
         "missed_pick_confirmation", { quietRepeat: true });
@@ -230,12 +238,16 @@ export class PickCorrectionService {
   /** One bounded sweep over saved Yes answers that have not posted. */
   async retryConfirmedPicks(limit: number): Promise<{ resolved: number; waiting: number }> {
     if (!Number.isSafeInteger(limit) || limit <= 0) throw new PickCorrectionError("INVALID_INPUT", "Invalid retry limit.");
-    const due = await readConfirmedCorrectionsDueForRetry(this.db, {
-      lastAttemptBefore: new Date(this.clock().getTime() - CONFIRMED_PICK_RETRY_INTERVAL_MS), limit });
+    const now = this.clock().getTime();
+    const cutoffs = {
+      freshAnswerBefore: new Date(now - CONFIRMED_PICK_ATTEMPT_LEASE_MS),
+      lastAttemptBefore: new Date(now - CONFIRMED_PICK_RETRY_INTERVAL_MS),
+    };
+    const due = await readConfirmedCorrectionsDueForRetry(this.db, { ...cutoffs, limit });
     const totals = { resolved: 0, waiting: 0 };
     for (const id of due) {
       try {
-        const after = await this.retryConfirmedPick(id);
+        const after = await this.retryConfirmedPick(id, cutoffs);
         if (after.state === "resolved") totals.resolved += 1; else totals.waiting += 1;
       } catch (error) {
         // Expected while the books still lack the stock: the reason is saved on
@@ -281,7 +293,8 @@ export function createPickCorrectionService(
   db: CorrectionDatabase,
   storage: {
     getOrderItemById(id: number): Promise<{
-      id: number; quantity: number; inventoryTracking?: boolean | null; catalogProductId?: number | null;
+      id: number; quantity: number; sku: string; productId?: number | null;
+      inventoryTracking?: boolean | null; catalogProductId?: number | null;
     } | undefined>;
     getOrderById(id: number): Promise<{ warehouseId: number | null } | undefined>;
     getAllWarehouseLocations(): Promise<Array<{ id: number; code: string; warehouseId: number | null }>>;
@@ -295,7 +308,10 @@ export function createPickCorrectionService(
     let warehouseLocationId: number | undefined;
     // The frozen non-inventory policy still uses the normal confirmation owner,
     // but must not invent a bin or stock movement for a non-stock physical item.
-    if (!(item.inventoryTracking === false && item.catalogProductId != null)) {
+    const { sku, productId, catalogProductId, inventoryTracking } = item;
+    const nonStock = (inventoryTracking === false && catalogProductId != null)
+      || isUnmappedOrderLine({ sku, productId, catalogProductId });
+    if (!nonStock) {
       if (["", "U", "UNASSIGNED"].includes(correction.location.trim().toUpperCase()))
         throw new PickCorrectionError("SOURCE_BIN_REQUIRED", "The original source bin is not recorded. Inventory review is required; no stock was moved.");
       const order = await storage.getOrderById(correction.orderId);
