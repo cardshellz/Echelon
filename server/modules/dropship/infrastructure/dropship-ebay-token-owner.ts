@@ -1,6 +1,7 @@
 import type { DropshipClock, DropshipLogger } from "../application/dropship-ports";
 import { makeDropshipStoreConnectionLogger } from "../application/dropship-store-connection-service";
 import { DropshipError } from "../domain/errors";
+import { requireDropshipSandbox } from "../domain/dropship-sandbox";
 import { ebayTokenRefreshErrorContext, recordEbayTokenRefreshFailure } from "./dropship-ebay-auth-failure";
 import type {
   DropshipMarketplaceCredentialRepository,
@@ -15,6 +16,7 @@ const TOKEN_URLS = {
   sandbox: "https://api.sandbox.ebay.com/identity/v1/oauth2/token",
   production: "https://api.ebay.com/identity/v1/oauth2/token",
 } as const;
+type EbayEnvironment = keyof typeof TOKEN_URLS;
 
 interface FreshCredentialInput {
   vendorId: number;
@@ -57,6 +59,7 @@ export class DropshipEbayTokenOwner {
   async loadFreshForStoreConnection(input: FreshCredentialInput): Promise<DropshipMarketplaceStoreCredentials> {
     assertInput(input);
     const current = await this.loadCurrent(input);
+    const environment = resolveDropshipEbayProviderEnvironment(current);
     if (this.canReuse(current, input)) return current;
 
     // An in-process mutex cannot protect multiple web/worker processes. Missing
@@ -69,14 +72,18 @@ export class DropshipEbayTokenOwner {
       vendorId: input.vendorId, storeConnectionId: input.storeConnectionId,
     }, async (scopedCredentials) => {
       const credential = await this.loadCurrent(input, scopedCredentials);
+      // A reconnect may rotate a token while we wait, but this request must
+      // never switch environments to follow the new credential.
+      resolveDropshipEbayProviderEnvironment(credential, environment);
       if (this.canReuse(credential, input)) return credential;
       try {
-        return await this.refresh(credential, input.operation, scopedCredentials);
+        return await this.refresh(credential, input.operation, scopedCredentials, environment);
       } catch (error) {
         if (error instanceof DropshipError && error.code === "DROPSHIP_CREDENTIAL_CHANGED") {
           // A concurrent consent flow won. Never apply an old success/failure
           // to its new grant, and never recursively refresh an unknown winner.
           const winner = await this.loadCurrent(input, scopedCredentials);
+          resolveDropshipEbayProviderEnvironment(winner, environment);
           if (winner.accessTokenRef !== credential.accessTokenRef && this.isFresh(winner)) {
             this.log("DROPSHIP_EBAY_REFRESH_SUPERSEDED", input, "Newer credentials superseded an in-flight refresh.");
             return winner;
@@ -112,7 +119,6 @@ export class DropshipEbayTokenOwner {
       throw new DropshipError("DROPSHIP_STORE_CONNECTION_NOT_CONNECTED",
         "The eBay store is not available for credential refresh.", { retryable: false, status: credential.status });
     }
-    resolveDropshipEbayProviderEnvironment(credential);
     return credential;
   }
 
@@ -131,6 +137,7 @@ export class DropshipEbayTokenOwner {
     credential: DropshipMarketplaceStoreCredentials,
     operation: string,
     credentials: DropshipMarketplaceCredentialRepository,
+    environment: EbayEnvironment,
   ): Promise<DropshipMarketplaceStoreCredentials> {
     const now = this.now();
     if (!normalizedSecret(credential.refreshToken) || (credential.refreshTokenExpiresAt
@@ -154,7 +161,7 @@ export class DropshipEbayTokenOwner {
     let response: Response;
     let responseBody: string;
     try {
-      response = await this.fetchFn(TOKEN_URLS[resolveDropshipEbayProviderEnvironment(credential)], {
+      response = await this.fetchFn(TOKEN_URLS[environment], {
         method: "POST",
         redirect: "error",
         signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
@@ -195,6 +202,7 @@ export class DropshipEbayTokenOwner {
       accessToken: token.accessToken, refreshToken: token.refreshToken,
       accessTokenExpiresAt: expiresAt, now: receivedAt,
     });
+    resolveDropshipEbayProviderEnvironment(updated, environment);
     this.log("DROPSHIP_EBAY_TOKEN_REFRESHED", {
       vendorId: credential.vendorId, storeConnectionId: credential.storeConnectionId, operation,
     },
@@ -220,14 +228,22 @@ export class DropshipEbayTokenOwner {
 
 export function resolveDropshipEbayProviderEnvironment(
   credential: DropshipMarketplaceStoreCredentials,
-): "sandbox" | "production" {
+  expectedEnvironment?: EbayEnvironment,
+): EbayEnvironment {
   const metadata = isRecord(credential.config.tokenMetadata) ? credential.config.tokenMetadata : {};
-  const environment = (normalizedSecret(credential.providerEnvironment)
-    ?? normalizedSecret(metadata.environment))?.toLowerCase();
-  if (environment === "sandbox" || environment === "production") return environment;
-  throw new DropshipError("DROPSHIP_MARKETPLACE_REGISTRATION_ENVIRONMENT_REQUIRED",
-    "The eBay provider environment is missing or invalid on the store connection.",
-    { storeConnectionId: credential.storeConnectionId, retryable: false });
+  // Only grant fields identify the seller environment. A job's top-level
+  // config.environment cannot redirect it. Legacy grants have only metadata.
+  const metadataEnvironment = normalizedSecret(metadata.environment)?.toLowerCase();
+  const environment = normalizedSecret(credential.providerEnvironment)?.toLowerCase() ?? metadataEnvironment;
+  if ((environment !== "sandbox" && environment !== "production")
+    || (metadata.environment !== undefined && metadataEnvironment !== environment)
+    || (expectedEnvironment !== undefined && expectedEnvironment !== environment)
+    || (requireDropshipSandbox() && environment !== "sandbox")) {
+    throw new DropshipError("DROPSHIP_MARKETPLACE_REGISTRATION_ENVIRONMENT_REQUIRED",
+      "The eBay provider environment is missing, inconsistent, or not allowed.",
+      { storeConnectionId: credential.storeConnectionId, retryable: false });
+  }
+  return environment;
 }
 
 function expectedCredential(credential: DropshipMarketplaceStoreCredentials): ExpectedDropshipCredential {

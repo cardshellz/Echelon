@@ -191,6 +191,7 @@ export class ShopifyDropshipReturnIntakeProvider implements DropshipReturnIntake
           `https://${credential.shopDomain}/admin/api/${apiVersion}/graphql.json`,
           {
             method: "POST",
+            redirect: "error",
             headers: {
               "Content-Type": "application/json",
               "X-Shopify-Access-Token": credential.accessToken,

@@ -505,6 +505,28 @@ describe("stored seller account identity scheme", () => {
   }
   const verifiedAt = new Date("2026-10-01T00:00:00.000Z");
 
+  it.each([
+    { shop_domain: "other.myshopify.com" },
+    { external_account_id: "20" },
+    { config: { tokenMetadata: { partnerDevelopment: false } } },
+    { config: {} },
+  ])("refuses Shopify credentials outside the isolated grant before decryption (%o)", async overrides => {
+    vi.stubEnv("DROPSHIP_REQUIRE_SANDBOX", "true");
+    vi.stubEnv("DROPSHIP_SHOPIFY_SANDBOX_SHOPS", "a.myshopify.com:10,b.myshopify.com:20");
+    try {
+      const { repository, tokenCipher } = schemeHarness({
+        platform: "shopify", shop_domain: "a.myshopify.com", external_account_id: "10",
+        external_account_identity_scheme: "provider_user_id", external_account_verified_at: verifiedAt,
+        config: { tokenMetadata: { partnerDevelopment: true } }, ...overrides,
+      });
+      await expect(repository.loadForStoreConnection({ ...identityInput, platform: "shopify" }))
+        .rejects.toMatchObject({ code: expect.stringMatching(/^DROPSHIP_SANDBOX_(SHOP|GRANT)_INVALID$/) });
+      expect(tokenCipher.open).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("loads a legacy connection with no stored scheme as null", async () => {
     const { repository, tokenCipher } = schemeHarness({ external_account_identity_scheme: null });
     await expect(repository.loadForStoreConnection(identityInput)).resolves.toMatchObject({

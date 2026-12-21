@@ -33,7 +33,7 @@ export class ShopifyDropshipListingPushProvider implements DropshipMarketplaceLi
     private readonly clock: Clock = { now: () => new Date() },
   ) {
     this.listingConnector = new ShopifyMarketplaceListingConnector({
-      fetchImpl: this.fetchImpl,
+      fetchImpl: (url, init) => this.fetchImpl(url, { ...init, redirect: "error" }),
     });
   }
 

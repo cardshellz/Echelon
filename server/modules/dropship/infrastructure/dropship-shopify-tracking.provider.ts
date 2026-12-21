@@ -193,6 +193,7 @@ export class ShopifyDropshipMarketplaceTrackingProvider implements DropshipMarke
           `https://${credential.shopDomain}/admin/api/${apiVersion}/graphql.json`,
           {
             method: "POST",
+            redirect: "error",
             headers: {
               "Content-Type": "application/json",
               "X-Shopify-Access-Token": credential.accessToken,

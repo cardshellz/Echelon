@@ -77,6 +77,94 @@ describe("shared eBay token owner", () => {
     expect(h.fetchFn).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { providerEnvironment: null, config: { tokenMetadata: { environment: " SANDBOX " } } },
+    { providerEnvironment: "sandbox", config: { environment: "sandbox", tokenMetadata: { environment: "Sandbox" } } },
+  ])("refreshes an unambiguous sandbox grant using the sandbox endpoint: %j", async (grant) => {
+    const h = harness(credential(grant));
+    await h.owner.loadFreshForStoreConnection(REQUEST);
+    expect(h.fetchFn).toHaveBeenCalledExactlyOnceWith(
+      "https://api.sandbox.ebay.com/identity/v1/oauth2/token",
+      expect.objectContaining({ method: "POST", redirect: "error" }),
+    );
+  });
+
+  it("refuses production token reuse and refresh in an isolated app while allowing sandbox grants", async () => {
+    vi.stubEnv("DROPSHIP_REQUIRE_SANDBOX", "true");
+    try {
+      for (const accessTokenExpiresAt of [NOW, new Date("2026-09-06T14:00:00Z")]) {
+        const h = harness(credential({ accessTokenExpiresAt }));
+        await expect(h.owner.loadFreshForStoreConnection(REQUEST)).rejects.toMatchObject({
+          code: "DROPSHIP_MARKETPLACE_REGISTRATION_ENVIRONMENT_REQUIRED",
+          context: { retryable: false },
+        });
+        expect(h.fetchFn).not.toHaveBeenCalled();
+        expect(h.replaceTokens).not.toHaveBeenCalled();
+        expect(h.recordAuthFailure).not.toHaveBeenCalled();
+      }
+      const sandbox = harness(credential({ providerEnvironment: "sandbox" }));
+      await sandbox.owner.loadFreshForStoreConnection(REQUEST);
+      expect(sandbox.fetchFn).toHaveBeenCalledExactlyOnceWith(
+        "https://api.sandbox.ebay.com/identity/v1/oauth2/token", expect.anything(),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    { providerEnvironment: "production", config: { tokenMetadata: { environment: "sandbox" } } },
+    { providerEnvironment: "sandbox", config: { tokenMetadata: { environment: "production" } } },
+    { providerEnvironment: null, config: { environment: "sandbox" } },
+    { providerEnvironment: "production", config: { tokenMetadata: { environment: false } } },
+  ])("rejects inconsistent environments before reuse or refresh: %j", async (grant) => {
+    for (const accessTokenExpiresAt of [NOW, new Date("2026-09-06T14:00:00Z")]) {
+      const h = harness(credential({ ...grant, accessTokenExpiresAt }));
+      await expect(h.owner.loadFreshForStoreConnection(REQUEST)).rejects.toMatchObject({
+        code: "DROPSHIP_MARKETPLACE_REGISTRATION_ENVIRONMENT_REQUIRED",
+        context: { storeConnectionId: 2, retryable: false },
+      });
+      expect(h.loadForStoreConnection).toHaveBeenCalledTimes(1);
+      expect(h.fetchFn).not.toHaveBeenCalled();
+      expect(h.replaceTokens).not.toHaveBeenCalled();
+      expect(h.recordAuthFailure).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    { providerEnvironment: "sandbox", config: { tokenMetadata: { environment: "production" } } },
+    { providerEnvironment: "production", config: {} },
+  ])("refuses a conflicting environment reloaded under the refresh lock: %j", async (grant) => {
+    const h = harness(credential({ providerEnvironment: "sandbox" }));
+    h.repository.withEbayTokenRefreshLock = async (_input, operation) => {
+      h.setCurrent(credential(grant));
+      return operation(h.repository);
+    };
+    await expect(h.owner.loadFreshForStoreConnection(REQUEST)).rejects.toMatchObject({
+      code: "DROPSHIP_MARKETPLACE_REGISTRATION_ENVIRONMENT_REQUIRED",
+      context: { storeConnectionId: 2, retryable: false },
+    });
+    expect(h.loadForStoreConnection).toHaveBeenCalledTimes(2);
+    expect(h.fetchFn).not.toHaveBeenCalled();
+    expect(h.replaceTokens).not.toHaveBeenCalled();
+    expect(h.recordAuthFailure).not.toHaveBeenCalled();
+  });
+
+  it("does not reuse a winning consent grant for a different environment", async () => {
+    const h = harness(credential({ providerEnvironment: "sandbox" }));
+    h.replaceTokens.mockImplementation(async () => {
+      h.setCurrent(credential({ accessTokenRef: "production-winner", accessTokenExpiresAt: new Date("2026-09-06T14:00:00Z") }));
+      throw new DropshipError("DROPSHIP_CREDENTIAL_CHANGED", "Credential changed.");
+    });
+    await expect(h.owner.loadFreshForStoreConnection(REQUEST)).rejects.toMatchObject({
+      code: "DROPSHIP_MARKETPLACE_REGISTRATION_ENVIRONMENT_REQUIRED",
+    });
+    expect(h.fetchFn).toHaveBeenCalledExactlyOnceWith(
+      "https://api.sandbox.ebay.com/identity/v1/oauth2/token", expect.anything(),
+    );
+    expect(h.recordAuthFailure).not.toHaveBeenCalled();
+  });
+
   it("fails closed before HTTP if cross-worker coordination is unavailable", async () => {
     const h = harness();
     h.repository.withEbayTokenRefreshLock = undefined;

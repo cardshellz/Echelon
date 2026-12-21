@@ -13,6 +13,7 @@ import {
 } from "./dropship-ebay-auth-failure";
 import { buildEbayPostOrderAuthorization } from "./dropship-ebay-post-order-auth";
 import type { DropshipEbayRegistrationCredentialProvider } from "./dropship-ebay-registration-credentials";
+import { resolveDropshipEbayProviderEnvironment } from "./dropship-ebay-token-owner";
 
 /**
  * Return-leg tracking provider (stack 4/4, item E): implements the PR 3
@@ -113,7 +114,7 @@ export class DropshipChannelReturnTrackingProvider implements DropshipReturnTrac
           storeConnectionId: input.storeConnectionId,
           platform: "ebay",
         });
-    const environment = resolveEbayEnvironment(credential.config);
+    const environment = resolveDropshipEbayProviderEnvironment(credential);
     const marketplaceId = resolveMarketplaceId(credential.config);
 
     const detail = await this.fetchEbayReturnDetail({
@@ -155,6 +156,7 @@ export class DropshipChannelReturnTrackingProvider implements DropshipReturnTrac
           `${EBAY_BASE_URLS[input.environment]}/post-order/v2/return/${encodeURIComponent(input.returnId)}`,
           {
             method: "GET",
+            redirect: "error",
             headers: {
               Authorization: buildEbayPostOrderAuthorization(input.credential.accessToken),
               Accept: "application/json",
@@ -220,10 +222,6 @@ export class DropshipChannelReturnTrackingProvider implements DropshipReturnTrac
       { retryable: true },
     );
   }
-}
-
-function resolveEbayEnvironment(config: Record<string, unknown>): EbayEnvironment {
-  return config.environment === "sandbox" ? "sandbox" : "production";
 }
 
 function resolveMarketplaceId(config: Record<string, unknown>): string {

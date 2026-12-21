@@ -1,4 +1,5 @@
 import { DropshipError } from "../domain/errors";
+import { assertSandboxShopifyGrant } from "./dropship-shopify-admin";
 import type {
   DropshipMarketplaceCredentialRepository,
   DropshipMarketplaceStoreCredentials,
@@ -33,5 +34,6 @@ export async function loadShopifyCredential(
       retryable: false,
     });
   }
+  assertSandboxShopifyGrant(credential.shopDomain, credential.externalAccountId, credential.config);
   return { ...credential, shopDomain: credential.shopDomain };
 }

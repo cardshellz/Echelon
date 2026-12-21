@@ -1,4 +1,5 @@
-import Stripe from "stripe";
+import type Stripe from "stripe";
+import { DropshipStripeClient } from "./dropship-stripe-client";
 import { readIntegerCents } from "../../../../shared/money-read";
 import {
   computeWholesaleSheetPriceCents,
@@ -10,7 +11,6 @@ import { DropshipError } from "../domain/errors";
 import { DUPLICATE_REFUND_REASON, isDuplicateSubscriptionRefundEvent } from "../domain/direct-subscription-refund";
 import type { DropshipClock } from "./dropship-ports";
 
-const STRIPE_API_VERSION = "2024-12-18.acacia";
 const MIN_REUSABLE_SESSION_TTL_MS = 5 * 60 * 1000;
 const MAX_DUPLICATE_REFUND_ATTEMPTS = 2;
 export const DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE = "dropship_plan_subscription";
@@ -95,7 +95,7 @@ function stripeInvoiceSubscriptionId(invoice: Stripe.Invoice): string | null {
 }
 
 export class DropshipDirectSubscriptionService {
-  private stripeClient: Stripe | null = null;
+  private readonly stripeClient: DropshipStripeClient;
   private readonly clock: DropshipClock;
 
   constructor(
@@ -108,45 +108,8 @@ export class DropshipDirectSubscriptionService {
       onEntitlementChanged?: (memberId: string) => Promise<void>;
     },
   ) {
+    this.stripeClient = new DropshipStripeClient(config, "subscription billing");
     this.clock = config.clock ?? { now: () => new Date() };
-  }
-
-  private getStripe(): Stripe {
-    if (this.stripeClient) return this.stripeClient;
-    if (this.config.stripeClient) {
-      this.stripeClient = this.config.stripeClient;
-      return this.stripeClient;
-    }
-    const secretKey = this.config.secretKey ?? process.env.STRIPE_SECRET_KEY;
-    if (!secretKey) {
-      throw new DropshipError(
-        "DROPSHIP_STRIPE_SECRET_NOT_CONFIGURED",
-        "Stripe subscription billing is not configured.",
-        { env: "STRIPE_SECRET_KEY" },
-      );
-    }
-    this.stripeClient = new Stripe(secretKey, {
-      apiVersion: STRIPE_API_VERSION as Stripe.LatestApiVersion,
-      typescript: true,
-      timeout: 15_000,
-    });
-    return this.stripeClient;
-  }
-
-  private getWebhookSecret(): string {
-    const dedicated =
-      this.config.webhookSecret
-      ?? process.env.DROPSHIP_STRIPE_WEBHOOK_SECRET
-      ?? process.env.STRIPE_DROPSHIP_WEBHOOK_SECRET;
-    const secret =
-      dedicated ?? (process.env.NODE_ENV === "production" ? undefined : process.env.STRIPE_WEBHOOK_SECRET);
-    if (!secret) {
-      throw new DropshipError(
-        "DROPSHIP_STRIPE_WEBHOOK_SECRET_NOT_CONFIGURED",
-        "Stripe webhook secret is not configured.",
-      );
-    }
-    return secret;
   }
 
   async listPurchasableOptions(
@@ -202,7 +165,7 @@ export class DropshipDirectSubscriptionService {
     cancelUrl: string;
   }): Promise<{ checkoutUrl: string; sessionId: string }> {
     const email = normalizeCardShellzEmail(input.verifiedEmail);
-    const stripe = this.getStripe();
+    const stripe = await this.stripeClient.get();
     const now = this.clock.now();
 
     const repair: {
@@ -501,7 +464,7 @@ export class DropshipDirectSubscriptionService {
     sessionId: string;
     expectedEmail: string;
   }): Promise<ActivatedDropshipDirectSubscription> {
-    const stripe = this.getStripe();
+    const stripe = await this.stripeClient.get();
     const normalizedExpected = normalizeCardShellzEmail(input.expectedEmail);
 
     const session = await stripe.checkout.sessions.retrieve(input.sessionId, {
@@ -756,7 +719,7 @@ export class DropshipDirectSubscriptionService {
   }
 
   private async cancelStripeSubscriptionIfNotCanceled(stripeSubscriptionId: string): Promise<void> {
-    const stripe = this.getStripe();
+    const stripe = await this.stripeClient.get();
     try {
       await stripe.subscriptions.cancel(stripeSubscriptionId);
     } catch (error) {
@@ -772,7 +735,7 @@ export class DropshipDirectSubscriptionService {
     duplicateSub: Stripe.Subscription,
     winningMemberSubscriptionId: string | null,
   ): Promise<DuplicateStripeSubscriptionResolution> {
-    const stripe = this.getStripe();
+    const stripe = await this.stripeClient.get();
 
     // Persist duplicate marker on Stripe BEFORE cancelling so even if BOTH the app crashes AND
     // the winning subscription later expires before retry, Stripe retains durable proof that
@@ -1069,7 +1032,7 @@ export class DropshipDirectSubscriptionService {
     if (eventRefund.metadata?.reason !== DUPLICATE_REFUND_REASON) {
       return { handled: false, action: "ignored" };
     }
-    const stripe = this.getStripe();
+    const stripe = await this.stripeClient.get();
     const refund = await stripe.refunds.retrieve(eventRefund.id);
     const invoiceId = refund.metadata?.invoice_id;
     const subscriptionId = refund.metadata?.duplicate_stripe_subscription_id;
@@ -1115,7 +1078,8 @@ export class DropshipDirectSubscriptionService {
 
   private async readCurrentSubscription(subscriptionId: string) {
     const observedVersion = await this.config.repository.readDirectStripeSubscriptionVersion(subscriptionId);
-    const subscription = await this.getStripe().subscriptions.retrieve(subscriptionId, { expand: ["latest_invoice"] });
+    const stripe = await this.stripeClient.get();
+    const subscription = await stripe.subscriptions.retrieve(subscriptionId, { expand: ["latest_invoice"] });
     if (subscription.id !== subscriptionId) {
       throw new DropshipError("DROPSHIP_SUBSCRIPTION_ID_MISMATCH",
         "Stripe returned a different subscription.", { retryable: false });
@@ -1127,13 +1091,7 @@ export class DropshipDirectSubscriptionService {
     rawBody: Buffer;
     signature: string;
   }): Promise<{ handled: boolean; action: string }> {
-    const stripe = this.getStripe();
-    const event = stripe.webhooks.constructEvent(
-      input.rawBody,
-      input.signature,
-      this.getWebhookSecret(),
-    );
-
+    const event = await this.stripeClient.parseWebhook(input);
     if (isDuplicateSubscriptionRefundEvent(event)) {
       return this.reconcileDuplicateRefundEvent(event.data.object);
     }

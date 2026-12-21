@@ -60,6 +60,29 @@ test failures stop the cluster and remove the temporary workspace. If the launch
 forcibly terminated, verify the matching temporary cluster's status before cleanup.
 A failed shutdown leaves its directory intact.
 
+## Isolated provider configuration
+
+The offline command above never needs provider credentials. For the separate
+G02 application environment, use fresh databases and test-only credentials.
+Keep scheduled work and provider access disabled until the destinations and
+outbound network policy have been independently reviewed. Apply these settings
+to every participating Echelon process. Never copy a production configuration.
+
+| Setting | Required evidence |
+| --- | --- |
+| `DROPSHIP_REQUIRE_SANDBOX` | Set to `true` for both web and workers. A malformed value or sandbox settings with enforcement missing or disabled cause a refusal. Existing deployments without sandbox settings retain their mode. |
+| `DROPSHIP_SANDBOX_ORIGIN` | One separate HTTPS origin without a path or trailing slash. Verify ownership and routing before using it for Shopify callbacks and webhooks, wallet funding and subscription checkout. |
+| `DROPSHIP_SHOPIFY_SANDBOX_SHOPS` | Two distinct development pairs in the form `a.myshopify.com:10,b.myshopify.com:20`. Validate both numeric Shop IDs independently. Consent requires the exact domain and isolated redirect URI. The Shopify identity response must match and confirm [partnerDevelopment](https://shopify.dev/docs/api/admin-graphql/2026-04/objects/ShopPlan). Existing grants without that proof cannot be reused. |
+| `EBAY_ENVIRONMENT` | Set to `sandbox`. Use the separate sandbox client, callback registration and seller. Verify the callback behind the RuName in the developer portal. Return reads and refresh must agree with the saved grant. |
+| `DROPSHIP_STRIPE_SANDBOX_ACCOUNT_ID` | Pin the Stripe sandbox account. Supply its test-only key and dedicated Dropship signing secret through the isolated secret store. Check both the account read and the signed test delivery from that endpoint. Platform events may omit an account identifier. A test flag alone does not establish the sender. |
+
+The settings constrain the covered provider calls. They cannot isolate a shared
+database, validate DNS ownership, control unrelated applications or replace
+network allowlisting. Verify separate Echelon, Club and Archon origins, queues,
+test fixtures, staff and scheduled requests and capture-only destinations for
+shipping, mail and paging. Keep provider IDs, keys and raw event payloads out of
+the repository. Record only redacted outcomes and stop on any missing receipt.
+
 ## What a passing run establishes
 
 * Each Vitest test file runs in its own Node fork. [guard.cjs](./guard.cjs) loads before

@@ -76,16 +76,20 @@
       "work": "Use disposable databases, two synthetic vendors, scoped test stores, provider test keys and sinks for shipping, mail and paging. Deny production endpoints. Gate scheduled and staff-initiated commands independently.",
       "passCondition": "Verified targets and an egress audit prove zero live charges, notices, shipments and listing mutations. Deliberately misroute each adapter and require refusal before dispatch.",
       "source": [
+        "server/modules/dropship/domain/dropship-sandbox.ts#L3-L34",
+        "server/modules/dropship/infrastructure/dropship-shopify-admin.ts#L14-L43",
+        "server/modules/dropship/infrastructure/dropship-ebay-token-owner.ts#L229-L247",
+        "server/modules/dropship/application/dropship-stripe-client.ts#L56-L126",
         "server/modules/dropship/infrastructure/dropship-worker-ops.factory.ts#L22-L31",
         "server/modules/dropship/infrastructure/dropship-order-processing-runner.ts#L291-L305",
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1410"
       ],
       "updated": "2026-12-21",
-      "progress": "The standard G02 run passed 1,225 guarded cases. It reconciled 44 captured requests, 21 receiver refusals, 12 pre-dispatch stops and 25 planned network blocks with zero unexpected attempts. Six Shopify wrong-owner cases failed before the fix and all 88 targeted checks now pass. The automatic reload posted once after a lost reply. Staff refund replay did not dispatch again. These are local fixtures. No provider sandbox is certified.",
-      "remaining": "Verify two Shopify development stores, an eBay sandbox seller, Stripe test funding and webhooks, isolated application origins and the shipping, mail and paging receivers. Reconcile staff and scheduled attempts with independent destination records. Exclude existing Club staging. No production connections.",
+      "progress": "The owner authorized free test resources. Shopify lists two new blank Basic preview stores as Dev. Stripe shows the dedicated sandbox in test mode with live settings copy disabled. Neither provider is connected. Draft #2244 adds shop identity and development checks, eBay sandbox routing through token refresh and return tracking, Stripe account and signed event checks, and isolated callbacks. The initial Linux isolation job passed at 46e7a4f93. Its standard local run reconciled 44 captures, 21 refusals, 12 pre-dispatch stops and 25 planned network blocks without an unexpected attempt.",
+      "remaining": "Sign into the eBay Developers Program and provision the sandbox seller. Verify the two Shopify grants, Stripe account and test webhooks. Validate isolated app origins and outbound network controls, then reconcile staff and scheduled attempts against independent shipping, mail and paging receivers. Exclude existing Club staging. Keep live stores and payment accounts disconnected.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
-      "evidence": "scripts/dropship-stage0/README.md · scripts/dropship-stage0/dispatch-audit.mjs · test/dropship-stage0/isolation/ · Stage-0-G02-results.json · Stage-0-setup.html",
-      "revision": "Echelon codex/dropship-stage0-isolation on 4076f1d55 · Club #307 at 00c3b830",
+      "evidence": "docs/dropship/stage-0.md · scripts/dropship-stage0/README.md · scripts/dropship-stage0/dispatch-audit.mjs · Stage-0-G02-results.json · Stage-0-setup.html",
+      "revision": "Echelon PR #2244 · codex/dropship-stage0-isolation · Club #307 at 00c3b830",
       "reviewer": "Owner",
       "guides": [
         "Echelon #2242 · merged",
@@ -1553,7 +1557,7 @@
   ],
   "updated": "2026-12-21",
   "releaseDecision": "Connected testing remains on hold. PR #2242 is live as Echelon v3709. G02 now checks staff and scheduled test traffic separately. Real sandbox destinations still require verification. Only use the offline walkthrough.",
-  "summary": "Stage 0 · G02 test isolation in progress · 1 of 6 gates verified",
+  "summary": "Stage 0 · 1 of 6 gates verified · G02 in progress · Two Shopify dev stores and Stripe sandbox created",
   "guides": {
     "Shopify approvals": "https://shopify.dev/docs/apps/launch/distribution",
     "Customer data access": "https://shopify.dev/docs/apps/launch/protected-customer-data",
