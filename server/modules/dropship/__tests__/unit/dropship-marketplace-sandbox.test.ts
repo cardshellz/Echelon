@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { dropshipSandboxOrigin, requireDropshipSandbox } from "../../domain/dropship-sandbox";
 import { EbayDropshipOAuthProvider, ShopifyDropshipOAuthProvider } from "../../infrastructure/dropship-marketplace-oauth.providers";
 import { sandboxShopifyId } from "../../infrastructure/dropship-shopify-admin";
+import { configureEbaySandbox, ebaySandboxMetadata } from "./dropship-ebay-sandbox.fixture";
 import {
   ShopifyDropshipWebhookSubscriptionProvider, resolveShopifyWebhookBaseUrl,
 } from "../../infrastructure/dropship-shopify-webhook-subscription.provider";
@@ -41,7 +42,8 @@ describe("isolated marketplace destinations", () => {
   it("requires explicit mode when set and preserves unconfigured deployments", () => {
     expect(requireDropshipSandbox({})).toBe(false);
     expect(requireDropshipSandbox({ DROPSHIP_REQUIRE_SANDBOX: "false" })).toBe(false);
-    for (const key of ["DROPSHIP_SANDBOX_ORIGIN", "DROPSHIP_SHOPIFY_SANDBOX_SHOPS", "DROPSHIP_STRIPE_SANDBOX_ACCOUNT_ID"]) {
+    for (const key of ["DROPSHIP_SANDBOX_ORIGIN", "DROPSHIP_SHOPIFY_SANDBOX_SHOPS",
+      "DROPSHIP_STRIPE_SANDBOX_ACCOUNT_ID", "DROPSHIP_EBAY_SANDBOX_SELLER_ID"]) {
       expect(() => requireDropshipSandbox({ [key]: "" })).toThrow("sandbox mode");
       expect(() => requireDropshipSandbox({ [key]: "set", DROPSHIP_REQUIRE_SANDBOX: "false" })).toThrow("sandbox mode");
     }
@@ -128,5 +130,102 @@ describe("isolated marketplace destinations", () => {
     await expect(provider.exchangeCode({ code: "code", shopDomain: null, query: { state, code: "code" } }))
       .rejects.toMatchObject({ code: "DROPSHIP_EBAY_SANDBOX_REQUIRED" });
     expect(request).not.toHaveBeenCalled();
+  });
+
+  const ebayCallback = { code: "fixture-code", shopDomain: null, query: { state, code: "fixture-code" } };
+  const sandboxTokens = { access_token: "fixture-token", refresh_token: "fixture-refresh", expires_in: 7200 };
+
+  it.each(["unmarked", "app-PRD-production", "app-SBX-mixed-PRD-production"])(
+    "rejects a non-sandbox app ID before consent (%s)", clientId => {
+      configureEbaySandbox();
+      vi.stubEnv("DROPSHIP_EBAY_CLIENT_ID", clientId);
+      expect(() => EbayDropshipOAuthProvider.fromEnv()).toThrow("dedicated eBay sandbox");
+    },
+  );
+
+  it.each([undefined, "https://cardshellz.com", "https://cardshellz.io"])(
+    "requires an isolated portal before eBay consent or direct exchange (%s)", value => {
+      configureEbaySandbox();
+      vi.stubEnv("DROPSHIP_SANDBOX_ORIGIN", value);
+      expect(() => EbayDropshipOAuthProvider.fromEnv()).toThrow("isolated HTTPS");
+    },
+  );
+
+  it.each([
+    { refresh_token: undefined }, { refresh_token: " " }, { access_token: " " },
+    { expires_in: undefined }, { expires_in: 0 }, { expires_in: -1 }, { expires_in: 0.5 },
+    { expires_in: Number.MAX_SAFE_INTEGER }, { expires_in: "7200" },
+  ])("stops an unusable sandbox grant before seller reads (%j)", async partial => {
+    configureEbaySandbox();
+    const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected dispatch"))
+      .mockResolvedValueOnce(Response.json({ ...sandboxTokens, ...partial }));
+    await expect(EbayDropshipOAuthProvider.fromEnv().exchangeCode(ebayCallback))
+      .rejects.toMatchObject({ code: "DROPSHIP_EBAY_TOKEN_EXCHANGE_FAILED" });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([200, 400])("keeps invalid token responses out of errors (%i)", async status => {
+    configureEbaySandbox();
+    const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected dispatch"))
+      .mockResolvedValueOnce(new Response("private-response", { status }));
+    const error = await EbayDropshipOAuthProvider.fromEnv().exchangeCode(ebayCallback).catch((value: unknown) => value);
+    expect(error).toMatchObject({ code: "DROPSHIP_EBAY_TOKEN_EXCHANGE_FAILED" });
+    expect(JSON.stringify(error)).not.toContain("private-response");
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["EBAY_ENVIRONMENT", "DROPSHIP_EBAY_CLIENT_ID", "DROPSHIP_EBAY_CLIENT_SECRET",
+    "EBAY_VENDOR_RUNAME", "DROPSHIP_EBAY_SANDBOX_SELLER_ID"])(
+    "refuses missing or malformed %s even with shared eBay settings", key => {
+      configureEbaySandbox();
+      vi.stubEnv("EBAY_CLIENT_ID", "shared-client");
+      vi.stubEnv("EBAY_CLIENT_SECRET", "shared-secret");
+      vi.stubEnv("EBAY_RUNAME", "shared-callback");
+      for (const value of [undefined, "", "bad\nvalue"]) {
+        vi.stubEnv(key, value);
+        expect(() => EbayDropshipOAuthProvider.fromEnv()).toThrow("dedicated eBay sandbox");
+      }
+    },
+  );
+
+  it.each(["DROPSHIP_EBAY_CLIENT_ID", "DROPSHIP_EBAY_CLIENT_SECRET", "EBAY_VENDOR_RUNAME"])(
+    "rejects a stale OAuth client before a request when %s changes", async key => {
+      configureEbaySandbox();
+      const provider = EbayDropshipOAuthProvider.fromEnv();
+      vi.stubEnv(key, "replacement");
+      const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected dispatch"));
+      expect(() => provider.createAuthorizationUrl({ state, intent: "connect", shopDomain: null })).toThrow("sandbox");
+      await expect(provider.exchangeCode(ebayCallback)).rejects.toMatchObject({ code: "DROPSHIP_EBAY_SANDBOX_REQUIRED" });
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([undefined, "other-user", "SELLER", " seller", 123])(
+    "checks the exact eBay userId before reading Stores despite matching username (%s)", async userId => {
+      configureEbaySandbox();
+      const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected dispatch"))
+        .mockResolvedValueOnce(Response.json(sandboxTokens))
+        .mockResolvedValueOnce(Response.json({ userId, username: "seller" }));
+      await expect(EbayDropshipOAuthProvider.fromEnv().exchangeCode(ebayCallback))
+        .rejects.toMatchObject({ code: "DROPSHIP_EBAY_SANDBOX_SELLER_INVALID", context: { retryable: false } });
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(request.mock.calls[1]?.[0]).toBe("https://apiz.sandbox.ebay.com/commerce/identity/v1/user/");
+    },
+  );
+
+  it("binds the approved eBay seller to its application and callback without retaining client credentials", async () => {
+    configureEbaySandbox();
+    const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected dispatch"))
+      .mockResolvedValueOnce(Response.json(sandboxTokens))
+      .mockResolvedValueOnce(Response.json({ userId: "seller", username: "display-name" }))
+      .mockResolvedValueOnce(Response.json({ name: "approved store" }));
+    const provider = EbayDropshipOAuthProvider.fromEnv();
+    const consent = provider.createAuthorizationUrl({ state, intent: "connect", shopDomain: null });
+    expect(new URL(consent.authorizationUrl).origin).toBe("https://auth.sandbox.ebay.com");
+    const result = await provider.exchangeCode(ebayCallback);
+    expect(result).toMatchObject({ externalAccountId: "seller", externalAccountIdentityScheme: "provider_user_id",
+      tokenMetadata: ebaySandboxMetadata, externalDisplayName: "approved store" });
+    expect(JSON.stringify(result.tokenMetadata)).not.toMatch(/client-secret|client-id|fixture-sandbox-registration|fixture-token|fixture-refresh/);
+    expect(request.mock.calls[2]?.[0]).toBe("https://api.sandbox.ebay.com/sell/stores/v1/store");
   });
 });

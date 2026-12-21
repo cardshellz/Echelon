@@ -15,10 +15,8 @@ import {
   requireDropshipAuth,
   requireDropshipSensitiveActionProof,
 } from "./dropship-auth.routes";
-import { buildDropshipPortalOAuthRedirect } from "./dropship-oauth-redirect";
+import { buildDropshipPortalOAuthRedirect, resolveDropshipOAuthPortal } from "./dropship-oauth-redirect";
 import { logger } from "../../../../platform/observability/logger";
-
-const DROPSHIP_PORTAL_URL = process.env.DROPSHIP_PORTAL_URL || "https://cardshellz.io";
 
 export function registerDropshipStoreConnectionRoutes(
   app: Express,
@@ -48,37 +46,8 @@ export function registerDropshipStoreConnectionRoutes(
     },
   );
 
-  app.get("/api/dropship/store-connections/oauth/callback", async (req, res) => {
-    let returnTo: string | null = null;
-    try {
-      const input = parseDropshipOAuthCallbackQuery(req.query);
-      returnTo = service.resolveOAuthCallbackReturnTo(input.state);
-      const sessionMemberId = req.session?.dropship?.memberId;
-      if (!sessionMemberId) {
-        throw new DropshipError(
-          "DROPSHIP_AUTH_REQUIRED",
-          "Active .ops session is required to complete store authorization.",
-        );
-      }
-      const result = await service.completeOAuthCallback({
-        ...input,
-        expectedMemberId: sessionMemberId,
-      });
-      return res.redirect(buildDropshipPortalOAuthRedirect({
-        portalUrl: DROPSHIP_PORTAL_URL,
-        status: "connected",
-        returnTo: result.returnTo,
-      }));
-    } catch (error) {
-      const code = error instanceof DropshipError ? error.code : "DROPSHIP_STORE_CONNECTION_INTERNAL_ERROR";
-      return res.redirect(buildDropshipPortalOAuthRedirect({
-        portalUrl: DROPSHIP_PORTAL_URL,
-        status: "error",
-        returnTo,
-        errorCode: code,
-      }));
-    }
-  });
+  app.get("/api/dropship/store-connections/oauth/callback", (req, res) =>
+    handleDropshipOAuthCallback(req, res, { kind: "portal", service }));
 
   app.post(
     "/api/dropship/store-connections/oauth/complete",
@@ -115,6 +84,47 @@ export function registerDropshipStoreConnectionRoutes(
         }
       },
     );
+  }
+}
+
+export async function handleDropshipOAuthCallback(
+  req: Request,
+  res: Response,
+  source: { kind: "portal"; service: DropshipStoreConnectionService }
+    | { kind: "ebay"; createService: () => DropshipStoreConnectionService },
+): Promise<void> {
+  let portal: ReturnType<typeof resolveDropshipOAuthPortal>;
+  try {
+    portal = resolveDropshipOAuthPortal();
+  } catch (error) {
+    const code = error instanceof DropshipError ? error.code : "DROPSHIP_PORTAL_URL_INVALID";
+    logger.error("dropship.oauth_redirect_unavailable", { code, source: source.kind });
+    res.status(503).json({ error: { code, message: "Store authorization redirect is unavailable." } });
+    return;
+  }
+
+  let returnTo: string | null = null;
+  try {
+    const input = parseDropshipOAuthCallbackQuery(req.query);
+    const service = source.kind === "portal" ? source.service : source.createService();
+    // Validate the signed path before exchange. Only reuse it for errors once it is safe.
+    const signedPath = service.resolveOAuthCallbackReturnTo(input.state);
+    const destination = buildDropshipPortalOAuthRedirect({ ...portal, status: "connected", returnTo: signedPath });
+    returnTo = signedPath;
+    if (source.kind === "ebay") {
+      await service.completeOAuthCallback({ ...input, platform: "ebay" });
+    } else {
+      const sessionMemberId = req.session?.dropship?.memberId;
+      if (!sessionMemberId) {
+        throw new DropshipError("DROPSHIP_AUTH_REQUIRED", "Active .ops session is required to complete store authorization.");
+      }
+      await service.completeOAuthCallback({ ...input, expectedMemberId: sessionMemberId });
+    }
+    res.redirect(destination);
+  } catch (error) {
+    const code = error instanceof DropshipError ? error.code : "DROPSHIP_STORE_CONNECTION_INTERNAL_ERROR";
+    logger.warn("dropship.oauth_callback_failed", { code, source: source.kind });
+    res.redirect(buildDropshipPortalOAuthRedirect({ ...portal, status: "error", returnTo, errorCode: code }));
   }
 }
 

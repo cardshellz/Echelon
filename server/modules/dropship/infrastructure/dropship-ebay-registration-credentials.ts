@@ -25,7 +25,7 @@ export class RefreshingDropshipEbayRegistrationCredentialProvider
 
   constructor(
     credentials: DropshipMarketplaceCredentialRepository,
-    oauthClient: { clientId: string | null; clientSecret: string | null },
+    oauthClient?: { clientId: string | null; clientSecret: string | null },
     fetchFn: typeof fetch = fetch,
     clock: { now(): Date } = { now: () => new Date() },
   ) {
@@ -35,10 +35,7 @@ export class RefreshingDropshipEbayRegistrationCredentialProvider
   static fromEnv(
     credentials: DropshipMarketplaceCredentialRepository,
   ): RefreshingDropshipEbayRegistrationCredentialProvider {
-    return new RefreshingDropshipEbayRegistrationCredentialProvider(credentials, {
-      clientId: configuredEnv("DROPSHIP_EBAY_CLIENT_ID") ?? configuredEnv("EBAY_CLIENT_ID"),
-      clientSecret: configuredEnv("DROPSHIP_EBAY_CLIENT_SECRET") ?? configuredEnv("EBAY_CLIENT_SECRET"),
-    });
+    return new RefreshingDropshipEbayRegistrationCredentialProvider(credentials);
   }
 
   loadFreshForStoreConnection(
@@ -55,8 +52,4 @@ export function createDropshipEbayRegistrationCredentialProviderFromEnv(): Drops
   return RefreshingDropshipEbayRegistrationCredentialProvider.fromEnv(
     createDropshipMarketplaceCredentialRepositoryFromEnv(),
   );
-}
-
-function configuredEnv(name: string): string | null {
-  return process.env[name]?.trim() || null;
 }

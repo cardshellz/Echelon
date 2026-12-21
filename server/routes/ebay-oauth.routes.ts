@@ -11,12 +11,8 @@ import { requireAuth, requirePermission } from "./middleware";
 import type { Express, Request, Response } from "express";
 import { db } from "../db";
 import { EbayAuthService, createEbayAuthConfig, type EbayAuthConfig } from "../modules/channels/adapters/ebay/ebay-auth.service";
-import {
-  DropshipError,
-  createDropshipStoreConnectionServiceFromEnv,
-} from "../modules/dropship/store-connection.api";
-import { parseDropshipOAuthCallbackQuery } from "../modules/dropship/interfaces/http/dropship-store-connection.routes";
-import { buildDropshipPortalOAuthRedirect } from "../modules/dropship/interfaces/http/dropship-oauth-redirect";
+import { createDropshipStoreConnectionServiceFromEnv } from "../modules/dropship/store-connection.api";
+import { handleDropshipOAuthCallback } from "../modules/dropship/interfaces/http/dropship-store-connection.routes";
 
 import { randomBytes } from "node:crypto";
 import { channelMethods } from "../modules/channels";
@@ -27,7 +23,6 @@ import { logger } from "../platform/observability/logger";
 declare module "express-session" {
   interface SessionData { ebayOAuthAuthorization?: EbayOAuthAuthorization; }
 }
-const DROPSHIP_PORTAL_URL = process.env.DROPSHIP_PORTAL_URL || "https://cardshellz.io";
 
 function getEbayAuthConfig(): EbayAuthConfig | null {
   try { return createEbayAuthConfig(); } catch { return null; }
@@ -67,7 +62,10 @@ export function registerEbayOAuthRoutes(app: Express): void {
 
   // Dropship owns its signed state and account binding; it has no Echelon operator session.
   app.get("/api/ebay/oauth/callback", async (req: Request, res: Response, next) => {
-    if (isLikelyDropshipOAuthState(req.query.state)) { await handleDropshipEbayOAuthCallback(req, res); return; }
+    if (isLikelyDropshipOAuthState(req.query.state)) {
+      await handleDropshipOAuthCallback(req, res, { kind: "ebay", createService: createDropshipStoreConnectionServiceFromEnv });
+      return;
+    }
     next();
   }, requireAuth, requirePermission("channels", "edit"), async (req: Request, res: Response) => {
     const config = getEbayAuthConfig();
@@ -139,32 +137,6 @@ export function registerEbayOAuthRoutes(app: Express): void {
       res.status(503).json({ configured: true, code: "EBAY_AUTH_STATUS_UNAVAILABLE", error: "The saved connection status could not be loaded. Refresh Connection settings; if it still fails, give this error code to an administrator." });
     }
   });
-}
-
-async function handleDropshipEbayOAuthCallback(req: Request, res: Response): Promise<void> {
-  let returnTo: string | null = null;
-  try {
-    const input = parseDropshipOAuthCallbackQuery(req.query);
-    const service = createDropshipStoreConnectionServiceFromEnv();
-    returnTo = service.resolveOAuthCallbackReturnTo(input.state);
-    const result = await service.completeOAuthCallback({
-      ...input,
-      platform: "ebay",
-    });
-    res.redirect(buildDropshipPortalOAuthRedirect({
-      portalUrl: DROPSHIP_PORTAL_URL,
-      status: "connected",
-      returnTo: result.returnTo,
-    }));
-  } catch (error) {
-    const code = error instanceof DropshipError ? error.code : "DROPSHIP_STORE_CONNECTION_INTERNAL_ERROR";
-    res.redirect(buildDropshipPortalOAuthRedirect({
-      portalUrl: DROPSHIP_PORTAL_URL,
-      status: "error",
-      returnTo,
-      errorCode: code,
-    }));
-  }
 }
 
 export function isLikelyDropshipOAuthState(value: unknown): value is string {

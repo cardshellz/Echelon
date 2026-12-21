@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool, PoolClient } from "pg";
 import { PgDropshipMarketplaceCredentialRepository } from "../../infrastructure/dropship-marketplace-credentials";
 import { DropshipError } from "../../domain/errors";
+import { configureEbaySandbox, ebaySandboxMetadata } from "./dropship-ebay-sandbox.fixture";
 
 vi.hoisted(() => {
   process.env.DATABASE_URL = process.env.DATABASE_URL ?? "postgres://test:test@localhost:5432/test";
@@ -504,6 +505,26 @@ describe("stored seller account identity scheme", () => {
     return { repository, queries, release, tokenCipher };
   }
   const verifiedAt = new Date("2026-10-01T00:00:00.000Z");
+
+  it.each([
+    { external_account_id: "different" }, { external_account_identity_scheme: null },
+    { external_account_verified_at: null }, { config: {} },
+    { config: { tokenMetadata: { ...ebaySandboxMetadata, sandboxAppFingerprint: "another-app" } } },
+  ])("refuses eBay grants outside the approved identity before decrypting (%o)", async overrides => {
+    configureEbaySandbox();
+    try {
+      const { repository, tokenCipher } = schemeHarness({
+        platform: "ebay", provider_environment: "sandbox", external_account_id: "seller",
+        external_account_identity_scheme: "provider_user_id", external_account_verified_at: verifiedAt,
+        config: { tokenMetadata: ebaySandboxMetadata }, ...overrides,
+      });
+      await expect(repository.loadForStoreConnection(identityInput))
+        .rejects.toMatchObject({ code: "DROPSHIP_EBAY_SANDBOX_GRANT_INVALID" });
+      expect(tokenCipher.open).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it.each([
     { shop_domain: "other.myshopify.com" },
