@@ -2,6 +2,7 @@ import type { Express, Request, Response } from "express";
 import { walletDepositStatusSchema } from "../../../../../shared/dropship/wallet-deposit";
 import { requirePermission } from "../../../../routes/middleware";
 import { DropshipError } from "../../domain/errors";
+import { dropshipSandboxOrigin } from "../../domain/dropship-sandbox";
 import { fundingMethodAccountHolderType } from "../../domain/funding-method";
 import { FUNDING_METHOD_REMOVAL_REFUSAL_CODES } from "../../domain/funding-method-removal";
 import { STRIPE_BANK_BALANCE_PERMISSION_ENV, makeDropshipWalletLogger, type DropshipWalletService } from "../../application/dropship-wallet-service";
@@ -722,6 +723,9 @@ function buildStripeReturnUrls(req: Request, rawReturnTo: unknown, statusParam: 
   const returnPath = parsePortalReturnPath(rawReturnTo);
   const baseUrl = parsePortalBaseUrl(req);
   const successUrl = new URL(returnPath, baseUrl);
+  if (successUrl.origin !== new URL(baseUrl).origin) {
+    throw new DropshipError("DROPSHIP_FUNDING_RETURN_PATH_INVALID", "Funding must return to the portal.");
+  }
   successUrl.searchParams.set(statusParam, "success");
   const cancelUrl = new URL(returnPath, baseUrl);
   cancelUrl.searchParams.set(statusParam, "cancelled");
@@ -759,6 +763,8 @@ function parsePortalReturnPath(value: unknown): string {
 }
 
 function parsePortalBaseUrl(req: Request): string {
+  const sandbox = dropshipSandboxOrigin();
+  if (sandbox) return sandbox;
   const configured = process.env.DROPSHIP_PORTAL_URL || process.env.VENDOR_PORTAL_URL;
   const rawBaseUrl = configured?.trim() || `${req.protocol}://${req.get("host")}`;
   let url: URL;

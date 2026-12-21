@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
   DropshipMarketplaceOrderCancellationRequest,
 } from "../../application/dropship-marketplace-order-cancellation-provider";
@@ -12,6 +12,20 @@ import type {
 } from "../../infrastructure/dropship-marketplace-credentials";
 
 describe("dropship marketplace order cancellation providers", () => {
+  it("stops a Shopify cancellation before authorization when the credential belongs to a different store", async () => {
+    const credentials = new FakeCredentialRepository({ ...shopifyCredential(), storeConnectionId: 23 });
+    const fetcher = new FakeFetch([]);
+    const authorize = vi.fn(async () => {});
+    const provider = new ShopifyDropshipOrderCancellationProvider(credentials, fetcher.fetch);
+
+    await expect(provider.cancelOrder(makeRequest({ platform: "shopify" }), authorize)).rejects.toMatchObject({
+      code: "DROPSHIP_SHOPIFY_CREDENTIAL_OWNER_MISMATCH",
+      context: { retryable: false },
+    });
+    expect(authorize).not.toHaveBeenCalled();
+    expect(fetcher.calls).toHaveLength(0);
+  });
+
   it.each([false, true])("does not infer a Shopify order outcome from job done=%s", async done => {
     const credentials = new FakeCredentialRepository(shopifyCredential());
     const fetcher = new FakeFetch([

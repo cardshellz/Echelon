@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { DropshipError } from "../domain/errors";
+import { requireDropshipSandbox } from "../domain/dropship-sandbox";
 
 const DEFAULT_API_VERSION = "2026-04";
 const ADMIN_TIMEOUT_MS = 15_000;
@@ -10,6 +11,37 @@ export const shopifyShop = z.object({
   myshopifyDomain: shopifyDomain,
 });
 export const shopifyAccessToken = z.string().regex(/^[!-~]+$/);
+
+/** Shopify dev shops use normal myshopify.com hosts. Only the two independently
+ * verified domain and decimal Shop ID pairs may participate in a rehearsal. */
+export function sandboxShopifyId(domain: string | null, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (!requireDropshipSandbox(env)) return null;
+  const pairs = (env.DROPSHIP_SHOPIFY_SANDBOX_SHOPS ?? "").split(",");
+  const ids = new Map<string, string>();
+  for (const pair of pairs) {
+    const [shop, id, extra] = pair.split(":");
+    if (extra !== undefined || !shopifyDomain.safeParse(shop).success || !id || !/^[1-9][0-9]*$/.test(id)) break;
+    ids.set(shop, id);
+  }
+  const id = domain && ids.get(domain);
+  if (pairs.length !== 2 || ids.size !== 2 || new Set(ids.values()).size !== 2 || !id) {
+    throw new DropshipError("DROPSHIP_SANDBOX_SHOP_INVALID",
+      "Two distinct approved Shopify development shops are required.", { retryable: false });
+  }
+  return id;
+}
+
+export function assertSandboxShopifyGrant(
+  domain: string | null, accountId: string | null, config: Record<string, unknown>,
+): void {
+  const id = sandboxShopifyId(domain);
+  if (id === null) return;
+  const proof = z.object({ tokenMetadata: z.object({ partnerDevelopment: z.literal(true) }) });
+  if (id !== accountId || !proof.safeParse(config).success) {
+    throw new DropshipError("DROPSHIP_SANDBOX_GRANT_INVALID",
+      "The Shopify grant does not match a verified development shop.", { retryable: false });
+  }
+}
 
 export function resolveShopifyAdminVersion(configured: unknown, env: NodeJS.ProcessEnv): string {
   const version = configured ?? env.DROPSHIP_SHOPIFY_GRAPHQL_API_VERSION ?? env.SHOPIFY_API_VERSION ?? DEFAULT_API_VERSION;
@@ -45,6 +77,7 @@ export async function requestShopifyAdmin(
     throw new DropshipError("DROPSHIP_SHOPIFY_CREDENTIAL_INVALID", "Invalid Shopify credentials.");
   }
   const version = resolveShopifyAdminVersion(options.apiVersion, {});
+  sandboxShopifyId(options.shopDomain);
   const url = `https://${options.shopDomain}/admin/api/${version}/graphql.json`;
   const signal = AbortSignal.timeout(ADMIN_TIMEOUT_MS);
   let response: Response;

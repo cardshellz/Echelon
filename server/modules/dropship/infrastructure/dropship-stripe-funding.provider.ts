@@ -1,4 +1,5 @@
 import Stripe from "stripe";
+import { DropshipStripeClient } from "../application/dropship-stripe-client";
 import { formatFeeRate } from "../../../../shared/dropship/wallet-funding-fee";
 import { readIntegerCents } from "../../../../shared/money-read";
 import { DropshipError } from "../domain/errors";
@@ -36,7 +37,6 @@ import type {
   RegisterDropshipFundingMethodInput,
 } from "../application/dropship-wallet-service";
 
-const STRIPE_API_VERSION = "2024-12-18.acacia";
 const STRIPE_FUNDING_SETUP_TYPE = "dropship_funding_setup";
 const STRIPE_WALLET_FUNDING_TYPE = "dropship_wallet_funding";
 // One bounded Stripe request per status check. Retrying belongs to the caller.
@@ -157,7 +157,7 @@ export type DropshipStripeFundingWebhookEvent =
     };
 
 export class StripeDropshipFundingProvider implements DropshipWalletFundingProvider {
-  private stripeClient: Stripe | null = null;
+  private readonly stripeClient: DropshipStripeClient;
 
   constructor(
     private readonly config: {
@@ -169,7 +169,9 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     } = {},
     /** Injected so a test can assert what a Stripe refusal records. */
     private readonly logger: DropshipLogger = makeDropshipWalletLogger(),
-  ) {}
+  ) {
+    this.stripeClient = new DropshipStripeClient(config, "funding");
+  }
 
   /**
    * Which funding rails the Stripe account can actually run.
@@ -182,7 +184,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
    * changes nothing.
    */
   async readRailAvailability(): Promise<DropshipStripeRailAvailability> {
-    const stripe = this.getStripe();
+    const stripe = await this.stripeClient.get();
     const account = await this.callStripe("readRailAvailability", () => stripe.accounts.retrieve());
     return {
       outcome: "read",
@@ -217,7 +219,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
         { vendorId: input.vendorId, amountCents: input.amountCents, retryable: false },
       );
     }
-    const stripe = this.getStripe();
+    const stripe = await this.stripeClient.get();
     try {
       const refund = await stripe.refunds.create(
         {
@@ -282,7 +284,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
   }): Promise<DropshipStripePaymentIntentRefundInspection> {
     let stripe: Stripe;
     try {
-      stripe = this.getStripe();
+      stripe = await this.stripeClient.get();
     } catch (error) {
       return {
         paymentIntentId: input.paymentIntentId,
@@ -453,7 +455,8 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
    */
   async getAdminStripeUsdBalanceSnapshot(): Promise<DropshipAdminStripeBalanceSnapshot | null> {
     try {
-      const balance = await this.getStripe().balance.retrieve();
+      const stripe = await this.stripeClient.get();
+      const balance = await stripe.balance.retrieve();
       let availableUsdCents = 0;
       let pendingUsdCents = 0;
       for (const entry of balance.available ?? []) {
@@ -498,7 +501,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
         { vendorId: input.vendorId, amountCents: input.amountCents, retryable: false },
       );
     }
-    const stripe = this.getStripe();
+    const stripe = await this.stripeClient.get();
     const configuredPmId = process.env.DROPSHIP_STRIPE_TOPUP_PAYMENT_METHOD_ID?.trim() || null;
     const configuredSourceId = process.env.DROPSHIP_STRIPE_TOPUP_SOURCE_ID?.trim() || null;
     const baseParams: Stripe.TopupCreateParams = {
@@ -577,7 +580,8 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     topupId: string;
   }): Promise<DropshipAdminStripeTopupResult> {
     try {
-      const topup = await this.getStripe().topups.retrieve(input.topupId);
+      const stripe = await this.stripeClient.get();
+      const topup = await stripe.topups.retrieve(input.topupId);
       return mapAdminTopupResult(topup);
     } catch (error) {
       logStripeCallFailure(this.logger, "topups.retrieve", error);
@@ -728,7 +732,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     try {
       await this.callStripe(
         "paymentMethods.detach",
-        () => this.getStripe().paymentMethods.detach(input.providerPaymentMethodId),
+        async () => (await this.stripeClient.get()).paymentMethods.detach(input.providerPaymentMethodId),
       );
       return { outcome: "detached" };
     } catch (error) {
@@ -751,7 +755,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     idempotencyKey?: string;
     now: Date;
   }) {
-    const stripe = this.getStripe();
+    const stripe = await this.stripeClient.get();
     const customerId = input.existingProviderCustomerId
       ?? await this.createCustomer({
         email: input.customerEmail,
@@ -803,7 +807,8 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
   async readWalletCheckout(input: { memberId: string; providerSessionId: string }): Promise<WalletCheckout | null> {
     const session = await this.callStripe("checkout.sessions.retrieve", async () => {
       try {
-        return await this.getStripe().checkout.sessions.retrieve(input.providerSessionId, { expand: ["payment_intent"] }, {
+        const stripe = await this.stripeClient.get();
+        return await stripe.checkout.sessions.retrieve(input.providerSessionId, { expand: ["payment_intent"] }, {
           timeout: CHECKOUT_READ_TIMEOUT_MS, maxNetworkRetries: 0,
         });
       } catch (error) {
@@ -857,7 +862,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     idempotencyKey?: string;
     now: Date;
   }): Promise<DropshipStripeWalletFundingSession> {
-    const stripe = this.getStripe();
+    const stripe = await this.stripeClient.get();
     const customerId = input.existingProviderCustomerId
       ?? await this.createCustomer({
         email: input.customerEmail,
@@ -959,7 +964,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     idempotencyKey: string;
     now: Date;
   }): Promise<DropshipStripeAutoReloadPaymentIntent> {
-    const stripe = this.getStripe();
+    const stripe = await this.stripeClient.get();
     const metadata = {
       type: STRIPE_WALLET_FUNDING_TYPE,
       dropship_vendor_id: String(input.vendorId),
@@ -1028,19 +1033,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     rawBody: Buffer;
     signature: string;
   }): Promise<DropshipStripeFundingWebhookEvent> {
-    const stripe = this.getStripe();
-    const webhookSecret = this.getWebhookSecret();
-    let event: Stripe.Event;
-    try {
-      event = stripe.webhooks.constructEvent(input.rawBody, input.signature, webhookSecret);
-    } catch (error) {
-      throw new DropshipError(
-        "DROPSHIP_STRIPE_WEBHOOK_SIGNATURE_INVALID",
-        "Stripe webhook signature verification failed.",
-        { provider: "stripe", detail: error instanceof Error ? error.message : "unknown" },
-      );
-    }
-
+    const event = await this.stripeClient.parseWebhook(input);
     if (isDuplicateSubscriptionRefundEvent(event)) {
       return {
         kind: "subscription_refund_lifecycle",
@@ -1174,7 +1167,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
    * result through `financial_connections.account.refreshed_balance`.
    */
   async readBankBalance(input: { providerAccountId: string; now: Date }): Promise<DropshipBankBalanceSnapshot> {
-    const stripe = this.getStripe();
+    const stripe = await this.stripeClient.get();
     const account = await this.callStripe(
       "financialConnections.accounts.retrieve",
       () => stripe.financialConnections.accounts.retrieve(input.providerAccountId),
@@ -1258,7 +1251,8 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
       );
     }
 
-    const setupIntent = await this.callStripe("setupIntents.retrieve", () => this.getStripe().setupIntents.retrieve(setupIntentId));
+    const stripe = await this.stripeClient.get();
+    const setupIntent = await this.callStripe("setupIntents.retrieve", () => stripe.setupIntents.retrieve(setupIntentId));
     return this.buildFundingMethodEvent({
       event,
       setupIntent,
@@ -1309,7 +1303,8 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
       );
     }
 
-    const paymentMethod = await this.callStripe("paymentMethods.retrieve", () => this.getStripe().paymentMethods.retrieve(paymentMethodId));
+    const stripe = await this.stripeClient.get();
+    const paymentMethod = await this.callStripe("paymentMethods.retrieve", () => stripe.paymentMethods.retrieve(paymentMethodId));
     const rail = railFromStripePaymentMethod(paymentMethod);
     if (!rail) {
       return {
@@ -1367,7 +1362,8 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
       );
     }
 
-    const paymentMethod = await this.callStripe("paymentMethods.retrieve", () => this.getStripe().paymentMethods.retrieve(paymentMethodId));
+    const stripe = await this.stripeClient.get();
+    const paymentMethod = await this.callStripe("paymentMethods.retrieve", () => stripe.paymentMethods.retrieve(paymentMethodId));
     const rail = railFromStripePaymentMethod(paymentMethod);
     if (!rail) {
       return {
@@ -1453,7 +1449,8 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     vendorId: number;
     memberId: string;
   }): Promise<string> {
-    const customer = await this.callStripe("customers.create", () => this.getStripe().customers.create({
+    const stripe = await this.stripeClient.get();
+    const customer = await this.callStripe("customers.create", () => stripe.customers.create({
       email: input.email ?? undefined,
       name: input.name,
       metadata: {
@@ -1487,28 +1484,6 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     }
   }
 
-  private getStripe(): Stripe {
-    if (this.stripeClient) return this.stripeClient;
-    if (this.config.stripeClient) {
-      this.stripeClient = this.config.stripeClient;
-      return this.stripeClient;
-    }
-    const secretKey = this.config.secretKey ?? process.env.STRIPE_SECRET_KEY;
-    if (!secretKey) {
-      throw new DropshipError(
-        "DROPSHIP_STRIPE_SECRET_NOT_CONFIGURED",
-        "Stripe funding is not configured.",
-        { env: "STRIPE_SECRET_KEY" },
-      );
-    }
-    this.stripeClient = new Stripe(secretKey, {
-      apiVersion: STRIPE_API_VERSION as Stripe.LatestApiVersion,
-      typescript: true,
-      timeout: 15_000,
-    });
-    return this.stripeClient;
-  }
-
   /**
    * Whether to ask Financial Connections for the balance permission.
    *
@@ -1519,24 +1494,6 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
   private shouldRequestBankBalances(): boolean {
     if (this.config.requestBankBalances !== undefined) return this.config.requestBankBalances;
     return process.env[STRIPE_BANK_BALANCE_PERMISSION_ENV] === "true";
-  }
-
-  private getWebhookSecret(): string {
-    const dedicatedSecret =
-      this.config.webhookSecret
-      ?? process.env.DROPSHIP_STRIPE_WEBHOOK_SECRET
-      ?? process.env.STRIPE_DROPSHIP_WEBHOOK_SECRET;
-    const secret =
-      dedicatedSecret
-      ?? (process.env.NODE_ENV === "production" ? undefined : process.env.STRIPE_WEBHOOK_SECRET);
-    if (!secret) {
-      throw new DropshipError(
-        "DROPSHIP_STRIPE_WEBHOOK_SECRET_NOT_CONFIGURED",
-        "Stripe webhook secret is not configured.",
-        { env: "DROPSHIP_STRIPE_WEBHOOK_SECRET" },
-      );
-    }
-    return secret;
   }
 }
 

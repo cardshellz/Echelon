@@ -1,4 +1,5 @@
 import { DropshipError } from "../domain/errors";
+import { loadShopifyCredential } from "./dropship-shopify-credential";
 import type {
   DropshipMarketplaceOrderCancellationProvider,
   DropshipMarketplaceOrderCancellationRequest,
@@ -70,12 +71,7 @@ export class ShopifyDropshipOrderCancellationProvider implements DropshipMarketp
     input: DropshipMarketplaceOrderCancellationRequest,
     assertAuthorized: () => Promise<void>,
   ): Promise<DropshipMarketplaceOrderCancellationResult> {
-    const credential = await this.credentials.loadForStoreConnection({
-      vendorId: input.vendorId,
-      storeConnectionId: input.storeConnectionId,
-      platform: "shopify",
-    });
-    assertShopifyCredential(credential);
+    const credential = await loadShopifyCredential(this.credentials, input);
     const config = parseShopifyCancellationConfig(credential.config);
     const orderId = toShopifyOrderGid(input.externalOrderId);
     await assertAuthorized();
@@ -175,20 +171,6 @@ export class ShopifyDropshipOrderCancellationProvider implements DropshipMarketp
       );
     }
     return parsed;
-  }
-}
-
-function assertShopifyCredential(credential: DropshipMarketplaceStoreCredentials): void {
-  if (credential.platform !== "shopify") {
-    throw new DropshipError("DROPSHIP_SHOPIFY_CREDENTIAL_PLATFORM_MISMATCH", "Shopify credential platform mismatch.", {
-      platform: credential.platform,
-      retryable: false,
-    });
-  }
-  if (!credential.shopDomain?.trim()) {
-    throw new DropshipError("DROPSHIP_SHOPIFY_SHOP_DOMAIN_REQUIRED", "Shopify shop domain is required.", {
-      retryable: false,
-    });
   }
 }
 

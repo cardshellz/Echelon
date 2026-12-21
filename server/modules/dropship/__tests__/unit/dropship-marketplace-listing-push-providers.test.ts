@@ -65,6 +65,22 @@ describe("dropship marketplace listing push providers", () => {
     expect(evidence).toEqual([expect.objectContaining({ outcome: "rejected",httpStatus: 400,retryNotBefore: "2026-09-02T12:00:00.000Z" })]);
     expect(fetcher.calls).toHaveLength(5);
   });
+  it.each([
+    { vendorId: 11 },
+    { storeConnectionId: 23 },
+  ])("refuses a Shopify credential for another owner before any request or auth update (%o)", async mismatch => {
+    const credentials = new FakeCredentialRepository({ ...shopifyCredential(), ...mismatch });
+    const fetcher = new FakeFetch([]);
+    const provider = new ShopifyDropshipListingPushProvider(credentials, fetcher.fetch);
+
+    await expect(provider.pushListing(makeRequest({ platform: "shopify" }))).rejects.toMatchObject({
+      code: "DROPSHIP_SHOPIFY_CREDENTIAL_OWNER_MISMATCH",
+      context: { retryable: false },
+    });
+    expect(fetcher.calls).toHaveLength(0);
+    expect(credentials.authFailures).toHaveLength(0);
+  });
+
   it("pushes Shopify listings through GraphQL productSet using deterministic money strings", async () => {
     const credentials = new FakeCredentialRepository(shopifyCredential());
     const fetcher = new FakeFetch([

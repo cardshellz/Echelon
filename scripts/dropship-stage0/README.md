@@ -53,12 +53,35 @@ available capacity for the web server, concurrent readers or background jobs.
 
 The launcher creates a fresh SCRAM-authenticated loopback cluster. It checks the
 postmaster's port, listener and readiness, provisions an unprivileged test login and
-two empty databases, then starts Vitest with an explicit environment. The credential
-repository fixture uses a separate database from the other suites. No production data,
+fresh databases, then starts Vitest with an explicit environment. Funding,
+credential, fulfillment, identity and eBay sync fixtures have dedicated databases. No production data,
 provider credentials or application boot process are required. Ordinary completion and
 test failures stop the cluster and remove the temporary workspace. If the launcher is
 forcibly terminated, verify the matching temporary cluster's status before cleanup.
 A failed shutdown leaves its directory intact.
+
+## Isolated provider configuration
+
+The offline command above never needs provider credentials. For the separate
+G02 application environment, use fresh databases and test-only credentials.
+Keep scheduled work and provider access disabled until the destinations and
+outbound network policy have been independently reviewed. Apply these settings
+to every participating Echelon process. Never copy a production configuration.
+
+| Setting | Required evidence |
+| --- | --- |
+| `DROPSHIP_REQUIRE_SANDBOX` | Set to `true` for both web and workers. A malformed value or sandbox settings with enforcement missing or disabled cause a refusal. Existing deployments without sandbox settings retain their mode. |
+| `DROPSHIP_SANDBOX_ORIGIN` | One separate HTTPS origin without a path or trailing slash. Verify ownership and routing before using it for Shopify callbacks and webhooks, wallet funding and subscription checkout. |
+| `DROPSHIP_SHOPIFY_SANDBOX_SHOPS` | Two distinct development pairs in the form `a.myshopify.com:10,b.myshopify.com:20`. Validate both numeric Shop IDs independently. Consent requires the exact domain and isolated redirect URI. The Shopify identity response must match and confirm [partnerDevelopment](https://shopify.dev/docs/api/admin-graphql/2026-04/objects/ShopPlan). Existing grants without that proof cannot be reused. |
+| `EBAY_ENVIRONMENT` | Set to `sandbox`. Use the separate sandbox client, callback registration and seller. Verify the callback behind the RuName in the developer portal. Return reads and refresh must agree with the saved grant. |
+| `DROPSHIP_STRIPE_SANDBOX_ACCOUNT_ID` | Pin the Stripe sandbox account. Supply its test-only key and dedicated Dropship signing secret through the isolated secret store. Check both the account read and the signed test delivery from that endpoint. Platform events may omit an account identifier. A test flag alone does not establish the sender. |
+
+The settings constrain the covered provider calls. They cannot isolate a shared
+database, validate DNS ownership, control unrelated applications or replace
+network allowlisting. Verify separate Echelon, Club and Archon origins, queues,
+test fixtures, staff and scheduled requests and capture-only destinations for
+shipping, mail and paging. Keep provider IDs, keys and raw event payloads out of
+the repository. Record only redacted outcomes and stop on any missing receipt.
 
 ## What a passing run establishes
 
@@ -76,7 +99,8 @@ A failed shutdown leaves its directory intact.
   the real marketplace credential reader with a fake cipher.
 * [Provider fixtures](../../test/dropship-stage0/isolation/providers.stage0.mjs) additionally
   exercise the Stripe SDK, Shopify draft submission, eBay sandbox inventory,
-  [warehouse handoff and label requests](../../test/dropship-stage0/isolation/shipping.mjs)
+  [warehouse handoff](../../test/dropship-stage0/isolation/shipping.mjs),
+  [return labels](../../test/dropship-stage0/isolation/shipping-labels.mjs)
   and a local SMTP receiver. The injected HTTP transport requires the scripted
   URL, method and identity. Tests reject misroutes at the sink. This checks
   request construction and failure handling without proving any deployed
@@ -86,6 +110,39 @@ A failed shutdown leaves its directory intact.
   refusals, even if a caller caught the exception. Archive stdout and the revision
   together. Temporary event records contain transport names and probe labels only.
   Stripe attempts to start `uname` before HTTPS, so two denials are expected there.
+
+## G02 · Verify destinations and request counts
+
+[The parent audit](./dispatch-audit.mjs) reconciles each refusal against its
+probe and transport, and each simulated delivery against its route, method and
+outcome. The expected counts live outside the fixtures. Missing, duplicated,
+unrecognized and substituted records fail the run, including a staff request
+substituted for a scheduled request. Twelve pre-dispatch checks also require
+explicit proof that their receivers saw no requests. The audit stores no URL, token, recipient,
+customer data or request body. Run the negative controls with
+`node --test test/dropship-stage0/dispatch-audit.test.mjs`.
+
+* [Marketplace sweeps](../../test/dropship-stage0/isolation/marketplace-dispatch.mjs)
+  run both Shopify and eBay through a staff sweep and a manually started
+  schedule. Wrong store and vendor credentials must stop before any request.
+  The fixture also refuses an incorrect destination and verifies no repeat
+  dispatch when a new worker sees an already completed claim. Locks and claim
+  storage in these tests are simulated.
+* [Wallet maintenance and staff refunds](../../test/dropship-stage0/isolation/funding-dispatch.mjs)
+  use the Stripe SDK with an injected receiver and real repositories in the
+  disposable funding database. A lost confirmation followed by a retry produces
+  two requests with the same key and one credit. A refused refund must roll
+  back and an exact replay after success must not issue a second refund.
+* Staff and scheduled shipping checks reject wrong warehouses, missing
+  mappings, wrong stores and shippable orders at the fixture. A held or
+  cancelled shipment must stop before the transport. A label recovery uses
+  reads after the original purchase. The shipping database is simulated.
+
+`fixtures.captured` counts received requests, including reads, retries and error
+responses. `fixtures.refused` counts wrong destinations or identities at the
+receiver. `blocked` counts separately planned low-level transport refusals.
+None of these proves a real provider account is a sandbox. Do not route
+credentials or production queues through this launcher.
 
 ## Linux network isolation
 

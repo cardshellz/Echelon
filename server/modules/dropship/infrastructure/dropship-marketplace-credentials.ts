@@ -4,6 +4,7 @@ import type { DropshipSourcePlatform } from "../../../../shared/schema/dropship.
 import type { DropshipStoreConnectionTokenRecord } from "../application/dropship-store-connection-service";
 import type { DropshipSupportedStorePlatform } from "../domain/store-connection";
 import { DropshipError } from "../domain/errors";
+import { assertSandboxShopifyGrant } from "./dropship-shopify-admin";
 import { AesGcmDropshipStoreTokenCipher } from "./dropship-token-cipher";
 import { hasOpenStoreSetupBlockers } from "./dropship-store-setup-blockers";
 import type {
@@ -825,6 +826,9 @@ function mapCredentials(input: {
 }): DropshipMarketplaceStoreCredentials {
   // Checked before any token is decrypted, so a refused row never opens a secret.
   const externalAccountIdentityScheme = parseStoreConnectionIdentityScheme(input.connection);
+  if (input.connection.platform === "shopify") {
+    assertSandboxShopifyGrant(input.connection.shop_domain, input.connection.external_account_id, input.connection.config ?? {});
+  }
   const accessTokenRow = input.tokens.find((row) => {
     return row.token_kind === "access" && row.token_ref === input.connection.access_token_ref;
   });

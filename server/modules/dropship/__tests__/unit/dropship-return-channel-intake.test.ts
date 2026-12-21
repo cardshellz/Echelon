@@ -510,6 +510,62 @@ describe("EbayDropshipReturnIntakeProvider", () => {
 // ---------------------------------------------------------------------------
 
 describe("DropshipChannelReturnTrackingProvider", () => {
+  const trackingRequest = { vendorId: 10, storeConnectionId: 5, trackingNumber: "9400" };
+
+  async function trackingFixture(providerEnvironment: string | null, config: Record<string, unknown>) {
+    const credentials = makeNullCredentials();
+    const credential = await credentials.loadForStoreConnection({
+      vendorId: trackingRequest.vendorId, storeConnectionId: trackingRequest.storeConnectionId, platform: "ebay",
+    });
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(null, { status: 404 }));
+    const provider = new DropshipChannelReturnTrackingProvider({
+      credentials,
+      ebayCredentials: {
+        loadFreshForStoreConnection: async () => ({ ...credential, providerEnvironment, config }),
+      },
+      repository: {
+        findChannelReturnForTracking: async () => ({ platform: "ebay", channel_return_id: "ret-9001" }),
+      },
+      fetchImpl,
+    });
+    return { provider, fetchImpl };
+  }
+
+  it.each([
+    { providerEnvironment: "sandbox", config: { tokenMetadata: { environment: "sandbox" } }, host: "api.sandbox.ebay.com" },
+    { providerEnvironment: "sandbox", config: {}, host: "api.sandbox.ebay.com" },
+    { providerEnvironment: null, config: { tokenMetadata: { environment: " SANDBOX " } }, host: "api.sandbox.ebay.com" },
+    { providerEnvironment: "production", config: { environment: "production" }, host: "api.ebay.com" },
+    { providerEnvironment: "sandbox", config: { environment: "production" }, host: "api.sandbox.ebay.com" },
+    { providerEnvironment: "production", config: { environment: "sandbox" }, host: "api.ebay.com" },
+  ])("routes to $host for grant $providerEnvironment with $config and refuses redirects", async ({
+    providerEnvironment, config, host,
+  }) => {
+    const { provider, fetchImpl } = await trackingFixture(providerEnvironment, config);
+    await expect(provider.fetchReturnTracking(trackingRequest)).resolves.toBeNull();
+    expect(fetchImpl).toHaveBeenCalledExactlyOnceWith(
+      `https://${host}/post-order/v2/return/ret-9001`,
+      expect.objectContaining({ method: "GET", redirect: "error" }),
+    );
+  });
+
+  it.each([
+    { providerEnvironment: null, config: {} },
+    { providerEnvironment: null, config: { environment: "production" } },
+    { providerEnvironment: "staging", config: { tokenMetadata: { environment: "sandbox" } } },
+    { providerEnvironment: "production", config: { tokenMetadata: { environment: "sandbox" } } },
+    { providerEnvironment: "sandbox", config: { tokenMetadata: { environment: false } } },
+  ])("refuses ambiguous grant $providerEnvironment with $config before dispatch", async ({
+    providerEnvironment, config,
+  }) => {
+    const { provider, fetchImpl } = await trackingFixture(providerEnvironment, config);
+    await expect(provider.fetchReturnTracking(trackingRequest)).rejects.toMatchObject({
+      code: "DROPSHIP_MARKETPLACE_REGISTRATION_ENVIRONMENT_REQUIRED",
+      context: { storeConnectionId: 5, retryable: false },
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("returns null for non-eBay channels (Shopify best-effort)", async () => {
     const provider = new DropshipChannelReturnTrackingProvider({
       credentials: makeNullCredentials(),

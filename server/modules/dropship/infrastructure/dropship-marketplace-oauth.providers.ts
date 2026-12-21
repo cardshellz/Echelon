@@ -1,8 +1,9 @@
 import { createHmac, timingSafeEqual } from "crypto";
 import { z } from "zod";
 import {
-  requestShopifyAdmin, resolveShopifyAdminVersion, shopifyAccessToken, shopifyDomain, shopifyShop,
+  requestShopifyAdmin, resolveShopifyAdminVersion, sandboxShopifyId, shopifyAccessToken, shopifyDomain, shopifyShop,
 } from "./dropship-shopify-admin";
+import { dropshipSandboxOrigin, requireDropshipSandbox } from "../domain/dropship-sandbox";
 import { DropshipError } from "../domain/errors";
 import type { DropshipSupportedStorePlatform } from "../domain/store-connection";
 import type {
@@ -63,6 +64,13 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
     environment: "sandbox" | "production";
   }) {}
 
+  private assertEnvironment(): void {
+    if (requireDropshipSandbox() && this.config.environment !== "sandbox") {
+      throw new DropshipError("DROPSHIP_EBAY_SANDBOX_REQUIRED",
+        "Isolated eBay authorization requires the sandbox.", { retryable: false });
+    }
+  }
+
   static fromEnv(): EbayDropshipOAuthProvider {
     const clientId = firstConfiguredProcessEnv(["DROPSHIP_EBAY_CLIENT_ID", "EBAY_CLIENT_ID"]);
     const clientSecret = firstConfiguredProcessEnv(["DROPSHIP_EBAY_CLIENT_SECRET", "EBAY_CLIENT_SECRET"]);
@@ -80,6 +88,7 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
   }
 
   createAuthorizationUrl(input: Parameters<DropshipMarketplaceOAuthProvider["createAuthorizationUrl"]>[0]): DropshipStoreConnectionOAuthStart {
+    this.assertEnvironment();
     const params = new URLSearchParams({
       client_id: this.config.clientId,
       response_type: "code",
@@ -107,7 +116,9 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
     shopDomain: string | null;
     query: CompleteOAuthQuery;
   }): Promise<DropshipStoreConnectionTokenGrant> {
+    this.assertEnvironment();
     const response = await fetch(EBAY_TOKEN_URLS[this.config.environment], {
+      redirect: "error",
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
@@ -159,6 +170,7 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
     displayName: string | null;
   }> {
     const response = await fetch(EBAY_IDENTITY_URLS[this.config.environment], {
+      redirect: "error",
       headers: {
         Authorization: `Bearer ${accessToken}`,
         Accept: "application/json",
@@ -196,6 +208,7 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
     storeUrlPath: string | null;
   }> {
     const response = await fetch(EBAY_STORES_URLS[this.config.environment], {
+      redirect: "error",
       headers: {
         Authorization: `Bearer ${accessToken}`,
         Accept: "application/json",
@@ -229,6 +242,15 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
     apiVersion?: string;
   }, private readonly fetchImpl: typeof fetch = fetch) {}
 
+  private sandboxId(shopDomain: string): string | null {
+    const origin = dropshipSandboxOrigin();
+    if (origin && this.config.redirectUri !== origin + "/api/dropship/store-connections/oauth/callback") {
+      throw new DropshipError("DROPSHIP_SHOPIFY_SANDBOX_CALLBACK_INVALID",
+        "The Shopify callback must return to the isolated application.", { retryable: false });
+    }
+    return sandboxShopifyId(shopDomain);
+  }
+
   static fromEnv(): ShopifyDropshipOAuthProvider {
     const apiKey = firstConfiguredProcessEnv(["DROPSHIP_SHOPIFY_API_KEY", "SHOPIFY_API_KEY"]);
     const apiSecret = firstConfiguredProcessEnv(["DROPSHIP_SHOPIFY_API_SECRET", "SHOPIFY_API_SECRET"]);
@@ -249,6 +271,7 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
     if (!input.shopDomain || !shopifyDomain.safeParse(input.shopDomain).success) {
       throw new DropshipError("DROPSHIP_SHOP_DOMAIN_REQUIRED", "Shopify shop domain is required.");
     }
+    this.sandboxId(input.shopDomain);
 
     const params = new URLSearchParams({
       client_id: this.config.apiKey,
@@ -278,6 +301,7 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
       throw new DropshipError("DROPSHIP_STORE_OAUTH_STATE_MISMATCH", "Shopify callback does not match authorization state.");
     }
     verifyShopifyHmac(input.query, this.config.apiSecret);
+    const sandboxId = this.sandboxId(shopDomain);
     const apiVersion = resolveShopifyAdminVersion(this.config.apiVersion, {});
 
     const response = await this.fetchImpl(`https://${shopDomain}/admin/oauth/access_token`, {
@@ -304,10 +328,16 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
       });
     }
     const accessToken = token.data.access_token;
-    const identity = z.object({ shop: shopifyShop }).safeParse(await requestShopifyAdmin({
+    const shopSchema = sandboxId
+      ? shopifyShop.extend({ plan: z.object({ partnerDevelopment: z.literal(true) }) })
+      : shopifyShop;
+    const identity = z.object({ shop: shopSchema }).safeParse(await requestShopifyAdmin({
       shopDomain, accessToken, apiVersion, fetchImpl: this.fetchImpl,
-    }, "query DropshipShopIdentity { shop { id myshopifyDomain } }"));
-    if (!identity.success || identity.data.shop.myshopifyDomain !== shopDomain) {
+    }, sandboxId
+      ? "query DropshipShopIdentity { shop { id myshopifyDomain plan { partnerDevelopment } } }"
+      : "query DropshipShopIdentity { shop { id myshopifyDomain } }"));
+    if (!identity.success || identity.data.shop.myshopifyDomain !== shopDomain
+      || (sandboxId && identity.data.shop.id !== "gid://shopify/Shop/" + sandboxId)) {
       throw new DropshipError("DROPSHIP_SHOPIFY_SHOP_IDENTITY_INVALID", "Shopify did not verify the authorized shop.");
     }
 
@@ -323,6 +353,7 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
       externalDisplayName: shopDomain,
       tokenMetadata: {
         provider: "shopify",
+        ...(sandboxId ? { partnerDevelopment: true } : {}),
         scope: optionalString(token.data.scope),
       },
     };

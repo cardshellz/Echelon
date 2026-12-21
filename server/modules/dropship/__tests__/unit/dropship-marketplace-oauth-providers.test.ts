@@ -116,6 +116,7 @@ describe("EbayDropshipOAuthProvider", () => {
       2,
       "https://apiz.sandbox.ebay.com/commerce/identity/v1/user/",
       {
+        redirect: "error",
         headers: {
           Authorization: "Bearer ebay-access-token",
           Accept: "application/json",
@@ -126,6 +127,7 @@ describe("EbayDropshipOAuthProvider", () => {
     expect(fetchMock).toHaveBeenCalledWith(
       "https://api.sandbox.ebay.com/sell/stores/v1/store",
       expect.objectContaining({
+        redirect: "error",
         headers: expect.objectContaining({
           Authorization: "Bearer ebay-access-token",
         }),
@@ -167,6 +169,7 @@ describe("EbayDropshipOAuthProvider", () => {
       2,
       "https://apiz.ebay.com/commerce/identity/v1/user/",
       {
+        redirect: "error",
         headers: {
           Authorization: "Bearer ebay-access-token",
           Accept: "application/json",

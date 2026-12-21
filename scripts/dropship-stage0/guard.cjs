@@ -77,6 +77,17 @@ syncBuiltinESMExports();
 Object.defineProperty(globalThis, "stage0Guard", {
   value: Object.freeze({
     probe: (name, attempts, run) => probes.run({ name, attempts }, run),
+    noDispatch(route) {
+      if (typeof route !== "string" || !/^[a-z-]{1,32}$/.test(route)) throw new Error("STAGE0_INVALID_ROUTE");
+      record({ decision: "no_dispatch", route });
+    },
+    receipt(route, method, outcome) {
+      if (typeof route !== "string" || !/^[a-z-]{1,32}$/.test(route) || !["GET", "POST", "PUT", "DELETE", "SMTP"].includes(method)
+          || !["captured", "wrong_target", "wrong_identity", "unexpected"].includes(outcome)) {
+        throw new Error("STAGE0_INVALID_RECEIPT");
+      }
+      record({ decision: "receipt", route, method, outcome });
+    },
   }),
 });
 record({ decision: "installed" });

@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileS
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { STAGE0_INTEGRATION_FILES } from "./integration-manifest.ts";
+import { verifyDispatchAudit } from "./dispatch-audit.mjs";
 import { withCluster } from "./postgres.mjs";
 import { verifyMeasurements } from "./sustained-receipts.mjs";
 import { suite, title, verifySustained } from "./sustained.mjs";
@@ -19,8 +20,18 @@ const required = [
   "server/modules/dropship/__tests__/unit/dropship-worker-ops-service.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-worker-schedule.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-stripe-funding-provider.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-stripe-sandbox.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-direct-subscription-service.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-marketplace-sandbox.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-sandbox-callbacks.routes.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-shopify-webhook-subscription-provider.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-ebay-token-owner.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-ebay-token-consumers.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-return-channel-intake.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-notification-email.sender.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-marketplace-listing-push-providers.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-marketplace-tracking-providers.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-shopify-credential-scope.test.ts",
   "server/modules/shipping-engine/__tests__/unit/shipstation-return-label.adapter.test.ts",
   "server/modules/marketplace-listings/__tests__/unit/listing-update-http.test.ts",
   // Reconnection and planned marketplace removal must pass in isolation before staging.
@@ -77,25 +88,14 @@ function verify(report, events, files) {
     result.status === "passed" && result.assertionResults.length > 0
     && result.assertionResults.every(test => test.status === "passed")
   ).map(result => resolve(result.name)));
-  const installed = events.filter(event => event.decision === "installed").length;
-  const denied = events.filter(event => event.decision === "denied");
-  const unintended = denied.filter(event => !event.probe);
-  const probes = [...new Set(denied.map(event => event.probe))];
-  const missing = ["page", "mail", "shipping", "payment", "ebay", "scheduled-shopify", "staff-shopify",
-    "remote-database", "other-local-database"].filter(probe => !probes.includes(probe));
-  console.log(JSON.stringify({
-    code: "STAGE0_REHEARSAL", files: completed.size, passed: report.numPassedTests,
-    guards: installed, localConnections: events.filter(event => event.decision === "local").length,
-    blocked: denied.length, unexpected: unintended.length,
-    probes, missing,
-    transports: Object.fromEntries(probes.map(name => [name,
-      denied.filter(event => event.probe === name).map(event => event.transport),
-    ])),
-  }));
-  if (!report.success || installed !== files.length || unintended.length || missing.length
+  const audit = verifyDispatchAudit(events);
+  if (!report.success || report.testResults.length !== files.length || audit.guards !== files.length
       || files.some(file => !completed.has(join(root, file)))) {
-    throw new Error("Stage 0 rehearsal incomplete, skipped a case, or detected unexpected egress");
+    throw new Error("Stage 0 rehearsal incomplete or a case was skipped");
   }
+  console.log(JSON.stringify({
+    code: "STAGE0_REHEARSAL", files: completed.size, passed: report.numPassedTests, ...audit,
+  }));
 }
 
 async function rehearse(files, sustained = false) {

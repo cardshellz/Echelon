@@ -11,6 +11,7 @@ import type { DropshipClock } from "../../application/dropship-ports";
 import type { DropshipVendorProvisioningService } from "../../application/dropship-vendor-provisioning-service";
 import { normalizeCardShellzEmail, type DropshipSessionPrincipal } from "../../domain/auth";
 import { DropshipError } from "../../domain/errors";
+import { dropshipSandboxOrigin } from "../../domain/dropship-sandbox";
 import { SmtpDropshipAuthEmailSender } from "../../infrastructure/dropship-auth-email.sender";
 import { PgDropshipAuthIdentityRepository } from "../../infrastructure/dropship-auth.repository";
 import { createDropshipVendorProvisioningServiceFromEnv } from "../../infrastructure/dropship-vendor-provisioning.factory";
@@ -380,6 +381,8 @@ function hashesEqual(a: string, b: string): boolean {
 }
 
 function resolveSafeRequestOrigin(req: Request): string {
+  const sandbox = dropshipSandboxOrigin();
+  if (sandbox) return sandbox;
   const hostHeader = (req.get("x-forwarded-host") || req.get("host") || "")
     .split(",")[0]
     ?.trim()

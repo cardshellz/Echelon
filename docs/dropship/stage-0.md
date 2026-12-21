@@ -1,6 +1,20 @@
 # Dropship launch record · Stage 0
 
-## Portal regression rerun · 21 December 2026
+## G02 · Isolate test traffic · 21 December 2026
+
+[Draft #2244](https://github.com/cardshellz/Echelon/pull/2244) is the current isolation change. Its [initial isolated Linux run](https://github.com/cardshellz/Echelon/actions/runs/50837801120/job/156901621671) passed at `46e7a4f93`. Require checks on the current revision after updates. The owner authorized free test resources. Shopify lists two new blank Basic preview stores as Dev. The new Stripe sandbox displays Test and was created with copying live settings disabled. Existing staging and all live stores remain excluded. eBay Developers Program authentication is still required. No provider was connected to .ops.
+
+The [sandbox controls](../../scripts/dropship-stage0/README.md#isolated-provider-configuration) bind Shopify to approved development grants, resolve the eBay environment before return tracking and token refresh, and check Stripe identity before funding or subscription requests. Wrong-mode webhooks and mismatched callback origins must stop before processing. Record deployment and provider receipts separately. Passing isolated tests alone does not close G02.
+
+**Connected testing remains on hold.** [Echelon #2242](https://github.com/cardshellz/Echelon/pull/2242) merged as 4076f1d55. Heroku reported v3709 current. The [pre-merge rehearsal](https://github.com/cardshellz/Echelon/actions/runs/50813431644/job/156817182548) passed 1,306 guarded cases, 30 release checks and the portal regressions. The [main CI](https://github.com/cardshellz/Echelon/actions/runs/50823777593) and [returns preview](https://github.com/cardshellz/Echelon/actions/runs/50823777687) passed on that revision. The [worklist](release-worklist.json) retains the six original gates and their dependencies.
+
+The G02 branch uses the [guarded rehearsal](../../scripts/dropship-stage0/README.md) to test staff and scheduled marketplace, shipping and funding paths. [The parent audit](../../scripts/dropship-stage0/dispatch-audit.mjs) reconciles test requests and requires evidence from checks where dispatch must never start. A lost reload response must reuse its durable reservation and yield one credit. An exact staff refund replay must not post a second debit.
+
+The credential query already filters by vendor, connection and platform. Six injected owner mismatches failed across Shopify listing, cancellation, tracking and return intake before [the shared provider check](../../server/modules/dropship/infrastructure/dropship-shopify-credential.ts) was added. Afterward all 88 targeted cases passed. There is no evidence of an actual wrong-store transaction. The test receiver rejects wrong destinations independently of the provider check.
+
+The initial standard run at `46e7a4f93` passed 1,225 checks in 49 guarded files, with 25 planned network blocks and zero unexpected attempts. Receivers captured 44 fixture requests and refused 21. Twelve checks stopped before any dispatch. The 30 release checks passed separately. G02 still needs separate application targets, verified Shopify grants, an eBay sandbox seller, Stripe test funding and webhook identity, and independent evidence for capture-only shipping, mail and paging. Preserve the existing hold on real money, orders, listings, shipments and customer notifications.
+
+## Previous portal regression rerun · 21 December 2026
 
 **Only offline owner review is ready.** All five failures reproduced against the v3708 source at 75ed86a36. Each now passes locally. The candidate is separate from Stage 2 draft #2241. Hosted checks, owner review and deployment of these changes remain open. Keep connected testing on hold.
 

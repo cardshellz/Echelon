@@ -1,4 +1,6 @@
 import { DropshipError } from "../domain/errors";
+import { dropshipSandboxOrigin } from "../domain/dropship-sandbox";
+import { sandboxShopifyId } from "./dropship-shopify-admin";
 import { normalizeShopifyShopDomain } from "../domain/store-connection";
 import type { DropshipStoreConnectionPostConnectProvider } from "../application/dropship-store-connection-service";
 
@@ -110,6 +112,12 @@ export class ShopifyDropshipWebhookSubscriptionProvider implements DropshipStore
       );
     }
     const shopDomain = normalizeShopifyShopDomain(input.shopDomain ?? "");
+    sandboxShopifyId(shopDomain);
+    const sandbox = dropshipSandboxOrigin();
+    if (sandbox && this.config.publicBaseUrl !== sandbox) {
+      throw new DropshipError("DROPSHIP_SHOPIFY_SANDBOX_WEBHOOK_INVALID",
+        "The Shopify webhook must target the isolated application.", { retryable: false });
+    }
     const publicBaseUrl = assertPublicWebhookBaseUrl(this.config.publicBaseUrl);
     const expectedSubscriptions = SHOPIFY_DROPSHIP_WEBHOOK_SUBSCRIPTIONS.map((subscription) => ({
       topic: subscription.topic,
@@ -236,6 +244,7 @@ export class ShopifyDropshipWebhookSubscriptionProvider implements DropshipStore
       try {
         response = await this.fetchImpl(`https://${input.shopDomain}/admin/api/${this.config.apiVersion}/graphql.json`, {
           method: "POST",
+          redirect: "error",
           headers: {
             "Content-Type": "application/json",
             "X-Shopify-Access-Token": input.accessToken,
@@ -292,6 +301,8 @@ export class ShopifyDropshipWebhookSubscriptionProvider implements DropshipStore
 }
 
 export function resolveShopifyWebhookBaseUrl(env: NodeJS.ProcessEnv = process.env): string | null {
+  const sandbox = dropshipSandboxOrigin(env);
+  if (sandbox) return sandbox;
   return [
     env.DROPSHIP_SHOPIFY_WEBHOOK_BASE_URL,
     env.DROPSHIP_PUBLIC_BASE_URL,
