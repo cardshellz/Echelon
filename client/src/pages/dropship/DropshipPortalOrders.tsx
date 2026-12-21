@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
@@ -55,6 +55,7 @@ import {
   formatCents,
   formatDateTime,
   postJson,
+  DropshipApiError,
   type DropshipOrderAcceptResponse,
   type DropshipOnboardingState,
   type DropshipOrderListItem,
@@ -70,42 +71,31 @@ import {
 import {
   vendorErrorMessage,
   vendorMarketplaceOrderLabel,
-  vendorOrderStatusLabel,
+  vendorIntakeLabel,
+  vendorCancellationLabel,
   vendorPlatformName,
   vendorStoreStatusLabel,
   vendorTrackingStatusLabel,
 } from "@/lib/dropship-vendor-labels";
 import { describeHeldOrderNeed, describeOrderAcceptance, describeOrderPayment } from "@/lib/dropship-order-payment";
-import {
-  dropshipPortalPath,
-  isDropshipSensitiveProofActive,
-  useDropshipAuth,
-  type DropshipSensitiveAction,
-} from "@/lib/dropship-auth";
+import { orderIntakeIdFromSearch } from "@/lib/dropship-wallet-order-link";
+import { dropshipPortalPath } from "@/lib/dropship-auth";
+import { useOrderVerification, type PendingOrderAction } from "./use-order-verification";
 import {
   PAYMENT_HOLD_STATUS,
   PAYMENT_HOLD_SUMMARY_PATH,
   describeHeldOrder,
+  orderHoldDeadline,
   describePaymentHoldSummary,
   ordersStatusFilterFromSearch,
 } from "@/lib/dropship-payment-holds";
 import { isPausedForFunding } from "@/lib/dropship-vendor-standing";
+import { usePaymentHoldClock } from "@/lib/use-payment-hold-clock";
+import { PaymentHoldDeadline } from "./PaymentHoldDeadline";
 import { DropshipPortalShell } from "./DropshipPortalShell";
-
-type PendingOrderAction =
-  | "accept-send-code"
-  | "accept-verify-code"
-  | "accept-passkey-proof"
-  | "accept"
-  | "reject-send-code"
-  | "reject-verify-code"
-  | "reject-passkey-proof"
-  | "reject"
-  | null;
 
 const statusOptions = ["all", ...allDropshipOpsOrderIntakeStatuses];
 
-const orderAcceptanceAction: DropshipSensitiveAction = "high_risk_order_acceptance";
 const acceptanceStatuses = new Set(["received", "retrying", "failed", "payment_hold", "processing"]);
 const rejectionStatuses = new Set(["received", "retrying", "failed", "payment_hold"]);
 
@@ -113,12 +103,10 @@ export default function DropshipPortalOrders() {
   const queryClient = useQueryClient();
   const [, setLocation] = useLocation();
   const {
-    principal,
-    sensitiveProofs,
-    startEmailStepUp,
-    verifyEmailStepUp,
-    verifyPasskeyStepUp,
-  } = useDropshipAuth();
+    challenge, verificationCode, setVerificationCode, expired, pendingOrderAction, actingIntakeId,
+    codeReady, message, setMessage, error, clearChallenge, runOrderAction,
+  } = useOrderVerification();
+  const rejectionAttempt = useRef<{ intakeId: number; reason: string; key: string } | null>(null);
   const [search, setSearch] = useState("");
   // A link from the dashboard can open the page already filtered to the
   // orders that are waiting on payment.
@@ -127,15 +115,9 @@ export default function DropshipPortalOrders() {
     search: "",
     status: ordersStatusFilterFromSearch(window.location.search, statusOptions),
   }));
-  const [emailCodeSent, setEmailCodeSent] = useState(false);
-  const [verificationCode, setVerificationCode] = useState("");
-  const [pendingOrderAction, setPendingOrderAction] = useState<PendingOrderAction>(null);
-  const [actingIntakeId, setActingIntakeId] = useState<number | null>(null);
   const [rejectTarget, setRejectTarget] = useState<DropshipOrderListItem | null>(null);
   const [rejectReason, setRejectReason] = useState("");
-  const [selectedIntakeId, setSelectedIntakeId] = useState<number | null>(null);
-  const [message, setMessage] = useState("");
-  const [error, setError] = useState("");
+  const [selectedIntakeId, setSelectedIntakeId] = useState<number | null>(() => orderIntakeIdFromSearch(window.location.search));
   const ordersUrl = useMemo(() => buildQueryUrl("/api/dropship/orders", {
     search: applied.search,
     statuses: applied.status === "all" ? undefined : applied.status,
@@ -161,32 +143,24 @@ export default function DropshipPortalOrders() {
     queryKey: ["/api/dropship/onboarding/state"],
     queryFn: () => fetchJson<DropshipOnboardingState>("/api/dropship/onboarding/state"),
   });
-  // Countdowns are worked out against one clock reading per data load, so a
-  // render never shows two orders measured against different "now"s.
-  const now = useMemo(() => new Date(), [holdSummaryQuery.data, ordersQuery.data]);
+  const now = usePaymentHoldClock(ordersQuery, holdSummaryQuery);
   const holdNotice = holdSummaryQuery.data
     ? describePaymentHoldSummary(holdSummaryQuery.data.summary, now, {
       pausedForFunding: onboardingQuery.data ? isPausedForFunding(onboardingQuery.data.vendor) : false,
     })
     : null;
-  const hasActiveProof = (action: DropshipSensitiveAction) => {
-    return isDropshipSensitiveProofActive({
-      principal,
-      action,
-      proof: sensitiveProofs[action],
-    });
-  };
+  const verificationPanel = challenge ? (
+    <SensitiveActionVerificationPanel
+      pendingOrderAction={pendingOrderAction}
+      verificationCode={verificationCode}
+      expired={expired}
+      onVerificationCodeChange={setVerificationCode}
+      onResend={() => runOrderAction(challenge.operation, challenge.intakeId)}
+      onCancel={challenge.operation === "accept" ? clearChallenge : undefined}
+    />
+  ) : null;
 
   async function acceptOrder(order: DropshipOrderListItem) {
-    if (!await ensureOrderSensitiveProof({
-      intakeId: order.intakeId,
-      passkeyAction: "accept-passkey-proof",
-      sendCodeAction: "accept-send-code",
-      verifyCodeAction: "accept-verify-code",
-      sentMessage: "Verification code sent. Enter it below, then retry Accept.",
-      codeRequiredMessage: "Enter the 6-digit verification code before accepting the order.",
-    })) return;
-
     await runOrderAction("accept", order.intakeId, async () => {
       const response = await postJson<DropshipOrderAcceptResponse>(
         `/api/dropship/orders/${order.intakeId}/accept`,
@@ -203,8 +177,6 @@ export default function DropshipPortalOrders() {
         // Accepting or rejecting a held order changes what the rest still need.
         queryClient.invalidateQueries({ queryKey: [PAYMENT_HOLD_SUMMARY_PATH] }),
       ]);
-      setEmailCodeSent(false);
-      setVerificationCode("");
       setMessage(describeOrderAcceptance(response.result));
     });
   }
@@ -212,23 +184,36 @@ export default function DropshipPortalOrders() {
   async function rejectOrder() {
     if (!rejectTarget) return;
     const order = rejectTarget;
-    if (!await ensureOrderSensitiveProof({
-      intakeId: order.intakeId,
-      passkeyAction: "reject-passkey-proof",
-      sendCodeAction: "reject-send-code",
-      verifyCodeAction: "reject-verify-code",
-      sentMessage: "Verification code sent. Enter it below, then retry Reject.",
-      codeRequiredMessage: "Enter the 6-digit verification code before rejecting the order.",
-    })) return;
-
     await runOrderAction("reject", order.intakeId, async () => {
+      // The order may have changed while the seller was verifying it.
+      const latest = queryClient.getQueryState<DropshipOrderListResponse>([ordersUrl]);
+      const current = latest?.data?.items.find(item => item.intakeId === order.intakeId);
+      if (latest?.status !== "success" || !current || !canRejectOrder(current) ||
+        current.externalOrderId !== order.externalOrderId || current.vendor.vendorId !== order.vendor.vendorId ||
+        current.storeConnection.storeConnectionId !== order.storeConnection.storeConnectionId) {
+        throw new DropshipApiError({
+          code: "DROPSHIP_ORDER_REJECTION_NOT_ALLOWED", status: 409, message: "Order unavailable for rejection",
+        });
+      }
+      const reason = rejectReason.trim();
+      if (rejectionAttempt.current?.intakeId !== order.intakeId || rejectionAttempt.current.reason !== reason) {
+        rejectionAttempt.current = {
+          intakeId: order.intakeId, reason, key: createDropshipIdempotencyKey(`order-reject:${order.intakeId}`),
+        };
+      }
       const response = await postJson<DropshipOrderRejectResponse>(
         `/api/dropship/orders/${order.intakeId}/reject`,
         buildDropshipOrderRejectInput({
-          idempotencyKey: createDropshipIdempotencyKey(`order-reject:${order.intakeId}`),
-          reason: rejectReason,
+          idempotencyKey: rejectionAttempt.current.key,
+          reason,
         }),
       );
+      const result = response?.result;
+      if (result?.intakeId !== order.intakeId || result.externalOrderId !== order.externalOrderId ||
+        result.storeConnectionId !== order.storeConnection.storeConnectionId || result.vendorId !== order.vendor.vendorId ||
+        result.rejectionReason !== reason || !["rejected", "cancelled"].includes(result.status)) {
+        throw new Error("Unexpected rejection response");
+      }
       await Promise.all([
         ordersQuery.refetch(),
         queryClient.invalidateQueries({ queryKey: ["dropship-order-detail", order.intakeId] }),
@@ -237,78 +222,10 @@ export default function DropshipPortalOrders() {
         // Accepting or rejecting a held order changes what the rest still need.
         queryClient.invalidateQueries({ queryKey: [PAYMENT_HOLD_SUMMARY_PATH] }),
       ]);
-      setEmailCodeSent(false);
-      setVerificationCode("");
       setRejectTarget(null);
       setRejectReason("");
       setMessage(orderRejectionMessage(response.result, order.platform));
     });
-  }
-
-  async function ensureOrderSensitiveProof(input: {
-    intakeId: number;
-    passkeyAction: PendingOrderAction;
-    sendCodeAction: PendingOrderAction;
-    verifyCodeAction: PendingOrderAction;
-    sentMessage: string;
-    codeRequiredMessage: string;
-  }): Promise<boolean> {
-    if (hasActiveProof(orderAcceptanceAction)) {
-      setEmailCodeSent(false);
-      setVerificationCode("");
-      return true;
-    }
-    if (principal?.hasPasskey) {
-      return runOrderAction(input.passkeyAction, input.intakeId, async () => {
-        await verifyPasskeyStepUp(orderAcceptanceAction);
-      });
-    }
-    if (!emailCodeSent) {
-      await runOrderAction(input.sendCodeAction, input.intakeId, async () => {
-        await startEmailStepUp(orderAcceptanceAction);
-        setEmailCodeSent(true);
-        setVerificationCode("");
-        setMessage(input.sentMessage);
-      });
-      return false;
-    }
-    if (verificationCode.length !== 6) {
-      setError(input.codeRequiredMessage);
-      return false;
-    }
-
-    const verified = await runOrderAction(input.verifyCodeAction, input.intakeId, async () => {
-      await verifyEmailStepUp({
-        action: orderAcceptanceAction,
-        verificationCode,
-      });
-    });
-    if (verified) {
-      setEmailCodeSent(false);
-      setVerificationCode("");
-    }
-    return verified;
-  }
-
-  async function runOrderAction(
-    action: PendingOrderAction,
-    intakeId: number | null,
-    task: () => Promise<void>,
-  ): Promise<boolean> {
-    setPendingOrderAction(action);
-    setActingIntakeId(intakeId);
-    setError("");
-    setMessage("");
-    try {
-      await task();
-      return true;
-    } catch (caught) {
-      setError(vendorErrorMessage(caught));
-      return false;
-    } finally {
-      setPendingOrderAction(null);
-      setActingIntakeId(null);
-    }
   }
 
   return (
@@ -333,7 +250,7 @@ export default function DropshipPortalOrders() {
               </SelectTrigger>
               <SelectContent>
                 {statusOptions.map((option) => (
-                  <SelectItem key={option} value={option}>{option === "all" ? "All statuses" : vendorOrderStatusLabel(option)}</SelectItem>
+                  <SelectItem key={option} value={option}>{option === "all" ? "All statuses" : vendorIntakeLabel(option)}</SelectItem>
                 ))}
               </SelectContent>
             </Select>
@@ -358,6 +275,7 @@ export default function DropshipPortalOrders() {
                   <div className="mt-1 text-sm" data-testid="orders-payment-hold-detail">
                     {holdNotice.needs} {holdNotice.action}{holdNotice.deadline ? ` ${holdNotice.deadline}` : ""}
                   </div>
+                  <PaymentHoldDeadline date={holdSummaryQuery.data?.summary.earliestExpiresAt} />
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {holdNotice.needsFunds && (
@@ -402,7 +320,7 @@ export default function DropshipPortalOrders() {
             </AlertDescription>
           </Alert>
         )}
-        {error && (
+        {!rejectTarget && error && (
           <Alert variant="destructive" className="mt-5">
             <AlertCircle className="h-4 w-4" />
             <AlertDescription>{error}</AlertDescription>
@@ -415,13 +333,7 @@ export default function DropshipPortalOrders() {
           </Alert>
         )}
 
-        {emailCodeSent && (
-          <SensitiveActionVerificationPanel
-            pendingOrderAction={pendingOrderAction}
-            verificationCode={verificationCode}
-            onVerificationCodeChange={setVerificationCode}
-          />
-        )}
+        {challenge?.operation === "accept" && verificationPanel}
 
         <div className="mt-5 rounded-md border border-zinc-200 bg-white">
           {ordersQuery.isLoading ? (
@@ -441,20 +353,17 @@ export default function DropshipPortalOrders() {
           ) : ordersQuery.data?.items.length ? (
             <OrdersTable
               actingIntakeId={actingIntakeId}
-              emailCodeSent={emailCodeSent}
+              verifyingIntakeId={challenge?.operation === "accept" ? challenge.intakeId : null}
               now={now}
               orders={ordersQuery.data.items}
               pendingOrderAction={pendingOrderAction}
               total={ordersQuery.data.total}
-              verificationCode={verificationCode}
+              codeReady={codeReady}
               onAccept={acceptOrder}
               onReject={(order) => {
                 setRejectTarget(order);
                 setRejectReason("");
-                setEmailCodeSent(false);
-                setVerificationCode("");
-                setError("");
-                setMessage("");
+                clearChallenge();
               }}
               onView={(order) => setSelectedIntakeId(order.intakeId)}
             />
@@ -478,13 +387,15 @@ export default function DropshipPortalOrders() {
           }}
         />
         <RejectOrderDialog
-          emailCodeSent={emailCodeSent}
+          error={error}
+          verificationPanel={challenge?.operation === "reject" ? verificationPanel : null}
+          codeReady={codeReady}
           order={rejectTarget}
           pendingOrderAction={pendingOrderAction}
           reason={rejectReason}
-          verificationCode={verificationCode}
           onOpenChange={(open) => {
             if (!open && pendingOrderAction === null) {
+              clearChallenge();
               setRejectTarget(null);
               setRejectReason("");
             }
@@ -513,6 +424,7 @@ function OrderDetailSheet({
   // The two ledger rows behind an accepted order (cash and rewards) are read
   // into the page's words once per detail load, never added up in the JSX.
   const orderPayment = order ? describeOrderPayment(order) : null;
+  const cancellation = order ? vendorCancellationLabel(order.cancellationStatus, order.platform) : null;
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent className="w-full overflow-y-auto sm:max-w-2xl">
@@ -537,7 +449,8 @@ function OrderDetailSheet({
         ) : order ? (
           <div className="mt-6 space-y-6">
             <section className="grid gap-3 text-sm sm:grid-cols-2">
-              <DetailField label="Status" value={vendorOrderStatusLabel(order.status)} />
+              <DetailField label="Status" value={vendorIntakeLabel(order.status)} />
+              {cancellation && <DetailField label="Marketplace cancellation" value={cancellation} />}
               <DetailField label="Store" value={order.storeConnection.externalDisplayName || vendorPlatformName(order.storeConnection.platform)} />
               <DetailField label={`${vendorPlatformName(order.platform)} order ID`} value={order.externalOrderId} />
               <DetailField label="Received" value={formatDateTime(order.receivedAt)} />
@@ -684,7 +597,7 @@ function OrderDetailSheet({
 
 function OrdersTable({
   actingIntakeId,
-  emailCodeSent,
+  verifyingIntakeId,
   now,
   onAccept,
   onReject,
@@ -692,10 +605,10 @@ function OrdersTable({
   orders,
   pendingOrderAction,
   total,
-  verificationCode,
+  codeReady,
 }: {
   actingIntakeId: number | null;
-  emailCodeSent: boolean;
+  verifyingIntakeId: number | null;
   now: Date;
   onAccept: (order: DropshipOrderListItem) => void;
   onReject: (order: DropshipOrderListItem) => void;
@@ -703,7 +616,7 @@ function OrdersTable({
   orders: DropshipOrderListItem[];
   pendingOrderAction: PendingOrderAction;
   total: number;
-  verificationCode: string;
+  codeReady: boolean;
 }) {
   return (
     <>
@@ -727,8 +640,9 @@ function OrdersTable({
             const canAccept = canAcceptOrder(order);
             const canReject = canRejectOrder(order);
             const heldDetail = describeHeldOrder(order, now);
+            const emailCodeSent = verifyingIntakeId === order.intakeId;
             const actionDisabled = pendingOrderAction !== null
-              || (emailCodeSent && verificationCode.length !== 6);
+              || (verifyingIntakeId !== null && (!emailCodeSent || !codeReady));
             return (
               <TableRow key={order.intakeId}>
                 <TableCell>
@@ -743,7 +657,9 @@ function OrdersTable({
                   )}
                 </TableCell>
                 <TableCell>
-                  <Badge variant="outline" className={statusTone(order.status)}>{vendorOrderStatusLabel(order.status)}</Badge>
+                  <Badge variant="outline" className={statusTone(order.status)}>{vendorIntakeLabel(order.status)}</Badge>
+                  {order.cancellationStatus && <div className="text-xs">{vendorCancellationLabel(order.cancellationStatus, order.platform)}</div>}
+                  {heldDetail && <PaymentHoldDeadline date={orderHoldDeadline(order)} />}
                   {heldDetail && <div className="mt-1 text-xs font-medium text-amber-800" data-testid="order-hold-detail">{heldDetail}</div>}
                   {/* Only a rejected order's reason is the vendor's own words; on a failed or retrying order the
                       field holds the system's error text, which is not for vendors. */}
@@ -785,7 +701,7 @@ function OrdersTable({
                         variant="outline"
                         size="sm"
                         className="h-9 gap-2 border-rose-200 text-rose-700 hover:bg-rose-50"
-                        disabled={actionDisabled}
+                        disabled={pendingOrderAction !== null || verifyingIntakeId !== null}
                         onClick={() => onReject(order)}
                       >
                         <XCircle className="h-4 w-4" />
@@ -804,37 +720,39 @@ function OrdersTable({
 }
 
 function RejectOrderDialog({
-  emailCodeSent,
+  error,
+  verificationPanel,
+  codeReady,
   onOpenChange,
   onReasonChange,
   onReject,
   order,
   pendingOrderAction,
   reason,
-  verificationCode,
 }: {
-  emailCodeSent: boolean;
+  error: string;
+  verificationPanel: ReactNode;
+  codeReady: boolean;
   onOpenChange: (open: boolean) => void;
   onReasonChange: (value: string) => void;
   onReject: () => void;
   order: DropshipOrderListItem | null;
   pendingOrderAction: PendingOrderAction;
   reason: string;
-  verificationCode: string;
 }) {
   const pending = pendingOrderAction !== null;
   const confirmDisabled = pending
     || reason.trim().length < 3
-    || (emailCodeSent && verificationCode.length !== 6);
+    || (!!verificationPanel && !codeReady);
 
   return (
     <Dialog open={order !== null} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>Reject order</DialogTitle>
           <DialogDescription>
             {order
-              ? `${order.externalOrderNumber || order.externalOrderId} will be rejected, and we'll cancel it on ${vendorPlatformName(order.platform)}.`
+              ? `${order.externalOrderNumber || order.externalOrderId} will be rejected. We'll request cancellation on ${vendorPlatformName(order.platform)}.`
               : "Reject this order."}
           </DialogDescription>
         </DialogHeader>
@@ -842,6 +760,7 @@ function RejectOrderDialog({
           <Label htmlFor="dropship-order-reject-reason">Reason</Label>
           <Textarea
             id="dropship-order-reject-reason"
+            disabled={pending}
             value={reason}
             onChange={(event) => onReasonChange(event.target.value)}
             maxLength={1000}
@@ -849,6 +768,12 @@ function RejectOrderDialog({
             placeholder="Why this order cannot be fulfilled"
           />
         </div>
+        {verificationPanel}
+        {error && (
+          <Alert variant="destructive">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
         <DialogFooter>
           <Button type="button" variant="outline" disabled={pending} onClick={() => onOpenChange(false)}>
             Cancel
@@ -925,31 +850,52 @@ function formatNullableCents(value: number | null | undefined): string {
 }
 
 function SensitiveActionVerificationPanel({
+  expired,
+  onResend,
+  onCancel,
   onVerificationCodeChange,
   pendingOrderAction,
   verificationCode,
 }: {
+  expired: boolean;
+  onResend: () => void;
+  onCancel?: () => void;
   onVerificationCodeChange: (value: string) => void;
   pendingOrderAction: PendingOrderAction;
   verificationCode: string;
 }) {
   return (
-    <section className="mt-5 rounded-md border border-zinc-200 bg-white p-4">
+    <section className="min-w-0 rounded-md border border-zinc-200 bg-white p-3">
       <div className="max-w-sm space-y-2">
-        <Label>Verification code</Label>
+        <div role="status" className="text-sm">
+          {expired ? "That code expired. Request a new code." : "Enter the six-digit code we emailed you."}
+        </div>
+        <Label htmlFor="order-verification">Verification code</Label>
         <InputOTP
+          id="order-verification"
+          autoFocus
+          inputMode="numeric"
+          pattern="^[0-9]*$"
           maxLength={6}
           value={verificationCode}
           onChange={onVerificationCodeChange}
           containerClassName="justify-between"
-          disabled={pendingOrderAction !== null}
+          disabled={pendingOrderAction !== null || expired}
         >
           <InputOTPGroup>
             {Array.from({ length: 6 }).map((_, index) => (
-              <InputOTPSlot key={index} index={index} className="h-10 w-10 text-sm" />
+              <InputOTPSlot key={index} index={index} className="h-10 w-8 text-sm sm:w-10" />
             ))}
           </InputOTPGroup>
         </InputOTP>
+        <Button type="button" variant="outline" disabled={pendingOrderAction !== null} onClick={onResend}>
+          Resend code
+        </Button>
+        {onCancel && (
+          <Button type="button" variant="ghost" disabled={pendingOrderAction !== null} onClick={onCancel}>
+            Cancel verification
+          </Button>
+        )}
       </div>
     </section>
   );
@@ -971,16 +917,11 @@ function canRejectOrder(order: DropshipOrderListItem): boolean {
 }
 
 function orderRejectionMessage(result: DropshipOrderRejectResponse["result"], platform: string): string {
-  if (result.status === "cancelled") {
-    return "This order was already rejected and cancelled.";
-  }
-  return `Order rejected. We're cancelling it on ${vendorPlatformName(platform)}.`;
+  return `Order rejected. ${vendorCancellationLabel(result.cancellationStatus, platform) ?? "Check marketplace status."}`;
 }
 
 function acceptanceStateLabel(order: DropshipOrderListItem): string {
-  if (order.status === "accepted") return "Accepted";
-  if (order.status === "cancelled") return "Cancelled";
-  if (order.status === "rejected") return "Rejected";
+  if (["accepted", "cancelled", "rejected"].includes(order.status)) return vendorIntakeLabel(order.status);
   if (order.storeConnection.status !== "connected") return "Reconnect your store";
   if (!order.storeConnection.launchReady) return "Store needs attention";
   return "Not available";

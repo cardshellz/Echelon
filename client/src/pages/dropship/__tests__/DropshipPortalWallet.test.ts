@@ -82,6 +82,7 @@ describe("DropshipPortalWallet contract", () => {
       "\"/api/dropship/wallet/funding-methods/stripe/setup-session\"",
       "\"/api/dropship/wallet/auto-reload\"",
       "\"/api/dropship/wallet/funding/stripe/checkout-session\"",
+      "\"/api/dropship/wallet/funding/stripe/status\"",
       "\"/api/dropship/wallet/funding-methods/usdc-base\"",
       "\"/api/dropship/wallet/usdc/deposit-address\"",
       "\"/api/dropship/wallet/rewards/preference\"",

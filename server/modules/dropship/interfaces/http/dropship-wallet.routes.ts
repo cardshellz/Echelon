@@ -1,4 +1,5 @@
 import type { Express, Request, Response } from "express";
+import { walletDepositStatusSchema } from "../../../../../shared/dropship/wallet-deposit";
 import { requirePermission } from "../../../../routes/middleware";
 import { DropshipError } from "../../domain/errors";
 import { fundingMethodAccountHolderType } from "../../domain/funding-method";
@@ -431,6 +432,25 @@ export function registerDropshipWalletRoutes(
       }
     },
   );
+
+  // Keep the checkout id out of URLs, history and access logs. This endpoint
+  // only reads existing deposits and never initiates or retries a charge.
+  app.get("/api/dropship/wallet/funding/stripe/status", requireDropshipAuth, async (req, res) => {
+    res.set("Cache-Control", "private, no-store");
+    try {
+      const deposit = await service.getDepositStatusForMember(
+        req.session.dropship!.memberId, req.get("X-Dropship-Checkout-Id"),
+      );
+      return res.json(walletDepositStatusSchema.parse(deposit));
+    } catch (error) {
+      // Stripe errors and malformed ledger data may include private identifiers.
+      const code = error instanceof DropshipError ? error.code : "DROPSHIP_DEPOSIT_READ_FAILED";
+      const status = code === "DROPSHIP_DEPOSIT_NOT_FOUND" ? 404 : code === "DROPSHIP_WALLET_INVALID_INPUT" ? 400 : 503;
+      const message = "Unable to verify this deposit.";
+      walletRouteLogger.warn({ code, message, context: { httpStatus: status } });
+      return res.status(status).json({ error: { code: "DROPSHIP_DEPOSIT_STATUS_UNAVAILABLE", message } });
+    }
+  });
 
   app.post(
     "/api/dropship/wallet/funding/stripe/checkout-session",

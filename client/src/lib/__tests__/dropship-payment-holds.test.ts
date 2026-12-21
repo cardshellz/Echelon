@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   describeHeldOrder,
   describePaymentHoldSummary,
+  formatHoldDeadline,
   formatTimeUntil,
   isWaitingOnPayment,
   ordersStatusFilterFromSearch,
@@ -46,6 +47,15 @@ function order(overrides: Partial<DropshipOrderListItem> = {}): DropshipOrderLis
     ...overrides,
   };
 }
+
+describe("formatHoldDeadline", () => {
+  it("dates the local deadline and hides invalid or missing values", () => {
+    const date = new Date(2026, 8, 17, 13, 30);
+    expect(formatHoldDeadline(date.toISOString())).toMatch(/^Sep 17, 2026, 1:30 PM .+$/);
+    expect(formatHoldDeadline(null)).toBeNull();
+    expect(formatHoldDeadline("invalid")).toBeNull();
+  });
+});
 
 describe("formatTimeUntil", () => {
   it("reads as days, hours or minutes depending on how much is left", () => {
@@ -99,7 +109,7 @@ describe("describePaymentHoldSummary", () => {
 
   it("flags a deadline that has already passed, and is silent when nothing is held", () => {
     expect(describePaymentHoldSummary(summary({ earliestExpiresAt: "2026-09-16T11:00:00.000Z" }), now)?.deadline)
-      .toBe("The first one is past its deadline and will be cancelled.");
+      .toBe("The first one is past its deadline. Check its marketplace status.");
     expect(describePaymentHoldSummary(summary({ heldCount: 0, totalDebitCents: 0, shortfallCents: 0, earliestExpiresAt: null }), now)).toBeNull();
   });
 });

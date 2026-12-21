@@ -210,6 +210,17 @@ describe("dropship wallet routes card fee exposure", () => {
           acknowledgedAt: null, spendRewardsFirst: (input as { spendRewardsFirst: boolean }).spendRewardsFirst, createdAt: now, updatedAt: now,
         };
       },
+      getDepositStatusForMember: async (memberId: string, providerSessionId: string) => {
+        if (memberId !== "member-1" || providerSessionId !== "cs_test_one") {
+          throw new DropshipError("DROPSHIP_DEPOSIT_NOT_FOUND", "Private provider message", { id: "pi_private" });
+        }
+        return {
+          status: "settled", attempt: {
+            providerSessionId, rail: "stripe_card", amountCents: 25_000, cardFeeCents: 750,
+            chargedCents: 25_750, currency: "USD",
+          },
+        };
+      },
       createStripeWalletFundingSessionForMember: async () => ({
         checkoutUrl: "https://checkout.stripe.test/cs_2", providerSessionId: "cs_2", providerCustomerId: "cus_1",
         amountCents: 10_000, cardFeeCents: 300, chargedCents: 10_300, currency: "USD", expiresAt: null,
@@ -304,6 +315,25 @@ describe("dropship wallet routes card fee exposure", () => {
     expect(response.body.wallet.listingTiers).toBeUndefined();
     expect(response.body.wallet.rewardsNextExpiry).toBeUndefined();
     expect(response.body.wallet.cardFundingFeeBps).toBe(300);
+  });
+
+  it("uses the authenticated member and checkout header, with no raw provider or ledger fields", async () => {
+    const url = `${server.url}/api/dropship/wallet/funding/stripe/status?memberId=other`;
+    const response = await fetch(url, { headers: { "X-Dropship-Checkout-Id": "cs_test_one" } });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(await response.json()).toEqual({
+      status: "settled", attempt: {
+        providerSessionId: "cs_test_one", rail: "stripe_card", amountCents: 25_000, cardFeeCents: 750,
+        chargedCents: 25_750, currency: "USD",
+      },
+    });
+    const missing = await fetch(url, { headers: { "X-Dropship-Checkout-Id": "cs_test_other" } });
+    expect(missing.status).toBe(404);
+    expect(missing.headers.get("cache-control")).toBe("private, no-store");
+    expect(await missing.json()).toEqual({
+      error: { code: "DROPSHIP_DEPOSIT_STATUS_UNAVAILABLE", message: "Unable to verify this deposit." },
+    });
   });
 
   it("returns the fee and the total alongside the checkout session", async () => {

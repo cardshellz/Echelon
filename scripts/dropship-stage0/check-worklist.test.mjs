@@ -6,6 +6,20 @@ import { renderWorklist } from "./render-worklist.mjs";
 const data = new URL("../../docs/dropship/release-worklist.json", import.meta.url);
 const read = () => JSON.parse(readFileSync(data, "utf8"));
 
+test("Stage 0 retains the six launch gates and their prerequisites", () => {
+  const gates = read().items.filter(item => item.stage === 0);
+  assert.deepEqual(gates.map(item => item.id).sort(), ["G01", "G02", "G03", "G04", "G05", "G06"]);
+  const prerequisites = Object.fromEntries(gates.map(item => [item.id, item.dependencies]));
+  assert.deepEqual(prerequisites, {
+    G01: [],
+    G02: ["G01"],
+    G03: ["G01"],
+    G04: ["G02"],
+    G05: ["G04"],
+    G06: ["G01"],
+  });
+});
+
 test("renders the entire ledger once with matching anchors, review sources and export rows", () => {
   const plan = read();
   const html = renderWorklist(plan);

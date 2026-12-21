@@ -1,5 +1,8 @@
 import { createHash } from "crypto";
+import type { WalletOrderLink } from "../../../../shared/dropship/wallet-order-link";
 import { z } from "zod";
+import { walletCheckoutIdSchema, type WalletDepositStatus } from "../../../../shared/dropship/wallet-deposit";
+import { resolveWalletDeposit, type WalletCheckout, type WalletDepositCredit } from "../domain/wallet-deposit";
 import {
   CentsSchema,
   CurrencyCodeSchema,
@@ -446,6 +449,8 @@ export interface DropshipAutoReloadSettingRecord {
 
 export interface DropshipWalletLedgerRecord {
   ledgerEntryId: number;
+  /** Only enriched for the signed-in member's activity list. */
+  orderLink?: WalletOrderLink | null;
   walletAccountId: number | null;
   vendorId: number;
   type: DropshipWalletLedgerType;
@@ -886,6 +891,7 @@ export interface DropshipStripeRailAvailability {
 }
 
 export interface DropshipWalletFundingProvider {
+  readWalletCheckout(input: { memberId: string; providerSessionId: string }): Promise<WalletCheckout | null>;
   /** Read-only: which rails the Stripe account can actually run. */
   readRailAvailability(): Promise<DropshipStripeRailAvailability>;
   /**
@@ -987,6 +993,13 @@ export function bankBalanceReadingFor(input: {
 }
 
 export interface DropshipWalletRepository {
+  /** Null means no such vendor for this member. A null credit means the webhook has not posted one. */
+  readDepositCredit(input: {
+    memberId: string;
+    vendorId: number;
+    providerPaymentIntentId: string | null;
+  }): Promise<{ credit: WalletDepositCredit | null } | null>;
+
   getOrCreateWalletAccount(input: {
     vendorId: number;
     currency: string;
@@ -997,6 +1010,7 @@ export interface DropshipWalletRepository {
     vendorId: number;
     ledgerLimit: number;
     now: Date;
+    includeOrderLinks?: boolean;
   }): Promise<DropshipWalletOverview>;
 
   creditFunding(input: CreateDropshipWalletFundingLedgerInput): Promise<DropshipWalletMutationResult>;
@@ -1267,17 +1281,26 @@ export class DropshipWalletService {
     input: { ledgerLimit?: number } = {},
   ): Promise<DropshipWalletView> {
     const vendor = await this.provisionVendor(memberId);
-    return this.getWalletForVendor(vendor.vendor.vendorId, input);
+    return this.readWallet(vendor.vendor.vendorId, input.ledgerLimit, true);
   }
 
   async getWalletForVendor(
     vendorId: number,
     input: { ledgerLimit?: number } = {},
   ): Promise<DropshipWalletView> {
+    return this.readWallet(vendorId, input.ledgerLimit, false);
+  }
+
+  private async readWallet(
+    vendorId: number,
+    ledgerLimit: number | undefined,
+    includeOrderLinks: boolean,
+  ): Promise<DropshipWalletView> {
     const now = this.deps.clock.now();
     const overview = await this.deps.repository.getOverview({
       vendorId,
-      ledgerLimit: clampLedgerLimit(input.ledgerLimit),
+      ledgerLimit: clampLedgerLimit(ledgerLimit),
+      includeOrderLinks,
       now,
     });
     const advanceContext = await this.deps.repository.readAdvanceContext({ vendorId, now });
@@ -1709,6 +1732,25 @@ export class DropshipWalletService {
       },
     });
     return session;
+  }
+
+  async getDepositStatusForMember(memberId: string, input: unknown): Promise<WalletDepositStatus> {
+    const providerSessionId = parseWalletInput(walletCheckoutIdSchema, input);
+    const provider = this.deps.fundingProvider;
+    if (!provider) {
+      throw new DropshipError("DROPSHIP_FUNDING_PROVIDER_NOT_CONFIGURED", "Wallet funding is unavailable.");
+    }
+    // Check both the original checkout owner and current vendor membership.
+    // Provisioning would write to the vendor profile on every poll.
+    const checkout = await provider.readWalletCheckout({ memberId, providerSessionId });
+    if (!checkout || checkout.attempt.providerSessionId !== providerSessionId) {
+      throw new DropshipError("DROPSHIP_DEPOSIT_NOT_FOUND", "Wallet checkout was not found.");
+    }
+    const ledger = await this.deps.repository.readDepositCredit({
+      memberId, vendorId: checkout.vendorId, providerPaymentIntentId: checkout.providerPaymentIntentId,
+    });
+    if (!ledger) throw new DropshipError("DROPSHIP_DEPOSIT_NOT_FOUND", "Wallet checkout was not found.");
+    return resolveWalletDeposit(checkout, ledger.credit);
   }
 
   async createStripeWalletFundingSessionForMember(

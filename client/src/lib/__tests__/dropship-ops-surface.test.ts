@@ -951,11 +951,13 @@ describe("dropship ops surface client helpers", () => {
         vendorNotes: " buyer opened return ",
         items: [
           {
+            orderLineIndex: "1",
             productVariantId: "123",
             quantity: "1",
             status: "",
           },
           {
+            orderLineIndex: "0",
             productVariantId: "456",
             quantity: "2",
             status: "requested",
@@ -972,11 +974,13 @@ describe("dropship ops surface client helpers", () => {
       vendorNotes: "buyer opened return",
       items: [
         {
+          orderLineIndex: 1,
           productVariantId: 123,
           quantity: 1,
           status: "requested",
         },
         {
+          orderLineIndex: 0,
           productVariantId: 456,
           quantity: 2,
           status: "requested",
@@ -992,7 +996,7 @@ describe("dropship ops surface client helpers", () => {
         labelSource: "",
         returnTrackingNumber: "",
         vendorNotes: "",
-        items: [],
+        items: [{ orderLineIndex: "0", productVariantId: "123", quantity: "1", status: "requested" }],
       }),
     ).not.toHaveProperty("returnWindowDays");
     expect(
@@ -1004,7 +1008,7 @@ describe("dropship ops surface client helpers", () => {
         labelSource: "",
         returnTrackingNumber: "",
         vendorNotes: "",
-        items: [],
+        items: [{ orderLineIndex: "0", productVariantId: "123", quantity: "1", status: "requested" }],
       }),
     ).not.toHaveProperty("omsOrderId");
     expect(() =>
@@ -1018,6 +1022,7 @@ describe("dropship ops surface client helpers", () => {
         vendorNotes: "",
         items: [
           {
+            orderLineIndex: "0",
             productVariantId: "123",
             quantity: "1",
             status: "requested",
@@ -1025,6 +1030,28 @@ describe("dropship ops surface client helpers", () => {
         ],
       }),
     ).toThrow("intakeId must be a positive integer.");
+  });
+
+  it("refuses empty, duplicate, unsafe or invalid return lines before posting", () => {
+    const item = { orderLineIndex: "1", productVariantId: "83", quantity: "1", status: "requested" };
+    const build = (items: typeof item[]) => buildPortalReturnCreateInput({
+      idempotencyKey: "portal-return-validate",
+      intakeId: "44",
+      reasonCode: "",
+      faultCategory: "none",
+      labelSource: "",
+      returnTrackingNumber: "",
+      vendorNotes: "",
+      items,
+    });
+    expect(() => build([])).toThrow("Select an order line");
+    expect(() => build([item, { ...item, orderLineIndex: "01" }])).toThrow("only once");
+    for (const orderLineIndex of ["", "-1", "0.5", "9007199254740992"]) {
+      expect(() => build([{ ...item, orderLineIndex }])).toThrow("orderLineIndex");
+    }
+    for (const quantity of ["", "0", "-1", "1.5", "9007199254740992"]) {
+      expect(() => build([{ ...item, quantity }])).toThrow();
+    }
   });
 
   it("builds admin return inspection bodies from item credit and fee rows", () => {

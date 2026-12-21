@@ -1,11 +1,13 @@
 import type { Pool, PoolClient } from "pg";
 import { isDeepStrictEqual } from "node:util";
+import { linkVendorLedgerOrders } from "./dropship-wallet-orders.reader";
 import { HISTORICAL_UNRESOLVED_AUTO_RELOAD_SQL } from "./dropship-auto-reload.sql";
 import { decideAutoReloadRecovery } from "../domain/auto-reload-recovery";
 import type { DropshipVendorStatus } from "../../../../shared/schema/dropship.schema";
 import { roundHalfUp } from "../../../../shared/utils/money";
 import { pool as defaultPool } from "../../../db";
 import { DropshipError } from "../domain/errors";
+import type { WalletDepositCredit } from "../domain/wallet-deposit";
 import {
   FUNDING_METHOD_ARCHIVED_AT_KEY,
   FUNDING_METHOD_ARCHIVED_BY_MEMBER_KEY,
@@ -196,6 +198,68 @@ export class PgDropshipWalletRepository
   implements DropshipWalletRepository, DropshipUsdcDepositLedgerRepository, DropshipRewardsExpiryRepository {
   constructor(private readonly dbPool: Pool = defaultPool) {}
 
+  async readDepositCredit(input: {
+    memberId: string;
+    vendorId: number;
+    providerPaymentIntentId: string | null;
+  }): Promise<{ credit: WalletDepositCredit | null } | null> {
+    // One snapshot, independent of the visible statement page. The reference
+    // pair is unique. A credit can have several disputes, each won separately.
+    // A late payment failure is keyed by credit id. It is never reinstated by a dispute.
+    const result = await this.dbPool.query<{
+      reference_id: string | null;
+      status: WalletDepositCredit["status"];
+      amount_cents: string;
+      currency: string;
+      metadata: Record<string, unknown> | null;
+      failed_reversal_id: number | null;
+      reversal_id: number | null;
+      reinstatement_id: number | null;
+    }>(
+      `SELECT c.reference_id, c.status, c.amount_cents, c.currency, c.metadata,
+              f.id AS failed_reversal_id, r.id AS reversal_id, i.id AS reinstatement_id
+       FROM dropship.dropship_vendors v
+       LEFT JOIN dropship.dropship_wallet_ledger c
+         ON c.vendor_id = v.id AND c.type = 'funding'
+        AND c.reference_type = 'stripe_payment_intent' AND c.reference_id = $3
+       LEFT JOIN dropship.dropship_wallet_ledger f
+         ON f.vendor_id = v.id AND f.wallet_account_id = c.wallet_account_id
+        AND f.type = 'funding_reversal' AND f.status = 'settled'
+        AND f.reference_type = $6 AND f.reference_id = c.id::text
+       LEFT JOIN dropship.dropship_wallet_ledger r
+         ON r.vendor_id = v.id AND r.wallet_account_id = c.wallet_account_id
+        AND r.type = 'funding_reversal' AND r.status = 'settled' AND r.reference_type = $4
+        AND r.metadata->>'fundingLedgerEntryId' = c.id::text
+       LEFT JOIN dropship.dropship_wallet_ledger i
+         ON i.vendor_id = v.id AND i.wallet_account_id = c.wallet_account_id
+        AND i.type = 'funding_reinstated' AND i.status = 'settled'
+        AND i.reference_type = $5 AND i.reference_id = r.reference_id
+        AND i.metadata->>'reversalLedgerEntryId' = r.id::text
+       WHERE v.id = $1 AND v.member_id::text = $2`,
+      [input.vendorId, input.memberId, input.providerPaymentIntentId,
+        DISPUTE_REVERSAL_REFERENCE_TYPE, DISPUTE_REINSTATEMENT_REFERENCE_TYPE, PAYMENT_FAILED_REVERSAL_REFERENCE_TYPE],
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    if (row.reference_id === null) return { credit: null };
+    const amountCents = toSafeInteger(row.amount_cents, "amount_cents");
+    return {
+      credit: {
+        referenceId: row.reference_id,
+        status: row.status,
+        amountCents,
+        currency: row.currency,
+        rail: row.metadata?.rail,
+        // A fee-free credit has no fee metadata at all.
+        cardFeeCents: row.metadata?.cardFeeCents ?? 0,
+        chargedCents: row.metadata?.chargedCents ?? amountCents,
+        reversedAfterFailure: row.failed_reversal_id !== null,
+        disputes: result.rows.filter((item) => item.reversal_id !== null)
+          .map((item) => ({ reinstated: item.reinstatement_id !== null })),
+      },
+    };
+  }
+
   async getOrCreateWalletAccount(input: {
     vendorId: number;
     currency: string;
@@ -219,6 +283,7 @@ export class PgDropshipWalletRepository
     vendorId: number;
     ledgerLimit: number;
     now: Date;
+    includeOrderLinks?: boolean;
   }): Promise<DropshipWalletOverview> {
     const client = await this.dbPool.connect();
     try {
@@ -231,7 +296,10 @@ export class PgDropshipWalletRepository
         });
       const fundingMethods = await listFundingMethodsWithClient(client, input.vendorId);
       const autoReload = await getAutoReloadSettingWithClient(client, input.vendorId);
-      const recentLedger = await listLedgerWithClient(client, input.vendorId, input.ledgerLimit);
+      const ledger = await listLedgerWithClient(client, input.vendorId, input.ledgerLimit);
+      const recentLedger = input.includeOrderLinks
+        ? await linkVendorLedgerOrders(client, input.vendorId, ledger)
+        : ledger;
       const rewardsNextExpiry = await loadRewardsNextExpiryWithClient(client, account.walletAccountId);
       await client.query("COMMIT");
       return {

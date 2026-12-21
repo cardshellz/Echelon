@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
+import type { WalletDepositStatus } from "../../shared/dropship/wallet-deposit";
 
 // Playwright's serviceWorkers:block init script reads navigator.serviceWorker in
 // every frame, which throws in an opaque sandbox. This local-only harness
@@ -76,6 +77,11 @@ interface StubState {
   autoReloadWrites: Record<string, unknown>[];
   preferenceWrites: Record<string, unknown>[];
   fundingSessions: Record<string, unknown>[];
+  depositStatus?: WalletDepositStatus;
+  depositReads?: string[];
+  failOnboarding?: boolean;
+  failWallet?: boolean;
+  failDeposit?: boolean;
   usdcRegistrations: Record<string, unknown>[];
   usdcAddressRequests: number;
   deletes: string[];
@@ -183,9 +189,13 @@ async function setup(page: Page, initial: Partial<StubState> = {}, path = HARNES
       state.proofs[body.action] = LIVE_PROOF;
       return route.fulfill({ json: { action: body.action, ...LIVE_PROOF } });
     }
-    if (url.pathname === "/api/dropship/onboarding/state" && method === "GET") return route.fulfill({ json: onboardingJson(state) });
+    if (url.pathname === "/api/dropship/onboarding/state" && method === "GET") {
+      if (state.failOnboarding) return route.fulfill({ status: 503, json: { error: { message: "Offline" } } });
+      return route.fulfill({ json: onboardingJson(state) });
+    }
     if (url.pathname === "/api/dropship/wallet" && method === "GET") {
       state.walletReads += 1;
+      if (state.failWallet) return route.fulfill({ status: 503, json: { error: { message: "Offline" } } });
       // The webhook stands in: a pending row activates a few reads after Stripe returns.
       for (const row of state.methods) {
         if (!state.holdSetupConfirmation && row.status === "pending" && row.activatesAfterReads !== undefined) {
@@ -231,18 +241,29 @@ async function setup(page: Page, initial: Partial<StubState> = {}, path = HARNES
       state.autoReload = { ...state.autoReload, spendRewardsFirst: body.spendRewardsFirst, updatedAt: LATER };
       return route.fulfill({ json: { autoReload: state.autoReload } });
     }
+    if (url.pathname === "/api/dropship/wallet/funding/stripe/status" && method === "GET") {
+      const id = route.request().headers()["x-dropship-checkout-id"];
+      (state.depositReads ??= []).push(id);
+      if (state.failDeposit) return route.fulfill({ status: 503, json: { error: { message: "Offline" } } });
+      return route.fulfill({ json: state.depositStatus });
+    }
     if (url.pathname === "/api/dropship/wallet/funding/stripe/checkout-session" && method === "POST") {
       const body = route.request().postDataJSON() as Record<string, unknown>;
       state.fundingSessions.push(body);
       const amountCents = Number(body.amountCents);
       const paidByCard = state.methods.find((row) => row.fundingMethodId === Number(body.fundingMethodId))?.rail === "stripe_card";
       const cardFeeCents = paidByCard ? Math.floor((amountCents * 300 + 5_000) / 10_000) : 0;
-      // The return moves the ledger mark: a card payment settles at once, a bank transfer is pending.
+      const providerSessionId = `cs_test_${state.fundingSessions.length}`;
+      const quote = { providerSessionId, amountCents, cardFeeCents, chargedCents: amountCents + cardFeeCents, currency: "USD" };
+      state.depositStatus = {
+        attempt: { ...quote, rail: paidByCard ? "stripe_card" : "stripe_ach" },
+        status: paidByCard ? "settled" : "processing",
+      };
       state.ledger.unshift({ ledgerEntryId: state.ledger.length + 100, type: "funding", status: paidByCard ? "settled" : "pending", amountCents, currency: "USD",
         availableBalanceAfterCents: state.balanceCents + (paidByCard ? amountCents : 0), pendingBalanceAfterCents: state.pendingCents + (paidByCard ? 0 : amountCents),
         createdAt: LATER, settledAt: paidByCard ? LATER : null, metadata: { provider: "stripe" } });
       if (paidByCard) state.balanceCents += amountCents; else state.pendingCents += amountCents;
-      return route.fulfill({ json: { fundingSession: { checkoutUrl: `${path}?wallet_funding=success`, providerSessionId: "cs_2", amountCents, cardFeeCents, chargedCents: amountCents + cardFeeCents, currency: "USD", expiresAt: "2999-01-01T00:00:00.000Z" } } });
+      return route.fulfill({ json: { fundingSession: { ...quote, checkoutUrl: `${path}?wallet_funding=success`, expiresAt: "2999-01-01T00:00:00.000Z" } } });
     }
     if (url.pathname === "/api/dropship/wallet/usdc/deposit-address" && method === "POST") {
       state.usdcAddressRequests += 1;
@@ -887,7 +908,9 @@ test("manage: adding money by card, bank or USDC quotes the fee honestly and ret
   await expect(page.getByTestId("wallet-balance").getByTestId("wallet-verification")).toBeVisible();
   expect(state.codesSent).toEqual(["wallet_funding_high_value"]);
   await enterCode(page);
-  await expect(page.getByTestId("wallet-funding-return")).toContainText("Payment received. Your balance updates as soon as Stripe confirms it.");
+  await expect(page.getByTestId("wallet-funding-return")).toContainText("Payment received. The deposit has settled.");
+  await expect(page.getByTestId("wallet-funding-return")).toContainText("Wallet credit $250.00 · Fee $7.50 · Total charge $257.50");
+  expect(state.depositReads).toEqual(["cs_test_1"]);
   expect(state.fundingSessions).toEqual([{ fundingMethodId: 10, amountCents: 25_000, returnTo: HARNESS_PATH }]);
   await expect(page.getByTestId("wallet-available")).toHaveText("$292.50");
   await expect(page.getByTestId("wallet-activity")).toContainText("Money you added");
@@ -901,10 +924,91 @@ test("manage: adding money by card, bank or USDC quotes the fee honestly and ret
   await radio(page, "Amount", "$500").click();
   await expect(radio(page, "Amount", "$500")).toContainText("2× your reserve");
   await panel.getByRole("button", { name: "Continue on Stripe" }).click();
-  await expect(page.getByTestId("wallet-funding-return")).toContainText("Transfer started. It shows as on the way once Stripe confirms it");
+  await expect(page.getByTestId("wallet-funding-return")).toContainText("Transfer started. The deposit is pending");
+  expect(state.depositReads).toContain("cs_test_2");
   expect(state.fundingSessions[1]).toEqual({ fundingMethodId: 30, amountCents: 50_000, returnTo: HARNESS_PATH });
   await expect(page.getByTestId("wallet-pending")).toContainText("$500 on the way — a bank transfer takes up to 5 business days (our assumption) to land");
   await expect(page.getByText(/a few days/)).toHaveCount(0);
+  finish(state);
+});
+
+test("U05 keeps two tabs separate through an unrelated debit, stale response, duplicate return and reversal", async ({ page, context }) => {
+  const other = await context.newPage();
+  const attempt = {
+    providerSessionId: "cs_test_one", rail: "stripe_card" as const, currency: "USD",
+    amountCents: 25_000, cardFeeCents: 750, chargedCents: 25_750,
+  };
+  const otherAttempt = { ...attempt, providerSessionId: "cs_test_two" };
+  for (const [tab, checkout] of [[page, attempt], [other, otherAttempt]] as const) {
+    await seedDraft(tab, { pendingStripe: {
+      rail: checkout.rail, purpose: "deposit", attempt: checkout, ledgerMark: null, knownMethods: [],
+      startedAt: STAMP, expiresAt: LATER,
+    } });
+  }
+  const initial = {
+    vendorStatus: "active" as const, methods: [CARD], autoReload: doneAutoReload(), balanceCents: 3_250,
+    ledger: [{ ledgerEntryId: 100, type: "order_debit", status: "settled", amountCents: -1_000, currency: "USD",
+      availableBalanceAfterCents: 3_250, pendingBalanceAfterCents: 0, createdAt: LATER, settledAt: LATER }],
+  };
+  const callback = `${HARNESS_PATH}?wallet_funding=success`;
+  const first = await setup(page, { ...initial, depositStatus: { attempt, status: "pending" } }, callback);
+  const second = await setup(other, { ...initial, depositStatus: { attempt: otherAttempt, status: "settled" } }, callback);
+  const banner = page.getByTestId("wallet-funding-return");
+  const check = banner.getByRole("button", { name: "Check deposit again" });
+  await expect(banner).toContainText("Deposit pending");
+  await expect(other.getByTestId("wallet-funding-return")).toContainText("Payment received");
+  await page.goto(callback);
+  await expect(banner).toContainText("Deposit pending");
+  first.depositStatus = second.depositStatus;
+  await check.click();
+  await expect(banner).toContainText("could not verify");
+  first.failDeposit = true;
+  await check.click();
+  await expect(check).toBeEnabled();
+  first.failDeposit = false;
+  first.depositStatus = { attempt, status: "settled" };
+  await check.click();
+  await expect(banner).toContainText("Payment received");
+  first.depositStatus = { attempt, status: "reversed" };
+  await check.click();
+  await expect(banner).toContainText("Deposit reversed in whole or in part");
+  await expect(page.getByText(/Payment received/)).toHaveCount(0);
+  expect(new Set(first.depositReads)).toEqual(new Set(["cs_test_one"]));
+  expect(new Set(second.depositReads)).toEqual(new Set(["cs_test_two"]));
+  expect([...first.fundingSessions, ...second.fundingSessions]).toEqual([]);
+  await expectNoHorizontalScroll(page);
+  finish(first);
+  finish(second);
+  await other.close();
+});
+
+test("U05 retries both required reads and only confirms cancellation from the server", async ({ page }) => {
+  const attempt = {
+    providerSessionId: "cs_test_cancel", rail: "stripe_card" as const, currency: "USD",
+    amountCents: 25_000, cardFeeCents: 750, chargedCents: 25_750,
+  };
+  await seedDraft(page, { pendingStripe: {
+    rail: attempt.rail, purpose: "deposit", attempt, ledgerMark: null, knownMethods: [],
+    startedAt: STAMP, expiresAt: LATER,
+  } });
+  const state = await setup(page, {
+    failWallet: true, failOnboarding: true, depositStatus: { attempt, status: "pending" },
+    vendorStatus: "active", methods: [CARD], autoReload: doneAutoReload(),
+  }, `${HARNESS_PATH}?wallet_funding=cancelled`);
+  const retryAccount = page.getByRole("button", { name: "Retry account" });
+  const retryWallet = page.getByRole("button", { name: "Retry wallet" });
+  await expect(retryAccount).toBeVisible();
+  await expect(retryWallet).toBeVisible();
+  state.failWallet = state.failOnboarding = false;
+  await retryWallet.click();
+  await retryAccount.click();
+  await expect(page.getByTestId("wallet-manage")).toBeVisible();
+  const banner = page.getByTestId("wallet-funding-return");
+  await expect(banner).toContainText("Payment is unconfirmed");
+  state.depositStatus = { attempt, status: "cancelled" };
+  await banner.getByRole("button", { name: "Check deposit again" }).click();
+  await expect(banner).toContainText("Checkout cancelled");
+  expect(state.fundingSessions).toEqual([]);
   finish(state);
 });
 

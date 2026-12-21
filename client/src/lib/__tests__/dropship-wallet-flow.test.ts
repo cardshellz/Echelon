@@ -77,6 +77,8 @@ import {
   planAfterSourceChange,
   planFromWallet,
   previousWalletStep,
+  readDepositAttempt,
+  readDepositStatus,
   readWalletDraft,
   RECOMMENDED_SOURCE_RAIL,
   resolveStripeReturn,
@@ -394,7 +396,7 @@ describe("draft and redirects", () => {
     expect(stripStripeReturn("?wallet_funding=success")).toBe("");
   });
 
-  it("resolves a redirect by a new or refreshed method, or a moved ledger mark", () => {
+  it("resolves method setup but never treats a balance or ledger change as a payment", () => {
     const w = wallet({ fundingMethods: [BANK] });
     const pending = buildPendingStripe({ rail: "stripe_ach", purpose: "source", wallet: w, startedAt: NOW, expiresAt: null });
     expect(pending.knownMethods).toEqual([{ id: 30, updatedAt: STAMP }]);
@@ -409,13 +411,42 @@ describe("draft and redirects", () => {
     expect(resolveStripeReturn(pending, wallet({ fundingMethods: [BANK, method({ fundingMethodId: 11 })] }))).toBeNull();
 
     const depositPending = buildPendingStripe({ rail: "stripe_ach", purpose: "deposit", wallet: w, startedAt: NOW, expiresAt: "2026-09-18T13:00:00.000Z" });
-    expect(depositPending.ledgerMark).toEqual({ newestLedgerEntryId: null, availableBalanceCents: 0, pendingBalanceCents: 0 });
+    expect(depositPending.ledgerMark).toBeNull();
     expect(resolveStripeReturn(depositPending, w)).toBeNull();
-    expect(resolveStripeReturn(depositPending, wallet({ account: { availableBalanceCents: 0, pendingBalanceCents: 25_000, rewardsBalanceCents: 0, currency: "USD", status: "active" } }))).toEqual({ kind: "deposit_seen" });
+    expect(resolveStripeReturn(depositPending, wallet({ account: { availableBalanceCents: 0, pendingBalanceCents: 25_000, rewardsBalanceCents: 0, currency: "USD", status: "active" } }))).toBeNull();
     const ledgered = wallet({ recentLedger: [{ ledgerEntryId: 4, type: "funding", status: "pending", amountCents: 25_000, currency: "USD", availableBalanceAfterCents: 0, pendingBalanceAfterCents: 25_000, rewardsBalanceAfterCents: null, createdAt: STAMP, settledAt: null, reason: "manual_top_up", fundingMethodId: 30, cardFee: null, failure: null }] });
-    expect(resolveStripeReturn(depositPending, ledgered)).toEqual({ kind: "deposit_seen" });
+    expect(resolveStripeReturn(depositPending, ledgered)).toBeNull();
     const marked = buildPendingStripe({ rail: "stripe_ach", purpose: "deposit", wallet: ledgered, startedAt: NOW, expiresAt: null });
     expect(resolveStripeReturn(marked, ledgered)).toBeNull();
+  });
+
+  it("retains a validated checkout and refuses a changed quote or stale status", () => {
+    const session = {
+      providerSessionId: "cs_test_deposit", amountCents: 25_000, cardFeeCents: 750,
+      chargedCents: 25_750, currency: "USD", checkoutUrl: "https://checkout.stripe.test/cs_test_deposit",
+    };
+    const w = wallet();
+    const attempt = readDepositAttempt(session, "stripe_card", 25_000, w);
+    const pendingStripe = buildPendingStripe({
+      rail: "stripe_card", purpose: "deposit", attempt, wallet: w, startedAt: NOW, expiresAt: null,
+    });
+    const stored = JSON.stringify(draft({ pendingStripe }));
+    expect(stored).not.toContain("checkoutUrl");
+    expect(parseWalletDraft(stored)?.pendingStripe?.attempt).toEqual(attempt);
+    for (const change of [
+      { providerSessionId: "" }, { currency: "EUR" }, { amountCents: 25_001, chargedCents: 25_751 },
+      { chargedCents: 25_001 }, { cardFeeCents: 751, chargedCents: 25_751 },
+      { amountCents: 0 }, { amountCents: 1.25 }, { amountCents: Number.MAX_SAFE_INTEGER + 1 },
+    ]) {
+      expect(() => readDepositAttempt({ ...session, ...change }, "stripe_card", 25_000, w)).toThrow();
+      expect(() => readDepositStatus(attempt, { attempt: { ...attempt, ...change }, status: "settled" })).toThrow();
+    }
+    expect(() => readDepositStatus(attempt, {
+      attempt: { ...attempt, providerSessionId: "cs_other" }, status: "settled",
+    })).toThrow();
+    expect(() => readDepositStatus(attempt, { attempt, status: "paid" })).toThrow();
+    expect(readDepositStatus(attempt, { attempt, status: "pending" })).toBe("pending");
+    expect(readDepositStatus(attempt, { attempt, status: "settled" })).toBe("settled");
   });
 });
 

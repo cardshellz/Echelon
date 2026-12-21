@@ -168,6 +168,54 @@ describe("DropshipReturnService", () => {
     expect(repository.lastCreateInput).not.toHaveProperty("rmaNumber");
   });
 
+  it("reads only the exact authorized committed request when no policy remains active", async () => {
+    const repository = new FakeReturnRepository();
+    repository.activePolicy = makeReturnPolicy({ returnWindowDays: 45 });
+    const notifications = new FakeNotificationSender();
+    const logs: DropshipLogEvent[] = [];
+    const service = makeService(repository, logs, notifications);
+    const request = {
+      intakeId: 44, items: [{ orderLineIndex: 0, productVariantId: 20, quantity: 1 }],
+      vendorNotes: "Original request", idempotencyKey: "member-replay-u07",
+    };
+    await service.createRmaForMember("member-1", request);
+    const original = repository.lastCreateInput;
+    if (!original) throw new Error("Missing original RMA request.");
+    const committed = makeRmaDetail({
+      vendorId: original.vendorId, intakeId: request.intakeId, idempotencyKey: request.idempotencyKey,
+      returnWindowDays: original.returnWindowDays, requestHash: original.requestHash,
+    });
+    repository.committedRma = committed;
+    repository.activePolicy = null;
+    repository.lastCreateInput = null;
+    repository.lastPolicyLookupAt = null;
+    repository.lastReplayLookup = null;
+    const previousLogs = [...logs];
+    const previousNotifications = [...notifications.sent];
+
+    await expect(service.createRmaForMember("member-1", request)).resolves.toEqual({
+      rma: committed, idempotentReplay: true,
+    });
+    expect(repository.lastReplayLookup).toEqual({ vendorId: 10, idempotencyKey: request.idempotencyKey });
+    await expect(service.createRmaForMember("member-1", { ...request, vendorNotes: "Edited request" }))
+      .rejects.toMatchObject({ code: "DROPSHIP_RMA_IDEMPOTENCY_CONFLICT" });
+    for (const mismatch of [{ vendorId: 11 }, { intakeId: 45 }, { idempotencyKey: "another-key" }, { requestHash: null }]) {
+      repository.committedRma = { ...committed, ...mismatch };
+      await expect(service.createRmaForMember("member-1", request))
+        .rejects.toMatchObject({ code: "DROPSHIP_RMA_IDEMPOTENCY_CONFLICT" });
+    }
+    repository.committedRma = committed;
+    repository.lastReplayLookup = null;
+    repository.orderReference = null;
+    await expect(service.createRmaForMember("member-1", request))
+      .rejects.toMatchObject({ code: "DROPSHIP_ORDER_INTAKE_NOT_FOUND" });
+    expect(repository.lastReplayLookup).toBeNull();
+    expect(repository.lastCreateInput).toBeNull();
+    expect(repository.lastPolicyLookupAt).toBeNull();
+    expect(logs).toEqual(previousLogs);
+    expect(notifications.sent).toEqual(previousNotifications);
+  });
+
   it("rejects member RMAs when no active return policy is configured", async () => {
     const repository = new FakeReturnRepository();
     const service = makeService(repository, []);
@@ -222,6 +270,55 @@ describe("DropshipReturnService", () => {
       }),
     ).rejects.toMatchObject({ code: "DROPSHIP_RETURN_CREATE_INVALID_INPUT" });
 
+    expect(repository.lastCreateInput).toBeNull();
+  });
+
+  it("binds a repeated variant to the selected order line and includes that identity in the request hash", async () => {
+    const repository = new FakeReturnRepository();
+    repository.activePolicy = makeReturnPolicy();
+    const order = makeOrderReference();
+    repository.orderReference = {
+      ...order,
+      lines: order.lines.map((line) => ({ ...line, productVariantId: 20 })),
+    };
+    const service = makeService(repository, []);
+    const submit = (orderLineIndex: number) => service.createRmaForMember("member-1", {
+      intakeId: 44,
+      items: [{ orderLineIndex, productVariantId: 20, quantity: 1 }],
+      idempotencyKey: "vendor-line-identity",
+    });
+    await submit(1);
+    expect(repository.lastCreateInput?.items).toMatchObject([
+      { source: "order", orderLineIndex: 1, externalLineItemId: "line-21", productVariantId: 20, quantity: 1 },
+    ]);
+    const hash = repository.lastCreateInput?.requestHash;
+    await submit(0);
+    expect(repository.lastCreateInput?.requestHash).not.toBe(hash);
+  });
+
+  it("never falls back from a bad identity or excessive line quantity to a matching variant", async () => {
+    const repository = new FakeReturnRepository();
+    repository.activePolicy = makeReturnPolicy();
+    const order = makeOrderReference();
+    repository.orderReference = {
+      ...order,
+      lines: order.lines.map((line) => ({ ...line, productVariantId: 20 })),
+    };
+    const service = makeService(repository, []);
+    const item = { orderLineIndex: 1, productVariantId: 20, quantity: 1 };
+    for (const items of [
+      [{ ...item, orderLineIndex: -1 }],
+      [{ ...item, orderLineIndex: 2 }],
+      [{ ...item, externalLineItemId: "line-20" }],
+      [{ ...item, productVariantId: 21 }],
+      [{ ...item, quantity: 2 }],
+      [{ ...item, quantity: 0 }],
+      [{ ...item, orderLineIndex: 0 }, { ...item, orderLineIndex: 0 }],
+    ]) {
+      await expect(service.createRmaForMember("member-1", {
+        intakeId: 44, items, idempotencyKey: "vendor-line-validation",
+      })).rejects.toMatchObject({ code: "DROPSHIP_RETURN_CREATE_INVALID_INPUT" });
+    }
     expect(repository.lastCreateInput).toBeNull();
   });
 
@@ -1272,6 +1369,8 @@ describe("DropshipReturnService", () => {
 });
 
 class FakeReturnRepository implements DropshipReturnRepository {
+  committedRma: DropshipRmaDetail | null = null;
+  lastReplayLookup: Parameters<DropshipReturnRepository["findRmaForReplay"]>[0] | null = null;
   lastListInput: Parameters<DropshipReturnRepository["listRmas"]>[0] | null =
     null;
   lastCreateInput:
@@ -1328,6 +1427,13 @@ class FakeReturnRepository implements DropshipReturnRepository {
       page: input.page,
       limit: input.limit,
     };
+  }
+
+  async findRmaForReplay(
+    input: Parameters<DropshipReturnRepository["findRmaForReplay"]>[0],
+  ): Promise<DropshipRmaDetail | null> {
+    this.lastReplayLookup = input;
+    return this.committedRma;
   }
 
   async getRma(): Promise<DropshipRmaDetail | null> {

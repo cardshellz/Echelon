@@ -1,5 +1,6 @@
 import type { DropshipListingPresentation, DropshipListingEconomics } from "@shared/dropship/listing-presentation";
 import type { EbayCategorySource } from "@shared/dropship/ebay-category-rules";
+import type { DropshipVendorReturnCreateResponse } from "@shared/dropship/vendor-portal-redaction";
 import type { ZodType, ZodTypeDef } from "zod";
 
 export type DropshipSectionStatus =
@@ -2596,13 +2597,14 @@ export interface DropshipAdminReturnCreateResponse {
 }
 
 export interface DropshipPortalReturnCreateItemInput {
-  productVariantId: number | null;
+  orderLineIndex: number;
+  productVariantId: number;
   quantity: number;
-  status: string;
+  status: "requested";
 }
 
 export interface DropshipPortalReturnCreateInput {
-  intakeId?: number | null;
+  intakeId: number;
   reasonCode?: string | null;
   faultCategory?: DropshipReturnFaultCategory | null;
   labelSource?: string | null;
@@ -2612,10 +2614,7 @@ export interface DropshipPortalReturnCreateInput {
   idempotencyKey: string;
 }
 
-export interface DropshipPortalReturnCreateResponse {
-  rma: DropshipReturnDetail;
-  idempotentReplay: boolean;
-}
+export type DropshipPortalReturnCreateResponse = DropshipVendorReturnCreateResponse;
 
 export interface DropshipAdminReturnStatusUpdateInput {
   status: DropshipRmaStatus;
@@ -3914,6 +3913,7 @@ export function buildPortalReturnCreateInput(input: {
   returnTrackingNumber: string;
   vendorNotes: string;
   items: Array<{
+    orderLineIndex: string;
     productVariantId: string;
     quantity: string;
     status: string;
@@ -3921,23 +3921,31 @@ export function buildPortalReturnCreateInput(input: {
 }): DropshipPortalReturnCreateInput {
   const idempotencyKey = normalizeIdempotencyKey(input.idempotencyKey);
   const intakeId = parsePositiveInteger(input.intakeId, "intakeId");
+  if (!Number.isSafeInteger(intakeId)) throw new Error("intakeId is outside the supported integer range.");
   const vendorNotes = optionalTrimmedString(
     input.vendorNotes,
     "vendorNotes",
     5000,
   );
-  const items = input.items.map((item, index) => {
-    const status = item.status.trim() || "requested";
-    if (status.length > 40) {
-      throw new Error(`items.${index}.status must be 40 characters or fewer.`);
+  if (!input.items.length) throw new Error("Select an order line to return.");
+  const selectedLines = new Set<number>();
+  const items = input.items.map((item, index): DropshipPortalReturnCreateItemInput => {
+    const orderLineIndex = parseNonNegativeInteger(item.orderLineIndex, `items.${index}.orderLineIndex`);
+    if (selectedLines.has(orderLineIndex)) throw new Error("Select each order line only once.");
+    selectedLines.add(orderLineIndex);
+    if (item.status.trim() && item.status.trim() !== "requested") {
+      throw new Error(`items.${index}.status must be requested.`);
+    }
+    const productVariantId = parsePositiveInteger(item.productVariantId, `items.${index}.productVariantId`);
+    const quantity = parsePositiveInteger(item.quantity, `items.${index}.quantity`);
+    if (!Number.isSafeInteger(productVariantId) || !Number.isSafeInteger(quantity)) {
+      throw new Error(`items.${index} is outside the supported integer range.`);
     }
     return {
-      productVariantId: parseOptionalPositiveInteger(
-        item.productVariantId,
-        `items.${index}.productVariantId`,
-      ),
-      quantity: parsePositiveInteger(item.quantity, `items.${index}.quantity`),
-      status,
+      orderLineIndex,
+      productVariantId,
+      quantity,
+      status: "requested",
     };
   });
   return {

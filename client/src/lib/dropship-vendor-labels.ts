@@ -82,6 +82,34 @@ export function vendorOrderStatusLabel(status: string | null | undefined): strin
   return labelFrom(VENDOR_ORDER_STATUS_LABELS, status);
 }
 
+// A local "cancelled" intake can still be waiting for the marketplace worker.
+export function vendorIntakeLabel(status: string): string {
+  return status === "cancelled" ? "Closed for fulfillment" : vendorOrderStatusLabel(status);
+}
+
+export function vendorCancellationLabel(status: string | null, platform: string): string | null {
+  const store = vendorPlatformName(platform);
+  switch (status) {
+    case "payment_hold_expired":
+    case "order_intake_rejected":
+      return `Cancellation requested on ${store}.`;
+    case "marketplace_cancellation_processing":
+      return `Cancellation in progress on ${store}.`;
+    case "marketplace_cancellation_retrying":
+      return `Retrying cancellation on ${store}.`;
+    case "marketplace_cancelled":
+      return `Cancellation confirmed on ${store}.`;
+    case "marketplace_cancellation_failed":
+      return `Cancellation failed. Check the order on ${store} and cancel it there if still open.`;
+    case "store_recovery_review":
+      return `Check the order on ${store}. Cancellation is under review.`;
+    case null:
+      return null;
+    default:
+      return `Cancellation unconfirmed. Check the order on ${store}.`;
+  }
+}
+
 /** Tracking sent to the marketplace for one shipment. */
 export const VENDOR_TRACKING_STATUS_LABELS: Labels = Object.freeze({
   queued: "Sending to marketplace",
@@ -581,6 +609,8 @@ export const VENDOR_ERROR_WORDS: Labels = Object.freeze({
   DROPSHIP_SSO_NOT_CONFIGURED: "One-click Card Shellz sign-in isn't available right now. Sign in with your email below.",
   DROPSHIP_STEP_UP_REQUIRED: "Confirm it's you, then try again.",
   DROPSHIP_STEP_UP_METHOD_REQUIRED: "Confirm it's you, then try again.",
+  DROPSHIP_ORDER_REJECTION_NOT_ALLOWED: "We couldn't confirm this order is still available to reject. Close the dialog and reload your orders.",
+  DROPSHIP_ORDER_REJECTION_INTAKE_NOT_FOUND: "This order is no longer available. Close the dialog and reload your orders.",
   DROPSHIP_ORDER_INTAKE_NOT_ACCEPTABLE: "This order can't be changed any more. Reload the page to see where it stands.",
   DROPSHIP_ORDER_PAYMENT_HOLD_EXPIRED: "This order wasn't paid in time and is being cancelled.",
   DROPSHIP_ORDER_INVENTORY_SHORTFALL: "Card Shellz doesn't have enough stock for this order right now.",

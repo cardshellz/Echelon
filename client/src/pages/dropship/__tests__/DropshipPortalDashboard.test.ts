@@ -56,6 +56,7 @@ describe("DropshipPortalDashboard contract", () => {
   });
 
   it("marks held orders in the recent list and counts them on the Orders metric", () => {
+    expect(source).toContain("const now = usePaymentHoldClock(ordersQuery, holdSummaryQuery);");
     expect(source).toContain("const heldDetail = describeHeldOrder(order, now);");
     expect(source).toContain('data-testid="recent-order-hold-detail"');
     expect(source).toContain("`${heldCount} waiting on payment`");

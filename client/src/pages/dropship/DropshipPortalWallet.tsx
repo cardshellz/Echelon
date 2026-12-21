@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useLocation } from "wouter";
+import { Link, useLocation } from "wouter";
 import {
   AlertCircle, ArrowRight, Check, CheckCircle2, ChevronDown, Coins, Copy, CreditCard, History, Info, Landmark, Loader2, RefreshCw, Wallet,
 } from "lucide-react";
@@ -19,6 +19,7 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatFeeRate, quoteWalletFunding } from "@shared/dropship/wallet-funding-fee";
+import type { WalletDepositAttempt, WalletDepositStatus } from "@shared/dropship/wallet-deposit";
 import {
   DropshipApiError,
   buildStripeFundingSetupSessionInput,
@@ -66,6 +67,7 @@ import {
 import {
   CARD_CONFIRMATION_POLL_INTERVAL_MS,
   CARD_CONFIRMATION_POLL_TIMEOUT_MS,
+  DEPOSIT_STATUS_READ_TIMEOUT_MS,
   EMPTY_DRAFT,
   INTRO_VERIFICATION_NOTE,
   LEDGER_REASON_LABELS,
@@ -140,6 +142,8 @@ import {
   planAfterSourceChange,
   planFromWallet,
   previousWalletStep,
+  readDepositAttempt,
+  readDepositStatus,
   readWalletDraft,
   RECOMMENDED_SOURCE_RAIL,
   resolveStripeReturn,
@@ -179,6 +183,7 @@ import { DropshipPortalShell } from "./DropshipPortalShell";
 const WALLET_QUERY_KEY = ["/api/dropship/wallet?limit=50"] as const;
 const ONBOARDING_QUERY_KEY = ["/api/dropship/onboarding/state"] as const;
 const SETTINGS_QUERY_KEY = ["/api/dropship/settings"] as const;
+const DEPOSIT_STATUS_URL = "/api/dropship/wallet/funding/stripe/status";
 const BRAND_BUTTON = "h-10 w-full sm:w-auto bg-[#C060E0] hover:bg-[#a94bc9]";
 const SECTION = "mt-5 rounded-md border border-zinc-200 bg-white p-5";
 
@@ -245,10 +250,12 @@ export default function DropshipPortalWallet() {
   const walletQuery = useQuery<DropshipWalletView>({
     queryKey: WALLET_QUERY_KEY,
     queryFn: async () => adaptWalletView(await fetchJson<unknown>(WALLET_QUERY_KEY[0])),
+    retry: false,
   });
   const onboardingQuery = useQuery<DropshipOnboardingState>({
     queryKey: [...ONBOARDING_QUERY_KEY],
     queryFn: () => fetchJson<DropshipOnboardingState>(ONBOARDING_QUERY_KEY[0]),
+    retry: false,
   });
   const wallet = walletQuery.data ?? null;
   const vendor = onboardingQuery.data?.vendor ?? null;
@@ -261,11 +268,15 @@ export default function DropshipPortalWallet() {
   const [draft, setDraftState] = useState<WalletDraft>(EMPTY_DRAFT);
   const draftRef = useRef<WalletDraft>(EMPTY_DRAFT);
   const [draftLoaded, setDraftLoaded] = useState(false);
+  const [returnedCheckout, setReturnedCheckout] = useState<string | null>(null);
   const [storageFailed, setStorageFailed] = useState(false);
   const vendorId = vendor?.vendorId ?? null;
   useEffect(() => {
     if (vendorId === null || draftLoaded) return;
     const read = readWalletDraft(storageOrNull(), vendorId);
+    // A checkout started during this mount must not poll or consume an
+    // earlier callback while the browser is navigating away.
+    setReturnedCheckout(read.draft.pendingStripe?.attempt?.providerSessionId ?? null);
     draftRef.current = read.draft;
     setDraftState(read.draft);
     setStorageFailed(read.storageFailed);
@@ -298,14 +309,14 @@ export default function DropshipPortalWallet() {
     [wallet, vendorStatus, draft, draftLoaded, now],
   );
 
-  // A Stripe redirect resolves deterministically from the wallet view (a new
-  // or refreshed method of the rail, or a moved ledger mark). After a success
-  // return the page polls until it does or the timeout fires; without a
-  // marker it checks once and says what it could not see.
-  const pending = draft.pendingStripe;
+  // Checkout expiry is a deadline to pay, not to post the credit or a later
+  // reversal. Only method setup uses the old expiry and method polling.
+  const deposit = draft.pendingStripe?.purpose === "deposit" ? draft.pendingStripe : null;
+  const attempt = deposit?.attempt?.providerSessionId === returnedCheckout ? deposit?.attempt : null;
+  const pending = deposit ? null : draft.pendingStripe;
   const pendingLive = isPendingStripeLive(pending, now) ? pending : null;
   const resolution = wallet && pendingLive ? resolveStripeReturn(pendingLive, wallet) : null;
-  const awaiting = stripeReturn?.status === "success" && pendingLive !== null && resolution === null && !confirmationTimedOut;
+  const awaiting = stripeReturn?.kind === "funding_setup" && stripeReturn.status === "success" && pendingLive !== null && resolution === null && !confirmationTimedOut;
   useEffect(() => {
     if (!awaiting) return;
     const timer = window.setTimeout(() => setConfirmationTimedOut(true), CARD_CONFIRMATION_POLL_TIMEOUT_MS);
@@ -318,6 +329,10 @@ export default function DropshipPortalWallet() {
   const handledReturn = useRef(false);
   useEffect(() => {
     if (!wallet || !draftLoaded || handledReturn.current) return;
+    if (deposit || stripeReturn?.kind === "wallet_funding") {
+      handledReturn.current = true;
+      return;
+    }
     // A pending redirect past Stripe's own expiry is discarded silently.
     if (pending && !pendingLive) {
       handledReturn.current = true;
@@ -326,12 +341,9 @@ export default function DropshipPortalWallet() {
     }
     if (stripeReturn?.status === "cancelled") {
       handledReturn.current = true;
-      const purpose = pendingLive?.purpose ?? (stripeReturn.kind === "wallet_funding" ? "deposit" : "manage_add");
+      const purpose = pendingLive?.purpose ?? "manage_add";
       setDraft((current) => ({ ...current, pendingStripe: null }));
-      if (stripeReturn.kind === "wallet_funding") {
-        if (flow?.mode === "flow") setNotice({ scope: "deposit", tone: "info", text: "Payment cancelled. Nothing was charged." });
-        else setReturnBanner({ tone: "info", text: "Payment cancelled. Nothing was charged." });
-      } else if (flow?.mode === "flow" && purpose !== "manage_add") {
+      if (flow?.mode === "flow" && purpose !== "manage_add") {
         const step = scopeForPurpose(purpose);
         setNotice({ scope: step, tone: "info", text: `Nothing was saved. You are back at step ${walletStepNumber(step)}.` });
       } else {
@@ -373,14 +385,6 @@ export default function DropshipPortalWallet() {
         setReturnBanner({ tone: "success", text: added });
         if (method.rail === "stripe_ach" || method.rail === "stripe_card") setNewMethodOffer(method);
       }
-    } else {
-      setDraft((current) => ({ ...current, pendingStripe: null, deposit: "done" }));
-      setReturnBanner({
-        tone: "success",
-        text: pendingLive.rail === "stripe_ach"
-          ? `Transfer started. It shows as on the way once Stripe confirms it and can take ${BANK_SETTLEMENT_PHRASE} to land.`
-          : "Payment received. Your balance updates as soon as Stripe confirms it.",
-      });
     }
     setStripeReturn(null);
     setConfirmationTimedOut(false);
@@ -590,7 +594,10 @@ export default function DropshipPortalWallet() {
         amountCents,
         returnTo: returnPath(),
       });
-      const pendingStripe = buildPendingStripe({ rail, purpose: "deposit", wallet, startedAt: new Date(), expiresAt: response.fundingSession.expiresAt });
+      const attempt = readDepositAttempt(response.fundingSession, rail, amountCents, wallet);
+      const pendingStripe = buildPendingStripe({
+        rail, purpose: "deposit", wallet, attempt, startedAt: new Date(), expiresAt: response.fundingSession.expiresAt,
+      });
       commitDraftBeforeRedirect({ ...draftRef.current, pendingStripe });
       window.location.assign(response.fundingSession.checkoutUrl);
     });
@@ -640,6 +647,7 @@ export default function DropshipPortalWallet() {
     : null;
 
   const currentPurposeScope = pendingLive ? scopeForPurpose(pendingLive.purpose) : null;
+  const onboardingFailed = onboardingQuery.isError || (onboardingQuery.isSuccess && !vendor);
   const confirmation = wallet && pendingLive && stripeReturn?.status === "success" && flow?.mode === "flow" && currentPurposeScope !== null
     ? { scope: currentPurposeScope, rail: pendingLive.rail, timedOut: confirmationTimedOut }
     : null;
@@ -685,7 +693,51 @@ export default function DropshipPortalWallet() {
         {walletErrorText && (
           <Alert variant="destructive" className="mt-5" role="alert">
             <AlertCircle className="h-4 w-4" />
-            <AlertDescription>{walletErrorText}</AlertDescription>
+            <AlertDescription>
+              {walletErrorText}{" "}
+              <Button type="button" variant="outline" size="sm" disabled={walletQuery.isFetching} onClick={() => void walletQuery.refetch()}>
+                Retry wallet
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {onboardingFailed && (
+          <Alert variant="destructive" className="mt-5" role="alert">
+            <AlertCircle className="h-4 w-4" />
+            <AlertDescription>
+              Unable to load your seller account.{" "}
+              <Button type="button" variant="outline" size="sm" disabled={onboardingQuery.isFetching} onClick={() => void onboardingQuery.refetch()}>
+                Retry account
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {attempt && vendorId !== null && (
+          <DepositConfirmation
+            key={attempt.providerSessionId}
+            attempt={attempt}
+            vendorId={vendorId}
+            leftCheckout={stripeReturn?.kind === "wallet_funding" && stripeReturn.status === "cancelled"}
+            onUpdate={(status) => {
+              if (status === "settled" && draft.deposit !== "done") {
+                setDraft((current) => current.pendingStripe?.attempt?.providerSessionId === attempt.providerSessionId
+                  ? { ...current, deposit: "done" } : current);
+              }
+              if (status !== "pending") void walletQuery.refetch();
+            }}
+            onDismiss={() => {
+              setStripeReturn(null);
+              setDraft((current) => ({ ...current, pendingStripe: null }));
+            }}
+          />
+        )}
+        {draftLoaded && !deposit?.attempt && (deposit || stripeReturn?.kind === "wallet_funding") && (
+          <Alert className="mt-5" role="status">
+            <AlertDescription>
+              We cannot identify this checkout. Check wallet activity before starting another deposit.
+            </AlertDescription>
           </Alert>
         )}
 
@@ -696,8 +748,8 @@ export default function DropshipPortalWallet() {
           </Alert>
         )}
 
-        {walletQuery.isLoading || !wallet || !flow ? (
-          !walletErrorText && (
+        {walletQuery.isLoading || !wallet || !flow || onboardingFailed || walletErrorText ? (
+          !walletErrorText && !onboardingFailed && (
             <div className="mt-5 space-y-4">
               <Skeleton className="h-32 w-full" />
               <Skeleton className="h-48 w-full" />
@@ -835,6 +887,78 @@ function storageOrNull(): Storage | null {
   } catch {
     return null;
   }
+}
+
+function DepositConfirmation({ attempt, vendorId, leftCheckout, onUpdate, onDismiss }: {
+  attempt: WalletDepositAttempt;
+  vendorId: number;
+  leftCheckout: boolean;
+  onUpdate: (status: WalletDepositStatus["status"]) => void;
+  onDismiss: () => void;
+}) {
+  const [timedOut, setTimedOut] = useState(false);
+  const depositQuery = useQuery({
+    queryKey: [DEPOSIT_STATUS_URL, vendorId, attempt],
+    queryFn: async ({ signal }) => readDepositStatus(attempt, await fetchJson<unknown>(DEPOSIT_STATUS_URL, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(DEPOSIT_STATUS_READ_TIMEOUT_MS)]),
+      headers: { "X-Dropship-Checkout-Id": attempt.providerSessionId },
+    })),
+    gcTime: 0,
+    staleTime: 0,
+    retry: false,
+    refetchOnWindowFocus: "always",
+    refetchInterval: (query) => !timedOut && query.state.status !== "error"
+      && (query.state.data === "pending" || query.state.data === "processing")
+      ? CARD_CONFIRMATION_POLL_INTERVAL_MS : false,
+  });
+  const status = depositQuery.isFetchedAfterMount && !depositQuery.isError ? depositQuery.data : undefined;
+  const waiting = status === "pending" || status === "processing";
+  useEffect(() => {
+    if (!waiting || timedOut) return;
+    const timer = window.setTimeout(() => setTimedOut(true), CARD_CONFIRMATION_POLL_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [waiting, timedOut]);
+
+  // Repeated reads of the same state must not repeatedly refresh the wallet.
+  const lastStatus = useRef<WalletDepositStatus["status"] | null>(null);
+  useEffect(() => {
+    if (!status || status === lastStatus.current) return;
+    lastStatus.current = status;
+    onUpdate(status);
+  }, [status, onUpdate]);
+
+  const messages: Record<WalletDepositStatus["status"], string> = {
+    pending: leftCheckout
+      ? "You left checkout. Payment is unconfirmed. Check again before starting another deposit."
+      : "Deposit pending. We are waiting for the matching wallet credit.",
+    processing: attempt.rail === "stripe_ach"
+      ? `Transfer started. The deposit is pending and can take ${BANK_SETTLEMENT_PHRASE} to land.`
+      : "Card payment processing. The wallet credit is pending.",
+    settled: "Payment received. The deposit has settled.",
+    cancelled: "Checkout cancelled or expired. No wallet credit was recorded.",
+    failed: "Deposit failed. Check wallet activity before trying again.",
+    reversed: "Deposit reversed in whole or in part. Check wallet activity for the amount.",
+  };
+  const message = depositQuery.isError ? "We could not verify this deposit. Check again before paying again."
+    : status ? messages[status] : "Checking your deposit.";
+  return (
+    <Alert className="mt-5" role="status" data-testid="wallet-funding-return">
+      {status === "settled" ? <CheckCircle2 className="h-4 w-4" /> : <Info className="h-4 w-4" />}
+      <AlertDescription className="space-y-2">
+        <p>{message} {timedOut && waiting && "Automatic checks have paused."}</p>
+        <p>
+          {attempt.currency} · Wallet credit {formatSignedCents(attempt.amountCents)} · Fee {formatSignedCents(attempt.cardFeeCents)} · Total charge {formatSignedCents(attempt.chargedCents)}
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" variant="outline" size="sm" disabled={depositQuery.isFetching}
+            onClick={() => { setTimedOut(false); void depositQuery.refetch(); }}>
+            Check deposit again
+          </Button>
+          <Button type="button" variant="ghost" size="sm" onClick={onDismiss}>Dismiss</Button>
+        </div>
+      </AlertDescription>
+    </Alert>
+  );
 }
 
 function scopeForPurpose(purpose: StripePurpose): WalletFlowStep {
@@ -2702,6 +2826,16 @@ function ActivitySection({ wallet }: { wallet: DropshipWalletView }) {
                 <TableRow key={entry.ledgerEntryId}>
                   <TableCell>
                     <span className="block">{LEDGER_REASON_LABELS[entry.reason]}</span>
+                    {entry.orderLink && (
+                      <Link
+                        href={`${dropshipPortalPath("/orders")}?intakeId=${entry.orderLink.intakeId}`}
+                        className="block text-sm font-medium underline underline-offset-2"
+                      >
+                        {entry.orderLink.orderNumber
+                          ? `Order ${entry.orderLink.orderNumber}`
+                          : `.ops order #${entry.orderLink.intakeId}`}
+                      </Link>
+                    )}
                     {entry.cardFee && (
                       <span className="block text-xs text-zinc-500">
                         {labelFor(entry.fundingMethodId) ? `from ${labelFor(entry.fundingMethodId)} · ` : ""}charged {formatCents(entry.cardFee.chargedCents)}{entry.cardFee.feeCents > 0 ? ` incl. ${formatCents(entry.cardFee.feeCents)} fee (${formatFeeRate(entry.cardFee.feeBps)})` : " (no fee)"}

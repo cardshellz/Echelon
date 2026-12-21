@@ -31,6 +31,10 @@ jobs:
           node-version: 24
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node --test scripts/dropship-stage0/verify-network.test.mjs scripts/dropship-stage0/check-worklist.test.mjs
+      - name: Verify deposit and order identity with synthetic ledger entries
+        run: node --import tsx --test test/dropship-stage0/portal/confirm-deposit.cjs test/dropship-stage0/portal/statement.cjs
+      - name: Verify order actions, deadlines, wallet activity and return retries in offline Chrome
+        run: node node_modules/@playwright/test/cli.js test -c test/dropship-stage0/portal/portal.config.ts --forbid-only
       - name: Verify vendor isolation in offline Chrome across tabs and delayed wallet reads
         run: node node_modules/@playwright/test/cli.js test -c test/dropship-stage0/u01.config.ts --forbid-only
       - name: Verify kernel isolation and rehearse with disposable PostgreSQL 17

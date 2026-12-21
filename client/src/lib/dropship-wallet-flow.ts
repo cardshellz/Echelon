@@ -11,7 +11,13 @@
  */
 
 import { z } from "zod";
-import { formatFeeRate } from "@shared/dropship/wallet-funding-fee";
+import { formatFeeRate, quoteWalletFunding } from "@shared/dropship/wallet-funding-fee";
+import {
+  walletDepositAttemptSchema,
+  walletDepositStatusSchema,
+  type WalletDepositAttempt,
+  type WalletDepositStatus,
+} from "@shared/dropship/wallet-deposit";
 import type { DropshipAutoReloadConfigInput } from "./dropship-ops-surface";
 import {
   BANK_SETTLEMENT_DAYS_PHRASE,
@@ -69,6 +75,8 @@ export const AUTO_RELOAD_OFF_ALLOWED_STATUSES: ReadonlySet<string> = new Set(["o
 /** Polling after a successful Stripe return, bounded so a broken webhook cannot poll forever. */
 export const CARD_CONFIRMATION_POLL_INTERVAL_MS = 3_000;
 export const CARD_CONFIRMATION_POLL_TIMEOUT_MS = 90_000;
+/** Bound one read even when the connection stalls before the first response. */
+export const DEPOSIT_STATUS_READ_TIMEOUT_MS = 15_000;
 
 // ---------------------------------------------------------------------------
 // The draft: browser-local, vendor-scoped, validated on read (spec §1.4)
@@ -89,11 +97,13 @@ const pendingStripeSchema = z.object({
   rail: sourceRailSchema,
   purpose: z.enum(["source", "backup", "deposit", "manage_add"]),
   knownMethods: z.array(z.object({ id: z.number().int().positive(), updatedAt: z.string().min(1) })),
+  // Pre-upgrade drafts contain a ledger snapshot. It is never payment evidence.
   ledgerMark: z.object({
     newestLedgerEntryId: z.number().int().nullable(),
     availableBalanceCents: z.number().int(),
     pendingBalanceCents: z.number().int(),
   }).nullable(),
+  attempt: walletDepositAttemptSchema.optional(),
   startedAt: isoDate,
   expiresAt: isoDate,
 }).strict();
@@ -228,15 +238,12 @@ export function stripStripeReturn(search: string): string {
   return remaining ? `?${remaining}` : "";
 }
 
-/**
- * What to remember before leaving for Stripe: every method id with its
- * `updatedAt` (a re-added instrument refreshes an existing row rather than
- * creating one) and, for a deposit, the ledger mark.
- */
+/** Keep method changes for setup and the exact checkout quote for deposits. */
 export function buildPendingStripe(input: {
   rail: WalletSourceRail;
   purpose: StripePurpose;
   wallet: DropshipWalletView;
+  attempt?: WalletDepositAttempt;
   startedAt: Date;
   /** Stripe's own session expiry as the server echoes it; a null echo falls back to one hour so the draft never lives forever. */
   expiresAt: string | null;
@@ -246,32 +253,47 @@ export function buildPendingStripe(input: {
     rail: input.rail,
     purpose: input.purpose,
     knownMethods: input.wallet.fundingMethods.map((method) => ({ id: method.fundingMethodId, updatedAt: method.updatedAt })),
-    ledgerMark: input.purpose === "deposit"
-      ? {
-        newestLedgerEntryId: input.wallet.recentLedger.reduce<number | null>((max, entry) => (max === null || entry.ledgerEntryId > max ? entry.ledgerEntryId : max), null),
-        availableBalanceCents: input.wallet.account.availableBalanceCents,
-        pendingBalanceCents: input.wallet.account.pendingBalanceCents,
-      }
-      : null,
+    ledgerMark: null,
+    ...(input.purpose === "deposit" && input.attempt ? { attempt: input.attempt } : {}),
     startedAt: input.startedAt.toISOString(),
     expiresAt: input.expiresAt ?? fallbackExpiry,
   };
 }
 
-export type StripeReturnResolution =
-  | { kind: "method"; method: WalletFundingMethod }
-  | { kind: "deposit_seen" }
-  | null;
-
-/** Deterministic, no clock: the redirect's result is a new or refreshed ACTIVE method of the rail, or a moved ledger mark. */
-export function resolveStripeReturn(pending: PendingStripe, wallet: DropshipWalletView): StripeReturnResolution {
-  if (pending.purpose === "deposit") {
-    const mark = pending.ledgerMark;
-    if (!mark) return wallet.recentLedger.length > 0 ? { kind: "deposit_seen" } : null;
-    const newer = wallet.recentLedger.some((entry) => mark.newestLedgerEntryId === null || entry.ledgerEntryId > mark.newestLedgerEntryId);
-    const moved = wallet.account.availableBalanceCents !== mark.availableBalanceCents || wallet.account.pendingBalanceCents !== mark.pendingBalanceCents;
-    return newer || moved ? { kind: "deposit_seen" } : null;
+/** Do not leave the portal if Stripe's quote differs from what the seller reviewed. */
+export function readDepositAttempt(
+  session: unknown, rail: WalletSourceRail, amountCents: number, wallet: DropshipWalletView,
+): WalletDepositAttempt {
+  const parsed = z.object({
+    providerSessionId: z.string(), amountCents: z.number(), cardFeeCents: z.number(),
+    chargedCents: z.number(), currency: z.string(),
+  }).safeParse(session);
+  const result = walletDepositAttemptSchema.safeParse({ ...parsed.data, rail });
+  const quote = quoteWalletFunding({ rail, creditCents: amountCents, cardFeeBps: wallet.cardFundingFeeBps });
+  if (!result.success || result.data.amountCents !== amountCents || result.data.currency !== wallet.account.currency
+    || result.data.cardFeeCents !== quote.feeCents || result.data.chargedCents !== quote.chargedCents) {
+    throw new Error("The checkout details changed. Refresh your wallet and review the deposit again.");
   }
+  return result.data;
+}
+
+/** Reject malformed, stale and cross-tab responses even if the amounts match. */
+export function readDepositStatus(attempt: WalletDepositAttempt, raw: unknown): WalletDepositStatus["status"] {
+  const result = walletDepositStatusSchema.safeParse(raw);
+  if (!result.success || result.data.attempt.providerSessionId !== attempt.providerSessionId
+    || result.data.attempt.rail !== attempt.rail || result.data.attempt.currency !== attempt.currency
+    || result.data.attempt.amountCents !== attempt.amountCents || result.data.attempt.cardFeeCents !== attempt.cardFeeCents
+    || result.data.attempt.chargedCents !== attempt.chargedCents) {
+    throw new Error("The deposit status did not match this checkout.");
+  }
+  return result.data.status;
+}
+
+export type StripeReturnResolution = { kind: "method"; method: WalletFundingMethod } | null;
+
+/** A wallet view can verify method setup. Only the checkout status endpoint can confirm a deposit. */
+export function resolveStripeReturn(pending: PendingStripe, wallet: DropshipWalletView): StripeReturnResolution {
+  if (pending.purpose === "deposit") return null;
   const known = new Map(pending.knownMethods.map((entry) => [entry.id, entry.updatedAt]));
   const candidates = wallet.fundingMethods
     .filter((method) => method.rail === pending.rail && method.status === "active")
