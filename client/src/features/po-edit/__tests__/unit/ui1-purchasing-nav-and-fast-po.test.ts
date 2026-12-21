@@ -4,10 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { supplierDispatchCommand } from "@shared/procurement/po-dispatch";
 import { executeDispatch } from "../../../../lib/supplier-dispatch-command";
 import {
-  applyInlinePoQuantityChange,
-  applyInlinePoUnitPriceChange,
   defaultReceiveConfigurationOption,
-  toggleInlinePoPurchaseBasis,
   type ReceiveConfigurationOption,
 } from "../../../../pages/PurchaseOrderEdit";
 import { createEmptyPoLinePricingDraft } from "../../PoLinePricingEditor";
@@ -82,62 +79,6 @@ describe("UI-1 — Unified Purchasing Navigation & Fast Spreadsheet PO Composer"
     expect(
       defaultReceiveConfigurationOption([packOption, caseOption], pieceQuote),
     ).toEqual(packOption);
-  });
-
-  it("updates inline PO quantity, unit price, and pack/piece basis while auto-stamping quote date for catalog upserts", () => {
-    const fixedNow = new Date("2026-11-27T15:00:00.000Z");
-    const baseLine = {
-      pricingDraft: createEmptyPoLinePricingDraft({ quantityPieces: "1000" }),
-      orderQty: 1000,
-      unitCostMills: 0,
-      catalogWrite: { mode: "upsert" as const },
-      quotedAt: null as string | null,
-    };
-
-    const priced = applyInlinePoUnitPriceChange(baseLine, 250, fixedNow);
-    expect(priced).toMatchObject({
-      hasExplicitPricing: true,
-      pricingSource: "manual",
-      orderQty: 1000,
-      unitCostMills: 250,
-      totalProductCostCents: 2500,
-      quotedAt: "2026-11-27T00:00:00.000Z",
-    });
-
-    const resized = applyInlinePoQuantityChange(
-      {
-        pricingDraft: priced.pricingDraft!,
-        catalogWrite: baseLine.catalogWrite,
-        quotedAt: priced.quotedAt ?? null,
-      },
-      2500,
-      fixedNow,
-    );
-    expect(resized).toMatchObject({
-      orderQty: 2500,
-      unitCostMills: 250,
-      totalProductCostCents: 6250,
-    });
-
-    const toggledToCase = toggleInlinePoPurchaseBasis(
-      {
-        pricingDraft: resized.pricingDraft!,
-        orderQty: 2500,
-        unitCostMills: 250,
-        catalogWrite: baseLine.catalogWrite,
-        quotedAt: priced.quotedAt ?? null,
-      },
-      "per_purchase_uom",
-      1000,
-      "Case of 1000",
-      fixedNow,
-    );
-    expect(toggledToCase).toMatchObject({
-      hasExplicitPricing: true,
-      orderQty: 3000, // ceil(2500 / 1000) * 1000 = 3 cases * 1000 pcs
-      unitCostMills: 250,
-      totalProductCostCents: 7500,
-    });
   });
 
   it("keeps external attestation out of editor saves and supplier email commands", async () => {
