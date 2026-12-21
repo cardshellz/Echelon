@@ -246,14 +246,16 @@ function projectSupplierAndShipment(data: z.infer<typeof inputSchema>): PoLineLa
   return { status: "complete", lines, poLevelAdjustmentCents: adjustment };
 }
 
-/** Display-only half-up rounding to six decimals. Exact line cents remain the
- * authority; this rate must never be multiplied back to create a posting. */
+/** Display-only half-up rounding. Large PO quantities can require eight decimals.
+ * Exact line cents remain authoritative. Never post a rounded display rate. */
 export function formatLandedCostPerPiece(
   amountCents: number,
   pieces: number,
   currency: string,
+  decimals: 6 | 8 = 6,
 ): string | null {
   if (
+    (decimals !== 6 && decimals !== 8) ||
     !Number.isSafeInteger(amountCents) ||
     !Number.isSafeInteger(pieces) ||
     pieces <= 0 ||
@@ -263,16 +265,17 @@ export function formatLandedCostPerPiece(
   const signed = BigInt(amountCents);
   const magnitude = signed < BigInt(0) ? -signed : signed;
   const divisor = BigInt(pieces);
-  const micros = (magnitude * BigInt(10000) + divisor / BigInt(2)) / divisor;
-  const whole = micros / BigInt(1000000);
-  const fraction = String(micros % BigInt(1000000)).padStart(6, "0");
+  const scale = decimals === 6 ? BigInt(1_000_000) : BigInt(100_000_000);
+  const rate = (magnitude * (scale / BigInt(100)) + divisor / BigInt(2)) / divisor;
+  const whole = rate / scale;
+  const fraction = String(rate % scale).padStart(decimals, "0");
   const displayWhole =
     signed < BigInt(0) ? (whole === BigInt(0) ? -0 : -whole) : whole;
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency,
-    minimumFractionDigits: 6,
-    maximumFractionDigits: 6,
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
   })
     .formatToParts(displayWhole)
     .map((part) => (part.type === "fraction" ? fraction : part.value))

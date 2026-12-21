@@ -8,7 +8,8 @@ import { FinancialCommandRequestError } from "@/lib/financial-command";
 import { useAuth } from "@/lib/auth";
 import { PurchaseOrderEntryRecoveryNotice } from "@/features/purchasing/PurchaseOrderEntryRecovery";
 import { parseSupplierSaveResult } from "@/lib/supplier-dispatch";
-import { CompactPoLineTable } from "@/features/po-edit/CompactPoLineTable";
+import { inlineQuotePatch, priceInputValue, priceView, purchasePack, quoteAmounts, withOrderQuantity, withPriceInput } from "@/features/po-edit/inline-pricing";
+import { linePieceCosts, packagingChange } from "@/features/po-edit/line-costs";
 // PurchaseOrderEdit.tsx
 //
 // Full-page PO editor for Spec A. Mounts at /purchase-orders/new and
@@ -35,10 +36,8 @@ import { CompactPoLineTable } from "@/features/po-edit/CompactPoLineTable";
 
 import { useEffect, useMemo, useRef, useState, type WheelEvent } from "react";
 import {
-  dollarsToCents,
   dollarsToMills,
   millsToDollarString,
-  formatMills,
   millsToCents,
   centsToMills,
   computeLineTotalCentsFromMills,
@@ -54,7 +53,6 @@ import {
   Table,
   TableHeader,
   TableBody,
-  TableFooter,
   TableHead,
   TableRow,
   TableCell,
@@ -99,15 +97,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
-import {
   PoLinePricingEditor,
   createEmptyPoLinePricingDraft,
-  createPerPiecePricingDraft,
   createVendorCatalogPricingDraft,
   evaluatePoLinePricingDraft,
   formatVendorCatalogQuote,
@@ -205,6 +196,7 @@ type LineDraft = RetainedCharges & {
   // 0 or undefined for non-product lines.
   totalProductCostCents?: number;
   packagingCostCents?: number;
+  packagingError?: string;
   vendorProductId?: number | null;
   catalogWrite?: {
     mode: "upsert";
@@ -437,60 +429,30 @@ function UnitCostInput({
   );
 }
 
-// Dollar input for total product cost (Spec F Phase 1).
-// Works with integer cents (not mills). Accepts dollar strings like
-// "11600.00" and converts to cents. 2 decimal places max.
-function DollarInput({
-  cents,
-  onChangeCents,
-  ariaLabel,
-  className,
-}: {
+function PackagingTotalInput({ cents, onChange, ariaLabel, error }: {
   cents: number;
-  onChangeCents: (cents: number) => void;
+  onChange: (patch: ReturnType<typeof packagingChange>) => void;
   ariaLabel: string;
-  className?: string;
+  error?: string;
 }) {
-  const [buffer, setBuffer] = useState<string>(() =>
-    cents > 0 ? exactMoneyAsInput(cents, 2) : "",
-  );
-  const [focused, setFocused] = useState(false);
-
-  useEffect(() => {
-    if (!focused) {
-      setBuffer(cents > 0 ? exactMoneyAsInput(cents, 2) : "");
-    }
-  }, [cents, focused]);
-
+  // The text preserves partial keystrokes. Only validated integer cents
+  // contribute to the purchase order and its per-piece preview.
+  const [input, setInput] = useState<string | null>(null);
   return (
     <Input
       inputMode="decimal"
-      value={buffer}
-      className={className}
-      onFocus={() => setFocused(true)}
-      onChange={(e) => {
-        const raw = e.target.value;
-        // Allow digits, single dot, up to 2 fractional digits.
-        if (/^\d*\.?\d{0,2}$/.test(raw) || raw === "") {
-          setBuffer(raw);
-        }
+      placeholder="0.00"
+      className="h-9 w-full pl-5 pr-2 text-right tabular-nums"
+      value={input ?? (cents > 0 ? exactMoneyAsInput(cents, 2) : "")}
+      onChange={event => {
+        const next = event.target.value;
+        setInput(next);
+        onChange(packagingChange(next));
       }}
-      onBlur={() => {
-        setFocused(false);
-        try {
-          const nextCents = dollarsToCents(buffer);
-          setBuffer(nextCents > 0 ? exactMoneyAsInput(nextCents, 2) : "");
-          if (nextCents !== cents) onChangeCents(nextCents);
-        } catch {
-          setBuffer(cents > 0 ? exactMoneyAsInput(cents, 2) : "");
-        }
-      }}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") {
-          (e.target as HTMLInputElement).blur();
-        }
-      }}
+      onBlur={() => { if (!error) setInput(null); }}
+      onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }}
       aria-label={ariaLabel}
+      aria-invalid={Boolean(error)}
     />
   );
 }
@@ -504,34 +466,6 @@ function formatCents(cents: number | null | undefined): string {
 // shared money helpers reject negatives (they were designed for per-unit
 // cost which is always >= 0). These wrappers handle the sign and delegate
 // to the authoritative shared helpers for the magnitude.
-
-// Compute per-unit mills from total cents and qty. Returns null when qty
-// is 0 or not yet entered (prevents divide-by-zero). Pure integer math.
-function perUnitMillsFromCents(totalCents: number, qty: number): number | null {
-  if (!Number.isSafeInteger(qty) || qty <= 0 || !Number.isSafeInteger(totalCents) || totalCents < 0) return null;
-  const totalMills = BigInt(totalCents) * BigInt(100);
-  const quantity = BigInt(qty);
-  const rounded = (totalMills + quantity / BigInt(2)) / quantity;
-  return rounded <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(rounded) : null;
-}
-
-// Full-precision per-unit dollar string (up to 6 decimal places).
-// Used for tooltip display. Pure integer math, no floats.
-function perUnitFullPrecisionDollars(millsValue: number | null): string {
-  if (millsValue === null) return "—";
-  const m = Math.max(0, Math.round(millsValue));
-  // We want up to 6 decimals. mills is 4-decimal precision.
-  // For the tooltip, show the exact mills value as a dollar string.
-  const whole = Math.floor(m / 10000);
-  const frac = m - whole * 10000;
-  return `$${whole}.${String(frac).padStart(4, "0")}`;
-}
-
-// Per-unit display helper: returns "—" for null, "$X.XXXX" otherwise.
-function formatPerUnit(millsValue: number | null): string {
-  if (millsValue === null) return "—";
-  return formatMills(Math.max(0, Math.round(millsValue)));
-}
 
 function signedMillsToDollarString(mills: number): string {
   if (mills < 0) return `-${millsToDollarString(-mills)}`;
@@ -585,7 +519,7 @@ function optionalNonnegativeCentsString(value: unknown): string {
 function pricingDraftFromStoredLine(
   line: any,
   orderQty: number,
-  fallbackUnitCostMills: number,
+  storedProductCents: number,
 ): PoLinePricingEditorDraft {
   switch (line?.pricingBasis) {
     case "per_piece":
@@ -609,16 +543,13 @@ function pricingDraftFromStoredLine(
         quotedTotalDollars: optionalNonnegativeCentsString(line.quotedTotalCents),
       });
     default:
-      // A legacy_unknown product line has no original quote provenance to
-      // reconstruct. Present its current normalized unit cost as an explicit
-      // per-piece convenience draft; it is persisted only after the operator
-      // edits or confirms it and then submits the PO.
-      return createPerPiecePricingDraft(
-        Number.isSafeInteger(orderQty) && orderQty > 0 ? orderQty : 1,
-        Number.isSafeInteger(fallbackUnitCostMills) && fallbackUnitCostMills >= 0
-          ? fallbackUnitCostMills
-          : 0,
-      );
+      // A rounded convenience rate can lose cents on a large order.
+      // Show the recorded amount without asserting how it was quoted.
+      return createEmptyPoLinePricingDraft({
+        basis: "extended_total",
+        quantityPieces: optionalPositiveIntegerString(orderQty),
+        quotedTotalDollars: optionalNonnegativeCentsString(storedProductCents),
+      });
   }
 }
 
@@ -629,12 +560,6 @@ function pricingSourceFromStoredLine(value: unknown): PricingSource {
     value === "legacy"
     ? value
     : "legacy";
-}
-
-function pricingBasisLabel(basis: PoLinePricingEditorDraft["basis"]): string {
-  if (basis === "per_purchase_uom") return "Case / pack quote";
-  if (basis === "extended_total") return "Extended quote";
-  return "Per-item quote";
 }
 
 function pricingSourceLabel(source: PricingSource | null): string {
@@ -833,6 +758,16 @@ export function receiveConfigurationOptionName(
   return option.name ?? option.sku ?? `Variant ${option.variantId}`;
 }
 
+// Keep the full catalog description in the menu. The receiving breakdown
+// below the closed field already states the number of pieces in each unit.
+function receiveTriggerLabel(option: ReceiveConfigurationOption): string {
+  const name = receiveConfigurationOptionName(option);
+  const suffix = /\s+\(([\d,]+)\s+[^()]+\)$/.exec(name);
+  return suffix && suffix[1].replaceAll(",", "") === String(option.unitsPerVariant)
+    ? name.slice(0, suffix.index)
+    : name;
+}
+
 export function receiveConfigurationOptionLabel(
   option: ReceiveConfigurationOption,
 ): string {
@@ -869,140 +804,6 @@ export function defaultReceiveConfigurationOption(
     return options[options.length - 1];
   }
   return options[0];
-}
-
-export function todayQuoteTimestampIso(now: Date = new Date()): string {
-  return `${now.toISOString().slice(0, 10)}T00:00:00.000Z`;
-}
-
-export function applyInlinePoQuantityChange(
-  line: Pick<LineDraft, "pricingDraft" | "catalogWrite" | "quotedAt">,
-  nextQuantity: number,
-  now: Date = new Date(),
-): Partial<LineDraft> {
-  const safeQty = Math.max(1, Math.floor(Number(nextQuantity) || 1));
-  const current = line.pricingDraft ?? createEmptyPoLinePricingDraft();
-  const nextDraft: PoLinePricingEditorDraft =
-    current.basis === "per_purchase_uom"
-      ? { ...current, uomQuantity: String(safeQty) }
-      : { ...current, quantityPieces: String(safeQty) };
-  const evaluation = evaluatePoLinePricingDraft(nextDraft);
-  return {
-    pricingDraft: nextDraft,
-    orderQty: evaluation.normalized
-      ? evaluation.normalized.orderQty
-      : current.basis === "per_purchase_uom"
-        ? safeQty * Math.max(1, Number(current.piecesPerUom) || 1)
-        : safeQty,
-    ...(evaluation.normalized
-      ? {
-          hasExplicitPricing: true,
-          preserveLegacyPricing: false,
-          pricingSource: "manual" as const,
-          unitCostMills: evaluation.normalized.unitCostMills,
-          totalProductCostCents: evaluation.normalized.totalProductCostCents,
-          ...(line.catalogWrite && !line.quotedAt
-            ? { quotedAt: todayQuoteTimestampIso(now) }
-            : {}),
-        }
-      : {}),
-  };
-}
-
-export function applyInlinePoUnitPriceChange(
-  line: Pick<LineDraft, "pricingDraft" | "orderQty" | "catalogWrite" | "quotedAt">,
-  nextMills: number,
-  now: Date = new Date(),
-): Partial<LineDraft> {
-  const safeMills = Math.max(0, Math.round(Number(nextMills) || 0));
-  const dollarStr = millsToDollarString(safeMills);
-  const baseDraft =
-    line.pricingDraft ??
-    createEmptyPoLinePricingDraft({
-      quantityPieces: String(Math.max(1, Number(line.orderQty) || 1)),
-    });
-  const nextDraft: PoLinePricingEditorDraft =
-    baseDraft.basis === "per_purchase_uom"
-      ? {
-          ...baseDraft,
-          purchaseUom: baseDraft.purchaseUom.trim() || "case",
-          uomQuantity: String(Math.max(1, Number(baseDraft.uomQuantity) || 1)),
-          piecesPerUom: String(Math.max(1, Number(baseDraft.piecesPerUom) || 1)),
-          pricePerUomDollars: dollarStr,
-        }
-      : {
-          ...baseDraft,
-          basis: "per_piece",
-          quantityPieces: String(Math.max(1, Number(baseDraft.quantityPieces || line.orderQty) || 1)),
-          unitPriceDollars: dollarStr,
-          quotedTotalDollars: "",
-        };
-  return {
-    ...normalizedPricingPatch(nextDraft, "manual"),
-    ...(line.catalogWrite && !line.quotedAt
-      ? { quotedAt: todayQuoteTimestampIso(now) }
-      : {}),
-  };
-}
-
-export function toggleInlinePoPurchaseBasis(
-  line: Pick<LineDraft, "pricingDraft" | "orderQty" | "unitCostMills" | "catalogWrite" | "quotedAt">,
-  targetBasis: "per_piece" | "per_purchase_uom",
-  packUnits: number,
-  packLabel = "case",
-  now: Date = new Date(),
-): Partial<LineDraft> {
-  const safePackUnits = Math.max(1, Math.floor(Number(packUnits) || 1));
-  const current =
-    line.pricingDraft ??
-    createEmptyPoLinePricingDraft({
-      quantityPieces: String(Math.max(1, Number(line.orderQty) || 1)),
-    });
-  const currentPieces = Math.max(1, Number(line.orderQty) || 1);
-  const currentPerPieceMills = Math.max(0, Math.round(Number(line.unitCostMills) || 0));
-
-  let nextDraft: PoLinePricingEditorDraft;
-  if (targetBasis === "per_purchase_uom" && safePackUnits > 1) {
-    const uomQty = Math.max(1, Math.ceil(currentPieces / safePackUnits));
-    const perPackMills = currentPerPieceMills * safePackUnits;
-    nextDraft = {
-      ...current,
-      basis: "per_purchase_uom",
-      purchaseUom: packLabel.trim() || "case",
-      uomQuantity: String(uomQty),
-      piecesPerUom: String(safePackUnits),
-      pricePerUomDollars: perPackMills > 0 ? millsToDollarString(perPackMills) : current.pricePerUomDollars,
-    };
-  } else {
-    nextDraft = {
-      ...current,
-      basis: "per_piece",
-      quantityPieces: String(currentPieces),
-      unitPriceDollars: currentPerPieceMills > 0 ? millsToDollarString(currentPerPieceMills) : current.unitPriceDollars,
-    };
-  }
-
-  const evaluation = evaluatePoLinePricingDraft(nextDraft);
-  return {
-    pricingDraft: nextDraft,
-    orderQty: evaluation.normalized
-      ? evaluation.normalized.orderQty
-      : targetBasis === "per_purchase_uom"
-        ? Math.max(1, Number(nextDraft.uomQuantity) || 1) * safePackUnits
-        : currentPieces,
-    ...(evaluation.normalized
-      ? {
-          hasExplicitPricing: true,
-          preserveLegacyPricing: false,
-          pricingSource: "manual" as const,
-          unitCostMills: evaluation.normalized.unitCostMills,
-          totalProductCostCents: evaluation.normalized.totalProductCostCents,
-          ...(line.catalogWrite && !line.quotedAt
-            ? { quotedAt: todayQuoteTimestampIso(now) }
-            : {}),
-        }
-      : {}),
-  };
 }
 
 /**
@@ -1081,19 +882,11 @@ function normalizedPricingPatch(
   pricingDraft: PoLinePricingEditorDraft,
   pricingSource?: PricingSource,
 ): Partial<LineDraft> {
-  const evaluation = evaluatePoLinePricingDraft(pricingDraft);
   return {
-    pricingDraft,
+    ...quoteAmounts(pricingDraft),
     hasExplicitPricing: true,
     preserveLegacyPricing: false,
     ...(pricingSource ? { pricingSource } : {}),
-    ...(evaluation.normalized
-      ? {
-          orderQty: evaluation.normalized.orderQty,
-          unitCostMills: evaluation.normalized.unitCostMills,
-          totalProductCostCents: evaluation.normalized.totalProductCostCents,
-        }
-      : {}),
   };
 }
 
@@ -1504,7 +1297,7 @@ function PurchaseOrderEditor() {
             ? computeLineTotalCentsFromMills(unitCostMills, qty)
             : 0;
       const pricingDraft =
-        lineType === "product" ? pricingDraftFromStoredLine(l, qty, unitCostMills) : null;
+        lineType === "product" ? pricingDraftFromStoredLine(l, qty, totalProductCostCents) : null;
       const hasExplicitPricing =
         lineType === "product" && isExplicitVendorQuoteBasis(l.pricingBasis);
       const normalizedPricing = pricingDraft
@@ -1588,7 +1381,12 @@ function PurchaseOrderEditor() {
   }, [existingPo, reloadCount]);
 
   // ── Totals ────────────────────────────────────────────────────────────
-  const totals = useMemo(() => draftTotals(lines, existingPo), [lines, existingPo]);
+  const totals = useMemo(() => {
+    const incomplete = lines.some(line => line.lineType === "product" && line.productId &&
+      (line.packagingError || (!line.hasExplicitPricing && !line.preserveLegacyPricing) ||
+        !line.pricingDraft || !evaluatePoLinePricingDraft(line.pricingDraft).normalized));
+    return incomplete ? null : draftTotals(lines, existingPo);
+  }, [lines, existingPo]);
 
   // ── Receive As options ───────────────────────────────────────
   //
@@ -1676,6 +1474,10 @@ function PurchaseOrderEditor() {
       if (l.lineType === "product") {
         if (!l.productId) {
           errors[l.clientId] = "Pick a product";
+          continue;
+        }
+        if (l.packagingError) {
+          errors[l.clientId] = l.packagingError;
           continue;
         }
         const receiveError = productLineReceiveConfigurationError(
@@ -1805,6 +1607,7 @@ function PurchaseOrderEditor() {
 
       if (l.lineType === "product") {
         if (!l.productId) return `${label}: pick a product.`;
+        if (l.packagingError) return `${label}: ${l.packagingError}`;
         const receiveError = productLineReceiveConfigurationError(
           l,
           receiveOptionsByProductId.get(Number(l.productId)),
@@ -1906,6 +1709,7 @@ function PurchaseOrderEditor() {
           };
 
           if (l.lineType === "product") {
+            if (l.packagingError) throw new Error(`Line ${index + 1}: ${l.packagingError}`);
             if (!l.expectedReceiveVariantId) {
               throw new Error(
                 `Line ${index + 1}: choose how it is received. The receive `
@@ -2122,7 +1926,7 @@ function PurchaseOrderEditor() {
   }
 
   return (
-    <div className="p-4 md:p-6 space-y-4 max-w-5xl mx-auto">
+    <div className="mx-auto max-w-6xl min-w-0 space-y-2 p-3 md:space-y-3 md:p-5">
       {recoveryPanel}
       {draftStale && <div role="alert" className="space-y-2 rounded-lg border p-4">
         <p>The saved order changed. Your entries are still here for comparison. Review the latest purchase before making a new edit.</p>
@@ -2131,7 +1935,7 @@ function PurchaseOrderEditor() {
       {existingPoError && !readbackRequired && !draftStale && <div role="alert" className="rounded-lg border p-4 space-y-2"><p>The current purchase order could not be loaded. Reload it before making a change.</p><Button variant="outline" onClick={() => void refetchExistingPo()}>Retry purchase load</Button></div>}
       {readbackRequired && <div role="alert" className="rounded-lg border p-4 space-y-2"><p>The purchase request was confirmed. Load the current draft before making another change.</p><Button variant="outline" onClick={() => void refreshConfirmedDraft()}>Reload confirmed purchase</Button></div>}
       {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-xl md:text-2xl font-bold flex items-center gap-2">
             <ShoppingCart className="h-5 w-5 md:h-6 md:w-6" />
@@ -2149,29 +1953,31 @@ function PurchaseOrderEditor() {
               {firstValidationHint}
             </span>
           )}
-          <Button variant="ghost" onClick={handleCancel} disabled={saving}>
-            Cancel
-          </Button>
-          <Button
-            variant="secondary"
-            onClick={handleSaveDraft}
-            disabled={!canSaveDraft}
-          >
-            Save draft
-          </Button>
-          <Button
-            onClick={handleSaveAndReview}
-            disabled={!canSave}
-          >
-            {isSoloFastTrack ? "Save & Review" : "Submit for Approval"}
-          </Button>
+          <div className="hidden items-center gap-2 md:flex">
+            <Button variant="ghost" onClick={handleCancel} disabled={saving}>
+              Cancel
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={handleSaveDraft}
+              disabled={!canSaveDraft}
+            >
+              Save draft
+            </Button>
+            <Button
+              onClick={handleSaveAndReview}
+              disabled={!canSave}
+            >
+              {isSoloFastTrack ? "Save & Review" : "Submit for Approval"}
+            </Button>
+          </div>
         </div>
       </div>
 
-      <fieldset disabled={editorBlocked} className="contents">
+      <fieldset disabled={editorBlocked} className="min-w-0 space-y-2 md:space-y-3">
       {/* Vendor card */}
       <Card>
-        <CardContent className="p-4 space-y-3">
+        <CardContent className="space-y-1 px-3 py-2 md:px-4 md:py-3">
           {isEditMode ? <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <p className="text-sm text-muted-foreground">Supplier</p>
@@ -2193,7 +1999,7 @@ function PurchaseOrderEditor() {
                 id="new-po-supplier"
                 variant="outline"
                 role="combobox"
-                className="w-full justify-between h-11 font-normal"
+                className="w-full min-w-0 justify-between h-11 font-normal"
               >
                 <span className="truncate">
                   {selectedVendor
@@ -2203,7 +2009,7 @@ function PurchaseOrderEditor() {
                 <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
               </Button>
             </PopoverTrigger>
-            <PopoverContent className="w-[--radix-popover-trigger-width] p-0" align="start">
+            <PopoverContent className="w-[min(30rem,calc(100vw-2rem))] p-0" align="start">
               <Command shouldFilter={false}>
                 <CommandInput
                   placeholder="Search vendors..."
@@ -2268,7 +2074,7 @@ function PurchaseOrderEditor() {
           </>}
 
           {selectedVendor && (
-            <div className="text-xs text-muted-foreground flex flex-wrap gap-3 pt-1">
+            <div className="text-xs text-muted-foreground flex flex-wrap gap-x-3">
               {selectedVendor.paymentTermsDays != null && (
                 <span>
                   Terms: {selectedVendor.paymentTermsType || "net"}{" "}
@@ -2293,12 +2099,8 @@ function PurchaseOrderEditor() {
       {/* Lines editor */}
       <Card className="overflow-hidden">
         <CardContent className="p-0">
-          {/* Section header — matches Variant A mockup */}
-          <div className="px-5 py-4 border-b border-border flex items-center justify-between">
-            <div>
-              <h3 className="font-semibold">Lines</h3>
-              <p className="text-xs text-muted-foreground mt-0.5">Enter totals from the vendor invoice. Per-unit costs are computed.</p>
-            </div>
+          <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2 sm:py-2.5">
+            <h3 className="font-semibold">Lines</h3>
             <div className="inline-flex items-stretch">
               <Button
                 size="sm"
@@ -2348,9 +2150,9 @@ function PurchaseOrderEditor() {
             </div>
           </div>
 
-          <div className="p-4 space-y-3">
+          <div className="space-y-2 pb-2.5">
           {lines.length === 0 ? (
-            <div className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground">
+            <div className="p-6 text-center text-sm text-muted-foreground">
               {selectedVendor
                 ? "Add a line to get started."
                 : "Select a vendor first."}
@@ -2371,34 +2173,20 @@ function PurchaseOrderEditor() {
                 return (
                   <>
                     {productLines.length > 0 && (
-                      <CompactPoLineTable>
+                      <div className="ec-po-lines">
+                        <Table className="ec-po-entry" aria-label="Purchase order lines">
                           <TableHeader>
-                            <TableRow className="bg-muted border-b border-border hover:bg-muted">
-                              <TableHead className="text-xs uppercase tracking-wide text-muted-foreground font-medium px-5 py-2.5">
-                                SKU
-                              </TableHead>
-                              <TableHead className="text-xs uppercase tracking-wide text-muted-foreground font-medium text-right w-32 px-3 py-2.5">
-                                Order Qty
-                              </TableHead>
-                              <TableHead className="text-xs uppercase tracking-wide text-muted-foreground font-medium w-48 px-3 py-2.5">
-                                Receive As
-                              </TableHead>
-                              <TableHead className="text-xs uppercase tracking-wide text-muted-foreground font-medium text-right w-44 px-3 py-2.5">
-                                <div>Unit Price ($)</div>
-                                <div className="text-xs font-normal text-muted-foreground normal-case">type inline or open quote</div>
-                              </TableHead>
-                              <TableHead className="text-xs uppercase tracking-wide text-muted-foreground font-medium text-right w-36 px-3 py-2.5">
-                                <div>Packaging</div>
-                                <div className="text-xs font-normal text-muted-foreground normal-case">$ per unit shown below</div>
-                              </TableHead>
-                              <TableHead className="text-xs uppercase tracking-wide text-muted-foreground font-medium text-right w-36 px-3 py-2.5">
-                                <div>Total Cost</div>
-                                <div className="text-xs font-normal text-muted-foreground normal-case">$ per unit shown below</div>
-                              </TableHead>
-                              <TableHead className="w-10 px-2 py-2.5"></TableHead>
+                            <TableRow className="bg-muted">
+                              <TableHead className="pl-4">Product</TableHead>
+                              <TableHead className="text-right">Quantity</TableHead>
+                              <TableHead>Receive as</TableHead>
+                              <TableHead className="text-right">Product price</TableHead>
+                              <TableHead className="text-right">Packaging total</TableHead>
+                              <TableHead className="text-right">Line total</TableHead>
+                              <TableHead><span className="sr-only">Actions</span></TableHead>
                             </TableRow>
                           </TableHeader>
-                          <TableBody className="divide-y divide-border">
+                          <TableBody>
                             {productLines.map((line) => {
                               const lineIdx = lines.indexOf(line);
                               return (
@@ -2425,29 +2213,12 @@ function PurchaseOrderEditor() {
                               );
                             })}
                           </TableBody>
-                          <TableFooter className="bg-muted/50 border-t border-border">
-                            <TableRow className="hover:bg-muted/50">
-                              <TableCell colSpan={5} className="px-5 py-3">
-                                <Button variant="ghost"
-                                  className="inline-flex items-center gap-1.5 text-sm font-medium"
-                                  onClick={() => addLine("product")}
-                                  disabled={!selectedVendor}
-                                  type="button"
-                                >
-                                  <span>+</span> Add product
-                                </Button>
-                              </TableCell>
-                              <TableCell className="px-3 py-3 text-right font-mono font-semibold text-foreground tabular-nums">
-                                {totals ? formatCents(totals.productSubtotalCents) : "Check amounts"}
-                              </TableCell>
-                              <TableCell></TableCell>
-                            </TableRow>
-                          </TableFooter>
-                      </CompactPoLineTable>
+                        </Table>
+                      </div>
                     )}
 
                     {nonProductLines.length > 0 && (
-                      <div className="space-y-2">
+                      <div className="space-y-2 px-3 pt-2 sm:px-4">
                         {nonProductLines.map((line) => {
                           const lineIdx = lines.indexOf(line);
                           const err = lineErrors[line.clientId];
@@ -2480,7 +2251,7 @@ function PurchaseOrderEditor() {
             </div>
           )}
 
-          <div className="pt-2 border-t text-right space-y-1">
+          <div className="mx-3 space-y-1 border-t pt-2 text-right sm:mx-4">
             {!totals ? <p role="alert">Check the draft amounts before saving.</p> : totals.hasNonProductLines ? (
               // Mixed-type PO: render the full breakdown so the user can
               // verify discount / fee / tax / adjustment math line by line.
@@ -2580,7 +2351,7 @@ function PurchaseOrderEditor() {
       {/* Advanced */}
       <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
         <Card>
-          <CardContent className="p-4">
+          <CardContent className="px-2 py-1">
             <CollapsibleTrigger asChild>
               <Button variant="ghost" className="w-full justify-between">
                 <span>Advanced options</span>
@@ -2670,7 +2441,7 @@ function PurchaseOrderEditor() {
 
       </fieldset>
       {/* Sticky action bar on mobile */}
-      <div className="md:hidden sticky bottom-0 bg-background border-t pt-2 flex gap-2">
+      <div className="md:hidden sticky bottom-0 bg-background border-t pt-2 flex gap-1 [&>button]:px-2">
         <Button variant="ghost" onClick={handleCancel} disabled={saving} className="flex-1">
           Cancel
         </Button>
@@ -3005,21 +2776,19 @@ function ProductLineTableRow({
     activeNormalizedPricing?.totalProductCostCents ??
     (Number(line.totalProductCostCents) || 0);
   const packaging = Number(line.packagingCostCents) || 0;
-  const lineTotalCents = draftLineCents({ ...line, totalProductCostCents: totalProduct });
+  const lineTotalCents = !line.packagingError && (activeNormalizedPricing || (line.preserveLegacyPricing && pricingEvaluation.normalized))
+    ? draftLineCents({ ...line, totalProductCostCents: totalProduct }) : null;
   const { discountCents, taxCents } = retainedCharges(line);
 
-  // Per-unit values (mills) for below-input microcopy.
   const qty = activeNormalizedPricing?.orderQty ?? (Number(line.orderQty) || 0);
-  const productPerUnit =
-    activeNormalizedPricing?.unitCostMills ?? perUnitMillsFromCents(totalProduct, qty);
-  const packagingPerUnit = perUnitMillsFromCents(packaging, qty);
-  const totalPerUnit = lineTotalCents === null ? null : perUnitMillsFromCents(lineTotalCents, qty);
+  const pieceCosts = lineTotalCents === null ? [] : linePieceCosts({
+    productCents: totalProduct, packagingCents: packaging, discountCents, taxCents, totalCents: lineTotalCents,
+  }, qty);
   const expectedReceiveUnits = Math.max(
     1,
     Number(line.expectedReceiveUnitsPerVariant || 1),
   );
 
-  const hasError = Boolean(error);
   const hasProduct = Boolean(line.productId);
   const chosenReceiveOption =
     receiveOptions?.status === "ready"
@@ -3027,6 +2796,48 @@ function ProductLineTableRow({
           (option) => option.variantId === line.expectedReceiveVariantId,
         ) ?? null
       : null;
+  // A view switch must not modify an approved catalog price, quote metadata,
+  // the ordered quantity or the selected receiving variant. A new quote
+  // replaces this view automatically when the SKU or quote details change.
+  const [priceSelection, setPriceSelection] = useState<{
+    source: PoLinePricingEditorDraft;
+    basis: PoLinePricingEditorDraft["basis"];
+    pending?: PoLinePricingEditorDraft;
+  } | null>(null);
+  const pack = purchasePack(pricingDraft, chosenReceiveOption ? {
+    label: receiveConfigurationOptionName(chosenReceiveOption), pieces: chosenReceiveOption.unitsPerVariant,
+  } : undefined);
+  const viewFor = (basis: PoLinePricingEditorDraft["basis"]) =>
+    priceView(pricingDraft, basis, pack);
+  const selection = priceSelection?.source === pricingDraft ? priceSelection : null;
+  const view = (selection && viewFor(selection.basis)) ??
+    { draft: selection?.pending ?? pricingDraft, needsNewPrice: false };
+  const displayed = view.draft;
+  const byPack = displayed.basis === "per_purchase_uom";
+  const byTotal = displayed.basis === "extended_total";
+  const amountLabel = byTotal ? "product total" : byPack ? "pack price" : "unit price";
+  const caseQuote = /^cases?\b/i.test(pack?.label ?? "");
+  const modes = [
+    { basis: "per_piece", label: "Per piece" },
+    ...(pack ? [{ basis: "per_purchase_uom" as const, label: caseQuote ? "Per case" : "Per pack" }] : []),
+    { basis: "extended_total", label: "Total" },
+  ] as const;
+  function changeQuantity(value: string) {
+    const source = withOrderQuantity(pricingDraft, view, value);
+    // Keep partial keystrokes in the visible unit while the actual supplier
+    // quantity is incomplete (e.g. 12 typed on the way to 125000 pieces).
+    const pending = byPack ? { ...displayed, uomQuantity: value } : { ...displayed, quantityPieces: value };
+    setPriceSelection({
+      source,
+      basis: displayed.basis,
+      pending: priceView(source, displayed.basis, pack) ? undefined : byTotal ? withPriceInput(pending, "") : pending,
+    });
+    onChange(quoteAmounts(source));
+  }
+  const quantityError = selection?.pending && !byPack && pricingDraft.basis === "per_purchase_uom" &&
+    !pricingDraft.uomQuantity && pack
+    ? `Enter a multiple of ${pack.pieces.toLocaleString("en-US")} pieces or enter a new price.`
+    : null;
   const receiveAsSummary = chosenReceiveOption
     ? receiveAsBreakdown(qty, chosenReceiveOption.unitsPerVariant)
     : null;
@@ -3111,367 +2922,254 @@ function ProductLineTableRow({
     handleQuotePopoverOpenChange(false);
   }
 
-  return (
-    <TooltipProvider delayDuration={200}>
-      <TableRow className={`align-top ${hasError ? "bg-amber-50/40" : ""}`}>
-        {/* SKU cell */}
-        <TableCell className="px-5 py-3">
-          <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
-            <PopoverTrigger asChild>
-              <button
-                className={`w-full text-left rounded-md border ${hasError ? "border-amber-300 hover:bg-amber-50/60" : "border-slate-200 hover:bg-slate-50"} px-3 py-2 flex items-center justify-between gap-2 text-sm ${hasProduct ? "font-mono" : "text-slate-500"}`}
-              >
-                <span className="truncate">
-                  {hasProduct
-                    ? `${line.sku ? `${line.sku}` : line.productName || "(unnamed)"}`
-                    : "Search product…"}
-                </span>
-                <ChevronsUpDown className="size-3.5 text-slate-400 shrink-0" />
-              </button>
-            </PopoverTrigger>
-            <PopoverContent className="w-[--radix-popover-trigger-width] p-0" align="start">
-              <Command shouldFilter={false}>
-                <CommandInput
-                  placeholder="Search name or SKU..."
-                  value={productSearch}
-                  onValueChange={setProductSearch}
-                />
-                <CommandList>
-                  <CommandEmpty>No products found.</CommandEmpty>
-                  {vendorId && inCatalog.length > 0 && (
-                    <CommandGroup heading={`In ${vendorName ?? "vendor"}'s catalog`}>
-                      {inCatalog.slice(0, 30).map((row) => {
-                        const key = `cat-${row.vendorProductId}`;
-                        const hints: string[] = [];
-                        const quoteStatus = vendorCatalogQuoteStatus(row);
-                        if (row.packSize && row.packSize > 1) hints.push(`pack ${row.packSize}`);
-                        if (row.moq && row.moq > 1) hints.push(`MOQ ${row.moq}`);
-                        if (quoteStatus !== "usable" && quoteStatus !== "legacy") {
-                          hints.push("quote review required");
-                        }
-                        return (
-                          <CommandItem
-                            key={key}
-                            value={key}
-                            onSelect={() => {
-                              const hasReusableCatalogPricing =
-                                isVendorCatalogQuoteReusable(row);
-                              const catalogPricingDraft = createVendorCatalogPricingDraft({
-                                ...row,
-                                moq: Math.max(qty > 0 ? qty : 1, Number(row.moq) || 1),
-                              });
-                              const receiveConfiguration = catalogReceiveConfiguration(row);
-                              onChange({
-                                ...normalizedPricingPatch(
-                                  catalogPricingDraft,
-                                  hasReusableCatalogPricing ? "vendor_catalog" : "manual",
-                                ),
-                                productId: row.productId,
-                                ...receiveConfiguration,
-                                productName: row.productName,
-                                sku: row.sku ?? null,
-                                vendorProductId: row.vendorProductId,
-                                vendorSku: row.vendorSku ?? null,
-                                catalogWrite: undefined,
-                                quoteReference: row.quoteReference ?? null,
-                                quotedAt: row.quotedAt ?? null,
-                                quoteValidUntil: row.quoteValidUntil ?? null,
-                              });
-                              setPopoverOpen(false);
-                              setProductSearch("");
-                            }}
-                          >
-                            <span className="mr-2 text-amber-500" aria-label="In vendor catalog" title="In vendor catalog">
-                              ★
-                            </span>
-                            <span className="font-mono text-xs mr-2 text-muted-foreground">
-                              {row.sku ?? "—"}
-                            </span>
-                            <span className="truncate flex-1">
-                              {row.productName}
-                              {row.variantName ? ` · ${row.variantName}` : ""}
-                            </span>
-                            <span className="ml-2 text-xs tabular-nums">
-                              {formatVendorCatalogQuote(row)}
-                              {hints.length > 0 && (
-                                <span className="text-muted-foreground"> · {hints.join(", ")}</span>
-                              )}
-                            </span>
-                          </CommandItem>
-                        );
-                      })}
-                    </CommandGroup>
-                  )}
-                  {outOfCatalog.length > 0 && (
-                    <CommandGroup heading={vendorId ? "All products (not in catalog)" : "All products"}
-                    >
-                      {outOfCatalog.slice(0, 30).map((row) => {
-                        const key = `pv-${row.productId}-${row.productVariantId ?? "null"}`;
-                        return (
-                          <CommandItem
-                            key={key}
-                            value={key}
-                            onSelect={() => {
-                              const manualPricingDraft = createEmptyPoLinePricingDraft({
-                                quantityPieces: String(qty > 0 ? qty : 1),
-                              });
-                              onChange({
-                                productId: row.productId,
-                                productVariantId: row.productVariantId ?? null,
-                                expectedReceiveVariantId: row.productVariantId ?? null,
-                                expectedReceiveUnitsPerVariant: 1,
-                                productName: row.productName,
-                                sku: row.sku ?? null,
-                                vendorProductId: null,
-                                vendorSku: null,
-                                catalogWrite: undefined,
-                                pricingDraft: manualPricingDraft,
-                                hasExplicitPricing: false,
-                                preserveLegacyPricing: false,
-                                pricingSource: "manual",
-                                quoteReference: null,
-                                quotedAt: null,
-                                quoteValidUntil: null,
-                                unitCostMills: 0,
-                                totalProductCostCents: 0,
-                              });
-                              setPopoverOpen(false);
-                              setProductSearch("");
-                            }}
-                          >
-                            <span className="font-mono text-xs mr-2 text-muted-foreground">
-                              {row.sku ?? "—"}
-                            </span>
-                            <span className="truncate flex-1">
-                              {row.productName}
-                              {row.variantName ? ` · ${row.variantName}` : ""}
-                            </span>
-                            {vendorId && (
-                              <span className="ml-2 text-[10px] text-muted-foreground italic">
-                                not in catalog
-                              </span>
-                            )}
-                          </CommandItem>
-                        );
-                      })}
-                    </CommandGroup>
-                  )}
-                </CommandList>
-              </Command>
-            </PopoverContent>
-          </Popover>
-          {/* Product description or validation error */}
-          {hasError ? (
-            <p className="text-xs text-amber-700 mt-1" role="alert" data-testid={`error-line-${idx}`}
-            >
-              {error}
-            </p>
-          ) : hasProduct ? (
-            <p className="text-xs text-slate-500 mt-1 truncate">
-              {line.productName || line.sku || ""}
-            </p>
-          ) : null}
-          {line.vendorSku && <p className="mt-1 break-words text-xs text-muted-foreground">Supplier SKU {line.vendorSku}</p>}
-          {line.notes && <details className="text-xs text-muted-foreground">
-            <summary className="cursor-pointer py-2">Line notes</summary>
-            <p className="whitespace-pre-wrap break-words">{line.notes}</p>
-          </details>}
-        </TableCell>
-
-        {/* Inline Order Qty + 1-click Pack/Piece basis toggle */}
-        <TableCell className="px-3 py-3 text-right">
-          {hasProduct ? (
-            <div className="space-y-1">
-              <QuantityInput
-                qty={
-                  pricingDraft.basis === "per_purchase_uom"
-                    ? Math.max(1, Number(pricingDraft.uomQuantity) || 1)
-                    : Math.max(1, qty || 1)
-                }
-                onChangeQty={(nextQty) => onChange(applyInlinePoQuantityChange(line, nextQty))}
-                ariaLabel={`Line ${idx + 1} order quantity`}
-                className="h-9 text-right font-mono tabular-nums"
+  const inputs = (
+    <TableRow className={`ec-po-entry-row [&>td]:align-top ${pieceCosts.length ? "border-b-0" : "border-border"}`}>
+      <TableCell className="ec-po-item">
+        <span className="ec-po-caption">Product</span>
+        <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
+          <PopoverTrigger asChild>
+            <Button type="button" variant="outline"
+              title={line.sku || line.productName} className="h-9 min-h-9 w-full min-w-0 justify-between gap-1 px-2 text-left font-normal">
+              <span className="truncate">
+                {hasProduct ? line.sku || line.productName || "(unnamed)" : "Search product…"}
+              </span>
+              <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent className="w-[min(26rem,calc(100vw-2rem))] p-0" align="start">
+            <Command shouldFilter={false}>
+              <CommandInput
+                placeholder="Search name or SKU..."
+                value={productSearch}
+                onValueChange={setProductSearch}
               />
-              <div className="flex items-center justify-between gap-1 text-[10px] text-slate-500">
-                {chosenReceiveOption && chosenReceiveOption.unitsPerVariant > 1 ? (
-                  <button
-                    type="button"
-                    className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-medium text-slate-600 hover:bg-slate-100"
-                    onClick={() =>
-                      onChange(
-                        toggleInlinePoPurchaseBasis(
-                          line,
-                          pricingDraft.basis === "per_purchase_uom" ? "per_piece" : "per_purchase_uom",
-                          chosenReceiveOption.unitsPerVariant,
-                          chosenReceiveOption.name || "case",
-                        ),
-                      )
-                    }
-                    data-testid={`toggle-uom-basis-${idx}`}
-                  >
-                    {pricingDraft.basis === "per_purchase_uom" ? "Packs" : "Pieces"}
-                  </button>
-                ) : (
-                  <span />
-                )}
-                <span className="font-mono tabular-nums" data-testid={`line-qty-${idx}`}>
-                  {qty > 0 ? `${qty.toLocaleString()} pcs` : "—"}
-                </span>
-              </div>
-            </div>
-          ) : (
-            <div className="font-mono text-sm tabular-nums py-2 text-slate-400" data-testid={`line-qty-${idx}`}>
-              —
-            </div>
-          )}
-        </TableCell>
-
-        {/* Receive As: auto-defaulted from active variants, editable inline */}
-        <TableCell className="px-3 py-3">
-          {!hasProduct ? (
-            <div className="text-sm text-slate-400 py-2">—</div>
-          ) : receiveOptions?.status === "ready" && receiveOptions.options.length > 0 ? (
-            <Select
-              value={chosenReceiveOption ? String(chosenReceiveOption.variantId) : ""}
-              onValueChange={(value) => {
-                const option = receiveOptions.options.find(
-                  (candidate) => String(candidate.variantId) === value,
-                );
-                if (option) onChange(receiveConfigurationLinePatch(option));
-              }}
-            >
-              <SelectTrigger
-                className={`h-9 text-sm ${chosenReceiveOption ? "" : "border-amber-300 bg-amber-50/40"}`}
-                aria-label={`Receive line ${idx + 1} as`}
-                data-testid={`select-receive-as-${idx}`}
-              >
-                <SelectValue placeholder="Choose…" />
-              </SelectTrigger>
-              <SelectContent>
-                {receiveOptions.options.map((option) => (
-                  <SelectItem key={option.variantId} value={String(option.variantId)}>
-                    {receiveConfigurationOptionLabel(option)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          ) : (
-            <div
-              className={`text-xs py-2 ${receiveOptions?.status === "error" || receiveOptions?.status === "ready" ? "text-amber-700" : "text-slate-500"}`}
-              data-testid={`receive-as-status-${idx}`}
-            >
-              {receiveOptions?.status === "error"
-                ? "Couldn't load variants"
-                : receiveOptions?.status === "ready"
-                  ? "No active variants"
-                  : "Loading…"}
-            </div>
-          )}
-          {receiveAsSummary && (
-            <div className="text-xs text-slate-400 mt-1">{receiveAsSummary}</div>
-          )}
-        </TableCell>
-
-        {/* Inline Unit Price + Expandable Quote Details Popover */}
-        <TableCell className="px-3 py-3">
-          <div className="space-y-1">
-            {hasProduct && pricingDraft.basis !== "extended_total" ? (
-              <div className="relative w-full">
-                <span className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 text-sm">
-                  $
-                </span>
-                <Input
-                  type="text"
-                  inputMode="decimal"
-                  placeholder={pricingDraft.basis === "per_purchase_uom" ? "0.00 / pack" : "0.0000"}
-                  aria-label={`Line ${idx + 1} unit price`}
-                  data-testid={`input-inline-price-${idx}`}
-                  className={`h-9 pl-6 pr-2 text-right font-mono text-sm tabular-nums ${
-                    line.hasExplicitPricing || line.preserveLegacyPricing
-                      ? ""
-                      : "border-amber-300 bg-amber-50/40"
-                  }`}
-                  value={
-                    pricingDraft.basis === "per_purchase_uom"
-                      ? pricingDraft.pricePerUomDollars
-                      : pricingDraft.unitPriceDollars
-                  }
-                  onChange={(event) => {
-                    const raw = event.target.value;
-                    if (raw !== "" && !/^\d*(?:\.\d{0,4})?$/.test(raw)) return;
-                    const nextDraft: PoLinePricingEditorDraft =
-                      pricingDraft.basis === "per_purchase_uom"
-                        ? {
-                            ...pricingDraft,
-                            purchaseUom: pricingDraft.purchaseUom.trim() || "case",
-                            uomQuantity: String(Math.max(1, Number(pricingDraft.uomQuantity) || 1)),
-                            piecesPerUom: String(
-                              Math.max(
-                                1,
-                                Number(pricingDraft.piecesPerUom) ||
-                                  chosenReceiveOption?.unitsPerVariant ||
-                                  1,
+              <CommandList>
+                <CommandEmpty>No products found.</CommandEmpty>
+                {vendorId && inCatalog.length > 0 && (
+                  <CommandGroup heading={`In ${vendorName ?? "vendor"}'s catalog`}>
+                    {inCatalog.slice(0, 30).map((row) => {
+                      const key = `cat-${row.vendorProductId}`;
+                      const hints: string[] = [];
+                      const quoteStatus = vendorCatalogQuoteStatus(row);
+                      if (row.packSize && row.packSize > 1) hints.push(`pack ${row.packSize}`);
+                      if (row.moq && row.moq > 1) hints.push(`MOQ ${row.moq}`);
+                      if (quoteStatus !== "usable" && quoteStatus !== "legacy") {
+                        hints.push("quote review required");
+                      }
+                      return (
+                        <CommandItem
+                          key={key}
+                          value={key}
+                          onSelect={() => {
+                            const hasReusableCatalogPricing =
+                              isVendorCatalogQuoteReusable(row);
+                            const catalogPricingDraft = createVendorCatalogPricingDraft({
+                              ...row,
+                              moq: Math.max(qty > 0 ? qty : 1, Number(row.moq) || 1),
+                            });
+                            const receiveConfiguration = catalogReceiveConfiguration(row);
+                            onChange({
+                              ...normalizedPricingPatch(
+                                catalogPricingDraft,
+                                hasReusableCatalogPricing ? "vendor_catalog" : "manual",
                               ),
-                            ),
-                            pricePerUomDollars: raw,
-                          }
-                        : {
-                            ...pricingDraft,
-                            basis: "per_piece",
-                            quantityPieces: String(Math.max(1, Number(pricingDraft.quantityPieces || qty) || 1)),
-                            unitPriceDollars: raw,
-                          };
-                    const evaluated = evaluatePoLinePricingDraft(nextDraft);
-                    onChange({
-                      pricingDraft: nextDraft,
-                      ...(evaluated.normalized
-                        ? {
-                            hasExplicitPricing: true,
-                            preserveLegacyPricing: false,
-                            pricingSource: "manual" as const,
-                            orderQty: evaluated.normalized.orderQty,
-                            unitCostMills: evaluated.normalized.unitCostMills,
-                            totalProductCostCents: evaluated.normalized.totalProductCostCents,
-                            ...(line.catalogWrite && !line.quotedAt
-                              ? { quotedAt: todayQuoteTimestampIso() }
-                              : {}),
-                          }
-                        : {
-                            hasExplicitPricing: false,
-                          }),
-                    });
-                  }}
-                />
-              </div>
-            ) : null}
-
-            <div className="flex items-center justify-between gap-1">
-              <Popover
-                open={quotePopoverOpen}
-                onOpenChange={handleQuotePopoverOpenChange}
-              >
-                <PopoverTrigger asChild>
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-slate-800"
-                    aria-label={`Edit vendor quote for line ${idx + 1}`}
+                              productId: row.productId,
+                              ...receiveConfiguration,
+                              productName: row.productName,
+                              sku: row.sku ?? null,
+                              vendorProductId: row.vendorProductId,
+                              vendorSku: row.vendorSku ?? null,
+                              catalogWrite: undefined,
+                              quoteReference: row.quoteReference ?? null,
+                              quotedAt: row.quotedAt ?? null,
+                              quoteValidUntil: row.quoteValidUntil ?? null,
+                            });
+                            setPopoverOpen(false);
+                            setProductSearch("");
+                          }}
+                        >
+                          <span className="mr-2 text-primary" aria-label="In vendor catalog" title="In vendor catalog">
+                            ★
+                          </span>
+                          <span className="font-mono text-xs mr-2 text-muted-foreground">
+                            {row.sku ?? "—"}
+                          </span>
+                          <span className="truncate flex-1">
+                            {row.productName}
+                            {row.variantName ? ` · ${row.variantName}` : ""}
+                          </span>
+                          <span className="ml-2 text-xs tabular-nums">
+                            {formatVendorCatalogQuote(row)}
+                            {hints.length > 0 && (
+                              <span className="text-muted-foreground"> · {hints.join(", ")}</span>
+                            )}
+                          </span>
+                        </CommandItem>
+                      );
+                    })}
+                  </CommandGroup>
+                )}
+                {outOfCatalog.length > 0 && (
+                  <CommandGroup heading={vendorId ? "All products (not in catalog)" : "All products"}
                   >
-                    <SlidersHorizontal className="h-3 w-3" />
-                    <span>
-                      {pricingDraft.basis === "extended_total"
-                        ? `Total quote (${formatCents(totalProduct)})`
-                        : line.preserveLegacyPricing
-                          ? "Review legacy"
-                          : "Quote details"}
-                    </span>
-                  </button>
-                </PopoverTrigger>
-                <PopoverContent
-                  align="end"
-                  collisionPadding={VENDOR_QUOTE_VIEWPORT_MARGIN_PX}
-                  onWheel={handleVendorQuoteWheel}
-                  className="w-[min(42rem,calc(100vw-2rem))] max-h-[min(calc(100dvh-2rem),var(--radix-popover-content-available-height))] overflow-y-auto overscroll-contain p-5 [scrollbar-gutter:stable]"
-                >
+                    {outOfCatalog.slice(0, 30).map((row) => {
+                      const key = `pv-${row.productId}-${row.productVariantId ?? "null"}`;
+                      return (
+                        <CommandItem
+                          key={key}
+                          value={key}
+                          onSelect={() => {
+                            const manualPricingDraft = createEmptyPoLinePricingDraft({
+                              quantityPieces: String(qty > 0 ? qty : 1),
+                            });
+                            onChange({
+                              productId: row.productId,
+                              productVariantId: row.productVariantId ?? null,
+                              expectedReceiveVariantId: row.productVariantId ?? null,
+                              expectedReceiveUnitsPerVariant: 1,
+                              productName: row.productName,
+                              sku: row.sku ?? null,
+                              vendorProductId: null,
+                              vendorSku: null,
+                              catalogWrite: undefined,
+                              pricingDraft: manualPricingDraft,
+                              hasExplicitPricing: false,
+                              preserveLegacyPricing: false,
+                              pricingSource: "manual",
+                              quoteReference: null,
+                              quotedAt: null,
+                              quoteValidUntil: null,
+                              unitCostMills: 0,
+                              totalProductCostCents: 0,
+                            });
+                            setPopoverOpen(false);
+                            setProductSearch("");
+                          }}
+                        >
+                          <span className="font-mono text-xs mr-2 text-muted-foreground">
+                            {row.sku ?? "—"}
+                          </span>
+                          <span className="truncate flex-1">
+                            {row.productName}
+                            {row.variantName ? ` · ${row.variantName}` : ""}
+                          </span>
+                          {vendorId && (
+                            <span className="ml-2 text-xs text-muted-foreground italic">
+                              not in catalog
+                            </span>
+                          )}
+                        </CommandItem>
+                      );
+                    })}
+                  </CommandGroup>
+                )}
+              </CommandList>
+            </Command>
+          </PopoverContent>
+        </Popover>
+        {/* Product description or validation error */}
+        {error ? (
+          <p className="mt-1 text-xs text-destructive" role="alert" data-testid={`error-line-${idx}`}>
+            {quantityError ?? error}
+          </p>
+        ) : hasProduct ? (
+          <p className="mt-1 text-xs text-muted-foreground">
+            {line.productName || line.sku || ""}
+          </p>
+        ) : null}
+        {line.vendorSku && <p className="mt-1 break-words text-xs text-muted-foreground">Supplier SKU {line.vendorSku}</p>}
+        {line.notes && <details className="text-xs text-muted-foreground">
+          <summary className="cursor-pointer py-2">Line notes</summary>
+          <p className="whitespace-pre-wrap break-words">{line.notes}</p>
+        </details>}
+      </TableCell>
+
+      <TableCell className="ec-po-quantity">
+        <span className="ec-po-caption">Quantity</span>
+        {hasProduct ? <>
+          <Input
+            type="text" inputMode="numeric"
+            aria-label={`Line ${idx + 1} order quantity`}
+            className="h-9 px-2 text-right tabular-nums"
+            value={byPack ? displayed.uomQuantity : displayed.quantityPieces}
+            onChange={event => changeQuantity(event.target.value)}
+          />
+          <div className="ec-po-hint">
+            {byPack ? (caseQuote ? "Cases" : "Packs") : "Pieces"}
+            {byPack && qty > 0 && <> · <span data-testid={`line-qty-${idx}`}>{qty.toLocaleString("en-US")} pcs</span></>}
+          </div>
+        </> : "—"}
+      </TableCell>
+
+      <TableCell className="ec-po-receive">
+        <span className="ec-po-caption">Receive as</span>
+        {!hasProduct ? "—" : receiveOptions?.status === "ready" && receiveOptions.options.length > 0 ? (
+          <Select
+            value={chosenReceiveOption ? String(chosenReceiveOption.variantId) : ""}
+            onValueChange={(value) => {
+              const option = receiveOptions.options.find(candidate => String(candidate.variantId) === value);
+              if (option) onChange(receiveConfigurationLinePatch(option));
+            }}
+          >
+            <SelectTrigger
+              className="h-9 min-w-0 gap-1 px-2 text-sm [&>svg]:shrink-0"
+              aria-label={`Receive line ${idx + 1} as ${chosenReceiveOption ? receiveConfigurationOptionLabel(chosenReceiveOption) : "unspecified"}`}
+              aria-invalid={!chosenReceiveOption}
+              title={chosenReceiveOption ? receiveConfigurationOptionLabel(chosenReceiveOption) : undefined}
+              data-testid={`select-receive-as-${idx}`}
+            >
+              <SelectValue placeholder="Choose…">
+                {chosenReceiveOption && receiveTriggerLabel(chosenReceiveOption)}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent className="max-w-[min(32rem,calc(100vw-2rem))]">
+              {receiveOptions.options.map(option => (
+                <SelectItem key={option.variantId} value={String(option.variantId)} className="whitespace-normal break-words">
+                  {receiveConfigurationOptionLabel(option)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        ) : (
+          <div className="text-xs text-muted-foreground" data-testid={`receive-as-status-${idx}`}>
+            {receiveOptions?.status === "error" ? "Couldn't load variants"
+              : receiveOptions?.status === "ready" ? "No active variants" : "Loading…"}
+          </div>
+        )}
+        {receiveAsSummary && <div className="ec-po-hint">{receiveAsSummary}</div>}
+      </TableCell>
+
+      <TableCell className="ec-po-price">
+        <span className="ec-po-caption">Product price</span>
+        {hasProduct && <div className="flex items-center gap-1">
+          <div className="relative min-w-0 flex-1">
+            <span aria-hidden="true" className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground">$</span>
+            <Input
+              type="text" inputMode="decimal"
+              placeholder={view.needsNewPrice ? "New price" : byTotal ? "Enter total" : "Enter price"}
+              aria-label={`Line ${idx + 1} ${amountLabel}`}
+              data-testid={`input-inline-price-${idx}`}
+              className="h-9 pl-5 pr-2 text-right tabular-nums"
+              value={priceInputValue(displayed)}
+              onChange={event => onChange(inlineQuotePatch(withPriceInput(displayed, event.target.value), line, new Date()))}
+            />
+          </div>
+          <Popover
+            open={quotePopoverOpen}
+            onOpenChange={handleQuotePopoverOpenChange}
+          >
+            <PopoverTrigger asChild>
+              <Button type="button" variant="ghost" size="icon" className="size-9 shrink-0 text-muted-foreground"
+                title="Quote details" aria-label={`Edit vendor quote for line ${idx + 1}`}>
+                <SlidersHorizontal className="size-4" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent
+              align="end"
+              collisionPadding={VENDOR_QUOTE_VIEWPORT_MARGIN_PX}
+              onWheel={handleVendorQuoteWheel}
+              className="w-[min(42rem,calc(100vw-2rem))] max-h-[min(calc(100dvh-2rem),var(--radix-popover-content-available-height))] overflow-y-auto overscroll-contain p-5 [scrollbar-gutter:stable]"
+            >
               <div className="space-y-5">
                 <div>
                   <div className="font-semibold">Vendor quote</div>
@@ -3481,7 +3179,7 @@ function ProductLineTableRow({
                 </div>
 
                 {line.preserveLegacyPricing && (
-                  <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 space-y-2">
+                  <div className="ec-po-quote-notice space-y-2 text-sm">
                     <p>
                       This legacy line has no recorded quote basis. Review the values below, then select Update quote to confirm them.
                     </p>
@@ -3495,7 +3193,7 @@ function ProductLineTableRow({
                 />
                 {hasProduct && !modalReceiveConfiguration && (
                   <p
-                    className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800"
+                    className="ec-po-quote-notice text-xs"
                     data-testid={`receive-as-missing-${idx}`}
                   >
                     Receive As isn't chosen yet. Pick it from the Receive As dropdown on the line; the purchase order can't be saved without it.
@@ -3515,7 +3213,7 @@ function ProductLineTableRow({
                       onChange={updateQuoteEditorMetadata}
                     />
                   ) : (
-                    <p className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+                    <p className="ec-po-quote-notice text-xs">
                       Enter a valid vendor quote before adding quote reference or validity details.
                     </p>
                   )}
@@ -3537,17 +3235,17 @@ function ProductLineTableRow({
                         quoteEditorPricing.basis === "extended_total"
                       }
                     />
-                    <label
+                    <Label
                       htmlFor={`supplier-price-${line.clientId}`}
                       className="text-sm cursor-pointer select-none"
                     >
                       Update supplier price with this quote
-                    </label>
+                    </Label>
                   </div>
                   {quoteEditorDraft?.catalogWrite && quoteEditorPricing.basis !== "extended_total" && (
                     <>
                       {!quoteEditorMetadata.quotedAt && (
-                        <p className="text-xs text-amber-700 ml-6" role="alert">
+                        <p className="text-xs text-destructive ml-6" role="alert">
                           Enter a quote date to save this reusable supplier price.
                         </p>
                       )}
@@ -3559,12 +3257,12 @@ function ProductLineTableRow({
                             updateQuoteEditorPreferredSupplier(value === true)
                           }
                         />
-                        <label
+                        <Label
                           htmlFor={`preferred-supplier-${line.clientId}`}
                           className="text-sm cursor-pointer select-none text-muted-foreground"
                         >
                           Set as preferred supplier for this product
-                        </label>
+                        </Label>
                       </div>
                     </>
                   )}
@@ -3577,7 +3275,7 @@ function ProductLineTableRow({
 
                 <div className="sticky bottom-0 z-10 -mx-5 -mb-5 flex flex-col gap-3 border-t bg-popover/95 p-4 backdrop-blur sm:flex-row sm:items-center sm:justify-between">
                   {quoteEditorError ? (
-                    <p className="text-sm text-amber-700" role="alert">
+                    <p className="text-sm text-destructive" role="alert">
                       Cannot apply: {quoteEditorError}
                     </p>
                   ) : (
@@ -3605,73 +3303,78 @@ function ProductLineTableRow({
                   </div>
                 </div>
               </div>
-                </PopoverContent>
-              </Popover>
-              <div className="text-[11px] text-slate-400 text-right tabular-nums">
-                {formatPerUnit(productPerUnit)}/pc
-              </div>
-            </div>
-          </div>
-        </TableCell>
+            </PopoverContent>
+          </Popover>
+        </div>}
+        {hasProduct && <div className="ec-po-basis" role="group" aria-label={`Line ${idx + 1} price entry`}>
+          {modes.map(({ basis, label }) => (
+            <Button key={basis} type="button" size="sm" variant="ghost" className="min-h-7 px-1"
+              aria-pressed={displayed.basis === basis}
+              disabled={basis !== displayed.basis && !viewFor(basis)}
+              title={basis === "per_purchase_uom" && pack
+                ? `Enter whole packs of ${pack.pieces.toLocaleString("en-US")} pieces`
+                : basis === "extended_total" ? "Product total before packaging" : "Price for one piece"}
+              onClick={() => { if (basis !== displayed.basis) setPriceSelection({ source: pricingDraft, basis }); }}>
+              {label}
+            </Button>
+          ))}
+        </div>}
+        {view.needsNewPrice && <p className="ec-po-hint" role="status">
+          {formatCents(totalProduct)} kept. Enter a new price to replace the quote.
+        </p>}
+        {line.preserveLegacyPricing && <p className="ec-po-hint">Review legacy quote</p>}
+      </TableCell>
 
-        {/* Packaging cell */}
-        <TableCell className="px-3 py-3">
-          <div className="relative w-full">
-            <span className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 text-sm">$</span>
-            <DollarInput
-              cents={line.packagingCostCents ?? 0}
-              onChangeCents={(c) => {
-                const packagingCostCents = Math.max(0, c);
-                onChange({ packagingCostCents });
-              }}
-              ariaLabel={`Line ${idx + 1} packaging cost`}
-              className="w-full pl-6 pr-2"
-            />
-          </div>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <div className="text-xs text-slate-400 text-right mt-1 tabular-nums cursor-help">
-                {formatPerUnit(packagingPerUnit)}/unit
-              </div>
-            </TooltipTrigger>
-            <TooltipContent side="top" sideOffset={4} className="text-xs">
-              Full precision: {perUnitFullPrecisionDollars(packagingPerUnit)}/unit
-            </TooltipContent>
-          </Tooltip>
-        </TableCell>
+      <TableCell className="ec-po-packaging">
+        <span className="ec-po-caption">Packaging total</span>
+        <div className="relative min-w-0">
+          <span aria-hidden="true" className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground">$</span>
+          <PackagingTotalInput
+            cents={packaging}
+            error={line.packagingError}
+            onChange={onChange}
+            ariaLabel={`Line ${idx + 1} packaging total`}
+          />
+        </div>
+      </TableCell>
 
-        {/* Total Cost cell — read-only */}
-        <TableCell className="px-3 py-3">
-          <div className="text-right font-mono font-semibold text-sm py-2" data-testid={`line-total-${idx}`}>
-            {lineTotalCents === null ? "Check amounts" : formatCents(lineTotalCents)}
-          </div>
-          {discountCents !== 0 && <p className="text-right text-xs text-muted-foreground">Discount {formatCents(discountCents)}</p>}
-          {taxCents !== 0 && <p className="text-right text-xs text-muted-foreground">Tax {formatCents(taxCents)}</p>}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <div className="text-xs text-slate-400 text-right mt-1 tabular-nums cursor-help">
-                {formatPerUnit(totalPerUnit)}/unit
-              </div>
-            </TooltipTrigger>
-            <TooltipContent side="top" sideOffset={4} className="text-xs">
-              Full precision: {perUnitFullPrecisionDollars(totalPerUnit)}/unit
-            </TooltipContent>
-          </Tooltip>
-        </TableCell>
+      <TableCell className="ec-po-total">
+        <span className="ec-po-caption">Line total</span>
+        <div className="ec-po-amount font-semibold tabular-nums" data-testid={`line-total-${idx}`}>
+          {lineTotalCents === null ? "—" : formatCents(lineTotalCents)}
+        </div>
+        {discountCents !== 0 && <p className="ec-po-hint">Discount {formatCents(discountCents)}</p>}
+        {taxCents !== 0 && <p className="ec-po-hint">Tax {formatCents(taxCents)}</p>}
+      </TableCell>
 
-        {/* Trash cell */}
-        <TableCell className="px-2 py-3 text-center">
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={onRemove}
-            aria-label={`Remove line ${idx + 1}`}
-            className="text-slate-400 hover:text-red-600 hover:bg-transparent"
+      <TableCell className="ec-po-remove">
+        <Button type="button" variant="ghost" size="icon" onClick={onRemove}
+          aria-label={`Remove line ${idx + 1}`} className="text-muted-foreground hover:text-destructive">
+          <Trash2 className="size-4" />
+        </Button>
+      </TableCell>
+    </TableRow>
+  );
+  if (!pieceCosts.length) return inputs;
+  return (
+    <>
+      {inputs}
+      <TableRow className="ec-po-cost-row border-border">
+        <TableCell colSpan={7}>
+          <dl
+            className="ec-po-costs"
+            aria-label={`Line ${idx + 1} costs per piece`}
+            title="Each rate uses the corresponding line amount divided by ordered pieces. The total uses exact cents before rounding."
           >
-            <Trash2 className="size-4" />
-          </Button>
+            {pieceCosts.map(({ label, value }) => (
+              <div key={label}>
+                <dt>{label} / pc</dt>
+                <dd>{value}</dd>
+              </div>
+            ))}
+          </dl>
         </TableCell>
       </TableRow>
-    </TooltipProvider>
+    </>
   );
 }

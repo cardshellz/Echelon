@@ -1,4 +1,181 @@
 @layer components {
+  /* Draft purchase order lines follow their actual workspace, including when
+     the side navigation is open. Keep every input mounted when reflowing. */
+  .ec-po-lines {
+    container-type: inline-size;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ec-po-quote-notice {
+    color: var(--ec-attention);
+    background: var(--ec-attention-bg);
+    border-radius: .5rem;
+    padding: .75rem;
+  }
+
+  .ec-po-entry { table-layout: fixed; }
+  .ec-po-entry > thead > tr > th {
+    font-size: var(--ec-caption);
+    color: var(--ec-muted);
+    white-space: nowrap;
+    height: 2.25rem;
+  }
+  .ec-po-entry > thead > tr > th:nth-child(2) { width: 6.5rem; }
+  .ec-po-entry > thead > tr > th:nth-child(3) { width: 19%; }
+  .ec-po-entry > thead > tr > th:nth-child(4) { width: 12.5rem; }
+  .ec-po-entry > thead > tr > th:nth-child(5) { width: 7rem; }
+  .ec-po-entry > thead > tr > th:nth-child(6) { width: 6.25rem; }
+  .ec-po-entry > thead > tr > th:last-child { width: 3.125rem; }
+
+  .ec-po-entry-row > td {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  @container (min-width: 53.01rem) {
+    .ec-po-entry-row > td:first-child { padding-inline-start: 1rem; }
+  }
+  .ec-po-entry-row .ec-po-receive button > span:first-child {
+    display: block;
+    font-size: var(--ec-caption);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ec-po-receive button > svg { flex: none; }
+  .ec-po-quantity, .ec-po-total, .ec-po-packaging { text-align: right; }
+  .ec-po-amount { padding-block: .5rem; }
+  .ec-po-remove { text-align: center; }
+  .ec-po-remove button { width: 2.25rem; height: 2.25rem; }
+  .ec-po-hint, .ec-po-caption {
+    font-size: var(--ec-caption);
+    color: var(--ec-muted);
+    line-height: 1.4;
+  }
+  .ec-po-hint { margin-top: .375rem; }
+  .ec-po-caption { display: none; }
+
+  /* The inputs and the read-only unit costs belong to one order line. */
+  .ec-po-cost-row > td { padding: 0 1rem .75rem; }
+  .ec-po-costs {
+    display: flex;
+    width: fit-content;
+    max-width: 100%;
+    margin-inline-start: auto;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: .5rem 1.5rem;
+    padding: .375rem .75rem;
+    border-radius: .5rem;
+    background: hsl(var(--muted));
+    font-size: var(--ec-caption);
+    line-height: 1.4;
+  }
+  .ec-po-costs > div {
+    display: flex;
+    align-items: baseline;
+    gap: .375rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .ec-po-costs dt { color: var(--ec-muted); }
+  .ec-po-costs dd { font-weight: 500; }
+  .ec-po-costs > div:last-child dd { font-weight: 650; }
+
+  .ec-po-basis {
+    display: flex;
+    gap: .125rem;
+    padding: .125rem;
+    margin-top: .375rem;
+    border-radius: .5rem;
+    background: hsl(var(--muted));
+  }
+  .ec-po-basis button {
+    flex: 1 0 auto;
+    letter-spacing: normal;
+  }
+  .ec-po-basis button[aria-pressed="true"] {
+    color: var(--ec-accent);
+    background: var(--ec-paper);
+    border-color: var(--ec-rule);
+  }
+
+  @container (max-width: 53rem) {
+    .ec-po-entry, .ec-po-entry > tbody { display: block; width: 100%; }
+    .ec-po-entry > thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    .ec-po-cost-row, .ec-po-cost-row > td { display: block; }
+    .ec-po-cost-row > td { padding-inline: .75rem; }
+    .ec-po-entry-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1.4fr) minmax(0, .8fr) minmax(0, 1fr) auto;
+      grid-template-areas: "item quantity receive remove" "price packaging total total";
+      padding: .75rem;
+      gap: .75rem;
+    }
+    .ec-po-entry-row > td { padding: 0; }
+    .ec-po-caption { display: block; margin-bottom: .25rem; font-weight: 550; }
+    .ec-po-item { grid-area: item; }
+    .ec-po-quantity { grid-area: quantity; }
+    .ec-po-receive { grid-area: receive; }
+    .ec-po-price { grid-area: price; }
+    .ec-po-packaging { grid-area: packaging; }
+    .ec-po-total { grid-area: total; }
+    .ec-po-remove { grid-area: remove; align-self: start; margin-top: 1.3125rem; }
+  }
+
+  @container (max-width: 36rem) {
+    .ec-po-entry-row {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+      grid-template-areas:
+        "item item remove"
+        "quantity receive receive"
+        "price price price"
+        "packaging total total";
+      gap: .5rem;
+    }
+    .ec-po-basis button { height: 2.25rem; }
+    .ec-po-entry-row:has(+ .ec-po-cost-row) { padding-bottom: .5rem; }
+    .ec-po-cost-row > td { padding-bottom: .5rem; }
+    .ec-po-costs {
+      display: grid;
+      width: 100%;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: .375rem;
+      padding: .25rem .5rem;
+    }
+    .ec-po-costs > div { display: block; }
+    .ec-po-costs > div:last-child { text-align: right; grid-column: -2; }
+    .ec-po-quantity, .ec-po-packaging { text-align: left; }
+    .ec-po-total:has(.ec-po-hint) .ec-po-amount { padding-block: 0; }
+    .ec-po-total .ec-po-hint { margin-top: 0; }
+  }
+
+  @container (min-width: 22.5rem) and (max-width: 36rem) {
+    .ec-po-price {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 11.75rem;
+      column-gap: .375rem;
+    }
+    .ec-po-price > .ec-po-caption, .ec-po-price > p { grid-column: 1 / -1; }
+    .ec-po-price > .ec-po-basis { margin: 0; }
+  }
+
+  @container (max-width: 18rem) {
+    .ec-po-costs { grid-template-columns: 1fr; }
+    .ec-po-costs > div { display: flex; justify-content: space-between; }
+    .ec-po-entry-row {
+      grid-template-areas: "item item remove" "quantity quantity quantity" "receive receive receive"
+        "price price price" "packaging packaging packaging" "total total total";
+    }
+    .ec-po-basis { flex-wrap: wrap; }
+  }
+
   /* Invoice comparisons reflow in place so the same editor and focus target
      stay mounted when the available workspace width changes. */
   .ec-bill-comparison {
