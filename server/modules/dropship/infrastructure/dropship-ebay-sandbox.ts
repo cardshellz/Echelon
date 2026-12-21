@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { requireDropshipSandbox } from "../domain/dropship-sandbox";
+import { dropshipSandboxOrigin } from "../domain/dropship-sandbox";
 import { DropshipError } from "../domain/errors";
 import type { DropshipMarketplaceStoreCredentials } from "./dropship-marketplace-credentials";
 
@@ -17,12 +17,15 @@ interface EbaySandboxTarget {
 /** Check the actual client as well as the settings. OAuth providers and workers
  * may have been constructed before a configuration change. */
 export function ebaySandboxTarget(client?: EbayClient): EbaySandboxTarget | null {
-  if (!requireDropshipSandbox()) return null;
+  const origin = dropshipSandboxOrigin();
+  if (!origin) return null;
   const {
     EBAY_ENVIRONMENT, DROPSHIP_EBAY_CLIENT_ID: clientId, DROPSHIP_EBAY_CLIENT_SECRET: clientSecret,
     EBAY_VENDOR_RUNAME: ruName, DROPSHIP_EBAY_SANDBOX_SELLER_ID: sellerId,
   } = process.env;
-  if (EBAY_ENVIRONMENT !== "sandbox" || !clientId || !clientSecret || !ruName || !sellerId
+  // Apply the same app ID check used by scripts/ebay-sandbox-listing-membership.ts.
+  if (EBAY_ENVIRONMENT !== "sandbox" || !clientId?.includes("-SBX-") || clientId.includes("-PRD-")
+    || !clientSecret || !ruName || !sellerId
     || [clientId, clientSecret, ruName, sellerId].some(value => /[\s\x00-\x1f\x7f-\x9f]/.test(value))
     || (client && (client.clientId !== clientId || client.clientSecret !== clientSecret
       || ("ruName" in client && client.ruName !== ruName)))) {
@@ -30,9 +33,9 @@ export function ebaySandboxTarget(client?: EbayClient): EbaySandboxTarget | null
       "Configure the dedicated eBay sandbox client, callback registration and stable seller ID.",
       { retryable: false });
   }
-  // Bind consent to the application and callback without storing either
-  // value. Rotating the client secret alone does not change that identity.
-  const appFingerprint = createHash("sha256").update(JSON.stringify([clientId, ruName])).digest("hex");
+  // eBay resolves the RuName remotely. The actual URLs still need independent
+  // review. Changing the locally approved origin invalidates existing grants.
+  const appFingerprint = createHash("sha256").update(JSON.stringify([clientId, ruName, origin])).digest("hex");
   return { sellerId, appFingerprint };
 }
 

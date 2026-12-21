@@ -8,6 +8,8 @@ import { ebaySandboxTarget } from "./dropship-ebay-sandbox";
 import { readEbaySellerIdentity } from "./dropship-ebay-seller-identity";
 import { DropshipError } from "../domain/errors";
 import type { DropshipSupportedStorePlatform } from "../domain/store-connection";
+import type { DropshipClock } from "../application/dropship-ports";
+import { systemDropshipStoreConnectionClock } from "../application/dropship-store-connection-service";
 import type {
   CompleteOAuthQuery,
   DropshipMarketplaceOAuthProvider,
@@ -57,7 +59,7 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
     clientSecret: string;
     ruName: string;
     environment: "sandbox" | "production";
-  }) {}
+  }, private readonly clock: DropshipClock = systemDropshipStoreConnectionClock) {}
 
   private sandboxTarget() {
     const target = ebaySandboxTarget(this.config);
@@ -133,9 +135,16 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
     const tokenData = await parseProviderJson(response, "DROPSHIP_EBAY_TOKEN_EXCHANGE_FAILED");
     const accessToken = requiredString(tokenData.access_token, "DROPSHIP_EBAY_TOKEN_EXCHANGE_FAILED", "access_token");
     const refreshToken = optionalString(tokenData.refresh_token);
-    const accessTokenExpiresAt = typeof tokenData.expires_in === "number"
-      ? new Date(Date.now() + tokenData.expires_in * 1000)
+    const expiresIn = tokenData.expires_in;
+    const accessTokenExpiresAt = typeof expiresIn === "number"
+      ? new Date(this.clock.now().getTime() + expiresIn * 1000)
       : null;
+    if (sandbox && (!refreshToken || /\s/.test(refreshToken) || /\s/.test(accessToken)
+      || typeof expiresIn !== "number" || !Number.isSafeInteger(expiresIn) || expiresIn <= 0
+      || !accessTokenExpiresAt || !Number.isFinite(accessTokenExpiresAt.getTime()))) {
+      throw new DropshipError("DROPSHIP_EBAY_TOKEN_EXCHANGE_FAILED",
+        "The eBay sandbox grant requires valid access and refresh tokens and an expiry.", { retryable: false });
+    }
     // The Store read is optional and must never run for an unapproved seller.
     const identityRequest = readEbaySellerIdentity(accessToken, this.config.environment, sandbox?.sellerId);
     const [identity, store] = sandbox

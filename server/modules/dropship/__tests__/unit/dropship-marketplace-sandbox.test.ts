@@ -133,6 +133,36 @@ describe("isolated marketplace destinations", () => {
   });
 
   const ebayCallback = { code: "fixture-code", shopDomain: null, query: { state, code: "fixture-code" } };
+  const sandboxTokens = { access_token: "fixture-token", refresh_token: "fixture-refresh", expires_in: 7200 };
+
+  it.each(["unmarked", "app-PRD-production", "app-SBX-mixed-PRD-production"])(
+    "rejects a non-sandbox app ID before consent (%s)", clientId => {
+      configureEbaySandbox();
+      vi.stubEnv("DROPSHIP_EBAY_CLIENT_ID", clientId);
+      expect(() => EbayDropshipOAuthProvider.fromEnv()).toThrow("dedicated eBay sandbox");
+    },
+  );
+
+  it.each([undefined, "https://cardshellz.com", "https://cardshellz.io"])(
+    "requires an isolated portal before eBay consent or direct exchange (%s)", value => {
+      configureEbaySandbox();
+      vi.stubEnv("DROPSHIP_SANDBOX_ORIGIN", value);
+      expect(() => EbayDropshipOAuthProvider.fromEnv()).toThrow("isolated HTTPS");
+    },
+  );
+
+  it.each([
+    { refresh_token: undefined }, { refresh_token: " " }, { access_token: " " },
+    { expires_in: undefined }, { expires_in: 0 }, { expires_in: -1 }, { expires_in: 0.5 },
+    { expires_in: Number.MAX_SAFE_INTEGER }, { expires_in: "7200" },
+  ])("stops an unusable sandbox grant before seller reads (%j)", async partial => {
+    configureEbaySandbox();
+    const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected dispatch"))
+      .mockResolvedValueOnce(Response.json({ ...sandboxTokens, ...partial }));
+    await expect(EbayDropshipOAuthProvider.fromEnv().exchangeCode(ebayCallback))
+      .rejects.toMatchObject({ code: "DROPSHIP_EBAY_TOKEN_EXCHANGE_FAILED" });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
 
   it.each([200, 400])("keeps invalid token responses out of errors (%i)", async status => {
     configureEbaySandbox();
@@ -174,7 +204,7 @@ describe("isolated marketplace destinations", () => {
     "checks the exact eBay userId before reading Stores despite matching username (%s)", async userId => {
       configureEbaySandbox();
       const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected dispatch"))
-        .mockResolvedValueOnce(Response.json({ access_token: "fixture-token" }))
+        .mockResolvedValueOnce(Response.json(sandboxTokens))
         .mockResolvedValueOnce(Response.json({ userId, username: "seller" }));
       await expect(EbayDropshipOAuthProvider.fromEnv().exchangeCode(ebayCallback))
         .rejects.toMatchObject({ code: "DROPSHIP_EBAY_SANDBOX_SELLER_INVALID", context: { retryable: false } });
@@ -186,7 +216,7 @@ describe("isolated marketplace destinations", () => {
   it("binds the approved eBay seller to its application and callback without retaining client credentials", async () => {
     configureEbaySandbox();
     const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected dispatch"))
-      .mockResolvedValueOnce(Response.json({ access_token: "fixture-token" }))
+      .mockResolvedValueOnce(Response.json(sandboxTokens))
       .mockResolvedValueOnce(Response.json({ userId: "seller", username: "display-name" }))
       .mockResolvedValueOnce(Response.json({ name: "approved store" }));
     const provider = EbayDropshipOAuthProvider.fromEnv();
@@ -195,7 +225,7 @@ describe("isolated marketplace destinations", () => {
     const result = await provider.exchangeCode(ebayCallback);
     expect(result).toMatchObject({ externalAccountId: "seller", externalAccountIdentityScheme: "provider_user_id",
       tokenMetadata: ebaySandboxMetadata, externalDisplayName: "approved store" });
-    expect(JSON.stringify(result.tokenMetadata)).not.toMatch(/client-secret|client-id|fixture-sandbox-registration|fixture-token/);
+    expect(JSON.stringify(result.tokenMetadata)).not.toMatch(/client-secret|client-id|fixture-sandbox-registration|fixture-token|fixture-refresh/);
     expect(request.mock.calls[2]?.[0]).toBe("https://api.sandbox.ebay.com/sell/stores/v1/store");
   });
 });

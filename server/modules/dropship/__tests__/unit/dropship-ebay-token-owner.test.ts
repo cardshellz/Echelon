@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { configureEbaySandbox, ebaySandboxMetadata } from "./dropship-ebay-sandbox.fixture";
+import { configureEbaySandbox, ebaySandboxMetadata, sandboxClientId } from "./dropship-ebay-sandbox.fixture";
 import { DropshipError } from "../../domain/errors";
 import { DropshipEbayTokenOwner } from "../../infrastructure/dropship-ebay-token-owner";
 import type {
@@ -46,7 +46,7 @@ function harness(initial: DropshipMarketplaceStoreCredentials = credential()) {
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const owner = new DropshipEbayTokenOwner({ credentials: repository, fetchFn,
     clock: { now: () => new Date(NOW) }, logger,
-    oauthClient: { clientId: "client-id", clientSecret: "client-secret" },
+    oauthClient: { clientId: initial.providerEnvironment === "sandbox" ? sandboxClientId : "client-id", clientSecret: "client-secret" },
   });
   return { owner, repository, fetchFn, logger, replaceTokens, recordAuthFailure, loadForStoreConnection,
     setCurrent(value: DropshipMarketplaceStoreCredentials) { current = value; } };
@@ -139,6 +139,15 @@ describe("shared eBay token owner", () => {
         expect(h.fetchFn).not.toHaveBeenCalled();
         expect(h.replaceTokens).not.toHaveBeenCalled();
       }
+    });
+
+    it("refuses a saved grant if the isolated callback origin changes", async () => {
+      const h = harness({ ...grant, accessTokenExpiresAt: fresh });
+      vi.stubEnv("DROPSHIP_SANDBOX_ORIGIN", "https://another.example.test");
+      await expect(h.owner.loadFreshForStoreConnection(REQUEST)).rejects.toMatchObject({
+        code: "DROPSHIP_EBAY_SANDBOX_GRANT_INVALID",
+      });
+      expect(h.fetchFn).not.toHaveBeenCalled();
     });
 
     it.each(["DROPSHIP_EBAY_CLIENT_ID", "EBAY_VENDOR_RUNAME", "DROPSHIP_EBAY_CLIENT_SECRET"])(

@@ -78,8 +78,10 @@
       "source": [
         "server/modules/dropship/domain/dropship-sandbox.ts#L3-L32",
         "server/modules/dropship/infrastructure/dropship-shopify-admin.ts#L14-L43",
-        "server/modules/dropship/infrastructure/dropship-ebay-sandbox.ts#L19-L59",
-        "server/modules/dropship/infrastructure/dropship-marketplace-oauth.providers.ts#L114-L162",
+        "server/modules/dropship/infrastructure/dropship-ebay-sandbox.ts#L19-L57",
+        "server/modules/dropship/infrastructure/dropship-marketplace-oauth.providers.ts#L33-L40",
+        "server/modules/dropship/infrastructure/dropship-marketplace-oauth.providers.ts#L116-L165",
+        "server/modules/dropship/application/dropship-store-connection-service.ts#L738-L753",
         "server/modules/dropship/infrastructure/dropship-ebay-token-owner.ts#L203-L215",
         "server/modules/dropship/interfaces/http/dropship-store-connection.routes.ts#L90-L129",
         "server/modules/dropship/application/dropship-stripe-client.ts#L56-L126",
@@ -88,8 +90,8 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1410"
       ],
       "updated": "2026-12-21",
-      "progress": "The existing eBay sandbox app lists all six scopes requested by .ops. Both sign-in outcomes point to the public storefront. Leave that registration unchanged. The old test seller has no confirmed username. A fresh US seller form is prepared. Two Shopify development stores and a blank Stripe sandbox exist. No test provider is connected. #2244 merged and both post-merge workflows passed. The local follow-up passed 1,488 guarded checks, all 25 expected network blocks and 30 separate release checks.",
-      "remaining": "Finish the new test user and verify seller status. Use a separate OAuth redirect registration for .ops on the existing sandbox app, once a separate HTTPS site is verified. Confirm both callback destinations, stable seller ID and actual grants before testing. Verify Shopify and Stripe access, test webhooks, outbound restrictions, and independent shipping, mail and paging captures for staff and scheduled operations. Exclude Club staging and all live accounts.",
+      "progress": "The owner confirmed registration and the sandbox sign-in advanced to the password screen for that username. The public sandbox profile did not resolve. Sign-in, seller permissions and the stable ID remain unverified. The sandbox app offers all six .ops scopes. Both current redirects point to the public storefront and were left unchanged. Two Shopify development stores and a blank Stripe sandbox exist. No .ops test provider is connected. #2244 merged and both post-merge workflows passed. The seller follow-up stopped 16 previously missed invalid inputs and passed all 226 focused checks.",
+      "remaining": "Verify seller sign-in, permissions and stable ID separately. Use a new .ops redirect registration on the existing sandbox app only after verifying the isolated HTTPS site. Verify both redirects, separate database and synthetic warehouse before .ops consent. Confirm Shopify and Stripe access, test webhooks, outbound restrictions, and independent shipping, mail and paging captures for staff and scheduled operations. Exclude Club staging and live accounts.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-stage0/README.md · scripts/dropship-stage0/dispatch-audit.mjs · Stage-0-G02-results.json · Stage-0-setup.html · Previous Linux isolation job 157061146978 · Developer dashboard review · Post-merge runs 50887282399 and 50887282391",
       "revision": "Echelon #2244 merged at 8e48a82e7 · codex/dropship-stage0-ebay-seller · Club #307 at 00c3b830",
@@ -1560,7 +1562,7 @@
   ],
   "updated": "2026-12-21",
   "releaseDecision": "Connected testing remains on hold. PR #2242 is live as Echelon v3709. G02 now checks staff and scheduled test traffic separately. Real sandbox destinations still require verification. Only use the offline walkthrough.",
-  "summary": "Stage 0 · 1 of 6 verified · G02 underway · eBay sandbox app verified · Test seller and isolated callback pending",
+  "summary": "Stage 0 · 1 of 6 verified · G02 underway · eBay registration confirmed by owner · Seller access and isolated callback pending",
   "guides": {
     "Shopify approvals": "https://shopify.dev/docs/apps/launch/distribution",
     "Customer data access": "https://shopify.dev/docs/apps/launch/protected-customer-data",
