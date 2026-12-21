@@ -1,5 +1,6 @@
 import type { Express, Request, Response } from "express";
 import { DropshipError } from "../../domain/errors";
+import { requireDropshipSandbox } from "../../domain/dropship-sandbox";
 import { normalizeShopifyShopDomain } from "../../domain/store-connection";
 import { sendDropshipNotificationSafely } from "../../application/dropship-notification-dispatch";
 import { DROPSHIP_NOTIFICATION_EVENTS } from "../../application/dropship-notification-events";
@@ -12,6 +13,7 @@ import { createDropshipPlatformLogger } from "../../application/dropship-platfor
 import type { DropshipOrderIntakeService } from "../../application/dropship-order-intake-service";
 import { createDropshipOrderIntakeServiceFromEnv } from "../../infrastructure/dropship-order-intake.factory";
 import { createDropshipNotificationServiceFromEnv } from "../../infrastructure/dropship-notification.factory";
+import { verifySandboxShopifyOrder, type SandboxOrderReader } from "../../infrastructure/dropship-shopify-sandbox-order";
 import {
   PgDropshipOrderIntakeSourceRepository,
   type DropshipOrderIntakeSourceRepository,
@@ -21,6 +23,7 @@ import {
   shouldRecordShopifyDropshipOrder,
 } from "../../infrastructure/dropship-shopify-order-intake.mapper";
 import {
+  assertSandboxShopifyWebhookIdentity,
   resolveShopifyDropshipWebhookSecrets,
   verifyShopifyDropshipWebhookHmac,
 } from "../../infrastructure/dropship-shopify-webhook-security";
@@ -28,13 +31,22 @@ import { logger as platformLogger } from "../../../../platform/observability/log
 
 type RawBodyRequest = Request & { rawBody?: unknown };
 
+interface ShopifyWebhookConfig {
+  env: NodeJS.ProcessEnv;
+  liveSecrets?: readonly string[];
+  clock: DropshipClock;
+  reader?: SandboxOrderReader;
+}
+
 export function registerDropshipMarketplaceOrderIntakeRoutes(
   app: Express,
   deps: {
-    orderIntakeService?: DropshipOrderIntakeService;
+    orderIntakeService?: Pick<DropshipOrderIntakeService, "recordMarketplaceOrder">;
     sourceRepository?: DropshipOrderIntakeSourceRepository;
     notificationSender?: DropshipNotificationSender;
     shopifyWebhookSecrets?: readonly string[];
+    sandboxOrderReader?: SandboxOrderReader;
+    env?: NodeJS.ProcessEnv;
     clock?: DropshipClock;
   } = {},
 ): void {
@@ -42,13 +54,14 @@ export function registerDropshipMarketplaceOrderIntakeRoutes(
   const sourceRepository = deps.sourceRepository ?? new PgDropshipOrderIntakeSourceRepository();
   const notificationSender = deps.notificationSender ?? createDropshipNotificationServiceFromEnv();
   const clock = deps.clock ?? { now: () => new Date() };
+  const webhook = { env: deps.env ?? process.env, liveSecrets: deps.shopifyWebhookSecrets, clock, reader: deps.sandboxOrderReader };
 
   app.post("/api/dropship/webhooks/shopify/orders/paid", async (req, res) => {
     return handleShopifyOrderWebhook(req, res, {
       orderIntakeService,
       sourceRepository,
       requirePaid: true,
-      secrets: deps.shopifyWebhookSecrets,
+      webhook,
       topic: "orders/paid",
     });
   });
@@ -58,7 +71,7 @@ export function registerDropshipMarketplaceOrderIntakeRoutes(
       orderIntakeService,
       sourceRepository,
       requirePaid: true,
-      secrets: deps.shopifyWebhookSecrets,
+      webhook,
       topic: "orders/create",
     });
   });
@@ -67,46 +80,57 @@ export function registerDropshipMarketplaceOrderIntakeRoutes(
     return handleShopifyAppUninstalledWebhook(req, res, {
       sourceRepository,
       notificationSender,
-      secrets: deps.shopifyWebhookSecrets,
-      clock,
+      webhook,
     });
   });
+}
+
+function authenticateShopifyWebhook(
+  req: Request,
+  config: ShopifyWebhookConfig,
+  event: "order" | "uninstall",
+): { payload: Record<string, unknown>; sandboxShopId: string | null } {
+  const sandbox = requireDropshipSandbox(config.env);
+  const secrets = !sandbox && config.liveSecrets !== undefined
+    ? config.liveSecrets
+    : resolveShopifyDropshipWebhookSecrets(config.env);
+  if (secrets.length === 0) {
+    throw new DropshipError("DROPSHIP_SHOPIFY_WEBHOOK_SECRET_REQUIRED",
+      "Shopify dropship webhook secret is required.");
+  }
+
+  const rawBody = getRawBody(req);
+  const hmacHeader = req.get("x-shopify-hmac-sha256");
+  if (!rawBody || !hmacHeader || !verifyShopifyDropshipWebhookHmac({ rawBody, hmacHeader, secrets })) {
+    throw new DropshipError("DROPSHIP_SHOPIFY_WEBHOOK_UNAUTHORIZED",
+      "Shopify dropship webhook signature verification failed.");
+  }
+
+  // Sandbox identity checks and intake must use the exact bytes verified above.
+  const payload = parseWebhookBody(sandbox ? undefined : req.body, rawBody);
+  const sandboxShopId = assertSandboxShopifyWebhookIdentity({
+    shopDomain: req.get("x-shopify-shop-domain"),
+    shopId: req.get("x-shopify-shop-id"),
+    payload,
+    event,
+    env: config.env,
+  });
+  return { payload, sandboxShopId };
 }
 
 async function handleShopifyOrderWebhook(
   req: Request,
   res: Response,
   input: {
-    orderIntakeService: DropshipOrderIntakeService;
+    orderIntakeService: Pick<DropshipOrderIntakeService, "recordMarketplaceOrder">;
     sourceRepository: DropshipOrderIntakeSourceRepository;
     requirePaid: boolean;
-    secrets?: readonly string[];
+    webhook: ShopifyWebhookConfig;
     topic: string;
   },
 ): Promise<Response> {
   try {
-    const rawBody = getRawBody(req);
-    const secrets = input.secrets ?? resolveShopifyDropshipWebhookSecrets();
-    if (secrets.length === 0) {
-      return res.status(503).json({
-        error: {
-          code: "DROPSHIP_SHOPIFY_WEBHOOK_SECRET_REQUIRED",
-          message: "Shopify dropship webhook secret is required.",
-        },
-      });
-    }
-
-    const hmacHeader = req.get("x-shopify-hmac-sha256");
-    if (!rawBody || !hmacHeader || !verifyShopifyDropshipWebhookHmac({ rawBody, hmacHeader, secrets })) {
-      return res.status(401).json({
-        error: {
-          code: "DROPSHIP_SHOPIFY_WEBHOOK_UNAUTHORIZED",
-          message: "Shopify dropship webhook signature verification failed.",
-        },
-      });
-    }
-
-    const order = parseWebhookBody(req, rawBody);
+    const { payload: order, sandboxShopId } = authenticateShopifyWebhook(req, input.webhook, "order");
     const decision = shouldRecordShopifyDropshipOrder({
       order,
       requirePaid: input.requirePaid,
@@ -133,15 +157,14 @@ async function handleShopifyOrderWebhook(
       return res.status(202).json({ status: "ignored", reason: "store_connection_not_found" });
     }
 
-    const result = await input.orderIntakeService.recordMarketplaceOrder(
-      buildShopifyDropshipOrderIntakeInput({
-        store: {
-          vendorId: storeConnection.vendorId,
-          storeConnectionId: storeConnection.storeConnectionId,
-        },
-        order,
-      }),
-    );
+    const intake = buildShopifyDropshipOrderIntakeInput({ store: storeConnection, order });
+    if (sandboxShopId !== null) {
+      await verifySandboxShopifyOrder({
+        store: storeConnection, shopDomain, shopId: sandboxShopId, orderGid: intake.externalOrderId, order,
+        clock: input.webhook.clock, env: input.webhook.env, reader: input.webhook.reader,
+      });
+    }
+    const result = await input.orderIntakeService.recordMarketplaceOrder(intake);
     return res.status(200).json({
       status: "recorded",
       action: result.action,
@@ -159,39 +182,17 @@ async function handleShopifyAppUninstalledWebhook(
   input: {
     sourceRepository: DropshipOrderIntakeSourceRepository;
     notificationSender?: DropshipNotificationSender;
-    secrets?: readonly string[];
-    clock: DropshipClock;
+    webhook: ShopifyWebhookConfig;
   },
 ): Promise<Response> {
   try {
-    const rawBody = getRawBody(req);
-    const secrets = input.secrets ?? resolveShopifyDropshipWebhookSecrets();
-    if (secrets.length === 0) {
-      return res.status(503).json({
-        error: {
-          code: "DROPSHIP_SHOPIFY_WEBHOOK_SECRET_REQUIRED",
-          message: "Shopify dropship webhook secret is required.",
-        },
-      });
-    }
-
-    const hmacHeader = req.get("x-shopify-hmac-sha256");
-    if (!rawBody || !hmacHeader || !verifyShopifyDropshipWebhookHmac({ rawBody, hmacHeader, secrets })) {
-      return res.status(401).json({
-        error: {
-          code: "DROPSHIP_SHOPIFY_WEBHOOK_UNAUTHORIZED",
-          message: "Shopify dropship webhook signature verification failed.",
-        },
-      });
-    }
-
-    const payload = parseWebhookBody(req, rawBody);
+    const { payload } = authenticateShopifyWebhook(req, input.webhook, "uninstall");
     const shopDomain = normalizeShopifyShopDomain(
       req.get("x-shopify-shop-domain")
         ?? readString(payload.myshopify_domain)
         ?? "",
     );
-    const occurredAt = input.clock.now();
+    const occurredAt = input.webhook.clock.now();
     const result = await input.sourceRepository.markShopifyStoreUninstalled({
       shopDomain,
       occurredAt,
@@ -294,6 +295,15 @@ function sendDropshipMarketplaceOrderIntakeError(res: Response, error: unknown):
 
 function statusForDropshipMarketplaceOrderIntakeError(code: string): number {
   switch (code) {
+    case "DROPSHIP_SANDBOX_MODE_INVALID":
+    case "DROPSHIP_SANDBOX_ORDER_CHECK_UNAVAILABLE":
+    case "DROPSHIP_SHOPIFY_WEBHOOK_SECRET_REQUIRED":
+      return 503;
+    case "DROPSHIP_SHOPIFY_WEBHOOK_UNAUTHORIZED":
+      return 401;
+    case "DROPSHIP_SANDBOX_SHOP_INVALID":
+    case "DROPSHIP_SANDBOX_ORDER_INVALID":
+      return 403;
     case "DROPSHIP_SHOP_DOMAIN_REQUIRED":
     case "DROPSHIP_INVALID_SHOP_DOMAIN":
     case "DROPSHIP_SHOPIFY_ORDER_GID_INVALID":
@@ -320,9 +330,9 @@ function getRawBody(req: Request): Buffer | null {
   return Buffer.isBuffer(rawBody) && rawBody.length > 0 ? rawBody : null;
 }
 
-function parseWebhookBody(req: Request, rawBody: Buffer): Record<string, unknown> {
-  if (req.body && typeof req.body === "object" && !Array.isArray(req.body) && Object.keys(req.body).length > 0) {
-    return req.body as Record<string, unknown>;
+function parseWebhookBody(body: unknown, rawBody: Buffer): Record<string, unknown> {
+  if (body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).length > 0) {
+    return body as Record<string, unknown>;
   }
   try {
     const parsed = JSON.parse(rawBody.toString("utf8")) as unknown;

@@ -1,4 +1,4 @@
-// Loaded by Node before the Vitest fork imports a test, adapter or SDK.
+// Loaded by Node before the Vitest fork or the isolated web bundle imports an adapter.
 const { AsyncLocalStorage } = require("node:async_hooks");
 const { appendFileSync } = require("node:fs");
 const { syncBuiltinESMExports } = require("node:module");
@@ -6,10 +6,13 @@ const net = require("node:net");
 const dns = require("node:dns");
 
 const host = "127.0.0.1";
-const database = new URL(process.env.ECHELON_TEST_DATABASE_URL);
+const web = process.env.STAGE0_WEB_BUNDLE === "1";
+const role = web ? "echelon" : "stage0";
+const database = new URL(web ? process.env.DATABASE_URL : process.env.ECHELON_TEST_DATABASE_URL);
 const audit = process.env.STAGE0_AUDIT;
 if (database.hostname !== host || !database.port || database.protocol !== "postgresql:"
-    || database.username !== "stage0" || database.pathname !== "/stage0" || database.search
+    || database.username !== role || database.pathname !== "/" + role || database.search
+    || (web && (process.env.DROPSHIP_REQUIRE_SANDBOX !== "true" || process.env.DISABLE_SCHEDULERS !== "true"))
     || database.hash || !audit || process.env.ECHELON_TEST_DATABASE_DISPOSABLE !== "true") {
   throw new Error("STAGE0_INVALID_DATABASE");
 }
@@ -33,10 +36,18 @@ function block(target, keys, transport) {
 // Do not delegate the original mutable options, DNS lookup override or socket path.
 const listen = net.Server.prototype.listen;
 net.Server.prototype.listen = function (port, address, callback) {
+  if (web && port?.port === 0 && port.host === host && typeof address === "function") {
+    // The web entry uses listen(options, callback). Discard every other
+    // option, including a possible path or file descriptor.
+    callback = address;
+    port = 0;
+    address = host;
+  }
   if (port !== 0 || address !== host) return deny("listen");
   this.prependOnceListener("listening", () => {
     const assignedPort = this.address().port;
     listeners.add(assignedPort);
+    if (web) record({ decision: "listening", port: assignedPort });
     this.once("close", () => listeners.delete(assignedPort));
   });
   return listen.call(this, 0, host, callback);

@@ -42,6 +42,8 @@ describe("isolated marketplace destinations", () => {
   it("requires explicit mode when set and preserves unconfigured deployments", () => {
     expect(requireDropshipSandbox({})).toBe(false);
     expect(requireDropshipSandbox({ DROPSHIP_REQUIRE_SANDBOX: "false" })).toBe(false);
+    expect(dropshipSandboxOrigin({})).toBeNull();
+    expect(dropshipSandboxOrigin({ DROPSHIP_REQUIRE_SANDBOX: "false" })).toBeNull();
     for (const key of ["DROPSHIP_SANDBOX_ORIGIN", "DROPSHIP_SHOPIFY_SANDBOX_SHOPS",
       "DROPSHIP_STRIPE_SANDBOX_ACCOUNT_ID", "DROPSHIP_EBAY_SANDBOX_SELLER_ID"]) {
       expect(() => requireDropshipSandbox({ [key]: "" })).toThrow("sandbox mode");
@@ -54,8 +56,44 @@ describe("isolated marketplace destinations", () => {
 
   it.each([undefined, "", "http://test.invalid", "https://cardshellz.io", "https://www.cardshellz.com",
     "https://user:test@example.test", origin + "/foo", origin + "?query", origin + ".", "https://cardshellz.io:8443",
+    origin + "/", origin + "#hash", origin + ":0", "https://localhost", "https://app.localhost",
+    "https://127.0.0.1", "https://[::1]", "https://internal", "https://a..test", "https://-bad.test",
+    "https://bad-.test", "https://bad_name.test", "https://" + "a".repeat(64) + ".test",
   ])("requires a separate exact HTTPS origin (%s)", value => {
     vi.stubEnv("DROPSHIP_SANDBOX_ORIGIN", value);
+    expect(() => dropshipSandboxOrigin()).toThrow("isolated HTTPS");
+  });
+
+  it.each([
+    "echelon.cardshellz.io", "deep.staging.cardshellz.com:8443", "vendors.cardshellz.ai",
+    "cardshellz-staging.myshopify.com", "card-shellz.myshopify.com", "admin.shopify.com",
+    "api.sandbox.ebay.com", "checkout.stripe.com", "cardshellz-echelon-f21ea7da3008.herokuapp.com",
+    "child.shellz-club-app-c299723495c9.herokuapp.com", "archon-os-20aa790cd70d.herokuapp.com",
+    "echelon.cardshellz.io.:8443", "ECHELON.cardshellz.io", "echelon.cardshellz%2eio",
+  ])("refuses shared callback destination %s even when Shopify configuration agrees", async host => {
+    const target = "https://" + host;
+    vi.stubEnv("DROPSHIP_SANDBOX_ORIGIN", target);
+    const { provider, transport, exchange } = authorize(target + "/api/dropship/store-connections/oauth/callback");
+    expect(() => resolveShopifyWebhookBaseUrl()).toThrow("isolated HTTPS");
+    expect(() => provider.createAuthorizationUrl({ state, intent: "connect", shopDomain: shop })).toThrow("isolated HTTPS");
+    await expect(exchange(shop)).rejects.toMatchObject({
+      code: "DROPSHIP_SANDBOX_ORIGIN_INVALID", context: { retryable: false },
+    });
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it.each([origin, "https://cardshellz.io.example.test:8443", "https://separate-cardshellz.io",
+    "https://separate-rehearsal.herokuapp.com",
+  ])("preserves independent DNS names and ports (%s)", value => {
+    expect(dropshipSandboxOrigin({ DROPSHIP_REQUIRE_SANDBOX: "true", DROPSHIP_SANDBOX_ORIGIN: value })).toBe(value);
+  });
+
+  it("limits the complete DNS name even when each label is valid", () => {
+    const hostname = ("a".repeat(63) + ".").repeat(3) + "b".repeat(56) + ".test";
+    expect(hostname).toHaveLength(253);
+    vi.stubEnv("DROPSHIP_SANDBOX_ORIGIN", "https://" + hostname);
+    expect(dropshipSandboxOrigin()).toBe("https://" + hostname);
+    vi.stubEnv("DROPSHIP_SANDBOX_ORIGIN", "https://" + hostname.replace(".test", "b.test"));
     expect(() => dropshipSandboxOrigin()).toThrow("isolated HTTPS");
   });
 

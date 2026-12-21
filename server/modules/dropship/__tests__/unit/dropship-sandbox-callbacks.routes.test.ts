@@ -124,12 +124,14 @@ describe("isolated Stripe checkout callback origins", () => {
   });
 
   it.each([...walletRoutes, { path: subscription, input: subscriptionInput, create: checkout }])(
-    "refuses $path before creating a session when the isolated origin is missing", async ({ path, input, create }) => {
-      vi.stubEnv("DROPSHIP_SANDBOX_ORIGIN", undefined);
-      const result = await post(path, input);
-      expect(result.status).toBeGreaterThanOrEqual(400);
-      expect(result.body).toMatchObject({ error: { code: "DROPSHIP_SANDBOX_ORIGIN_INVALID" } });
-      expect(create).not.toHaveBeenCalled();
+    "refuses $path before creating a session when the origin is missing or shared", async ({ path, input, create }) => {
+      for (const value of [undefined, "https://echelon.cardshellz.io", "https://cardshellz-echelon-f21ea7da3008.herokuapp.com"]) {
+        vi.stubEnv("DROPSHIP_SANDBOX_ORIGIN", value);
+        const result = await post(path, input);
+        expect(result.status).toBeGreaterThanOrEqual(400);
+        expect(result.body).toMatchObject({ error: { code: "DROPSHIP_SANDBOX_ORIGIN_INVALID" } });
+        expect(create).not.toHaveBeenCalled();
+      }
     },
   );
 });

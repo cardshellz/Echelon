@@ -76,7 +76,11 @@
       "work": "Use disposable databases, two synthetic vendors, scoped test stores, provider test keys and sinks for shipping, mail and paging. Deny production endpoints. Gate scheduled and staff-initiated commands independently.",
       "passCondition": "Verified targets and an egress audit prove zero live charges, notices, shipments and listing mutations. Deliberately misroute each adapter and require refusal before dispatch.",
       "source": [
-        "server/modules/dropship/domain/dropship-sandbox.ts#L3-L32",
+        "server/modules/dropship/infrastructure/dropship-shopify-sandbox-order.ts#L1-L84",
+        "server/modules/dropship/domain/dropship-sandbox-host.ts#L1-L48",
+        "server/modules/dropship/interfaces/http/dropship-sandbox-ingress.ts#L1-L49",
+        "server/modules/dropship/infrastructure/dropship-shopify-webhook-security.ts#L1-L82",
+        "server/modules/dropship/domain/dropship-sandbox.ts#L4-L51",
         "server/modules/dropship/infrastructure/dropship-shopify-admin.ts#L14-L43",
         "server/modules/dropship/infrastructure/dropship-ebay-sandbox.ts#L19-L57",
         "server/modules/dropship/infrastructure/dropship-marketplace-oauth.providers.ts#L33-L40",
@@ -90,11 +94,11 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1410"
       ],
       "updated": "2026-12-21",
-      "progress": "The owner confirmed registration and the sandbox sign-in advanced to the password screen for that username. The public sandbox profile did not resolve. Sign-in, seller permissions and the stable ID remain unverified. The sandbox app offers all six .ops scopes. Both current redirects point to the public storefront and were left unchanged. Two Shopify development stores and a blank Stripe sandbox exist. No .ops test provider is connected. #2244 merged and both post-merge workflows passed. The seller follow-up stopped 16 previously missed invalid inputs and passed all 226 focused checks.",
-      "remaining": "Verify seller sign-in, permissions and stable ID separately. Use a new .ops redirect registration on the existing sandbox app only after verifying the isolated HTTPS site. Verify both redirects, separate database and synthetic warehouse before .ops consent. Confirm Shopify and Stripe access, test webhooks, outbound restrictions, and independent shipping, mail and paging captures for staff and scheduled operations. Exclude Club staging and live accounts.",
+      "progress": "The owner reserved the existing eBay seller for a separate controlled pilot. Both Shopify development shop identities and the Stripe sandbox account matched their dashboards. No provider is connected. Both post-merge checks on #2245 passed. Fresh local PostgreSQL denied 16 cross-database connections and six prohibited monitor actions. A separate empty Echelon database recorded 627 migrations, applied zero on replay and served the monitor over private HTTPS. The built Echelon app passed seven private probes. Club passed 18 isolated integration checks. Archon passed 21 offline checks.",
+      "remaining": "Verify isolated hosting for all three applications and outbound restrictions. Check test-only Shopify and Stripe access, signed deliveries and independent warehouse, shipping, mail and paging receipts. Verify order ownership against both development shops. Verify staff and scheduled activity separately. Keep shared Club staging and real eBay access excluded.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
-      "evidence": "docs/dropship/stage-0.md · scripts/dropship-stage0/README.md · scripts/dropship-stage0/dispatch-audit.mjs · Stage-0-G02-results.json · Stage-0-setup.html · Previous Linux isolation job 157061146978 · Developer dashboard review · Post-merge runs 50887282399 and 50887282391",
-      "revision": "Echelon #2244 merged at 8e48a82e7 · codex/dropship-stage0-ebay-seller · Club #307 at 00c3b830",
+      "evidence": "docs/dropship/stage-0.md · scripts/dropship-stage0/README.md · test/dropship-stage0/host-databases.test.mjs · test/dropship-stage0/host-ingress.test.mjs · Stage-0-hosting-results.json · Stage-0-setup.html · Previous Linux job 157097103514 · Post-merge runs 50899645450 and 50899645205",
+      "revision": "Echelon #2245 merged at d4022bf60 · codex/dropship-stage0-host-isolation · Club #307 at 00c3b830 · Archon 0a4d951",
       "reviewer": "Owner",
       "guides": [
         "Echelon #2242 · merged",
@@ -141,7 +145,7 @@
       "dependencies": [
         "G01"
       ],
-      "work": "Use Archon-OS alone. Check cardshellz.io and Echelon's read-only report. Notify the owner by Archon Web Push. Keep customer notices and marketing separate. Review Shopify distribution, grants, test shops, eBay sandbox credentials and API deadlines.",
+      "work": "Use Archon-OS alone. Check cardshellz.io and Echelon's read-only report. Notify the owner by Archon Web Push. Keep customer notices and marketing separate. Review Shopify distribution, grants, test shops, eBay pilot restrictions and API deadlines.",
       "passCondition": "Verify a locked iPhone receives a critical Archon alert, an unacknowledged incident gets a five-minute reminder, acknowledgment stops repeats and recurrence pages again. Confirm no customer sends. Record provider blockers and owners. Schedule Shopify token work ahead of 1 Jan 2027 and eBay migration ahead of 30 Jun 2027.",
       "source": [
         "server/modules/dropship/infrastructure/dropship-ebay-order-intake-runner.ts#L43-L70",
@@ -161,7 +165,7 @@
       ],
       "updated": "2026-12-21",
       "progress": "The deployed Archon includes #358. Its health endpoint returned 200. Monitoring was still disabled. The earlier read-only sample showed zero enrolled devices and zero sampled cycles. All 39 simulated checks passed. The owner is the only reviewer and recipient. A shared outage can silence the alarm.",
-      "remaining": "Use an isolated Archon origin with a dedicated Echelon probe and owner-only push. Verify locked iPhone receipt, five-minute reminder, acknowledgment, recovery and recurrence without customer sends. Record sandbox access and distribution evidence. Track Shopify token work in P02 and eBay migration in C05.",
+      "remaining": "Use an isolated Archon origin with a dedicated Echelon probe and owner-only push. Verify locked iPhone receipt, five-minute reminder, acknowledgment, recovery and recurrence without customer sends. Record provider access and distribution evidence. Keep the pilot separate from isolated drills. Track Shopify token work in P02 and eBay migration in C05.",
       "finding": "Archon can monitor Echelon while Archon is running. A shared hosting outage or a stopped Archon process can silence alerts.",
       "guides": [
         "Shopify approvals",
@@ -810,7 +814,7 @@
         "P06"
       ],
       "work": "For a planned disconnect, confirm the vendor’s choice about .ops listings and freeze new publication. Queue only verified managed items. Read back each marketplace and reconcile any sales during withdrawal. Show confirmed and unresolved counts. If authorization is revoked, stop using it immediately. Track outstanding items and provide scoped manual instructions. An outage or a listing change never authorizes order cancellation.",
-      "passCondition": "Prove withdrawal and readback on a dedicated eBay sandbox and an external Shopify development store. Exercise a lost response, restart, access revoked, delayed sale, relist, vendor edits, shared product and outage. No duplicate or wrong-store writes, missed orders or cancellation. No false success for a still-live listing. Verify one actionable vendor summary for unresolved items and an internal Archon alert.",
+      "passCondition": "Prove withdrawal and readback on an explicitly selected .ops listing in the owner’s eBay pilot and an external Shopify development store. Confirm unrelated listings are unchanged. In isolation, exercise a lost response, restart, access revoked, delayed sale, relist, vendor edits, shared product and outage. No duplicate or wrong-store writes, missed orders or cancellation. No false success for a still-live listing. Verify one actionable vendor summary for unresolved items and an internal Archon alert.",
       "source": [
         "server/modules/dropship/infrastructure/dropship-store-connection.repository.ts#L721-L732"
       ],
@@ -820,7 +824,7 @@
       "evidence": "docs/dropship/stage0-recovery.md · December 20 isolated checks",
       "finding": "Two locally ended listings remained active until removed manually. The reviewed store disconnect path did not require marketplace confirmation before credential removal.",
       "progress": "Local code now requests consent, prevents conflicting pushes and queues individual eBay withdrawals or Shopify drafts. On lost replies, it reads the marketplace before allowing completion. Settings shows progress and scoped rechecks. Unresolved orders, ownership and access stop disconnection. Rechecks now inspect confirmed listings again without a new send. Shopify includes unfinished orders that predate disconnect within its order access. Changed eBay poll evidence prevents completion. Nine offline Chrome scenarios covered consent, polling, stale requests and mobile confirmation with long store names. All 80 listing-end integration cases passed locally after adding Shopify identity and consent to the mixed-platform fixture. Replay and re-selection before send preserve the seller’s choice. The worker now checks claim expiry after lock waits and commit, and retires the claim on settlement. All 44 withdrawal cases passed, including delayed commits and verification without resending. The two old eBay listings were ended manually. Automatic withdrawal on both platforms still needs isolated provider evidence.",
-      "remaining": "Verify isolated seller credentials, final order capture, manual relisting, access revocation, shared ownership and off-sale readback on both vendor platforms. Prove worker operation, alert delivery and historical identity resolution before launch.",
+      "remaining": "Verify seller and listing ownership before the pilot. Check final order capture and off-sale readback on both platforms. Rehearse relisting, access revocation, outages and shared ownership only in isolation. Prove worker operation, alert delivery and historical identity resolution before launch.",
       "guides": [
         "Queue withdrawal",
         "Store withdrawal evidence",
@@ -1199,7 +1203,7 @@
       "dependencies": [
         "O10"
       ],
-      "work": "Migrate and verify the supported cancellation API, seller scopes and outcome mapping. Keep warehouse, request, final outcome and credit distinct. Notify on failure. Recheck the job or order before retry. eBay integration owner to verify sandbox access and headers, then review migration and readback on 15 June 2027, ahead of the existing 30 June milestone.",
+      "work": "Migrate and verify the supported cancellation API, seller scopes and outcome mapping. Keep warehouse, request, final outcome and credit distinct. Notify on failure. Recheck the job or order before retry. eBay integration owner to verify seller permissions and headers, then review migration and readback on 15 June 2027, ahead of the existing 30 June milestone.",
       "passCondition": "Test unfinished Shopify jobs, eBay acknowledgments, a rejected cancellation and a lost response. No false success, repeated refund instruction or silent failure. Verify the relevant marketplace signal without reconciling retail receipts.",
       "source": [
         "server/modules/dropship/infrastructure/dropship-shopify-order-cancellation.provider.ts#L92-L114",
@@ -1217,7 +1221,7 @@
       "updated": "2026-12-21",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-release-checks/README.md",
       "revision": "Echelon #2234 2d188c38ee / shellz-club-app #305 dc5bb4082c / archon #358 39804321e6",
-      "remaining": "Implement independent final-order confirmation, supported provider operations and vendor recovery notices. Verify the job, outbound retry and current seller permissions."
+      "remaining": "Implement independent final-order confirmation, supported provider operations and vendor recovery notices. Verify the job, outbound retry and current seller permissions. Use synthetic orders for failure and retry tests. Never induce a cancellation on an unrelated or mixed order."
     },
     {
       "id": "F07",
@@ -1561,8 +1565,8 @@
     }
   ],
   "updated": "2026-12-21",
-  "releaseDecision": "Connected testing remains on hold. PR #2242 is live as Echelon v3709. G02 now checks staff and scheduled test traffic separately. Real sandbox destinations still require verification. Only use the offline walkthrough.",
-  "summary": "Stage 0 · 1 of 6 verified · G02 underway · eBay registration confirmed by owner · Seller access and isolated callback pending",
+  "releaseDecision": "Connected testing remains on hold. Isolated checks must show no live dispatch. Use the owner’s existing seller for the controlled eBay pilot after the gates and owner review. No sandbox password is required to proceed.",
+  "summary": "Stage 0 · G01 verified · G02 in progress · Private hosting checks",
   "guides": {
     "Shopify approvals": "https://shopify.dev/docs/apps/launch/distribution",
     "Customer data access": "https://shopify.dev/docs/apps/launch/protected-customer-data",

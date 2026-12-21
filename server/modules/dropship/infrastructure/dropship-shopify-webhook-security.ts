@@ -1,4 +1,7 @@
 import { createHmac, timingSafeEqual } from "crypto";
+import { requireDropshipSandbox } from "../domain/dropship-sandbox";
+import { DropshipError } from "../domain/errors";
+import { sandboxShopifyId } from "./dropship-shopify-admin";
 
 export function verifyShopifyDropshipWebhookHmac(input: {
   rawBody: Buffer;
@@ -18,6 +21,16 @@ export function verifyShopifyDropshipWebhookHmac(input: {
 }
 
 export function resolveShopifyDropshipWebhookSecrets(env: NodeJS.ProcessEnv = process.env): string[] {
+  if (requireDropshipSandbox(env)) {
+    const secret = env.DROPSHIP_SHOPIFY_WEBHOOK_SECRET?.trim();
+    const apiSecret = env.DROPSHIP_SHOPIFY_API_SECRET?.trim();
+    // Never fall back to an inherited key or accept a second app's signature.
+    if (!secret || (apiSecret !== undefined && apiSecret !== secret)
+      || secret === env.SHOPIFY_WEBHOOK_SECRET?.trim() || secret === env.SHOPIFY_API_SECRET?.trim()) {
+      return [];
+    }
+    return [secret];
+  }
   const candidates = [
     env.DROPSHIP_SHOPIFY_WEBHOOK_SECRET,
     env.SHOPIFY_WEBHOOK_SECRET,
@@ -29,6 +42,37 @@ export function resolveShopifyDropshipWebhookSecrets(env: NodeJS.ProcessEnv = pr
       .map((value) => value?.trim())
       .filter((value): value is string => Boolean(value)),
   ));
+}
+
+/** The HMAC covers the body only. The returned shop ID must also be proved
+ * by looking up the order with the selected store's own grant before intake. */
+export function assertSandboxShopifyWebhookIdentity(input: {
+  shopDomain: string | undefined;
+  shopId: string | undefined;
+  payload: Record<string, unknown>;
+  event: "order" | "uninstall";
+  env: NodeJS.ProcessEnv;
+}): string | null {
+  const { shopDomain, shopId, payload, event, env } = input;
+  const expectedId = sandboxShopifyId(shopDomain ?? null, env);
+  if (expectedId === null) return null;
+
+  const matchesId = (value: unknown): boolean =>
+    value === expectedId || (Number.isSafeInteger(value) && String(value) === expectedId);
+  // An order's id and GraphQL GID identify the order, never the shop.
+  const invalidUninstall = event === "uninstall" && (
+    !matchesId(payload.id)
+    || (payload.admin_graphql_api_id !== undefined && payload.admin_graphql_api_id !== `gid://shopify/Shop/${expectedId}`)
+  );
+  if (invalidUninstall
+    || (shopId !== undefined && shopId !== expectedId)
+    || (payload.shop_id !== undefined && !matchesId(payload.shop_id))
+    || (payload.myshopify_domain !== undefined && payload.myshopify_domain !== shopDomain)
+    || (payload.shop_domain !== undefined && payload.shop_domain !== shopDomain)) {
+    throw new DropshipError("DROPSHIP_SANDBOX_SHOP_INVALID",
+      "Shopify webhook identity does not match the approved development shop.", { retryable: false });
+  }
+  return expectedId;
 }
 
 function safeEqual(left: string, right: string): boolean {

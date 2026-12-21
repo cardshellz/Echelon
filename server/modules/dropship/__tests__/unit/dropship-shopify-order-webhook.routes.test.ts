@@ -146,7 +146,7 @@ function buildApp(
 
 function startServer(app: Express): Promise<{ url: string; close: () => Promise<void> }> {
   return new Promise((resolve) => {
-    const server = http.createServer(app).listen(0, () => {
+    const server = http.createServer(app).listen(0, "127.0.0.1", () => {
       const { port } = server.address() as AddressInfo;
       resolve({
         url: `http://127.0.0.1:${port}`,

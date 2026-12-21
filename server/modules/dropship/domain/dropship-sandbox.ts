@@ -1,3 +1,4 @@
+import { isIPv4 } from "node:net";
 import { DropshipError } from "./errors";
 
 /** Existing deployments have no flag. A configured value must never fall back
@@ -17,15 +18,37 @@ export function requireDropshipSandbox(environment: NodeJS.ProcessEnv = process.
   );
 }
 
-/** The rehearsal uses one isolated HTTPS origin for browser returns and
- * callbacks. Never infer it from an incoming Host or the production portal. */
+// Exclude the storefront, portals, and provider destinations (including
+// staging shops). On shared hosting, exclude only the documented apps.
+const excludedCallbackDomains = [
+  "localhost",
+  "cardshellz.com", "cardshellz.io", "cardshellz.ai",
+  "myshopify.com", "shopify.com", "ebay.com", "stripe.com",
+  "cardshellz-echelon-f21ea7da3008.herokuapp.com",
+  "shellz-club-app-c299723495c9.herokuapp.com",
+  "archon-os-20aa790cd70d.herokuapp.com",
+] as const;
+
+// Canonical ASCII DNS names allow 253 characters, with 1–63 per label.
+// Checking every label also rejects trailing dots and bracketed IPv6 hosts.
+const maxDnsNameLength = 253;
+const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function isSandboxCallbackHost(hostname: string): boolean {
+  if (hostname.length > maxDnsNameLength || !hostname.includes(".") || isIPv4(hostname)) return false;
+  if (!hostname.split(".").every(label => dnsLabel.test(label))) return false;
+  return !excludedCallbackDomains.some(domain => hostname === domain || hostname.endsWith("." + domain));
+}
+
+/** Never infer callback origins from request headers or the production portal.
+ * Host checks cannot verify DNS aliases, routing, or deployment ownership. */
 export function dropshipSandboxOrigin(environment: NodeJS.ProcessEnv = process.env): string | null {
   if (!requireDropshipSandbox(environment)) return null;
   const value = environment.DROPSHIP_SANDBOX_ORIGIN;
   if (value && URL.canParse(value)) {
     const url = new URL(value);
-    if (url.protocol === "https:" && value === url.origin && !url.hostname.endsWith(".")
-      && !/^(?:www\.)?cardshellz\.(?:io|com)$/.test(url.hostname)) return url.origin;
+    if (url.protocol === "https:" && value === url.origin && url.port !== "0"
+      && isSandboxCallbackHost(url.hostname)) return url.origin;
   }
   throw new DropshipError("DROPSHIP_SANDBOX_ORIGIN_INVALID",
     "Configure the isolated HTTPS origin before using sandbox callbacks.", { retryable: false });

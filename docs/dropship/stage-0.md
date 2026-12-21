@@ -1,6 +1,35 @@
 # Dropship launch record · Stage 0
 
-## G02 · Isolate test traffic · 21 December 2026
+## G02 · Private hosting and isolation · 21 December 2026
+
+**Open.** [#2245](https://github.com/cardshellz/Echelon/pull/2245) merged at
+`d4022bf60`. [CI](https://github.com/cardshellz/Echelon/actions/runs/50899645450)
+and the [returns preview](https://github.com/cardshellz/Echelon/actions/runs/50899645205)
+passed on that merge. Recheck this follow-up independently.
+
+The owner chose synthetic eBay tests for G02 and the existing seller for a
+separate controlled pilot after owner review. This supersedes earlier sandbox
+seller tasks. No new account, password recovery or redirect change is needed.
+Verify seller and listing ownership before any pilot write. Never use the
+real seller for retry drills, simulated orders or mixed-order cancellations.
+
+The [private hosting rehearsal](../../scripts/dropship-stage0/README.md#private-hosting-rehearsal)
+ran locally. An empty database recorded 606 baseline entries and applied 21
+new migrations. Replay applied zero. Stores, order intake and wallet ledger
+were empty. The real monitor query returned an empty snapshot over HTTPS.
+A separate privilege test denied 16 database connections and six monitor
+operations. The compiled Echelon app passed seven private probes with one
+loopback listener and no unexpected transport events.
+
+Club passed 18 local integration cases and Archon passed 21 simulated checks.
+These results do not establish isolated deployments. Shared Club staging
+remains excluded because its normal entry can read Shopify settings and
+start workers. Verify independent test hosts, restricted network access,
+dedicated Shopify and Stripe grants, signed delivery and capture-only sinks
+for warehouse, shipping, mail and paging before closing G02. Record owner
+review separately. Keep connected testing on hold.
+
+## Earlier G02 evidence · before the owner selected the separate eBay pilot
 
 [PR #2244](https://github.com/cardshellz/Echelon/pull/2244) merged at `8e48a82e7` after all 65 jobs passed at `a795a93f7`. Its [initial isolated Linux run](https://github.com/cardshellz/Echelon/actions/runs/50837801120/job/156901621671) passed at `46e7a4f93`. Require checks on the current revision after updates. The owner authorized free test resources. Shopify lists two new blank Basic preview stores as Dev. The new Stripe sandbox displays Test and was created with copying live settings disabled. Existing staging and all live stores remain excluded. The company eBay developer login was verified. The owner confirmed US sandbox user registration and the username. Sandbox sign-in reached the password prompt for that username. A separate public profile lookup returned user not found. Neither observation establishes an authenticated session, seller privileges or the stable user ID. No provider was connected to .ops.
 

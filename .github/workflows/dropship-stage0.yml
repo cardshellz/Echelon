@@ -30,6 +30,8 @@ jobs:
         with:
           node-version: 24
       - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build the web bundle for the private startup rehearsal
+        run: npm run build
       - run: node --test scripts/dropship-stage0/verify-network.test.mjs scripts/dropship-stage0/check-worklist.test.mjs
       - name: Verify deposit and order identity with synthetic ledger entries
         run: node --import tsx --test test/dropship-stage0/portal/confirm-deposit.cjs test/dropship-stage0/portal/statement.cjs
@@ -66,6 +68,7 @@ jobs:
             --workdir /workspace --entrypoint /bin/sh "$POSTGRES_IMAGE" -ec '
               node scripts/dropship-stage0/verify-network.mjs
               node --test --test-concurrency=1 scripts/dropship-monitor/*.test.mjs scripts/dropship-monitor/receiver/*.test.mjs test/dropship-stage0/*.test.mjs
+              node scripts/dropship-stage0/run-host.mjs
               node scripts/dropship-stage0/run.mjs
               node scripts/dropship-release-checks/run.mjs
               node scripts/dropship-stage0/verify-network.mjs

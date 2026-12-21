@@ -5,6 +5,8 @@ import express, { type Express } from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerDropshipMarketplaceOrderIntakeRoutes } from "../../interfaces/http/dropship-marketplace-order-intake.routes";
 import type { DropshipNotificationSenderInput } from "../../application/dropship-ports";
+import type { SandboxOrderReader } from "../../infrastructure/dropship-shopify-sandbox-order";
+import type { DropshipMarketplaceStoreCredentials } from "../../infrastructure/dropship-marketplace-credentials";
 import type {
   DropshipOrderIntakeSourceRepository,
   DropshipOrderIntakeSourceStoreConnection,
@@ -150,6 +152,219 @@ describe("Shopify dropship app uninstall webhook route", () => {
   });
 });
 
+describe("sandbox Shopify inbound isolation", () => {
+  const shop = "shop-a.myshopify.com";
+  const second = "shop-b.myshopify.com";
+  const sandboxSecret = "sandbox-webhook-fixture";
+  const sandboxEnv = {
+    DROPSHIP_REQUIRE_SANDBOX: "true",
+    DROPSHIP_SHOPIFY_SANDBOX_SHOPS: `${shop}:10,${second}:9007199254740993`,
+    DROPSHIP_SHOPIFY_WEBHOOK_SECRET: sandboxSecret,
+    DROPSHIP_SHOPIFY_API_SECRET: sandboxSecret,
+    SHOPIFY_WEBHOOK_SECRET: "shared-webhook-fixture",
+    SHOPIFY_API_SECRET: "shared-api-fixture",
+  };
+  const order = { id: 555, financial_status: "paid", line_items: [{ id: 111, quantity: 1, price: "1.00" }] };
+  const uninstall = { id: 10, myshopify_domain: shop };
+  const headers = { "x-shopify-shop-domain": shop };
+  const grant: DropshipMarketplaceStoreCredentials = {
+    vendorId: 10, storeConnectionId: 22, platform: "shopify", shopDomain: shop, status: "connected",
+    externalAccountId: "10", providerEnvironment: "production", externalAccountIdentityScheme: "provider_user_id",
+    externalAccountVerifiedAt: now, externalDisplayName: null, config: { tokenMetadata: { partnerDevelopment: true } },
+    accessToken: "fixture-grant", accessTokenRef: "fixture-ref", accessTokenExpiresAt: null,
+    refreshToken: null, refreshTokenRef: null, refreshTokenExpiresAt: null,
+  };
+  const adminShop = { id: "gid://shopify/Shop/10", myshopifyDomain: shop, plan: { partnerDevelopment: true } };
+  const adminOrder = { id: "gid://shopify/Order/555" };
+  const loadForStoreConnection = vi.fn<SandboxOrderReader["credentials"]["loadForStoreConnection"]>();
+  const fetchImpl = vi.fn<typeof fetch>();
+  const recordMarketplaceOrder = vi.fn();
+  const lookup = vi.fn<DropshipOrderIntakeSourceRepository["findShopifyStoreConnectionByShopDomain"]>();
+  let source: FakeDropshipOrderIntakeSourceRepository;
+  let sender: FakeNotificationSender;
+
+  beforeEach(() => {
+    source = new FakeDropshipOrderIntakeSourceRepository();
+    sender = new FakeNotificationSender();
+    loadForStoreConnection.mockReset().mockResolvedValue(grant);
+    fetchImpl.mockReset().mockResolvedValue(Response.json({ data: { shop: adminShop, order: adminOrder } }));
+    source.findShopifyStoreConnectionByShopDomain = lookup.mockReset().mockResolvedValue({
+      vendorId: 10, storeConnectionId: 22, platform: "shopify", shopDomain: shop, status: "connected",
+    });
+    recordMarketplaceOrder.mockReset().mockResolvedValue({
+      action: "created", intake: { intakeId: 44, status: "received" },
+    });
+  });
+
+  async function post(
+    path: string,
+    payload: Record<string, unknown>,
+    requestHeaders: Record<string, string> = headers,
+    signingSecret = sandboxSecret,
+    env: NodeJS.ProcessEnv = sandboxEnv,
+  ) {
+    const server = await startServer(buildApp(source, sender, env, recordMarketplaceOrder, {
+      credentials: { loadForStoreConnection }, fetchImpl,
+    }));
+    try {
+      return await signedShopifyWebhookRequest(server.url, "/api/dropship/webhooks/shopify/" + path,
+        payload, requestHeaders, signingSecret);
+    } finally {
+      await server.close();
+    }
+  }
+
+  function expectNoWrites(): void {
+    expect(recordMarketplaceOrder).not.toHaveBeenCalled();
+    expect(source.lastUninstallInput).toBeNull();
+    expect(sender.sent).toHaveLength(0);
+  }
+
+  function expectNoEffects(): void {
+    expect(lookup).not.toHaveBeenCalled();
+    expect(loadForStoreConnection).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expectNoWrites();
+  }
+
+  it.each([secret, sandboxEnv.SHOPIFY_WEBHOOK_SECRET, sandboxEnv.SHOPIFY_API_SECRET])(
+    "rejects injected and shared signing keys (%#)", async signingSecret => {
+      const result = await post("app/uninstalled", uninstall, headers, signingSecret);
+      expect(result.status).toBe(401);
+      expectNoEffects();
+    },
+  );
+
+  it.each([
+    { DROPSHIP_SHOPIFY_WEBHOOK_SECRET: undefined, DROPSHIP_SHOPIFY_API_SECRET: sandboxSecret },
+    { DROPSHIP_SHOPIFY_WEBHOOK_SECRET: " " },
+    { DROPSHIP_SHOPIFY_API_SECRET: "other-app" },
+    { SHOPIFY_WEBHOOK_SECRET: " " + sandboxSecret },
+    { SHOPIFY_API_SECRET: sandboxSecret },
+    { DROPSHIP_REQUIRE_SANDBOX: "false" },
+  ])("fails closed on missing or shared sandbox configuration (%#)", async overrides => {
+    const result = await post("orders/paid", order, headers, sandboxSecret, { ...sandboxEnv, ...overrides });
+    expect(result.status).toBe(503);
+    expectNoEffects();
+  });
+
+  it.each([
+    ["orders/create", order, { "x-shopify-shop-domain": "live.myshopify.com" }],
+    ["orders/paid", { ...order, shop_domain: shop }, {}],
+    ["orders/paid", order, { "x-shopify-shop-domain": "shop-a" }],
+    ["orders/paid", { ...order, shop_domain: second }, headers],
+    ["orders/create", { ...order, shop_id: "9007199254740993" }, headers],
+    ["orders/create", { ...order, myshopify_domain: null }, headers],
+    ["orders/create", order, { ...headers, "x-shopify-shop-id": "99" }],
+    ["app/uninstalled", uninstall, { "x-shopify-shop-domain": "live.myshopify.com" }],
+    ["app/uninstalled", { id: 10, myshopify_domain: second }, headers],
+    ["app/uninstalled", { id: 10 }, { "x-shopify-shop-domain": second }],
+    ["app/uninstalled", { myshopify_domain: shop }, headers],
+    ["app/uninstalled", { id: ["10"] }, headers],
+    ["app/uninstalled", { id: Number.MAX_SAFE_INTEGER + 1 }, { "x-shopify-shop-domain": second }],
+    ["app/uninstalled", { ...uninstall, admin_graphql_api_id: "gid://shopify/Shop/55" }, headers],
+  ] as const)("rejects invalid shop identities before side effects on %s (%#)", async (path, payload, requestHeaders) => {
+    const result = await post(path, payload, requestHeaders);
+    expect(result).toMatchObject({ status: 403, body: { error: { code: "DROPSHIP_SANDBOX_SHOP_INVALID" } } });
+    expectNoEffects();
+  });
+
+  it.each(["orders/create", "orders/paid"])("proves %s ownership with the selected shop's grant", async path => {
+    const result = await post(path, order);
+    expect(result.status).toBe(200);
+    expect(lookup).toHaveBeenCalledWith(shop);
+    expect(loadForStoreConnection).toHaveBeenCalledWith({ vendorId: 10, storeConnectionId: 22, platform: "shopify" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchImpl.mock.calls[0];
+    expect(new URL(String(url)).origin).toBe("https://" + shop);
+    expect(init?.redirect).toBe("error");
+    expect(new Headers(init?.headers).get("X-Shopify-Access-Token")).toBe(grant.accessToken);
+    const body = JSON.parse(String(init?.body));
+    expect(body.query).toMatch(/^\s*query .*\{\s*shop \{ id myshopifyDomain plan \{ partnerDevelopment \} \}\s*order\(id: \$id\) \{ id \}/);
+    expect(body.variables).toEqual({ id: adminOrder.id });
+    expect(recordMarketplaceOrder).toHaveBeenCalledWith(expect.objectContaining({ externalOrderId: "gid://shopify/Order/555" }));
+  });
+
+  it("rejects the same signed order replayed against the other approved shop where it does not exist", async () => {
+    const other = { vendorId: 11, storeConnectionId: 33, shopDomain: second };
+    lookup.mockResolvedValue({ ...other, platform: "shopify", status: "connected" });
+    loadForStoreConnection.mockResolvedValue({ ...grant, ...other, externalAccountId: "9007199254740993" });
+    fetchImpl.mockResolvedValue(Response.json({ data: {
+      shop: { ...adminShop, id: "gid://shopify/Shop/9007199254740993", myshopifyDomain: second }, order: null,
+    } }));
+    const result = await post("orders/paid", order, { "x-shopify-shop-domain": second });
+    expect(result.status).toBe(403);
+    expect(loadForStoreConnection).toHaveBeenCalledWith({ vendorId: 11, storeConnectionId: 33, platform: "shopify" });
+    expect(new URL(String(fetchImpl.mock.calls[0][0])).origin).toBe("https://" + second);
+    expectNoWrites();
+  });
+
+  it.each([
+    { id: 555, admin_graphql_api_id: "gid://shopify/Order/556" },
+    { id: Number.MAX_SAFE_INTEGER + 1, admin_graphql_api_id: "gid://shopify/Order/9007199254740992" },
+    { id: "0555" },
+  ])("rejects inconsistent or ambiguous order IDs before opening the grant (%#)", async fields => {
+    const result = await post("orders/create", { ...order, ...fields });
+    expect(result.status).toBe(403);
+    expect(loadForStoreConnection).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expectNoWrites();
+  });
+
+  it("refuses a mismatched store lookup before opening the grant", async () => {
+    lookup.mockResolvedValue({ ...grant, shopDomain: second });
+    expect((await post("orders/paid", order)).status).toBe(403);
+    expect(loadForStoreConnection).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expectNoWrites();
+  });
+
+  it.each([
+    { vendorId: 11 }, { storeConnectionId: 33 }, { shopDomain: second }, { externalAccountId: "11" },
+    { status: "paused" }, { externalAccountVerifiedAt: null }, { accessTokenExpiresAt: now },
+    { config: { tokenMetadata: { partnerDevelopment: false } } },
+  ])("refuses mismatched or unusable saved grants before transport (%#)", async fields => {
+    loadForStoreConnection.mockResolvedValue({ ...grant, ...fields });
+    expect((await post("orders/create", order)).status).toBe(403);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expectNoWrites();
+  });
+
+  it.each([
+    { shop: { ...adminShop, id: "gid://shopify/Shop/11" }, order: adminOrder },
+    { shop: { ...adminShop, myshopifyDomain: second }, order: adminOrder },
+    { shop: { ...adminShop, plan: { partnerDevelopment: false } }, order: adminOrder },
+    { shop: adminShop, order: { id: "gid://shopify/Order/556" } },
+    { shop: adminShop },
+  ])("refuses mismatched or missing Admin evidence (%#)", async data => {
+    fetchImpl.mockResolvedValue(Response.json({ data }));
+    expect((await post("orders/paid", order)).status).toBe(403);
+    expectNoWrites();
+  });
+
+  it.each(["vault", "timeout", "graphql"])("fails closed and redacts a %s failure", async failure => {
+    if (failure === "vault") loadForStoreConnection.mockRejectedValue(new Error(grant.accessToken));
+    if (failure === "timeout") fetchImpl.mockRejectedValue(new DOMException(grant.accessToken, "TimeoutError"));
+    if (failure === "graphql") fetchImpl.mockResolvedValue(Response.json({
+      data: { shop: adminShop, order: adminOrder }, errors: [{ message: grant.accessToken }],
+    }));
+    const result = await post("orders/paid", order);
+    expect(result.status).toBe(503);
+    expect(JSON.stringify(result.body)).not.toContain(grant.accessToken);
+    expect(fetchImpl).toHaveBeenCalledTimes(failure === "vault" ? 0 : 1);
+    expectNoWrites();
+  });
+
+  it.each([[shop, 10], [second, "9007199254740993"]] as const)(
+    "permits uninstall with a matching signed shop ID for %s", async (domain, id) => {
+      const result = await post("app/uninstalled", { id, myshopify_domain: domain }, { "x-shopify-shop-domain": domain });
+      expect(result.status).toBe(200);
+      expect(source.lastUninstallInput?.shopDomain).toBe(domain);
+      expect(sender.sent).toHaveLength(1);
+    },
+  );
+});
+
 class FakeDropshipOrderIntakeSourceRepository implements DropshipOrderIntakeSourceRepository {
   lastUninstallInput: Parameters<DropshipOrderIntakeSourceRepository["markShopifyStoreUninstalled"]>[0] | null = null;
   uninstallResult: DropshipShopifyStoreUninstallResult = {
@@ -189,6 +404,9 @@ class FakeNotificationSender {
 function buildApp(
   sourceRepository: DropshipOrderIntakeSourceRepository,
   notificationSender: FakeNotificationSender,
+  env: NodeJS.ProcessEnv = {},
+  recordMarketplaceOrder = vi.fn(),
+  sandboxOrderReader?: SandboxOrderReader,
 ): Express {
   const app = express();
   app.use(express.json({
@@ -197,7 +415,9 @@ function buildApp(
     },
   }));
   registerDropshipMarketplaceOrderIntakeRoutes(app, {
-    orderIntakeService: { recordMarketplaceOrder: vi.fn() } as any,
+    orderIntakeService: { recordMarketplaceOrder },
+    sandboxOrderReader,
+    env,
     sourceRepository,
     notificationSender,
     shopifyWebhookSecrets: [secret],
@@ -226,13 +446,14 @@ async function signedShopifyWebhookRequest(
   path: string,
   payload: Record<string, unknown>,
   headers: Record<string, string>,
+  signingSecret = secret,
 ): Promise<{ status: number; body: unknown }> {
   const rawBody = JSON.stringify(payload);
   const response = await fetch(`${baseUrl}${path}`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      "x-shopify-hmac-sha256": createHmac("sha256", secret).update(rawBody).digest("base64"),
+      "x-shopify-hmac-sha256": createHmac("sha256", signingSecret).update(rawBody).digest("base64"),
       ...headers,
     },
     body: rawBody,

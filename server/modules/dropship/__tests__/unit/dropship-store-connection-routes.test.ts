@@ -92,7 +92,9 @@ describe("marketplace callback destinations", () => {
       });
       expect(callbacks.completeOAuthCallback).not.toHaveBeenCalled();
     });
-    it.each([undefined, "https://cardshellz.io"])("refuses unsafe sandbox origin %s before processing state", async origin => {
+    it.each([undefined, "https://cardshellz.io", "https://echelon.cardshellz.io",
+      "https://cardshellz-staging.myshopify.com",
+    ])("refuses unsafe sandbox origin %s before processing state", async origin => {
       vi.stubEnv("DROPSHIP_SANDBOX_ORIGIN", origin);
       const result = await callback();
       expect(result.status).toBe(503);
