@@ -68,7 +68,7 @@ the extensions in the schema baseline, run these private checks on Node 24.
 ```sh
 npm run build
 node --test --test-concurrency=1 test/dropship-stage0/host-databases.test.mjs test/dropship-stage0/host-ingress.test.mjs
-node scripts/dropship-stage0/run-host.mjs
+node --test test/dropship-stage0/host-web.test.mjs
 ```
 
 * [Database boundaries](../../test/dropship-stage0/host-databases.test.mjs)
@@ -83,7 +83,7 @@ node scripts/dropship-stage0/run-host.mjs
   The real monitor route and query run over loopback HTTPS with a certificate
   trusted only for the test. The monitor uses the application's read-only
   transaction here. This is separate from the synthetic monitor role above.
-* [Private web boot](./run-host.mjs) starts the compiled app with another
+* [Private web boot](../../test/dropship-stage0/host-web.test.mjs) starts the compiled app with another
   fresh database, a generated session secret, no inherited app configuration
   and the transport guard. Verify health, the portal shell, authenticated
   monitor and refusals for a missing token, another host, staff and WebSocket

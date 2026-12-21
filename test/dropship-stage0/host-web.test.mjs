@@ -6,7 +6,8 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { withEmptyEchelonHost } from "./postgres.mjs";
+import test from "node:test";
+import { withEmptyEchelonHost } from "../../scripts/dropship-stage0/postgres.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const origin = "echelon.fixture.test";
@@ -99,7 +100,10 @@ async function listener(child, audit) {
   throw new Error("Sandbox did not bind its private listener");
 }
 
-await withEmptyEchelonHost(async env => {
+test("compiled private web host refuses a stale Shopify grant without revoking the saved credential",
+  async () => withEmptyEchelonHost(rehearse));
+
+async function rehearse(env) {
   const migration = spawnSync(process.execPath, ["--import", "tsx", "migrations/run-migrations.ts"], {
     cwd: root, env: { ...env, TSX_DISABLE_CACHE: "1" }, stdio: "ignore", windowsHide: true, timeout: 120_000,
   });
@@ -148,4 +152,4 @@ await withEmptyEchelonHost(async env => {
   assert.deepEqual(events.filter(event => !["installed", "listening"].includes(event.decision)
     && !(event.decision === "local" && event.transport === "postgres")), []);
   console.log(JSON.stringify({ code: "STAGE0_WEB", host: loopback, listeners: 1, probes: 8, staleUninstall: "refused", unexpected: 0 }));
-});
+}
