@@ -2771,6 +2771,29 @@ $$;
 
 
 --
+-- Name: guard_selection_withdrawal_push(); Type: FUNCTION; Schema: dropship; Owner: -
+--
+
+CREATE FUNCTION dropship.guard_selection_withdrawal_push() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+BEGIN
+  PERFORM 1 FROM dropship.dropship_store_connections sc
+    JOIN dropship.dropship_listing_push_jobs j ON j.store_connection_id=sc.id
+    WHERE j.id=NEW.job_id FOR UPDATE OF sc;
+  IF EXISTS (SELECT 1 FROM dropship.dropship_store_withdrawal_items i
+             JOIN dropship.dropship_store_withdrawals w ON w.id=i.request_id
+             WHERE i.listing_id=NEW.listing_id AND w.scope='selection' AND w.state <> 'finished'
+               AND i.state IN ('pending','review')) THEN
+    RAISE EXCEPTION 'DROPSHIP_SELECTION_WITHDRAWAL_PENDING' USING ERRCODE='23514';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: guard_shipment_shipping_allocation_snapshot(); Type: FUNCTION; Schema: dropship; Owner: -
 --
 
@@ -2780,6 +2803,25 @@ CREATE FUNCTION dropship.guard_shipment_shipping_allocation_snapshot() RETURNS t
 BEGIN
   RAISE EXCEPTION 'dropship shipment shipping allocations are immutable'
     USING ERRCODE = '23514';
+END;
+$$;
+
+
+--
+-- Name: guard_withdrawal_push(); Type: FUNCTION; Schema: dropship; Owner: -
+--
+
+CREATE FUNCTION dropship.guard_withdrawal_push() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+BEGIN
+  PERFORM 1 FROM dropship.dropship_store_connections WHERE id=NEW.store_connection_id FOR UPDATE;
+  IF EXISTS (SELECT 1 FROM dropship.dropship_store_withdrawals
+             WHERE store_connection_id=NEW.store_connection_id AND state <> 'finished' AND scope='disconnect') THEN
+    RAISE EXCEPTION 'DROPSHIP_STORE_WITHDRAWAL_PENDING' USING ERRCODE='23514';
+  END IF;
+  RETURN NEW;
 END;
 $$;
 
@@ -22735,6 +22777,82 @@ ALTER TABLE dropship.dropship_store_setup_checks ALTER COLUMN id ADD GENERATED A
 
 
 --
+-- Name: dropship_store_withdrawal_items; Type: TABLE; Schema: dropship; Owner: -
+--
+
+CREATE TABLE dropship.dropship_store_withdrawal_items (
+    request_id integer NOT NULL,
+    listing_id integer NOT NULL,
+    product_variant_id integer NOT NULL,
+    external_listing_id text,
+    external_offer_id text,
+    push_job_item_id integer,
+    state text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    sent_at timestamp with time zone,
+    verification_only boolean DEFAULT false NOT NULL,
+    checked_at timestamp with time zone,
+    last_code character varying(100),
+    CONSTRAINT dropship_store_withdrawal_items_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT dropship_store_withdrawal_items_check CHECK (((state <> 'confirmed'::text) OR ((checked_at IS NOT NULL) AND verification_only))),
+    CONSTRAINT dropship_store_withdrawal_items_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'review'::text, 'confirmed'::text, 'superseded'::text])))
+);
+
+
+--
+-- Name: dropship_store_withdrawals; Type: TABLE; Schema: dropship; Owner: -
+--
+
+CREATE TABLE dropship.dropship_store_withdrawals (
+    id integer NOT NULL,
+    vendor_id integer NOT NULL,
+    store_connection_id integer NOT NULL,
+    platform text NOT NULL,
+    account_id text NOT NULL,
+    environment text NOT NULL,
+    shop_domain text,
+    scope text NOT NULL,
+    request_key character varying(240) NOT NULL,
+    actor_type text NOT NULL,
+    actor_id text NOT NULL,
+    reason character varying(500) NOT NULL,
+    grace_ms bigint NOT NULL,
+    state text NOT NULL,
+    check_attempts integer DEFAULT 0 NOT NULL,
+    version integer DEFAULT 0 NOT NULL,
+    next_at timestamp with time zone NOT NULL,
+    last_code character varying(100),
+    started_at timestamp with time zone NOT NULL,
+    updated_at timestamp with time zone NOT NULL,
+    finished_at timestamp with time zone,
+    notified_at timestamp with time zone,
+    completion_notified_at timestamp with time zone,
+    CONSTRAINT dropship_store_withdrawals_actor_type_check CHECK ((actor_type = ANY (ARRAY['vendor'::text, 'admin'::text, 'system'::text, 'user'::text, 'service'::text]))),
+    CONSTRAINT dropship_store_withdrawals_check CHECK (((state = 'finished'::text) = (finished_at IS NOT NULL))),
+    CONSTRAINT dropship_store_withdrawals_check_attempts_check CHECK ((check_attempts >= 0)),
+    CONSTRAINT dropship_store_withdrawals_grace_ms_check CHECK ((grace_ms >= 0)),
+    CONSTRAINT dropship_store_withdrawals_platform_check CHECK ((platform = ANY (ARRAY['ebay'::text, 'shopify'::text]))),
+    CONSTRAINT dropship_store_withdrawals_scope_check CHECK ((scope = ANY (ARRAY['disconnect'::text, 'selection'::text]))),
+    CONSTRAINT dropship_store_withdrawals_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'review'::text, 'finished'::text]))),
+    CONSTRAINT dropship_store_withdrawals_version_check CHECK ((version >= 0))
+);
+
+
+--
+-- Name: dropship_store_withdrawals_id_seq; Type: SEQUENCE; Schema: dropship; Owner: -
+--
+
+ALTER TABLE dropship.dropship_store_withdrawals ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME dropship.dropship_store_withdrawals_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: dropship_stripe_webhook_inbox; Type: TABLE; Schema: dropship; Owner: -
 --
 
@@ -23748,6 +23866,17 @@ ALTER TABLE dropship.dropship_wallet_rewards_lots ALTER COLUMN id ADD GENERATED 
     NO MINVALUE
     NO MAXVALUE
     CACHE 1
+);
+
+
+--
+-- Name: dropship_withdrawal_rechecks; Type: TABLE; Schema: dropship; Owner: -
+--
+
+CREATE TABLE dropship.dropship_withdrawal_rechecks (
+    request_id integer NOT NULL,
+    command_key character varying(240) NOT NULL,
+    created_at timestamp with time zone NOT NULL
 );
 
 
@@ -49340,6 +49469,30 @@ ALTER TABLE ONLY dropship.dropship_store_setup_checks
 
 
 --
+-- Name: dropship_store_withdrawal_items dropship_store_withdrawal_items_pkey; Type: CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_store_withdrawal_items
+    ADD CONSTRAINT dropship_store_withdrawal_items_pkey PRIMARY KEY (request_id, listing_id);
+
+
+--
+-- Name: dropship_store_withdrawals dropship_store_withdrawals_pkey; Type: CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_store_withdrawals
+    ADD CONSTRAINT dropship_store_withdrawals_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: dropship_store_withdrawals dropship_store_withdrawals_vendor_id_store_connection_id_sc_key; Type: CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_store_withdrawals
+    ADD CONSTRAINT dropship_store_withdrawals_vendor_id_store_connection_id_sc_key UNIQUE (vendor_id, store_connection_id, scope, request_key);
+
+
+--
 -- Name: dropship_stripe_webhook_inbox dropship_stripe_webhook_inbox_pkey; Type: CONSTRAINT; Schema: dropship; Owner: -
 --
 
@@ -49553,6 +49706,14 @@ ALTER TABLE ONLY dropship.dropship_wallet_rewards_lot_movements
 
 ALTER TABLE ONLY dropship.dropship_wallet_rewards_lots
     ADD CONSTRAINT dropship_wallet_rewards_lots_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: dropship_withdrawal_rechecks dropship_withdrawal_rechecks_pkey; Type: CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_withdrawal_rechecks
+    ADD CONSTRAINT dropship_withdrawal_rechecks_pkey PRIMARY KEY (request_id, command_key);
 
 
 --
@@ -60094,6 +60255,48 @@ CREATE UNIQUE INDEX dropship_wallet_vendor_idx ON dropship.dropship_wallet_accou
 
 
 --
+-- Name: dropship_withdrawal_completion; Type: INDEX; Schema: dropship; Owner: -
+--
+
+CREATE INDEX dropship_withdrawal_completion ON dropship.dropship_store_withdrawals USING btree (next_at, id) WHERE ((state = 'finished'::text) AND (scope = 'disconnect'::text) AND (completion_notified_at IS NULL));
+
+
+--
+-- Name: dropship_withdrawal_due; Type: INDEX; Schema: dropship; Owner: -
+--
+
+CREATE INDEX dropship_withdrawal_due ON dropship.dropship_store_withdrawals USING btree (next_at, id) WHERE (state = 'pending'::text);
+
+
+--
+-- Name: dropship_withdrawal_listing; Type: INDEX; Schema: dropship; Owner: -
+--
+
+CREATE INDEX dropship_withdrawal_listing ON dropship.dropship_store_withdrawal_items USING btree (listing_id, request_id);
+
+
+--
+-- Name: dropship_withdrawal_one_active_item; Type: INDEX; Schema: dropship; Owner: -
+--
+
+CREATE UNIQUE INDEX dropship_withdrawal_one_active_item ON dropship.dropship_store_withdrawal_items USING btree (listing_id) WHERE (state = ANY (ARRAY['pending'::text, 'review'::text]));
+
+
+--
+-- Name: dropship_withdrawal_one_disconnect; Type: INDEX; Schema: dropship; Owner: -
+--
+
+CREATE UNIQUE INDEX dropship_withdrawal_one_disconnect ON dropship.dropship_store_withdrawals USING btree (store_connection_id) WHERE ((scope = 'disconnect'::text) AND (state <> 'finished'::text));
+
+
+--
+-- Name: dropship_withdrawal_review; Type: INDEX; Schema: dropship; Owner: -
+--
+
+CREATE INDEX dropship_withdrawal_review ON dropship.dropship_store_withdrawals USING btree (next_at, id) WHERE ((state = 'review'::text) AND (notified_at IS NULL));
+
+
+--
 -- Name: dropship_zone_rules_lookup_idx; Type: INDEX; Schema: dropship; Owner: -
 --
 
@@ -67565,6 +67768,20 @@ CREATE TRIGGER dropship_cost_schedule_entries_guard_trg BEFORE DELETE OR UPDATE 
 --
 
 CREATE TRIGGER dropship_funding_method_balance_verifications_guard_trg BEFORE DELETE OR UPDATE ON dropship.dropship_funding_method_balance_verifications FOR EACH ROW EXECUTE FUNCTION dropship.dropship_funding_method_balance_verifications_guard();
+
+
+--
+-- Name: dropship_listing_push_job_items dropship_guard_selection_withdrawal_push; Type: TRIGGER; Schema: dropship; Owner: -
+--
+
+CREATE TRIGGER dropship_guard_selection_withdrawal_push BEFORE INSERT OR UPDATE OF status, listing_id ON dropship.dropship_listing_push_job_items FOR EACH ROW WHEN ((((new.status)::text = ANY ((ARRAY['queued'::character varying, 'processing'::character varying])::text[])) AND (new.listing_id IS NOT NULL))) EXECUTE FUNCTION dropship.guard_selection_withdrawal_push();
+
+
+--
+-- Name: dropship_listing_push_jobs dropship_guard_withdrawal_push; Type: TRIGGER; Schema: dropship; Owner: -
+--
+
+CREATE TRIGGER dropship_guard_withdrawal_push BEFORE INSERT OR UPDATE OF status ON dropship.dropship_listing_push_jobs FOR EACH ROW WHEN (((new.status)::text = ANY ((ARRAY['queued'::character varying, 'processing'::character varying])::text[]))) EXECUTE FUNCTION dropship.guard_withdrawal_push();
 
 
 --
@@ -76719,6 +76936,46 @@ ALTER TABLE ONLY dropship.dropship_store_setup_checks
 
 
 --
+-- Name: dropship_store_withdrawal_items dropship_store_withdrawal_items_listing_id_fkey; Type: FK CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_store_withdrawal_items
+    ADD CONSTRAINT dropship_store_withdrawal_items_listing_id_fkey FOREIGN KEY (listing_id) REFERENCES dropship.dropship_vendor_listings(id);
+
+
+--
+-- Name: dropship_store_withdrawal_items dropship_store_withdrawal_items_product_variant_id_fkey; Type: FK CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_store_withdrawal_items
+    ADD CONSTRAINT dropship_store_withdrawal_items_product_variant_id_fkey FOREIGN KEY (product_variant_id) REFERENCES catalog.product_variants(id);
+
+
+--
+-- Name: dropship_store_withdrawal_items dropship_store_withdrawal_items_push_job_item_id_fkey; Type: FK CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_store_withdrawal_items
+    ADD CONSTRAINT dropship_store_withdrawal_items_push_job_item_id_fkey FOREIGN KEY (push_job_item_id) REFERENCES dropship.dropship_listing_push_job_items(id);
+
+
+--
+-- Name: dropship_store_withdrawal_items dropship_store_withdrawal_items_request_id_fkey; Type: FK CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_store_withdrawal_items
+    ADD CONSTRAINT dropship_store_withdrawal_items_request_id_fkey FOREIGN KEY (request_id) REFERENCES dropship.dropship_store_withdrawals(id);
+
+
+--
+-- Name: dropship_store_withdrawals dropship_store_withdrawals_vendor_id_fkey; Type: FK CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_store_withdrawals
+    ADD CONSTRAINT dropship_store_withdrawals_vendor_id_fkey FOREIGN KEY (vendor_id) REFERENCES dropship.dropship_vendors(id);
+
+
+--
 -- Name: dropship_marketplace_sync_notices dropship_sync_notice_store_owner_fk; Type: FK CONSTRAINT; Schema: dropship; Owner: -
 --
 
@@ -77060,6 +77317,22 @@ ALTER TABLE ONLY dropship.dropship_wallet_rewards_lots
 
 ALTER TABLE ONLY dropship.dropship_wallet_rewards_lots
     ADD CONSTRAINT dropship_wallet_rewards_lots_wallet_account_id_fkey FOREIGN KEY (wallet_account_id) REFERENCES dropship.dropship_wallet_accounts(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: dropship_withdrawal_rechecks dropship_withdrawal_rechecks_request_id_fkey; Type: FK CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_withdrawal_rechecks
+    ADD CONSTRAINT dropship_withdrawal_rechecks_request_id_fkey FOREIGN KEY (request_id) REFERENCES dropship.dropship_store_withdrawals(id);
+
+
+--
+-- Name: dropship_store_withdrawals dropship_withdrawal_store_owner_fk; Type: FK CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_store_withdrawals
+    ADD CONSTRAINT dropship_withdrawal_store_owner_fk FOREIGN KEY (store_connection_id, vendor_id) REFERENCES dropship.dropship_store_connections(id, vendor_id);
 
 
 --
