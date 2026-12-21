@@ -5,6 +5,7 @@ import type { DropshipStoreConnectionTokenRecord } from "../application/dropship
 import type { DropshipSupportedStorePlatform } from "../domain/store-connection";
 import { DropshipError } from "../domain/errors";
 import { assertSandboxShopifyGrant } from "./dropship-shopify-admin";
+import { assertSandboxEbayGrant } from "./dropship-ebay-sandbox";
 import { AesGcmDropshipStoreTokenCipher } from "./dropship-token-cipher";
 import { hasOpenStoreSetupBlockers } from "./dropship-store-setup-blockers";
 import type {
@@ -828,6 +829,14 @@ function mapCredentials(input: {
   const externalAccountIdentityScheme = parseStoreConnectionIdentityScheme(input.connection);
   if (input.connection.platform === "shopify") {
     assertSandboxShopifyGrant(input.connection.shop_domain, input.connection.external_account_id, input.connection.config ?? {});
+  } else if (input.connection.platform === "ebay") {
+    assertSandboxEbayGrant({
+      providerEnvironment: input.connection.provider_environment,
+      externalAccountId: input.connection.external_account_id,
+      externalAccountIdentityScheme,
+      externalAccountVerifiedAt: input.connection.external_account_verified_at,
+      config: input.connection.config ?? {},
+    });
   }
   const accessTokenRow = input.tokens.find((row) => {
     return row.token_kind === "access" && row.token_ref === input.connection.access_token_ref;

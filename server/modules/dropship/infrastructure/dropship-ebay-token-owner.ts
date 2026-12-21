@@ -2,6 +2,8 @@ import type { DropshipClock, DropshipLogger } from "../application/dropship-port
 import { makeDropshipStoreConnectionLogger } from "../application/dropship-store-connection-service";
 import { DropshipError } from "../domain/errors";
 import { requireDropshipSandbox } from "../domain/dropship-sandbox";
+import { assertSandboxEbayGrant, ebaySandboxTarget } from "./dropship-ebay-sandbox";
+import { readEbaySellerIdentity } from "./dropship-ebay-seller-identity";
 import { ebayTokenRefreshErrorContext, recordEbayTokenRefreshFailure } from "./dropship-ebay-auth-failure";
 import type {
   DropshipMarketplaceCredentialRepository,
@@ -60,6 +62,7 @@ export class DropshipEbayTokenOwner {
     assertInput(input);
     const current = await this.loadCurrent(input);
     const environment = resolveDropshipEbayProviderEnvironment(current);
+    ebaySandboxTarget(this.oauthClient);
     if (this.canReuse(current, input)) return current;
 
     // An in-process mutex cannot protect multiple web/worker processes. Missing
@@ -139,6 +142,7 @@ export class DropshipEbayTokenOwner {
     credentials: DropshipMarketplaceCredentialRepository,
     environment: EbayEnvironment,
   ): Promise<DropshipMarketplaceStoreCredentials> {
+    const sandbox = ebaySandboxTarget(this.oauthClient);
     const now = this.now();
     if (!normalizedSecret(credential.refreshToken) || (credential.refreshTokenExpiresAt
       && credential.refreshTokenExpiresAt.getTime() <= now.getTime())) {
@@ -196,6 +200,11 @@ export class DropshipEbayTokenOwner {
     const receivedAt = this.now();
     const expiresAt = new Date(receivedAt.getTime() + token.expiresInSeconds * 1_000);
     if (!Number.isFinite(expiresAt.getTime())) throw invalidTokenResponse();
+    if (sandbox) {
+      // A replacement access token has no local seller proof until Identity
+      // confirms it. Never overwrite the saved grant with a mismatched token.
+      await readEbaySellerIdentity(token.accessToken, environment, sandbox.sellerId, this.fetchFn);
+    }
     const updated = await credentials.replaceTokens({
       vendorId: credential.vendorId, storeConnectionId: credential.storeConnectionId, platform: "ebay",
       expectedCredential: expectedCredential(credential),
@@ -243,6 +252,7 @@ export function resolveDropshipEbayProviderEnvironment(
       "The eBay provider environment is missing, inconsistent, or not allowed.",
       { storeConnectionId: credential.storeConnectionId, retryable: false });
   }
+  assertSandboxEbayGrant(credential);
   return environment;
 }
 

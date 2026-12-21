@@ -3,7 +3,9 @@ import { z } from "zod";
 import {
   requestShopifyAdmin, resolveShopifyAdminVersion, sandboxShopifyId, shopifyAccessToken, shopifyDomain, shopifyShop,
 } from "./dropship-shopify-admin";
-import { dropshipSandboxOrigin, requireDropshipSandbox } from "../domain/dropship-sandbox";
+import { dropshipSandboxOrigin } from "../domain/dropship-sandbox";
+import { ebaySandboxTarget } from "./dropship-ebay-sandbox";
+import { readEbaySellerIdentity } from "./dropship-ebay-seller-identity";
 import { DropshipError } from "../domain/errors";
 import type { DropshipSupportedStorePlatform } from "../domain/store-connection";
 import type {
@@ -21,13 +23,6 @@ const EBAY_TOKEN_URLS = {
 const EBAY_CONSENT_URLS = {
   sandbox: "https://auth.sandbox.ebay.com/oauth2/authorize",
   production: "https://auth.ebay.com/oauth2/authorize",
-} as const;
-
-const EBAY_IDENTITY_URLS = {
-  // Commerce Identity is hosted on eBay's apiz origin. The token, stores,
-  // inventory, and fulfillment APIs intentionally remain on the api origin.
-  sandbox: "https://apiz.sandbox.ebay.com/commerce/identity/v1/user/",
-  production: "https://apiz.ebay.com/commerce/identity/v1/user/",
 } as const;
 
 const EBAY_STORES_URLS = {
@@ -64,14 +59,17 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
     environment: "sandbox" | "production";
   }) {}
 
-  private assertEnvironment(): void {
-    if (requireDropshipSandbox() && this.config.environment !== "sandbox") {
+  private sandboxTarget() {
+    const target = ebaySandboxTarget(this.config);
+    if (target && this.config.environment !== "sandbox") {
       throw new DropshipError("DROPSHIP_EBAY_SANDBOX_REQUIRED",
         "Isolated eBay authorization requires the sandbox.", { retryable: false });
     }
+    return target;
   }
 
   static fromEnv(): EbayDropshipOAuthProvider {
+    ebaySandboxTarget();
     const clientId = firstConfiguredProcessEnv(["DROPSHIP_EBAY_CLIENT_ID", "EBAY_CLIENT_ID"]);
     const clientSecret = firstConfiguredProcessEnv(["DROPSHIP_EBAY_CLIENT_SECRET", "EBAY_CLIENT_SECRET"]);
     const ruName = firstConfiguredProcessEnv(["EBAY_VENDOR_RUNAME", "EBAY_RUNAME"]);
@@ -88,7 +86,7 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
   }
 
   createAuthorizationUrl(input: Parameters<DropshipMarketplaceOAuthProvider["createAuthorizationUrl"]>[0]): DropshipStoreConnectionOAuthStart {
-    this.assertEnvironment();
+    this.sandboxTarget();
     const params = new URLSearchParams({
       client_id: this.config.clientId,
       response_type: "code",
@@ -116,7 +114,7 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
     shopDomain: string | null;
     query: CompleteOAuthQuery;
   }): Promise<DropshipStoreConnectionTokenGrant> {
-    this.assertEnvironment();
+    const sandbox = this.sandboxTarget();
     const response = await fetch(EBAY_TOKEN_URLS[this.config.environment], {
       redirect: "error",
       method: "POST",
@@ -138,10 +136,11 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
     const accessTokenExpiresAt = typeof tokenData.expires_in === "number"
       ? new Date(Date.now() + tokenData.expires_in * 1000)
       : null;
-    const [identity, store] = await Promise.all([
-      this.fetchIdentity(accessToken),
-      this.fetchStore(accessToken),
-    ]);
+    // The Store read is optional and must never run for an unapproved seller.
+    const identityRequest = readEbaySellerIdentity(accessToken, this.config.environment, sandbox?.sellerId);
+    const [identity, store] = sandbox
+      ? [await identityRequest, await this.fetchStore(accessToken)] as const
+      : await Promise.all([identityRequest, this.fetchStore(accessToken)]);
 
     return {
       accessToken,
@@ -155,50 +154,13 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
       tokenMetadata: {
         environment: this.config.environment,
         identityAccountId: identity.accountId,
+        ...(sandbox ? { sandboxAppFingerprint: sandbox.appFingerprint } : {}),
         identityDisplayName: identity.displayName,
         provider: "ebay",
         storeName: store.storeName,
         storeUrl: store.storeUrl,
         storeUrlPath: store.storeUrlPath,
       },
-    };
-  }
-
-  private async fetchIdentity(accessToken: string): Promise<{
-    accountId: string | null;
-    username: string | null;
-    displayName: string | null;
-  }> {
-    const response = await fetch(EBAY_IDENTITY_URLS[this.config.environment], {
-      redirect: "error",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: "application/json",
-      },
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!response.ok) {
-      throw new DropshipError(
-        "DROPSHIP_EBAY_STABLE_ACCOUNT_ID_REQUIRED",
-        "eBay did not return the stable provider user ID required to identify this seller account.",
-        { status: response.status, retryable: response.status >= 500 },
-      );
-    }
-
-    const identity = await response.json() as Record<string, unknown>;
-    const username = optionalString(identity.username);
-    const userId = optionalString(identity.userId);
-    if (!userId && !username) {
-      throw new DropshipError(
-        "DROPSHIP_EBAY_STABLE_ACCOUNT_ID_REQUIRED",
-        "eBay did not return the stable provider user ID required to identify this seller account.",
-        { hasUsername: username !== null, retryable: false },
-      );
-    }
-    return {
-      accountId: userId,
-      username,
-      displayName: username ?? userId,
     };
   }
 
@@ -361,15 +323,20 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
 }
 
 async function parseProviderJson(response: Response, errorCode: string): Promise<Record<string, unknown>> {
-  const text = await response.text();
   if (!response.ok) {
     throw new DropshipError(errorCode, "Store OAuth token exchange failed.", {
       status: response.status,
-      body: text.slice(0, 500),
+      retryable: response.status >= 500,
     });
   }
 
-  return text ? JSON.parse(text) as Record<string, unknown> : {};
+  try {
+    const payload: unknown = await response.json();
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) return payload as Record<string, unknown>;
+  } catch {
+    // JSON parser errors can quote token material. Report only the failure below.
+  }
+  throw new DropshipError(errorCode, "Store OAuth token response was invalid.", { retryable: false });
 }
 
 function requiredString(value: unknown, errorCode: string, field: string): string {

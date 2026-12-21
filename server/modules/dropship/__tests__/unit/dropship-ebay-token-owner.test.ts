@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { configureEbaySandbox, ebaySandboxMetadata } from "./dropship-ebay-sandbox.fixture";
 import { DropshipError } from "../../domain/errors";
 import { DropshipEbayTokenOwner } from "../../infrastructure/dropship-ebay-token-owner";
 import type {
@@ -89,9 +90,17 @@ describe("shared eBay token owner", () => {
     );
   });
 
-  it("refuses production token reuse and refresh in an isolated app while allowing sandbox grants", async () => {
-    vi.stubEnv("DROPSHIP_REQUIRE_SANDBOX", "true");
-    try {
+  describe("isolated sandbox grants", () => {
+    beforeEach(configureEbaySandbox);
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    const grant = credential({
+      providerEnvironment: "sandbox", externalAccountIdentityScheme: "provider_user_id",
+      externalAccountVerifiedAt: NOW, config: { tokenMetadata: ebaySandboxMetadata },
+    });
+    const fresh = new Date("2026-09-06T14:00:00Z");
+
+    it("refuses production token reuse and refresh", async () => {
       for (const accessTokenExpiresAt of [NOW, new Date("2026-09-06T14:00:00Z")]) {
         const h = harness(credential({ accessTokenExpiresAt }));
         await expect(h.owner.loadFreshForStoreConnection(REQUEST)).rejects.toMatchObject({
@@ -102,14 +111,91 @@ describe("shared eBay token owner", () => {
         expect(h.replaceTokens).not.toHaveBeenCalled();
         expect(h.recordAuthFailure).not.toHaveBeenCalled();
       }
-      const sandbox = harness(credential({ providerEnvironment: "sandbox" }));
-      await sandbox.owner.loadFreshForStoreConnection(REQUEST);
-      expect(sandbox.fetchFn).toHaveBeenCalledExactlyOnceWith(
-        "https://api.sandbox.ebay.com/identity/v1/oauth2/token", expect.anything(),
-      );
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    });
+
+    it("confirms the rotated access token before replacing the grant and reusing it", async () => {
+      const h = harness(grant);
+      h.fetchFn.mockResolvedValueOnce(response()).mockResolvedValueOnce(response({ userId: "seller" }));
+      await h.owner.loadFreshForStoreConnection(REQUEST);
+      await h.owner.loadFreshForStoreConnection(REQUEST);
+      expect(h.fetchFn).toHaveBeenCalledTimes(2);
+      expect(h.fetchFn).toHaveBeenNthCalledWith(1, "https://api.sandbox.ebay.com/identity/v1/oauth2/token", expect.anything());
+      expect(h.fetchFn).toHaveBeenNthCalledWith(2, "https://apiz.sandbox.ebay.com/commerce/identity/v1/user/",
+        expect.objectContaining({ redirect: "error", headers: expect.objectContaining({ Authorization: "Bearer new-access-secret" }) }));
+      expect(h.replaceTokens).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { externalAccountId: "another-seller" }, { externalAccountIdentityScheme: null },
+      { externalAccountVerifiedAt: null }, { externalAccountVerifiedAt: new Date(NaN) }, { config: {} },
+      { config: { tokenMetadata: { ...ebaySandboxMetadata, identityAccountId: "different" } } },
+      { config: { tokenMetadata: { ...ebaySandboxMetadata, sandboxAppFingerprint: "other-app" } } },
+    ])("refuses unverified seller or application before reuse or refresh (%j)", async overrides => {
+      for (const accessTokenExpiresAt of [NOW, fresh]) {
+        const h = harness({ ...grant, ...overrides, accessTokenExpiresAt });
+        await expect(h.owner.loadFreshForStoreConnection(REQUEST)).rejects.toMatchObject({
+          code: "DROPSHIP_EBAY_SANDBOX_GRANT_INVALID",
+        });
+        expect(h.fetchFn).not.toHaveBeenCalled();
+        expect(h.replaceTokens).not.toHaveBeenCalled();
+      }
+    });
+
+    it.each(["DROPSHIP_EBAY_CLIENT_ID", "EBAY_VENDOR_RUNAME", "DROPSHIP_EBAY_CLIENT_SECRET"])(
+      "does not use an existing client after %s changes", async key => {
+        const h = harness(grant);
+        vi.stubEnv(key, "replacement");
+        await expect(h.owner.loadFreshForStoreConnection(REQUEST)).rejects.toMatchObject({ context: { retryable: false } });
+        expect(h.fetchFn).not.toHaveBeenCalled();
+      },
+    );
+
+    it("rejects a different seller under the refresh lock", async () => {
+      const h = harness(grant);
+      h.repository.withEbayTokenRefreshLock = async (_input, operation) => {
+        h.setCurrent({ ...grant, externalAccountId: "different", accessTokenExpiresAt: fresh });
+        return operation(h.repository);
+      };
+      await expect(h.owner.loadFreshForStoreConnection(REQUEST)).rejects.toMatchObject({
+        code: "DROPSHIP_EBAY_SANDBOX_GRANT_INVALID",
+      });
+      expect(h.fetchFn).not.toHaveBeenCalled();
+    });
+
+    it("refuses a concurrent replacement issued to another app", async () => {
+      const h = harness(grant);
+      h.fetchFn.mockResolvedValueOnce(response()).mockResolvedValueOnce(response({ userId: "seller" }));
+      h.replaceTokens.mockImplementationOnce(async () => {
+        h.setCurrent({ ...grant, accessTokenRef: "new-grant", accessTokenExpiresAt: fresh,
+          config: { tokenMetadata: { ...ebaySandboxMetadata, sandboxAppFingerprint: "another-app" } } });
+        throw new DropshipError("DROPSHIP_CREDENTIAL_CHANGED", "Credential changed.");
+      });
+      await expect(h.owner.loadFreshForStoreConnection(REQUEST)).rejects.toMatchObject({
+        code: "DROPSHIP_EBAY_SANDBOX_GRANT_INVALID",
+      });
+      expect(h.fetchFn).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps the existing grant when Identity is unavailable and redacts transport errors", async () => {
+      const h = harness(grant);
+      h.fetchFn.mockResolvedValueOnce(response()).mockRejectedValueOnce(new Error("private-token-data"));
+      const error = await h.owner.loadFreshForStoreConnection(REQUEST).catch((value: unknown) => value);
+      expect(error).toMatchObject({ code: "DROPSHIP_EBAY_IDENTITY_UNAVAILABLE", context: { retryable: true } });
+      expect(h.replaceTokens).not.toHaveBeenCalled();
+      expect(h.recordAuthFailure).not.toHaveBeenCalled();
+      expect(JSON.stringify([error, h.logger.warn.mock.calls])).not.toContain("private-token-data");
+    });
+
+    it.each([{ userId: "other" }, { username: "seller" }])("does not save a mismatched replacement token (%j)", async identity => {
+      const h = harness(grant);
+      h.fetchFn.mockResolvedValueOnce(response()).mockResolvedValueOnce(response(identity));
+      await expect(h.owner.loadFreshForStoreConnection(REQUEST)).rejects.toMatchObject({
+        code: "DROPSHIP_EBAY_SANDBOX_SELLER_INVALID",
+      });
+      expect(h.replaceTokens).not.toHaveBeenCalled();
+      expect(h.recordAuthFailure).not.toHaveBeenCalled();
+      expect(JSON.stringify(h.logger.warn.mock.calls)).not.toContain("secret");
+    });
   });
 
   it.each([
