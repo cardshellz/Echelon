@@ -25,6 +25,15 @@ export interface SandboxOrderReader {
   fetchImpl: typeof fetch;
 }
 
+/** Older signed order payloads omit test. Never coerce strings, numbers or null. */
+export function shouldIgnoreShopifyTestOrder(order: Record<string, unknown>, sandboxShopId: string | null): boolean {
+  if (order.test !== undefined && typeof order.test !== "boolean") {
+    throw new DropshipError("DROPSHIP_SHOPIFY_ORDER_TEST_INVALID",
+      "Shopify order test must be a boolean when present.", { retryable: false });
+  }
+  return sandboxShopId === null && order.test === true;
+}
+
 function deny(): never {
   throw new DropshipError("DROPSHIP_SANDBOX_ORDER_INVALID",
     "The order could not be matched to the approved development shop.", { retryable: false });

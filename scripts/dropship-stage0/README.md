@@ -126,6 +126,21 @@ below describe isolated adapter checks only. Live seller verification belongs
 to a separate controlled pilot after owner review. No password recovery or
 new eBay registration is required.
 
+**Shopify vendor consent** uses the existing .ops onboarding flow. Register
+`/api/dropship/store-connections/oauth/callback` on the vendor portal origin
+with the app that owns the configured client ID. In normal operation this
+origin is `DROPSHIP_PORTAL_URL` or `https://cardshellz.io` by default.
+The staff setting `SHOPIFY_OAUTH_REDIRECT_URI` is separate. Never mix a
+dedicated client ID with a shared secret or the reverse.
+
+In isolated mode, supply both `DROPSHIP_SHOPIFY_API_KEY` and
+`DROPSHIP_SHOPIFY_API_SECRET`. Set `DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI`
+to the exact sandbox origin plus the callback path above. Confirm both the
+Shop ID and order ID after consent. On a live host, a signed test order or
+a known development shop receives HTTP 202 with an ignored reason. That
+response does not prove order intake. Verify a recorded intake and a single
+row after redelivery on the isolated host.
+
 | Setting | Required evidence |
 | --- | --- |
 | `DROPSHIP_REQUIRE_SANDBOX` | Set to `true` for both web and workers. A malformed value or sandbox settings with enforcement missing or disabled cause a refusal. Existing deployments without sandbox settings retain their mode. |

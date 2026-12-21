@@ -76,6 +76,11 @@
       "work": "Use disposable databases, two synthetic vendors, scoped test stores, provider test keys and sinks for shipping, mail and paging. Deny production endpoints. Gate scheduled and staff-initiated commands independently.",
       "passCondition": "Verified targets and an egress audit prove zero live charges, notices, shipments and listing mutations. Deliberately misroute each adapter and require refusal before dispatch.",
       "source": [
+        "server/modules/dropship/domain/shopify-oauth-config.ts#L15-L38",
+        "server/modules/dropship/application/dropship-store-connection-service.ts#L543-L570",
+        "server/modules/dropship/interfaces/http/dropship-marketplace-order-intake.routes.ts#L135-L180",
+        "server/modules/dropship/application/dropship-order-intake-service.ts#L350-L367",
+        "client/src/pages/dropship/DropshipPortalSettings.tsx#L560-L590",
         "server/modules/dropship/infrastructure/dropship-shopify-sandbox-order.ts#L1-L84",
         "server/modules/dropship/domain/dropship-sandbox-host.ts#L1-L48",
         "server/modules/dropship/interfaces/http/dropship-sandbox-ingress.ts#L1-L49",
@@ -94,8 +99,8 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1410"
       ],
       "updated": "2026-12-21",
-      "progress": "The owner reserved the existing eBay seller for a separate controlled pilot. Both Shopify development shop identities and the Stripe sandbox account matched their dashboards. No provider is connected. Both post-merge checks on #2245 passed. Fresh local PostgreSQL denied 16 cross-database connections and six prohibited monitor actions. A separate empty Echelon database recorded 627 migrations, applied zero on replay and served the monitor over private HTTPS. The built Echelon app passed eight private probes including a stale-Shop-ID uninstall refusal. Club passed 18 isolated integration checks. Archon passed 21 offline checks.",
-      "remaining": "Verify isolated hosting for all three applications and outbound restrictions. Check test-only Shopify and Stripe access, signed deliveries and independent warehouse, shipping, mail and paging receipts. Verify order ownership against both development shops. Verify staff and scheduled activity separately. Keep shared Club staging and real eBay access excluded.",
+      "progress": "Draft #2246 fixes the vendor Shopify callback and restores the store picker after disconnect. Local tests exercise the signed return, wrong member, altered signature, production test-order refusal and a concurrent grant change with one accepted retry. The built app passed eight private probes. The owner reserved the existing eBay seller for a separate controlled pilot. Both Shopify development shop identities and the Stripe sandbox account matched their dashboards. No provider is connected. Both post-merge checks on #2245 passed. Fresh local PostgreSQL denied 16 cross-database connections and six prohibited monitor actions. A separate empty Echelon database recorded 627 migrations, applied zero on replay and served the monitor over private HTTPS. Club passed 18 isolated integration checks. Archon passed 21 offline checks.",
+      "remaining": "Verify the existing .ops Shopify app registration, vendor callback and eligible test access. Capture signed orders and cross-store refusals on both development shops. Verify isolated hosting, outbound restrictions, test-only Stripe delivery and warehouse, shipping, mail and paging receipts. Check staff and scheduled actions separately. Keep shared Club staging and live eBay out of isolation drills.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-stage0/README.md · test/dropship-stage0/host-databases.test.mjs · test/dropship-stage0/host-ingress.test.mjs · Stage-0-hosting-results.json · Stage-0-setup.html · Previous Linux job 157097103514 · Post-merge runs 50899645450 and 50899645205",
       "revision": "Echelon #2245 merged at d4022bf60 · codex/dropship-stage0-host-isolation · Club #307 at 00c3b830 · Archon 0a4d951",
@@ -1566,7 +1571,7 @@
   ],
   "updated": "2026-12-21",
   "releaseDecision": "Connected testing remains on hold. Isolated checks must show no live dispatch. Use the owner’s existing seller for the controlled eBay pilot after the gates and owner review. No sandbox password is required to proceed.",
-  "summary": "Stage 0 · G01 verified · G02 in progress · Private hosting checks",
+  "summary": "Stage 0 · G01 verified · G02 in progress · Vendor connections and order isolation",
   "guides": {
     "Shopify approvals": "https://shopify.dev/docs/apps/launch/distribution",
     "Customer data access": "https://shopify.dev/docs/apps/launch/protected-customer-data",

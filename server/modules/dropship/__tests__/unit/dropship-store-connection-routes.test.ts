@@ -64,6 +64,16 @@ describe("marketplace callback destinations", () => {
     expect(callbacks.completeOAuthCallback).not.toHaveBeenCalled();
   });
 
+  it("rejects a client-supplied session binding before handing the callback to the service", async () => {
+    const response = await fetch(base + portal + "?state=fixture&code=fixture&expectedMemberId=member-1", {
+      redirect: "error",
+    });
+    expect(await response.json()).toEqual({
+      location: isolated + "/dropship-portal/settings?storeConnection=error&error=DROPSHIP_INVALID_STORE_CONNECTION_REQUEST",
+    });
+    expect(callbacks.completeOAuthCallback).not.toHaveBeenCalled();
+  });
+
   describe.each([portal, ebay])("%s", path => {
     async function callback(extra = "") {
       const signedState = path === portal ? "fixture" : state;

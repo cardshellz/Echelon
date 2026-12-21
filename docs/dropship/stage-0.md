@@ -1,5 +1,30 @@
 # Dropship launch record · Stage 0
 
+## G02 · Vendor store connections · 21 December 2026
+
+**Open.** [Echelon #2246](https://github.com/cardshellz/Echelon/pull/2246)
+uses the existing .ops settings and onboarding pages. An eligible vendor with
+only disconnected history can choose a platform again. The existing store
+limit, grace period, withdrawal checks and membership rules still apply.
+
+The Shopify callback now checks the signed-in member separately from the
+provider signature. The vendor return URL uses the portal, independent of the
+staff channel callback. The order handler reads the authenticated bytes and
+keeps test orders and known development shops out of live processing.
+A changed grant during intake returns a retryable error before saving an order.
+
+The local rehearsal passed 1,689 cases across 60 files with 25 expected network
+blocks and no unexpected requests. All 30 release checks passed. Overlapping
+checks passed for 382 connection and order cases, 16 Settings cases,
+19 PostgreSQL intake cases and eight compiled web probes.
+The database race test rotated a grant between lookup and
+admission. The failed attempt left no intake or audit row. A fresh retry with
+the same ID recorded one order, and redelivery replayed it.
+
+Still unverified are the matching Shopify app registration, an actual consent
+return and provider-signed test orders from both development stores. No store
+was connected, no production switch was changed and no order was placed.
+
 ## G02 · Private hosting and isolation · 21 December 2026
 
 **Open.** [#2245](https://github.com/cardshellz/Echelon/pull/2245) merged at

@@ -14,6 +14,7 @@ export const ebaySyncBackOrdersFixtureSql = `
   ${ebaySyncBackBaseFixtureSql}
   ALTER TABLE dropship.dropship_vendors ADD COLUMN standing_reason varchar(60);
   ALTER TABLE dropship.dropship_store_connections ADD COLUMN access_token_ref text, ADD COLUMN refresh_token_ref text,
+    ADD COLUMN shop_domain varchar(255), ADD COLUMN external_account_id varchar(255),
     ADD COLUMN config jsonb NOT NULL DEFAULT '{}';
   CREATE TABLE channels.channels (id integer PRIMARY KEY, name text NOT NULL, status text NOT NULL, type text NOT NULL, provider text NOT NULL);
   INSERT INTO channels.channels VALUES (50, 'Dropship OMS', 'active', 'internal', 'manual');

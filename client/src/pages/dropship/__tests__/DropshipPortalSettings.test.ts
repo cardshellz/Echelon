@@ -1,5 +1,6 @@
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { Router } from "wouter";
 import { describe, expect, it, vi } from "vitest";
 import type { DropshipStoreConnectionProfileResponse } from "@/lib/dropship-ops-surface";
 
@@ -32,6 +33,32 @@ function makeConnection(
 }
 
 describe("DropshipPortalSettings store lifecycle actions", () => {
+  it.each([
+    ["disconnected", "active", true],
+    ["disconnected", "lapsed", false],
+    ["grace_period", "active", false],
+    ["connected", "active", false],
+  ] as const)("offers the platform selector with %s history and %s vendor status", async (status, vendorStatus, show) => {
+    vi.stubGlobal("React", React);
+    const { StoreConnectionsPanel } = await import("../DropshipPortalSettings");
+    const panel = React.createElement(StoreConnectionsPanel, {
+      result: {
+        vendor: {
+          vendorId: 10, memberId: "ten", status: vendorStatus, entitlementStatus: vendorStatus,
+          businessName: null, email: null, phone: null, contactName: null,
+          includedStoreConnections: 1, membershipGraceEndsAt: null,
+        },
+        connections: [makeConnection(status)], setupChecksByConnectionId: {},
+      },
+      disconnectTargetId: null, emailChallengeAction: null, isLoading: false,
+      pendingStoreAction: null, onDisconnect: vi.fn(), onReauthorize: vi.fn(),
+      reauthorizeIntent: "refresh_connection", reauthorizeTargetId: null,
+    });
+    const markup = renderToStaticMarkup(React.createElement(Router, { ssrPath: "/settings", children: panel }));
+    expect(markup.includes("Connect a store")).toBe(show);
+    expect(markup).toContain("marz_cards");
+  });
+
   it("offers both same-store reconnect and different-store authorization during the disconnect grace period", async () => {
     vi.stubGlobal("React", React);
     const {

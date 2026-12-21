@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from "pg";
+import { parseShopifyIntakePlan } from "../application/dropship-order-intake-service";
 import { pool as defaultPool } from "../../../db";
 import type { DropshipSourcePlatform } from "../../../../shared/schema/dropship.schema";
 import { DropshipError } from "../domain/errors";
@@ -17,6 +18,10 @@ export interface DropshipOrderIntakeSourceStoreConnection {
   platform: DropshipSourcePlatform;
   shopDomain: string | null;
   status: string;
+  /** Older Shopify grants predate the plan check. */
+  partnerDevelopment?: boolean;
+  accessTokenRef: string | null;
+  externalAccountId: string | null;
 }
 
 export interface DropshipShopifyStoreUninstallResult {
@@ -69,8 +74,11 @@ export class PgDropshipOrderIntakeSourceRepository implements DropshipOrderIntak
   async findShopifyStoreConnectionByShopDomain(
     shopDomain: string,
   ): Promise<DropshipOrderIntakeSourceStoreConnection | null> {
-    const result = await this.dbPool.query<StoreConnectionRow>(
-      `SELECT id, vendor_id, platform, shop_domain, status
+    const result = await this.dbPool.query<StoreConnectionRow & {
+      token_metadata: unknown; access_token_ref: string | null; external_account_id: string | null;
+    }>(
+      `SELECT id, vendor_id, platform, shop_domain, status, access_token_ref, external_account_id,
+              config -> 'tokenMetadata' AS token_metadata
        FROM dropship.dropship_store_connections
        WHERE platform = 'shopify'
          AND LOWER(shop_domain) = LOWER($1)
@@ -94,15 +102,17 @@ export class PgDropshipOrderIntakeSourceRepository implements DropshipOrderIntak
       );
     }
     const row = result.rows[0];
-    return row
-      ? {
-          vendorId: row.vendor_id,
-          storeConnectionId: row.id,
-          platform: row.platform,
-          shopDomain: row.shop_domain,
-          status: row.status,
-        }
-      : null;
+    if (!row) return null;
+    return {
+      vendorId: row.vendor_id,
+      storeConnectionId: row.id,
+      platform: row.platform,
+      shopDomain: row.shop_domain,
+      status: row.status,
+      partnerDevelopment: parseShopifyIntakePlan(row.token_metadata, row.id),
+      accessTokenRef: row.access_token_ref,
+      externalAccountId: row.external_account_id,
+    };
   }
 
   async markShopifyStoreUninstalled(input: ShopifyUninstallInput): Promise<DropshipShopifyStoreUninstallResult> {

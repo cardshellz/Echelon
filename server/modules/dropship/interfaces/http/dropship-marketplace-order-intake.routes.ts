@@ -13,7 +13,11 @@ import { createDropshipPlatformLogger } from "../../application/dropship-platfor
 import type { DropshipOrderIntakeService } from "../../application/dropship-order-intake-service";
 import { createDropshipOrderIntakeServiceFromEnv } from "../../infrastructure/dropship-order-intake.factory";
 import { createDropshipNotificationServiceFromEnv } from "../../infrastructure/dropship-notification.factory";
-import { verifySandboxShopifyOrder, type SandboxOrderReader } from "../../infrastructure/dropship-shopify-sandbox-order";
+import {
+  shouldIgnoreShopifyTestOrder,
+  verifySandboxShopifyOrder,
+  type SandboxOrderReader,
+} from "../../infrastructure/dropship-shopify-sandbox-order";
 import {
   PgDropshipOrderIntakeSourceRepository,
   type DropshipOrderIntakeSourceRepository,
@@ -106,8 +110,8 @@ function authenticateShopifyWebhook(
       "Shopify dropship webhook signature verification failed.");
   }
 
-  // Sandbox identity checks and intake must use the exact bytes verified above.
-  const payload = parseWebhookBody(sandbox ? undefined : req.body, rawBody);
+  // Classify and record the signed order, even if middleware rewrites req.body.
+  const payload = parseWebhookBody(rawBody);
   const sandboxShopId = assertSandboxShopifyWebhookIdentity({
     shopDomain: req.get("x-shopify-shop-domain"),
     shopId: req.get("x-shopify-shop-id"),
@@ -131,30 +135,27 @@ async function handleShopifyOrderWebhook(
 ): Promise<Response> {
   try {
     const { payload: order, sandboxShopId } = authenticateShopifyWebhook(req, input.webhook, "order");
+    const headerDomain = req.get("x-shopify-shop-domain") ?? null;
+    if (shouldIgnoreShopifyTestOrder(order, sandboxShopId)) {
+      return ignoreShopifyOrderWebhook(res, input.topic, headerDomain, "test_order_requires_sandbox");
+    }
     const decision = shouldRecordShopifyDropshipOrder({
       order,
       requirePaid: input.requirePaid,
     });
     if (!decision.record) {
-      logShopifyWebhookIgnored({
-        topic: input.topic,
-        reason: decision.reason,
-        shopDomain: req.get("x-shopify-shop-domain") ?? null,
-      });
-      return res.status(202).json({ status: "ignored", reason: decision.reason });
+      return ignoreShopifyOrderWebhook(res, input.topic, headerDomain, decision.reason);
     }
 
     const shopDomain = normalizeShopifyShopDomain(
-      req.get("x-shopify-shop-domain") ?? readString(order.shop_domain) ?? "",
+      headerDomain ?? readString(order.shop_domain) ?? "",
     );
     const storeConnection = await input.sourceRepository.findShopifyStoreConnectionByShopDomain(shopDomain);
     if (!storeConnection) {
-      logShopifyWebhookIgnored({
-        topic: input.topic,
-        reason: "store_connection_not_found",
-        shopDomain,
-      });
-      return res.status(202).json({ status: "ignored", reason: "store_connection_not_found" });
+      return ignoreShopifyOrderWebhook(res, input.topic, shopDomain, "store_connection_not_found");
+    }
+    if (sandboxShopId === null && storeConnection.partnerDevelopment) {
+      return ignoreShopifyOrderWebhook(res, input.topic, shopDomain, "development_shop_requires_sandbox");
     }
 
     const intake = buildShopifyDropshipOrderIntakeInput({ store: storeConnection, order });
@@ -164,7 +165,11 @@ async function handleShopifyOrderWebhook(
         clock: input.webhook.clock, env: input.webhook.env, reader: input.webhook.reader,
       });
     }
-    const result = await input.orderIntakeService.recordMarketplaceOrder(intake);
+    const result = await input.orderIntakeService.recordMarketplaceOrder(intake, {
+      shopDomain, partnerDevelopment: storeConnection.partnerDevelopment,
+      externalAccountId: storeConnection.externalAccountId,
+      accessTokenRef: storeConnection.accessTokenRef,
+    });
     return res.status(200).json({
       status: "recorded",
       action: result.action,
@@ -172,6 +177,11 @@ async function handleShopifyOrderWebhook(
       intakeStatus: result.intake.status,
     });
   } catch (error) {
+    if (error instanceof DropshipError && (
+      error.code === "DROPSHIP_SHOPIFY_INTAKE_GRANT_CHANGED" || error.code === "DROPSHIP_SHOPIFY_ORDER_TEST_INVALID"
+    )) {
+      platformLogger.warn(error.code, { code: error.code, message: error.message, context: { ...error.context, topic: input.topic } });
+    }
     return sendDropshipMarketplaceOrderIntakeError(res, error);
   }
 }
@@ -298,6 +308,7 @@ function statusForDropshipMarketplaceOrderIntakeError(code: string): number {
   switch (code) {
     case "DROPSHIP_SANDBOX_MODE_INVALID":
     case "DROPSHIP_SANDBOX_ORDER_CHECK_UNAVAILABLE":
+    case "DROPSHIP_SHOPIFY_INTAKE_GRANT_CHANGED":
     case "DROPSHIP_SHOPIFY_WEBHOOK_SECRET_REQUIRED":
       return 503;
     case "DROPSHIP_SHOPIFY_WEBHOOK_UNAUTHORIZED":
@@ -310,6 +321,7 @@ function statusForDropshipMarketplaceOrderIntakeError(code: string): number {
     case "DROPSHIP_INVALID_SHOP_DOMAIN":
     case "DROPSHIP_SHOPIFY_ORDER_GID_INVALID":
     case "DROPSHIP_SHOPIFY_ORDER_ID_REQUIRED":
+    case "DROPSHIP_SHOPIFY_ORDER_TEST_INVALID":
     case "DROPSHIP_SHOPIFY_ORDER_LINES_REQUIRED":
     case "DROPSHIP_SHOPIFY_ORDER_LINE_INVALID":
     case "DROPSHIP_SHOPIFY_ORDER_QUANTITY_INVALID":
@@ -332,10 +344,7 @@ function getRawBody(req: Request): Buffer | null {
   return Buffer.isBuffer(rawBody) && rawBody.length > 0 ? rawBody : null;
 }
 
-function parseWebhookBody(body: unknown, rawBody: Buffer): Record<string, unknown> {
-  if (body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).length > 0) {
-    return body as Record<string, unknown>;
-  }
+function parseWebhookBody(rawBody: Buffer): Record<string, unknown> {
   try {
     const parsed = JSON.parse(rawBody.toString("utf8")) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -353,6 +362,11 @@ function parseWebhookBody(body: unknown, rawBody: Buffer): Record<string, unknow
 
 function readString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function ignoreShopifyOrderWebhook(res: Response, topic: string, shopDomain: string | null, reason: string): Response {
+  logShopifyWebhookIgnored({ topic, shopDomain, reason });
+  return res.status(202).json({ status: "ignored", reason });
 }
 
 function logShopifyWebhookIgnored(input: {

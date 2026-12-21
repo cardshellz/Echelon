@@ -4,6 +4,7 @@ import {
   requestShopifyAdmin, resolveShopifyAdminVersion, sandboxShopifyId, shopifyAccessToken, shopifyDomain, shopifyShop,
 } from "./dropship-shopify-admin";
 import { dropshipSandboxOrigin } from "../domain/dropship-sandbox";
+import { DROPSHIP_STORE_CALLBACK_PATH, resolveShopifyVendorOAuthConfig } from "../domain/shopify-oauth-config";
 import { ebaySandboxTarget } from "./dropship-ebay-sandbox";
 import { readEbaySellerIdentity } from "./dropship-ebay-seller-identity";
 import { DropshipError } from "../domain/errors";
@@ -215,7 +216,7 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
 
   private sandboxId(shopDomain: string): string | null {
     const origin = dropshipSandboxOrigin();
-    if (origin && this.config.redirectUri !== origin + "/api/dropship/store-connections/oauth/callback") {
+    if (origin && this.config.redirectUri !== origin + DROPSHIP_STORE_CALLBACK_PATH) {
       throw new DropshipError("DROPSHIP_SHOPIFY_SANDBOX_CALLBACK_INVALID",
         "The Shopify callback must return to the isolated application.", { retryable: false });
     }
@@ -223,18 +224,9 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
   }
 
   static fromEnv(): ShopifyDropshipOAuthProvider {
-    const apiKey = firstConfiguredProcessEnv(["DROPSHIP_SHOPIFY_API_KEY", "SHOPIFY_API_KEY"]);
-    const apiSecret = firstConfiguredProcessEnv(["DROPSHIP_SHOPIFY_API_SECRET", "SHOPIFY_API_SECRET"]);
-    const redirectUri = firstConfiguredProcessEnv([
-      "DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI",
-      "SHOPIFY_OAUTH_REDIRECT_URI",
-    ]);
-    if (!apiKey || !apiSecret || !redirectUri) {
-      throw new DropshipError("DROPSHIP_SHOPIFY_OAUTH_NOT_CONFIGURED", "Shopify OAuth environment variables are missing.");
-    }
-
     return new ShopifyDropshipOAuthProvider({
-      apiKey, apiSecret, redirectUri, apiVersion: resolveShopifyAdminVersion(undefined, process.env),
+      ...resolveShopifyVendorOAuthConfig(process.env),
+      apiVersion: resolveShopifyAdminVersion(undefined, process.env),
     });
   }
 
@@ -299,16 +291,15 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
       });
     }
     const accessToken = token.data.access_token;
-    const shopSchema = sandboxId
-      ? shopifyShop.extend({ plan: z.object({ partnerDevelopment: z.literal(true) }) })
-      : shopifyShop;
+    // Development shops use the same API hosts as paying merchants. Persist
+    // Shopify's verified plan type even if consent began on the normal portal.
+    const shopSchema = shopifyShop.extend({ plan: z.object({ partnerDevelopment: z.boolean() }) });
     const identity = z.object({ shop: shopSchema }).safeParse(await requestShopifyAdmin({
       shopDomain, accessToken, apiVersion, fetchImpl: this.fetchImpl,
-    }, sandboxId
-      ? "query DropshipShopIdentity { shop { id myshopifyDomain plan { partnerDevelopment } } }"
-      : "query DropshipShopIdentity { shop { id myshopifyDomain } }"));
+    }, "query DropshipShopIdentity { shop { id myshopifyDomain plan { partnerDevelopment } } }"));
     if (!identity.success || identity.data.shop.myshopifyDomain !== shopDomain
-      || (sandboxId && identity.data.shop.id !== "gid://shopify/Shop/" + sandboxId)) {
+      || (sandboxId && (!identity.data.shop.plan.partnerDevelopment
+        || identity.data.shop.id !== "gid://shopify/Shop/" + sandboxId))) {
       throw new DropshipError("DROPSHIP_SHOPIFY_SHOP_IDENTITY_INVALID", "Shopify did not verify the authorized shop.");
     }
 
@@ -324,7 +315,7 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
       externalDisplayName: shopDomain,
       tokenMetadata: {
         provider: "shopify",
-        ...(sandboxId ? { partnerDevelopment: true } : {}),
+        partnerDevelopment: identity.data.shop.plan.partnerDevelopment,
         scope: optionalString(token.data.scope),
       },
     };

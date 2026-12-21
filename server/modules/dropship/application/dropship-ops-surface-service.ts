@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { DropshipError } from "../domain/errors";
 import { isDropshipShopifyLaunchEnabled } from "../domain/store-connection";
+import { resolveShopifyVendorOAuthConfig } from "../domain/shopify-oauth-config";
 import type { DropshipClock, DropshipLogger } from "./dropship-ports";
 import { createDropshipPlatformLogger } from "./dropship-platform-logger";
 import type { DropshipVendorProvisioningService } from "./dropship-vendor-provisioning-service";
@@ -1121,24 +1122,25 @@ function buildShopifyOAuthCheck(env: NodeJS.ProcessEnv): DropshipSystemReadiness
   const requiredEnv = [
     ["DROPSHIP_SHOPIFY_API_KEY", "SHOPIFY_API_KEY"],
     ["DROPSHIP_SHOPIFY_API_SECRET", "SHOPIFY_API_SECRET"],
-    ["DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI", "SHOPIFY_OAUTH_REDIRECT_URI"],
   ];
   if (!isDropshipShopifyLaunchEnabled(env)) {
     return {
       key: "shopify_oauth",
       label: "Shopify OAuth",
       status: "not_applicable",
-      message: "Shopify store connections are gated off for the eBay-first launch (DROPSHIP_SHOPIFY_ENABLED is not true).",
+      message: "Shopify store connections are disabled (DROPSHIP_SHOPIFY_ENABLED is not true).",
       requiredEnv: formatEnvGroups(requiredEnv),
     };
   }
-  const missing = missingEnvGroups(env, requiredEnv);
-  if (missing.length > 0) {
+  try {
+    resolveShopifyVendorOAuthConfig(env);
+  } catch (error) {
+    if (!(error instanceof DropshipError)) throw error;
     return {
       key: "shopify_oauth",
       label: "Shopify OAuth",
       status: "blocked",
-      message: `Shopify vendor store OAuth is missing ${missing.join(", ")}.`,
+      message: error.message,
       requiredEnv: formatEnvGroups(requiredEnv),
     };
   }
@@ -1147,7 +1149,7 @@ function buildShopifyOAuthCheck(env: NodeJS.ProcessEnv): DropshipSystemReadiness
     key: "shopify_oauth",
     label: "Shopify OAuth",
     status: "ready",
-    message: "Shopify vendor OAuth is configured.",
+    message: "Shopify vendor OAuth is configured locally. Verify the vendor callback in Shopify before connecting.",
     requiredEnv: formatEnvGroups(requiredEnv),
   };
 }

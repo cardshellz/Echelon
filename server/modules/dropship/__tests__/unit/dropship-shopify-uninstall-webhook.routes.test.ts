@@ -192,6 +192,7 @@ describe("sandbox Shopify inbound isolation", () => {
     fetchImpl.mockReset().mockResolvedValue(Response.json({ data: { shop: adminShop, order: adminOrder } }));
     source.findShopifyStoreConnectionByShopDomain = lookup.mockReset().mockResolvedValue({
       vendorId: 10, storeConnectionId: 22, platform: "shopify", shopDomain: shop, status: "connected",
+      accessTokenRef: grant.accessTokenRef, externalAccountId: grant.externalAccountId, partnerDevelopment: true,
     });
     recordMarketplaceOrder.mockReset().mockResolvedValue({
       action: "created", intake: { intakeId: 44, status: "received" },
@@ -271,8 +272,14 @@ describe("sandbox Shopify inbound isolation", () => {
     expectNoEffects();
   });
 
-  it.each(["orders/create", "orders/paid"])("proves %s ownership with the selected shop's grant", async path => {
-    const result = await post(path, order);
+  it("refuses malformed test flags even for approved sandbox shops", async () => {
+    const result = await post("orders/paid", { ...order, test: "true" });
+    expect(result.status).toBe(400);
+    expectNoEffects();
+  });
+
+  it.each(["orders/create", "orders/paid"])("proves %s test order ownership with the selected shop's grant", async path => {
+    const result = await post(path, { ...order, test: true });
     expect(result.status).toBe(200);
     expect(lookup).toHaveBeenCalledWith(shop);
     expect(loadForStoreConnection).toHaveBeenCalledWith({ vendorId: 10, storeConnectionId: 22, platform: "shopify" });
@@ -284,17 +291,20 @@ describe("sandbox Shopify inbound isolation", () => {
     const body = JSON.parse(String(init?.body));
     expect(body.query).toMatch(/^\s*query .*\{\s*shop \{ id myshopifyDomain plan \{ partnerDevelopment \} \}\s*order\(id: \$id\) \{ id \}/);
     expect(body.variables).toEqual({ id: adminOrder.id });
-    expect(recordMarketplaceOrder).toHaveBeenCalledWith(expect.objectContaining({ externalOrderId: "gid://shopify/Order/555" }));
+    expect(recordMarketplaceOrder).toHaveBeenCalledWith(expect.objectContaining({
+      externalOrderId: "gid://shopify/Order/555", rawPayload: { ...order, test: true },
+    }), { shopDomain: shop, accessTokenRef: "fixture-ref", externalAccountId: "10", partnerDevelopment: true });
   });
 
   it("rejects the same signed order replayed against the other approved shop where it does not exist", async () => {
     const other = { vendorId: 11, storeConnectionId: 33, shopDomain: second };
-    lookup.mockResolvedValue({ ...other, platform: "shopify", status: "connected" });
+    lookup.mockResolvedValue({ ...other, platform: "shopify", status: "connected",
+      accessTokenRef: grant.accessTokenRef, externalAccountId: "9007199254740993", partnerDevelopment: true });
     loadForStoreConnection.mockResolvedValue({ ...grant, ...other, externalAccountId: "9007199254740993" });
     fetchImpl.mockResolvedValue(Response.json({ data: {
       shop: { ...adminShop, id: "gid://shopify/Shop/9007199254740993", myshopifyDomain: second }, order: null,
     } }));
-    const result = await post("orders/paid", order, { "x-shopify-shop-domain": second });
+    const result = await post("orders/paid", { ...order, test: true }, { "x-shopify-shop-domain": second });
     expect(result.status).toBe(403);
     expect(loadForStoreConnection).toHaveBeenCalledWith({ vendorId: 11, storeConnectionId: 33, platform: "shopify" });
     expect(new URL(String(fetchImpl.mock.calls[0][0])).origin).toBe("https://" + second);

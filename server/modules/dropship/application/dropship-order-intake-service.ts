@@ -17,6 +17,34 @@ const idempotencyKeySchema = z.string().trim().min(8).max(200);
 const platformSchema = z.enum(["ebay", "shopify"]);
 const jsonObjectSchema = z.record(z.unknown());
 
+const shopifyPlanSchema = z.object({ partnerDevelopment: z.boolean().optional() }).nullable();
+const shopifyIntakeGrantSchema = z.object({
+  shopDomain: z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/),
+  partnerDevelopment: z.boolean().optional(),
+  accessTokenRef: z.string().regex(/\S/).nullable(),
+  externalAccountId: z.string().regex(/\S/).nullable(),
+}).strict();
+
+/** Internal evidence from the webhook's store lookup, never part of the order payload. */
+export type ShopifyIntakeGrant = z.infer<typeof shopifyIntakeGrantSchema>;
+
+function grantChanged(storeConnectionId: number): DropshipError {
+  return new DropshipError("DROPSHIP_SHOPIFY_INTAKE_GRANT_CHANGED",
+    "Shopify order admission requires a fresh store lookup.", { storeConnectionId, retryable: true });
+}
+
+export function parseShopifyIntakePlan(tokenMetadata: unknown, storeConnectionId: number): boolean | undefined {
+  const metadata = shopifyPlanSchema.safeParse(tokenMetadata);
+  if (!metadata.success) throw grantChanged(storeConnectionId);
+  return metadata.data?.partnerDevelopment;
+}
+
+function requireShopifyGrant(grant: unknown, storeConnectionId: number): ShopifyIntakeGrant {
+  const parsed = shopifyIntakeGrantSchema.safeParse(grant);
+  if (!parsed.success) throw grantChanged(storeConnectionId);
+  return parsed.data;
+}
+
 const normalizedOrderLineSchema = z.object({
   externalLineItemId: z.string().trim().min(1).max(255).optional(),
   externalListingId: z.string().trim().min(1).max(255).optional(),
@@ -118,11 +146,13 @@ export interface DropshipOrderIntakeStoreContext {
   storeStatus: string;
   storeLaunchReady: boolean;
   platform: DropshipSourcePlatform;
+  shopifyGrant?: ShopifyIntakeGrant;
 }
 
 type IntakeRejectionBasis = "vendor_status" | "entitlement" | "store_unavailable" | "eligibility_changed";
 
 export interface DropshipOrderIntakeRepositoryInput extends RecordDropshipOrderIntakeInput {
+  shopifyGrant?: ShopifyIntakeGrant;
   payloadHash: string;
   status: "received" | "rejected";
   rejectionBasis?: IntakeRejectionBasis | null;
@@ -157,8 +187,9 @@ export class DropshipOrderIntakeService {
     },
   ) {}
 
-  async recordMarketplaceOrder(input: unknown): Promise<DropshipOrderIntakeRepositoryResult> {
+  async recordMarketplaceOrder(input: unknown, grant?: ShopifyIntakeGrant): Promise<DropshipOrderIntakeRepositoryResult> {
     const parsed = parseOrderIntakeInput(input);
+    const shopifyGrant = parsed.platform === "shopify" ? requireShopifyGrant(grant, parsed.storeConnectionId) : undefined;
     // Include interruptions that commit while the initial eligibility read is in flight.
     const receivedAt = this.deps.clock.now();
     const context = await this.deps.repository.loadStoreContext({
@@ -192,6 +223,7 @@ export class DropshipOrderIntakeService {
     });
     const result = await this.deps.repository.recordMarketplaceIntake({
       ...parsed,
+      ...(shopifyGrant ? { shopifyGrant } : {}),
       payloadHash,
       status: eligibility.status,
       rejectionReason: eligibility.rejectionReason,
@@ -322,6 +354,15 @@ export function revalidateOrderIntakeEligibility(
     throw new DropshipError("DROPSHIP_ORDER_INTAKE_STORE_CHANGED",
       "Store identity changed during order intake. Verify the store before retrying.",
       { vendorId: input.vendorId, storeConnectionId: input.storeConnectionId });
+  }
+  if (input.platform === "shopify") {
+    // A reconnect may replace the grant after webhook verification without changing launch readiness.
+    const expected = requireShopifyGrant(input.shopifyGrant, input.storeConnectionId);
+    const locked = context.shopifyGrant;
+    if (!locked || locked.shopDomain !== expected.shopDomain || locked.externalAccountId !== expected.externalAccountId
+      || locked.accessTokenRef !== expected.accessTokenRef || locked.partnerDevelopment !== expected.partnerDevelopment) {
+      throw grantChanged(input.storeConnectionId);
+    }
   }
   const current = evaluateDropshipOrderIntakeEligibility(context);
   const cancellationStatus = cancellationStatusForOrderIntakeEligibility(current.status, current.rejectionBasis);

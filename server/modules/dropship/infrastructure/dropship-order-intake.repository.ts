@@ -1,4 +1,4 @@
-import { revalidateOrderIntakeEligibility } from "../application/dropship-order-intake-service";
+import { parseShopifyIntakePlan, revalidateOrderIntakeEligibility } from "../application/dropship-order-intake-service";
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
 import type { DropshipSourcePlatform } from "../../../../shared/schema/dropship.schema";
@@ -24,6 +24,9 @@ interface StoreContextRow {
   setup_status: string;
   access_token_ref: string | null;
   refresh_token_ref: string | null;
+  shop_domain: string | null;
+  external_account_id: string | null;
+  token_metadata: unknown;
   platform: DropshipSourcePlatform;
 }
 
@@ -140,6 +143,9 @@ async function readStoreContext(
        sc.setup_status,
        sc.access_token_ref,
        sc.refresh_token_ref,
+       sc.shop_domain,
+       sc.external_account_id,
+       sc.config -> 'tokenMetadata' AS token_metadata,
        sc.platform
      FROM dropship.dropship_vendors v
      INNER JOIN dropship.dropship_store_connections sc ON sc.vendor_id = v.id
@@ -492,6 +498,14 @@ function mapStoreContextRow(row: StoreContextRow | undefined): DropshipOrderInta
     entitlementStatus: row.entitlement_status,
     storeConnectionId: row.store_connection_id,
     storeStatus: row.store_status,
+    ...(row.platform === "shopify" && row.shop_domain !== null ? {
+      shopifyGrant: {
+        shopDomain: row.shop_domain,
+        externalAccountId: row.external_account_id,
+        accessTokenRef: row.access_token_ref,
+        partnerDevelopment: parseShopifyIntakePlan(row.token_metadata, row.store_connection_id),
+      },
+    } : {}),
     storeLaunchReady: isDropshipStoreConnectionLaunchReady({
       platform: row.platform,
       status: row.store_status,

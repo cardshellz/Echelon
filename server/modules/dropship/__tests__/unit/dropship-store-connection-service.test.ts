@@ -1,5 +1,6 @@
-import { createHash } from "crypto";
-import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import { createHash, createHmac } from "crypto";
+import type { Request, Response as ExpressResponse } from "express";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import type { Pool } from "pg";
 import type {
   DropshipLogEvent,
@@ -32,6 +33,9 @@ import {
 } from "../../domain/store-connection";
 import { DropshipError } from "../../domain/errors";
 import { PgDropshipStoreConnectionRepository } from "../../infrastructure/dropship-store-connection.repository";
+import { ShopifyDropshipOAuthProvider } from "../../infrastructure/dropship-marketplace-oauth.providers";
+import { HmacDropshipOAuthStateSigner } from "../../infrastructure/dropship-oauth-state-signer";
+import { handleDropshipOAuthCallback } from "../../interfaces/http/dropship-store-connection.routes";
 
 vi.hoisted(() => {
   process.env.DATABASE_URL = process.env.DATABASE_URL ?? "postgres://test:test@localhost:5432/test";
@@ -338,6 +342,74 @@ describe("PgDropshipStoreConnectionRepository", () => {
         launchReady: false,
       },
     ]);
+  });
+});
+
+describe("Shopify vendor portal callback", () => {
+  const portal = "https://cardshellz.io";
+  const shop = "vendor-test.myshopify.com";
+  const apiSecret = "fixture-only-shopify-signing-key";
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  async function startConnection() {
+    vi.stubEnv("DROPSHIP_PORTAL_URL", portal);
+    const repository = new FakeStoreConnectionRepository();
+    const providerFetch = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ access_token: "fixture-token" }))
+      .mockResolvedValueOnce(Response.json({ data: { shop: {
+        id: "gid://shopify/Shop/123", myshopifyDomain: shop, plan: { partnerDevelopment: false },
+      } } }));
+    const shopify = new ShopifyDropshipOAuthProvider({
+      apiKey: "fixture-key", apiSecret, redirectUri: portal + "/api/dropship/store-connections/oauth/callback",
+      apiVersion: "2026-04",
+    }, providerFetch);
+    const service = new DropshipStoreConnectionService({
+      vendorProvisioning: new FakeVendorProvisioningService() as unknown as DropshipVendorProvisioningService,
+      repository,
+      dropshipOmsWarehouses: { listEnabledWarehouseIds: async () => [3] },
+      oauthProviders: { ebay: new FakeOAuthProvider("ebay"), shopify },
+      stateSigner: new HmacDropshipOAuthStateSigner("fixture-only-store-oauth-state-signing-key"),
+      tokenCipher: new FakeTokenCipher(),
+      clock: { now: () => now },
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    });
+    const started = await service.startOAuth("member-1", { platform: "shopify", shopDomain: shop, returnTo: "/settings" });
+    const state = new URL(started.authorizationUrl).searchParams.get("state");
+    if (!state) throw new Error("Shopify authorization URL is missing state");
+    // Sign the provider's fields only, including an unfamiliar extension key.
+    const fields = { code: "fixture-code", extension: "signed", host: "YWRtaW4", shop, state, timestamp: "1777647600" };
+    const hmac = createHmac("sha256", apiSecret).update(new URLSearchParams(fields).toString()).digest("hex");
+    async function callback(memberId: string, changes: Record<string, string> = {}) {
+      const redirect = vi.fn();
+      const req = { query: { ...fields, hmac, ...changes }, session: { dropship: { memberId } } };
+      await handleDropshipOAuthCallback(req as unknown as Request, { redirect } as unknown as ExpressResponse,
+        { kind: "portal", service });
+      expect(redirect).toHaveBeenCalledTimes(1);
+      return redirect.mock.calls[0][0];
+    }
+    return { callback, repository, providerFetch };
+  }
+
+  it("rejects a different member before exchange and accepts the original member's signed callback", async () => {
+    const { callback, repository, providerFetch } = await startConnection();
+    expect(await callback("member-2")).toBe(portal + "/settings?storeConnection=error&error=DROPSHIP_STORE_OAUTH_SESSION_MISMATCH");
+    expect(providerFetch).not.toHaveBeenCalled();
+    expect(repository.lastConnectInput).toBeNull();
+
+    expect(await callback("member-1")).toBe(portal + "/settings?storeConnection=connected");
+    expect(providerFetch).toHaveBeenCalledTimes(2);
+    expect(repository.lastConnectInput).toMatchObject({
+      vendorId: 10, platform: "shopify", shopDomain: shop, externalAccountId: "123",
+    });
+  });
+
+  it("rejects changes to provider extension fields before exchanging the code", async () => {
+    const { callback, repository, providerFetch } = await startConnection();
+    expect(await callback("member-1", { extension: "changed" }))
+      .toBe(portal + "/settings?storeConnection=error&error=DROPSHIP_SHOPIFY_HMAC_INVALID");
+    expect(providerFetch).not.toHaveBeenCalled();
+    expect(repository.lastConnectInput).toBeNull();
   });
 });
 
