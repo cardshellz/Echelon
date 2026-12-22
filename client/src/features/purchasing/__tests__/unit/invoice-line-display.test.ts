@@ -18,6 +18,13 @@ describe("invoice line comparison", () => {
     expect(invoiceLineDisplay({ ...line, sku: "BILLED" }, "USD").sku).toBe("BILLED");
   });
 
+  it("retains a significant sixth decimal on the bill when the PO view rounds to five", () => {
+    const billed = { ...line, qtyInvoiced: 250000, lineTotalCents: 261900 };
+    expect(invoiceLineDisplay(billed, "USD")).toMatchObject({
+      unit: "$0.010476", amount: "$2,619.00", quantity: "250,000",
+    });
+  });
+
   it("labels a comparable holder variance once, using the full line instead of the recorded product rate", () => {
     const holder = {
       ...line, qtyInvoiced: 25000, unitCostMills: 5023, lineTotalCents: 1338750, currentMatchStatus: "price_discrepancy",

@@ -1,7 +1,7 @@
 import type { VendorInvoiceLine } from "@shared/schema/procurement.schema";
 import { invoiceLinePoComparisonSchema, type InvoiceLinePoComparison } from "@shared/procurement/invoice-line-po-comparison";
 import { invoicePoQuantitiesSchema, type InvoicePoQuantities } from "@shared/procurement/invoice-po-quantities";
-import { perPiece } from "@/features/procurement/order-progress";
+import { formatLandedCostPerPiece } from "@shared/procurement/po-line-landed-cost";
 import { formatWorkspaceMills, formatWorkspaceMoney, purchaseTotalCents } from "./purchase-workspace-format";
 
 export type InvoiceTableLine = Pick<VendorInvoiceLine,
@@ -34,6 +34,13 @@ function amountDifference(line: InvoiceTableLine, order: InvoiceLinePoComparison
   return `${difference > BigInt(0) ? "+" : ""}${formatWorkspaceMoney(Number(difference), currency)} vs PO`;
 }
 
+// Preserve the invoice's six-place gross rate unless it fits the four-place
+// recorded rate display. PO estimates have a separate display precision.
+function billedRate(line: InvoiceTableLine, currency: string): string {
+  const rate = formatLandedCostPerPiece(line.lineTotalCents, line.qtyInvoiced, currency, 6);
+  return rate?.replace(/(\.\d{4})00$/, "$1") ?? "—";
+}
+
 // Manual and freight lines can have a signed recorded rate and no PO piece basis.
 function recordedRate(line: InvoiceTableLine, currency: string): string {
   if (line.unitCostMills != null) {
@@ -63,7 +70,7 @@ export function invoiceLineDisplay(line: InvoiceTableLine, currency: string) {
   return {
     linked, quantities,
     sku: line.sku?.trim() || order?.sku || null,
-    unit: linked ? perPiece(line.lineTotalCents, line.qtyInvoiced, currency) : recordedRate(line, currency),
+    unit: linked ? billedRate(line, currency) : recordedRate(line, currency),
     amount: formatWorkspaceMoney(purchaseTotalCents([line.lineTotalCents]), currency),
     quantity: Number.isSafeInteger(line.qtyInvoiced) ? line.qtyInvoiced.toLocaleString("en-US") : "Unavailable",
     issue, variance,
