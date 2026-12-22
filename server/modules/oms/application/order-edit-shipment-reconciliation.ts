@@ -1,6 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
-import { centsToJsonDollars, parseDecimalCents } from "@shared/money-read";
+import { centsToJsonDollars, parseDecimalCents, readIntegerCents } from "@shared/money-read";
 import { OrderEditError } from "../../order-edits/oms-coordination.api";
 import {
   OrderEditShipmentPlanError,
@@ -14,9 +14,11 @@ import {
 import { appendOrderEditShippingAudit } from "./order-edit-held-partitions";
 
 type Transaction = { execute(query: SQL): Promise<{ rows: Record<string, unknown>[] }> };
+// A missing projection field must never be coerced to zero before release.
+const cents = z.union([z.string(), z.number(), z.bigint()]).transform(value => readIntegerCents(value));
 const product = z.object({
   name: z.string().min(1),
-  unit_price_cents: z.coerce.number().int().nonnegative().safe(),
+  unit_price_cents: cents,
 });
 
 export interface EditedProviderItem {
@@ -27,7 +29,6 @@ export interface EditedProviderItem {
   unitPriceCents: number;
 }
 
-const cents = z.coerce.number().int().safe().nonnegative();
 const paidHeader = z.object({ paid: cents, tax: cents, shipping: cents });
 type PaidHeader = z.infer<typeof paidHeader>;
 export interface EditedShipment {
@@ -44,12 +45,13 @@ export async function readEditedShipment(
   tx: Transaction,
   input: { orderId: number; shipmentId: number; releasing: boolean; localOnly: boolean },
 ): Promise<EditedShipment> {
-  const shipments = await tx.execute(sql`SELECT os.id, os.order_id, os.status, os.held
+  const shipments = await tx.execute(sql`SELECT os.id, os.order_id, os.status, os.held,
+    os.shipment_purpose, os.replaces_shipment_id, os.tracking_number, os.shipped_at
     FROM wms.outbound_shipments os WHERE os.order_id=${input.orderId}
       AND os.status NOT IN ('cancelled','voided') ORDER BY os.id FOR UPDATE`);
   const orderItems = await tx.execute(sql`SELECT oi.id,oi.order_id,oi.sku,oi.quantity,oi.status,oi.on_hold,
     oi.requires_shipping,oi.picked_quantity,oi.fulfilled_quantity,oi.product_id,oi.name,
-    COALESCE(oi.paid_price_cents,oi.unit_price_cents,0) AS unit_price_cents
+    COALESCE(oi.paid_price_cents,oi.unit_price_cents) AS unit_price_cents
     FROM wms.order_items oi WHERE oi.order_id=${input.orderId} ORDER BY oi.id FOR UPDATE`);
   const shipmentItems = await tx.execute(sql`SELECT osi.id,osi.shipment_id,osi.order_item_id,osi.qty,
     osi.commercial_requested_qty,osi.provider_membership_state,osi.shipment_item_purpose,osi.tracking_id,osi.product_variant_id,

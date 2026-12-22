@@ -29,7 +29,8 @@ function setup() {
   let timeoutAfterHold = false;
   let submitted = false;
   let wrongSkuAfterWrite = false;
-  const projections: { paid: string; tax: string; shipping: string }[] = [];
+  let wrongKeyAfterWrite = false;
+  const projections: { paid: string; tax: string; shipping: string | null }[] = [];
   const orderItems = [{ id: 41, order_id: 10, quantity: 2, sku: "SKU", name: "Product",
     unit_price_cents: "150", status: "pending", on_hold: false, requires_shipping: 1 }];
   const memberships = [{ id: 31, shipment_id: 9, order_item_id: 41, qty: 2,
@@ -137,6 +138,7 @@ function setup() {
         result = { success: true };
       } else if (path === "/orders/createorder") {
         live = { ...body };
+        if (wrongKeyAfterWrite) live.orderKey = "unexpected";
         if (wrongSkuAfterWrite) live.items = [{lineItemKey:"wms-item-31",quantity:2,sku:"OTHER"}];
         result = live;
       } else if (path === "/orders/restorefromhold") {
@@ -178,6 +180,7 @@ function setup() {
     memberships,
     projections,
     corruptSkuAfterWrite: () => { wrongSkuAfterWrite = true; },
+    corruptKeyAfterWrite: () => { wrongKeyAfterWrite = true; },
     submit: () => {
       submitted = true;
     },
@@ -485,6 +488,40 @@ describe("ShipStation order-edit ownership and readback", () => {
         },
       ],
     });
+  });
+  it.each(["synchronize", "release"] as const)("stops %s when the provider order key changed", async mode => {
+    const f = setup();
+    await f.run("hold");
+    if (mode === "release") await f.run("synchronize");
+    const before = f.calls.length;
+    f.live.orderKey = "foreign";
+    await expect(f.run(mode)).rejects.toMatchObject({ code: "ORDER_EDIT_PROVIDER_IDENTITY_CHANGED" });
+    expect(f.calls.slice(before).every(call => call.body === null)).toBe(true);
+    expect(f.live.orderStatus).toBe("on_hold");
+  });
+  it("declines a held response that changed the order key during an update", async () => {
+    const f = setup();
+    await f.run("hold");
+    f.corruptKeyAfterWrite();
+    await expect(f.run("synchronize")).rejects.toMatchObject({ code: "ORDER_EDIT_PROVIDER_IDENTITY_CHANGED" });
+    expect(f.live.orderStatus).toBe("on_hold");
+  });
+  it("preserves the adopted job key recorded on the shipment", async () => {
+    const f = setup();
+    f.header.shipstation_order_key = "adopted";
+    f.live.orderKey = "adopted";
+    await f.run("hold");
+    await f.run("synchronize");
+    await f.run("release");
+    expect(f.live).toMatchObject({ orderKey: "adopted", orderStatus: "awaiting_shipment" });
+  });
+  it.each([null, "", "0.00", "9007199254740992"])("rejects invalid paid shipping cents %s before any upsert", async shipping => {
+    const f = setup();
+    await f.run("hold");
+    f.projections.push({ paid: "300", tax: "0", shipping });
+    await expect(f.run("synchronize")).rejects.toThrow();
+    expect(f.calls.some(call => call.path === "/orders/createorder")).toBe(false);
+    expect(f.live.orderStatus).toBe("on_hold");
   });
   it("rejects a held readback with the right key and quantity but the wrong SKU", async () => {
     const f = setup();

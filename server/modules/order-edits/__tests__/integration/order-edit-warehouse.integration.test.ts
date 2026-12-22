@@ -86,6 +86,7 @@ CREATE TYPE wms.shipment_status AS ENUM ('planned','queued','labeled','shipped',
 CREATE TABLE wms.outbound_shipments(id integer PRIMARY KEY,order_id integer REFERENCES wms.orders(id),status wms.shipment_status DEFAULT 'planned',
   held boolean DEFAULT false,requires_review boolean DEFAULT false,review_reason text,shipstation_order_id integer,shipping_engine text,engine_order_ref text,
   shipstation_order_key text,engine_shipment_ref text,
+  shipment_purpose text DEFAULT 'customer_fulfillment',replaces_shipment_id integer,
   tracking_number text,shipped_at timestamptz,source text DEFAULT 'echelon_sync',held_at timestamptz,
   on_hold_reason text,cancelled_at timestamptz,voided_reason text,updated_at timestamptz);
 CREATE TABLE wms.outbound_shipment_items(id integer PRIMARY KEY,shipment_id integer REFERENCES wms.outbound_shipments(id),order_item_id integer,
@@ -427,6 +428,9 @@ function inventoryProjection(): CanonicalAvailabilityReservationStatusProjection
         const synchronize = () => f.shipping.synchronizeOrderEditShipment({ mode: "synchronize", operationId: OP, shipmentId: 51 });
         const rows = async () => (await database.pool.query("SELECT id,qty,provider_membership_state FROM wms.outbound_shipment_items ORDER BY id")).rows;
         const original = await rows();
+        await database.pool.query("UPDATE wms.outbound_shipments SET tracking_number='already-labeled' WHERE id=51");
+        await expect(synchronize()).rejects.toMatchObject({ code: "ORDER_EDIT_SHIPMENT_EVIDENCE_INVALID" });
+        await database.pool.query("UPDATE wms.outbound_shipments SET tracking_number=NULL WHERE id=51");
         await database.pool.query("INSERT INTO wms.shipment_request_items VALUES(NULL,44)");
         await expect(synchronize()).rejects.toMatchObject({ code: "ORDER_EDIT_SHIPMENT_IN_USE" });
         expect(f.calls).not.toContain("/orders/createorder");
@@ -2460,7 +2464,7 @@ function inventoryProjection(): CanonicalAvailabilityReservationStatusProjection
       vi.stubEnv("SHIPSTATION_API_SECRET", "fixture-secret");
       globalThis.fetch = vi.fn(async (url: string | URL | Request) => {
         const path = new URL(String(url)).pathname;
-        const live = { orderId: 551, orderNumber: "#1", orderStatus: providerStatus, items: [] };
+        const live = { orderId: 551, orderKey: "echelon-wms-shp-51", orderNumber: "#1", orderStatus: providerStatus, items: [] };
         let result: unknown;
         if (path === "/orders/551") result = live;
         else if (path === "/orders") result = { orders: [live], pages: 1 };

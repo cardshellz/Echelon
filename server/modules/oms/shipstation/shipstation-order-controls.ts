@@ -103,6 +103,14 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
       source: z.string().nullable(), order_number: z.string().min(1), review_reason: z.string().nullish(),
       shipstation_order_key: z.string().nullish(),
       status: z.string(), warehouse_status: z.string(), on_hold: z.number().int(), held: z.boolean(), requires_review: z.boolean() });
+    function verifyOrderKey(row: z.infer<typeof headerSchema>, live: z.infer<typeof providerSchema>) {
+      // A persisted key may belong to an adopted sibling. Without that
+      // evidence only this shipment's deterministic original key is safe.
+      const expected = row.shipstation_order_key ?? shipStationOrderKeyForShipment(row.id);
+      if (!expected.trim() || live.orderKey !== expected) {
+        throw new OrderEditError("ORDER_EDIT_PROVIDER_IDENTITY_CHANGED", "The ShipStation order key does not match the held shipment.");
+      }
+    }
     async function lock(tx: any) {
       const source = await tx.execute(sql`SELECT oo.id FROM oms.oms_orders oo JOIN oms.order_edit_operations operation
         ON operation.oms_order_id=oo.id WHERE operation.id=${input.operationId}::uuid
@@ -226,6 +234,7 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
         const row = await lock(tx);
         if (!isConfigured()) throw new OrderEditError("ORDER_EDIT_SHIPPING_UNAVAILABLE", "ShipStation is unavailable.");
         const live = await readProvider(row.provider_order_id!, row.order_number);
+        verifyOrderKey(row, live);
         acquiredLive = live;
         const receipt = await tx.execute(sql`INSERT INTO oms.order_edit_provider_holds(operation_id,shipment_id,provider_order_id,was_held)
           VALUES(${input.operationId}::uuid,${input.shipmentId},${row.provider_order_id},${live.orderStatus === "on_hold"})
@@ -318,6 +327,7 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
           return;
         }
         const live = acquiredLive ?? await readProvider(row.provider_order_id!, row.order_number);
+        verifyOrderKey(row, live);
         if (input.mode === "verify_edit_retry") {
           if (live.orderKey !== shipStationOrderKeyForShipment(input.shipmentId) || live.orderKey !== row.shipstation_order_key)
             throw new OrderEditError("ORDER_EDIT_PROVIDER_IDENTITY_CHANGED", "The ShipStation order key does not match the held shipment.");
@@ -375,6 +385,7 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
         }
         const verified = input.mode === "verify" || (input.mode === "hold" && !providerChanged)
           ? live : await readProvider(row.provider_order_id!, row.order_number);
+        verifyOrderKey(row, verified);
         const retainedHold = input.mode !== "release" || baseline.was_held || row.on_hold !== 0 || row.held;
         if (verified.orderStatus !== (retainedHold ? "on_hold" : "awaiting_shipment")) throw new OrderEditError("ORDER_EDIT_PROVIDER_HOLD_NOT_VERIFIED", "ShipStation hold state was not verified.");
         if (plan) {
