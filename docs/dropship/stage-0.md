@@ -12,6 +12,10 @@ or live payment in this change. Earlier hosting experiments below are archived.
   [Subscription processing](../../server/modules/dropship/application/dropship-direct-subscription-service.ts)
   must resolve prior checkouts, a concurrent return and a webhook to the same
   entitlement. Keep the existing storefront subscription and pricing intact.
+  If a paid term commits before the vendor profile can sync, the webhook
+  remains retryable. The browser advises signing in again without repurchasing.
+  [Redelivery coverage](../../server/modules/dropship/__tests__/integration/dropship-direct-subscription.integration.test.ts)
+  checks that recovery keeps one paid term and retires the prior term once.
 * **Stores.** The [published design](../../DROPSHIP-V2-CONSOLIDATED-DESIGN.md#L158)
   allows one active store per standard membership. The [capacity constraint](../../migrations/900000095000022490002_dropship_store_capacity.sql)
   serializes connections against the existing allowance. It grants no extra

@@ -155,19 +155,59 @@ describeDatabase("Direct .ops repurchase with an existing .dealer membership", (
     });
   });
 
-  it("refreshes a losing browser snapshot after a webhook commits, preserving .dealer and one active .ops", async () => {
+  function paidCheckout() {
     const metadata = {
       type: DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE, plan_id: "ops", member_id: "member",
       billing_option_id: "annual", billing_interval: "yearly", effective_price_cents: "6000",
       card_shellz_email: checkout.verifiedEmail,
     };
-    const session = {
-      id: "cs_one", customer: "cus_member", mode: "subscription", status: "complete", subscription: "sub_new", metadata,
-    };
     const subscription = {
-      id: session.subscription, customer: session.customer, metadata, status: "active",
+      id: "sub_new", customer: "cus_member", status: "active", metadata,
       current_period_start: clock.now().getTime() / 1000, current_period_end: Date.parse("2027-12-01T00:00:00Z") / 1000,
     };
+    const session = {
+      id: "cs_one", customer: subscription.customer, mode: "subscription", status: "complete",
+      subscription: subscription.id, metadata,
+    };
+    return { subscription, session };
+  }
+
+  it("recovers a failed vendor sync on payment redelivery without a second purchase or retirement", async () => {
+    const { session, subscription } = paidCheckout();
+    const cancel = vi.fn();
+    const create = vi.fn();
+    const sync = vi.fn(async (memberId: string) => {
+      expect(await reader.getEntitlementByMemberId(memberId)).toMatchObject({ status: "active", planId: "ops" });
+    }).mockRejectedValueOnce(new Error("internal database detail"));
+    const error = vi.fn();
+    const service = new DropshipDirectSubscriptionService({
+      repository, clock, webhookSecret: "fixture", onEntitlementChanged: sync, logger: { error },
+      stripeClient: {
+        subscriptions: { retrieve: async () => subscription, cancel }, checkout: { sessions: { create } },
+        webhooks: { constructEvent: () => ({ type: "checkout.session.completed", data: { object: session } }) },
+      } as unknown as Stripe,
+    });
+    const deliver = () => service.handleVerifiedStripeWebhook({ rawBody: Buffer.from("{}"), signature: "fixture" });
+    await expect(deliver()).rejects.toMatchObject({
+      code: "DROPSHIP_SUBSCRIPTION_ACCESS_SYNC_PENDING", context: { retryable: true },
+    });
+    expect(error).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      code: "DROPSHIP_SUBSCRIPTION_ACCESS_SYNC_PENDING", context: expect.objectContaining({ memberId: "member" }),
+    }));
+    expect(JSON.stringify(error.mock.calls)).not.toContain("internal database detail");
+    await expect(service.createSubscriptionCheckoutSession(checkout)).rejects.toMatchObject({
+      code: "DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE",
+    });
+    await expect(deliver()).resolves.toEqual({ handled: true, action: "dropship_subscription_activated" });
+    expect(sync).toHaveBeenCalledTimes(2);
+    expect(create).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledExactlyOnceWith("sub_prior");
+    const rows = await pool.query(qualify("SELECT id FROM membership.member_subscriptions WHERE status = 'active' ORDER BY id"));
+    expect(rows.rows).toEqual([{ id: "dealer-term" }, { id: "new-ops" }]);
+  });
+
+  it("refreshes a losing browser snapshot after a webhook commits, preserving .dealer and one active .ops", async () => {
+    const { session, subscription } = paidCheckout();
     const cancel = vi.fn();
     const retrieve = vi.fn().mockResolvedValue(subscription).mockImplementationOnce(async () => {
       // Real webhook persistence happens after confirmation reads xmin and before its write.

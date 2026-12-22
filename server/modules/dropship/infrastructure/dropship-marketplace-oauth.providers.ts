@@ -195,6 +195,14 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
   }
 }
 
+/** Both initial consent and rotation must use the same validated vendor endpoint. */
+export function shopifyVendorTokenEndpoint(domain: string): string {
+  if (!shopifyDomain.safeParse(domain).success) {
+    throw new DropshipError("DROPSHIP_INVALID_SHOP_DOMAIN", "Invalid Shopify store domain.", { retryable: false });
+  }
+  return `https://${domain}/admin/oauth/access_token`;
+}
+
 export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthProvider {
   readonly platform: DropshipSupportedStorePlatform = "shopify";
 
@@ -263,7 +271,7 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
     const apiVersion = resolveShopifyAdminVersion(this.config.apiVersion, {});
 
     const requestedAt = this.clock.now();
-    const response = await this.fetchImpl(`https://${shopDomain}/admin/oauth/access_token`, {
+    const response = await this.fetchImpl(shopifyVendorTokenEndpoint(shopDomain), {
       method: "POST",
       redirect: "error",
       headers: {

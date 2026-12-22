@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { shopifyVendorTokenEndpoint } from "./dropship-marketplace-oauth.providers";
 import { DropshipError } from "../domain/errors";
 import { requireDropshipSandbox } from "../domain/dropship-sandbox";
 import { shopifyVendorCredentials } from "../domain/shopify-oauth-config";
@@ -67,7 +68,7 @@ export async function refreshShopifyOfflineGrant(
   let response: Response;
   let payload: unknown;
   try {
-    response = await send(`https://${domain.data}/admin/oauth/access_token`, {
+    response = await send(shopifyVendorTokenEndpoint(domain.data), {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({

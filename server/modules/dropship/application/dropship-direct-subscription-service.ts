@@ -10,7 +10,8 @@ import {
 import { normalizeCardShellzEmail, resolveDropshipPlanAccess } from "../domain/auth";
 import { DropshipError } from "../domain/errors";
 import { DUPLICATE_REFUND_REASON, isDuplicateSubscriptionRefundEvent } from "../domain/direct-subscription-refund";
-import type { DropshipClock } from "./dropship-ports";
+import type { DropshipClock, DropshipLogger } from "./dropship-ports";
+import { createDropshipPlatformLogger } from "./dropship-platform-logger";
 
 const MIN_REUSABLE_SESSION_TTL_MS = 5 * 60 * 1000;
 const MAX_DUPLICATE_REFUND_ATTEMPTS = 2;
@@ -128,6 +129,7 @@ function checkoutHistoryConflict(): DropshipError {
 export class DropshipDirectSubscriptionService {
   private readonly stripeClient: DropshipStripeClient;
   private readonly clock: DropshipClock;
+  private readonly logger: Pick<DropshipLogger, "error">;
 
   constructor(
     private readonly config: {
@@ -136,11 +138,13 @@ export class DropshipDirectSubscriptionService {
       secretKey?: string;
       webhookSecret?: string;
       clock?: DropshipClock;
+      logger?: Pick<DropshipLogger, "error">;
       onEntitlementChanged?: (memberId: string) => Promise<void>;
     },
   ) {
     this.stripeClient = new DropshipStripeClient(config, "subscription billing");
     this.clock = config.clock ?? { now: () => new Date() };
+    this.logger = config.logger ?? createDropshipPlatformLogger("dropship.subscription_access");
   }
 
   async listPurchasableOptions(
@@ -683,9 +687,7 @@ export class DropshipDirectSubscriptionService {
         sub,
         upserted.winningMemberSubscriptionId,
       );
-      if (this.config.onEntitlementChanged) {
-        await this.config.onEntitlementChanged(upserted.memberId).catch(() => undefined);
-      }
+      await this.syncMemberAccess(upserted.memberId);
       return {
         memberId: upserted.memberId,
         cardShellzEmail: normalizeCardShellzEmail(upserted.memberEmail),
@@ -704,11 +706,8 @@ export class DropshipDirectSubscriptionService {
       await this.cancelStripeSubscriptionIfNotCanceled(retiredStripeId);
     }
 
-    if (
-      (mappedStatus === "active" || mappedStatus === "pending_cancellation") &&
-      this.config.onEntitlementChanged
-    ) {
-      await this.config.onEntitlementChanged(upserted.memberId).catch(() => undefined);
+    if (mappedStatus === "active" || mappedStatus === "pending_cancellation") {
+      await this.syncMemberAccess(upserted.memberId);
     }
 
     return {
@@ -719,6 +718,25 @@ export class DropshipDirectSubscriptionService {
       memberSubscriptionId: upserted.memberSubscriptionId,
       stripeSubscriptionId: sub.id,
     };
+  }
+
+  private async syncMemberAccess(memberId: string): Promise<void> {
+    if (!this.config.onEntitlementChanged) return;
+    try {
+      await this.config.onEntitlementChanged(memberId);
+    } catch (cause) {
+      // The membership has committed. Keep the webhook retryable so redelivery
+      // re-reads the subscription and repairs access without another checkout.
+      const code = "DROPSHIP_SUBSCRIPTION_ACCESS_SYNC_PENDING";
+      this.logger.error({
+        code,
+        message: "Subscription recorded but vendor access could not be synchronized.",
+        context: { memberId, retryable: true, causeCode: cause instanceof DropshipError ? cause.code : "UNKNOWN" },
+      });
+      throw new DropshipError(code,
+        "Your subscription is recorded. Sign in again shortly while .ops updates access. Do not purchase again.",
+        { retryable: true });
+    }
   }
 
   private async cancelStripeSubscriptionIfNotCanceled(stripeSubscriptionId: string): Promise<void> {

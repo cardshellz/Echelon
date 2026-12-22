@@ -117,13 +117,28 @@ describe("0728 dropship listing config revision migration", () => {
         resolve(process.cwd(), "server/modules/dropship/infrastructure/dropship-store-connection.repository.ts"),
         "utf8",
       );
-      const start = repositorySource.indexOf("async connectStore(");
-      expect(start).toBeGreaterThan(0);
-      const connectStore = repositorySource.slice(start, repositorySource.indexOf("\n  async ", start + 1));
+      // Both entry points lock the destination and pass the same client to
+      // the shared writer. Neither may insert a config before that handoff.
+      for (const signature of ["async connectStore(", "async withShopifyGrantLock<"]) {
+        const start = repositorySource.indexOf(signature);
+        expect(start).toBeGreaterThan(0);
+        const end = repositorySource.indexOf("\n  async ", start + 1);
+        expect(end).toBeGreaterThan(start);
+        const method = repositorySource.slice(start, end);
+        const lock = method.indexOf("const existing = await lockStoreDestination(client,");
+        expect(lock).toBeGreaterThan(0);
+        expect(method.indexOf("persistStoreConnection(client, input, existing)")).toBeGreaterThan(lock);
+        expect(method).not.toContain("ensureDefaultListingConfigWithClient(");
+      }
 
-      const storeWrite = connectStore.indexOf("? await updateConnection(client, existing.id, input)");
-      const storeInsert = connectStore.indexOf(": await insertConnection(client, input)");
-      const configInsert = connectStore.indexOf("await ensureDefaultListingConfigWithClient(client,");
+      const start = repositorySource.indexOf("async function persistStoreConnection(");
+      expect(start).toBeGreaterThan(0);
+      const end = repositorySource.indexOf("\n}", start);
+      expect(end).toBeGreaterThan(start);
+      const writer = repositorySource.slice(start, end);
+      const storeWrite = writer.indexOf("? await updateConnection(client, existing.id, input)");
+      const storeInsert = writer.indexOf(": await insertConnection(client, input)");
+      const configInsert = writer.indexOf("await ensureDefaultListingConfigWithClient(client,");
       expect(storeWrite).toBeGreaterThan(0);
       expect(storeInsert).toBeGreaterThan(storeWrite);
       expect(configInsert).toBeGreaterThan(storeInsert);
