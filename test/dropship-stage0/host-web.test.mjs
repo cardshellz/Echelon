@@ -8,6 +8,8 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { withEmptyEchelonHost } from "../../scripts/dropship-stage0/postgres.mjs";
+import { checkShopifyOrders } from "./g02-shopify-orders.mjs";
+import { checkStripeWebhook } from "./g02-stripe-webhook.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const origin = "echelon.fixture.test";
@@ -34,12 +36,12 @@ async function request(port, path, headers = {}, payload) {
   const [res] = await response;
   let body = "";
   for await (const chunk of res) body += chunk;
-  return { status: res.statusCode, body };
+  return { status: res.statusCode, body, location: res.headers.location };
 }
 
 // A signed uninstall for the right domain but a stale stored Shop ID must
 // leave the actual connection, credential and audit tables untouched.
-async function checkStaleUninstall(port, database, secret) {
+async function checkDeliveries({ port, database, secret, tokenKey, stripeSecret, sessionSecret }) {
   if (process.env.NODE_PG_FORCE_NATIVE) throw new Error("Stage 0 requires the JavaScript PostgreSQL driver");
   const { Client } = await import("pg");
   const client = new Client({ connectionString: database, ssl: false, connectionTimeoutMillis: 3000, statement_timeout: 3000 });
@@ -78,6 +80,11 @@ async function checkStaleUninstall(port, database, secret) {
       LEFT JOIN dropship.dropship_audit_events a ON a.store_connection_id = c.id
       WHERE c.shop_domain = $1 GROUP BY c.id`, [domain]);
     assert.deepEqual(result.rows, [{ status: "connected", tokens: 1, audits: 0 }]);
+    const shopify = await checkShopifyOrders({
+      client, port, request, webhookSecret: secret, tokenKey, sessionSecret, apiSecret: secret,
+    });
+    const stripe = await checkStripeWebhook({ client, port, request, secret: stripeSecret });
+    return { shopify, stripe };
   } finally {
     await client.end();
   }
@@ -100,7 +107,7 @@ async function listener(child, audit) {
   throw new Error("Sandbox did not bind its private listener");
 }
 
-test("compiled private web host refuses a stale Shopify grant without revoking the saved credential",
+test("compiled private web host isolates Shopify orders, stale uninstalls and Stripe credits on redelivery",
   async () => withEmptyEchelonHost(rehearse));
 
 async function rehearse(env) {
@@ -113,17 +120,30 @@ async function rehearse(env) {
   writeFileSync(audit, "", { flag: "wx" });
   const token = randomBytes(32).toString("hex");
   const webhookSecret = randomBytes(32).toString("hex");
-  const child = spawn(process.execPath, ["--require", "./scripts/dropship-stage0/guard.cjs", "dist/index.cjs"], {
+  const sessionSecret = randomBytes(32).toString("hex");
+  const tokenKey = randomBytes(32).toString("hex");
+  const stripeSecret = "whsec_" + randomBytes(32).toString("hex");
+  const child = spawn(process.execPath, ["--require", "./scripts/dropship-stage0/guard.cjs",
+    "--require", "./test/dropship-stage0/web-provider-reads.cjs", "dist/index.cjs"], {
     cwd: root, windowsHide: true, stdio: "ignore",
     env: {
       ...env, STAGE0_WEB_BUNDLE: "1", STAGE0_AUDIT: audit, ECHELON_TEST_DATABASE_DISPOSABLE: "true",
-      PORT: "0", NODE_ENV: "production", SESSION_SECRET: randomBytes(32).toString("hex"),
+      PORT: "0", NODE_ENV: "production", SESSION_SECRET: sessionSecret,
       DROPSHIP_MONITOR_TOKEN: token,
       DROPSHIP_SHOPIFY_SANDBOX_SHOPS: "vendor-a.myshopify.com:10,vendor-b.myshopify.com:20",
       DROPSHIP_SHOPIFY_WEBHOOK_SECRET: webhookSecret,
+      DROPSHIP_SHOPIFY_ENABLED: "true",
+      DROPSHIP_SHOPIFY_API_KEY: "g02-client", DROPSHIP_SHOPIFY_API_SECRET: webhookSecret,
+      DROPSHIP_SHOPIFY_WEBHOOK_BASE_URL: env.DROPSHIP_SANDBOX_ORIGIN,
+      DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI: env.DROPSHIP_SANDBOX_ORIGIN + "/api/dropship/store-connections/oauth/callback",
+      DROPSHIP_TOKEN_ENCRYPTION_KEY: tokenKey,
+      STRIPE_SECRET_KEY: "sk_test_G02Fixture",
+      DROPSHIP_STRIPE_SANDBOX_ACCOUNT_ID: "acct_G02Fixture",
+      DROPSHIP_STRIPE_WEBHOOK_SECRET: stripeSecret,
     },
   });
   const closed = once(child, "close").then(() => true, () => false);
+  let deliveries;
   try {
     const port = await listener(child, audit);
     const health = await request(port, "/api/health");
@@ -140,7 +160,9 @@ async function rehearse(env) {
     const probe = await request(port, monitor, { authorization: "Bearer " + token });
     assert.equal(probe.status, 200);
     assert.equal(JSON.parse(probe.body).uncertainPayments, 0);
-    await checkStaleUninstall(port, env.DATABASE_URL, webhookSecret);
+    deliveries = await checkDeliveries({
+      port, database: env.DATABASE_URL, secret: webhookSecret, tokenKey, stripeSecret, sessionSecret,
+    });
   } finally {
     if (child.pid && child.exitCode === null && !child.signalCode) child.kill("SIGKILL");
     if (!(await closed)) throw new Error("Unable to launch isolated web bundle");
@@ -149,7 +171,21 @@ async function rehearse(env) {
   assert.equal(events.filter(event => event.decision === "installed").length, 1);
   assert.equal(events.filter(event => event.decision === "listening").length, 1);
   assert.ok(events.some(event => event.decision === "local" && event.transport === "postgres"));
-  assert.deepEqual(events.filter(event => !["installed", "listening"].includes(event.decision)
-    && !(event.decision === "local" && event.transport === "postgres")), []);
-  console.log(JSON.stringify({ code: "STAGE0_WEB", host: loopback, listeners: 1, probes: 8, staleUninstall: "refused", unexpected: 0 }));
+  const outbound = events.filter(event => !["installed", "listening"].includes(event.decision)
+    && !(event.decision === "local" && event.transport === "postgres"));
+  const receipt = (route, method, outcome = "captured") => ({ decision: "receipt", route, method, outcome });
+  assert.deepEqual(outbound, [
+    receipt("shopify-token", "POST"), receipt("shopify-identity", "POST"), receipt("shopify-topics", "POST"),
+    receipt("shopify-b", "POST", "wrong_identity"),
+    receipt("shopify-a", "POST"), receipt("shopify-a", "POST"),
+    receipt("shopify-b", "POST"), receipt("shopify-b", "POST"),
+    { decision: "denied", transport: "child-uname", probe: null },
+    receipt("stripe-account", "GET", "wrong_identity"), receipt("stripe-account", "GET"),
+    receipt("stripe-method", "GET"), receipt("stripe-method", "GET"),
+    receipt("stripe-method", "GET"), receipt("stripe-method", "GET"),
+  ]);
+  console.log(JSON.stringify({ code: "STAGE0_WEB", host: loopback, listeners: 1,
+    probes: 8 + deliveries.shopify.probes + deliveries.stripe.probes, staleUninstall: "refused",
+    ...deliveries, simulatedRequests: outbound.filter(event => event.decision === "receipt").length,
+    blockedMetadataCommands: 1, unexpected: 0 }));
 }

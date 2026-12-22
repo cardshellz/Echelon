@@ -81,6 +81,7 @@ const orderRequest = {
 function fixture(sink, {
   scheduled = false, origin = orderOrigin, blocked = false, storeId = 700, warehouseId = 600,
   onHold = 1, held = false, requiresReview = false, existingOrder = null,
+  address = "1 Example Road", email = "buyer@stage0.invalid",
 } = {}) {
   queued.mockReset().mockResolvedValue(true);
   resolved.mockReset();
@@ -94,8 +95,8 @@ function fixture(sink, {
       shipment_id: 42, shipment_status: "planned", held, requires_review: requiresReview,
       wms_order_id: 1, order_number: "STAGE0-1", order_placed_at: "2026-10-01T00:00:00Z",
       channel_id: 7, warehouse_id: 6, oms_fulfillment_order_id: "stage0-order", on_hold: onHold,
-      customer_name: "Synthetic", customer_email: "buyer@stage0.invalid",
-      shipping_name: "Synthetic", shipping_address: "1 Example Road", shipping_city: "Albany",
+      customer_name: "Synthetic", customer_email: email,
+      shipping_name: "Synthetic", shipping_address: address, shipping_city: "Albany",
       shipping_state: "NY", shipping_postal_code: "12207", shipping_country: "US",
       amount_paid_cents: 100, total_cents: 100, currency: "USD",
     }] })
@@ -236,6 +237,8 @@ for (const [source, push] of [["staff", staffPush], ["scheduled", scheduledPush]
     ["blocks a different warehouse", { warehouseId: 601 }, false],
     ["blocks a missing warehouse mapping that falls back to defaults", { warehouseId: null }, false],
     ["blocks a different store", { storeId: 701 }, false],
+    ["blocks a different delivery address", { address: "2 Example Road" }, false],
+    ["blocks a different buyer email", { email: "other@stage0.invalid" }, false],
     ["blocks an order awaiting shipment", { onHold: 0 }, false],
   ])(source + " handoff sink %s", async (_case, options, accepted) => {
     const sink = trackedSink(source + "-warehouse", orderRequest);

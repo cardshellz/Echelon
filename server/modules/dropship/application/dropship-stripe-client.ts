@@ -124,8 +124,15 @@ export class DropshipStripeClient {
     }
     // Platform events can omit account. Verify their endpoint signature and the
     // configured account before doing any SDK hydration or returning to the inbox.
-    if (sandbox && (event.livemode !== false || (event.account !== undefined && event.account !== sandbox.accountId))) {
-      throw sandboxError("Stripe webhook does not match the configured sandbox.");
+    if (sandbox) {
+      const resource = event.data?.object;
+      // Some Stripe resources have no mode flag. When supplied it must agree
+      // with the signed envelope before any provider read or inbox claim.
+      if (event.livemode !== false || (event.account !== undefined && event.account !== sandbox.accountId)
+        || !resource || typeof resource !== "object" || Array.isArray(resource)
+        || ("livemode" in resource && resource.livemode !== false)) {
+        throw sandboxError("Stripe webhook does not match the configured sandbox.");
+      }
     }
     await this.verify(sandbox);
     return event;

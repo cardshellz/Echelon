@@ -81,7 +81,14 @@ for (const resolver of [dns, dns.promises, dns.Resolver.prototype, dns.promises.
 const lookup = dns.lookup;
 dns.lookup = (name, ...args) => name === host ? lookup(name, ...args) : deny("dns");
 block(dns.promises, ["lookup"], "dns");
-block(require("node:child_process"), ["exec", "execFile", "spawn", "execSync", "execFileSync", "spawnSync", "fork"], "child");
+const subprocess = require("node:child_process");
+block(subprocess, ["exec", "execFile", "spawn", "execSync", "execFileSync", "spawnSync", "fork"], "child");
+if (web) {
+  // Stripe's NodePlatformFunctions.getUname asks once for User-Agent metadata.
+  // Refuse even that exact invocation and distinguish it in the parent audit.
+  subprocess.exec = (...args) => deny(args.length === 2 && args[0] === "uname -a"
+    && typeof args[1] === "function" ? "child-uname" : "child");
+}
 block(require("node:worker_threads"), ["Worker"], "worker");
 block(globalThis, ["WebSocket", "EventSource"], "websocket");
 syncBuiltinESMExports();
