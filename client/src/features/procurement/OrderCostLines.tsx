@@ -22,7 +22,7 @@ function UnitValue({ label, value, attention }: { label: string; value: string; 
   );
 }
 
-function LineEvidence({ line, cost, currency, invoices }: {
+export function LineEvidence({ line, cost, currency, invoices }: {
   line: ProductLine; cost?: LineCost; currency: string; invoices: Map<string, Invoice>;
 }) {
   const bill = cost?.billing;
@@ -36,10 +36,10 @@ function LineEvidence({ line, cost, currency, invoices }: {
           <div><dt>PO line total</dt><dd>{money(cost.orderCents, currency)}</dd></div>
           <div><dt>Invoiced total</dt><dd>{bill ? money(bill.billedCents, currency) : "—"}</dd></div>
           <div><dt>Pieces invoiced</dt><dd>{bill ? quantity(bill.billedPieces) : "—"}</dd></div>
-          <div><dt>PO base rate</dt><dd>{formatWorkspaceMills(cost.unitMills, currency)}</dd></div>
-          <div><dt>Invoice base rate</dt><dd>{bill ? bill.unitMills === null ? "Multiple rates" : formatWorkspaceMills(bill.unitMills, currency) : "—"}</dd></div>
-          {cost.landed && <div><dt>Estimated landed total</dt>
-            <dd>{money(cost.landed.totalCents, currency)} for {quantity(cost.landed.pieces)} pieces</dd></div>}
+          <div><dt>PO base rate</dt><dd>{formatWorkspaceMills(cost.unitMills, currency, 5)}</dd></div>
+          <div><dt>Invoice base rate</dt><dd>{bill ? bill.unitMills === null ? "Multiple rates" : formatWorkspaceMills(bill.unitMills, currency, 5) : "—"}</dd></div>
+          {cost.components?.status === "estimate" && cost.components.landedCents !== null && <div><dt>Estimated landed total</dt>
+            <dd>{money(cost.components.landedCents, currency)} for {quantity(cost.components.pieces)} pieces</dd></div>}
         </>}
       </dl>
       {cost && <p className="mt-3 text-sm text-muted-foreground">
@@ -56,8 +56,8 @@ function LineEvidence({ line, cost, currency, invoices }: {
   );
 }
 
-function CostLine({ line, cost, currency, invoices }: {
-  line: ProductLine; cost?: LineCost; currency: string; invoices: Map<string, Invoice>;
+function CostLine({ line, cost, currency, invoices, orderOnly }: {
+  line: ProductLine; cost?: LineCost; currency: string; invoices: Map<string, Invoice>; orderOnly: boolean;
 }) {
   const bill = cost?.billing;
   const difference = cost && priceDifference(cost, currency);
@@ -82,7 +82,8 @@ function CostLine({ line, cost, currency, invoices }: {
           {cost && <>
             <UnitValue label="PO / piece" value={perPiece(cost.orderCents, line.orderedPieces, currency)} />
             <UnitValue label="Billed / piece" value={bill ? perPiece(bill.billedCents, bill.billedPieces, currency) : "—"} attention={!!difference} />
-            <UnitValue label="Est. landed / piece" value={cost.landed ? perPiece(cost.landed.totalCents, cost.landed.pieces, currency) : "—"} />
+            {orderOnly ? <UnitValue label="Line total" value={money(cost.orderCents, currency)} /> :
+              <UnitValue label="Est. landed / piece" value={cost.components?.status === "estimate" ? perPiece(cost.components.landedCents, cost.components.pieces, currency) : "—"} />}
           </>}
           <ChevronDown aria-hidden="true" className="size-4 text-muted-foreground group-open:rotate-180" />
         </summary>
@@ -92,7 +93,7 @@ function CostLine({ line, cost, currency, invoices }: {
   );
 }
 
-function CostGuide() {
+export function CostGuide() {
   return (
     <Popover>
       <PopoverTrigger asChild>
@@ -102,20 +103,22 @@ function CostGuide() {
       </PopoverTrigger>
       <PopoverContent aria-label="How unit costs are calculated" align="end" collisionPadding={12} className="space-y-2 text-sm">
         <p>PO and billed prices use the line total divided by pieces. Expand a product to compare the recorded rates.</p>
-        <p>Estimated landed costs include allocated charges. A dash means the cost is unavailable.</p>
+        <p>Product and packaging can include approved adjustments. Inbound shipping includes allocated freight, duties and fees after applicable credits and recoveries.</p>
+        <p>Rates are rounded to five decimals for display. Totals use whole line amounts.</p>
+        <p>A dash means the cost is unavailable. Pending shipping is never counted as zero.</p>
       </PopoverContent>
     </Popover>
   );
 }
 
-export function OrderCostLines({ view, costs }: { view: ProcurementWorkspace; costs: Map<string, LineCost> }) {
+export function OrderCostLines({ view, costs, orderOnly = false }: { view: ProcurementWorkspace; costs: Map<string, LineCost>; orderOnly?: boolean }) {
   const { lines, currency } = view.order;
   const invoices = new Map(view.sources.invoices.map(invoice => [invoice.id, invoice]));
   const adjustment = view.lineCosts?.adjustmentCents;
   return (
-    <WorkspacePanel title={view.lineCosts ? "Unit costs" : "Order lines"} className="ec-order-lines" action={<>
+    <WorkspacePanel title={!orderOnly && view.lineCosts ? "Unit costs" : "Order lines"} className="ec-order-lines" action={<>
       {view.lineCosts && lines.length > 0 && <CostGuide />}
-      {actionsFor(view, "review", "edit", "approve", "dispatch")}
+      {!orderOnly && actionsFor(view, "review", "edit", "approve", "dispatch")}
     </>}>
       {!lines.length && <p className="text-sm text-muted-foreground">No lines on this order.</p>}
       {!!lines.length && <div className="ec-unit-comparison" data-costs={!!view.lineCosts}>
@@ -124,10 +127,10 @@ export function OrderCostLines({ view, costs }: { view: ProcurementWorkspace; co
         </p>}
         <div aria-hidden="true" className="ec-unit-row ec-unit-head">
           <span>Product</span><span>Received / ordered</span>
-          {view.lineCosts && <><span>PO / piece</span><span>Billed / piece</span><span>Est. landed / piece</span></>}
+          {view.lineCosts && <><span>PO / piece</span><span>Billed / piece</span><span>{orderOnly ? "Line total" : "Est. landed / piece"}</span></>}
         </div>
         <ul className="divide-y">
-          {lines.map(line => <CostLine key={line.id} line={line} cost={costs.get(line.id)} currency={currency} invoices={invoices} />)}
+          {lines.map(line => <CostLine orderOnly={orderOnly} key={line.id} line={line} cost={costs.get(line.id)} currency={currency} invoices={invoices} />)}
         </ul>
       </div>}
     </WorkspacePanel>

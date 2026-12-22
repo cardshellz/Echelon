@@ -122,7 +122,7 @@
         "name": "Prefer",
         "in": "header",
         "required": false,
-        "description": "Send the single supported value to request staff line comparisons. Other values are ignored. Check Preference-Applied to determine whether the representation includes lineCosts.",
+        "description": "Staff may request line comparisons or comparisons with unit cost components. Other values are ignored. Check Preference-Applied to determine which representation was served.",
         "schema": {"$ref": "#/components/schemas/LineCostPreference"}
       },
       "RecoveryKey": {
@@ -272,7 +272,7 @@
       "Digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
       "ETag": {"type": "string", "pattern": "^\"[a-f0-9]{64}\"$"},
       "Count": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
-      "LineCostPreference": {"type": "string", "const": "include=\"line-costs\""},
+      "LineCostPreference": {"type": "string", "enum": ["include=\"line-costs\"", "include=\"line-cost-components\""]},
       "SignedAmount": {"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991},
       "OptionalAmount": {
         "anyOf": [{"$ref": "#/components/schemas/SignedAmount"}, {"type": "null"}],
@@ -700,6 +700,42 @@
         },
         "description": "Estimated landed amount in USD cents and the corresponding base-piece quantity. This estimate does not establish inventory valuation or final cost approval."
       },
+      "WorkspaceCostComponents": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Staff estimate only. Amounts are extended cents in the order currency for one common piece count. Landed estimates require USD. Divide the reconciled total separately before display rounding. Only estimate has complete evidence. Cancelled rows have no amounts.",
+        "required": ["source", "status", "pieces", "productCents", "packagingCents", "adjustmentCents", "inboundCents", "landedCents"],
+        "properties": {
+          "source": {"type": "string", "enum": ["order", "invoice", "receipt"]},
+          "status": {"type": "string", "enum": ["estimate", "shipping_pending", "review_required", "cancelled"]},
+          "pieces": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 9007199254740991}, {"type": "null"}]},
+          "productCents": {"$ref": "#/components/schemas/Metric"},
+          "packagingCents": {"$ref": "#/components/schemas/Metric"},
+          "packagingIncluded": {"const": true, "description": "The supplier explicitly included packaging in the product amount."},
+          "adjustmentCents": {"$ref": "#/components/schemas/OptionalAmount", "description": "Signed supplier line adjustments not already included in the selected goods buckets."},
+          "inboundCents": {"$ref": "#/components/schemas/OptionalAmount", "description": "Net allocated shipment and direct landed charges including applicable duty and fees. Null when missing or incomplete."},
+          "landedCents": {"$ref": "#/components/schemas/OptionalAmount", "description": "Product, packaging, line adjustments and inbound costs, reconciled to the owner's estimate. Never use the legacy landed field to fill a gap."}
+        },
+        "allOf": [
+          {
+            "if": {"properties": {"status": {"const": "estimate"}}},
+            "then": {"properties": {"pieces": {"type": "integer"}, "productCents": {"type": "integer"}, "packagingCents": {"type": "integer"}, "adjustmentCents": {"type": "integer"}, "inboundCents": {"type": "integer"}, "landedCents": {"type": "integer"}}},
+            "else": {"properties": {"landedCents": {"type": "null"}}}
+          },
+          {
+            "if": {"properties": {"status": {"const": "shipping_pending"}}},
+            "then": {"properties": {"pieces": {"type": "integer"}, "productCents": {"type": "integer"}, "packagingCents": {"type": "integer"}, "adjustmentCents": {"type": "integer"}, "inboundCents": {"type": "null"}}}
+          },
+          {
+            "if": {"properties": {"status": {"const": "cancelled"}}},
+            "then": {"properties": {"pieces": {"type": "null"}, "productCents": {"type": "null"}, "packagingCents": {"type": "null"}, "adjustmentCents": {"type": "null"}, "inboundCents": {"type": "null"}}}
+          },
+          {
+            "if": {"required": ["packagingIncluded"], "properties": {"packagingIncluded": {"const": true}}},
+            "then": {"properties": {"packagingCents": {"const": 0}}}
+          }
+        ]
+      },
       "WorkspaceLineCost": {
         "type": "object",
         "additionalProperties": false,
@@ -709,7 +745,14 @@
           "orderCents": {"$ref": "#/components/schemas/OptionalAmount", "description": "Recorded purchase line total in USD cents."},
           "unitMills": {"$ref": "#/components/schemas/OptionalAmount", "description": "Recorded order unit price in ten-thousandths of a US dollar per piece."},
           "billing": {"anyOf": [{"$ref": "#/components/schemas/WorkspaceLineBilling"}, {"type": "null"}]},
+          "components": {"$ref": "#/components/schemas/WorkspaceCostComponents"},
           "landed": {"anyOf": [{"$ref": "#/components/schemas/WorkspaceLandedLine"}, {"type": "null"}]}
+        },
+        "if": {"required": ["components"], "properties": {"components": {"type": "object"}}},
+        "then": {
+          "if": {"properties": {"components": {"type": "object", "properties": {"status": {"const": "estimate"}}}}},
+          "then": {"properties": {"landed": {"type": "object"}}},
+          "else": {"properties": {"landed": {"type": "null"}}}
         }
       },
       "WorkspaceLineCosts": {

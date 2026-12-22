@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { workspaceSnapshotSchema, type WorkspaceLineCosts, type WorkspaceSnapshot } from "@shared/procurement/workspace";
+import { workspaceSnapshotSchema, type WorkspaceCostRead, type WorkspaceLineCosts, type WorkspaceSnapshot } from "@shared/procurement/workspace";
 import { canonicalJson } from "@shared/utils/canonical-json";
 import { centsToMills } from "@shared/utils/money";
 import type { Transaction } from "../purchase-workspace-read";
@@ -18,7 +18,7 @@ export async function readWorkspaceSnapshot(reader: Transaction, orderId: number
   return (await readWorkspaceSettlement(reader, orderId))?.snapshot ?? null;
 }
 
-export async function readWorkspaceSettlement(reader: Transaction, orderId: number, includeLineCosts = false) {
+export async function readWorkspaceSettlement(reader: Transaction, orderId: number, includeLineCosts: WorkspaceCostRead = false) {
   const purchase = await readPurchasing(reader, orderId);
   if (!purchase) return null;
   const { scope, products, approvalReview } = purchase;
@@ -57,11 +57,12 @@ export async function readWorkspaceSettlement(reader: Transaction, orderId: numb
       ...line, unitCostMills: line.unitCostMills ?? centsToMills(line.unitCostCents),
     }));
     const billing = projectWorkspaceBilling(orderId, settlement, lines);
-    const landed = await readWorkspaceLandedCosts(reader, orderId, purchase.costHeader, purchase.costLines);
+    const landed = await readWorkspaceLandedCosts(reader, orderId, purchase.costHeader, purchase.costLines, includeLineCosts === "components");
     lineCosts = {
       lines: lines.map(line => ({
         lineId: String(line.id), orderCents: line.lineTotalCents, unitMills: line.unitCostMills,
         billing: billing.get(line.id) ?? null, landed: landed.lines.get(line.id) ?? null,
+        ...(landed.components ? { components: landed.components.get(line.id) } : {}),
       })),
       landedIssue: landed.issue, adjustmentCents: landed.adjustmentCents,
     };

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { projectPurchaseTaxCosts, projectTaxedShipmentSupplierCost } from "../../domain/purchase-tax-costs";
+import { projectPurchaseTaxCosts, projectPurchaseTaxSelection, projectTaxedShipmentSupplierCost } from "../../domain/purchase-tax-costs";
 import { projectPoLineLandedCosts } from "@shared/procurement/po-line-landed-cost";
 import { purchaseTaxSettingsChanges } from "@shared/procurement/purchase-tax-settings";
 import type { PurchaseTaxContext } from "@shared/procurement/purchase-tax";
@@ -15,6 +15,52 @@ const make = () => {
   return { source, records, shipping };
 };
 describe("selected tax-cost display projection", () => {
+  it("uses exact selected invoice components without putting recoverable tax back into the cost", () => {
+    const { records, source, shipping } = make();
+    const selected = projectPurchaseTaxSelection(records, [source], shipping);
+    expect(selected?.components.get(1)).toEqual({ source: "invoice", productCents: 11000, packagingCents: 1000 });
+    expect(selected?.costs).toEqual(projectPurchaseTaxCosts(records, [source], shipping));
+  });
+  it("does not round each sub-cent amount to manufacture a supplier split", () => {
+    const { records, source, shipping } = make();
+    const evidence = source.approvedInvoices[0].cost_component_evidence;
+    evidence.productMills += 1;
+    evidence.packagingMills -= 1;
+    const selected = projectPurchaseTaxSelection(records, [source], shipping);
+    expect(selected?.components.get(1)).toEqual({ source: "invoice", productCents: null, packagingCents: null });
+  });
+  it("labels packaging explicitly included in a billed product", () => {
+    const { records, source, shipping } = make();
+    const evidence = source.approvedInvoices[0].cost_component_evidence;
+    evidence.packagingTreatment = "included_in_product";
+    evidence.productMills += evidence.packagingMills;
+    evidence.packagingMills = 0;
+    expect(projectPurchaseTaxSelection(records, [source], shipping)?.components.get(1))
+      .toEqual({ source: "invoice", productCents: 12000, packagingCents: 0, packagingIncluded: true });
+  });
+  it("does not interpret an unsplit combined invoice amount as free packaging", () => {
+    const { records, source, shipping } = make();
+    const evidence = source.approvedInvoices[0].cost_component_evidence;
+    evidence.packagingTreatment = "combined";
+    evidence.productMills += evidence.packagingMills;
+    evidence.packagingMills = 0;
+    expect(projectPurchaseTaxSelection(records, [source], shipping)?.components.get(1))
+      .toEqual({ source: "invoice", productCents: null, packagingCents: null });
+  });
+  it("preserves a separate packaging charge when another bill includes it in the product", () => {
+    const { records, source, shipping } = make();
+    const first = source.approvedInvoices[0];
+    first.qty_invoiced = 50;
+    const second = structuredClone(first);
+    second.id = 4;
+    second.vendor_invoice_id = 5;
+    second.cost_component_evidence.packagingTreatment = "included_in_product";
+    second.cost_component_evidence.productMills += second.cost_component_evidence.packagingMills;
+    second.cost_component_evidence.packagingMills = 0;
+    source.approvedInvoices.push(second);
+    expect(projectPurchaseTaxSelection(records, [source], shipping)?.components.get(1))
+      .toEqual({ source: "invoice", productCents: 23000, packagingCents: 1000 });
+  });
   it("conserves split-shipment shares and invoice precedence without mutating any inputs", () => {
     const input = make(), before = structuredClone(input);
     const result = projectPurchaseTaxCosts(input.records, [input.source], input.shipping);

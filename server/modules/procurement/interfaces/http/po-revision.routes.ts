@@ -27,6 +27,10 @@ function failure(req: Request, res: Response, error: unknown) {
 
 export function registerPoRevisionRoutes(app: Express, resolve: () => ReturnType<typeof createPoRevisionService>) {
   const edit = requirePermission("purchasing", "edit");
+  app.post("/api/purchase-orders/:id/reopen/preview", edit, async (req, res) => {
+    try { res.json(await resolve().previewReopen(orderId(req.params.id), req.body, req.session.user!.id)); }
+    catch (error) { failure(req, res, error); }
+  });
   app.post("/api/purchase-orders/:id/supplier-change/preview", edit, async (req, res) => {
     try { res.json(await resolve().preview(orderId(req.params.id), req.body, req.session.user!.id)); }
     catch (error) { failure(req, res, error); }
@@ -58,6 +62,7 @@ export function registerPoRevisionRoutes(app: Express, resolve: () => ReturnType
     };
   }
   app.post(revisionCommands.supplier.routeTemplate, edit, apply("supplier"));
+  app.post(revisionCommands.reopen.routeTemplate, edit, apply("reopen"));
   app.patch(revisionCommands.charges.routeTemplate, edit, apply("charges"));
   app.patch(revisionCommands.schedule.routeTemplate, edit, apply("schedule"));
   app.patch(revisionCommands.header.routeTemplate, edit, apply("header"));

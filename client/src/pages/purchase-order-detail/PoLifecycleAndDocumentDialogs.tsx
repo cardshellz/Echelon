@@ -1,18 +1,19 @@
 import React, { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "wouter";
-import { format } from "date-fns";
 import { AlertTriangle, Mail, Printer } from "lucide-react";
-import { readIntegerCents } from "@shared/money-read";
+import { linkedBillList } from "./po-invoice-command";
 import { formatPaymentAmount } from "@/lib/ap-payment-command";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { useToast } from "@/hooks/use-toast";
+import { usePoInvoiceCreation } from "./use-po-invoice-creation";
+import { Checkbox } from "@/components/ui/checkbox";
 import { canReviewSkip, dispatchUrl, readDispatchHistory, type DispatchMode } from "@/lib/supplier-dispatch-command";
 import { SupplierDispatchDialog } from "./SupplierDispatchDialog";
+import { PoScheduleDialog, type PoScheduleDialogProps } from "./PoScheduleDialog";
 import {
   buildInvoiceSchedulePresetNote,
   type InvoiceSchedulePreset,
@@ -21,6 +22,8 @@ import {
   type NavigationSnapshot,
 } from "./po-detail-types-and-helpers";
 
+export type PoDocumentMode = "print" | "pdf";
+
 export function usePoDocumentAndEmail(params: {
   poId: number | null;
   po: any;
@@ -28,20 +31,13 @@ export function usePoDocumentAndEmail(params: {
   navigate: (to: string, options?: { replace?: boolean }) => void;
   captureNavigation: () => NavigationSnapshot;
 }) {
-  const { poId, po, hasPermission, navigate, captureNavigation } = params;
-  const { toast } = useToast();
+  const { poId, po, hasPermission, captureNavigation } = params;
+  const invoicing = usePoInvoiceCreation(params);
   const queryClient = useQueryClient();
 
   const [showDocDialog, setShowDocDialog] = useState(false);
+  const [documentMode, setDocumentMode] = useState<PoDocumentMode>("print");
   const [dispatch, setDispatch] = useState<{ mode: DispatchMode; visit: NavigationSnapshot } | null>(null);
-  const [showCreateInvoiceDialog, setShowCreateInvoiceDialog] = useState(false);
-  const [invoiceForm, setInvoiceForm] = useState({
-    invoiceNumber: "",
-    amountDollars: "",
-    invoiceDate: "",
-    dueDate: "",
-    notes: "",
-  });
   const [docHtml, setDocHtml] = useState<string | null>(null);
   const [docLoading, setDocLoading] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
@@ -56,6 +52,7 @@ export function usePoDocumentAndEmail(params: {
   }, [poId]);
 
   const loadDocumentPreview = async () => {
+    if (!poId || po?.id !== poId || !hasPermission("purchasing", "view")) return;
     const request = ++documentRequest.current;
     setDocLoading(true);
     setDocHtml(null);
@@ -64,7 +61,7 @@ export function usePoDocumentAndEmail(params: {
       const response = await fetch(`/api/purchase-orders/${poId}/document`);
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Unable to load the purchase order document.");
-      if (typeof result.html !== "string" || !result.html) throw new Error("The document response is incomplete. Please retry.");
+      if (typeof result.html !== "string" || !result.html.trim()) throw new Error("The document response is incomplete. Please retry.");
       if (request === documentRequest.current) setDocHtml(result.html);
     } catch (error) {
       if (request === documentRequest.current) {
@@ -73,6 +70,13 @@ export function usePoDocumentAndEmail(params: {
     } finally {
       if (request === documentRequest.current) setDocLoading(false);
     }
+  };
+
+  const openDocumentPreview = async (mode: PoDocumentMode = "print") => {
+    if (!poId || po?.id !== poId || !hasPermission("purchasing", "view")) return;
+    setDocumentMode(mode);
+    setShowDocDialog(true);
+    await loadDocumentPreview();
   };
 
   const handleDocDialogOpenChange = (open: boolean) => {
@@ -87,7 +91,7 @@ export function usePoDocumentAndEmail(params: {
 
   const openDispatch = (mode: DispatchMode) => {
     if (!poId || po?.id !== poId) return;
-    setShowDocDialog(false);
+    handleDocDialogOpenChange(false);
     setDispatch({ mode, visit: captureNavigation() });
   };
   const canEmail = hasPermission("purchasing", "edit")
@@ -110,72 +114,10 @@ export function usePoDocumentAndEmail(params: {
     }
   }, [poId, latestDispatch?.id, latestDispatch?.state, latestDispatch?.channel, queryClient]);
 
-  const createInvoiceMutation = useMutation({
-    onMutate: captureNavigation,
-    mutationFn: async () => {
-      if (!hasPermission("purchasing", "create")) throw new Error("Purchasing create permission is required to create an invoice.");
-      const idempotencyKey = (
-        typeof crypto !== "undefined" && "randomUUID" in crypto
-          ? (crypto as any).randomUUID()
-          : `po-invoice-${Date.now()}-${Math.random().toString(36).slice(2)}`
-      ) as string;
-      const res = await fetch("/api/vendor-invoices", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Idempotency-Key": idempotencyKey,
-        },
-        body: JSON.stringify({
-          vendorId: po.vendorId,
-          invoiceNumber: invoiceForm.invoiceNumber,
-          currency: po.currency || "USD",
-          paymentTermsDays: po.paymentTermsDays,
-          paymentTermsType: po.paymentTermsType,
-          invoiceDate: invoiceForm.invoiceDate || undefined,
-          dueDate: invoiceForm.dueDate || undefined,
-          notes: invoiceForm.notes || undefined,
-          internalNotes: `Auto-created from ${po.poNumber}`,
-          poIds: [po.id],
-        }),
-      });
-      if (!res.ok) { const err = await res.json(); throw new Error(err.error || "Failed to create invoice"); }
-      return res.json();
-    },
-    onSuccess: (invoice, _variables, context) => {
-      if (context?.poId) queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${context.poId}`] });
-      toast({ title: "Invoice created", description: `Invoice ${invoice.invoiceNumber} created and linked to this PO.` });
-      if (!context?.isCurrent()) return;
-      setShowCreateInvoiceDialog(false);
-      navigate(context.childHref(`/ap-invoices/${invoice.id}`));
-    },
-    onError: (err: Error) => {
-      toast({ title: "Error", description: err.message, variant: "destructive" });
-    },
-  });
-
-  const openCreateInvoiceDialogFromPo = async () => {
-    if (!hasPermission("purchasing", "create")) return;
-    let invoiceNumber = "";
-    try {
-      const res = await fetch("/api/vendor-invoices/next-number");
-      if (res.ok) {
-        const data = await res.json();
-        invoiceNumber = data.invoiceNumber;
-      }
-    } catch {}
-    setInvoiceForm({
-      invoiceNumber,
-      amountDollars: ((Number(po?.totalCents) || 0) / 100).toString(),
-      invoiceDate: new Date().toISOString().slice(0, 10),
-      dueDate: "",
-      notes: "",
-    });
-    setShowCreateInvoiceDialog(true);
-  };
-
   return {
     showDocDialog,
-    setShowDocDialog,
+    documentMode,
+    openDocumentPreview,
     handleDocDialogOpenChange,
     docHtml,
     docLoading,
@@ -189,18 +131,13 @@ export function usePoDocumentAndEmail(params: {
     latestDispatch,
     sendingSkipped: po?.status === "placed" || po?.physicalStatus === "placed" || data?.sendingSkipped === true,
     canReviewSkip: !deliveryReadFailed && !!data && canReviewSkip(data),
-    showCreateInvoiceDialog,
-    setShowCreateInvoiceDialog,
-    invoiceForm,
-    setInvoiceForm,
-    createInvoiceMutation,
-    openCreateInvoiceDialogFromPo,
+    ...invoicing,
   };
 }
 
 export type PoDocumentAndEmailController = ReturnType<typeof usePoDocumentAndEmail>;
 
-export function PoLifecycleDialogs(props: {
+export function PoLifecycleDialogs(props: PoScheduleDialogProps & {
   po: any;
   poId: number | null;
   docAndEmail: PoDocumentAndEmailController;
@@ -226,19 +163,6 @@ export function PoLifecycleDialogs(props: {
   cancelPending: boolean;
   cancelError: string | null;
   onConfirmCancel: (reason: string) => void;
-  // Delivery Schedule
-  showScheduleDialog: boolean;
-  setShowScheduleDialog: (open: boolean) => void;
-  canSetRequestedDelivery: boolean;
-  approveSchedule: boolean;
-  canSaveSchedule: boolean;
-  scheduleError: string;
-  scheduleMinimumDate: string;
-  canSetConfirmedDelivery: boolean;
-  scheduleData: { expectedDeliveryDate: string; confirmedDeliveryDate: string; notes: string };
-  setScheduleData: React.Dispatch<React.SetStateAction<{ expectedDeliveryDate: string; confirmedDeliveryDate: string; notes: string }>>;
-  updateSchedulePending: boolean;
-  onSaveSchedule: () => void;
   // Vendor Acknowledgment
   showAckDialog: boolean;
   setShowAckDialog: (open: boolean) => void;
@@ -246,6 +170,7 @@ export function PoLifecycleDialogs(props: {
   setAckData: React.Dispatch<React.SetStateAction<{ vendorRefNumber: string; confirmedDeliveryDate: string }>>;
   acknowledgePending: boolean;
   onConfirmAcknowledge: () => void;
+  invoiceListReady: boolean;
   existingInvoices?: any[];
   childHref?: (path: string) => string;
 }) {
@@ -274,18 +199,6 @@ export function PoLifecycleDialogs(props: {
     cancelPending,
     cancelError,
     onConfirmCancel,
-    showScheduleDialog,
-    setShowScheduleDialog,
-    scheduleMinimumDate,
-    canSetRequestedDelivery,
-    approveSchedule,
-    canSaveSchedule,
-    scheduleError,
-    canSetConfirmedDelivery,
-    scheduleData,
-    setScheduleData,
-    updateSchedulePending,
-    onSaveSchedule,
     showAckDialog,
     setShowAckDialog,
     ackData,
@@ -293,6 +206,30 @@ export function PoLifecycleDialogs(props: {
     acknowledgePending,
     onConfirmAcknowledge,
   } = props;
+  const documentFrame = React.useRef<HTMLIFrameElement>(null);
+  const [printReady, setPrintReady] = useState(false);
+  const [printError, setPrintError] = useState("");
+  const pdfMode = docAndEmail.documentMode === "pdf";
+  useEffect(() => {
+    if (docAndEmail.docLoading || !docAndEmail.showDocDialog) {
+      setPrintReady(false);
+      setPrintError("");
+    }
+  }, [docAndEmail.docLoading, docAndEmail.showDocDialog, poId]);
+
+  function printReviewedCopy() {
+    if (!printReady || !docAndEmail.docHtml || docAndEmail.docLoading || docAndEmail.docError) return;
+    setPrintError("");
+    try {
+      const printer = documentFrame.current?.contentWindow;
+      if (!printer || typeof printer.print !== "function") throw new Error("Printing is unavailable.");
+      // The browser can save this exact supplier copy as PDF. No second renderer,
+      // supplier preparation command, or dispatch is involved.
+      printer.print();
+    } catch (error) {
+      setPrintError("Printing is unavailable in this browser. Open the purchase order in a browser that supports printing.");
+    }
+  }
 
   return (
     <>
@@ -379,64 +316,7 @@ export function PoLifecycleDialogs(props: {
         </DialogContent>
       </Dialog>
 
-      {/* ── Delivery Schedule Dialog ── */}
-      <Dialog open={showScheduleDialog} onOpenChange={setShowScheduleDialog}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>Delivery Schedule</DialogTitle>
-            <DialogDescription>Update requested and vendor-confirmed delivery dates.</DialogDescription>
-          </DialogHeader>
-          <div className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="schedule-requested">Requested Delivery Date</Label>
-              <Input id="schedule-requested"
-                disabled={!canSetRequestedDelivery || updateSchedulePending}
-                type="date"
-                min={scheduleMinimumDate || undefined}
-                value={scheduleData.expectedDeliveryDate}
-                onChange={event => setScheduleData(previous => ({
-                  ...previous,
-                  expectedDeliveryDate: event.target.value,
-                }))}
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="schedule-confirmed">Vendor Confirmed Delivery Date</Label>
-              <Input id="schedule-confirmed"
-                type="date"
-                min={scheduleMinimumDate || undefined}
-                value={scheduleData.confirmedDeliveryDate}
-                disabled={!canSetConfirmedDelivery || updateSchedulePending}
-                onChange={event => setScheduleData(previous => ({
-                  ...previous,
-                  confirmedDeliveryDate: event.target.value,
-                }))}
-              />
-            </div>
-            <div className="space-y-2">
-              {!canSetRequestedDelivery && <p>A purchasing approver can change the requested date.</p>}
-              {approveSchedule && <p>This approves a revised supplier copy. Dispatch it separately after saving.</p>}
-              <Label htmlFor="schedule-reason">{approveSchedule ? "Reason for changing the requested date" : "Change Note"}</Label>
-              <Textarea id="schedule-reason" maxLength={500} disabled={updateSchedulePending}
-                value={scheduleData.notes}
-                onChange={event => setScheduleData(previous => ({ ...previous, notes: event.target.value }))}
-                placeholder="Reason for the schedule correction"
-                rows={3}
-              />
-            </div>
-            {scheduleError && <p role="alert">{scheduleError}</p>}
-            <div className="flex flex-wrap justify-end gap-2">
-              <Button variant="outline" disabled={updateSchedulePending} onClick={() => setShowScheduleDialog(false)}>Cancel</Button>
-              <Button
-                onClick={onSaveSchedule}
-                disabled={updateSchedulePending || !canSaveSchedule}
-              >
-                {updateSchedulePending ? "Saving..." : approveSchedule ? "Approve revised date" : "Save Schedule"}
-              </Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <PoScheduleDialog {...props} />
 
       <Dialog open={showAckDialog} onOpenChange={setShowAckDialog}>
         <DialogContent className="max-w-md">
@@ -458,7 +338,7 @@ export function PoLifecycleDialogs(props: {
               <Label>Confirmed Delivery Date</Label>
               <Input
                 type="date"
-                min={scheduleMinimumDate || undefined}
+                min={props.scheduleMinimumDate || undefined}
                 value={ackData.confirmedDeliveryDate}
                 onChange={e => setAckData(prev => ({ ...prev, confirmedDeliveryDate: e.target.value }))}
                 className="h-10"
@@ -480,12 +360,17 @@ export function PoLifecycleDialogs(props: {
       {/* ── PO Document Dialog ── */}
       <Dialog open={docAndEmail.showDocDialog} onOpenChange={docAndEmail.handleDocDialogOpenChange}>
         <DialogContent className="max-w-4xl w-[95vw] h-[90vh] flex flex-col p-0">
-          <DialogHeader className="px-6 py-4 border-b flex-col items-start gap-3 sm:flex-row sm:items-center sm:justify-between space-y-0">
-            <DialogTitle className="text-base font-semibold pr-8">
-              Purchase Order — {po?.poNumber}
-            </DialogTitle>
-            <div className="flex gap-2 self-end sm:self-auto">
-              <Button
+          <DialogHeader className="border-b px-4 py-4 pr-10 flex-col items-start gap-3 sm:flex-row sm:items-center sm:justify-between space-y-0 text-left">
+            <div className="min-w-0">
+              <DialogTitle className="break-words text-base font-semibold">
+                Purchase Order — {po?.poNumber}
+              </DialogTitle>
+              <DialogDescription>{pdfMode
+                ? "Choose Save as PDF as the destination in your browser’s print dialog."
+                : "Review the supplier copy before printing."}</DialogDescription>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {!pdfMode && <Button
                 size="sm"
                 variant="outline"
                 disabled={!docAndEmail.canEmail || docAndEmail.docLoading || !docAndEmail.docHtml || !!docAndEmail.docError}
@@ -493,20 +378,18 @@ export function PoLifecycleDialogs(props: {
               >
                 <Mail className="h-4 w-4 mr-2" />
                 Email to Vendor
-              </Button>
+              </Button>}
               <Button
                 size="sm"
-                disabled={docAndEmail.docLoading || !docAndEmail.docHtml || !!docAndEmail.docError}
-                onClick={() => {
-                  const iframe = document.getElementById("po-doc-iframe") as HTMLIFrameElement | null;
-                  iframe?.contentWindow?.print();
-                }}
+                disabled={!printReady || docAndEmail.docLoading || !docAndEmail.docHtml || !!docAndEmail.docError}
+                onClick={printReviewedCopy}
               >
                 <Printer className="h-4 w-4 mr-2" />
-                Print
+                {pdfMode ? "Open print dialog" : "Print"}
               </Button>
             </div>
           </DialogHeader>
+          {printError && <p role="alert" className="px-4 text-destructive">{printError}</p>}
           <div className="flex-1 overflow-hidden">
             {docAndEmail.docLoading ? (
               <div className="flex items-center justify-center h-full">
@@ -521,6 +404,8 @@ export function PoLifecycleDialogs(props: {
             ) : docAndEmail.docHtml ? (
               <iframe
                 id="po-doc-iframe"
+                ref={documentFrame}
+                onLoad={() => setPrintReady(true)}
                 sandbox="allow-same-origin allow-modals"
                 referrerPolicy="no-referrer"
                 srcDoc={docAndEmail.docHtml}
@@ -540,200 +425,110 @@ export function PoLifecycleDialogs(props: {
           close={docAndEmail.closeDispatch} />
       )}
 
-      {/* ── Create Invoice from PO Dialog ── */}
-      {(() => {
-        const activePoInvoices = existingInvoices.filter((inv: any) => inv?.status && inv.status !== "voided");
-        const existingBilledCents = activePoInvoices.reduce(
-          (sum: number, inv: any) => sum + readIntegerCents(inv.invoicedAmountCents ?? 0, "inv.invoicedAmountCents", true),
-          0,
-        );
-        const poTotalCents = readIntegerCents(po?.totalCents ?? 0, "po.totalCents", true);
-        const isAlreadyFullyBilled = activePoInvoices.length > 0 && poTotalCents > 0 && existingBilledCents >= poTotalCents;
-
-        return (
-          <CreatePoInvoiceDialog
-            po={po}
-            docAndEmail={docAndEmail}
-            canCreatePurchasing={canCreatePurchasing}
-            activePoInvoices={activePoInvoices}
-            existingBilledCents={existingBilledCents}
-            poTotalCents={poTotalCents}
-            isAlreadyFullyBilled={isAlreadyFullyBilled}
-            childHref={childHref}
-          />
-        );
-      })()}
+      {docAndEmail.showCreateInvoiceDialog && (
+        <CreatePoInvoiceDialog
+          po={po}
+          docAndEmail={docAndEmail}
+          canCreatePurchasing={canCreatePurchasing}
+          invoices={existingInvoices}
+          invoiceListReady={props.invoiceListReady}
+          childHref={childHref}
+        />
+      )}
     </>
   );
 }
 
-function CreatePoInvoiceDialog(props: {
-  po: any;
+function CreatePoInvoiceDialog({ po, docAndEmail, canCreatePurchasing, invoices, invoiceListReady, childHref }: {
+  po: { poNumber: string; vendor?: { name?: string }; vendorId: number; totalCents: number };
   docAndEmail: PoDocumentAndEmailController;
   canCreatePurchasing: boolean;
-  activePoInvoices: any[];
-  existingBilledCents: number;
-  poTotalCents: number;
-  isAlreadyFullyBilled: boolean;
+  invoices: unknown;
+  invoiceListReady: boolean;
   childHref: (path: string) => string;
 }) {
   const {
-    po,
-    docAndEmail,
-    canCreatePurchasing,
-    activePoInvoices,
-    existingBilledCents,
-    poTotalCents,
-    isAlreadyFullyBilled,
-    childHref,
-  } = props;
-  const [confirmOverBilling, setConfirmOverBilling] = useState(false);
-
-  useEffect(() => {
-    if (docAndEmail.showCreateInvoiceDialog) {
-      setConfirmOverBilling(false);
-    }
-  }, [docAndEmail.showCreateInvoiceDialog]);
+    invoiceForm, setInvoiceForm, createInvoiceMutation, savedInvoice, invoiceMessage,
+    invoiceSourceChanged, submitInvoice, setShowCreateInvoiceDialog,
+  } = docAndEmail;
+  const [confirmed, setConfirmed] = useState<string | null>(null);
+  const pending = createInvoiceMutation.isPending;
+  const locked = pending || !!savedInvoice || invoiceSourceChanged;
+  const parsed = invoiceListReady ? linkedBillList.safeParse(invoices) : null;
+  const active = parsed?.success ? parsed.data.filter(invoice => invoice.status !== "voided") : [];
+  const fingerprint = JSON.stringify(active);
+  const needsConfirmation = !savedInvoice && active.length > 0 && confirmed !== fingerprint;
+  const close = () => setShowCreateInvoiceDialog(false);
 
   return (
-    <Dialog open={docAndEmail.showCreateInvoiceDialog} onOpenChange={docAndEmail.setShowCreateInvoiceDialog}>
-      <DialogContent className="max-w-lg">
+    <Dialog open onOpenChange={setShowCreateInvoiceDialog}>
+      <DialogContent className="max-h-[90dvh] max-w-lg overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Create Invoice from PO</DialogTitle>
           <DialogDescription>
-            Pre-filled from {po?.poNumber}. Edit any field before creating.
+            {po.poNumber} · {po.vendor?.name || "Supplier #" + po.vendorId} · PO total {formatPaymentAmount(po.totalCents)}
           </DialogDescription>
         </DialogHeader>
-        <div className="space-y-4">
-          {isAlreadyFullyBilled && (
-            <div role="alert" className="rounded-md border border-amber-400 bg-amber-50 dark:bg-amber-950/35 p-3 text-xs space-y-2">
-              <div className="flex items-start gap-2">
-                <AlertTriangle className="h-4 w-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
-                <div className="space-y-1">
-                  <p className="font-semibold text-amber-950 dark:text-amber-200">
-                    {po?.poNumber} is already 100% billed ({formatPaymentAmount(existingBilledCents)} of {formatPaymentAmount(poTotalCents)})
-                  </p>
-                  <p className="text-amber-900 dark:text-amber-300">
-                    To record a payment against an existing bill, open it directly instead of creating a duplicate full-PO bill:
-                  </p>
-                </div>
-              </div>
-              <div className="flex flex-wrap gap-1.5 pl-6">
-                {activePoInvoices.map((inv: any) => (
-                  <Button
-                    key={inv.id}
-                    asChild
-                    size="sm"
-                    variant="outline"
-                    className="h-7 text-xs bg-background"
-                    onClick={() => docAndEmail.setShowCreateInvoiceDialog(false)}
-                  >
-                    <Link href={childHref(`/ap-invoices/${inv.id}`)}>
-                      Open {inv.invoiceNumber} ({formatPaymentAmount(readIntegerCents(inv.invoicedAmountCents ?? 0, "inv.invoicedAmountCents", true))}) →
-                    </Link>
-                  </Button>
-                ))}
-              </div>
-              <label className="flex items-start gap-2 pl-6 pt-1 cursor-pointer text-amber-950 dark:text-amber-200 font-medium">
-                <input
-                  type="checkbox"
-                  className="mt-0.5"
-                  checked={confirmOverBilling}
-                  onChange={(e) => setConfirmOverBilling(e.target.checked)}
-                />
-                <span>I confirm this is an intentional additional vendor bill (will exceed PO total)</span>
-              </label>
-            </div>
-          )}
+        <p className="text-sm">This bill imports all PO lines. AP calculates the amount from those lines.</p>
+        {!parsed?.success && <p role="alert" className="text-sm text-destructive">
+          Check the linked bills before continuing. Refresh the order if the list is unavailable.
+        </p>}
+        {active.length > 0 && <div className="space-y-2 rounded-lg border p-3 text-sm">
+          <p className="flex items-center gap-2 font-medium"><AlertTriangle aria-hidden="true" className="size-4" />This order already has a bill.</p>
+          <div className="flex flex-wrap gap-3">
+            {active.map(invoice => <Link key={invoice.id} className="text-primary hover:underline"
+              href={childHref("/ap-invoices/" + invoice.id)} onClick={close}>Open {invoice.invoiceNumber}</Link>)}
+          </div>
+          {!savedInvoice && <Label className="flex items-start gap-2">
+            <Checkbox checked={confirmed === fingerprint} disabled={pending}
+              onCheckedChange={checked => setConfirmed(checked === true ? fingerprint : null)} />
+            I checked the linked bills and want to import all PO lines again.
+          </Label>}
+        </div>}
+        {savedInvoice && !pending && <p role="alert" className="text-sm">
+          Check for {savedInvoice.body.invoiceNumber} before retrying. Retry uses the original request and invoice number.
+        </p>}
+        {invoiceMessage && <p role="alert" className="text-sm text-destructive">{invoiceMessage}</p>}
+        <div className="space-y-2">
+          <Label htmlFor="po-invoice-number">Invoice Number *</Label>
+          <Input id="po-invoice-number" value={invoiceForm.invoiceNumber} disabled={locked} maxLength={100}
+            onChange={event => setInvoiceForm(form => ({ ...form, invoiceNumber: event.target.value }))}
+            placeholder="Supplier invoice number" />
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
           <div className="space-y-2">
-            <Label>Vendor</Label>
-            <div className="text-sm font-medium p-2 bg-muted rounded-md">{po?.vendor?.name || `Vendor #${po?.vendorId}`}</div>
+            <Label htmlFor="po-invoice-date">Invoice Date</Label>
+            <Input id="po-invoice-date" type="date" disabled={locked} value={invoiceForm.invoiceDate}
+              onChange={event => setInvoiceForm(form => ({ ...form, invoiceDate: event.target.value }))} />
           </div>
           <div className="space-y-2">
-            <Label>Invoice Number *</Label>
-            <Input
-              value={docAndEmail.invoiceForm.invoiceNumber}
-              onChange={(e) => docAndEmail.setInvoiceForm(f => ({ ...f, invoiceNumber: e.target.value }))}
-              placeholder="INV-..."
-            />
+            <Label htmlFor="po-invoice-due">Due Date</Label>
+            <Input id="po-invoice-due" type="date" disabled={locked} value={invoiceForm.dueDate}
+              onChange={event => setInvoiceForm(form => ({ ...form, dueDate: event.target.value }))} />
           </div>
-          <div className="grid grid-cols-2 gap-4">
-            <div className="space-y-2">
-              <Label>Invoice Date</Label>
-              <Input
-                type="date"
-                value={docAndEmail.invoiceForm.invoiceDate}
-                onChange={(e) => docAndEmail.setInvoiceForm(f => ({ ...f, invoiceDate: e.target.value }))}
-              />
-            </div>
-            <div className="space-y-2">
-              <Label>Due Date</Label>
-              <Input
-                type="date"
-                value={docAndEmail.invoiceForm.dueDate}
-                onChange={(e) => docAndEmail.setInvoiceForm(f => ({ ...f, dueDate: e.target.value }))}
-              />
-            </div>
-          </div>
-          <div className="space-y-2">
-            <Label>Payment Schedule / Deposit Tag</Label>
-            <div className="flex flex-wrap gap-1.5">
-              {(["full", "deposit_30", "deposit_50", "balance_70"] as InvoiceSchedulePreset[]).map((preset) => {
-                const built = buildInvoiceSchedulePresetNote(
-                  preset,
-                  po?.poNumber || `PO #${po?.id ?? ""}`,
-                  po?.totalCents,
-                  po?.currency || "USD",
-                );
-                const isActive =
-                  preset === "full"
-                    ? !docAndEmail.invoiceForm.notes.includes("deposit schedule") && !docAndEmail.invoiceForm.notes.includes("balance schedule")
-                    : docAndEmail.invoiceForm.notes === built.note;
-                return (
-                  <Button
-                    key={preset}
-                    type="button"
-                    size="sm"
-                    variant={isActive ? "default" : "outline"}
-                    className="h-7 text-xs"
-                    onClick={() =>
-                      docAndEmail.setInvoiceForm((f) => ({
-                        ...f,
-                        notes: built.note,
-                      }))
-                    }
-                  >
-                    {built.label}
-                  </Button>
-                );
+        </div>
+        <div className="space-y-2">
+          <Label htmlFor="po-invoice-notes">Notes</Label>
+          <Input id="po-invoice-notes" disabled={locked} maxLength={10_000} value={invoiceForm.notes}
+            onChange={event => setInvoiceForm(form => ({ ...form, notes: event.target.value }))} placeholder="Optional notes" />
+          {!locked && <>
+            <p className="text-sm text-muted-foreground">Schedule presets replace the note only. The billed amount stays the same.</p>
+            <div className="flex flex-wrap gap-2">
+              {(["full", "deposit_30", "deposit_50", "balance_70"] as InvoiceSchedulePreset[]).map(preset => {
+                const built = buildInvoiceSchedulePresetNote(preset, po.poNumber, po.totalCents);
+                return <Button key={preset} type="button" size="sm" aria-pressed={invoiceForm.notes === built.note}
+                  variant={invoiceForm.notes === built.note ? "secondary" : "outline"}
+                  onClick={() => setInvoiceForm(form => ({ ...form, notes: built.note }))}>{built.label}</Button>;
               })}
             </div>
-          </div>
-          <div className="space-y-2">
-            <Label>Notes</Label>
-            <Input
-              value={docAndEmail.invoiceForm.notes}
-              onChange={(e) => docAndEmail.setInvoiceForm(f => ({ ...f, notes: e.target.value }))}
-              placeholder="Optional notes"
-            />
-          </div>
-          <div className="p-2 bg-muted/50 rounded text-xs text-muted-foreground">
-            This invoice will be linked to {po?.poNumber} and PO line items will be auto-imported.
-          </div>
-          <div className="flex gap-2 justify-end">
-            <Button variant="outline" onClick={() => docAndEmail.setShowCreateInvoiceDialog(false)}>Cancel</Button>
-            <Button
-              onClick={() => docAndEmail.createInvoiceMutation.mutate()}
-              disabled={
-                !canCreatePurchasing ||
-                docAndEmail.createInvoiceMutation.isPending ||
-                !docAndEmail.invoiceForm.invoiceNumber.trim() ||
-                (isAlreadyFullyBilled && !confirmOverBilling)
-              }
-            >
-              {docAndEmail.createInvoiceMutation.isPending ? "Creating..." : "Create Invoice"}
-            </Button>
-          </div>
+          </>}
+        </div>
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button variant="outline" disabled={pending} onClick={close}>{savedInvoice ? "Close" : "Cancel"}</Button>
+          <Button onClick={submitInvoice} disabled={!canCreatePurchasing || !parsed?.success || pending ||
+            invoiceSourceChanged || !invoiceForm.invoiceNumber.trim() || needsConfirmation}>
+            {pending ? "Creating…" : savedInvoice ? "Retry saved invoice" : "Create Invoice"}
+          </Button>
         </div>
       </DialogContent>
     </Dialog>

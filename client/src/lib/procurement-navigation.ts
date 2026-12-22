@@ -37,7 +37,7 @@ export interface ProcurementJourney {
 }
 
 const TABS: Record<ProcurementRecordKind, readonly string[]> = {
-  order: ["overview"],
+  order: ["overview", "lines", "invoices", "shipments", "receipts", "costs", "exceptions", "history"],
   purchase: ["lines", "lifecycle", "receipts", "invoices", "payments", "shipments", "exceptions", "history"],
   shipment: ["lines", "receipts", "costs", "allocation", "invoices", "timeline", "tracking"],
   invoice: ["lines", "details", "attachments"],
@@ -152,7 +152,7 @@ export function procurementRecordHref(record: ProcurementRecord, journey?: Procu
     : record.kind === "credit" ? `/supplier-credits/${record.id}`
     : record.kind === "supplier-return" ? `/supplier-returns/${record.id}` : "/receiving";
   if (record.kind === "receipt") params.set("open", String(record.id));
-  else if (record.kind !== "order") params.set("tab", record.tab);
+  else if (record.kind !== "order" || record.tab !== "overview") params.set("tab", record.tab);
   if (record.relationship?.po !== null && record.relationship?.po !== undefined) params.set("poScope", String(record.relationship.po));
   if (record.relationship?.line) params.set("shipmentLine", String(record.relationship.line));
   if (record.label) params.set("document", record.label);
@@ -273,6 +273,10 @@ export function procurementTabHref(path: string, search: string, tab: string): s
   const current = parseProcurementRecord(path, search);
   if (!current || !TABS[current.kind].includes(tab)) return null;
   const params = new URLSearchParams(search);
+  if (current.kind === "order") {
+    params.delete("focus");
+    params.delete("review");
+  }
   params.set("tab", tab);
   return `${path}?${params.toString()}`;
 }

@@ -15,9 +15,22 @@ export interface PurchaseTaxShippingCosts {
 }
 type SupplierSource = Parameters<typeof resolvePurchaseCostSource>[0];
 
+export interface SelectedSupplierAmounts {
+  source: "order" | "invoice" | "receipt";
+  productCents: number | null;
+  packagingCents: number | null;
+  packagingIncluded?: true;
+}
+
 /** Pure display projection of the existing cost owner's selected extended
  * amounts. It neither selects a different price policy nor posts any money. */
 export function projectPurchaseTaxCosts(records: readonly Record<string, unknown>[], sources: readonly SupplierSource[], shipping: PurchaseTaxShippingCosts) {
+  return projectPurchaseTaxSelection(records, sources, shipping)?.costs;
+}
+
+/** Surface the same selected components used by the cost projection. Never
+ * reconstruct the supplier split by subtracting amounts from an invoice. */
+export function projectPurchaseTaxSelection(records: readonly Record<string, unknown>[], sources: readonly SupplierSource[], shipping: PurchaseTaxShippingCosts) {
   const selected = sources.map(source => ({ source, proposals: resolvePurchaseCostSource(source) }));
   const receiptScoped = sources.some(source => source.receiptCosting);
   const taxed = receiptScoped || sources.some(source => source.approvedInvoices.length > 0) || records.some(row => row.tax_type_id != null || row.header_tax_type_id != null)
@@ -38,11 +51,26 @@ export function projectPurchaseTaxCosts(records: readonly Record<string, unknown
   const hasUnallocatedOtherCharges = selected.some(row => (!row.source.approvedInvoices.length || row.source.receiptCosting)
     && row.source.purchaseOrderLine.header_cost_evidence === undefined) && records.some(row => (row.line_type !== "product" && row.line_type !== "tax" && readIntegerCents(row.line_total_cents ?? 0, "PO charge", true) !== 0)
     || readIntegerCents(row.header_discount_cents ?? 0, "header discount", true) !== 0 || readIntegerCents(row.header_shipping_cents ?? 0, "header freight", true) !== 0);
+  const components = new Map<number, SelectedSupplierAmounts>();
   const lines = selected.map(({ source, proposals }) => {
     const lineId = readIntegerCents(source.purchaseOrderLine.id, "lineId"), basis = proposals[0]?.basePieces;
     const known = proposals.length === 2 && proposals.every(row => row.currency === "USD" && row.totalMills !== null
       && ["estimated", "confirmed"].includes(row.evidence) && row.basePieces === basis);
     const supplierMills = known ? proposals.reduce((sum, row) => sum + BigInt(row.totalMills!), BigInt(0)) : null;
+    const componentCents = (component: "product" | "packaging") => {
+      if (!known || proposals.some(row => row.packagingTreatment === "combined")) return null;
+      const amount = proposals.find(row => row.component === component)?.totalMills;
+      return amount == null ? null : exactCents(BigInt(amount));
+    };
+    const packagingCents = componentCents("packaging");
+    // A mixed set of approved bills can include packaging on one invoice
+    // and charge it separately on another. Preserve the separately billed amount.
+    const included = packagingCents === 0 && proposals.every(row => row.packagingTreatment === "included_in_product");
+    components.set(lineId, {
+      source: source.receiptCosting ? "receipt" : source.approvedInvoices.length ? "invoice" : "order",
+      productCents: componentCents("product"), packagingCents,
+      ...(included ? { packagingIncluded: true } : {}),
+    });
     // Summary cents are display rounding only. Exact selected mills remain in
     // the DTO and the receipt/cost contracts; they are never posted from a rate.
     const supplierInventoryCents = supplierMills === null ? null : source.receiptCosting
@@ -79,11 +107,12 @@ export function projectPurchaseTaxCosts(records: readonly Record<string, unknown
   if (!shipping.complete) reason ??= "Complete the shipment charge allocation before using its inventory cost.";
   const recoverableSupplierTaxCents = exactCents(recoverableSupplier);
   if (recoverableSupplierTaxCents === null) throw new PurchaseTaxError("The supplier tax total is not in exact cents.", "PURCHASE_TAX_AMOUNT_MISMATCH");
-  return purchaseTaxCostsSchema.parse({ supplierInventoryCents, shipmentInventoryCents,
+  const costs = purchaseTaxCostsSchema.parse({ supplierInventoryCents, shipmentInventoryCents,
     inventoryLandedCents: supplierInventoryCents === null || shipmentInventoryCents === null ? null : readIntegerCents(BigInt(supplierInventoryCents) + BigInt(shipmentInventoryCents), "landed inventory total", true),
     recoverableSupplierTaxCents,
     ...(receiptScoped ? { supplierInventoryMills: reason !== null ? null : exactSupplierMills===null ? null : readIntegerMills(exactSupplierMills,"selected exact supplier cost") } : {}),
     recoverableShipmentTaxCents: readIntegerCents(recoverableShipment, "recoverable shipment tax", true), reason, lines });
+  return { costs, components };
 }
 
 /** Current landed display uses the same selected supplier extended amounts as

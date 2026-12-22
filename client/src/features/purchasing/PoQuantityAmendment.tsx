@@ -1,5 +1,9 @@
 import { useProcurementNavigation } from "@/hooks/use-procurement-navigation";
 import { CompactPoLineTable } from "@/features/po-edit/CompactPoLineTable";
+import { ControlledPurchaseTabs } from "@/features/po-edit/ControlledPurchaseTabs";
+import type { PoRevision } from "@/features/po-edit/use-po-revision";
+import { formatPoEditorUnitCost } from "@/features/po-edit/line-costs";
+import { savedAmendmentPrice } from "@/features/po-edit/amendment-price";
 import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { PoAmendmentLineTable, type PoAmendmentLineDraft } from "./PoAmendmentLineTable";
 import { useEffect, useRef, useState } from "react";
@@ -35,9 +39,7 @@ type ApprovalIntent = z.infer<typeof savedIntentSchema>;
 type LineView = PoQuantityAmendmentContext["lines"][number];
 type LineDraft = PoAmendmentLineDraft;
 function lineDraft(line: LineView): LineDraft {
-  const pricing = line.pricing;
-  return { quantity: String(line.orderQty), basis: pricing?.basis ?? "per_piece",
-    price: exactMoneyAsInput(pricing?.basis === "extended_total" ? pricing.quotedTotalCents : pricing?.basis === "per_purchase_uom" ? pricing.quotedCostMillsPerUom : line.unitCostMills, pricing?.basis === "extended_total" ? 2 : 4),
+  return { quantity: String(line.orderQty), ...savedAmendmentPrice(line),
     packaging: exactMoneyAsInput(line.packagingCostCents ?? 0, 2), discount: exactMoneyAsInput(line.discountCents ?? 0, 2), tax: exactMoneyAsInput(line.taxCents ?? 0, 2),
     charge: exactMoneyAsInput(line.lineTotalCents, 2), touched: false };
 }
@@ -54,11 +56,6 @@ function lineChange(line: LineView, draft: LineDraft): PoQuantityChange {
   return { lineId: line.id, quantityPieces, priceTreatment: "edit_line", pricing,
     packagingCostCents: parseExactMoneyInput(draft.packaging, 2), discountCents: parseExactMoneyInput(draft.discount, 2), taxCents: parseExactMoneyInput(draft.tax, 2) };
 }
-function draftTotal(line: LineView, draft: LineDraft): number {
-  const change = lineChange(line, draft);
-  if (change.priceTreatment === "edit_charge") return change.chargeTotalCents!;
-  return poLineAmountCents(normalizePoLinePricing(change.pricing!).totalProductCostCents, change.packagingCostCents!, change.discountCents!, change.taxCents!);
-}
 function hasChangedLine(line: LineView, change: PoQuantityChange): boolean {
   if (change.priceTreatment === "edit_charge") return change.chargeTotalCents !== line.lineTotalCents;
   const price = normalizePoLinePricing(change.pricing!);
@@ -67,8 +64,23 @@ function hasChangedLine(line: LineView, change: PoQuantityChange): boolean {
     || change.discountCents !== line.discountCents || change.taxCents !== line.taxCents
     || poLineAmountCents(price.totalProductCostCents, change.packagingCostCents!, change.discountCents!, change.taxCents!) !== line.lineTotalCents;
 }
-function newTotalLabel(line: LineView, draft: LineDraft, currency: string): string {
-  try { return `${exactMoneyAsInput(draftTotal(line, draft), 2)} ${currency}`; }
+function newTotalLabel(line: LineView, draft: LineDraft, currency: string) {
+  try {
+    const change = lineChange(line, draft);
+    if (change.priceTreatment === "edit_charge") return exactMoneyAsInput(change.chargeTotalCents!, 2) + " " + currency;
+    const product = normalizePoLinePricing(change.pricing!).totalProductCostCents;
+    const packaging = change.packagingCostCents!;
+    const total = poLineAmountCents(product, packaging, change.discountCents!, change.taxCents!);
+    const rate = (amount: number) => formatPoEditorUnitCost(amount, change.quantityPieces, currency);
+    return <>
+      <p className="font-medium">{exactMoneyAsInput(total, 2)} {currency}</p>
+      <dl aria-label={`Line ${line.lineNumber} costs per piece`} className="text-xs text-muted-foreground">
+        <div className="flex flex-wrap justify-between gap-x-1"><dt>Product</dt><dd>{rate(product)}</dd></div>
+        <div className="flex flex-wrap justify-between gap-x-1"><dt>Packaging</dt><dd>{rate(packaging)}</dd></div>
+        <div className="flex flex-wrap justify-between gap-x-1"><dt>Total / pc</dt><dd>{rate(total)}</dd></div>
+      </dl>
+    </>;
+  }
   catch { return "Check the quantity and amounts"; }
 }
 function pendingIntent(key: string): ApprovalIntent | null {
@@ -90,7 +102,8 @@ export function PoAmendmentSummary({ preview, approved = false }: { preview: PoQ
   const rows = preview.lines.flatMap(({ before, after }) => {
     const fields: [string, string, string][] = [
       ["Quantity", before.orderQty.toLocaleString(), after.orderQty.toLocaleString()],
-      ["Product price per piece", exactMoneyAsInput(before.unitCostMills, 4), exactMoneyAsInput(after.unitCostMills, 4)],
+      ["Product price per piece", formatPoEditorUnitCost(before.totalProductCostCents, before.orderQty, preview.currency),
+        formatPoEditorUnitCost(after.totalProductCostCents, after.orderQty, preview.currency)],
       ["Product total", exactMoneyAsInput(before.totalProductCostCents, 2), exactMoneyAsInput(after.totalProductCostCents, 2)],
       ["Line total", exactMoneyAsInput(before.lineTotalCents, 2), exactMoneyAsInput(after.lineTotalCents, 2)],
     ];
@@ -133,7 +146,8 @@ export function PoAmendmentSummary({ preview, approved = false }: { preview: PoQ
   </div>;
 }
 
-function Editor({ context: loadedContext, storageKey, setBusy, onSaved, onReload }: {
+function Editor({ context: loadedContext, order, revision, storageKey, setBusy, onSaved, onReload }: {
+  order: unknown; revision: PoRevision;
   context: PoQuantityAmendmentContext; storageKey: string; setBusy: (busy: boolean) => void; onSaved: () => void; onReload: () => void;
 }) {
   const [context] = useState(loadedContext);
@@ -208,15 +222,16 @@ function Editor({ context: loadedContext, storageKey, setBusy, onSaved, onReload
     onSettled: onSaved,
   });
   const locked = previewMutation.isPending || approveMutation.isPending || unresolved !== null || saved !== null || stale || recovery.current.error !== null;
+  const headerPending = revision.pending || !!revision.saved || !!revision.error;
   const missingDetails = context.lines.some(line => line.lineType === undefined || line.pricing === undefined || line.packagingCostCents === undefined || line.discountCents === undefined || line.taxCents === undefined);
   const blocked = !context.canApprove ? "A current Administrator with purchasing approval permission must approve this edit." : context.blockedReason ?? (missingDetails ? "Current line pricing could not be loaded. Reload the PO before editing." : null);
   function updateDraft(id: number, patch: Partial<LineDraft>) {
-    if (locked || blocked) return;
+    if (locked || blocked || headerPending) return;
     setDrafts(values => ({ ...values, [id]: { ...values[id], ...patch, touched: true } }));
     setConfirmed(false); setValidationError(null);
   }
   function preview() {
-    if (locked || blocked) return;
+    if (locked || blocked || headerPending) return;
     try {
       const changes = context.lines.filter(line => !line.blockedReason && !removals.includes(line.id) && drafts[line.id].touched).flatMap(line => {
         const change = lineChange(line, drafts[line.id]);
@@ -232,7 +247,7 @@ function Editor({ context: loadedContext, storageKey, setBusy, onSaved, onReload
     } catch (error) { setValidationError(error instanceof Error ? error.message : "Review the correction fields."); }
   }
   function approve() {
-    if (!review || !confirmed || locked || blocked || activeApproval.current) return;
+    if (!review || !confirmed || locked || blocked || headerPending || activeApproval.current) return;
     const body: PoQuantityApprovalRequest = { ...review.request, previewVersion: review.preview.previewVersion, approvalConfirmed: true };
     const intent: ApprovalIntent = { key: crypto.randomUUID(), body, preview: review.preview };
     try {
@@ -242,7 +257,11 @@ function Editor({ context: loadedContext, storageKey, setBusy, onSaved, onReload
     } catch { setValidationError("The browser could not save the approval for safe retry. Enable session storage and try again."); }
   }
   const impact = saved?.preview ?? unresolved?.preview ?? review?.preview;
-  return <div className="flex min-h-0 flex-col"><div className="min-h-0 space-y-4 overflow-y-auto pr-1">
+  const pendingLines = pendingLine || changingLineId !== null || !!reason.trim() || additions.length > 0
+    || removals.length > 0 || Object.keys(productChanges).length > 0 || Object.values(drafts).some(draft => draft.touched);
+  return <ControlledPurchaseTabs order={order} revision={revision} purchaseOrderId={context.purchaseOrderId} pendingLines={pendingLines}
+      locked={locked || !!impact}>
+    <div className="flex min-h-0 flex-col"><div className="min-h-0 space-y-4 overflow-y-auto pr-1">
     {blocked && <p role="alert" className="text-sm text-destructive">{blocked}</p>}
     {context.closedPurchaseOrder && !blocked && <p className="rounded bg-muted p-2 text-sm">Editing a closed PO. Saving keeps it closed and does not change receipts, invoices or payments.</p>}
     {(context.invoiceIssues?.length ?? 0) > 0 && <details open={context.invoiceIssues!.length === 1} className="rounded border border-amber-300 bg-amber-50/50 p-3 text-sm">
@@ -255,7 +274,8 @@ function Editor({ context: loadedContext, storageKey, setBusy, onSaved, onReload
       </div>)}
     </details>}
     {recovery.current.error && <p role="alert" className="text-sm text-destructive">{recovery.current.error}</p>}
-    {!impact && !blocked && <fieldset disabled={locked} className="space-y-3">
+    {headerPending && !impact && <p className="text-sm">Resolve the saved order change before editing line items.</p>}
+    {!impact && !blocked && <fieldset disabled={locked || headerPending} className="space-y-3">
       <p className="text-xs text-muted-foreground">Enter product price and packaging separately.</p>
       <PoAmendmentLineTable disabled={locked} lines={context.lines} drafts={drafts} currency={context.currency} onChange={updateDraft} totalLabel={newTotalLabel}
         removals={removals} onRemove={id => {
@@ -277,26 +297,28 @@ function Editor({ context: loadedContext, storageKey, setBusy, onSaved, onReload
     {saved && <p role="status" className="rounded bg-green-50 p-3 font-semibold text-green-800">PO edit approved and saved as revision {saved.revisionNumber}.</p>}
     </div><div className="mt-4 shrink-0 space-y-3 border-t pt-3">
       {(validationError || previewMutation.error || approveMutation.error) && <p role="alert" className="text-sm text-destructive">{validationError ?? approveMutation.error?.message ?? previewMutation.error?.message}</p>}
-      {!impact && !blocked && <div><Label htmlFor="quantity-correction-reason">Reason for editing / supplier reference</Label><Input id="quantity-correction-reason" value={reason} maxLength={2000} disabled={locked} onChange={(event) => setReason(event.target.value)} /></div>}
+      {!impact && !blocked && <div><Label htmlFor="quantity-correction-reason">Reason for editing / supplier reference</Label><Input id="quantity-correction-reason" value={reason} maxLength={2000} disabled={locked || headerPending} onChange={(event) => setReason(event.target.value)} /></div>}
       {review && !unresolved && !saved && <div className="flex items-start gap-2"><Checkbox id="quantity-approval-confirm" checked={confirmed} disabled={locked} onCheckedChange={(checked) => setConfirmed(checked === true)} /><Label htmlFor="quantity-approval-confirm">{context.closedPurchaseOrder ? "I approve these changes to the closed PO and its total." : "I reviewed these changes and the new PO total."}</Label></div>}
       <div className="flex flex-wrap gap-2">
-      {!impact && !blocked && <Button className="min-h-[44px]" disabled={locked || pendingLine || changingLineId !== null} onClick={preview}>{previewMutation.isPending ? "Reviewing…" : "Review changes"}</Button>}
+      {!impact && !blocked && <Button className="min-h-[44px]" disabled={locked || headerPending || pendingLine || changingLineId !== null} onClick={preview}>{previewMutation.isPending ? "Reviewing…" : "Review changes"}</Button>}
       {pendingLine && <p className="text-sm">Add the new line to this edit, or cancel it, before reviewing.</p>}
       {changingLineId !== null && <p className="text-sm">Use the new product, or cancel the product change, before reviewing.</p>}
-      {review && !unresolved && !saved && <><Button variant="outline" className="min-h-[44px]" disabled={locked} onClick={() => { setReview(null); setConfirmed(false); approveMutation.reset(); }}>Keep editing</Button><Button className="min-h-[44px] bg-green-700 hover:bg-green-800 text-white" disabled={!confirmed || locked || !!blocked} onClick={approve}>Approve &amp; save PO</Button></>}
+      {review && !unresolved && !saved && <><Button variant="outline" className="min-h-[44px]" disabled={locked} onClick={() => { setReview(null); setConfirmed(false); approveMutation.reset(); }}>Keep editing</Button><Button className="min-h-[44px] bg-green-700 hover:bg-green-800 text-white" disabled={!confirmed || locked || headerPending || !!blocked} onClick={approve}>Approve &amp; save PO</Button></>}
       {unresolved && <Button disabled={approveMutation.isPending} onClick={() => approveMutation.mutate(unresolved)}>{approveMutation.isPending ? "Confirming…" : "Retry saved approval"}</Button>}
       {stale && !unresolved && <Button variant="outline" onClick={onReload}>Discard review and reload PO</Button>}
       </div>
     </div>
-  </div>;
+    </div>
+  </ControlledPurchaseTabs>;
 }
-export function PoQuantityAmendment({ purchaseOrderId, status }: { purchaseOrderId: number; status: string }) {
+export function PoQuantityAmendment({ purchaseOrderId, status, order, revision }: { purchaseOrderId: number; status: string; order: unknown; revision: PoRevision }) {
   const { user } = useAuth();
   const queryClient = useQueryClient();
   const [path, navigate] = useLocation();
   const search = useSearch();
   const editRequests = new URLSearchParams(search).getAll(PO_EDITOR_QUERY_PARAM);
-  const requestedEdit = path === `/purchase-orders/${purchaseOrderId}` && editRequests.length === 1 && editRequests[0] === "1";
+  const sameOrder = path === `/purchase-orders/${purchaseOrderId}` || path === `/procurement/orders/${purchaseOrderId}`;
+  const requestedEdit = sameOrder && editRequests.length === 1 && editRequests[0] === "1";
   const [open, setOpen] = useState(requestedEdit);
   const [busy, setBusy] = useState(false);
   const [editorKey, setEditorKey] = useState(0);
@@ -336,10 +358,10 @@ export function PoQuantityAmendment({ purchaseOrderId, status }: { purchaseOrder
     <Button variant="outline" className="flex-1 sm:flex-none min-h-[44px]" onClick={() => setOpen(true)}>Edit PO</Button>
     <Dialog open={open} onOpenChange={changeOpen}>
       <DialogContent className="flex max-h-[90dvh] flex-col overflow-hidden w-[calc(100vw-2rem)] sm:max-w-6xl" onEscapeKeyDown={(event) => { if (busy) event.preventDefault(); }} onInteractOutside={(event) => { if (busy) event.preventDefault(); }}>
-        <DialogHeader><DialogTitle>Edit purchase order</DialogTitle><DialogDescription>Add or remove line items, change a line's product, edit quantities and prices, then review all changes before administrator approval.</DialogDescription></DialogHeader>
+        <DialogHeader><DialogTitle>Edit purchase order</DialogTitle><DialogDescription>Review changes to this order before approval. Supplier messages and invoices are managed separately.</DialogDescription></DialogHeader>
         {context.isPending && <p>Loading current PO evidence…</p>}
         {context.error && <p role="alert" className="text-sm text-destructive">Could not load correction evidence. {context.error.message}</p>}
-        {context.data && <Editor key={`${storageKey}:${editorKey}`} context={context.data} storageKey={storageKey} setBusy={setBusy} onSaved={refresh} onReload={() => { changeOpen(false); refresh(); }} />}
+        {context.data && <Editor key={`${storageKey}:${editorKey}`} order={order} revision={revision} context={context.data} storageKey={storageKey} setBusy={setBusy} onSaved={refresh} onReload={() => { changeOpen(false); refresh(); }} />}
       </DialogContent>
     </Dialog>
   </>;

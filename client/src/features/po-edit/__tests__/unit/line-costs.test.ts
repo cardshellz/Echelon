@@ -8,28 +8,28 @@ const sleeveLine = {
 describe("PO cost per piece", () => {
   it("splits the packaging total across ordered pieces, preserving small charges", () => {
     expect(linePieceCosts(sleeveLine, 125000)).toEqual([
-      { label: "Product", value: "$0.0050" },
-      { label: "Packaging", value: "$0.000040" },
-      { label: "Total", value: "$0.005040" },
+      { label: "Product", value: "$0.00500" },
+      { label: "Packaging", value: "$0.00004" },
+      { label: "Total", value: "$0.00504" },
     ]);
     const oneCent = { ...sleeveLine, packagingCents: 1, totalCents: 62501 };
     expect(linePieceCosts(oneCent, 125000).map(cost => cost.value))
-      .toEqual(["$0.0050", "$0.00000008", "$0.00500008"]);
-    expect(linePieceCosts(oneCent, 2_147_483_647)[1].value).toBe("<$0.00000001");
+      .toEqual(["$0.00500", "<$0.00001", "$0.00500"]);
+    expect(linePieceCosts(oneCent, 2_147_483_647)[1].value).toBe("<$0.00001");
   });
 
   it("uses exact cents for the total even when the displayed components round down", () => {
     const thirds = { ...sleeveLine, productCents: 1, packagingCents: 1, totalCents: 2 };
     expect(linePieceCosts(thirds, 3).map(cost => cost.value))
-      .toEqual(["$0.00333333", "$0.00333333", "$0.00666667"]);
+      .toEqual(["$0.00333", "$0.00333", "$0.00667"]);
   });
 
   it("accounts for retained discounts and taxes and shows zero packaging", () => {
     expect(linePieceCosts({ ...sleeveLine, packagingCents: 0, discountCents: 200, taxCents: 50, totalCents: 62350 }, 100))
       .toEqual([
-        { label: "Product", value: "$6.2500" }, { label: "Packaging", value: "$0.0000" },
-        { label: "Discount", value: "-$0.0200" }, { label: "Tax", value: "$0.0050" },
-        { label: "Total", value: "$6.2350" },
+        { label: "Product", value: "$6.25000" }, { label: "Packaging", value: "$0.00000" },
+        { label: "Discount", value: "-$0.02000" }, { label: "Tax", value: "$0.00500" },
+        { label: "Total", value: "$6.23500" },
       ]);
   });
 

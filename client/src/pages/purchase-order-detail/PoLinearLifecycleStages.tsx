@@ -69,6 +69,7 @@ interface RelatedReceiptItem {
 }
 
 export interface PoLinearLifecycleStagesProps {
+  section?: "invoices" | "shipments";
   po: any;
   poId: number;
   lines: any[];
@@ -339,7 +340,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
 
   return (
     <div className="space-y-3 min-w-0" data-testid="po-linear-lifecycle">
-      {/* Compact 5-Stage Linear Stepper Strip */}
+      {!props.section && <>
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
         {stages.map((stage) => (
           <a
@@ -490,15 +491,15 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
         </CardContent>
       </Card>
 
-      {/* STAGE 2 & 3 SIDE-BY-SIDE ON WIDE SCREENS, LINEAR STACK ON COMPACT */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-3 min-w-0">
-        {/* STAGE 2: DEPOSITS, BILLS & PAYMENTS */}
+      </>}
+      <div className={props.section ? "min-w-0" : "grid grid-cols-1 xl:grid-cols-2 gap-3 min-w-0"}>
+        {props.section !== "shipments" && (
         <Card id="po-stage-bills" data-testid="po-stage-bills" className="min-w-0">
           <CardContent className="p-4 space-y-3 min-w-0">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 flex-wrap">
-                <StageStateIcon state={stageMap.get("bills")!.state} />
-                <span className="font-semibold text-sm">2. Payments &amp; Vendor Bills</span>
+                {!props.section && <StageStateIcon state={stageMap.get("bills")!.state} />}
+                <span className="font-semibold text-sm">{props.section ? "Bills and advances" : "2. Payments & Vendor Bills"}</span>
                 <Badge variant="outline" className={`text-xs ${stageBadgeStyles(stageMap.get("bills")!.state)}`}>
                   {stageMap.get("bills")!.badgeLabel}
                 </Badge>
@@ -512,14 +513,14 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                       onClick={() => setShowDepositDialog(true)}
                     >
                       <DollarSign className="h-3.5 w-3.5 mr-1" />
-                      Record advance
+                      {props.section ? "Record deposit" : "Record advance"}
                     </Button>
                   )}
                 {canCreatePurchasing &&
                   ["approved", "placed", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status) && (
                     <Button size="sm" variant="outline" onClick={() => void onOpenCreateInvoiceDialog()}>
                       <Plus className="h-3.5 w-3.5 mr-1" />
-                      Record Vendor Bill
+                      {props.section ? "Record bill" : "Record Vendor Bill"}
                     </Button>
                   )}
                 <Button size="sm" variant="ghost" className="text-xs" asChild>
@@ -544,7 +545,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
             {applyAllowed && poDepositsQuery.isSuccess && financialEvidence.isSuccess && coveredCents === null && (
               <p role="alert">Review payment history and supplier details before using an advance.</p>
             )}
-            {financialEvidence.isSuccess && financialEvidence.data.state === "complete" && (() => {
+            {!props.section && financialEvidence.isSuccess && financialEvidence.data.state === "complete" && (() => {
               const currency = financialEvidence.data.currency;
               const poTotalCents = Math.max(0, Math.trunc(Number(po.totalCents || 0)));
               const hasBills = financialEvidence.data.invoiceCount > 0;
@@ -667,7 +668,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
             )}
             {activeInvoices.length > 0 && (
               <div className="space-y-1.5">
-                {activeInvoices.slice(0, 4).map((inv: any) => {
+                {activeInvoices.map((inv: any) => {
                   const invBalance = Number(inv.balanceCents || 0);
                   const canApplyDeposit =
                     applyAllowed && advancesVerified && Number.isSafeInteger(invBalance) &&
@@ -747,13 +748,14 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
           </CardContent>
         </Card>
 
-        {/* STAGE 3: SHIPPING, CONTAINER & FREIGHT / DUTY COSTS */}
+        )}
+        {props.section !== "invoices" && (
         <Card id="po-stage-shipping" data-testid="po-stage-shipping" className="min-w-0">
           <CardContent className="p-4 space-y-3 min-w-0">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 flex-wrap">
-                <StageStateIcon state={stageMap.get("shipping")!.state} />
-                <span className="font-semibold text-sm">3. Shipping &amp; Freight / Duty</span>
+                {!props.section && <StageStateIcon state={stageMap.get("shipping")!.state} />}
+                <span className="font-semibold text-sm">{props.section ? "Inbound shipments and charges" : "3. Shipping & Freight / Duty"}</span>
                 <Badge variant="outline" className={`text-xs ${stageBadgeStyles(stageMap.get("shipping")!.state)}`}>
                   {stageMap.get("shipping")!.badgeLabel}
                 </Badge>
@@ -860,9 +862,10 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
             )}
           </CardContent>
         </Card>
+        )}
       </div>
 
-      {/* STAGE 4 & 5 SIDE-BY-SIDE ON WIDE SCREENS, LINEAR STACK ON COMPACT */}
+      {!props.section && (
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-3 min-w-0">
         {/* STAGE 4: DOCK RECEIVING */}
         <Card id="po-stage-receiving" data-testid="po-stage-receiving" className="min-w-0">
@@ -1003,6 +1006,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
         </Card>
       </div>
 
+      )}
       <PoSeamlessFreightDutyDialog
         open={showSeamlessFreightDialog}
         onOpenChange={setShowSeamlessFreightDialog}

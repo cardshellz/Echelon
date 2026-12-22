@@ -234,6 +234,34 @@ integration.sequential("purchase order entry HTTP and PostgreSQL recovery", () =
     expect(JSON.stringify(changed?.body)).toContain("PO_SUPPLIER_REVIEW_REQUIRED");
   });
 
+  it("saves reviewed delivery, terms and totals once, rolling back a stale total with its lines", async () => {
+    const details = { shipToAddress: "Dock 3", referenceNumber: "REF-1", paymentTermsType: "net",
+      paymentTermsDays: 45, discountCents: 20, shippingCostCents: 30, taxCents: 50, expectedTotalCents: 460 };
+    const body = { ...input(), incoterms: "DDP", draftDetails: details };
+    const original = await create("draft-commercial-source", body);
+    expect(original.po).toMatchObject({ totalCents: 460, referenceNumber: "REF-1", shipToAddress: "Dock 3" });
+    const id = original.po.id;
+    const path = `/api/purchase-orders/${id}/draft`;
+    const save = { ...input(), incoterms: "DDP", expected_updated_at: original.po.updatedAt,
+      draftDetails: { ...details, referenceNumber: null, paymentTermsDays: 60, expectedTotalCents: 470 },
+      lines: [{ ...line(), line_id: original.lines[0].id, packaging_cost_cents: 10 }] };
+    const before = await counts();
+    const rejected = await http("PUT", path, "po-entry:draft-total-rejected", {
+      ...save, draftDetails: { ...save.draftDetails, expectedTotalCents: 460 },
+    });
+    expect(rejected, JSON.stringify(rejected?.body)).toMatchObject({ status: 409, body: { code: "PO_DRAFT_TOTAL_CHANGED" } });
+    expect(await counts()).toEqual(before);
+    const readAmounts = async () => (await pool.query(`SELECT p.reference_number, p.payment_terms_days, p.total_cents,
+      l.line_total_cents FROM procurement.purchase_orders p JOIN procurement.purchase_order_lines l ON p.id = l.purchase_order_id WHERE p.id = $1`, [id])).rows;
+    expect(await readAmounts()).toEqual([{ reference_number: "REF-1", payment_terms_days: 45, total_cents: "460", line_total_cents: "400" }]);
+    const result = await http("PUT", path, "po-entry:draft-commercial", save);
+    expect(result, JSON.stringify(result?.body)).toMatchObject({
+      status: 200, body: { po: { totalCents: 470, referenceNumber: null, paymentTermsDays: 60 } },
+    });
+    expect(await http("PUT", path, "po-entry:draft-commercial", save)).toEqual({ ...result, replayed: "true" });
+    expect(await readAmounts()).toEqual([{ reference_number: null, payment_terms_days: 60, total_cents: "470", line_total_cents: "410" }]);
+  });
+
   it("recovers original draft save after a subsequent edit without overwriting newer state", async () => {
     const original = await create("draft-source"); const id = original.po.id;
     const firstBody = { ...input(), expected_updated_at: original.po.updatedAt, vendor_notes: "First saved terms",
@@ -352,6 +380,24 @@ integration.sequential("purchase order entry HTTP and PostgreSQL recovery", () =
     const prepared = await post(`/api/purchase-orders/${solo.po.id}/send-pdf`, "po-entry:prepare-document", {});
     expect(prepared).toMatchObject({ status: 200, body: { po: { status: "pending_approval" }, pending_approval: true, dispatch_recorded: false, pdf: null } });
     expect(await post(`/api/purchase-orders/${solo.po.id}/send-pdf`, "po-entry:prepare-document", {})).toEqual({ ...prepared, replayed: "true" });
+  });
+
+  it("pins a reviewed duplicate to its source version and replays only that confirmed draft", async () => {
+    const source = await create("duplicate-version-source");
+    const before = await counts();
+    const path = `/api/purchase-orders/${source.po.id}/duplicate`;
+    const payload = { expected_updated_at: source.po.updatedAt };
+    expect(await post(path, "po-entry:duplicate-invalid", { expected_updated_at: null })).toMatchObject({
+      status: 400, body: { code: "PO_DUPLICATE_VERSION_INVALID" },
+    });
+    const first = await post(path, "po-entry:duplicate-pinned", payload);
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    await pool.query("UPDATE procurement.purchase_orders SET updated_at = updated_at + interval '1 second' WHERE id = $1", [source.po.id]);
+    expect(await post(path, "po-entry:duplicate-pinned", payload)).toEqual({ ...first, replayed: "true" });
+    expect(await post(path, "po-entry:duplicate-stale", payload)).toMatchObject({
+      status: 409, body: { code: "PO_DUPLICATE_STALE", details: { purchaseOrderEntryOutcome: "rejected" } },
+    });
+    expect((await counts()).orders).toBe(before.orders + 1);
   });
 
   it("creates one duplicate per intent and preserves identical legitimate requests with distinct keys", async () => {

@@ -179,6 +179,7 @@ export function mapPurchaseOrderWithLinesInput(
     : body?.warehouseId;
   return {
     vendorId: Number(body?.vendor_id ?? body?.vendorId),
+    ...(body?.draftDetails === undefined ? {} : { draftDetails: body.draftDetails }),
     warehouseId: !hasWarehouseId
       ? undefined
       : warehouseIdRaw === null

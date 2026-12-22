@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { poReopenApply, poReopenRequest, poReopenResult } from "@shared/procurement/po-reopen";
+import { readReopenSource, writeReopening } from "../infrastructure/po-reopen.repository";
+import { reviewReopening } from "./po-reopen-review";
 import { deliveryScheduleCommand, deliveryScheduleResult } from "@shared/procurement/po-delivery-schedule";
 import { poSupplierChangeApplySchema, poSupplierChangeRequestSchema, poSupplierChangeResultSchema } from "@shared/procurement/po-supplier-change";
 import { poAmendmentIdSchema } from "@shared/procurement/po-quantity-amendment";
@@ -9,6 +12,8 @@ import { lockInventoryCostGraph } from "../../inventory/cost-evidence.repository
 import { readCommandAuthorityActor } from "../../identity/command-authority.api";
 import { PurchasingError } from "../purchasing/purchasing.types";
 import type { createPurchasingHeaderMutations } from "../purchasing/purchasing-header-mutations";
+import type { PurchasingEntryValidation } from "../purchasing/purchasing-entry-validation";
+import type { PurchasingLifecycleLocks } from "../purchasing/purchasing-lifecycle-locks";
 import type { AmendmentDatabase, AmendmentTransaction as Tx } from "../infrastructure/po-quantity-amendment.repository";
 import { readSupplierSource, writeSupplierRevision } from "../infrastructure/po-supplier-change.repository";
 import { reviewSupplierChange } from "./po-supplier-review";
@@ -16,13 +21,16 @@ import { assertNoPendingSupplierDispatch } from "./po-dispatch.service";
 import { purchaseOrderDraftHeaderPatchSchema } from "./purchase-order-draft-header";
 
 export const revisionCommands = {
+  reopen: { method: "POST", routeTemplate: "/api/purchase-orders/:id/reopen/apply", commandName: "purchase_order.reopen" },
   schedule: { method: "PATCH", routeTemplate: "/api/purchase-orders/:id/delivery-schedule", commandName: "purchase_order.delivery_schedule" },
   supplier: { method: "POST", routeTemplate: "/api/purchase-orders/:id/supplier-change/apply", commandName: "purchase_order.supplier_change" },
   charges: { method: "PATCH", routeTemplate: "/api/purchase-orders/:id/incoterms-charges", commandName: "purchase_order.charges" },
   header: { method: "PATCH", routeTemplate: "/api/purchase-orders/:id", commandName: "purchase_order.header" },
 } as const;
 type Action = keyof typeof revisionCommands;
-type Owners = Pick<ReturnType<typeof createPurchasingHeaderMutations>, "updatePO" | "updateIncotermsAndCharges" | "updateDeliverySchedule">;
+type Owners = Pick<ReturnType<typeof createPurchasingHeaderMutations>, "updatePO" | "updateIncotermsAndCharges" | "updateDeliverySchedule">
+  & Pick<PurchasingEntryValidation, "assertNoDraftLineDownstreamLinks">
+  & Pick<PurchasingLifecycleLocks, "lockLifecycleEconomics">;
 const cents = z.number().int().safe().nonnegative().optional();
 const charges = z.object({
   incoterms: z.string().max(10).nullable().optional(), discountCents: cents, taxCents: cents, shippingCostCents: cents,
@@ -61,7 +69,32 @@ export function createPoRevisionService(db: AmendmentDatabase, now: () => Date, 
     return { source, review: reviewSupplierChange(source, request, actorId, z.date().parse(now())) };
   }
 
+  async function prepareReopening(tx: Tx, poId: number, raw: unknown, actorId: string) {
+    const request = parse(poReopenRequest, raw);
+    await lockInventoryCostGraph(tx);
+    const actor = await requireEditor(tx, actorId, true);
+    if (!actor.permissions.includes("purchasing:approve")) {
+      throw new PurchasingError("An approver must return this purchase to draft.", 403, { code: "PO_APPROVAL_PERMISSION_REQUIRED" });
+    }
+    const source = await readReopenSource(tx, poId);
+    await assertNoPendingSupplierDispatch(tx, poId);
+    const review = reviewReopening(source, request, actorId, z.date().parse(now()));
+    // Reuse the placement and draft-edit checks without repairing any totals in a preview.
+    const economics = await owners.lockLifecycleEconomics(tx, poId,
+      { status: "approved", updatedAtMs: Date.parse(request.expectedUpdatedAt) }, "require_exact");
+    if (economics.totalCents !== source.header.totalCents || economics.subtotalCents !== source.header.subtotalCents) {
+      throw new PurchasingError("The totals disagree with the approved lines. Review the PO before editing.", 409,
+        { code: "PO_REOPEN_TOTALS_CHANGED" });
+    }
+    await owners.assertNoDraftLineDownstreamLinks(tx, source.lines.filter(line => line.status !== "cancelled").map(line => line.id));
+    return { source, review };
+  }
+
   return {
+    previewReopen(id: number, raw: unknown, actorId: string) {
+      const poId = parse(poAmendmentIdSchema, id);
+      return db.transaction(async tx => (await prepareReopening(tx, poId, raw, actorId)).review.preview);
+    },
     preview(id: number, raw: unknown, actorId: string) {
       const poId = parse(poAmendmentIdSchema, id);
       return db.transaction(async tx => (await prepare(tx, poId, raw, actorId)).review.preview);
@@ -78,7 +111,7 @@ export function createPoRevisionService(db: AmendmentDatabase, now: () => Date, 
       // repeat the check with locks in the business transaction.
       const editor = await db.transaction(tx => requireEditor(tx, actorId, false));
       const schedule = action === "schedule" ? parse(deliveryScheduleCommand, raw) : null;
-      if (schedule?.approval && !editor.permissions.includes("purchasing:approve")) {
+      if ((action === "reopen" || schedule?.approval) && !editor.permissions.includes("purchasing:approve")) {
         throw new PurchasingError("A current purchase approval grant is required.", 403, { code: "PO_APPROVAL_PERMISSION_REQUIRED" });
       }
       return runTransactionalFinancialCommand<Tx, unknown>({
@@ -97,6 +130,17 @@ export function createPoRevisionService(db: AmendmentDatabase, now: () => Date, 
           return { kind: "retryable", errorCode: code, errorMessage: "Unable to save changes. Retry the saved request." };
         },
         work: async tx => {
+          if (action === "reopen") {
+            const { previewVersion, ...request } = parse(poReopenApply, raw);
+            const { source, review } = await prepareReopening(tx, poId, request, actorId);
+            if (previewVersion !== review.preview.previewVersion) {
+              throw new PurchasingError("The reviewed details changed. Review this order again.", 409, { code: "PO_REOPEN_STALE" });
+            }
+            const { order, eventId } = await writeReopening(tx, source, review.change);
+            const body = poReopenResult.parse({ purchaseOrderId: order.id, previewVersion, status: order.status,
+              updatedAt: order.updatedAt.toISOString(), revisionNumber: order.revisionNumber });
+            return { httpStatus: 200, resultType: "po_reopen", resultId: eventId, body };
+          }
           if (action === "supplier") {
             const { previewVersion, ...request } = parse(poSupplierChangeApplySchema, raw);
             const { source, review } = await prepare(tx, poId, request, actorId);

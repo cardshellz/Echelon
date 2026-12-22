@@ -87,8 +87,12 @@ async function setup(page: Page, mode: Mode, grant?: "view" | "edit" | "create" 
   await expect(page.getByRole("heading", { name: "TEST-PO-17", level: 1, exact: true })).toBeVisible();
   return { failures, commands, release };
 }
+async function openExternalSend(page: Page) {
+  await page.getByRole("button", { name: "More order actions" }).click();
+  await page.getByRole("menuitem", { name: "Record external send", exact: true }).click();
+}
 async function openConfirm(page: Page) {
-  await page.getByRole("button", { name: "Record external send", exact: true }).first().click();
+  await openExternalSend(page);
   const dialog = page.getByRole("dialog", { name: "Record an external supplier send" });
   await expect(dialog).toContainText("TEST-PO-17");
   await expect(dialog).toContainText("does not send an email");
@@ -104,13 +108,16 @@ async function navigate(page: Page, id: number) {
 for (const grant of ["view", "edit", "create"] as const) {
   test(`external dispatch permission stays independent of email for purchasing:${grant}`, async ({ page }) => {
     const { commands, failures } = await setup(page, "approved_send", grant);
-    const external = page.getByRole("button", { name: "Record external send", exact: true });
+    const external = page.getByRole("menuitem", { name: "Record external send", exact: true });
     const email = page.getByRole("button", { name: "Email PO", exact: true });
     const skip = page.getByRole("button", { name: "Skip sending", exact: true });
     if (grant === "create") await expect(skip).toBeVisible();
     else await expect(skip).toHaveCount(0);
-    if (grant === "create") await expect(external.first()).toBeVisible();
-    else await expect(external.filter({ visible: true })).toHaveCount(0, { timeout: 1000 });
+    await page.getByRole("button", { name: "More order actions" }).click();
+    await expect(page.getByRole("menu", { name: "Order actions" })).toBeVisible();
+    if (grant === "create") await expect(external).toBeVisible();
+    else await expect(external).toHaveCount(0);
+    await page.keyboard.press("Escape");
     if (grant === "edit") await expect(email).toBeVisible();
     else await expect(email).toHaveCount(0);
     await page.goto("/purchase-orders/17?tab=lines");
@@ -408,7 +415,7 @@ test("navigation clears an unsubmitted send attestation instead of applying it t
   await navigate(page, 99);
   await expect(dialog).toBeHidden();
   expect(commands).toEqual([]);
-  await page.getByRole("button", { name: "Record external send", exact: true }).first().click();
+  await openExternalSend(page);
   await expect(dialog).toContainText("TEST-PO-99");
   expect(failures).toEqual([]);
 });
@@ -420,7 +427,7 @@ test("late external-send response cannot close or announce success on a differen
   await expect.poll(() => commands.length).toBe(1);
   await navigate(page, 99);
   await expect(dialog).toBeHidden();
-  await page.getByRole("button", { name: "Record external send", exact: true }).first().click();
+  await openExternalSend(page);
   const response = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/purchase-orders/17/dispatches");
   release(); await (await response).finished();
   await expect(dialog).toContainText("TEST-PO-99");

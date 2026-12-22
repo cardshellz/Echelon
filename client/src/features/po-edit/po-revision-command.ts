@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { poReopenApply, poReopenPreview, poReopenRequest, poReopenResult, type PoReopenRequest } from "@shared/procurement/po-reopen";
 import { deliveryScheduleCommand, deliveryScheduleResult } from "@shared/procurement/po-delivery-schedule";
 import {
   poSupplierChangeApplySchema, poSupplierChangePreviewSchema, poSupplierChangeRequestSchema, poSupplierChangeResultSchema,
@@ -54,6 +55,16 @@ export async function reviewSupplier(source: SupplierSource, change: PoSupplierC
   return { ...terms, previewVersion: parsed.data.previewVersion, preview: parsed.data };
 }
 
+export async function previewReopen(poId: number, change: PoReopenRequest) {
+  const requestBody = poReopenRequest.parse(change);
+  const response = await request(`/api/purchase-orders/${id.parse(poId)}/reopen/preview`, requestBody);
+  const review = poReopenPreview.safeParse(response);
+  if (!review.success || review.data.purchaseOrderId !== poId || review.data.expectedUpdatedAt !== requestBody.expectedUpdatedAt) {
+    throw new Error("This review does not match the order. Reload before returning it to draft.");
+  }
+  return review.data;
+}
+
 const reviewedSupplier = poSupplierChangeApplySchema.extend({ preview: poSupplierChangePreviewSchema }).strict();
 export type ReviewedSupplier = z.infer<typeof reviewedSupplier>;
 const supplierChange = reviewedSupplier.extend({ vendorName: z.string().min(1) }).strict().refine(item =>
@@ -66,6 +77,7 @@ const headerPatch = z.object({
 }).strict().refine(value => Object.values(value).filter(field => field !== undefined).length === 1);
 export type HeaderPatch = z.infer<typeof headerPatch>;
 const changeBody = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("reopen"), purchaseOrderId: id, change: poReopenApply }).strict(),
   z.object({ kind: z.literal("schedule"), purchaseOrderId: id, change: deliveryScheduleCommand }).strict(),
   z.object({ kind: z.literal("supplier"), purchaseOrderId: id, change: supplierChange }).strict(),
   z.object({ kind: z.literal("charges"), purchaseOrderId: id, expectedUpdatedAt: timestamp, patch: headerPatch }).strict(),
@@ -96,6 +108,13 @@ export function revisionStore(storage: () => Persistence, userId: string, purcha
 async function postRevision({ body, key }: ChangeReceipt) {
   const base = `/api/purchase-orders/${body.purchaseOrderId}`;
   const unconfirmed = "The result could not be verified. Retry the saved change to check its original outcome.";
+  if (body.kind === "reopen") {
+    const result = poReopenResult.safeParse(await request(base + "/reopen/apply", body.change, key));
+    if (!result.success || result.data.purchaseOrderId !== body.purchaseOrderId ||
+        result.data.previewVersion !== body.change.previewVersion ||
+        Date.parse(result.data.updatedAt) <= Date.parse(body.change.expectedUpdatedAt)) throw new Error(unconfirmed);
+    return null;
+  }
   if (body.kind === "supplier") {
     const { vendorId, expectedUpdatedAt, reason, previewVersion } = body.change;
     const result = poSupplierChangeResultSchema.safeParse(await request(base + "/supplier-change/apply",

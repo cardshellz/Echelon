@@ -148,8 +148,13 @@ test("separates payment from receipt and traces a price difference to its bill",
   await expect(area.getByRole("region", { name: "Needs attention" })).toContainText("$175.00 above PO");
   await expect(link(page, "Open TEST-INV-71")).toHaveAttribute("href", /^\/ap-invoices\/71\?tab=lines&/);
   const lines = area.getByRole("region", { name: "Unit costs", exact: true });
-  for (const cost of ["$0.5000", "$0.5350", "$0.5750", "$0.110225"]) {
+  for (const cost of ["$0.50000", "$0.53500"]) {
     await expect(lines.getByText(cost, { exact: true }).filter({ visible: true })).toHaveCount(1);
+  }
+  // Old servers can send a pre-shipping total without the component evidence.
+  // Present the verified PO and billed rates, never a misleading landed rate.
+  for (const unsupported of ["$0.57500", "$0.11023"]) {
+    await expect(lines.getByText(unsupported, { exact: true })).toHaveCount(0);
   }
   await page.evaluate(() => document.fonts.ready);
   await page.screenshot({ path: info.outputPath("comparison.png") });
@@ -254,10 +259,10 @@ test("unverified landed costs retain the order, invoices and owner warning, even
   await expect(link(page, "Review bills and payments")).toHaveAttribute("href", /^\/purchase-orders\/17\?tab=payments&/);
   await expect(page.getByRole("region", { name: "Costing", exact: true }).getByRole("link", { name: "Shipments and costs" })).toBeVisible();
   await page.getByRole("button", { name: "Compare Card storage box" }).click();
-  await expect(page.getByRole("region", { name: "Unit costs", exact: true }).getByText("$0.5350", { exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Unit costs", exact: true }).getByText("$0.53500", { exact: true })).toBeVisible();
   await expect(link(page, "Review TEST-INV-71")).toHaveCount(0);
   await expect(link(page, "Open TEST-INV-71")).toHaveCount(0);
-  await expect(page.getByText("$0.5750")).toHaveCount(0);
+  await expect(page.getByText("$0.57500")).toHaveCount(0);
   expect(await page.locator("[data-app-scroll-container]").evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
   expect(failures).toEqual([]);
 });

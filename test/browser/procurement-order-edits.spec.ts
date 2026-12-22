@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { canonicalJson } from "../../shared/utils/canonical-json";
 import type { PoSupplierChangePreview } from "../../shared/procurement/po-supplier-change";
+import type { ProcurementWorkspace } from "../../shared/procurement/workspace";
 import { installFixtures, po } from "./procurement-fixtures";
 import { purchaseEntryFixture, purchasingAuthFixture } from "./procurement-purchase-order-entry-fixtures";
 
@@ -18,7 +19,7 @@ const product = {
   orderQty: 1000, pricingBasis: "per_piece", unitCostMills: 20000, quotedUnitCostMills: 20000,
   totalProductCostCents: 200000, packagingCostCents: 123, discountCents: 333, taxCents: 222, lineTotalCents: 200012, updatedAt: reviewed, unitCostCents: 200, pricingSource: "manual",
 };
-type Scenario = "success" | "stale" | "history" | "lost" | "invalid" | "noGrant";
+type Scenario = "success" | "stale" | "history" | "lost" | "invalid" | "noGrant" | "unified";
 async function setup(page: Page, status: "draft" | "approved" | "sent", scenario: Scenario) {
   const failures = await installFixtures(page);
   const includeFee = status === "approved";
@@ -34,10 +35,38 @@ async function setup(page: Page, status: "draft" | "approved" | "sent", scenario
     expectedDeliveryDate: "2027-01-10T15:34:48.000Z",
   };
   const commands: Array<{ path: string; key: string | undefined; body: Record<string, unknown> }> = [];
+  let openedDraft = false;
   await page.route("**/api/**", async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     if (request.method() === "GET") {
+      if (scenario === "unified" && path === "/api/v1/procurement/orders/17") {
+        // The order owner returns the new draft immediately. The summary can
+        // still carry the approved revision at that instant. Keep that race
+        // deterministic by advancing the summary only on an actual return.
+        const returned = order.status === "draft" && openedDraft;
+        const version = (returned ? "d" : "a").repeat(64);
+        const view: ProcurementWorkspace = {
+          version, approvalReview: null,
+          order: { id: "17", vendorId: "2", vendorName: current.name, poNumber: order.poNumber,
+            status: returned ? "draft" : "approved", physicalStatus: "draft", financialStatus: "unbilled",
+            currency: "USD", totalCents: order.totalCents,
+            lines: [{ id: "8", sku: product.sku, productName: product.productName, orderedPieces: 1000, receivedPieces: 0,
+              cancelledPieces: 0, openPieces: 1000, assignedPieces: 0 }] },
+          balances: { orderedPieces: 1000, receivedPieces: 0, cancelledPieces: 0, openPieces: 1000, assignedPieces: 0,
+            unassignedPieces: 1000, pendingPutawayPieces: 0, billedCents: 0, paidCents: 0, creditedCents: 0,
+            outstandingCents: 0, advanceCents: 0, unappliedAdvanceCents: 0 },
+          sources: { shipments: [], receipts: [], invoices: [], payments: [] },
+          costing: { status: "no_requests", pendingCount: 0 }, exceptions: [],
+          primaryActionId: returned ? "edit" : "review",
+          actions: returned ? [{ id: "edit", owner: "purchasing", label: "Edit draft", href: "/purchase-orders/17/edit" }]
+            : [{ id: "review", owner: "purchasing", label: "Order details", href: "/purchase-orders/17?tab=lifecycle" }],
+          lineCosts: returned ? undefined : { adjustmentCents: 3188, landedIssue: null, lines: [{ lineId: "8", orderCents: 200012,
+            unitMills: null, billing: null, landed: null, components: { source: "order", status: "review_required",
+              pieces: 1000, productCents: 200000, packagingCents: 123, adjustmentCents: -111, inboundCents: null, landedCents: null } }] },
+        };
+        return route.fulfill({ json: view, headers: { ETag: '"' + version + '"', "Preference-Applied": 'include="line-cost-components"' } });
+      }
       if (path === "/api/auth/me") return route.fulfill({ json: {
         ...purchasingAuthFixture, permissions: [...purchasingAuthFixture.permissions, ...(scenario === "noGrant" ? [] : ["purchasing:approve"])],
       } });
@@ -47,7 +76,18 @@ async function setup(page: Page, status: "draft" | "approved" | "sent", scenario
         id: 10, name: product.productName, sku: product.sku,
         variants: [{ id: 20, productId: 10, unitsPerVariant: 1, isActive: true, sku: product.sku, name: "Each" }],
       } });
-      if (path === "/api/purchase-orders/17") return route.fulfill({ json: order });
+      if (path === "/api/purchase-orders/17") {
+        if (order.status === "draft" && page.url().includes("/purchase-orders/17/edit")) openedDraft = true;
+        return route.fulfill({ json: order });
+      }
+      if (path === "/api/purchase-orders/17/quantity-amendment") return route.fulfill({ json: {
+        purchaseOrderId: order.id, vendorId: order.vendorId, currency: "USD", sourceVersion: "a".repeat(64),
+        canApprove: scenario !== "noGrant", blockedReason: null, totalCents: order.totalCents,
+        lines: [{ ...product, name: product.productName, receivedQty: 0, invoicedQty: 0, blockedReason: null,
+          pricing: { basis: "per_piece", quantityPieces: 1000, unitCostMills: 20000 } },
+          { ...fee, name: fee.description, receivedQty: 0, invoicedQty: 0, blockedReason: null,
+            pricing: null, packagingCostCents: 0, totalProductCostCents: 0, taxCents: 0, discountCents: 0 }],
+      } });
       if (path === "/api/purchase-orders/17/workspace") return route.fulfill({ json: {
         purchase: { ...order, vendorName: order.vendor.name, invoicedTotalCents: 0, paidTotalCents: 0,
           outstandingCents: 0, confirmedDeliveryDate: null, actualDeliveryDate: null },
@@ -57,6 +97,15 @@ async function setup(page: Page, status: "draft" | "approved" | "sent", scenario
     }
     const body = request.postDataJSON(), key = request.headers()["idempotency-key"];
     commands.push({ path, key, body });
+    if (path === "/api/purchase-orders/17/reopen/preview") {
+      return route.fulfill({ json: { purchaseOrderId: 17, poNumber: order.poNumber, expectedUpdatedAt: reviewed,
+        previewVersion, revisionNumber: 2, lineCount: 2, totalCents: order.totalCents, currency: "USD" } });
+    }
+    if (path === "/api/purchase-orders/17/reopen/apply") {
+      Object.assign(order, { status: "draft", updatedAt: saved });
+      if (scenario === "lost" && commands.length === 2) return route.abort("failed");
+      return route.fulfill({ json: { purchaseOrderId: 17, status: "draft", revisionNumber: 2, previewVersion, updatedAt: saved } });
+    }
     if (path === "/api/purchase-orders/17/draft") {
       order.updatedAt = saved;
       if (scenario === "stale") {
@@ -68,6 +117,10 @@ async function setup(page: Page, status: "draft" | "approved" | "sent", scenario
         } } });
       }
       order.internalNotes = body.internal_notes;
+      if (body.draftDetails) {
+        const { expectedTotalCents, ...details } = body.draftDetails;
+        Object.assign(order, details, { totalCents: expectedTotalCents });
+      }
       return route.fulfill({ json: purchaseEntryFixture(request, "save-draft", 17, { po: order }) });
     }
     if (path === "/api/purchase-orders/17/supplier-change/preview") {
@@ -90,9 +143,36 @@ async function setup(page: Page, status: "draft" | "approved" | "sent", scenario
     }
     return route.fallback();
   });
-  await page.goto(status === "draft" ? "/purchase-orders/17/edit" : "/purchase-orders/17?tab=lines");
+  await page.goto(scenario === "unified" ? "/procurement/orders/17?tab=costs"
+    : status === "draft" ? "/purchase-orders/17/edit" : "/purchase-orders/17?tab=lines");
   return { failures, commands };
 }
+
+test("delivery, terms, charges and notes travel together in one reviewed draft save", async ({ page }) => {
+  const { commands, failures } = await setup(page, "draft", "success");
+  const save = page.getByRole("button", { name: "Save draft", exact: true }).filter({ visible: true }).first();
+  await page.getByRole("tab", { name: "Order details" }).click();
+  await page.getByLabel("Delivery destination").fill("Dock 3");
+  await page.locator("#po-payment-days").fill("60");
+  await page.getByRole("tab", { name: "Charges & discounts" }).click();
+  await page.getByLabel("Supplier freight (USD)").fill("13.00");
+  await expect(save).toBeDisabled();
+  await page.getByLabel("Supplier freight (USD)").fill("12.00");
+  await page.getByLabel("Discount (USD)", { exact: true }).fill("3.62");
+  await expect(page.getByLabel("Current draft amounts")).toContainText("$2,011.00");
+  await page.getByRole("tab", { name: "Notes & references" }).click();
+  await page.getByLabel("Supplier reference", { exact: true }).fill("Quote 301");
+  await page.getByRole("tab", { name: "Line items" }).click();
+  await expect(page.getByTestId("draft-total")).toHaveText("$2,011.00");
+  expect(commands).toEqual([]);
+  await save.click();
+  await expect.poll(() => commands.length).toBe(1);
+  expect(commands[0].body.draftDetails).toEqual({
+    shipToAddress: "Dock 3", paymentTermsDays: 60, referenceNumber: "Quote 301",
+    discountCents: 362, expectedTotalCents: 201100,
+  });
+  expect(failures).toEqual([]);
+});
 
 for (const scenario of ["success", "stale"] as const) {
   test(`draft preserves untouched line and header evidence on a note change (${scenario})`, async ({ page }) => {
@@ -102,7 +182,7 @@ for (const scenario of ["success", "stale"] as const) {
     await expect(page.getByTestId("draft-total")).toHaveText("$2,012.00");
     await expect(page.getByTestId("line-total-0")).toHaveText("$2,000.12");
     await expect(page.getByText(/Terms: net 45/)).toBeVisible();
-    await page.getByText("Advanced options", { exact: true }).click();
+    await page.getByRole("tab", { name: "Notes & references" }).click();
     const notes = page.getByPlaceholder("For internal reference (not printed)");
     await expect(notes).toHaveValue("Move to rack 3");
     await notes.fill("Move to rack 7");
@@ -115,6 +195,7 @@ for (const scenario of ["success", "stale"] as const) {
       lines: [expect.objectContaining({ line_id: 8, vendor_sku: "SUP-777", notes: "Ship upright", vendor_product_id: 53, packaging_cost_cents: 123 })],
     } });
     expect(commands[0].body).not.toHaveProperty("shipping_cost_cents");
+    expect(commands[0].body).not.toHaveProperty("draftDetails");
     expect(commands[0].body).not.toHaveProperty("lines.0.catalogWrite");
     expect(commands[0].body).not.toHaveProperty("lines.0.discount_cents");
     expect(commands[0].body).not.toHaveProperty("lines.0.tax_cents");
@@ -254,3 +335,65 @@ test("approved order hides supplier changes and header edits without approval ac
   expect(commands).toEqual([]);
   expect(failures).toEqual([]);
 });
+
+test("cancel returns to the originating order tab without writing", async ({ page }) => {
+  const { commands, failures } = await setup(page, "draft", "success");
+  await page.goto("/purchase-orders/17?tab=receipts");
+  await page.getByRole("link", { name: "Edit PO", exact: true }).click();
+  await page.getByRole("tab", { name: "Charges & discounts" }).click();
+  await page.getByRole("button", { name: "Cancel", exact: true }).filter({ visible: true }).first().click();
+  await expect(page).toHaveURL(/\/purchase-orders\/17\?tab=receipts(?:&|$)/);
+  expect(commands).toEqual([]);
+  expect(failures).toEqual([]);
+});
+
+for (const scenario of ["success", "lost", "unified"] as const) {
+  test(`approved editor opens the full draft only after reviewed return to draft (${scenario})`, async ({ page }) => {
+    const { commands, failures } = await setup(page, "approved", scenario);
+    await page.getByRole("button", { name: "Edit PO", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Edit purchase order" });
+    await expect(dialog.getByLabel("Line 1 costs per piece").locator("dd")).toHaveText(["$2.00000", "$0.00123", "$2.00012"]);
+    const table = dialog.getByRole("table", { name: "Edit PO lines" });
+    expect(await table.evaluate(node => node.parentElement!.scrollWidth <= node.parentElement!.clientWidth + 1)).toBe(true);
+    await dialog.getByRole("tab", { name: "Order details" }).click();
+    await expect(dialog.getByRole("button", { name: "Edit delivery dates" })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Change supplier" })).toBeVisible();
+    await dialog.getByRole("tab", { name: "Charges & discounts" }).click();
+    await expect(dialog).toContainText("$12.00");
+    await dialog.getByRole("tab", { name: "Notes & references" }).click();
+    await expect(dialog).toContainText("Call before shipping");
+    expect(commands).toEqual([]);
+    const reason = "Supplier confirmed a revised destination";
+    await dialog.getByLabel("Reason for reopening").fill(reason);
+    await dialog.getByRole("button", { name: "Review reopening" }).click();
+    await expect(dialog).toContainText("This removes approval");
+    await expect(dialog).toContainText("$2,032.00");
+    expect(commands).toHaveLength(1);
+    expect(commands[0].body).toEqual({ reason, expectedUpdatedAt: reviewed });
+    await dialog.getByRole("button", { name: "Return to draft", exact: true }).click();
+    if (scenario === "lost") {
+      await expect(dialog.getByRole("button", { name: "Retry saved return to draft" })).toBeVisible();
+      await page.goto("/purchase-orders/17/edit");
+      await page.getByRole("button", { name: "Retry saved return to draft" }).click();
+      await expect.poll(() => commands.length).toBe(3);
+      expect(commands[2]).toEqual(commands[1]);
+    } else {
+      await expect(page).toHaveURL(/\/purchase-orders\/17\/edit(?:\?|$)/);
+      expect(commands).toHaveLength(2);
+    }
+    expect(commands[1].key).toBeTruthy();
+    expect(commands[1].body).toEqual({ reason, expectedUpdatedAt: reviewed, previewVersion });
+    await page.getByRole("tab", { name: "Order details" }).click();
+    await expect(page.getByLabel("Delivery destination")).toBeEditable();
+    if (scenario === "unified") {
+      await page.getByRole("button", { name: "Cancel", exact: true }).filter({ visible: true }).first().click();
+      await expect(page).toHaveURL(/\/procurement\/orders\/17\?tab=costs/);
+      // A draft has no active cost comparison. Return to its own workspace
+      // and its draft action, never to a stale approved comparison.
+      await expect(page.getByRole("link", { name: "Edit draft", exact: true })).toBeVisible();
+      await expect(page.getByRole("tab", { name: "Unit costs", exact: true })).toHaveCount(0);
+      expect(commands).toHaveLength(2);
+    }
+    expect(failures).toEqual([]);
+  });
+}

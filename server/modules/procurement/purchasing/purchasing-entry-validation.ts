@@ -1115,6 +1115,8 @@ export function createPurchasingEntryValidation(
       payment_terms_days: po.paymentTermsDays ?? null,
       payment_terms_type: po.paymentTermsType ?? null,
       ship_from_address: po.shipFromAddress ?? null,
+      ship_to_address: po.shipToAddress ?? null,
+      reference_number: po.referenceNumber ?? null,
       subtotal_cents: po.subtotalCents ?? 0,
       discount_cents: po.discountCents ?? 0,
       tax_cents: po.taxCents ?? 0,

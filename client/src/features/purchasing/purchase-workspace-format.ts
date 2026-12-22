@@ -41,13 +41,13 @@ export function formatWorkspaceStatus(value: string | null): string {
 }
 
 /** Mills are integer 1/10000-dollar amounts; never round a lot unit to cents. */
-export function formatWorkspaceMills(mills: number | null, currency: string | null): string {
+export function formatWorkspaceMills(mills: number | null, currency: string | null, digits: 4 | 5 = 4): string {
   if (mills === null) return "Not recorded";
   if (!Number.isSafeInteger(mills)) throw new RangeError("Workspace money must be safe integer mills.");
   const amount = BigInt(mills);
   const absolute = amount < BigInt(0) ? -amount : amount;
   const whole = (absolute / BigInt(10000)).toLocaleString("en-US");
-  const fraction = (absolute % BigInt(10000)).toString().padStart(4, "0");
+  const fraction = (absolute % BigInt(10000)).toString().padStart(4, "0").padEnd(digits, "0");
   const sign = amount < BigInt(0) ? "-" : "";
   return currency === "USD" ? `${sign}$${whole}.${fraction}` : `${sign}${whole}.${fraction} ${currency?.trim() || "(currency not recorded)"}`;
 }

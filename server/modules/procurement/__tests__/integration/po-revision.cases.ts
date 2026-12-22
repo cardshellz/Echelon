@@ -3,6 +3,7 @@ import type { Pool } from "pg";
 import { beforeEach, describe, expect, it } from "vitest";
 import { requestLocalHttp } from "../../../../__tests__/helpers/local-http";
 import { poSupplierChangePreviewSchema } from "@shared/procurement/po-supplier-change";
+import { poReopenPreview } from "@shared/procurement/po-reopen";
 
 export function purchaseRevisionCases(fixture: () => { pool: Pool; url: string }) {
   describe("reviewed PO revisions", () => {
@@ -27,11 +28,103 @@ export function purchaseRevisionCases(fixture: () => { pool: Pool; url: string }
     });
     async function send(path: string, body: unknown, key = randomUUID(), id = 2) {
       const response = await requestLocalHttp(`${fixture().url}/api/purchase-orders/${id}${path}`, {
-        method: path.startsWith("/supplier") ? "POST" : "PATCH",
+        method: path.startsWith("/supplier") || path.startsWith("/reopen") ? "POST" : "PATCH",
         headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(body),
       });
       return { status: response.status, body: await response.json(), replayed: response.headers.get("Idempotency-Replayed") };
     }
+    const reopen = { expectedUpdatedAt, reason: "Update the destination before placing" };
+    async function reviewReturn() {
+      const response = await send("/reopen/preview", reopen);
+      expect(response).toMatchObject({ status: 200, body: { purchaseOrderId: 2, lineCount: 1, totalCents: 1100 } });
+      return { ...reopen, previewVersion: poReopenPreview.parse(response.body).previewVersion };
+    }
+    it("returns an untouched PO to draft once, preserves the approved snapshot and rechecks authority on replay", async () => {
+      const body = await reviewReturn();
+      const key = randomUUID();
+      const result = await send("/reopen/apply", body, key);
+      expect(result).toMatchObject({ status: 200, body: { status: "draft", revisionNumber: 1, previewVersion: body.previewVersion } });
+      expect(await send("/reopen/apply", body, key)).toMatchObject({ ...result, replayed: "true" });
+      expect((await pool.query("SELECT * FROM procurement.po_events WHERE po_id=2")).rows).toMatchObject([{
+        event_type: "returned_to_draft", actor_id: "admin-user", payload_json: { reason: reopen.reason,
+          before: { header: { approvedBy: "admin-user", status: "approved" }, lines: [{ id: 12 }] },
+          after: { header: { approvedBy: null, approvedAt: null, status: "draft", totalCents: 1100 }, lines: [{ id: 12 }] } },
+      }]);
+      await pool.query("DELETE FROM identity.auth_role_permissions WHERE permission_id=1");
+      expect((await send("/reopen/apply", body, key)).status).toBe(403);
+    });
+    it("binds the review to the original reason and lines and rejects concurrent returns", async () => {
+      const body = await reviewReturn();
+      expect((await send("/reopen/apply", { ...body, reason: "Different terms requested" })).status).toBe(409);
+      await pool.query("UPDATE procurement.purchase_order_lines SET notes='changed' WHERE id=12");
+      expect((await send("/reopen/apply", body)).status).toBe(409);
+      const updated = await reviewReturn();
+      const results = await Promise.all([send("/reopen/apply", updated), send("/reopen/apply", updated)]);
+      expect(results.map(result => result.status).sort()).toEqual([200, 409]);
+    });
+    it.each([
+      `INSERT INTO procurement.po_email_outbox(purchase_order_id,idempotency_key,request_hash,to_email,subject,
+         html_body,message_id,created_by,document_contract_version,document_hash,document_source_revision,document_purpose)
+       VALUES(2,'test-held',repeat('a',64),'test@example.test','test','terms','held@example.test','admin-user',
+         1,encode(sha256(convert_to('terms','UTF8')),'hex'),repeat('b',64),'current_copy');
+       INSERT INTO procurement.po_dispatch_documents(purchase_order_id,actor_id,source_revision,document_json,html_body,html_hash)
+         VALUES(2,'admin-user',repeat('b',64),jsonb_build_object('sourceRevision',repeat('b',64),
+           'purpose','current_copy','purchaseOrderId',2),'terms',encode(sha256(convert_to('terms','UTF8')),'hex'));
+       INSERT INTO procurement.po_dispatch_actions(purchase_order_id,actor_id,command_key,request_hash,kind,intent,document_id,email_id)
+         SELECT 2,'admin-user','test-held',repeat('a',64),'email','initial',d.id,e.id
+         FROM procurement.po_dispatch_documents d JOIN procurement.po_email_outbox e USING(purchase_order_id)
+         WHERE d.purchase_order_id=2;
+       UPDATE procurement.po_email_outbox SET document_hold_reason='LEGACY_DOCUMENT_UNVERIFIED',document_held_at=now()
+         WHERE purchase_order_id=2`,
+      "INSERT INTO procurement.po_landed_costs(purchase_order_id,cost_type,amount_cents) VALUES (2,'freight',500)",
+      "INSERT INTO procurement.po_events(po_id,event_type,actor_type) VALUES(2,'supplier_send_skipped','user')",
+      "UPDATE procurement.purchase_order_lines SET received_qty=1 WHERE id=12",
+      "UPDATE procurement.purchase_order_lines SET cancelled_qty=1 WHERE id=12",
+      "UPDATE procurement.purchase_orders SET metadata='{\"source\":\"automatic_recommendation_handoff\"}' WHERE id=2",
+    ])("rejects new commitments after preview (%s)", async sql => {
+      const body = await reviewReturn();
+      await pool.query(sql);
+      expect(await send("/reopen/apply", body)).toMatchObject({ status: 409, body: { details: { code: "PO_REOPEN_COMMITTED" } } });
+      expect((await pool.query("SELECT status FROM procurement.purchase_orders WHERE id=2")).rows).toEqual([{ status: "approved" }]);
+    });
+    it("rolls back draft status, history and approval on an audit failure, then permits same-key retry", async () => {
+      const body = await reviewReturn();
+      const key = randomUUID();
+      await pool.query(`CREATE OR REPLACE FUNCTION procurement.reopen_test_fail() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'Injected audit failure'; END; $$;
+        CREATE TRIGGER amendment_test_failure BEFORE INSERT ON procurement.po_events
+          FOR EACH ROW EXECUTE FUNCTION procurement.reopen_test_fail()`);
+      try {
+        expect((await send("/reopen/apply", body, key)).status).toBeGreaterThanOrEqual(500);
+      } finally {
+        await pool.query("DROP TRIGGER amendment_test_failure ON procurement.po_events; DROP FUNCTION procurement.reopen_test_fail()");
+      }
+      expect((await pool.query("SELECT status,approved_by FROM procurement.purchase_orders WHERE id=2")).rows)
+        .toEqual([{ status: "approved", approved_by: "admin-user" }]);
+      expect((await pool.query("SELECT * FROM procurement.po_status_history WHERE purchase_order_id=2")).rows).toHaveLength(0);
+      // Respect the command owner's backoff instead of modifying a retry timestamp.
+      await expect.poll(async () => {
+        const result = await pool.query("SELECT next_attempt_at <= clock_timestamp() AS eligible FROM public.financial_command_results WHERE idempotency_key=$1", [key]);
+        return result.rows[0]?.eligible;
+      }, { timeout: 10000 }).toBe(true);
+      expect((await send("/reopen/apply", body, key)).status).toBe(200);
+    });
+    it("rejects unsafe or inconsistent money without modifying the approved header", async () => {
+      await pool.query("UPDATE procurement.purchase_orders SET total_cents=1001 WHERE id=2");
+      expect(await send("/reopen/preview", reopen)).toMatchObject({ status: 409, body: { details: { code: "PO_REOPEN_TOTALS_CHANGED" } } });
+      await pool.query("UPDATE procurement.purchase_orders SET total_cents=9007199254740993 WHERE id=2");
+      expect(await send("/reopen/preview", reopen)).toMatchObject({ status: 409, body: { details: { code: "PO_REOPEN_UNSAFE_AMOUNT" } } });
+      expect((await pool.query("SELECT status,total_cents FROM procurement.purchase_orders WHERE id=2")).rows)
+        .toEqual([{ status: "approved", total_cents: "9007199254740993" }]);
+    });
+    it("retains a prior draft deletion in audit without counting it as editable", async () => {
+      await pool.query(`INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,product_id,product_name,
+        order_qty,unit_cost_cents,status,cancelled_qty,updated_at) VALUES (13,2,2,1,'Old line',10,100,'cancelled',10,'2026-10-01')`);
+      const body = await reviewReturn();
+      expect((await send("/reopen/apply", body)).status).toBe(200);
+      expect((await pool.query("SELECT payload_json FROM procurement.po_events WHERE po_id=2")).rows[0].payload_json.before.lines)
+        .toMatchObject([{ id: 12 }, { id: 13, status: "cancelled" }]);
+    });
     const preview = "/supplier-change/preview";
     const apply = "/supplier-change/apply";
     async function review() {

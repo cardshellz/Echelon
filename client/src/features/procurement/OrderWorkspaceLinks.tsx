@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { createContext, useContext, type ReactNode } from "react";
 import { Link, useLocation } from "wouter";
 import { ArrowRight, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -7,6 +7,27 @@ import { orderDetails, orderDetailSearch } from "@/lib/procurement-order-list";
 import type { ProcurementWorkspace, WorkspaceAction, WorkspaceActionId } from "@shared/procurement/workspace";
 import { workspaceLink } from "./order-workspace";
 
+// Only translate same-purchase links while the owner is already mounted.
+// All other documents retain their validated destination and return journey.
+export const IntegratedOrder = createContext<string | null>(null);
+
+export function orderSectionHref(id: string | null, path: string, search: string, href: string) {
+  if (!id || path !== "/procurement/orders/" + id) return null;
+  const [target, query] = href.split("?");
+  if (target !== "/purchase-orders/" + id) return null;
+  const destination = new URLSearchParams(query);
+  const tab = destination.get("tab");
+  const section = destination.get("review") === "costing" ? "costs"
+    : tab === "payments" ? "invoices" : tab === "lifecycle" ? "lines" : tab;
+  if (!section || !["lines", "invoices", "shipments", "receipts", "exceptions", "costs", "history"].includes(section)) return null;
+  const params = new URLSearchParams(search);
+  params.delete("focus");
+  params.delete("review");
+  params.set("tab", section);
+  if (destination.get("review") === "costing") params.set("review", "costing");
+  return path + "?" + params.toString();
+}
+
 const linkStyle = "inline-flex min-h-11 items-center gap-1 rounded-sm text-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
 export function OwnerLink({ href, focus, primary, children }: {
@@ -14,6 +35,10 @@ export function OwnerLink({ href, focus, primary, children }: {
 }) {
   const [path, navigate] = useLocation();
   const search = useProcurementSearch();
+  const local = orderSectionHref(useContext(IntegratedOrder), path, search, href);
+  if (local) return <Link href={local} data-order-focus={focus} className={linkStyle}>
+    {children}<ChevronRight aria-hidden="true" className="size-4 shrink-0" />
+  </Link>;
   const { origin, destination } = workspaceLink(path, search, href, focus);
   const link = (
     <Link href={destination} data-order-focus={focus} className={primary ? undefined : linkStyle}

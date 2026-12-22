@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft, RotateCw } from "lucide-react";
 import { Link } from "wouter";
 import { Button } from "@/components/ui/button";
@@ -9,14 +9,18 @@ import { useProcurementNavigation, useProcurementSearch } from "@/hooks/use-proc
 import { useAuth } from "@/lib/auth";
 import { orderListReturnHref } from "@/lib/procurement-order-list";
 import { actionDestinations } from "@shared/procurement/workspace";
+import PurchaseOrderDetail from "./PurchaseOrderDetail";
 
 export default function ProcurementOrder() {
   const { user, permissions, hasPermission } = useAuth();
+  const client = useQueryClient();
   const navigation = useProcurementNavigation();
   const search = useProcurementSearch();
   const id = navigation.record?.kind === "order" ? navigation.record.id : null;
   const order = useQuery({
-    queryKey: ["/api/v1/procurement/orders", id, user?.id, permissions],
+    // The purchase owner's invalidation refreshes the entire read model, including
+    // invoices, advances and cost sources. Scope cached authority to the operator.
+    queryKey: [`/api/purchase-orders/${id}`, "workspace", user?.id, permissions],
     enabled: id !== null && !!user?.id,
     queryFn: ({ signal }) => loadOrderWorkspace(String(id), signal),
     gcTime: 0,
@@ -43,13 +47,15 @@ export default function ProcurementOrder() {
         </Link>
         {!failure || failure.retryable ? (
           <Button type="button" variant="ghost" className="min-h-11" aria-disabled={order.isFetching}
-            onClick={() => { if (!order.isFetching) void order.refetch(); }}>
+            onClick={() => {
+              if (!order.isFetching) void client.invalidateQueries({ queryKey: [`/api/purchase-orders/${id}`] });
+            }}>
             <RotateCw aria-hidden="true" />
             {failure ? "Retry order" : "Refresh"}
           </Button>
         ) : null}
       </nav>
-      {order.isFetching ? (
+      {order.isFetching && (!order.data || !!failure) ? (
         <p role="status" className="text-muted-foreground">Loading order…</p>
       ) : failure ? (
         <div role="alert">
@@ -62,6 +68,8 @@ export default function ProcurementOrder() {
             </Button>
           )}
         </div>
+      ) : order.data?.lineCosts && order.data.lineCosts.lines.every(line => line.components) ? (
+        <PurchaseOrderDetail key={id} workspace={order.data} />
       ) : order.data ? <OrderWorkspace view={order.data} /> : null}
     </div>
   );

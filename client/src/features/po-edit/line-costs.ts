@@ -27,13 +27,15 @@ interface LineAmounts {
 
 // An average is a display value only. Preserve small charges on large orders
 // and never recompute the total from rounded component rates.
-function average(cents: number, pieces: number): string {
-  const amount = formatLandedCostPerPiece(cents, pieces, "USD", 8);
+export function formatPoEditorUnitCost(cents: number, pieces: number, currency = "USD"): string {
+  const amount = formatLandedCostPerPiece(cents, pieces, currency, 5);
   if (amount === null) return "—";
-  if (cents !== 0 && /^-?\$0\.00000000$/.test(amount)) {
-    return cents < 0 ? ">−$0.00000001" : "<$0.00000001";
+  // A cent has 1,000 display increments of $0.00001. Flag any nonzero
+  // amount below half an increment instead of presenting it as free.
+  if (cents !== 0 && BigInt(Math.abs(cents)) * BigInt(2000) < BigInt(pieces)) {
+    return (cents < 0 ? ">" : "<") + amount.replace(/0\.00000$/, "0.00001");
   }
-  return amount.replace(/(\.\d{4})0000$/, "$1").replace(/(\.\d{6})00$/, "$1");
+  return amount;
 }
 
 export function linePieceCosts(amounts: LineAmounts, pieces: number) {
@@ -45,5 +47,5 @@ export function linePieceCosts(amounts: LineAmounts, pieces: number) {
   if (amounts.discountCents) items.push({ label: "Discount", cents: -amounts.discountCents });
   if (amounts.taxCents) items.push({ label: "Tax", cents: amounts.taxCents });
   items.push({ label: "Total", cents: amounts.totalCents });
-  return items.map(({ label, cents }) => ({ label, value: average(cents, pieces) }));
+  return items.map(({ label, cents }) => ({ label, value: formatPoEditorUnitCost(cents, pieces) }));
 }

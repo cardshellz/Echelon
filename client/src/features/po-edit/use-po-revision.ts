@@ -41,10 +41,10 @@ export function usePoRevision(purchaseOrderId: number | null) {
   return {
     pending, saved: current?.saved, error: current?.error, refresh,
     blocked: !canEdit || !current || !!current.error || !!current.saved || pending,
-    async submit(body: ChangeReceipt["body"], retry?: ChangeReceipt) {
+    async submit(body: ChangeReceipt["body"], retry?: ChangeReceipt, onReopened?: () => void) {
       if (!canEdit || !current || !store || active.current !== store || running.current.has(store) ||
           body.purchaseOrderId !== purchaseOrderId || ((body.kind === "supplier" && body.change.preview.requiresReapproval ||
-          body.kind === "schedule" && body.change.approval) &&
+          body.kind === "reopen" || body.kind === "schedule" && body.change.approval) &&
           !hasPermission("purchasing", "approve"))) throw new Error("Verify this order and your purchasing access.");
       if (!retry && store.read()) throw new Error("Confirm the saved change first.");
       const saved = retry ?? store.acquire(body, () => crypto.randomUUID());
@@ -53,6 +53,9 @@ export function usePoRevision(purchaseOrderId: number | null) {
       refresh();
       try {
         const result = await executeRevision(store, saved);
+        // A verified return to draft removes the approved workspace on refresh.
+        // Transition to its editor while the originating tab is still mounted.
+        if (saved.body.kind === "reopen" && active.current === store) onReopened?.();
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${purchaseOrderId}`] }),
           queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${purchaseOrderId}/history`] }),

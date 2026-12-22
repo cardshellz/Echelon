@@ -306,6 +306,19 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .ec-order-tabs [role="tab"] {
+    min-height: 2.75rem;
+    border-radius: 0;
+    border-bottom: 2px solid transparent;
+    color: var(--ec-muted);
+  }
+
+  .ec-order-tabs [role="tab"][data-state="active"] {
+    color: hsl(var(--primary));
+    border-bottom-color: currentColor;
+    box-shadow: none;
+  }
+
   .ec-order-progress {
     border: 1px solid var(--ec-rule);
     border-radius: var(--ec-radius-panel);
@@ -487,6 +500,28 @@
     font-size: var(--ec-caption);
     font-weight: 550;
     border-block: 1px solid var(--ec-rule);
+  }
+
+  .ec-component-costs .ec-unit-row {
+    grid-template-columns: minmax(0, 1fr) 6.25rem 7rem 9.25rem 7.5rem 1rem;
+    gap: .5rem;
+    overflow-wrap: anywhere;
+  }
+
+  .ec-component-costs[data-adjustments="true"] .ec-unit-row {
+    grid-template-columns: minmax(0, 1fr) 5.5rem 6rem 6.25rem 7.25rem 6.25rem 1rem;
+  }
+
+  @container (max-width: 47rem) {
+    .ec-component-costs .ec-unit-row,
+    .ec-component-costs[data-adjustments="true"] .ec-unit-row {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      text-align: left;
+    }
+
+    .ec-component-costs .ec-unit-row > svg {
+      grid-column: 2;
+    }
   }
 
   .ec-product-sku {

@@ -109,6 +109,10 @@ export type OrderCompletion = z.infer<typeof orderCompletionSchema>;
 // An opt-in staff read. The default v1 response, agent scope and approval
 // precondition do not change when the overview requests cost comparisons.
 export const lineCostPreference = 'include="line-costs"';
+// Older clients reject unknown response fields. Negotiate the richer projection
+// independently, without changing their preference or the default v1 response.
+export const lineComponentPreference = 'include="line-cost-components"';
+export type WorkspaceCostRead = boolean | "components";
 const signedAmount = z.number().int().safe();
 const lineBilling = z.object({
   invoiceIds: z.array(workspaceId).min(1),
@@ -121,10 +125,43 @@ const lineBilling = z.object({
 }).strict();
 export type WorkspaceLineBilling = z.infer<typeof lineBilling>;
 
+/** Amounts are extended costs in cents, never rounded per-piece rates. The
+ * selected cost owner determines the common coverage and supplier source. */
+export const workspaceCostComponentsSchema = z.object({
+  source: z.enum(["order", "invoice", "receipt"]),
+  status: z.enum(["estimate", "shipping_pending", "review_required", "cancelled"]),
+  pieces: z.number().int().positive().safe().nullable(),
+  productCents: metric,
+  packagingCents: metric,
+  packagingIncluded: z.literal(true).optional(),
+  adjustmentCents: signedAmount.nullable(),
+  inboundCents: signedAmount.nullable(),
+  landedCents: signedAmount.nullable(),
+}).strict().superRefine((line, ctx) => {
+  const { productCents, packagingCents, adjustmentCents, inboundCents, landedCents, pieces } = line;
+  const supplier = [productCents, packagingCents, adjustmentCents];
+  const amounts = [...supplier, inboundCents, landedCents];
+  if (line.packagingIncluded && packagingCents !== 0) {
+    ctx.addIssue({ code: "custom", message: "Included packaging cannot also be priced separately" });
+  }
+  if (line.status === "estimate") {
+    if (!pieces || !amounts.every(Number.isSafeInteger)
+      || BigInt(productCents!) + BigInt(packagingCents!) + BigInt(adjustmentCents!) + BigInt(inboundCents!) !== BigInt(landedCents!)) {
+      ctx.addIssue({ code: "custom", message: "Unit cost components must reconcile to the landed amount" });
+    }
+  } else if (landedCents !== null
+    || (line.status === "shipping_pending" && (!pieces || !supplier.every(Number.isSafeInteger) || inboundCents !== null))
+    || (line.status === "cancelled" && (pieces !== null || amounts.some(value => value !== null)))) {
+    ctx.addIssue({ code: "custom", message: "Unsupported unit costs must not be presented as estimates" });
+  }
+});
+export type WorkspaceCostComponents = z.infer<typeof workspaceCostComponentsSchema>;
+
 const workspaceLineCosts = z.object({
   lines: z.array(z.object({
     lineId: workspaceId, orderCents: signedAmount.nullable(), unitMills: signedAmount.nullable(),
     billing: lineBilling.nullable(),
+    components: workspaceCostComponentsSchema.optional(),
     landed: z.object({ totalCents: signedAmount, pieces: z.number().int().safe().positive() }).strict().nullable(),
   }).strict()),
   landedIssue: label.nullable(),
@@ -155,6 +192,9 @@ export const procurementWorkspaceSchema = workspaceSnapshotSchema.extend({
     const lines = new Map(view.order.lines.map(line => [line.id, line]));
     const invoices = new Set(view.sources.invoices.filter(invoice => invoice.status !== "voided").map(invoice => invoice.id));
     const costs = view.lineCosts.lines;
+    if (costs.some(row => row.components) && costs.some(row => !row.components)) {
+      ctx.addIssue({ code: "custom", message: "Component coverage must include every order line" });
+    }
     if (costs.length !== lines.size || new Set(costs.map(line => line.lineId)).size !== costs.length) {
       ctx.addIssue({ code: "custom", message: "Line costs must cover each purchase line exactly once" });
     }
@@ -164,6 +204,13 @@ export const procurementWorkspaceSchema = workspaceSnapshotSchema.extend({
       if (!line || (row.landed && view.lineCosts.landedIssue)) {
         ctx.addIssue({ code: "custom", message: "Line costs disagree with the order or invoice evidence" });
         continue;
+      }
+      const components = row.components;
+      if (components && (components.status === "estimate"
+        ? !row.landed || components.pieces !== row.landed.pieces || components.landedCents !== row.landed.totalCents ||
+          view.lineCosts.adjustmentCents !== 0 || view.order.currency !== "USD"
+        : row.landed !== null)) {
+        ctx.addIssue({ code: "custom", message: "Unit costs disagree with the cost owner's estimate" });
       }
       if (!bill) continue;
       if (bill.unmatchedPieces > bill.billedPieces) {

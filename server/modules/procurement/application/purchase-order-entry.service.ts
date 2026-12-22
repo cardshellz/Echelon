@@ -78,6 +78,9 @@ export async function executePurchaseOrderEntry(tx: PurchaseOrderEntryTransactio
   }
   if (command.action === "create") {
     if (payload.lines !== undefined && !Array.isArray(payload.lines)) throw new PurchasingError("lines must be an array", 400);
+    if (payload.draftDetails !== undefined && (!Array.isArray(payload.lines) || !payload.lines.length)) {
+      throw new PurchasingError("Add a line before saving commercial terms.", 400, { code: "PO_DRAFT_DETAILS_INVALID" });
+    }
     po = Array.isArray(payload.lines) && payload.lines.length > 0
       ? await ports.create(tx, mapPurchaseOrderWithLinesInput(payload, false), actorId)
       : await createEmpty(tx, payload, actorId, ports);
@@ -89,6 +92,17 @@ export async function executePurchaseOrderEntry(tx: PurchaseOrderEntryTransactio
     po = updated.po;
     for (const line of updated.lines) if (line.clientId !== undefined) clientIds.set(line.id, line.clientId);
   } else if (command.action === "duplicate") {
+    // Legacy callers duplicate the current PO. A user who reviewed a specific
+    // revision must never copy newer terms after waiting on the source locks.
+    if (payload.expected_updated_at !== undefined) {
+      const version = z.string().datetime({ offset: true }).safeParse(payload.expected_updated_at);
+      if (!version.success || !Number.isFinite(Date.parse(version.data))) {
+        throw new PurchaseOrderEntryError("PO_DUPLICATE_VERSION_INVALID", "A valid source order timestamp is required.", 400);
+      }
+      if (!before || before.po.updatedAt.getTime() !== Date.parse(version.data)) {
+        throw new PurchaseOrderEntryError("PO_DUPLICATE_STALE", "The purchase order changed. Review it again before duplicating.", 409);
+      }
+    }
     const overrides: { vendorId?: number; expectedDeliveryDate?: Date | null } = {};
     if (payload.vendor_id !== undefined || payload.vendorId !== undefined) {
       const vendorId = Number(payload.vendor_id ?? payload.vendorId);

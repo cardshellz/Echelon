@@ -4,6 +4,13 @@ import { formatWorkspaceMoney } from "@/features/purchasing/purchase-workspace-f
 import { exactMoneyAsInput } from "@/lib/exact-money-input";
 import { draftLineCents, draftTotals, retainedCharges, type RetainedCharges } from "@/features/po-edit/draft-totals";
 import { MetricStrip } from "@/components/ui/workspace";
+import { Tabs, TabsContent } from "@/components/ui/tabs";
+import { DraftDeliveryTerms, DraftOrderCharges, PoEditorSections } from "@/features/po-edit/PoEditorSections";
+import { ReopenPurchaseOrder } from "@/features/procurement/ReopenPurchaseOrder";
+import { usePoRevision } from "@/features/po-edit/use-po-revision";
+import { poAmendmentIdSchema } from "@shared/procurement/po-quantity-amendment";
+import { draftOptions, evaluateDraftOptions, type DraftOptions } from "@/features/po-edit/draft-options";
+import { INCOTERMS_LIST } from "@shared/procurement/po-draft-details";
 import { FinancialCommandRequestError } from "@/lib/financial-command";
 import { useAuth } from "@/lib/auth";
 import { PurchaseOrderEntryRecoveryNotice } from "@/features/purchasing/PurchaseOrderEntryRecovery";
@@ -21,18 +28,16 @@ import { linePieceCosts, packagingChange } from "@/features/po-edit/line-costs";
 //   Vendor section: combobox typeahead + terms strip
 //   Lines editor: inline rows with product typeahead, qty, unit cost, total
 //   Totals: subtotal computed
-//   Advanced collapsible: PO type, priority, expected delivery, incoterms
-//       (incoterms only rendered when vendor.country !== 'US' AND
-//       hide_incoterms_domestic === false), vendor notes, internal notes.
+//   Current drafts expose the complete editor. New orders keep the same
+//   details, charges and notes sections under Advanced options.
 //
 // Keyboard (per spec §14):
 //   Cmd+S   — Save draft
 //   Cmd+Enter — Save & Review
 //   Esc     — Cancel (with confirm if dirty)
 //
-// Per-unit cost carries 4-decimal precision via mills (1/10000 of a dollar).
-// Everything else (line totals, PO totals) stays in cents. Floats are never
-// used for currency.
+// Quoted rates keep their four stored decimals. Display-only five-place
+// averages are derived from the exact line totals, never written back.
 
 import { useEffect, useMemo, useRef, useState, type WheelEvent } from "react";
 import {
@@ -45,7 +50,7 @@ import {
 import { PoLineType, PO_LINE_TYPES } from "@shared/schema/procurement.schema";
 import { useLocation, useParams } from "wouter";
 import { useProcurementSearch } from "@/hooks/use-procurement-navigation";
-import { parseProcurementJourney, procurementBackHref, procurementChildHref } from "@/lib/procurement-navigation";
+import { parseProcurementJourney, PO_EDITOR_QUERY_PARAM, procurementBackHref } from "@/lib/procurement-navigation";
 import { useQuery, useQueries, useMutation } from "@tanstack/react-query";
 
 import { Card, CardContent } from "@/components/ui/card";
@@ -919,6 +924,7 @@ function emptyLine(lineType: PoLineType = "product"): LineDraft {
 }
 
 type EditorSnapshotInput = {
+  options: DraftOptions;
   vendorId: number | null;
   lines: LineDraft[];
   poType: string;
@@ -947,17 +953,22 @@ function PurchaseOrderEditor() {
   const { toast } = useToast();
   const purchaseEntry = usePurchaseOrderEntry();
   const [readbackRequired, setReadbackRequired] = useState(false);
-  const [location, navigate] = useLocation();
+  const [, navigate] = useLocation();
   const params = useParams<{ id?: string }>();
   const isEditMode = Boolean(params?.id);
-  const editId = params?.id ? Number(params.id) : null;
+  const requestedId = poAmendmentIdSchema.safeParse(Number(params?.id));
+  const editId = requestedId.success && String(requestedId.data) === params?.id ? requestedId.data : null;
+  const revision = usePoRevision(editId);
   const editorSearch = useProcurementSearch();
   const editorJourney = parseProcurementJourney(editorSearch);
   const origin = editorJourney.trail.at(-1) ?? editorJourney.purchase;
-  const fromOverview = origin?.kind === "order" && origin.id === editId;
-  const orderDetailHref = (id: number) => fromOverview && id === editId
-    ? procurementChildHref(location, editorSearch, `/purchase-orders/${id}?tab=lifecycle`)
+  const fromOrder = (origin?.kind === "order" || origin?.kind === "purchase") && origin.id === editId;
+  const orderDetailHref = (id: number) => fromOrder && id === editId
+    ? procurementBackHref(editorSearch, `/purchase-orders/${id}`)
     : `/purchase-orders/${id}`;
+  // A bare, direct draft URL intentionally redirects back to this editor.
+  // Use an explicit document tab when invoking a separate header action.
+  const draftActionHref = (id: number) => fromOrder ? orderDetailHref(id) : `/purchase-orders/${id}?tab=lines`;
 
   // ── Query params (preload) ────────────────────────────────────────────
   const queryString = typeof window !== "undefined" ? window.location.search : "";
@@ -988,6 +999,8 @@ function PurchaseOrderEditor() {
   const [vendorNotes, setVendorNotes] = useState("");
   const [internalNotes, setInternalNotes] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [editorSection, setEditorSection] = useState("items");
+  const [options, setOptions] = useState(() => draftOptions());
 
   const [dirty, setDirty] = useState(false);
   const saving = purchaseEntry.pending;
@@ -1001,6 +1014,7 @@ function PurchaseOrderEditor() {
     setSelectedVendor(null); setLines([]); setVendorOpen(false);
     setPoType("standard"); setPriority("normal"); setExpectedDeliveryDate("");
     setIncoterms(""); setVendorNotes(""); setInternalNotes("");
+    setOptions(draftOptions()); setEditorSection("items");
     setReadbackRequired(false); loadedVersionRef.current = null;
     snapshotRef.current = "";
   }, [purchaseEntry.operatorId]);
@@ -1013,6 +1027,7 @@ function PurchaseOrderEditor() {
   useEffect(() => {
     // Capture baseline after the first render completes.
     snapshotRef.current = buildEditorSnapshot({
+      options,
       vendorId: selectedVendor?.id ?? null,
       lines,
       poType,
@@ -1027,6 +1042,7 @@ function PurchaseOrderEditor() {
 
   useEffect(() => {
     const current = buildEditorSnapshot({
+      options,
       vendorId: selectedVendor?.id ?? null,
       lines,
       poType,
@@ -1038,6 +1054,7 @@ function PurchaseOrderEditor() {
     });
     setDirty(current !== snapshotRef.current);
   }, [
+    options,
     selectedVendor,
     lines,
     poType,
@@ -1156,6 +1173,7 @@ function PurchaseOrderEditor() {
     if (!preload) return;
     if (preload.vendor && !selectedVendor) {
       setSelectedVendor(preload.vendor);
+      setOptions(draftOptions(preload.vendor ?? {}));
       if (preload.vendor.defaultIncoterms) setIncoterms(preload.vendor.defaultIncoterms);
     }
     if (preload.lines?.length > 0 && lines.length === 0) {
@@ -1229,7 +1247,7 @@ function PurchaseOrderEditor() {
     enabled: isEditMode && Boolean(editId) && !!purchaseEntry.operatorId && !dirty,
     retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false, gcTime: 0,
   });
-  const editorBlocked = entryBlocked || draftStale || reloadingDraft ||
+  const editorBlocked = entryBlocked || draftStale || reloadingDraft || revision.pending || !!revision.error || !!revision.saved ||
     (isEditMode && (!existingPo || Boolean(existingPoError) || existingPo.id !== editId));
   const immutableExistingPo = isEditMode &&
     isImmutableRecommendationPurchaseOrder(existingPo);
@@ -1243,7 +1261,10 @@ function PurchaseOrderEditor() {
     if (!canUseFullPurchaseOrderEditor(existingPo)) {
       // Non-drafts and recommendation-owned economic snapshots are managed
       // from detail, where lifecycle actions do not require a replacement PUT.
-      navigate(orderDetailHref(existingPo.id));
+      const detail = orderDetailHref(existingPo.id);
+      const amendment = !isImmutableRecommendationPurchaseOrder(existingPo)
+        && ["approved", "placed", "sent", "acknowledged", "partially_received", "received", "closed"].includes(existingPo.status);
+      navigate(amendment ? detail + (detail.includes("?") ? "&" : "?") + PO_EDITOR_QUERY_PARAM + "=1" : detail, { replace: true });
       return;
     }
     const nextVendor = existingPo.vendor ? {
@@ -1359,6 +1380,7 @@ function PurchaseOrderEditor() {
     const loadedVersion = existingPo.updatedAt ? String(existingPo.updatedAt) : null;
     loadedVersionRef.current = loadedVersion;
     snapshotRef.current = buildEditorSnapshot({
+      options: draftOptions(existingPo),
       vendorId: nextVendor?.id ?? null,
       lines: nextLines,
       poType: nextPoType,
@@ -1369,6 +1391,7 @@ function PurchaseOrderEditor() {
       internalNotes: nextInternalNotes,
     });
     setSelectedVendor(nextVendor);
+    setOptions(draftOptions(existingPo));
     setPoType(nextPoType);
     setPriority(nextPriority);
     setExpectedDeliveryDate(nextExpectedDeliveryDate);
@@ -1381,12 +1404,17 @@ function PurchaseOrderEditor() {
   }, [existingPo, reloadCount]);
 
   // ── Totals ────────────────────────────────────────────────────────────
+  const optionsReview = useMemo(() => {
+    if (isEditMode && !canUseFullPurchaseOrderEditor(existingPo)) return { patch: {}, error: null };
+    return evaluateDraftOptions(options, draftOptions(existingPo ?? selectedVendor ?? {}),
+      showIncotermsField ? incoterms : existingPo?.incoterms ?? "");
+  }, [options, existingPo, selectedVendor, showIncotermsField, incoterms, isEditMode]);
   const totals = useMemo(() => {
     const incomplete = lines.some(line => line.lineType === "product" && line.productId &&
       (line.packagingError || (!line.hasExplicitPricing && !line.preserveLegacyPricing) ||
         !line.pricingDraft || !evaluatePoLinePricingDraft(line.pricingDraft).normalized));
-    return incomplete ? null : draftTotals(lines, existingPo);
-  }, [lines, existingPo]);
+    return incomplete || optionsReview.error ? null : draftTotals(lines, { ...existingPo, ...optionsReview.patch });
+  }, [lines, existingPo, optionsReview]);
 
   // ── Receive As options ───────────────────────────────────────
   //
@@ -1567,7 +1595,7 @@ function PurchaseOrderEditor() {
   const hasLineErrors = Object.keys(lineErrors).length > 0;
   const hasNoLines = lines.length === 0;
   const noVendor = !selectedVendor;
-  const canSave = !!totals && !editorBlocked && !immutableExistingPo && !saving && !hasLineErrors && !hasNoLines && !noVendor;
+  const canSave = !!totals && totals.totalCents >= 0 && !editorBlocked && !immutableExistingPo && !saving && !hasLineErrors && !hasNoLines && !noVendor;
   const canSaveDraft = canSave && (!isEditMode || dirty);
   const isSoloFastTrack = settings?.requireApproval !== true;
   const firstValidationHint = noVendor
@@ -1579,7 +1607,8 @@ function PurchaseOrderEditor() {
             const idx = lines.findIndex((l) => Boolean(lineErrors[l.clientId]));
             return idx >= 0 ? `Line ${idx + 1}: ${lineErrors[lines[idx].clientId]}` : "Fix line errors to continue";
           })()
-        : !totals ? "Check the amounts. The draft exceeds the supported range." : null;
+        : optionsReview.error ?? (!totals ? "Check the amounts. The draft exceeds the supported range."
+        : totals.totalCents < 0 ? "Review the discounts. The order total cannot be negative." : null);
 
   // ── Dirty nav prompt ──────────────────────────────────────────────────
   useEffect(() => {
@@ -1686,6 +1715,8 @@ function PurchaseOrderEditor() {
       }
       const body = {
         vendor_id: selectedVendor.id,
+        ...(Object.keys(optionsReview.patch).length > 0 && totals
+          ? { draftDetails: { ...optionsReview.patch, expectedTotalCents: totals.totalCents } } : {}),
         po_type: poType,
         priority,
         expected_delivery_date: deliveryDateForSave(expectedDeliveryDate, existingPo?.expectedDeliveryDate),
@@ -1814,7 +1845,7 @@ function PurchaseOrderEditor() {
   }
 
   async function handleSave(prepareForSupplier: boolean) {
-    if (!totals || editorBlocked || (isEditMode && !prepareForSupplier && !dirty)) return;
+    if (!canSave || !totals || (isEditMode && !prepareForSupplier && !dirty)) return;
     if (immutableExistingPo) {
       if (existingPo?.id) navigate(orderDetailHref(existingPo.id));
       return;
@@ -1875,7 +1906,7 @@ function PurchaseOrderEditor() {
       const ok = window.confirm("Discard this PO? Unsaved changes will be lost.");
       if (!ok) return;
     }
-    navigate(fromOverview ? procurementBackHref(editorSearch, "/purchase-orders") : "/purchase-orders");
+    navigate(fromOrder ? procurementBackHref(editorSearch, "/purchase-orders") : "/purchase-orders");
   }
 
   // ── Keyboard shortcuts ────────────────────────────────────────────────
@@ -1899,7 +1930,7 @@ function PurchaseOrderEditor() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dirty, selectedVendor, lines, poType, priority, expectedDeliveryDate, incoterms, vendorNotes, internalNotes, editorBlocked, purchaseEntry.operatorId]);
+  }, [dirty, selectedVendor, lines, poType, priority, expectedDeliveryDate, incoterms, vendorNotes, internalNotes, options, canSave, editorBlocked, purchaseEntry.operatorId]);
 
   // ── Lines helpers ─────────────────────────────────────────────────────
   function updateLine(clientId: string, patch: Partial<LineDraft>) {
@@ -1916,6 +1947,12 @@ function PurchaseOrderEditor() {
   }
 
   // ── Render ────────────────────────────────────────────────────────────
+  if (isEditMode && editId === null) {
+    return <div className="space-y-3">
+      <p role="alert">This purchase order link is invalid. Select an order to edit.</p>
+      <Button variant="outline" onClick={() => navigate("/purchase-orders")}>Purchase orders</Button>
+    </div>;
+  }
   if (immutableExistingPo) {
     return (
       <div className="p-6 text-center text-muted-foreground">
@@ -1943,7 +1980,7 @@ function PurchaseOrderEditor() {
           </h1>
           <div className="text-sm text-muted-foreground">
             Draft {dirty ? "· unsaved changes" : "· saved"}
-            {fromOverview && " · Cancel to return to the order overview"}
+            {fromOrder && " · Cancel to return to the order"}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -1974,6 +2011,11 @@ function PurchaseOrderEditor() {
         </div>
       </div>
 
+      {revision.error && <p role="alert" className="text-destructive">{revision.error}</p>}
+      {isEditMode && existingPo?.status === "draft" && existingPo.id === editId && revision.saved &&
+        (revision.saved.body.kind === "reopen"
+          ? <ReopenPurchaseOrder recoveryOnly revision={revision} poId={existingPo.id} updatedAt={existingPo.updatedAt} disabled={dirty} />
+          : <Button type="button" variant="outline" onClick={() => navigate(draftActionHref(existingPo.id))}>Resolve saved order change</Button>)}
       <fieldset disabled={editorBlocked} className="min-w-0 space-y-2 md:space-y-3">
       {/* Vendor card */}
       <Card>
@@ -1986,7 +2028,8 @@ function PurchaseOrderEditor() {
             </div>
             <Button type="button" className="min-h-11" variant="outline" disabled={dirty || !editId || editorBlocked}
               onClick={() => {
-                const detail = procurementChildHref(location, editorSearch, `/purchase-orders/${editId}?tab=lifecycle`);
+                if (!editId) return;
+                const detail = draftActionHref(editId);
                 navigate(detail + (detail.includes("?") ? "&" : "?") + "changeSupplier=1");
               }}>
               Change supplier
@@ -2025,6 +2068,7 @@ function PurchaseOrderEditor() {
                         value={String(v.id)}
                         onSelect={() => {
                           if (selectedVendor?.id !== v.id) {
+                            setOptions(draftOptions(v));
                             setLines((current) =>
                               current.map((line) => ({
                                 ...line,
@@ -2089,6 +2133,7 @@ function PurchaseOrderEditor() {
           )}
           {isEditMode && existingPo && <MetricStrip aria-label="Saved order amounts" metrics={[
             { label: "Saved total", value: formatWorkspaceMoney(existingPo.totalCents, existingPo.currency) },
+            { label: "New total", value: formatWorkspaceMoney(totals?.totalCents ?? null, existingPo.currency) },
             { label: "Shipping", value: formatWorkspaceMoney(existingPo.shippingCostCents ?? null, existingPo.currency) },
             { label: "Tax", value: formatWorkspaceMoney(existingPo.taxCents ?? null, existingPo.currency) },
             { label: "Discount", value: formatWorkspaceMoney(existingPo.discountCents ?? null, existingPo.currency) },
@@ -2097,6 +2142,9 @@ function PurchaseOrderEditor() {
       </Card>
 
       {/* Lines editor */}
+      <Tabs value={editorSection} onValueChange={setEditorSection}>
+      {isEditMode && <PoEditorSections disabled={editorBlocked} />}
+      <TabsContent forceMount value="items" className={isEditMode ? "data-[state=inactive]:hidden" : ""}>
       <Card className="overflow-hidden">
         <CardContent className="p-0">
           <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2 sm:py-2.5">
@@ -2336,7 +2384,7 @@ function PurchaseOrderEditor() {
             {totals && existingPo && (
               <div className="mt-2 space-y-1 border-t pt-2 text-sm" aria-label="Draft total with order charges">
                 <p className="text-xs text-muted-foreground">
-                  Includes saved shipping, tax and discount when calculating the order total.
+                  Includes supplier shipping, tax and discounts.
                 </p>
                 <p className="font-semibold">Draft total{" "}
                   <span data-testid="draft-total" className="tabular-nums">{formatWorkspaceMoney(totals.totalCents, existingPo.currency)}</span>
@@ -2348,19 +2396,19 @@ function PurchaseOrderEditor() {
         </CardContent>
       </Card>
 
-      {/* Advanced */}
-      <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
-        <Card>
-          <CardContent className="px-2 py-1">
-            <CollapsibleTrigger asChild>
-              <Button variant="ghost" className="w-full justify-between">
-                <span>Advanced options</span>
-                <ChevronDown
-                  className={`h-4 w-4 transition-transform ${advancedOpen ? "rotate-180" : ""}`}
-                />
-              </Button>
-            </CollapsibleTrigger>
-            <CollapsibleContent className="mt-3 space-y-3">
+      </TabsContent>
+      <Collapsible open={isEditMode || advancedOpen} onOpenChange={open => {
+        setAdvancedOpen(open);
+        setEditorSection(open ? "details" : "items");
+      }}>
+        {!isEditMode && <CollapsibleTrigger asChild>
+          <Button variant="outline" className="w-full justify-between">
+            <span>Advanced options</span><ChevronDown className="h-4 w-4" />
+          </Button>
+        </CollapsibleTrigger>}
+        <CollapsibleContent>
+          {!isEditMode && <PoEditorSections includeLines={false} disabled={editorBlocked} />}
+          <TabsContent value="details" className="space-y-3 rounded-xl border p-4">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <Label>PO type</Label>
@@ -2389,8 +2437,9 @@ function PurchaseOrderEditor() {
                   </Select>
                 </div>
                 <div>
-                  <Label>Expected delivery</Label>
+                  <Label htmlFor="draft-delivery">Requested delivery</Label>
                   <Input
+                    id="draft-delivery"
                     type="date"
                     value={expectedDeliveryDate}
                     onChange={(e) => setExpectedDeliveryDate(e.target.value)}
@@ -2399,13 +2448,13 @@ function PurchaseOrderEditor() {
               </div>
               {showIncotermsField && (
                 <div>
-                  <Label>Incoterms</Label>
+                  <Label htmlFor="draft-incoterms">Incoterms</Label>
                   <Select value={incoterms} onValueChange={setIncoterms}>
-                    <SelectTrigger>
+                    <SelectTrigger id="draft-incoterms">
                       <SelectValue placeholder="Select..." />
                     </SelectTrigger>
                     <SelectContent>
-                      {["EXW", "FCA", "FOB", "CFR", "CIF", "CPT", "CIP", "DAP", "DPU", "DDP"].map(
+                      {INCOTERMS_LIST.map(
                         (t) => (
                           <SelectItem key={t} value={t}>
                             {t}
@@ -2416,9 +2465,29 @@ function PurchaseOrderEditor() {
                   </Select>
                 </div>
               )}
+            <DraftDeliveryTerms values={options} onChange={setOptions} disabled={editorBlocked} />
+          </TabsContent>
+          <TabsContent value="charges">
+            <DraftOrderCharges values={options} onChange={setOptions} incoterms={incoterms} disabled={editorBlocked}
+              extra={<Button type="button" variant="outline" disabled={!selectedVendor} onClick={() => {
+                addLine("fee"); setEditorSection("items"); setAdvancedOpen(false);
+              }}>Add fee line</Button>}
+              summary={totals ? <MetricStrip aria-label="Current draft amounts" metrics={[
+                { label: "Line subtotal", value: formatCents(totals.subtotalCents) },
+                { label: "New total", value: formatCents(totals.totalCents) },
+              ]} /> : <p className="text-sm text-muted-foreground">{firstValidationHint}</p>} />
+          </TabsContent>
+          <TabsContent value="notes" className="space-y-3 rounded-xl border p-4">
               <div>
-                <Label>Vendor notes</Label>
+                <Label htmlFor="draft-reference">Supplier reference</Label>
+                <Input id="draft-reference" maxLength={100} value={options.referenceNumber}
+                  placeholder="Quote or contract number"
+                  onChange={e => setOptions({ ...options, referenceNumber: e.target.value })} />
+              </div>
+              <div>
+                <Label htmlFor="draft-vendor-notes">Vendor notes</Label>
                 <Textarea
+                  id="draft-vendor-notes"
                   rows={2}
                   value={vendorNotes}
                   onChange={(e) => setVendorNotes(e.target.value)}
@@ -2426,18 +2495,19 @@ function PurchaseOrderEditor() {
                 />
               </div>
               <div>
-                <Label>Internal notes</Label>
+                <Label htmlFor="draft-internal-notes">Internal notes</Label>
                 <Textarea
+                  id="draft-internal-notes"
                   rows={2}
                   value={internalNotes}
                   onChange={(e) => setInternalNotes(e.target.value)}
                   placeholder="For internal reference (not printed)"
                 />
               </div>
-            </CollapsibleContent>
-          </CardContent>
-        </Card>
+          </TabsContent>
+        </CollapsibleContent>
       </Collapsible>
+      </Tabs>
 
       </fieldset>
       {/* Sticky action bar on mobile */}
