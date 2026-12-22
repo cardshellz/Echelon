@@ -612,7 +612,7 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
       </div>
 
       {shopifySelectable && ebaySelectable && onboarding.storeConnections.includedLimit >= 2 && (
-        <p className="mt-3 text-sm text-zinc-600">
+        <p className="mt-3 text-sm text-muted-foreground">
           You can connect one eBay store and one Shopify store. Choose a marketplace to manage it.
         </p>
       )}
@@ -638,7 +638,7 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
       )}
 
       {disconnectedSellers.length > 0 && !emailCodeSent && (
-        <div className="mt-4 space-y-3 rounded-md border border-zinc-200 p-4 text-sm">
+        <div className="mt-4 space-y-3 rounded-md border border-border p-4 text-sm">
           <p>To reconnect a previous store, sign in to eBay with the same seller account.</p>
           {disconnectedSellers.map(seller => (
             <div key={seller.storeConnectionId} className="space-y-1">
@@ -651,7 +651,7 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
               >
                 Reconnect {connectionDisplayName(seller)}
               </Button>
-              <p className="break-all text-xs text-zinc-500">eBay account ID {seller.externalAccountId}</p>
+              <p className="break-all text-xs text-muted-foreground">eBay account ID {seller.externalAccountId}</p>
             </div>
           ))}
           <p>For a new seller account, use Connect eBay below.</p>
@@ -693,7 +693,7 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
         disabled={connectDisabled}
         className={activeOAuthIntent === "change_store" && !emailCodeSent
           ? "mt-5 h-10 w-full gap-2 sm:w-auto"
-          : "mt-5 h-11 w-full gap-2 bg-[#C060E0] hover:bg-[#a94bc9]"}
+          : "mt-5 h-11 w-full gap-2"}
         onClick={() => {
           if (emailCodeSent) {
             void startOAuth(activeOAuthIntent, activeOAuthTargetStoreConnectionId);
