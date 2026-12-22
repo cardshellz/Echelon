@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { getFlowTrace } from "../../application/flow-trace.service";
+import { getFlowTrace, getWmsShipmentReviewTrace } from "../../application/flow-trace.service";
 
 const dialect = new PgDialect();
 
@@ -217,5 +217,35 @@ describe("getFlowTrace :: ingestion stage vs recovered webhook failures", () => 
     expect(writeback?.status).toBe("failed");
     expect(writeback?.detail).toContain("1/2 shipped shipments confirmed");
     expect(trace.diverged?.stage).toBe("Written back to channel");
+  });
+});
+
+
+describe("exact WMS shipment review trace", () => {
+  it("reads only the exact WMS order and bounded shipment flags without history", async () => {
+    const queries: Array<{ sql: string; params: unknown[] }> = [];
+    const trace = await getWmsShipmentReviewTrace(fakeDb([{rows: [{
+      order_id: 212875, warehouse_status: "ready", manual_hold: false, edit_locked: true,
+      shipment_id: 300, status: "queued", held: false, requires_review: true,
+      review_reason: "shipstation_push_retry_exhausted", shipping_engine: "shipstation",
+      has_tracking: false, has_shipped: false, customer_name: "must not project",
+    }]}], queries), 212875);
+    expect(trace).toEqual({
+      found: true, orderId: 212875, order: {status: "ready", manualHold: false, editLocked: true},
+      shipments: [{id: 300, status: "queued", held: false, requiresReview: true,
+        reviewReason: "shipstation_push_retry_exhausted", shippingEngine: "shipstation",
+        hasTracking: false, hasShipped: false}], truncated: false,
+    });
+    expect(queries).toHaveLength(3);
+    expect(queries[0].sql).toContain("READ ONLY");
+    expect(queries[1].sql).toContain("statement_timeout");
+    expect(queries[2].params).toEqual([212875]);
+    expect(queries[2].sql).toContain("LIMIT 101");
+    expect(queries[2].sql).not.toMatch(/webhook|customer_name|order_edit_operation_id AS/);
+  });
+
+  it("distinguishes absent WMS order from an order with no shipments", async () => {
+    expect(await getWmsShipmentReviewTrace(fakeDb([{rows: []}]), 1)).toMatchObject({found: false, shipments: []});
+    expect(await getWmsShipmentReviewTrace(fakeDb([{rows: [{order_id: 1, shipment_id: null}]}]), 1)).toMatchObject({found: true, shipments: []});
   });
 });
