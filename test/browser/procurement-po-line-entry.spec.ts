@@ -65,9 +65,9 @@ test("a piece quote and a packaging total stay separate on save and reload", asy
   const costs = page.getByLabel("Line 1 costs per piece").locator("dd");
   await expect(page.getByLabel("Line 1 unit price")).toHaveValue("0.0050");
   await packaging.fill("5.00");
-  await expect(costs).toHaveText(["$0.0050", "$0.000040", "$0.005040"]);
+  await expect(costs).toHaveText(["$0.00500", "$0.00004", "$0.00504"]);
   await page.getByLabel("Line 1 order quantity").fill("100000");
-  await expect(costs).toHaveText(["$0.0050", "$0.000050", "$0.005050"]);
+  await expect(costs).toHaveText(["$0.00500", "$0.00005", "$0.00505"]);
   await expect(packaging).toHaveValue("5.00");
   await page.getByLabel("Line 1 order quantity").fill("125000");
   await save(page).click();
@@ -78,7 +78,7 @@ test("a piece quote and a packaging total stay separate on save and reload", asy
     packaging_cost_cents: 500,
   }]);
   await expect(packaging).toHaveValue("5.00");
-  await expect(costs).toHaveText(["$0.0050", "$0.000040", "$0.005040"]);
+  await expect(costs).toHaveText(["$0.00500", "$0.00004", "$0.00504"]);
   await expect(page.getByTestId("totals-subtotal")).toHaveText("$630.00");
   expect(failures).toEqual([]);
 });
@@ -155,10 +155,10 @@ test("a long receiving case fits the order editor and exact quoted totals surviv
   await expect(price).toHaveValue("0.0050");
   await expect(page.getByTestId("totals-subtotal")).toHaveText("$625.00");
   await checkFit();
-  await expect(breakdown.locator("dd")).toHaveText(["$0.0050", "$0.0000", "$0.0050"]);
+  await expect(breakdown.locator("dd")).toHaveText(["$0.00500", "$0.00000", "$0.00500"]);
   await packaging.fill("5.00");
   await expect(page.getByTestId("totals-subtotal")).toHaveText("$630.00");
-  const unitCosts = ["$0.0050", "$0.000040", "$0.005040"];
+  const unitCosts = ["$0.00500", "$0.00004", "$0.00504"];
   await expect(breakdown.locator("dd")).toHaveText(unitCosts);
   await packaging.blur();
   await checkFit();
@@ -209,7 +209,7 @@ test("a long receiving case fits the order editor and exact quoted totals surviv
   await expect(table.getByText(/\$625\.01 kept/)).toBeVisible();
   await byTotal.click();
   await expect(total).toHaveValue("625.01");
-  await expect(breakdown.locator("dd")).toHaveText(["$0.00500008", "$0.000040", "$0.00504008"]);
+  await expect(breakdown.locator("dd")).toHaveText(["$0.00500", "$0.00004", "$0.00504"]);
   await expect(page.getByTestId("totals-subtotal")).toHaveText("$630.01");
   await packaging.fill("5.009");
   await expect(save(page)).toBeDisabled();

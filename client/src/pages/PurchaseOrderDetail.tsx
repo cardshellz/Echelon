@@ -25,6 +25,13 @@ import { useDeliverySchedule } from "./purchase-order-detail/use-delivery-schedu
 import { procurementScheduleDateInput } from "@/lib/procurement-schedule-date";
 import { PurchaseApprovalRetryAvailable, type PurchaseApprovalIntent, type PurchaseApprovalRecovery } from "@/lib/purchase-approval-command";
 import { reviewedApproval } from "@/features/procurement/approval-review";
+import type { ProcurementWorkspace } from "@shared/procurement/workspace";
+import { resolveCurrentPhysicalStatus } from "@shared/procurement/purchase-order-status";
+import { OrderProgress, UnifiedOrder } from "@/features/procurement/UnifiedOrder";
+import { OrderCostLines } from "@/features/procurement/OrderCostLines";
+import { OrderUnitCosts } from "@/features/procurement/OrderUnitCosts";
+import { SupplierCreditLink } from "@/features/purchasing/SupplierCreditLink";
+import { SupplierReturnLink } from "@/features/purchasing/SupplierReturnLink";
 import { loadOrderWorkspace } from "@/features/procurement/order-workspace";
 import { parseSupplierPreparationResult } from "@/lib/supplier-dispatch";
 import { dispatchLabels } from "@/lib/supplier-dispatch-command";
@@ -71,7 +78,12 @@ import { filterReceiptsForPurchaseOrder } from "@/features/purchasing/po-linear-
 
 export type { StageTooltipInfo } from "./purchase-order-detail/po-detail-types-and-helpers";
 
-export default function PurchaseOrderDetail() {
+function OrderTab(props: React.ComponentProps<typeof TabsTrigger>) {
+  return <TabsTrigger {...props} className="rounded-none data-[state=active]:text-primary data-[state=active]:shadow-none" />;
+}
+
+export default function PurchaseOrderDetail({ workspace }: { workspace?: ProcurementWorkspace } = {}) {
+  const unified = workspace !== undefined;
   const { user: shipmentCommandUser, hasPermission } = useAuth();
   const purchaseApproval = usePurchaseApproval();
   const purchaseEntry = usePurchaseOrderEntry();
@@ -81,7 +93,7 @@ export default function PurchaseOrderDetail() {
   const [location, navigate] = useLocation();
   const searchStr = useProcurementSearch();
   const procurementNavigation = useProcurementNavigation();
-  const poId = procurementNavigation.record?.kind === "purchase" ? procurementNavigation.record.id : null;
+  const poId = procurementNavigation.record?.kind === (unified ? "order" : "purchase") ? procurementNavigation.record.id : null;
   const navigationIdentity = procurementNavigation.record
     ? procurementRecordHref(procurementNavigation.record, parseProcurementJourney(searchStr))
     : location;
@@ -109,8 +121,8 @@ export default function PurchaseOrderDetail() {
     };
   };
 
-  const activeTab = procurementNavigation.tab;
-  const setActiveTab = procurementNavigation.setTab;
+  const activeTab = unified && procurementNavigation.tab === "overview" ? "lines" : procurementNavigation.tab;
+  const setActiveTab = (tab: string) => procurementNavigation.setTab(unified && tab === "payments" ? "invoices" : tab);
   const requestedTabs = new URLSearchParams(searchStr).getAll("tab");
   const requestedReview = new URLSearchParams(searchStr).getAll("review");
   const hasExplicitLifecycleTab = requestedTabs.length === 1 && requestedTabs[0] === activeTab;
@@ -209,7 +221,7 @@ export default function PurchaseOrderDetail() {
   });
   useEffect(() => {
     if (
-      procurementSettings?.useNewPoEditor === true &&
+      !unified && procurementSettings?.useNewPoEditor === true &&
       hasPermission("purchasing", "edit") &&
       po?.id &&
       po?.status === "draft" &&
@@ -219,16 +231,16 @@ export default function PurchaseOrderDetail() {
     ) {
       navigate(`/purchase-orders/${po.id}/edit`, { replace: true });
     }
-  }, [procurementSettings?.useNewPoEditor, hasPermission, po?.id, po?.status, immutableRecommendationPo, navigate, procurementNavigation.purchaseHref, hasExplicitLifecycleTab]);
+  }, [unified, procurementSettings?.useNewPoEditor, hasPermission, po?.id, po?.status, immutableRecommendationPo, navigate, procurementNavigation.purchaseHref, hasExplicitLifecycleTab]);
 
   // Committed purchases open on their connected lifecycle.
   useEffect(() => {
-    if (po?.id && po.status !== "draft" && requestedTabs.length === 0) {
+    if (!unified && po?.id && po.status !== "draft" && requestedTabs.length === 0) {
       const params = new URLSearchParams(searchStr);
       params.set("tab", "lifecycle");
       navigate(`/purchase-orders/${po.id}?${params.toString()}`, { replace: true });
     }
-  }, [po?.id, po?.status, searchStr, navigate]);
+  }, [unified, po?.id, po?.status, searchStr, navigate]);
 
   const { data: historyData } = useQuery<{ history: any[] }>({
     queryKey: [`/api/purchase-orders/${poId}/history`],
@@ -260,7 +272,7 @@ export default function PurchaseOrderDetail() {
 
   const { data: paymentsData, isPending: paymentsLoading, isFetching: paymentsRefreshing, isError: paymentsError, refetch: refetchPayments } = useQuery<{ payments: any[] }>({
     queryKey: [`/api/purchase-orders/${poId}/payments`],
-    enabled: !!poId && activeTab === "payments",
+    enabled: !!poId && (activeTab === "payments" || (unified && activeTab === "invoices")),
   });
 
   const [showResolvedExceptions, setShowResolvedExceptions] = useState(() =>
@@ -304,12 +316,13 @@ export default function PurchaseOrderDetail() {
   const review = useQuery({
     queryKey: ["/api/v1/procurement/orders", poId, "approval", shipmentCommandUser?.id, po?.status, po?.updatedAt, po?.approvalLinesFingerprint],
     queryFn: ({ signal }) => loadOrderWorkspace(String(poId), signal),
-    enabled: needsApprovalReview,
+    enabled: needsApprovalReview && !unified,
     staleTime: 0, gcTime: 0, retry: false, networkMode: "always", meta: { handlesLoadError: true },
   });
+  const reviewedWorkspace = workspace ?? review.data;
   const approvalIntent = React.useMemo(
-    () => needsApprovalReview && review.data ? reviewedApproval(po, review.data) : null,
-    [needsApprovalReview, po, review.data],
+    () => needsApprovalReview && reviewedWorkspace ? reviewedApproval(po, reviewedWorkspace) : null,
+    [needsApprovalReview, po, reviewedWorkspace],
   );
   const canApprovePo = !!approvalIntent && !review.isError;
   // Sending email and recording an order decision use different permissions.
@@ -533,8 +546,7 @@ export default function PurchaseOrderDetail() {
       const current = await refetchPo();
       if (!context.navigation.isCurrent() || !context.visit.isCurrent()) return;
       if (!current.error && current.data?.id === updatedPo.id && current.data.status === "approved") {
-        docAndEmail.setShowDocDialog(true);
-        void docAndEmail.loadDocumentPreview();
+        void docAndEmail.openDocumentPreview();
       }
       toast({
         title: updatedPo.status === "pending_approval" ? "Submitted for approval" : "PO ready for supplier review",
@@ -759,8 +771,7 @@ export default function PurchaseOrderDetail() {
         return;
       case "send_to_vendor":
         if (po?.status === "approved") {
-          docAndEmail.setShowDocDialog(true);
-          void docAndEmail.loadDocumentPreview();
+          void docAndEmail.openDocumentPreview();
         } else if (isSoloMode) {
           sendToVendorMutation.mutate();
         } else {
@@ -947,14 +958,60 @@ export default function PurchaseOrderDetail() {
 
   const canCreatePurchasing = hasPermission("purchasing", "create");
 
+  if (workspace && (poError || po.id !== poId || workspace.order.id !== String(poId) ||
+      workspace.order.poNumber !== po.poNumber || workspace.order.vendorId !== String(po.vendorId) ||
+      workspace.order.currency !== po.currency || workspace.order.totalCents !== po.totalCents ||
+      workspace.order.status !== po.status || workspace.order.physicalStatus !== resolveCurrentPhysicalStatus(po))) {
+    return <div role="alert" className="flex flex-wrap items-center gap-3">
+      The purchase order and its summary no longer agree. Refresh before making changes.
+      <Button variant="outline" disabled={isPoRefreshing}
+        onClick={() => void queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${poId}`] })}>Reload order</Button>
+    </div>;
+  }
+  const costs = new Map(workspace?.lineCosts?.lines.map(cost => [cost.lineId, cost]));
+  const showFinancial = activeTab === "invoices";
+  const showShipping = activeTab === "shipments";
+  const showHistory = activeTab === "history";
+  const orderTools = po.status !== "draft" && hasPermission("purchasing", "view") && (
+        <div className="flex flex-wrap items-center gap-2">
+          {docAndEmail.deliveryReadFailed ? (
+            <p role="alert">Supplier dispatch history unavailable. Verify the outcome before trying again.</p>
+          ) : docAndEmail.sendingSkipped && !docAndEmail.latestDispatch ? (
+            <p role="status" className="text-sm">Sending skipped</p>
+          ) : docAndEmail.latestDispatch && (
+            <p role="status" className="text-sm">
+              Latest supplier {docAndEmail.latestDispatch.channel === "email" ? "email" : "dispatch"} ·{" "}
+              <strong>{dispatchLabels[docAndEmail.latestDispatch.state]}</strong>
+              {docAndEmail.latestDispatch.state === "sent" && " · Recipient delivery unconfirmed"}
+            </p>
+          )}
+          {(!unified || showHistory || docAndEmail.deliveryReadFailed) && <Button variant="outline" size="sm" onClick={() => docAndEmail.openDispatch("history")}>
+            Supplier dispatch history
+          </Button>}
+          {(!unified || activeTab === "costs") && shipmentCommandUser?.id && poId && po.status !== "cancelled" && hasPermission("purchasing", "approve") &&
+            <ValuationApproval key={`${shipmentCommandUser.id}:${poId}`} userId={shipmentCommandUser.id} orderId={poId}
+              focusOnArrival={(activeTab === "costs" || (hasExplicitLifecycleTab && activeTab === "lifecycle")) && requestedReview.length === 1 && requestedReview[0] === "costing"} />}
+        </div>
+      );
+  const paymentsPanel = (
+    <PoPaymentsTab
+      panel={unified ? "invoices" : "payments"}
+      paymentsData={paymentsData}
+      paymentsLoading={paymentsLoading}
+      paymentsRefreshing={paymentsRefreshing}
+      paymentsError={paymentsError}
+      onRefetchPayments={() => void refetchPayments()}
+    />
+  );
+
   return (
-    <div className="p-2 md:p-6 space-y-4 md:space-y-6">
-      <ProcurementContext navigation={procurementNavigation} />
+    <UnifiedOrder view={workspace}>
+      {!unified && <ProcurementContext navigation={procurementNavigation} />}
       {approvalRecoveryPanel}
       {entryRecoveryPanel}
 
       {needsApprovalReview && !purchaseApproval.recovery && !review.isFetching && !isPoRefreshing &&
-        (review.isError || (review.data?.approvalReview && !approvalIntent)) && (
+        (review.isError || (reviewedWorkspace?.approvalReview && !approvalIntent)) && (
           <div role="alert" className="flex flex-wrap items-center gap-3 rounded-md border p-3 text-sm">
             Purchase terms or approval access could not be verified. Reload and review the order before approving.
             <Button type="button" variant="outline" onClick={() => { void refetchPo(); void review.refetch(); }}>
@@ -1000,43 +1057,25 @@ export default function PurchaseOrderDetail() {
         canCancelPo={canCancelPo}
         cancellationLabel={cancellationLabel}
         onOpenCancelDialog={() => setShowCancelDialog(true)}
-        onOpenDocumentPreview={async () => {
-          docAndEmail.setShowDocDialog(true);
-          await docAndEmail.loadDocumentPreview();
-        }}
+        onOpenDocumentPreview={docAndEmail.openDocumentPreview}
+        legacyHeader={!unified}
+        purchaseEntry={purchaseEntry}
+        onEmailPo={docAndEmail.canEmail && (po.status !== "approved" || dispatchAvailable) ? () => docAndEmail.openDispatch("email") : undefined}
+        onSkipSending={canSkipSending ? () => docAndEmail.openDispatch("skip_sending") : undefined}
         canCreatePurchasing={canCreatePurchasing}
         onOpenCreateInvoiceDialog={docAndEmail.openCreateInvoiceDialogFromPo}
       />
 
+      {workspace && <OrderProgress view={workspace} />}
       {schedule.retry && (
         <div role="alert" className="flex flex-wrap items-center gap-2">
           <p>The delivery change is unconfirmed. Check the saved request before editing.</p>
           <Button variant="outline" onClick={schedule.retry}>Retry saved schedule</Button>
         </div>
       )}
-      {po.status !== "draft" && hasPermission("purchasing", "view") && (
-        <div className="flex flex-wrap items-center gap-2">
-          {docAndEmail.deliveryReadFailed ? (
-            <p role="alert">Supplier dispatch history unavailable. Verify the outcome before trying again.</p>
-          ) : docAndEmail.sendingSkipped && !docAndEmail.latestDispatch ? (
-            <p role="status" className="text-sm">Sending skipped</p>
-          ) : docAndEmail.latestDispatch && (
-            <p role="status" className="text-sm">
-              Latest supplier {docAndEmail.latestDispatch.channel === "email" ? "email" : "dispatch"} ·{" "}
-              <strong>{dispatchLabels[docAndEmail.latestDispatch.state]}</strong>
-              {docAndEmail.latestDispatch.state === "sent" && " · Recipient delivery unconfirmed"}
-            </p>
-          )}
-          <Button variant="outline" size="sm" onClick={() => docAndEmail.openDispatch("history")}>
-            Supplier dispatch history
-          </Button>
-          {shipmentCommandUser?.id && poId && po.status !== "cancelled" && hasPermission("purchasing", "approve") &&
-            <ValuationApproval key={`${shipmentCommandUser.id}:${poId}`} userId={shipmentCommandUser.id} orderId={poId}
-              focusOnArrival={hasExplicitLifecycleTab && activeTab === "lifecycle" && requestedReview.length === 1 && requestedReview[0] === "costing"} />}
-        </div>
-      )}
+      {(!unified || docAndEmail.deliveryReadFailed) && orderTools}
 
-      <PoStatusBannersAndSummary
+      {!unified && <PoStatusBannersAndSummary
         po={po}
         poId={poId}
         activeTab={activeTab}
@@ -1069,13 +1108,22 @@ export default function PurchaseOrderDetail() {
         autoDraftPrimaryButtonLabel={autoDraftPrimaryButtonLabel}
         autoDraftPrimaryButtonDisabled={autoDraftPrimaryButtonDisabled}
         onRunAutoDraftPrimaryAction={runAutoDraftPrimaryAction}
-      />
+      />}
 
       {/* Tabs + Quick Actions side rail */}
       <div className={`flex flex-col ${activeTab === "lines" ? "2xl:flex-row" : "md:flex-row"} gap-4 items-start`}>
         <div className="flex-1 min-w-0 w-full">
           <Tabs value={activeTab} onValueChange={setActiveTab}>
-            <TabsList className="flex h-auto max-w-full flex-wrap justify-start">
+            {unified ? <TabsList aria-label="Purchase order" className="ec-order-tabs flex h-auto w-full flex-wrap justify-start rounded-none border-b bg-transparent p-0">
+              <OrderTab value="lines">Order lines ({workspace.order.lines.length})</OrderTab>
+              <OrderTab value="invoices">Bills &amp; payments</OrderTab>
+              <OrderTab value="shipments">Shipments</OrderTab>
+              <OrderTab value="receipts">Receipts</OrderTab>
+              <OrderTab value="costs">Unit costs</OrderTab>
+              {(openExceptionCount > 0 || activeTab === "exceptions" || workspace.actions.some(a => a.id === "exceptions")) &&
+                <OrderTab value="exceptions" data-testid="tab-exceptions">Exceptions{openExceptionCount ? " (" + openExceptionCount + ")" : ""}</OrderTab>}
+              <OrderTab value="history">History</OrderTab>
+            </TabsList> : <TabsList className="flex h-auto max-w-full flex-wrap justify-start">
               <TabsTrigger value="lifecycle">Lifecycle</TabsTrigger>
               <TabsTrigger value="lines">Lines ({lines.length})</TabsTrigger>
               <TabsTrigger value="receipts">Receipts</TabsTrigger>
@@ -1086,12 +1134,28 @@ export default function PurchaseOrderDetail() {
                 Exceptions{openExceptionCount > 0 ? ` (${openExceptionCount})` : ""}
               </TabsTrigger>
               <TabsTrigger value="history">History</TabsTrigger>
-            </TabsList>
+            </TabsList>}
 
-            <TabsContent value="lifecycle" className="space-y-4">
-              {poId && activeTab === "lifecycle" && (
+            {workspace && <>
+              <TabsContent value="lines"><OrderCostLines view={workspace} costs={costs} orderOnly /></TabsContent>
+              <TabsContent value="costs" className="space-y-2">
+                {!docAndEmail.deliveryReadFailed && orderTools}
+                <OrderUnitCosts view={workspace} costs={costs} />
+              </TabsContent>
+            </>}
+            {(!unified || showFinancial || showShipping) && <TabsContent value={unified ? activeTab : "lifecycle"} className="space-y-4">
+              {poId && (unified || activeTab === "lifecycle") && (
                 <>
-                  <PoLinearLifecycleStages
+                  {unified && showFinancial && <div className="flex flex-wrap gap-4">
+                    <SupplierCreditLink purchaseOrderId={poId} />
+                    <SupplierReturnLink vendorId={po.vendorId} purchaseOrderId={poId} />
+                  </div>}
+                  {unified && showFinancial && (invoicesError || invoicesLoading || invoicesRefreshing) ? (
+                    invoicesError ? <div role="alert">Bills could not be loaded. <Button variant="outline" onClick={() => void refetchInvoices()}>Retry bills</Button></div> : <p role="status">Checking bills…</p>
+                  ) : unified && showShipping && !relationshipsQuery.isSuccess ? (
+                    relationshipsQuery.isError ? <div role="alert">Shipments could not be verified. <Button variant="outline" onClick={() => void relationshipsQuery.refetch()}>Retry shipments</Button></div> : <p role="status">Checking shipments…</p>
+                  ) : <PoLinearLifecycleStages
+                    section={unified ? showFinancial ? "invoices" : "shipments" : undefined}
                     po={po}
                     poId={poId}
                     lines={lines}
@@ -1147,13 +1211,14 @@ export default function PurchaseOrderDetail() {
                     canCreateReceiptForPo={canCreateReceiptForPo}
                     onOpenReceivePicker={() => shipmentsController.setShowReceivePicker(true)}
                     onOpenCreateInvoiceDialog={docAndEmail.openCreateInvoiceDialogFromPo}
-                  />
-                  <PurchaseLifecycleWorkspace purchaseOrderId={poId} navigation={procurementNavigation} />
+                  />}
+                  {unified && showFinancial && paymentsPanel}
+                  {!unified && <PurchaseLifecycleWorkspace purchaseOrderId={poId} navigation={procurementNavigation} />}
                 </>
               )}
-            </TabsContent>
+            </TabsContent>}
 
-            <PoLinesTab
+            {!unified && <PoLinesTab
               po={po}
               lines={lines}
               canEditLines={canEditLines}
@@ -1166,22 +1231,22 @@ export default function PurchaseOrderDetail() {
               shipmentCosts={shipmentCosts}
               onRefetchPo={refetchPo}
               procurementNavigation={procurementNavigation}
-            />
+            />}
 
             <PoReceiptsTab
               receipts={shipmentsController.receipts}
               childHref={procurementNavigation.childHref}
             />
 
-            <PoShipmentsTab
+            {!unified && <PoShipmentsTab
               po={po}
               linesCount={lines.length}
               shippingApplicable={charges.shippingApplicable}
               poIncoterms={charges.poIncoterms}
               shipmentsController={shipmentsController}
-            />
+            />}
 
-            <PoInvoicesTab
+            {!unified && <PoInvoicesTab
               po={po}
               canCreatePurchasing={canCreatePurchasing}
               onOpenCreateInvoiceDialog={docAndEmail.openCreateInvoiceDialogFromPo}
@@ -1191,15 +1256,9 @@ export default function PurchaseOrderDetail() {
               invoicesError={invoicesError}
               onRefetchInvoices={() => void refetchInvoices()}
               childHref={procurementNavigation.childHref}
-            />
+            />}
 
-            <PoPaymentsTab
-              paymentsData={paymentsData}
-              paymentsLoading={paymentsLoading}
-              paymentsRefreshing={paymentsRefreshing}
-              paymentsError={paymentsError}
-              onRefetchPayments={() => void refetchPayments()}
-            />
+            {!unified && paymentsPanel}
 
             <PoExceptionsTab
               poId={poId}
@@ -1230,11 +1289,13 @@ export default function PurchaseOrderDetail() {
               shipmentCosts={shipmentCosts}
               history={history}
               relatedUsers={relatedUsers}
-            />
+            >
+              {unified && !docAndEmail.deliveryReadFailed && orderTools}
+            </PoHistoryTab>
           </Tabs>
         </div>
 
-        <PoQuickActionsRail
+        {!unified && <PoQuickActionsRail
           po={po}
           activeTab={activeTab}
           setActiveTab={setActiveTab}
@@ -1262,12 +1323,13 @@ export default function PurchaseOrderDetail() {
           cancellationLabel={cancellationLabel}
           onOpenCancelDialog={() => setShowCancelDialog(true)}
           financialCompletionSupported={financialCompletionSupported}
-        />
+        />}
       </div>
 
       <PoLineDialogs po={po} lineEditing={lineEditing} />
 
       <PoLifecycleDialogs
+        invoiceListReady={!invoicesError && !invoicesLoading && !invoicesRefreshing && Array.isArray(invoicesData?.invoices)}
         canSkipSending={canSkipSending}
         po={po}
         poId={poId}
@@ -1313,6 +1375,6 @@ export default function PurchaseOrderDetail() {
         procurementNavigation={procurementNavigation}
         navigate={navigate}
       />
-    </div>
+    </UnifiedOrder>
   );
 }

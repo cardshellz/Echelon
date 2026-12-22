@@ -61,10 +61,12 @@ describe("order progress displays", () => {
   });
 
   it("uses the full extension per piece while retaining sub-cent prices and signs", () => {
-    expect(perPiece(1338750, 25000, "USD")).toBe("$0.5355");
-    expect(perPiece(1277000, 200000, "USD")).toBe("$0.063850");
-    expect(perPiece(-1, 3, "USD")).toBe("-$0.003333");
-    expect(perPiece(0, 1, "USD")).toBe("$0.0000");
+    expect(perPiece(1338750, 25000, "USD")).toBe("$0.53550");
+    expect(perPiece(1277000, 200000, "USD")).toBe("$0.06385");
+    expect(perPiece(-1, 3, "USD")).toBe("-$0.00333");
+    expect(perPiece(0, 1, "USD")).toBe("$0.00000");
+    expect(perPiece(261900, 250000, "USD")).toBe("$0.01048");
+    expect(perPiece(14400, 250000, "USD")).toBe("$0.00058");
     expect(perPiece(null, 1, "USD")).toBe("—");
     expect(perPiece(100, 0, "USD")).toBe("—");
   });
@@ -85,7 +87,7 @@ describe("order workspace read", () => {
     await expect(loadOrderWorkspace("17", signal)).resolves.toEqual(response);
     expect(request).toHaveBeenCalledOnce();
     expect(request).toHaveBeenCalledWith("/api/v1/procurement/orders/17", {
-      headers: { Accept: "application/json", Prefer: 'include="line-costs"' }, redirect: "error", cache: "no-store", signal,
+      headers: { Accept: "application/json", Prefer: 'include="line-cost-components"' }, redirect: "error", cache: "no-store", signal,
     });
   });
 

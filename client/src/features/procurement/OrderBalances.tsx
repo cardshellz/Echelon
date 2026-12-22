@@ -1,10 +1,10 @@
-import type { ReactNode } from "react";
+import { useContext, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 import { Progress } from "@/components/ui/progress";
 import { StatusPill, WorkspacePanel } from "@/components/ui/workspace";
 import { formatWorkspaceStatus } from "@/features/purchasing/purchase-workspace-format";
 import type { OrderCompletion, ProcurementWorkspace } from "@shared/procurement/workspace";
-import { actionsFor, OrderDetail, OwnerLink } from "./OrderWorkspaceLinks";
+import { actionsFor, IntegratedOrder, OrderDetail, OwnerLink } from "./OrderWorkspaceLinks";
 import { money, paymentProgress, progressTone, quantity, receiptProgress } from "./order-progress";
 
 type BalanceStage = OrderCompletion["financial"] | OrderCompletion["physical"];
@@ -43,6 +43,8 @@ function Figure({ label, value }: { label: string; value: string }) {
 }
 
 function SupplierBalance({ view }: { view: ProcurementWorkspace }) {
+  const integrated = useContext(IntegratedOrder);
+  const bills = view.actions.find(action => action.id === "invoices" || action.id === "payments");
   const { balances, order, completion } = view;
   const amount = (cents: number | null) => money(cents, order.currency);
   return (
@@ -51,10 +53,12 @@ function SupplierBalance({ view }: { view: ProcurementWorkspace }) {
         title="Supplier payments"
         progressLabel="Invoice payments"
         progress={paymentProgress(balances)}
-        stage={completion?.financial}
+        stage={balanceStage(view, completion?.financial)}
         fallback={order.financialStatus}
         actions={<>
-          {actionsFor(view, "invoices", "payments")}
+          {integrated && bills
+            ? <OwnerLink href={bills.href} focus="action-invoices">Bills &amp; payments</OwnerLink>
+            : actionsFor(view, "invoices", "payments")}
           <OrderDetail id="balances">
             <summary className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-sm text-sm font-medium text-primary hover:underline">
               Balance details <ChevronDown aria-hidden="true" className="size-4 group-open:rotate-180" />
@@ -82,6 +86,14 @@ function SupplierBalance({ view }: { view: ProcurementWorkspace }) {
   );
 }
 
+// Before placement there is no short delivery or bill to reconcile. Keep the
+// stage label and clear generic guidance only when no activity has been recorded.
+function balanceStage(view: ProcurementWorkspace, stage?: BalanceStage): BalanceStage | undefined {
+  if (view.order.status !== "approved" || view.order.physicalStatus !== "draft" ||
+      stage?.state !== "open" || view.exceptions.length || Object.values(view.sources).some(docs => docs.length)) return stage;
+  return { ...stage, detail: "" };
+}
+
 function GoodsBalance({ view }: { view: ProcurementWorkspace }) {
   const { balances, completion } = view;
   const shipments = view.sources.shipments;
@@ -92,7 +104,7 @@ function GoodsBalance({ view }: { view: ProcurementWorkspace }) {
         title="Goods received"
         progressLabel="Goods received"
         progress={receiptProgress(view)}
-        stage={completion?.physical}
+        stage={balanceStage(view, completion?.physical)}
         fallback={view.order.physicalStatus}
         actions={<>
           {shipment && <div className="flex min-h-11 flex-wrap items-center gap-x-2 text-sm">
@@ -113,7 +125,7 @@ function GoodsBalance({ view }: { view: ProcurementWorkspace }) {
           <Figure label="To put away" value={quantity(balances.pendingPutawayPieces)} />
         </dl>
         {balances.cancelledPieces !== 0 && <p className="text-sm">Cancelled · {quantity(balances.cancelledPieces)}</p>}
-        {(balances.assignedPieces !== 0 || balances.unassignedPieces !== 0) && (
+        {(balances.assignedPieces !== 0 || (shipments.length > 0 && balances.unassignedPieces !== 0)) && (
           <p className="text-sm">Open on shipments · {quantity(balances.assignedPieces)} &nbsp; Unassigned · {quantity(balances.unassignedPieces)}</p>
         )}
       </BalancePanel>

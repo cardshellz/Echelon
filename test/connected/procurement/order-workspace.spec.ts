@@ -30,18 +30,26 @@ test("a purchasing viewer follows the order overview to its shipment and returns
   expect(workspace.order).toMatchObject({ id: String(id), poNumber: "CONNECTED-PO-A", totalCents: 2500 });
   expect(workspace.balances.orderedPieces).toBe(25);
   expect(workspace.approvalReview).toBeNull();
-  expect(response.request().headers().prefer).toBe('include="line-costs"');
-  expect(response.headers()["preference-applied"]).toBe('include="line-costs"');
+  expect(response.request().headers().prefer).toBe('include="line-cost-components"');
+  expect(response.headers()["preference-applied"]).toBe('include="line-cost-components"');
   expect(workspace.lineCosts?.lines).toMatchObject([{
     orderCents: 2500, unitMills: 10000,
     billing: { billedCents: 2500, billedPieces: 25, unmatchedPieces: 25, invoiceIds: [String(backend.navigation.goodsInvoiceId)] },
+    // This shared shipment has a carrier invoice but no saved allocation.
+    // Only the verified PO split can be shown. Never infer a freight share.
+    landed: null,
+    components: { source: "order", status: "review_required", pieces: 25, productCents: 2500,
+      packagingCents: 0, adjustmentCents: 0, inboundCents: null, landedCents: null },
   }]);
   await expect(page.getByRole("region", { name: "Needs attention" })).toContainText("25 billed pieces unmatched to receipts");
-  await expect(page.getByRole("region", { name: "Unit costs", exact: true })).toContainText("$1.0000");
+  await expect(page.getByRole("tab", { name: "Order lines (1)", exact: true, selected: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Order lines", exact: true })).toContainText("$1.00000");
   await expect(page.getByRole("heading", { name: "Connected goods supplier", level: 1 })).toBeVisible();
   await expect(page.getByLabel("Order balances")).toContainText("$25.00");
   if (!workspace.completion) throw new Error("The connected workspace is missing completion evidence.");
-  await expect(page.getByTestId("procurement-order-workspace").locator("header")).toContainText(workspace.completion.label);
+  const header = page.getByTestId("procurement-order-workspace").locator("header");
+  await expect(header).toContainText(workspace.order.poNumber);
+  await expect(header.getByTestId("purchase-order-status")).toHaveText("In transit");
   for (const [key, title] of [["physical", "Physical"], ["financial", "Financial"], ["costing", "Costing"]] as const) {
     const section = page.getByRole("region", { name: title, exact: true });
     await expect(section).toContainText(workspace.completion[key].label);
@@ -49,6 +57,22 @@ test("a purchasing viewer follows the order overview to its shipment and returns
   }
   await page.getByText("Balance details", { exact: true }).click();
   await expect(page.getByText("Unapplied advances", { exact: true })).toBeVisible();
+
+  const costsTab = page.getByRole("tab", { name: "Unit costs", exact: true });
+  await costsTab.click();
+  const costs = page.getByRole("region", { name: "Unit costs", exact: true });
+  await expect(costs).toContainText("Review costs");
+  const row = costs.getByRole("listitem").locator("summary");
+  await expect(row).toContainText("Connected five-piece case");
+  await expect(row).toContainText("25 pcs");
+  await expect(row).toContainText("Purchase order");
+  await expect(row).toContainText("$1.00000");
+  await expect(row).toContainText("$0.00000");
+  await expect(row.getByText("—", { exact: true })).toHaveCount(1);
+  await expect(row).toContainText("Review");
+  await row.click();
+  await expect(costs.getByText("Line totals · USD", { exact: true })).toBeVisible();
+  await expect(costs.getByText("Estimated landed total", { exact: true })).toHaveCount(0);
 
   const shipment = page.getByRole("link", { name: "CONNECTED-SHIPMENT", exact: true });
   await shipment.focus();
@@ -58,6 +82,8 @@ test("a purchasing viewer follows the order overview to its shipment and returns
   await expect(page.getByRole("heading", { name: "CONNECTED-SHIPMENT", exact: true, level: 1 })).toBeVisible();
   await page.getByRole("link", { name: "Back to order overview #" + id, exact: true }).click();
   await expect(shipment).toBeFocused();
+  await expect(costsTab).toHaveAttribute("aria-selected", "true");
+  await expect(costs.getByText("Line totals · USD", { exact: true })).toBeVisible();
   await expect(page.getByText("Unapplied advances", { exact: true })).toBeVisible();
   await page.getByRole("navigation", { name: "Order navigation" }).getByRole("link").click();
   await expect(item).toBeFocused();

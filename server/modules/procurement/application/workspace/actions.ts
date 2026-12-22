@@ -30,7 +30,7 @@ export function orderActions(
   }
   if (approvalAllowed) add("approve", "Review approval");
   if (status === "draft" && !terminal && !order.recommendationOwned && permissions.has("purchasing:edit")) add("edit", "Edit order");
-  if (!terminal && status === "approved" && permissions.has("purchasing:create")) add("dispatch", "Review supplier delivery");
+  if (!terminal && status === "approved" && permissions.has("purchasing:create")) add("dispatch", "PO sending options");
   if (balances.pendingPutawayPieces !== null && balances.pendingPutawayPieces > 0 && permissions.has("inventory:adjust")) {
     add("putaway", "Open putaway queue");
   }

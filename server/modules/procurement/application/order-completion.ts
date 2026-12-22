@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { canonicalJson } from "@shared/utils/canonical-json";
-import { workspaceId, workspaceVersion, type OrderCompletion, type WorkspaceSnapshot } from "@shared/procurement/workspace";
+import { workspaceId, workspaceVersion, type OrderCompletion, type WorkspaceCostRead, type WorkspaceSnapshot } from "@shared/procurement/workspace";
 import { deriveOrderCompletion } from "../domain/order-completion";
 import type { Transaction } from "./purchase-workspace-read";
 import { readCloseMatch, type CloseMatch } from "./order-close-match";
@@ -24,7 +24,7 @@ export interface VerifiedOrderCompletion {
 
 /** Read the order and decision together so the displayed balances and the gate
  * use the same AP owner assessment. Never accept settlement data from a caller. */
-export async function readWorkspaceWithCompletion(tx: Transaction, id: number, inspected?: CloseMatch, includeLineCosts = false) {
+export async function readWorkspaceWithCompletion(tx: Transaction, id: number, inspected?: CloseMatch, includeLineCosts: WorkspaceCostRead = false) {
   const workspace = await readWorkspaceSettlement(tx, id, includeLineCosts);
   if (!workspace) return null;
   const { snapshot, ap } = workspace;

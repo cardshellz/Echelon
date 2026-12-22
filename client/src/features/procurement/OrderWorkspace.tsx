@@ -86,7 +86,9 @@ function revealProduct(id: string) {
   target.scrollIntoView({ block: "center" });
 }
 
-function OrderReview({ view, costs }: { view: ProcurementWorkspace; costs: Map<string, LineCost> }) {
+export function OrderReview({ view, costs, compare, compact = false }: {
+  view: ProcurementWorkspace; costs: Map<string, LineCost>; compare?: (id: string) => void; compact?: boolean;
+}) {
   const { completion, order } = view;
   const stage = completion?.costing;
   const invoices = new Map(view.sources.invoices.map(invoice => [invoice.id, invoice]));
@@ -103,7 +105,7 @@ function OrderReview({ view, costs }: { view: ProcurementWorkspace; costs: Map<s
   });
   // Only suppress an exception if its detail is already visible in the summary.
   const visibleDetails = completion ? [
-    completion.costing.detail,
+    !compact || completion.costing.state === "review_required" || view.lineCosts?.landedIssue ? completion.costing.detail : undefined,
     balanceDetail(completion.physical),
     balanceDetail(completion.financial),
   ] : [];
@@ -134,7 +136,7 @@ function OrderReview({ view, costs }: { view: ProcurementWorkspace; costs: Map<s
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-x-4">
-                  <Button type="button" variant="link" className="min-h-11 px-0" onClick={() => revealProduct(line.id)}
+                  <Button type="button" variant="link" className="min-h-11 px-0" onClick={() => (compare ?? revealProduct)(line.id)}
                     aria-label={"Compare " + lineName(line)}>Compare line</Button>
                   {invoice?.href && <OwnerLink href={invoice.href} focus={"compare-" + line.id}>Open {invoice.number}</OwnerLink>}
                 </div>
@@ -144,7 +146,7 @@ function OrderReview({ view, costs }: { view: ProcurementWorkspace; costs: Map<s
           </ul>
         </section>
       )}
-      <section aria-label="Costing">
+      {(!compact || stage?.state === "review_required" || view.lineCosts?.landedIssue) && <section aria-label="Costing">
         <div className="ec-review-heading">
           <h2 className="font-semibold">Receipt costing</h2>
           {stage && <StatusPill tone={progressTone[stage.state]}>{stage.label}</StatusPill>}
@@ -158,15 +160,12 @@ function OrderReview({ view, costs }: { view: ProcurementWorkspace; costs: Map<s
           </div>
           {view.lineCosts?.landedIssue ? actionsFor(view, "shipments", "costing") : actionsFor(view, "costing")}
         </div>
-      </section>
+      </section>}
     </div>
   );
 }
 
-export function OrderWorkspace({ view }: { view: ProcurementWorkspace }) {
-  const primary = view.actions.find(item => item.id === view.primaryActionId);
-  const { order } = view;
-  const costs = new Map(view.lineCosts?.lines.map(item => [item.lineId, item]));
+export function useOrderFocus() {
   const region = useRef<HTMLDivElement>(null);
   const search = useProcurementSearch();
   const focus = useRef(new URLSearchParams(search).get("focus"));
@@ -179,6 +178,14 @@ export function OrderWorkspace({ view }: { view: ProcurementWorkspace }) {
       region.current?.focus({ preventScroll: true });
     }
   }, []);
+  return region;
+}
+
+export function OrderWorkspace({ view }: { view: ProcurementWorkspace }) {
+  const primary = view.actions.find(item => item.id === view.primaryActionId);
+  const { order } = view;
+  const costs = new Map(view.lineCosts?.lines.map(item => [item.lineId, item]));
+  const region = useOrderFocus();
 
   return (
     <div ref={region} tabIndex={-1} className="ec-order-overview outline-none [overflow-wrap:anywhere]" data-testid="procurement-order-workspace">

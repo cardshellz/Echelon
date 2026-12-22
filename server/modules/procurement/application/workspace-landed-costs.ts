@@ -1,9 +1,12 @@
 import { ZodError } from "zod";
 import { MoneyInputError, sumCents } from "@shared/money-read";
 import { projectPoLineLandedCosts } from "@shared/procurement/po-line-landed-cost";
+import type { WorkspaceCostComponents } from "@shared/procurement/workspace";
 import { logger } from "../../../platform/observability/logger";
 import { costInteger, CostEvidenceError } from "../../inventory/cost-evidence-values.api";
 import { projectDirectPoLandedCosts } from "../domain/po-landed-cost-projection";
+import { categorizePoLandedCostType } from "../domain/po-landed-cost-allocation";
+import { projectWorkspaceComponents, type WorkspaceCostLine } from "../domain/workspace-line-components";
 import { PurchaseTaxError } from "../domain/purchase-tax";
 import { readPoLandedCostHistory, readPoProductLinesForLandedCosts } from "../infrastructure/po-landed-cost.repository";
 import { readPoShipmentCostsInTransaction } from "../infrastructure/po-shipment-cost-summary.repository";
@@ -17,16 +20,9 @@ interface CostHeader {
   shippingCostCents: number | null;
 }
 
-interface CostLine {
-  id: number;
-  orderQty: number;
-  lineTotalCents: number | null;
-  lineType: string;
-  status: string;
-}
-
 export interface WorkspaceLandedCosts {
   lines: Map<number, { totalCents: number; pieces: number }>;
+  components?: ReadonlyMap<number, WorkspaceCostComponents>;
   issue: string | null;
   adjustmentCents: number | null;
 }
@@ -55,7 +51,22 @@ export async function readWorkspaceLandedCosts(
   reader: Transaction,
   orderId: number,
   header: CostHeader,
-  persisted: readonly CostLine[],
+  persisted: readonly WorkspaceCostLine[],
+  includeComponents = false,
+): Promise<WorkspaceLandedCosts> {
+  const result = await readEstimates(reader, orderId, header, persisted, includeComponents);
+  if (!includeComponents || result.components) return result;
+  // Keep the recorded PO split visible when a charge, AP or tax review prevents
+  // an estimate. A fallback is labelled order + review_required, never billed.
+  return { ...result, components: projectWorkspaceComponents(persisted) };
+}
+
+async function readEstimates(
+  reader: Transaction,
+  orderId: number,
+  header: CostHeader,
+  persisted: readonly WorkspaceCostLine[],
+  includeComponents: boolean,
 ): Promise<WorkspaceLandedCosts> {
   costInteger(orderId, "purchaseOrderId", 1);
   const poLines = persisted.filter(line => line.status !== "cancelled");
@@ -66,7 +77,7 @@ export async function readWorkspaceLandedCosts(
     return unavailable("Complete the order and line amounts before using landed costs.");
   }
   try {
-    const costs = await readPoShipmentCostsInTransaction(reader, orderId, "estimate");
+    const costs = await readPoShipmentCostsInTransaction(reader, orderId, includeComponents ? "components" : "estimate");
     if (!costs || costs.summary.currency !== header.currency || costs.summary.poAmountCents !== header.totalCents) {
       return unavailable("Shipment costs could not be matched to this order total and currency.");
     }
@@ -77,6 +88,9 @@ export async function readWorkspaceLandedCosts(
     }
     const charges = await readPoLandedCostHistory(reader, [orderId]);
     if (!charges) return unavailable("Direct charge history is unavailable. Reload costs before using the landed amount.");
+    if (charges.some(charge => charge.vendorInvoiceId !== null && costs.shipmentInvoiceIds?.has(charge.vendorInvoiceId))) {
+      return unavailable("A carrier invoice is linked to both direct and shipment charges. Review the charge sources.");
+    }
     const basis = await readPoProductLinesForLandedCosts(reader, orderId);
     // Even a zero direct share carries the actual piece count on a closed short line.
     if (basis.length !== products.size || basis.some(line =>
@@ -100,7 +114,21 @@ export async function readWorkspaceLandedCosts(
       }
     }
     if (lines.size !== products.size) return unavailable("Some products are missing their landed cost details.");
-    return { lines, issue: null, adjustmentCents: sumCents(adjustments, "order adjustments", true) };
+    const adjustmentCents = sumCents(adjustments, "order adjustments", true);
+    if (!includeComponents) return { lines, issue: null, adjustmentCents };
+    // Offsetting adjustments are still unallocated amounts. A zero net
+    // adjustment cannot prove an exact line allocation.
+    const unallocated = adjustments.some(value => value !== 0)
+      || (!costs.taxCosts && [header.discountCents, header.shippingCostCents, header.taxCents].some(value => !!value));
+    const components = projectWorkspaceComponents(persisted, {
+      lines: projected.lines, coverage: costs.coverage, selectedSupplier: costs.selectedSupplier,
+      directFreight: charges.some(row => categorizePoLandedCostType(row.costType) === "freight"),
+      unallocated,
+    });
+    // The older representation can return a subtotal before freight is known.
+    // In the component representation both fields must agree about availability.
+    const estimates = new Map([...lines].filter(([id]) => components.get(id)?.status === "estimate"));
+    return { lines: estimates, issue: null, adjustmentCents, components };
   } catch (error) {
     return evidenceFailure(error, orderId);
   }

@@ -252,10 +252,10 @@ export function formatLandedCostPerPiece(
   amountCents: number,
   pieces: number,
   currency: string,
-  decimals: 6 | 8 = 6,
+  decimals: 5 | 6 | 8 = 6,
 ): string | null {
   if (
-    (decimals !== 6 && decimals !== 8) ||
+    (decimals !== 5 && decimals !== 6 && decimals !== 8) ||
     !Number.isSafeInteger(amountCents) ||
     !Number.isSafeInteger(pieces) ||
     pieces <= 0 ||
@@ -265,7 +265,7 @@ export function formatLandedCostPerPiece(
   const signed = BigInt(amountCents);
   const magnitude = signed < BigInt(0) ? -signed : signed;
   const divisor = BigInt(pieces);
-  const scale = decimals === 6 ? BigInt(1_000_000) : BigInt(100_000_000);
+  const scale = BigInt({ 5: 100_000, 6: 1_000_000, 8: 100_000_000 }[decimals]);
   const rate = (magnitude * (scale / BigInt(100)) + divisor / BigInt(2)) / divisor;
   const whole = rate / scale;
   const fraction = String(rate % scale).padStart(decimals, "0");

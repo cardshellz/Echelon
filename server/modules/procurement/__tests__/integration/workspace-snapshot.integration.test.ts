@@ -59,6 +59,106 @@ run.sequential("Procurement owner reads in a single PostgreSQL snapshot", () => 
     expect(statements.some(text => /\b(?:update|insert|delete|truncate|for share|pg_advisory)\b/i.test(text))).toBe(false);
   });
 
+  it("preserves the recorded split, withholds missing shipping, then counts an allocated charge once", async () => {
+    await context.pool.query(`
+      INSERT INTO procurement.purchase_orders(id,po_number,vendor_id,status,total_cents,created_by,updated_at)
+        VALUES (92,'PO-92',1,'sent',261900,'creator','2026-10-15 14:00:00');
+      INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,product_id,sku,order_qty,
+        unit_cost_cents,line_total_cents,total_product_cost_cents,packaging_cost_cents)
+        VALUES (920,92,1,100,'GLV-TOP-35PT',250000,1,261900,247500,14400);
+    `);
+    statements.length = 0;
+    const supplier = { source: "order", pieces: 250000, productCents: 247500, packagingCents: 14400, adjustmentCents: 0 };
+    await db.transaction(async tx => {
+      const legacy = await readWorkspaceSettlement(tx, 92, true);
+      const awaiting = await readWorkspaceSettlement(tx, 92, "components");
+      expect(legacy?.lineCosts?.lines[0]).not.toHaveProperty("components");
+      expect(legacy?.lineCosts?.lines[0].landed).toEqual({ totalCents: 261900, pieces: 250000 });
+      expect(awaiting?.lineCosts?.lines[0].landed).toBeNull();
+      expect(awaiting?.snapshot).toEqual(legacy?.snapshot);
+      expect(awaiting?.lineCosts?.lines[0].components).toEqual({
+        ...supplier, status: "shipping_pending", inboundCents: null, landedCents: null,
+      });
+      await context.pool.query(`
+        INSERT INTO procurement.po_landed_costs(id,purchase_order_id,cost_type,amount_cents,allocation_method,currency)
+          VALUES (921,92,'freight',25000,'by_quantity','USD')
+      `);
+      expect(await readWorkspaceSettlement(tx, 92, "components")).toEqual(awaiting);
+    }, snapshotRead);
+    const updated = await db.transaction(tx => readWorkspaceSettlement(tx, 92, "components"), snapshotRead);
+    expect(updated?.lineCosts?.lines[0].landed).toEqual({ totalCents: 286900, pieces: 250000 });
+    expect(updated?.lineCosts?.lines[0].components).toEqual({
+      ...supplier, status: "estimate", inboundCents: 25000, landedCents: 286900,
+    });
+    expect(statements.some(text => /\b(?:update|insert|delete|truncate|for share|pg_advisory)\b/i.test(text))).toBe(false);
+  });
+
+  it("takes just this order's shares across multiple shipments and waits for every allocation", async () => {
+    await context.pool.query(fixtureTable(schema.inboundFreightAllocations));
+    await context.pool.query(`
+      CREATE TABLE procurement.cost_source_revisions (
+        id bigint, inbound_shipment_line_id int, component text, revision int, contract jsonb);
+      CREATE TABLE inventory.cost_applications (
+        id bigint, source_revision_id bigint, recorded_at timestamptz, evidence jsonb, status text);
+      CREATE TABLE procurement.shipment_cost_exception_decisions (
+        id bigint, action text, exception_fingerprint text, reason text, actor_id text, actor_name text,
+        recorded_at timestamptz, inbound_shipment_line_id int);
+      INSERT INTO procurement.purchase_orders(id,po_number,vendor_id,status,total_cents,created_by,updated_at)
+        VALUES (93,'PO-93',1,'sent',261900,'creator','2026-10-15 14:00:00'),
+               (94,'PO-94',1,'sent',62500,'creator','2026-10-15 14:00:00');
+      INSERT INTO procurement.purchase_order_lines(id,purchase_order_id,line_number,product_id,sku,order_qty,
+        unit_cost_cents,line_total_cents,total_product_cost_cents,packaging_cost_cents)
+        VALUES (930,93,1,100,'GLV-TOP-35PT',250000,1,261900,247500,14400),
+               (940,94,1,100,'GLV-TOP-35PT',62500,1,62500,62500,0);
+      INSERT INTO procurement.inbound_shipments(id,shipment_number,status)
+        VALUES (931,'S-931','in_transit'),(932,'S-932','in_transit');
+      INSERT INTO procurement.inbound_shipment_lines(id,inbound_shipment_id,purchase_order_id,purchase_order_line_id,qty_shipped)
+        VALUES (933,931,93,930,125000),(934,931,94,940,62500),(935,932,93,930,125000);
+      INSERT INTO procurement.inbound_freight_costs(id,inbound_shipment_id,cost_type,estimated_cents,allocation_method)
+        VALUES (936,931,'freight',30000,'by_quantity'),(937,932,'freight',5000,'by_quantity');
+      INSERT INTO procurement.inbound_freight_allocations(shipment_cost_id,inbound_shipment_line_id,allocated_cents)
+        VALUES (936,933,20000),(936,934,10000);
+    `);
+    const read = () => db.transaction(tx => readWorkspaceSettlement(tx, 93, "components"), snapshotRead);
+    expect((await read())?.lineCosts?.lines[0].components).toMatchObject({
+      status: "review_required", inboundCents: null, landedCents: null,
+    });
+    await context.pool.query(`
+      INSERT INTO procurement.inbound_freight_allocations(shipment_cost_id,inbound_shipment_line_id,allocated_cents)
+        VALUES (937,935,5000)
+    `);
+    expect((await read())?.lineCosts?.lines[0].components).toEqual({
+      source: "order", pieces: 250000, productCents: 247500, packagingCents: 14400, adjustmentCents: 0,
+      status: "estimate", inboundCents: 25000, landedCents: 286900,
+    });
+    const other = await db.transaction(tx => readWorkspaceSettlement(tx, 94, "components"), snapshotRead);
+    expect(other?.lineCosts?.lines[0].components).toMatchObject({
+      pieces: 62500, status: "estimate", inboundCents: 10000, landedCents: 72500,
+    });
+    // An AP invoice line alone does not prove the shipment charge's ownership.
+    // Even when both match, a direct charge cannot add that bill a second time.
+    await context.pool.query(`
+      UPDATE procurement.inbound_freight_costs SET vendor_id=1,actual_cents=5000 WHERE id=937;
+      INSERT INTO procurement.vendor_invoices(id,invoice_number,vendor_id,inbound_shipment_id,status,invoiced_amount_cents,balance_cents)
+        VALUES (938,'FREIGHT-938',1,932,'approved',5000,5000);
+      INSERT INTO procurement.vendor_invoice_lines(id,vendor_invoice_id,freight_cost_id,line_number,
+        qty_invoiced,unit_cost_cents,unit_cost_mills,line_total_cents)
+        VALUES (939,938,937,1,1,5000,500000,5000);
+    `);
+    expect((await read())?.lineCosts?.landedIssue).toMatch(/linked invoices/);
+    await context.pool.query(`
+      UPDATE procurement.inbound_freight_costs SET vendor_invoice_id=938,cost_status='invoiced' WHERE id=937
+    `);
+    expect((await read())?.lineCosts?.lines[0].components?.landedCents).toBe(286900);
+    await context.pool.query(`
+      INSERT INTO procurement.po_landed_costs(id,purchase_order_id,cost_type,amount_cents,allocation_method,currency,vendor_invoice_id)
+        VALUES (941,93,'freight',5000,'by_quantity','USD',938)
+    `);
+    const blocked = await read();
+    expect(blocked?.lineCosts?.landedIssue).toMatch(/both direct and shipment charges/);
+    expect(blocked?.lineCosts?.lines[0].components?.landedCents).toBeNull();
+  });
+
   it("keeps recommendation drafts reviewable but omits edit for either a handoff or a legacy marker", async () => {
     const viewer: WorkspaceAuthority = {
       actorType: "user", actorId: "buyer", principalId: "buyer", delegationId: null, organizationId: "org",

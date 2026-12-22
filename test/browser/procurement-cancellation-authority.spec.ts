@@ -3,6 +3,13 @@ import { expect, test, type Page } from "@playwright/test";
 import { buildPoLifecycleSummary } from "../../server/modules/procurement/application/purchase-order-lifecycle.service";
 import { installFixtures, po } from "./procurement-fixtures";
 
+async function orderActions(page: Page) {
+  await page.getByRole("button", { name: "More order actions" }).click();
+  const menu = page.getByRole("menu", { name: "Order actions" });
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
 async function cancellationFixture(
   page: Page, permissions: string[], state: { status: string; physicalStatus: string },
   { withAction = true, loseResponse = false }: { withAction?: boolean; loseResponse?: boolean } = {},
@@ -44,7 +51,7 @@ for (const scenario of [
   test(`cancellation follows canonical server action for ${scenario.name}`, async ({ page }) => {
     const fixture = await cancellationFixture(page, scenario.permissions, scenario.state);
     await page.goto("/purchase-orders/17");
-    await page.getByRole("button", { name: scenario.label, exact: true }).click();
+    await (await orderActions(page)).getByRole("menuitem", { name: `${scenario.label} PO`, exact: true }).click();
     const dialog = page.getByRole("dialog", { name: `${scenario.label} Purchase Order` });
     const confirm = dialog.getByRole("button", { name: `Confirm ${scenario.label}`, exact: true });
     await expect(confirm).toBeDisabled();
@@ -60,7 +67,7 @@ test("an approver can close a partial PO short with a reason through the canonic
   const fixture = await cancellationFixture(page, ["purchasing:approve"], { status: "partially_received", physicalStatus: "receiving" });
   await page.goto("/purchase-orders/17");
   await expect(page.getByRole("button", { name: "Close PO", exact: true })).toHaveCount(0);
-  await page.getByRole("button", { name: "Close short", exact: true }).click();
+  await (await orderActions(page)).getByRole("menuitem", { name: "Close short", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Close Purchase Order Short" });
   const confirm = dialog.getByRole("button", { name: "Confirm close short", exact: true });
   await expect(confirm).toBeDisabled();
@@ -69,7 +76,7 @@ test("an approver can close a partial PO short with a reason through the canonic
   await dialog.getByLabel("Reason *", { exact: true }).fill("  Supplier short-shipped  ");
   await confirm.click();
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Close short", exact: true })).toHaveCount(0);
+  await expect((await orderActions(page)).getByRole("menuitem", { name: "Close short", exact: true })).toHaveCount(0);
   expect(fixture.calls).toEqual([{ path: "/api/purchase-orders/17/close-short", body: { reason: "Supplier short-shipped" } }]);
   expect(fixture.failures).toEqual([]);
 });
@@ -82,7 +89,7 @@ for (const scenario of [
     const fixture = await cancellationFixture(page, scenario.permissions, { status: "partially_received", physicalStatus: "receiving" }, { withAction: scenario.withAction });
     await page.goto("/purchase-orders/17");
     await expect(page.getByRole("heading", { level: 1, name: "TEST-PO-17", exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: /^(Close short|Close PO)$/ })).toHaveCount(0);
+    await expect((await orderActions(page)).getByRole("menuitem", { name: /^(Close short|Close PO)$/ })).toHaveCount(0);
     expect(fixture.calls).toEqual([]);
     expect(fixture.failures).toEqual([]);
   });
@@ -92,7 +99,7 @@ test("a close-short conflict preserves the reason and shows the owner error", as
   const fixture = await cancellationFixture(page, ["purchasing:approve"], { status: "partially_received", physicalStatus: "receiving" });
   await page.route("**/api/purchase-orders/17/close-short", (route) => route.fulfill({ status: 409, json: { error: "Receipt state changed. Review the current PO." } }));
   await page.goto("/purchase-orders/17");
-  await page.getByRole("button", { name: "Close short", exact: true }).click();
+  await (await orderActions(page)).getByRole("menuitem", { name: "Close short", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Close Purchase Order Short" });
   await dialog.getByLabel("Reason *", { exact: true }).fill("Supplier short-shipped");
   await dialog.getByRole("button", { name: "Confirm close short", exact: true }).click();
@@ -104,7 +111,7 @@ test("a close-short conflict preserves the reason and shows the owner error", as
 test("a lost close-short response refreshes committed state and blocks another submission", async ({ page }) => {
   const fixture = await cancellationFixture(page, ["purchasing:approve"], { status: "partially_received", physicalStatus: "receiving" }, { loseResponse: true });
   await page.goto("/purchase-orders/17");
-  await page.getByRole("button", { name: "Close short", exact: true }).click();
+  await (await orderActions(page)).getByRole("menuitem", { name: "Close short", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Close Purchase Order Short" });
   await dialog.getByLabel("Reason *", { exact: true }).fill("Supplier short-shipped");
   await dialog.getByRole("button", { name: "Confirm close short", exact: true }).click();
@@ -124,7 +131,7 @@ for (const scenario of [
     const fixture = await cancellationFixture(page, scenario.permissions, scenario.state, { withAction: scenario.withAction });
     await page.goto("/purchase-orders/17");
     await expect(page.getByRole("heading", { level: 1, name: "TEST-PO-17", exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: /^(Cancel|Void)( PO)?$/ })).toHaveCount(0);
+    await expect((await orderActions(page)).getByRole("menuitem", { name: /^(Cancel|Void)( PO)?$/ })).toHaveCount(0);
     expect(fixture.calls).toEqual([]);
     expect(fixture.failures).toEqual([]);
   });
@@ -149,7 +156,7 @@ for (const [code, action] of [
       return route.fulfill({ status: 409, json: { error: "Cancellation blocked.", details: { code } } });
     });
     await page.goto("/purchase-orders/17");
-    await page.getByRole("button", { name: "Void", exact: true }).click();
+    await (await orderActions(page)).getByRole("menuitem", { name: "Void PO", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Void Purchase Order" });
     const reason = dialog.getByLabel("Reason *");
     await reason.fill("Supplier order withdrawn");
@@ -170,7 +177,7 @@ test("a stale permission rejected by the owner retains the cancellation reason a
     details: { code: "PO_CANCEL_PERMISSION_REQUIRED", requiredPermission: "purchasing:approve" },
   } }));
   await page.goto("/purchase-orders/17");
-  await page.getByRole("button", { name: "Void", exact: true }).click();
+  await (await orderActions(page)).getByRole("menuitem", { name: "Void PO", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Void Purchase Order" });
   await dialog.locator("textarea").fill("Supplier order withdrawn");
   await dialog.getByRole("button", { name: "Confirm Void", exact: true }).click();
@@ -182,7 +189,7 @@ test("a stale permission rejected by the owner retains the cancellation reason a
 test("a lost cancellation response refreshes committed state and prevents another submission", async ({ page }) => {
   const fixture = await cancellationFixture(page, ["purchasing:approve"], { status: "sent", physicalStatus: "sent" }, { loseResponse: true });
   await page.goto("/purchase-orders/17");
-  await page.getByRole("button", { name: "Void", exact: true }).click();
+  await (await orderActions(page)).getByRole("menuitem", { name: "Void PO", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await dialog.locator("textarea").fill("Supplier order withdrawn");
   await dialog.getByRole("button", { name: "Confirm Void", exact: true }).click();
@@ -190,7 +197,7 @@ test("a lost cancellation response refreshes committed state and prevents anothe
   await expect(dialog.getByRole("button", { name: /^Confirm / })).toBeDisabled();
   await expect(dialog.locator("textarea")).toHaveValue("Supplier order withdrawn");
   await dialog.getByRole("button", { name: "Back", exact: true }).click();
-  await expect(page.getByRole("button", { name: /^(Cancel|Void)( PO)?$/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "More order actions" })).toHaveCount(0);
   expect(fixture.calls).toHaveLength(1);
   expect(fixture.failures).toEqual([]);
 });
@@ -205,7 +212,7 @@ for (const scenario of [
     const fixture = await cancellationFixture(page, ["purchasing:create", "purchasing:approve"], scenario.state);
     await page.goto("/purchase-orders/17");
     await expect(page.getByRole("heading", { level: 1, name: "TEST-PO-17", exact: true })).toBeVisible();
-    const close = page.getByRole("button", { name: "Close PO", exact: true });
+    const close = (await orderActions(page)).getByRole("menuitem", { name: "Close PO", exact: true });
     await expect(close).toHaveCount(0);
     expect(fixture.calls).toEqual([]);
     expect(fixture.failures).toEqual([]);

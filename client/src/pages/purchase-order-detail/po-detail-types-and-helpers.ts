@@ -200,20 +200,7 @@ export function firstHistoryAt(
 
 // ── Incoterms ─────────────────────────────────────────────────────
 
-// Incoterms → which vendor-side charges are applicable
-export const INCOTERMS_LIST = ["EXW", "FCA", "FOB", "CFR", "CIF", "CPT", "CIP", "DAP", "DPU", "DDP"] as const;
-export const INCOTERMS_CHARGES: Record<string, { shipping: boolean; tax: boolean }> = {
-  EXW: { shipping: false, tax: false },
-  FCA: { shipping: false, tax: false },
-  FOB: { shipping: false, tax: false },
-  CFR: { shipping: true,  tax: false },
-  CIF: { shipping: true,  tax: false },
-  CPT: { shipping: true,  tax: false },
-  CIP: { shipping: true,  tax: false },
-  DAP: { shipping: true,  tax: false },
-  DPU: { shipping: true,  tax: false },
-  DDP: { shipping: true,  tax: true  },
-};
+export { INCOTERMS_LIST, INCOTERMS_CHARGES } from "@shared/procurement/po-draft-details";
 
 export const STATUS_BADGES: Record<string, { variant: "default" | "secondary" | "outline" | "destructive"; label: string; color?: string }> = {
   draft: { variant: "secondary", label: "Draft" },

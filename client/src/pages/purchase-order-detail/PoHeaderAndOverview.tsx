@@ -4,10 +4,15 @@ import { PoSupplierChange } from "@/features/purchasing/PoSupplierChange";
 import { usePoRevision } from "@/features/po-edit/use-po-revision";
 import { useAuth } from "@/lib/auth";
 import type { HeaderPatch } from "@/features/po-edit/po-revision-command";
-import { Link } from "wouter";
+import { Link, useLocation } from "wouter";
+import { PageHeader, StatusPill } from "@/components/ui/workspace";
+import { useProcurementSearch } from "@/hooks/use-procurement-navigation";
+import type { usePurchaseOrderEntry } from "@/hooks/use-purchase-order-entry";
+import { procurementListChildHref } from "@/lib/procurement-navigation";
+import type { PoDocumentMode } from "./PoLifecycleAndDocumentDialogs";
+import { PoMoreActions } from "./PoMoreActions";
 import {
   AlertTriangle,
-  Archive,
   ArrowLeft,
   Ban,
   Check,
@@ -16,7 +21,7 @@ import {
   FileText,
   Package,
   Pencil,
-  Printer,
+  Mail,
   RotateCcw,
   Send,
   Ship,
@@ -456,6 +461,10 @@ export type PoHeaderChargesController = ReturnType<typeof usePoHeaderCharges>;
 export function PoDetailHeaderBar(props: {
   po: any;
   poId: number | null;
+  legacyHeader: boolean;
+  purchaseEntry: ReturnType<typeof usePurchaseOrderEntry>;
+  onEmailPo?: () => void;
+  onSkipSending?: () => void;
   procurementNavigation: ReturnType<typeof useProcurementNavigation>;
   charges: PoHeaderChargesController;
   canEditHeader: boolean;
@@ -490,13 +499,17 @@ export function PoDetailHeaderBar(props: {
   canCancelPo: boolean;
   cancellationLabel: string;
   onOpenCancelDialog: () => void;
-  onOpenDocumentPreview: () => Promise<void>;
+  onOpenDocumentPreview: (mode: PoDocumentMode) => Promise<void>;
   canCreatePurchasing: boolean;
   onOpenCreateInvoiceDialog: () => Promise<void>;
 }) {
   const {
     po,
     poId,
+    legacyHeader,
+    purchaseEntry,
+    onEmailPo,
+    onSkipSending,
     procurementNavigation,
     charges,
     canEditHeader,
@@ -535,46 +548,121 @@ export function PoDetailHeaderBar(props: {
     canCreatePurchasing,
     onOpenCreateInvoiceDialog,
   } = props;
-
+  const [path] = useLocation();
+  const search = useProcurementSearch();
+  const { hasPermission } = useAuth();
+  if (poId === null || po?.id !== poId) return null;
+  const supplier = po.vendor?.name || `Supplier #${po.vendorId}`;
+  const draft = po.status === "draft";
+  const approved = po.status === "approved";
+  const showLegacyStage = legacyHeader && procurementNavigation.tab === "lifecycle";
+  const showSupplierChange = legacyHeader || charges.revision.saved?.body.kind === "supplier" ||
+    new URLSearchParams(search).get("changeSupplier") === "1";
+  const canViewCopy = hasPermission("purchasing", "view") &&
+    ["draft", "pending_approval", "approved", "placed", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status);
+  const canCreateInvoice = canCreatePurchasing && !draft && po.status !== "pending_approval" && canViewCopy;
+  const editHref = procurementListChildHref(path, search, `/purchase-orders/${poId}/edit`);
+  const actions = (
+    <div role="group" aria-label="Purchase order actions"
+      className="flex min-w-0 flex-wrap items-center gap-2 max-sm:w-full max-sm:gap-1 max-sm:[&>.ec-button-default]:flex-1 max-sm:[&>.ec-button-default]:px-2">
+      {draft && canEditHeader && (
+        <Button asChild variant="outline"><Link href={editHref}><Pencil aria-hidden="true" />Edit PO</Link></Button>
+      )}
+      <PoQuantityAmendment key={poId} order={po} revision={charges.revision} purchaseOrderId={poId} status={po.status} />
+      {canSendPoToVendor && draft && isSoloMode && (
+        <Button onClick={onSendToVendor} disabled={entryBlocked || !canPreparePurchaseEntry || sendToVendorPending}>
+          <Send aria-hidden="true" />{sendToVendorPending ? "Submitting…" : "Prepare for supplier"}
+        </Button>
+      )}
+      {canSubmitPo && draft && !isSoloMode && (
+        <Button onClick={onSubmitPo} disabled={submitPending}><Send aria-hidden="true" />Submit</Button>
+      )}
+      {canReturnPoToDraft && po.status === "pending_approval" && (
+        <Button variant="outline" onClick={onReturnPoToDraft} disabled={returnToDraftPending}>
+          <RotateCcw aria-hidden="true" />Return to Draft
+        </Button>
+      )}
+      {canApprovePo && (
+        <Button onClick={onApprovePo} disabled={approvalBlocked}><CheckCircle aria-hidden="true" />Approve</Button>
+      )}
+      {approved && !showLegacyStage && onSkipSending && (
+        <Button variant="outline" onClick={onSkipSending} disabled={sendPending}>Skip sending</Button>
+      )}
+      {approved && !showLegacyStage && onEmailPo && (
+        <Button onClick={onEmailPo} disabled={sendPending}><Mail aria-hidden="true" className="hidden sm:block" />Email PO</Button>
+      )}
+      {canAcknowledgePo && (requireAcknowledgment || !showLegacyStage) && (
+        <Button variant={canCreateReceiptForPo ? "outline" : "default"} onClick={onOpenAckDialog}>
+          <CheckCircle aria-hidden="true" />Acknowledge
+        </Button>
+      )}
+      {canCreateReceiptForPo && (
+        <Button onClick={onOpenReceivePicker}><Truck aria-hidden="true" />{legacyHeader ? "Receive" : "Receive goods"}</Button>
+      )}
+      {legacyHeader && canCreateInvoice && (
+        <Button variant="outline" onClick={() => void onOpenCreateInvoiceDialog()}>
+          <FileText aria-hidden="true" />Create Invoice
+        </Button>
+      )}
+      <PoMoreActions
+        key={`actions:${poId}`}
+        order={po}
+        poId={poId}
+        purchaseEntry={purchaseEntry}
+        entryBlocked={entryBlocked || charges.revision.blocked || charges.editing}
+        onDocument={canViewCopy ? onOpenDocumentPreview : undefined}
+        onExternalSend={approved && canSendPo ? onOpenExternalSendConfirmation : undefined}
+        onEmail={approved ? undefined : onEmailPo}
+        sendPending={sendPending}
+        closeShortPending={closeShortPending}
+        onCloseShort={canCloseShortPo ? onOpenCloseShortDialog : undefined}
+        cancellationLabel={cancellationLabel + " PO"}
+        onCancel={canCancelPo ? onOpenCancelDialog : undefined}
+      />
+    </div>
+  );
   return (
-    <div className="flex flex-col sm:flex-row items-start gap-4">
-      <Button variant="ghost" size="sm" asChild className="min-h-[44px]">
+    <div className="space-y-2">
+      {legacyHeader && <Button variant="ghost" size="sm" asChild>
         <Link href={procurementNavigation.backHref("/purchase-orders")}>
-          <ArrowLeft className="h-4 w-4 mr-2" />
-          {procurementNavigation.backLabel ?? "Back to purchase orders"}
+          <ArrowLeft aria-hidden="true" />{procurementNavigation.backLabel ?? "Back to purchase orders"}
         </Link>
-      </Button>
-      <div className="flex-1">
-        <div className="flex items-center gap-3 flex-wrap">
-          <h1 className="text-xl md:text-2xl font-bold font-mono">{po.poNumber}</h1>
+      </Button>}
+      <PageHeader
+        title={legacyHeader ? po.poNumber : supplier}
+        status={<>
           <PurchaseOrderStatusBadge purchaseOrder={po} />
-          {!procurementNavigation.backLabel && (
+          {legacyHeader && !procurementNavigation.backLabel && (
             <Link className="inline-flex min-h-11 items-center text-sm font-medium text-primary hover:underline"
               href={procurementNavigation.childHref(`/procurement/orders/${po.id}`, { currentLabel: po.poNumber })}>
               Order overview
             </Link>
           )}
-          {po.priority === "rush" && <Badge variant="destructive">Rush</Badge>}
-          {po.priority === "high" && <Badge variant="outline" className="text-orange-600 border-orange-300">High</Badge>}
-          {Number(po.overReceiptTolerancePct) > 0 && <Badge variant="outline" className="border-blue-300 text-blue-700 bg-blue-50">Tol: {Number(po.overReceiptTolerancePct)}%</Badge>}
-        </div>
-        <div className="text-sm text-muted-foreground mt-1 flex items-center gap-x-2 flex-wrap">
-          <span>{po.vendor?.name || `Vendor #${po.vendorId}`}</span>
-          {poId !== null && <PoSupplierChange key={poId} order={po} revision={charges.revision} disabled={entryBlocked || charges.editing} />}
-          {charges.revision.error && <p role="alert" className="w-full text-destructive">{charges.revision.error}
-            <Button variant="outline" onClick={charges.revision.refresh}>Check recovery</Button></p>}
-          {charges.saved && !charges.revision.pending && <div role="alert" className="flex w-full flex-wrap items-center gap-2 text-foreground">
-            <p>A draft charge or term change is unconfirmed. Check the original request before another edit.</p>
-            <Button variant="outline" disabled={charges.updateChargesMutation.isPending}
-              onClick={() => charges.updateChargesMutation.mutate("retry")}>Retry saved header change</Button>
-          </div>}
-          {po.poType !== "standard" && <span>• {po.poType}</span>}
+          {!legacyHeader && <span className="text-sm text-muted-foreground">{po.poNumber}</span>}
+          {po.priority === "rush" && <StatusPill tone="error">Rush</StatusPill>}
+          {po.priority === "high" && <StatusPill tone="attention">High</StatusPill>}
+          {Number(po.overReceiptTolerancePct) > 0 && <StatusPill tone="info">{`Tolerance ${po.overReceiptTolerancePct}%`}</StatusPill>}
+        </>}
+        primaryAction={actions}
+      />
+      {charges.revision.error && <p role="alert" className="text-destructive">{charges.revision.error}
+        <Button variant="outline" onClick={charges.revision.refresh}>Check recovery</Button></p>}
+      {charges.saved && !charges.revision.pending && <div role="alert" className="flex flex-wrap items-center gap-2">
+        <p>A draft charge or term change is unconfirmed. Check the original request before another edit.</p>
+        <Button variant="outline" disabled={charges.updateChargesMutation.isPending}
+          onClick={() => charges.updateChargesMutation.mutate("retry")}>Retry saved header change</Button>
+      </div>}
+      {showSupplierChange && <div className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground">
+        {legacyHeader && <span>{supplier}</span>}
+        <PoSupplierChange key={poId} order={po} revision={charges.revision} disabled={entryBlocked || charges.editing} />
+        {legacyHeader && <>
+          {po.poType && po.poType !== "standard" && <span>• {po.poType}</span>}
           <span>•</span>
           {!charges.editingIncoterms ? (
             <span className="flex items-center gap-1">
               {charges.poIncoterms
                 ? <span className="font-medium text-foreground">{charges.poIncoterms}</span>
-                : <span className="italic text-amber-600">No incoterms set</span>}
+                : <span className="italic text-muted-foreground">No incoterms set</span>}
               {canEditHeader && !charges.editing && (
                 <Button
                   aria-label="Edit Incoterms" variant="ghost" size="icon" className="h-9 w-9 ml-0.5"
@@ -630,83 +718,8 @@ export function PoDetailHeaderBar(props: {
               </Tooltip>
             </TooltipProvider>
           )}
-        </div>
-      </div>
-
-      {/* Context-sensitive action buttons */}
-      <div className="flex gap-2 flex-wrap w-full sm:w-auto">
-        {canSendPoToVendor && po.status === "draft" && isSoloMode && (
-          <Button onClick={onSendToVendor} disabled={entryBlocked || !canPreparePurchaseEntry || sendToVendorPending} className="flex-1 sm:flex-none min-h-[44px]">
-            <Send className="h-4 w-4 mr-2" />
-            {sendToVendorPending ? "Submitting..." : "Prepare for supplier"}
-          </Button>
-        )}
-        {canSubmitPo && po.status === "draft" && !isSoloMode && (
-          <Button onClick={onSubmitPo} disabled={submitPending} className="flex-1 sm:flex-none min-h-[44px]">
-            <Send className="h-4 w-4 mr-2" />
-            Submit
-          </Button>
-        )}
-        {(canApprovePo || (canReturnPoToDraft && po.status === "pending_approval")) && (
-          <>
-            {canApprovePo && (
-              <Button onClick={onApprovePo} disabled={approvalBlocked} className="flex-1 sm:flex-none min-h-[44px]">
-                <CheckCircle className="h-4 w-4 mr-2" />
-                Approve
-              </Button>
-            )}
-            {canReturnPoToDraft && po.status === "pending_approval" && (
-              <Button variant="outline" onClick={onReturnPoToDraft} disabled={returnToDraftPending} className="flex-1 sm:flex-none min-h-[44px]">
-                <RotateCcw className="h-4 w-4 mr-2" />
-                Return to Draft
-              </Button>
-            )}
-          </>
-        )}
-        {canSendPo && po.status === "approved" && (
-          <Button onClick={onOpenExternalSendConfirmation} disabled={sendPending} className="flex-1 sm:flex-none min-h-[44px]">
-            <Send className="h-4 w-4 mr-2" />
-            Record external send
-          </Button>
-        )}
-        {canAcknowledgePo && requireAcknowledgment && (
-          <Button onClick={onOpenAckDialog} className="flex-1 sm:flex-none min-h-[44px]">
-            <CheckCircle className="h-4 w-4 mr-2" />
-            Acknowledge
-          </Button>
-        )}
-        {canCreateReceiptForPo && (
-          <Button variant="outline" onClick={onOpenReceivePicker} className="flex-1 sm:flex-none min-h-[44px]">
-            <Truck className="h-4 w-4 mr-2" />
-            Receive
-          </Button>
-        )}
-        {poId !== null && <PoQuantityAmendment key={poId} purchaseOrderId={poId} status={po.status} />}
-        {canCloseShortPo && (
-          <Button variant="outline" onClick={onOpenCloseShortDialog} disabled={closeShortPending} className="flex-1 sm:flex-none min-h-[44px]">
-            <Archive className="h-4 w-4 mr-2" />
-            Close short
-          </Button>
-        )}
-        {canCancelPo && (
-          <Button variant="outline" onClick={onOpenCancelDialog} className="flex-1 sm:flex-none min-h-[44px] text-red-600 hover:text-red-700">
-            <Ban className="h-4 w-4 mr-2" />
-            {cancellationLabel}
-          </Button>
-        )}
-        {["approved", "placed", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status) && (
-          <Button variant="outline" onClick={onOpenDocumentPreview} className="flex-1 sm:flex-none min-h-[44px]">
-            <Printer className="h-4 w-4 mr-2" />
-            View / Print
-          </Button>
-        )}
-        {canCreatePurchasing && ["approved", "placed", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status) && (
-          <Button variant="outline" onClick={() => void onOpenCreateInvoiceDialog()} className="flex-1 sm:flex-none min-h-[44px]">
-            <FileText className="h-4 w-4 mr-2" />
-            Create Invoice
-          </Button>
-        )}
-      </div>
+        </>}
+      </div>}
     </div>
   );
 }

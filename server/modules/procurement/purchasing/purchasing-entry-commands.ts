@@ -20,6 +20,7 @@ import {
 import { readCommandAuthorityActor } from "../../identity";
 import { captureDocumentNumberTime } from "../../../platform/document-numbering/document-number";
 import { assertPurchaseOrderEntryAuthority } from "../domain/purchase-order-entry";
+import { draftCommercialUpdate } from "../domain/draft-details";
 import { hasPoFinancialHistory, readPoInvoiceHistory } from "../infrastructure/po-invoice-history.repository";
 import {
   assertNoLegacyPurchaseOrderEntry,
@@ -101,6 +102,7 @@ export function createPurchasingEntryCommands(
       BigInt(0),
     );
     const subtotalCents = safeIntegerMoney(subtotalCentsBigInt, "subtotal_cents");
+    const details = draftCommercialUpdate(subtotalCents, input.draftDetails, input.incoterms);
 
     // Single transaction: header + lines + status history + po_events['created'].
     // Take the graph lock before the shared number lock, retaining both through
@@ -141,7 +143,8 @@ export function createPurchasingEntryCommands(
           paymentTermsType: lockedVendor.paymentTermsType,
           shipFromAddress: lockedVendor.shipFromAddress,
           subtotalCents,
-          totalCents: subtotalCents, // no header discount/tax/shipping on inline create
+          ...details.patch,
+          totalCents: details.totalCents,
           lineCount: resolvedLines.length,
           createdBy: userId ?? null,
           updatedBy: userId ?? null,
@@ -178,6 +181,7 @@ export function createPurchasingEntryCommands(
         source: internalOptions?.source ?? "inline_editor",
         line_count: resolvedLines.length,
         subtotal_cents: subtotalCents,
+        ...(input.draftDetails ? { before: null, after: { header: snapshotDraftHeader(header) } } : {}),
         ...(receiveNormalizations.length > 0
           ? { receive_configuration_normalizations: receiveNormalizations }
           : {}),
@@ -492,16 +496,7 @@ export function createPurchasingEntryCommands(
       const subtotalCents = safeIntegerMoney(persistedLines.reduce(
         (sum: bigint, line) => sum + storedMoneyAsBigInt(line.lineTotalCents, "line_total_cents"), BigInt(0),
       ), "subtotal_cents");
-      const discountCents = storedMoneyAsBigInt(currentPo.discountCents, "discount_cents");
-      const taxCents = storedMoneyAsBigInt(currentPo.taxCents, "tax_cents");
-      const shippingCostCents = storedMoneyAsBigInt(
-        currentPo.shippingCostCents,
-        "shipping_cost_cents",
-      );
-      const totalCents = safeIntegerMoney(
-        BigInt(subtotalCents) - discountCents + taxCents + shippingCostCents,
-        "total_cents",
-      );
+      const details = draftCommercialUpdate(subtotalCents, input.draftDetails, input.incoterms, currentPo);
       const headerPatch = {
         warehouseId: input.warehouseId === undefined ? currentPo.warehouseId : input.warehouseId,
         poType: input.poType ?? currentPo.poType ?? "standard",
@@ -512,7 +507,8 @@ export function createPurchasingEntryCommands(
         internalNotes: input.internalNotes ?? null,
         currency: requireUsdPurchaseOrderCurrency(currentPo.currency),
         subtotalCents,
-        totalCents,
+        ...details.patch,
+        totalCents: details.totalCents,
         lineCount: persistedLines.length,
         receivedLineCount: 0,
         updatedBy: userId ?? null,

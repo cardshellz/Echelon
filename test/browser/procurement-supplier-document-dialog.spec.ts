@@ -20,12 +20,13 @@ test("supplier document failure is actionable, disables delivery actions, and ca
   let requests = 0;
   await page.route("**/api/purchase-orders/17/document", route => {
     requests += 1;
-    return route.fulfill(requests === 2
+    return route.fulfill(requests === 2 || requests === 4
       ? { json: { html: renderPoHtml(document) } }
       : { status: 409, json: { code: "SUPPLIER_DOCUMENT_TOTAL_MISMATCH", error } });
   });
   await page.goto("/purchase-orders/17");
-  await page.getByRole("button", { name: "View / Print", exact: true }).click();
+  await page.getByRole("button", { name: "More order actions" }).click();
+  await page.getByRole("menuitem", { name: "View / Print PO", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Purchase Order — TEST-PO-17" });
   await expect(dialog.getByRole("alert")).toContainText(error);
   await expect(dialog.getByRole("button", { name: "Print", exact: true })).toBeDisabled();
@@ -39,9 +40,23 @@ test("supplier document failure is actionable, disables delivery actions, and ca
   await expect(dialog.getByRole("button", { name: "Email to Vendor", exact: true })).toBeEnabled();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
-  await page.getByRole("button", { name: "View / Print", exact: true }).click();
+  await page.getByRole("button", { name: "More order actions" }).click();
+  await page.getByRole("menuitem", { name: "View / Print PO", exact: true }).click();
   await expect(dialog.getByRole("alert")).toContainText(error);
   await expect(dialog.locator("iframe")).toHaveCount(0);
   expect(requests).toBe(3);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "More order actions" }).click();
+  await page.getByRole("menuitem", { name: "Save as PDF", exact: true }).click();
+  await expect(dialog).toContainText("Choose Save as PDF");
+  await expect(dialog.getByRole("button", { name: "Email to Vendor" })).toHaveCount(0);
+  const frame = dialog.frameLocator("iframe");
+  await expect(frame.getByRole("table", { name: "Purchase order totals" })).toContainText("$123.45");
+  await frame.locator("body").evaluate(body => {
+    body.ownerDocument.defaultView!.print = () => body.setAttribute("data-printed", "yes");
+  });
+  await dialog.getByRole("button", { name: "Open print dialog" }).click();
+  await expect(frame.locator("body")).toHaveAttribute("data-printed", "yes");
+  expect(requests).toBe(4);
   expect(failures).toEqual([]);
 });

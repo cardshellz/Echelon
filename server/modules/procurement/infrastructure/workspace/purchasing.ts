@@ -78,8 +78,10 @@ export async function readPurchasing(reader: WorkspaceReader, orderId: number) {
     totalCents: po.totalCents, currency: po.currency, discountCents: record.discountCents,
     taxCents: record.taxCents, shippingCostCents: record.shippingCostCents,
   };
-  const costLines = persisted.map(({ id, orderQty, lineTotalCents, unitCostMills, unitCostCents, lineType, status }) =>
-    ({ id, orderQty, lineTotalCents, unitCostMills, unitCostCents, lineType, status }));
+  const costLines = persisted.map(({ id, orderQty, lineTotalCents, unitCostMills, unitCostCents, lineType, status,
+    totalProductCostCents, packagingCostCents, discountCents, taxCents }) =>
+    ({ id, orderQty, lineTotalCents, unitCostMills, unitCostCents, lineType, status,
+      totalProductCostCents, packagingCostCents, discountCents, taxCents }));
   return { scope, products, order, costHeader, costLines, approvalReview, exceptions, evidence: { po, fingerprint, active } };
 }
 

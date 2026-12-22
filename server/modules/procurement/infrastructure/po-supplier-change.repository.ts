@@ -6,7 +6,7 @@ import { readPoCommitments } from "./po-commitment-history.repository";
 import type { AmendmentTransaction as Tx } from "./po-quantity-amendment.repository";
 import { PurchasingError } from "../purchasing/purchasing.types";
 
-export async function readSupplierSource(tx: Tx, poId: number, vendorId: number) {
+export async function readRevisionSource(tx: Tx, poId: number) {
   const [header] = await tx.select().from(purchaseOrders).where(eq(purchaseOrders.id, poId)).for("update");
   if (!header) throw new PurchasingError("Purchase order not found.", 404, { code: "PO_NOT_FOUND" });
   const lines = await tx.select().from(purchaseOrderLines).where(eq(purchaseOrderLines.purchaseOrderId, poId))
@@ -21,6 +21,12 @@ export async function readSupplierSource(tx: Tx, poId: number, vendorId: number)
     UNION ALL SELECT 1 FROM procurement.po_email_outbox WHERE purchase_order_id=${poId} AND status IN ('sent','partially_sent')
     UNION ALL SELECT 1 FROM procurement.po_dispatch_actions WHERE purchase_order_id=${poId} AND kind IN ('external','resolve_sent','skip_sending')
     LIMIT 1`);
+  return { header, lines, history, supplierCommitted: commitment.rows.length > 0, recommendation: handoffs.length > 0 };
+}
+
+export async function readSupplierSource(tx: Tx, poId: number, vendorId: number) {
+  const source = await readRevisionSource(tx, poId);
+  const { lines } = source;
   const [vendor] = await tx.select().from(vendors).where(eq(vendors.id, vendorId)).for("share");
   const ids = [...new Set(lines.flatMap(line => line.productId === null ? [] : [line.productId]))];
   const units = [...new Set(lines.flatMap(line => {
@@ -34,7 +40,7 @@ export async function readSupplierSource(tx: Tx, poId: number, vendorId: number)
     .from(productVariants).where(inArray(productVariants.id, units)).orderBy(productVariants.id).for("share");
   const catalog = await tx.select().from(vendorProducts).where(and(eq(vendorProducts.vendorId, vendorId),
     inArray(vendorProducts.productId, ids), eq(vendorProducts.isActive, 1))).orderBy(vendorProducts.id).for("share");
-  return { header, lines, vendor, items, variants, catalog, history, supplierCommitted: commitment.rows.length > 0, recommendation: handoffs.length > 0 };
+  return { ...source, vendor, items, variants, catalog };
 }
 
 export type SupplierSource = Awaited<ReturnType<typeof readSupplierSource>>;

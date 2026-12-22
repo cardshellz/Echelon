@@ -13,8 +13,7 @@ export const money = (cents: number | null, currency: string) =>
 
 export function perPiece(cents: number | null, pieces: number | null, currency: string) {
   if (cents === null || pieces === null) return "—";
-  const amount = formatLandedCostPerPiece(cents, pieces, currency);
-  return amount?.replace(/(\.\d{4})00$/, "$1") ?? "—";
+  return formatLandedCostPerPiece(cents, pieces, currency, 5) ?? "—";
 }
 
 // Use integer arithmetic for the display ratio. Only an exact match may show

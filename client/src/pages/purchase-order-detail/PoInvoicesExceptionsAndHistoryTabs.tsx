@@ -281,6 +281,7 @@ export function PoInvoicesTab(props: {
 }
 
 export function PoPaymentsTab(props: {
+  panel?: "invoices" | "payments";
   paymentsData: { payments: any[] } | undefined;
   paymentsLoading: boolean;
   paymentsRefreshing: boolean;
@@ -295,15 +296,16 @@ export function PoPaymentsTab(props: {
     onRefetchPayments,
   } = props;
 
-  return (
-    <TabsContent value="payments" className="space-y-4">
+  const content = (
+    <>
+      {props.panel === "invoices" && <h2 className="font-semibold">Payment history</h2>}
       <p className="text-sm text-muted-foreground">
         Payments applied to entire linked invoices. These amounts are not payment allocations to this purchase order.
       </p>
       {paymentsLoading || paymentsRefreshing ? (
         <p role="status" className="text-sm text-muted-foreground">{paymentsData ? "Refreshing invoice payments…" : "Loading invoice payments…"}</p>
       ) : paymentsError || !paymentsData || !Array.isArray(paymentsData.payments) ? (
-        <div role="alert" className="space-y-2 rounded-md border border-amber-300 p-4">
+        <div role="alert" className="space-y-2 rounded-md border border-[var(--ec-attention)] p-4">
           <p>Linked invoice payments could not be loaded. Payment history is unavailable.</p>
           <Button variant="outline" size="sm" onClick={onRefetchPayments}>Reload invoice payments</Button>
         </div>
@@ -355,8 +357,11 @@ export function PoPaymentsTab(props: {
           </CardContent>
         </Card>
       )}
-    </TabsContent>
+    </>
   );
+  return props.panel === "invoices"
+    ? <section aria-label="Payment history" className="space-y-4">{content}</section>
+    : <TabsContent value="payments" className="space-y-4">{content}</TabsContent>;
 }
 
 export function PoExceptionsTab(props: {
@@ -482,6 +487,7 @@ export function PoExceptionsTab(props: {
 }
 
 export function PoHistoryTab(props: {
+  children?: React.ReactNode;
   poId: number | null;
   shipmentCosts: ReturnType<typeof usePoShipmentCosts>;
   history: any[];
@@ -491,6 +497,7 @@ export function PoHistoryTab(props: {
 
   return (
     <TabsContent value="history" className="space-y-4">
+      {props.children}
       {poId !== null && <PoAmendmentHistory purchaseOrderId={poId} />}
       {poId !== null && <PurchaseTaxApprovalHistory purchaseOrderId={poId} />}
       {poId !== null && <ReceiptInvoiceApprovalHistory purchaseOrderId={poId} />}

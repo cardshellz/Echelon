@@ -1,5 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
-import { buildPoShipmentCosts } from "../domain/po-shipment-cost-summary";
+import { buildPoShipmentCosts, type PoShipmentCostSummaryInput } from "../domain/po-shipment-cost-summary";
 import { costInteger } from "../../inventory/cost-evidence-values.api";
 import type { PoShipmentCostSummary } from "@shared/procurement/po-shipment-cost-summary";
 import type { PoShipmentCosts } from "@shared/procurement/po-shipment-costs";
@@ -10,7 +10,9 @@ import { readPurchaseCostStatus } from "./purchase-cost-status.repository";
 import { readSupplierCreditCostRows } from "./supplier-credit-source.repository";
 import { resolveShipmentSupplierCredits } from "../domain/shipment-supplier-credits";
 import { isUnresolvedPhysicalAllocation } from "@shared/procurement/shipment-allocation";
-import { readPurchaseTaxCosts } from "./purchase-tax-costs.repository";
+import { readPurchaseTaxCosts, readPurchaseTaxSelection } from "./purchase-tax-costs.repository";
+import type { SelectedSupplierAmounts, PurchaseTaxShippingCosts } from "../domain/purchase-tax-costs";
+import { shipmentCoverage, type ShipmentCoverage } from "../domain/workspace-line-components";
 import { readIntegerCents } from "@shared/money-read";
 import { attachSupplierHeaderInvoiceEvidence } from "../application/supplier-header-invoice-evidence";
 import { attachSupplierInvoiceTaxEvidence } from "../application/supplier-invoice-tax-evidence";
@@ -37,13 +39,20 @@ export async function readPoShipmentCosts(
   );
 }
 
+type CostRead = "estimate" | "review" | "components";
+type ShipmentEvidence = PoShipmentCosts & {
+  coverage?: ReadonlyMap<number, ShipmentCoverage>;
+  selectedSupplier?: ReadonlyMap<number, SelectedSupplierAmounts>;
+  shipmentInvoiceIds?: ReadonlySet<number>;
+};
+
 /** The caller owns a repeatable-read snapshot. Estimates use the same economic
  * inputs as review. Only review needs the separate supplier inventory lot history. */
 export async function readPoShipmentCostsInTransaction(
   tx: SummaryReader,
   poId: number,
-  purpose: "estimate" | "review",
-): Promise<PoShipmentCosts | null> {
+  purpose: CostRead,
+): Promise<ShipmentEvidence | null> {
   costInteger(poId, "poId", 1);
   const header = await tx.execute(
     sql`SELECT currency,total_cents,shipping_cost_cents,tax_cents,
@@ -63,6 +72,12 @@ export async function readPoShipmentCostsInTransaction(
       FROM procurement.purchase_orders po WHERE id=${poId}`,
   );
   if (!header.rows[0]) return null;
+  async function taxEvidence(shipping: PurchaseTaxShippingCosts) {
+    if (header.rows[0].tax_active !== true) return {};
+    if (purpose !== "components") return { taxCosts: await readPurchaseTaxCosts(tx, poId, shipping) };
+    const selection = await readPurchaseTaxSelection(tx, poId, shipping);
+    return { taxCosts: selection?.costs, selectedSupplier: selection?.components };
+  }
   const linked =
     await tx.execute(sql`SELECT line.id,line.inbound_shipment_id,line.purchase_order_line_id,line.qty_shipped,line.sku,
       shipment.shipment_number,shipment.status AS shipment_status
@@ -107,8 +122,7 @@ export async function readPoShipmentCostsInTransaction(
       supplier,
       [],
     );
-    return { ...costs, ...(header.rows[0].tax_active === true ? { taxCosts: await readPurchaseTaxCosts(tx, poId,
-      { lines: [], recoverableByShipmentLine: new Map(), complete: true }) } : {}) };
+    return { ...costs, ...await taxEvidence({ lines: [], recoverableByShipmentLine: new Map(), complete: true }) };
   }
   const charges =
     await tx.execute(sql`SELECT cost.id,cost.inbound_shipment_id,cost.cost_type,cost.currency,cost.actual_cents,cost.estimated_cents,
@@ -191,79 +205,79 @@ export async function readPoShipmentCostsInTransaction(
   }
   for (const [id, amount] of recoverableByShipmentLine) recoverableByShipmentLine.set(id,
     readIntegerCents(BigInt(amount) - BigInt(creditAdjustment.creditedCentsByLine.get(id) ?? 0) + BigInt(inventoryCredits.creditedCentsByLine.get(id) ?? 0), "net recoverable tax share", true));
+  const input: PoShipmentCostSummaryInput = {
+    poId,
+    currency,
+    poAmountCents,
+    shipmentIds,
+    charges: charges.rows.map((row) => {
+      const authority = resolveShipmentChargeEvidence({
+        charge: {
+          id: row.id,
+          shipmentId: row.inbound_shipment_id,
+          vendorId: row.vendor_id,
+          invoiceId: row.vendor_invoice_id,
+          costType: row.cost_type,
+          allocationMethod: row.allocation_method,
+          currency: row.currency,
+          actualCents: row.actual_cents,
+          estimatedCents: row.estimated_cents,
+          status: row.cost_status,
+        },
+        invoices: invoiceEvidence,
+        priorConfirmedCharge: null,
+      });
+      return {
+        id: costInteger(row.id, "cost.id", 1),
+        shipmentId: costInteger(row.inbound_shipment_id, "shipmentId", 1),
+        costType: String(row.cost_type),
+        currency: row.currency == null ? null : String(row.currency),
+        amountCents:
+          row.actual_cents == null && row.estimated_cents == null
+            ? null
+            : signed(
+                row.actual_cents ?? row.estimated_cents,
+                "charge.amountCents",
+              ) - (creditAdjustment.creditedCentsByCharge.get(Number(row.id)) ?? 0),
+        confirmed: authority.evidence === "confirmed",
+        issue: authority.issue?.code ?? creditAdjustment.issues[0]?.code ?? null,
+      };
+    }),
+    allocations: creditAdjustment.allocations.filter(row => !isUnresolvedPhysicalAllocation(row.basis_evidence)).map((row) => ({
+      costId: costInteger(row.shipment_cost_id, "costId", 1),
+      poId:
+        row.purchase_order_id == null
+          ? 0
+          : costInteger(row.purchase_order_id, "allocatedPoId", 1),
+      lineId: costInteger(
+        row.inbound_shipment_line_id,
+        "shipmentLineId",
+        1,
+      ),
+      allocatedCents: signed(purpose === "components" ? row.allocated_cents : row.allocated_cents ?? 0, "allocatedCents"),
+    })),
+    lines: readiness.rows.map((row) => {
+      const contract = row.contract as Record<string, unknown> | null;
+      return {
+        id: costInteger(row.id, "shipmentLineId", 1),
+        quantity: costInteger(row.qty_shipped, "qtyShipped", 1),
+        sourceTotalMills:
+          contract?.totalMills == null
+            ? null
+            : signed(contract.totalMills, "sourceTotalMills"),
+        sourceQuantity:
+          contract?.basePieces == null
+            ? null
+            : costInteger(contract.basePieces, "sourceQuantity", 1),
+        evidence:
+          contract?.evidence == null ? null : String(contract.evidence),
+        applicationStatus: row.status == null ? null : String(row.status),
+        issue: sourceIssues.get(costInteger(row.id, "shipmentLineId", 1))?.code ?? null,
+      };
+    }),
+  };
   const costs = buildPoShipmentCosts(
-    {
-      poId,
-      currency,
-      poAmountCents,
-      shipmentIds,
-      charges: charges.rows.map((row) => {
-        const authority = resolveShipmentChargeEvidence({
-          charge: {
-            id: row.id,
-            shipmentId: row.inbound_shipment_id,
-            vendorId: row.vendor_id,
-            invoiceId: row.vendor_invoice_id,
-            costType: row.cost_type,
-            allocationMethod: row.allocation_method,
-            currency: row.currency,
-            actualCents: row.actual_cents,
-            estimatedCents: row.estimated_cents,
-            status: row.cost_status,
-          },
-          invoices: invoiceEvidence,
-          priorConfirmedCharge: null,
-        });
-        return {
-          id: costInteger(row.id, "cost.id", 1),
-          shipmentId: costInteger(row.inbound_shipment_id, "shipmentId", 1),
-          costType: String(row.cost_type),
-          currency: row.currency == null ? null : String(row.currency),
-          amountCents:
-            row.actual_cents == null && row.estimated_cents == null
-              ? null
-              : signed(
-                  row.actual_cents ?? row.estimated_cents,
-                  "charge.amountCents",
-                ) - (creditAdjustment.creditedCentsByCharge.get(Number(row.id)) ?? 0),
-          confirmed: authority.evidence === "confirmed",
-          issue: authority.issue?.code ?? creditAdjustment.issues[0]?.code ?? null,
-        };
-      }),
-      allocations: creditAdjustment.allocations.filter(row => !isUnresolvedPhysicalAllocation(row.basis_evidence)).map((row) => ({
-        costId: costInteger(row.shipment_cost_id, "costId", 1),
-        poId:
-          row.purchase_order_id == null
-            ? 0
-            : costInteger(row.purchase_order_id, "allocatedPoId", 1),
-        lineId: costInteger(
-          row.inbound_shipment_line_id,
-          "shipmentLineId",
-          1,
-        ),
-        allocatedCents: signed(row.allocated_cents ?? 0, "allocatedCents"),
-      })),
-      lines: readiness.rows.map((row) => {
-        const contract = row.contract as Record<string, unknown> | null;
-        return {
-          id: costInteger(row.id, "shipmentLineId", 1),
-          quantity: costInteger(row.qty_shipped, "qtyShipped", 1),
-          sourceTotalMills:
-            contract?.totalMills == null
-              ? null
-              : signed(contract.totalMills, "sourceTotalMills"),
-          sourceQuantity:
-            contract?.basePieces == null
-              ? null
-              : costInteger(contract.basePieces, "sourceQuantity", 1),
-          evidence:
-            contract?.evidence == null ? null : String(contract.evidence),
-          applicationStatus: row.status == null ? null : String(row.status),
-          issue: sourceIssues.get(costInteger(row.id, "shipmentLineId", 1))?.code ?? null,
-        };
-      }),
-    },
-    supplier,
+    input, supplier,
     readiness.rows.map((row) => {
       const lineId = costInteger(row.id, "lineId", 1);
       const line = linkedById.get(lineId);
@@ -300,10 +314,16 @@ export async function readPoShipmentCostsInTransaction(
     ...costs,
     ...(purpose === "review" ? { supplierCosts: await readPurchaseCostStatus(tx, linked.rows.flatMap(line =>
       line.purchase_order_line_id == null ? [] : [costInteger(line.purchase_order_line_id, "purchaseOrderLineId", 1)])) } : {}),
-    ...(header.rows[0].tax_active === true ? { taxCosts: await readPurchaseTaxCosts(tx, poId, {
+    ...(purpose === "components" ? {
+      coverage: shipmentCoverage(input, costs.lines),
+      // The selected scope above includes both the charge's invoice pointer and
+      // invoices linked by line only. Either could overlap a direct PO bill.
+      shipmentInvoiceIds: new Set(invoiceEvidence.map(row => costInteger(row.invoiceId, "shipmentInvoiceId", 1))),
+    } : {}),
+    ...await taxEvidence({
       lines: costs.lines, recoverableByShipmentLine, excludedByShipmentLine: headerExclusions.otherByLine,
       complete: costs.summary.combinedCostCents !== null && inventoryCredits.issues.length === 0,
-    }) } : {}),
+    }),
   };
 }
 

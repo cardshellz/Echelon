@@ -1,3 +1,4 @@
+import { readIntegerCents } from "@shared/money-read";
 import { formatIntegerCents } from "@shared/utils/format-integer-cents";
 
 export type ShipmentTransitionEndpoint =
@@ -154,10 +155,12 @@ export function buildInvoiceSchedulePresetNote(
   poTotalCents: number | null | undefined,
   currency = "USD",
 ): { label: string; targetCents: number; note: string } {
-  const safeTotal = Math.max(0, Math.trunc(Number(poTotalCents) || 0));
+  const safeTotal = readIntegerCents(poTotalCents, "purchase order total");
+  // Round a half-cent up once. The balance is the exact complement of the deposit.
+  const deposit = (percent: number) => Number((BigInt(safeTotal) * BigInt(percent) + BigInt(50)) / BigInt(100));
   switch (preset) {
     case "deposit_30": {
-      const targetCents = Math.round(safeTotal * 0.3);
+      const targetCents = deposit(30);
       return {
         label: "30% Deposit",
         targetCents,
@@ -165,7 +168,7 @@ export function buildInvoiceSchedulePresetNote(
       };
     }
     case "deposit_50": {
-      const targetCents = Math.round(safeTotal * 0.5);
+      const targetCents = deposit(50);
       return {
         label: "50% Deposit",
         targetCents,
@@ -173,7 +176,7 @@ export function buildInvoiceSchedulePresetNote(
       };
     }
     case "balance_70": {
-      const deposit30 = Math.round(safeTotal * 0.3);
+      const deposit30 = deposit(30);
       const targetCents = Math.max(0, safeTotal - deposit30);
       return {
         label: "70% Balance",

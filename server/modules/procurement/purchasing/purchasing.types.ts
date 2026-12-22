@@ -1,4 +1,5 @@
 import type { CommandAuthorityActor, PurchaseApprovalActor } from "../../identity";
+import type { DraftDetails } from "@shared/procurement/po-draft-details";
 import type { ProcurementSettingsSnapshot } from "@shared/procurement/procurement-settings";
 import type { PoLineType, PoPhysicalStatus } from "@shared/schema/procurement.schema";
 import type { PoLinePricingInput } from "@shared/utils/po-line-pricing";
@@ -174,6 +175,7 @@ export type PurchaseOrderLineInput = {
 };
 
 export type CreatePurchaseOrderWithLinesInput = {
+  draftDetails?: DraftDetails;
   vendorId: number;
   warehouseId?: number | null;
   poType?: string;

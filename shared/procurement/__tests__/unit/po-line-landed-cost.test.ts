@@ -214,6 +214,17 @@ describe("PO-owned charges alongside shipment evidence", () => {
 
 describe("display-only per-piece rates", () => {
   it.each([
+    [62500, 125000, "$0.00500"],
+    [14400, 250000, "$0.00058"],
+    [286900, 250000, "$0.01148"],
+    [1, 2000, "$0.00001"],
+    [-1, 2000, "-$0.00001"],
+    [0, 125000, "$0.00000"],
+    [Number.MAX_SAFE_INTEGER, 1, "$90,071,992,547,409.91000"],
+  ])("displays %s cents over %s pieces, rounding once to five places", (amount, pieces, text) => {
+    expect(formatLandedCostPerPiece(amount, pieces, "USD", 5)).toBe(text);
+  });
+  it.each([
     [15500, 100, "$1.550000"],
     [24500, 200, "$1.225000"],
     [100, 3, "$0.333333"],

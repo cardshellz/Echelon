@@ -169,7 +169,11 @@ export function createPurchasingService(
 
   return {
     // PO CRUD
-    revisions: createPoRevisionService(db, ctx.now, headerMutations),
+    revisions: createPoRevisionService(db, ctx.now, {
+      ...headerMutations,
+      lockLifecycleEconomics: lifecycleLocks.lockLifecycleEconomics,
+      assertNoDraftLineDownstreamLinks: entryValidation.assertNoDraftLineDownstreamLinks,
+    }),
     createPO: headerMutations.createPO,
     updatePO: headerMutations.updatePO,
     updateDeliverySchedule: headerMutations.updateDeliverySchedule,

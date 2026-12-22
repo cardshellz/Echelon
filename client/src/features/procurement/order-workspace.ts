@@ -1,4 +1,4 @@
-import { actionDestinations, lineCostPreference, procurementWorkspaceSchema, workspaceId, type ProcurementWorkspace } from "@shared/procurement/workspace";
+import { actionDestinations, lineComponentPreference, procurementWorkspaceSchema, workspaceId, type ProcurementWorkspace } from "@shared/procurement/workspace";
 import { procurementChildHref, procurementListChildHref } from "@/lib/procurement-navigation";
 
 export class OrderWorkspaceError extends Error {
@@ -13,7 +13,7 @@ export async function loadOrderWorkspace(id: string, signal: AbortSignal): Promi
     throw new OrderWorkspaceError("This order link is invalid.", false);
   }
   const response = await fetch(`/api/v1/procurement/orders/${id}`, {
-    headers: { Accept: "application/json", Prefer: lineCostPreference }, cache: "no-store", redirect: "error", signal,
+    headers: { Accept: "application/json", Prefer: lineComponentPreference }, cache: "no-store", redirect: "error", signal,
   });
   if (response.status === 401 || response.status === 403) {
     throw new OrderWorkspaceError("You no longer have access to this order. Check your sign-in and permissions.", false);

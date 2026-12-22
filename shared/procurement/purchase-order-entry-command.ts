@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { canonicalJson } from "@shared/utils/canonical-json";
+import { draftDetailsSchema } from "./po-draft-details";
 
 const id = z.number().int().positive().max(2_147_483_647);
 const payload = z.record(z.unknown());
@@ -67,6 +68,12 @@ export function purchaseOrderEntryResultMatchesRequest(result: PurchaseOrderEntr
   }
   if (command.action === "prepare-document") return result.po.status !== "draft" && result.dispatch_recorded === false
     && result.pending_approval === (result.po.status === "pending_approval") && result.pdf === null;
+  if (command.payload.draftDetails !== undefined) {
+    const details = draftDetailsSchema.safeParse(command.payload.draftDetails);
+    if (!details.success || details.data.expectedTotalCents !== result.po.totalCents) return false;
+    const { expectedTotalCents, ...patch } = details.data;
+    if (Object.entries(patch).some(([key, value]) => result.po[key] !== value)) return false;
+  }
   const prepare = command.payload.prepare_for_supplier === true || command.payload.advance_to_sent === true;
   if (!prepare) return result.po.status === "draft" && result.sendError === undefined;
   return result.dispatch_recorded === false && (result.sendError !== undefined || result.po.status !== "draft");

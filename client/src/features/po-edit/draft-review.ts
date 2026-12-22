@@ -19,6 +19,7 @@ const draft = identity.extend({
   paymentTermsDays: z.number().int().nonnegative().nullish(), paymentTermsType: z.string().nullish(),
   expectedDeliveryDate: z.string().datetime({ offset: true }).or(z.string().date()).nullish(),
   incoterms: z.string().nullish(), vendorNotes: z.string().nullish(), internalNotes: z.string().nullish(),
+  shipToAddress: z.string().nullish(), referenceNumber: z.string().nullish(),
   lines: z.array(line),
 });
 
