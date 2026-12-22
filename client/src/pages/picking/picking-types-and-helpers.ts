@@ -47,6 +47,7 @@ export type OrderItemWithReplen = OrderItem & {
 
 // API response type
 export interface OrderWithItems extends Order {
+  orderEditLocked?: boolean;
   items: OrderItemWithReplen[];
   pickerName?: string | null;
   c2pMs?: number | null; // Click to Pick time in milliseconds
@@ -169,6 +170,7 @@ export interface SingleOrder {
   status: "ready" | "in_progress" | "completed";
   assignee: string | null;
   onHold?: boolean;
+  orderEditLocked?: boolean;
   pickerName?: string | null;
   completedAt?: string | null;
   c2p?: string | null; // Click to Pick time formatted (e.g., "2d 3h")
@@ -601,6 +603,11 @@ export function hasHeldLine(work: { items?: PickItem[] } | null | undefined): bo
   return (work?.items ?? []).some((item) => item.onHold === true);
 }
 
+/** Manual holds and order edit locks are separate actions, but both block picking. */
+export function isPickerOrderBlocked(order: { onHold?: boolean; orderEditLocked?: boolean }): boolean {
+  return order.onHold === true || order.orderEditLocked === true;
+}
+
 export function getOrderPickProgress(items: PickItem[]) {
   const totalUnits = items.reduce((sum, item) => sum + Math.max(0, item.qty), 0);
   const pickedUnits = items.reduce((sum, item) => sum + Math.max(0, item.picked), 0);
@@ -619,7 +626,7 @@ export function getOrderPickProgress(items: PickItem[]) {
 }
 
 export function shouldShowReleasedPickProgress(order: SingleOrder) {
-  return order.status === "ready" && !order.onHold && getOrderPickProgress(order.items).hasProgress;
+  return order.status === "ready" && !isPickerOrderBlocked(order) && getOrderPickProgress(order.items).hasProgress;
 }
 
 export function formatOrderDate(dateInput: string | Date | undefined | null): string {
@@ -652,6 +659,7 @@ export function mapPickerOrder(order: OrderWithItems): SingleOrder {
           : "ready",
     assignee: order.assignedPickerId,
     onHold: order.onHold === 1,
+    orderEditLocked: order.orderEditLocked === true || order.orderEditOperationId != null,
     pickerName: order.pickerName || null,
     completedAt: order.completedAt ? String(order.completedAt) : null,
     c2p: formatC2P(order.c2pMs),
@@ -736,6 +744,7 @@ export function groupMappedPickerOrders(allOrdersMapped: SingleOrder[]): SingleO
         items: sortPickItemsByWalkPath(allItems),
         combinedOrders: combinedOrdersList,
         isCombinedGroup: true,
+        orderEditLocked: groupOrders.some(o => o.orderEditLocked === true),
       });
     } else {
       result.push(order);
@@ -769,6 +778,7 @@ export function mergePickerSingleQueue(
     return {
       ...localOrder,
       onHold: apiOrder.onHold,
+      orderEditLocked: apiOrder.orderEditLocked,
       items: localOrder.items.map((localItem) => {
         const apiItem = apiItemsById.get(localItem.id);
         if (!apiItem) return localItem;

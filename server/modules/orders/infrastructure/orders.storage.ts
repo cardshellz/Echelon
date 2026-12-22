@@ -421,6 +421,7 @@ export const orderMethods: IOrderStorage = {
         o.sort_rank,
         o.warehouse_status,
         o.on_hold,
+        o.order_edit_operation_id,
         o.held_at,
         o.assigned_picker_id,
         o.warehouse_id,
@@ -544,6 +545,7 @@ export const orderMethods: IOrderStorage = {
       sortRank: row.sort_rank,
       warehouseStatus: row.warehouse_status,
       onHold: row.on_hold,
+      orderEditOperationId: row.order_edit_operation_id,
       heldAt: row.held_at,
       assignedPickerId: row.assigned_picker_id,
       claimedAt: row.claimed_at,
@@ -795,6 +797,8 @@ export const orderMethods: IOrderStorage = {
         eq(orders.id, orderId),
         eq(orders.assignedPickerId, pickerId),
         eq(orders.warehouseStatus, "in_progress"),
+        eq(orders.onHold, 0),
+        isNull(orders.orderEditOperationId),
       )
     );
 

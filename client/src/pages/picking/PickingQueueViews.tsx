@@ -56,6 +56,7 @@ import {
 import {
   getChannelBadgeStyle,
   hasHeldLine,
+  isPickerOrderBlocked,
   mapExceptionOrdersToSingleOrders,
   parseAgeToMinutes,
   shouldShowReleasedPickProgress,
@@ -283,11 +284,11 @@ export function PickingQueueView({
   };
   const readyItems = (pickingMode === "batch"
     ? queue.filter(b => b.status === "ready")
-    : singleQueue.filter(o => o.status === "ready" && !o.onHold)
+    : singleQueue.filter(o => o.status === "ready" && !isPickerOrderBlocked(o))
   ).filter(channelMatch);
   const inProgressItems = (pickingMode === "batch"
     ? queue.filter(b => b.status === "in_progress")
-    : singleQueue.filter(o => o.status === "in_progress")
+    : singleQueue.filter(o => o.status === "in_progress" && !isPickerOrderBlocked(o))
   ).filter(channelMatch);
   const completedItems = (pickingMode === "batch"
     ? queue.filter(b => b.status === "completed")
@@ -297,7 +298,7 @@ export function PickingQueueView({
   // held. A line hold does not set the order flag, and without this such an
   // order shows in neither Ready (nothing pickable) nor Hold — it vanishes.
   const holdItems = pickingMode === "single"
-    ? singleQueue.filter(o => o.onHold || hasHeldLine(o))
+    ? singleQueue.filter(o => isPickerOrderBlocked(o) || hasHeldLine(o))
     : [];
   const combinedItems = pickingMode === "single"
     ? singleQueue.filter(o => o.isCombinedGroup && o.status !== "completed")
@@ -311,7 +312,7 @@ export function PickingQueueView({
 
     // By default, hide held items unless filtering for "hold". Line-level
     // holds count too: the order has no pickable work left.
-    const itemOnHold = ("onHold" in item && item.onHold) || hasHeldLine(item);
+    const itemOnHold = ("orderEditLocked" in item && item.orderEditLocked) || ("onHold" in item && item.onHold) || hasHeldLine(item);
     if (activeFilter !== "hold" && itemOnHold) return false;
 
     // Apply status filter
@@ -915,7 +916,7 @@ export function PickingQueueView({
                                 {/* Admin action buttons (Bump / Normal / Hold / Remove hold) — kept inline */}
                                 {(canChangePriority || canManageHolds) && (
                                   <div className="text-[10px] text-muted-foreground/70 flex items-center gap-2 mt-0.5">
-                                    {canChangePriority && order.status === "ready" && !order.onHold && order.priority < 9999 && (
+                                    {canChangePriority && order.status === "ready" && !isPickerOrderBlocked(order) && order.priority < 9999 && (
                                       <button
                                         className="text-red-500 hover:text-red-600 flex items-center gap-0.5 font-medium"
                                         onClick={(e) => {
@@ -930,7 +931,7 @@ export function PickingQueueView({
                                         Bump
                                       </button>
                                     )}
-                                    {canChangePriority && order.status === "ready" && !order.onHold && order.priority >= 9999 && (
+                                    {canChangePriority && order.status === "ready" && !isPickerOrderBlocked(order) && order.priority >= 9999 && (
                                       <button
                                         className="text-slate-500 hover:text-slate-600 flex items-center gap-0.5 font-medium"
                                         onClick={(e) => {
@@ -945,7 +946,7 @@ export function PickingQueueView({
                                         Normal
                                       </button>
                                     )}
-                                    {canManageHolds && order.status === "ready" && !order.onHold && (
+                                    {canManageHolds && order.status === "ready" && !isPickerOrderBlocked(order) && (
                                       <button
                                         className="text-slate-600 hover:text-slate-700 flex items-center gap-0.5 font-medium"
                                         onClick={(e) => {
@@ -960,7 +961,7 @@ export function PickingQueueView({
                                         Hold
                                       </button>
                                     )}
-                                    {canManageHolds && (order.onHold || hasHeldLine(order)) && (
+                                    {canManageHolds && !order.orderEditLocked && (order.onHold || hasHeldLine(order)) && (
                                       <button
                                         className="text-emerald-600 hover:text-emerald-700 flex items-center gap-0.5 font-medium"
                                         onClick={(e) => {
@@ -1010,7 +1011,8 @@ export function PickingQueueView({
                               </Badge>
                             )}
                             {order.onHold && <Badge variant="outline" className="text-[9px] px-1.5 py-0.5 border-slate-400 text-slate-600 bg-slate-100">HOLD</Badge>}
-                            {order.priority >= 9999 && !order.onHold && <Badge variant="destructive" className="text-[9px] px-1.5 py-0.5">🔼 BUMPED</Badge>}
+                            {order.orderEditLocked && <Badge variant="outline" className="text-xs">ORDER EDIT LOCK</Badge>}
+                            {order.priority >= 9999 && !isPickerOrderBlocked(order) && <Badge variant="destructive" className="text-[9px] px-1.5 py-0.5">🔼 BUMPED</Badge>}
                             {order.status === "completed" && order.c2p && (
                               <span className="text-xs text-emerald-600 font-medium">C2P {order.c2p}</span>
                             )}
@@ -1032,10 +1034,10 @@ export function PickingQueueView({
                                 Resume
                               </Button>
                             )}
-                            {(order.status === "ready" && !order.onHold && !isAdminOrLead && !shouldShowReleasedPickProgress(order)) && (
+                            {(order.status === "ready" && !isPickerOrderBlocked(order) && !isAdminOrLead && !shouldShowReleasedPickProgress(order)) && (
                               <ChevronRight className="h-5 w-5 text-muted-foreground" />
                             )}
-                            {isAdminOrLead && order.status === "ready" && !order.onHold && !shouldShowReleasedPickProgress(order) && (
+                            {isAdminOrLead && order.status === "ready" && !isPickerOrderBlocked(order) && !shouldShowReleasedPickProgress(order) && (
                               <ChevronRight className="h-5 w-5 text-muted-foreground" />
                             )}
                           </div>
