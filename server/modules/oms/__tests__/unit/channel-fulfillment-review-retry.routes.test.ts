@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   remediate: vi.fn(),
+  shipmentReviewTrace: vi.fn(),
   permission: vi.fn(() => (_req: unknown, _res: unknown, next: () => void) => next()),
 }));
 vi.mock("../../../../db", () => ({ db: {} }));
@@ -12,7 +13,7 @@ vi.mock("../../../../routes/middleware", () => ({
 vi.mock("../../application/oms-flow-reconciliation.service", () => ({ remediateOmsFlowIssue: mocks.remediate }));
 vi.mock("../../application/ops-health.service", () => ({ getOmsOpsHealth: vi.fn() }));
 vi.mock("../../application/flow-waterfall.service", () => ({ getFlowWaterfall: vi.fn(), getFlowBucketSamples: vi.fn() }));
-vi.mock("../../application/flow-trace.service", () => ({ getFlowTrace: vi.fn() }));
+vi.mock("../../application/flow-trace.service", () => ({ getFlowTrace: vi.fn(), getWmsShipmentReviewTrace: mocks.shipmentReviewTrace }));
 vi.mock("../../application/webhook-inbox.service", () => ({ enqueueWebhookInboxReplay: vi.fn() }));
 vi.mock("../../application/webhook-retry.worker", () => ({ requeueDeadWebhookRetry: vi.fn() }));
 vi.mock("../../../identity", () => ({ hasPermission: vi.fn() }));
@@ -151,5 +152,20 @@ describe("reviewed inbound receipt recovery through existing Ops route", () => {
       code: "RECEIPT_RETRY_STATE_CHANGED",
       context: { receiptId: 1917105 },
     });
+  });
+});
+
+
+describe("WMS shipment review trace access", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("requires technical operations, order view, and shipment view permissions", () => {
+    const get = vi.fn();
+    registerOmsRoutes({ get, post: vi.fn(), put: vi.fn(), patch: vi.fn(), delete: vi.fn() } as unknown as Express);
+    const route = get.mock.calls.find(args => args[0] === "/api/oms/ops/wms-orders/:id/shipment-review");
+    expect(route).toHaveLength(6);
+    expect(mocks.permission).toHaveBeenCalledWith("operations", "view_technical");
+    expect(mocks.permission).toHaveBeenCalledWith("orders", "view");
+    expect(mocks.permission).toHaveBeenCalledWith("shipments", "view");
   });
 });

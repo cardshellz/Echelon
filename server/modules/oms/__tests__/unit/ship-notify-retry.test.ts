@@ -93,6 +93,7 @@ import {
   dispatchDelayedTrackingPush,
   dispatchEbayWebhookRetry,
 } from "../../application/webhook-retry.worker";
+import { OrderEditError } from "../../../order-edits/oms-coordination.api";
 import { ShipStationPushError, SS_PUSH_INVALID_SHIPMENT } from "../../application/shipstation.service";
 
 const WEBHOOK_RETRY_WORKER_SRC = readFileSync(
@@ -1687,6 +1688,31 @@ describe("dispatchShipStationShipmentPushRetry", () => {
     // exactly one execute (the requires_review stamp) should have fired before
     // the inbox mirror; assert at least the stamp ran.
     expect(executes.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("defers a shipment push owned by an order edit without exhausting retry attempts or flagging review", async () => {
+    const pushShipment = vi.fn()
+      .mockRejectedValueOnce(new OrderEditError("ORDER_EDIT_PROVIDER_HELD", "This order is held for an edit; ordinary shipment pushes cannot resume it."))
+      .mockResolvedValueOnce({ shipstationOrderId: 123 });
+    const { db, updates, executes } = makeDb({
+      shipStationService: { processShipNotify: vi.fn(), pushShipment },
+      transaction: true,
+    });
+    const item = {
+      id: 956,
+      provider: "internal",
+      topic: "shipstation_shipment_push",
+      payload: { shipmentId: 300 },
+      attempts: 4,
+      claimLeaseUntil: new Date(Date.now() + 60_000),
+    };
+    expect(await dispatchShipStationShipmentPushRetry(db, item)).toBe("pending");
+    expect(updates[0]!.set.status).toBe("pending");
+    expect(updates[0]!.set.attempts).toBeUndefined();
+    expect(updates[0]!.set.nextRetryAt.getTime()).toBeGreaterThan(Date.now());
+    expect(executes).toHaveLength(0);
+    expect(await dispatchShipStationShipmentPushRetry(db, item)).toBe("success");
+    expect(updates[1]!.set.status).toBe("success");
   });
 
   it("atomically flags a shipment for review when transient handoff retries are exhausted", async () => {
