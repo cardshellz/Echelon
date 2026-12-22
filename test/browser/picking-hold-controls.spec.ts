@@ -29,6 +29,7 @@ async function mount(page: Page, warehouseStatus: "ready" | "in_progress", optio
   failRemoveHold?: boolean;
   failReleaseAssignment?: boolean;
   orderHold?: boolean;
+  editLocked?: boolean;
   userId?: string;
   role?: "admin" | "lead" | "picker";
   permissions?: string[];
@@ -36,7 +37,10 @@ async function mount(page: Page, warehouseStatus: "ready" | "in_progress", optio
   failChildReleaseOnce?: boolean;
   operationCase?: "claim_source" | "unpick_retry" | "inline_case";
 } = {}) {
-  const order = heldOrder(warehouseStatus, options.orderHold ? 1 : 0);
+  const order = { ...heldOrder(warehouseStatus, options.orderHold ? 1 : 0), orderEditLocked: options.editLocked ?? false };
+  if (options.editLocked) {
+    order.items.forEach(item => { item.onHold = false; item.pickedQuantity = 0; item.fulfilledQuantity = 0; item.status = "pending"; });
+  }
   if (options.operationCase) order.items[1].onHold=false;
   if (options.operationCase === "unpick_retry") {
     order.items[1].quantity=3; order.items[1].pickedQuantity=2; order.items[1].status="in_progress";
@@ -48,6 +52,8 @@ async function mount(page: Page, warehouseStatus: "ready" | "in_progress", optio
     items: heldOrder("in_progress").items.map(item => ({ ...item, id: item.id + 100, orderId: 102 })),
   } : null;
   if (child) { order.combinedGroupId = 7; order.combinedRole = "parent"; }
+  const next = options.editLocked ? { ...heldOrder("ready"), id: 103, orderNumber: "#NEXT-ORDER", orderEditLocked: false, priority: 50,
+    items: heldOrder("ready").items.map(item => ({ ...item, id: item.id + 200, orderId: 103, onHold: false, pickedQuantity: 0, fulfilledQuantity: 0, status: "pending" })) } : null;
   if (options.orderHold) order.items[1].onHold = false;
   const writes: Array<{ path: string; body: unknown }> = [];
   const unexpected: string[] = [];
@@ -71,12 +77,13 @@ async function mount(page: Page, warehouseStatus: "ready" | "in_progress", optio
     if (request.method() === "GET") {
       const replies: Record<string, unknown> = {
         "/api/auth/me": staffAuthorityFixture({ user: { id: options.userId ?? "picker", username: "picker", displayName: "Test picker", role: options.role ?? "picker" }, permissions: options.permissions ?? ["orders:hold", "picking:view", "picking:perform"], systemRoles: [options.role ?? "picker"] }),
-        "/api/picking/queue": child ? [order, child] : [order],
+        "/api/picking/queue": child ? [order, child] : next ? [order, next] : [order],
         "/api/orders/exceptions": [],
         "/api/warehouses/1/fifo": { enabled: false },
         "/api/picking/corrections": [],
         "/api/picking/replen-bins": { replenBins: {} },
         "/api/warehouse/assembly-work/orders/101": { orderId: 101, orderNumber: "#HOLD-TEST", instructions: [] },
+        "/api/warehouse/assembly-work/orders/103": { orderId: 103, orderNumber: "#NEXT-ORDER", instructions: [] },
       };
       if (Object.prototype.hasOwnProperty.call(replies, path)) return route.fulfill({ json: replies[path] });
     } else {
@@ -102,6 +109,7 @@ async function mount(page: Page, warehouseStatus: "ready" | "in_progress", optio
         released.startedAt = null;
         return route.fulfill({ json: released });
       }
+      if (path === "/api/picking/orders/103/claim" && next) return route.fulfill({ json: { ...next, warehouseStatus: "in_progress", assignedPickerId: "picker", startedAt: "2026-10-04T12:00:00.000Z" } });
       if (path === "/api/picking/orders/101/claim") {
         if (options.operationCase === "claim_source" || options.operationCase === "inline_case") {
           order.warehouseStatus="in_progress"; order.assignedPickerId="picker"; order.startedAt="2026-10-04T12:00:00.000Z";
@@ -349,5 +357,20 @@ test("completed inline case replenishment lets the picker continue without a rep
   expect(state.writes.filter(write=>write.path.includes("replen"))).toEqual([]);
   expect(state.writes.find(write=>write.path==="/api/picking/items/202")?.body).toMatchObject({pickedQuantity:2,status:"completed",warehouseLocationId:902});
   await page.screenshot({path:test.info().outputPath("inline-case-replenishment-completed.png"),animations:"disabled"});
+  expect(state.unexpected).toEqual([]);
+});
+
+
+test("order edit lock is visible without a manual hold and Grab Next skips it", async ({ page }) => {
+  const state = await mount(page, "ready", { editLocked: true, role: "admin", permissions: ["orders:hold", "orders:claim", "picking:view", "picking:perform"] });
+  await expect(page.getByTestId("card-order-101")).toContainText("ORDER EDIT LOCK");
+  await expect(page.getByTestId("button-release-hold-101")).toHaveCount(0);
+  await page.getByTestId("card-order-101").click();
+  expect(state.writes).toEqual([]);
+  await page.getByRole("button", { name: /^1 Ready$/ }).click();
+  await expect(page.getByTestId("card-order-101")).toHaveCount(0);
+  await expect(page.getByTestId("card-order-103")).toBeVisible();
+  await page.getByTestId("button-grab-next").click();
+  await expect.poll(() => state.writes.map(w => w.path)).toEqual(["/api/picking/orders/103/claim"]);
   expect(state.unexpected).toEqual([]);
 });

@@ -68,6 +68,20 @@ describe("claimOrder failure reasons", () => {
     });
   });
 
+  it("reports a new edit lock after rejected claim instead of blaming a manual hold", async () => {
+    const ready = { id: 1, warehouseStatus: "ready", onHold: 0, assignedPickerId: null };
+    const { service, storage } = makeService({ claimResult: null, currentOrder: ready });
+    storage.getOrderById.mockResolvedValueOnce(ready).mockResolvedValueOnce({
+      ...ready, orderEditOperationId: "00000000-0000-4000-8000-000000000001",
+    });
+    await expect(service.claimOrder(1, "me")).rejects.toMatchObject({
+      message: "Order is locked by an order edit. Resolve the edit before picking.",
+      context: { reason: "order_edit_locked", orderId: 1 },
+      statusCode: 409,
+    });
+    expect(storage.getOrderById).toHaveBeenCalledTimes(2);
+  });
+
   it("throws in_progress_other (with picker name) when actively picked by someone else", async () => {
     const { service } = makeService({
       claimResult: null,

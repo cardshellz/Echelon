@@ -37,6 +37,7 @@ export const pickerOrderSchema = z
     warehouseStatus: z.string().min(1),
     orderNumber: z.string(),
     onHold: z.union([z.literal(0), z.literal(1)]),
+    orderEditLocked: z.boolean().optional(),
     assignedPickerId: z.string().nullable(),
     startedAt: timestamp,
     items: z.array(pickerItemSchema),
