@@ -1,0 +1,249 @@
+{
+  "version": 1,
+  "coverageRule": "A workflow is accepted only after runtime evidence, a fault-injection fixture, access-control verification and an independently reviewed deployment receipt. None below is accepted yet.",
+  "workflows": [
+    {
+      "owner": "platform",
+      "domain": "Foundation & Controls",
+      "status": "pilot",
+      "scope": [
+        "request/worker correlation",
+        "typed events",
+        "authorization",
+        "release identity",
+        "diagnostic security"
+      ],
+      "implementationModules": [
+        "identity",
+        "integrations"
+      ]
+    },
+    {
+      "owner": "catalog",
+      "domain": "Product & Catalog",
+      "status": "planned",
+      "scope": [
+        "product/variant creation",
+        "SKU/pack-size changes",
+        "import failures",
+        "package rule coordination"
+      ],
+      "implementationModules": [
+        "catalog",
+        "catalog-export"
+      ]
+    },
+    {
+      "owner": "procurement",
+      "domain": "Procurement",
+      "status": "planned",
+      "scope": [
+        "PO placement",
+        "approval",
+        "supplier dispatch",
+        "invoice matching",
+        "payments/recovery"
+      ],
+      "implementationModules": [
+        "procurement"
+      ]
+    },
+    {
+      "owner": "inventory",
+      "domain": "Inventory Control & Costing",
+      "status": "pilot",
+      "scope": [
+        "replenishment evidence",
+        "lot/movement commit",
+        "costing",
+        "adjustments",
+        "reconciliation"
+      ],
+      "implementationModules": [
+        "inventory"
+      ]
+    },
+    {
+      "owner": "wms",
+      "domain": "WMS Inbound",
+      "status": "planned",
+      "scope": [
+        "receiving",
+        "inspection",
+        "putaway",
+        "reversal"
+      ],
+      "implementationModules": [
+        "warehouse",
+        "wms"
+      ]
+    },
+    {
+      "owner": "inventory-planning",
+      "domain": "Availability & Allocation",
+      "status": "pilot",
+      "scope": [
+        "canonical pick movement evidence",
+        "ATP",
+        "allocation",
+        "reservation release",
+        "exact conversions"
+      ],
+      "implementationModules": [
+        "inventory-planning"
+      ]
+    },
+    {
+      "owner": "channels",
+      "domain": "Sales Channels & Listings",
+      "status": "planned",
+      "scope": [
+        "inbox",
+        "publish",
+        "mapping",
+        "webhook",
+        "retry",
+        "provider acceptance"
+      ],
+      "implementationModules": [
+        "channels",
+        "marketplace-listings",
+        "shopify",
+        "sync"
+      ]
+    },
+    {
+      "owner": "dropship",
+      "domain": "Dropship/.ops",
+      "status": "planned",
+      "scope": [
+        "vendor identity",
+        "order intake",
+        "wallet",
+        "settlement",
+        "provider failure"
+      ],
+      "implementationModules": [
+        "dropship"
+      ]
+    },
+    {
+      "owner": "oms",
+      "domain": "OMS",
+      "status": "planned",
+      "scope": [
+        "order intake",
+        "edits",
+        "holds",
+        "cancellation",
+        "WMS handoff"
+      ],
+      "implementationModules": [
+        "oms",
+        "order-edits"
+      ]
+    },
+    {
+      "owner": "wms",
+      "domain": "WMS Fulfillment",
+      "status": "pilot",
+      "scope": [
+        "pick command and follow-up",
+        "replenishment source",
+        "shortage",
+        "replay",
+        "packing handoff"
+      ],
+      "implementationModules": [
+        "wms",
+        "orders",
+        "warehouse"
+      ]
+    },
+    {
+      "owner": "shipping",
+      "domain": "Shipping Engine",
+      "status": "planned",
+      "scope": [
+        "cartonization",
+        "rate selection",
+        "label",
+        "shipment",
+        "tracking",
+        "provider push"
+      ],
+      "implementationModules": [
+        "shipping",
+        "shipping-engine",
+        "cartonization"
+      ]
+    },
+    {
+      "owner": "returns",
+      "domain": "Returns & Reconciliation",
+      "status": "planned",
+      "scope": [
+        "authorization",
+        "receipt",
+        "disposition",
+        "refund",
+        "reconciliation"
+      ],
+      "implementationModules": [
+        "returns"
+      ]
+    },
+    {
+      "owner": "customer-account",
+      "domain": "Customer Accounts & Membership",
+      "status": "planned",
+      "scope": [
+        "access",
+        "membership contract",
+        "account workflows"
+      ],
+      "implementationModules": [
+        "customer-account",
+        "membership",
+        "subscriptions"
+      ]
+    },
+    {
+      "owner": "notifications",
+      "domain": "Notifications",
+      "status": "planned",
+      "scope": [
+        "enqueue",
+        "delivery",
+        "retry",
+        "suppression"
+      ],
+      "implementationModules": [
+        "notifications"
+      ]
+    },
+    {
+      "owner": "operations",
+      "domain": "Control Tower",
+      "status": "pilot",
+      "scope": [
+        "receipt-first picking diagnostics",
+        "collector freshness",
+        "workflow impact",
+        "owner actions"
+      ],
+      "implementationModules": [
+        "operations"
+      ]
+    },
+    {
+      "owner": "pricing",
+      "domain": "Unified Pricing",
+      "status": "deferred",
+      "scope": [
+        "current authority instrumentation only until pricing project approved"
+      ],
+      "implementationModules": []
+    }
+  ]
+}
