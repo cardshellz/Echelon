@@ -40,7 +40,10 @@ CREATE TABLE oms.oms_order_line_authority_events(id bigint GENERATED ALWAYS AS I
 CREATE TABLE oms.order_line_adjustments(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,order_id bigint,order_line_id bigint,
  external_line_item_id text,source text,source_event_id text,adjustment_type text,restock_policy text,quantity integer,
  reason text,raw_payload jsonb,UNIQUE(source,source_event_id,external_line_item_id,adjustment_type));
-CREATE TABLE wms.orders(id integer PRIMARY KEY,source text,oms_fulfillment_order_id text,source_table_id text,
+CREATE TABLE oms.order_edit_operations(id uuid PRIMARY KEY,oms_order_id bigint,connection_id integer,status text,document jsonb);
+CREATE TABLE oms.order_edit_events(operation_id uuid,connection_id integer,actor_id text,action text,before_state jsonb,after_state jsonb,
+ occurred_at timestamptz,customer_actor_channel_id integer,customer_actor_external_id text);
+CREATE TABLE wms.orders(id integer PRIMARY KEY,source text,oms_fulfillment_order_id text,source_table_id text,order_edit_operation_id uuid,
  warehouse_status text DEFAULT 'ready',on_hold integer DEFAULT 1,item_count integer,unit_count integer,picked_count integer,updated_at timestamptz);
 CREATE TABLE wms.order_items(id integer PRIMARY KEY,order_id integer,oms_order_line_id bigint,product_id integer,
  quantity integer,picked_quantity integer DEFAULT 0,fulfilled_quantity integer DEFAULT 0,status text DEFAULT 'pending',
@@ -106,7 +109,7 @@ function refund(
     beforeEach(async () => {
       await database.pool
         .query(`TRUNCATE oms.oms_orders,oms.oms_order_lines,oms.oms_order_line_authority_events,
-      oms.order_line_adjustments,wms.orders,wms.order_items,wms.outbound_shipments,wms.outbound_shipment_items;
+      oms.order_edit_operations,oms.order_edit_events,oms.order_line_adjustments,wms.orders,wms.order_items,wms.outbound_shipments,wms.outbound_shipment_items;
       INSERT INTO oms.oms_orders VALUES(20,36,'1','confirmed','paid');
       INSERT INTO oms.oms_order_lines(id,order_id,external_line_item_id,quantity,channel_observed_quantity,paid_quantity,
         authority_fulfillable_quantity,authorization_status) VALUES(30,20,'101',2,2,2,2,'authorized');
@@ -142,6 +145,61 @@ function refund(
       };
     }
     const options = { channelId: 36, now: NOW };
+    async function editingShipment() {
+      await database.pool.query(`
+        INSERT INTO oms.order_edit_operations VALUES ('00000000-0000-4000-8000-000000000001',20,4,'committing',
+          '{"actorId":"staff","commitStartedAt":"2026-10-24T11:59:59Z"}');
+        UPDATE wms.orders SET order_edit_operation_id='00000000-0000-4000-8000-000000000001';
+        INSERT INTO wms.outbound_shipments(id,order_id,status,requires_review,shipstation_order_id) VALUES(51,10,'queued',false,551);
+        INSERT INTO wms.outbound_shipment_items(id,shipment_id,order_item_id,qty) VALUES(61,51,40,2);`);
+    }
+    it.each([0, 1])("leaves the provider job under edit control when a removal arrives first with %i units left", async remaining => {
+      await editingShipment();
+      const observed = native(remaining);
+      observed.lines.push({ id: "gid://shopify/LineItem/102", quantity: 1, currentQuantity: 1, unfulfilledQuantity: 1 });
+      const helpers = { ...ports(observed), pushShipment: vi.fn() };
+      const event = refund("501", [{ line_item_id: "101", quantity: 2 - remaining, restock_type: "no_restock" }]);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await applyShopifyRefundCascade(drizzle(database.pool), event, helpers, options);
+        expect(result).toMatchObject({ cancelledShipments: 0, repushedShipments: 0, flaggedShipments: 0 });
+      }
+      expect(helpers.pushShipment).not.toHaveBeenCalled();
+      expect((await database.pool.query(`SELECT os.status,os.requires_review,i.qty,i.commercial_requested_qty
+        FROM wms.outbound_shipments os JOIN wms.outbound_shipment_items i ON i.shipment_id=os.id`)).rows)
+        .toEqual([{ status: "queued", requires_review: false, qty: 2, commercial_requested_qty: remaining }]);
+      expect((await database.pool.query("SELECT action,after_state FROM oms.order_edit_events")).rows).toEqual([{
+        action: "refund_shipment_deferred_to_edit",
+        after_state: { shipmentId: 51, remainingQuantity: remaining, providerCommandDeferred: true },
+      }]);
+      expect((await database.pool.query("SELECT merchandise_reduction_quantity FROM oms.order_line_adjustments")).rows)
+        .toEqual([{ merchandise_reduction_quantity: 2 - remaining }]);
+    });
+    it.each(["cancellation", "channel cancelled", "unsubmitted", "released"])(
+      "does not divert independent refund work for %s", async state => {
+        await editingShipment();
+        const observed = native(1);
+        if (state === "channel cancelled") observed.cancelled = true;
+        if (state === "cancellation")
+          await database.pool.query(`UPDATE oms.order_edit_operations SET document=document || '{"kind":"cancel_order"}'::jsonb`);
+        if (state === "unsubmitted") await database.pool.query("UPDATE oms.order_edit_operations SET document=document-'commitStartedAt'");
+        if (state === "released") await database.pool.query("UPDATE wms.orders SET order_edit_operation_id=NULL");
+        const helpers = { ...ports(observed), pushShipment: vi.fn() };
+        const result = await applyShopifyRefundCascade(drizzle(database.pool), refund(), helpers, options);
+        expect(result.repushedShipments).toBe(1);
+        expect(helpers.pushShipment).toHaveBeenCalledWith(51);
+        expect((await database.pool.query("SELECT * FROM oms.order_edit_events")).rowCount).toBe(0);
+      },
+    );
+    it("rolls back a refund if the shipment owner belongs to another order", async () => {
+      await editingShipment();
+      await database.pool.query("UPDATE oms.order_edit_operations SET oms_order_id=21");
+      const before = await state();
+      const helpers = { ...ports(), pushShipment: vi.fn() };
+      await expect(applyShopifyRefundCascade(drizzle(database.pool), refund(), helpers, options)).rejects.toThrow("edit owner");
+      expect(await state()).toEqual(before);
+      expect(helpers.pushShipment).not.toHaveBeenCalled();
+      expect(helpers.reconcileRefundOrderDemand).not.toHaveBeenCalled();
+    });
     it("keeps a money-only refund entirely separate from quantities and warehouse cancellation", async () => {
       const before = await state();
       const helpers = ports();

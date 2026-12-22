@@ -288,7 +288,7 @@ describe("applyShopifyRefundCascade", () => {
     expect(serviceHelpers.reconcileRefundOrderDemand).not.toHaveBeenCalled();
   });
 
-  it("repairs #60037 as a no-restock line disposition without inventing a return", async () => {
+  it.each([false, true])("repairs #60037 as a no-restock line disposition without inventing a return (cancellation owner %s)", async cancellation => {
     const mock = makeDb((text) => {
       if (text.includes("FROM wms.orders") && text.includes("ORDER BY id")) {
         return { rows: [{ id: 204464 }] };
@@ -333,6 +333,13 @@ describe("applyShopifyRefundCascade", () => {
             status: "queued",
             remaining_quantity: 0,
             terminal_provider_sibling: true,
+            ...(cancellation ? {
+              order_edit_operation_id: "00000000-0000-4000-8000-000000000001",
+              edit_id: "00000000-0000-4000-8000-000000000001",
+              edit_kind: "cancel_order",
+              edit_status: "committing",
+              submitted_at: NOW.toISOString(),
+            } : {}),
           }],
         };
       }
