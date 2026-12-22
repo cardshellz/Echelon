@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { firstStoreGuidance } from "@/lib/dropship-onboarding";
 import { useLocation } from "wouter";
 import type React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -426,7 +427,7 @@ export default function DropshipPortalSettings() {
               <Metric title="Wallet" value={formatCents(settings.wallet.availableBalanceCents)} detail={walletMetricDetail(settings)} />
               <Metric
                 title="Stores"
-                value={String(storeConnectionsQuery.data?.connections.length ?? settings.storeConnections.length)}
+                value={String((storeConnectionsQuery.data?.connections ?? settings.storeConnections).filter(store => store.status === "connected").length)}
                 detail="Connected stores"
               />
             </section>
@@ -478,6 +479,7 @@ export default function DropshipPortalSettings() {
 
             <StoreConnectionsPanel
               enabledPlatforms={enabledPlatforms}
+              includedLimit={platformPolicy?.includedLimit}
               canConnectStore={platformPolicy?.canConnectStore === true}
               result={storeConnectionsQuery.data}
               isLoading={storeConnectionsQuery.isLoading}
@@ -539,6 +541,7 @@ export default function DropshipPortalSettings() {
 
 export function StoreConnectionsPanel({
   enabledPlatforms = ["ebay"],
+  includedLimit,
   canConnectStore = true,
   disconnectTargetId,
   emailChallengeAction,
@@ -560,6 +563,7 @@ export function StoreConnectionsPanel({
   reauthorizeTargetId: number | null;
   result: DropshipStoreConnectionListResponse | undefined;
   enabledPlatforms?: readonly DropshipStorePlatform[];
+  includedLimit?: number;
   canConnectStore?: boolean;
 }) {
   const [, setLocation] = useLocation();
@@ -581,10 +585,13 @@ export function StoreConnectionsPanel({
   const allReady = occupied.length > 0 && launchReadyCount === occupied.length;
   const canAuthorize = result?.vendor && ["active", "onboarding"].includes(result.vendor.status)
     && result.vendor.entitlementStatus === "active";
+  const allowance = result?.vendor.includedStoreConnections ?? 0;
+  const capacity = Math.min(allowance, includedLimit ?? allowance);
+  const available = enabledPlatforms.filter(platform => !occupied.some(connection => connection.platform === platform));
   const canChooseStore = canAuthorize && canConnectStore
-    && occupied.length < result.vendor.includedStoreConnections
+    && occupied.length < capacity
     && !connections.some(connection => connection.withdrawal)
-    && enabledPlatforms.some(platform => !occupied.some(connection => connection.platform === platform));
+    && available.length > 0;
 
   return (
     <section className="mt-5 rounded-md border border-zinc-200 bg-white p-4">
@@ -592,9 +599,13 @@ export function StoreConnectionsPanel({
         <div>
           <h2 className="text-lg font-semibold">Store connections</h2>
           <p className="mt-1 text-sm text-zinc-500">
-            {occupied.length > 1
-              ? `${launchReadyCount} of ${occupied.length} store connections are ready.`
-              : allReady ? "Your store is ready for orders." : "Your store needs attention before it can take orders."}
+            {occupied.length === 0
+              ? "No active connections."
+              : occupied.length > 1
+                ? `${launchReadyCount} of ${occupied.length} store connections are ready.`
+                : allReady ? "Your store is ready for orders." : "Your store needs attention before it can take orders."}
+            {canChooseStore && occupied.length === 1 && available.length === 1
+              && ` Your plan also includes one ${vendorPlatformName(available[0])} store.`}
           </p>
         </div>
         <Badge variant="outline" className={allReady ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-amber-200 bg-amber-50 text-amber-900"}>
@@ -633,7 +644,7 @@ export function StoreConnectionsPanel({
           <EmptyMedia variant="icon"><Store /></EmptyMedia>
           <EmptyHeader>
             <EmptyTitle>No store connected</EmptyTitle>
-            <EmptyDescription>Connect your eBay or Shopify store to start taking orders.</EmptyDescription>
+            <EmptyDescription>{firstStoreGuidance({ enabledPlatforms, includedLimit: capacity })}</EmptyDescription>
           </EmptyHeader>
           <Button
             type="button"

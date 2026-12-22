@@ -76,14 +76,16 @@ function renderItem(row, plan, csv) {
   const previous = row.dependencies.map(id => '<a class="prev" href="#' + id + '">' + id + "</a>").join(" ");
   const refs = links.map(([label, url]) =>
     '<a target="_blank" rel="noopener noreferrer" href="' + e(url) + '">' + e(label) + "</a>").join("");
-  const update = row.progress ? [
-    '<div class="update"><b>', e(row.updated), "</b> &nbsp; ", e(row.progress),
+  const update = row.progress || row.remaining || row.reviewer ? [
+    '<div class="update">',
+    row.updated ? "<b>" + e(row.updated) + "</b> &nbsp; " : "",
+    row.progress ? e(row.progress) : "",
     row.remaining ? "<div><b>Still needed</b> &nbsp; " + e(row.remaining) + "</div>" : "",
     row.evidence ? "<div><b>Record</b> &nbsp; " + e(row.evidence) + "</div>" : "",
     row.reviewer ? "<div><b>Reviewer</b> &nbsp; " + e(row.reviewer) + "</div>" : "",
     row.revision ? "<div><b>Revision</b> &nbsp; " + e(row.revision) + "</div>" : "",
     "</div>",
-  ].join("") : row.reviewer ? '<div class="update"><b>Reviewer</b> &nbsp; ' + e(row.reviewer) + "</div>" : "";
+  ].join("") : "";
   csv.push([row.id, row.stage, row.lead, row.status, row.assignee ?? "", row.reviewer ?? "", row.title,
     [initial, ...row.dependencies].join(" · "), row.finding, row.work, row.passCondition, row.evidence ?? "",
     row.revision ?? "", links.map(([, url]) => url).join(" | "), row.progress ?? "", row.remaining ?? "", row.updated ?? ""]);

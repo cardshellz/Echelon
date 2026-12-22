@@ -49,6 +49,17 @@ test("unknown dependencies, incomplete evidence and premature stage sign-off fai
   assert.throws(() => renderWorklist({ ...minimal, items: [pending, { ...signed, id: next.id, stage: 1 }] }));
 });
 
+test("planned work shows the post-testing store decision before progress is recorded", () => {
+  const plan = read();
+  const item = plan.items.find(row => row.id === "B04");
+  assert.match(item.remaining, /one store per plan and offer a second for a monthly fee/);
+  const html = renderWorklist(plan);
+  const details = html.split('id="B04"')[1].split("</details>")[0];
+  assert.ok(details.includes(item.remaining));
+  const rows = JSON.parse(html.match(/^const values=(.+);$/m)[1]);
+  assert.equal(rows.find(row => row[0] === item.id)[15], item.remaining);
+});
+
 test("notes remain plain text in the page and embedded export", () => {
   const plan = read();
   plan.items[0].title = "</script><script>alert(1)</script>";

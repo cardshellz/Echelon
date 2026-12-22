@@ -244,6 +244,23 @@ function ebayTrackingRequest(
 }
 
 describe("ShopifyDropshipMarketplaceTrackingProvider", () => {
+  it("prevents a development shop from receiving operational tracking", async () => {
+    const repo = makeCredentialRepo({
+      ...makeShopifyCredential(), config: { tokenMetadata: { partnerDevelopment: true } },
+    });
+    const fetchImpl = vi.fn<typeof fetch>();
+    const provider = new ShopifyDropshipMarketplaceTrackingProvider(repo, fetchImpl);
+    const request = ebayTrackingRequest({
+      platform: "shopify", externalOrderId: "1234567890", lineItems: [{ externalLineItemId: "111", quantity: 1 }],
+    });
+    await expect(provider.pushTracking(request)).rejects.toMatchObject({
+      code: "DROPSHIP_SHOPIFY_WRITE_TARGET_INVALID",
+      context: { retryable: false },
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(repo.recordAuthFailure).not.toHaveBeenCalled();
+  });
+
   it("refuses a cross-vendor credential before reading or writing a fulfillment", async () => {
     const repo = makeCredentialRepo({ ...makeShopifyCredential(), vendorId: 31 });
     const fetchImpl = vi.fn<typeof fetch>();

@@ -425,6 +425,24 @@ test("a paused store's settings are read-only on Listing settings, and the rail 
   expect(state.errors).toEqual([]);
 });
 
+test("losing the chosen Shopify store never redirects publishing to the remaining eBay store", async ({ page }) => {
+  const state = await openCatalog(page, `${CATALOG_PATH}/setup`, { stores: [SHOP, MARZ] });
+  const select = page.getByTestId("catalog-store-select");
+  await expect(select).toHaveText("Choose a store");
+  await select.click();
+  await page.getByRole("option", { name: "Test Shop (Shopify)" }).click();
+  await expect(page.getByTestId("catalog-shopify-setup")).toBeVisible();
+  state.stores = [MARZ];
+  await page.goto(`${CATALOG_PATH}/publish`);
+  await expect(select).toHaveText("Choose a store");
+  await expect(page.getByText("Choose a store above before checking or publishing listings.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Check and publish" })).toHaveCount(0);
+  expect(state.setupReads).toEqual([]);
+  expect(state.previewCalls).toBe(0);
+  expect(state.unexpected).toEqual([]);
+  expect(state.errors).toEqual([]);
+});
+
 test("requires an explicit platform choice and remembers the chosen eBay store for this member", async ({ page }, testInfo) => {
   const state = await openCatalog(page, `${CATALOG_PATH}/setup`, { stores: [SHOP, MARZ, OUTLET] });
   const storeSelect = page.getByTestId("catalog-store-select");

@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { build } from "esbuild";
 import { fileURLToPath } from "node:url";
+import type { DropshipOnboardingState } from "../../../client/src/lib/dropship-ops-surface";
 
 const origin = "http://127.0.0.1";
 const start = "2026-09-16T10:00:00.000Z";
@@ -64,6 +65,11 @@ async function openOrders(page: Page, options: { dashboard?: boolean; verified?:
         case "GET /api/dropship/onboarding/state":
           return route.fulfill({ json: {
             vendor, entitlement: { status: "active" }, steps: [], catalog: { adminCatalogAvailable: false },
+            storeConnections: {
+              activeCount: 0, connectedCount: 0, launchReadyConnectedCount: 0,
+              credentialAttentionCount: 0, needsAttentionCount: 0, totalCount: 0,
+              includedLimit: 2, canConnectStore: true, enabledPlatforms: ["ebay", "shopify"],
+            } satisfies DropshipOnboardingState["storeConnections"],
             wallet: { availableBalanceCents: 4_000, walletReady: true },
           } });
         case "GET /api/dropship/settings":

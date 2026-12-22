@@ -43,6 +43,7 @@ const required = [
   "server/modules/dropship/__tests__/unit/dropship-marketplace-listing-push-providers.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-marketplace-tracking-providers.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-shopify-credential-scope.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-shopify-write-guard.test.ts",
   "server/modules/shipping-engine/__tests__/unit/shipstation-return-label.adapter.test.ts",
   "server/modules/marketplace-listings/__tests__/unit/listing-update-http.test.ts",
   // Reconnection and planned marketplace removal must pass in isolation before staging.

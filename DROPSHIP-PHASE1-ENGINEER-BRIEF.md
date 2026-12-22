@@ -81,7 +81,7 @@ Required fields/concepts:
 
 MVP rule:
 
-- One active store connection per subscription/vendor, but make this entitlement/config-ready. Do not hardcode future impossibility.
+- Testing includes one eBay and one Shopify connection per paid subscription. After testing, include one store and offer the second as a monthly add-on. Enforce the saved allowance.
 
 ### 2. Product selection and SKU overrides
 

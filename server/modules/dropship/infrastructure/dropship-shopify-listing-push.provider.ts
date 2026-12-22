@@ -1,4 +1,5 @@
 import { DropshipError } from "../domain/errors";
+import { assertShopifyWriteAllowed } from "./dropship-shopify-write-guard";
 import { loadShopifyCredential } from "./dropship-shopify-credential";
 import type {
   DropshipMarketplaceListingPushProvider,
@@ -41,6 +42,7 @@ export class ShopifyDropshipListingPushProvider implements DropshipMarketplaceLi
     const credential = await loadShopifyCredential(this.credentials, input);
 
     const apiVersion = resolveShopifyApiVersion(credential);
+    await assertShopifyWriteAllowed(credential, { fetchImpl: this.fetchImpl, now: this.clock.now() });
     try {
       return await this.listingConnector.pushProductSet({
         credentials: {

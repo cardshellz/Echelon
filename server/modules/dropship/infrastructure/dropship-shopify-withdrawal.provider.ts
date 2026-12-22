@@ -8,6 +8,7 @@ import {
 import {
   requestShopifyAdmin, resolveShopifyAdminVersion, shopifyAccessToken, shopifyDomain, shopifyShop,
 } from "./dropship-shopify-admin";
+import { assertShopifyWriteAllowed } from "./dropship-shopify-write-guard";
 import { checkRecentShopifyOrders } from "./dropship-shopify-withdrawal-orders";
 
 const localId = z.number().int().positive().safe();
@@ -83,7 +84,10 @@ interface Dependencies {
   now: () => Date;
   env: NodeJS.ProcessEnv;
 }
-type Session = Parameters<typeof requestShopifyAdmin>[0] & { tokenRef: string };
+type Session = Parameters<typeof requestShopifyAdmin>[0] & {
+  tokenRef: string;
+  assertWriteAllowed: () => Promise<void>;
+};
 
 function review(code: string): WithdrawalResult {
   return { kind: "review", code };
@@ -138,6 +142,7 @@ export class ShopifyWithdrawalProvider implements WithdrawalProvider {
       if (fresh.tokenRef !== session.tokenRef || fresh.accessToken !== session.accessToken || fresh.apiVersion !== session.apiVersion) {
         return review("SHOPIFY_CREDENTIAL_CHANGED");
       }
+      await fresh.assertWriteAllowed();
     } catch (error) {
       return readFailure(error, "SHOPIFY_INSPECTION_FAILED");
     }
@@ -200,6 +205,9 @@ export class ShopifyWithdrawalProvider implements WithdrawalProvider {
     }
     return {
       shopDomain: target.shopDomain, accessToken: credential.accessToken, tokenRef: credential.accessTokenRef,
+      assertWriteAllowed: () => assertShopifyWriteAllowed(credential, {
+        fetchImpl: this.deps.fetchImpl, now: this.deps.now(), env: this.deps.env,
+      }),
       apiVersion: resolveShopifyAdminVersion(credential.config.apiVersion, this.deps.env), fetchImpl: this.deps.fetchImpl,
     };
   }

@@ -111,13 +111,18 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1410"
       ],
       "updated": "2026-12-22",
-      "progress": "The owner will buy .ops through ordinary checkout and run live acceptance after the backend is ready. No membership exception or allowance change. The active storefront membership and downgraded .ops add-on were verified. With simulated Stripe and disposable PostgreSQL, a failed profile update left the paid membership intact. Redelivery retried access without creating another checkout. The configured Shopify client matched the Club app, whose distribution is restricted to one Plus organization. The combined #2249 update covers store capacity, explicit destinations, dedicated Shopify credentials, grant verification, live order ownership and separate development receipts.",
-      "remaining": "Complete automated checks and release preparation. Verify the external vendor app, approved permissions and callback before enabling Shopify. The standard plan includes one active store. After deployment, the owner will buy the membership, connect a store, choose products and complete funding and activation. Keep the live eBay sale separate from the isolated delivery and replay evidence.",
+      "progress": "Verified #2249 on v3717, including web, inventory capture, both database safeguards and the same source tree as the 65 successful jobs. The testing policy includes one eBay and one Shopify store on a normal paid membership. The combined follow-up covers capacity, verified reconnects, historical order review and protection for development shops.",
+      "remaining": "Verify the combined changes and deployment, vendor Shopify distribution, permissions, credentials, development store binding and callback. Preserve the membership requirement. Owner live purchases and orders follow engineering readiness. B04 tracks the second-store fee after testing.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
-      "evidence": "docs/dropship/stage-0.md · scripts/dropship-stage0/README.md · test/dropship-stage0/host-web.test.mjs · test/dropship-stage0/host-databases.test.mjs · test/dropship-stage0/host-ingress.test.mjs · scripts/dropship-stage0/dispatch-audit.mjs · Stage-0-hosting-results.json · https://github.com/cardshellz/Echelon/actions/runs/50956161944/job/157307264378",
-      "revision": "Echelon #2249 · codex/dropship-g02-connected-verification · base #2248 at 2672858c8 · Club #309 at 627de6e9 · Archon 0a4d951",
+      "evidence": "docs/dropship/stage-0.md · scripts/dropship-stage0/README.md · https://github.com/cardshellz/Echelon/actions/runs/51077470013/job/157713544779",
+      "revision": "Echelon #2251 · codex/dropship-g02-provider-readiness · #2249 deployed as v3717 · 51fc9abff",
       "reviewer": "Owner",
       "guides": [
+        "G02 · Combined draft #2251",
+        "G02 · Testing allowance",
+        "G02 · Shopify write checks",
+        "G02 · Order recovery",
+        "G02 · Seller identity tests",
         "Echelon #2242 · merged",
         "Portal rehearsal on #2242",
         "Club isolated reset rehearsal"
@@ -542,7 +547,9 @@
         "shellz-club-app/server/application/member-account-lifecycle.ts#L953-L982"
       ],
       "finding": "The member cancellation path requires a Shopify contract. A direct Stripe plan lacks that contract. Staff flows can leave local and provider states different.",
-      "reviewer": "Owner"
+      "guides": ["B04 · Second store after testing"],
+      "reviewer": "Owner",
+      "remaining": "After testing and before launch, include one store per plan and offer a second for a monthly fee through .ops. Confirm price, renewal, failed payment and cancellation behavior across both checkout routes. Require opt-in before charging. For existing two-store vendors, obtain a primary store choice and resolve listings and outstanding orders before any reduction. No automatic charge or disconnection."
     },
     {
       "id": "F06",
@@ -815,8 +822,10 @@
         "server/modules/dropship/infrastructure/dropship-ebay-inventory-publication.adapter.ts#L270-L299",
         "server/modules/dropship/application/dropship-listing-end-service.ts#L510-L531"
       ],
+      "guides": ["P07 · Stock destinations", "P07 · Inventory transport registry"],
       "finding": "Local eligibility and the marketplace quantity are separate facts. The stock writer requires known offer identities and a valid destination.",
-      "reviewer": "Owner"
+      "reviewer": "Owner",
+      "remaining": "Verify a vendor-owned Shopify inventory destination and location before live stock publication. The transport registry currently lists Shopify for staff Channels and only eBay for Dropship. Prove quantity write and readback separately from creating the product."
     },
     {
       "id": "P09",
@@ -1583,8 +1592,16 @@
   ],
   "updated": "2026-12-22",
   "releaseDecision": "Connected testing remains on hold. Isolated checks must show no live dispatch. Use the owner’s existing seller for the controlled eBay pilot after the gates and owner review. No sandbox password is required to proceed.",
-  "summary": "Stage 0 · G01 verified · G02 open · #2249 paid onboarding and store connections · Owner tests after release",
+  "summary": "Stage 0 · G01 verified · G02 open · #2249 deployed · One eBay and one Shopify store during testing",
   "guides": {
+    "G02 · Combined draft #2251": "https://github.com/cardshellz/Echelon/pull/2251",
+    "G02 · Testing allowance": "https://github.com/cardshellz/Echelon/blob/dc918076e4a1b38e8d0388d2507aa3e97c6bc0bc/migrations/900000096000022510001_dropship_two_store_testing.sql#L1-L26",
+    "G02 · Shopify write checks": "https://github.com/cardshellz/Echelon/blob/dc918076e4a1b38e8d0388d2507aa3e97c6bc0bc/server/modules/dropship/infrastructure/dropship-shopify-write-guard.ts#L21-L78",
+    "G02 · Order recovery": "https://github.com/cardshellz/Echelon/blob/dc918076e4a1b38e8d0388d2507aa3e97c6bc0bc/server/modules/dropship/domain/order-recovery.ts#L1-L29",
+    "G02 · Seller identity tests": "https://github.com/cardshellz/Echelon/blob/dc918076e4a1b38e8d0388d2507aa3e97c6bc0bc/server/modules/dropship/__tests__/integration/dropship-ebay-store-destination.integration.test.ts#L111-L141",
+    "B04 · Second store after testing": "https://github.com/cardshellz/Echelon/blob/dc918076e4a1b38e8d0388d2507aa3e97c6bc0bc/DROPSHIP-V2-CONSOLIDATED-DESIGN.md#L158-L162",
+    "P07 · Stock destinations": "https://github.com/cardshellz/Echelon/blob/dc918076e4a1b38e8d0388d2507aa3e97c6bc0bc/server/services/index.ts#L511-L536",
+    "P07 · Inventory transport registry": "https://github.com/cardshellz/Echelon/blob/dc918076e4a1b38e8d0388d2507aa3e97c6bc0bc/docs/INVENTORY-AVAILABILITY-PHASE-5S-PUBLICATION-TRANSPORT-REGISTRY.md#L13-L24",
     "Shopify approvals": "https://shopify.dev/docs/apps/launch/distribution",
     "Customer data access": "https://shopify.dev/docs/apps/launch/protected-customer-data",
     "Shopify token migration": "https://shopify.dev/docs/apps/build/authentication-authorization/migrate-to-expiring-offline-access-tokens",

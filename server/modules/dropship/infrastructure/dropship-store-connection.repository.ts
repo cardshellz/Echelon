@@ -832,16 +832,19 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
 }
 
 type StoreGrantInput = Parameters<DropshipStoreConnectionRepository["connectStore"]>[0];
+type StoreDestination = Pick<StoreGrantInput, "vendorId" | "targetStoreConnectionId" | "platform" | "shopDomain">
+  & Partial<Pick<StoreGrantInput, "externalAccountId" | "externalAccountIdentityScheme"
+    | "providerEnvironment" | "externalAccountVerifiedAt">>;
 
 async function lockStoreDestination(
   client: PoolClient,
-  input: Pick<StoreGrantInput, "vendorId" | "targetStoreConnectionId" | "platform" | "shopDomain">,
+  input: StoreDestination,
 ): Promise<StoreConnectionRow | null> {
   await lockVendorConnections(client, input.vendorId);
 
   const vendor = await lockVendorCapacity(client, input.vendorId);
   const existing = input.targetStoreConnectionId === null
-    ? await findReusableConnection(client, input.vendorId, input.platform, input.shopDomain)
+    ? await findReusableConnection(client, input)
     : await findConnectionByIdForUpdate(client, input.vendorId, input.targetStoreConnectionId);
 
   const occupied = await client.query<{ id: number; platform: DropshipSupportedStorePlatform }>(
@@ -873,6 +876,12 @@ async function persistStoreConnection(
   existing: StoreConnectionRow | null,
 ): Promise<DropshipStoreConnectionProfile> {
   assertOAuthMutationTarget(input, existing);
+  // Shopify takes its grant lock by domain before the token exchange. A
+  // recycled domain must never inherit the old shop's orders or configuration.
+  if (existing && input.oauthIntent === "connect" && hasProviderIdentityChanged(existing, input)) {
+    throw new DropshipError("DROPSHIP_STORE_OAUTH_ACCOUNT_MISMATCH",
+      "This authorization does not match the previous store. Check the selected account.", { retryable: false });
+  }
   if (
     existing
     && hasProviderIdentityChanged(existing, input)
@@ -993,10 +1002,17 @@ function buildAdminStoreConnectionFilters(input: Parameters<DropshipStoreConnect
 
 async function findReusableConnection(
   client: PoolClient,
-  vendorId: number,
-  platform: DropshipSupportedStorePlatform,
-  shopDomain: string | null,
+  destination: StoreDestination,
 ): Promise<StoreConnectionRow | null> {
+  // All eBay sellers have a null shop_domain. Use the verified provider
+  // identity, never a display name or the most recently disconnected row.
+  const { vendorId, platform, shopDomain, externalAccountId, providerEnvironment } = destination;
+  if (platform === "ebay" && (destination.externalAccountIdentityScheme !== "provider_user_id"
+    || !externalAccountId?.trim() || !providerEnvironment
+    || !Number.isFinite(destination.externalAccountVerifiedAt?.getTime()))) {
+    throw new DropshipError("DROPSHIP_STORE_OAUTH_ACCOUNT_MISMATCH",
+      "A verified seller is required to connect this account.", { retryable: false });
+  }
   const result = await client.query<StoreConnectionRow>(
     `SELECT id, vendor_id, platform, external_account_id, provider_environment,
             external_account_identity_scheme, external_account_verified_at,
@@ -1007,24 +1023,21 @@ async function findReusableConnection(
      FROM dropship.dropship_store_connections
      WHERE vendor_id = $1
        AND platform = $2
-       AND status IN ('connected','needs_reauth','refresh_failed','grace_period','disconnected')
+       AND status = 'disconnected'
        AND (
-         status IN ('connected','needs_reauth','refresh_failed','grace_period')
-         OR COALESCE(shop_domain, '') = COALESCE($3, '')
+         (platform = 'shopify' AND shop_domain = $3)
+         OR (platform = 'ebay' AND external_account_identity_scheme = 'provider_user_id'
+             AND external_account_verified_at IS NOT NULL
+             AND external_account_id = $4 AND provider_environment = $5)
        )
-     ORDER BY CASE status
-                WHEN 'needs_reauth' THEN 0
-                WHEN 'refresh_failed' THEN 1
-                WHEN 'connected' THEN 2
-                WHEN 'grace_period' THEN 3
-                ELSE 4
-              END,
-              updated_at DESC,
-              id DESC
-     LIMIT 1
+     LIMIT 2
      FOR UPDATE`,
-    [vendorId, platform, shopDomain],
+    [vendorId, platform, shopDomain, externalAccountId ?? null, providerEnvironment ?? null],
   );
+  if (result.rows.length > 1) {
+    throw new DropshipError("DROPSHIP_STORE_OAUTH_TARGET_MISMATCH",
+      "More than one prior connection matches. Select the exact store to reconnect.", { retryable: false });
+  }
   return result.rows[0] ?? null;
 }
 

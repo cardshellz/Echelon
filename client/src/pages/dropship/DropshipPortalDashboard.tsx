@@ -126,7 +126,10 @@ export default function DropshipPortalDashboard() {
   const settings = settingsQuery.data?.settings;
   const onboarding = onboardingQuery.data;
   const standingNotice = onboarding ? describeVendorStanding(onboarding.vendor) : null;
-  const storeConnections = settings?.storeConnections ?? [];
+  const storeConnections = useMemo(
+    () => (settings?.storeConnections ?? []).filter(connection => connection.status !== "disconnected"),
+    [settings?.storeConnections],
+  );
   const launchReadyStoreConnections = useMemo(
     () => listLaunchReadyStoreConnections(storeConnections),
     [storeConnections],
@@ -260,7 +263,7 @@ function LaunchOverviewPanel({
   totalStepCount: number;
 }) {
   const complete = totalStepCount > 0 && completedStepCount === totalStepCount;
-  const firstStore = launchReadyStoreConnections[0] ?? storeConnections[0] ?? null;
+  const onlyStore = storeConnections.length === 1 ? storeConnections[0] : null;
   const statusLabel = settings?.vendor.entitlementStatus
     ? vendorAccountStatusLabel(settings.vendor.entitlementStatus)
     : onboarding?.entitlement.status
@@ -294,9 +297,12 @@ function LaunchOverviewPanel({
       <div className="mt-6 grid gap-4 border-t border-zinc-200 pt-5 sm:grid-cols-2 xl:grid-cols-4">
         <DashboardMetric
           icon={<Store className="h-4 w-4" />}
-          label="Connected store"
-          value={firstStore ? storeConnectionDisplayName(firstStore) : "None"}
-          detail={firstStore ? connectionStatusDetail(firstStore) : "Connect eBay or Shopify"}
+          label="Store connections"
+          value={onlyStore ? storeConnectionDisplayName(onlyStore) : storeConnections.length
+            ? storeConnections.map(store => vendorPlatformName(store.platform)).join(" + ") : "None"}
+          detail={onlyStore ? connectionStatusDetail(onlyStore) : storeConnections.length
+            ? `${launchReadyStoreConnections.length} of ${storeConnections.length} ready for orders`
+            : "Open Onboarding to connect a store"}
         />
         <DashboardMetric
           icon={<Boxes className="h-4 w-4" />}
@@ -316,7 +322,7 @@ function LaunchOverviewPanel({
           value={String(orderTotal)}
           detail={heldCount > 0
             ? `${heldCount} waiting on payment`
-            : orderTotal === 0 ? "No orders yet" : "Orders from your store"}
+            : orderTotal === 0 ? "No orders yet" : "Marketplace orders"}
         />
       </div>
     </div>
@@ -566,9 +572,9 @@ function StoreHealthPanel({
         <div>
           <h2 className="flex items-center gap-2 text-lg font-semibold">
             <Store className="h-5 w-5 text-[#C060E0]" />
-            Store connection
+            Store connections
           </h2>
-          <p className="text-sm text-zinc-500">Your marketplace store and whether it's ready for orders.</p>
+          <p className="text-sm text-zinc-500">Check which stores are ready for orders.</p>
         </div>
         <Badge variant="outline">{launchReadyCount} ready</Badge>
       </div>
@@ -763,9 +769,11 @@ function StoreConnectionCard({ connection }: { connection: DropshipStoreConnecti
     <div className="rounded-md border border-zinc-200 p-4">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className="text-xs uppercase text-zinc-500">Connected store</div>
+          <div className="text-xs uppercase text-zinc-500">{vendorPlatformName(connection.platform)}</div>
           <h3 className="mt-1 truncate font-semibold">{storeConnectionDisplayName(connection)}</h3>
-          <p className="mt-1 text-sm text-zinc-500">{connectedStoreSummaryDetail(connection)}</p>
+          {connection.shopDomain && connection.externalDisplayName && connection.shopDomain !== connection.externalDisplayName && (
+            <p className="mt-1 truncate text-sm text-zinc-500">{connection.shopDomain}</p>
+          )}
         </div>
         <Badge variant={connection.launchReady ? "default" : "outline"}>
           {connection.launchReady ? "Ready" : vendorStoreStatusLabel(connection.status)}
@@ -810,7 +818,9 @@ function dashboardNextAction(onboarding: DropshipOnboardingState | undefined): D
   if (!nextStep) {
     return {
       actionLabel: "Open catalog",
-      message: "Your setup is done. List products on your eBay store from the Catalog page, and orders will show up here.",
+      message: onboarding.storeConnections.launchReadyConnectedCount > 1
+        ? "Choose a store in Catalog to review and publish its listings. Orders from both stores appear here."
+        : "Open Catalog to review and publish your listings. Orders appear here.",
       path: "/catalog",
       title: "You're ready to sell",
     };
@@ -828,7 +838,7 @@ function dashboardNextAction(onboarding: DropshipOnboardingState | undefined): D
   if (nextStep.key === "store_connection") {
     return {
       actionLabel: "Connect store",
-      message: "Connect your eBay store so your listings, orders and tracking can go through the portal.",
+      message: "Open Onboarding to connect a store and check its setup.",
       path: "/onboarding",
       title: "Connect a store",
     };
@@ -875,9 +885,9 @@ function launchStepDetail(step: DropshipOnboardingStep, onboarding: DropshipOnbo
       : `Your account: ${vendorAccountStatusLabel(onboarding.vendor.status).toLowerCase()}.`;
   }
   if (step.key === "store_connection") {
-    return onboarding.storeConnections.launchReadyConnectedCount > 0
-      ? "Your store is connected and ready."
-      : "No store ready yet.";
+    const ready = onboarding.storeConnections.launchReadyConnectedCount;
+    if (ready === 0) return "No store ready yet.";
+    return ready === 1 ? "One store is ready." : `${ready} stores are ready.`;
   }
   if (step.key === "catalog_available") {
     return onboarding.catalog.adminCatalogAvailable
@@ -939,14 +949,6 @@ function walletGateDetail(onboarding: DropshipOnboardingState): string {
   }
   // The same next-piece sentence as the onboarding checklist row.
   return walletTodoDetail(onboarding.wallet);
-}
-
-function connectedStoreSummaryDetail(connection: DropshipStoreConnectionSummary): string {
-  const details = [vendorPlatformName(connection.platform)];
-  if (connection.shopDomain && connection.shopDomain !== connection.externalDisplayName) {
-    details.push(connection.shopDomain);
-  }
-  return details.join(" | ");
 }
 
 function storeConnectionDisplayName(connection: DropshipStoreConnectionSummary): string {
