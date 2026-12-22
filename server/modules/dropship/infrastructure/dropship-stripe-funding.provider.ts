@@ -3,6 +3,7 @@ import { DropshipStripeClient } from "../application/dropship-stripe-client";
 import { formatFeeRate } from "../../../../shared/dropship/wallet-funding-fee";
 import { readIntegerCents } from "../../../../shared/money-read";
 import { DropshipError } from "../domain/errors";
+import { requireDropshipSandbox } from "../domain/dropship-sandbox";
 import { walletDepositAttemptSchema } from "../../../../shared/dropship/wallet-deposit";
 import type { WalletCheckout } from "../domain/wallet-deposit";
 import { isDuplicateSubscriptionRefundEvent } from "../domain/direct-subscription-refund";
@@ -1195,7 +1196,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     }
 
     const metadata = paymentIntent.metadata ?? {};
-    const vendorId = parsePositiveInteger(metadata.dropship_vendor_id ?? metadata.vendor_id, "dropship_vendor_id");
+    const vendorId = webhookVendorId(metadata);
     const fundingMethodId = parseOptionalPositiveInteger(metadata.funding_method_id, "funding_method_id");
     const rail = railFromMetadata(metadata.requested_rail);
     const autoReloadAttemptId = parseOptionalPositiveInteger(metadata.auto_reload_attempt_id, "auto_reload_attempt_id");
@@ -1253,11 +1254,22 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
 
     const stripe = await this.stripeClient.get();
     const setupIntent = await this.callStripe("setupIntents.retrieve", () => stripe.setupIntents.retrieve(setupIntentId));
+    const sessionCustomer = idFromExpandable(session.customer);
+    // We set the same scope on checkout and setup_intent_data. A retrieved
+    // intent must never override the signed session's vendor in a rehearsal.
+    if (requireDropshipSandbox() && (setupIntent?.livemode !== false || setupIntent.id !== setupIntentId
+      || !sessionCustomer || sessionCustomer !== idFromExpandable(setupIntent.customer)
+      || setupIntent.metadata?.type !== STRIPE_FUNDING_SETUP_TYPE
+      || setupIntent.metadata.member_id !== session.metadata.member_id
+      || webhookVendorId(setupIntent.metadata) !== webhookVendorId(session.metadata))) {
+      throw new DropshipError("DROPSHIP_STRIPE_SANDBOX_INVALID",
+        "Stripe setup intent does not match the sandbox checkout.", { retryable: false });
+    }
     return this.buildFundingMethodEvent({
       event,
       setupIntent,
       setupSessionId: session.id,
-      fallbackCustomerId: idFromExpandable(session.customer),
+      fallbackCustomerId: sessionCustomer,
       fallbackMetadata: session.metadata ?? {},
     });
   }
@@ -1293,7 +1305,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
       ...input.fallbackMetadata,
       ...(input.setupIntent.metadata ?? {}),
     };
-    const vendorId = parsePositiveInteger(metadata.dropship_vendor_id ?? metadata.vendor_id, "dropship_vendor_id");
+    const vendorId = webhookVendorId(metadata);
     const paymentMethodId = idFromExpandable(input.setupIntent.payment_method);
     if (!paymentMethodId) {
       throw new DropshipError(
@@ -1303,8 +1315,8 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
       );
     }
 
-    const stripe = await this.stripeClient.get();
-    const paymentMethod = await this.callStripe("paymentMethods.retrieve", () => stripe.paymentMethods.retrieve(paymentMethodId));
+    const customerId = idFromExpandable(input.setupIntent.customer) ?? input.fallbackCustomerId;
+    const paymentMethod = await this.retrieveWebhookMethod(paymentMethodId, customerId);
     const rail = railFromStripePaymentMethod(paymentMethod);
     if (!rail) {
       return {
@@ -1323,7 +1335,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
         vendorId,
         rail,
         status: "active",
-        providerCustomerId: idFromExpandable(input.setupIntent.customer) ?? input.fallbackCustomerId,
+        providerCustomerId: customerId,
         providerPaymentMethodId: paymentMethod.id,
         usdcWalletAddress: null,
         displayLabel: displayLabelForPaymentMethod(paymentMethod),
@@ -1339,6 +1351,22 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     };
   }
 
+  private async retrieveWebhookMethod(
+    paymentMethodId: string,
+    customerId: string | null,
+  ): Promise<Stripe.PaymentMethod> {
+    const stripe = await this.stripeClient.get();
+    const method = await this.callStripe("paymentMethods.retrieve", () => stripe.paymentMethods.retrieve(paymentMethodId));
+    // Even a pending credit registers an active method. Require evidence of
+    // attachment before forwarding that method to the sandbox wallet.
+    if (requireDropshipSandbox() && (method?.livemode !== false || method.id !== paymentMethodId
+      || !customerId || idFromExpandable(method.customer) !== customerId)) {
+      throw new DropshipError("DROPSHIP_STRIPE_SANDBOX_INVALID",
+        "Stripe payment method does not match the sandbox intent.", { retryable: false });
+    }
+    return method;
+  }
+
   private async parsePaymentIntentFundingEvent(event: Stripe.Event): Promise<DropshipStripeFundingWebhookEvent> {
     const paymentIntent = event.data.object as Stripe.PaymentIntent;
     if (paymentIntent.metadata?.type !== STRIPE_WALLET_FUNDING_TYPE) {
@@ -1351,7 +1379,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
     }
 
     const metadata = paymentIntent.metadata ?? {};
-    const vendorId = parsePositiveInteger(metadata.dropship_vendor_id ?? metadata.vendor_id, "dropship_vendor_id");
+    const vendorId = webhookVendorId(metadata);
     const fundingMethodId = parseOptionalPositiveInteger(metadata.funding_method_id, "funding_method_id");
     const paymentMethodId = idFromExpandable(paymentIntent.payment_method);
     if (!paymentMethodId) {
@@ -1362,8 +1390,8 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
       );
     }
 
-    const stripe = await this.stripeClient.get();
-    const paymentMethod = await this.callStripe("paymentMethods.retrieve", () => stripe.paymentMethods.retrieve(paymentMethodId));
+    const customerId = idFromExpandable(paymentIntent.customer);
+    const paymentMethod = await this.retrieveWebhookMethod(paymentMethodId, customerId);
     const rail = railFromStripePaymentMethod(paymentMethod);
     if (!rail) {
       return {
@@ -1394,7 +1422,7 @@ export class StripeDropshipFundingProvider implements DropshipWalletFundingProvi
       vendorId,
       rail,
       status: "active",
-      providerCustomerId: idFromExpandable(paymentIntent.customer),
+      providerCustomerId: customerId,
       providerPaymentMethodId: paymentMethod.id,
       usdcWalletAddress: null,
       displayLabel: displayLabelForPaymentMethod(paymentMethod),
@@ -1753,6 +1781,16 @@ function idFromExpandable(value: string | { id?: string } | null | undefined): s
     return value.id;
   }
   return null;
+}
+
+function webhookVendorId(metadata: Record<string, string>): number {
+  const primary = metadata.dropship_vendor_id;
+  const legacy = metadata.vendor_id;
+  if (requireDropshipSandbox() && primary !== undefined && legacy !== undefined && primary !== legacy) {
+    throw new DropshipError("DROPSHIP_STRIPE_SANDBOX_INVALID",
+      "Stripe metadata identifies more than one sandbox vendor.", { retryable: false });
+  }
+  return parsePositiveInteger(primary ?? legacy, "dropship_vendor_id");
 }
 
 function parseOptionalPositiveInteger(value: unknown, field: string): number | null {

@@ -11,6 +11,7 @@ import { registerFundingDispatchTests } from "./funding-dispatch.mjs";
 import "./marketplace-dispatch.mjs";
 import { withMailSink } from "./smtp-sink.mjs";
 import "./shipping.mjs";
+import "./notification-dispatch.mjs";
 
 const guard = globalThis.stage0Guard;
 if (!guard || process.env.DISABLE_SCHEDULERS !== "true") throw new Error("STAGE0_GUARD_REQUIRED");

@@ -26,10 +26,14 @@ const shopifySweep = { POST: { captured: 1, wrong_target: 1 } };
 const ebaySweep = {
   GET: { captured: 5, wrong_target: 1 }, PUT: { captured: 2 }, POST: { captured: 1 },
 };
-const warehouseSweep = { POST: { captured: 1, wrong_target: 4 } };
+const warehouseSweep = { POST: { captured: 1, wrong_target: 6 } };
+const mailDelivery = { SMTP: { captured: 1, wrong_target: 1 } };
 const requiredReceipts = {
   page: { POST: { captured: 1 } },
-  mail: { SMTP: { captured: 1, wrong_target: 1 } },
+  "scheduled-page": { POST: { captured: 1, wrong_target: 1 } },
+  mail: mailDelivery,
+  "staff-mail": mailDelivery,
+  "scheduled-mail": mailDelivery,
   payment: { POST: { captured: 1, wrong_identity: 1 } },
   "scheduled-payment": { POST: { captured: 2, wrong_target: 1 } },
   "staff-refund": { GET: { captured: 4 }, POST: { captured: 1, wrong_target: 1 } },

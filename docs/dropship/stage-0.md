@@ -1,5 +1,37 @@
 # Dropship launch record · Stage 0
 
+## G02 · Vendor, payment and dispatch isolation · 22 December 2026
+
+**Open.** [Echelon #2246](https://github.com/cardshellz/Echelon/pull/2246) and
+[Club #309](https://github.com/cardshellz/shellz-club-app/pull/309) merged.
+The owner confirmed that the Shopify app is registered. The checks below use
+the compiled app, a fresh PostgreSQL database and simulated provider responses.
+
+* [The web test](../../test/dropship-stage0/host-web.test.mjs) passed 32 local
+  probes. Shopify consent starts with a synthetic authenticated session. The
+  callback saved a verified fixture grant for one vendor. The second grant
+  was seeded. Two signed orders survived redelivery with one intake each.
+  Altered signatures and swapped stores failed. No order changed a wallet,
+  created a warehouse order or sent an external notice.
+* The [sandbox webhook parser](../../server/modules/dropship/application/dropship-stripe-client.ts)
+  rejects contradictory resource modes. The [funding provider](../../server/modules/dropship/infrastructure/dropship-stripe-funding.provider.ts)
+  checks setup ownership, vendor metadata, test mode and customer attachment
+  before passing a method to the wallet. An unattached method, including on a
+  processing intent, fails this sandbox check. Eight rejected deliveries left
+  the inbox empty. A verified retry and concurrent replays on both routes left
+  one settled 1,250-cent test credit. Other vendors' wallet rows were unchanged.
+* [The guarded suite](../../scripts/dropship-stage0/README.md) passed 1,718
+  cases across 60 files, with 25 expected blocks and zero unexpected attempts.
+  Its separate dispatch audit matched 47 captured requests, 28 receiver
+  refusals and 12 stops before dispatch. Staff and scheduled mail checks
+  distinguish an accepted batch from successful delivery to the intended
+  recipient. Scheduled paging verifies retry and cooldown.
+
+**Still required** — Confirm the isolated callback and outbound restrictions,
+provider-signed Shopify and Stripe test deliveries, and capture-only receipts
+for the configured targets. Synthetic eBay remains in scope here. The owner's
+existing live seller is reserved for a separate controlled pilot.
+
 ## G02 · Vendor store connections · 21 December 2026
 
 **Open.** [Echelon #2246](https://github.com/cardshellz/Echelon/pull/2246)
@@ -21,7 +53,7 @@ The database race test rotated a grant between lookup and
 admission. The failed attempt left no intake or audit row. A fresh retry with
 the same ID recorded one order, and redelivery replayed it.
 
-Still unverified are the matching Shopify app registration, an actual consent
+At that checkpoint, unverified items included the Shopify app registration, an actual consent
 return and provider-signed test orders from both development stores. No store
 was connected, no production switch was changed and no order was placed.
 

@@ -9,7 +9,7 @@ const password = "stage0-fixture";
 const auth = Buffer.from("\0" + sender + "\0" + password).toString("base64");
 const maxBytes = 64 * 1024;
 
-export async function withMailSink(run) {
+export async function withMailSink(run, route = "mail") {
   if (!globalThis.stage0Guard) throw new Error("STAGE0_GUARD_REQUIRED");
   const sockets = new Set();
   const receipts = [];
@@ -46,7 +46,7 @@ export async function withMailSink(run) {
           state = "data";
           socket.write("250 Recipient OK\r\n");
         } else if (state === "recipient" && line.startsWith("RCPT TO:")) {
-          globalThis.stage0Guard.receipt("mail", "SMTP", "wrong_target");
+          globalThis.stage0Guard.receipt(route, "SMTP", "wrong_target");
           receipts.push({ status: "recipient_refused" });
           return socket.end("550 Recipient refused\r\n");
         } else if (state === "data" && line === "DATA") {
@@ -56,7 +56,7 @@ export async function withMailSink(run) {
           if (line !== ".") lines.push(line);
           else {
             state = "done";
-            globalThis.stage0Guard.receipt("mail", "SMTP", "captured");
+            globalThis.stage0Guard.receipt(route, "SMTP", "captured");
             receipts.push({ status: "accepted", data: lines.join("\r\n") });
             socket.write("250 Captured locally\r\n");
           }

@@ -7,6 +7,8 @@ import type { DirectPlanSubscriptionRepository } from "../../../subscriptions/di
 const sdk = vi.hoisted(() => ({
   constructed: vi.fn(),
   account: vi.fn(),
+  method: vi.fn(),
+  setup: vi.fn(),
   refund: vi.fn(),
   confirm: vi.fn(),
   reload: vi.fn(),
@@ -22,6 +24,8 @@ vi.mock("stripe", async (importOriginal) => {
       static webhooks = signer.webhooks;
       webhooks = signer.webhooks;
       accounts = { retrieve: sdk.account };
+      paymentMethods = { retrieve: sdk.method };
+      setupIntents = { retrieve: sdk.setup };
       refunds = { create: sdk.refund };
       checkout = { sessions: { retrieve: sdk.confirm } };
       paymentIntents = { create: sdk.reload };
@@ -136,7 +140,13 @@ describe("Dropship Stripe sandbox", () => {
     expect(sdk.refund).toHaveBeenCalledTimes(3);
   });
 
-  it.each([{}, { livemode: true }, { livemode: "false" }, { livemode: false, account: "acct_Other" }])(
+  it.each([
+    {}, { livemode: true }, { livemode: "false" }, { livemode: false, account: "acct_Other" },
+    { livemode: false, data: { object: { livemode: true } } },
+    { livemode: false, data: { object: { livemode: "false" } } },
+    { livemode: false, data: { object: null } },
+    { livemode: false, data: { object: [] } },
+  ])(
     "rejects a signed invalid event before lookup, inbox handoff or subscription reconciliation %j", async fields => {
       const { wallet, subscriptions } = services();
       const event = signedEvent(fields);
@@ -146,6 +156,83 @@ describe("Dropship Stripe sandbox", () => {
       expect(sdk.readVersion).not.toHaveBeenCalled();
     },
   );
+
+  const method = { id: "pm_fixture", type: "card", livemode: false, customer: "cus_fixture" };
+  const setup = {
+    id: "seti_fixture", livemode: false, customer: "cus_fixture", payment_method: method.id,
+    metadata: { type: "dropship_funding_setup", dropship_vendor_id: "1" },
+  };
+  const payment = {
+    id: "pi_fixture", livemode: false, customer: "cus_fixture", payment_method: method.id,
+    metadata: { type: "dropship_wallet_funding", dropship_vendor_id: "1" },
+    amount: 1000, amount_received: 1000, currency: "usd", status: "succeeded",
+  };
+
+  it.each([
+    { id: "pm_other" }, { livemode: true }, { livemode: undefined },
+    { customer: "cus_other" }, { customer: null },
+  ])("blocks mismatched payment methods before handing setup or credit to the inbox %j", async change => {
+    sdk.method.mockResolvedValue({ ...method, ...change });
+    const { wallet } = services();
+    const events = [
+      ["setup_intent.succeeded", setup],
+      ["payment_intent.succeeded", payment],
+      ["payment_intent.processing", { ...payment, status: "processing", amount_received: 0 }],
+    ] as const;
+    for (const [type, object] of events) {
+      const event = signedEvent({ type, livemode: false, data: { object } });
+      await expect(wallet.parseWebhookEvent(event)).rejects.toMatchObject(blocked);
+    }
+    expect(sdk.method).toHaveBeenCalledTimes(events.length);
+  });
+
+  it.each([
+    { id: "seti_other" }, { livemode: true }, { customer: "cus_other" },
+    { metadata: { ...setup.metadata, dropship_vendor_id: "2" } },
+    { metadata: { ...setup.metadata, vendor_id: "2" } },
+    { metadata: { ...setup.metadata, type: "other" } },
+    { metadata: { ...setup.metadata, member_id: "other" } },
+    { metadata: {} },
+  ])(
+    "checks the retrieved setup intent against the signed checkout before method lookup %j", async change => {
+      sdk.setup.mockResolvedValue({ ...setup, ...change });
+      const session = {
+        id: "cs_fixture", mode: "setup", customer: setup.customer, setup_intent: setup.id, metadata: setup.metadata,
+      };
+      const event = signedEvent({ type: "checkout.session.completed", livemode: false, data: { object: session } });
+      await expect(services().wallet.parseWebhookEvent(event)).rejects.toMatchObject(blocked);
+      expect(sdk.method).not.toHaveBeenCalled();
+    },
+  );
+
+  it("requires one unambiguous vendor for direct setup and wallet funding", async () => {
+    const { wallet } = services();
+    for (const [type, resource] of [["setup_intent.succeeded", setup], ["payment_intent.succeeded", payment]] as const) {
+      const object = { ...resource, metadata: { ...resource.metadata, vendor_id: "2" } };
+      await expect(wallet.parseWebhookEvent(signedEvent({ type, livemode: false, data: { object } })))
+        .rejects.toMatchObject(blocked);
+    }
+    expect(sdk.method).not.toHaveBeenCalled();
+  });
+
+  it("accepts the same test vendor and member on both checkout and setup", async () => {
+    const metadata = { ...setup.metadata, member_id: "member_a" };
+    const session = { id: "cs_fixture", mode: "setup", customer: setup.customer, setup_intent: setup.id, metadata };
+    sdk.setup.mockResolvedValue({ ...setup, metadata });
+    sdk.method.mockResolvedValue(method);
+    const event = signedEvent({ type: "checkout.session.completed", livemode: false, data: { object: session } });
+    await expect(services().wallet.parseWebhookEvent(event)).resolves.toMatchObject({
+      kind: "funding_method_setup_completed", fundingMethod: { vendorId: 1, providerCustomerId: method.customer },
+    });
+  });
+
+  it("accepts a test method attached to the expanded setup customer", async () => {
+    sdk.method.mockResolvedValue({ ...method, customer: { id: method.customer } });
+    const event = signedEvent({ type: "setup_intent.succeeded", livemode: false, data: { object: setup } });
+    await expect(services().wallet.parseWebhookEvent(event)).resolves.toMatchObject({
+      kind: "funding_method_setup_completed", fundingMethod: { providerCustomerId: method.customer },
+    });
+  });
 
   it("rejects the shared signing secret and verifies account ownership before accepting a test webhook", async () => {
     const { wallet, subscriptions } = services();

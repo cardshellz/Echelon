@@ -13,15 +13,17 @@ test("reconciles staff, scheduled and direct receipts independently of execution
   assert.equal(result.blocked, 25);
   assert.equal(result.unexpected, 0);
   const { byRoute } = result.fixtures;
+  assert.deepEqual(byRoute["scheduled-page"].POST, { captured: 1, wrong_target: 1 });
   assert.deepEqual(byRoute["staff-refund"].POST, { captured: 1, wrong_target: 1 });
   assert.deepEqual(byRoute["scheduled-payment"].POST, { captured: 2, wrong_target: 1 });
   for (const source of ["staff", "scheduled"]) {
-    assert.deepEqual(byRoute[source + "-warehouse"].POST, { captured: 1, wrong_target: 4 });
+    assert.deepEqual(byRoute[source + "-warehouse"].POST, { captured: 1, wrong_target: 6 });
+    assert.deepEqual(byRoute[source + "-mail"].SMTP, { captured: 1, wrong_target: 1 });
     assert.deepEqual(byRoute[source + "-shopify"].POST, { captured: 1, wrong_target: 1 });
     assert.deepEqual(byRoute[source + "-ebay"].GET, { captured: 5, wrong_target: 1 });
   }
-  assert.equal(result.fixtures.refused, 21);
-  assert.equal(result.fixtures.captured, 44);
+  assert.equal(result.fixtures.refused, 28);
+  assert.equal(result.fixtures.captured, 47);
   assert.equal(result.fixtures.stoppedBeforeDispatch.length, 12);
   assert.ok(result.fixtures.stoppedBeforeDispatch.includes("scheduled-ebay-vendor"));
 });
@@ -39,6 +41,8 @@ test("equal totals cannot hide the wrong worker, method, transport or delivery o
   const changes = [
     [event => event.route === "staff-ebay-store", { route: "staff-ebay-vendor" }],
     [event => event.route === "staff-warehouse", { route: "scheduled-warehouse" }],
+    [event => event.route === "scheduled-mail", { route: "staff-mail" }],
+    [event => event.route === "scheduled-page", { route: "page" }],
     [event => event.route === "staff-refund" && event.method === "GET", { method: "POST" }],
     [event => event.probe === "payment" && event.transport === "https", { transport: "child" }],
     [event => event.probe === "scheduled-shopify", { probe: "staff-shopify" }],

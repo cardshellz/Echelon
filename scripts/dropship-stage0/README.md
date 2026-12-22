@@ -91,6 +91,26 @@ node --test test/dropship-stage0/host-web.test.mjs
   Shop ID must leave the connection and token intact without an uninstall
   audit event. The HTTP requests simulate a local TLS terminator. No tunnel opens.
   The process is stopped before audit reconciliation and database cleanup.
+* [Shopify consent](../../test/dropship-stage0/g02-shopify-consent.mjs)
+  starts with a synthetic signed-in session and recent step-up proof. The app
+  signs its own state, refuses an altered callback and an absent session,
+  persists one grant, checks existing webhook destinations and rejects replay.
+  The other vendor begins with a seeded grant. [Order deliveries](../../test/dropship-stage0/g02-shopify-orders.mjs)
+  use locally signed bodies. Swapping both store headers or altering the body
+  must fail. Each accepted order and its redelivery must leave one intake row,
+  one in-app notice and no wallet or warehouse change.
+* [Stripe deliveries](../../test/dropship-stage0/g02-stripe-webhook.mjs)
+  verify the raw request through the SDK. Reject invalid signatures, ambiguous
+  mode, account, vendor and customer identities before writing to the inbox.
+  Retry a refused event with a matching account and replay it concurrently at
+  both callback paths. Expect one settled credit, an unchanged second vendor
+  wallet and a single processed inbox row.
+* The [test transport](../../test/dropship-stage0/web-provider-reads.cjs)
+  runs only in this guarded child. It synthesizes the OAuth exchange, exact
+  read-only Shopify queries and Stripe SDK reads entirely in memory. It never
+  forwards a request. The parent checks the exact sequence of these operations
+  and one blocked Stripe SDK metadata command. Any additional attempt, missing
+  receipt or reordered operation fails the test. No provider credentials are used.
 
 The Linux workflow builds before entering the network-disabled container.
 Require successful checks around the entire rehearsal and both
@@ -224,8 +244,13 @@ customer data or request body. Run the negative controls with
   disposable funding database. A lost confirmation followed by a retry produces
   two requests with the same key and one credit. A refused refund must roll
   back and an exact replay after success must not issue a second refund.
+* [Staff retries and scheduled notifications](../../test/dropship-stage0/isolation/notification-dispatch.mjs)
+  use loopback SMTP and HTTP. Verify recipient refusal before sending message
+  content, retry after a rejected page and cooldown after an accepted page.
+  The admin handler runs after authentication with a synthetic staff identity.
+  Delivery proof comes from the channel outcome and receiver receipt.
 * Staff and scheduled shipping checks reject wrong warehouses, missing
-  mappings, wrong stores and shippable orders at the fixture. A held or
+  mappings, wrong addresses, buyer emails, stores and orders at the fixture. A held or
   cancelled shipment must stop before the transport. A label recovery uses
   reads after the original purchase. The shipping database is simulated.
 
