@@ -607,6 +607,15 @@ const fakeSessionLock = async <T>(_lock: unknown, fn: () => Promise<T>): Promise
 
 
 describe("appendShipmentItems :: amend existing provider order", () => {
+  const header = { rows: [{
+    id: 9001, status: "queued", held: false, requires_review: false,
+    review_reason: null, shipstation_order_id: 555000,
+  }] };
+  const pending = {
+    id: 222, qty: 3, sku: "LATE-CASE", name: "Late case item", unit_price_cents: 1299,
+    order_item_quantity: 3, order_item_status: "pending", requires_shipping: 1,
+    commercial_requested_qty: null, provider_membership_state: "pending_append", on_hold: false,
+  };
   beforeEach(() => {
     process.env.SHIPSTATION_API_KEY = "test-key";
     process.env.SHIPSTATION_API_SECRET = "test-secret";
@@ -619,26 +628,7 @@ describe("appendShipmentItems :: amend existing provider order", () => {
 
   it("preserves provider-managed fields and verifies the appended line identity", async () => {
     const mock = makeDb([
-      {
-        rows: [{
-          id: 9001,
-          status: "queued",
-          held: false,
-          requires_review: false,
-          review_reason: null,
-          shipstation_order_id: 555000,
-        }],
-      },
-      {
-        rows: [{
-          id: 222,
-          qty: 3,
-          sku: "LATE-CASE",
-          name: "Late case item",
-          unit_price_cents: 1299,
-        }],
-      },
-      { rows: [] },
+      header, { rows: [pending] }, { rows: [{ id: 222 }] },
     ]);
     const liveOrder = {
       orderId: 555000,
@@ -697,33 +687,91 @@ describe("appendShipmentItems :: amend existing provider order", () => {
     });
   });
 
+  it.each([
+    { commercial_requested_qty: 0 }, { order_item_status: "cancelled" },
+    { order_item_quantity: 0 }, { requires_shipping: 0 }, { provider_membership_state: "authoritative" },
+  ])("does not re-append obsolete demand %#", async change => {
+    const mock = makeDb([header, { rows: [{ ...pending, ...change }] }]);
+    globalThis.fetch = mockFetchQueue([]) as any;
+    const service = createShipStationService(mock.db, undefined, { sessionLock: fakeSessionLock });
+    await expect(service.appendShipmentItems(9001, [222])).resolves.toEqual({
+      state: "already_applied", providerStatus: "not_checked",
+    });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(mock.getCallCount()).toBe(2);
+  });
+
+  it("sends only the commercially requested balance on mixed stale and pending work", async () => {
+    const mock = makeDb([header, { rows: [
+      { ...pending, id: 221, commercial_requested_qty: 0 },
+      { ...pending, commercial_requested_qty: 1, order_item_quantity: 1 },
+    ] }, { rows: [{ id: 222 }] }]);
+    const order = { orderId: 555000, orderStatus: "awaiting_shipment", items: [] };
+    const item = { lineItemKey: "wms-item-222", sku: "LATE-CASE", quantity: 1 };
+    const fetchMock = mockFetchQueue([order, {}, { ...order, items: [item] }]);
+    globalThis.fetch = fetchMock as any;
+    const service = createShipStationService(mock.db, undefined, { sessionLock: fakeSessionLock });
+    await expect(service.appendShipmentItems(9001, [221, 222])).resolves.toMatchObject({ state: "applied" });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body).items).toMatchObject([item]);
+    expect(mock.db.transaction).toHaveBeenCalledOnce();
+  });
+
+  it("never routes already present or retired keys to a residual package on a mixed terminal batch", async () => {
+    const mock = makeDb([header, { rows: [pending, { ...pending, id: 223, commercial_requested_qty: 0 }] }]);
+    globalThis.fetch = mockFetchQueue([{ orderId: 555000, orderStatus: "shipped", items: [] }]) as any;
+    const service = createShipStationService(mock.db, undefined, { sessionLock: fakeSessionLock });
+    await expect(service.appendShipmentItems(9001, [222, 223])).rejects.toMatchObject({
+      context: { code: "SS_PUSH_AMENDMENT_PARTIAL_TERMINAL" },
+    });
+    expect(mock.getCallCount()).toBe(2);
+  });
+
+  it.each(["wrong sku", "wrong units", "duplicate", "wrong order", "lost membership"])(
+    "does not accept an unverified provider response (%s)", async scenario => {
+      const mock = makeDb([header, { rows: [pending] }, { rows: [] }]);
+      const order = { orderId: 555000, orderStatus: "awaiting_shipment", items: [] };
+      const item = {
+        lineItemKey: "wms-item-222", sku: scenario === "wrong sku" ? "OTHER" : "LATE-CASE",
+        quantity: scenario === "wrong units" ? 2 : 3,
+      };
+      globalThis.fetch = mockFetchQueue([order, {}, {
+        ...order, orderId: scenario === "wrong order" ? 123 : order.orderId,
+        items: scenario === "duplicate" ? [item, item] : [item],
+      }]) as any;
+      const service = createShipStationService(mock.db, undefined, { sessionLock: fakeSessionLock });
+      await expect(service.appendShipmentItems(9001, [222])).rejects.toMatchObject({
+        context: { code: scenario === "lost membership" ? "SS_PUSH_AMENDMENT_CONFLICT" : "SS_PUSH_AMENDMENT_VERIFICATION_FAILED" },
+      });
+      expect(mock.getCallCount()).toBe(scenario === "lost membership" ? 3 : 2);
+    },
+  );
+
+  it.each(["append", "quantity"])("refuses %s retries for unexplained missing keys", async kind => {
+    const mock = makeDb([header, { rows: [] }, { rows: [] }]);
+    globalThis.fetch = mockFetchQueue([]) as any;
+    const service = createShipStationService(mock.db, undefined, { sessionLock: fakeSessionLock });
+    const result = kind === "append" ? service.appendShipmentItems(9001, [222]) : service.setShipmentItemQuantity(9001, 222);
+    await expect(result).rejects.toMatchObject({ context: { code: SS_PUSH_INVALID_SHIPMENT } });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(["append", "quantity"])("defers ordinary %s while the edit owns the shipment", async kind => {
+    const mock = makeDb([{ rows: [{ ...header.rows[0], order_edit_operation_id: "edit" }] }]);
+    globalThis.fetch = mockFetchQueue([]) as any;
+    const service = createShipStationService(mock.db, undefined, { sessionLock: fakeSessionLock });
+    const result = kind === "append" ? service.appendShipmentItems(9001, [222]) : service.setShipmentItemQuantity(9001, 222);
+    await expect(result).rejects.toMatchObject({ code: "ORDER_EDIT_PROVIDER_HELD" });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
   it("is idempotent when the provider already contains every requested line", async () => {
     const mock = makeDb([
-      {
-        rows: [{
-          id: 9001,
-          status: "queued",
-          held: false,
-          requires_review: false,
-          review_reason: null,
-          shipstation_order_id: 555000,
-        }],
-      },
-      {
-        rows: [{
-          id: 222,
-          qty: 3,
-          sku: "LATE-CASE",
-          name: "Late case item",
-          unit_price_cents: 1299,
-        }],
-      },
-      { rows: [] },
+      header, { rows: [pending] }, { rows: [{ id: 222 }] },
     ]);
     const fetchMock = mockFetchQueue([{
       orderId: 555000,
       orderStatus: "awaiting_shipment",
-      items: [{ lineItemKey: "wms-item-222", quantity: 3 }],
+      items: [{ lineItemKey: "wms-item-222", sku: "LATE-CASE", quantity: 3 }],
     }]);
     globalThis.fetch = fetchMock as any;
 
@@ -740,25 +788,7 @@ describe("appendShipmentItems :: amend existing provider order", () => {
 
   it("returns not_editable only after ShipStation positively reports a terminal state", async () => {
     const mock = makeDb([
-      {
-        rows: [{
-          id: 9001,
-          status: "queued",
-          held: false,
-          requires_review: false,
-          review_reason: null,
-          shipstation_order_id: 555000,
-        }],
-      },
-      {
-        rows: [{
-          id: 222,
-          qty: 3,
-          sku: "LATE-CASE",
-          name: "Late case item",
-          unit_price_cents: 1299,
-        }],
-      },
+      header, { rows: [pending] },
     ]);
     const fetchMock = mockFetchQueue([{
       orderId: 555000,
@@ -777,25 +807,7 @@ describe("appendShipmentItems :: amend existing provider order", () => {
   });
   it("retries an unrecognized provider state instead of creating a residual package", async () => {
     const mock = makeDb([
-      {
-        rows: [{
-          id: 9001,
-          status: "queued",
-          held: false,
-          requires_review: false,
-          review_reason: null,
-          shipstation_order_id: 555000,
-        }],
-      },
-      {
-        rows: [{
-          id: 222,
-          qty: 3,
-          sku: "LATE-CASE",
-          name: "Late case item",
-          unit_price_cents: 1299,
-        }],
-      },
+      header, { rows: [pending] },
     ]);
     const fetchMock = mockFetchQueue([{
       orderId: 555000,
@@ -846,6 +858,7 @@ describe("setShipmentItemQuantity :: amend an existing provider line", () => {
     rows: [{
       id: 30121,
       qty: 8,
+      sku: "GLV-MAG-35PT-P50", requires_shipping: 1, on_hold: false, commercial_requested_qty: null,
       provider_membership_state: "authoritative",
       order_item_id: 328259,
       order_item_quantity: 10,
@@ -923,6 +936,8 @@ describe("setShipmentItemQuantity :: amend an existing provider line", () => {
     ["already applied locally", { qty: 10 }],
     ["demand fell below the row", { order_item_quantity: 6 }],
     ["the order item was cancelled", { order_item_status: "cancelled" }],
+    ["the placement was reduced to zero", { commercial_requested_qty: 0 }],
+    ["the item is non-shipping", { requires_shipping: 0 }],
   ])("does nothing when %s", async (_label, overrides) => {
     const mock = makeDb([shipmentRow(), lineRow(overrides)]);
     const fetchMock = mockFetchQueue([]);
@@ -945,6 +960,18 @@ describe("setShipmentItemQuantity :: amend an existing provider line", () => {
     expect(fetchMock.mock.calls.some(([, init]: any) => init?.method === "POST")).toBe(false);
     expect(mock.getCallCount()).toBe(2);
   });
+
+  it.each([{ commercial_requested_qty: 3 }, { on_hold: true }, { order_item_quantity: -1 }])(
+    "does not increase a reduced, held or invalid line %#", async change => {
+      const mock = makeDb([shipmentRow(), lineRow(change)]);
+      globalThis.fetch = mockFetchQueue([]) as any;
+      const service = createShipStationService(mock.db, undefined, { sessionLock: fakeSessionLock });
+      await expect(service.setShipmentItemQuantity(20973, 30121)).rejects.toMatchObject({
+        context: { code: SS_PUSH_INVALID_SHIPMENT },
+      });
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+    },
+  );
 
   it("retries an unrecognized provider state without writing", async () => {
     const mock = makeDb([shipmentRow(), lineRow()]);

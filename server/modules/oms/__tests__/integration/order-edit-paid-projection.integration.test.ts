@@ -28,7 +28,9 @@ const fixture = `CREATE SCHEMA oms; CREATE SCHEMA wms; CREATE SCHEMA channels;
 CREATE TABLE oms.oms_orders(id bigint PRIMARY KEY,channel_id int,external_order_id text,currency text,cancelled_at timestamptz,
  status text,financial_status text,subtotal_cents bigint,gross_subtotal_cents bigint,shipping_cents bigint,tax_cents bigint,discount_cents bigint,total_cents bigint,updated_at timestamptz);
 CREATE TABLE wms.orders(id int PRIMARY KEY,channel_id int,source text,oms_fulfillment_order_id text,source_table_id text,
- order_edit_operation_id uuid,started_at timestamptz,assigned_picker_id text,picked_count int);
+ order_edit_operation_id uuid,started_at timestamptz,assigned_picker_id text,picked_count int,updated_at timestamptz,
+ amount_paid_cents bigint DEFAULT 0,total_cents bigint DEFAULT 0,shipping_cents bigint DEFAULT 0,
+  tax_cents bigint DEFAULT 0,discount_cents bigint DEFAULT 0,currency text DEFAULT 'USD');
 CREATE TABLE oms.order_edit_operations(id uuid PRIMARY KEY,oms_order_id bigint,connection_id int,status text,document jsonb);
 CREATE TABLE oms.oms_order_lines(id bigint PRIMARY KEY,order_id bigint,external_line_item_id text,product_variant_id int,quantity int,
  channel_observed_quantity int,channel_current_quantity int,channel_quantity_updated_at timestamptz,
@@ -337,6 +339,8 @@ function document(
         )
       ).rows;
       expect(immutable).toHaveLength(1);
+      expect((await database.pool.query("SELECT amount_paid_cents,total_cents,shipping_cents FROM wms.orders WHERE id=10")).rows)
+        .toEqual([{ amount_paid_cents: "1000", total_cents: "1000", shipping_cents: "0" }]);
       expect(immutable[0]).toMatchObject({
         operation_id: OP,
         connection_id: 4,

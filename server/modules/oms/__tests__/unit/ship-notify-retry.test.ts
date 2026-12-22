@@ -32,6 +32,8 @@ import {
 import { spyLoggerJson } from "../../../../__tests__/helpers/logger-spy";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { PgDialect } from "drizzle-orm/pg-core";
+import type { SQL } from "drizzle-orm";
 
 const createShipmentForOrderMock = vi.hoisted(() => vi.fn());
 const movePendingShipmentItemsMock = vi.hoisted(() => vi.fn());
@@ -129,9 +131,13 @@ function makeDb(opts: {
   } | null;
   shippingEngine?:
     | {
-        appendShipmentItems: (payload: {
+        appendShipmentItems?: (payload: {
           shipmentId: number;
           shipmentItemIds: number[];
+        }) => Promise<unknown>;
+        setShipmentItemQuantity?: (payload: {
+          shipmentId: number;
+          shipmentItemId: number;
         }) => Promise<unknown>;
       }
     | null;
@@ -165,7 +171,7 @@ function makeDb(opts: {
 } = {}) {
   const inserts: RecordedInsert[] = [];
   const updates: RecordedUpdate[] = [];
-  const executes: unknown[] = [];
+  const executes: SQL[] = [];
   const remainingExecuteRows = [...(opts.executeRows ?? [])];
 
   const db: any = {
@@ -185,7 +191,7 @@ function makeDb(opts: {
         }),
       })),
     })),
-    execute: vi.fn(async (query: unknown) => {
+    execute: vi.fn(async (query: SQL) => {
       executes.push(query);
       return remainingExecuteRows.shift() ?? { rows: [] };
     }),
@@ -656,7 +662,7 @@ describe("enqueueShipStationShipmentPushRetry", () => {
 
 describe("enqueueShippingEngineShipmentAmendRetry", () => {
   it("normalizes item ids and inserts one deterministic amendment command", async () => {
-    const { db, inserts } = makeDb();
+    const { db, executes } = makeDb();
 
     await enqueueShippingEngineShipmentAmendRetry(
       db,
@@ -665,29 +671,22 @@ describe("enqueueShippingEngineShipmentAmendRetry", () => {
       "late order edit",
     );
 
-    expect(inserts).toHaveLength(1);
-    expect(inserts[0]!.values).toMatchObject({
-      provider: "internal",
-      topic: "shipping_engine_shipment_amend",
-      payload: {
-        shipmentId: 300,
-        shipmentItemIds: [11, 42],
-        amendmentKey: "300:11,42",
-      },
-      status: "pending",
-      attempts: 0,
-      lastError: "late order edit",
+    expect(executes).toHaveLength(1);
+    const query = new PgDialect().sqlToQuery(executes[0]!);
+    expect(query.sql).toContain("ON CONFLICT");
+    expect(JSON.parse(String(query.params[0]))).toEqual({
+      shipmentId: 300,
+      shipmentItemIds: [11, 42],
+      amendmentKey: "300:11,42",
     });
+    expect(query.params[1]).toBe("late order edit");
   });
 
-  it("does not enqueue a duplicate pending amendment command", async () => {
-    const { db, inserts } = makeDb({
-      executeRows: [{ rows: [{ id: 42 }] }],
-    });
-
-    await enqueueShippingEngineShipmentAmendRetry(db, 300, [11, 42]);
-
-    expect(inserts).toHaveLength(0);
+  it("propagates unrelated database conflicts to the coverage transaction", async () => {
+    const conflict = postgresUniqueViolation("unrelated_index");
+    const db = { execute: vi.fn().mockRejectedValue(conflict) };
+    await expect(enqueueShippingEngineShipmentAmendRetry(db, 300, [11, 42])).rejects.toBe(conflict);
+    await expect(enqueueShippingEngineShipmentQuantityAmendRetry(db, 300, 11)).rejects.toBe(conflict);
   });
 
   it("rejects empty or invalid item identities", async () => {
@@ -698,6 +697,9 @@ describe("enqueueShippingEngineShipmentAmendRetry", () => {
     ).rejects.toThrow(/positive integers/);
     await expect(
       enqueueShippingEngineShipmentAmendRetry(db, 300, [0]),
+    ).rejects.toThrow(/positive integers/);
+    await expect(
+      enqueueShippingEngineShipmentAmendRetry(db, 300, [Number.MAX_SAFE_INTEGER + 1]),
     ).rejects.toThrow(/positive integers/);
   });
 });
@@ -1400,6 +1402,40 @@ describe("dispatchWmsShipmentCreateRetry", () => {
   });
 });
 
+describe("shipment amendments owned by an active order edit", () => {
+  it.each([
+    {
+      topic: "shipping_engine_shipment_amend",
+      payload: { shipmentId: 300, shipmentItemIds: [11, 42], amendmentKey: "300:11,42" },
+      dispatch: dispatchShippingEngineShipmentAmendRetry,
+    },
+    {
+      topic: SHIPPING_ENGINE_SHIPMENT_QUANTITY_AMEND_TOPIC,
+      payload: { shipmentId: 300, shipmentItemId: 11, amendmentKey: "300:11" },
+      dispatch: dispatchShippingEngineShipmentQuantityAmendRetry,
+    },
+  ])("defers $topic without exhausting attempts and resumes after release", async ({ topic, payload, dispatch }) => {
+    const amend = vi.fn()
+      .mockRejectedValueOnce(new OrderEditError("ORDER_EDIT_PROVIDER_HELD", "Edit owns this shipment."))
+      .mockResolvedValueOnce({ state: "already_applied", providerStatus: "awaiting_shipment" });
+    const { db, updates, executes } = makeDb({
+      shippingEngine: { appendShipmentItems: amend, setShipmentItemQuantity: amend },
+    });
+    const item = {
+      id: 960, provider: "internal", topic, payload, attempts: 4,
+      claimLeaseUntil: new Date(Date.now() + 60_000),
+    };
+    expect(await dispatch(db, item)).toBe("pending");
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.set).toMatchObject({ status: "pending", lastError: "Edit owns this shipment." });
+    expect(updates[0]!.set.attempts).toBeUndefined();
+    expect(updates[0]!.set.nextRetryAt.getTime()).toBeGreaterThan(Date.now());
+    expect(executes).toHaveLength(0);
+    expect(await dispatch(db, item)).toBe("success");
+    expect(updates[1]!.set.status).toBe("success");
+  });
+});
+
 describe("dispatchShippingEngineShipmentAmendRetry", () => {
   beforeEach(() => {
     movePendingShipmentItemsMock.mockReset();
@@ -1500,7 +1536,7 @@ describe("dispatchShippingEngineShipmentAmendRetry", () => {
       alreadyMoved: false,
       nextAction: "amend",
     });
-    const { db, inserts } = makeDb({
+    const { db, inserts, executes } = makeDb({
       shippingEngine: { appendShipmentItems },
       transaction: true,
     });
@@ -1518,11 +1554,14 @@ describe("dispatchShippingEngineShipmentAmendRetry", () => {
     });
 
     expect(outcome).toBe("success");
-    expect(inserts.some((insert) =>
-      insert.values.topic === "shipping_engine_shipment_amend" &&
-      insert.values.payload?.shipmentId === 901 &&
-      insert.values.payload?.amendmentKey === "901:11,42",
-    )).toBe(true);
+    expect(executes).toHaveLength(1);
+    const statement = new PgDialect().sqlToQuery(executes[0]!);
+    expect(statement.sql).toContain("shipping_engine_shipment_amend");
+    expect(JSON.parse(String(statement.params[0]))).toEqual({
+      shipmentId: 901,
+      shipmentItemIds: [11, 42],
+      amendmentKey: "901:11,42",
+    });
     expect(inserts.some((insert) =>
       insert.values.topic === "shipstation_shipment_push",
     )).toBe(false);
@@ -2526,25 +2565,23 @@ describe("dispatchShippingEngineShipmentQuantityAmendRetry", () => {
   });
 
   it("enqueues one pending command per package row", async () => {
-    const { db, inserts } = makeDb({ executeRows: [{ rows: [] }] });
+    const { db, executes } = makeDb();
     await enqueueShippingEngineShipmentQuantityAmendRetry(db, 20973, 30121, "edit");
-    expect(inserts).toHaveLength(1);
-    expect(inserts[0].values).toMatchObject({
-      provider: "internal",
-      topic: SHIPPING_ENGINE_SHIPMENT_QUANTITY_AMEND_TOPIC,
-      payload: { shipmentId: 20973, shipmentItemId: 30121, amendmentKey: "20973:30121" },
-      status: "pending",
+    expect(executes).toHaveLength(1);
+    const query = new PgDialect().sqlToQuery(executes[0]!);
+    expect(query.sql).toContain("ON CONFLICT");
+    expect(query.params[0]).toBe(SHIPPING_ENGINE_SHIPMENT_QUANTITY_AMEND_TOPIC);
+    expect(JSON.parse(String(query.params[1]))).toEqual({
+      shipmentId: 20973, shipmentItemId: 30121, amendmentKey: "20973:30121",
     });
-
-    const pending = makeDb({ executeRows: [{ rows: [{ id: 1 }] }] });
-    await enqueueShippingEngineShipmentQuantityAmendRetry(pending.db, 20973, 30121, "edit again");
-    expect(pending.inserts).toHaveLength(0);
+    expect(query.params[2]).toBe("edit");
   });
 
   it("rejects invalid identities", async () => {
     const { db } = makeDb();
     await expect(enqueueShippingEngineShipmentQuantityAmendRetry(db, 0, 30121)).rejects.toThrow(/shipmentId/);
     await expect(enqueueShippingEngineShipmentQuantityAmendRetry(db, 20973, -1)).rejects.toThrow(/shipmentItemId/);
+    await expect(enqueueShippingEngineShipmentQuantityAmendRetry(db, 20973, Number.MAX_SAFE_INTEGER + 1)).rejects.toThrow(/shipmentItemId/);
   });
 
   it("is dispatched by the worker loop", () => {

@@ -1,5 +1,8 @@
-import { readIntegerCents } from "@shared/money-read";
+import { centsToJsonDollars, readIntegerCents } from "@shared/money-read";
 import { and, eq, sql } from "drizzle-orm";
+import { z } from "zod";
+import { isPositivePostgresInteger } from "../../shipping/shipstation-provider-reconciliation.api";
+import { wmsOmsOrderIdSql } from "../infrastructure/oms-wms-order-link.sql";
 import { OrderEditError } from "../../order-edits/oms-coordination.api";
 import { verifyRefundedChannelMerchandise } from "../application/channel-merchandise-dispatch.service";
 import { outboundShipmentItems, outboundShipments, wmsOrderItems, wmsOrders } from "@shared/schema";
@@ -46,6 +49,30 @@ import {
 export const SS_REVIEW_CANCEL_UNVERIFIED = "shipstation_cancel_unverified";
 export const SS_REVIEW_PUSH_AFTER_TERMINAL = "shipstation_push_landed_after_terminal";
 
+const amendmentRow = z.object({
+  id: z.number().refine(isPositivePostgresInteger),
+  qty: z.number().refine(isPositivePostgresInteger),
+  commercial_requested_qty: z.number().int().nonnegative().nullable(),
+  provider_membership_state: z.enum(["pending_append", "authoritative"]),
+  order_item_status: z.string().min(1),
+  order_item_quantity: z.number().int().nonnegative().safe(),
+  requires_shipping: z.union([z.literal(0), z.literal(1)]),
+  on_hold: z.boolean(),
+  sku: z.string(),
+});
+const appendRows = z.array(amendmentRow.extend({
+  name: z.string(),
+  unit_price_cents: z.number().int().nonnegative().safe(),
+}));
+const quantityRow = amendmentRow.extend({ other_coverage: z.number().int().nonnegative().safe() });
+const amendmentOrder = z.object({
+  orderId: z.number().int().positive().safe(),
+  orderStatus: z.string().min(1),
+  items: z.array(z.object({
+    lineItemKey: z.string().nullish(), sku: z.string().nullish(), quantity: z.number().int().nonnegative(),
+  }).passthrough()),
+}).passthrough();
+
 /** Result shape of orderControls.cancelOrder, injected to avoid a module cycle. */
 export type ShipStationCancelOrderFn = (shipstationOrderId: number) => Promise<{
   alreadyInState: boolean;
@@ -62,6 +89,48 @@ export function createShipStationPushHandlers(
 ) {
   const { db, dependencies, apiRequest, withShipmentPushLock, getOrderById, getOrderByKey } = ctx;
 
+  // Only a verified, audited removal supersedes a retry for a missing key.
+  // A row moved to a different package must still fail the membership check.
+  async function assertRetiredByEdit(shipmentId: number, providerId: number, ids: readonly number[]): Promise<void> {
+    if (!ids.length) return;
+    const binding = wmsOmsOrderIdSql({
+      source: sql`wo.source`, omsFulfillmentOrderId: sql`wo.oms_fulfillment_order_id`,
+      legacySourceTableId: sql`wo.source_table_id`,
+    });
+    const retired = await db.execute(sql`
+      SELECT missing.id FROM unnest(ARRAY[${sql.join(ids.map(id => sql`${id}`), sql`, `)}]::int[]) missing(id)
+      WHERE NOT EXISTS (SELECT 1 FROM wms.outbound_shipment_items item WHERE item.id=missing.id)
+        AND EXISTS (
+          SELECT 1 FROM wms.outbound_shipments os JOIN wms.orders wo ON wo.id=os.order_id
+          JOIN oms.order_edit_operations op ON op.oms_order_id=${binding}
+          JOIN oms.order_edit_events event ON event.operation_id=op.id
+          WHERE os.id=${shipmentId} AND os.shipstation_order_id=${providerId}
+            AND event.action='shipment_items_reconciled'
+            AND event.before_state @> jsonb_build_object('shipmentId',os.id,'items',jsonb_build_array(
+              jsonb_build_object('shipmentId',os.id,'shipmentItemId',missing.id,
+                'lineItemKey','wms-item-' || missing.id,'quantity',0)))
+            AND event.after_state @> jsonb_build_object('shipmentId',os.id,'providerOrderId',os.shipstation_order_id)
+            AND jsonb_typeof(event.after_state->'items')='array'
+            AND NOT (event.after_state->'items' @> jsonb_build_array(
+              jsonb_build_object('lineItemKey','wms-item-' || missing.id))))`);
+    const proven = new Set((retired.rows ?? []).map((row: { id: number }) => row.id));
+    if (!ids.every(id => proven.has(id))) {
+      throw new ShipStationPushError("Shipment items are missing or no longer belong to this package", {
+        code: SS_PUSH_INVALID_SHIPMENT, shipmentId, field: "shipmentItemIds", value: ids,
+      });
+    }
+  }
+
+  async function readAmendmentOrder(shipmentId: number, providerId: number) {
+    const response = amendmentOrder.safeParse(await apiRequest<unknown>("GET", `/orders/${providerId}`));
+    if (!response.success || response.data.orderId !== providerId) {
+      throw new ShipStationPushError("ShipStation amendment order identity or contents could not be verified", {
+        code: "SS_PUSH_AMENDMENT_VERIFICATION_FAILED", shipmentId, field: "orderId", value: providerId,
+      });
+    }
+    return response.data;
+  }
+
   /**
    * Append late-authorized WMS lines to an existing ShipStation order without
    * rebuilding provider-managed package fields from the Echelon snapshot.
@@ -70,7 +139,7 @@ export function createShipStationPushHandlers(
     shipmentId: number,
     shipmentItemIds: readonly number[],
   ): Promise<EngineShipmentItemAppendResult> {
-    if (!Number.isInteger(shipmentId) || shipmentId <= 0) {
+    if (!isPositivePostgresInteger(shipmentId)) {
       throw new ShipStationPushError("shipmentId must be a positive integer", {
         code: SS_PUSH_INVALID_SHIPMENT,
         shipmentId,
@@ -79,12 +148,9 @@ export function createShipStationPushHandlers(
       });
     }
 
-    const normalizedItemIds = Array.from(new Set(shipmentItemIds))
-      .map((value) => Number(value))
-      .sort((left, right) => left - right);
     if (
-      normalizedItemIds.length === 0 ||
-      normalizedItemIds.some((value) => !Number.isInteger(value) || value <= 0)
+      !Array.isArray(shipmentItemIds) || shipmentItemIds.length === 0 ||
+      shipmentItemIds.some(value => !isPositivePostgresInteger(value))
     ) {
       throw new ShipStationPushError(
         "shipmentItemIds must contain positive integers",
@@ -96,6 +162,7 @@ export function createShipStationPushHandlers(
         },
       );
     }
+    const normalizedItemIds = Array.from(new Set(shipmentItemIds)).sort((left, right) => left - right);
 
     // Same per-shipment pinned session lock as pushShipment: the amend reads
     // the live provider order, writes it back, then verifies — an interleaved
@@ -122,6 +189,9 @@ export function createShipStationPushHandlers(
           field: "shipment",
           value: null,
         });
+      }
+      if (shipment.order_edit_operation_id != null) {
+        throw new OrderEditError("ORDER_EDIT_PROVIDER_HELD", "The active order edit owns the complete shipment update.");
       }
       if (shipment.requires_review === true) {
         throw new ShipStationPushError(
@@ -152,20 +222,25 @@ export function createShipStationPushHandlers(
         SELECT
           osi.id,
           osi.qty,
+          osi.commercial_requested_qty, osi.provider_membership_state,
+          oi.status AS order_item_status, oi.quantity AS order_item_quantity,
+          oi.requires_shipping, oi.on_hold,
           oi.sku,
           oi.name,
           COALESCE(oi.paid_price_cents, oi.unit_price_cents, 0)::int AS unit_price_cents
         FROM wms.outbound_shipment_items osi
-        JOIN wms.order_items oi ON oi.id = osi.order_item_id
+        JOIN wms.outbound_shipments os ON os.id = osi.shipment_id
+        JOIN wms.order_items oi ON oi.id = osi.order_item_id AND oi.order_id = os.order_id
         WHERE osi.shipment_id = ${shipmentId}
+          AND osi.shipment_item_purpose = 'customer_fulfillment'
           AND osi.id = ANY(ARRAY[${sql.join(normalizedItemIds.map((id) => sql`${id}`), sql`, `)}]::int[])
           AND osi.qty > 0
         ORDER BY osi.id
       `);
-      const itemRows = itemResult?.rows ?? [];
-      if (itemRows.length !== normalizedItemIds.length) {
+      const parsed = appendRows.safeParse(itemResult?.rows);
+      if (!parsed.success) {
         throw new ShipStationPushError(
-          "one or more shipment items are missing, foreign, or non-positive",
+          "one or more shipment items have invalid amendment evidence",
           {
             code: SS_PUSH_INVALID_SHIPMENT,
             shipmentId,
@@ -174,23 +249,41 @@ export function createShipStationPushHandlers(
           },
         );
       }
+      const returned = new Set(parsed.data.map(row => row.id));
+      await assertRetiredByEdit(shipmentId, shipstationOrderId, normalizedItemIds.filter(id => !returned.has(id)));
+      // An earlier edit may have verified the append, cancelled a line, or
+      // reduced a still-pending placement. Retry only its current demand.
+      const itemRows = parsed.data.filter(row => row.provider_membership_state === "pending_append" &&
+        row.order_item_status !== "cancelled" && row.requires_shipping === 1 &&
+        row.order_item_quantity > 0 && row.commercial_requested_qty !== 0);
+      if (!itemRows.length) return { state: "already_applied", providerStatus: "not_checked" };
+      if (shipment.held || itemRows.some(row => row.on_hold || !row.sku.trim() ||
+        (row.commercial_requested_qty ?? row.qty) > Math.min(row.qty, row.order_item_quantity))) {
+        throw new ShipStationPushError("Cannot append held or conflicting shipment demand", {
+          code: SS_PUSH_INVALID_SHIPMENT, shipmentId, field: "shipmentItemIds", value: normalizedItemIds,
+        });
+      }
 
       // This read is intentionally strict. A network error or unknown provider
       // state must throw and retry; only a positive terminal state can trigger
       // residual-package fallback.
-      const liveOrder = await apiRequest<any>("GET", `/orders/${shipstationOrderId}`);
-      const providerStatus = String(liveOrder?.orderStatus ?? "unknown").toLowerCase();
-      if (shipment.order_edit_operation_id != null && providerStatus !== "on_hold") {
-        throw new OrderEditError("ORDER_EDIT_PROVIDER_HOLD_MISSING", "ShipStation must remain held while edited lines synchronize.");
-      }
-      const liveItems = Array.isArray(liveOrder?.items) ? liveOrder.items : [];
-      const existingKeys = new Set(
-        liveItems
-          .map((item: any) => String(item?.lineItemKey ?? "").trim())
-          .filter((value: string) => value.length > 0),
-      );
-      const targetKeys = normalizedItemIds.map((id) => `wms-item-${id}`);
-      const allPresent = targetKeys.every((key) => existingKeys.has(key));
+      const liveOrder = await readAmendmentOrder(shipmentId, shipstationOrderId);
+      const providerStatus = liveOrder.orderStatus.toLowerCase();
+      const liveItems = liveOrder.items;
+      const missing = (items: typeof liveItems) => itemRows.filter(row => {
+        const key = `wms-item-${row.id}`;
+        const matches = items.filter(item => item.lineItemKey?.trim() === key);
+        if (!matches.length) return true;
+        if (matches.length !== 1 || matches[0].sku !== row.sku ||
+            matches[0].quantity !== (row.commercial_requested_qty ?? row.qty)) {
+          throw new ShipStationPushError("ShipStation append membership does not match the verified line", {
+            code: "SS_PUSH_AMENDMENT_VERIFICATION_FAILED", shipmentId, field: "lineItemKey", value: key,
+          });
+        }
+        return false;
+      });
+      const additions = missing(liveItems);
+      const allPresent = additions.length === 0;
 
       const editableProviderStatuses = new Set([
         "awaiting_shipment",
@@ -198,6 +291,13 @@ export function createShipStationPushHandlers(
       ]);
       const lockedProviderStatuses = new Set(["shipped", "cancelled"]);
       if (!allPresent && lockedProviderStatuses.has(providerStatus)) {
+        // The retry worker moves the entire original command to a residual.
+        // A subset would duplicate delivered keys or revive retired units.
+        if (additions.length !== normalizedItemIds.length) {
+          throw new ShipStationPushError("The locked shipment needs an exact residual allocation", {
+            code: "SS_PUSH_AMENDMENT_PARTIAL_TERMINAL", shipmentId, field: "shipmentItemIds", value: normalizedItemIds,
+          });
+        }
         return { state: "not_editable", providerStatus };
       }
       if (!allPresent && !editableProviderStatuses.has(providerStatus)) {
@@ -213,29 +313,22 @@ export function createShipStationPushHandlers(
       }
 
       if (!allPresent) {
-        const missingItems = itemRows
-          .filter((row: any) => !existingKeys.has(`wms-item-${Number(row.id)}`))
-          .map((row: any) => ({
-            lineItemKey: `wms-item-${Number(row.id)}`,
-            sku: String(row.sku ?? ""),
-            name: String(row.name ?? ""),
-            quantity: Number(row.qty),
-            unitPrice: readIntegerCents(row.unit_price_cents, "unit price", true) / 100,
-            options: [] as unknown[],
-          }));
+        const missingItems = additions.map(row => ({
+          lineItemKey: `wms-item-${row.id}`,
+          sku: row.sku,
+          name: row.name,
+          quantity: row.commercial_requested_qty ?? row.qty,
+          unitPrice: centsToJsonDollars(row.unit_price_cents),
+          options: [],
+        }));
 
         await apiRequest("POST", "/orders/createorder", {
           ...liveOrder,
           items: [...liveItems, ...missingItems],
         }, { replaySafe: true });
 
-        const verifiedOrder = await apiRequest<any>("GET", `/orders/${shipstationOrderId}`);
-        const verifiedKeys = new Set(
-          (Array.isArray(verifiedOrder?.items) ? verifiedOrder.items : [])
-            .map((item: any) => String(item?.lineItemKey ?? "").trim())
-            .filter((value: string) => value.length > 0),
-        );
-        const missingAfterWrite = targetKeys.filter((key) => !verifiedKeys.has(key));
+        const verifiedOrder = await readAmendmentOrder(shipmentId, shipstationOrderId);
+        const missingAfterWrite = missing(verifiedOrder.items).map(row => row.id);
         if (missingAfterWrite.length > 0) {
           throw new ShipStationPushError(
             `ShipStation amendment verification failed for ${missingAfterWrite.join(", ")}`,
@@ -249,9 +342,15 @@ export function createShipStationPushHandlers(
         }
       }
 
-      await markAppendedShipmentItemsAuthoritativeInWms(db, {
-        shipmentId,
-        normalizedItemIds,
+      await db.transaction(async (tx: { execute: typeof db.execute }) => {
+        const accepted = await markAppendedShipmentItemsAuthoritativeInWms(tx, {
+          shipmentId, items: itemRows.map(row => ({
+            id: row.id, qty: row.qty, commercialRequestedQty: row.commercial_requested_qty, sku: row.sku,
+          })),
+        });
+        if (!accepted) throw new ShipStationPushError("The shipment changed during append verification", {
+          code: "SS_PUSH_AMENDMENT_CONFLICT", shipmentId, field: "shipmentItemIds", value: normalizedItemIds,
+        });
       });
 
       return {
@@ -282,7 +381,7 @@ export function createShipStationPushHandlers(
     shipmentItemId: number,
   ): Promise<EngineShipmentItemAppendResult> {
     for (const [field, value] of [["shipmentId", shipmentId], ["shipmentItemId", shipmentItemId]] as const) {
-      if (!Number.isInteger(value) || value <= 0) {
+      if (!isPositivePostgresInteger(value)) {
         throw new ShipStationPushError(`${field} must be a positive integer`, {
           code: SS_PUSH_INVALID_SHIPMENT,
           shipmentId,
@@ -294,7 +393,7 @@ export function createShipStationPushHandlers(
 
     return withShipmentPushLock<EngineShipmentItemAppendResult>(shipmentId, async () => {
       const shipmentResult: any = await db.execute(sql`
-        SELECT os.id, os.requires_review, os.review_reason, os.shipstation_order_id,
+        SELECT os.id, os.held, os.requires_review, os.review_reason, os.shipstation_order_id,
                wo.order_edit_operation_id
         FROM wms.outbound_shipments os JOIN wms.orders wo ON wo.id = os.order_id
         WHERE os.id = ${shipmentId}
@@ -305,6 +404,9 @@ export function createShipStationPushHandlers(
         throw new ShipStationPushError("shipment not found", {
           code: SS_PUSH_INVALID_SHIPMENT, shipmentId, field: "shipment", value: null,
         });
+      }
+      if (shipment.order_edit_operation_id != null) {
+        throw new OrderEditError("ORDER_EDIT_PROVIDER_HELD", "The active order edit owns the complete shipment update.");
       }
       if (shipment.requires_review === true) {
         throw new ShipStationPushError(
@@ -323,12 +425,13 @@ export function createShipStationPushHandlers(
         SELECT
           osi.id,
           osi.qty,
+          osi.commercial_requested_qty, oi.sku, oi.requires_shipping, oi.on_hold,
           osi.provider_membership_state,
           osi.order_item_id,
           oi.quantity AS order_item_quantity,
           oi.status AS order_item_status,
           COALESCE((
-            SELECT SUM(other.qty)
+            SELECT SUM(COALESCE(other.commercial_requested_qty, other.qty))
             FROM wms.outbound_shipment_items other
             JOIN wms.outbound_shipments other_shipment ON other_shipment.id = other.shipment_id
             WHERE other.order_item_id = osi.order_item_id
@@ -336,42 +439,59 @@ export function createShipStationPushHandlers(
               AND other_shipment.status NOT IN ('voided', 'cancelled')
           ), 0)::int AS other_coverage
         FROM wms.outbound_shipment_items osi
-        JOIN wms.order_items oi ON oi.id = osi.order_item_id
+        JOIN wms.outbound_shipments os ON os.id = osi.shipment_id
+        JOIN wms.order_items oi ON oi.id = osi.order_item_id AND oi.order_id = os.order_id
         WHERE osi.id = ${shipmentItemId}
           AND osi.shipment_id = ${shipmentId}
           AND osi.shipment_item_purpose = 'customer_fulfillment'
         LIMIT 1
       `);
-      const row = rowResult?.rows?.[0];
-      if (!row) {
-        throw new ShipStationPushError("shipment item is missing, foreign, or not a customer line", {
+      if (rowResult?.rows?.length === 0) {
+        await assertRetiredByEdit(shipmentId, shipstationOrderId, [shipmentItemId]);
+        return { state: "already_applied", providerStatus: "not_checked" };
+      }
+      const parsed = quantityRow.safeParse(rowResult?.rows?.[0]);
+      if (!parsed.success || parsed.data.id !== shipmentItemId ||
+          (parsed.data.commercial_requested_qty ?? parsed.data.qty) > parsed.data.qty) {
+        throw new ShipStationPushError("Shipment item quantity evidence is invalid", {
           code: SS_PUSH_INVALID_SHIPMENT, shipmentId, field: "shipmentItemId", value: shipmentItemId,
         });
       }
-      const currentQuantity = Number(row.qty);
-      const targetQuantity = Number(row.order_item_quantity) - Number(row.other_coverage);
-      if (!Number.isSafeInteger(currentQuantity) || !Number.isSafeInteger(targetQuantity)) {
-        throw new ShipStationPushError("shipment item quantities are not integers", {
-          code: SS_PUSH_INVALID_SHIPMENT, shipmentId, field: "qty", value: { currentQuantity, targetQuantity },
-        });
-      }
-      if (row.order_item_status === "cancelled" || targetQuantity <= currentQuantity) {
+      const row = parsed.data;
+      const currentQuantity = row.qty;
+      const targetQuantity = row.order_item_quantity - row.other_coverage;
+      if (row.order_item_status === "cancelled" || row.requires_shipping === 0 ||
+          row.commercial_requested_qty === 0 || targetQuantity <= currentQuantity) {
         // Nothing to grow: already applied, or demand fell (a reduction owner decides).
         return { state: "already_applied", providerStatus: "not_checked" };
       }
+      if (shipment.held || row.on_hold || !row.sku.trim() ||
+          (row.commercial_requested_qty !== null && row.commercial_requested_qty < currentQuantity)) {
+        throw new ShipStationPushError("Cannot grow a held or commercially reduced shipment item", {
+          code: SS_PUSH_INVALID_SHIPMENT, shipmentId, field: "shipmentItemId", value: shipmentItemId,
+        });
+      }
 
       // Strict read: transport errors and unknown state throw and retry.
-      const liveOrder = await apiRequest<any>("GET", `/orders/${shipstationOrderId}`);
-      const providerStatus = String(liveOrder?.orderStatus ?? "unknown").toLowerCase();
-      if (shipment.order_edit_operation_id != null && providerStatus !== "on_hold") {
-        throw new OrderEditError("ORDER_EDIT_PROVIDER_HOLD_MISSING", "ShipStation must remain held while edited lines synchronize.");
-      }
+      const liveOrder = await readAmendmentOrder(shipmentId, shipstationOrderId);
+      const providerStatus = liveOrder.orderStatus.toLowerCase();
+
       const lineItemKey = `wms-item-${shipmentItemId}`;
-      const liveItems: any[] = Array.isArray(liveOrder?.items) ? liveOrder.items : [];
-      const liveLine = liveItems.find((item: any) => String(item?.lineItemKey ?? "").trim() === lineItemKey);
+      const liveItems = liveOrder.items;
+      const exactLine = (items: typeof liveItems) => {
+        const matches = items.filter(item => item.lineItemKey?.trim() === lineItemKey);
+        if (matches.length > 1 || (matches.length && matches[0].sku !== row.sku)) {
+          throw new ShipStationPushError("ShipStation quantity amendment line identity is ambiguous", {
+            code: "SS_PUSH_AMENDMENT_VERIFICATION_FAILED", shipmentId, field: "lineItemKey", value: lineItemKey,
+          });
+        }
+        return matches[0];
+      };
+      const liveLine = exactLine(liveItems);
 
       const commitLocalQuantity = async () => {
         const updated: any = await commitAmendedShipmentItemQuantityInWms(db, {
+          shipmentId,
           shipmentItemId,
           targetQuantity,
           currentQuantity,
@@ -418,9 +538,8 @@ export function createShipStationPushHandlers(
           String(item?.lineItemKey ?? "").trim() === lineItemKey ? { ...item, quantity: targetQuantity } : item),
       }, { replaySafe: true });
 
-      const verifiedOrder = await apiRequest<any>("GET", `/orders/${shipstationOrderId}`);
-      const verifiedLine = (Array.isArray(verifiedOrder?.items) ? verifiedOrder.items : [])
-        .find((item: any) => String(item?.lineItemKey ?? "").trim() === lineItemKey);
+      const verifiedOrder = await readAmendmentOrder(shipmentId, shipstationOrderId);
+      const verifiedLine = exactLine(verifiedOrder.items);
       if (!verifiedLine || Number(verifiedLine.quantity) !== targetQuantity) {
         throw new ShipStationPushError(
           `ShipStation quantity amendment verification failed for ${lineItemKey}`,

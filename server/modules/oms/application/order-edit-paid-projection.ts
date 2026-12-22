@@ -15,6 +15,9 @@ import {
 import { wmsOmsOrderIdSql } from "../infrastructure/oms-wms-order-link.sql";
 import { buildOmsLineAuthorityEvent } from "./oms-line-authority-ledger";
 import { buildOrderEditPaidPricing } from "./order-edit-paid-pricing";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { updateWmsOrderByIdInWms } from "../../wms/wms-order-mutations.api";
+import { buildWmsOrderFinancialSnapshot, validateOmsOrderFinancials } from "./wms-sync-financials";
 
 const integer = z.coerce.number().int().nonnegative().safe();
 const positive = integer.refine((value) => value > 0);
@@ -170,13 +173,21 @@ export class OrderEditPaidProjection {
           started_at: z.unknown().nullable(),
           assigned_picker_id: z.string().nullable(),
           picked_count: integer,
+          amountPaidCents: integer,
+          totalCents: integer,
+          shippingCents: integer,
+          taxCents: integer,
+          discountCents: integer,
+          currency: z.string(),
         }),
       )
       .parse(
         (
           await client.query(
             `SELECT wo.id,wo.channel_id,wo.order_edit_operation_id,wo.started_at,
-      wo.assigned_picker_id,wo.picked_count FROM wms.orders wo WHERE ${binding}=$1 ORDER BY wo.id FOR UPDATE OF wo`,
+      wo.assigned_picker_id,wo.picked_count,wo.amount_paid_cents AS "amountPaidCents",wo.total_cents AS "totalCents",
+      wo.shipping_cents AS "shippingCents",wo.tax_cents AS "taxCents",wo.discount_cents AS "discountCents",wo.currency
+      FROM wms.orders wo WHERE ${binding}=$1 ORDER BY wo.id FOR UPDATE OF wo`,
             [omsOrderId],
           )
         ).rows,
@@ -443,6 +454,24 @@ export class OrderEditPaidProjection {
       );
       changed = true;
     }
+    // The existing-order WMS sync updates lines and counts, but its header
+    // still reflects the original sale. Never copy a whole order total onto
+    // multiple fulfillment partitions without an explicit allocation.
+    let warehouseUpdate;
+    if (orders.length === 1) {
+      const order = orders[0];
+      const paid = { id: omsOrderId, subtotalCents: snapshot.subtotalCents, shippingCents: snapshot.shippingCents,
+        taxCents: snapshot.taxCents, discountCents: discount, totalCents: snapshot.totalCents, currency: snapshot.currency };
+      validateOmsOrderFinancials(paid, []);
+      const next = buildWmsOrderFinancialSnapshot(paid);
+      const before = { amountPaidCents: order.amountPaidCents, totalCents: order.totalCents, shippingCents: order.shippingCents,
+        taxCents: order.taxCents, discountCents: order.discountCents, currency: order.currency };
+      if (canonicalJson(before) !== canonicalJson(next)) {
+        await updateWmsOrderByIdInWms(drizzle(client), order.id, { ...next, updatedAt: now });
+        warehouseUpdate = { id: order.id, before, after: next };
+        changed = true;
+      }
+    }
     if (
       changed ||
       previous?.fingerprint !== snapshot.fingerprint ||
@@ -473,8 +502,9 @@ export class OrderEditPaidProjection {
         connectionId: snapshot.connectionId,
         actorId: document.actorId,
         action: "paid_current_projected",
-        before: { header, lines },
+        before: { header, lines, warehouse: warehouseUpdate && { id: warehouseUpdate.id, ...warehouseUpdate.before } },
         after: {
+          warehouse: warehouseUpdate && { id: warehouseUpdate.id, ...warehouseUpdate.after },
           snapshot,
           sourceEventId,
           sourceUpdatedAt: snapshot.updatedAt,

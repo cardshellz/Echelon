@@ -9,6 +9,7 @@ const originalFetch = globalThis.fetch;
 function setup() {
   let live: Record<string, unknown> = {
     orderId: 55,
+    orderKey: "echelon-wms-shp-9",
     orderNumber: "#100",
     orderStatus: "awaiting_shipment",
     carrierCode: "ups",
@@ -17,6 +18,7 @@ function setup() {
     items: [
       {
         lineItemKey: "wms-item-31",
+        sku: "SKU",
         quantity: 1,
         imageUrl: "https://example.test/item.png",
         weight: { value: 1, units: "pounds" },
@@ -26,6 +28,13 @@ function setup() {
   let baseline: { provider_order_id: string; was_held: boolean } | undefined;
   let timeoutAfterHold = false;
   let submitted = false;
+  let wrongSkuAfterWrite = false;
+  let wrongKeyAfterWrite = false;
+  const projections: { paid: string; tax: string; shipping: string | null }[] = [];
+  const orderItems = [{ id: 41, order_id: 10, quantity: 2, sku: "SKU", name: "Product",
+    unit_price_cents: "150", status: "pending", on_hold: false, requires_shipping: 1 }];
+  const memberships = [{ id: 31, shipment_id: 9, order_item_id: 41, qty: 2,
+    commercial_requested_qty: null as number | null, provider_membership_state: "authoritative" }];
   let incorrectReadback = false;
   let labels: unknown[] = [];
   let split = false;
@@ -42,6 +51,8 @@ function setup() {
     on_hold: 0,
     held: false,
     requires_review: false,
+    review_reason: null as string | null,
+    shipstation_order_key: "echelon-wms-shp-9",
   };
   const calls: Array<{ path: string; body: Record<string, unknown> | null }> =
     [];
@@ -68,18 +79,11 @@ function setup() {
     if (query.sql.includes("SELECT provider_order_id,was_held"))
       return { rows: baseline ? [baseline] : [] };
     if (query.sql.includes("SELECT osi.id,osi.qty,osi.shipment_id")) return { rows: [] };
-    if (query.sql.includes("SELECT osi.id,osi.qty"))
-      return {
-        rows: [
-          {
-            id: 31,
-            qty: 2,
-            sku: "SKU",
-            name: "Product",
-            unit_price_cents: "150",
-          },
-        ],
-      };
+    if (query.sql.includes("AS linked_work")) return { rows: [{ linked_work: false }] };
+    if (query.sql.includes("SELECT paid.snapshot")) return { rows: projections };
+    if (query.sql.includes("SELECT os.id, os.order_id, os.status")) return { rows: [header] };
+    if (query.sql.includes("SELECT oi.id,oi.order_id,oi.sku")) return { rows: orderItems };
+    if (query.sql.includes("SELECT osi.id,osi.shipment_id,osi.order_item_id")) return { rows: memberships };
     if (query.sql.includes("SELECT wo.id,wo.order_edit_operation_id"))
       return {
         rows: [
@@ -134,6 +138,8 @@ function setup() {
         result = { success: true };
       } else if (path === "/orders/createorder") {
         live = { ...body };
+        if (wrongKeyAfterWrite) live.orderKey = "unexpected";
+        if (wrongSkuAfterWrite) live.items = [{lineItemKey:"wms-item-31",quantity:2,sku:"OTHER"}];
         result = live;
       } else if (path === "/orders/restorefromhold") {
         live = { ...live, orderStatus: "awaiting_shipment" };
@@ -152,6 +158,7 @@ function setup() {
     mode:
       | "hold"
       | "verify"
+      | "verify_edit_retry"
       | "synchronize"
       | "release"
       | "verify_shipped"
@@ -169,6 +176,11 @@ function setup() {
     service,
     calls,
     header,
+    orderItems,
+    memberships,
+    projections,
+    corruptSkuAfterWrite: () => { wrongSkuAfterWrite = true; },
+    corruptKeyAfterWrite: () => { wrongKeyAfterWrite = true; },
     submit: () => {
       submitted = true;
     },
@@ -212,6 +224,36 @@ afterEach(() => {
 });
 
 describe("ShipStation order-edit ownership and readback", () => {
+  it("reads the exact flagged provider hold without permitting an ordinary verify, synchronize or release", async () => {
+    const f = setup();
+    await f.run("hold");
+    const before = f.calls.length;
+    await expect(f.run("verify_edit_retry")).rejects.toMatchObject({ code: "ORDER_EDIT_SHIPMENT_CHANGED" });
+    f.header.requires_review = true;
+    f.header.review_reason = "shipstation_push_retry_exhausted";
+    await f.run("verify_edit_retry");
+    expect(f.calls.slice(before).map(call => call.path)).toEqual(["/orders", "/shipments"]);
+    for (const mode of ["verify", "synchronize", "release"] as const)
+      await expect(f.run(mode)).rejects.toMatchObject({ code: "ORDER_EDIT_SHIPMENT_CHANGED" });
+    f.header.review_reason = "address";
+    await expect(f.run("verify_edit_retry")).rejects.toMatchObject({ code: "ORDER_EDIT_SHIPMENT_CHANGED" });
+    expect(f.calls.slice(before).every(call => call.body === null)).toBe(true);
+    expect(f.live.orderStatus).toBe("on_hold");
+  });
+  it.each(["orderKey", "localKey", "hold", "label", "split"])("blocks an edit retry when the %s evidence changes", async cause => {
+    const f = setup();
+    await f.run("hold");
+    const before = f.calls.length;
+    f.header.requires_review = true;
+    f.header.review_reason = "shipstation_push_retry_exhausted";
+    if (cause === "orderKey") f.live.orderKey = "other";
+    if (cause === "localKey") f.header.shipstation_order_key = "other";
+    if (cause === "hold") f.live.orderStatus = "awaiting_shipment";
+    if (cause === "label") f.setLabels([{ orderId: 55, orderNumber: "#100", voided: false }]);
+    if (cause === "split") f.split();
+    await expect(f.run("verify_edit_retry")).rejects.toThrow();
+    expect(f.calls.slice(before).every(call => call.body === null)).toBe(true);
+  });
   it("verifies an unchanged pre-existing provider hold once without redundant per-ID lookups or writes", async () => {
     const f=setup();f.alreadyHeld();
     await f.run("hold");
@@ -446,6 +488,83 @@ describe("ShipStation order-edit ownership and readback", () => {
         },
       ],
     });
+  });
+  it.each(["synchronize", "release"] as const)("stops %s when the provider order key changed", async mode => {
+    const f = setup();
+    await f.run("hold");
+    if (mode === "release") await f.run("synchronize");
+    const before = f.calls.length;
+    f.live.orderKey = "foreign";
+    await expect(f.run(mode)).rejects.toMatchObject({ code: "ORDER_EDIT_PROVIDER_IDENTITY_CHANGED" });
+    expect(f.calls.slice(before).every(call => call.body === null)).toBe(true);
+    expect(f.live.orderStatus).toBe("on_hold");
+  });
+  it("declines a held response that changed the order key during an update", async () => {
+    const f = setup();
+    await f.run("hold");
+    f.corruptKeyAfterWrite();
+    await expect(f.run("synchronize")).rejects.toMatchObject({ code: "ORDER_EDIT_PROVIDER_IDENTITY_CHANGED" });
+    expect(f.live.orderStatus).toBe("on_hold");
+  });
+  it("preserves the adopted job key recorded on the shipment", async () => {
+    const f = setup();
+    f.header.shipstation_order_key = "adopted";
+    f.live.orderKey = "adopted";
+    await f.run("hold");
+    await f.run("synchronize");
+    await f.run("release");
+    expect(f.live).toMatchObject({ orderKey: "adopted", orderStatus: "awaiting_shipment" });
+  });
+  it.each([null, "", "0.00", "9007199254740992"])("rejects invalid paid shipping cents %s before any upsert", async shipping => {
+    const f = setup();
+    await f.run("hold");
+    f.projections.push({ paid: "300", tax: "0", shipping });
+    await expect(f.run("synchronize")).rejects.toThrow();
+    expect(f.calls.some(call => call.path === "/orders/createorder")).toBe(false);
+    expect(f.live.orderStatus).toBe("on_hold");
+  });
+  it("rejects a held readback with the right key and quantity but the wrong SKU", async () => {
+    const f = setup();
+    await f.run("hold");
+    f.memberships[0].qty = 1;
+    f.corruptSkuAfterWrite();
+    await expect(f.run("synchronize")).rejects.toMatchObject({ code: "ORDER_EDIT_PROVIDER_QUANTITY_MISMATCH" });
+    expect(f.live.orderStatus).toBe("on_hold");
+    expect(f.calls.some(call => call.path === "/orders/restorefromhold")).toBe(false);
+  });
+  it("does not send a second upsert after a successful held readback", async () => {
+    const f = setup();
+    await f.run("hold");
+    await f.run("synchronize");
+    await f.run("synchronize");
+    expect(f.calls.filter(call => call.path === "/orders/createorder")).toHaveLength(1);
+  });
+  it("refuses to overwrite unrecognized ShipStation lines", async () => {
+    const f = setup();
+    await f.run("hold");
+    f.live.items = [{lineItemKey:"foreign",sku:"OTHER",quantity:1}];
+    await expect(f.run("synchronize")).rejects.toMatchObject({ code: "ORDER_EDIT_PROVIDER_ITEM_UNKNOWN" });
+    expect(f.calls.some(call => call.path === "/orders/createorder")).toBe(false);
+  });
+  it("prevents two stale copies from authorizing a release after demand changes", async () => {
+    const f = setup();
+    await f.run("hold");
+    await f.run("synchronize");
+    f.orderItems[0].quantity = 3;
+    await expect(f.run("release")).rejects.toMatchObject({ code: "ORDER_EDIT_SHIPMENT_PENDING" });
+    expect(f.live.orderStatus).toBe("on_hold");
+  });
+  it("reconciles payment metadata from the settled edit for a single job and checks it again before release", async () => {
+    const f = setup();
+    await f.run("hold");
+    f.projections.push({ paid:"13418", tax:"0", shipping:"0" });
+    f.live.shippingAmount = 9.99;
+    f.live.amountPaid = 134.55;
+    await f.run("synchronize");
+    expect(f.live).toMatchObject({ amountPaid:134.18, taxAmount:0, shippingAmount:0 });
+    f.live.shippingAmount = 9.99;
+    await expect(f.run("release")).rejects.toMatchObject({ code:"ORDER_EDIT_PROVIDER_TOTAL_MISMATCH" });
+    expect(f.live.orderStatus).toBe("on_hold");
   });
   it("does not release on wrong quantity readback", async () => {
     const f = setup();

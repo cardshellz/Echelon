@@ -14,7 +14,8 @@ import { OrderEditError } from "../domain/order-edit-error";
 import { matchesOrderCancellationSettlement } from "../domain/order-edit-financials";
 import type { OrderEditSnapshot } from "../application/order-edit-provider";
 import { orderEditSnapshotSchema } from "../application/order-edit-provider.schema";
-import type { OrderEditReleaseProof } from "../application/order-edit-store";
+import type { OrderEditRecord, OrderEditReleaseProof, OrderEditShipmentReviewProof } from "../application/order-edit-store";
+import { readShipmentReviewReceipts } from "./order-edit-shipment-review";
 import { restoreStoppedRefundEditOrder } from "../../orders/order-lifecycle-and-cancellation.api";
 import { proveStoppedRefundEditRecovery } from "./order-edit-refund-warehouse-evidence";
 import { appendOrderEditAudit } from "./order-edit-audit.writer";
@@ -57,6 +58,7 @@ const shipmentSchema = z.object({
   status: z.string(),
   held: z.boolean(),
   requires_review: z.boolean(),
+  review_reason: z.string().nullish(),
 });
 type Shipment = z.infer<typeof shipmentSchema>;
 const dialect = new PgDialect();
@@ -77,6 +79,7 @@ export interface OrderEditWarehouseProvider {
     mode:
       | "hold"
       | "verify"
+      | "verify_edit_retry"
       | "synchronize"
       | "release"
       | "verify_shipped"
@@ -390,7 +393,8 @@ async function readReleaseProof(
     }
   }
   const shipmentItems = await client.query(
-    `SELECT id,shipment_id,order_item_id,qty FROM wms.outbound_shipment_items
+    `SELECT id,shipment_id,order_item_id,qty,commercial_requested_qty,provider_membership_state,
+      shipment_item_purpose,split_root_shipment_item_id FROM wms.outbound_shipment_items
     WHERE shipment_id=ANY($1::int[]) ORDER BY id FOR UPDATE`,
     [shipmentIds],
   );
@@ -796,13 +800,13 @@ export class OrderEditWarehouseGateway {
     }
   }
 
-  private async evidence(
+  private static async evidence(
     client: PoolClient,
     omsOrderId: number,
-    lockMode: "update" | "none" = "update",
+    lockMode: "update" | "none" | "review" = "update",
   ): Promise<{ orders: WarehouseOrder[]; shipments: Shipment[] }> {
     positiveId.parse(omsOrderId);
-    const lock = lockMode === "update" ? " FOR UPDATE" : "";
+    const lock = lockMode === "none" ? "" : " FOR UPDATE";
     const source = await client.query(
       `SELECT id,channel_id FROM oms.oms_orders WHERE id=$1${lock}`,
       [omsOrderId],
@@ -849,17 +853,17 @@ export class OrderEditWarehouseGateway {
           `SELECT id, order_id,
       COALESCE(shipstation_order_id, CASE WHEN shipping_engine='shipstation' AND engine_order_ref ~ '^[0-9]+$'
         AND length(engine_order_ref)<10 THEN engine_order_ref::integer END) AS provider_order_id,
-      shipping_engine, status, held, requires_review FROM wms.outbound_shipments
+      shipping_engine, status, held, requires_review, review_reason FROM wms.outbound_shipments
       WHERE order_id=ANY($1::int[]) AND status NOT IN ('cancelled','voided') ORDER BY id${lock}`,
           [orders.map((order) => order.id)],
         )
       ).rows,
     );
     if (
-      lockMode === "update" &&
+      lockMode !== "none" &&
       shipments.some(
         (shipment) =>
-          shipment.requires_review ||
+          (shipment.requires_review && !(lockMode === "review" && shipment.review_reason === "shipstation_push_retry_exhausted")) ||
           !["planned", "queued", "on_hold"].includes(shipment.status) ||
           (shipment.shipping_engine !== null &&
             shipment.shipping_engine !== "shipstation"),
@@ -890,7 +894,7 @@ export class OrderEditWarehouseGateway {
     // Availability is advisory. Use one consistent committed snapshot without
     // competing with cancellation/picking; commands recheck under update locks.
     return this.transaction(async (client) => {
-      const { orders, shipments } = await this.evidence(
+      const { orders, shipments } = await OrderEditWarehouseGateway.evidence(
         client,
         omsOrderId,
         "none",
@@ -942,7 +946,7 @@ export class OrderEditWarehouseGateway {
   ): Promise<Shipment[]> {
     operationIdSchema.parse(operationId);
     return this.transaction(async (client) => {
-      const { orders, shipments } = await this.evidence(client, omsOrderId);
+      const { orders, shipments } = await OrderEditWarehouseGateway.evidence(client, omsOrderId);
       this.requireEditable(orders, operationId);
       const operation = await client.query(
         `SELECT id FROM oms.order_edit_operations WHERE id=$1 AND oms_order_id=$2
@@ -983,6 +987,7 @@ export class OrderEditWarehouseGateway {
     mode:
       | "hold"
       | "verify"
+      | "verify_edit_retry"
       | "synchronize"
       | "release"
       | "verify_shipped"
@@ -1027,13 +1032,44 @@ export class OrderEditWarehouseGateway {
     // fence. Recheck local ownership, without repeating every remote GET.
     await this.heldEvidence(omsOrderId, operationId);
   }
+
+  /** Read both before provider GETs and inside the transaction admitting
+   * synchronization. Ordinary queue exhaustion is never permission to ship. */
+  static async shipmentReviewEvidence(client: PoolClient, record: OrderEditRecord) {
+    const { orders, shipments } = await OrderEditWarehouseGateway.evidence(
+      client, record.omsOrderId, "review",
+    );
+    const reviewed = shipments.filter(shipment => shipment.requires_review);
+    if (!reviewed.length) return null;
+    const blockers = orderEditWarehouseBlockers(orders, record.id);
+    if (blockers.length || orders.some(order => order.order_edit_operation_id !== record.id))
+      throw new OrderEditError("ORDER_EDIT_PICKING_CUTOFF", blockers.join(" ") || "Warehouse hold ownership changed.");
+    const receipts = await readShipmentReviewReceipts(client, record, reviewed.map(row => row.id));
+    const local = await readReleaseProof(client, record.omsOrderId, record.id);
+    const fingerprint = createHash("sha256")
+      .update(JSON.stringify({ local, orders, shipments, receipts, version: record.version }))
+      .digest("hex");
+    return { shipments, proof: { fingerprint, reviewedShipments: receipts } };
+  }
+
+  async verifyShipmentReview(record: OrderEditRecord): Promise<OrderEditShipmentReviewProof | null> {
+    const evidence = await this.transaction(client =>
+      OrderEditWarehouseGateway.shipmentReviewEvidence(client, record),
+    );
+    if (!evidence) return null;
+    for (const shipment of evidence.shipments) {
+      await this.providerPhase([shipment], record.id, shipment.requires_review ? "verify_edit_retry" : "verify");
+    }
+    return evidence.proof;
+  }
+
   private async stoppedRefundEvidence(
     client: PoolClient,
     omsOrderId: number,
     operationId: string,
     expected: OrderEditSnapshot,
   ) {
-    const { orders } = await this.evidence(client, omsOrderId);
+    const { orders } = await OrderEditWarehouseGateway.evidence(client, omsOrderId);
     const stopped = orders.filter(
       (order) => order.warehouse_status === "cancelled",
     );
@@ -1204,7 +1240,7 @@ export class OrderEditWarehouseGateway {
         action: "stopped_refund_warehouse_restored",
         before: { orders },
         after: {
-          orders: (await this.evidence(client, omsOrderId)).orders,
+          orders: (await OrderEditWarehouseGateway.evidence(client, omsOrderId)).orders,
           restoredOrderIds: stopped.map((order) => order.id),
           sourceFingerprint: expected.fingerprint,
           verifiedRetiredShipmentIds: after.retired.map(
@@ -1363,7 +1399,7 @@ export class OrderEditWarehouseGateway {
     await this.assertHeld(omsOrderId, operationId);
     await this.synchronize(omsOrderId, expected, operationId);
     await this.transaction(async (client) => {
-      await this.evidence(client, omsOrderId);
+      await OrderEditWarehouseGateway.evidence(client, omsOrderId);
       await this.assertContents(client, omsOrderId, expected);
     });
     const shipments = await this.heldEvidence(omsOrderId, operationId);
@@ -1518,7 +1554,7 @@ export class OrderEditWarehouseGateway {
           "ORDER_EDIT_RELEASE_CHANGED",
           "Order or inventory allocation changed during provider release.",
         );
-      const current = await this.evidence(client, omsOrderId);
+      const current = await OrderEditWarehouseGateway.evidence(client, omsOrderId);
       this.requireEditable(current.orders, operationId);
       if (
         current.orders.some(

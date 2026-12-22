@@ -163,6 +163,17 @@ describe("order edit staff HTTP boundary", () => {
     },
     body: JSON.stringify({ paymentWindowMinutes: 30, enabled: true }),
   });
+  it.each([true, false])("derives shipment review authority only from staff hold permission (%s)", async allowed => {
+    const path = `${url}/api/order-edits/admin/operations/${KEY}/reconcile`;
+    const command = { method: "POST", headers: { "Content-Type": "application/json", Origin: url, "Idempotency-Key": KEY }, body: "{}" };
+    reconcile.mockResolvedValue(displayOperation);
+    expect((await fetch(path, { ...command, body: '{"canResolveShipmentReview":true}' })).status).toBeGreaterThanOrEqual(400);
+    expect(reconcile).not.toHaveBeenCalled();
+    permission.mockResolvedValueOnce(true).mockResolvedValueOnce(allowed);
+    expect((await fetch(path, command)).status).toBe(200);
+    expect(permission).toHaveBeenLastCalledWith("staff", "orders", "hold");
+    expect(reconcile).toHaveBeenCalledExactlyOnceWith(KEY, "staff", { canResolveShipmentReview: allowed });
+  });
   it("protects staff cancellation observation and rechecks with existing permissions, origin and command identity", async () => {
     const result = { operationId: KEY, requestKey: KEY, omsOrderId: 9, orderNumber: "#1", currency: "USD", status: "pending", refundCents: 829, refundStatus: "pending",
       rewards: { fingerprint: "a".repeat(64), returnedPoints: "100.00", deductedEarnedPoints: "5.00", settled: false }, error: null };

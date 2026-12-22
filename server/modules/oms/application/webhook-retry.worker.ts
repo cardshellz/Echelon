@@ -1,7 +1,7 @@
 import { webhookRetryQueue } from "@shared/schema";
 import { observeRuntimeWork } from "../../../platform/observability/runtime-memory";
 import { enrichContext, runWithContext } from "../../../platform/observability";
-import { eq, lte, and, sql } from "drizzle-orm";
+import { eq, lte, and, sql, type SQL } from "drizzle-orm";
 import { incr } from "../../../instrumentation/metrics";
 import { createShipmentForOrder } from "../../wms/shipment-execution-and-projection.api";
 import { describeWmsSyncFailure } from "../domain/wms-sync-failure";
@@ -16,9 +16,9 @@ import {
 } from "../../wms/outbound-shipment-mutations.api";
 // Stable error code for a deterministic, non-retryable ShipStation push
 // rejection (bad address/total/country, not-pushable status, finalized order).
-// Imported (not string-literal'd) so a rename stays in sync. shipstation.service
-// only imports this worker via dynamic import(), so this static import is cycle-safe.
-import { SS_PUSH_INVALID_SHIPMENT } from "./shipstation.service";
+// Read the contract directly. The service imports WMS shipment composition,
+// which can initialize this worker before the service's exports are ready.
+import { SS_PUSH_INVALID_SHIPMENT } from "../shipstation/shipstation-contracts";
 import { pushShipmentThroughEngine } from "../../orders/shipment-rollup-and-context.api";
 import { OrderEditError } from "../../order-edits/oms-coordination.api";
 import {
@@ -637,22 +637,26 @@ export async function enqueueShipStationShipmentCancelRetry(
   });
 }
 
+interface ShipmentAmendmentWriter {
+  execute(statement: SQL): Promise<unknown>;
+}
+
 export async function enqueueShippingEngineShipmentAmendRetry(
-  dbArg: any,
+  dbArg: ShipmentAmendmentWriter,
   shipmentId: number,
   shipmentItemIds: readonly number[],
   cause?: unknown,
 ): Promise<void> {
-  if (!Number.isInteger(shipmentId) || shipmentId <= 0) {
+  if (!Number.isSafeInteger(shipmentId) || shipmentId <= 0) {
     throw new Error(
       `enqueueShippingEngineShipmentAmendRetry: shipmentId must be a positive integer (got ${shipmentId})`,
     );
   }
-  const normalizedItemIds = Array.from(new Set(shipmentItemIds.map(Number)))
+  const normalizedItemIds = Array.from(new Set(shipmentItemIds))
     .sort((left, right) => left - right);
   if (
     normalizedItemIds.length === 0 ||
-    normalizedItemIds.some((value) => !Number.isInteger(value) || value <= 0)
+    normalizedItemIds.some((value) => !Number.isSafeInteger(value) || value <= 0)
   ) {
     throw new Error(
       "enqueueShippingEngineShipmentAmendRetry: shipmentItemIds must contain positive integers",
@@ -669,27 +673,17 @@ export async function enqueueShippingEngineShipmentAmendRetry(
           ? ""
           : String(cause);
 
-  if (await hasPendingRetryForScope(dbArg, {
-    provider: "internal",
-    topic: "shipping_engine_shipment_amend",
-    scope: sql`payload->>'amendmentKey' = ${amendmentKey}`,
-  })) {
-    return;
-  }
-
-  await insertWebhookRetryQueueRow(dbArg, {
-    provider: "internal",
-    topic: "shipping_engine_shipment_amend",
-    payload: {
-      shipmentId,
-      shipmentItemIds: normalizedItemIds,
-      amendmentKey,
-    },
-    attempts: 0,
-    status: "pending",
-    lastError: message || null,
-    nextRetryAt: new Date(),
-  });
+  const payload = { shipmentId, shipmentItemIds: normalizedItemIds, amendmentKey };
+  // Only an identical pending batch may win this conflict. A SELECT followed
+  // by an INSERT races, and catching 23505 would abort the caller's transaction.
+  await dbArg.execute(sql`
+    INSERT INTO oms.webhook_retry_queue (provider, topic, payload, last_error)
+    VALUES ('internal', 'shipping_engine_shipment_amend', ${JSON.stringify(payload)}::jsonb, ${message || null})
+    ON CONFLICT ((payload->>'shipmentId'), (payload->>'amendmentKey'))
+      WHERE status = 'pending' AND provider = 'internal'
+        AND topic = 'shipping_engine_shipment_amend'
+    DO NOTHING
+  `);
 }
 
 export const SHIPPING_ENGINE_SHIPMENT_QUANTITY_AMEND_TOPIC = "shipping_engine_shipment_quantity_amend";
@@ -701,17 +695,17 @@ export const SHIPPING_ENGINE_SHIPMENT_QUANTITY_AMEND_TOPIC = "shipping_engine_sh
  * before dispatch is applied too, and replays are idempotent.
  */
 export async function enqueueShippingEngineShipmentQuantityAmendRetry(
-  dbArg: any,
+  dbArg: ShipmentAmendmentWriter,
   shipmentId: number,
   shipmentItemId: number,
   cause?: unknown,
 ): Promise<void> {
-  if (!Number.isInteger(shipmentId) || shipmentId <= 0) {
+  if (!Number.isSafeInteger(shipmentId) || shipmentId <= 0) {
     throw new Error(
       `enqueueShippingEngineShipmentQuantityAmendRetry: shipmentId must be a positive integer (got ${shipmentId})`,
     );
   }
-  if (!Number.isInteger(shipmentItemId) || shipmentItemId <= 0) {
+  if (!Number.isSafeInteger(shipmentItemId) || shipmentItemId <= 0) {
     throw new Error(
       `enqueueShippingEngineShipmentQuantityAmendRetry: shipmentItemId must be a positive integer (got ${shipmentItemId})`,
     );
@@ -720,23 +714,17 @@ export async function enqueueShippingEngineShipmentQuantityAmendRetry(
   const message =
     cause instanceof Error ? cause.message : typeof cause === "string" ? cause : cause == null ? "" : String(cause);
 
-  if (await hasPendingRetryForScope(dbArg, {
-    provider: "internal",
-    topic: SHIPPING_ENGINE_SHIPMENT_QUANTITY_AMEND_TOPIC,
-    scope: sql`payload->>'amendmentKey' = ${amendmentKey}`,
-  })) {
-    return;
-  }
-
-  await insertWebhookRetryQueueRow(dbArg, {
-    provider: "internal",
-    topic: SHIPPING_ENGINE_SHIPMENT_QUANTITY_AMEND_TOPIC,
-    payload: { shipmentId, shipmentItemId, amendmentKey },
-    attempts: 0,
-    status: "pending",
-    lastError: message || null,
-    nextRetryAt: new Date(),
-  });
+  const payload = { shipmentId, shipmentItemId, amendmentKey };
+  // This partial-index target must match shipment_amendment_retry_scope.
+  // An old or missing index must fail loudly, never drop a different line.
+  await dbArg.execute(sql`
+    INSERT INTO oms.webhook_retry_queue (provider, topic, payload, last_error)
+    VALUES ('internal', ${SHIPPING_ENGINE_SHIPMENT_QUANTITY_AMEND_TOPIC}, ${JSON.stringify(payload)}::jsonb, ${message || null})
+    ON CONFLICT ((payload->>'shipmentId'), (payload->>'shipmentItemId'))
+      WHERE status = 'pending' AND provider = 'internal'
+        AND topic = 'shipping_engine_shipment_quantity_amend'
+    DO NOTHING
+  `);
 }
 
 export async function enqueueShipStationHoldSyncRetry(
@@ -1314,6 +1302,26 @@ async function recordShipStationPushRetryFailure(
   return record(dbArg);
 }
 
+/** The active edit owns provider publication. Waiting for ownership to
+ * return must consume neither the retry budget nor a stale worker's lease. */
+async function deferEditOwnedShipmentRetry(
+  dbArg: any,
+  item: RetryDispatchItem,
+  error: unknown,
+): Promise<boolean> {
+  if (!(error instanceof OrderEditError) || error.code !== "ORDER_EDIT_PROVIDER_HELD") {
+    return false;
+  }
+  const now = new Date();
+  await dbArg.update(webhookRetryQueue).set({
+    status: "pending",
+    nextRetryAt: new Date(now.getTime() + WEBHOOK_RETRY_CLAIM_LEASE_MS),
+    lastError: error.message,
+    updatedAt: now,
+  }).where(buildClaimedRowWhere(item));
+  return true;
+}
+
 export async function dispatchShipStationShipmentPushRetry(
   dbArg: any,
   item: RetryDispatchItem,
@@ -1358,18 +1366,7 @@ export async function dispatchShipStationShipmentPushRetry(
     logger.info("oms.webhook_retry_worker", { message: `${LOG_PREFIX} Item ${item.id} (shipstation_shipment_push, shipment=${shipmentId}) succeeded` });
     return "success";
   } catch (err: any) {
-    // The edit owns provider publication. An expected ownership fence is not
-    // a delivery failure: consuming retries here eventually sets requires_review,
-    // which prevents the very edit that owns the shipment from completing.
-    if (err instanceof OrderEditError && err.code === "ORDER_EDIT_PROVIDER_HELD") {
-      await dbArg.update(webhookRetryQueue).set({
-        status: "pending",
-        nextRetryAt: new Date(Date.now() + WEBHOOK_RETRY_CLAIM_LEASE_MS),
-        lastError: err.message,
-        updatedAt: new Date(),
-      }).where(buildClaimedRowWhere(item));
-      return "pending";
-    }
+    if (await deferEditOwnedShipmentRetry(dbArg, item, err)) return "pending";
     // Permanent, deterministic validation failure (bad address/total/country,
     // not-pushable status, finalized order). Don't retry — flag for review and
     // dead-letter immediately so the reconciler stops re-enqueuing it.
@@ -1600,6 +1597,7 @@ export async function dispatchShippingEngineShipmentAmendRetry(
     logger.info("oms.webhook_retry_worker", { message: `${LOG_PREFIX} Item ${item.id} amended shipment ${shipmentId} (${result.state}, providerStatus=${result.providerStatus})` });
     return "success";
   } catch (err: any) {
+    if (await deferEditOwnedShipmentRetry(dbArg, item, err)) return "pending";
     const { status, attempts, nextRetryAt } = await recordRetryFailure(
       dbArg,
       item,
@@ -1711,6 +1709,7 @@ export async function dispatchShippingEngineShipmentQuantityAmendRetry(
     logger.info("oms.webhook_retry_worker", { message: `${LOG_PREFIX} Item ${item.id} amended quantity of shipment item ${shipmentItemId} on shipment ${shipmentId} (${result.state}, providerStatus=${result.providerStatus})` });
     return "success";
   } catch (err: any) {
+    if (await deferEditOwnedShipmentRetry(dbArg, item, err)) return "pending";
     // ShipStationPushError carries its code on context; plain errors on .code.
     const errorCode = err?.context?.code ?? err?.code;
     if (PERMANENT_QUANTITY_AMEND_ERROR_CODES.has(errorCode)) {
