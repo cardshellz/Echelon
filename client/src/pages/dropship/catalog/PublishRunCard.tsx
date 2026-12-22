@@ -16,6 +16,7 @@ export interface PublishRunCardProps {
   /** The run could not be read (the page keeps trying). */
   unread: boolean;
   storeName: string;
+  shopify?: boolean;
   /**
    * The store's own name, or null when it has none yet (catalogStoreOwnName): an eBay account refusal's step names
    * the store's "Reconnect <name>" button by it, or the button itself (PR 1b).
@@ -72,7 +73,8 @@ export function PublishRunCard(props: PublishRunCardProps) {
       </div>
     );
   }
-  const view = describeRun(detail.run, detail.counts, props.storeName, { drafts: detail.drafts, waitingUntil: detail.waitingUntil });
+  const provider = props.shopify ? "Shopify" : "eBay";
+  const view = describeRun(detail.run, detail.counts, props.storeName, { provider, drafts: detail.drafts, waitingUntil: detail.waitingUntil });
   const left = runSnapshotDiff(props.expectedCount, detail.run.targetCount);
   const problems = [...detail.problems.items, ...props.moreProblems];
   return (
@@ -84,9 +86,9 @@ export function PublishRunCard(props: PublishRunCardProps) {
         <div className="min-w-0 space-y-1">
           <p ref={titleRef} tabIndex={-1} className="font-medium outline-none" data-testid="publish-run-title">{view.title}</p>
           {view.countsLine && <p data-testid="publish-run-counts">{view.countsLine}</p>}
-          {view.waitingUntil && <p data-testid="publish-run-waiting">{PUBLISH_WORDS.runWaiting(formatWaitingTime(view.waitingUntil))}</p>}
+          {view.waitingUntil && <p data-testid="publish-run-waiting">{props.shopify ? `Shopify is busy. Publishing will resume at ${formatWaitingTime(view.waitingUntil)}.` : PUBLISH_WORDS.runWaiting(formatWaitingTime(view.waitingUntil))}</p>}
           {view.draftsLine && <p data-testid="publish-run-drafts">{view.draftsLine}</p>}
-          {left > 0 && <p data-testid="publish-run-left-out">{runSnapshotDiffWords(detail.run.scope, left)}</p>}
+          {left > 0 && <p data-testid="publish-run-left-out">{runSnapshotDiffWords(detail.run.scope, left, provider)}</p>}
           {props.unread && <p className="text-xs">{PUBLISH_WORDS.runUnread}</p>}
           {props.stopFailed && <p role="alert" className="text-xs text-red-800">{PUBLISH_WORDS.stopFailed}</p>}
         </div>
@@ -106,7 +108,7 @@ export function PublishRunCard(props: PublishRunCardProps) {
           <h3 className="text-sm font-semibold">{view.problemsTitle}</h3>
           <ul className="mt-2 space-y-1">
             {problems.map((problem) => {
-              const row = describeRunProblem(problem, props.storeOwnName);
+              const row = describeRunProblem(problem, props.storeOwnName, props.shopify ? "shopify" : "ebay");
               return (
                 <li key={row.productVariantId} data-testid={`publish-run-problem-${row.productVariantId}`}>
                   <span className="font-medium">{row.name}</span>: {row.reason}

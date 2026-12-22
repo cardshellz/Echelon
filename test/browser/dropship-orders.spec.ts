@@ -12,6 +12,8 @@ const HARNESS_PATH = "/__orders-test";
 const HOUR_MS = 60 * 60 * 1000;
 
 interface StubState {
+  shopifyTests?: unknown;
+  emptyLiveOrders?: boolean;
   heldCount: number;
   shortfallCents: number;
   availableBalanceCents: number;
@@ -85,8 +87,8 @@ async function setup(page: Page, initial: Partial<StubState> = {}, path = HARNES
       const statuses = url.searchParams.get("statuses");
       const items = [heldOrder(1, 9_500, firstDeadline), heldOrder(2, 9_500, secondDeadline)];
       const accepted = { ...heldOrder(3, 0, secondDeadline), status: "accepted", paymentHold: null, paymentHoldExpiresAt: null, externalOrderNumber: "10-03" };
-      const visible = statuses === "payment_hold" ? items : [...items, accepted];
-      return route.fulfill({ json: { items: visible, total: visible.length, page: 1, limit: 50, statuses: statuses ? [statuses] : [], summary: [] } });
+      const visible = state.emptyLiveOrders ? [] : statuses === "payment_hold" ? items : [...items, accepted];
+      return route.fulfill({ json: { shopifyTests: state.shopifyTests, items: visible, total: visible.length, page: 1, limit: 50, statuses: statuses ? [statuses] : [], summary: [] } });
     }
     state.unexpected.push(`${method} ${url.pathname}`);
     return route.fulfill({ status: 500, json: { error: { message: "Unexpected request" } } });
@@ -148,6 +150,8 @@ test("nothing is announced when no order is waiting", async ({ page }) => {
   const state = await setup(page, { heldCount: 0, shortfallCents: 0 });
   await expect(page.getByText("10-03")).toBeVisible();
   await expect(page.getByTestId("orders-payment-hold-banner")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Shopify test receipts" })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Live orders" })).toHaveCount(0);
   expect(state.errors).toEqual([]);
 });
 
@@ -166,4 +170,53 @@ test("an accepted order's detail shows shipping as one amount, with no insurance
   await expect(sheet).not.toContainText("Insurance pool");
   await expect(sheet).not.toContainText("$0.18");
   expect(state.unexpected).toEqual([]); expect(state.errors).toEqual([]);
+});
+
+const receipt = {
+  storeConnectionId: 23, shopDomain: "shop-a.myshopify.com", externalOrderId: "gid://shopify/Order/9007199254740993",
+  receivedAt: "2026-09-16T10:00:00.000Z", lines: [{ sku: "BLUE.ops", quantity: 3 }, { sku: null, quantity: 1 }],
+};
+
+test("test receipts are read-only and excluded from live order counts and filters", async ({ page }) => {
+  const state = await setup(page, { shopifyTests: { status: "available", orders: [receipt] } });
+  const panel = page.getByRole("region", { name: "Shopify test receipts" });
+  await expect(panel).toContainText("never charge your wallet or ship products");
+  await expect(panel).toContainText("Shopify order ID 9007199254740993");
+  await expect(panel).toContainText(receipt.shopDomain);
+  await expect(panel.locator("time")).toHaveAttribute("datetime", receipt.receivedAt);
+  await expect(panel.getByText("BLUE.ops").locator("..")).toContainText("Qty 3");
+  await expect(panel.getByText("No SKU").locator("..")).toContainText("Qty 1");
+  await expect(panel.getByRole("button")).toHaveCount(1);
+  await expect(panel.getByRole("link")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Live orders" })).toBeVisible();
+  await expect(page.getByText("3 orders", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Show waiting orders" }).click();
+  await expect(page.getByText("2 orders", { exact: true })).toBeVisible();
+  await expect(panel.getByText("BLUE.ops")).toBeVisible();
+  expect(state.unexpected).toEqual([]);
+  expect(state.errors).toEqual([]);
+});
+
+test("receipt refresh distinguishes no receipts, outages and malformed data with no live orders", async ({ page }) => {
+  const state = await setup(page, {
+    shopifyTests: { status: "available", orders: [] }, heldCount: 0, emptyLiveOrders: true,
+  });
+  const panel = page.getByRole("region", { name: "Shopify test receipts" });
+  const refresh = panel.getByRole("button", { name: "Refresh receipts" });
+  await expect(panel).toContainText("No Shopify test orders received yet.");
+  await expect(page.getByText("No live orders", { exact: true })).toBeVisible();
+  state.shopifyTests = { status: "unavailable" };
+  await refresh.click();
+  await expect(panel.getByRole("alert")).toContainText("Test receipts are unavailable");
+  state.shopifyTests = { status: "available", orders: [receipt] };
+  await refresh.click();
+  await expect(panel.getByText("BLUE.ops")).toBeVisible();
+  state.shopifyTests = { status: "available", orders: [{ ...receipt, email: "private@example.com" }] };
+  await refresh.click();
+  await expect(panel.getByRole("alert")).toContainText("Test receipts are unavailable");
+  await expect(panel).not.toContainText("private@example.com");
+  await expect(panel).not.toContainText("BLUE.ops");
+  expect(state.orderRequests).toHaveLength(4);
+  expect(state.unexpected).toEqual([]);
+  expect(state.errors).toEqual([]);
 });

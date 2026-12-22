@@ -79,7 +79,8 @@ export interface SavedCheck {
 
 export interface PublishStepProps {
   storeReady: boolean;
-  /** The chosen eBay store; 0 when none is ready. */
+  shopify?: boolean;
+  /** The chosen store; 0 when none is ready. */
   storeConnectionId: number;
   storeName: string;
   /** The store's own name, or null when it has none yet (catalogStoreOwnName), for the run card's refusal steps (PR 1b). */
@@ -271,7 +272,7 @@ export function PublishStep(props: PublishStepProps) {
     setHiddenRunIds((current) => new Set([...current, runId]));
     onShownRunChange(null);
   }, [runGone, runId, onShownRunChange]);
-  const runDetail = runId !== null && detail.data?.run.runId === runId ? detail.data : null;
+  const runDetail = runId !== null && detail.data?.run.runId === runId && detail.data.run.storeConnectionId === storeConnectionId ? detail.data : null;
   const runGoing = runDetail !== null && !isRunFinished(runDetail.run);
   // When a run ends, what is live on the store moved: the count and the lists are read again.
   const { onSelectionStale } = props;
@@ -416,7 +417,10 @@ export function PublishStep(props: PublishStepProps) {
       } else {
         const notice = listingAccessNoticeFromError(outcome.error);
         if (notice) props.onAccountChanged();
-        setError({ message: refusal.message, notice });
+        const message = props.shopify && refusal.message === PUBLISH_WORDS.runEmptyNew
+          ? "Everything selected is already on Shopify. Use Publish all to send it again."
+          : refusal.message;
+        setError({ message, notice });
       }
     });
   }
@@ -454,7 +458,7 @@ export function PublishStep(props: PublishStepProps) {
         stillCurrent: () => contextKeyRef.current === startedKey,
         sleep,
       }, {
-        storeConnectionId, ids, contextKey: startedKey, signal: controller.signal,
+        storeConnectionId, platform: props.shopify ? "shopify" : "ebay", ids, contextKey: startedKey, signal: controller.signal,
         onProgress: (done, total) => setChecking({ done, total }),
       });
       if (outcome.kind === "done") {
@@ -550,6 +554,7 @@ export function PublishStep(props: PublishStepProps) {
   return (
     <PublishPanel
       storeReady={storeReady}
+      shopify={props.shopify}
       storeName={props.storeName}
       storeOwnName={props.storeOwnName}
       accessNotice={props.previewAccessNotice ?? props.pushAccessNotice}
@@ -605,6 +610,7 @@ export function PublishStep(props: PublishStepProps) {
 
 export interface PublishPanelProps {
   storeReady: boolean;
+  shopify?: boolean;
   storeName: string;
   /** The store's own name or null (catalogStoreOwnName), for the run card's refusal steps. */
   storeOwnName: string | null;
@@ -674,7 +680,7 @@ export function PublishPanel(props: PublishPanelProps) {
     <section className="mt-5 rounded-md border border-zinc-200 bg-white p-4" data-testid="publish-step">
       <div>
         <h2 className="text-lg font-semibold">{PUBLISH_WORDS.heading}</h2>
-        <p className="mt-1 text-sm text-zinc-500">{PUBLISH_WORDS.publishLine}</p>
+        <p className="mt-1 text-sm text-zinc-500">{props.shopify ? "Each size is checked before it is sent to Shopify." : PUBLISH_WORDS.publishLine}</p>
         <p className="mt-1 text-xs font-medium text-violet-700">{PUBLISH_WORDS.verifyLine}</p>
       </div>
 
@@ -716,8 +722,8 @@ export function PublishPanel(props: PublishPanelProps) {
 
       <div className="mt-4 grid gap-3 sm:grid-cols-3" data-testid="publish-counts">
         <Metric label={PUBLISH_WORDS.selectedMetric} value={props.summary ? props.summary.selectedTotal : null} />
-        <Metric label={PUBLISH_WORDS.liveMetric} value={choices ? choices.live : null} />
-        <Metric label={PUBLISH_WORDS.newMetric} value={choices ? choices.allCount - choices.live : null} />
+        <Metric label={props.shopify ? "Already on Shopify" : PUBLISH_WORDS.liveMetric} value={choices ? choices.live : null} />
+        <Metric label={props.shopify ? "Not on Shopify yet" : PUBLISH_WORDS.newMetric} value={choices ? choices.allCount - choices.live : null} />
       </div>
       {props.summaryFailed && (
         <div role="alert" className="mt-3 flex flex-wrap items-center gap-3 text-sm text-red-800" data-testid="publish-count-failed">
@@ -752,7 +758,7 @@ export function PublishPanel(props: PublishPanelProps) {
         </Button>
       </div>
       {choices !== null && choices.live > 0 && choices.block === null && (
-        <p className="mt-2 text-xs text-zinc-500" data-testid="publish-all-hint">{PUBLISH_WORDS.publishAllHint(choices.live)}</p>
+        <p className="mt-2 text-xs text-zinc-500" data-testid="publish-all-hint">{props.shopify ? "This also updates listings already on Shopify." : PUBLISH_WORDS.publishAllHint(choices.live)}</p>
       )}
       <p className="mt-1 text-xs text-zinc-500">{PUBLISH_WORDS.checkHint}</p>
 
@@ -770,7 +776,7 @@ export function PublishPanel(props: PublishPanelProps) {
         </div>
       )}
 
-      {props.run && <PublishRunCard {...props.run} storeName={props.storeName} storeOwnName={props.storeOwnName} />}
+      {props.run && <PublishRunCard {...props.run} shopify={props.shopify} storeName={props.storeName} storeOwnName={props.storeOwnName} />}
 
       {props.checking && (
         <div role="status" className="mt-4 flex flex-wrap items-center gap-3 rounded-md border border-sky-200 bg-sky-50 p-3 text-sm text-sky-900" data-testid="publish-checking">

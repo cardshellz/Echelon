@@ -1,3 +1,4 @@
+import { SHOPIFY_VENDOR_SCOPES } from "../../infrastructure/dropship-shopify-oauth-grant";
 import { resolve } from "node:path";
 import { config } from "dotenv";
 import pg, { type Pool, type PoolClient, type QueryConfig } from "pg";
@@ -88,6 +89,7 @@ describeDatabase.sequential("eBay credential PostgreSQL concurrency guarantees",
     timeoutMs?: number;
     pool?: pg.Pool;
     send?: typeof notifications;
+    shopifyFetch?: typeof fetch;
   } = {}) {
     const scopedPool = { connect: async () => {
       const client = await (hooks.pool ?? pool!).connect();
@@ -107,14 +109,20 @@ describeDatabase.sequential("eBay credential PostgreSQL concurrency guarantees",
       };
     } } as unknown as Pool;
     return new PgDropshipMarketplaceCredentialRepository(scopedPool, {
+      shopifyRefresh: {
+        now: () => now, fetchImpl: hooks.shopifyFetch,
+        env: { NODE_ENV: "test", DROPSHIP_SHOPIFY_API_KEY: "test-app", DROPSHIP_SHOPIFY_API_SECRET: "test-secret" },
+      },
       tokenCipher: cipher, notificationSender: { send: hooks.send ?? notifications }, logger,
       ebayRefreshLockTimeoutMs: hooks.timeoutMs ?? 2_000,
     });
   }
 
-  async function writeGrant(client: PoolClient, access: string, refresh: string, storeConnectionId = 22) {
-    const accessRecord = cipher.seal({ tokenKind: "access", token: access, vendorId: 10, platform: "ebay", expiresAt });
-    const refreshRecord = cipher.seal({ tokenKind: "refresh", token: refresh, vendorId: 10, platform: "ebay", expiresAt: null });
+  async function writeGrant(client: PoolClient, access: string, refresh: string, storeConnectionId = 22,
+    platform: "ebay" | "shopify" = "ebay") {
+    const expiry = platform === "shopify" ? now : expiresAt;
+    const accessRecord = cipher.seal({ tokenKind: "access", token: access, vendorId: 10, platform, expiresAt: expiry });
+    const refreshRecord = cipher.seal({ tokenKind: "refresh", token: refresh, vendorId: 10, platform, expiresAt: platform === "shopify" ? expiresAt : null });
     await client.query(qualify("DELETE FROM dropship.dropship_store_connection_tokens WHERE store_connection_id = $1"), [storeConnectionId]);
     for (const record of [accessRecord, refreshRecord]) {
       await client.query(qualify(`INSERT INTO dropship.dropship_store_connection_tokens
@@ -124,9 +132,77 @@ describeDatabase.sequential("eBay credential PostgreSQL concurrency guarantees",
     }
     await client.query(qualify(`UPDATE dropship.dropship_store_connections SET access_token_ref=$1,
       refresh_token_ref=$2,token_expires_at=$3,status='connected',setup_status='ready' WHERE id=$4`),
-    [accessRecord.tokenRef, refreshRecord.tokenRef, expiresAt, storeConnectionId]);
+    [accessRecord.tokenRef, refreshRecord.tokenRef, expiry, storeConnectionId]);
     return { accessTokenRef: accessRecord.tokenRef, refreshTokenRef: refreshRecord.tokenRef };
   }
+
+  describe("Shopify offline grants", () => {
+    const shop = { ...identity, platform: "shopify" as const };
+    const refreshed = () => Response.json({
+      access_token: "rotated-access", refresh_token: "rotated-refresh", scope: SHOPIFY_VENDOR_SCOPES.join(","),
+      expires_in: 3600, refresh_token_expires_in: 7776000,
+    });
+    beforeEach(async () => {
+      const client = await pool!.connect();
+      try {
+        await writeGrant(client, "previous-access", "previous-refresh", 22, "shopify");
+        await client.query(qualify(`UPDATE dropship.dropship_store_connections SET
+          platform='shopify', external_account_identity_scheme='provider_user_id', external_account_verified_at=$1,
+          external_account_id='123', shop_domain='fixture.myshopify.com', setup_status='attention_required',
+          config='{"tokenMetadata":{"provider":"shopify","clientId":"test-app","partnerDevelopment":true}}'`), [now]);
+      } finally { client.release(); }
+    });
+
+    it("serializes competing workers, rotates both ciphertexts and preserves setup blockers", async () => {
+      const started = deferred();
+      const release = deferred();
+      const contender = deferred();
+      const shopifyFetch = vi.fn(async () => { started.resolve(); await release.promise; return refreshed(); });
+      const reader = makeRepository({ shopifyFetch });
+      const second = makeRepository({ shopifyFetch, beforeQuery: async sql => {
+        if (sql.includes("pg_advisory_xact_lock")) contender.resolve();
+      } });
+      const before = await state();
+      const first = reader.loadForStoreConnection(shop);
+      await started.promise;
+      const waiting = second.loadForStoreConnection(shop);
+      await contender.promise;
+      release.resolve();
+      const [a, b] = await Promise.all([first, waiting]);
+      expect(a).toEqual(b);
+      expect(a).toMatchObject({ accessToken: "rotated-access", refreshToken: "rotated-refresh",
+        accessTokenExpiresAt: new Date(now.getTime() + 3600000), refreshTokenExpiresAt: new Date(now.getTime() + 7776000000) });
+      expect(shopifyFetch).toHaveBeenCalledTimes(1);
+      const after = await state();
+      expect(after.audits).toHaveLength(1);
+      expect(after.connection[0].setup_status).toBe("attention_required");
+      expect(after.tokens).toHaveLength(2);
+      for (const index of [0, 1]) expect(after.tokens[index].token_ref).not.toBe(before.tokens[index].token_ref);
+      expect(JSON.stringify(after)).not.toMatch(/rotated-access|rotated-refresh|previous-refresh/);
+    });
+
+    it("rolls back both new token rows if the audit write fails", async () => {
+      const reader = makeRepository({ shopifyFetch: async () => refreshed(), beforeQuery: async sql => {
+        if (sql.includes("shopify_token_rotated")) throw new Error("audit unavailable");
+      } });
+      const before = await state();
+      await expect(reader.loadForStoreConnection(shop)).rejects.toMatchObject({ code: "DROPSHIP_SHOPIFY_REFRESH_FAILED" });
+      expect(await state()).toEqual(before);
+    });
+
+    it.each(["status='disconnected'", "status='paused'", "external_account_id='456'", "shop_domain='other.myshopify.com'"])(
+      "rechecks the grant after a competing writer changes %s", async change => {
+        const shopifyFetch = vi.fn(async () => refreshed());
+        const reader = makeRepository({ shopifyFetch, beforeQuery: async sql => {
+          if (sql.includes("pg_advisory_xact_lock")) await pool!.query(qualify(
+            "UPDATE dropship.dropship_store_connections SET " + change,
+          ));
+        } });
+        await expect(reader.loadForStoreConnection(shop)).rejects.toThrow();
+        expect(shopifyFetch).not.toHaveBeenCalled();
+      },
+    );
+  });
 
   function replace(target: DropshipMarketplaceCredentialRepository = repository) {
     return target.replaceTokens({ ...identity, accessToken: "refreshed-access", refreshToken: null,

@@ -3810,8 +3810,10 @@ async function answerPreview(state: StubState, route: Route) {
   const scripted = state.previewAnswers.shift();
   if (scripted) return fulfillError(route, scripted);
   const storeConnectionId = parsed.data.storeConnectionId;
+  const platform = state.stores.find(store => store.storeConnectionId === storeConnectionId)?.platform;
+  if (!platform) throw new Error("Preview requested for a store outside the catalog fixture.");
   const rows = parsed.data.productVariantIds.map((productVariantId) => {
-    const base = previewRow(storeConnectionId);
+    const base = { ...previewRow(storeConnectionId), platform };
     if (productVariantId === base.productVariantId) return base;
     const fact = state.chooseRows.find((row) => row.productVariantId === productVariantId);
     if (!fact) return { ...base, productVariantId, productId: 0, sku: null, title: `Size ${productVariantId}`, previewStatus: "blocked",
@@ -3820,7 +3822,7 @@ async function answerPreview(state: StubState, route: Route) {
       previewHash: `${productVariantId}`.padStart(64, "d") };
   });
   const blocked = rows.filter((row) => row.previewStatus === "blocked").length;
-  return route.fulfill({ json: { preview: { vendorId: 1, storeConnectionId, platform: "ebay", generatedAt: STAMP, rows,
+  return route.fulfill({ json: { preview: { vendorId: 1, storeConnectionId, platform, generatedAt: STAMP, rows,
     summary: { total: rows.length, ready: rows.length - blocked, blocked, warning: 0 } } } });
 }
 

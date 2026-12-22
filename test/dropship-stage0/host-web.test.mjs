@@ -10,6 +10,7 @@ import test from "node:test";
 import { withEmptyEchelonHost } from "../../scripts/dropship-stage0/postgres.mjs";
 import { checkShopifyOrders } from "./g02-shopify-orders.mjs";
 import { checkStripeWebhook } from "./g02-stripe-webhook.mjs";
+import { withVerificationMailbox } from "./isolation/smtp-sink.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const origin = "echelon.fixture.test";
@@ -36,12 +37,13 @@ async function request(port, path, headers = {}, payload) {
   const [res] = await response;
   let body = "";
   for await (const chunk of res) body += chunk;
-  return { status: res.statusCode, body, location: res.headers.location };
+  const cookie = res.headers["set-cookie"]?.[0]?.split(";")[0];
+  return { status: res.statusCode, body, location: res.headers.location, cookie };
 }
 
 // A signed uninstall for the right domain but a stale stored Shop ID must
 // leave the actual connection, credential and audit tables untouched.
-async function checkDeliveries({ port, database, secret, tokenKey, stripeSecret, sessionSecret }) {
+async function checkDeliveries({ port, database, secret, tokenKey, stripeSecret, nextVerificationCode }) {
   if (process.env.NODE_PG_FORCE_NATIVE) throw new Error("Stage 0 requires the JavaScript PostgreSQL driver");
   const { Client } = await import("pg");
   const client = new Client({ connectionString: database, ssl: false, connectionTimeoutMillis: 3000, statement_timeout: 3000 });
@@ -81,7 +83,7 @@ async function checkDeliveries({ port, database, secret, tokenKey, stripeSecret,
       WHERE c.shop_domain = $1 GROUP BY c.id`, [domain]);
     assert.deepEqual(result.rows, [{ status: "connected", tokens: 1, audits: 0 }]);
     const shopify = await checkShopifyOrders({
-      client, port, request, webhookSecret: secret, tokenKey, sessionSecret, apiSecret: secret,
+      client, port, request, webhookSecret: secret, tokenKey, nextVerificationCode, apiSecret: secret,
     });
     const stripe = await checkStripeWebhook({ client, port, request, secret: stripeSecret });
     return { shopify, stripe };
@@ -107,10 +109,10 @@ async function listener(child, audit) {
   throw new Error("Sandbox did not bind its private listener");
 }
 
-test("compiled private web host isolates Shopify orders, stale uninstalls and Stripe credits on redelivery",
-  async () => withEmptyEchelonHost(rehearse));
+test("compiled app verifies vendor login, Shopify consent, order ownership and Stripe redelivery",
+  async () => withEmptyEchelonHost(env => withVerificationMailbox(mailbox => rehearse(env, mailbox))));
 
-async function rehearse(env) {
+async function rehearse(env, mailbox) {
   const migration = spawnSync(process.execPath, ["--import", "tsx", "migrations/run-migrations.ts"], {
     cwd: root, env: { ...env, TSX_DISABLE_CACHE: "1" }, stdio: "ignore", windowsHide: true, timeout: 120_000,
   });
@@ -129,6 +131,7 @@ async function rehearse(env) {
     env: {
       ...env, STAGE0_WEB_BUNDLE: "1", STAGE0_AUDIT: audit, ECHELON_TEST_DATABASE_DISPOSABLE: "true",
       PORT: "0", NODE_ENV: "production", SESSION_SECRET: sessionSecret,
+      DROPSHIP_SANDBOX_SMTP_PORT: mailbox.port,
       DROPSHIP_MONITOR_TOKEN: token,
       DROPSHIP_SHOPIFY_SANDBOX_SHOPS: "vendor-a.myshopify.com:10,vendor-b.myshopify.com:20",
       DROPSHIP_SHOPIFY_WEBHOOK_SECRET: webhookSecret,
@@ -161,7 +164,8 @@ async function rehearse(env) {
     assert.equal(probe.status, 200);
     assert.equal(JSON.parse(probe.body).uncertainPayments, 0);
     deliveries = await checkDeliveries({
-      port, database: env.DATABASE_URL, secret: webhookSecret, tokenKey, stripeSecret, sessionSecret,
+      port, database: env.DATABASE_URL, secret: webhookSecret, tokenKey, stripeSecret,
+      nextVerificationCode: mailbox.nextVerificationCode,
     });
   } finally {
     if (child.pid && child.exitCode === null && !child.signalCode) child.kill("SIGKILL");
@@ -175,6 +179,7 @@ async function rehearse(env) {
     && !(event.decision === "local" && event.transport === "postgres"));
   const receipt = (route, method, outcome = "captured") => ({ decision: "receipt", route, method, outcome });
   assert.deepEqual(outbound, [
+    { decision: "local", transport: "mailbox" }, { decision: "local", transport: "mailbox" },
     receipt("shopify-token", "POST"), receipt("shopify-identity", "POST"), receipt("shopify-topics", "POST"),
     receipt("shopify-b", "POST", "wrong_identity"),
     receipt("shopify-a", "POST"), receipt("shopify-a", "POST"),
@@ -187,5 +192,5 @@ async function rehearse(env) {
   console.log(JSON.stringify({ code: "STAGE0_WEB", host: loopback, listeners: 1,
     probes: 8 + deliveries.shopify.probes + deliveries.stripe.probes, staleUninstall: "refused",
     ...deliveries, simulatedRequests: outbound.filter(event => event.decision === "receipt").length,
-    blockedMetadataCommands: 1, unexpected: 0 }));
+    capturedVerificationEmails: 2, blockedMetadataCommands: 1, unexpected: 0 }));
 }

@@ -341,7 +341,7 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
     verifyEmailStepUp,
     verifyPasskeyStepUp,
   } = useDropshipAuth();
-  const [platform, setPlatform] = useState<DropshipStorePlatform>("ebay");
+  const [chosenPlatform, setChosenPlatform] = useState<DropshipStorePlatform | null>(null);
   const [shopDomain, setShopDomain] = useState("");
   const [emailCodeSent, setEmailCodeSent] = useState(false);
   const [oauthIntent, setOauthIntent] = useState<DropshipStoreOAuthIntent>("connect");
@@ -366,12 +366,29 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
     queryFn: () => fetchJson<DropshipStoreConnectionListResponse>("/api/dropship/store-connections"),
     enabled: !!principal,
   });
-  const reconnectableConnections = storeConnectionsQuery.data?.connections.filter(canReconnectStoreConnection) ?? [];
-  const selectedPlatformConnection = reconnectableConnections.find((connection) => (
-    connection.platform === platform && canReconnectStoreConnection(connection)
-  )) ?? null;
-  const occupiedConnection = reconnectableConnections[0] ?? null;
-  const canConnectStore = onboarding.storeConnections.canConnectStore;
+  const connections = storeConnectionsQuery.data?.connections ?? [];
+  const occupied = connections.filter(connection => connection.status !== "disconnected");
+  const occupiedConnection = occupied[0] ?? null;
+  const enabledPlatforms: readonly DropshipStorePlatform[] = onboarding.storeConnections.enabledPlatforms ?? ["ebay"];
+  const shopifyLaunchEnabled = enabledPlatforms.includes("shopify");
+  const canAuthorize = storeConnectionsQuery.isSuccess
+    && ["active", "onboarding"].includes(onboarding.vendor.status)
+    && onboarding.vendor.entitlementStatus === "active";
+  const canAdd = canAuthorize && onboarding.storeConnections.canConnectStore
+    && occupied.length < onboarding.storeConnections.includedLimit
+    && !connections.some(connection => connection.withdrawal);
+  const reconnectableConnections = occupied.filter(connection => canAuthorize
+    && enabledPlatforms.includes(connection.platform) && canReconnectStoreConnection(connection));
+  const available = enabledPlatforms.filter(candidate => canAdd
+    && !occupied.some(connection => connection.platform === candidate));
+  const selectable = (candidate: DropshipStorePlatform) => available.includes(candidate)
+    || reconnectableConnections.some(connection => connection.platform === candidate);
+  const ebaySelectable = selectable("ebay");
+  const shopifySelectable = selectable("shopify");
+  // Prefer a vacant platform, then keep an explicit choice even when both slots are full.
+  const platform = chosenPlatform ?? available[0] ?? reconnectableConnections[0]?.platform ?? "ebay";
+  const canConnectStore = available.includes(platform);
+  const selectedPlatformConnection = reconnectableConnections.find(connection => connection.platform === platform) ?? null;
   const canReconnectSelectedPlatform = selectedPlatformConnection !== null;
   const canStartStoreOAuth = canConnectStore || canReconnectSelectedPlatform;
   const platformName = storePlatformName(platform);
@@ -385,23 +402,21 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
     : reconnectableConnections.find((connection) => (
         connection.storeConnectionId === oauthConfirmation.storeConnectionId
       )) ?? null;
-  const occupiedPlatform = occupiedConnection?.platform ?? null;
   const selectedShopifyDomain = platform === "shopify"
     ? shopDomain.trim() || selectedPlatformConnection?.shopDomain || ""
     : "";
   const shopifyDomainRequired = platform === "shopify" && !selectedShopifyDomain;
   const connectDisabled = !canStartStoreOAuth || shopifyDomainRequired || pendingAction !== null || (!principal?.hasPasskey && emailCodeSent && verificationCode.length !== 6);
-  const shopifyLaunchEnabled = onboarding.storeConnections.enabledPlatforms
-    ? onboarding.storeConnections.enabledPlatforms.includes("shopify")
-    : false;
-  const ebaySelectable = canConnectStore || reconnectableConnections.some((connection) => connection.platform === "ebay");
-  const shopifySelectable = (canConnectStore && shopifyLaunchEnabled)
-    || reconnectableConnections.some((connection) => connection.platform === "shopify");
-  useEffect(() => {
-    if (!canConnectStore && occupiedPlatform && platform !== occupiedPlatform) {
-      setPlatform(occupiedPlatform);
-    }
-  }, [canConnectStore, occupiedPlatform, platform]);
+  function selectPlatform(next: DropshipStorePlatform): void {
+    if (next === platform) return;
+    setChosenPlatform(next);
+    setEmailCodeSent(false);
+    setVerificationCode("");
+    setShopDomain("");
+    setOauthConfirmation(null);
+    setMessage("");
+    setError("");
+  }
   useEffect(() => {
     if (!emailCodeSent) {
       setOauthIntent(defaultOAuthIntent);
@@ -447,6 +462,11 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
     requestedIntent: DropshipStoreOAuthIntent,
     requestedStoreConnectionId: number | null,
   ) {
+    if (!canStartStoreOAuth || (requestedIntent === "connect" && !canConnectStore)) {
+      setError("Authorization for this marketplace is unavailable. Refresh your stores and try again.");
+      return;
+    }
+    setChosenPlatform(platform);
     setOauthIntent(requestedIntent);
     setOauthTargetStoreConnectionId(requestedStoreConnectionId);
     if (requestedIntent !== "connect") {
@@ -499,7 +519,9 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
           platform,
           intent: requestedIntent,
           storeConnectionId: requestedStoreConnectionId,
-          shopDomain: platform === "shopify" ? selectedShopifyDomain : shopDomain,
+          shopDomain: requestedIntent === "refresh_connection"
+            ? selectedPlatformConnection?.shopDomain ?? ""
+            : selectedShopifyDomain,
           returnTo: dropshipPortalPath("/onboarding"),
         }),
       );
@@ -541,7 +563,7 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
           <Alert className="mt-5 border-amber-200 bg-amber-50 text-amber-900">
             <AlertCircle className="h-4 w-4" />
             <AlertDescription>
-              Reconnect your eBay store before you start selling.
+              Reconnect your store before you start selling.
             </AlertDescription>
           </Alert>
         )}
@@ -550,9 +572,10 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
         <Button
           type="button"
           variant={platform === "ebay" ? "default" : "outline"}
-          className={platform === "ebay" ? "h-11 gap-2 bg-[#C060E0] hover:bg-[#a94bc9]" : "h-11 gap-2"}
+          className="h-11 gap-2"
+          aria-pressed={platform === "ebay"}
           disabled={!ebaySelectable || pendingAction !== null}
-          onClick={() => setPlatform("ebay")}
+          onClick={() => selectPlatform("ebay")}
         >
           <Store className="h-4 w-4" />
           eBay
@@ -561,9 +584,10 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
         <Button
           type="button"
           variant={platform === "shopify" ? "default" : "outline"}
-          className={platform === "shopify" ? "h-11 gap-2 bg-[#C060E0] hover:bg-[#a94bc9]" : "h-11 gap-2"}
+          className="h-11 gap-2"
+          aria-pressed={platform === "shopify"}
           disabled={!shopifySelectable || pendingAction !== null}
-          onClick={() => setPlatform("shopify")}
+          onClick={() => selectPlatform("shopify")}
         >
           <Store className="h-4 w-4" />
           Shopify
@@ -578,7 +602,7 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
 
       {!canConnectStore && occupiedConnection && !canReconnectSelectedPlatform && (
         <p className="mt-3 text-sm text-zinc-500">
-          {storePlatformName(platform)} is unavailable because the included connection is used by {storePlatformName(occupiedConnection.platform)}.
+          Check the connection status in Settings before authorizing a store.
         </p>
       )}
 
@@ -587,9 +611,10 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
           <Label htmlFor="dropship-shopify-domain">Shopify domain</Label>
           <Input
             id="dropship-shopify-domain"
+            disabled={pendingAction !== null || emailCodeSent}
             value={shopDomain}
             onChange={(event) => setShopDomain(event.target.value)}
-            placeholder="store-name.myshopify.com"
+            placeholder={selectedPlatformConnection?.shopDomain || "store-name.myshopify.com"}
             className="h-11"
           />
         </div>
@@ -657,16 +682,17 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
             : connectionDisplayName(selectedPlatformConnection),
         })}
       </Button>
-      {selectedPlatformConnection && defaultOAuthIntent === "refresh_connection" && (
+      {selectedPlatformConnection && !emailCodeSent && (
         <Button
           type="button"
           variant="outline"
           disabled={connectDisabled}
           className="mt-3 h-10 w-full gap-2"
-          onClick={() => requestOAuth("change_store", selectedPlatformConnection.storeConnectionId)}
+          onClick={() => requestOAuth(defaultOAuthIntent === "refresh_connection" ? "change_store" : "refresh_connection",
+            selectedPlatformConnection.storeConnectionId)}
         >
           <Store className="h-4 w-4" />
-          Change {platformName} store
+          {defaultOAuthIntent === "refresh_connection" ? `Change ${platformName} store` : `Refresh ${platformName} connection`}
         </Button>
       )}
       {oauthConfirmation && confirmationConnection && (
@@ -692,7 +718,7 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
 }
 
 function canReconnectStoreConnection(connection: DropshipStoreConnectionProfileResponse): boolean {
-  return ["connected", "needs_reauth", "refresh_failed", "disconnected"].includes(connection.status);
+  return !connection.withdrawal && ["connected", "needs_reauth", "refresh_failed"].includes(connection.status);
 }
 
 function ConnectedStoreSummary({ connection }: { connection: DropshipStoreConnectionProfileResponse }) {
@@ -741,7 +767,7 @@ function storeConnectPanelSubtitle(input: {
     return `${input.onboarding.storeConnections.launchReadyConnectedCount} launch-ready / ${input.onboarding.storeConnections.includedLimit} included connection(s)`;
   }
   if (!input.canConnectStore && input.occupiedConnection) {
-    return `Included connection used by ${storePlatformName(input.occupiedConnection.platform)}`;
+    return "Store authorization is currently unavailable.";
   }
   return "Choose a marketplace to authorize.";
 }
@@ -752,7 +778,7 @@ function storeConnectPanelBadgeLabel(input: {
 }): string {
   if (input.selectedPlatformConnection?.launchReady) return "Launch ready";
   if (input.selectedPlatformConnection) return "Needs attention";
-  return input.canConnectStore ? "Available" : "Slot used";
+  return input.canConnectStore ? "Available" : "Unavailable";
 }
 
 function storeConnectPanelBadgeTone(input: {

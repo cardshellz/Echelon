@@ -34,7 +34,7 @@ async function provision(client, tokenKey, consentStore) {
       WHERE id = $1`, [store.vendor_id]);
     await client.query(`
       UPDATE dropship.dropship_store_connections
-      SET external_account_id = $2, setup_status = 'ready', access_token_ref = $3 WHERE id = $1`,
+      SET external_account_id = $2, setup_status = 'attention_required', access_token_ref = $3 WHERE id = $1`,
     [store.id, shop.shopId, sealed.tokenRef]);
     await client.query(`
       INSERT INTO dropship.dropship_store_connection_tokens
@@ -121,13 +121,13 @@ async function verifyEffects(client, expected, consentStore) {
   assert.deepEqual(audits.rows, [...consentAudits, ...orderAudits]);
 }
 
-export async function checkShopifyOrders({ client, port, request, webhookSecret, tokenKey, sessionSecret, apiSecret }) {
-  const consent = await checkShopifyConsent({ client, port, request, sessionSecret, apiSecret });
+export async function checkShopifyOrders({ client, port, request, webhookSecret, tokenKey, nextVerificationCode, apiSecret }) {
+  const consent = await checkShopifyConsent({ client, port, request, nextVerificationCode, apiSecret });
   const stores = await provision(client, tokenKey, consent.store);
-  const baseline = await unchangedTables(client);
+  const blocked = await unchangedTables(client);
   for (const table of ["dropship.dropship_wallet_ledger",
     "wms.orders", "wms.outbound_shipments", "shipping.shipments"]) {
-    assert.equal(baseline[table].rows, 0, table);
+    assert.equal(blocked[table].rows, 0, table);
   }
   const expected = [];
   let probes = consent.receipt.probes;
@@ -140,6 +140,18 @@ export async function checkShopifyOrders({ client, port, request, webhookSecret,
     }, payload);
   }
   await verifyEffects(client, expected, consent.store);
+  // Use the same signed order again below after restoring the fixture. A
+  // setup outage must not create a permanent rejection or start cancellation.
+  const deferred = await deliver(shops[0], paidOrder(shops[0].orderId));
+  assert.equal(deferred.status, 503);
+  assert.equal(JSON.parse(deferred.body).error.code, "DROPSHIP_SANDBOX_ORDER_CHECK_UNAVAILABLE");
+  await verifyEffects(client, expected, consent.store);
+  assert.deepEqual(await unchangedTables(client), blocked);
+  const restored = await client.query(`
+    UPDATE dropship.dropship_store_connections SET setup_status = 'ready'
+    WHERE id = $1 AND vendor_id = $2 AND setup_status = 'attention_required'`, [stores[0].id, stores[0].vendor_id]);
+  assert.equal(restored.rowCount, 1);
+  const baseline = await unchangedTables(client);
   for (const shop of shops) {
     const body = paidOrder(shop.orderId);
     const bad = await deliver(shop, body, body + " ");
@@ -171,6 +183,7 @@ export async function checkShopifyOrders({ client, port, request, webhookSecret,
     await verifyEffects(client, expected, consent.store);
     assert.deepEqual(await unchangedTables(client), baseline);
   }
-  return { probes, consent: consent.receipt, received: expected.length, replays: 2, badSignatures: 2, wrongStore: "refused",
+  return { probes, consent: consent.receipt, setupOutage: "deferred", received: expected.length,
+    replays: 2, badSignatures: 2, wrongStore: "refused",
     inAppNotices: 2, orderAudits: 6, consentAudits: 3, walletEntries: 0, warehouseOrders: 0 };
 }

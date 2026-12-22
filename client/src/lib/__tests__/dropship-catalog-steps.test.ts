@@ -494,9 +494,9 @@ describe("catalog store choice", () => {
   const shopify = connection({ storeConnectionId: 3, platform: "shopify", externalDisplayName: "Test Shop" });
   const notReady = connection({ storeConnectionId: 7, launchReady: false });
 
-  it("lists launch-ready stores only, and never lets a store on another platform be chosen", () => {
+  it("offers launch-ready eBay and Shopify stores", () => {
     expect(catalogStoreOptions([shopify, notReady, ebay])).toEqual([
-      { storeConnectionId: 3, name: "Test Shop", platform: "shopify", selectable: false },
+      { storeConnectionId: 3, name: "Test Shop", platform: "shopify", selectable: true },
       { storeConnectionId: 5, name: "Marz Cards", platform: "ebay", selectable: true },
     ]);
   });
@@ -515,14 +515,14 @@ describe("catalog store choice", () => {
     expect(catalogStoreOwnName(null)).toBeNull();
   });
 
-  it("uses the preferred store while it can be chosen, else the first eBay store, else none", () => {
+  it("requires a platform choice and never redirects a missing selection", () => {
     const options = catalogStoreOptions([shopify, ebay, secondEbay]);
-    expect(chooseCatalogStore(options, null)).toBe(5);
+    expect(chooseCatalogStore(options, null)).toBeNull();
     expect(chooseCatalogStore(options, 9)).toBe(9);
-    // A remembered store that is gone, not ready or not eBay falls back to the first eBay store.
-    expect(chooseCatalogStore(options, 3)).toBe(5);
-    expect(chooseCatalogStore(options, 42)).toBe(5);
-    expect(chooseCatalogStore(catalogStoreOptions([shopify]), 3)).toBeNull();
+    expect(chooseCatalogStore(options, 3)).toBe(3);
+    expect(chooseCatalogStore(options, 42)).toBeNull();
+    expect(chooseCatalogStore(catalogStoreOptions([ebay]), 3)).toBeNull();
+    expect(chooseCatalogStore(catalogStoreOptions([shopify]), 3)).toBe(3);
     expect(chooseCatalogStore([], null)).toBeNull();
   });
 });

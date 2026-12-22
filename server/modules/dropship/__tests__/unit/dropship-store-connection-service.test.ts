@@ -91,6 +91,44 @@ describe("dropship store connection domain", () => {
 });
 
 describe("PgDropshipStoreConnectionRepository", () => {
+  describe("sandbox Shopify setup results", () => {
+    beforeEach(() => { vi.stubEnv("DROPSHIP_REQUIRE_SANDBOX", "true"); });
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    for (const outcome of ["success", "failure"]) {
+      it.each([
+        { expectedAccessTokenRef: "previous-ref", status: "connected" },
+        { expectedAccessTokenRef: undefined, status: "connected" },
+        { expectedAccessTokenRef: "access-ref", status: "disconnected" },
+      ])("rolls back a stale or unproven " + outcome + " under the connection lock %#", async change => {
+        const row = makeStoreConnectionRow({ platform: "shopify", status: change.status, setup_status: "pending" });
+        const query = vi.fn(async (sql: string, _params?: unknown[]) => ({
+          rows: sql.includes("FOR UPDATE") ? [row] : [],
+        }));
+        const release = vi.fn();
+        const repository = new PgDropshipStoreConnectionRepository({
+          connect: async () => ({ query, release }),
+        } as unknown as Pool);
+        const input = {
+          vendorId: 10, storeConnectionId: 20, platform: "shopify" as const,
+          expectedAccessTokenRef: change.expectedAccessTokenRef,
+        };
+        const operation = outcome === "success"
+          ? repository.recordPostConnectSetupSucceeded({ ...input, completedAt: now })
+          : repository.recordPostConnectSetupFailed({
+              ...input, failedAt: now, message: "setup failed", errorCode: "SETUP_FAILED", retryable: false,
+            });
+        await expect(operation).rejects.toMatchObject({
+          code: "DROPSHIP_STORE_OAUTH_TARGET_CHANGED", context: { retryable: false },
+        });
+        expect(query.mock.calls).toEqual([
+          ["BEGIN"], [expect.stringMatching(/access_token_ref[\s\S]*FOR UPDATE/), [10, 20]], ["ROLLBACK"],
+        ]);
+        expect(release).toHaveBeenCalledTimes(1);
+      });
+    }
+  });
+
   it("counts unhealthy launch-blocking connections as active store slots", async () => {
     const queries: Array<{ sql: string; params: unknown[] }> = [];
     const release = () => undefined;
@@ -144,6 +182,10 @@ describe("PgDropshipStoreConnectionRepository", () => {
       queries.push({ sql, params });
       const sqlText = String(sql);
 
+      if (sqlText.includes("SELECT status, included_store_connections FROM dropship.dropship_vendors")) {
+        expect(params).toEqual([10]);
+        return { rows: [{ status: "active", included_store_connections: 1 }] };
+      }
       if (sqlText.includes("FROM dropship.dropship_store_connections") && sqlText.includes("FOR UPDATE")) {
         return {
           rows: [makeStoreConnectionRow({
@@ -154,8 +196,8 @@ describe("PgDropshipStoreConnectionRepository", () => {
           })],
         };
       }
-      if (sqlText.includes("SELECT COUNT(*) AS count")) {
-        return { rows: [{ count: "1" }] };
+      if (sqlText.includes("SELECT id, platform FROM dropship.dropship_store_connections")) {
+        return { rows: [{ id: 21, platform: "ebay" }] };
       }
       if (sqlText.includes("UPDATE dropship.dropship_store_connections")) {
         return {
@@ -239,6 +281,9 @@ describe("PgDropshipStoreConnectionRepository", () => {
     const query = async (sql: string, params: unknown[] = []) => {
       queries.push({ sql, params });
       const sqlText = String(sql);
+      if (sqlText.includes("SELECT status, included_store_connections FROM dropship.dropship_vendors")) {
+        return { rows: [{ status: "active", included_store_connections: 1 }] };
+      }
       if (sqlText.includes("WHERE vendor_id = $1 AND id = $2")) {
         return {
           rows: [makeStoreConnectionRow({
@@ -352,29 +397,43 @@ describe("Shopify vendor portal callback", () => {
 
   afterEach(() => vi.unstubAllEnvs());
 
-  async function startConnection() {
+  async function startConnection(options: { partnerDevelopment?: boolean; refresh?: boolean } = {}) {
     vi.stubEnv("DROPSHIP_PORTAL_URL", portal);
     const repository = new FakeStoreConnectionRepository();
     const providerFetch = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json({ access_token: "fixture-token" }))
+      .mockResolvedValueOnce(Response.json({
+      access_token: "fixture-token",
+      refresh_token: "fixture-refresh-token", expires_in: 3600, refresh_token_expires_in: 7776000,
+      scope: "write_orders,write_products,read_publications,write_inventory,read_locations,write_merchant_managed_fulfillment_orders,read_returns",
+    }))
       .mockResolvedValueOnce(Response.json({ data: { shop: {
-        id: "gid://shopify/Shop/123", myshopifyDomain: shop, plan: { partnerDevelopment: false },
+        id: "gid://shopify/Shop/123", myshopifyDomain: shop, plan: { partnerDevelopment: options.partnerDevelopment ?? false },
       } } }));
     const shopify = new ShopifyDropshipOAuthProvider({
       apiKey: "fixture-key", apiSecret, redirectUri: portal + "/api/dropship/store-connections/oauth/callback",
       apiVersion: "2026-04",
-    }, providerFetch);
+    }, providerFetch, { now: () => now });
     const service = new DropshipStoreConnectionService({
       vendorProvisioning: new FakeVendorProvisioningService() as unknown as DropshipVendorProvisioningService,
       repository,
       dropshipOmsWarehouses: { listEnabledWarehouseIds: async () => [3] },
       oauthProviders: { ebay: new FakeOAuthProvider("ebay"), shopify },
+      postConnectProvider: new FakePostConnectProvider(),
       stateSigner: new HmacDropshipOAuthStateSigner("fixture-only-store-oauth-state-signing-key"),
       tokenCipher: new FakeTokenCipher(),
       clock: { now: () => now },
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     });
-    const started = await service.startOAuth("member-1", { platform: "shopify", shopDomain: shop, returnTo: "/settings" });
+    if (options.refresh) {
+      repository.connections = [makeConnection({
+        storeConnectionId: 21, status: "connected", platform: "shopify", shopDomain: shop,
+        providerEnvironment: "production", externalAccountId: "123",
+      })];
+    }
+    const started = await service.startOAuth("member-1", {
+      platform: "shopify", shopDomain: shop, returnTo: "/settings",
+      ...(options.refresh ? { intent: "refresh_connection", storeConnectionId: 21 } as const : {}),
+    });
     const state = new URL(started.authorizationUrl).searchParams.get("state");
     if (!state) throw new Error("Shopify authorization URL is missing state");
     // Sign the provider's fields only, including an unfamiliar extension key.
@@ -390,6 +449,66 @@ describe("Shopify vendor portal callback", () => {
     }
     return { callback, repository, providerFetch };
   }
+
+  it("rejects stale callbacks under the grant lock before retiring a token", async () => {
+    const { callback, repository, providerFetch } = await startConnection({ refresh: true });
+    const stale = vi.fn(async () => {
+      throw new DropshipError("DROPSHIP_STORE_OAUTH_TARGET_CHANGED", "The connection changed.");
+    });
+    const lockedRepository: DropshipStoreConnectionRepository = repository;
+    lockedRepository.withShopifyGrantLock = stale;
+    expect(await callback("member-1")).toBe(portal + "/settings?storeConnection=error&error=DROPSHIP_STORE_OAUTH_TARGET_CHANGED");
+    expect(stale).toHaveBeenCalledWith(shop, expect.any(Function), {
+      vendorId: 10, targetStoreConnectionId: 21, updatedAt: repository.connections[0].updatedAt,
+    });
+    expect(providerFetch).not.toHaveBeenCalled();
+    expect(repository.lastConnectInput).toBeNull();
+  });
+
+  it("refreshes the approved development shop using the exact production connection target", async () => {
+    vi.stubEnv("DROPSHIP_SHOPIFY_TEST_STORE", `10:${shop}:123`);
+    const { callback, repository } = await startConnection({ partnerDevelopment: true, refresh: true });
+    const success = vi.spyOn(repository, "recordPostConnectSetupSucceeded");
+    expect(await callback("member-1")).toBe(portal + "/settings?storeConnection=connected");
+    expect(success).toHaveBeenCalledExactlyOnceWith({
+      vendorId: 10, storeConnectionId: 21, platform: "shopify", completedAt: now,
+      expectedAccessTokenRef: "shopify-access-ref",
+    });
+    expect(repository.lastConnectInput).toMatchObject({
+      vendorId: 10, platform: "shopify", shopDomain: shop, externalAccountId: "123",
+      providerEnvironment: "production", oauthIntent: "refresh_connection", targetStoreConnectionId: 21,
+      config: { tokenMetadata: { partnerDevelopment: true, clientId: "fixture-key" } },
+      accessTokenRef: "shopify-access-ref", refreshTokenRef: "shopify-refresh-ref",
+      tokenExpiresAt: new Date(now.getTime() + 3_600_000),
+      tokenRecords: [
+        { tokenKind: "access", expiresAt: new Date(now.getTime() + 3_600_000) },
+        { tokenKind: "refresh", expiresAt: new Date(now.getTime() + 7_776_000_000) },
+      ],
+    });
+  });
+
+  it.each([`11:${shop}:123`, "10:another.myshopify.com:123"])("refuses a mismatched site target before OAuth (%s)", async target => {
+    vi.stubEnv("DROPSHIP_SHOPIFY_TEST_STORE", target);
+    await expect(startConnection()).rejects.toMatchObject({ code: "DROPSHIP_SHOPIFY_SHOP_IDENTITY_INVALID" });
+  });
+
+  it("rechecks the approved vendor before exchanging a signed callback", async () => {
+    vi.stubEnv("DROPSHIP_SHOPIFY_TEST_STORE", `10:${shop}:123`);
+    const { callback, repository, providerFetch } = await startConnection({ partnerDevelopment: true });
+    vi.stubEnv("DROPSHIP_SHOPIFY_TEST_STORE", `11:${shop}:123`);
+    expect(await callback("member-1")).toBe(portal + "/settings?storeConnection=error&error=DROPSHIP_SHOPIFY_SHOP_IDENTITY_INVALID");
+    expect(providerFetch).not.toHaveBeenCalled();
+    expect(repository.lastConnectInput).toBeNull();
+  });
+
+  it.each([["123", false], ["456", true]] as const)("rejects an unverified grant for shop %s, development %s",
+    async (shopId, partnerDevelopment) => {
+      vi.stubEnv("DROPSHIP_SHOPIFY_TEST_STORE", `10:${shop}:${shopId}`);
+      const { callback, repository, providerFetch } = await startConnection({ partnerDevelopment });
+      expect(await callback("member-1")).toBe(portal + "/settings?storeConnection=error&error=DROPSHIP_SHOPIFY_SHOP_IDENTITY_INVALID");
+      expect(providerFetch).toHaveBeenCalledTimes(2);
+      expect(repository.lastConnectInput).toBeNull();
+    });
 
   it("rejects a different member before exchange and accepts the original member's signed callback", async () => {
     const { callback, repository, providerFetch } = await startConnection();
@@ -435,7 +554,11 @@ describe("DropshipStoreConnectionService", () => {
     shopifyOAuthProvider = new FakeOAuthProvider("shopify");
     logs = [];
     dropshipOmsWarehouses = { enabledWarehouseIds: [3], listEnabledWarehouseIds: vi.fn(async () => dropshipOmsWarehouses.enabledWarehouseIds) };
-    service = new DropshipStoreConnectionService({
+    service = makeService(postConnectProvider);
+  });
+
+  function makeService(setup?: FakePostConnectProvider) {
+    return new DropshipStoreConnectionService({
       vendorProvisioning: vendorProvisioning as unknown as DropshipVendorProvisioningService,
       repository,
       dropshipOmsWarehouses,
@@ -445,7 +568,7 @@ describe("DropshipStoreConnectionService", () => {
       },
       stateSigner,
       tokenCipher: new FakeTokenCipher(),
-      postConnectProvider,
+      postConnectProvider: setup,
       notificationSender,
       clock: { now: () => now },
       logger: {
@@ -455,7 +578,7 @@ describe("DropshipStoreConnectionService", () => {
       },
       disconnectGraceHours: 72,
     });
-  });
+  }
 
   it("starts OAuth with signed vendor state and normalized shop domain", async () => {
     const result = await service.startOAuth("member-1", {
@@ -1216,6 +1339,78 @@ describe("DropshipStoreConnectionService", () => {
 
     expect(shopifyOAuthProvider.exchangeCalls).toHaveLength(0);
     expect(repository.lastConnectInput).toBeNull();
+  });
+
+  describe("sandbox Shopify OAuth completion", () => {
+    const errorCode = "DROPSHIP_SHOPIFY_SANDBOX_WEBHOOK_INVALID";
+    const callback = { state: "signed", code: "auth-code", platform: "shopify", shop: "vendor-test.myshopify.com" } as const;
+
+    beforeEach(() => {
+      vi.stubEnv("DROPSHIP_REQUIRE_SANDBOX", "true");
+      vi.stubEnv("DROPSHIP_SANDBOX_ORIGIN", "https://echelon.fixture.test");
+      stateSigner.payload = {
+        version: 1, vendorId: 10, memberId: "member-1", platform: "shopify", shopDomain: callback.shop,
+        nonce: "nonce", issuedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 60000).toISOString(),
+        returnTo: "/settings",
+      };
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+      expect(JSON.stringify(logs)).not.toContain("shopify-access-ref");
+    });
+
+    it("requires a setup provider before exchange", async () => {
+      await expect(makeService().completeOAuthCallback(callback)).rejects.toMatchObject({ code: errorCode });
+      expect(shopifyOAuthProvider.exchangeCalls).toHaveLength(0);
+      expect(repository.lastConnectInput).toBeNull();
+    });
+
+    it("binds the ready result to the sealed access reference without returning it", async () => {
+      const success = vi.spyOn(repository, "recordPostConnectSetupSucceeded");
+      const result = await service.completeOAuthCallback(callback);
+      expect(success).toHaveBeenCalledExactlyOnceWith({
+        vendorId: 10, storeConnectionId: 20, platform: "shopify", completedAt: now,
+        expectedAccessTokenRef: "shopify-access-ref",
+      });
+      expect(result.connection).toMatchObject({ launchReady: true, setupStatus: "ready" });
+      expect(JSON.stringify(result)).not.toContain("shopify-access-ref");
+      expect(postConnectProvider.calls[0]).not.toHaveProperty("expectedAccessTokenRef");
+    });
+
+    it.each([true, false])("refuses a provider failure even if recording it fails (%s)", async failWrite => {
+      const failed = vi.spyOn(repository, "recordPostConnectSetupFailed");
+      if (failWrite) failed.mockRejectedValueOnce(new Error("shopify-access-ref"));
+      postConnectProvider.error = new Error("shopify-access-ref");
+      await expect(service.completeOAuthCallback(callback)).rejects.toMatchObject({ code: errorCode });
+      expect(failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        expectedAccessTokenRef: "shopify-access-ref", errorCode,
+      }));
+      expect(failed.mock.calls[0][0].message).not.toContain("shopify-access-ref");
+      expect(repository.connections[0].setupStatus).toBe(failWrite ? "pending" : "attention_required");
+    });
+
+    it("does not record a second result or report success when the setup proof cannot be saved", async () => {
+      vi.spyOn(repository, "recordPostConnectSetupSucceeded").mockRejectedValueOnce(new Error("shopify-access-ref"));
+      const failed = vi.spyOn(repository, "recordPostConnectSetupFailed");
+      await expect(service.completeOAuthCallback(callback)).rejects.toMatchObject({ code: errorCode });
+      expect(failed).not.toHaveBeenCalled();
+      expect(repository.connections[0].setupStatus).toBe("pending");
+    });
+
+    it("redirects to a safe failure when another blocker prevents readiness", async () => {
+      vi.spyOn(repository, "recordPostConnectSetupSucceeded").mockResolvedValueOnce(makeConnection({
+        platform: "shopify", setupStatus: "attention_required", launchReady: false,
+      }));
+      const redirect = vi.fn();
+      const req = { query: callback, session: { dropship: { memberId: "member-1" } } };
+      await handleDropshipOAuthCallback(req as unknown as Request, { redirect } as unknown as ExpressResponse,
+        { kind: "portal", service });
+      expect(redirect).toHaveBeenCalledExactlyOnceWith(
+        "https://echelon.fixture.test/dropship-portal/settings?storeConnection=error&error=" + errorCode,
+      );
+      expect(postConnectProvider.calls).toHaveLength(1);
+    });
   });
 
   it("runs post-connect setup with the live access token after the store is persisted", async () => {

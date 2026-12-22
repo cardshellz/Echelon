@@ -11,6 +11,7 @@ import { DropshipError } from "../../domain/errors";
 import { PgDropshipEbayOrderIntakeRepository } from "../../infrastructure/dropship-ebay-order-intake.repository";
 import { PgDropshipNotificationRepository } from "../../infrastructure/dropship-notification.repository";
 import { PgDropshipOrderIntakeHealthRepository } from "../../infrastructure/dropship-order-intake-health.repository";
+import { PgDropshipStoreConnectionRepository } from "../../infrastructure/dropship-store-connection.repository";
 import { PgDropshipOrderCancellationRepository } from "../../infrastructure/dropship-order-cancellation.repository";
 import { hasOpenStoreSetupBlockers } from "../../infrastructure/dropship-store-setup-blockers";
 import {
@@ -69,6 +70,9 @@ describeDatabase.sequential("eBay dropship order intake store selection and reco
         id integer PRIMARY KEY, vendor_id integer NOT NULL, platform varchar(30) NOT NULL,
         external_display_name varchar(255), shop_domain varchar(255), external_account_id text, config jsonb,
         access_token_ref text, refresh_token_ref text,
+        provider_environment text, external_account_identity_scheme text, external_account_verified_at timestamptz,
+        token_expires_at timestamptz, disconnect_reason text, disconnected_at timestamptz, grace_ends_at timestamptz,
+        last_inventory_sync_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(),
         status varchar(30) NOT NULL, setup_status varchar(30) NOT NULL DEFAULT 'pending',
         last_sync_at timestamptz, last_order_sync_at timestamptz,
         updated_at timestamptz NOT NULL DEFAULT now()
@@ -525,15 +529,63 @@ describeDatabase.sequential("eBay dropship order intake store selection and reco
     expect(attempts).toEqual([]);
   });
 
-  it("stops a Shopify reauthorization during intake and admits one order after a fresh lookup", async () => {
+  it.each(["success", "failure"] as const)("discards stale Shopify setup %s after a concurrent grant rotation", async outcome => {
+    await pool!.query(qualify(`INSERT INTO dropship.dropship_store_connections
+      (id, vendor_id, platform, status, setup_status, shop_domain, access_token_ref)
+      VALUES (22, 10, 'shopify', 'connected', 'pending', 'vendor-a.myshopify.com', 'before-rotation')`));
+    const connection = await pool!.connect();
+    const repository = new PgDropshipStoreConnectionRepository(makeScopedPool(pool!, qualify));
+    const scope = {
+      vendorId: 10, storeConnectionId: 22, platform: "shopify" as const, expectedAccessTokenRef: "before-rotation",
+    };
+    try {
+      await connection.query("BEGIN");
+      const rotation = await connection.query(qualify(`
+        UPDATE dropship.dropship_store_connections SET access_token_ref = 'after-rotation'
+        WHERE id = 22 RETURNING pg_backend_pid() AS locker`));
+      const write = outcome === "success"
+        ? repository.recordPostConnectSetupSucceeded({ ...scope, completedAt: now })
+        : repository.recordPostConnectSetupFailed({
+          ...scope, failedAt: now, message: "test failure", errorCode: "G02_TEST", retryable: false,
+        });
+      // Observe real lock contention instead of assuming a timer scheduled
+      // the callback before the rotation committed.
+      const result = write.then(() => "unexpected_write", (error: unknown) => error);
+      try {
+        await vi.waitFor(async () => {
+          const blockers = await pool!.query(`SELECT EXISTS (
+            SELECT FROM pg_stat_activity WHERE datname = current_database()
+              AND $1::int = ANY(pg_blocking_pids(pid))
+          ) AS waiting`, [rotation.rows[0].locker]);
+          expect(blockers.rows[0].waiting).toBe(true);
+        }, { timeout: 3000, interval: 20 });
+        await connection.query("COMMIT");
+        expect(await result).toMatchObject({ code: "DROPSHIP_STORE_OAUTH_TARGET_CHANGED" });
+      } catch (error) {
+        await connection.query("ROLLBACK");
+        await result;
+        throw error;
+      }
+    } finally {
+      connection.release(true);
+    }
+    expect(await one("SELECT setup_status, access_token_ref FROM dropship.dropship_store_connections WHERE id = 22"))
+      .toEqual({ setup_status: "pending", access_token_ref: "after-rotation" });
+    expect(await rows("SELECT id FROM dropship.dropship_store_setup_checks")).toEqual([]);
+    expect(await rows("SELECT entity_id FROM dropship.dropship_audit_events")).toEqual([]);
+  });
+
+  it.each(["reauthorization", "development shop setup failure"] as const)(
+    "stops a Shopify %s during intake and admits one order after a fresh lookup", async interruption => {
+    const development = interruption === "development shop setup failure";
     const grant = {
       shopDomain: "vendor-a.myshopify.com", externalAccountId: "100",
-      accessTokenRef: "original-ref", partnerDevelopment: false,
+      accessTokenRef: "original-ref", partnerDevelopment: development,
     };
     await pool!.query(qualify(`INSERT INTO dropship.dropship_store_connections
       (id, vendor_id, platform, status, setup_status, shop_domain, external_account_id, access_token_ref, config)
-      VALUES (22, 10, 'shopify', 'connected', 'ready', $1, $2, $3, '{"tokenMetadata":{"partnerDevelopment":false}}')`),
-    [grant.shopDomain, grant.externalAccountId, grant.accessTokenRef]);
+      VALUES (22, 10, 'shopify', 'connected', 'ready', $1, $2, $3, $4::jsonb)`),
+    [grant.shopDomain, grant.externalAccountId, grant.accessTokenRef, { tokenMetadata: { partnerDevelopment: development } }]);
     const repository = new PgDropshipOrderIntakeRepository(makeScopedPool(pool!, qualify));
     const service = new DropshipOrderIntakeService({
       repository, clock: { now: () => now }, logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -545,7 +597,11 @@ describeDatabase.sequential("eBay dropship order intake store selection and reco
     };
     const write = repository.recordMarketplaceIntake.bind(repository);
     vi.spyOn(repository, "recordMarketplaceIntake").mockImplementationOnce(async admission => {
-      await pool!.query(qualify(`UPDATE dropship.dropship_store_connections SET access_token_ref = 'new-ref' WHERE id = 22`));
+      if (development) {
+        await pool!.query(qualify(`UPDATE dropship.dropship_store_connections SET setup_status = 'attention_required' WHERE id = 22`));
+      } else {
+        await pool!.query(qualify(`UPDATE dropship.dropship_store_connections SET access_token_ref = 'new-ref' WHERE id = 22`));
+      }
       return write(admission);
     });
     await expect(service.recordMarketplaceOrder(input, grant)).rejects.toMatchObject({
@@ -553,7 +609,10 @@ describeDatabase.sequential("eBay dropship order intake store selection and reco
     });
     expect(await rows("SELECT id FROM dropship.dropship_order_intake")).toEqual([]);
     expect(await rows("SELECT entity_id FROM dropship.dropship_audit_events")).toEqual([]);
-    const refreshed = { ...grant, accessTokenRef: "new-ref" };
+    if (development) {
+      await pool!.query(qualify(`UPDATE dropship.dropship_store_connections SET setup_status = 'ready' WHERE id = 22`));
+    }
+    const refreshed = development ? grant : { ...grant, accessTokenRef: "new-ref" };
     const created = await service.recordMarketplaceOrder(input, refreshed);
     expect(created).toMatchObject({ action: "created", intake: { status: "received" } });
     expect(await service.recordMarketplaceOrder(input, refreshed)).toMatchObject({

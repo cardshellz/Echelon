@@ -94,6 +94,8 @@ import { usePaymentHoldClock } from "@/lib/use-payment-hold-clock";
 import { PaymentHoldDeadline } from "./PaymentHoldDeadline";
 import { DropshipPortalShell } from "./DropshipPortalShell";
 
+import { ShopifyTestReceipts } from "./ShopifyTestReceipts";
+
 const statusOptions = ["all", ...allDropshipOpsOrderIntakeStatuses];
 
 const acceptanceStatuses = new Set(["received", "retrying", "failed", "payment_hold", "processing"]);
@@ -128,6 +130,7 @@ export default function DropshipPortalOrders() {
     queryKey: [ordersUrl],
     queryFn: () => fetchJson<DropshipOrderListResponse>(ordersUrl),
   });
+  const shopifyTests = ordersQuery.data?.shopifyTests;
   const orderDetailQuery = useQuery<DropshipVendorOrderDetailResponse>({
     queryKey: ["dropship-order-detail", selectedIntakeId],
     queryFn: () => fetchJson<DropshipVendorOrderDetailResponse>(`/api/dropship/orders/${selectedIntakeId}`),
@@ -260,6 +263,17 @@ export default function DropshipPortalOrders() {
           </div>
         </div>
 
+        {shopifyTests !== undefined && (
+          <>
+            <ShopifyTestReceipts
+              panel={ordersQuery.isError ? { status: "unavailable" } : shopifyTests}
+              refreshing={ordersQuery.isFetching}
+              onRefresh={() => void ordersQuery.refetch()}
+            />
+            <h2 className="mt-6 text-lg font-semibold">Live orders</h2>
+          </>
+        )}
+
         {holdNotice && (
           <Alert
             className={holdNotice.needsFunds
@@ -371,8 +385,8 @@ export default function DropshipPortalOrders() {
             <Empty className="p-8">
               <EmptyMedia variant="icon"><ClipboardList /></EmptyMedia>
               <EmptyHeader>
-                <EmptyTitle>No orders</EmptyTitle>
-                <EmptyDescription>No orders match these filters.</EmptyDescription>
+                <EmptyTitle>{shopifyTests === undefined ? "No orders" : "No live orders"}</EmptyTitle>
+                <EmptyDescription>{shopifyTests === undefined ? "No orders match these filters." : "No live orders match these filters."}</EmptyDescription>
               </EmptyHeader>
             </Empty>
           )}

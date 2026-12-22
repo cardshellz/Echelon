@@ -1,5 +1,90 @@
 # Dropship launch record · Stage 0
 
+## G02 · Paid onboarding on cardshellz.io · 22 December 2026
+
+**In progress on [#2249](https://github.com/cardshellz/Echelon/pull/2249).**
+The owner will purchase a normal .ops membership and test after the backend
+is ready. There is no manual membership grant, automatic account activation
+or live payment in this change. Earlier hosting experiments below are archived.
+
+* **Checkout.** The existing storefront membership is active. Its previous
+  .ops add-on was downgraded. The portal's ineligible screen offers purchase.
+  [Subscription processing](../../server/modules/dropship/application/dropship-direct-subscription-service.ts)
+  must resolve prior checkouts, a concurrent return and a webhook to the same
+  entitlement. Keep the existing storefront subscription and pricing intact.
+  If a paid term commits before the vendor profile can sync, the webhook
+  remains retryable. The browser advises signing in again without repurchasing.
+  [Redelivery coverage](../../server/modules/dropship/__tests__/integration/dropship-direct-subscription.integration.test.ts)
+  checks that recovery keeps one paid term and retires the prior term once.
+* **Stores.** The [published design](../../DROPSHIP-V2-CONSOLIDATED-DESIGN.md#L158)
+  allows one active store per standard membership. The [capacity constraint](../../migrations/900000095000022490002_dropship_store_capacity.sql)
+  serializes connections against the existing allowance. It grants no extra
+  slots. When an account has more than one allowed store, the catalog sends
+  the preview and publish requests to the explicitly selected destination.
+* **Shopify registration.** The shared client matched Shellz Membership Portal
+  in the partner organization. Its active version lists the Club admin callback
+  and its custom distribution is restricted to one Plus organization. Leave
+  that app alone. The vendor app needs separate credentials, permission to
+  install on external shops and the [vendor callback](../../server/modules/dropship/domain/shopify-oauth-config.ts).
+* **Order verification.** The [webhook handler](../../server/modules/dropship/interfaces/http/dropship-marketplace-order-intake.routes.ts)
+  checks the signed payload and confirms ownership using the current shop grant.
+  A delayed payment or unavailable provider defers intake. A cancelled or
+  refunded order cannot enter the live queue. A verified development order
+  creates only a [separate receipt](../../server/modules/dropship/application/dropship-shopify-test-order-service.ts).
+  Live eBay sales use ordinary billing and fulfillment.
+* **Activation.** [Preview](../../shared/dropship/listing-access.ts) is available
+  during onboarding. [Live publishing](../../server/modules/dropship/application/dropship-vendor-provisioning-service.ts)
+  requires a ready store, selected products, a backup card and auto-reload.
+  The owner controls these steps and the live order.
+
+**Verification boundary.** Automated checks use disposable databases, local
+mailboxes and simulated providers. They cannot verify an external installation,
+real checkout or shipment. Record those after deployment and owner testing.
+Keep pricing, membership and automatic funding checks in force.
+
+
+## Previous G02 rehearsal · Vendor login and Shopify setup · 22 December 2026
+
+**Open.** [Echelon #2248](https://github.com/cardshellz/Echelon/pull/2248)
+merged at `2672858c8` and deployed as v3716. The final PR revision
+`7b0f180cc` and the merge have the same Git tree. All 65 PR jobs passed,
+including [the network-disabled rehearsal](https://github.com/cardshellz/Echelon/actions/runs/50956161944/job/157307264378).
+[CI on the merge](https://github.com/cardshellz/Echelon/actions/runs/50959201370)
+also passed. The results below cover the follow-up on top of that release.
+
+* **Vendor sign-in.** The [compiled web check](../../test/dropship-stage0/host-web.test.mjs)
+  passed 44 local probes. Starting with a synthetic entitlement,
+  [the vendor](../../test/dropship-stage0/g02-shopify-consent.mjs) enrolled,
+  signed out, logged in by password and verified the Shopify action. Two
+  messages reached the loopback mailbox. Wrong codes, missing proof and
+  replay failed. One grant came through simulated consent. The other was seeded.
+* **Store ownership.** The [sandbox subscription check](../../server/modules/dropship/infrastructure/dropship-shopify-webhook-subscription.provider.ts)
+  refuses unexpected destinations and verifies newly created registrations
+  by reading them back. [PostgreSQL contention tests](../../server/modules/dropship/__tests__/integration/dropship-ebay-order-intake-recovery.integration.test.ts)
+  proved that stale success and failure could not update a replacement grant.
+  A [signed fixture delivery](../../test/dropship-stage0/g02-shopify-orders.mjs)
+  during setup returned HTTP 503 without recording an order. After recovery,
+  two orders were recorded once each across replays. They created no warehouse
+  orders or wallet entries. Eight invalid Stripe deliveries failed. A valid
+  retry and concurrent replays resulted in one settled test credit.
+* **Isolation.** 1,785 local cases passed in 61 guarded files. All 25 planned
+  transport blocks matched with zero unexpected attempts. The separate
+  dispatch audit matched 47 captures, 28 refusals and 12 stops before dispatch.
+  The database and HTTPS suite passed all 25 checks on a fresh run after
+  Windows blocked temporary database cleanup once. Replaying migrations
+  applied zero changes.
+
+**Connected evidence still needed.** Both development stores were visible.
+The active Echelon Shopify version inspected listed only the staff callback.
+Confirm the existing vendor client and its exact isolated redirect. Check
+app-level destinations separately from those visible to the grant. Stripe's
+test dashboard showed no webhook destination. Verify the isolated host and
+its outbound restrictions, then collect provider-signed events from both
+stores and Stripe, including redelivery. Reconcile staff and scheduled
+requests with capture-only receipts. Keep eBay synthetic. Production ignores
+test orders and known development shops, so an HTTP 202 there cannot prove
+this flow.
+
 ## G02 · Vendor, payment and dispatch isolation · 22 December 2026
 
 **Open.** [Echelon #2246](https://github.com/cardshellz/Echelon/pull/2246) and

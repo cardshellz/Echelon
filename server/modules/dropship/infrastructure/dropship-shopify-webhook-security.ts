@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "crypto";
+import { shopifyVendorCredentials } from "../domain/shopify-oauth-config";
 import { requireDropshipSandbox } from "../domain/dropship-sandbox";
 import { DropshipError } from "../domain/errors";
 import { sandboxShopifyId } from "./dropship-shopify-admin";
@@ -31,17 +32,9 @@ export function resolveShopifyDropshipWebhookSecrets(env: NodeJS.ProcessEnv = pr
     }
     return [secret];
   }
-  const candidates = [
-    env.DROPSHIP_SHOPIFY_WEBHOOK_SECRET,
-    env.SHOPIFY_WEBHOOK_SECRET,
-    env.DROPSHIP_SHOPIFY_API_SECRET,
-    env.SHOPIFY_API_SECRET,
-  ];
-  return Array.from(new Set(
-    candidates
-      .map((value) => value?.trim())
-      .filter((value): value is string => Boolean(value)),
-  ));
+  // Pausing new connections must not interrupt deliveries from installed shops.
+  const credentials = shopifyVendorCredentials(env);
+  return credentials ? [credentials.apiSecret] : [];
 }
 
 /** The HMAC covers the body only. The returned shop ID must also be proved
@@ -79,4 +72,32 @@ function safeEqual(left: string, right: string): boolean {
   const leftBuffer = Buffer.from(left);
   const rightBuffer = Buffer.from(right);
   return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
+}
+
+function decimalShopId(id: unknown): string | null {
+  if (typeof id === "string" && /^[1-9][0-9]{0,19}$/.test(id)) return id;
+  return typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? String(id) : null;
+}
+
+/** A signed order body is not an uninstall. Older shop events can omit the
+ * domain, in which case the locked connection must independently prove the ID. */
+export function readShopifyUninstallIdentity(input: {
+  payload: Record<string, unknown>;
+  shopDomain: string;
+  headerShopId?: string;
+  topic?: string;
+}): { signedShopId: string; signedShopDomain: string | null } {
+  const { payload, shopDomain, headerShopId, topic } = input;
+  const id = decimalShopId(payload.id);
+  if (!id || (headerShopId !== undefined && headerShopId !== id)
+    || (topic !== undefined && topic !== "app/uninstalled")
+    || (payload.shop_id !== undefined && decimalShopId(payload.shop_id) !== id)
+    || (payload.myshopify_domain !== undefined && payload.myshopify_domain !== shopDomain)
+    || (payload.shop_domain !== undefined && payload.shop_domain !== shopDomain)
+    || (payload.admin_graphql_api_id !== undefined && payload.admin_graphql_api_id !== `gid://shopify/Shop/${id}`)
+    || ["test", "line_items", "financial_status", "order_number"].some(key => Object.hasOwn(payload, key))) {
+    throw new DropshipError("DROPSHIP_SHOPIFY_WEBHOOK_UNAUTHORIZED",
+      "Shopify uninstall identity could not be verified.", { retryable: false });
+  }
+  return { signedShopId: id, signedShopDomain: payload.myshopify_domain === shopDomain ? shopDomain : null };
 }

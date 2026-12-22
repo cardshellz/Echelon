@@ -185,29 +185,40 @@ function expectInOrder(markup: string, testIds: readonly string[]) {
 // ---------------------------------------------------------------------------
 
 describe("Catalog page wiring of the Listing settings step", () => {
-  const source = readFileSync(join(process.cwd(), "client/src/pages/dropship/DropshipPortalCatalog.tsx"), "utf8");
+  const source = readFileSync(join(process.cwd(), "client/src/pages/dropship/DropshipPortalCatalog.tsx"), "utf8").replaceAll("\r\n", "\n");
   const setupStart = source.indexOf('{activeStep === "setup" && (');
   const setupBlock = source.slice(setupStart, source.indexOf('{activeStep === "publish" && (', setupStart));
   // The six older panels and their wrapper, deleted in Listing settings PR 12.
   const OLD_PANELS = ["EbayListingSetupPanel", "EbayListingPolicyOverridePanel", "DropshipEbayCategoryRulesPanel",
     "EbayStoreCategoryAssignmentPanel", "DropshipPricingRulesPanel", "DropshipContentTemplatesPanel", "OlderListingSettings"];
 
-  it("mounts the step for a ready store, and with none the step 2 intro and the Connect notice, with no wrapper (D4)", () => {
+  it("mounts eBay settings only for a chosen eBay store and distinguishes Shopify, missing choice and no ready store", () => {
     expect(setupStart).toBeGreaterThan(-1);
     // One setup block only, so the other Catalog page tests read the same one.
     expect(source.split('{activeStep === "setup" && (').length - 1).toBe(1);
-    const step = setupBlock.indexOf("{storeReady && (\n              <ListingSettingsStep");
-    const none = setupBlock.indexOf("{!storeReady && (");
-    expect(step).toBeGreaterThan(-1);
-    expect(none).toBeGreaterThan(step);
+    expect(source).toContain('const shopify = selectedStoreConnection?.platform === "shopify";');
+    expect(source).toContain('const ebayStoreId = selectedStoreConnection?.platform === "ebay" ? selectedStoreConnectionIdNumber : 0;');
+    expect(source).toContain("listingSettingsSummaryQueryOptions(ebayStoreId)");
+    expect(source).toContain("ebayListingSetupQueryOptions(ebayStoreId)");
+    expect(source).toContain('enabled: selectedStoreConnection?.platform === "ebay" && activeStep === "setup"');
+    const shopify = setupBlock.indexOf("{shopify && (");
+    const step = setupBlock.indexOf("{ebayStoreId > 0 && (\n              <ListingSettingsStep");
+    const choose = setupBlock.indexOf("{needsChoice &&");
+    const none = setupBlock.indexOf("{!storeReady && !needsChoice && (");
+    expect(shopify).toBeGreaterThan(-1);
+    expect(step).toBeGreaterThan(shopify);
+    expect(setupBlock.slice(shopify, step)).toContain('data-testid="catalog-shopify-setup"');
+    expect(setupBlock.slice(shopify, step)).not.toContain("<ListingSettingsStep");
+    expect(choose).toBeGreaterThan(step);
+    expect(none).toBeGreaterThan(choose);
     const noStore = setupBlock.slice(none);
     // The intro shows only without a ready store, as before (the step's header names the store).
     expect(source.split('<CatalogStepIntro step="setup"').length - 1).toBe(1);
     expect(noStore).toContain('<CatalogStepIntro step="setup" detail={null} />');
     // The notice waits for the stores to load, so a slow load never asks for a store the vendor has.
     expect(noStore).toContain("{settingsQuery.data && (");
-    expect(noStore).toContain('message: "Connect your eBay store and finish its setup to set how your listings look.",');
-    expect(noStore.indexOf("{settingsQuery.data && (")).toBeLessThan(noStore.indexOf("Connect your eBay store"));
+    expect(noStore).toContain('message: "Connect a store and finish its setup to set how your listings look.",');
+    expect(noStore.indexOf("{settingsQuery.data && (")).toBeLessThan(noStore.indexOf("Connect a store"));
     expect(source).not.toContain("older-listing-settings");
     expect(source).not.toContain("Older settings");
   });
@@ -217,6 +228,9 @@ describe("Catalog page wiring of the Listing settings step", () => {
     expect(key).toBe("listing-settings-${selectedStoreConnectionIdNumber}");
     expect(source.split("<ListingSettingsStep").length - 1).toBe(1);
     expect(source).not.toContain("key={selectedStoreConnectionIdNumber}");
+    for (const prefix of ["listing-settings", "listing-intent", "publish"]) {
+      expect(source.split("key={`" + prefix + "-${selectedStoreConnectionIdNumber}`}").length - 1).toBe(1);
+    }
   });
 
   it("mounts none of the older panels, and no eBay-store block of their own", () => {
@@ -255,7 +269,7 @@ describe("Catalog page wiring of the Listing settings step", () => {
   });
 
   it("shows the too-large banner from a list's refusal, and turns the lists off under a wider banner too", () => {
-    const step = readFileSync(join(process.cwd(), "client/src/pages/dropship/listing-settings/ListingSettingsStep.tsx"), "utf8");
+    const step = readFileSync(join(process.cwd(), "client/src/pages/dropship/listing-settings/ListingSettingsStep.tsx"), "utf8").replaceAll("\r\n", "\n");
     const start = step.indexOf("<ListingSettingsTabs\n");
     expect(start).toBeGreaterThan(-1);
     const tabs = step.slice(start, step.indexOf("/>", start));
@@ -273,7 +287,7 @@ describe("Catalog page wiring of the Listing settings step", () => {
     expect(source).not.toMatch(/<ListingSettingsDraftsProvider\s+key=/);
     // Step 1 stage 1: step 1 draws its own bar (ChooseStep, with its changes and Save); Listing settings keeps its own,
     // and Publish keeps the page's.
-    expect(source).toContain('{activeStep === "setup" && storeReady\n          ? <ListingSettingsActionBar next={nextAction} saving={pendingPriceSaves > 0} />\n          : activeStep === "choose" ? null : <CatalogActionBar summary={actionBar.summary} next={nextAction} />}');
+    expect(source).toContain('{activeStep === "setup" && ebayStoreId > 0\n          ? <ListingSettingsActionBar next={nextAction} saving={pendingPriceSaves > 0} />\n          : activeStep === "choose" ? null : <CatalogActionBar summary={needsChoice ? "Choose a store" : actionBar.summary} next={nextAction} />}');
     const choose = readFileSync(join(process.cwd(), "client/src/pages/dropship/catalog/ChooseStep.tsx"), "utf8");
     expect(choose).toContain("<CatalogActionBar summary={summary} next={next}>");
     expect(source).toContain("const guardDrafts = useUnsavedDrafts();");

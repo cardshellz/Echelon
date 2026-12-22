@@ -1,3 +1,4 @@
+import { withShopifyGrantTransaction } from "./dropship-shopify-grant-lock";
 import { queueWithdrawal, withdrawalSummary, withdrawalSummarySql } from "./dropship-withdrawal-queue";
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
@@ -11,12 +12,14 @@ import type {
   DropshipStoreConnectionTokenRecord,
 } from "../application/dropship-store-connection-service";
 import {
+  assertVendorCanConnectStore,
   dropshipActiveStoreConnectionStatuses,
   isDropshipStoreConnectionLaunchReady,
   type DropshipStoreConnectionLifecycleStatus,
   type DropshipSupportedStorePlatform,
 } from "../domain/store-connection";
 import { DropshipError } from "../domain/errors";
+import { requireDropshipSandbox } from "../domain/dropship-sandbox";
 import { claimSingleUseNoncePgQuery } from "../../../infrastructure/idempotency-keys.repository";
 import { ensureDefaultListingConfigWithClient } from "./dropship-listing-config.repository";
 import { hasOpenStoreSetupBlockers } from "./dropship-store-setup-blockers";
@@ -212,77 +215,61 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
     }
   }
 
-  async connectStore(input: {
-    vendorId: number;
-    platform: DropshipSupportedStorePlatform;
-    externalAccountId: string | null;
-    providerEnvironment: string;
-    externalAccountIdentityScheme: string | null;
-    externalAccountVerifiedAt: Date | null;
-    externalDisplayName: string | null;
-    shopDomain: string | null;
-    accessTokenRef: string;
-    refreshTokenRef: string | null;
-    tokenExpiresAt: Date | null;
-    tokenRecords: DropshipStoreConnectionTokenRecord[];
-    config: Record<string, unknown>;
-    oauthIntent: Parameters<DropshipStoreConnectionRepository["connectStore"]>[0]["oauthIntent"];
-    targetStoreConnectionId: number | null;
-    expectedTargetConnectionUpdatedAt: Date | null;
-    connectedAt: Date;
-  }): Promise<DropshipStoreConnectionProfile> {
+  async withShopifyGrantLock<T>(
+    shopDomain: string,
+    work: (locked: Pick<DropshipStoreConnectionRepository, "connectStore" | "isMarketplaceIdentityBound">) => Promise<T>,
+    expected: { vendorId: number; targetStoreConnectionId: number | null; updatedAt: Date | null },
+  ): Promise<T> {
+    return withShopifyGrantTransaction(this.dbPool, shopDomain, async client => {
+      const existing = await lockStoreDestination(client, { ...expected, platform: "shopify", shopDomain });
+      if (expected.targetStoreConnectionId !== null
+        && (!existing || existing.platform !== "shopify" || existing.updated_at.getTime() !== expected.updatedAt?.getTime())) {
+        throw new DropshipError("DROPSHIP_STORE_OAUTH_TARGET_CHANGED", "The selected store changed. Start authorization again.");
+      }
+      // Avoid retiring another vendor's current grant before the unique account
+      // constraint could reject the callback. A withdrawal owns its existing grant.
+      const conflict = await client.query(
+        `SELECT 1 FROM dropship.dropship_store_connections sc
+         WHERE sc.platform = 'shopify' AND (
+           (sc.shop_domain = $1 AND sc.id IS DISTINCT FROM $2::integer)
+           OR (sc.id = $2 AND EXISTS (
+             SELECT 1 FROM dropship.dropship_store_withdrawals w
+             WHERE w.store_connection_id = sc.id AND w.vendor_id = sc.vendor_id AND w.state <> 'finished'
+           ))) LIMIT 1`,
+        [shopDomain, existing?.id ?? null],
+      );
+      if (conflict.rows.length) {
+        throw new DropshipError("DROPSHIP_STORE_OAUTH_TARGET_MISMATCH", "This Shopify store cannot be authorized here.");
+      }
+      let open = true;
+      let persisted = false;
+      try {
+        return await work({
+          isMarketplaceIdentityBound: async id => {
+            if (!open || id !== existing?.id) throw new DropshipError("DROPSHIP_STORE_OAUTH_TARGET_MISMATCH", "Unexpected store.");
+            return isMarketplaceIdentityBoundWithClient(client, id);
+          },
+          connectStore: async input => {
+            if (!open || persisted || input.platform !== "shopify" || input.shopDomain !== shopDomain
+              || input.vendorId !== expected.vendorId || input.targetStoreConnectionId !== expected.targetStoreConnectionId) {
+              throw new DropshipError("DROPSHIP_STORE_OAUTH_TARGET_MISMATCH", "Unexpected Shopify grant destination.");
+            }
+            persisted = true;
+            return persistStoreConnection(client, input, existing);
+          },
+        });
+      } finally {
+        open = false;
+      }
+    });
+  }
+
+  async connectStore(input: StoreGrantInput): Promise<DropshipStoreConnectionProfile> {
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
-      await lockVendorConnections(client, input.vendorId);
-
-      const existing = input.targetStoreConnectionId === null
-        ? await findReusableConnection(client, input.vendorId, input.platform, input.shopDomain)
-        : await findConnectionByIdForUpdate(client, input.vendorId, input.targetStoreConnectionId);
-      assertOAuthMutationTarget(input, existing);
-      const activeCount = await countActiveByVendorIdWithClient(client, input.vendorId);
-      if (activeCount > 0 && (activeCount > 1 || !isReconnectableActiveConnection(existing))) {
-        throw new DropshipError(
-          "DROPSHIP_STORE_CONNECTION_LIMIT_REACHED",
-          "Dropship store connection limit has been reached.",
-          { vendorId: input.vendorId, activeConnectionCount: activeCount },
-        );
-      }
-
-      if (
-        existing
-        && hasProviderIdentityChanged(existing, input)
-        && await isMarketplaceIdentityBoundWithClient(client, existing.id)
-      ) {
-        throw marketplaceIdentityBoundMutationError(existing, input);
-      }
-
-      const connection = existing
-        ? await updateConnection(client, existing.id, input)
-        : await insertConnection(client, input);
-
-      await replaceTokenRecords(client, connection.storeConnectionId, input.tokenRecords);
-      await ensureDefaultListingConfigWithClient(client, {
-        vendorId: input.vendorId,
-        storeConnectionId: connection.storeConnectionId,
-        platform: input.platform,
-        actor: { actorType: "vendor", actorId: String(input.vendorId) },
-        now: input.connectedAt,
-      });
-      await resolveStoreAuthHealthCheck(client, connection.storeConnectionId, input.connectedAt);
-      await recordAuditEvent(client, {
-        vendorId: input.vendorId,
-        storeConnectionId: connection.storeConnectionId,
-        eventType: existing ? "store_connection_reconnected" : "store_connection_connected",
-        payload: {
-          platform: input.platform,
-          externalAccountId: input.externalAccountId,
-          shopDomain: input.shopDomain,
-          hasRefreshToken: input.refreshTokenRef !== null,
-        },
-        occurredAt: input.connectedAt,
-      });
-
+      const existing = await lockStoreDestination(client, input);
+      const connection = await persistStoreConnection(client, input, existing);
       await client.query("COMMIT");
       return connection;
     } catch (error) {
@@ -396,30 +383,13 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
     }
   }
 
-  async recordPostConnectSetupSucceeded(input: {
-    vendorId: number;
-    storeConnectionId: number;
-    platform: DropshipSupportedStorePlatform;
-    completedAt: Date;
-  }): Promise<DropshipStoreConnectionProfile> {
+  async recordPostConnectSetupSucceeded(
+    input: Parameters<DropshipStoreConnectionRepository["recordPostConnectSetupSucceeded"]>[0],
+  ): Promise<DropshipStoreConnectionProfile> {
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
-      const existing = await findConnectionByIdForUpdate(client, input.vendorId, input.storeConnectionId);
-      if (!existing) {
-        throw new DropshipError("DROPSHIP_STORE_CONNECTION_NOT_FOUND", "Dropship store connection was not found.", {
-          vendorId: input.vendorId,
-          storeConnectionId: input.storeConnectionId,
-        });
-      }
-      if (existing.platform !== input.platform) {
-        throw new DropshipError("DROPSHIP_STORE_CONNECTION_PLATFORM_MISMATCH", "Dropship store connection platform did not match.", {
-          vendorId: input.vendorId,
-          storeConnectionId: input.storeConnectionId,
-          expectedPlatform: input.platform,
-          actualPlatform: existing.platform,
-        });
-      }
+      const existing = await lockPostConnectGrant(client, input);
 
       await upsertPostConnectSetupCheck(client, {
         vendorId: input.vendorId,
@@ -463,33 +433,13 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
     }
   }
 
-  async recordPostConnectSetupFailed(input: {
-    vendorId: number;
-    storeConnectionId: number;
-    platform: DropshipSupportedStorePlatform;
-    errorCode: string;
-    message: string;
-    retryable: boolean;
-    failedAt: Date;
-  }): Promise<DropshipStoreConnectionProfile> {
+  async recordPostConnectSetupFailed(
+    input: Parameters<DropshipStoreConnectionRepository["recordPostConnectSetupFailed"]>[0],
+  ): Promise<DropshipStoreConnectionProfile> {
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
-      const existing = await findConnectionByIdForUpdate(client, input.vendorId, input.storeConnectionId);
-      if (!existing) {
-        throw new DropshipError("DROPSHIP_STORE_CONNECTION_NOT_FOUND", "Dropship store connection was not found.", {
-          vendorId: input.vendorId,
-          storeConnectionId: input.storeConnectionId,
-        });
-      }
-      if (existing.platform !== input.platform) {
-        throw new DropshipError("DROPSHIP_STORE_CONNECTION_PLATFORM_MISMATCH", "Dropship store connection platform did not match.", {
-          vendorId: input.vendorId,
-          storeConnectionId: input.storeConnectionId,
-          expectedPlatform: input.platform,
-          actualPlatform: existing.platform,
-        });
-      }
+      const existing = await lockPostConnectGrant(client, input);
 
       await upsertPostConnectSetupCheck(client, {
         vendorId: input.vendorId,
@@ -881,6 +831,84 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
   }
 }
 
+type StoreGrantInput = Parameters<DropshipStoreConnectionRepository["connectStore"]>[0];
+
+async function lockStoreDestination(
+  client: PoolClient,
+  input: Pick<StoreGrantInput, "vendorId" | "targetStoreConnectionId" | "platform" | "shopDomain">,
+): Promise<StoreConnectionRow | null> {
+  await lockVendorConnections(client, input.vendorId);
+
+  const vendor = await lockVendorCapacity(client, input.vendorId);
+  const existing = input.targetStoreConnectionId === null
+    ? await findReusableConnection(client, input.vendorId, input.platform, input.shopDomain)
+    : await findConnectionByIdForUpdate(client, input.vendorId, input.targetStoreConnectionId);
+
+  const occupied = await client.query<{ id: number; platform: DropshipSupportedStorePlatform }>(
+    `SELECT id, platform FROM dropship.dropship_store_connections
+     WHERE vendor_id = $1 AND status = ANY($2::text[])`,
+    [input.vendorId, ACTIVE_STORE_CONNECTION_STATUSES],
+  );
+  // A targeted refresh retains its slot. A fresh authorization must never
+  // replace another live grant, even when a callback races a new connect.
+  const otherStores = occupied.rows.filter((row) => row.id !== input.targetStoreConnectionId);
+  assertVendorCanConnectStore({
+    vendorStatus: vendor.status,
+    activeConnectionCount: otherStores.length,
+    includedConnectionLimit: vendor.included_store_connections,
+  });
+  if (otherStores.some((row) => row.platform === input.platform)) {
+    throw new DropshipError(
+      "DROPSHIP_STORE_CONNECTION_LIMIT_REACHED",
+      "This platform already has an active store connection.",
+      { vendorId: input.vendorId, platform: input.platform },
+    );
+  }
+  return existing;
+}
+
+async function persistStoreConnection(
+  client: PoolClient,
+  input: StoreGrantInput,
+  existing: StoreConnectionRow | null,
+): Promise<DropshipStoreConnectionProfile> {
+  assertOAuthMutationTarget(input, existing);
+  if (
+    existing
+    && hasProviderIdentityChanged(existing, input)
+    && await isMarketplaceIdentityBoundWithClient(client, existing.id)
+  ) {
+    throw marketplaceIdentityBoundMutationError(existing, input);
+  }
+
+  const connection = existing
+    ? await updateConnection(client, existing.id, input)
+    : await insertConnection(client, input);
+
+  await replaceTokenRecords(client, connection.storeConnectionId, input.tokenRecords);
+  await ensureDefaultListingConfigWithClient(client, {
+    vendorId: input.vendorId,
+    storeConnectionId: connection.storeConnectionId,
+    platform: input.platform,
+    actor: { actorType: "vendor", actorId: String(input.vendorId) },
+    now: input.connectedAt,
+  });
+  await resolveStoreAuthHealthCheck(client, connection.storeConnectionId, input.connectedAt);
+  await recordAuditEvent(client, {
+    vendorId: input.vendorId,
+    storeConnectionId: connection.storeConnectionId,
+    eventType: existing ? "store_connection_reconnected" : "store_connection_connected",
+    payload: {
+      platform: input.platform,
+      externalAccountId: input.externalAccountId,
+      shopDomain: input.shopDomain,
+      hasRefreshToken: input.refreshTokenRef !== null,
+    },
+    occurredAt: input.connectedAt,
+  });
+  return connection;
+}
+
 async function lockVendorConnections(client: PoolClient, vendorId: number): Promise<void> {
   await client.query("SELECT pg_advisory_xact_lock(hashtext('dropship_store_connection'), $1)", [vendorId]);
 }
@@ -1000,11 +1028,25 @@ async function findReusableConnection(
   return result.rows[0] ?? null;
 }
 
-function isReconnectableActiveConnection(connection: StoreConnectionRow | null): boolean {
-  return connection?.status === "connected"
-    || connection?.status === "needs_reauth"
-    || connection?.status === "refresh_failed"
-    || connection?.status === "grace_period";
+interface LockedVendorCapacity {
+  status: string;
+  included_store_connections: number;
+}
+
+async function lockVendorCapacity(client: PoolClient, vendorId: number): Promise<LockedVendorCapacity> {
+  const result = await client.query<LockedVendorCapacity>(
+    `SELECT status, included_store_connections FROM dropship.dropship_vendors
+     WHERE id = $1 FOR NO KEY UPDATE`,
+    [vendorId],
+  );
+  const vendor = result.rows[0];
+  if (!vendor) {
+    throw new DropshipError("DROPSHIP_VENDOR_NOT_FOUND", "Store connection vendor not found.", { vendorId });
+  }
+  if (!Number.isSafeInteger(vendor.included_store_connections) || vendor.included_store_connections < 1) {
+    throw new DropshipError("DROPSHIP_STORE_CONNECTION_LIMIT_INVALID", "Invalid store allowance.", { vendorId });
+  }
+  return vendor;
 }
 
 function assertOAuthMutationTarget(
@@ -1054,6 +1096,41 @@ function assertOAuthMutationTarget(
       { storeConnectionId: input.targetStoreConnectionId },
     );
   }
+}
+
+// Provider work runs outside the transaction. A reconnect or uninstall can
+// supersede either outcome before we acquire the row lock.
+async function lockPostConnectGrant(
+  client: PoolClient,
+  input: {
+    vendorId: number;
+    storeConnectionId: number;
+    platform: DropshipSupportedStorePlatform;
+    expectedAccessTokenRef?: string;
+  },
+): Promise<StoreConnectionRow> {
+  const existing = await findConnectionByIdForUpdate(client, input.vendorId, input.storeConnectionId);
+  if (!existing) {
+    throw new DropshipError("DROPSHIP_STORE_CONNECTION_NOT_FOUND", "Dropship store connection was not found.", {
+      vendorId: input.vendorId,
+      storeConnectionId: input.storeConnectionId,
+    });
+  }
+  if (existing.platform !== input.platform) {
+    throw new DropshipError("DROPSHIP_STORE_CONNECTION_PLATFORM_MISMATCH", "Dropship store connection platform did not match.", {
+      vendorId: input.vendorId,
+      storeConnectionId: input.storeConnectionId,
+      expectedPlatform: input.platform,
+      actualPlatform: existing.platform,
+    });
+  }
+  if (input.platform === "shopify" && (input.expectedAccessTokenRef !== undefined || requireDropshipSandbox())
+      && (existing.status !== "connected" || !input.expectedAccessTokenRef?.trim()
+        || existing.access_token_ref !== input.expectedAccessTokenRef)) {
+    throw new DropshipError("DROPSHIP_STORE_OAUTH_TARGET_CHANGED",
+      "Shopify authorization changed before setup could be recorded.", { retryable: false });
+  }
+  return existing;
 }
 
 async function findConnectionByIdForUpdate(

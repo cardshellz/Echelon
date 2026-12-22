@@ -5,11 +5,15 @@ import { DropshipError } from "./errors";
 // accept driver options, alternate protocols, Unix sockets or URL overrides.
 const localDatabase = /^postgresql:\/\/echelon:[a-f0-9]{64}@127\.0\.0\.1:([1-9]\d{0,4})\/echelon$/;
 const maxTcpPort = 65535;
+const firstUnprivilegedPort = 1024;
+const defaultWebPort = "5000"; // server/index.ts
+const capturePortSetting = "DROPSHIP_SANDBOX_SMTP_PORT";
+const mailSetting = /^(?:DROPSHIP_(?:SANDBOX_)?)?(?:SMTP|MAIL|EMAIL|NODEMAILER)(?:_|$)/;
 const callbackSettings = new Set([
   "APP_BASE_URL", "PUBLIC_APP_URL", "VENDOR_PORTAL_URL", "DROPSHIP_PORTAL_URL",
   "DROPSHIP_SHOPIFY_WEBHOOK_BASE_URL", "DROPSHIP_PUBLIC_BASE_URL", "DROPSHIP_API_BASE_URL",
 ]);
-const prohibitedSetting = /^(?:PG|REDIS_|SMTP_|SHIPSTATION_|KLAVIYO_|SHOPIFY_|EBAY_|DROPSHIP_EBAY_|DROPSHIP_USDC_)/;
+const prohibitedSetting = /^(?:PG|REDIS_|SHIPSTATION_|KLAVIYO_|SHOPIFY_|EBAY_|DROPSHIP_EBAY_|DROPSHIP_USDC_)/;
 
 function refuse(reason: string): never {
   throw new DropshipError("DROPSHIP_SANDBOX_HOST_INVALID", reason, { retryable: false });
@@ -34,11 +38,21 @@ export function assertDropshipSandboxHost(env: NodeJS.ProcessEnv): void {
   for (const [name, value] of Object.entries(env)) {
     const key = name.toUpperCase();
     if (name === "DATABASE_URL" || (name === "EBAY_ENVIRONMENT" && value === "sandbox")) continue;
+    if (name === capturePortSetting) {
+      const webPort = env.PORT ?? defaultWebPort;
+      const port = Number(value);
+      if (!value || !/^[1-9]\d{3,4}$/.test(value) || port < firstUnprivilegedPort || port > maxTcpPort
+        || !/^(?:0|[1-9]\d{0,4})$/.test(webPort) || Number(webPort) > maxTcpPort
+        || port === Number(webPort) || port === Number(match[1]) || port === Number(new URL(origin).port)) {
+        refuse("Use a separate unprivileged port for the local SMTP capture service.");
+      }
+      continue;
+    }
     if (callbackSettings.has(key) && value !== origin) {
       refuse("Use the isolated origin for all portal and callback settings.");
     }
     if (key.endsWith("DATABASE_URL") || key.endsWith("WEBHOOK_URL")
-        || key === "STRIPE_WEBHOOK_SECRET" || prohibitedSetting.test(key)) {
+        || key === "STRIPE_WEBHOOK_SECRET" || mailSetting.test(key) || prohibitedSetting.test(key)) {
       refuse("Remove inherited database, queue, delivery and marketplace settings.");
     }
   }

@@ -39,8 +39,7 @@ export const CATALOG_STEP_SHORT_LABELS: Readonly<Record<CatalogStep, string>> = 
   publish: "Publish",
 };
 
-/** Launch is eBay-only: stores on other platforms are listed but cannot be chosen (design section 1). */
-export const CATALOG_SUPPORTED_PLATFORM = "ebay";
+const CATALOG_PLATFORMS = new Set(["ebay", "shopify"]);
 
 /** `/catalog/<step>` at the end of a path, with or without the `/dropship-portal` prefix. */
 const CATALOG_STEP_LOCATION = /\/catalog\/([a-z]+)\/?$/;
@@ -248,7 +247,7 @@ export interface CatalogStoreOption {
   storeConnectionId: number;
   name: string;
   platform: string;
-  /** Only eBay stores can be chosen at launch. */
+  /** Only platforms with a listing provider can be chosen. */
   selectable: boolean;
 }
 
@@ -280,19 +279,21 @@ export function catalogStoreOptions(connections: readonly DropshipStoreConnectio
       storeConnectionId: connection.storeConnectionId,
       name: catalogStoreName(connection),
       platform: connection.platform,
-      selectable: connection.platform === CATALOG_SUPPORTED_PLATFORM,
+      selectable: CATALOG_PLATFORMS.has(connection.platform),
     }));
 }
 
 /**
  * The store the page works on: the preferred one (chosen now, or remembered)
- * while it can still be chosen, else the first that can, else none.
+ * must still be available. Never redirect a stale choice to another store.
  */
 export function chooseCatalogStore(options: readonly CatalogStoreOption[], preferredStoreConnectionId: number | null): number | null {
   const selectable = options.filter((option) => option.selectable);
-  if (preferredStoreConnectionId !== null && selectable.some((option) => option.storeConnectionId === preferredStoreConnectionId)) {
-    return preferredStoreConnectionId;
+  if (preferredStoreConnectionId !== null) {
+    return selectable.find(option => option.storeConnectionId === preferredStoreConnectionId)?.storeConnectionId ?? null;
   }
+  // Require an explicit choice across platforms. Retain the original default for legacy eBay-only accounts.
+  if (selectable.length > 1 && selectable.some(option => option.platform !== "ebay")) return null;
   return selectable[0]?.storeConnectionId ?? null;
 }
 
@@ -312,7 +313,7 @@ export function readRememberedCatalogStore(storage: Pick<Storage, "getItem"> | n
     const storeConnectionId = Number(stored);
     return Number.isSafeInteger(storeConnectionId) ? storeConnectionId : null;
   } catch {
-    // Unreadable storage only loses the convenience; the first eBay store is used instead.
+    // Unreadable storage leaves the choice to the store selector.
     return null;
   }
 }
@@ -322,7 +323,7 @@ export function rememberCatalogStore(storage: Pick<Storage, "setItem"> | null, m
   try {
     storage.setItem(catalogStoreStorageKey(memberId), String(storeConnectionId));
   } catch {
-    // Deliberately best effort: the choice still applies for this visit; only the next visit falls back to the first eBay store.
+    // Deliberately best effort: the choice still applies for this visit; the next visit may require a new choice.
   }
 }
 

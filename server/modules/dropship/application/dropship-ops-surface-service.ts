@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { DropshipError } from "../domain/errors";
 import { isDropshipShopifyLaunchEnabled } from "../domain/store-connection";
-import { resolveShopifyVendorOAuthConfig } from "../domain/shopify-oauth-config";
+import { resolveShopifyVendorOAuthConfig, shopifyVendorCredentials } from "../domain/shopify-oauth-config";
 import type { DropshipClock, DropshipLogger } from "./dropship-ports";
 import { createDropshipPlatformLogger } from "./dropship-platform-logger";
 import type { DropshipVendorProvisioningService } from "./dropship-vendor-provisioning-service";
@@ -1120,8 +1120,8 @@ function buildEbayOAuthCheck(env: NodeJS.ProcessEnv): DropshipSystemReadinessChe
 
 function buildShopifyOAuthCheck(env: NodeJS.ProcessEnv): DropshipSystemReadinessCheck {
   const requiredEnv = [
-    ["DROPSHIP_SHOPIFY_API_KEY", "SHOPIFY_API_KEY"],
-    ["DROPSHIP_SHOPIFY_API_SECRET", "SHOPIFY_API_SECRET"],
+    ["DROPSHIP_SHOPIFY_API_KEY"],
+    ["DROPSHIP_SHOPIFY_API_SECRET"],
   ];
   if (!isDropshipShopifyLaunchEnabled(env)) {
     return {
@@ -1164,7 +1164,7 @@ function buildShopifyWebhookSubscriptionCheck(env: NodeJS.ProcessEnv): DropshipS
   ]);
   const requiredEnv = [
     "DROPSHIP_SHOPIFY_WEBHOOK_BASE_URL or DROPSHIP_PUBLIC_BASE_URL or DROPSHIP_API_BASE_URL or APP_BASE_URL or PUBLIC_APP_URL",
-    "DROPSHIP_SHOPIFY_WEBHOOK_SECRET or SHOPIFY_WEBHOOK_SECRET or DROPSHIP_SHOPIFY_API_SECRET or SHOPIFY_API_SECRET",
+    "DROPSHIP_SHOPIFY_API_KEY", "DROPSHIP_SHOPIFY_API_SECRET",
   ];
   if (!isDropshipShopifyLaunchEnabled(env)) {
     return {
@@ -1196,18 +1196,12 @@ function buildShopifyWebhookSubscriptionCheck(env: NodeJS.ProcessEnv): DropshipS
     };
   }
 
-  const secretConfigured = firstConfiguredEnv(env, [
-    "DROPSHIP_SHOPIFY_WEBHOOK_SECRET",
-    "SHOPIFY_WEBHOOK_SECRET",
-    "DROPSHIP_SHOPIFY_API_SECRET",
-    "SHOPIFY_API_SECRET",
-  ]);
-  if (!secretConfigured) {
+  if (!shopifyVendorCredentials(env)) {
     return {
       key: "shopify_webhook_subscriptions",
       label: "Shopify webhook subscriptions",
       status: "blocked",
-      message: "Shopify order intake webhooks require an HMAC verification secret.",
+      message: "Shopify webhooks require the dedicated vendor app key and matching signing secret.",
       requiredEnv,
     };
   }
@@ -1216,7 +1210,7 @@ function buildShopifyWebhookSubscriptionCheck(env: NodeJS.ProcessEnv): DropshipS
     key: "shopify_webhook_subscriptions",
     label: "Shopify webhook subscriptions",
     status: "ready",
-    message: `Shopify order intake webhooks will be registered against ${baseUrlConfigured}; HMAC verification is configured through ${secretConfigured}.`,
+    message: `The webhook base URL is configured through ${baseUrlConfigured}. The vendor app secret verifies signatures.`,
     requiredEnv,
   };
 }

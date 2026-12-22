@@ -17,6 +17,9 @@ const EBAY_STORE = {
 };
 
 interface StubState {
+  includedLimit?: number;
+  shopifyEnabled?: boolean;
+  shopifyReady?: boolean;
   vendorStatus: "onboarding" | "active" | "paused";
   storeReady: boolean;
   catalogOpen: boolean;
@@ -34,12 +37,15 @@ function stepStatus(done: boolean) {
 }
 
 function onboardingJson(state: StubState) {
+  const count = Number(state.storeReady) + Number(Boolean(state.shopifyReady));
+  const includedLimit = state.includedLimit ?? 1;
   return {
     vendor: { vendorId: 1, memberId: "m-1", businessName: "Marz Cards", contactName: null, email: "vendor@example.com", phone: null,
-      status: state.vendorStatus, entitlementStatus: "active", membershipGraceEndsAt: null, includedStoreConnections: 1, standingReason: null, pausedAt: null },
+      status: state.vendorStatus, entitlementStatus: "active", membershipGraceEndsAt: null, includedStoreConnections: includedLimit, standingReason: null, pausedAt: null },
     entitlement: { memberId: "m-1", cardShellzEmail: "vendor@example.com", status: "active", planId: "ops", planName: "Ops", subscriptionId: "sub-1", includesDropship: true, reasonCode: "active" },
-    storeConnections: { activeCount: state.storeReady ? 1 : 0, connectedCount: state.storeReady ? 1 : 0, launchReadyConnectedCount: state.storeReady ? 1 : 0,
-      credentialAttentionCount: 0, needsAttentionCount: 0, totalCount: state.storeReady ? 1 : 0, includedLimit: 1, canConnectStore: !state.storeReady },
+    storeConnections: { activeCount: count, connectedCount: count, launchReadyConnectedCount: count,
+      credentialAttentionCount: 0, needsAttentionCount: 0, totalCount: count, includedLimit, canConnectStore: count < includedLimit,
+      enabledPlatforms: state.shopifyEnabled ? ["ebay", "shopify"] : ["ebay"] },
     catalog: { adminExposureRuleCount: state.catalogOpen ? 1 : 0, vendorSelectionRuleCount: state.selectionSaved ? 2 : 0, vendorSelectedItemCount: state.selectionSaved ? 2 : 0, adminCatalogAvailable: state.catalogOpen, hasVendorSelection: state.selectionSaved },
     wallet: { availableBalanceCents: 0, pendingBalanceCents: 0, activeFundingMethodCount: state.walletReady ? 1 : 0, activeStripeFundingMethodCount: state.walletReady ? 1 : 0,
       activeStripeCardFundingMethodCount: state.walletReady ? 1 : 0, activeUsdcBaseFundingMethodCount: 0, autoReloadEnabled: state.walletReady, autoReloadFundingMethodId: state.walletReady ? 10 : null,
@@ -84,7 +90,12 @@ async function setup(page: Page, initial: Partial<StubState> = {}) {
     }
     if (url.pathname === "/api/dropship/store-connections" && method === "GET") {
       const vendor = onboardingJson(state).vendor;
-      return route.fulfill({ json: { vendor, connections: state.storeReady ? [EBAY_STORE] : [], setupChecksByConnectionId: {} } });
+      const connections = [
+        ...(state.storeReady ? [EBAY_STORE] : []),
+        ...(state.shopifyReady ? [{ ...EBAY_STORE, storeConnectionId: 2, platform: "shopify", externalAccountId: "123",
+          externalDisplayName: "QA Shop", shopDomain: "qa.myshopify.com" }] : []),
+      ];
+      return route.fulfill({ json: { vendor, connections, setupChecksByConnectionId: {} } });
     }
     if (url.pathname === "/api/dropship/onboarding/activate" && method === "POST") {
       state.activations += 1;
@@ -101,6 +112,45 @@ async function setup(page: Page, initial: Partial<StubState> = {}) {
   await page.goto(HARNESS_PATH);
   return state;
 }
+
+test("opens the other marketplace in a spare slot and clears verification when switching", async ({ page }) => {
+  const state = await setup(page, { includedLimit: 2, shopifyEnabled: true });
+  await page.getByLabel("Shopify domain").fill("qa.myshopify.com");
+  await page.getByRole("button", { name: "Verify to connect Shopify" }).click();
+  await expect(page.getByText("Verification code", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "eBay", exact: true }).click();
+  await expect(page.getByText("Verification code", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Refresh eBay connection" })).toBeEnabled();
+  expect(state.codesSent).toEqual(["connect_store"]);
+  expect(state.unexpected).toEqual([]); expect(state.errors).toEqual([]);
+});
+
+test("allows switching between both refresh targets at capacity", async ({ page }) => {
+  const state = await setup(page, { includedLimit: 2, shopifyEnabled: true, shopifyReady: true });
+  for (const platform of ["Shopify", "eBay"]) {
+    await page.getByRole("button", { name: platform, exact: true }).click();
+    await expect(page.getByRole("heading", { name: platform + " connected" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Refresh " + platform + " connection" })).toBeEnabled();
+  }
+  expect(state.unexpected).toEqual([]); expect(state.errors).toEqual([]);
+});
+
+test("binds refresh to the selected shop and stored domain even after entering a replacement domain", async ({ page }) => {
+  const state = await setup(page, {
+    includedLimit: 2, shopifyEnabled: true, shopifyReady: true, proofs: { connect_store: LIVE_PROOF },
+  });
+  await page.route("**/api/dropship/store-connections/oauth/start", route =>
+    route.fulfill({ json: { authorizationUrl: HARNESS_PATH + "#mock-shopify" } }));
+  await page.getByRole("button", { name: "Shopify", exact: true }).click();
+  await page.getByLabel("Shopify domain").fill("replacement.myshopify.com");
+  await page.getByRole("button", { name: "Refresh Shopify connection" }).click();
+  const request = page.waitForRequest("**/api/dropship/store-connections/oauth/start");
+  await page.getByRole("button", { name: "Continue to Shopify for QA Shop" }).click();
+  expect((await request).postDataJSON()).toMatchObject({
+    platform: "shopify", intent: "refresh_connection", storeConnectionId: 2, shopDomain: "qa.myshopify.com",
+  });
+  expect(state.unexpected).toEqual([]); expect(state.errors).toEqual([]);
+});
 
 test("shows one checklist with a button on each open step, the store panel below it, and nothing repeated", async ({ page }) => {
   const state = await setup(page);

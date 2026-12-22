@@ -7,6 +7,7 @@
  */
 export {
   computeWholesaleSheetPriceCents,
+  DirectSubscriptionSnapshotStaleError,
   PgDirectPlanSubscriptionRepository,
   type DirectPlanSubscriptionRepository,
   type LockedMemberCheckoutState,

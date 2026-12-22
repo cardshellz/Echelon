@@ -374,14 +374,14 @@ describe("review round 2 (step 1 plan S2-5, PR A)", () => {
     expect(preview).toContain("PUBLISH_WORDS.sheetFooter(");
     expect(preview).not.toContain("Queueing is disabled");
     expect(preview).not.toContain("does not queue listings");
-    const step = readFileSync(join(process.cwd(), "client/src/pages/dropship/catalog/PublishStep.tsx"), "utf8");
+    const step = readFileSync(join(process.cwd(), "client/src/pages/dropship/catalog/PublishStep.tsx"), "utf8").replaceAll("\r\n", "\n");
     expect(step).toContain("loadRowDetail={props.loadCheckDetail}");
   });
 });
 
 describe("step 3 sources (moved from DropshipPortalCatalog.test.ts)", () => {
   const page = readFileSync(join(process.cwd(), "client/src/pages/dropship/DropshipPortalCatalog.tsx"), "utf8");
-  const step = readFileSync(join(process.cwd(), "client/src/pages/dropship/catalog/PublishStep.tsx"), "utf8");
+  const step = readFileSync(join(process.cwd(), "client/src/pages/dropship/catalog/PublishStep.tsx"), "utf8").replaceAll("\r\n", "\n");
   const ops = readFileSync(join(process.cwd(), "client/src/lib/dropship-ops-surface.ts"), "utf8");
 
   it("mounts PublishStep on step 3, with no 500 limit and no selected rows of its own", () => {

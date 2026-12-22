@@ -1,3 +1,4 @@
+import { parseShopifyOfflineGrant } from "../../infrastructure/dropship-shopify-oauth-grant";
 import { createHmac } from "crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DropshipError } from "../../domain/errors";
@@ -14,7 +15,7 @@ describe("EbayDropshipOAuthProvider", () => {
     vi.restoreAllMocks();
   });
 
-  it("uses dropship-specific OAuth client aliases when building eBay consent URLs", () => {
+  it("uses the dedicated vendor OAuth client when building eBay consent URLs", () => {
     process.env = {
       ...ORIGINAL_ENV,
       DROPSHIP_EBAY_CLIENT_ID: "dropship-ebay-client",
@@ -311,12 +312,18 @@ describe("EbayDropshipOAuthProvider", () => {
 });
 
 describe("ShopifyDropshipOAuthProvider", () => {
+  const grantedScopes = "write_orders,write_products,read_publications,write_inventory,read_locations,write_merchant_managed_fulfillment_orders,read_returns";
+  const offlineGrant = {
+    access_token: "shopify-access-token", refresh_token: "fixture-refresh-token", expires_in: 3600, refresh_token_expires_in: 7776000,
+    scope: grantedScopes,
+  };
+  const requestedAt = new Date("2026-05-01T00:00:00.000Z");
   afterEach(() => {
     process.env = { ...ORIGINAL_ENV };
     vi.restoreAllMocks();
   });
 
-  it("uses dropship-specific OAuth client aliases when building Shopify consent URLs", () => {
+  it("uses the dedicated vendor OAuth client when building Shopify consent URLs", () => {
     process.env = {
       ...ORIGINAL_ENV,
       DROPSHIP_SHOPIFY_API_KEY: "dropship-shopify-key",
@@ -333,7 +340,7 @@ describe("ShopifyDropshipOAuthProvider", () => {
 
     expect(url.origin).toBe("https://vendor.myshopify.com");
     expect(url.searchParams.get("client_id")).toBe("dropship-shopify-key");
-    expect(url.searchParams.get("scope")?.split(",")).toContain("read_publications");
+    expect(url.searchParams.get("scope")).toBe(grantedScopes);
     expect(url.searchParams.get("redirect_uri")).toBe(
       "https://cardshellz.io/api/dropship/store-connections/oauth/callback",
     );
@@ -342,20 +349,24 @@ describe("ShopifyDropshipOAuthProvider", () => {
 
   it("keeps the shared staff callback out of the vendor authorization URL", () => {
     process.env = {
+      DROPSHIP_SHOPIFY_API_KEY: "vendor-key", DROPSHIP_SHOPIFY_API_SECRET: "vendor-secret",
       SHOPIFY_API_KEY: "shared-key", SHOPIFY_API_SECRET: "shared-secret",
       SHOPIFY_OAUTH_REDIRECT_URI: "https://staff.example.test/api/shopify/oauth/callback",
     };
     const provider = ShopifyDropshipOAuthProvider.fromEnv();
     const start = provider.createAuthorizationUrl({ state: "state", shopDomain: "vendor.myshopify.com", intent: "connect" });
     const params = new URL(start.authorizationUrl).searchParams;
-    expect(params.get("client_id")).toBe("shared-key");
+    expect(params.get("client_id")).toBe("vendor-key");
     expect(params.get("redirect_uri")).toBe("https://cardshellz.io/api/dropship/store-connections/oauth/callback");
     expect(process.env.SHOPIFY_OAUTH_REDIRECT_URI).toBe("https://staff.example.test/api/shopify/oauth/callback");
   });
 
   it.each([
-    { DROPSHIP_SHOPIFY_API_KEY: "partial" },
-    { DROPSHIP_SHOPIFY_API_SECRET: "partial" },
+    { DROPSHIP_SHOPIFY_API_KEY: undefined },
+    { DROPSHIP_SHOPIFY_API_SECRET: undefined },
+    { DROPSHIP_SHOPIFY_API_KEY: "shared" },
+    { DROPSHIP_SHOPIFY_API_SECRET: "secret" },
+    { DROPSHIP_SHOPIFY_WEBHOOK_SECRET: "different" },
     { DROPSHIP_PORTAL_URL: "https://vendor.test/path" },
     { DROPSHIP_PORTAL_URL: "https://user@vendor.test" },
     { DROPSHIP_PORTAL_URL: "http://vendor.test" },
@@ -365,22 +376,26 @@ describe("ShopifyDropshipOAuthProvider", () => {
     { DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI: "https://cardshellz.io/api/dropship/store-connections/oauth/callback?x=1" },
     { DROPSHIP_REQUIRE_SANDBOX: "true", DROPSHIP_SANDBOX_ORIGIN: "https://isolated.example.test" },
   ])("prevents consent with an invalid portal, callback or client pair %#", settings => {
-    process.env = { SHOPIFY_API_KEY: "shared", SHOPIFY_API_SECRET: "secret", ...settings };
+    process.env = {
+      DROPSHIP_SHOPIFY_API_KEY: "vendor-key", DROPSHIP_SHOPIFY_API_SECRET: "vendor-secret",
+      SHOPIFY_API_KEY: "shared", SHOPIFY_API_SECRET: "secret", ...settings,
+    };
     expect(() => ShopifyDropshipOAuthProvider.fromEnv()).toThrowError(DropshipError);
   });
 
-  it("requires either dropship-specific or shared Shopify OAuth client credentials", () => {
+  it("refuses the shared app alone even when vendor Shopify connections are enabled", () => {
     process.env = {
       ...ORIGINAL_ENV,
       DROPSHIP_SHOPIFY_API_KEY: undefined,
       DROPSHIP_SHOPIFY_API_SECRET: undefined,
-      SHOPIFY_API_KEY: undefined,
-      SHOPIFY_API_SECRET: undefined,
+      DROPSHIP_SHOPIFY_ENABLED: "true",
+      SHOPIFY_API_KEY: "club",
+      SHOPIFY_API_SECRET: "club-secret",
       DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI: "https://cardshellz.io/api/dropship/store-connections/oauth/callback",
     };
 
     expect(() => ShopifyDropshipOAuthProvider.fromEnv()).toThrowError(DropshipError);
-    expect(() => ShopifyDropshipOAuthProvider.fromEnv()).toThrowError("Shopify OAuth environment variables are missing.");
+    expect(() => ShopifyDropshipOAuthProvider.fromEnv()).toThrowError("Configure a dedicated Shopify vendor app");
   });
 
   it("rejects Shopify OAuth callbacks without an HMAC before exchanging tokens", async () => {
@@ -424,12 +439,56 @@ describe("ShopifyDropshipOAuthProvider", () => {
     });
   });
 
+  it.each([
+    undefined, "", "read_orders", grantedScopes.replace("write_products", "read_products"),
+    grantedScopes + ",", grantedScopes.replace("read_locations", "read_locations_extra"),
+    ...grantedScopes.split(",").map(missing => grantedScopes.split(",").filter(value => value !== missing).join(",")),
+  ])("refuses missing, malformed and partial permissions before using the token (%#)", async scope => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ ...offlineGrant, scope }));
+    const provider = new ShopifyDropshipOAuthProvider({
+      apiKey: "fixture", apiSecret: "fixture-secret", redirectUri: "https://example.invalid",
+    }, transport);
+    const signed = { code: "auth-code", state: "state", shop: "vendor.myshopify.com" };
+    await expect(provider.exchangeCode({
+      code: signed.code, shopDomain: signed.shop, query: { ...signed, hmac: signShopifyOAuthQuery(signed, "fixture-secret") },
+    })).rejects.toMatchObject({ code: "DROPSHIP_SHOPIFY_TOKEN_EXCHANGE_FAILED", context: { retryable: false } });
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { refresh_token: undefined }, { refresh_token: "" }, { refresh_token: offlineGrant.access_token },
+    { expires_in: undefined }, { expires_in: 0 }, { expires_in: Number.MAX_SAFE_INTEGER }, { expires_in: "3600" },
+    { refresh_token_expires_in: null }, { refresh_token_expires_in: -1 }, { refresh_token_expires_in: 1.5 },
+    { associated_user: { id: 5 } }, { error: "private provider error" },
+  ])("rejects incomplete, online, or malformed offline grants (%#)", overrides => {
+    expect(() => parseShopifyOfflineGrant({ ...offlineGrant, ...overrides }, requestedAt))
+      .toThrow("Shopify did not grant");
+  });
+
+  it("accepts matching write grants for requested read scopes", () => {
+    const scope = grantedScopes.replace("read_returns", "write_returns").replace("read_locations", "write_locations");
+    expect(parseShopifyOfflineGrant({ ...offlineGrant, scope }, requestedAt).scope).toBe(scope);
+  });
+
+  it("rejects credentials that expired during provider verification", async () => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ ...offlineGrant, expires_in: 1 }))
+      .mockResolvedValueOnce(Response.json({ data: {
+        shop: { id: "gid://shopify/Shop/1", myshopifyDomain: "vendor.myshopify.com", plan: { partnerDevelopment: true } },
+      } }));
+    const now = vi.fn().mockReturnValueOnce(requestedAt).mockReturnValueOnce(new Date(requestedAt.getTime() + 1000));
+    const provider = new ShopifyDropshipOAuthProvider({
+      apiKey: "fixture", apiSecret: "fixture-secret", redirectUri: "https://example.invalid",
+    }, transport, { now });
+    const signed = { code: "auth-code", state: "state", shop: "vendor.myshopify.com" };
+    await expect(provider.exchangeCode({
+      code: signed.code, shopDomain: signed.shop, query: { ...signed, hmac: signShopifyOAuthQuery(signed, "fixture-secret") },
+    })).rejects.toMatchObject({ code: "DROPSHIP_SHOPIFY_TOKEN_EXCHANGE_FAILED" });
+    expect(transport).toHaveBeenCalledTimes(2);
+  });
+
   it.each([true, false])("records the verified development flag (%s) after a signed callback", async partnerDevelopment => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
-      new Response(JSON.stringify({
-        access_token: "shopify-access-token",
-        scope: "read_orders,write_orders",
-      }), { status: 200 }),
+      Response.json(offlineGrant),
     ).mockResolvedValueOnce(Response.json({ data: {
       shop: { id: "gid://shopify/Shop/9007199254740993", myshopifyDomain: "vendor.myshopify.com", plan: { partnerDevelopment } },
     } }));
@@ -437,7 +496,7 @@ describe("ShopifyDropshipOAuthProvider", () => {
       apiKey: "shopify-key",
       apiSecret: "shopify-secret",
       redirectUri: "https://cardshellz.io/api/dropship/store-connections/oauth/callback",
-    }, fetchMock);
+    }, fetchMock, { now: () => requestedAt });
     const signedQuery = {
       code: "auth-code",
       host: "admin.shopify.com/store/vendor",
@@ -458,20 +517,24 @@ describe("ShopifyDropshipOAuthProvider", () => {
 
     expect(result).toMatchObject({
       accessToken: "shopify-access-token",
-      refreshToken: null,
+      refreshToken: offlineGrant.refresh_token,
+      accessTokenExpiresAt: new Date("2026-05-01T01:00:00.000Z"),
+      refreshTokenExpiresAt: new Date("2026-07-30T00:00:00.000Z"),
       externalAccountId: "9007199254740993",
       externalAccountIdentityScheme: "provider_user_id",
       externalDisplayName: "vendor.myshopify.com",
       tokenMetadata: {
         provider: "shopify",
         partnerDevelopment,
-        scope: "read_orders,write_orders",
+        clientId: "shopify-key",
+        scope: grantedScopes,
       },
     });
     expect(fetchMock).toHaveBeenCalledWith(
       "https://vendor.myshopify.com/admin/oauth/access_token",
       expect.objectContaining({ method: "POST", redirect: "error" }),
     );
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ expiring: 1 });
     expect(fetchMock).toHaveBeenNthCalledWith(2, "https://vendor.myshopify.com/admin/api/2026-04/graphql.json",
       expect.objectContaining({ method: "POST", redirect: "error",
         headers: expect.objectContaining({ "X-Shopify-Access-Token": "shopify-access-token" }),
@@ -486,7 +549,7 @@ describe("ShopifyDropshipOAuthProvider", () => {
     { id: "gid://shopify/Shop/10", myshopifyDomain: "vendor.myshopify.com", plan: { partnerDevelopment: "false" } },
     null,
   ])("refuses unverified Shopify identity %j", async shop => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ access_token: "fake-token" }))
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(offlineGrant))
       .mockResolvedValueOnce(Response.json({ data: { shop } }));
     const provider = new ShopifyDropshipOAuthProvider({
       apiKey: "test", apiSecret: "test", redirectUri: "https://example.invalid",

@@ -72,8 +72,8 @@ function fixture() {
   const create = vi.fn(async () => ({ id: "cs_review", url: "https://checkout.invalid/review" }));
   const stripe = {
     webhooks: { constructEvent: (body: Buffer) => JSON.parse(body.toString("utf8")) },
-    subscriptions: { list: async () => ({ data: [] }), retrieve: async () => subscription(remote) },
-    checkout: { sessions: { list: async () => ({ data: [] }), create } },
+    subscriptions: { list: async () => ({ data: [], has_more: false }), retrieve: async () => subscription(remote) },
+    checkout: { sessions: { list: async () => ({ data: [], has_more: false }), create } },
   };
   const service = new DropshipDirectSubscriptionService({
     repository: new PgDirectPlanSubscriptionRepository(pool),

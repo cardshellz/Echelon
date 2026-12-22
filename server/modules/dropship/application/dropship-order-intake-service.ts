@@ -359,7 +359,10 @@ export function revalidateOrderIntakeEligibility(
     // A reconnect may replace the grant after webhook verification without changing launch readiness.
     const expected = requireShopifyGrant(input.shopifyGrant, input.storeConnectionId);
     const locked = context.shopifyGrant;
-    if (!locked || locked.shopDomain !== expected.shopDomain || locked.externalAccountId !== expected.externalAccountId
+    // Development shops are admitted only through the isolated webhook. If
+    // setup was lost during readback, roll back so the delivery can be retried.
+    if (!locked || (expected.partnerDevelopment === true && !context.storeLaunchReady)
+      || locked.shopDomain !== expected.shopDomain || locked.externalAccountId !== expected.externalAccountId
       || locked.accessTokenRef !== expected.accessTokenRef || locked.partnerDevelopment !== expected.partnerDevelopment) {
       throw grantChanged(input.storeConnectionId);
     }

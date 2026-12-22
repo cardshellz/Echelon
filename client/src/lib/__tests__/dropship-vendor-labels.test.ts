@@ -184,6 +184,17 @@ describe("vendor labels: alerts", () => {
 });
 
 describe("vendorErrorMessage", () => {
+  it.each([
+    ["DROPSHIP_SUBSCRIPTION_ACCESS_SYNC_PENDING", 503, "Do not buy another membership"],
+    ["DROPSHIP_SUBSCRIPTION_CHECKOUT_BUSY", 503, "already in progress"],
+    ["DROPSHIP_SUBSCRIPTION_STATE_CONFLICT", 409, "Check your membership"],
+    ["DROPSHIP_SUBSCRIPTION_RECONCILIATION_REQUIRED", 409, "Contact Card Shellz support"],
+  ] as const)("shows safe recovery instructions for %s", (code, status, recovery) => {
+    const message = vendorErrorMessage(new DropshipApiError({ message: "internal details", code, status }));
+    expect(message).toContain(recovery);
+    expect(message).not.toContain("internal details");
+  });
+
   it("never shows a server message or an HTTP status", () => {
     const raw = new DropshipApiError({ message: "Dropship ops surface input failed validation.", status: 400, code: "DROPSHIP_UNMAPPED_CODE" });
     expect(vendorErrorMessage(raw)).toBe(VENDOR_ERROR_FALLBACK);

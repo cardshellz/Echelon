@@ -54,6 +54,8 @@ export function resolveShopifyAdminVersion(configured: unknown, env: NodeJS.Proc
 }
 
 interface ShopifyAdminOptions {
+  /** Webhook reads must leave time for the receipt transaction and acknowledgement. */
+  readonly timeoutMs?: number;
   readonly shopDomain: string;
   readonly accessToken: string;
   readonly apiVersion: string;
@@ -80,7 +82,11 @@ export async function requestShopifyAdmin(
   const version = resolveShopifyAdminVersion(options.apiVersion, {});
   sandboxShopifyId(options.shopDomain);
   const url = `https://${options.shopDomain}/admin/api/${version}/graphql.json`;
-  const signal = AbortSignal.timeout(ADMIN_TIMEOUT_MS);
+  const timeoutMs = options.timeoutMs ?? ADMIN_TIMEOUT_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > ADMIN_TIMEOUT_MS) {
+    throw new DropshipError("DROPSHIP_SHOPIFY_TIMEOUT_INVALID", "Invalid Shopify request timeout.");
+  }
+  const signal = AbortSignal.timeout(timeoutMs);
   let response: Response;
   try {
     response = await options.fetchImpl(url, {

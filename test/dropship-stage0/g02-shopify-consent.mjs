@@ -1,18 +1,17 @@
 import assert from "node:assert/strict";
 import { createHmac, randomBytes } from "node:crypto";
-import signature from "cookie-signature";
 
 const origin = "https://echelon.fixture.test";
 const oauth = "/api/dropship/store-connections/oauth";
 const shop = "vendor-b.myshopify.com";
-const email = "g02-b@example.test";
+const email = "vendor-b@stage0.invalid";
+const auth = "/api/dropship/auth";
+const challenge = auth + "/sensitive-actions/challenge";
+const connect = { platform: "shopify", shopDomain: shop, returnTo: "/settings" };
 
-// Only the local login and recent step-up are fixtures. The running app must
-// issue the signed state, consume it, exchange the code and seal its own token.
-async function seedSession(client, sessionSecret, now) {
-  const sid = randomBytes(32).toString("base64url");
-  const ttl = 5 * 60 * 1000;
-  const expiresAt = new Date(now.getTime() + ttl);
+// Seed the entitlement only. All identity, challenge, session and proof
+// writes must come from the same compiled routes that serve the portal.
+async function seedVendor(client) {
   await client.query("BEGIN");
   try {
     const { rows: [vendor] } = await client.query(`
@@ -36,26 +35,81 @@ async function seedSession(client, sessionSecret, now) {
       INSERT INTO membership.plan_channel_access (plan_id, channel_id)
       SELECT $1, id FROM channels.channels WHERE name = 'Dropship OMS' AND status = 'active'`, [vendor.current_plan_id]);
     assert.equal(access.rowCount, 1);
-    const auth = await client.query(`
-      INSERT INTO dropship.dropship_auth_identities (member_id, primary_email, last_card_shellz_proof_at)
-      VALUES ($1, $2, $3) RETURNING id`, [vendor.member_id, email, now]);
-    const session = {
-      cookie: { originalMaxAge: ttl, expires: expiresAt, secure: true, httpOnly: true, path: "/", sameSite: "lax" },
-      dropship: { memberId: vendor.member_id, authIdentityId: auth.rows[0].id, cardShellzEmail: email,
-        hasPasskey: false, authMethod: "email_mfa", entitlementStatus: "active", authenticatedAt: now },
-      dropshipSensitiveProofs: { connect_store: { method: "email_mfa", expiresAt } },
-    };
-    // Match connect-pg-simple's epoch conversion. The column has no timezone
-    // and the test runner and database can have different local clocks.
-    await client.query("INSERT INTO identity.session (sid, sess, expire) VALUES ($1, $2, to_timestamp($3))",
-      [sid, session, Math.ceil(expiresAt.getTime() / 1000)]);
-    const cookie = "connect.sid=" + encodeURIComponent("s:" + signature.sign(sid, sessionSecret));
     await client.query("COMMIT");
-    return { vendor, cookie };
+    return vendor;
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
   }
+}
+
+function readCode(nextVerificationCode) {
+  const code = nextVerificationCode();
+  assert.ok(typeof code === "string" && /^[0-9]{6}$/.test(code), "Missing captured verification code");
+  return code;
+}
+
+function incorrectCode(code) {
+  return (code[0] === "0" ? "1" : "0") + code.slice(1);
+}
+
+async function authenticate({ client, vendor, port, request, nextVerificationCode }) {
+  let probes = 0;
+  let cookie;
+  async function post(path, input, status, expectedError) {
+    probes++;
+    const headers = { origin, "content-type": "application/json" };
+    if (cookie) headers.cookie = cookie;
+    const reply = await request(port, path, headers, JSON.stringify(input));
+    assert.equal(reply.status, status, path);
+    const body = JSON.parse(reply.body);
+    if (expectedError) assert.equal(body.error?.code, expectedError);
+    if (reply.cookie) cookie = reply.cookie;
+    return body;
+  }
+
+  const invalidCode = "DROPSHIP_INVALID_EMAIL_CHALLENGE";
+  const password = "Aa1-" + randomBytes(24).toString("base64url");
+  const started = await post(auth + "/bootstrap/start", { email, idempotencyKey: "g02-vendor-b-bootstrap" }, 202);
+  assert.equal(started.accepted, true);
+  const bootstrapCode = readCode(nextVerificationCode);
+  await post(auth + "/bootstrap/complete", {
+    email, verificationCode: incorrectCode(bootstrapCode), password,
+  }, 401, invalidCode);
+  const enrolled = await post(auth + "/bootstrap/complete", { email, verificationCode: bootstrapCode, password }, 201);
+  assert.equal(enrolled.principal.memberId, vendor.member_id);
+  assert.equal(enrolled.sensitiveProofs.connect_store.method, "email_mfa");
+  assert.ok(cookie, "Bootstrap session cookie missing");
+
+  // Bootstrap already grants connect_store. Sign out and back in to test
+  // the separate challenge required for a returning password user.
+  const bootstrapCookie = cookie;
+  const logout = await post(auth + "/logout", {}, 200);
+  assert.equal(logout.success, true);
+  const login = await post(auth + "/login/password", { email, password }, 200);
+  assert.equal(login.principal.memberId, vendor.member_id);
+  assert.equal(login.sensitiveActionStepUp, "email_mfa");
+  assert.ok(cookie && cookie !== bootstrapCookie, "Password login did not rotate the session");
+  await post(oauth + "/start", connect, 403, "DROPSHIP_STEP_UP_REQUIRED");
+
+  const action = "connect_store";
+  const stepUp = await post(challenge + "/start", { action, idempotencyKey: "g02-vendor-b-connect" }, 202);
+  assert.equal(stepUp.method, "email_mfa");
+  const verificationCode = readCode(nextVerificationCode);
+  await post(challenge + "/verify", { action, verificationCode: incorrectCode(verificationCode) }, 401, invalidCode);
+  await post(oauth + "/start", connect, 403, "DROPSHIP_STEP_UP_REQUIRED");
+  const proof = await post(challenge + "/verify", { action, verificationCode }, 200);
+  assert.equal(proof.action, action);
+  assert.equal(proof.method, "email_mfa");
+  await post(challenge + "/verify", { action, verificationCode }, 401, invalidCode);
+
+  const challenges = await client.query(`
+    SELECT action, method, attempts, consumed_at IS NOT NULL AS consumed
+    FROM dropship.dropship_sensitive_action_challenges WHERE member_id = $1 ORDER BY id`, [vendor.member_id]);
+  assert.deepEqual(challenges.rows, ["account_bootstrap", action].map(name => ({
+    action: name, method: "email_mfa", attempts: 1, consumed: true,
+  })));
+  return { probes, cookie };
 }
 
 async function grants(client) {
@@ -67,15 +121,18 @@ async function grants(client) {
   return rows;
 }
 
-export async function checkShopifyConsent({ client, port, request, sessionSecret, apiSecret, now = () => new Date() }) {
-  const { vendor, cookie } = await seedSession(client, sessionSecret, now());
+export async function checkShopifyConsent({ client, port, request, nextVerificationCode, apiSecret }) {
+  const vendor = await seedVendor(client);
   const before = await grants(client);
   assert.equal(before.length, 1);
-  let probes = 0;
+  const session = await authenticate({ client, vendor, port, request, nextVerificationCode });
+  assert.deepEqual(await grants(client), before);
+  const { cookie } = session;
+  let probes = session.probes;
   async function start() {
     probes++;
     const reply = await request(port, oauth + "/start", { cookie, origin, "content-type": "application/json" },
-      JSON.stringify({ platform: "shopify", shopDomain: shop, returnTo: "/settings" }));
+      JSON.stringify(connect));
     assert.equal(reply.status, 202, JSON.parse(reply.body).error?.code);
     const url = new URL(JSON.parse(reply.body).authorizationUrl);
     assert.equal(url.origin + url.pathname, "https://" + shop + "/admin/oauth/authorize");
@@ -115,12 +172,16 @@ export async function checkShopifyConsent({ client, port, request, sessionSecret
   await callback(valid);
   await assertClaims(2);
   const connected = await grants(client);
-  assert.equal(connected.length, 2);
+  assert.equal(connected.length, 3); // One seeded token and the new expiring access/refresh pair.
   assert.deepEqual(connected[0], before[0]);
   const stores = await client.query(`
     SELECT c.id, c.vendor_id FROM dropship.dropship_store_connections c
     JOIN dropship.dropship_store_connection_tokens t ON t.store_connection_id = c.id
-    WHERE c.vendor_id = $1 AND c.shop_domain = $2 AND c.external_account_id = '20'
+    JOIN dropship.dropship_store_connection_tokens r ON r.store_connection_id = c.id
+      AND r.token_kind = 'refresh' AND r.token_ref = c.refresh_token_ref
+    WHERE t.expires_at = c.token_expires_at AND r.expires_at > t.expires_at
+      AND c.config #>> '{tokenMetadata,clientId}' = 'g02-client'
+      AND c.vendor_id = $1 AND c.shop_domain = $2 AND c.external_account_id = '20'
       AND c.platform = 'shopify' AND c.status = 'connected' AND c.setup_status = 'ready'
       AND c.provider_environment = 'production' AND c.external_account_identity_scheme = 'provider_user_id'
       AND c.external_account_verified_at IS NOT NULL AND c.config #> '{tokenMetadata,partnerDevelopment}' = 'true'::jsonb
@@ -135,5 +196,6 @@ export async function checkShopifyConsent({ client, port, request, sessionSecret
            rewards_balance_cents::int AS rewards FROM dropship.dropship_wallet_accounts`);
   assert.deepEqual(wallet.rows, [{ vendor_id: vendor.id, available: 0, pending: 0, rewards: 0 }]);
   return { store: stores.rows[0], receipt: { probes, connected: 1, invalidHmac: "refused",
+    auth: { probes: session.probes, consumedCodes: 2, incorrectCodes: 2, missingProof: "refused", codeReplay: "refused" },
     noSession: "refused", replay: "refused", consumedStates: 2, emptyWalletAccounts: 1 } };
 }

@@ -74,7 +74,35 @@ describe("DropshipPortalSettings store lifecycle actions", () => {
     expect(storeOAuthActionTitle("change_store", "ebay", connection.status)).toBe("Connect a different eBay store");
   });
 
-  it("allows a launch-ready eBay connection to refresh newly requested OAuth permissions", async () => {
+  it.each([
+    [["ebay", "shopify"], false, true],
+    [["ebay"], false, false],
+    [["ebay", "shopify"], true, false],
+  ] as const)("offers another store only with an enabled free platform (%j) outside withdrawal (%s)", async (enabledPlatforms, withdrawing, show) => {
+    vi.stubGlobal("React", React);
+    const { StoreConnectionsPanel } = await import("../DropshipPortalSettings");
+    const connection = makeConnection("connected");
+    const panel = React.createElement(StoreConnectionsPanel, {
+      enabledPlatforms,
+      result: {
+        vendor: {
+          vendorId: 10, memberId: "ten", status: "active", entitlementStatus: "active",
+          businessName: null, email: null, phone: null, contactName: null,
+          includedStoreConnections: 2, membershipGraceEndsAt: null,
+        },
+        connections: [{ ...connection, withdrawal: withdrawing ? {
+          state: "pending", scope: "disconnect", requestId: 42, total: 1, confirmed: 0, review: 0,
+        } : null }], setupChecksByConnectionId: {},
+      },
+      disconnectTargetId: null, emailChallengeAction: null, isLoading: false,
+      pendingStoreAction: null, onDisconnect: vi.fn(), onReauthorize: vi.fn(),
+      reauthorizeIntent: "refresh_connection", reauthorizeTargetId: null,
+    });
+    const markup = renderToStaticMarkup(React.createElement(Router, { ssrPath: "/settings", children: panel }));
+    expect(markup.includes("Connect another store")).toBe(show);
+  });
+
+  it("allows both launch-ready platforms to refresh newly requested OAuth permissions", async () => {
     vi.stubGlobal("React", React);
     const { canRefreshStoreConnection } = await import("../DropshipPortalSettings");
     const ebayConnection = {
@@ -90,7 +118,7 @@ describe("DropshipPortalSettings store lifecycle actions", () => {
     };
 
     expect(canRefreshStoreConnection(ebayConnection)).toBe(true);
-    expect(canRefreshStoreConnection(shopifyConnection)).toBe(false);
+    expect(canRefreshStoreConnection(shopifyConnection)).toBe(true);
   });
 
   it("binds the email verification code to one explicit store action", async () => {

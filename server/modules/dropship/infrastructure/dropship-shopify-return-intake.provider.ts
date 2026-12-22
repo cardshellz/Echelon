@@ -1,3 +1,6 @@
+import { z } from "zod";
+import { requireDropshipSandbox } from "../domain/dropship-sandbox";
+import { configuredShopifyTestStore } from "../domain/shopify-test-store";
 import { DropshipError } from "../domain/errors";
 import { loadShopifyCredential } from "./dropship-shopify-credential";
 import type {
@@ -53,6 +56,22 @@ interface ShopifyReturnsQueryData {
 const DEFAULT_SHOPIFY_GRAPHQL_API_VERSION = "2026-01";
 const SHOPIFY_MAX_ATTEMPTS = 3;
 const SHOPIFY_PAGE_SIZE = 50;
+
+const liveReturnConfig = z.object({
+  tokenMetadata: z.object({ partnerDevelopment: z.literal(false).optional() }).nullish(),
+});
+
+function assertReturnGrant(credential: DropshipMarketplaceStoreCredentials & { shopDomain: string }): void {
+  // loadShopifyCredential already checks the isolated rehearsal allowlist.
+  if (requireDropshipSandbox()) return;
+  const target = configuredShopifyTestStore();
+  if (!liveReturnConfig.safeParse(credential.config).success
+    || (target && (credential.shopDomain.trim().toLowerCase() === target.shopDomain
+      || credential.externalAccountId?.trim() === target.shopId))) {
+    throw new DropshipError("DROPSHIP_SHOPIFY_RETURN_GRANT_INVALID",
+      "This store cannot participate in live return polling.", { retryable: false });
+  }
+}
 
 const SHOPIFY_RETURNS_QUERY = `
 query DropshipReturnIntake($first: Int!, $after: String, $query: String!) {
@@ -124,6 +143,8 @@ export class ShopifyDropshipReturnIntakeProvider implements DropshipReturnIntake
     until: Date;
   }): Promise<DropshipReturnIntakeFetchResult> {
     const credential = await loadShopifyCredential(this.credentials, input.connection);
+    // The grant may have been replaced after the poller selected this store.
+    assertReturnGrant(credential);
     const apiVersion = resolveShopifyApiVersion(credential.config);
 
     const returnNodes = await this.fetchAllReturns({
@@ -221,6 +242,7 @@ export class ShopifyDropshipReturnIntakeProvider implements DropshipReturnIntake
           await this.credentials.recordAuthFailure?.({
             vendorId: credential.vendorId,
             storeConnectionId: credential.storeConnectionId,
+            expectedCredential: { accessTokenRef: credential.accessTokenRef, refreshTokenRef: credential.refreshTokenRef },
             platform: "shopify",
             status: "needs_reauth",
             failureCode: "DROPSHIP_SHOPIFY_RETURN_INTAKE_HTTP_ERROR",
