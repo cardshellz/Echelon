@@ -78,6 +78,42 @@ export async function getFlowTrace(db: any, ref: string): Promise<FlowTrace> {
   });
 }
 
+/** Exact WMS shipment admission evidence. No webhook history, customer details,
+ * provider calls, financial details, or writes. The bounded trace remains usable
+ * when the full cross-system history is too expensive. */
+export async function getWmsShipmentReviewTrace(db: any, orderId: number) {
+  if (!Number.isSafeInteger(orderId) || orderId <= 0) throw new Error("Invalid WMS order ID");
+  return db.transaction(async (tx: any) => {
+    await tx.execute(sql`SET TRANSACTION READ ONLY`);
+    await tx.execute(sql`SET LOCAL statement_timeout = '3s'`);
+    const result = rows(await tx.execute(sql`
+      SELECT wo.id AS order_id, wo.warehouse_status, wo.on_hold <> 0 AS manual_hold,
+             wo.order_edit_operation_id IS NOT NULL AS edit_locked,
+             os.id AS shipment_id, os.status, os.held, os.requires_review, os.review_reason,
+             os.shipping_engine, os.tracking_number IS NOT NULL AS has_tracking,
+             os.shipped_at IS NOT NULL AS has_shipped
+      FROM wms.orders wo
+      LEFT JOIN wms.outbound_shipments os ON os.order_id = wo.id
+      WHERE wo.id = ${orderId}
+      ORDER BY os.id
+      LIMIT 101
+    `));
+    if (!result.length) return { found: false, orderId, order: null, shipments: [], truncated: false };
+    const first = result[0];
+    return {
+      found: true,
+      orderId,
+      order: { status: first.warehouse_status, manualHold: first.manual_hold, editLocked: first.edit_locked },
+      shipments: result.slice(0, 100).filter(row => row.shipment_id != null).map(row => ({
+        id: Number(row.shipment_id), status: row.status, held: row.held, requiresReview: row.requires_review,
+        reviewReason: row.review_reason, shippingEngine: row.shipping_engine,
+        hasTracking: row.has_tracking, hasShipped: row.has_shipped,
+      })),
+      truncated: result.length > 100,
+    };
+  });
+}
+
 async function traceWithin(db: any, ref: string): Promise<FlowTrace> {
   const raw = (ref ?? "").trim();
   const stripped = raw.replace(/^#/, "");

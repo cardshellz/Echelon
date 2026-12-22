@@ -24,6 +24,7 @@ import {
   getFlowWaterfall,
   getFlowBucketSamples,
   getFlowTrace,
+  getWmsShipmentReviewTrace,
   remediateOmsFlowIssue,
   type OmsFlowReconciliationDependencies,
   createHistoricalOrderLineIdentityRepairService,
@@ -419,6 +420,20 @@ export function registerOmsRoutes(app: Express) {
       res.status(500).json({ error: err.message });
     }
   });
+
+  app.get("/api/oms/ops/wms-orders/:id/shipment-review", requireAuth,
+    requirePermission("operations", "view_technical"), requirePermission("orders", "view"),
+    requirePermission("shipments", "view"), limitPageRead(async (req: Request, res: Response) => {
+      const id = Number(req.params.id);
+      if (!/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(id))
+        return res.status(400).json({ error: "Invalid WMS order ID" });
+      try { return res.json(await getWmsShipmentReviewTrace(db, id)); }
+      catch (error) {
+        logger.error("routes.oms_routes", { message: "WMS shipment review trace failed", orderId: id, error });
+        return res.status(500).json({ error: "Shipment review evidence unavailable" });
+      }
+    }),
+  );
 
   app.post(
     "/api/oms/ops/webhook-inbox/:id/replay",

@@ -7,7 +7,7 @@ export {
   getFlowBucketSamples,
   type FlowWaterfall,
 } from "./application/flow-waterfall.service";
-export { getFlowTrace } from "./application/flow-trace.service";
+export { getFlowTrace, getWmsShipmentReviewTrace } from "./application/flow-trace.service";
 export {
   startOmsFlowReconciliationScheduler,
   remediateOmsFlowIssue,
