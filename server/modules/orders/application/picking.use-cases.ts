@@ -505,7 +505,7 @@ type BlockingAllocationExceptionResult = {
   created: boolean;
 };
 
-export type PickQueueOrder = Order & { items: Array<OrderItem & { sourcePlan: PickingSourcePlan }>; pickerName: string | null; c2pMs: number | null; channelName: string | null; channelProvider: string | null };
+export type PickQueueOrder = Omit<Order, "orderEditOperationId"> & { orderEditLocked: boolean; items: Array<OrderItem & { sourcePlan: PickingSourcePlan }>; pickerName: string | null; c2pMs: number | null; channelName: string | null; channelProvider: string | null };
 
 function emptyPickInventoryContext(sku: string): PickInventoryContext {
   return {
@@ -4460,11 +4460,17 @@ export class PickingUseCases {
     if (!order) {
       // Claim was rejected by the guarded UPDATE. Classify WHY so the UI can
       // tell the picker the truth instead of always blaming "another picker".
-      const current = orderBefore ?? (await this.storage.getOrderById(orderId));
+      const current = await this.storage.getOrderById(orderId);
       if (!current) {
         throw new NotFoundError(`Order ${orderId} not found`, { reason: "not_found", orderId });
       }
-      if (current.onHold === 1 || current.orderEditOperationId != null) {
+      if (current.orderEditOperationId != null) {
+        throw new IntegrityError("Order is locked by an order edit. Resolve the edit before picking.", {
+          reason: "order_edit_locked",
+          orderId,
+        });
+      }
+      if (current.onHold === 1) {
         throw new IntegrityError("Order is on hold and cannot be picked", {
           reason: "on_hold",
           orderId,
@@ -5691,8 +5697,10 @@ export class PickingUseCases {
         return updatedItem;
       });
 
+      const { orderEditOperationId, ...queueOrder } = order;
       return validatePickerOrder({
-        ...order,
+        ...queueOrder,
+        orderEditLocked: orderEditOperationId != null,
         items: itemsWithFreshLocations,
         pickerName: order.assignedPickerId ? pickerMap.get(order.assignedPickerId) || null : null,
         c2pMs,

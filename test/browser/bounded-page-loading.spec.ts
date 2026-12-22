@@ -250,3 +250,57 @@ test("browsing picking history pauses the active queue poll and resumes it on re
   await expect.poll(() => state.requests.filter(path => path === "/api/picking/queue").length).toBeGreaterThan(queueReads);
   expect(state.errors).toEqual([]);
 });
+
+
+test("Orders hold control changes the WMS hold, not the priority score", async ({ page }) => {
+  const order = { id: 101, orderNumber: "WMS-HOLD-TEST", customerName: "Test order",
+    warehouseStatus: "ready", createdAt: "2026-12-01T00:00:00Z", source: "manual",
+    priority: -1, onHold: 0, itemCount: 0, pickedCount: 0, items: [] };
+  const writes: string[] = [];
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.route("**/api/**", async route => {
+    const url = new URL(route.request().url());
+    if (route.request().method() !== "GET") {
+      writes.push(url.pathname);
+      if (url.pathname === "/api/orders/101/hold") order.onHold = 1;
+      else if (url.pathname === "/api/orders/101/release-hold") order.onHold = 0;
+      else return route.fulfill({ status: 400, json: { error: "Unexpected write" } });
+      return route.fulfill({ json: order });
+    }
+    if (url.pathname === "/api/auth/me") return route.fulfill({ json: staffAuthorityFixture({
+      user: { id: "tester", username: "tester", role: "admin" },
+      permissions: ["orders:view", "orders:hold", "orders:priority"], systemRoles: ["admin"],
+    }) });
+    if (url.pathname === "/api/wms/orders/101") return route.fulfill({ json: order });
+    if (url.pathname === "/api/wms/orders") {
+      const bucket = url.searchParams.get("bucket");
+      const show = bucket === "all" || (bucket === "issues" ? order.onHold === 1 : bucket === "needs_pick" && order.onHold === 0);
+      return route.fulfill({ json: { orders: show ? [order] : [], total: show ? 1 : 0, offset: 0, limit: 100,
+        buckets: { needsPick: 1 - order.onHold, picked: 0, issues: order.onHold, shipped: 0, cancelled: 0, all: 1 } } });
+    }
+    return route.fulfill({ json: [] });
+  });
+  await page.route("**/__bounded-page-loading**", route => route.fulfill({
+    contentType: "text/html",
+    body: `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+      <script type="module">import RefreshRuntime from '/@react-refresh'; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$=()=>{}; window.$RefreshSig$=()=>type=>type; window.__vite_plugin_react_preamble_installed__=true;</script>
+      </head><body><main id="root"></main><script type="module" src="/@fs/${resolve("test/browser/fixtures/bounded-page-loading-harness.tsx").replaceAll("\\", "/")}"></script></body></html>`,
+  }));
+  await page.goto("/__bounded-page-loading?mode=wms");
+  await expect(page.getByTestId("card-order-101")).toBeVisible();
+  await expect(page.getByText("HELD", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("ON HOLD", { exact: true })).toHaveCount(0);
+  await page.getByTestId("card-order-101").click();
+  await expect(page.getByRole("button", { name: "Hold Order", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Hold Order", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Release Hold", exact: true })).toBeVisible();
+  await expect(page.getByText("ON HOLD", { exact: true })).toBeVisible();
+  await expect(page.getByText("Score: -1", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Release Hold", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Hold Order", exact: true })).toBeVisible();
+  await expect(page.getByText("ON HOLD", { exact: true })).toHaveCount(0);
+  expect(writes).toEqual(["/api/orders/101/hold", "/api/orders/101/release-hold"]);
+  expect(order.priority).toBe(-1);
+  expect(errors).toEqual([]);
+});

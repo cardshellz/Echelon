@@ -8,6 +8,7 @@ import {
   parseWmsOrderBucket,
   type WmsOrderListOrder,
   isWmsOrderOnHold,
+  getWmsOrderHoldState,
 } from "../../application/wms-order-listing";
 
 function order(overrides: Partial<WmsOrderListOrder>): WmsOrderListOrder {
@@ -54,6 +55,16 @@ describe("WMS order listing bucket rules", () => {
 
     expect(orderMatchesBucket(heldReady, "issues")).toBe(true);
     expect(orderMatchesBucket(heldReady, "needs_pick")).toBe(false);
+  });
+
+  it("keeps a legacy lifecycle hold blocked without confusing it with a releasable manual flag", () => {
+    const legacy = order({ warehouseStatus: "on_hold", onHold: 0 });
+    expect(getWmsOrderHoldState(legacy)).toBe("legacy_status");
+    expect(isWmsOrderOnHold(legacy)).toBe(true);
+    expect(orderMatchesBucket(legacy, "issues")).toBe(true);
+    expect(orderMatchesBucket(legacy, "needs_pick")).toBe(false);
+    expect(getWmsOrderHoldState(order({ onHold: 1 }))).toBe("held");
+    expect(getWmsOrderHoldState(order({ onHold: 0 }))).toBe("not_held");
   });
 
   it("counts buckets after operational states are normalized", () => {

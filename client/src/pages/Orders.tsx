@@ -43,7 +43,8 @@ import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { isWmsOrderOnHold, isWmsOrderTerminal } from "@shared/wms-order-listing";
+import { getWmsOrderHoldState, isWmsOrderOnHold, isWmsOrderTerminal } from "@shared/wms-order-listing";
+import { holdOrder, releaseHoldOrder } from "@/lib/api";
 import {
   Card,
   CardContent,
@@ -421,19 +422,21 @@ function CombineOrderItems({ orderId }: { orderId: number }) {
   );
 }
 
-// --- Priority Control Card (explicitly assigned Administrator/Team Lead) ---
+// --- Independent priority and warehouse hold capabilities ---
 
-function PriorityControlCard({ order, onUpdated }: { order: OrderDetail; onUpdated: () => void }) {
+function OrderControlCard({ order }: { order: OrderDetail }) {
   const { toast } = useToast();
   const { hasPermission } = useAuth();
-  const isAuthorized = hasPermission("orders", "priority");
-  if (!isAuthorized || isWmsOrderTerminal(order)) return null;
-
+  const queryClient = useQueryClient();
+  const canPriority = hasPermission("orders", "priority");
+  const canHold = hasPermission("orders", "hold");
+  const holdState = getWmsOrderHoldState(order);
+  const isHeld = holdState === "held";
   const isBumped = order.priority >= 9999;
-  const isHeld = order.priority < 0;
 
-  const setPriority = async (priority: number | "reset", label: string) => {
-    try {
+  const priorityMutation = useMutation({
+    mutationFn: async ({ priority }: { priority: number | "reset"; label: string }) => {
+      if (!canPriority || isWmsOrderTerminal(order)) throw new Error("Priority change not permitted");
       const res = await fetch(`/api/orders/${order.id}/priority`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -441,55 +444,86 @@ function PriorityControlCard({ order, onUpdated }: { order: OrderDetail; onUpdat
         body: JSON.stringify({ priority }),
       });
       if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || "Failed");
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || "Failed to update priority");
       }
-      toast({ title: "Priority updated", description: `Order ${order.orderNumber} ${label}` });
-      onUpdated();
-    } catch (err: any) {
-      toast({ title: "Error", description: err.message, variant: "destructive" });
-    }
-  };
+    },
+    onSuccess: (_, { label }) => toast({ title: "Priority updated", description: `Order ${order.orderNumber} ${label}` }),
+    onError: (error: Error) => toast({ title: "Error", description: error.message, variant: "destructive" }),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["/api/wms/orders"] }),
+  });
+
+  const holdMutation = useMutation({
+    mutationFn: async () => {
+      if (!canHold || isWmsOrderTerminal(order) || holdState === "legacy_status") {
+        throw new Error("Order hold cannot be changed here");
+      }
+      if (isHeld) await releaseHoldOrder(order.id);
+      else await holdOrder(order.id);
+    },
+    onSuccess: () => toast({ title: isHeld ? "Order hold released" : "Order held" }),
+    onError: (error: Error) => toast({ title: "Error", description: error.message, variant: "destructive" }),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["/api/wms/orders"] }),
+  });
+
+  if ((!canPriority && !canHold) || isWmsOrderTerminal(order)) return null;
+  const pending = priorityMutation.isPending || holdMutation.isPending;
 
   return (
-    <Card className="border-amber-200 bg-amber-50/50">
-      <CardContent className="p-4">
-        <h4 className="text-sm font-semibold flex items-center gap-2 mb-3">
-          <Gauge className="h-4 w-4 text-amber-600" />
-          Priority Control
-          <span className="ml-auto text-xs font-mono text-muted-foreground">Score: {order.priority}</span>
-        </h4>
-        <div className="flex flex-col gap-2">
-          <Button
-            size="sm"
-            variant={isBumped ? "default" : "outline"}
-            className={cn("w-full justify-start gap-2", isBumped && "bg-red-500 hover:bg-red-600 text-white border-red-500")}
-            onClick={() => isBumped ? setPriority("reset", "reset to normal") : setPriority(9999, "bumped to top")}
-          >
-            <ChevronsUp className="h-4 w-4" />
-            {isBumped ? "Remove Bump" : "Bump to Top"}
-          </Button>
-          <Button
-            size="sm"
-            variant={isHeld ? "destructive" : "outline"}
-            className="w-full justify-start gap-2"
-            onClick={() => isHeld ? setPriority("reset", "released from hold") : setPriority(-1, "held")}
-          >
-            <MinusCircle className="h-4 w-4" />
-            {isHeld ? "Release Hold" : "Hold Order"}
-          </Button>
-          {(isBumped || isHeld) && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="w-full justify-start gap-2 text-muted-foreground"
-              onClick={() => setPriority("reset", "reset to SLA priority")}
-            >
-              <RotateCcw className="h-4 w-4" />
-              Reset to SLA Priority
-            </Button>
-          )}
-        </div>
+    <Card>
+      <CardContent className="p-4 space-y-3">
+        {canPriority && (
+          <>
+            <h4 className="text-sm font-semibold flex items-center gap-2">
+              <Gauge className="h-4 w-4 text-muted-foreground" />
+              Priority Control
+              <span className="ml-auto text-xs font-mono text-muted-foreground">Score: {order.priority}</span>
+            </h4>
+            <div className="flex flex-col gap-2">
+              <Button
+                size="sm"
+                variant={isBumped ? "default" : "outline"}
+                className="w-full justify-start gap-2"
+                disabled={pending}
+                onClick={() => priorityMutation.mutate(isBumped ? { priority: "reset", label: "reset to normal" } : { priority: 9999, label: "bumped to top" })}
+              >
+                <ChevronsUp className="h-4 w-4" />
+                {isBumped ? "Remove Bump" : "Bump to Top"}
+              </Button>
+              {(isBumped || order.priority < 0) && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="w-full justify-start gap-2 text-muted-foreground"
+                  disabled={pending}
+                  onClick={() => priorityMutation.mutate({ priority: "reset", label: "reset to SLA priority" })}
+                >
+                  <RotateCcw className="h-4 w-4" />
+                  Reset to SLA Priority
+                </Button>
+              )}
+            </div>
+          </>
+        )}
+        {canHold && (
+          <div className="space-y-2">
+            <h4 className="text-sm font-semibold">Order Hold</h4>
+            {holdState === "legacy_status" ? (
+              <p className="text-sm text-muted-foreground" role="status">Legacy warehouse hold status requires review before release.</p>
+            ) : (
+              <Button
+                size="sm"
+                variant={isHeld ? "destructive" : "outline"}
+                className="w-full justify-start gap-2"
+                disabled={pending}
+                onClick={() => holdMutation.mutate()}
+              >
+                <MinusCircle className="h-4 w-4" />
+                {isHeld ? "Release Hold" : "Hold Order"}
+              </Button>
+            )}
+          </div>
+        )}
       </CardContent>
     </Card>
   );
@@ -531,7 +565,7 @@ const financialStatusColors: Record<string, string> = {
 };
 
 function OrderDetailPanel({ orderId, onClose }: { orderId: number; onClose: () => void }) {
-  const { data: order, isLoading, refetch } = useQuery<OrderDetail>({
+  const { data: order, isLoading } = useQuery<OrderDetail>({
     queryKey: ["/api/wms/orders", orderId, "detail"],
     queryFn: async () => {
       const res = await fetch(`/api/wms/orders/${orderId}`, { credentials: "include" });
@@ -626,9 +660,6 @@ function OrderDetailPanel({ orderId, onClose }: { orderId: number; onClose: () =
             {order.priority >= 9999 && (
               <Badge className="text-xs bg-red-500 text-white">🔼 BUMPED</Badge>
             )}
-            {order.priority < 0 && !isWmsOrderTerminal(order) && (
-              <Badge className="text-xs bg-gray-500 text-white">⏸ HELD</Badge>
-            )}
             {order.priority >= 300 && order.priority < 9999 && (
               <Badge className="text-xs bg-orange-500 text-white">P{order.priority}</Badge>
             )}
@@ -666,8 +697,8 @@ function OrderDetailPanel({ orderId, onClose }: { orderId: number; onClose: () =
         </CardContent>
       </Card>
 
-      {/* Priority management matches the assigned-system-role command boundary. */}
-      <PriorityControlCard order={order} onUpdated={() => refetch()} />
+      {/* Priority and hold have independent server capability boundaries. */}
+      <OrderControlCard order={order} />
 
       {/* Customer & Shipping */}
       <Card>
@@ -1140,7 +1171,7 @@ export default function Orders() {
   // Group combined orders into single display entries
   interface DisplayOrder extends Order {
     isCombinedGroup?: boolean;
-    combinedOrders?: { id: number; orderNumber: string; itemCount: number; status: string }[];
+    combinedOrders?: { id: number; orderNumber: string; itemCount: number; status: string; held: boolean }[];
     totalItemCount?: number;
     totalPickedCount?: number;
   }
@@ -1167,6 +1198,7 @@ export default function Orders() {
           orderNumber: o.orderNumber,
           itemCount: o.itemCount,
           status: o.warehouseStatus,
+          held: isWmsOrderOnHold(o),
         }));
 
         result.push({
@@ -1433,7 +1465,6 @@ export default function Orders() {
                                   {order.combinedOrders.length} Orders Combined
                                 </Badge>
                                 {order.priority >= 9999 && <Badge className="text-xs bg-red-500 text-white">🔼 BUMPED</Badge>}
-                                {order.priority < 0 && !isWmsOrderTerminal(order) && <Badge className="text-xs bg-gray-500 text-white">⏸ HELD</Badge>}
                                 {order.priority >= 300 && order.priority < 9999 && <Badge className="text-xs bg-orange-500 text-white">P{order.priority}</Badge>}
                                 <Badge variant="outline" className={cn("text-xs", statusColors[order.warehouseStatus] || "")}>
                                   {getWmsStatusLabel(order.warehouseStatus)}
@@ -1444,6 +1475,7 @@ export default function Orders() {
                                   <div key={co.id} className="flex items-center gap-2">
                                     <span className="font-medium text-foreground">{co.orderNumber}</span>
                                     <span className="text-muted-foreground">({co.itemCount} items)</span>
+                                    {co.held && <Badge variant="destructive" className="text-xs">ON HOLD</Badge>}
                                   </div>
                                 ))}
                               </div>
@@ -1462,7 +1494,6 @@ export default function Orders() {
                                   <Badge variant="outline" className="text-xs">Manual</Badge>
                                 )}
                                 {order.priority >= 9999 && <Badge className="text-xs bg-red-500 text-white">🔼 BUMPED</Badge>}
-                                {order.priority < 0 && !isWmsOrderTerminal(order) && <Badge className="text-xs bg-gray-500 text-white">⏸ HELD</Badge>}
                                 {order.priority >= 300 && order.priority < 9999 && <Badge className="text-xs bg-orange-500 text-white">P{order.priority}</Badge>}
                                 <Badge variant="outline" className={cn("text-xs", statusColors[order.warehouseStatus] || "")}>
                                   {getWmsStatusLabel(order.warehouseStatus)}
