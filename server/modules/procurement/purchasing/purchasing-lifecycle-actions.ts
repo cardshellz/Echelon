@@ -52,7 +52,8 @@ import { validateDeliverySchedulePatch } from "../application/purchase-order-del
 import type { PurchaseOrderEntryTransaction } from "../infrastructure/purchase-order-entry.repository";
 import { assertEmailMatchesApproval, assertNoPendingSupplierDispatch, createSupplierDispatch,
   pinApprovedSupplierDocument, recordInitialExternalDispatch } from "../application/po-dispatch.service";
-import { hasPendingDispatch } from "../infrastructure/po-dispatch.repository";
+import { hasPendingDispatch, readDispatchHeader } from "../infrastructure/po-dispatch.repository";
+import { canPrepareSupplierDispatch, hasPriorSupplierDispatch } from "../domain/po-dispatch";
 import {
   buildPhysicalTransitionChange,
   type PoLifecycleCommand,
@@ -144,6 +145,9 @@ export function createPurchasingLifecycleActions(
     // Supplier dispatch must use the reviewed, explicitly attested send owner.
     if (target === "sent") {
       throw new PurchasingError("Use Record external send with the reviewed PO version to record supplier dispatch.", 400, { code: "PO_EXTERNAL_DISPATCH_CONFIRMATION_REQUIRED" });
+    }
+    if (target === "placed") {
+      throw new PurchasingError("Use Skip sending on the reviewed purchase order.", 400, { code: "PO_SKIP_SENDING_REVIEW_REQUIRED" });
     }
     // Every cancellation entry point uses the same authority and line/audit owner.
     const acknowledgementFields = new Set(["vendorAckDate", "vendorRefNumber", "confirmedDeliveryDate"]);
@@ -274,6 +278,58 @@ export function createPurchasingLifecycleActions(
     }
   }
 
+  async function approvalStillCoversOrder(
+    tx: PurchaseOrderEntryTransaction,
+    economics: LockedLifecycleEconomics,
+    tier: NonNullable<Awaited<ReturnType<typeof getMatchingApprovalTierTx>>>,
+  ): Promise<boolean> {
+    const [event] = await tx.select({ payloadJson: poEventsTable.payloadJson })
+      .from(poEventsTable)
+      .where(and(eq(poEventsTable.poId, economics.po.id), inArray(poEventsTable.eventType,
+        ["approved", "quantity_amendment_approved", "line_amendment_approved", "delivery_amendment_approved"])))
+      .orderBy(desc(poEventsTable.id)).limit(1).for("share");
+    const evidence = z.record(z.unknown()).safeParse(event?.payloadJson);
+    return evidence.success &&
+      approvalCoversLockedEconomics(economics, tier, evidence.data.reviewed_lines_fingerprint) &&
+      purchaseApprovalSnapshotCovers({
+        snapshot: evidence.data.approval_authority, tier,
+        totalCents: economics.totalCents, approvedBy: economics.po.approvedBy ?? null,
+      });
+  }
+
+  // Runs in the dispatch command transaction, under the same locks as a send.
+  // The buyer is recording an existing commitment. Its date, supplier
+  // acknowledgement, transport evidence and payments are independent facts.
+  async function placeWithoutSending(
+    tx: PurchaseOrderEntryTransaction, poId: number, actorId: string, updatedAt: Date, actionId: number,
+  ): Promise<void> {
+    const economics = await lockLifecycleEconomics(tx, poId, {
+      status: "approved", updatedAtMs: updatedAt.getTime(),
+    }, "require_exact");
+    const { po } = economics;
+    if (po.status !== "approved" || po.physicalStatus !== "draft" || po.sentToVendorAt != null || po.vendorAckDate != null) {
+      throw new PurchasingError("Review the current order before skipping sending.", 409, { code: "PO_LIFECYCLE_CONFLICT" });
+    }
+    await assertLifecycleReadyToAdvanceTx(tx, economics);
+    const settings = await getProcurementSettingsTx(tx);
+    const tier = settings.requireApproval ? await getMatchingApprovalTierTx(tx, economics.totalCents) : null;
+    if (tier && !await approvalStillCoversOrder(tx, economics, tier)) {
+      throw new PurchasingError("Review the current approval before skipping sending.", 409, { code: "PO_SKIP_APPROVAL_REQUIRED" });
+    }
+    await updateLockedLifecycleHeader(tx, economics, {
+      status: "placed", physicalStatus: "placed", updatedBy: actorId,
+    });
+    await writeLifecycleAuditTx(tx, poId, [
+      { fromStatus: "approved", toStatus: "placed", notes: "Order already placed. PO sending skipped." },
+    ], [{
+      type: "supplier_send_skipped",
+      payload: {
+        from_status: "approved", to_status: "placed", physical_status: "placed",
+        dispatch_action_id: actionId, total_cents: economics.totalCents, source_updated_at: po.updatedAt,
+      },
+    }], actorId);
+  }
+
   async function sendWithLockedEconomics(
     poId: number,
     userId: string | undefined,
@@ -331,15 +387,7 @@ export function createPurchasingLifecycleActions(
           const pendingPo = await moveLockedPoToPendingApproval(tx, economics, tier, userId);
           return { po: pendingPo, status: "pending_approval", pendingApproval: true };
         }
-        const approvalEvents = await tx.select({ payloadJson: poEventsTable.payloadJson })
-          .from(poEventsTable)
-          .where(and(eq(poEventsTable.poId, poId), inArray(poEventsTable.eventType, ["approved", "quantity_amendment_approved", "line_amendment_approved", "delivery_amendment_approved"])))
-          .orderBy(desc(poEventsTable.id)).limit(1).for("share");
-        const authorityStillCovers = purchaseApprovalSnapshotCovers({
-          snapshot: approvalEvents[0]?.payloadJson?.approval_authority, tier,
-          totalCents: economics.totalCents, approvedBy: po.approvedBy ?? null,
-        });
-        if (!approvalCoversLockedEconomics(economics, tier, approvalEvents[0]?.payloadJson?.reviewed_lines_fingerprint) || !authorityStillCovers) {
+        if (!await approvalStillCoversOrder(tx, economics, tier)) {
           const pendingPo = await moveLockedPoToPendingApproval(
             tx,
             economics,
@@ -467,15 +515,13 @@ export function createPurchasingLifecycleActions(
     if (!actor.active || !actor.permissions.includes("purchasing:edit") || !actor.permissions.includes("purchasing:view")) {
       throw new PurchasingError("An active purchasing editor is required.", 403, { code: "PO_EMAIL_ACTOR_REQUIRED" });
     }
-    const [po] = await tx.select({
-      status: purchaseOrdersTable.status, updatedAt: purchaseOrdersTable.updatedAt,
-    }).from(purchaseOrdersTable).where(eq(purchaseOrdersTable.id, delivery.poId)).for("update");
-    if (!po?.updatedAt || !["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status)) {
+    const po = await readDispatchHeader(tx, delivery.poId, true);
+    if (!po || !canPrepareSupplierDispatch(po.status)) {
       throw new PurchasingError("The purchase order requires review before sending.", 409, { code: "PO_EMAIL_APPROVAL_REQUIRED" });
     }
     await assertEmailMatchesApproval(tx, { poId: delivery.poId, emailId: deliveryId, actorId: delivery.actor,
-      sourceRevision: delivery.sourceRevision, previouslySent: po.status !== "approved" });
-    // A copy requested after dispatch must never repeat the lifecycle transition.
+      sourceRevision: delivery.sourceRevision, previouslySent: hasPriorSupplierDispatch(po) });
+    // A copy requested after placement must never restart the lifecycle.
     if (po.status !== "approved") return true;
     const result = await sendWithLockedEconomics(delivery.poId, delivery.actor, {
       status: po.status, updatedAtMs: po.updatedAt.getTime(),
@@ -511,7 +557,7 @@ export function createPurchasingLifecycleActions(
     }, tx);
     if (result.pendingApproval) throw new PurchasingError("Review the approval decision before dispatching this document.",
       409, { code: "PO_EMAIL_APPROVAL_REQUIRED" });
-  });
+  }, placeWithoutSending);
 
   async function submit(id: number, userId?: string) {
     const expectation = await observeLifecycleState(

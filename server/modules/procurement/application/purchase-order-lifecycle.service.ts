@@ -1,5 +1,5 @@
 import type { PoFinancialStatus, PoPhysicalStatus } from "@shared/schema/procurement.schema";
-import { resolveCurrentPhysicalStatus } from "@shared/procurement/purchase-order-status";
+import { RECEIVABLE_PO_STATUSES, resolveCurrentPhysicalStatus } from "@shared/procurement/purchase-order-status";
 export { resolveCurrentPhysicalStatus } from "@shared/procurement/purchase-order-status";
 import { poFinancialWorkflowSchema, type PoFinancialWorkflow } from "@shared/procurement/po-financial-workflow";
 import { getPurchaseOrderCancellationPermission } from "../domain/purchase-order-cancellation-authority";
@@ -19,6 +19,7 @@ export const LEGACY_PO_TRANSITIONS: Record<string, string[]> = {
   draft: ["pending_approval", "approved", "cancelled"],
   pending_approval: ["draft", "approved", "cancelled"],
   approved: ["sent", "cancelled"],
+  placed: ["acknowledged", "partially_received", "received", "cancelled"],
   sent: ["acknowledged", "partially_received", "received", "cancelled"],
   acknowledged: ["partially_received", "received", "cancelled"],
   partially_received: ["received", "closed"],
@@ -27,6 +28,9 @@ export const LEGACY_PO_TRANSITIONS: Record<string, string[]> = {
 
 export const PO_PHYSICAL_TRANSITIONS: Record<PoPhysicalStatus, PoPhysicalStatus[]> = {
   draft: ["sent", "cancelled"],
+  // Only the reviewed skip command may enter placed. Shipping does not
+  // require inventing a supplier acknowledgement for an existing order.
+  placed: ["acknowledged", "shipped", "cancelled"],
   sent: ["acknowledged", "cancelled"],
   acknowledged: ["shipped", "cancelled"],
   shipped: ["in_transit", "arrived", "cancelled"],
@@ -47,6 +51,7 @@ export const PO_FINANCIAL_TRANSITIONS: Record<PoFinancialStatus, PoFinancialStat
 // Maps physical movement to the legacy single-track status used by older callers.
 export const PHYSICAL_TO_LEGACY_STATUS: Partial<Record<PoPhysicalStatus, string>> = {
   draft: "approved",
+  placed: "placed",
   sent: "sent",
   acknowledged: "acknowledged",
   shipped: "acknowledged",
@@ -101,7 +106,8 @@ export type PoLifecycleCommand =
   | "close_short";
 
 export type PoNextAction = {
-  id: PoLifecycleCommand;
+  // Skip belongs to the dispatch API, never the generic transition command.
+  id: PoLifecycleCommand | "skip_sending";
   label: string;
   track: PoLifecycleTrack;
   method: "POST";
@@ -162,11 +168,11 @@ export type PoAutoDraftActionPlan = {
     physicalStatus: PoPhysicalStatus;
     financialStatus: PoFinancialStatus;
     financialWorkflowState: PoFinancialWorkflow["state"];
-    availableLifecycleActionIds: PoLifecycleCommand[];
+    availableLifecycleActionIds: PoNextAction["id"][];
   };
 };
 
-const CANCELLABLE_LEGACY_STATUSES = new Set(["draft", "pending_approval", "approved", "sent", "acknowledged"]);
+const CANCELLABLE_LEGACY_STATUSES = new Set(["draft", "pending_approval", "approved", "placed", "sent", "acknowledged"]);
 
 function action(
   po: Record<string, any>,
@@ -256,6 +262,18 @@ export function buildPoLifecycleSummary(po: Record<string, any>): PoLifecycleSum
         requiredPermission: { resource: "purchasing", action: "create" },
       }),
     );
+    // Dispatch review also checks outstanding emails and the approved terms.
+    if (po.physicalStatus === "draft" && po.sentToVendorAt == null && po.vendorAckDate == null) {
+      nextActions.push(action(po, {
+        id: "skip_sending",
+        label: "Skip sending",
+        track: "physical",
+        endpointSuffix: "dispatches",
+        targetStatus: "placed",
+        requiresDialog: true,
+        requiredPermission: { resource: "purchasing", action: "create" },
+      }));
+    }
   }
 
   if (allowedPhysicalTransitions.includes("acknowledged")) {
@@ -303,7 +321,7 @@ export function buildPoLifecycleSummary(po: Record<string, any>): PoLifecycleSum
     }));
   }
 
-  if (["sent", "acknowledged", "partially_received"].includes(legacyStatus)) {
+  if (RECEIVABLE_PO_STATUSES.includes(legacyStatus)) {
     nextActions.push(action(po, {
       id: "create_receipt",
       label: "Create receipt",
@@ -382,7 +400,7 @@ export function buildPoAutoDraftActionPlan(
   const parsedWorkflow = poFinancialWorkflowSchema.safeParse(context.financialWorkflow);
   const financialWorkflowState = parsedWorkflow.success && parsedWorkflow.data.purchaseOrderId === po.id
     ? parsedWorkflow.data.state : "review_required";
-  const sentToSupplier = ["sent", "acknowledged", "shipped", "in_transit", "arrived", "receiving", "received", "short_closed"].includes(physicalStatus);
+  const orderPlaced = ["placed", "sent", "acknowledged", "shipped", "in_transit", "arrived", "receiving", "received", "short_closed"].includes(physicalStatus);
   const receivedInventory = ["received", "short_closed"].includes(physicalStatus) || ["received", "closed"].includes(legacyStatus);
   const isCancelled = legacyStatus === "cancelled" || physicalStatus === "cancelled";
   const needsDraftReview = legacyStatus === "draft";
@@ -390,9 +408,9 @@ export function buildPoAutoDraftActionPlan(
   const reviewStatus: PoAutoDraftActionPlanStepStatus =
     openExceptionCount > 0 ? "blocked" : hasLines && !needsDraftReview ? "done" : "current";
   const sendStatus: PoAutoDraftActionPlanStepStatus =
-    isCancelled ? "blocked" : sentToSupplier ? "done" : hasAction("send", "send_to_vendor", "submit", "approve") ? "current" : "pending";
+    isCancelled ? "blocked" : orderPlaced ? "done" : hasAction("send", "send_to_vendor", "submit", "approve") ? "current" : "pending";
   const receivingStatus: PoAutoDraftActionPlanStepStatus =
-    isCancelled ? "blocked" : receivedInventory ? "done" : sentToSupplier || hasAction("create_receipt") ? "current" : "pending";
+    isCancelled ? "blocked" : receivedInventory ? "done" : orderPlaced || hasAction("create_receipt") ? "current" : "pending";
   const apStatus: PoAutoDraftActionPlanStepStatus =
     financialWorkflowState === "settled"
       ? "done"
@@ -424,14 +442,14 @@ export function buildPoAutoDraftActionPlan(
       label: "Review drafted PO",
       status: reviewStatus,
       detail: lineCount === null
-        ? "Confirm vendor, quantities, costs, and MOQ before sending."
-        : `${lineCount} line${lineCount === 1 ? "" : "s"} on this PO. Confirm quantities, costs, and MOQ before sending.`,
+        ? "Confirm vendor, quantities, costs, and MOQ."
+        : `${lineCount} line${lineCount === 1 ? "" : "s"} on this PO. Confirm quantities, costs, and MOQ.`,
     },
     {
       id: "send_supplier",
-      label: "Record supplier send",
+      label: "Place order",
       status: sendStatus,
-      detail: sentToSupplier ? "Supplier send has been recorded." : "Send the reviewed PO outside Echelon, then record that action here.",
+      detail: orderPlaced ? "Order placed." : "Send the approved PO or skip sending if the order is already in progress.",
     },
     {
       id: "receive_inventory",
@@ -519,8 +537,8 @@ export function buildPoAutoDraftActionPlan(
       id: "open_lines",
       label: "Review drafted quantities",
       detail: hasLines
-        ? "Confirm vendor, quantities, costs, and MOQ, then use the available send action."
-        : "This auto-drafted PO has no lines; review the recommendation source before sending.",
+        ? "Confirm vendor, quantities, costs, and MOQ before approval."
+        : "This auto-drafted PO has no lines. Review the recommendation source before approval.",
       severity: hasLines ? "info" : "warning",
       tab: "lines",
     });
@@ -531,7 +549,7 @@ export function buildPoAutoDraftActionPlan(
       id: "approve",
       lifecycleActionId: "approve",
       label: "Approve PO",
-      detail: "The reviewed auto-draft is waiting for approval before supplier send.",
+      detail: "Approve the reviewed order before proceeding.",
       severity: "info",
     });
   }
@@ -542,12 +560,12 @@ export function buildPoAutoDraftActionPlan(
       id: actionId,
       lifecycleActionId: actionId,
       label: actionId === "send_to_vendor" ? "Prepare for supplier" : "Record external send",
-      detail: actionId === "send" ? "Record that these approved terms were sent outside Echelon." : "Prepare the document for supplier review; this does not record a send.",
+      detail: actionId === "send" ? "Record an actual external send. If the order is already in progress, choose Skip sending." : "Prepare the document for supplier review without sending it.",
       severity: "info",
     });
   }
 
-  if (hasAction("acknowledge")) {
+  if (hasAction("acknowledge") && !hasAction("mark_shipped")) {
     return makePrimary({
       id: "acknowledge",
       lifecycleActionId: "acknowledge",
@@ -655,7 +673,11 @@ export function buildPhysicalTransitionChange(params: {
     patch[tsCol] = now;
   }
 
-  const legacyStatus = PHYSICAL_TO_LEGACY_STATUS[target];
+  // Transit historically implied acknowledgment. A skipped send carries no
+  // such evidence, so retain placed until receipt or cancellation.
+  const legacyStatus = po.status === "placed" && ["shipped", "in_transit", "arrived"].includes(target)
+    ? "placed"
+    : PHYSICAL_TO_LEGACY_STATUS[target];
   if (legacyStatus) {
     patch.status = legacyStatus;
   }

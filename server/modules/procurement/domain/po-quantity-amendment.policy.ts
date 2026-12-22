@@ -89,8 +89,8 @@ export function quantityAmendmentBlockedReason(facts: AmendmentFacts, allowClose
   if (facts.header.cancelledAt || ["cancelled", "short_closed"].includes(facts.header.status)
     || ["cancelled", "short_closed"].includes(facts.header.physicalStatus)) return "Cancelled or short-closed POs require their owning correction workflow.";
   if (closedPurchaseOrder(facts) && !allowClosedEdit) return "Editing a closed PO requires explicit administrator approval of the commercial changes.";
-  if (!["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(facts.header.status)) {
-    return "PO edits are available on approved, sent, acknowledged, partially received and received POs. Use the normal editor for a draft PO.";
+  if (!["approved", "placed", "sent", "acknowledged", "partially_received", "received", "closed"].includes(facts.header.status)) {
+    return "PO edits require an approved order. Use the normal editor for a draft PO.";
   }
   return null;
 }

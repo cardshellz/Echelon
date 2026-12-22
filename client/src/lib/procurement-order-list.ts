@@ -4,7 +4,7 @@ import { purchasePipelineRowSchema, purchasePipelineStages } from "@shared/procu
 // Only known list filters and local focus targets cross document boundaries.
 // Never store an arbitrary URL or form body in the journey.
 export const ORDER_LIST_STAGES = [
-  "draft", "sent", "acknowledged", "shipped", "in_transit", "arrived", "receiving", "received", "short_closed", "cancelled",
+  "draft", "placed", "sent", "acknowledged", "shipped", "in_transit", "arrived", "receiving", "received", "short_closed", "cancelled",
 ] as const;
 export const MAX_FILTER_LENGTH = 200;
 const FOCUS_TARGET = /^[a-zA-Z0-9_-]{1,100}$/;

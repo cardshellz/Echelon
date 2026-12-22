@@ -1,3 +1,4 @@
+import { RECEIVABLE_PO_STATUSES } from "@shared/procurement/purchase-order-status";
 import { incrementalLossCents, planQuarantineClosure, quarantineClosure, type QuarantineClosure } from "../domain/purchase-quarantine";
 import type { ReceivingIntegrityTransaction } from "../infrastructure/receiving-close-integrity.repository";
 import { readPriorPurchaseLoss } from "../application/receiving-custody-public";
@@ -16,7 +17,7 @@ export async function settleQuarantineDisposition(tx: ReceivingIntegrityTransact
   const input = quarantineClosure.parse(raw);
   const current = await lockClosureOrder(tx, input.purchaseOrderLineId);
   if (!current || current.order.currency !== "USD" ||
-      !["sent", "acknowledged", "partially_received"].includes(current.order.status) ||
+      !RECEIVABLE_PO_STATUSES.includes(current.order.status) ||
       ["cancelled", "received", "short_closed"].includes(current.order.physicalStatus ?? "")) return conflict();
   const purchaseOrderId = current.order.id;
   const assignments = await readPurchaseAssignments(tx, purchaseOrderId, true);

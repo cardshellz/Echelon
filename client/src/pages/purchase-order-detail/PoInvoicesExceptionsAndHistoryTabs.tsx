@@ -211,7 +211,7 @@ export function PoInvoicesTab(props: {
         </p>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           {canCreatePurchasing &&
-            ["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status) && (
+            ["approved", "placed", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status) && (
             <Button variant="outline" size="sm" onClick={() => void onOpenCreateInvoiceDialog()}>
               Add invoice
             </Button>

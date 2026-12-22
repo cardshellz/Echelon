@@ -4,7 +4,7 @@ const quantity = z.number().int().nonnegative().safe();
 export const linkedRfqPurchaseSchema = z.object({
   rfqLineId: z.number().int().positive(),
   purchaseOrderId: z.number().int().positive(),
-  status: z.enum(["draft", "pending_approval", "approved", "sent", "acknowledged", "partially_received", "received", "closed", "cancelled"]),
+  status: z.enum(["draft", "pending_approval", "approved", "placed", "sent", "acknowledged", "partially_received", "received", "closed", "cancelled"]),
   lineStatus: z.enum(["open", "partially_received", "received", "closed", "cancelled"]),
   orderQty: quantity,
   receivedQty: quantity,

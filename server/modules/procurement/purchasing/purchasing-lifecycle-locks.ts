@@ -101,6 +101,7 @@ export function createPurchasingLifecycleLocks(
     tx: any,
     id: number,
     expectation: LifecycleExpectation,
+    legacyAmounts: "repair" | "require_exact" = "repair",
   ): Promise<LockedLifecycleEconomics> {
     const po = await lockLifecycleHeader(tx, id, expectation);
 
@@ -162,6 +163,11 @@ export function createPurchasingLifecycleLocks(
           readIntegerCents(line.discountCents ?? 0, "computed amount", true) !== costs.discountCents ||
           readIntegerCents(line.taxCents ?? 0, "computed amount", true) !== costs.taxCents
         ) {
+          if (legacyAmounts === "require_exact") {
+            throw new PurchasingError("Review the purchase order amounts before placing this order.", 409, {
+              code: "PO_PLACEMENT_AMOUNTS_CHANGED", lineId: line.id,
+            });
+          }
           const repaired = await tx
             .update(purchaseOrderLinesTable)
             .set({

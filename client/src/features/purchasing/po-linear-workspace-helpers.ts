@@ -75,15 +75,15 @@ export function computePoLinearStageStates(
 ): PoLinearStageSummary[] {
   const status = input.poStatus ?? "draft";
   const phys = input.physicalStatus ?? "draft";
-  const isDispatched =
-    ["sent", "acknowledged", "shipped", "in_transit", "arrived", "receiving", "received", "short_closed"].includes(phys) ||
-    ["sent", "acknowledged", "partially_received", "received", "closed"].includes(status);
+  const orderPlaced =
+    ["placed", "sent", "acknowledged", "shipped", "in_transit", "arrived", "receiving", "received", "short_closed"].includes(phys) ||
+    ["placed", "sent", "acknowledged", "partially_received", "received", "closed"].includes(status);
 
   // 1. Order & Quote
   const orderState: PoLinearStageState =
-    input.linesCount === 0 && !isDispatched
+    input.linesCount === 0 && !orderPlaced
       ? "attention"
-      : isDispatched
+      : orderPlaced
         ? "done"
         : "current";
 
@@ -92,7 +92,7 @@ export function computePoLinearStageStates(
     ? "attention"
     : input.financialCompletionSupported
       ? "done"
-      : isDispatched || input.linkedInvoicesCount > 0
+      : orderPlaced || input.linkedInvoicesCount > 0
         ? "current"
         : "upcoming";
 
@@ -102,7 +102,7 @@ export function computePoLinearStageStates(
     (input.linkedShipmentsCount > 0 && input.allShipmentsDeliveredOrLater);
   const shippingState: PoLinearStageState = goodsAtOrPastDock
     ? "done"
-    : isDispatched
+    : orderPlaced
       ? "current"
       : "upcoming";
 
@@ -112,7 +112,7 @@ export function computePoLinearStageStates(
     phys === "short_closed" ||
     status === "received" ||
     status === "closed" ||
-    (input.totalOrderedPieces > 0 && input.totalReceivedPieces >= input.totalOrderedPieces && isDispatched);
+    (input.totalOrderedPieces > 0 && input.totalReceivedPieces >= input.totalOrderedPieces && orderPlaced);
   const receivingState: PoLinearStageState = fullyReceived
     ? "done"
     : goodsAtOrPastDock || input.totalReceivedPieces > 0

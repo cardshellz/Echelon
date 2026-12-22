@@ -1,4 +1,5 @@
 import { readIntegerCents, readIntegerMills } from "@shared/money-read";
+import { OPEN_COMMITTED_PO_STATUSES, RECEIVABLE_PO_STATUSES } from "@shared/procurement/purchase-order-status";
 import { createShipmentCharge, changeShipmentCharge } from "./shipment-charge-writer.repository";
 import { allocateDocumentNumber } from "../../../platform/document-numbering/document-number.repository";
 import { documentNumberPrefix } from "../../../platform/document-numbering/document-number";
@@ -945,7 +946,7 @@ export const procurementMethods: IProcurementStorage = {
       .where(and(
         eq(purchaseOrderLines.productId, Number(productId)),
         inArray(purchaseOrderLines.status, ['open', 'partially_received']),
-        inArray(purchaseOrders.status, ['approved', 'sent', 'acknowledged', 'partially_received']),
+        inArray(purchaseOrders.status, [...OPEN_COMMITTED_PO_STATUSES]),
       ))
       .then(rows => rows.map(r => r.purchase_order_lines));
   },
@@ -1891,7 +1892,7 @@ export const procurementMethods: IProcurementStorage = {
         COUNT(DISTINCT po.id) AS po_count,
         SUM(po.total_cents) AS total_spend_cents,
         SUM(CASE WHEN po.status = 'closed' THEN po.total_cents ELSE 0 END) AS closed_spend_cents,
-        SUM(CASE WHEN po.status IN ('sent', 'acknowledged', 'partially_received') THEN po.total_cents ELSE 0 END) AS open_spend_cents,
+        SUM(CASE WHEN po.status = ANY(${sql.param(RECEIVABLE_PO_STATUSES)}::varchar[]) THEN po.total_cents ELSE 0 END) AS open_spend_cents,
         MIN(po.order_date) AS first_po_date,
         MAX(po.order_date) AS last_po_date
       FROM procurement.purchase_orders po
@@ -1941,16 +1942,17 @@ export const procurementMethods: IProcurementStorage = {
         MIN(po.expected_delivery_date) AS earliest_delivery,
         MAX(po.expected_delivery_date) AS latest_delivery
       FROM procurement.purchase_orders po
-      WHERE po.status IN ('draft', 'pending_approval', 'approved', 'sent', 'acknowledged', 'partially_received')
+      WHERE po.status = ANY(${sql.param(["draft", "pending_approval", ...OPEN_COMMITTED_PO_STATUSES])}::varchar[])
       GROUP BY po.status
       ORDER BY
         CASE po.status
           WHEN 'draft' THEN 1
           WHEN 'pending_approval' THEN 2
           WHEN 'approved' THEN 3
-          WHEN 'sent' THEN 4
-          WHEN 'acknowledged' THEN 5
-          WHEN 'partially_received' THEN 6
+          WHEN 'placed' THEN 4
+          WHEN 'sent' THEN 5
+          WHEN 'acknowledged' THEN 6
+          WHEN 'partially_received' THEN 7
         END
     `);
     return rows.rows as any[];
@@ -1974,7 +1976,7 @@ export const procurementMethods: IProcurementStorage = {
         END AS delivery_status
       FROM procurement.purchase_orders po
       JOIN procurement.vendors v ON v.id = po.vendor_id
-      WHERE po.status IN ('sent', 'acknowledged', 'partially_received')
+      WHERE po.status = ANY(${sql.param(RECEIVABLE_PO_STATUSES)}::varchar[])
         AND po.order_date IS NOT NULL
       ORDER BY po.order_date ASC
     `);
@@ -1998,7 +2000,7 @@ export const procurementMethods: IProcurementStorage = {
       JOIN procurement.purchase_order_lines pol ON pol.purchase_order_id = po.id
         AND pol.status IN ('open', 'partially_received')
         AND pol.line_type = 'product'
-      WHERE po.status IN ('sent', 'acknowledged', 'partially_received')
+      WHERE po.status = ANY(${sql.param(RECEIVABLE_PO_STATUSES)}::varchar[])
       ORDER BY COALESCE(po.confirmed_delivery_date, po.expected_delivery_date) ASC NULLS LAST, po.id, pol.id
     `);
     return projectExpectedReceipts(rows.rows);
@@ -2455,13 +2457,14 @@ export const procurementMethods: IProcurementStorage = {
       poNumber: purchaseOrders.poNumber,
       vendorId: purchaseOrders.vendorId,
       status: purchaseOrders.status,
+      physicalStatus: purchaseOrders.physicalStatus,
       totalCents: purchaseOrders.totalCents,
       lineCount: purchaseOrders.lineCount,
       source: purchaseOrders.source,
       expectedDeliveryDate: purchaseOrders.expectedDeliveryDate,
       receivedLineCount: purchaseOrders.receivedLineCount,
     }).from(purchaseOrders)
-      .where(sql`${purchaseOrders.status} IN ('draft', 'sent', 'acknowledged', 'partially_received')`)
+      .where(inArray(purchaseOrders.status, ["draft", ...RECEIVABLE_PO_STATUSES]))
       .orderBy(asc(purchaseOrders.createdAt));
 
     // Get vendor names for POs
@@ -2538,7 +2541,8 @@ export const procurementMethods: IProcurementStorage = {
     const lastAutoDraftRun = await this.getLatestAutoDraftRun();
 
     // In-transit count
-    const inTransitCount = inFlightPos.filter((po: any) => ["sent", "acknowledged"].includes(po.status)).length;
+    const inTransitCount = draftPOs.filter(po => ["sent", "acknowledged"].includes(po.status)
+      || (po.status === "placed" && ["shipped", "in_transit"].includes(po.physicalStatus ?? ""))).length;
 
     return {
       stockouts: stockoutItems.length,

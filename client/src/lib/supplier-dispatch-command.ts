@@ -4,11 +4,18 @@ import {
   type SupplierDispatchCommand, type SupplierDispatchEntry,
 } from "@shared/procurement/po-dispatch";
 
-export type DispatchMode = "email" | "external" | "history";
+export type DispatchMode = "email" | "external" | "history" | "skip_sending";
 export const dispatchLabels = {
   queued: "Queued", sent: "Sent", delivered: "Delivery confirmed", failed: "Failed", unknown: "Provider outcome uncertain",
 } as const;
 export const dispatchUrl = (poId: number) => `/api/purchase-orders/${poId}/dispatches`;
+
+// A failed email may still be held for review. Only the server can authorize
+// placement, and this preliminary history check can only hide an unsafe choice.
+export function canReviewSkip(history: z.infer<typeof supplierDispatchHistory>): boolean {
+  return !history.sendingSkipped && history.entries.every(item =>
+    item.channel === "email" && item.state === "failed" && !item.sentAt && !item.deliveredAt);
+}
 
 async function read(url: string, signal: AbortSignal): Promise<unknown> {
   const response = await fetch(url, { signal, cache: "no-store" });
@@ -19,7 +26,7 @@ async function read(url: string, signal: AbortSignal): Promise<unknown> {
 export async function readDispatchHistory(poId: number, signal: AbortSignal) {
   const value = supplierDispatchHistory.safeParse(await read(dispatchUrl(poId) + "/history", signal));
   if (!value.success || value.data.purchaseOrderId !== poId) throw new Error("Dispatch history could not be verified.");
-  return value.data.entries;
+  return value.data;
 }
 export async function readDispatchReview(poId: number, signal: AbortSignal) {
   const value = supplierDispatchReview.safeParse(await read(dispatchUrl(poId), signal));

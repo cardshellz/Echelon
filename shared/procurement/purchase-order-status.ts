@@ -1,4 +1,11 @@
-import type { PoPhysicalStatus } from "../schema/procurement.schema";
+import type { PoPhysicalStatus, PoStatus } from "../schema/procurement.schema";
+
+/** An already placed order is open for fulfillment without proving supplier
+ * communication. Approval alone counts as supply, but cannot start receipt. */
+export const RECEIVABLE_PO_STATUSES: readonly string[] = [
+  "placed", "sent", "acknowledged", "partially_received",
+] satisfies PoStatus[];
+export const OPEN_COMMITTED_PO_STATUSES: readonly string[] = ["approved", ...RECEIVABLE_PO_STATUSES];
 
 const RECOMMENDATION_METADATA_SOURCES = new Set([
   "accepted_recommendation_handoff",
@@ -24,7 +31,7 @@ export interface PurchaseOrderStatusSource {
 }
 
 const legacyPhysical: Readonly<Record<string, PoPhysicalStatus>> = {
-  draft: "draft", pending_approval: "draft", approved: "draft", sent: "sent",
+  draft: "draft", pending_approval: "draft", approved: "draft", placed: "placed", sent: "sent",
   acknowledged: "acknowledged", partially_received: "receiving", received: "received",
   closed: "received", cancelled: "cancelled",
 };
@@ -37,7 +44,7 @@ export function resolveCurrentPhysicalStatus(po: PurchaseOrderStatusSource): PoP
 }
 
 const labels: Readonly<Record<string, string>> = {
-  draft: "Draft", pending_approval: "Pending approval", approved: "Approved", sent: "Sent",
+  draft: "Draft", pending_approval: "Pending approval", approved: "Approved", placed: "Placed", sent: "Sent",
   acknowledged: "Acknowledged", shipped: "Shipped", in_transit: "In transit", arrived: "Arrived",
   receiving: "Partially received", received: "Received", short_closed: "Closed short",
   closed: "Closed", cancelled: "Cancelled",

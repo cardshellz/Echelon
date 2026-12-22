@@ -18,8 +18,9 @@ describe("purchase pipeline quantity and cost evidence", () => {
     const data = pipelinePartialReceipt(); data.lines[0].progress.report!.completedPieces = 100;
     expect(projectPurchasePipeline(data, pipelineTime, 90).rows.map((row) => [row.stage, row.quantityPieces])).toEqual([["in_transit", 40], ["ready_to_ship", 40]]);
   });
-  it("does not assume acknowledged orders are in production or transit", () => {
+  it.each(["acknowledged", "placed"])("does not assume %s orders are in production or transit", poStatus => {
     const data = pipelineEvidence(); data.shipments.push(pipelineShipment({ status: "booked", quantity: 100 }));
+    data.lines[0].poStatus = poStatus;
     const row = projectPurchasePipeline(data, pipelineTime, 90).rows[0];
     expect(row).toMatchObject({ stage: "supplier_unconfirmed", quantityPieces: 100, shipmentId: null });
     expect(row.issues[0]).toContain("Production has not been reported");

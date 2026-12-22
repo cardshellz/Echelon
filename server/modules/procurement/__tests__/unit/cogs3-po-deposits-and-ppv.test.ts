@@ -99,7 +99,8 @@ describe("PO advance boundary", () => {
     expect(canRecordPoAdvance(status, "received")).toBe(false);
   });
 
-  it.each(["approved", "sent", "acknowledged", "partially_received", "received"])("allows %s unless physically closed", status => {
+  it.each(["approved", "placed", "sent", "acknowledged", "partially_received", "received"])("allows %s unless physically closed", status => {
+    expect(canPayPoBill(status)).toBe(true);
     expect(canRecordPoAdvance(status)).toBe(true);
     expect(canRecordPoAdvance(status, "cancelled")).toBe(false);
     expect(canRecordPoAdvance(status, "short_closed")).toBe(false);

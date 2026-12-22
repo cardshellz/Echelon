@@ -1,4 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
+import { OPEN_COMMITTED_PO_STATUSES } from "@shared/procurement/purchase-order-status";
 import type { db as applicationDatabase } from "../../../db";
 import { emptySupplierProgress, supplierProgressHistorySchema, supplierProgressSchema } from "@shared/procurement/purchase-pipeline";
 import { pipelineEvidenceSchema, PIPELINE_EVIDENCE_LIMIT, PurchasePipelineError, type PipelineEvidence } from "../application/purchase-pipeline.service";
@@ -45,7 +46,7 @@ export function createPurchasePipelineRepository(database: PipelineDatabase) {
           FROM procurement.purchase_order_lines l JOIN procurement.purchase_orders po ON po.id=l.purchase_order_id
           LEFT JOIN procurement.vendors v ON v.id=po.vendor_id
           LEFT JOIN procurement.purchase_supplier_progress p ON p.purchase_order_line_id=l.id
-          WHERE po.status IN ('approved','sent','acknowledged','partially_received') AND l.line_type='product'
+          WHERE po.status = ANY(${sql.param(OPEN_COMMITTED_PO_STATUSES)}::varchar[]) AND l.line_type='product'
             AND l.status NOT IN ('closed','cancelled','received')
           ORDER BY po.id,l.id LIMIT ${PIPELINE_EVIDENCE_LIMIT + 1}
         `, "purchase line");

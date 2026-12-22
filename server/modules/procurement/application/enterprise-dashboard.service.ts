@@ -11,6 +11,7 @@
  */
 
 import { sql } from "drizzle-orm";
+import { OPEN_COMMITTED_PO_STATUSES } from "@shared/procurement/purchase-order-status";
 import { db } from "../../../db";
 import { logger } from "../../../platform/observability/logger";
 
@@ -219,11 +220,11 @@ async function getInventoryHealth(): Promise<InventoryHealthSummary> {
 async function getProcurementPipeline(): Promise<ProcurementPipelineSummary> {
   const result = await db.execute(sql`
     SELECT
-      COUNT(*) FILTER (WHERE status IN ('approved', 'sent', 'acknowledged', 'partially_received'))::int AS open_po_count,
-      COALESCE(SUM(total_cents) FILTER (WHERE status IN ('approved', 'sent', 'acknowledged', 'partially_received')), 0)::bigint AS open_po_value,
+      COUNT(*) FILTER (WHERE status = ANY(${sql.param(OPEN_COMMITTED_PO_STATUSES)}::varchar[]))::int AS open_po_count,
+      COALESCE(SUM(total_cents) FILTER (WHERE status = ANY(${sql.param(OPEN_COMMITTED_PO_STATUSES)}::varchar[])), 0)::bigint AS open_po_value,
       COUNT(*) FILTER (WHERE status = 'draft')::int AS draft_po_count,
       COUNT(*) FILTER (
-        WHERE status IN ('approved', 'sent', 'acknowledged')
+        WHERE status IN ('approved', 'placed', 'sent', 'acknowledged')
           AND expected_delivery_date < CURRENT_DATE
       )::int AS overdue_po_count
     FROM procurement.purchase_orders
@@ -240,7 +241,7 @@ async function getProcurementPipeline(): Promise<ProcurementPipelineSummary> {
     FROM procurement.purchase_order_lines pol
     JOIN procurement.purchase_orders po ON po.id = pol.purchase_order_id
     WHERE pol.status IN ('open', 'partially_received')
-      AND po.status IN ('approved', 'sent', 'acknowledged', 'partially_received')
+      AND po.status = ANY(${sql.param(OPEN_COMMITTED_PO_STATUSES)}::varchar[])
       AND COALESCE(pol.expected_delivery_date, po.expected_delivery_date) <= CURRENT_DATE + INTERVAL '30 days'
   `);
 
@@ -265,7 +266,7 @@ async function getFinancialKpis(from: Date, to: Date): Promise<FinancialKpis> {
     db.execute(sql`
       SELECT COALESCE(SUM(total_cents), 0)::bigint AS value
       FROM procurement.purchase_orders
-      WHERE status IN ('approved', 'sent', 'acknowledged', 'partially_received')
+      WHERE status = ANY(${sql.param(OPEN_COMMITTED_PO_STATUSES)}::varchar[])
     `),
     db.execute(sql`
       -- balance_cents is the outstanding amount (invoiced minus paid), which is

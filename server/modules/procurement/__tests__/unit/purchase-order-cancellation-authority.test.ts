@@ -23,6 +23,9 @@ describe("canonical purchase order cancellation authority", () => {
   });
 
   it.each<PurchaseOrderCancellationState>([
+    { status: "placed", physicalStatus: "placed" },
+    { status: "placed", physicalStatus: "draft" },
+    { status: "approved", physicalStatus: "placed" },
     { status: "sent", physicalStatus: "draft" },
     { status: "sent", physicalStatus: null },
     { status: "acknowledged", physicalStatus: "acknowledged" },
@@ -36,8 +39,8 @@ describe("canonical purchase order cancellation authority", () => {
     expect(() => assertPurchaseOrderCancellationAuthority(po, actor(["purchasing:approve"]))).not.toThrow();
   });
 
-  it.each(["sent", "acknowledged", "shipped", "in_transit", "arrived"])("advertises the same elevated grant for physical %s", (physicalStatus) => {
-    const summary = buildPoLifecycleSummary({ status: "acknowledged", physicalStatus });
+  it.each(["placed", "sent", "acknowledged", "shipped", "in_transit", "arrived"])("advertises the same elevated grant for physical %s", (physicalStatus) => {
+    const summary = buildPoLifecycleSummary({ status: physicalStatus === "placed" ? "placed" : "acknowledged", physicalStatus });
     expect(summary.nextActions.find((action) => action.id === "cancel")).toMatchObject({
       label: "Void", requiredPermission: { resource: "purchasing", action: "approve" },
     });

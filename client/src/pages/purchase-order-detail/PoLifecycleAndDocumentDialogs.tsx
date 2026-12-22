@@ -11,7 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
-import { dispatchUrl, readDispatchHistory, type DispatchMode } from "@/lib/supplier-dispatch-command";
+import { canReviewSkip, dispatchUrl, readDispatchHistory, type DispatchMode } from "@/lib/supplier-dispatch-command";
 import { SupplierDispatchDialog } from "./SupplierDispatchDialog";
 import {
   buildInvoiceSchedulePresetNote,
@@ -91,7 +91,7 @@ export function usePoDocumentAndEmail(params: {
     setDispatch({ mode, visit: captureNavigation() });
   };
   const canEmail = hasPermission("purchasing", "edit")
-    && ["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po?.status);
+    && ["approved", "placed", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po?.status);
   const { data, isError: deliveryReadFailed } = useQuery({
     queryKey: [poId && dispatchUrl(poId) + "/history"],
     enabled: !!poId && po?.id === poId && hasPermission("purchasing", "view") && po.status !== "draft",
@@ -99,9 +99,9 @@ export function usePoDocumentAndEmail(params: {
       if (!poId) throw new Error("No purchase order selected");
       return readDispatchHistory(poId, signal);
     },
-    refetchInterval: query => query.state.data?.some(item => item.state === "queued") ? 5_000 : false,
+    refetchInterval: query => query.state.data?.entries.some(item => item.state === "queued") ? 5_000 : false,
   });
-  const latestDispatch = data?.[0];
+  const latestDispatch = data?.entries[0];
   useEffect(() => {
     if (latestDispatch && latestDispatch.state !== "queued") {
       void queryClient.invalidateQueries({ queryKey: [`/api/purchase-orders/${poId}`] });
@@ -187,6 +187,8 @@ export function usePoDocumentAndEmail(params: {
     closeDispatch: () => setDispatch(null),
     deliveryReadFailed,
     latestDispatch,
+    sendingSkipped: po?.status === "placed" || po?.physicalStatus === "placed" || data?.sendingSkipped === true,
+    canReviewSkip: !deliveryReadFailed && !!data && canReviewSkip(data),
     showCreateInvoiceDialog,
     setShowCreateInvoiceDialog,
     invoiceForm,
@@ -202,6 +204,7 @@ export function PoLifecycleDialogs(props: {
   po: any;
   poId: number | null;
   docAndEmail: PoDocumentAndEmailController;
+  canSkipSending: boolean;
   canCreatePurchasing: boolean;
   // Close short
   showCloseShortDialog: boolean;
@@ -531,6 +534,7 @@ export function PoLifecycleDialogs(props: {
 
       {poId && docAndEmail.dispatch && docAndEmail.dispatch.visit.poId === poId && (
         <SupplierDispatchDialog poId={poId} poNumber={po.poNumber}
+          canSkipSending={props.canSkipSending}
           defaultEmail={po.vendor?.email || po.vendorContactEmail || ""}
           initialMode={docAndEmail.dispatch.mode} isCurrent={docAndEmail.dispatch.visit.isCurrent}
           close={docAndEmail.closeDispatch} />

@@ -96,6 +96,7 @@ export interface PoLinearLifecycleStagesProps {
   onSendToVendor: () => void;
   canSendPo: boolean;
   onOpenEmailDialog: () => void;
+  onSkipSending?: () => void;
   canAcknowledgePo: boolean;
   onOpenAckDialog: () => void;
   canMarkPoShipped: boolean;
@@ -161,6 +162,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
     onSendToVendor,
     canSendPo,
     onOpenEmailDialog,
+    onSkipSending,
     canAcknowledgePo,
     onOpenAckDialog,
     canMarkPoShipped,
@@ -368,7 +370,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 flex-wrap">
               <StageStateIcon state={stageMap.get("order")!.state} />
-              <span className="font-semibold text-sm">1. Order &amp; Supplier Dispatch</span>
+              <span className="font-semibold text-sm">1. Order &amp; Quote</span>
               <Badge variant="outline" className={`text-xs ${stageBadgeStyles(stageMap.get("order")!.state)}`}>
                 {stageMap.get("order")!.badgeLabel}
               </Badge>
@@ -400,6 +402,9 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                   <Mail className="h-3.5 w-3.5 mr-1.5" />
                   Email PO
                 </Button>
+              )}
+              {onSkipSending && (
+                <Button size="sm" variant="outline" onClick={onSkipSending}>Skip sending</Button>
               )}
               {canAcknowledgePo && (
                 <Button size="sm" variant="outline" onClick={onOpenAckDialog}>
@@ -511,7 +516,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                     </Button>
                   )}
                 {canCreatePurchasing &&
-                  ["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status) && (
+                  ["approved", "placed", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status) && (
                     <Button size="sm" variant="outline" onClick={() => void onOpenCreateInvoiceDialog()}>
                       <Plus className="h-3.5 w-3.5 mr-1" />
                       Record Vendor Bill

@@ -134,7 +134,7 @@ function classifyStage(row: InFlightPoAgingRow): InFlightPoAgingStage | null {
   if (["arrived", "receiving"].includes(physicalStatus) || legacyStatus === "partially_received") {
     return "receiving_pending";
   }
-  if (["sent", "acknowledged", "shipped", "in_transit"].includes(physicalStatus)) {
+  if (["placed", "sent", "acknowledged", "shipped", "in_transit"].includes(physicalStatus)) {
     return "supplier_followup_pending";
   }
   return null;
@@ -212,6 +212,9 @@ function buildDetail(row: InFlightPoAgingRow, stage: InFlightPoAgingStage, ageDa
   }
 
   if (hasMissingEta(row)) {
+    if (row.status === "placed" && !row.orderDate && !row.sentToVendorAt) {
+      return "This order has no expected or confirmed delivery date. Check the supplier's schedule.";
+    }
     return `PO has been with the supplier for ${ageDays} day${ageDays === 1 ? "" : "s"} without an expected or confirmed delivery date.`;
   }
   const scheduleLabel = row.confirmedDeliveryDate ? "vendor-confirmed delivery date" : "expected delivery date";

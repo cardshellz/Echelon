@@ -95,7 +95,8 @@ suite.sequential("RFQ-origin shipment quarantine lifecycle preserves physical cu
       (SELECT COUNT(*)::int FROM inventory.inventory_transactions WHERE transaction_type='receipt') AS receipt_transactions`)).rows[0];
   }
 
-  async function createSourcePurchase(includeUnrelatedLine = false) {
+  type OrderPlacement = "external" | "skip_sending";
+  async function createSourcePurchase(includeUnrelatedLine = false, placement: OrderPlacement = "external") {
     const created = await harness.rfqHelper.createControlledRfqPurchases({
       database: harness.database, purchasingOwner: harness.purchasing, actorId: FLOW_ACTOR,
       at: FLOW_AT, key: "controlled-custody-lifecycle", lookbackDays: 30,
@@ -115,15 +116,27 @@ suite.sequential("RFQ-origin shipment quarantine lifecycle preserves physical cu
       pricing: { basis: "per_piece", quantityPieces: 100, unitCostMills: 40_000 }, packagingCostCents: 0,
     }, FLOW_ACTOR) : null;
     await harness.purchasing.sendToVendor(purchase.purchaseOrderId, FLOW_ACTOR);
-    await harness.purchasing.send(purchase.purchaseOrderId, FLOW_ACTOR, {
-      confirmedSentExternally: true,
-      expectedUpdatedAt: (await harness.storage.getPurchaseOrderById(purchase.purchaseOrderId))!.updatedAt!.toISOString(),
-    });
+    if (placement === "skip_sending") {
+      const dispatch = harness.purchasing.supplierDispatch;
+      const review = await dispatch.review(purchase.purchaseOrderId, FLOW_ACTOR);
+      expect(review.canSkipSending).toBe(true);
+      await dispatch.execute(purchase.purchaseOrderId, FLOW_ACTOR, "flow-place-existing", {
+        kind: "skip_sending", reviewVersion: review.reviewVersion, confirmed: true,
+      });
+      expect(await harness.storage.getPurchaseOrderById(purchase.purchaseOrderId)).toMatchObject({
+        status: "placed", physicalStatus: "placed", sentToVendorAt: null, vendorAckDate: null,
+      });
+    } else {
+      await harness.purchasing.send(purchase.purchaseOrderId, FLOW_ACTOR, {
+        confirmedSentExternally: true,
+        expectedUpdatedAt: (await harness.storage.getPurchaseOrderById(purchase.purchaseOrderId))!.updatedAt!.toISOString(),
+      });
+    }
     return { ...purchase, unrelatedLine };
   }
 
-  async function deliveredShipment(includeUnrelatedLine = false) {
-    const purchase = await createSourcePurchase(includeUnrelatedLine);
+  async function deliveredShipment(includeUnrelatedLine = false, placement: OrderPlacement = "external") {
+    const purchase = await createSourcePurchase(includeUnrelatedLine, placement);
     const body = { shipmentNumber: "PROC-UAT-CUSTODY-LIFECYCLE", mode: "sea_lcl", warehouseId: FLOW_IDS.warehouse,
       purchaseOrder: { purchaseOrderId: purchase.purchaseOrderId, lineSelections: [{
         poLineId: purchase.lines[0].purchaseOrderLineId, qty: ORDERED_PIECES,
@@ -148,6 +161,35 @@ suite.sequential("RFQ-origin shipment quarantine lifecycle preserves physical cu
     await harness.shipment.markDelivered(shipment.id, FLOW_ACTOR);
     return { purchase, shipment, shipmentLine };
   }
+
+  it.each(["direct", "shipment"] as const)("receives an already placed order via %s without a supplier send", async source => {
+    await harness.pool.query(readFileSync(resolve(process.cwd(), "migrations/900000093000022470001_po_skip_sending.sql"), "utf8"));
+    await harness.pool.query(`INSERT INTO identity.auth_permissions(id,resource,action,category)
+      OVERRIDING SYSTEM VALUE VALUES (82,'purchasing','view','purchasing');
+      INSERT INTO identity.auth_role_permissions(role_id,permission_id,constraints) VALUES(1,82,NULL)`);
+    const delivered = source === "shipment" ? await deliveredShipment(false, "skip_sending") : null;
+    const { purchaseOrderId } = delivered?.purchase ?? await createSourcePurchase(false, "skip_sending");
+    const receipt = delivered
+      ? await harness.purchasing.createReceiptFromShipment(delivered.shipment.id, FLOW_ACTOR, { purchaseOrderId })
+      : await harness.purchasing.createReceiptFromPO(purchaseOrderId, FLOW_ACTOR);
+    expect(await physicalState()).toMatchObject({ stock_pieces: "0", po_received_pieces: "0" });
+    await harness.receiving.open(receipt.id, FLOW_ACTOR);
+    await harness.receiving.updateOrderDetails(receipt.id, { warehouseId: FLOW_IDS.warehouse }, FLOW_ACTOR);
+    const [line] = await harness.storage.getReceivingLines(receipt.id);
+    await harness.receiving.updateLine(line.id, {
+      receivedQty: ORDERED_PIECES / PIECES_PER_CASE, expectedUnitVersion: receivingUnitVersion(line),
+      putawayLocationId: FLOW_IDS.locationX,
+    }, FLOW_ACTOR);
+    await harness.receiving.close(receipt.id, FLOW_ACTOR);
+    expect(await physicalState()).toMatchObject({
+      stock_pieces: String(ORDERED_PIECES), po_received_pieces: String(ORDERED_PIECES), receipt_transactions: 1,
+    });
+    expect(await harness.storage.getPurchaseOrderById(purchaseOrderId)).toMatchObject({
+      status: "received", physicalStatus: "received", sentToVendorAt: null, vendorAckDate: null,
+    });
+    expect(await harness.purchasing.supplierDispatch.history(purchaseOrderId, FLOW_ACTOR))
+      .toMatchObject({ sendingSkipped: true, entries: [] });
+  });
 
   async function sourceWithHeldGoods(acceptedPieces: number, heldPieces = ORDERED_PIECES - acceptedPieces, includeUnrelatedLine = false) {
     const { purchase, shipment, shipmentLine } = await deliveredShipment(includeUnrelatedLine);

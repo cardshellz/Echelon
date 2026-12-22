@@ -1,5 +1,5 @@
 import {
-  actionDestinations, type OrderCompletion, type WorkspaceAction, type WorkspaceActionId, type WorkspaceSnapshot,
+  actionDestinations, canOfferWorkspaceReceipt, type OrderCompletion, type WorkspaceAction, type WorkspaceActionId, type WorkspaceSnapshot,
 } from "@shared/procurement/workspace";
 import type { WorkspaceAuthority } from "./authority";
 
@@ -34,8 +34,8 @@ export function orderActions(
   if (balances.pendingPutawayPieces !== null && balances.pendingPutawayPieces > 0 && permissions.has("inventory:adjust")) {
     add("putaway", "Open putaway queue");
   }
-  if (!terminal && ["sent", "acknowledged", "partially_received"].includes(status)
-      && balances.openPieces !== null && balances.openPieces > 0 && permissions.has("inventory:receive") && permissions.has("inventory:adjust")) {
+  if (canOfferWorkspaceReceipt(order, balances.openPieces)
+      && permissions.has("inventory:receive") && permissions.has("inventory:adjust")) {
     add("receive", "Receive delivery");
   }
   if (["awaiting_approval", "payment_due", "review_required"].includes(order.financialStatus)) {
