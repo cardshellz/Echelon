@@ -1,4 +1,5 @@
-import { parseShopifyIntakePlan, revalidateOrderIntakeEligibility } from "../application/dropship-order-intake-service";
+import { parseShopifyIntakePlan, protectRecoveredOrder, revalidateOrderIntakeEligibility } from "../application/dropship-order-intake-service";
+import { LAST_ORDER_RECOVERY_SQL } from "./dropship-order-recovery.sql";
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
 import type { DropshipSourcePlatform } from "../../../../shared/schema/dropship.schema";
@@ -165,7 +166,18 @@ async function recordMarketplaceIntakeWithClient(
   // Store transitions serialize with admission. Take these locks before the
   // intake row and retain them until the order and audit event commit.
   const context = await readStoreContext(client, admission, true);
-  const input = revalidateOrderIntakeEligibility(admission, context);
+  const validated = revalidateOrderIntakeEligibility(admission, context);
+  // A reconnect can commit while FOR SHARE waits. A separate statement
+  // sees its audit event while both rows are still locked against changes.
+  const recovery = await client.query<{ last_recovery_at: Date | null }>(
+    `SELECT ${LAST_ORDER_RECOVERY_SQL} AS last_recovery_at
+     FROM dropship.dropship_store_connections sc WHERE sc.id = $1 AND sc.vendor_id = $2`,
+    [validated.storeConnectionId, validated.vendorId],
+  );
+  if (!context || !recovery.rows[0]) {
+    throw new DropshipError("DROPSHIP_ORDER_INTAKE_STORE_CHANGED", "Could not verify store recovery history.");
+  }
+  const input = protectRecoveredOrder(validated, context.vendorStatus, recovery.rows[0].last_recovery_at);
   const channelId = await resolveDropshipOmsChannelIdWithClient(client);
   const existing = await findExistingIntakeWithClient(client, input, true);
   if (existing) {

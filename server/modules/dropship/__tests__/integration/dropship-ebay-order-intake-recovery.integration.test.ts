@@ -656,6 +656,71 @@ describeDatabase.sequential("eBay dropship order intake store selection and reco
     expect(await cancellationRepository.claimPendingCancellations({ workerId: "worker", now, limit: 1 })).toEqual([]);
   });
 
+  it.each(["ebay", "shopify"] as const)("holds %s sales across reconnect and activation, including replay", async platform => {
+    await insertStore({ id: 22, vendorId: 10, setupStatus: "ready" });
+    const grant = platform === "shopify" ? {
+      shopDomain: "shop.myshopify.com", externalAccountId: "101", accessTokenRef: "access-ref",
+    } : undefined;
+    if (grant) await pool!.query(qualify(`UPDATE dropship.dropship_store_connections
+      SET platform = 'shopify', shop_domain = $1, external_account_id = $2 WHERE id = 22`),
+    [grant.shopDomain, grant.externalAccountId]);
+    const repository = new PgDropshipOrderIntakeRepository(makeScopedPool(pool!, qualify));
+    const service = new DropshipOrderIntakeService({
+      repository, clock: { now: () => now }, logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    });
+    const record = (id: string, orderedAt?: string, createdAt?: string) => service.recordMarketplaceOrder({
+      vendorId: 10, storeConnectionId: 22, platform, externalOrderId: id, idempotencyKey: "recovered-" + id,
+      rawPayload: createdAt ? { id, created_at: createdAt } : { id },
+      normalizedPayload: { lines: [{ quantity: 1 }], orderedAt },
+    }, grant);
+    const held = { status: "rejected", cancellationStatus: "store_recovery_review" };
+    const write = repository.recordMarketplaceIntake.bind(repository);
+    vi.spyOn(repository, "recordMarketplaceIntake").mockImplementationOnce(async admission => {
+      await pool!.query(qualify(`INSERT INTO dropship.dropship_audit_events
+        (vendor_id, store_connection_id, entity_type, event_type, actor_type, severity, created_at)
+        VALUES (10, 22, 'dropship_store_connection', 'store_connection_reconnected', 'vendor', 'info', $1)`), [lastSuccess]);
+      return write(admission);
+    });
+    expect(await record("before", lastSuccess.toISOString())).toMatchObject({ action: "created", intake: held });
+    expect(await record("unknown")).toMatchObject({ intake: held });
+    await pool!.query(qualify("UPDATE dropship.dropship_vendors SET status = 'onboarding' WHERE id = 10"));
+    try {
+      expect(await record("onboarding", now.toISOString())).toMatchObject({ intake: held });
+    } finally {
+      await pool!.query(qualify("UPDATE dropship.dropship_vendors SET status = 'active' WHERE id = 10"));
+    }
+    await pool!.query(qualify(`INSERT INTO dropship.dropship_audit_events
+      (vendor_id, store_connection_id, entity_type, event_type, actor_type, severity, created_at) VALUES
+      (10, NULL, 'dropship_vendor', 'vendor_onboarding_activated', 'system', 'info', $1),
+      (11, NULL, 'dropship_vendor', 'vendor_onboarding_activated', 'system', 'info', $2),
+      (10, 23, 'dropship_store_connection', 'store_connection_reconnected', 'vendor', 'info', $2)`),
+    [new Date(now.getTime() - 1000), now]);
+    expect(await record("late", new Date(now.getTime() - 2000).toISOString())).toMatchObject({ intake: held });
+    expect(await record("onboarding", now.toISOString())).toMatchObject({ action: "replayed", intake: held });
+    expect(await record("new", now.toISOString())).toMatchObject({ intake: { status: "received", cancellationStatus: null } });
+    expect(await cancellationRepository.claimPendingCancellations({ workerId: "worker", now, limit: 10 })).toEqual([]);
+    expect(await rows(`SELECT id FROM dropship.dropship_audit_events WHERE event_type = 'order_intake_rejected'
+      AND payload->>'rejectionBasis' = 'order_recovery'`)).toHaveLength(4);
+    if (platform === "shopify") {
+      expect(await record("processed-late", now.toISOString(), lastSuccess.toISOString())).toMatchObject({ intake: held });
+    }
+  });
+
+  it("blocks legacy cancellation evidence for a pre-reconnect sale first imported after reconnect", async () => {
+    await insertStore({ id: 22, vendorId: 10, setupStatus: "ready" });
+    await insertListing({ vendorId: 10, storeConnectionId: 22, variantId: 1, externalListingId: "listed", status: "active" });
+    await insertRejectedIntake(1, "delayed", { lineItems: [{ legacyItemId: "listed" }] });
+    await authorizeVendorRejections();
+    const args = { workerId: "worker", now, limit: 1 };
+    const [claim] = await cancellationRepository.claimPendingCancellations(args);
+    expect(claim.authorization).not.toBeNull();
+    await pool!.query(qualify(`INSERT INTO dropship.dropship_audit_events
+      (vendor_id, store_connection_id, entity_type, event_type, actor_type, severity, created_at)
+      VALUES (10, 22, 'dropship_store_connection', 'store_connection_reconnected', 'vendor', 'info', $1)`),
+    [new Date(lastSuccess.getTime() - 1000)]);
+    expect(await cancellationRepository.isDispatchAuthorized(claim, now)).toBe(false);
+  });
+
   it("persists the recovery hold through real intake and replay after reconnection", async () => {
     await insertStore({ id: 22, vendorId: 10, status: "needs_reauth", setupStatus: "ready" });
     await insertListing({ vendorId: 10, storeConnectionId: 22, variantId: 1, externalListingId: "listed", status: "active" });

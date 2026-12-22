@@ -76,7 +76,7 @@ describe("isOnboardingVendor", () => {
 describe("describeOnboardingStep", () => {
   it("gives the store row a button that reveals the connect panel until a store is launch ready", () => {
     const fresh = describeOnboardingStep(step("store_connection"), state());
-    expect(fresh).toMatchObject({ tone: "todo", badge: "To do", detail: "Connect your eBay or Shopify store below.", action: { kind: "store_panel", label: "Connect store" } });
+    expect(fresh).toMatchObject({ tone: "todo", badge: "To do", detail: "Connect your eBay store below.", action: { kind: "store_panel", label: "Connect store" } });
 
     const needsAttention = describeOnboardingStep(step("store_connection"), state({ storeConnections: { connectedCount: 1, credentialAttentionCount: 1 } }));
     expect(needsAttention.detail).toContain("credentials need attention");
@@ -87,6 +87,19 @@ describe("describeOnboardingStep", () => {
 
     const ready = describeOnboardingStep(step("store_connection", "complete"), state({ storeConnections: { connectedCount: 1, launchReadyConnectedCount: 1 } }));
     expect(ready).toMatchObject({ tone: "complete", badge: "Complete", detail: "Your store is connected and launch ready.", action: null });
+  });
+
+  it.each([
+    [["ebay", "shopify"], 2, "Your plan includes one eBay store and one Shopify store. Connect either one to start."],
+    [["shopify", "ebay"], 1, "Connect your eBay or Shopify store below."],
+    [["shopify"], 2, "Connect your Shopify store below."],
+    [["ebay"], 2, "Connect your eBay store below."],
+    [[], 2, "Store connections are currently unavailable."],
+    [["ebay", "shopify"], 0, "Store connections are currently unavailable."],
+  ] as const)("uses enabled platforms %j and included limit %i", (enabledPlatforms, includedLimit, detail) => {
+    const view = describeOnboardingStep(step("store_connection"), state({ storeConnections: { enabledPlatforms, includedLimit } }));
+    expect(view.detail).toBe(detail);
+    expect(view.action !== null).toBe(enabledPlatforms.length > 0 && includedLimit > 0);
   });
 
   it("shows catalog access as waiting on Card Shellz, never as a task with no button", () => {

@@ -15,9 +15,10 @@ Never set the site-wide sandbox switch on the shared service.
    Verify both identifiers with Shopify. The QA flag alone never grants access.
    The shop and vendor pin cannot replace the normal paid membership.
 3. The owner buys .ops through ordinary checkout after release. Verify a
-   single active term and no change to the other membership. The standard
-   allowance is one active connection. Never overwrite a vendor allowance,
-   change billing or silently disconnect a store to fit a second connection.
+   single active term and no change to the other membership. The testing
+   allowance is one eBay and one Shopify connection. Check the saved limit
+   before starting. Never change billing or silently disconnect a store.
+   B04 tracks the post-test move to one included store and a monthly add-on.
 4. Confirm sign-in, consent and the explicit store destination. Verify the
    Shopify order and uninstall subscriptions. Require one development receipt
    after replay and no operational order, warehouse, wallet or notice entries.

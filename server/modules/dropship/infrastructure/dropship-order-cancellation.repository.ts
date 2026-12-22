@@ -1,4 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
+import { requiresOrderRecoveryReview } from "../domain/order-recovery";
+import { LAST_ORDER_RECOVERY_SQL } from "./dropship-order-recovery.sql";
 import { cancellationAuthorization, canResubmitCancellationFailure } from "../domain/order-cancellation-authorization";
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
@@ -49,6 +51,9 @@ interface CancellationActionRow extends CancellationCandidateRow {
 }
 
 interface ClaimedCancellationCandidateRow extends CancellationCandidateRow {
+  vendor_status: string;
+  received_at: Date;
+  last_recovery_at: Date | null;
   only_dropship_lines: boolean | null;
   prior_attempts: number;
   uninterrupted: boolean;
@@ -59,6 +64,7 @@ interface ClaimedCancellationCandidateRow extends CancellationCandidateRow {
 // Keep claim and dispatch aligned. CASE prevents reading non-array line items as arrays.
 // Only eBay currently provides enough evidence to verify every line of a whole-order cancellation.
 const CANCELLATION_EVIDENCE_SQL = `
+  v.status AS vendor_status, oi.received_at, ${LAST_ORDER_RECOVERY_SQL} AS last_recovery_at,
   oi.received_at IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM dropship.dropship_audit_events interruption
     WHERE interruption.store_connection_id = oi.store_connection_id
@@ -146,6 +152,7 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
            FROM dropship.dropship_order_intake oi
            INNER JOIN dropship.dropship_store_connections sc ON sc.id = oi.store_connection_id
              AND sc.vendor_id = oi.vendor_id
+           INNER JOIN dropship.dropship_vendors v ON v.id = oi.vendor_id
            WHERE ${CANCELLATION_ELIGIBILITY_SQL}
              AND (
                 (
@@ -175,6 +182,7 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
                    oi.normalized_payload->>'orderedAt' AS ordered_at,
                    oi.rejection_reason,
                    candidates.previous_cancellation_status AS cancellation_status,
+                   candidates.vendor_status, candidates.received_at, candidates.last_recovery_at,
                    oi.payment_hold_expires_at, candidates.prior_attempts, candidates.uninterrupted,
                    candidates.authorization_event, candidates.only_dropship_lines`,
         [
@@ -217,6 +225,7 @@ export class PgDropshipOrderCancellationRepository implements DropshipOrderCance
                 $1::text AS cancellation_status, ${CANCELLATION_EVIDENCE_SQL}
          FROM dropship.dropship_order_intake oi
          JOIN dropship.dropship_store_connections sc ON sc.id = oi.store_connection_id AND sc.vendor_id = oi.vendor_id
+         JOIN dropship.dropship_vendors v ON v.id = oi.vendor_id
          WHERE oi.id = $2 AND oi.store_connection_id = $3
            AND oi.cancellation_status = $4 AND oi.cancellation_attempt_count = $5
            AND oi.updated_at > $6::timestamptz - ($7::text)::interval
@@ -429,6 +438,14 @@ async function recordCancellationAuditEvent(
 }
 
 function mapCancellationCandidateRow(row: ClaimedCancellationCandidateRow, now: Date): DropshipOrderCancellationCandidate {
+  // Old claims can predate the intake guard. Check sale time as well as
+  // interruptions since receipt, including at the last dispatch read.
+  const needsReview = row.uninterrupted !== true || requiresOrderRecoveryReview({
+    vendorStatus: row.vendor_status,
+    receivedAt: row.received_at,
+    lastRecoveryAt: row.last_recovery_at,
+    orderedAt: row.ordered_at,
+  });
   return {
     intakeId: row.id,
     attemptCount: row.prior_attempts + 1,
@@ -442,9 +459,7 @@ function mapCancellationCandidateRow(row: ClaimedCancellationCandidateRow, now: 
     rejectionReason: row.rejection_reason,
     cancellationStatus: row.cancellation_status,
     onlyDropshipLines: row.only_dropship_lines,
-    // A recorded interruption can change seller authority or deadlines. Do
-    // not reuse the pre-interruption decision, even after a successful reconnect.
-    authorization: row.uninterrupted !== true ? null : cancellationAuthorization({
+    authorization: needsReview ? null : cancellationAuthorization({
       externalOrderId: row.external_order_id,
       cancellationStatus: row.cancellation_status,
       rejectionReason: row.rejection_reason,

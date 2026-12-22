@@ -9,6 +9,7 @@ import {
   DropshipOrderIntakeService,
   evaluateDropshipOrderIntakeEligibility,
   hashDropshipOrderIntakePayload,
+  protectRecoveredOrder,
   revalidateOrderIntakeEligibility,
   type DropshipOrderIntakeRecord,
   type DropshipOrderIntakeRepository,
@@ -104,14 +105,13 @@ describe("DropshipOrderIntakeService", () => {
     expect(notificationSender.sent.map((sent) => sent.eventType)).not.toContain("dropship_order_intake_rejected");
   });
 
-  it("still rejects an operator pause and every other non-active vendor status at intake", () => {
+  it("still rejects an operator pause or lapsed vendor at intake", () => {
     expect(evaluateDropshipOrderIntakeEligibility(makeContext({ vendorStatus: "paused", vendorStandingReason: "funding_returned" })))
       .toEqual({ status: "received", rejectionReason: null, rejectionBasis: null });
     for (const context of [
       { vendorStatus: "paused", vendorStandingReason: "operator" },
       { vendorStatus: "paused", vendorStandingReason: null },
       { vendorStatus: "lapsed", vendorStandingReason: null },
-      { vendorStatus: "onboarding", vendorStandingReason: null },
     ]) {
       expect(evaluateDropshipOrderIntakeEligibility(makeContext(context))).toEqual({
         status: "rejected",
@@ -142,6 +142,28 @@ describe("DropshipOrderIntakeService", () => {
       critical: true,
       idempotencyKey: "order-intake:1:rejected",
     });
+  });
+
+  it("persists and notifies an onboarding sale for review without authorizing cancellation", async () => {
+    repository.context = makeContext({ vendorStatus: "onboarding" });
+    const result = await service.recordMarketplaceOrder(makeInput(), shopifyGrant);
+    expect(result.intake).toMatchObject({ status: "rejected", cancellationStatus: "store_recovery_review" });
+    expect(repository.lastRecordInput?.rejectionBasis).toBe("order_recovery");
+    expect(notificationSender.sent[0]).toMatchObject({ eventType: "dropship_order_intake_rejected", critical: true });
+  });
+
+  it.each([
+    [undefined, true], ["2026-05-01T19:00:00.000Z", true], ["2026-05-01T20:00:00.000Z", true],
+    ["2026-05-01T20:00:00.001Z", false], ["2026-05-01T23:00:00.000Z", true],
+  ] as const)("checks the sale time %s against the latest recovery before a vendor rejection", (orderedAt, hold) => {
+    const input: DropshipOrderIntakeRepositoryInput = {
+      ...makeInput(), normalizedPayload: { ...makeInput().normalizedPayload, orderedAt },
+      status: "rejected", rejectionBasis: "vendor_status", cancellationStatus: "order_intake_rejected",
+      payloadHash: "fixture", receivedAt: now, rejectionReason: "Suspended",
+    };
+    const decision = protectRecoveredOrder(input, "suspended", new Date("2026-05-01T20:00:00.000Z"));
+    if (hold) expect(decision).toMatchObject({ rejectionBasis: "order_recovery", cancellationStatus: "store_recovery_review" });
+    else expect(decision).toBe(input);
   });
 
   it("records connected but non-launch-ready store orders as rejected intake", async () => {

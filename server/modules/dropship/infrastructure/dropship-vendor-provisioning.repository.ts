@@ -440,9 +440,8 @@ async function insertVendorProfile(
     `INSERT INTO dropship.dropship_vendors
       (member_id, current_subscription_id, current_plan_id, email, status,
        entitlement_status, entitlement_checked_at, membership_grace_ends_at,
-       standing_reason, paused_at,
-       included_store_connections, metadata, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, '{}'::jsonb, $7, $7)
+       standing_reason, paused_at, metadata, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '{}'::jsonb, $7, $7)
      RETURNING id, member_id, current_subscription_id, current_plan_id, business_name,
                contact_name, email, phone, status, entitlement_status, entitlement_checked_at,
                membership_grace_ends_at, included_store_connections, standing_reason, paused_at,

@@ -153,6 +153,13 @@ function DropshipPortalCatalogPage() {
   );
   // Zero disables store-scoped reads until the vendor has a valid target.
   const selectedStoreConnectionIdNumber = chooseCatalogStore(storeOptions, chosenStoreConnectionId ?? rememberedStoreConnectionId) ?? 0;
+  // Keep even the initial single-store default for this visit. If a refresh
+  // replaces it with another store, require a choice before loading that store.
+  useEffect(() => {
+    if (chosenStoreConnectionId === null && selectedStoreConnectionIdNumber > 0) {
+      setChosenStoreConnectionId(selectedStoreConnectionIdNumber);
+    }
+  }, [chosenStoreConnectionId, selectedStoreConnectionIdNumber]);
   // The selection summary (step 1 plan S2-5 §4.8, §4.10): step 1's count, the rail and Next (stage 1's "N selected"),
   // and step 3's two publish buttons, split for the chosen store. Read again after each save (afterSelectionSaved).
   // Read once the stores are known (or could not be), so the first read already names the store step 3 needs.

@@ -99,6 +99,23 @@ export function describeOnboardingStep(
 
 type StepBody = Pick<OnboardingStepView, "tone" | "badge" | "detail" | "action">;
 
+export function firstStoreGuidance({
+  enabledPlatforms = ["ebay"],
+  includedLimit,
+}: Pick<DropshipOnboardingState["storeConnections"], "enabledPlatforms" | "includedLimit">): string {
+  if (includedLimit <= 0) return "Store connections are currently unavailable.";
+  const ebay = enabledPlatforms.includes("ebay");
+  const shopify = enabledPlatforms.includes("shopify");
+  if (ebay && shopify) {
+    return includedLimit >= 2
+      ? "Your plan includes one eBay store and one Shopify store. Connect either one to start."
+      : "Connect your eBay or Shopify store below.";
+  }
+  if (shopify) return "Connect your Shopify store below.";
+  if (ebay) return "Connect your eBay store below.";
+  return "Store connections are currently unavailable.";
+}
+
 function describeStoreConnection(
   complete: boolean,
   stores: DropshipOnboardingState["storeConnections"],
@@ -116,7 +133,9 @@ function describeStoreConnection(
     return {
       tone: "todo",
       badge: BADGE_BY_TONE.todo,
-      detail: "Your store is connected but its credentials need attention. Reconnect it below.",
+      detail: stores.connectedCount > 1
+        ? "Check the stores below and reconnect any that need attention."
+        : "Your store is connected but its credentials need attention. Reconnect it below.",
       action: { kind: "store_panel", label: "Fix store connection" },
     };
   }
@@ -124,15 +143,19 @@ function describeStoreConnection(
     return {
       tone: "todo",
       badge: BADGE_BY_TONE.todo,
-      detail: "Your store is connected but not launch ready yet. Check it below.",
+      detail: stores.connectedCount > 1
+        ? "Check the stores below to finish setup."
+        : "Your store is connected but not launch ready yet. Check it below.",
       action: { kind: "store_panel", label: "Check store connection" },
     };
   }
   return {
     tone: "todo",
     badge: BADGE_BY_TONE.todo,
-    detail: "Connect your eBay or Shopify store below.",
-    action: { kind: "store_panel", label: "Connect store" },
+    detail: firstStoreGuidance(stores),
+    action: stores.canConnectStore && stores.includedLimit > 0 && stores.enabledPlatforms?.length !== 0
+      ? { kind: "store_panel", label: "Connect store" }
+      : null,
   };
 }
 

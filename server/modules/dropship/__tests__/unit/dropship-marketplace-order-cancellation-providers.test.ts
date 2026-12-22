@@ -12,6 +12,21 @@ import type {
 } from "../../infrastructure/dropship-marketplace-credentials";
 
 describe("dropship marketplace order cancellation providers", () => {
+  it("never authorizes cancellation for a development shop on the shared portal", async () => {
+    const credentials = new FakeCredentialRepository({
+      ...shopifyCredential(), config: { tokenMetadata: { partnerDevelopment: true } },
+    });
+    const fetcher = new FakeFetch([]);
+    const authorize = vi.fn(async () => {});
+    const provider = new ShopifyDropshipOrderCancellationProvider(credentials, fetcher.fetch);
+    await expect(provider.cancelOrder(makeRequest({ platform: "shopify" }), authorize)).rejects.toMatchObject({
+      code: "DROPSHIP_SHOPIFY_WRITE_TARGET_INVALID",
+      context: { retryable: false },
+    });
+    expect(authorize).not.toHaveBeenCalled();
+    expect(fetcher.calls).toHaveLength(0);
+  });
+
   it("stops a Shopify cancellation before authorization when the credential belongs to a different store", async () => {
     const credentials = new FakeCredentialRepository({ ...shopifyCredential(), storeConnectionId: 23 });
     const fetcher = new FakeFetch([]);

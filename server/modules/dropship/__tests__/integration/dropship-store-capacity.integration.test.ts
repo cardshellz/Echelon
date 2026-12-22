@@ -38,6 +38,44 @@ describe.skipIf(!url || !disposable)("Dropship store capacity (PostgreSQL)", () 
     VALUES ($1, $2, $3)`;
   const exceeded = { code: "23514", constraint: "dropship_store_capacity_chk" };
 
+  it("raises the standard allowance once, audits it and protects the two-store transition", async () => {
+    const upgrade = migration("900000096000022510001_dropship_two_store_testing.sql")
+      .replaceAll("dropship.", schema + ".");
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      await db.query(`
+        ALTER TABLE capacity_fixture.dropship_vendors ADD COLUMN updated_at timestamptz;
+        CREATE TABLE capacity_fixture.dropship_audit_events (
+          vendor_id integer, entity_type text, entity_id text, event_type text, actor_type text,
+          actor_id text, severity text, payload jsonb, created_at timestamptz NOT NULL
+        );
+        INSERT INTO capacity_fixture.dropship_vendors (id, included_store_connections)
+          VALUES (10, 1), (11, 3);
+      `);
+      await db.query(insert, [10, "ebay", "connected"]);
+      await db.query(upgrade);
+      await db.query(upgrade);
+      await db.query("INSERT INTO capacity_fixture.dropship_vendors (id) VALUES (12)");
+      const limits = await db.query(`SELECT id, included_store_connections AS slots
+        FROM capacity_fixture.dropship_vendors WHERE id >= 10 ORDER BY id`);
+      expect(limits.rows).toEqual([{ id: 10, slots: 2 }, { id: 11, slots: 3 }, { id: 12, slots: 2 }]);
+      const audit = await db.query(`SELECT vendor_id, event_type, payload
+        FROM capacity_fixture.dropship_audit_events WHERE vendor_id >= 10`);
+      expect(audit.rows).toEqual([{
+        vendor_id: 10, event_type: "vendor_store_allowance_changed",
+        payload: { reason: "two_store_testing", before: { includedStoreConnections: 1 }, after: { includedStoreConnections: 2 } },
+      }]);
+      await db.query(insert, [10, "shopify", "connected"]);
+      await db.query(insert, [12, "shopify", "connected"]);
+      await db.query(insert, [12, "ebay", "connected"]);
+      await expect(db.query("UPDATE capacity_fixture.dropship_vendors SET included_store_connections=1 WHERE id=10"))
+        .rejects.toMatchObject(exceeded);
+    } finally {
+      try { await db.query("ROLLBACK"); } finally { db.release(); }
+    }
+  });
+
   it("preserves the default and checks restoration as well as new stores", async () => {
     await expect(pool.query(insert, [1, "shopify", "connected"])).rejects.toMatchObject(exceeded);
     await pool.query(insert, [1, "shopify", "disconnected"]);
