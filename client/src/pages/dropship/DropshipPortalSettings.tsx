@@ -33,6 +33,8 @@ import {
   sectionStatusTone,
   type DropshipSettingsResponse,
   type DropshipSettingsSection,
+  type DropshipOnboardingState,
+  type DropshipStorePlatform,
   type DropshipStoreConnectionDisconnectResponse,
   type DropshipStoreConnectionListResponse,
   type DropshipStoreConnectionOAuthStartResponse,
@@ -122,6 +124,12 @@ export default function DropshipPortalSettings() {
     refetchInterval: query => storeWithdrawalRefreshInterval(query.state.data?.connections),
   });
   const settings = settingsQuery.data?.settings;
+  const onboardingQuery = useQuery<DropshipOnboardingState>({
+    queryKey: ["/api/dropship/onboarding/state"],
+    queryFn: () => fetchJson<DropshipOnboardingState>("/api/dropship/onboarding/state"),
+  });
+  const platformPolicy = onboardingQuery.data?.storeConnections;
+  const enabledPlatforms: readonly DropshipStorePlatform[] = platformPolicy?.enabledPlatforms ?? ["ebay"];
   const storeConnections = storeConnectionsQuery.data?.connections ?? [];
   const connectionStatus = readStoreOAuthCallbackStatus(window.location.search);
   const callbackEbayConnections = storeConnections.filter((connection) => connection.platform === "ebay");
@@ -272,6 +280,10 @@ export default function DropshipPortalSettings() {
   }
 
   async function reauthorizeStore(connection: DropshipStoreConnectionProfileResponse, intent: DropshipStoreOAuthIntent): Promise<void> {
+    if (!enabledPlatforms.includes(connection.platform)) {
+      setError("Authorization for this marketplace is unavailable.");
+      return;
+    }
     setReauthorizeTargetId(connection.storeConnectionId);
     setReauthorizeIntent(intent);
     if (intent === "refresh_connection" && !canRefreshStoreConnection(connection)) {
@@ -465,6 +477,8 @@ export default function DropshipPortalSettings() {
             )}
 
             <StoreConnectionsPanel
+              enabledPlatforms={enabledPlatforms}
+              canConnectStore={platformPolicy?.canConnectStore === true}
               result={storeConnectionsQuery.data}
               isLoading={storeConnectionsQuery.isLoading}
               emailChallengeAction={emailChallengeAction}
@@ -524,6 +538,8 @@ export default function DropshipPortalSettings() {
 }
 
 export function StoreConnectionsPanel({
+  enabledPlatforms = ["ebay"],
+  canConnectStore = true,
   disconnectTargetId,
   emailChallengeAction,
   isLoading,
@@ -543,6 +559,8 @@ export function StoreConnectionsPanel({
   reauthorizeIntent: DropshipStoreOAuthIntent;
   reauthorizeTargetId: number | null;
   result: DropshipStoreConnectionListResponse | undefined;
+  enabledPlatforms?: readonly DropshipStorePlatform[];
+  canConnectStore?: boolean;
 }) {
   const [, setLocation] = useLocation();
   if (isLoading) {
@@ -558,12 +576,15 @@ export function StoreConnectionsPanel({
   }
 
   const connections = result?.connections ?? [];
-  const launchReadyCount = connections.filter((connection) => connection.launchReady).length;
-  // Disconnected history is retained. It must not hide the normal platform
-  // selector when the vendor no longer has a store occupying their slot.
-  const canChooseStore = result?.vendor && ["active", "onboarding"].includes(result.vendor.status)
-    && result.vendor.includedStoreConnections > 0 && connections.length > 0
-    && connections.every(connection => connection.status === "disconnected" && !connection.withdrawal);
+  const occupied = connections.filter(connection => connection.status !== "disconnected");
+  const launchReadyCount = occupied.filter(connection => connection.launchReady).length;
+  const allReady = occupied.length > 0 && launchReadyCount === occupied.length;
+  const canAuthorize = result?.vendor && ["active", "onboarding"].includes(result.vendor.status)
+    && result.vendor.entitlementStatus === "active";
+  const canChooseStore = canAuthorize && canConnectStore
+    && occupied.length < result.vendor.includedStoreConnections
+    && !connections.some(connection => connection.withdrawal)
+    && enabledPlatforms.some(platform => !occupied.some(connection => connection.platform === platform));
 
   return (
     <section className="mt-5 rounded-md border border-zinc-200 bg-white p-4">
@@ -571,26 +592,29 @@ export function StoreConnectionsPanel({
         <div>
           <h2 className="text-lg font-semibold">Store connections</h2>
           <p className="mt-1 text-sm text-zinc-500">
-            {launchReadyCount > 0 ? "Your store is ready for orders." : "Your store needs attention before it can take orders."}
+            {occupied.length > 1
+              ? `${launchReadyCount} of ${occupied.length} store connections are ready.`
+              : allReady ? "Your store is ready for orders." : "Your store needs attention before it can take orders."}
           </p>
         </div>
-        <Badge variant="outline" className={launchReadyCount > 0 ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-amber-200 bg-amber-50 text-amber-900"}>
-          {launchReadyCount > 0 ? "Ready" : "Needs attention"}
+        <Badge variant="outline" className={allReady ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-amber-200 bg-amber-50 text-amber-900"}>
+          {allReady ? "Ready" : "Needs attention"}
         </Badge>
       </div>
 
-      {canChooseStore && (
+      {canChooseStore && connections.length > 0 && (
         <Button type="button" variant="outline" className="mt-4 gap-2"
           disabled={pendingStoreAction !== null || emailChallengeAction !== null}
           onClick={() => setLocation(dropshipPortalPath("/onboarding"))}>
           <Store className="h-4 w-4" />
-          Connect a store
+          {occupied.length ? "Connect another store" : "Connect a store"}
         </Button>
       )}
       {connections.length ? (
         <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
           {connections.map((connection) => (
             <StoreConnectionCard
+              authorizationEnabled={Boolean(canAuthorize && enabledPlatforms.includes(connection.platform))}
               key={connection.storeConnectionId}
               connection={connection}
               setupChecks={result?.setupChecksByConnectionId[String(connection.storeConnectionId)] ?? []}
@@ -615,6 +639,7 @@ export function StoreConnectionsPanel({
             type="button"
             variant="outline"
             className="mt-4 h-10 gap-2"
+            disabled={!canChooseStore}
             onClick={() => setLocation(dropshipPortalPath("/onboarding"))}
           >
             <Store className="h-4 w-4" />
@@ -627,6 +652,7 @@ export function StoreConnectionsPanel({
 }
 
 export function StoreConnectionCard({
+  authorizationEnabled = true,
   connection,
   disconnectTargetId,
   emailChallengeAction,
@@ -646,13 +672,14 @@ export function StoreConnectionCard({
   reauthorizeIntent: DropshipStoreOAuthIntent;
   reauthorizeTargetId: number | null;
   setupChecks: DropshipStoreConnectionSetupCheck[];
+  authorizationEnabled?: boolean;
 }) {
   const [confirmingWithdrawal, setConfirmingWithdrawal] = useState<DropshipStoreConnectionProfileResponse | null>(null);
   const isDisconnectTarget = disconnectTargetId === connection.storeConnectionId;
   const isReauthorizeTarget = reauthorizeTargetId === connection.storeConnectionId;
   const canDisconnect = canDisconnectStoreConnection(connection);
-  const canRefresh = canRefreshStoreConnection(connection);
-  const canChange = canChangeStoreConnection(connection);
+  const canRefresh = authorizationEnabled && canRefreshStoreConnection(connection);
+  const canChange = authorizationEnabled && canChangeStoreConnection(connection);
   const actionSelectionLocked = storeActionButtonsLocked(emailChallengeAction, pendingStoreAction);
   const recheck = connection.withdrawal?.state === "review";
   const selection = connection.withdrawal?.scope === "selection";
@@ -919,7 +946,7 @@ export function canRefreshStoreConnection(connection: DropshipStoreConnectionPro
     || connection.status === "refresh_failed"
     || connection.status === "grace_period"
     || connection.status === "disconnected"
-    || (connection.status === "connected" && (connection.platform === "ebay" || !connection.launchReady));
+    || connection.status === "connected";
 }
 
 export function canChangeStoreConnection(connection: DropshipStoreConnectionProfileResponse): boolean {

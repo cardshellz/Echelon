@@ -336,7 +336,7 @@ export interface RunDescription {
 }
 
 export function describeRun(run: ListingPushRunView, counts: ListingPushRunCounts, storeName: string,
-  extras: { drafts?: number; waitingUntil?: string | null } = {}): RunDescription {
+  extras: { drafts?: number; waitingUntil?: string | null; provider?: "Shopify" | "eBay" } = {}): RunDescription {
   const done = runDoneCount(counts);
   const total = run.targetCount;
   const parts = runCounts(counts, extras.drafts ?? 0);
@@ -354,7 +354,7 @@ export function describeRun(run: ListingPushRunView, counts: ListingPushRunCount
   }
   // A run that stopped early says how many were published: the sizes eBay's outage failed, or the stop cancelled, are
   // decided but were not done (the counts line names them).
-  if (run.stopReason === "provider_unavailable") return ended("providerDown", PUBLISH_WORDS.runProviderDown(counts.completed, total));
+  if (run.stopReason === "provider_unavailable") return ended("providerDown", PUBLISH_WORDS.runProviderDown(counts.completed, total, extras.provider));
   if (run.stopReason === "vendor_stop" || run.status === "cancelled") return ended("stopped", PUBLISH_WORDS.runStopped(counts.completed, total));
   // A skipped size (left out on purpose) is no problem; a problem with nothing published is nothing published.
   if (problems > 0 && counts.completed === 0) return ended("finishedNothing", PUBLISH_WORDS.runNothingPublished);
@@ -408,8 +408,8 @@ export function hiddenRunExpired(value: string | null, nowMs: number): boolean {
 }
 
 /** "Publish new" left sizes out (DUX8): its words name both causes; "Publish all" only the one that applies. */
-export function runSnapshotDiffWords(scope: ListingPushRunScope, count: number): string {
-  return scope === "not_live" ? PUBLISH_WORDS.runSnapshotDiffNew(count) : PUBLISH_WORDS.runSnapshotDiff(count);
+export function runSnapshotDiffWords(scope: ListingPushRunScope, count: number, provider?: "Shopify" | "eBay"): string {
+  return scope === "not_live" ? PUBLISH_WORDS.runSnapshotDiffNew(count, provider) : PUBLISH_WORDS.runSnapshotDiff(count);
 }
 
 export interface RunProblemView {
@@ -427,11 +427,11 @@ export interface RunProblemView {
  * words (§4.11 priceReviewRow). `storeOwnName` is the store's own name, or null when it has none yet
  * (catalogStoreOwnName): the eBay account refusal's step names the store's Reconnect button by it.
  */
-export function describeRunProblem(problem: ListingPushRunProblem, storeOwnName: string | null = null): RunProblemView {
+export function describeRunProblem(problem: ListingPushRunProblem, storeOwnName: string | null = null, platform: "ebay" | "shopify" = "ebay"): RunProblemView {
   const name = [problem.productName, problem.variantName, problem.sku]
     .filter((part): part is string => typeof part === "string" && part.trim() !== "").join(" · ")
     || PUBLISH_WORDS.sizeFallback(problem.productVariantId);
-  const { reason, nextStep } = problemWords(problem, storeOwnName);
+  const { reason, nextStep } = problemWords(problem, storeOwnName, platform);
   return { productVariantId: problem.productVariantId, name, reason, nextStep };
 }
 
@@ -464,9 +464,19 @@ const ACCOUNT_BLOCK_CODES: ReadonlySet<string> = new Set([
   "DROPSHIP_LISTING_ENTITLEMENT_BLOCKED", "DROPSHIP_LISTING_STORE_BLOCKED", "DROPSHIP_LISTING_VENDOR_BLOCKED",
 ]);
 
-function problemWords(problem: ListingPushRunProblem, storeOwnName: string | null): { reason: string; nextStep: string | null } {
+function problemWords(problem: ListingPushRunProblem, storeOwnName: string | null, platform: "ebay" | "shopify"): { reason: string; nextStep: string | null } {
   if (problem.outcome === "price_review") return { reason: PUBLISH_WORDS.priceReviewRow, nextStep: null };
   if (problem.outcome === "stale") return { reason: PUBLISH_WORDS.staleRow, nextStep: null };
+  if (platform === "shopify") {
+    switch (problem.code) {
+      case "PUBLICATION_PROVIDER_COOLDOWN":
+        return { reason: "Shopify asked for a pause after the last attempt.", nextStep: PUBLISH_WORDS.laterStep };
+      case "PUBLICATION_PRIOR_OUTCOME_UNRESOLVED":
+        return { reason: "An earlier stock update on Shopify still needs confirmation.", nextStep: PUBLISH_WORDS.priorOutcomeStep };
+      case "DROPSHIP_LISTING_END_IN_PROGRESS":
+        return { reason: "This listing is being ended on Shopify.", nextStep: PUBLISH_WORDS.endInProgressStep };
+    }
+  }
   const known = problem.code ? PROBLEM_WORDS_BY_CODE[problem.code] : undefined;
   if (known) return known;
   if (problem.code !== null && isDropshipStockLinkRefusalCode(problem.code)) return stockLinkRunWords(problem.code, storeOwnName);
@@ -479,9 +489,8 @@ function problemWords(problem: ListingPushRunProblem, storeOwnName: string | nul
   if (refusal) return { reason: asSentence(refusal.reason), nextStep: runRefusalStep(problem, storeOwnName) };
   if (problem.code?.startsWith(EBAY_CONNECTOR_CODE_PREFIX)) return ebayConnectorWords(problem);
   if (problem.code === PREVIEW_BLOCKED_CODE) {
-    // Blocked only for want of stock: the eBay sync sweep lists it once stock is back (owner report). The catalog's
-    // publish step runs on eBay stores only (DropshipPortalCatalog: "launch is eBay-only").
-    if (isVendorWaitingForStock({ platform: "ebay", status: problem.outcome, blockers: listingPushBlockedCodes(problem.message) })) {
+    // Only an eligible platform may promise automatic retries after restocking.
+    if (isVendorWaitingForStock({ platform, status: problem.outcome, blockers: listingPushBlockedCodes(problem.message) })) {
       return { reason: VENDOR_WAITING_FOR_STOCK_LINE, nextStep: null };
     }
     const reasons = listingPushBlockedReasons(problem.message);

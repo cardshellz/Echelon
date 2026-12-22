@@ -163,8 +163,8 @@ function CatalogStoreSelect({
   if (!options.some((option) => option.selectable)) {
     return (
       <p className="text-sm text-zinc-600" data-testid="catalog-store-none">
-        <span className="font-medium text-zinc-900">No eBay store ready.</span>
-        {unsupported.length > 0 && ` ${unsupported.map(describeUnsupported).join(", ")}: not supported yet.`}
+        <span className="font-medium text-zinc-900">No store ready.</span>
+        {unsupported.length > 0 && ` ${unsupported.map(describeStore).join(", ")}: not supported yet.`}
       </p>
     );
   }
@@ -177,12 +177,12 @@ function CatalogStoreSelect({
         onValueChange={(value) => onStoreChange(Number(value))}
       >
         <SelectTrigger className="h-9 w-full sm:w-72" aria-labelledby="catalog-store-label" data-testid="catalog-store-select">
-          <SelectValue placeholder="Choose an eBay store" />
+          <SelectValue placeholder="Choose a store" />
         </SelectTrigger>
         <SelectContent>
           {options.map((option) => (
             <SelectItem key={option.storeConnectionId} value={String(option.storeConnectionId)} disabled={!option.selectable}>
-              {option.selectable ? `${option.name} (eBay)` : `${describeUnsupported(option)} · Not supported yet`}
+              {option.selectable ? describeStore(option) : `${describeStore(option)} · Not supported yet`}
             </SelectItem>
           ))}
         </SelectContent>
@@ -191,6 +191,6 @@ function CatalogStoreSelect({
   );
 }
 
-function describeUnsupported(option: CatalogStoreOption): string {
+function describeStore(option: CatalogStoreOption): string {
   return `${option.name} (${vendorPlatformName(option.platform)})`;
 }

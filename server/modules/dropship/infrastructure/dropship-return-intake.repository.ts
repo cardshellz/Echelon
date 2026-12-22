@@ -1,5 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 import { pool as defaultPool } from "../../../db";
+import { requireDropshipSandbox } from "../domain/dropship-sandbox";
+import { configuredShopifyTestStore } from "../domain/shopify-test-store";
 import type {
   DropshipReturnIntakeOrderReference,
   DropshipReturnIntakeRepository,
@@ -78,6 +80,10 @@ export class PgDropshipReturnIntakeRepository
     platform: "ebay" | "shopify";
     limit: number;
   }): Promise<DropshipReturnIntakeStoreConnection[]> {
+    const liveShopify = input.platform === "shopify" && !requireDropshipSandbox();
+    const target = liveShopify ? configuredShopifyTestStore() : null;
+    // Exclude test stores before LIMIT so a never-polled QA grant cannot
+    // starve ordinary stores. Older live grants may lack a recorded plan.
     const result = await this.dbPool.query<StoreConnectionRow>(
       `SELECT id, vendor_id, last_return_sync_at
        FROM dropship.dropship_store_connections
@@ -85,9 +91,14 @@ export class PgDropshipReturnIntakeRepository
          AND status = 'connected'
          AND setup_status = 'ready'
          AND access_token_ref IS NOT NULL
+         AND (NOT $3::boolean OR (
+           COALESCE(config #> '{tokenMetadata,partnerDevelopment}', 'false'::jsonb) = 'false'::jsonb
+           AND ($4::text IS NULL OR lower(btrim(shop_domain)) IS DISTINCT FROM $4)
+           AND ($5::text IS NULL OR btrim(external_account_id) IS DISTINCT FROM $5)
+         ))
        ORDER BY last_return_sync_at ASC NULLS FIRST, id ASC
        LIMIT $2`,
-      [input.platform, input.limit],
+      [input.platform, input.limit, liveShopify, target?.shopDomain ?? null, target?.shopId ?? null],
     );
     return result.rows.map((row) => ({
       vendorId: row.vendor_id,

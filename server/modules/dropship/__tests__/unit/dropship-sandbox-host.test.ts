@@ -24,6 +24,19 @@ describe("sandbox host startup", () => {
     assertDropshipSandboxHost({ ...isolated, STRIPE_SECRET_KEY: "rk_test_fixture", EBAY_ENVIRONMENT: "sandbox" });
   });
 
+  it("keeps the SMTP capture port separate from the database, web listener and TLS proxy", () => {
+    const host = { ...isolated, PORT: "4090", DROPSHIP_SANDBOX_ORIGIN: "https://rehearsal.example.test:8443" };
+    for (const port of ["1024", "65535"]) {
+      assertDropshipSandboxHost({ ...host, DROPSHIP_SANDBOX_SMTP_PORT: port });
+    }
+    for (const port of ["", "0", "1023", "65536", "4090", "41234", "8443", " 1234", "1234 ", "01234", "1e4", "1024.0"]) {
+      expect(() => assertDropshipSandboxHost({ ...host, DROPSHIP_SANDBOX_SMTP_PORT: port })).toThrow(
+        expect.objectContaining({ code: "DROPSHIP_SANDBOX_HOST_INVALID" }),
+      );
+    }
+    expect(() => assertDropshipSandboxHost({ ...isolated, DROPSHIP_SANDBOX_SMTP_PORT: "5000" })).toThrow();
+  });
+
   it.each([
     ["missing", undefined], ["remote", localUrl.replace("127.0.0.1", "database.example.test")],
     ["wrong role", localUrl.replace("//echelon", "//club")], ["bad credentials", localUrl.replace("aaaa", "")],

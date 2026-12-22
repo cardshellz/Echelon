@@ -8,6 +8,7 @@ import type { DropshipPasskeyService } from "../../application/dropship-passkey-
 import type { DropshipVendorProvisioningService } from "../../application/dropship-vendor-provisioning-service";
 import type { DropshipWalletService } from "../../application/dropship-wallet-service";
 import type { DropshipSessionPrincipal } from "../../domain/auth";
+import { DropshipError } from "../../domain/errors";
 import type { StripeDropshipFundingProvider } from "../../infrastructure/dropship-stripe-funding.provider";
 import { registerDropshipAuthRoutes } from "../../interfaces/http/dropship-auth.routes";
 import { registerDropshipDirectSubscriptionRoutes } from "../../interfaces/http/dropship-direct-subscription.routes";
@@ -166,6 +167,23 @@ describe("vendor requests after another tab switches the signed-in account", () 
     }
     expect(wallet.setRewardsSpendPreferenceForMember).toHaveBeenCalledTimes(2);
     expect(wallet.setRewardsSpendPreferenceForMember).toHaveBeenCalledWith(member.memberId, { spendRewardsFirst: false });
+  });
+
+  it("does not replace the session or offer a second checkout while paid access syncs", async () => {
+    checkout.confirmCheckoutSession.mockRejectedValueOnce(new DropshipError(
+      "DROPSHIP_SUBSCRIPTION_ACCESS_SYNC_PENDING", "Sign in again shortly.", { retryable: true },
+    ));
+    const response = await fetch(origin + "/subscription/checkout/confirm", {
+      method: "POST",
+      headers: { "content-type": "application/json", [header]: member.memberId },
+      body: JSON.stringify({ sessionId: "cs_paid" }),
+    });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({
+      error: { code: "DROPSHIP_SUBSCRIPTION_ACCESS_SYNC_PENDING", message: "Sign in again shortly." },
+    });
+    expect(save).not.toHaveBeenCalled();
+    expect(checkout.createSubscriptionCheckoutSession).not.toHaveBeenCalled();
   });
 
   it("retains anonymous options and idempotent logout for headerless clients", async () => {

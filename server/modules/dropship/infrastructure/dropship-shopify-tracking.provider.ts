@@ -223,6 +223,7 @@ export class ShopifyDropshipMarketplaceTrackingProvider implements DropshipMarke
           await this.credentials.recordAuthFailure?.({
             vendorId: credential.vendorId,
             storeConnectionId: credential.storeConnectionId,
+            expectedCredential: { accessTokenRef: credential.accessTokenRef, refreshTokenRef: credential.refreshTokenRef },
             platform: "shopify",
             status: "needs_reauth",
             failureCode: "DROPSHIP_SHOPIFY_TRACKING_HTTP_ERROR",

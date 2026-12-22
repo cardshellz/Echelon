@@ -14,16 +14,26 @@ function invalidConfig(message: string): never {
   throw new DropshipError("DROPSHIP_SHOPIFY_OAUTH_NOT_CONFIGURED", message, { retryable: false });
 }
 
+/** The shared app belongs to a different integration. Even explicitly copying
+ * its identifiers must not authorize vendor installs or sign vendor webhooks. */
+export function shopifyVendorCredentials(env: NodeJS.ProcessEnv): Pick<ShopifyVendorOAuthConfig, "apiKey" | "apiSecret"> | null {
+  const apiKey = env.DROPSHIP_SHOPIFY_API_KEY?.trim();
+  const apiSecret = env.DROPSHIP_SHOPIFY_API_SECRET?.trim();
+  const webhookSecret = env.DROPSHIP_SHOPIFY_WEBHOOK_SECRET?.trim();
+  if (!apiKey || !apiSecret || apiKey === apiSecret || /\s/.test(apiKey) || /\s/.test(apiSecret)
+    || apiKey === env.SHOPIFY_API_KEY?.trim() || apiSecret === env.SHOPIFY_API_SECRET?.trim()
+    || apiSecret === env.SHOPIFY_WEBHOOK_SECRET?.trim()
+    || (webhookSecret !== undefined && webhookSecret !== apiSecret)) return null;
+  return { apiKey, apiSecret };
+}
+
 /** Shopify returns to the host that owns the vendor session. The shared
  * SHOPIFY_OAUTH_REDIRECT_URI belongs to the staff Channels integration. */
 export function resolveShopifyVendorOAuthConfig(env: NodeJS.ProcessEnv): ShopifyVendorOAuthConfig {
   const sandbox = dropshipSandboxOrigin(env);
-  const dedicated = sandbox !== null || env.DROPSHIP_SHOPIFY_API_KEY !== undefined
-    || env.DROPSHIP_SHOPIFY_API_SECRET !== undefined;
-  const apiKey = (dedicated ? env.DROPSHIP_SHOPIFY_API_KEY : env.SHOPIFY_API_KEY)?.trim();
-  const apiSecret = (dedicated ? env.DROPSHIP_SHOPIFY_API_SECRET : env.SHOPIFY_API_SECRET)?.trim();
-  if (!apiKey || !apiSecret) {
-    invalidConfig("Shopify OAuth environment variables are missing.");
+  const credentials = shopifyVendorCredentials(env);
+  if (!credentials) {
+    invalidConfig("Configure a dedicated Shopify vendor app key and secret. Any vendor webhook secret must match that app.");
   }
   const portal = sandbox ?? env.DROPSHIP_PORTAL_URL ?? DEFAULT_DROPSHIP_PORTAL_ORIGIN;
   const url = URL.canParse(portal) ? new URL(portal) : null;
@@ -35,5 +45,5 @@ export function resolveShopifyVendorOAuthConfig(env: NodeJS.ProcessEnv): Shopify
   if ((sandbox !== null || configured !== undefined) && configured !== redirectUri) {
     invalidConfig("The Shopify return address must match the vendor portal store connection callback.");
   }
-  return { apiKey, apiSecret, redirectUri };
+  return { ...credentials, redirectUri };
 }

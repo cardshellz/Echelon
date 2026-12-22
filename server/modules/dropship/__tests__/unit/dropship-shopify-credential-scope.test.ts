@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DropshipMarketplaceStoreCredentials } from "../../infrastructure/dropship-marketplace-credentials";
 import { ShopifyDropshipReturnIntakeProvider } from "../../infrastructure/dropship-shopify-return-intake.provider";
 
@@ -29,6 +29,30 @@ function fixture(overrides: Partial<DropshipMarketplaceStoreCredentials> = {}) {
 }
 
 describe("Shopify return polling credential scope", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([
+    { config: { tokenMetadata: { partnerDevelopment: true } } },
+    { config: { tokenMetadata: { partnerDevelopment: "true" } } },
+    { shopDomain: "pinned.myshopify.com" },
+    { externalAccountId: "456" },
+  ])("stops a replaced test grant before live return polling (%o)", async overrides => {
+    vi.stubEnv("DROPSHIP_SHOPIFY_TEST_STORE", "11:pinned.myshopify.com:456");
+    const { provider, fetchImpl } = fixture(overrides);
+    await expect(provider.fetchReturns(request)).rejects.toMatchObject({ code: "DROPSHIP_SHOPIFY_RETURN_GRANT_INVALID" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("retains isolated sandbox polling with a verified development grant", async () => {
+    vi.stubEnv("DROPSHIP_REQUIRE_SANDBOX", "true");
+    vi.stubEnv("DROPSHIP_SHOPIFY_SANDBOX_SHOPS", "stage0-fixture.myshopify.com:123,other.myshopify.com:456");
+    const { provider, fetchImpl } = fixture({
+      externalAccountId: "123", config: { tokenMetadata: { partnerDevelopment: true } },
+    });
+    await expect(provider.fetchReturns(request)).resolves.toEqual({ drafts: [], ignored: 0 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     { vendorId: 0 },
     { vendorId: Number.MAX_SAFE_INTEGER + 1 },

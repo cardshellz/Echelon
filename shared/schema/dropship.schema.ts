@@ -499,8 +499,8 @@ export const dropshipStoreConnections = dropshipSchema.table(
     index("dropship_store_conn_vendor_idx").on(table.vendorId),
     uniqueIndex("dropship_store_conn_owner_identity_idx").on(table.id, table.vendorId),
     index("dropship_store_conn_platform_idx").on(table.platform),
-    uniqueIndex("dropship_store_conn_active_vendor_idx")
-      .on(table.vendorId)
+    uniqueIndex("dropship_store_conn_active_vendor_platform_idx")
+      .on(table.vendorId, table.platform)
       .where(
         sql`status IN ('connected','needs_reauth','refresh_failed','grace_period','paused')`,
       ),

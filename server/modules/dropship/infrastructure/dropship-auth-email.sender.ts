@@ -1,4 +1,5 @@
-import { sendEmail } from "../../notifications/email-delivery.api";
+import { invalidSandboxEmail, sendDropshipEmail } from "./dropship-email-delivery";
+import { requireDropshipSandbox } from "../domain/dropship-sandbox";
 import type { DropshipAuthEmailSender } from "../application/dropship-auth-service";
 import type { DropshipSensitiveAction } from "../domain/auth";
 
@@ -10,7 +11,11 @@ export class SmtpDropshipAuthEmailSender implements DropshipAuthEmailSender {
     expiresAt: Date;
   }): Promise<void> {
     const label = getActionLabel(input.action);
-    await sendEmail({
+    if (requireDropshipSandbox() && (!label || typeof input.code !== "string" || !/^\d{6}$/.test(input.code)
+      || !(input.expiresAt instanceof Date) || !Number.isFinite(input.expiresAt.getTime()))) {
+      throw invalidSandboxEmail();
+    }
+    await sendDropshipEmail({
       to: input.toEmail,
       subject: `Card Shellz dropship verification code`,
       text: [

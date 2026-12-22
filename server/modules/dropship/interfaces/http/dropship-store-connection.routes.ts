@@ -213,6 +213,7 @@ function statusForDropshipStoreConnectionError(code: string): number {
       return 403;
     case "DROPSHIP_SHOPIFY_REFRESH_IDENTITY_UNVERIFIED":
     case "DROPSHIP_SHOPIFY_SHOP_IDENTITY_INVALID":
+    case "DROPSHIP_SHOPIFY_SANDBOX_WEBHOOK_INVALID":
     case "DROPSHIP_WITHDRAWAL_CONFLICT":
     case "DROPSHIP_WITHDRAWAL_CONSENT_REQUIRED":
       return 409;

@@ -5,6 +5,13 @@ import { parseDecimalCents, readIntegerCents, scaleCentsByRate } from "../../../
 import { pool as defaultPool } from "../../../db";
 import { getPostgresPoolSnapshot } from "../../../infrastructure/postgres-pool-observability";
 
+export class DirectSubscriptionSnapshotStaleError extends Error {
+  constructor() {
+    super("DIRECT_SUBSCRIPTION_PROVIDER_SNAPSHOT_STALE");
+    this.name = "DirectSubscriptionSnapshotStaleError";
+  }
+}
+
 export interface RawDropshipBillingOptionRow {
   option_id: string;
   plan_id: string;
@@ -654,7 +661,7 @@ export class PgDirectPlanSubscriptionRepository implements DirectPlanSubscriptio
       if (input.observedVersion !== undefined && input.observedVersion !== (current?.version ?? null)) {
         // Another worker applied newer evidence while Stripe was being read.
         // Fail this delivery so the sender retries against a fresh snapshot.
-        throw new Error("DIRECT_SUBSCRIPTION_PROVIDER_SNAPSHOT_STALE");
+        throw new DirectSubscriptionSnapshotStaleError();
       }
       if (current) {
         if (current.member_id !== member.id || current.plan_id !== input.planId

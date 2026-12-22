@@ -6,7 +6,7 @@ import express, { type Express } from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerDropshipMarketplaceOrderIntakeRoutes } from "../../interfaces/http/dropship-marketplace-order-intake.routes";
 import type { DropshipNotificationSenderInput } from "../../application/dropship-ports";
-import type { SandboxOrderReader } from "../../infrastructure/dropship-shopify-sandbox-order";
+import type { ShopifyOrderReader } from "../../infrastructure/dropship-shopify-order-verification";
 import type { DropshipMarketplaceStoreCredentials } from "../../infrastructure/dropship-marketplace-credentials";
 import { PgDropshipOrderIntakeSourceRepository } from "../../infrastructure/dropship-order-intake-source.repository";
 import type {
@@ -64,6 +64,7 @@ describe("Shopify dropship app uninstall webhook route", () => {
     });
     expect(sourceRepository.lastUninstallInput).toEqual({
       shopDomain: "vendor-shop.myshopify.com",
+      signedShopId: "548380009", signedShopDomain: "vendor-shop.myshopify.com",
       occurredAt: now,
       webhookId: "webhook-1",
     });
@@ -87,6 +88,19 @@ describe("Shopify dropship app uninstall webhook route", () => {
         occurredAt: "2026-05-03T22:00:00.000Z",
       },
     });
+  });
+
+  it.each([
+    { id: 548380009, test: true }, { id: 548380009, financial_status: "paid", line_items: [] },
+    { id: 548380009, myshopify_domain: "other.myshopify.com" },
+    { id: "0548380009" }, { id: Number.MAX_SAFE_INTEGER + 1 },
+    { id: 548380009, admin_graphql_api_id: "gid://shopify/Order/548380009" },
+  ])("refuses signed orders and conflicting uninstall identities before lookup (%#)", async payload => {
+    const result = await signedShopifyWebhookRequest(server.url, "/api/dropship/webhooks/shopify/app/uninstalled",
+      payload, { "x-shopify-shop-domain": "vendor-shop.myshopify.com", "x-shopify-topic": "app/uninstalled" });
+    expect(result.status).toBe(401);
+    expect(sourceRepository.lastUninstallInput).toBeNull();
+    expect(notificationSender.sent).toHaveLength(0);
   });
 
   it("rejects app uninstall webhooks with an invalid HMAC", async () => {
@@ -178,7 +192,7 @@ describe("sandbox Shopify inbound isolation", () => {
   };
   const adminShop = { id: "gid://shopify/Shop/10", myshopifyDomain: shop, plan: { partnerDevelopment: true } };
   const adminOrder = { id: "gid://shopify/Order/555" };
-  const loadForStoreConnection = vi.fn<SandboxOrderReader["credentials"]["loadForStoreConnection"]>();
+  const loadForStoreConnection = vi.fn<ShopifyOrderReader["credentials"]["loadForStoreConnection"]>();
   const fetchImpl = vi.fn<typeof fetch>();
   const recordMarketplaceOrder = vi.fn();
   const lookup = vi.fn<DropshipOrderIntakeSourceRepository["findShopifyStoreConnectionByShopDomain"]>();
@@ -192,6 +206,7 @@ describe("sandbox Shopify inbound isolation", () => {
     fetchImpl.mockReset().mockResolvedValue(Response.json({ data: { shop: adminShop, order: adminOrder } }));
     source.findShopifyStoreConnectionByShopDomain = lookup.mockReset().mockResolvedValue({
       vendorId: 10, storeConnectionId: 22, platform: "shopify", shopDomain: shop, status: "connected",
+      setupStatus: "ready",
       accessTokenRef: grant.accessTokenRef, externalAccountId: grant.externalAccountId, partnerDevelopment: true,
     });
     recordMarketplaceOrder.mockReset().mockResolvedValue({
@@ -229,6 +244,23 @@ describe("sandbox Shopify inbound isolation", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
     expectNoWrites();
   }
+
+  it("requires the pinned shop and its app for same-site uninstall without live notifications", async () => {
+    const env = {
+      DROPSHIP_SHOPIFY_ENABLED: "true", DROPSHIP_SHOPIFY_TEST_STORE: "10:" + shop + ":10",
+      DROPSHIP_SHOPIFY_API_KEY: "fixture", DROPSHIP_SHOPIFY_API_SECRET: secret,
+    };
+    const path = "app/uninstalled";
+    const topicHeaders = { ...headers, "x-shopify-topic": path };
+    expect((await post(path, uninstall, headers, secret, env)).status).toBe(401);
+    expect((await post(path, { id: 10 }, topicHeaders, secret, env)).status).toBe(401);
+    expect((await post(path, { ...uninstall, id: 11 }, topicHeaders, secret, env)).status).toBe(401);
+    expect((await post(path, uninstall, topicHeaders, secret, { ...env, DROPSHIP_SHOPIFY_API_SECRET: "other" })).status).toBe(401);
+    expectNoEffects();
+    expect((await post(path, uninstall, topicHeaders, secret, env)).status).toBe(200);
+    expect(source.lastUninstallInput).toMatchObject({ signedShopId: "10", signedShopDomain: shop });
+    expect(sender.sent).toHaveLength(0);
+  });
 
   it.each([secret, sandboxEnv.SHOPIFY_WEBHOOK_SECRET, sandboxEnv.SHOPIFY_API_SECRET])(
     "rejects injected and shared signing keys (%#)", async signingSecret => {
@@ -298,7 +330,7 @@ describe("sandbox Shopify inbound isolation", () => {
 
   it("rejects the same signed order replayed against the other approved shop where it does not exist", async () => {
     const other = { vendorId: 11, storeConnectionId: 33, shopDomain: second };
-    lookup.mockResolvedValue({ ...other, platform: "shopify", status: "connected",
+    lookup.mockResolvedValue({ ...other, platform: "shopify", status: "connected", setupStatus: "ready",
       accessTokenRef: grant.accessTokenRef, externalAccountId: "9007199254740993", partnerDevelopment: true });
     loadForStoreConnection.mockResolvedValue({ ...grant, ...other, externalAccountId: "9007199254740993" });
     fetchImpl.mockResolvedValue(Response.json({ data: {
@@ -327,6 +359,22 @@ describe("sandbox Shopify inbound isolation", () => {
     lookup.mockResolvedValue({ ...grant, shopDomain: second });
     expect((await post("orders/paid", order)).status).toBe(403);
     expect(loadForStoreConnection).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expectNoWrites();
+  });
+
+  it.each(["pending", "attention_required", undefined])("defers intake before opening a grant with setup %s", async setupStatus => {
+    lookup.mockResolvedValue({ ...grant, setupStatus, partnerDevelopment: true });
+    const result = await post("orders/paid", order);
+    expect(result).toMatchObject({ status: 503, body: { error: { code: "DROPSHIP_SANDBOX_ORDER_CHECK_UNAVAILABLE" } } });
+    expect(loadForStoreConnection).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expectNoWrites();
+  });
+
+  it("does not send an order lookup with a grant that changed after store selection", async () => {
+    loadForStoreConnection.mockResolvedValue({ ...grant, accessTokenRef: "rotated" });
+    expect((await post("orders/paid", order)).status).toBe(503);
     expect(fetchImpl).not.toHaveBeenCalled();
     expectNoWrites();
   });
@@ -380,7 +428,7 @@ describe("sandbox Shopify inbound isolation", () => {
 describe("locked Shopify uninstall grant", () => {
   const shopDomain = "shop-a.myshopify.com";
   const env = { DROPSHIP_REQUIRE_SANDBOX: "true", DROPSHIP_SHOPIFY_SANDBOX_SHOPS: shopDomain + ":10,shop-b.myshopify.com:20" };
-  const liveInput = { shopDomain, occurredAt: now, webhookId: "fixture-uninstall" };
+  const liveInput = { shopDomain, signedShopId: "10", signedShopDomain: shopDomain, occurredAt: now, webhookId: "fixture-uninstall" };
   const input = { ...liveInput, sandboxShopId: "10" };
   const row = {
     id: 22, vendor_id: 10, platform: "shopify", shop_domain: shopDomain, status: "connected",
@@ -420,6 +468,24 @@ describe("locked Shopify uninstall grant", () => {
     await expect(repository.markShopifyStoreUninstalled(input)).resolves.toMatchObject({ changed: true, storeConnectionId: 22 });
     expect(statements()).toEqual(["BEGIN", "SELECT", "UPDATE", "DELETE", "INSERT", "COMMIT"]);
   });
+
+  it.each([
+    { external_account_id: "99" }, { external_account_id: null },
+  ])("requires the locked ID for a domainless signed body (%#)", async overrides => {
+    const { repository, statements } = harness(overrides, {});
+    await expect(repository.markShopifyStoreUninstalled({ ...liveInput, signedShopDomain: null }))
+      .rejects.toMatchObject({ code: "DROPSHIP_SHOPIFY_WEBHOOK_UNAUTHORIZED" });
+    expect(statements()).toEqual(["BEGIN", "SELECT", "ROLLBACK"]);
+  });
+
+  it.each([{ vendor_id: 999 }, { config: null }, { external_account_id: "11" }])(
+    "checks the development shop pin under lock (%#)", async overrides => {
+      const { repository, statements } = harness(overrides, { DROPSHIP_SHOPIFY_TEST_STORE: "10:" + shopDomain + ":10" });
+      await expect(repository.markShopifyStoreUninstalled(liveInput))
+        .rejects.toMatchObject({ code: "DROPSHIP_SHOPIFY_WEBHOOK_UNAUTHORIZED" });
+      expect(statements()).toEqual(["BEGIN", "SELECT", "ROLLBACK"]);
+    },
+  );
 
   it("preserves live uninstall for legacy stores without development proof", async () => {
     const { repository, statements } = harness({ external_account_id: null, config: null }, {});
@@ -469,7 +535,7 @@ function buildApp(
   notificationSender: FakeNotificationSender,
   env: NodeJS.ProcessEnv = {},
   recordMarketplaceOrder = vi.fn(),
-  sandboxOrderReader?: SandboxOrderReader,
+  shopifyOrderReader?: ShopifyOrderReader,
 ): Express {
   const app = express();
   app.use(express.json({
@@ -479,7 +545,7 @@ function buildApp(
   }));
   registerDropshipMarketplaceOrderIntakeRoutes(app, {
     orderIntakeService: { recordMarketplaceOrder },
-    sandboxOrderReader,
+    shopifyOrderReader,
     env,
     sourceRepository,
     notificationSender,

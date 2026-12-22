@@ -1,5 +1,32 @@
 # Stage 0 local rehearsal
 
+## Existing portal release
+
+Keep the isolated runner below separate from the deployed application.
+Never set the site-wide sandbox switch on the shared service.
+
+1. Keep the Club app and staff redirects intact. The vendor installation
+   requires its own `DROPSHIP_SHOPIFY_API_KEY` and `DROPSHIP_SHOPIFY_API_SECRET`
+   and the callback `https://cardshellz.io/api/dropship/store-connections/oauth/callback`.
+   Confirm that distribution permits external stores and the required scopes
+   are approved before turning on `DROPSHIP_SHOPIFY_ENABLED`.
+2. For isolated development-shop receipts on this portal only, configure
+   `DROPSHIP_SHOPIFY_TEST_STORE` as `vendorId:development-shop.myshopify.com:numericShopId`.
+   Verify both identifiers with Shopify. The QA flag alone never grants access.
+   The shop and vendor pin cannot replace the normal paid membership.
+3. The owner buys .ops through ordinary checkout after release. Verify a
+   single active term and no change to the other membership. The standard
+   allowance is one active connection. Never overwrite a vendor allowance,
+   change billing or silently disconnect a store to fit a second connection.
+4. Confirm sign-in, consent and the explicit store destination. Verify the
+   Shopify order and uninstall subscriptions. Require one development receipt
+   after replay and no operational order, warehouse, wallet or notice entries.
+5. The owner controls publishing and the live eBay order. The pilot may charge
+   and ship. Keep it separate from the offline isolation count.
+
+
+## Run the offline checks
+
 From a trusted clean checkout with locked dependencies installed, run
 
 ```sh
@@ -92,13 +119,19 @@ node --test test/dropship-stage0/host-web.test.mjs
   audit event. The HTTP requests simulate a local TLS terminator. No tunnel opens.
   The process is stopped before audit reconciliation and database cleanup.
 * [Shopify consent](../../test/dropship-stage0/g02-shopify-consent.mjs)
-  starts with a synthetic signed-in session and recent step-up proof. The app
-  signs its own state, refuses an altered callback and an absent session,
-  persists one grant, checks existing webhook destinations and rejects replay.
-  The other vendor begins with a seeded grant. [Order deliveries](../../test/dropship-stage0/g02-shopify-orders.mjs)
-  use locally signed bodies. Swapping both store headers or altering the body
-  must fail. Each accepted order and its redelivery must leave one intake row,
-  one in-app notice and no wallet or warehouse change.
+  starts with a synthetic entitlement. The compiled app creates the identity,
+  verifies a code, signs out, rotates the session at password login and
+  requires another code before consent. The parent captures both messages
+  in a temporary [local mailbox](../../test/dropship-stage0/isolation/smtp-sink.mjs).
+  Incorrect codes, missing proof and a reused code must fail. The app signs
+  its own state, refuses an altered callback and an absent session, persists
+  one grant, checks webhook destinations and rejects replay. The other vendor
+  begins with a seeded grant.
+* [Order deliveries](../../test/dropship-stage0/g02-shopify-orders.mjs)
+  use locally signed bodies. Incomplete setup must return HTTP 503 without
+  recording an order. Retry after setup succeeds. Swapping store headers or
+  altering the body must fail. Each accepted order and its redelivery must
+  leave one intake row, one in-app notice and no wallet or warehouse change.
 * [Stripe deliveries](../../test/dropship-stage0/g02-stripe-webhook.mjs)
   verify the raw request through the SDK. Reject invalid signatures, ambiguous
   mode, account, vendor and customer identities before writing to the inbox.
@@ -133,6 +166,14 @@ mail, paging and queue settings must be absent. Leave schema push off. A
 permitted URL is insufficient evidence that a local service is disposable.
 Only the launcher creates that evidence. Keep the network isolated.
 
+For vendor verification, point `DROPSHIP_SANDBOX_SMTP_PORT` at a local
+capture service with no forwarding. Use port 1024–65535, distinct from the
+web, database and callback ports. The [mail adapter](../../server/modules/dropship/infrastructure/dropship-email-delivery.ts)
+uses only IPv4 loopback and accepts only `vendor-a@stage0.invalid` or
+`vendor-b@stage0.invalid`. Without this setting, sandbox sends fail.
+The launcher chooses a temporary port for the compiled web check. Keep
+verification codes out of logs and evidence files.
+
 The [ingress check](../../server/modules/dropship/interfaces/http/dropship-sandbox-ingress.ts)
 runs before the session middleware. Use a private local TLS terminator that
 overwrites the scheme and preserves the exact host. Strip all other authority
@@ -160,6 +201,15 @@ Shop ID and order ID after consent. On a live host, a signed test order or
 a known development shop receives HTTP 202 with an ignored reason. That
 response does not prove order intake. Verify a recorded intake and a single
 row after redelivery on the isolated host.
+
+The [subscription check](../../server/modules/dropship/infrastructure/dropship-shopify-webhook-subscription.provider.ts)
+verifies every page visible to the grant. Unknown destinations, duplicate
+topics and incomplete responses stop setup. After a create, the provider
+reads back the complete set. If a write outcome is unknown, start a fresh
+setup so it reads existing registrations before creating any missing ones.
+Review app-level registrations separately. A reconnect can replace the
+grant while setup runs. The repository locks the connection and compares
+the grant before recording either success or failure.
 
 | Setting | Required evidence |
 | --- | --- |

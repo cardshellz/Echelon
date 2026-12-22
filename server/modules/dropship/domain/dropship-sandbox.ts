@@ -7,6 +7,7 @@ export function requireDropshipSandbox(environment: NodeJS.ProcessEnv = process.
   const value = environment.DROPSHIP_REQUIRE_SANDBOX;
   if (value === "true") return true;
   const hasSandboxSettings = environment.DROPSHIP_SANDBOX_ORIGIN !== undefined
+    || Object.keys(environment).some(key => /^DROPSHIP_SANDBOX_(?:SMTP|MAIL|EMAIL)(?:_|$)/i.test(key))
     || environment.DROPSHIP_EBAY_SANDBOX_SELLER_ID !== undefined
     || environment.DROPSHIP_SHOPIFY_SANDBOX_SHOPS !== undefined
     || environment.DROPSHIP_STRIPE_SANDBOX_ACCOUNT_ID !== undefined;

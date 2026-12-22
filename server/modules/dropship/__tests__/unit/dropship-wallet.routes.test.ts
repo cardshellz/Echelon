@@ -615,6 +615,19 @@ describe("dropship wallet routes advance and bank balance (funding design phase 
     });
   }
 
+  it("keeps a paid checkout retryable when membership access could not sync", async () => {
+    webhookEvent = { kind: "ignored", eventType: "checkout.session.completed", providerEventId: "evt_sync" };
+    refundHandlerError = new DropshipError(
+      "DROPSHIP_SUBSCRIPTION_ACCESS_SYNC_PENDING", "Access sync pending.", { retryable: true },
+    );
+    const response = await postWebhook();
+    expect(response.status).toBe(503);
+    expect(refundInboxCalls.map(call => call.method)).toEqual([
+      "recordStripeWebhookInbox", "directSubscriptionWebhook", "markStripeWebhookFailed",
+    ]);
+    expect(refundInboxCalls.at(-1)?.input).toEqual({ providerEventId: "evt_sync", error: refundHandlerError });
+  });
+
   it("leaves a conflicting renewal failed in the inbox and signals a retry", async () => {
     webhookEvent = { kind: "ignored", eventType: "invoice.payment_succeeded", providerEventId: "evt_conflict" };
     refundHandlerError = new DropshipError(

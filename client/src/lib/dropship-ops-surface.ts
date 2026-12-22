@@ -1,3 +1,4 @@
+import type { ShopifyTestReceiptPanel } from "@shared/dropship/shopify-test-orders";
 import type { DropshipListingPresentation, DropshipListingEconomics } from "@shared/dropship/listing-presentation";
 import type { EbayCategorySource } from "@shared/dropship/ebay-category-rules";
 import type { DropshipVendorReturnCreateResponse } from "@shared/dropship/vendor-portal-redaction";
@@ -2074,6 +2075,7 @@ export interface DropshipOrderDetail extends DropshipOrderListItem {
 }
 
 export interface DropshipOrderListResponse {
+  shopifyTests?: ShopifyTestReceiptPanel;
   items: DropshipOrderListItem[];
   total: number;
   page: number;

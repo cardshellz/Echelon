@@ -23,6 +23,7 @@ describe("marketplace callback destinations", () => {
   const server = createServer(app);
   const isolated = "https://isolated.example.test";
   const portal = "/api/dropship/store-connections/oauth/callback";
+  const completion = "/api/dropship/store-connections/oauth/complete";
   const ebay = "/api/ebay/oauth/callback";
   const state = Buffer.from(JSON.stringify({
     version: 1, memberId: "member-1", vendorId: 1, platform: "ebay",
@@ -31,10 +32,11 @@ describe("marketplace callback destinations", () => {
   let base: string;
 
   beforeAll(async () => {
+    app.use(express.json());
     app.use((req, res, next) => {
       // Observe Express's requested redirect without allowing the client to follow it.
       res.redirect = (location: string | number) => { res.json({ location }); };
-      if (req.path === portal && !req.header("x-test-session-missing")) {
+      if ((req.path === portal || req.path === completion) && !req.header("x-test-session-missing")) {
         req.session = { dropship: { memberId: "member-1" } } as unknown as Request["session"];
       }
       next();
@@ -53,6 +55,19 @@ describe("marketplace callback destinations", () => {
     callbacks.completeOAuthCallback.mockReset().mockResolvedValue({ returnTo });
   });
   afterEach(() => { vi.unstubAllEnvs(); });
+
+  it("reports an unverified sandbox destination through both completion routes", async () => {
+    const code = "DROPSHIP_SHOPIFY_SANDBOX_WEBHOOK_INVALID";
+    callbacks.completeOAuthCallback.mockRejectedValue(new DropshipError(code, "Destination not verified."));
+    const reply = await fetch(base + completion, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ state: "fixture", code: "fixture" }),
+    });
+    expect(reply.status).toBe(409);
+    expect(await reply.json()).toMatchObject({ error: { code } });
+    const redirect = await fetch(base + portal + "?state=fixture&code=fixture", { redirect: "error" });
+    expect(await redirect.json()).toEqual({ location: isolated + returnTo + "&storeConnection=error&error=" + code });
+  });
 
   it("keeps the portal session requirement and redirects errors to the isolated host", async () => {
     const response = await fetch(base + portal + "?state=fixture&code=fixture", {

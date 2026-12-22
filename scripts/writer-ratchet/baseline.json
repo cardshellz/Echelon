@@ -410,6 +410,9 @@
   "dropship.dropship_shipping_quote_snapshots": [
     "modules/dropship"
   ],
+  "dropship.dropship_shopify_test_orders": [
+    "modules/dropship"
+  ],
   "dropship.dropship_sso_handoff_nonces": [
     "modules/dropship"
   ],

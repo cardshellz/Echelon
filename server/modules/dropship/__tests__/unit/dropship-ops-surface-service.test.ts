@@ -29,8 +29,8 @@ const launchReadyEnv: NodeJS.ProcessEnv = {
   EBAY_CLIENT_SECRET: "ebay-client-secret",
   EBAY_VENDOR_RUNAME: "ebay-vendor-runame",
   DROPSHIP_SHOPIFY_ENABLED: "true",
-  SHOPIFY_API_KEY: "shopify-api-key",
-  SHOPIFY_API_SECRET: "shopify-api-secret",
+  DROPSHIP_SHOPIFY_API_KEY: "shopify-api-key",
+  DROPSHIP_SHOPIFY_API_SECRET: "shopify-api-secret",
   DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI: "https://cardshellz.io/api/dropship/store-connections/oauth/callback",
   DROPSHIP_PUBLIC_BASE_URL: "https://cardshellz.test",
   SMTP_HOST: "smtp.cardshellz.test",
@@ -267,8 +267,8 @@ describe("DropshipOpsSurfaceService", () => {
       EBAY_CLIENT_SECRET: "ebay-secret",
       EBAY_VENDOR_RUNAME: "Cardshellz_Cardshellz-vendor-oauth",
       DROPSHIP_SHOPIFY_ENABLED: "true",
-      SHOPIFY_API_KEY: "shopify-key",
-      SHOPIFY_API_SECRET: "shopify-secret",
+      DROPSHIP_SHOPIFY_API_KEY: "shopify-key",
+      DROPSHIP_SHOPIFY_API_SECRET: "shopify-secret",
       DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI: "https://cardshellz.io/api/dropship/store-connections/oauth/callback",
       DROPSHIP_SHOPIFY_WEBHOOK_BASE_URL: "https://echelon.cardshellz.io",
       SHIPSTATION_API_KEY: "shipstation-key",
@@ -471,15 +471,15 @@ describe("DropshipOpsSurfaceService", () => {
     expect(checks.find((check) => check.key === "shopify_oauth")).toMatchObject({
       status: "ready",
       requiredEnv: [
-        "DROPSHIP_SHOPIFY_API_KEY or SHOPIFY_API_KEY",
-        "DROPSHIP_SHOPIFY_API_SECRET or SHOPIFY_API_SECRET",
+        "DROPSHIP_SHOPIFY_API_KEY",
+        "DROPSHIP_SHOPIFY_API_SECRET",
       ],
     });
     expect(checks.find((check) => check.key === "shopify_webhook_subscriptions")).toMatchObject({
       status: "ready",
       requiredEnv: [
         "DROPSHIP_SHOPIFY_WEBHOOK_BASE_URL or DROPSHIP_PUBLIC_BASE_URL or DROPSHIP_API_BASE_URL or APP_BASE_URL or PUBLIC_APP_URL",
-        "DROPSHIP_SHOPIFY_WEBHOOK_SECRET or SHOPIFY_WEBHOOK_SECRET or DROPSHIP_SHOPIFY_API_SECRET or SHOPIFY_API_SECRET",
+        "DROPSHIP_SHOPIFY_API_KEY", "DROPSHIP_SHOPIFY_API_SECRET",
       ],
     });
     expect(JSON.stringify(checks)).not.toContain("dropship-ebay-client-secret");
@@ -489,14 +489,25 @@ describe("DropshipOpsSurfaceService", () => {
   it("does not report OAuth ready with the staff callback or a split client pair", () => {
     for (const settings of [
       { DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI: "https://cardshellz.io/api/shopify/oauth/callback" },
-      { DROPSHIP_SHOPIFY_API_KEY: "separate-key" },
-      { DROPSHIP_SHOPIFY_API_SECRET: "separate-secret" },
+      { DROPSHIP_SHOPIFY_API_KEY: undefined, SHOPIFY_API_KEY: "separate-key" },
+      { DROPSHIP_SHOPIFY_API_SECRET: undefined, SHOPIFY_API_SECRET: "separate-secret" },
     ]) {
       const checks = buildDropshipSystemReadinessChecks({ ...launchReadyEnv, ...settings });
       expect(checks.find(check => check.key === "shopify_oauth")?.status).toBe("blocked");
       expect(JSON.stringify(checks)).not.toContain("separate-secret");
       expect(checks.find(check => check.key === "ebay_oauth")?.status).toBe("ready");
     }
+  });
+
+  it("blocks Shopify OAuth and webhook readiness when only the shared app is configured", () => {
+    const checks = buildDropshipSystemReadinessChecks({
+      ...launchReadyEnv, DROPSHIP_SHOPIFY_API_KEY: undefined, DROPSHIP_SHOPIFY_API_SECRET: undefined,
+      SHOPIFY_API_KEY: "club", SHOPIFY_API_SECRET: "private", SHOPIFY_WEBHOOK_SECRET: "private",
+    });
+    expect(checks.find(check => check.key === "shopify_oauth")?.status).toBe("blocked");
+    expect(checks.find(check => check.key === "shopify_webhook_subscriptions")?.status).toBe("blocked");
+    expect(checks.find(check => check.key === "ebay_oauth")?.status).toBe("ready");
+    expect(JSON.stringify(checks)).not.toContain("private");
   });
 
   it("blocks Shopify webhook readiness when Shopify is enabled and a public URL exists without an HMAC secret", () => {
@@ -507,10 +518,10 @@ describe("DropshipOpsSurfaceService", () => {
 
     expect(checks.find((check) => check.key === "shopify_webhook_subscriptions")).toMatchObject({
       status: "blocked",
-      message: "Shopify order intake webhooks require an HMAC verification secret.",
+      message: "Shopify webhooks require the dedicated vendor app key and matching signing secret.",
       requiredEnv: [
         "DROPSHIP_SHOPIFY_WEBHOOK_BASE_URL or DROPSHIP_PUBLIC_BASE_URL or DROPSHIP_API_BASE_URL or APP_BASE_URL or PUBLIC_APP_URL",
-        "DROPSHIP_SHOPIFY_WEBHOOK_SECRET or SHOPIFY_WEBHOOK_SECRET or DROPSHIP_SHOPIFY_API_SECRET or SHOPIFY_API_SECRET",
+        "DROPSHIP_SHOPIFY_API_KEY", "DROPSHIP_SHOPIFY_API_SECRET",
       ],
     });
   });
