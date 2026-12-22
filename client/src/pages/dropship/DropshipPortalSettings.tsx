@@ -523,7 +523,7 @@ export default function DropshipPortalSettings() {
   );
 }
 
-function StoreConnectionsPanel({
+export function StoreConnectionsPanel({
   disconnectTargetId,
   emailChallengeAction,
   isLoading,
@@ -559,6 +559,11 @@ function StoreConnectionsPanel({
 
   const connections = result?.connections ?? [];
   const launchReadyCount = connections.filter((connection) => connection.launchReady).length;
+  // Disconnected history is retained. It must not hide the normal platform
+  // selector when the vendor no longer has a store occupying their slot.
+  const canChooseStore = result?.vendor && ["active", "onboarding"].includes(result.vendor.status)
+    && result.vendor.includedStoreConnections > 0 && connections.length > 0
+    && connections.every(connection => connection.status === "disconnected" && !connection.withdrawal);
 
   return (
     <section className="mt-5 rounded-md border border-zinc-200 bg-white p-4">
@@ -574,6 +579,14 @@ function StoreConnectionsPanel({
         </Badge>
       </div>
 
+      {canChooseStore && (
+        <Button type="button" variant="outline" className="mt-4 gap-2"
+          disabled={pendingStoreAction !== null || emailChallengeAction !== null}
+          onClick={() => setLocation(dropshipPortalPath("/onboarding"))}>
+          <Store className="h-4 w-4" />
+          Connect a store
+        </Button>
+      )}
       {connections.length ? (
         <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
           {connections.map((connection) => (

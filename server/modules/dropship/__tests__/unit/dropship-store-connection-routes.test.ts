@@ -64,6 +64,16 @@ describe("marketplace callback destinations", () => {
     expect(callbacks.completeOAuthCallback).not.toHaveBeenCalled();
   });
 
+  it("rejects a client-supplied session binding before handing the callback to the service", async () => {
+    const response = await fetch(base + portal + "?state=fixture&code=fixture&expectedMemberId=member-1", {
+      redirect: "error",
+    });
+    expect(await response.json()).toEqual({
+      location: isolated + "/dropship-portal/settings?storeConnection=error&error=DROPSHIP_INVALID_STORE_CONNECTION_REQUEST",
+    });
+    expect(callbacks.completeOAuthCallback).not.toHaveBeenCalled();
+  });
+
   describe.each([portal, ebay])("%s", path => {
     async function callback(extra = "") {
       const signedState = path === portal ? "fixture" : state;
@@ -92,7 +102,9 @@ describe("marketplace callback destinations", () => {
       });
       expect(callbacks.completeOAuthCallback).not.toHaveBeenCalled();
     });
-    it.each([undefined, "https://cardshellz.io"])("refuses unsafe sandbox origin %s before processing state", async origin => {
+    it.each([undefined, "https://cardshellz.io", "https://echelon.cardshellz.io",
+      "https://cardshellz-staging.myshopify.com",
+    ])("refuses unsafe sandbox origin %s before processing state", async origin => {
       vi.stubEnv("DROPSHIP_SANDBOX_ORIGIN", origin);
       const result = await callback();
       expect(result.status).toBe(503);

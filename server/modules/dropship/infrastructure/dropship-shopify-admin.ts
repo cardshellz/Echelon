@@ -33,8 +33,9 @@ export function sandboxShopifyId(domain: string | null, env: NodeJS.ProcessEnv =
 
 export function assertSandboxShopifyGrant(
   domain: string | null, accountId: string | null, config: Record<string, unknown>,
+  env: NodeJS.ProcessEnv = process.env,
 ): void {
-  const id = sandboxShopifyId(domain);
+  const id = sandboxShopifyId(domain, env);
   if (id === null) return;
   const proof = z.object({ tokenMetadata: z.object({ partnerDevelopment: z.literal(true) }) });
   if (id !== accountId || !proof.safeParse(config).success) {

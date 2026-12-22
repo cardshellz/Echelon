@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { STAGE0_INTEGRATION_FILES } from "./integration-manifest.ts";
 import { verifyDispatchAudit } from "./dispatch-audit.mjs";
-import { withCluster } from "./postgres.mjs";
+import { removeStoppedCluster, withCluster } from "./postgres.mjs";
 import { verifyMeasurements } from "./sustained-receipts.mjs";
 import { suite, title, verifySustained } from "./sustained.mjs";
 
@@ -23,6 +23,9 @@ const required = [
   "server/modules/dropship/__tests__/unit/dropship-stripe-sandbox.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-direct-subscription-service.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-marketplace-sandbox.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-sandbox-host.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-shopify-webhook-security.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-shopify-order-webhook.routes.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-sandbox-callbacks.routes.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-shopify-webhook-subscription-provider.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-ebay-token-owner.test.ts",
@@ -132,10 +135,7 @@ async function rehearse(files, sustained = false) {
       else verify(results, events, files);
     });
   } finally {
-    if (existsSync(join(directory, "data/postmaster.pid"))) {
-      throw new Error("PostgreSQL may still be running, inspect " + directory);
-    }
-    rmSync(directory, { recursive: true, maxRetries: 3 });
+    removeStoppedCluster(directory);
   }
 }
 

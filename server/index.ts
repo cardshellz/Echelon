@@ -1,3 +1,4 @@
+import { installDropshipSandboxIngress } from "./modules/dropship/sandbox-host.api";
 import {
   createAccountNativeSummariesWorker,
   customerAccountServices,
@@ -172,6 +173,7 @@ if (!process.env.VITEST && process.env.DISABLE_STRUCTURED_CONSOLE_BRIDGE !== "tr
 }
 
 const app = express();
+const sandboxHost = installDropshipSandboxIngress(app, process.env);
 const httpServer = createServer(app);
 const stopMemoryTelemetry = startRuntimeMemoryTelemetry({
   readContext: () => ({
@@ -260,8 +262,8 @@ app.use(sessionMiddleware);
 app.use(createStaffSessionGate());
 app.use(restrictProcurementAgents);
 
-// Initialize WebSocket server with session support
-setupWebSocket(httpServer, sessionMiddleware);
+// Socket upgrades bypass Express. The sandbox has no staff or HMR socket.
+if (!sandboxHost) setupWebSocket(httpServer, sessionMiddleware);
 
 export function log(message: string, source = "express") {
   const formattedTime = new Date().toLocaleTimeString("en-US", {
@@ -692,7 +694,7 @@ app.use(createHttpRequestLogger());
   // importantly only setup vite in development and after
   // setting up all the other routes so the catch-all route
   // doesn't interfere with the other routes
-  if (process.env.NODE_ENV === "production") {
+  if (sandboxHost || process.env.NODE_ENV === "production") {
     serveStatic(app);
   } else {
     const { setupVite } = await import("./vite");

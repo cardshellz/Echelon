@@ -1,7 +1,16 @@
 import type { Pool, PoolClient } from "pg";
+import { parseShopifyIntakePlan } from "../application/dropship-order-intake-service";
 import { pool as defaultPool } from "../../../db";
 import type { DropshipSourcePlatform } from "../../../../shared/schema/dropship.schema";
 import { DropshipError } from "../domain/errors";
+import { assertSandboxShopifyGrant, sandboxShopifyId } from "./dropship-shopify-admin";
+
+interface ShopifyUninstallInput {
+  shopDomain: string;
+  sandboxShopId?: string;
+  occurredAt: Date;
+  webhookId: string | null;
+}
 
 export interface DropshipOrderIntakeSourceStoreConnection {
   vendorId: number;
@@ -9,6 +18,10 @@ export interface DropshipOrderIntakeSourceStoreConnection {
   platform: DropshipSourcePlatform;
   shopDomain: string | null;
   status: string;
+  /** Older Shopify grants predate the plan check. */
+  partnerDevelopment?: boolean;
+  accessTokenRef: string | null;
+  externalAccountId: string | null;
 }
 
 export interface DropshipShopifyStoreUninstallResult {
@@ -24,11 +37,7 @@ export interface DropshipOrderIntakeSourceRepository {
     shopDomain: string,
   ): Promise<DropshipOrderIntakeSourceStoreConnection | null>;
 
-  markShopifyStoreUninstalled(input: {
-    shopDomain: string;
-    occurredAt: Date;
-    webhookId: string | null;
-  }): Promise<DropshipShopifyStoreUninstallResult>;
+  markShopifyStoreUninstalled(input: ShopifyUninstallInput): Promise<DropshipShopifyStoreUninstallResult>;
 }
 
 interface StoreConnectionRow {
@@ -37,7 +46,14 @@ interface StoreConnectionRow {
   platform: DropshipSourcePlatform;
   shop_domain: string | null;
   status: string;
-  config?: Record<string, unknown> | null;
+}
+
+interface LockedShopifyStoreRow extends StoreConnectionRow {
+  config: Record<string, unknown> | null;
+  external_account_id: string | null;
+  provider_environment: string | null;
+  external_account_identity_scheme: string | null;
+  external_account_verified_at: Date | null;
 }
 
 const ACTIVE_OR_RECOVERABLE_STORE_STATUSES = [
@@ -50,13 +66,19 @@ const ACTIVE_OR_RECOVERABLE_STORE_STATUSES = [
 const SHOPIFY_UNINSTALL_REASON = "Shopify app uninstalled.";
 
 export class PgDropshipOrderIntakeSourceRepository implements DropshipOrderIntakeSourceRepository {
-  constructor(private readonly dbPool: Pool = defaultPool) {}
+  constructor(
+    private readonly dbPool: Pool = defaultPool,
+    private readonly env: NodeJS.ProcessEnv = process.env,
+  ) {}
 
   async findShopifyStoreConnectionByShopDomain(
     shopDomain: string,
   ): Promise<DropshipOrderIntakeSourceStoreConnection | null> {
-    const result = await this.dbPool.query<StoreConnectionRow>(
-      `SELECT id, vendor_id, platform, shop_domain, status
+    const result = await this.dbPool.query<StoreConnectionRow & {
+      token_metadata: unknown; access_token_ref: string | null; external_account_id: string | null;
+    }>(
+      `SELECT id, vendor_id, platform, shop_domain, status, access_token_ref, external_account_id,
+              config -> 'tokenMetadata' AS token_metadata
        FROM dropship.dropship_store_connections
        WHERE platform = 'shopify'
          AND LOWER(shop_domain) = LOWER($1)
@@ -80,27 +102,31 @@ export class PgDropshipOrderIntakeSourceRepository implements DropshipOrderIntak
       );
     }
     const row = result.rows[0];
-    return row
-      ? {
-          vendorId: row.vendor_id,
-          storeConnectionId: row.id,
-          platform: row.platform,
-          shopDomain: row.shop_domain,
-          status: row.status,
-        }
-      : null;
+    if (!row) return null;
+    return {
+      vendorId: row.vendor_id,
+      storeConnectionId: row.id,
+      platform: row.platform,
+      shopDomain: row.shop_domain,
+      status: row.status,
+      partnerDevelopment: parseShopifyIntakePlan(row.token_metadata, row.id),
+      accessTokenRef: row.access_token_ref,
+      externalAccountId: row.external_account_id,
+    };
   }
 
-  async markShopifyStoreUninstalled(input: {
-    shopDomain: string;
-    occurredAt: Date;
-    webhookId: string | null;
-  }): Promise<DropshipShopifyStoreUninstallResult> {
+  async markShopifyStoreUninstalled(input: ShopifyUninstallInput): Promise<DropshipShopifyStoreUninstallResult> {
+    const sandboxId = sandboxShopifyId(input.shopDomain, this.env);
+    if (sandboxId !== (input.sandboxShopId ?? null)) {
+      throw new DropshipError("DROPSHIP_SANDBOX_SHOP_INVALID",
+        "The signed Shopify uninstall must match the approved development shop.", { retryable: false });
+    }
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
-      const result = await client.query<StoreConnectionRow>(
-        `SELECT id, vendor_id, platform, shop_domain, status, config
+      const result = await client.query<LockedShopifyStoreRow>(
+        `SELECT id, vendor_id, platform, shop_domain, status, config, external_account_id,
+                provider_environment, external_account_identity_scheme, external_account_verified_at
          FROM dropship.dropship_store_connections
          WHERE platform = 'shopify'
            AND LOWER(shop_domain) = LOWER($1)
@@ -135,6 +161,19 @@ export class PgDropshipOrderIntakeSourceRepository implements DropshipOrderIntak
           storeConnectionId: null,
           previousStatus: null,
         };
+      }
+
+      // Check the grant under the same row lock that protects token removal.
+      // An earlier domain lookup cannot exclude a stale or reassigned shop.
+      if (sandboxId !== null) {
+        if (existing.shop_domain !== input.shopDomain || existing.external_account_id !== sandboxId
+          || existing.provider_environment !== "production" || existing.external_account_identity_scheme !== "provider_user_id"
+          || !(existing.external_account_verified_at instanceof Date)
+          || !(existing.external_account_verified_at.getTime() <= input.occurredAt.getTime())) {
+          throw new DropshipError("DROPSHIP_SANDBOX_GRANT_INVALID",
+            "The locked Shopify grant does not match the signed uninstall.", { retryable: false });
+        }
+        assertSandboxShopifyGrant(existing.shop_domain, existing.external_account_id, existing.config ?? {}, this.env);
       }
 
       await client.query(

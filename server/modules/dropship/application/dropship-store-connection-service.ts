@@ -540,7 +540,7 @@ export class DropshipStoreConnectionService {
     });
   }
 
-  async completeOAuthCallback(input: CompleteOAuthQuery & { expectedMemberId?: string }): Promise<{
+  async completeOAuthCallback({ expectedMemberId, ...input }: CompleteOAuthQuery & { expectedMemberId?: string }): Promise<{
     connection: DropshipStoreConnectionProfile;
     returnTo: string | null;
   }> {
@@ -555,7 +555,8 @@ export class DropshipStoreConnectionService {
 
     const now = this.deps.clock.now();
     const state = this.deps.stateSigner.verify(input.state, now);
-    if (input.expectedMemberId !== undefined && input.expectedMemberId !== state.memberId) {
+    // The route binds the session locally. Only provider fields belong in the signed callback query.
+    if (expectedMemberId !== undefined && expectedMemberId !== state.memberId) {
       throw new DropshipError(
         "DROPSHIP_STORE_OAUTH_SESSION_MISMATCH",
         "Active .ops session does not match the member who initiated store authorization.",

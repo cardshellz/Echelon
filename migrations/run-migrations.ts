@@ -2,6 +2,7 @@
 /**
  * Auto-run SQL migrations in order during Heroku release phase
  */
+import '../server/modules/dropship/sandbox-host.api';
 import { Pool } from 'pg';
 import { readFileSync } from 'fs';
 import { join, dirname } from 'path';

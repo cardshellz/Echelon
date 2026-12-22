@@ -67,7 +67,7 @@ describeDatabase.sequential("eBay dropship order intake store selection and reco
       INSERT INTO dropship.dropship_vendors VALUES (10, 'active', NULL, 'active');
       CREATE TABLE dropship.dropship_store_connections (
         id integer PRIMARY KEY, vendor_id integer NOT NULL, platform varchar(30) NOT NULL,
-        external_display_name varchar(255), shop_domain varchar(255),
+        external_display_name varchar(255), shop_domain varchar(255), external_account_id text, config jsonb,
         access_token_ref text, refresh_token_ref text,
         status varchar(30) NOT NULL, setup_status varchar(30) NOT NULL DEFAULT 'pending',
         last_sync_at timestamptz, last_order_sync_at timestamptz,
@@ -523,6 +523,44 @@ describeDatabase.sequential("eBay dropship order intake store selection and reco
     }
     expect(await sweep()).toMatchObject({ claimed: 0 });
     expect(attempts).toEqual([]);
+  });
+
+  it("stops a Shopify reauthorization during intake and admits one order after a fresh lookup", async () => {
+    const grant = {
+      shopDomain: "vendor-a.myshopify.com", externalAccountId: "100",
+      accessTokenRef: "original-ref", partnerDevelopment: false,
+    };
+    await pool!.query(qualify(`INSERT INTO dropship.dropship_store_connections
+      (id, vendor_id, platform, status, setup_status, shop_domain, external_account_id, access_token_ref, config)
+      VALUES (22, 10, 'shopify', 'connected', 'ready', $1, $2, $3, '{"tokenMetadata":{"partnerDevelopment":false}}')`),
+    [grant.shopDomain, grant.externalAccountId, grant.accessTokenRef]);
+    const repository = new PgDropshipOrderIntakeRepository(makeScopedPool(pool!, qualify));
+    const service = new DropshipOrderIntakeService({
+      repository, clock: { now: () => now }, logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    });
+    const input = {
+      vendorId: 10, storeConnectionId: 22, platform: "shopify", externalOrderId: "gid://shopify/Order/100",
+      idempotencyKey: "shopify-reauthorization", rawPayload: { id: "100" },
+      normalizedPayload: { lines: [{ quantity: 1 }] },
+    };
+    const write = repository.recordMarketplaceIntake.bind(repository);
+    vi.spyOn(repository, "recordMarketplaceIntake").mockImplementationOnce(async admission => {
+      await pool!.query(qualify(`UPDATE dropship.dropship_store_connections SET access_token_ref = 'new-ref' WHERE id = 22`));
+      return write(admission);
+    });
+    await expect(service.recordMarketplaceOrder(input, grant)).rejects.toMatchObject({
+      code: "DROPSHIP_SHOPIFY_INTAKE_GRANT_CHANGED",
+    });
+    expect(await rows("SELECT id FROM dropship.dropship_order_intake")).toEqual([]);
+    expect(await rows("SELECT entity_id FROM dropship.dropship_audit_events")).toEqual([]);
+    const refreshed = { ...grant, accessTokenRef: "new-ref" };
+    const created = await service.recordMarketplaceOrder(input, refreshed);
+    expect(created).toMatchObject({ action: "created", intake: { status: "received" } });
+    expect(await service.recordMarketplaceOrder(input, refreshed)).toMatchObject({
+      action: "replayed", intake: { intakeId: created.intake.intakeId },
+    });
+    expect(await rows("SELECT id FROM dropship.dropship_order_intake")).toHaveLength(1);
+    expect(await rows("SELECT payload FROM dropship.dropship_audit_events WHERE payload::text LIKE '%new-ref%'")).toEqual([]);
   });
 
   it.each(["insert", "edit", "replay"] as const)("serializes a disconnect between eligibility and %s", async operation => {

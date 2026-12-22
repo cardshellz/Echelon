@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PoolClient } from "pg";
+import type { Pool, PoolClient } from "pg";
 import {
   intakeStatusAfterPayloadUpdate,
+  PgDropshipOrderIntakeRepository,
   resolveDropshipOmsChannelIdWithClient,
 } from "../../infrastructure/dropship-order-intake.repository";
 
@@ -10,6 +11,38 @@ vi.hoisted(() => {
 });
 
 const ORIGINAL_ENV = process.env;
+
+describe("Shopify grant revalidation under the store lock", () => {
+  const grant = {
+    shopDomain: "vendor.myshopify.com", externalAccountId: "101",
+    accessTokenRef: "ref-original", partnerDevelopment: false,
+  };
+  const store = {
+    vendor_id: 1, vendor_status: "active", entitlement_status: "active",
+    store_connection_id: 2, platform: "shopify", store_status: "connected", setup_status: "ready",
+    shop_domain: grant.shopDomain, external_account_id: grant.externalAccountId,
+    access_token_ref: grant.accessTokenRef, token_metadata: { partnerDevelopment: false },
+  };
+
+  it.each([
+    { shop_domain: "other.myshopify.com" }, { external_account_id: "102" }, { access_token_ref: "ref-rotated" },
+    { token_metadata: { partnerDevelopment: true } }, { token_metadata: null },
+    { token_metadata: { partnerDevelopment: "false" } },
+  ])("rolls back before channel resolution, replay or insert for %j", async (change) => {
+    const query = vi.fn(async (sql: string) => ({ rows: sql.includes("SELECT") ? [{ ...store, ...change }] : [] }));
+    const pool = { connect: async () => ({ query, release: vi.fn() }) } as unknown as Pool;
+    const repository = new PgDropshipOrderIntakeRepository(pool);
+    await expect(repository.recordMarketplaceIntake({
+      vendorId: 1, storeConnectionId: 2, platform: "shopify", shopifyGrant: grant,
+      externalOrderId: "gid://shopify/Order/3", rawPayload: {}, normalizedPayload: { lines: [{ quantity: 1 }] },
+      idempotencyKey: "shopify-3", payloadHash: "fixture", receivedAt: new Date("2026-05-01T00:00:00Z"),
+      status: "received", rejectionReason: null, cancellationStatus: null,
+    })).rejects.toMatchObject({ code: "DROPSHIP_SHOPIFY_INTAKE_GRANT_CHANGED", context: { retryable: true } });
+    expect(query.mock.calls.map(([sql]) => sql)).toEqual([
+      "BEGIN", expect.stringMatching(/sc\.shop_domain[\s\S]*external_account_id[\s\S]*tokenMetadata[\s\S]*FOR SHARE OF v, sc/), "ROLLBACK",
+    ]);
+  });
+});
 
 describe("resolveDropshipOmsChannelIdWithClient", () => {
   beforeEach(() => {

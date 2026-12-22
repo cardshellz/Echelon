@@ -19,6 +19,12 @@ import {
 } from "../../application/dropship-order-intake-service";
 
 const now = new Date("2026-05-01T22:30:00.000Z");
+const shopifyGrant = {
+  shopDomain: "vendor.myshopify.com",
+  externalAccountId: "123",
+  accessTokenRef: "private-grant-reference",
+  partnerDevelopment: false,
+};
 
 describe("DropshipOrderIntakeService", () => {
   let repository: FakeOrderIntakeRepository;
@@ -43,7 +49,7 @@ describe("DropshipOrderIntakeService", () => {
   });
 
   it("records a connected marketplace order into received intake", async () => {
-    const result = await service.recordMarketplaceOrder(makeInput());
+    const result = await service.recordMarketplaceOrder(makeInput(), shopifyGrant);
 
     expect(result.action).toBe("created");
     expect(result.intake).toMatchObject({
@@ -55,6 +61,8 @@ describe("DropshipOrderIntakeService", () => {
       rejectionReason: null,
     });
     expect(repository.lastRecordInput?.payloadHash).toHaveLength(64);
+    expect(repository.lastRecordInput?.shopifyGrant).toEqual(shopifyGrant);
+    expect(JSON.stringify([logs, notificationSender.sent, result])).not.toContain(shopifyGrant.accessTokenRef);
     expect(notificationSender.sent[0]).toMatchObject({
       vendorId: 10,
       eventType: "dropship_order_received",
@@ -65,6 +73,12 @@ describe("DropshipOrderIntakeService", () => {
       code: "DROPSHIP_ORDER_INTAKE_RECORDED",
       context: { action: "created", status: "received" },
     });
+  });
+
+  it("refuses Shopify intake without separate grant evidence even if the payload contains it", async () => {
+    await expect(service.recordMarketplaceOrder(makeInput({ rawPayload: { shopifyGrant } })))
+      .rejects.toMatchObject({ code: "DROPSHIP_SHOPIFY_INTAKE_GRANT_CHANGED" });
+    expect(repository.lastRecordInput).toBeNull();
   });
 
   it("keeps payload hashing stable regardless of raw object key order", () => {
@@ -83,7 +97,7 @@ describe("DropshipOrderIntakeService", () => {
   it("receives an order for a vendor paused for funding, so it can wait under the payment hold", async () => {
     repository.context = { ...repository.context, vendorStatus: "paused", vendorStandingReason: "card_declined" };
 
-    const result = await service.recordMarketplaceOrder(makeInput());
+    const result = await service.recordMarketplaceOrder(makeInput(), shopifyGrant);
 
     expect(result.intake.status).toBe("received");
     expect(repository.lastRecordInput).toMatchObject({ status: "received", cancellationStatus: null, rejectionReason: null });
@@ -113,7 +127,7 @@ describe("DropshipOrderIntakeService", () => {
       storeStatus,
     };
 
-    const result = await service.recordMarketplaceOrder(makeInput());
+    const result = await service.recordMarketplaceOrder(makeInput(), shopifyGrant);
 
     expect(result.intake.status).toBe("rejected");
     expect(result.intake.rejectionReason).toContain(storeStatus);
@@ -136,7 +150,7 @@ describe("DropshipOrderIntakeService", () => {
       storeLaunchReady: false,
     };
 
-    const result = await service.recordMarketplaceOrder(makeInput());
+    const result = await service.recordMarketplaceOrder(makeInput(), shopifyGrant);
 
     expect(result.intake.status).toBe("rejected");
     expect(result.intake.rejectionReason).toBe("Store connection is not launch-ready for dropship order intake.");
@@ -153,15 +167,15 @@ describe("DropshipOrderIntakeService", () => {
       platform: "ebay",
     };
 
-    await expect(service.recordMarketplaceOrder(makeInput())).rejects.toMatchObject({
+    await expect(service.recordMarketplaceOrder(makeInput(), shopifyGrant)).rejects.toMatchObject({
       code: "DROPSHIP_ORDER_STORE_PLATFORM_MISMATCH",
     });
     expect(repository.records).toHaveLength(0);
   });
 
   it("replays duplicate marketplace deliveries when payload hash matches", async () => {
-    const first = await service.recordMarketplaceOrder(makeInput());
-    const replay = await service.recordMarketplaceOrder(makeInput());
+    const first = await service.recordMarketplaceOrder(makeInput(), shopifyGrant);
+    const replay = await service.recordMarketplaceOrder(makeInput(), shopifyGrant);
 
     expect(first.action).toBe("created");
     expect(replay.action).toBe("replayed");
@@ -171,7 +185,7 @@ describe("DropshipOrderIntakeService", () => {
   });
 
   it("blocks payload changes after intake is accepted", async () => {
-    const first = await service.recordMarketplaceOrder(makeInput());
+    const first = await service.recordMarketplaceOrder(makeInput(), shopifyGrant);
     repository.records[0] = {
       ...first.intake,
       status: "accepted",
@@ -180,13 +194,24 @@ describe("DropshipOrderIntakeService", () => {
 
     await expect(service.recordMarketplaceOrder(makeInput({
       rawPayload: { order: { id: "1001", updated: true } },
-    }))).rejects.toMatchObject({
+    }), shopifyGrant)).rejects.toMatchObject({
       code: "DROPSHIP_ORDER_INTAKE_IMMUTABLE_PAYLOAD_CHANGE",
     });
   });
 });
 
 describe("dropship order intake eligibility", () => {
+  it.each([
+    { ...shopifyGrant, partnerDevelopment: true },
+    { shopDomain: shopifyGrant.shopDomain, externalAccountId: null, accessTokenRef: null },
+  ])("retains unchanged sandbox and legacy grant decisions", grant => {
+    const admission: DropshipOrderIntakeRepositoryInput = {
+      ...makeInput(), shopifyGrant: grant, status: "received", rejectionReason: null,
+      cancellationStatus: null, payloadHash: "fixture", receivedAt: now,
+    };
+    expect(revalidateOrderIntakeEligibility(admission, makeContext({ shopifyGrant: { ...grant } }))).toBe(admission);
+  });
+
   it("allows only active vendors, active entitlements, and launch-ready stores", () => {
     expect(evaluateDropshipOrderIntakeEligibility(makeContext())).toEqual({
       rejectionBasis: null,
@@ -209,7 +234,7 @@ describe("dropship order intake eligibility", () => {
 
   it("holds stale admission decisions in both directions without authorizing cancellation", () => {
     const received: DropshipOrderIntakeRepositoryInput = {
-      ...makeInput(), status: "received", rejectionReason: null, rejectionBasis: null,
+      ...makeInput(), shopifyGrant, status: "received", rejectionReason: null, rejectionBasis: null,
       cancellationStatus: null, payloadHash: "fixture", receivedAt: now,
     };
     const held = { status: "rejected", rejectionBasis: "eligibility_changed", cancellationStatus: "store_recovery_review" };
@@ -350,6 +375,7 @@ function makeContext(overrides: Partial<DropshipOrderIntakeStoreContext> = {}): 
     storeStatus: "connected",
     storeLaunchReady: true,
     platform: "shopify",
+    shopifyGrant,
     ...overrides,
   };
 }

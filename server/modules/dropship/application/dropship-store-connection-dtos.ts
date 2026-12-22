@@ -38,6 +38,8 @@ export type StartDropshipStoreConnectionOAuthInput = z.infer<
 >;
 
 export const completeDropshipStoreConnectionOAuthInputSchema = z.object({
+  // Reserved for the server's session binding, never an unsigned client override.
+  expectedMemberId: z.never().optional(),
   platform: z.enum(dropshipSupportedStorePlatforms).optional(),
   code: z.string().trim().min(1).max(4096).optional(),
   state: z.string().trim().min(1).max(4096),

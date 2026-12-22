@@ -65,4 +65,6 @@ test("PR rehearsal retains the repository's pinned PostgreSQL image and both che
   assert.match(job, /--entrypoint \/bin\/sh "\$POSTGRES_IMAGE" -ec/);
   assert.deepEqual([...job.matchAll(/^ +node scripts\/dropship-stage0\/(.+)$/gm)].map(match => match[1]),
     ["verify-network.mjs", "run.mjs", "verify-network.mjs"]);
+  assert.match(job, /verify-network\.mjs\s+node --test .*test\/dropship-stage0\/\*\.test\.mjs\s+node scripts\/dropship-stage0\/run\.mjs/);
+  assert.match(job, /run: npm run build[\s\S]+docker run --rm --network=none/);
 });

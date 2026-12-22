@@ -340,6 +340,35 @@ describe("ShopifyDropshipOAuthProvider", () => {
     expect(url.searchParams.toString()).not.toContain("dropship-shopify-secret");
   });
 
+  it("keeps the shared staff callback out of the vendor authorization URL", () => {
+    process.env = {
+      SHOPIFY_API_KEY: "shared-key", SHOPIFY_API_SECRET: "shared-secret",
+      SHOPIFY_OAUTH_REDIRECT_URI: "https://staff.example.test/api/shopify/oauth/callback",
+    };
+    const provider = ShopifyDropshipOAuthProvider.fromEnv();
+    const start = provider.createAuthorizationUrl({ state: "state", shopDomain: "vendor.myshopify.com", intent: "connect" });
+    const params = new URL(start.authorizationUrl).searchParams;
+    expect(params.get("client_id")).toBe("shared-key");
+    expect(params.get("redirect_uri")).toBe("https://cardshellz.io/api/dropship/store-connections/oauth/callback");
+    expect(process.env.SHOPIFY_OAUTH_REDIRECT_URI).toBe("https://staff.example.test/api/shopify/oauth/callback");
+  });
+
+  it.each([
+    { DROPSHIP_SHOPIFY_API_KEY: "partial" },
+    { DROPSHIP_SHOPIFY_API_SECRET: "partial" },
+    { DROPSHIP_PORTAL_URL: "https://vendor.test/path" },
+    { DROPSHIP_PORTAL_URL: "https://user@vendor.test" },
+    { DROPSHIP_PORTAL_URL: "http://vendor.test" },
+    { DROPSHIP_PORTAL_URL: "invalid" },
+    { DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI: "https://cardshellz.io/api/shopify/oauth/callback" },
+    { DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI: "https://other.test/api/dropship/store-connections/oauth/callback" },
+    { DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI: "https://cardshellz.io/api/dropship/store-connections/oauth/callback?x=1" },
+    { DROPSHIP_REQUIRE_SANDBOX: "true", DROPSHIP_SANDBOX_ORIGIN: "https://isolated.example.test" },
+  ])("prevents consent with an invalid portal, callback or client pair %#", settings => {
+    process.env = { SHOPIFY_API_KEY: "shared", SHOPIFY_API_SECRET: "secret", ...settings };
+    expect(() => ShopifyDropshipOAuthProvider.fromEnv()).toThrowError(DropshipError);
+  });
+
   it("requires either dropship-specific or shared Shopify OAuth client credentials", () => {
     process.env = {
       ...ORIGINAL_ENV,
@@ -395,14 +424,14 @@ describe("ShopifyDropshipOAuthProvider", () => {
     });
   });
 
-  it("accepts Shopify OAuth callbacks signed over the complete provider query", async () => {
+  it.each([true, false])("records the verified development flag (%s) after a signed callback", async partnerDevelopment => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
       new Response(JSON.stringify({
         access_token: "shopify-access-token",
         scope: "read_orders,write_orders",
       }), { status: 200 }),
     ).mockResolvedValueOnce(Response.json({ data: {
-      shop: { id: "gid://shopify/Shop/9007199254740993", myshopifyDomain: "vendor.myshopify.com" },
+      shop: { id: "gid://shopify/Shop/9007199254740993", myshopifyDomain: "vendor.myshopify.com", plan: { partnerDevelopment } },
     } }));
     const provider = new ShopifyDropshipOAuthProvider({
       apiKey: "shopify-key",
@@ -435,6 +464,7 @@ describe("ShopifyDropshipOAuthProvider", () => {
       externalDisplayName: "vendor.myshopify.com",
       tokenMetadata: {
         provider: "shopify",
+        partnerDevelopment,
         scope: "read_orders,write_orders",
       },
     });
@@ -445,13 +475,15 @@ describe("ShopifyDropshipOAuthProvider", () => {
     expect(fetchMock).toHaveBeenNthCalledWith(2, "https://vendor.myshopify.com/admin/api/2026-04/graphql.json",
       expect.objectContaining({ method: "POST", redirect: "error",
         headers: expect.objectContaining({ "X-Shopify-Access-Token": "shopify-access-token" }),
-        body: expect.stringContaining("shop { id myshopifyDomain }") }));
+        body: expect.stringContaining("shop { id myshopifyDomain plan { partnerDevelopment } }") }));
   });
 
   it.each([
-    { id: "gid://shopify/Shop/10", myshopifyDomain: "other.myshopify.com" },
-    { id: "gid://shopify/Product/10", myshopifyDomain: "vendor.myshopify.com" },
-    { id: "gid://shopify/Shop/0", myshopifyDomain: "vendor.myshopify.com" },
+    { id: "gid://shopify/Shop/10", myshopifyDomain: "other.myshopify.com", plan: { partnerDevelopment: false } },
+    { id: "gid://shopify/Product/10", myshopifyDomain: "vendor.myshopify.com", plan: { partnerDevelopment: false } },
+    { id: "gid://shopify/Shop/0", myshopifyDomain: "vendor.myshopify.com", plan: { partnerDevelopment: false } },
+    { id: "gid://shopify/Shop/10", myshopifyDomain: "vendor.myshopify.com" },
+    { id: "gid://shopify/Shop/10", myshopifyDomain: "vendor.myshopify.com", plan: { partnerDevelopment: "false" } },
     null,
   ])("refuses unverified Shopify identity %j", async shop => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ access_token: "fake-token" }))

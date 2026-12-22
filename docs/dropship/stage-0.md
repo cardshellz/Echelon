@@ -1,6 +1,62 @@
 # Dropship launch record · Stage 0
 
-## G02 · Isolate test traffic · 21 December 2026
+## G02 · Vendor store connections · 21 December 2026
+
+**Open.** [Echelon #2246](https://github.com/cardshellz/Echelon/pull/2246)
+uses the existing .ops settings and onboarding pages. An eligible vendor with
+only disconnected history can choose a platform again. The existing store
+limit, grace period, withdrawal checks and membership rules still apply.
+
+The Shopify callback now checks the signed-in member separately from the
+provider signature. The vendor return URL uses the portal, independent of the
+staff channel callback. The order handler reads the authenticated bytes and
+keeps test orders and known development shops out of live processing.
+A changed grant during intake returns a retryable error before saving an order.
+
+The local rehearsal passed 1,689 cases across 60 files with 25 expected network
+blocks and no unexpected requests. All 30 release checks passed. Overlapping
+checks passed for 382 connection and order cases, 16 Settings cases,
+19 PostgreSQL intake cases and eight compiled web probes.
+The database race test rotated a grant between lookup and
+admission. The failed attempt left no intake or audit row. A fresh retry with
+the same ID recorded one order, and redelivery replayed it.
+
+Still unverified are the matching Shopify app registration, an actual consent
+return and provider-signed test orders from both development stores. No store
+was connected, no production switch was changed and no order was placed.
+
+## G02 · Private hosting and isolation · 21 December 2026
+
+**Open.** [#2245](https://github.com/cardshellz/Echelon/pull/2245) merged at
+`d4022bf60`. [CI](https://github.com/cardshellz/Echelon/actions/runs/50899645450)
+and the [returns preview](https://github.com/cardshellz/Echelon/actions/runs/50899645205)
+passed on that merge. Recheck this follow-up independently.
+
+The owner chose synthetic eBay tests for G02 and the existing seller for a
+separate controlled pilot after owner review. This supersedes earlier sandbox
+seller tasks. No new account, password recovery or redirect change is needed.
+Verify seller and listing ownership before any pilot write. Never use the
+real seller for retry drills, simulated orders or mixed-order cancellations.
+
+The [private hosting rehearsal](../../scripts/dropship-stage0/README.md#private-hosting-rehearsal)
+ran locally. An empty database recorded 606 baseline entries and applied 21
+new migrations. Replay applied zero. Stores, order intake and wallet ledger
+were empty. The real monitor query returned an empty snapshot over HTTPS.
+A separate privilege test denied 16 database connections and six monitor
+operations. The compiled Echelon app passed eight private probes with one
+loopback listener and no unexpected transport events. A signed uninstall
+for a stale Shop ID returned 403 without revoking the credential. The
+connection stayed active and no uninstall audit event was recorded.
+
+Club passed 18 local integration cases and Archon passed 21 simulated checks.
+These results do not establish isolated deployments. Shared Club staging
+remains excluded because its normal entry can read Shopify settings and
+start workers. Verify independent test hosts, restricted network access,
+dedicated Shopify and Stripe grants, signed delivery and capture-only sinks
+for warehouse, shipping, mail and paging before closing G02. Record owner
+review separately. Keep connected testing on hold.
+
+## Earlier G02 evidence · before the owner selected the separate eBay pilot
 
 [PR #2244](https://github.com/cardshellz/Echelon/pull/2244) merged at `8e48a82e7` after all 65 jobs passed at `a795a93f7`. Its [initial isolated Linux run](https://github.com/cardshellz/Echelon/actions/runs/50837801120/job/156901621671) passed at `46e7a4f93`. Require checks on the current revision after updates. The owner authorized free test resources. Shopify lists two new blank Basic preview stores as Dev. The new Stripe sandbox displays Test and was created with copying live settings disabled. Existing staging and all live stores remain excluded. The company eBay developer login was verified. The owner confirmed US sandbox user registration and the username. Sandbox sign-in reached the password prompt for that username. A separate public profile lookup returned user not found. Neither observation establishes an authenticated session, seller privileges or the stable user ID. No provider was connected to .ops.
 

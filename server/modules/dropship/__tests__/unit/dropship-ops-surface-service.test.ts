@@ -31,7 +31,7 @@ const launchReadyEnv: NodeJS.ProcessEnv = {
   DROPSHIP_SHOPIFY_ENABLED: "true",
   SHOPIFY_API_KEY: "shopify-api-key",
   SHOPIFY_API_SECRET: "shopify-api-secret",
-  DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI: "https://cardshellz.test/dropship/oauth/shopify/callback",
+  DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI: "https://cardshellz.io/api/dropship/store-connections/oauth/callback",
   DROPSHIP_PUBLIC_BASE_URL: "https://cardshellz.test",
   SMTP_HOST: "smtp.cardshellz.test",
   SMTP_USER: "dropship@cardshellz.test",
@@ -473,7 +473,6 @@ describe("DropshipOpsSurfaceService", () => {
       requiredEnv: [
         "DROPSHIP_SHOPIFY_API_KEY or SHOPIFY_API_KEY",
         "DROPSHIP_SHOPIFY_API_SECRET or SHOPIFY_API_SECRET",
-        "DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI or SHOPIFY_OAUTH_REDIRECT_URI",
       ],
     });
     expect(checks.find((check) => check.key === "shopify_webhook_subscriptions")).toMatchObject({
@@ -485,6 +484,19 @@ describe("DropshipOpsSurfaceService", () => {
     });
     expect(JSON.stringify(checks)).not.toContain("dropship-ebay-client-secret");
     expect(JSON.stringify(checks)).not.toContain("dropship-shopify-api-secret");
+  });
+
+  it("does not report OAuth ready with the staff callback or a split client pair", () => {
+    for (const settings of [
+      { DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI: "https://cardshellz.io/api/shopify/oauth/callback" },
+      { DROPSHIP_SHOPIFY_API_KEY: "separate-key" },
+      { DROPSHIP_SHOPIFY_API_SECRET: "separate-secret" },
+    ]) {
+      const checks = buildDropshipSystemReadinessChecks({ ...launchReadyEnv, ...settings });
+      expect(checks.find(check => check.key === "shopify_oauth")?.status).toBe("blocked");
+      expect(JSON.stringify(checks)).not.toContain("separate-secret");
+      expect(checks.find(check => check.key === "ebay_oauth")?.status).toBe("ready");
+    }
   });
 
   it("blocks Shopify webhook readiness when Shopify is enabled and a public URL exists without an HMAC secret", () => {

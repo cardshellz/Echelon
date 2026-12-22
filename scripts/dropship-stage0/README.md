@@ -60,6 +60,44 @@ test failures stop the cluster and remove the temporary workspace. If the launch
 forcibly terminated, verify the matching temporary cluster's status before cleanup.
 A failed shutdown leaves its directory intact.
 
+## Private hosting rehearsal
+
+From a clean checkout with the locked dependencies and PostgreSQL 17 including
+the extensions in the schema baseline, run these private checks on Node 24.
+
+```sh
+npm run build
+node --test --test-concurrency=1 test/dropship-stage0/host-databases.test.mjs test/dropship-stage0/host-ingress.test.mjs
+node --test test/dropship-stage0/host-web.test.mjs
+```
+
+* [Database boundaries](../../test/dropship-stage0/host-databases.test.mjs)
+  create independent Echelon, Club and Archon logins, with a separate
+  monitor restricted to a synthetic view. Check the actual PostgreSQL refusal
+  code even after the monitor turns off its default read-only setting.
+* [HTTPS and migration replay](../../test/dropship-stage0/host-ingress.test.mjs)
+  use a second empty cluster. The installer owns only the extension needed
+  by the baseline and is dropped before the migration process starts.
+  The Echelon login owns its disposable database without superuser, role or
+  database creation rights. Rerunning migrations must apply zero changes.
+  The real monitor route and query run over loopback HTTPS with a certificate
+  trusted only for the test. The monitor uses the application's read-only
+  transaction here. This is separate from the synthetic monitor role above.
+* [Private web boot](../../test/dropship-stage0/host-web.test.mjs) starts the compiled app with another
+  fresh database, a generated session secret, no inherited app configuration
+  and the transport guard. Verify health, the portal shell, authenticated
+  monitor and refusals for a missing token, another host, staff and WebSocket
+  access. A signed uninstall for a matching domain but a different stored
+  Shop ID must leave the connection and token intact without an uninstall
+  audit event. The HTTP requests simulate a local TLS terminator. No tunnel opens.
+  The process is stopped before audit reconciliation and database cleanup.
+
+The Linux workflow builds before entering the network-disabled container.
+Require successful checks around the entire rehearsal and both
+`STAGE0_HOST` and `STAGE0_WEB` receipts. Local guard results alone cannot
+verify kernel isolation. None of these checks installs an app on a provider,
+starts Club or Archon, or verifies a real network destination.
+
 ## Isolated provider configuration
 
 The offline command above never needs provider credentials. For the separate
@@ -68,19 +106,64 @@ Keep scheduled work and provider access disabled until the destinations and
 outbound network policy have been independently reviewed. Apply these settings
 to every participating Echelon process. Never copy a production configuration.
 
+The [web and migration preflight](../../server/modules/dropship/domain/dropship-sandbox-host.ts)
+requires the disposable Echelon role on IPv4 loopback, no alternate database
+URL, `SERVER_HOST=127.0.0.1` and `DISABLE_SCHEDULERS=true`. Shared provider,
+mail, paging and queue settings must be absent. Leave schema push off. A
+permitted URL is insufficient evidence that a local service is disposable.
+Only the launcher creates that evidence. Keep the network isolated.
+
+The [ingress check](../../server/modules/dropship/interfaces/http/dropship-sandbox-ingress.ts)
+runs before the session middleware. Use a private local TLS terminator that
+overwrites the scheme and preserves the exact host. Strip all other authority
+overrides. Never expose the entire listener. Keep the monitor and portal
+private and review the individual callback routes before permitting any
+provider ingress. Sandbox mode disables the staff socket and Vite.
+
+**Current eBay decision** — keep eBay synthetic in G02. Omit all eBay keys
+and seller settings from the web host. The optional sandbox adapter settings
+below describe isolated adapter checks only. Live seller verification belongs
+to a separate controlled pilot after owner review. No password recovery or
+new eBay registration is required.
+
+**Shopify vendor consent** uses the existing .ops onboarding flow. Register
+`/api/dropship/store-connections/oauth/callback` on the vendor portal origin
+with the app that owns the configured client ID. In normal operation this
+origin is `DROPSHIP_PORTAL_URL` or `https://cardshellz.io` by default.
+The staff setting `SHOPIFY_OAUTH_REDIRECT_URI` is separate. Never mix a
+dedicated client ID with a shared secret or the reverse.
+
+In isolated mode, supply both `DROPSHIP_SHOPIFY_API_KEY` and
+`DROPSHIP_SHOPIFY_API_SECRET`. Set `DROPSHIP_SHOPIFY_OAUTH_REDIRECT_URI`
+to the exact sandbox origin plus the callback path above. Confirm both the
+Shop ID and order ID after consent. On a live host, a signed test order or
+a known development shop receives HTTP 202 with an ignored reason. That
+response does not prove order intake. Verify a recorded intake and a single
+row after redelivery on the isolated host.
+
 | Setting | Required evidence |
 | --- | --- |
 | `DROPSHIP_REQUIRE_SANDBOX` | Set to `true` for both web and workers. A malformed value or sandbox settings with enforcement missing or disabled cause a refusal. Existing deployments without sandbox settings retain their mode. |
 | `DROPSHIP_SANDBOX_ORIGIN` | One separate HTTPS origin without a path or trailing slash. Verify ownership and routing before using it for eBay and Shopify callbacks and webhooks, wallet funding and subscription checkout. |
 | `DROPSHIP_SHOPIFY_SANDBOX_SHOPS` | Two distinct development pairs in the form `a.myshopify.com:10,b.myshopify.com:20`. Validate both numeric Shop IDs independently. Consent requires the exact domain and isolated redirect URI. The Shopify identity response must match and confirm [partnerDevelopment](https://shopify.dev/docs/api/admin-graphql/2026-04/objects/ShopPlan). Existing grants without that proof cannot be reused. |
-| `EBAY_ENVIRONMENT` | Set to `sandbox`. Consent, token exchange, identity, refresh and return reads must stay on sandbox endpoints. |
+| `DROPSHIP_SHOPIFY_WEBHOOK_SECRET` | Use the isolated app's signing secret. Never fall back to shared keys. If the dedicated API secret is present, both must match. Verify HMAC on raw bytes and reject unapproved or conflicting shop identities before side effects. |
+| `EBAY_ENVIRONMENT` | Optional adapter checks only. Set to `sandbox`. Consent, token exchange, identity, refresh and return reads must stay on sandbox endpoints. |
 | `DROPSHIP_EBAY_CLIENT_ID`, `DROPSHIP_EBAY_CLIENT_SECRET`, `EBAY_VENDOR_RUNAME` | Provide the sandbox keys through the isolated secret store. The app ID must carry the sandbox marker (`-SBX-`) and no production marker (`-PRD-`). Verify the accepted URL behind the RuName in eBay’s dashboard against the isolated origin and callback path. The stored fingerprint binds the application ID, RuName and isolated origin. Changing any of them requires fresh consent. A change to the URL behind the same RuName requires a new dashboard check. |
 | `DROPSHIP_EBAY_SANDBOX_SELLER_ID` | Independently obtain the exact `userId` from [eBay Sandbox getUser](https://www.developer.ebay.com/develop/api/sell/identity_api/user/getUser) with the intended seller and sandbox application using `commerce.identity.readonly`. Verify the seller separately. Never substitute a display name or adopt the first ID offered during .ops login. Set the confirmed ID before enabling .ops consent. |
 | `DROPSHIP_STRIPE_SANDBOX_ACCOUNT_ID` | Pin the Stripe sandbox account. Supply its test-only key and dedicated Dropship signing secret through the isolated secret store. Check both the account read and the signed test delivery from that endpoint. Platform events may omit an account identifier. A test flag alone does not establish the sender. |
 
-Before permitting .ops consent, confirm the isolated warehouse contains only synthetic data. Post-connect setup may register a location. Sign-in needs a separate check of seller access. An initial sandbox grant must include both tokens and a valid positive expiry.
+[Shopify signs the raw body](https://shopify.dev/docs/apps/build/webhooks/verify-deliveries).
+An order may omit the shop identity, so the header alone cannot establish
+ownership. In sandbox mode require a [read-only order lookup](https://shopify.dev/docs/api/admin-graphql/2026-04/queries/order)
+under the selected vendor's verified development grant before recording
+the order. Check the returned shop ID, domain, development flag and order ID.
+Test swapped shop headers, absent orders and interrupted reads without
+using a live shop. Never retrieve the buyer's payment or retail totals for
+this ownership check.
 
-Use [eBay test-user registration](https://developer.ebay.com/api-docs/static/sandbox-test-users.html) under the company developer login. Record a separate receipt for registration, access to the intended seller and the read-only identity check. Do not enroll in a paid Store plan. A missing store display name does not prove a seller is invalid.
+Before permitting .ops consent, confirm the isolated warehouse contains only synthetic data. Post-connect setup may register a location. Sign-in needs a separate check of seller access. An initial eBay sandbox grant must include both tokens and a valid positive expiry.
+
+If that optional eBay sandbox exercise is ever resumed, record separate receipts for registration, access to the intended seller and the read-only identity check. Do not enroll in a paid Store plan. A missing store display name does not prove a seller is invalid.
 
 Verify that the vendor callback serves `/api/dropship/store-connections/oauth/callback` on the isolated origin with an active vendor session. If using the shared eBay callback at `/api/ebay/oauth/callback`, verify routing and the signed eBay state there as well. Check that success and failure both land on `/dropship-portal/onboarding` or `/dropship-portal/settings`. Record only redacted outcomes. Do not send a callback URL containing a code or state to a log or tracker.
 

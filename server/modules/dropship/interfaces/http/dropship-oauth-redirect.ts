@@ -1,11 +1,12 @@
 import { dropshipSandboxOrigin } from "../../domain/dropship-sandbox";
 import { DropshipError } from "../../domain/errors";
 import { normalizeDropshipOAuthReturnTo } from "../../domain/store-connection";
+import { DEFAULT_DROPSHIP_PORTAL_ORIGIN } from "../../domain/shopify-oauth-config";
 
 export function resolveDropshipOAuthPortal(): { portalUrl: string; sandbox: boolean } {
   const sandbox = dropshipSandboxOrigin();
   if (sandbox) return { portalUrl: sandbox, sandbox: true };
-  const portal = new URL(process.env.DROPSHIP_PORTAL_URL || "https://cardshellz.io");
+  const portal = new URL(process.env.DROPSHIP_PORTAL_URL || DEFAULT_DROPSHIP_PORTAL_ORIGIN);
   if (portal.protocol !== "https:" && portal.protocol !== "http:") {
     throw new DropshipError("DROPSHIP_PORTAL_URL_INVALID", "Configure a valid portal URL.");
   }
