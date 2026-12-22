@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import { z } from "zod";
 import type { OmsLineAuthorityState } from "./oms-line-authority";
 import { recordOmsLineAuthorityEvent } from "./oms-line-authority-ledger";
 import {
@@ -26,6 +27,7 @@ import { channelMerchandiseDemandReduction } from "../domain/channel-merchandise
 import { shopifyMerchandiseSnapshotSchema, type ShopifyMerchandiseSnapshot } from "../infrastructure/shopify-merchandise-snapshot";
 import type { EngineCancelResult } from "../../shipping/engine-and-reconcile.api";
 import { logger } from "../../../platform/observability/logger";
+import { appendOrderEditShippingAudit } from "./order-edit-held-partitions";
 
 const REFUND_LOCK_NAMESPACE = 918413;
 
@@ -164,6 +166,7 @@ interface ShipmentReconciliationPlan {
   remainingQuantity: number;
   contentsChanged: boolean;
   skipEngineCancel: boolean;
+  deferredToEdit: boolean;
   reviewReason: string | null;
 }
 
@@ -654,10 +657,34 @@ async function applyWmsLineState(
   return { changed, items, releaseTargets };
 }
 
+const refundEditOwner = z.object({
+  order_edit_operation_id: z.string().uuid(),
+  edit_id: z.string().uuid(),
+  edit_kind: z.literal("cancel_order").nullable(),
+  edit_status: z.enum(["committing", "awaiting_payment", "refunding", "synchronizing", "recovering", "review_required"]),
+  submitted_at: z.string().datetime({ offset: true }).nullable(),
+});
+
+// The OMS header lock serializes this decision with edit completion. A
+// removal webhook can zero the old package before its replacement lines
+// exist. Let the submitted edit publish the complete, verified package.
+function refundShipmentEditOwner(shipment: Record<string, unknown>, orderCancelled: boolean): string | null {
+  if (orderCancelled || shipment.status === "labeled" || shipment.order_edit_operation_id == null) return null;
+  const owner = refundEditOwner.safeParse(shipment);
+  if (!owner.success || owner.data.edit_id !== owner.data.order_edit_operation_id) {
+    throw new Error("The warehouse shipment edit owner does not match the refunded order.");
+  }
+  if (owner.data.edit_kind === "cancel_order" || owner.data.submitted_at === null) return null;
+  return owner.data.edit_id;
+}
+
 async function reconcileActiveShipmentItems(
   tx: any,
   args: {
+    omsOrderId: number;
     wmsOrderId: number;
+    refundExternalId: string;
+    orderCancelled: boolean;
     affectedItems: WmsItemState[];
     now: Date;
     canPushShipment: boolean;
@@ -721,6 +748,9 @@ async function reconcileActiveShipmentItems(
     SELECT
       os.id,
       os.status,
+      wo.order_edit_operation_id,
+      op.id AS edit_id, op.status AS edit_status,
+      op.document->>'kind' AS edit_kind, op.document->>'commitStartedAt' AS submitted_at,
       COALESCE((
         SELECT SUM(COALESCE(si.commercial_requested_qty, si.qty))::int
         FROM wms.outbound_shipment_items si
@@ -750,6 +780,9 @@ async function reconcileActiveShipmentItems(
           )
       ) AS terminal_provider_sibling
     FROM wms.outbound_shipments os
+    JOIN wms.orders wo ON wo.id = os.order_id
+    LEFT JOIN oms.order_edit_operations op ON op.id = wo.order_edit_operation_id
+      AND op.oms_order_id = ${args.omsOrderId}
     WHERE os.order_id = ${args.wmsOrderId}
       AND os.status IN ('planned', 'queued', 'labeled')
     ORDER BY os.id
@@ -761,11 +794,21 @@ async function reconcileActiveShipmentItems(
     const shipmentId = Number(shipment.id);
     const remainingQuantity = Number(shipment.remaining_quantity ?? 0);
     const contentsChanged = changedShipmentIds.has(shipmentId);
+    const operationId = refundShipmentEditOwner(shipment, args.orderCancelled);
+    const deferredToEdit = operationId !== null;
+    if (operationId && contentsChanged) {
+      await appendOrderEditShippingAudit(tx, {
+        operationId, action: "refund_shipment_deferred_to_edit",
+        before: { shipmentId, refundId: args.refundExternalId, status: shipment.status },
+        after: { shipmentId, remainingQuantity, providerCommandDeferred: true },
+        now: args.now,
+      });
+    }
     let reviewReason = reviewReasonByShipmentId.get(shipmentId) ?? null;
     if (contentsChanged && String(shipment.status) === "labeled") {
       reviewReason = reviewReason ?? "refund_after_label";
     }
-    if (contentsChanged && String(shipment.status) === "queued" && !args.canPushShipment) {
+    if (!deferredToEdit && contentsChanged && String(shipment.status) === "queued" && !args.canPushShipment) {
       reviewReason = reviewReason ?? "refund_repush_unavailable";
     }
 
@@ -780,6 +823,7 @@ async function reconcileActiveShipmentItems(
       remainingQuantity,
       contentsChanged,
       skipEngineCancel: Boolean(shipment.terminal_provider_sibling),
+      deferredToEdit,
       reviewReason,
     });
   }
@@ -1023,7 +1067,10 @@ async function applyInternalRefundState(
       updatedAt: args.now,
     });
     const shipmentPlans = await reconcileActiveShipmentItems(tx, {
+      omsOrderId: args.omsOrderId,
       wmsOrderId: args.wmsOrderId,
+      refundExternalId: args.refundExternalId,
+      orderCancelled: args.merchandise?.cancelled === true,
       affectedItems: wmsResult.items,
       now: args.now,
       canPushShipment: args.canPushShipment,
@@ -1416,6 +1463,7 @@ export async function applyShopifyRefundCascade(
   let flaggedShipments = 0;
   for (const plan of internal.shipmentPlans) {
     if (plan.reviewReason) flaggedShipments++;
+    if (plan.deferredToEdit) continue;
     if (plan.remainingQuantity <= 0) {
       const cancelled = await markShipmentCancelled(
         db,

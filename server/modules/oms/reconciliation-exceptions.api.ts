@@ -5,6 +5,7 @@
  * across runtime and review workflows.
  */
 export {
+  resolveCompletedEditRoutingReviews,
   touchExactHistoricalContentsReconciliationExceptionInTx,
   reopenRefreshedHistoricalContentsReconciliationExceptionInTx,
   insertHistoricalContentsReconciliationExceptionInTx,

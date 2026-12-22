@@ -10,7 +10,19 @@ import {
 } from "../application/order-edit-held-partitions";
 import { clearOutboundShipmentReviewFlagByReasonInWms } from "../../wms/outbound-shipment-mutations.api";
 import {
+  acceptEditedShipment,
+  assertKnownEditItems,
+  matchesEditedShipment,
+  matchesEditAmounts,
+  providerEditAmounts,
+  verifyEditAmounts,
+  readEditedShipment,
+  verifyEditedShipment,
+  type EditedShipment,
+} from "../application/order-edit-shipment-reconciliation";
+import {
   ORDER_EDIT_PROVIDER_HOLD_UNTIL,
+  shipStationOrderKeyForShipment,
   requireShipStationCountryCode,
   type ShipStationRuntimeContext,
 } from "./shipstation-contracts";
@@ -78,19 +90,27 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
    * the original provider hold before mutation, and never creates a new label.
    */
   async function synchronizeOrderEditShipment(input: {
-    shipmentId: number; operationId: string; mode: "hold" | "verify" | "synchronize" | "release" | "verify_shipped" | "verify_cancelled" | "verify_retired" | "release_unsubmitted";
+    shipmentId: number; operationId: string; mode: "hold" | "verify" | "verify_edit_retry" | "synchronize" | "release" | "verify_shipped" | "verify_cancelled" | "verify_retired" | "release_unsubmitted";
   }): Promise<{ retiredShipmentIds: number[] }> {
     z.object({ shipmentId: z.number().int().positive(), operationId: z.string().uuid(),
-      mode: z.enum(["hold", "verify", "synchronize", "release", "verify_shipped", "verify_cancelled", "verify_retired", "release_unsubmitted"]) }).strict().parse(input);
+      mode: z.enum(["hold", "verify", "verify_edit_retry", "synchronize", "release", "verify_shipped", "verify_cancelled", "verify_retired", "release_unsubmitted"]) }).strict().parse(input);
     const providerSchema = z.object({ orderId: z.number().int().positive(), orderNumber: z.string().min(1), orderStatus: z.string(),
-      items: z.array(z.object({ lineItemKey: z.string(), quantity: z.number().int().nonnegative() }).passthrough()) }).passthrough();
-    const itemSchema = z.object({ id: z.number().int().positive(), qty: z.number().int().positive(),
-      sku: z.string(), name: z.string(), unit_price_cents: z.coerce.number().int().nonnegative().safe() });
+      items: z.array(z.object({ lineItemKey: z.string(), sku: z.string().nullish(),
+        quantity: z.number().int().nonnegative() }).passthrough()) }).passthrough();
     const retiredShipmentIds: number[] = [];
     const headerSchema = z.object({ id: z.number().int().positive(), order_id: z.number().int().positive(),
       provider_order_id: z.number().int().positive().nullable(), order_edit_operation_id: z.string().uuid().nullable(),
-      source: z.string().nullable(), order_number: z.string().min(1),
+      source: z.string().nullable(), order_number: z.string().min(1), review_reason: z.string().nullish(),
+      shipstation_order_key: z.string().nullish(),
       status: z.string(), warehouse_status: z.string(), on_hold: z.number().int(), held: z.boolean(), requires_review: z.boolean() });
+    function verifyOrderKey(row: z.infer<typeof headerSchema>, live: z.infer<typeof providerSchema>) {
+      // A persisted key may belong to an adopted sibling. Without that
+      // evidence only this shipment's deterministic original key is safe.
+      const expected = row.shipstation_order_key ?? shipStationOrderKeyForShipment(row.id);
+      if (!expected.trim() || live.orderKey !== expected) {
+        throw new OrderEditError("ORDER_EDIT_PROVIDER_IDENTITY_CHANGED", "The ShipStation order key does not match the held shipment.");
+      }
+    }
     async function lock(tx: any) {
       const source = await tx.execute(sql`SELECT oo.id FROM oms.oms_orders oo JOIN oms.order_edit_operations operation
         ON operation.oms_order_id=oo.id WHERE operation.id=${input.operationId}::uuid
@@ -112,13 +132,18 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
       const order = await tx.execute(sql`SELECT wo.id FROM wms.orders wo
         WHERE wo.id=(SELECT order_id FROM wms.outbound_shipments WHERE id=${input.shipmentId}) FOR UPDATE OF wo`);
       if (order.rows?.length !== 1) throw new OrderEditError("ORDER_EDIT_SHIPMENT_MISSING", "The warehouse shipment is unavailable.");
-      const result = await tx.execute(sql`SELECT os.id,os.order_id,os.status,os.held,os.requires_review,os.source,wo.order_number,
+      const result = await tx.execute(sql`SELECT os.id,os.order_id,os.status,os.held,os.requires_review,os.review_reason,os.shipstation_order_key,os.source,wo.order_number,
         COALESCE(os.shipstation_order_id,CASE WHEN os.shipping_engine='shipstation' AND os.engine_order_ref ~ '^[0-9]+$'
           AND length(os.engine_order_ref)<10 THEN os.engine_order_ref::int END) AS provider_order_id,
         wo.order_edit_operation_id,wo.warehouse_status,wo.on_hold FROM wms.outbound_shipments os JOIN wms.orders wo ON wo.id=os.order_id
         WHERE os.id=${input.shipmentId} FOR UPDATE OF os`);
       const row = headerSchema.parse(result.rows?.[0]);
-      if (row.order_edit_operation_id !== input.operationId || (input.mode !== "release_unsubmitted" && (row.requires_review ||
+      // Only a readback of the exact held provider job may pass this review.
+      // No provider mutation or release accepts a flagged shipment.
+      const reviewBlocked = input.mode === "verify_edit_retry"
+        ? !row.requires_review || row.review_reason !== "shipstation_push_retry_exhausted" || row.provider_order_id === null
+        : row.requires_review;
+      if (row.order_edit_operation_id !== input.operationId || (input.mode !== "release_unsubmitted" && (reviewBlocked ||
         (input.mode === "verify_shipped" ? row.warehouse_status !== "shipped" : input.mode === "verify_cancelled" ? row.warehouse_status !== "cancelled" || !["cancelled", "voided"].includes(row.status) : input.mode === "verify_retired" ? !["cancelled", "voided"].includes(row.status) || !["ready", "cancelled"].includes(row.warehouse_status) : !["planned", "queued", "on_hold"].includes(row.status))))) {
         throw new OrderEditError("ORDER_EDIT_SHIPMENT_CHANGED", "The shipment is no longer held by this editable operation.");
       }
@@ -180,12 +205,7 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
         throw new OrderEditError("ORDER_EDIT_PROVIDER_SPLIT_UNVERIFIED", "A related ShipStation shipment is not covered by this edit hold.");
       }
     }
-    function verifyItems(live: z.infer<typeof providerSchema>, expected: Array<{ lineItemKey: string; quantity: number }>): void {
-      const actual = new Map(live.items.map(item => [item.lineItemKey, item.quantity]));
-      if (actual.size !== live.items.length || actual.size !== expected.length || expected.some(item => actual.get(item.lineItemKey) !== item.quantity)) {
-        throw new OrderEditError("ORDER_EDIT_PROVIDER_QUANTITY_MISMATCH", "ShipStation quantities do not exactly match the edited shipment.");
-      }
-    }
+    const clock = dependencies.clock ?? (() => new Date());
     await withShipmentPushLock(input.shipmentId, async () => {
       const deferred = await db.transaction(async (tx: any) => {
         const row = await lock(tx);
@@ -197,6 +217,13 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
         await verifyKnownProviderScope(related.orders.filter(order => order.orderNumber === row.order_number));
         await verifyDeferredHeldPartition(tx, { orderId: row.order_id, shipmentId: input.shipmentId,
           providerOrders: related.orders.filter(order => order.orderNumber === row.order_number && order.orderStatus !== "cancelled").map(order => providerSchema.extend({ orderKey: z.string().optional() }).parse(order)) });
+        if (input.mode === "synchronize" || input.mode === "release") {
+          const plan = await readEditedShipment(tx, { orderId: row.order_id, shipmentId: input.shipmentId,
+            releasing: input.mode === "release", localOnly: true });
+          if (input.mode === "synchronize") {
+            await acceptEditedShipment(tx, plan, { ...input, providerOrderId: null, now: clock() });
+          }
+        }
         return true;
       });
       if (deferred) return;
@@ -207,6 +234,7 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
         const row = await lock(tx);
         if (!isConfigured()) throw new OrderEditError("ORDER_EDIT_SHIPPING_UNAVAILABLE", "ShipStation is unavailable.");
         const live = await readProvider(row.provider_order_id!, row.order_number);
+        verifyOrderKey(row, live);
         acquiredLive = live;
         const receipt = await tx.execute(sql`INSERT INTO oms.order_edit_provider_holds(operation_id,shipment_id,provider_order_id,was_held)
           VALUES(${input.operationId}::uuid,${input.shipmentId},${row.provider_order_id},${live.orderStatus === "on_hold"})
@@ -299,6 +327,14 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
           return;
         }
         const live = acquiredLive ?? await readProvider(row.provider_order_id!, row.order_number);
+        verifyOrderKey(row, live);
+        if (input.mode === "verify_edit_retry") {
+          if (live.orderKey !== shipStationOrderKeyForShipment(input.shipmentId) || live.orderKey !== row.shipstation_order_key)
+            throw new OrderEditError("ORDER_EDIT_PROVIDER_IDENTITY_CHANGED", "The ShipStation order key does not match the held shipment.");
+          if (live.orderStatus !== "on_hold")
+            throw new OrderEditError("ORDER_EDIT_PROVIDER_HOLD_MISSING", "ShipStation no longer confirms the edit hold.");
+          return;
+        }
         let providerChanged = false;
         if (input.mode === "hold") {
           if (live.orderStatus !== "on_hold") {
@@ -322,22 +358,25 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
         } else if (input.mode !== "release" && live.orderStatus !== "on_hold") {
           throw new OrderEditError("ORDER_EDIT_PROVIDER_HOLD_MISSING", "ShipStation no longer confirms the edit hold.");
         }
-        let expectedItems: Array<{ lineItemKey: string; quantity: number }> | undefined;
+        let plan: EditedShipment | undefined;
         if (input.mode === "synchronize" || input.mode === "release") {
-          const result = await tx.execute(sql`SELECT osi.id,osi.qty,oi.sku,oi.name,
-            COALESCE(oi.paid_price_cents,oi.unit_price_cents,0) AS unit_price_cents
-            FROM wms.outbound_shipment_items osi JOIN wms.order_items oi ON oi.id=osi.order_item_id
-            WHERE osi.shipment_id=${input.shipmentId} AND osi.qty>0 AND oi.status<>'cancelled' ORDER BY osi.id`);
-          const rows = z.array(itemSchema).min(1).parse(result.rows);
-          expectedItems = rows.map(item => ({ lineItemKey: `wms-item-${item.id}`, quantity: item.qty }));
+          plan = await readEditedShipment(tx, { orderId: row.order_id, shipmentId: input.shipmentId,
+            releasing: input.mode === "release", localOnly: false });
           if (input.mode === "synchronize") {
-            // Currency is persisted in exact cents. Convert only at this legacy
-            // provider's decimal-number boundary; never calculate money here.
-            await apiRequest("POST", "/orders/createorder", { ...live, orderStatus: "on_hold",
-              items: rows.map(item => ({ ...live.items.find(existing => existing.lineItemKey === `wms-item-${item.id}`), lineItemKey: `wms-item-${item.id}`, quantity: item.qty,
-                sku: item.sku, name: item.name, unitPrice: centsToJsonDollars(item.unit_price_cents) })) }, { replaySafe: true });
+            assertKnownEditItems(live.items, plan);
+            // A lost response may already have applied the whole edit. A fresh
+            // readback is still required before accepting local membership.
+            if (!matchesEditedShipment(live.items, plan) || !matchesEditAmounts(live, plan)) {
+              const previous = new Map(live.items.map(item => [item.lineItemKey, item]));
+              await apiRequest("POST", "/orders/createorder", { ...live, ...providerEditAmounts(plan), orderStatus: "on_hold",
+                items: plan.items.map(({ lineItemKey, sku, name, quantity, unitPriceCents }) => ({
+                  ...previous.get(lineItemKey), lineItemKey, quantity, sku, name,
+                  unitPrice: centsToJsonDollars(unitPriceCents),
+                })) }, { replaySafe: true });
+            }
           } else {
-            verifyItems(live, expectedItems);
+            verifyEditedShipment(live.items, plan);
+            verifyEditAmounts(live, plan);
             // Preserve preexisting provider, manual order and shipment holds.
             if (!baseline.was_held && row.on_hold === 0 && !row.held && live.orderStatus === "on_hold") {
               await apiRequest("POST", "/orders/restorefromhold", { orderId: row.provider_order_id }, { replaySafe: true });
@@ -346,9 +385,16 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
         }
         const verified = input.mode === "verify" || (input.mode === "hold" && !providerChanged)
           ? live : await readProvider(row.provider_order_id!, row.order_number);
+        verifyOrderKey(row, verified);
         const retainedHold = input.mode !== "release" || baseline.was_held || row.on_hold !== 0 || row.held;
         if (verified.orderStatus !== (retainedHold ? "on_hold" : "awaiting_shipment")) throw new OrderEditError("ORDER_EDIT_PROVIDER_HOLD_NOT_VERIFIED", "ShipStation hold state was not verified.");
-        if (expectedItems) verifyItems(verified, expectedItems);
+        if (plan) {
+          verifyEditedShipment(verified.items, plan);
+          verifyEditAmounts(verified, plan);
+          if (input.mode === "synchronize") {
+            await acceptEditedShipment(tx, plan, { ...input, providerOrderId: row.provider_order_id, now: clock() });
+          }
+        }
       });
     });
     return { retiredShipmentIds };

@@ -62,6 +62,15 @@ export interface OrderEditReleaseProof {
   /** No Shopify financial command was sent; only this operation's hold is removed. */
   unsubmitted?: boolean;
 }
+/** One-use evidence for a held edit. This cannot authorize a hold release. */
+export interface OrderEditShipmentReviewProof {
+  fingerprint: string;
+  reviewedShipments: Array<{
+    shipmentId: number;
+    providerOrderId: number;
+    retryId: number;
+  }>;
+}
 export interface OrderEditStore {
   connections(): Promise<OrderEditConnection[]>;
   settings(connectionId: number): Promise<OrderEditConnection>;
@@ -89,10 +98,12 @@ export interface OrderEditStore {
     actorId: string | null,
     action: string,
     releaseProof?: OrderEditReleaseProof,
+    shipmentReview?: OrderEditShipmentReviewProof,
   ): Promise<void>;
   pending(limit: number, now: Date): Promise<string[]>;
 }
 export interface OrderEditWarehouse {
+  verifyShipmentReview?(record: OrderEditRecord): Promise<OrderEditShipmentReviewProof | null>;
   inspect(
     omsOrderId: number,
     operationId?: string,

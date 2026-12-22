@@ -1010,10 +1010,23 @@ export async function clearOutboundShipmentReviewFlagByReasonInWms(
     expectedReason?:
       | "inventory_deduction_missing_item_data"
       | "address_changed_after_push"
+      | "shipstation_push_retry_exhausted"
       | "shipstation_cancel_unverified";
     updatedAt?: Date;
   },
 ): Promise<void> {
+  if (input.expectedReason === "shipstation_push_retry_exhausted") {
+    const result = await executor.execute(sql`
+      UPDATE wms.outbound_shipments
+      SET requires_review = false, review_reason = NULL, updated_at = ${input.updatedAt ?? new Date()}
+      WHERE id = ${input.shipmentId} AND requires_review = true
+        AND review_reason = 'shipstation_push_retry_exhausted'
+        AND status IN ('queued','on_hold') AND shipped_at IS NULL AND tracking_number IS NULL
+      RETURNING id
+    `);
+    if (result.rows?.length !== 1) throw new Error("The shipment retry review changed before clearance.");
+    return;
+  }
   if (input.expectedReason === "shipstation_cancel_unverified") {
     await executor.execute(sql`
       UPDATE wms.outbound_shipments
