@@ -248,8 +248,25 @@ test("shows one checklist with a button on each open step, the store panel below
   expect(state.unexpected).toEqual([]); expect(state.errors).toEqual([]);
 });
 
+test("the two-store plan only invites vendors to marketplaces that are enabled", async ({ page }) => {
+  const state = await setup(page, { storeReady: false, includedLimit: 2, shopifyEnabled: false });
+  const row = page.getByTestId("onboarding-step-store_connection");
+  const shopify = page.getByRole("button", { name: /^Shopify/ });
+  await expect(row).toContainText("Connect your eBay store below.");
+  await expect(shopify).toBeDisabled();
+  state.shopifyEnabled = true;
+  await page.reload();
+  await expect(row).toContainText("Your plan includes one eBay store and one Shopify store. Connect either one to start.");
+  await expect(shopify).toBeEnabled();
+  await expect(page.getByRole("button", { name: "eBay", exact: true })).toBeEnabled();
+  expect(state.unexpected).toEqual([]);
+  expect(state.errors).toEqual([]);
+});
+
 test("catalog access reads as waiting on Card Shellz, and the store row's button brings the connect panel into view", async ({ page }) => {
-  const state = await setup(page, { storeReady: false, catalogOpen: false, selectionSaved: false });
+  const state = await setup(page, {
+    storeReady: false, catalogOpen: false, selectionSaved: false, includedLimit: 1, shopifyEnabled: true,
+  });
   await expect(page.getByTestId("onboarding-progress")).toHaveText("1 of 5 complete");
   const catalogRow = page.getByTestId("onboarding-step-catalog_available");
   await expect(catalogRow).toContainText("Waiting on Card Shellz");
