@@ -62,6 +62,10 @@ export async function verifySandboxShopifyOrder(input: {
   if (store.platform !== "shopify" || store.shopDomain !== shopDomain || store.status !== "connected"
     || !Number.isSafeInteger(vendorId) || vendorId <= 0
     || !Number.isSafeInteger(storeConnectionId) || storeConnectionId <= 0) deny();
+  // The grant is persisted before webhook destinations are checked. Defer
+  // delivery until that setup has finished, without sending a provider read.
+  if (store.setupStatus !== "ready") unavailable();
+  if (store.partnerDevelopment !== true || store.externalAccountId !== shopId) deny();
 
   // The mapper accepts either field. Do not allow contradictory IDs or lossy numbers.
   if (!/^gid:\/\/shopify\/Order\/[1-9][0-9]*$/.test(orderGid)
@@ -83,6 +87,7 @@ export async function verifySandboxShopifyOrder(input: {
     || !(grant.externalAccountVerifiedAt instanceof Date) || !(grant.externalAccountVerifiedAt.getTime() <= now)
     || (grant.accessTokenExpiresAt !== null && !(grant.accessTokenExpiresAt?.getTime() > now))
     || !grant.accessTokenRef?.trim() || !developmentGrant.safeParse(grant.config).success) deny();
+  if (grant.accessTokenRef !== store.accessTokenRef) unavailable();
 
   const result = observation.safeParse(await requestShopifyAdmin({
     shopDomain, accessToken: grant.accessToken, fetchImpl: reader.fetchImpl,

@@ -1,5 +1,47 @@
 # Dropship launch record · Stage 0
 
+## G02 · Vendor login and Shopify setup · 22 December 2026
+
+**Open.** [Echelon #2248](https://github.com/cardshellz/Echelon/pull/2248)
+merged at `2672858c8` and deployed as v3716. The final PR revision
+`7b0f180cc` and the merge have the same Git tree. All 65 PR jobs passed,
+including [the network-disabled rehearsal](https://github.com/cardshellz/Echelon/actions/runs/50956161944/job/157307264378).
+[CI on the merge](https://github.com/cardshellz/Echelon/actions/runs/50959201370)
+also passed. The results below cover the follow-up on top of that release.
+
+* **Vendor sign-in.** The [compiled web check](../../test/dropship-stage0/host-web.test.mjs)
+  passed 44 local probes. Starting with a synthetic entitlement,
+  [the vendor](../../test/dropship-stage0/g02-shopify-consent.mjs) enrolled,
+  signed out, logged in by password and verified the Shopify action. Two
+  messages reached the loopback mailbox. Wrong codes, missing proof and
+  replay failed. One grant came through simulated consent. The other was seeded.
+* **Store ownership.** The [sandbox subscription check](../../server/modules/dropship/infrastructure/dropship-shopify-webhook-subscription.provider.ts)
+  refuses unexpected destinations and verifies newly created registrations
+  by reading them back. [PostgreSQL contention tests](../../server/modules/dropship/__tests__/integration/dropship-ebay-order-intake-recovery.integration.test.ts)
+  proved that stale success and failure could not update a replacement grant.
+  A [signed fixture delivery](../../test/dropship-stage0/g02-shopify-orders.mjs)
+  during setup returned HTTP 503 without recording an order. After recovery,
+  two orders were recorded once each across replays. They created no warehouse
+  orders or wallet entries. Eight invalid Stripe deliveries failed. A valid
+  retry and concurrent replays resulted in one settled test credit.
+* **Isolation.** 1,785 local cases passed in 61 guarded files. All 25 planned
+  transport blocks matched with zero unexpected attempts. The separate
+  dispatch audit matched 47 captures, 28 refusals and 12 stops before dispatch.
+  The database and HTTPS suite passed all 25 checks on a fresh run after
+  Windows blocked temporary database cleanup once. Replaying migrations
+  applied zero changes.
+
+**Connected evidence still needed.** Both development stores were visible.
+The active Echelon Shopify version inspected listed only the staff callback.
+Confirm the existing vendor client and its exact isolated redirect. Check
+app-level destinations separately from those visible to the grant. Stripe's
+test dashboard showed no webhook destination. Verify the isolated host and
+its outbound restrictions, then collect provider-signed events from both
+stores and Stripe, including redelivery. Reconcile staff and scheduled
+requests with capture-only receipts. Keep eBay synthetic. Production ignores
+test orders and known development shops, so an HTTP 202 there cannot prove
+this flow.
+
 ## G02 · Vendor, payment and dispatch isolation · 22 December 2026
 
 **Open.** [Echelon #2246](https://github.com/cardshellz/Echelon/pull/2246) and

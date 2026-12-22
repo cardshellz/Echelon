@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { DropshipError } from "../domain/errors";
 import { dropshipSandboxOrigin } from "../domain/dropship-sandbox";
 import { sandboxShopifyId } from "./dropship-shopify-admin";
@@ -76,6 +77,51 @@ const SHOPIFY_DROPSHIP_WEBHOOK_SUBSCRIPTIONS = [
   },
 ] as const satisfies readonly ShopifyWebhookSubscriptionDefinition[];
 
+const sandboxSubscription = z.object({
+  id: z.string().regex(/^gid:\/\/shopify\/WebhookSubscription\/[1-9][0-9]*$/),
+  topic: z.string(),
+  uri: z.string(),
+});
+const sandboxPage = z.object({
+  nodes: z.array(sandboxSubscription).max(SHOPIFY_WEBHOOK_SUBSCRIPTION_PAGE_SIZE),
+  pageInfo: z.object({
+    hasNextPage: z.boolean(),
+    endCursor: z.string().regex(/^\S+$/).nullable(),
+  }),
+});
+type Subscription = z.infer<typeof sandboxSubscription>;
+type Destination = { topic: ShopifyWebhookTopic; uri: string };
+
+function invalidSandboxSubscription(): never {
+  throw new DropshipError("DROPSHIP_SHOPIFY_SANDBOX_WEBHOOK_INVALID",
+    "Could not verify the isolated Shopify webhook subscriptions.", { retryable: false });
+}
+
+function validateSandboxPage(
+  connection: unknown,
+  expected: readonly Destination[],
+  previous: readonly Subscription[],
+  seenCursors: ReadonlySet<string>,
+): void {
+  const parsed = sandboxPage.safeParse(connection);
+  if (!parsed.success) invalidSandboxSubscription();
+  const { nodes, pageInfo: { hasNextPage, endCursor } } = parsed.data;
+  if ((hasNextPage && !endCursor) || (nodes.length === 0 && (endCursor || previous.length > 0))) {
+    invalidSandboxSubscription();
+  }
+  if (endCursor && seenCursors.has(endCursor)) invalidSandboxSubscription();
+  const topics = new Set(previous.map(node => node.topic));
+  const ids = new Set(previous.map(node => node.id));
+  for (const node of nodes) {
+    if (topics.has(node.topic) || ids.has(node.id)
+        || !expected.some(destination => destination.topic === node.topic && destination.uri === node.uri)) {
+      invalidSandboxSubscription();
+    }
+    topics.add(node.topic);
+    ids.add(node.id);
+  }
+}
+
 export class ShopifyDropshipWebhookSubscriptionProvider implements DropshipStoreConnectionPostConnectProvider {
   private readonly config: ShopifyWebhookSubscriptionConfig;
   private readonly fetchImpl: FetchLike;
@@ -123,47 +169,68 @@ export class ShopifyDropshipWebhookSubscriptionProvider implements DropshipStore
       topic: subscription.topic,
       uri: buildWebhookUri(publicBaseUrl, subscription.path),
     }));
-    const existingSubscriptions = await this.listExistingSubscriptions({
+    const lookup = {
       shopDomain,
       accessToken: input.accessToken,
-      topics: expectedSubscriptions.map((subscription) => subscription.topic),
-    });
+      expected: expectedSubscriptions,
+      sandbox: sandbox !== null,
+    };
+    const existingSubscriptions = await this.listExistingSubscriptions(lookup);
+    const confirmed = [...existingSubscriptions];
 
     for (const subscription of expectedSubscriptions) {
       if (hasExistingSubscription(existingSubscriptions, subscription)) {
         continue;
       }
-      await this.createSubscription({
+      const created = await this.createSubscription({
         shopDomain,
         accessToken: input.accessToken,
         topic: subscription.topic,
         uri: subscription.uri,
+        sandbox: lookup.sandbox,
       });
+      if (created) {
+        if (confirmed.some(node => node.id === created.id)) invalidSandboxSubscription();
+        confirmed.push(created);
+      }
+    }
+    if (lookup.sandbox && existingSubscriptions.length !== expectedSubscriptions.length) {
+      const observed = await this.listExistingSubscriptions(lookup);
+      if (observed.length !== expectedSubscriptions.length
+          || confirmed.some(node => !observed.some(item => item.topic === node.topic && item.id === node.id))) {
+        invalidSandboxSubscription();
+      }
     }
   }
 
   private async listExistingSubscriptions(input: {
     shopDomain: string;
     accessToken: string;
-    topics: ShopifyWebhookTopic[];
-  }): Promise<Array<{ id: string; topic: string; uri: string }>> {
-    const subscriptions: Array<{ id: string; topic: string; uri: string }> = [];
+    expected: readonly Destination[];
+    sandbox: boolean;
+  }): Promise<Subscription[]> {
+    const subscriptions: Subscription[] = [];
+    const seenCursors = new Set<string>();
     let after: string | null = null;
 
     for (let page = 1; page <= SHOPIFY_WEBHOOK_SUBSCRIPTION_MAX_PAGES; page++) {
       const response: ShopifyGraphqlResponse<ShopifyWebhookSubscriptionsData> = await this.callGraphql<ShopifyWebhookSubscriptionsData>({
         shopDomain: input.shopDomain,
         accessToken: input.accessToken,
+        policy: input.sandbox ? "sandbox-read" : "standard",
         payload: {
           query: WEBHOOK_SUBSCRIPTIONS_QUERY,
           variables: {
             first: SHOPIFY_WEBHOOK_SUBSCRIPTION_PAGE_SIZE,
             after,
-            topics: input.topics,
+            // Inspect all subscriptions visible to this grant. This cannot
+            // attest to app-level registrations outside this query.
+            topics: input.sandbox ? null : input.expected.map(subscription => subscription.topic),
           },
         },
       });
       const connection: ShopifyWebhookSubscriptionsData["webhookSubscriptions"] = response.data?.webhookSubscriptions;
+      if (input.sandbox) validateSandboxPage(connection, input.expected, subscriptions, seenCursors);
       for (const node of connection?.nodes ?? []) {
         if (node.id && node.topic && node.uri) {
           subscriptions.push({
@@ -185,6 +252,7 @@ export class ShopifyDropshipWebhookSubscriptionProvider implements DropshipStore
           { shopDomain: input.shopDomain, retryable: true },
         );
       }
+      if (input.sandbox) seenCursors.add(after);
     }
 
     throw new DropshipError(
@@ -199,10 +267,14 @@ export class ShopifyDropshipWebhookSubscriptionProvider implements DropshipStore
     accessToken: string;
     topic: ShopifyWebhookTopic;
     uri: string;
-  }): Promise<void> {
+    sandbox: boolean;
+  }): Promise<Subscription | undefined> {
     const response = await this.callGraphql<ShopifyWebhookSubscriptionCreateData>({
       shopDomain: input.shopDomain,
       accessToken: input.accessToken,
+      // A lost response may follow a successful write. A new setup attempt
+      // must read the subscriptions again before creating anything.
+      policy: input.sandbox ? "sandbox-create" : "standard",
       payload: {
         query: WEBHOOK_SUBSCRIPTION_CREATE_MUTATION,
         variables: {
@@ -214,6 +286,14 @@ export class ShopifyDropshipWebhookSubscriptionProvider implements DropshipStore
       },
     });
     const result = response.data?.webhookSubscriptionCreate;
+    if (input.sandbox) {
+      const created = sandboxSubscription.safeParse(result?.webhookSubscription);
+      if (!Array.isArray(result?.userErrors) || result.userErrors.length !== 0 || !created.success
+          || created.data.topic !== input.topic || created.data.uri !== input.uri) {
+        invalidSandboxSubscription();
+      }
+      return created.data;
+    }
     const userErrors = result?.userErrors ?? [];
     if (userErrors.length > 0) {
       throw new DropshipError(
@@ -229,17 +309,20 @@ export class ShopifyDropshipWebhookSubscriptionProvider implements DropshipStore
         { topic: input.topic, uri: input.uri, retryable: true },
       );
     }
+    return undefined;
   }
 
   private async callGraphql<TData>(input: {
     shopDomain: string;
     accessToken: string;
+    policy: "standard" | "sandbox-read" | "sandbox-create";
     payload: {
       query: string;
       variables: Record<string, unknown>;
     };
   }): Promise<ShopifyGraphqlResponse<TData>> {
-    for (let attempt = 1; attempt <= SHOPIFY_MAX_ATTEMPTS; attempt++) {
+    const maxAttempts = input.policy === "sandbox-create" ? 1 : SHOPIFY_MAX_ATTEMPTS;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       let response: Response;
       try {
         response = await this.fetchImpl(`https://${input.shopDomain}/admin/api/${this.config.apiVersion}/graphql.json`, {
@@ -252,21 +335,21 @@ export class ShopifyDropshipWebhookSubscriptionProvider implements DropshipStore
           body: JSON.stringify(input.payload),
         });
       } catch (error) {
-        if (attempt < SHOPIFY_MAX_ATTEMPTS) {
+        if (attempt < maxAttempts) {
           await delay(resolveRetryDelayMs(null, attempt));
           continue;
         }
         throw new DropshipError(
           "DROPSHIP_SHOPIFY_WEBHOOK_SUBSCRIPTION_NETWORK_ERROR",
           "Shopify webhook subscription setup failed before receiving an HTTP response.",
-          { retryable: true, cause: formatUnknownError(error) },
+          input.policy === "standard" ? { retryable: true, cause: formatUnknownError(error) } : { retryable: true },
         );
       }
 
       const text = await response.text();
       if (!response.ok) {
         const retryable = response.status === 429 || response.status >= 500;
-        if (retryable && attempt < SHOPIFY_MAX_ATTEMPTS) {
+        if (retryable && attempt < maxAttempts) {
           await delay(resolveRetryDelayMs(response, attempt));
           continue;
         }
@@ -276,12 +359,16 @@ export class ShopifyDropshipWebhookSubscriptionProvider implements DropshipStore
           {
             retryable,
             status: response.status,
-            body: text.slice(0, 1000),
+            ...(input.policy === "standard" ? { body: text.slice(0, 1000) } : {}),
           },
         );
       }
 
       const parsed = parseShopifyGraphqlResponse<TData>(text);
+      if (input.policy !== "standard" && (!parsed?.data
+          || (parsed.errors !== undefined && (!Array.isArray(parsed.errors) || parsed.errors.length > 0)))) {
+        invalidSandboxSubscription();
+      }
       if (parsed.errors?.length) {
         throw new DropshipError(
           "DROPSHIP_SHOPIFY_WEBHOOK_SUBSCRIPTION_GRAPHQL_ERROR",

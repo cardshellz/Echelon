@@ -18,6 +18,7 @@ export interface DropshipOrderIntakeSourceStoreConnection {
   platform: DropshipSourcePlatform;
   shopDomain: string | null;
   status: string;
+  setupStatus?: string;
   /** Older Shopify grants predate the plan check. */
   partnerDevelopment?: boolean;
   accessTokenRef: string | null;
@@ -75,9 +76,9 @@ export class PgDropshipOrderIntakeSourceRepository implements DropshipOrderIntak
     shopDomain: string,
   ): Promise<DropshipOrderIntakeSourceStoreConnection | null> {
     const result = await this.dbPool.query<StoreConnectionRow & {
-      token_metadata: unknown; access_token_ref: string | null; external_account_id: string | null;
+      token_metadata: unknown; access_token_ref: string | null; external_account_id: string | null; setup_status: string;
     }>(
-      `SELECT id, vendor_id, platform, shop_domain, status, access_token_ref, external_account_id,
+      `SELECT id, vendor_id, platform, shop_domain, status, setup_status, access_token_ref, external_account_id,
               config -> 'tokenMetadata' AS token_metadata
        FROM dropship.dropship_store_connections
        WHERE platform = 'shopify'
@@ -109,6 +110,7 @@ export class PgDropshipOrderIntakeSourceRepository implements DropshipOrderIntak
       platform: row.platform,
       shopDomain: row.shop_domain,
       status: row.status,
+      setupStatus: row.setup_status,
       partnerDevelopment: parseShopifyIntakePlan(row.token_metadata, row.id),
       accessTokenRef: row.access_token_ref,
       externalAccountId: row.external_account_id,

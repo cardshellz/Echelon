@@ -91,6 +91,44 @@ describe("dropship store connection domain", () => {
 });
 
 describe("PgDropshipStoreConnectionRepository", () => {
+  describe("sandbox Shopify setup results", () => {
+    beforeEach(() => { vi.stubEnv("DROPSHIP_REQUIRE_SANDBOX", "true"); });
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    for (const outcome of ["success", "failure"]) {
+      it.each([
+        { expectedAccessTokenRef: "previous-ref", status: "connected" },
+        { expectedAccessTokenRef: undefined, status: "connected" },
+        { expectedAccessTokenRef: "access-ref", status: "disconnected" },
+      ])("rolls back a stale or unproven " + outcome + " under the connection lock %#", async change => {
+        const row = makeStoreConnectionRow({ platform: "shopify", status: change.status, setup_status: "pending" });
+        const query = vi.fn(async (sql: string, _params?: unknown[]) => ({
+          rows: sql.includes("FOR UPDATE") ? [row] : [],
+        }));
+        const release = vi.fn();
+        const repository = new PgDropshipStoreConnectionRepository({
+          connect: async () => ({ query, release }),
+        } as unknown as Pool);
+        const input = {
+          vendorId: 10, storeConnectionId: 20, platform: "shopify" as const,
+          expectedAccessTokenRef: change.expectedAccessTokenRef,
+        };
+        const operation = outcome === "success"
+          ? repository.recordPostConnectSetupSucceeded({ ...input, completedAt: now })
+          : repository.recordPostConnectSetupFailed({
+              ...input, failedAt: now, message: "setup failed", errorCode: "SETUP_FAILED", retryable: false,
+            });
+        await expect(operation).rejects.toMatchObject({
+          code: "DROPSHIP_STORE_OAUTH_TARGET_CHANGED", context: { retryable: false },
+        });
+        expect(query.mock.calls).toEqual([
+          ["BEGIN"], [expect.stringMatching(/access_token_ref[\s\S]*FOR UPDATE/), [10, 20]], ["ROLLBACK"],
+        ]);
+        expect(release).toHaveBeenCalledTimes(1);
+      });
+    }
+  });
+
   it("counts unhealthy launch-blocking connections as active store slots", async () => {
     const queries: Array<{ sql: string; params: unknown[] }> = [];
     const release = () => undefined;
@@ -435,7 +473,11 @@ describe("DropshipStoreConnectionService", () => {
     shopifyOAuthProvider = new FakeOAuthProvider("shopify");
     logs = [];
     dropshipOmsWarehouses = { enabledWarehouseIds: [3], listEnabledWarehouseIds: vi.fn(async () => dropshipOmsWarehouses.enabledWarehouseIds) };
-    service = new DropshipStoreConnectionService({
+    service = makeService(postConnectProvider);
+  });
+
+  function makeService(setup?: FakePostConnectProvider) {
+    return new DropshipStoreConnectionService({
       vendorProvisioning: vendorProvisioning as unknown as DropshipVendorProvisioningService,
       repository,
       dropshipOmsWarehouses,
@@ -445,7 +487,7 @@ describe("DropshipStoreConnectionService", () => {
       },
       stateSigner,
       tokenCipher: new FakeTokenCipher(),
-      postConnectProvider,
+      postConnectProvider: setup,
       notificationSender,
       clock: { now: () => now },
       logger: {
@@ -455,7 +497,7 @@ describe("DropshipStoreConnectionService", () => {
       },
       disconnectGraceHours: 72,
     });
-  });
+  }
 
   it("starts OAuth with signed vendor state and normalized shop domain", async () => {
     const result = await service.startOAuth("member-1", {
@@ -1216,6 +1258,78 @@ describe("DropshipStoreConnectionService", () => {
 
     expect(shopifyOAuthProvider.exchangeCalls).toHaveLength(0);
     expect(repository.lastConnectInput).toBeNull();
+  });
+
+  describe("sandbox Shopify OAuth completion", () => {
+    const errorCode = "DROPSHIP_SHOPIFY_SANDBOX_WEBHOOK_INVALID";
+    const callback = { state: "signed", code: "auth-code", platform: "shopify", shop: "vendor-test.myshopify.com" } as const;
+
+    beforeEach(() => {
+      vi.stubEnv("DROPSHIP_REQUIRE_SANDBOX", "true");
+      vi.stubEnv("DROPSHIP_SANDBOX_ORIGIN", "https://echelon.fixture.test");
+      stateSigner.payload = {
+        version: 1, vendorId: 10, memberId: "member-1", platform: "shopify", shopDomain: callback.shop,
+        nonce: "nonce", issuedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 60000).toISOString(),
+        returnTo: "/settings",
+      };
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+      expect(JSON.stringify(logs)).not.toContain("shopify-access-ref");
+    });
+
+    it("requires a setup provider before exchange", async () => {
+      await expect(makeService().completeOAuthCallback(callback)).rejects.toMatchObject({ code: errorCode });
+      expect(shopifyOAuthProvider.exchangeCalls).toHaveLength(0);
+      expect(repository.lastConnectInput).toBeNull();
+    });
+
+    it("binds the ready result to the sealed access reference without returning it", async () => {
+      const success = vi.spyOn(repository, "recordPostConnectSetupSucceeded");
+      const result = await service.completeOAuthCallback(callback);
+      expect(success).toHaveBeenCalledExactlyOnceWith({
+        vendorId: 10, storeConnectionId: 20, platform: "shopify", completedAt: now,
+        expectedAccessTokenRef: "shopify-access-ref",
+      });
+      expect(result.connection).toMatchObject({ launchReady: true, setupStatus: "ready" });
+      expect(JSON.stringify(result)).not.toContain("shopify-access-ref");
+      expect(postConnectProvider.calls[0]).not.toHaveProperty("expectedAccessTokenRef");
+    });
+
+    it.each([true, false])("refuses a provider failure even if recording it fails (%s)", async failWrite => {
+      const failed = vi.spyOn(repository, "recordPostConnectSetupFailed");
+      if (failWrite) failed.mockRejectedValueOnce(new Error("shopify-access-ref"));
+      postConnectProvider.error = new Error("shopify-access-ref");
+      await expect(service.completeOAuthCallback(callback)).rejects.toMatchObject({ code: errorCode });
+      expect(failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        expectedAccessTokenRef: "shopify-access-ref", errorCode,
+      }));
+      expect(failed.mock.calls[0][0].message).not.toContain("shopify-access-ref");
+      expect(repository.connections[0].setupStatus).toBe(failWrite ? "pending" : "attention_required");
+    });
+
+    it("does not record a second result or report success when the setup proof cannot be saved", async () => {
+      vi.spyOn(repository, "recordPostConnectSetupSucceeded").mockRejectedValueOnce(new Error("shopify-access-ref"));
+      const failed = vi.spyOn(repository, "recordPostConnectSetupFailed");
+      await expect(service.completeOAuthCallback(callback)).rejects.toMatchObject({ code: errorCode });
+      expect(failed).not.toHaveBeenCalled();
+      expect(repository.connections[0].setupStatus).toBe("pending");
+    });
+
+    it("redirects to a safe failure when another blocker prevents readiness", async () => {
+      vi.spyOn(repository, "recordPostConnectSetupSucceeded").mockResolvedValueOnce(makeConnection({
+        platform: "shopify", setupStatus: "attention_required", launchReady: false,
+      }));
+      const redirect = vi.fn();
+      const req = { query: callback, session: { dropship: { memberId: "member-1" } } };
+      await handleDropshipOAuthCallback(req as unknown as Request, { redirect } as unknown as ExpressResponse,
+        { kind: "portal", service });
+      expect(redirect).toHaveBeenCalledExactlyOnceWith(
+        "https://echelon.fixture.test/dropship-portal/settings?storeConnection=error&error=" + errorCode,
+      );
+      expect(postConnectProvider.calls).toHaveLength(1);
+    });
   });
 
   it("runs post-connect setup with the live access token after the store is persisted", async () => {

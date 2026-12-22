@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "crypto";
 import { DropshipError } from "../domain/errors";
+import { requireDropshipSandbox } from "../domain/dropship-sandbox";
 import {
   DROPSHIP_OAUTH_STATE_TTL_MINUTES,
   DROPSHIP_STORE_DISCONNECT_GRACE_HOURS,
@@ -270,12 +271,14 @@ export interface DropshipStoreConnectionRepository {
     };
   }): Promise<DropshipObservedProviderAccountClaimResult>;
   recordPostConnectSetupSucceeded(input: {
+    expectedAccessTokenRef?: string;
     vendorId: number;
     storeConnectionId: number;
     platform: DropshipSupportedStorePlatform;
     completedAt: Date;
   }): Promise<DropshipStoreConnectionProfile>;
   recordPostConnectSetupFailed(input: {
+    expectedAccessTokenRef?: string;
     vendorId: number;
     storeConnectionId: number;
     platform: DropshipSupportedStorePlatform;
@@ -578,6 +581,8 @@ export class DropshipStoreConnectionService {
       });
     }
 
+    const sandboxShopify = platform === "shopify" && requireDropshipSandbox();
+    if (sandboxShopify && !this.deps.postConnectProvider) throw sandboxSetupError();
     const vendor = (await this.deps.vendorProvisioning.provisionForMember(state.memberId)).vendor;
     if (vendor.vendorId !== state.vendorId) {
       throw new DropshipError("DROPSHIP_STORE_OAUTH_VENDOR_MISMATCH", "Store authorization state does not match vendor.");
@@ -701,6 +706,8 @@ export class DropshipStoreConnectionService {
         : []),
     ];
 
+    const accessTokenRef = tokenRecords[0].tokenRef;
+    if (sandboxShopify && !accessTokenRef?.trim()) throw sandboxSetupError();
     let connection = await this.deps.repository.connectStore({
       vendorId: vendor.vendorId,
       platform,
@@ -710,7 +717,7 @@ export class DropshipStoreConnectionService {
       externalAccountVerifiedAt: persistedIdentity.externalAccountVerifiedAt,
       externalDisplayName: persistedIdentity.externalDisplayName,
       shopDomain: state.shopDomain,
-      accessTokenRef: tokenRecords[0].tokenRef,
+      accessTokenRef,
       refreshTokenRef: tokenRecords.find((record) => record.tokenKind === "refresh")?.tokenRef ?? null,
       tokenExpiresAt: grant.accessTokenExpiresAt,
       tokenRecords,
@@ -744,6 +751,7 @@ export class DropshipStoreConnectionService {
     });
 
     connection = await this.runPostConnectSetup({
+      expectedAccessTokenRef: sandboxShopify ? accessTokenRef : undefined,
       connection,
       vendorId: vendor.vendorId,
       storeConnectionId: connection.storeConnectionId,
@@ -754,10 +762,7 @@ export class DropshipStoreConnectionService {
       connectedAt: now,
     });
 
-    return {
-      connection,
-      returnTo: state.returnTo,
-    };
+    return { connection, returnTo: state.returnTo };
   }
 
   resolveOAuthCallbackReturnTo(state: string): string | null {
@@ -1048,6 +1053,7 @@ export class DropshipStoreConnectionService {
   private async runPostConnectSetup(
     input: Parameters<DropshipStoreConnectionPostConnectProvider["afterStoreConnected"]>[0] & {
       connection: DropshipStoreConnectionProfile;
+      expectedAccessTokenRef?: string;
     },
   ): Promise<DropshipStoreConnectionProfile> {
     if (!this.deps.postConnectProvider) {
@@ -1064,19 +1070,9 @@ export class DropshipStoreConnectionService {
         accessToken: input.accessToken,
         connectedAt: input.connectedAt,
       });
-      const connection = await this.recordPostConnectSetupSucceededSafely(input);
-      this.deps.logger.info({
-        code: "DROPSHIP_STORE_POST_CONNECT_SETUP_COMPLETED",
-        message: "Dropship store post-connect setup completed.",
-        context: {
-          vendorId: input.vendorId,
-          storeConnectionId: input.storeConnectionId,
-          platform: input.platform,
-        },
-      });
-      return connection;
     } catch (error) {
-      const connection = await this.recordPostConnectSetupFailedSafely(input, error);
+      const failure = input.expectedAccessTokenRef ? sandboxSetupError() : error;
+      const connection = await this.recordPostConnectSetupFailedSafely(input, failure);
       this.deps.logger.warn({
         code: "DROPSHIP_STORE_POST_CONNECT_SETUP_FAILED",
         message: "Dropship store post-connect setup failed after the connection was persisted.",
@@ -1084,14 +1080,33 @@ export class DropshipStoreConnectionService {
           vendorId: input.vendorId,
           storeConnectionId: input.storeConnectionId,
           platform: input.platform,
-          cause: formatDropshipStoreConnectionSetupError(error),
+          cause: formatDropshipStoreConnectionSetupError(failure),
         },
       });
+      if (input.expectedAccessTokenRef) throw failure;
       return connection;
     }
+    // Persistence errors are not evidence of a failed provider operation.
+    const connection = await this.recordPostConnectSetupSucceededSafely(input);
+    if (input.expectedAccessTokenRef && (connection?.launchReady !== true || connection.setupStatus !== "ready"
+        || connection.vendorId !== input.vendorId || connection.storeConnectionId !== input.storeConnectionId
+        || connection.platform !== input.platform)) {
+      throw sandboxSetupError();
+    }
+    this.deps.logger.info({
+      code: "DROPSHIP_STORE_POST_CONNECT_SETUP_COMPLETED",
+      message: "Dropship store post-connect setup completed.",
+      context: {
+        vendorId: input.vendorId,
+        storeConnectionId: input.storeConnectionId,
+        platform: input.platform,
+      },
+    });
+    return connection;
   }
 
   private async recordPostConnectSetupSucceededSafely(input: {
+    expectedAccessTokenRef?: string;
     connection: DropshipStoreConnectionProfile;
     vendorId: number;
     storeConnectionId: number;
@@ -1099,6 +1114,7 @@ export class DropshipStoreConnectionService {
   }): Promise<DropshipStoreConnectionProfile> {
     try {
       return await this.deps.repository.recordPostConnectSetupSucceeded({
+        expectedAccessTokenRef: input.expectedAccessTokenRef,
         vendorId: input.vendorId,
         storeConnectionId: input.storeConnectionId,
         platform: input.platform,
@@ -1112,15 +1128,17 @@ export class DropshipStoreConnectionService {
           vendorId: input.vendorId,
           storeConnectionId: input.storeConnectionId,
           platform: input.platform,
-          cause: formatDropshipStoreConnectionSetupError(error),
+          cause: formatDropshipStoreConnectionSetupError(input.expectedAccessTokenRef ? sandboxSetupError() : error),
         },
       });
+      if (input.expectedAccessTokenRef) throw sandboxSetupError();
       return input.connection;
     }
   }
 
   private async recordPostConnectSetupFailedSafely(
     input: {
+      expectedAccessTokenRef?: string;
       connection: DropshipStoreConnectionProfile;
       vendorId: number;
       storeConnectionId: number;
@@ -1130,6 +1148,7 @@ export class DropshipStoreConnectionService {
   ): Promise<DropshipStoreConnectionProfile> {
     try {
       return await this.deps.repository.recordPostConnectSetupFailed({
+        expectedAccessTokenRef: input.expectedAccessTokenRef,
         vendorId: input.vendorId,
         storeConnectionId: input.storeConnectionId,
         platform: input.platform,
@@ -1147,7 +1166,7 @@ export class DropshipStoreConnectionService {
           storeConnectionId: input.storeConnectionId,
           platform: input.platform,
           setupFailure: formatDropshipStoreConnectionSetupError(error),
-          persistenceFailure: formatDropshipStoreConnectionSetupError(recordError),
+          persistenceFailure: formatDropshipStoreConnectionSetupError(input.expectedAccessTokenRef ? sandboxSetupError() : recordError),
         },
       });
       return input.connection;
@@ -1212,6 +1231,11 @@ function normalizeDefaultWarehouseId(value: number | null): number | null {
     );
   }
   return value;
+}
+
+function sandboxSetupError(): DropshipError {
+  return new DropshipError("DROPSHIP_SHOPIFY_SANDBOX_WEBHOOK_INVALID",
+    "Shopify sandbox setup could not be verified.", { retryable: false });
 }
 
 function formatDropshipStoreConnectionSetupError(error: unknown): Record<string, unknown> {

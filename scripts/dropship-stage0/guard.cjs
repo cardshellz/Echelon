@@ -17,6 +17,11 @@ if (database.hostname !== host || !database.port || database.protocol !== "postg
   throw new Error("STAGE0_INVALID_DATABASE");
 }
 const databasePort = Number(database.port);
+// Only the compiled-host test parent binds a second receiver. Pin it before
+// importing the bundle so later configuration changes cannot redirect mail.
+const mailboxPort = web ? Number(process.env.DROPSHIP_SANDBOX_SMTP_PORT) : null;
+if (web && (!Number.isInteger(mailboxPort) || mailboxPort < 1024 || mailboxPort > 65535
+    || mailboxPort === databasePort)) throw new Error("STAGE0_INVALID_MAILBOX");
 const listeners = new Set();
 const probes = new AsyncLocalStorage();
 const record = event => appendFileSync(audit, JSON.stringify(event) + "\n");
@@ -32,7 +37,7 @@ function block(target, keys, transport) {
   }
 }
 
-// Only this fork's own ephemeral HTTP fixtures and the runner's database are reachable.
+// Only the test listeners and the runner's database are reachable.
 // Do not delegate the original mutable options, DNS lookup override or socket path.
 const listen = net.Server.prototype.listen;
 net.Server.prototype.listen = function (port, address, callback) {
@@ -59,8 +64,9 @@ net.Socket.prototype.connect = function (...args) {
   const port = Number(object ? options.port : options);
   const address = object ? options.host : second;
   const callback = object ? second : third;
-  if (address !== host || options?.path || (port !== databasePort && !listeners.has(port))) return deny("tcp");
-  record({ decision: "local", transport: port === databasePort ? "postgres" : "fixture" });
+  if (address !== host || options?.path || (port !== databasePort && port !== mailboxPort && !listeners.has(port))) return deny("tcp");
+  const transport = port === databasePort ? "postgres" : port === mailboxPort ? "mailbox" : "fixture";
+  record({ decision: "local", transport });
   return connect.call(this, port, host, callback);
 };
 const originalFetch = globalThis.fetch;

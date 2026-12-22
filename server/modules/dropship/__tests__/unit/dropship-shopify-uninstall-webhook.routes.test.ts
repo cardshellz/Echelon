@@ -192,6 +192,7 @@ describe("sandbox Shopify inbound isolation", () => {
     fetchImpl.mockReset().mockResolvedValue(Response.json({ data: { shop: adminShop, order: adminOrder } }));
     source.findShopifyStoreConnectionByShopDomain = lookup.mockReset().mockResolvedValue({
       vendorId: 10, storeConnectionId: 22, platform: "shopify", shopDomain: shop, status: "connected",
+      setupStatus: "ready",
       accessTokenRef: grant.accessTokenRef, externalAccountId: grant.externalAccountId, partnerDevelopment: true,
     });
     recordMarketplaceOrder.mockReset().mockResolvedValue({
@@ -298,7 +299,7 @@ describe("sandbox Shopify inbound isolation", () => {
 
   it("rejects the same signed order replayed against the other approved shop where it does not exist", async () => {
     const other = { vendorId: 11, storeConnectionId: 33, shopDomain: second };
-    lookup.mockResolvedValue({ ...other, platform: "shopify", status: "connected",
+    lookup.mockResolvedValue({ ...other, platform: "shopify", status: "connected", setupStatus: "ready",
       accessTokenRef: grant.accessTokenRef, externalAccountId: "9007199254740993", partnerDevelopment: true });
     loadForStoreConnection.mockResolvedValue({ ...grant, ...other, externalAccountId: "9007199254740993" });
     fetchImpl.mockResolvedValue(Response.json({ data: {
@@ -327,6 +328,22 @@ describe("sandbox Shopify inbound isolation", () => {
     lookup.mockResolvedValue({ ...grant, shopDomain: second });
     expect((await post("orders/paid", order)).status).toBe(403);
     expect(loadForStoreConnection).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expectNoWrites();
+  });
+
+  it.each(["pending", "attention_required", undefined])("defers intake before opening a grant with setup %s", async setupStatus => {
+    lookup.mockResolvedValue({ ...grant, setupStatus, partnerDevelopment: true });
+    const result = await post("orders/paid", order);
+    expect(result).toMatchObject({ status: 503, body: { error: { code: "DROPSHIP_SANDBOX_ORDER_CHECK_UNAVAILABLE" } } });
+    expect(loadForStoreConnection).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expectNoWrites();
+  });
+
+  it("does not send an order lookup with a grant that changed after store selection", async () => {
+    loadForStoreConnection.mockResolvedValue({ ...grant, accessTokenRef: "rotated" });
+    expect((await post("orders/paid", order)).status).toBe(503);
     expect(fetchImpl).not.toHaveBeenCalled();
     expectNoWrites();
   });

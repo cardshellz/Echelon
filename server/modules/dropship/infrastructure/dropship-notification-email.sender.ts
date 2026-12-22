@@ -1,4 +1,5 @@
-import { sendEmail } from "../../notifications/email-delivery.api";
+import { invalidSandboxEmail, sendDropshipEmail } from "./dropship-email-delivery";
+import { requireDropshipSandbox } from "../domain/dropship-sandbox";
 import type { DropshipNotificationEmailSender } from "../application/dropship-notification-service";
 
 /**
@@ -15,7 +16,11 @@ export class SmtpDropshipNotificationEmailSender implements DropshipNotification
     message: string | null;
     payload: Record<string, unknown>;
   }): Promise<void> {
-    await sendEmail({
+    if (requireDropshipSandbox() && (typeof input.title !== "string"
+      || (input.message !== null && typeof input.message !== "string"))) {
+      throw invalidSandboxEmail();
+    }
+    await sendDropshipEmail({
       to: input.toEmail,
       subject: input.title,
       text: buildTextBody(input),

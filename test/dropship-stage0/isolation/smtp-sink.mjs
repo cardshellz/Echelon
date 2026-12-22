@@ -11,6 +11,32 @@ const maxBytes = 64 * 1024;
 
 export async function withMailSink(run, route = "mail") {
   if (!globalThis.stage0Guard) throw new Error("STAGE0_GUARD_REQUIRED");
+  return withReceiver(run, {
+    recipient, authenticate: true,
+    record: outcome => globalThis.stage0Guard.receipt(route, "SMTP", outcome),
+  });
+}
+
+// The compiled app connects to this test parent's private socket. Only the
+// expected synthetic envelope is accepted. Never persist the message or code.
+export async function withVerificationMailbox(run) {
+  const outcomes = [];
+  const target = "vendor-b@stage0.invalid";
+  await withReceiver(async ({ receipts, env }) => {
+    function nextVerificationCode() {
+      const message = receipts.shift();
+      const code = message?.data?.replace(/=\r\n/g, "").match(/verification code is ([0-9]{6})\./)?.[1];
+      if (message?.status !== "accepted" || !code) throw new Error("Missing G02 verification message");
+      return code;
+    }
+    await run({ port: env.SMTP_PORT, nextVerificationCode });
+    if (receipts.length || outcomes.length !== 2 || outcomes.some(outcome => outcome !== "captured")) {
+      throw new Error("Unexpected G02 verification deliveries");
+    }
+  }, { recipient: target, authenticate: false, record: outcome => outcomes.push(outcome) });
+}
+
+async function withReceiver(run, { recipient, authenticate, record }) {
   const sockets = new Set();
   const receipts = [];
   const failures = [];
@@ -34,8 +60,8 @@ export async function withMailSink(run, route = "mail") {
         const line = buffer.slice(0, end);
         buffer = buffer.slice(end + 2);
         if (state === "hello" && /^EHLO \S+$/.test(line)) {
-          state = "auth";
-          socket.write("250-stage0.invalid\r\n250 AUTH PLAIN\r\n");
+          state = authenticate ? "auth" : "from";
+          socket.write(authenticate ? "250-stage0.invalid\r\n250 AUTH PLAIN\r\n" : "250 stage0.invalid\r\n");
         } else if (state === "auth" && line === "AUTH PLAIN " + auth) {
           state = "from";
           socket.write("235 Authenticated\r\n");
@@ -46,7 +72,7 @@ export async function withMailSink(run, route = "mail") {
           state = "data";
           socket.write("250 Recipient OK\r\n");
         } else if (state === "recipient" && line.startsWith("RCPT TO:")) {
-          globalThis.stage0Guard.receipt(route, "SMTP", "wrong_target");
+          record("wrong_target");
           receipts.push({ status: "recipient_refused" });
           return socket.end("550 Recipient refused\r\n");
         } else if (state === "data" && line === "DATA") {
@@ -56,7 +82,7 @@ export async function withMailSink(run, route = "mail") {
           if (line !== ".") lines.push(line);
           else {
             state = "done";
-            globalThis.stage0Guard.receipt(route, "SMTP", "captured");
+            record("captured");
             receipts.push({ status: "accepted", data: lines.join("\r\n") });
             socket.write("250 Captured locally\r\n");
           }

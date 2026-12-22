@@ -64,7 +64,7 @@ globalThis.fetch = async (input, init) => {
     guard.receipt("shopify-identity", "POST", "captured");
     return Response.json({ data: { shop } });
   }
-  if (fixture.vendor === "b" && query === topicsQuery && matches({ first: 100, after: null, topics: Object.keys(paths) })) {
+  if (fixture.vendor === "b" && query === topicsQuery && matches({ first: 100, after: null, topics: null })) {
     guard.receipt("shopify-topics", "POST", "captured");
     return subscriptions();
   }

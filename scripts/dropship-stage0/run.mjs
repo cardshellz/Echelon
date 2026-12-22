@@ -24,6 +24,7 @@ const required = [
   "server/modules/dropship/__tests__/unit/dropship-direct-subscription-service.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-marketplace-sandbox.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-sandbox-host.test.ts",
+  "server/modules/dropship/__tests__/unit/dropship-sandbox-email.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-shopify-webhook-security.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-shopify-order-webhook.routes.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-sandbox-callbacks.routes.test.ts",

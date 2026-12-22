@@ -17,6 +17,7 @@ import {
   type DropshipSupportedStorePlatform,
 } from "../domain/store-connection";
 import { DropshipError } from "../domain/errors";
+import { requireDropshipSandbox } from "../domain/dropship-sandbox";
 import { claimSingleUseNoncePgQuery } from "../../../infrastructure/idempotency-keys.repository";
 import { ensureDefaultListingConfigWithClient } from "./dropship-listing-config.repository";
 import { hasOpenStoreSetupBlockers } from "./dropship-store-setup-blockers";
@@ -396,30 +397,13 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
     }
   }
 
-  async recordPostConnectSetupSucceeded(input: {
-    vendorId: number;
-    storeConnectionId: number;
-    platform: DropshipSupportedStorePlatform;
-    completedAt: Date;
-  }): Promise<DropshipStoreConnectionProfile> {
+  async recordPostConnectSetupSucceeded(
+    input: Parameters<DropshipStoreConnectionRepository["recordPostConnectSetupSucceeded"]>[0],
+  ): Promise<DropshipStoreConnectionProfile> {
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
-      const existing = await findConnectionByIdForUpdate(client, input.vendorId, input.storeConnectionId);
-      if (!existing) {
-        throw new DropshipError("DROPSHIP_STORE_CONNECTION_NOT_FOUND", "Dropship store connection was not found.", {
-          vendorId: input.vendorId,
-          storeConnectionId: input.storeConnectionId,
-        });
-      }
-      if (existing.platform !== input.platform) {
-        throw new DropshipError("DROPSHIP_STORE_CONNECTION_PLATFORM_MISMATCH", "Dropship store connection platform did not match.", {
-          vendorId: input.vendorId,
-          storeConnectionId: input.storeConnectionId,
-          expectedPlatform: input.platform,
-          actualPlatform: existing.platform,
-        });
-      }
+      const existing = await lockPostConnectGrant(client, input);
 
       await upsertPostConnectSetupCheck(client, {
         vendorId: input.vendorId,
@@ -463,33 +447,13 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
     }
   }
 
-  async recordPostConnectSetupFailed(input: {
-    vendorId: number;
-    storeConnectionId: number;
-    platform: DropshipSupportedStorePlatform;
-    errorCode: string;
-    message: string;
-    retryable: boolean;
-    failedAt: Date;
-  }): Promise<DropshipStoreConnectionProfile> {
+  async recordPostConnectSetupFailed(
+    input: Parameters<DropshipStoreConnectionRepository["recordPostConnectSetupFailed"]>[0],
+  ): Promise<DropshipStoreConnectionProfile> {
     const client = await this.dbPool.connect();
     try {
       await client.query("BEGIN");
-      const existing = await findConnectionByIdForUpdate(client, input.vendorId, input.storeConnectionId);
-      if (!existing) {
-        throw new DropshipError("DROPSHIP_STORE_CONNECTION_NOT_FOUND", "Dropship store connection was not found.", {
-          vendorId: input.vendorId,
-          storeConnectionId: input.storeConnectionId,
-        });
-      }
-      if (existing.platform !== input.platform) {
-        throw new DropshipError("DROPSHIP_STORE_CONNECTION_PLATFORM_MISMATCH", "Dropship store connection platform did not match.", {
-          vendorId: input.vendorId,
-          storeConnectionId: input.storeConnectionId,
-          expectedPlatform: input.platform,
-          actualPlatform: existing.platform,
-        });
-      }
+      const existing = await lockPostConnectGrant(client, input);
 
       await upsertPostConnectSetupCheck(client, {
         vendorId: input.vendorId,
@@ -1054,6 +1018,41 @@ function assertOAuthMutationTarget(
       { storeConnectionId: input.targetStoreConnectionId },
     );
   }
+}
+
+// Provider work runs outside the transaction. A reconnect or uninstall can
+// supersede either outcome before we acquire the row lock.
+async function lockPostConnectGrant(
+  client: PoolClient,
+  input: {
+    vendorId: number;
+    storeConnectionId: number;
+    platform: DropshipSupportedStorePlatform;
+    expectedAccessTokenRef?: string;
+  },
+): Promise<StoreConnectionRow> {
+  const existing = await findConnectionByIdForUpdate(client, input.vendorId, input.storeConnectionId);
+  if (!existing) {
+    throw new DropshipError("DROPSHIP_STORE_CONNECTION_NOT_FOUND", "Dropship store connection was not found.", {
+      vendorId: input.vendorId,
+      storeConnectionId: input.storeConnectionId,
+    });
+  }
+  if (existing.platform !== input.platform) {
+    throw new DropshipError("DROPSHIP_STORE_CONNECTION_PLATFORM_MISMATCH", "Dropship store connection platform did not match.", {
+      vendorId: input.vendorId,
+      storeConnectionId: input.storeConnectionId,
+      expectedPlatform: input.platform,
+      actualPlatform: existing.platform,
+    });
+  }
+  if (input.platform === "shopify" && (input.expectedAccessTokenRef !== undefined || requireDropshipSandbox())
+      && (existing.status !== "connected" || !input.expectedAccessTokenRef?.trim()
+        || existing.access_token_ref !== input.expectedAccessTokenRef)) {
+    throw new DropshipError("DROPSHIP_STORE_OAUTH_TARGET_CHANGED",
+      "Shopify authorization changed before setup could be recorded.", { retryable: false });
+  }
+  return existing;
 }
 
 async function findConnectionByIdForUpdate(
