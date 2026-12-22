@@ -203,9 +203,9 @@ export type CreatePurchaseOrderInternalOptions = {
 
 export const EDITABLE_STATUSES = new Set(["draft"]);
 // Broader set for amending existing lines (cost corrections, qty adjustments) — any non-terminal state
-export const LINE_AMENDABLE_STATUSES = new Set(["draft", "pending_approval", "approved", "sent", "acknowledged", "partially_received"]);
+export const LINE_AMENDABLE_STATUSES = new Set(["draft", "pending_approval", "approved", "placed", "sent", "acknowledged", "partially_received"]);
 export const CANCELLABLE_FROM = new Set(["draft", "pending_approval", "approved"]);
-export const VOIDABLE_FROM = new Set(["sent", "acknowledged"]);
+export const VOIDABLE_FROM = new Set(["placed", "sent", "acknowledged"]);
 export const ACTIVE_RECEIPT_STATUSES = new Set(["draft", "open", "receiving", "verified"]);
 export const TERMINAL_DELIVERY_SCHEDULE_STATUSES = new Set(["received", "closed", "cancelled", "short_closed"]);
 export const PHYSICAL_LIFECYCLE_EVENTS: Partial<Record<PoPhysicalStatus, string>> = {

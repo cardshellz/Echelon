@@ -30,14 +30,14 @@ export type ReceivingLineStatus = typeof receivingLineStatusEnum[number];
 
 // PO status (legacy single-track — kept for back-compat)
 export const poStatusEnum = [
-  "draft", "pending_approval", "approved", "sent", "acknowledged",
+  "draft", "pending_approval", "approved", "placed", "sent", "acknowledged",
   "partially_received", "received", "closed", "cancelled",
 ] as const;
 export type PoStatus = typeof poStatusEnum[number];
 
-// PO dual-track: physical (goods-movement) status values (migration 0565)
+// Physical order progress. Placed records an existing order without a send.
 export const PO_PHYSICAL_STATUSES = [
-  "draft", "sent", "acknowledged", "shipped", "in_transit",
+  "draft", "placed", "sent", "acknowledged", "shipped", "in_transit",
   "arrived", "receiving", "received", "cancelled", "short_closed",
 ] as const;
 export type PoPhysicalStatus = typeof PO_PHYSICAL_STATUSES[number];
@@ -543,7 +543,7 @@ export const purchaseOrders = procurementSchema.table("purchase_orders", {
   // The legacy `status` column stays as a single-track aggregate for
   // back-compat with callers not yet updated to the dual-track model.
   //
-  // Physical values: draft | sent | acknowledged | shipped | in_transit |
+  // Physical values: draft | placed | sent | acknowledged | shipped | in_transit |
   //   arrived | receiving | received | cancelled | short_closed
   // Financial values: unbilled | invoiced | partially_paid | paid | disputed
   physicalStatus: varchar("physical_status", { length: 30 }).notNull().default("draft"),
@@ -2379,7 +2379,7 @@ export type PurchasingRecommendationPoHandoff = typeof purchasingRecommendationP
 //
 // event_type values emitted by the PO module today include:
 //   'created', 'submitted', 'approved', 'returned_to_draft',
-//   'sent_to_vendor', 'vendor_acknowledged', 'marked_shipped',
+//   'supplier_send_skipped', 'sent_to_vendor', 'vendor_acknowledged', 'marked_shipped',
 //   'marked_in_transit', 'marked_arrived', 'receiving_started',
 //   'received', 'closed', 'closed_short', 'cancelled',
 //   'delivery_schedule_updated',

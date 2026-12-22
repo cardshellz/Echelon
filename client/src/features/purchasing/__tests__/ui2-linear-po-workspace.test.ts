@@ -48,10 +48,10 @@ describe("UI-2 Linear PO Workspace & 1-Click Shipment Helpers", () => {
       ]);
     });
 
-    it("advances order to done and bills + shipping to current once PO is sent", () => {
+    it.each(["sent", "placed"])("advances order to done and bills + shipping to current once PO is %s", (status) => {
       const stages = computePoLinearStageStates({
-        poStatus: "sent",
-        physicalStatus: "sent",
+        poStatus: status,
+        physicalStatus: status,
         linesCount: 3,
         totalOrderedPieces: 10000,
         totalReceivedPieces: 0,

@@ -14,10 +14,12 @@ export async function readSupplierSource(tx: Tx, poId: number, vendorId: number)
   const history = await readPoCommitments(tx, poId);
   const handoffs = await tx.select({ id: purchasingRecommendationPoHandoffs.id }).from(purchasingRecommendationPoHandoffs)
     .where(eq(purchasingRecommendationPoHandoffs.purchaseOrderId, poId)).limit(1);
-  const sent = await tx.execute(sql`SELECT 1 FROM procurement.po_events
-    WHERE po_id=${poId} AND event_type IN ('sent','sent_to_vendor','acknowledged')
+  // Placing an existing order commits its supplier without dispatching a
+  // document. A later status change cannot erase that commitment.
+  const commitment = await tx.execute(sql`SELECT 1 FROM procurement.po_events
+    WHERE po_id=${poId} AND event_type IN ('sent','sent_to_vendor','acknowledged','vendor_acknowledged','supplier_send_skipped')
     UNION ALL SELECT 1 FROM procurement.po_email_outbox WHERE purchase_order_id=${poId} AND status IN ('sent','partially_sent')
-    UNION ALL SELECT 1 FROM procurement.po_dispatch_actions WHERE purchase_order_id=${poId} AND kind IN ('external','resolve_sent')
+    UNION ALL SELECT 1 FROM procurement.po_dispatch_actions WHERE purchase_order_id=${poId} AND kind IN ('external','resolve_sent','skip_sending')
     LIMIT 1`);
   const [vendor] = await tx.select().from(vendors).where(eq(vendors.id, vendorId)).for("share");
   const ids = [...new Set(lines.flatMap(line => line.productId === null ? [] : [line.productId]))];
@@ -32,7 +34,7 @@ export async function readSupplierSource(tx: Tx, poId: number, vendorId: number)
     .from(productVariants).where(inArray(productVariants.id, units)).orderBy(productVariants.id).for("share");
   const catalog = await tx.select().from(vendorProducts).where(and(eq(vendorProducts.vendorId, vendorId),
     inArray(vendorProducts.productId, ids), eq(vendorProducts.isActive, 1))).orderBy(vendorProducts.id).for("share");
-  return { header, lines, vendor, items, variants, catalog, history, sent: sent.rows.length > 0, recommendation: handoffs.length > 0 };
+  return { header, lines, vendor, items, variants, catalog, history, supplierCommitted: commitment.rows.length > 0, recommendation: handoffs.length > 0 };
 }
 
 export type SupplierSource = Awaited<ReturnType<typeof readSupplierSource>>;

@@ -21,10 +21,13 @@ describe("receiving source decisions before physical posting", () => {
       code: "RECEIVING_CLOSE_INTEGRITY_REVIEW_REQUIRED", issues: [expect.objectContaining({
         code: count ? "RECEIVING_SOURCE_AMBIGUOUS" : "RECEIVING_SOURCE_UNMATCHED", receivingLineId: 51 })] }) }));
   });
-  it.each([null,"cancelled"])("rejects missing or cancelled purchase source %s", (status) => {
+  it.each([null,"cancelled","approved"])("rejects an ineligible purchase source %s", (status) => {
     expect(() => resolveReceivingSources({ ...source(), purchaseStatus: status })).toThrow(/purchase is missing or cancelled/);
   });
-  it.each(["sent", "acknowledged", "partially_received", "received", "closed"])("preserves linked shipment source on purchase lifecycle %s", (status) => {
+  it("accepts a direct receipt against an already placed purchase", () => {
+    expect(resolveReceivingSources({ ...source(), purchaseStatus: "placed" })[0].purchaseOrderLineId).toBe(21);
+  });
+  it.each(["placed", "sent", "acknowledged", "partially_received", "received", "closed"])("preserves linked shipment source on purchase lifecycle %s", (status) => {
     const input = source(); input.purchaseStatus = status; input.inboundShipmentId = 1; input.shipmentStatus = "delivered";
     input.lines[0].purchaseOrderLineId = 21;
     input.shipmentLines = [{ id: 11, inboundShipmentId: 1, purchaseOrderId: 10, purchaseOrderLineId: 21 }];

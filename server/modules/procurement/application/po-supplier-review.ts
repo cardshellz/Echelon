@@ -60,7 +60,7 @@ export function reviewSupplierChange(source: SupplierSource, request: PoSupplier
   if (header.updatedAt.getTime() !== Date.parse(request.expectedUpdatedAt)) {
     reject("PO_SUPPLIER_STALE", "This order changed. Reload it and review the new supplier again.");
   }
-  if (source.history.length || source.sent || header.sentToVendorAt || header.vendorAckDate || source.recommendation ||
+  if (source.history.length || source.supplierCommitted || header.sentToVendorAt || header.vendorAckDate || source.recommendation ||
       !["draft", "pending_approval", "approved"].includes(header.status) || header.physicalStatus !== "draft" ||
       header.financialStatus !== "unbilled" || hasFulfilledLine(source.lines)) {
     reject("PO_SUPPLIER_HISTORY_EXISTS", "This order has prior activity. Resolve it and create a replacement PO for the new supplier.");
@@ -80,7 +80,12 @@ export function reviewSupplierChange(source: SupplierSource, request: PoSupplier
   if (totalCents < (vendor.minimumOrderCents ?? 0)) reject("PO_SUPPLIER_MINIMUM", "This order is below the new supplier's minimum.");
   const revisionNumber = (header.revisionNumber ?? 0) + 1;
   if (revisionNumber < 1 || revisionNumber > PG_INTEGER_MAX) reject("PO_SUPPLIER_REVISION_INVALID", "Review the PO revision sequence.");
-  const previewVersion = costFingerprint({ version: 2, source, request, actorId, lines, totalCents });
+  // Preserve the version 2 key for outstanding previews. All supplier
+  // commitments already failed review above, so this field is always false.
+  const { supplierCommitted, ...details } = source;
+  const previewVersion = costFingerprint({
+    version: 2, source: { ...details, sent: supplierCommitted }, request, actorId, lines, totalCents,
+  });
   const preview = poSupplierChangePreviewSchema.parse({
     purchaseOrderId: header.id, expectedUpdatedAt: request.expectedUpdatedAt, previewVersion,
     currentVendorId: header.vendorId, vendorId: vendor.id, currency: header.currency, beforeTotalCents: header.totalCents,

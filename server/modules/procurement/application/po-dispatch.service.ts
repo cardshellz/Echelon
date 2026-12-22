@@ -1,7 +1,8 @@
 import type { PurchaseOrderEntryTransaction as Tx } from "../infrastructure/purchase-order-entry.repository";
 import { supplierDispatchCommand, supplierDispatchKey, supplierDispatchReview, type SupplierDispatchCommand } from "@shared/procurement/po-dispatch";
 import { z } from "zod";
-import { dispatchFingerprint, requiredDispatchIntent, sameApprovedTerms } from "../domain/po-dispatch";
+import { canPrepareSupplierDispatch, canSkipSupplierDispatch, dispatchFingerprint, hasPriorSupplierDispatch, requiredDispatchIntent,
+  sameApprovedTerms } from "../domain/po-dispatch";
 import { appendDispatchAction, hasPendingDispatch, readDispatchAction, readDispatchDocument, readDispatchedHtml,
   readDispatchHeader, readDispatchHistory, readEmailDispatchBinding, storeDispatchDocument } from "../infrastructure/po-dispatch.repository";
 import { loadSupplierPoDocumentSource } from "../infrastructure/supplier-po-document.repository";
@@ -12,10 +13,11 @@ import { poEmailDocumentHash } from "./po-email-document-contract";
 import { queueApprovedSupplierEmail } from "./po-email-outbox.service";
 import { composeApprovedEmail } from "./po-email-builder";
 
-const dispatchable = new Set(["approved","sent","acknowledged","partially_received","received","closed"]);
 const orderId = z.number().int().positive().max(2_147_483_647);
 type Header = NonNullable<Awaited<ReturnType<typeof readDispatchHeader>>>;
+type AuthorizedHeader = Header & { canCreate: boolean };
 type Transition = (tx: Tx, id: number, actorId: string, updatedAt: Date, actionId: number, sourceRevision: string) => Promise<void>;
+type SkipSending = (tx: Tx, id: number, actorId: string, updatedAt: Date, actionId: number) => Promise<void>;
 function conflict(message: string, code = "PO_DISPATCH_REVIEW_STALE"): never {
   throw new PurchasingError(message, 409, { code });
 }
@@ -50,7 +52,7 @@ export async function pinApprovedSupplierDocument(tx: Tx, poId: number, actorId:
   return pinCopy(tx, await supplierCopy(tx, poId), actorId);
 }
 
-async function currentApproval(tx: Tx, current: SupplierPoDocument, sent: boolean) {
+async function currentApproval(tx: Tx, current: SupplierPoDocument, sent: boolean, header?: Header) {
   const saved = await readDispatchDocument(tx, current.purchaseOrderId);
   if (!saved) return null;
   const document = supplierPoDocumentSchema.parse(saved.document);
@@ -58,7 +60,14 @@ async function currentApproval(tx: Tx, current: SupplierPoDocument, sent: boolea
   if (sourceRevision !== dispatchFingerprint(content) || poEmailDocumentHash(saved.html) !== saved.hash) {
     conflict("The saved supplier document could not be verified.", "PO_DISPATCH_DOCUMENT_INVALID");
   }
-  if (!sameApprovedTerms(document, current, sent)) {
+  // Only a real dispatch stamps a missing order date. Placement keeps the
+  // original date, even if subsequent receipts have advanced the PO status.
+  let allowDispatchDate = false;
+  if (sent && document.orderDate === null && current.orderDate !== null) {
+    const lifecycle = header ?? await readDispatchHeader(tx, current.purchaseOrderId, false);
+    allowDispatchDate = !!lifecycle && !lifecycle.sendingSkipped && hasPriorSupplierDispatch(lifecycle);
+  }
+  if (!sameApprovedTerms(document, current, allowDispatchDate)) {
     conflict("Supplier terms have changed since approval. Review and approve the revised order.", "PO_EMAIL_REVISION_CHANGED");
   }
   return { ...saved, document };
@@ -103,9 +112,9 @@ export async function recordInitialExternalDispatch(tx: Tx, poId: number, actorI
   const current = await supplierCopy(tx, poId);
   const saved = await currentApproval(tx, current, false);
   if (!saved) conflict("Review and approve the supplier document first.", "PO_DISPATCH_COPY_REQUIRED");
-  const history = await readDispatchHistory(tx, poId);
+  const { entries } = await readDispatchHistory(tx, poId);
   const header = await readDispatchHeader(tx, poId, false);
-  if (!header || requiredDispatchIntent(history, saved.id, header.sent) !== "initial") {
+  if (!header || header.sendingSkipped || requiredDispatchIntent(entries, saved.id, header.sent) !== "initial") {
     conflict("Review the earlier supplier dispatch and confirm a repeat send.", "PO_DISPATCH_INTENT_REQUIRED");
   }
   const action = await appendDispatchAction(tx, {
@@ -116,18 +125,18 @@ export async function recordInitialExternalDispatch(tx: Tx, poId: number, actorI
   return { actionId: action.id, sourceRevision: saved.document.sourceRevision };
 }
 
-async function reviewInTransaction(tx: Tx, poId: number, header: Header) {
-  const entries = await readDispatchHistory(tx, poId);
-  const previouslySent = header.sent || header.status !== "approved";
+async function reviewInTransaction(tx: Tx, poId: number, header: AuthorizedHeader) {
+  const { entries, attempts } = await readDispatchHistory(tx, poId);
+  const previouslySent = hasPriorSupplierDispatch(header);
   let current: SupplierPoDocument | null = null;
   let saved: Awaited<ReturnType<typeof currentApproval>> = null;
   let issue: string | null = null;
   // A later commercial change cannot hide the history or strand an uncertain
   // transport. Invalid current terms block new dispatch and copy approval.
-  if (dispatchable.has(header.status)) {
+  if (canPrepareSupplierDispatch(header.status)) {
     try {
       current = await supplierCopy(tx, poId);
-      saved = await currentApproval(tx, current, previouslySent);
+      saved = await currentApproval(tx, current, previouslySent, header);
     } catch (error) {
       if (!(error instanceof PurchasingError && error.statusCode === 409)) throw error;
       current = null;
@@ -139,9 +148,13 @@ async function reviewInTransaction(tx: Tx, poId: number, header: Header) {
   const pending = entries.some(row => row.state === "unknown" || row.state === "queued");
   const blocked = pending ? "Resolve the queued or uncertain email before sending again."
     : !current ? issue ?? "Complete purchase approval before dispatch." : null;
+  const canSkipSending = header.canCreate && !blocked && canSkipSupplierDispatch(header, attempts);
   const reviewVersion = dispatchFingerprint({ poId, status: header.status, updatedAt: header.updatedAt.toISOString(),
-    sourceRevision: current?.sourceRevision ?? null, documentId: saved?.id ?? null, entries, intent });
+    physicalStatus: header.physicalStatus, sent: header.sent, supplierAcknowledged: header.supplierAcknowledged,
+    sendingSkipped: header.sendingSkipped,
+    sourceRevision: current?.sourceRevision ?? null, documentId: saved?.id ?? null, attempts, intent });
   const review = supplierDispatchReview.parse({ purchaseOrderId: poId, reviewVersion, entries, intent, blocked,
+    canSkipSending, sendingSkipped: header.sendingSkipped,
     document: document && { id: saved?.id ?? null, sourceRevision: document.sourceRevision, revisionNumber: document.revisionNumber,
       approvedBy: saved?.actor ?? null, html: saved?.html ?? renderPoHtml(document) },
   });
@@ -149,12 +162,12 @@ async function reviewInTransaction(tx: Tx, poId: number, header: Header) {
 }
 
 function permission(command: SupplierDispatchCommand) {
-  if (command.kind === "external") return "purchasing:create";
+  if (command.kind === "external" || command.kind === "skip_sending") return "purchasing:create";
   if (command.kind === "email") return "purchasing:edit";
   return "purchasing:approve";
 }
 
-export function createSupplierDispatch(ctx: PurchasingBaseContext, transition: Transition) {
+export function createSupplierDispatch(ctx: PurchasingBaseContext, transition: Transition, skipSending: SkipSending) {
   const db: Pick<Tx, "transaction"> = ctx.db;
   async function start(tx: Tx, poId: number, actorId: string, command?: SupplierDispatchCommand) {
     orderId.parse(poId);
@@ -165,12 +178,13 @@ export function createSupplierDispatch(ctx: PurchasingBaseContext, transition: T
     }
     const header = await readDispatchHeader(tx, poId, !!command);
     if (!header) throw new PurchasingError("Purchase order not found.", 404, { code: "PURCHASE_ORDER_NOT_FOUND" });
-    return header;
+    return { ...header, canCreate: actor.permissions.includes("purchasing:create") };
   }
   async function history(poId: number, actorId: string) {
     return db.transaction(async tx => {
-      await start(tx, poId, actorId);
-      return { purchaseOrderId: poId, entries: await readDispatchHistory(tx, poId) };
+      const header = await start(tx, poId, actorId);
+      const { entries } = await readDispatchHistory(tx, poId);
+      return { purchaseOrderId: poId, entries, sendingSkipped: header.sendingSkipped };
     }, { isolationLevel: "repeatable read" });
   }
   async function review(poId: number, actorId: string) {
@@ -222,6 +236,15 @@ export function createSupplierDispatch(ctx: PurchasingBaseContext, transition: T
         return { receipt, replayed: false };
       }
       if (review.blocked || !current) conflict(review.blocked ?? "This document is unavailable.", "PO_DISPATCH_PENDING");
+      if (command.kind === "skip_sending") {
+        if (!review.canSkipSending) {
+          conflict("Only an approved order with no sent or unresolved dispatch can skip sending.", "PO_DISPATCH_SKIP_UNAVAILABLE");
+        }
+        await assertNoPendingSupplierDispatch(tx, poId);
+        const receipt = await appendDispatchAction(tx, { ...action, documentId: saved?.id });
+        await skipSending(tx, poId, actorId, header.updatedAt, receipt.id);
+        return { receipt, replayed: false };
+      }
       if (command.kind === "approve_copy") {
         if (saved) conflict("The supplier document has already been approved.");
         const documentId = await pinCopy(tx, current, actorId);

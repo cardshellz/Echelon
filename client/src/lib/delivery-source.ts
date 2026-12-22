@@ -110,7 +110,7 @@ async function load(path: string, signal: AbortSignal): Promise<unknown> {
 
 export async function searchDeliveries(kind: "po" | "shipment", term: string, offset: number, signal: AbortSignal) {
   const params = new URLSearchParams({
-    status: kind === "po" ? "sent,acknowledged,partially_received" : "all",
+    status: kind === "po" ? "placed,sent,acknowledged,partially_received" : "all",
     limit: String(deliveryPageSize), offset: String(offset),
   });
   if (term.trim()) params.set("search", term.trim());

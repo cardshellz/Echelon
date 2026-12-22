@@ -12,14 +12,24 @@ import {
 
 // ── Dual-track display helpers ─────────────────────────────────────────────────────
 
-// Physical stages displayed in the timeline (cancelled / short_closed are shown differently)
-export const PHYSICAL_TRACK_STAGES = PO_PHYSICAL_STATUSES.filter(
-  (s) => s !== "cancelled" && s !== "short_closed",
-) as readonly string[];
+// The timeline marks every earlier stage complete. Placement without a send
+// bypasses both communication milestones, even when goods later arrive.
+export function physicalTrackStages(current: string, sendingSkipped: boolean, sentAt?: string | null, ackAt?: string | null) {
+  const awaitingDecision = current === "draft";
+  const sent = current === "sent" || Boolean(sentAt);
+  return PO_PHYSICAL_STATUSES.filter(stage => {
+    if (stage === "placed") return current === "placed" || sendingSkipped;
+    if (stage === "sent") return awaitingDecision || (sent && !sendingSkipped);
+    if (stage === "acknowledged") return current === "acknowledged" || Boolean(ackAt)
+      || (!sendingSkipped && (awaitingDecision || current === "sent"));
+    return stage !== "cancelled" && stage !== "short_closed";
+  });
+}
 
 // Stage label abbreviations for the track dots
 export const PHYSICAL_LABELS: Record<string, string> = {
   draft: "Draft",
+  placed: "Placed",
   sent: "Sent",
   acknowledged: "Ack'd",
   shipped: "Shipped",
@@ -60,6 +70,7 @@ export type PoLifecycleActionId =
   | "return_to_draft"
   | "approve"
   | "send"
+  | "skip_sending"
   | "send_to_vendor"
   | "acknowledge"
   | "mark_shipped"
@@ -209,6 +220,7 @@ export const STATUS_BADGES: Record<string, { variant: "default" | "secondary" | 
   pending_approval: { variant: "outline", label: "Pending Approval", color: "text-amber-600 border-amber-300" },
   approved: { variant: "default", label: "Approved" },
   sent: { variant: "default", label: "Sent", color: "bg-blue-500" },
+  placed: { variant: "default", label: "Placed" },
   acknowledged: { variant: "default", label: "Acknowledged", color: "bg-indigo-500" },
   partially_received: { variant: "outline", label: "Partial Receipt", color: "text-orange-600 border-orange-300" },
   received: { variant: "default", label: "Received", color: "bg-green-600" },

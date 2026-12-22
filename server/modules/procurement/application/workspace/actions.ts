@@ -1,3 +1,4 @@
+import { RECEIVABLE_PO_STATUSES } from "@shared/procurement/purchase-order-status";
 import {
   actionDestinations, type OrderCompletion, type WorkspaceAction, type WorkspaceActionId, type WorkspaceSnapshot,
 } from "@shared/procurement/workspace";
@@ -34,7 +35,7 @@ export function orderActions(
   if (balances.pendingPutawayPieces !== null && balances.pendingPutawayPieces > 0 && permissions.has("inventory:adjust")) {
     add("putaway", "Open putaway queue");
   }
-  if (!terminal && ["sent", "acknowledged", "partially_received"].includes(status)
+  if (!terminal && RECEIVABLE_PO_STATUSES.includes(status)
       && balances.openPieces !== null && balances.openPieces > 0 && permissions.has("inventory:receive") && permissions.has("inventory:adjust")) {
     add("receive", "Receive delivery");
   }

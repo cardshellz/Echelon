@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { supplierDispatchEntry, supplierDispatchReceipt, type SupplierDispatchCommand } from "@shared/procurement/po-dispatch";
-import { transportFailure, transportState, uncertainProviderCodes } from "../domain/po-dispatch";
+import { transportFailure, transportState, uncertainProviderCodes, type DispatchAttempt } from "../domain/po-dispatch";
 import type { PurchaseOrderEntryTransaction } from "./purchase-order-entry.repository";
 import type { SupplierPoDocument } from "../application/supplier-po-document";
 
@@ -35,11 +35,20 @@ export async function readDispatchDocument(tx: Tx, poId: number) {
 }
 
 export async function readDispatchHeader(tx: Tx, poId: number, lock: boolean) {
-  const result = await tx.execute(sql`SELECT status, sent_to_vendor_at IS NOT NULL AS "sent",
-    updated_at AT TIME ZONE 'UTC' AS "updatedAt" FROM procurement.purchase_orders
-    WHERE id=${poId} ${lock ? sql`FOR UPDATE` : sql``}`);
+  const result = await tx.execute(sql`SELECT po.status, po.physical_status AS "physicalStatus",
+    po.vendor_ack_date IS NOT NULL AS "supplierAcknowledged",
+    (po.sent_to_vendor_at IS NOT NULL OR EXISTS (
+      SELECT 1 FROM procurement.po_events WHERE po_id=po.id AND event_type='sent_to_vendor'
+    )) AS sent,
+    EXISTS (SELECT 1 FROM procurement.po_dispatch_actions
+      WHERE purchase_order_id=po.id AND kind='skip_sending') AS "sendingSkipped",
+    po.updated_at AT TIME ZONE 'UTC' AS "updatedAt" FROM procurement.purchase_orders po
+    WHERE po.id=${poId} ${lock ? sql`FOR UPDATE OF po` : sql``}`);
   if (!result.rows.length) return null;
-  return z.object({ status: z.string(), sent: z.boolean(), updatedAt: timestamp }).parse(result.rows[0]);
+  return z.object({
+    status: z.string(), physicalStatus: z.string(), sent: z.boolean(), supplierAcknowledged: z.boolean(),
+    sendingSkipped: z.boolean(), updatedAt: timestamp,
+  }).parse(result.rows[0]);
 }
 
 export async function hasPendingDispatch(tx: Tx, poId: number, excludingEmailId?: number): Promise<boolean> {
@@ -87,12 +96,16 @@ export async function readDispatchHistory(tx: Tx, poId: number) {
     LEFT JOIN procurement.po_dispatch_actions d ON d.external_id=a.id AND d.kind='delivered'
     WHERE a.purchase_order_id=${poId} AND a.kind='external'
     ORDER BY "requestedAt" DESC, id DESC, channel`);
-  return z.array(historyRow).parse(rows.rows).map(row => {
+  const attempts = z.array(historyRow).parse(rows.rows).map((row): DispatchAttempt => {
     const { status, failure: code, providerId, held, resolution, ...entry } = row;
     const failure = transportFailure(status, code, providerId);
     const state = transportState({ status, failure, held, resolution, delivered: !!row.deliveredAt });
-    return supplierDispatchEntry.parse({ ...entry, state, reason: resolution ?? failure ?? (held ? "DOCUMENT_HELD" : null) });
+    return {
+      entry: supplierDispatchEntry.parse({ ...entry, state, reason: resolution ?? failure ?? (held ? "DOCUMENT_HELD" : null) }),
+      status, held, providerAccepted: !!providerId, resolvedFailed: resolution === "resolve_failed",
+    };
   });
+  return { attempts, entries: attempts.map(attempt => attempt.entry) };
 }
 
 export async function readDispatchedHtml(tx: Tx, poId: number, channel: "email" | "external", dispatchId: number) {
@@ -109,13 +122,15 @@ export async function readDispatchedHtml(tx: Tx, poId: number, channel: "email" 
 
 const resultColumns = sql`id,purchase_order_id AS "purchaseOrderId",command_key AS "commandKey",kind,
   recorded_at AS "recordedAt",email_id AS "emailId",document_id AS "documentId"`;
-const actionRow = supplierDispatchReceipt.extend({ recordedAt: instant });
+// Normalize the driver timestamp before the shared strict receipt schema
+// checks the command-specific fields on both first use and replay.
+const actionRow = z.object({ recordedAt: instant }).passthrough();
 export async function readDispatchAction(tx: Tx, poId: number, key: string) {
   const result = await tx.execute(sql`SELECT ${resultColumns},request_hash AS hash,actor_id AS actor
     FROM procurement.po_dispatch_actions WHERE purchase_order_id=${poId} AND command_key=${key}`);
   if (!result.rows.length) return null;
   const { hash, actor, ...receipt } = actionRow.extend({ hash: z.string(), actor: z.string() }).parse(result.rows[0]);
-  return { hash, actor, receipt };
+  return { hash, actor, receipt: supplierDispatchReceipt.parse(receipt) };
 }
 
 export async function appendDispatchAction(tx: Tx, input: {
@@ -127,5 +142,5 @@ export async function appendDispatchAction(tx: Tx, input: {
     VALUES (${input.poId},${input.actorId},${input.key},${input.hash},${input.kind},${input.intent ?? null},
       ${input.documentId ?? null},${input.emailId ?? null},${input.externalId ?? null},${input.reference ?? null})
     RETURNING ${resultColumns}`);
-  return actionRow.parse(result.rows[0]);
+  return supplierDispatchReceipt.parse(actionRow.parse(result.rows[0]));
 }

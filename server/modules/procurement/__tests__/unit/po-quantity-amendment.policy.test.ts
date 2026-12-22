@@ -21,6 +21,12 @@ const edit = (patch: Record<string, unknown> = {}) => poQuantityPreviewRequestSc
 }] });
 
 describe("audited PO quantity amendment policy", () => {
+  it("keeps an unreceived placed PO in its original state when amending quantities", () => {
+    const source = facts();
+    Object.assign(source.header, { status: "placed", physicalStatus: "placed", receivedLineCount: 0 });
+    Object.assign(source.lines[0], { receivedQty: 0, status: "open" });
+    expect(planQuantityAmendment(source, request()).preview).toMatchObject({ beforeStatus: "placed", afterStatus: "placed" });
+  });
   it("requires current system administrator membership and unrestricted purchasing approval", () => {
     expect(hasQuantityAmendmentAuthority(admin)).toBe(true);
     for (const actor of [{ ...admin, active: false }, { ...admin, roles: [{ id: 1, name: "Administrator", isSystem: false }] }, { ...admin, roles: [{ id: 2, name: "Team Lead", isSystem: true }] }, { ...admin, approvalGrantIds: [], hasScopedApprovalGrant: true }]) expect(hasQuantityAmendmentAuthority(actor)).toBe(false);

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { purchaseOrderStatus } from "@shared/procurement/purchase-order-status";
 import { financialWorkflowFixture } from "../../../../../test/fixtures/po-financial-workflow";
 import {
   PoLifecycleError,
@@ -10,6 +11,58 @@ import {
 } from "../../application/purchase-order-lifecycle.service";
 
 describe("purchase-order-lifecycle.service", () => {
+  it("offers skip only on a clean approved PO and never as a generic physical transition", () => {
+    const po = { id: 19, status: "approved", physicalStatus: "draft" };
+    const summary = buildPoLifecycleSummary(po);
+    expect(summary.nextActions.find(action => action.id === "skip_sending")).toMatchObject({
+      endpoint: "/api/purchase-orders/19/dispatches", method: "POST", targetStatus: "placed",
+      requiredPermission: { resource: "purchasing", action: "create" },
+    });
+    for (const other of [
+      { status: "draft" }, { status: "pending_approval" }, { status: "sent" }, { physicalStatus: "cancelled" },
+      { sentToVendorAt: "2026-05-16" }, { vendorAckDate: "2026-05-16" },
+    ]) {
+      expect(buildPoLifecycleSummary({ ...po, ...other }).nextActions.map(action => action.id)).not.toContain("skip_sending");
+    }
+    expect(() => buildPhysicalTransitionChange({ po, target: "placed" })).toThrow(PoLifecycleError);
+  });
+
+  it("allows direct shipping and receiving after skip without manufacturing send or acknowledgment evidence", () => {
+    const now = new Date("2026-05-16T12:00:00Z");
+    const po = { id: 20, status: "placed", physicalStatus: "placed", sentToVendorAt: null, vendorAckDate: null };
+    expect(purchaseOrderStatus(po)).toEqual({ code: "placed", label: "Placed" });
+    expect(buildPoLifecycleSummary(po).nextActions.map(action => action.id)).toEqual([
+      "acknowledge", "mark_shipped", "create_receipt", "cancel",
+    ]);
+    for (const target of ["shipped", "in_transit", "arrived"] as const) {
+      const { patch, history } = buildPhysicalTransitionChange({ po, target, now });
+      expect(patch).toMatchObject({ status: "placed", physicalStatus: target });
+      expect(history.toStatus).toBe("placed");
+      expect(patch).not.toHaveProperty("sentToVendorAt");
+      expect(patch).not.toHaveProperty("vendorAckDate");
+      Object.assign(po, patch);
+      expect(purchaseOrderStatus(po).code).toBe(target);
+      expect(buildPoLifecycleSummary(po).nextActions.map(action => action.id)).toContain("create_receipt");
+    }
+    expect(buildPhysicalTransitionChange({ po, target: "receiving", now }).patch.status).toBe("partially_received");
+  });
+
+  it("permits an explicit later supplier acknowledgment without claiming a send", () => {
+    const po = { status: "placed", physicalStatus: "placed" };
+    const now = new Date("2026-05-16T12:00:00Z");
+    const { patch } = buildPhysicalTransitionChange({ po, target: "acknowledged", now, extraPatch: { vendorAckDate: now } });
+    expect(patch).toMatchObject({ status: "acknowledged", physicalStatus: "acknowledged", vendorAckDate: now });
+    expect(patch).not.toHaveProperty("sentToVendorAt");
+  });
+
+  it("guides an already placed auto-draft to shipping without attributing a supplier send", () => {
+    const po = { id: 20, source: "auto_draft", status: "placed", physicalStatus: "placed" };
+    const plan = buildPoAutoDraftActionPlan(po);
+    expect(plan?.primaryAction.id).toBe("mark_shipped");
+    expect(plan?.checklist.find(step => step.id === "send_supplier")).toMatchObject({ status: "done", detail: "Order placed." });
+    expect(plan?.checklist.find(step => step.id === "receive_inventory")?.status).toBe("current");
+  });
+
   it("builds a physical transition patch with legacy status compatibility", () => {
     const now = new Date("2026-05-16T12:00:00.000Z");
 

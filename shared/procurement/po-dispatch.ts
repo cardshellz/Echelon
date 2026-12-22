@@ -14,6 +14,7 @@ const issue = {
 };
 export const supplierDispatchCommand = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("approve_copy"), reviewVersion: hash, confirmed: z.literal(true) }).strict(),
+  z.object({ kind: z.literal("skip_sending"), reviewVersion: hash, confirmed: z.literal(true) }).strict(),
   z.object({ kind: z.literal("email"), ...issue, toEmail: address, ccEmail: address.optional(),
     message: z.string().trim().max(10_000).optional() }).strict(),
   z.object({ kind: z.literal("external"), ...issue, evidenceReference: evidence }).strict(),
@@ -31,7 +32,9 @@ export const supplierDispatchEntry = z.object({
 }).strict();
 export type SupplierDispatchEntry = z.infer<typeof supplierDispatchEntry>;
 
-export const supplierDispatchHistory = z.object({ purchaseOrderId: id, entries: z.array(supplierDispatchEntry) }).strict();
+export const supplierDispatchHistory = z.object({
+  purchaseOrderId: id, entries: z.array(supplierDispatchEntry), sendingSkipped: z.boolean().optional(),
+}).strict();
 export const supplierDispatchedCopy = z.object({ html: z.string().min(1), hash, revision: hash }).strict();
 export const supplierDispatchReview = z.object({
   purchaseOrderId: id, reviewVersion: hash,
@@ -40,13 +43,16 @@ export const supplierDispatchReview = z.object({
     approvedBy: z.string().nullable(), html: z.string().min(1),
   }).strict().nullable(),
   intent, entries: z.array(supplierDispatchEntry),
+  canSkipSending: z.boolean().optional(),
+  sendingSkipped: z.boolean().optional(),
   blocked: z.string().nullable(),
 }).strict();
 export type SupplierDispatchReview = z.infer<typeof supplierDispatchReview>;
 
 export const supplierDispatchReceipt = z.object({
   id, purchaseOrderId: id, commandKey: supplierDispatchKey,
-  kind: z.enum(["approve_copy","email","external","resolve_sent","resolve_failed","delivered"]),
+  kind: z.enum(["approve_copy","skip_sending","email","external","resolve_sent","resolve_failed","delivered"]),
   recordedAt: z.string().datetime(), emailId: id.nullable(), documentId: id.nullable(),
-}).strict();
+}).strict().refine(receipt => receipt.kind !== "skip_sending" || receipt.emailId === null,
+  { message: "Skipping a send cannot produce a supplier email." });
 export type SupplierDispatchReceipt = z.infer<typeof supplierDispatchReceipt>;
