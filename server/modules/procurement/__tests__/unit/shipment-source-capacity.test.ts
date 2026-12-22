@@ -29,6 +29,10 @@ function expectReview(fn: () => unknown) {
 }
 
 describe("shipment source capacity", () => {
+  it("allows shipment assignment after skip while retaining previous commitments", () => {
+    const purchaseOrder = { ...header, status: "placed", physicalStatus: "placed" };
+    expect(calculate({ purchaseOrder, commitments: [commitment()] }).remainingQty).toBe(120);
+  });
   it("uses base-piece commitments and cancellations, including draft and closed shipments", () => {
     const result = calculate({ line: { ...line, cancelledQty: 10 }, commitments: [
       commitment({ qtyShipped: 40, shipmentStatus: "draft" }),

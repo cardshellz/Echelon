@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { PO_LINE_TYPES } from "@shared/procurement/po-line-type";
-import { PO_PHYSICAL_STATUSES } from "@shared/schema/procurement.schema";
+import { PO_PHYSICAL_STATUSES, poStatusEnum } from "@shared/schema/procurement.schema";
 import { canonicalJson } from "@shared/utils/canonical-json";
 import { normalizePoLinePricing, type PoLinePricingInput } from "@shared/utils/po-line-pricing";
 
@@ -40,7 +40,7 @@ const pricingBasis = z.enum(["legacy_unknown", "not_applicable", "per_piece", "p
 // supplier projection or hash is built, including all private notes/metadata.
 const headerSchema = z.object({
   id: positive, poNumber: z.string().trim().min(1), vendorId: positive,
-  status: z.enum(["draft", "pending_approval", "approved", "sent", "acknowledged", "partially_received", "received", "closed", "cancelled"]),
+  status: z.enum(poStatusEnum),
   physicalStatus: z.enum(PO_PHYSICAL_STATUSES), revisionNumber: nonnegative,
   currency: z.literal("USD"), subtotalCents: money, discountCents: nonnegative,
   taxCents: nonnegative, shippingCostCents: nonnegative, totalCents: nonnegative,

@@ -8,7 +8,7 @@ const SAVED_AT = "2026-10-18T12:01:00.000Z";
 const version = "a".repeat(64);
 const revision = "b".repeat(64);
 function review(id: number) {
-  return { purchaseOrderId: id, reviewVersion: version, intent: "initial", entries: [], blocked: null,
+  return { purchaseOrderId: id, reviewVersion: version, intent: "initial", entries: [], blocked: null, canSkipSending: true,
     document: { id: 21, sourceRevision: revision, revisionNumber: 1, approvedBy: "buyer",
       html: "<html><body>Approved supplier copy " + id + "</body></html>" } };
 }
@@ -19,7 +19,7 @@ const result = (purchaseOrderId: number, commandKey: string, kind: string) => ({
   receipt: { id: 12, purchaseOrderId, commandKey, kind, recordedAt: SAVED_AT,
     emailId: kind === "email" ? queued.id : null, documentId: 21 }, replayed: false,
 });
-type Mode = "sent" | "pending" | "malformed" | "stale" | "delayed" | "prepare" | "prepare_delayed" | "approved_prepare" | "approved_send";
+type Mode = "sent" | "pending" | "malformed" | "stale" | "delayed" | "prepare" | "prepare_delayed" | "approved_prepare" | "approved_send" | "skip";
 async function setup(page: Page, mode: Mode, grant?: "view" | "edit" | "create" | "approver") {
   const authority = grant ? staffAuthorityFixture({
     user: { id: "test-user", username: "test", role: "picker" },
@@ -28,6 +28,14 @@ async function setup(page: Page, mode: Mode, grant?: "view" | "edit" | "create" 
   }) : purchasingAuthFixture;
   const failures = await installFixtures(page);
   const purchases = new Map([17, 99].map((id) => [id, { ...po(id), status: mode.startsWith("prepare") ? "draft" : "approved", physicalStatus: "draft", updatedAt: REVIEWED_AT, sentToVendorAt: null as string | null,
+    ...(mode === "skip" ? {
+      lifecycle: { nextActions: [{ id: "send" }, { id: "skip_sending" }] },
+      lines: [{ id: 8, purchaseOrderId: id, lineNumber: 1, lineType: "product", status: "open",
+        productName: "Protective sleeves", sku: "SLEEVE", orderQty: 125000, receivedQty: 0,
+        unitCostMills: 50, unitCostCents: 1, totalProductCostCents: 62500, packagingCostCents: 0,
+        taxCents: 0, discountCents: 0, lineTotalCents: 62500 }],
+      subtotalCents: 62500, totalCents: 62500,
+    } : {}),
     ...(mode === "approved_send" ? { autoDraftActionPlan: {
       primaryAction: { id: "send", label: "Record external send", detail: "Confirm the supplier dispatch.", severity: "info" },
       checklist: [], context: { lineCount: 0, openExceptionCount: 0, availableLifecycleActionIds: ["send"] },
@@ -57,6 +65,12 @@ async function setup(page: Page, mode: Mode, grant?: "view" | "edit" | "create" 
     if (request.method() !== "POST" || !["/dispatches", "/send-to-vendor"].includes(match[2])) return route.fallback();
     commands.push({ id, body: request.postData() ? request.postDataJSON() : null });
     if (mode === "delayed" || mode === "prepare_delayed") await gate;
+    if (mode === "skip") {
+      Object.assign(purchase, { status: "placed", physicalStatus: "placed", updatedAt: SAVED_AT,
+        lifecycle: { nextActions: [{ id: "mark_shipped" }, { id: "create_receipt" }] } });
+      const saved = result(id, request.headers()["idempotency-key"], "skip_sending");
+      return route.fulfill({ json: { ...saved, receipt: { ...saved.receipt, documentId: null } } });
+    }
     if (mode.startsWith("prepare")) {
       Object.assign(purchase, { status: "approved", physicalStatus: "draft", updatedAt: SAVED_AT });
       return route.fulfill({ json: purchaseEntryFixture(request, "prepare", id, purchase) });
@@ -92,6 +106,9 @@ for (const grant of ["view", "edit", "create"] as const) {
     const { commands, failures } = await setup(page, "approved_send", grant);
     const external = page.getByRole("button", { name: "Record external send", exact: true });
     const email = page.getByRole("button", { name: "Email PO", exact: true });
+    const skip = page.getByRole("button", { name: "Skip sending", exact: true });
+    if (grant === "create") await expect(skip).toBeVisible();
+    else await expect(skip).toHaveCount(0);
     if (grant === "create") await expect(external.first()).toBeVisible();
     else await expect(external.filter({ visible: true })).toHaveCount(0, { timeout: 1000 });
     if (grant === "edit") await expect(email).toBeVisible();
@@ -100,6 +117,111 @@ for (const grant of ["view", "edit", "create"] as const) {
     const next = page.getByRole("region", { name: "Auto-draft next action" }).getByRole("button", { name: "Record external send" });
     if (grant === "create") await expect(next).toBeEnabled();
     else await expect(next).toBeDisabled();
+    expect(commands).toEqual([]);
+    expect(failures).toEqual([]);
+  });
+}
+
+test("an order in progress can skip sending without a saved copy, email, or evidence", async ({ page }, info) => {
+  const { commands, failures } = await setup(page, "skip");
+  await page.route("**/api/purchase-orders/17/dispatches", route => route.request().method() === "GET"
+    ? route.fulfill({ json: { ...review(17), document: { ...review(17).document, id: null, approvedBy: null } } })
+    : route.fallback());
+  const order = page.getByTestId("po-stage-order");
+  const skip = order.getByRole("button", { name: "Skip sending" });
+  await expect(skip).toBeVisible();
+  await expect(order.getByRole("button", { name: "Email PO" })).toBeVisible();
+  await order.screenshot({ path: info.outputPath("order-actions.png") });
+  await skip.click();
+  const dialog = page.getByRole("dialog", { name: "Skip sending this PO?" });
+  const confirm = dialog.getByRole("button", { name: "Skip sending" });
+  await expect(confirm).toBeEnabled();
+  await expect(dialog).toContainText("TEST-PO-17");
+  await expect(dialog.locator("input, textarea, iframe")).toHaveCount(0);
+  await dialog.screenshot({ path: info.outputPath("skip-sending.png") });
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  expect(commands).toEqual([]);
+  await skip.click();
+  await expect(confirm).toBeEnabled();
+  await confirm.evaluate((button: HTMLButtonElement) => { button.click(); button.click(); });
+  await expect(dialog).toBeHidden();
+  await expect(order).toContainText("Complete");
+  await expect(skip).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /Placed — completed/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^(Sent|Ack'd) — completed/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Mark PO Shipped", exact: true }).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Receive", exact: true }).first()).toBeVisible();
+  expect(commands).toEqual([{ id: 17, body: { kind: "skip_sending", confirmed: true, reviewVersion: version } }]);
+  expect(failures).toEqual([]);
+});
+
+test("leaving external send discards its reference and a lost skip reply replays the same decision", async ({ page }) => {
+  const { failures } = await setup(page, "sent");
+  const attempts: { key: string; body: unknown }[] = [];
+  await page.route("**/api/purchase-orders/17/dispatches", async route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: review(17) });
+    const key = request.headers()["idempotency-key"];
+    attempts.push({ key, body: request.postDataJSON() });
+    if (attempts.length === 1) return route.fulfill({ status: 502, json: {} });
+    return route.fulfill({ json: { ...result(17, key, "skip_sending"), replayed: true } });
+  });
+  const external = await openConfirm(page);
+  await external.getByRole("button", { name: "Skip sending" }).click();
+  const dialog = page.getByRole("dialog", { name: "Skip sending this PO?" });
+  await expect(dialog.locator("input, iframe")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Skip sending" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("could not be verified");
+  await expect(dialog.getByRole("button", { name: "Skip sending" })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Retry same request" }).click();
+  await expect(dialog).toBeHidden();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[0].key).toBeTruthy();
+  expect(attempts[0].body).toEqual({ kind: "skip_sending", confirmed: true, reviewVersion: version });
+  expect(attempts[1]).toEqual(attempts[0]);
+  expect(failures).toEqual([]);
+});
+
+for (const verified of [true, false]) {
+  test(`a failed email ${verified ? "allows" : "blocks"} skipping when the server ${verified ? "confirms" : "cannot confirm"} non-delivery`, async ({ page }) => {
+    const { failures, commands } = await setup(page, "skip");
+    const entries = [{ ...queued, state: "failed", reason: verified ? "SMTP_REJECTED" : "DOCUMENT_HOLD" }];
+    await page.route("**/api/purchase-orders/17/dispatches/history", route => route.fulfill({ json: {
+      purchaseOrderId: 17, entries, sendingSkipped: commands.length > 0,
+    } }));
+    await page.route("**/api/purchase-orders/17/dispatches", route => route.request().method() === "GET"
+      ? route.fulfill({ json: { ...review(17), canSkipSending: verified, intent: "resend", entries } })
+      : route.fallback());
+    await page.reload();
+    await expect(page.getByText("Failed", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Skip sending" }).click();
+    const dialog = page.getByRole("dialog", { name: "Skip sending this PO?" });
+    const confirm = dialog.getByRole("button", { name: "Skip sending" });
+    if (verified) {
+      await confirm.click();
+      await expect(dialog).toBeHidden();
+      await expect(page.getByRole("button", { name: /Placed — completed/ })).toBeVisible();
+      expect(commands).toEqual([{ id: 17, body: { kind: "skip_sending", confirmed: true, reviewVersion: version } }]);
+    } else {
+      await expect(dialog).toContainText("Skipping is unavailable");
+      await expect(confirm).toHaveCount(0);
+      expect(commands).toEqual([]);
+    }
+    expect(failures).toEqual([]);
+  });
+}
+
+for (const state of ["queued", "unknown", "ineligible", "blocked"] as const) {
+  test(`a new ${state} review blocks skip even after an eligible history read`, async ({ page }) => {
+    const { failures, commands } = await setup(page, "sent");
+    await page.route("**/api/purchase-orders/17/dispatches", route => route.request().method() === "GET"
+      ? route.fulfill({ json: { ...review(17), canSkipSending: state !== "ineligible",
+        blocked: state === "blocked" ? "The order terms changed." : null,
+        entries: state === "queued" || state === "unknown" ? [{ ...queued, state }] : [] } }) : route.fallback());
+    await page.getByRole("button", { name: "Skip sending" }).click();
+    const dialog = page.getByRole("dialog", { name: "Skip sending this PO?" });
+    await expect(dialog).toContainText(state === "blocked" ? "The order terms changed." : "Skipping is unavailable");
+    await expect(dialog.getByRole("button", { name: "Skip sending" })).toHaveCount(0);
     expect(commands).toEqual([]);
     expect(failures).toEqual([]);
   });
@@ -143,6 +265,7 @@ test("uncertain supplier acceptance cannot be replayed or converted to dispatch"
   } }));
   await page.reload();
   await expect(page.getByText("Provider outcome uncertain", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Skip sending" })).toHaveCount(0);
   await page.getByRole("button", { name: "Email PO", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Email PO to Vendor" });
   await expect(dialog).toContainText("Provider outcome uncertain");

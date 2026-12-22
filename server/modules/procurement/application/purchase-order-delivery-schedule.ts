@@ -92,7 +92,7 @@ export function validateDeliverySchedulePatch(
       issues.push({
         code: "CONFIRMED_DELIVERY_BEFORE_SEND",
         field: "confirmedDeliveryDate",
-        message: "Vendor confirmed delivery date can only be recorded after the PO is sent.",
+        message: "Vendor confirmed delivery date can only be recorded after the order is placed or sent.",
       });
     } else if (submissionDay !== null && confirmedDay < submissionDay) {
       issues.push({

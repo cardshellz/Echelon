@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { canonicalJson } from "@shared/utils/canonical-json";
+import { OPEN_COMMITTED_PO_STATUSES } from "@shared/procurement/purchase-order-status";
 import { costSourceRevisionSchema } from "@shared/procurement/cost-source-contracts";
 import { purchasePipelineSchema, supplierProgressSchema, type PurchasePipeline, type PurchasePipelineCost, type PurchasePipelineRow } from "@shared/procurement/purchase-pipeline";
 import { resolvePurchaseOrderArrival } from "./purchase-order-arrival";
@@ -151,7 +152,7 @@ export function projectPurchasePipeline(input: PipelineEvidence, asOf: Date, hor
   const lineIds = new Set(data.lines.map((line) => line.id));
   for (const shipment of data.shipments) if (shipment.purchaseOrderLineId === null || !lineIds.has(shipment.purchaseOrderLineId)) issues.push(`Shipment ${shipment.shipmentNumber}, line ${shipment.id}: no active exact purchase line; quantity and value are not added by SKU.`);
   for (const line of data.lines) {
-    if (!["approved", "sent", "acknowledged", "partially_received"].includes(line.poStatus) || ["received", "closed", "cancelled"].includes(line.status)) continue;
+    if (!OPEN_COMMITTED_PO_STATUSES.includes(line.poStatus) || ["received", "closed", "cancelled"].includes(line.status)) continue;
     const lineIssues = [...receipts.issues.get(line.id) ?? []];
     const physical = receipts.byLine.get(line.id) ?? 0;
     const netOrdered = line.ordered - line.cancelled;

@@ -6,6 +6,47 @@ export function dispatchFingerprint(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 
+interface DispatchLifecycle {
+  status: string;
+  physicalStatus: string;
+  sent: boolean;
+  supplierAcknowledged: boolean;
+  sendingSkipped: boolean;
+}
+
+const legacyDispatchStatuses = new Set(["sent", "acknowledged", "partially_received", "received", "closed"]);
+
+export function canPrepareSupplierDispatch(status: string): boolean {
+  return status === "approved" || status === "placed" || legacyDispatchStatuses.has(status);
+}
+
+/** Legacy orders can predate dispatch records. A recorded skip remains
+ * distinct from a send even after receiving advances the order status. */
+export function hasPriorSupplierDispatch(header: DispatchLifecycle): boolean {
+  return header.sent || (!header.sendingSkipped && legacyDispatchStatuses.has(header.status));
+}
+
+export interface DispatchAttempt {
+  entry: SupplierDispatchEntry;
+  status: string;
+  held: boolean;
+  providerAccepted: boolean;
+  resolvedFailed: boolean;
+}
+
+/** A held snapshot can appear failed in the timeline while a transport is
+ * still queued. Only a terminal failure with no acceptance evidence is safe. */
+function definitivelyUnsent({ entry, status, held, providerAccepted, resolvedFailed }: DispatchAttempt): boolean {
+  if (entry.channel !== "email" || status !== "dead_letter" || entry.state !== "failed"
+      || held || providerAccepted || entry.sentAt !== null || entry.deliveredAt !== null) return false;
+  return resolvedFailed || (entry.documentId !== null && !!entry.reason?.trim());
+}
+
+export function canSkipSupplierDispatch(header: DispatchLifecycle, attempts: readonly DispatchAttempt[]): boolean {
+  return header.status === "approved" && header.physicalStatus === "draft"
+    && !header.sent && !header.supplierAcknowledged && !header.sendingSkipped && attempts.every(definitivelyUnsent);
+}
+
 /** Sending stamps orderDate and updatedAt, neither change is a new commercial
  * offer. Compare every other supplier-visible field and always send the exact
  * stored approval. An existing order date remains part of the comparison. */

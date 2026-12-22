@@ -1,3 +1,5 @@
+import { RECEIVABLE_PO_STATUSES } from "@shared/procurement/purchase-order-status";
+
 /** Canonical shipment policy shared by readiness, creation and close. */
 export const RECEIVABLE_SHIPMENT_STATUSES: ReadonlySet<string> = new Set(["at_port", "customs_clearance", "delivered", "costing", "closed"]);
 
@@ -5,7 +7,7 @@ export const RECEIVABLE_SHIPMENT_STATUSES: ReadonlySet<string> = new Set(["at_po
  * assignment still has to prove any remaining amount at posting time. */
 export function receivablePurchaseStatus(status: string, hasShipment: boolean, physicalStatus?: string | null): boolean {
   if (physicalStatus === "cancelled" || physicalStatus === "short_closed") return false;
-  return ["sent", "acknowledged", "partially_received"].includes(status)
+  return RECEIVABLE_PO_STATUSES.includes(status)
     || (hasShipment && ["received", "closed"].includes(status));
 }
 

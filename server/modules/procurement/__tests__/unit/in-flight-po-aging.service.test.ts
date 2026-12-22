@@ -34,6 +34,14 @@ function row(overrides: Partial<InFlightPoAgingRow>): InFlightPoAgingRow {
 describe("buildInFlightPoAgingDiagnostics", () => {
   const now = new Date("2026-05-20T00:00:00.000Z");
 
+  it("tracks a placed order without reporting an unacknowledged dispatch", () => {
+    const result = buildInFlightPoAgingDiagnostics([row({
+      status: "placed", physicalStatus: "placed", orderDate: null, sentToVendorAt: null,
+    })], { now });
+    expect(result.items[0]).toMatchObject({ stage: "supplier_followup_pending", ageDays: 19 });
+    expect(result.items[0].detail).not.toMatch(/sent|acknowledg/i);
+  });
+
   it("flags supplier follow-up when a non-auto-draft PO is stale without ETA", () => {
     const result = buildInFlightPoAgingDiagnostics([row({
       id: 201,

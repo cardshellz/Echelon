@@ -14,7 +14,7 @@ describe("RFQ sourcing reservation handoff", () => {
     expect(rfqPendingSourcingPieces(100, purchase(), false)).toBe(150);
     expect(() => assertRfqSupplySnapshotCurrent([purchase()], asOf)).not.toThrow();
   });
-  it.each(["approved", "sent", "acknowledged", "partially_received", "received", "closed", "cancelled"] as const)("releases the RFQ reserve at %s but rejects an older demand snapshot", (status) => {
+  it.each(["approved", "placed", "sent", "acknowledged", "partially_received", "received", "closed", "cancelled"] as const)("releases the RFQ reserve at %s but rejects an older demand snapshot", (status) => {
     expect(rfqPendingSourcingPieces(100, purchase(status))).toBe(0);
     expect(() => assertRfqSupplySnapshotCurrent([purchase(status)], asOf)).toThrow(expect.objectContaining({ code: "RFQ_SUPPLY_SNAPSHOT_STALE" }));
     expect(() => assertRfqSupplySnapshotCurrent([purchase(status)], new Date("2026-09-07T14:00:00Z"))).not.toThrow();

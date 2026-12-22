@@ -325,7 +325,7 @@ export function PoQuantityAmendment({ purchaseOrderId, status }: { purchaseOrder
   const refresh = () => {
     void invalidatePurchaseCosts(queryClient);
   };
-  const editable = ["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(status);
+  const editable = ["approved", "placed", "sent", "acknowledged", "partially_received", "received", "closed"].includes(status);
   let hasRecovery: boolean;
   try { hasRecovery = sessionStorage.getItem(storageKey) !== null; }
   catch { hasRecovery = true; }

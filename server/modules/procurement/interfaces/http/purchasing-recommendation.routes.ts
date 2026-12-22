@@ -1,5 +1,6 @@
 import { MoneyInputError, readIntegerMills, readIntegerCents } from "@shared/money-read";
 import { pendingSourcingReviewSchema } from "@shared/procurement/automatic-sourcing-review";
+import { OPEN_COMMITTED_PO_STATUSES } from "@shared/procurement/purchase-order-status";
 import { assertRfqSupplySnapshotCurrent, isActiveRfqReservation, rfqPendingSourcingPieces, RfqSourcingSnapshotError } from "../../domain/rfq-sourcing-reservation";
 import { purchaseBuyingCounts } from "@shared/procurement/purchase-buying-review";
 import { loadLinkedRfqPurchases } from "../../infrastructure/rfq-sourcing-reservation.repository";
@@ -1162,7 +1163,7 @@ export function registerPurchasingRecommendationRoutes(app: Express) {
       let inboundPipelineValueCents = 0;
       let totalOpenLines = 0;
       openPoSummary.forEach((po) => {
-        if (['approved', 'sent', 'acknowledged', 'partially_received'].includes(po.status)) {
+        if (OPEN_COMMITTED_PO_STATUSES.includes(po.status)) {
           // SUM(total_cents) is NULL when every PO in the group has no total
           // (nullable column); that group contributes nothing, as before 10-25.
           inboundPipelineValueCents += po.total_value_cents == null ? 0 : readIntegerCents(po.total_value_cents, "total value", true);

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { canonicalJson } from "@shared/utils/canonical-json";
+import { OPEN_COMMITTED_PO_STATUSES } from "@shared/procurement/purchase-order-status";
 import { supplierProgressCommandSchema, supplierProgressSchema } from "@shared/procurement/purchase-pipeline";
 import { PurchasePipelineError } from "./purchase-pipeline.service";
 import type { PipelineDatabase } from "../infrastructure/purchase-pipeline.repository";
@@ -25,7 +26,7 @@ export function createSupplierProgressService(database: PipelineDatabase, clock:
         }
         const line = await tx.lockLine(lineId);
         if (!line) throw new PurchasePipelineError("PIPELINE_LINE_NOT_FOUND", "The purchase line does not exist.", 404);
-        if (line.lineType !== "product" || !["approved", "sent", "acknowledged", "partially_received"].includes(line.purchaseStatus) || ["received", "cancelled", "closed"].includes(line.status)) throw new PurchasePipelineError("SUPPLIER_PROGRESS_LINE_INACTIVE", "Progress can be recorded only for an active committed product purchase.", 409);
+        if (line.lineType !== "product" || !OPEN_COMMITTED_PO_STATUSES.includes(line.purchaseStatus) || ["received", "cancelled", "closed"].includes(line.status)) throw new PurchasePipelineError("SUPPLIER_PROGRESS_LINE_INACTIVE", "Progress can be recorded only for an active committed product purchase.", 409);
         const current = await tx.current(lineId);
         if (current.revision !== command.expectedRevision) throw new PurchasePipelineError("SUPPLIER_PROGRESS_CHANGED", "Supplier progress changed. Reload and review the current report before saving.", 409);
         if (current.revision >= 2_147_483_647) throw new PurchasePipelineError("SUPPLIER_PROGRESS_REVISION_LIMIT", "The progress revision limit has been reached.", 409);

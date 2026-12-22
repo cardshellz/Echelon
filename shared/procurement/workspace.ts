@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { purchaseApprovalInputSchema } from "./purchase-approval-command";
+import { RECEIVABLE_PO_STATUSES } from "./purchase-order-status";
 
 export const workspaceId = z.string().regex(/^[1-9]\d{0,9}$/).refine(value => Number(value) <= 2_147_483_647);
 export const workspaceVersion = z.string().regex(/^[0-9a-f]{64}$/);
@@ -42,6 +43,17 @@ export const workspaceSnapshotSchema = z.object({
   exceptions: z.array(exception),
 }).strict();
 export type WorkspaceSnapshot = z.infer<typeof workspaceSnapshotSchema>;
+
+/** Navigation eligibility only. Receiving checks actual custody and quantities
+ * again when opening and posting a receipt. */
+export function canOfferWorkspaceReceipt(
+  order: Pick<WorkspaceSnapshot["order"], "status" | "physicalStatus">,
+  openPieces: number | null,
+): boolean {
+  return RECEIVABLE_PO_STATUSES.includes(order.status)
+    && order.physicalStatus !== "cancelled" && order.physicalStatus !== "short_closed"
+    && openPieces !== null && openPieces > 0;
+}
 
 // Both ends check that a link belongs to its advertised owner and document.
 // No free-form URLs, cross-origin destinations or nested redirects.

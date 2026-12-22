@@ -312,16 +312,17 @@ export default function PurchaseOrderDetail() {
     [needsApprovalReview, po, review.data],
   );
   const canApprovePo = !!approvalIntent && !review.isError;
-  // Supplier email uses purchasing:edit. Only the external attestation
-  // endpoint requires purchasing:create, even for an approved order.
+  // Sending email and recording an order decision use different permissions.
   const dispatchAvailable = canLifecycleAction("send", po?.status === "approved");
   const canRecordExternalSend = dispatchAvailable && hasPermission("purchasing", "create");
+  const canSkipSending = po?.status === "approved" && po.physicalStatus === "draft" && !po.sentToVendorAt && !po.vendorAckDate &&
+    canLifecycleAction("skip_sending", true) && hasPermission("purchasing", "create") && docAndEmail.canReviewSkip;
   const canSendPoToVendor = canLifecycleAction(
     "send_to_vendor",
     po?.status === "draft" || po?.status === "approved",
   );
-  const canAcknowledgePo = canLifecycleAction("acknowledge", po?.physicalStatus === "sent");
-  const canMarkPoShipped = canLifecycleAction("mark_shipped", po?.physicalStatus === "acknowledged");
+  const canAcknowledgePo = canLifecycleAction("acknowledge", ["placed", "sent"].includes(po?.physicalStatus));
+  const canMarkPoShipped = canLifecycleAction("mark_shipped", ["placed", "acknowledged"].includes(po?.physicalStatus));
   const canMarkPoInTransit = canLifecycleAction("mark_in_transit", po?.physicalStatus === "shipped");
   const canMarkPoArrived = canLifecycleAction(
     "mark_arrived",
@@ -329,7 +330,7 @@ export default function PurchaseOrderDetail() {
   );
   const canCreateReceiptForPo = canLifecycleAction(
     "create_receipt",
-    ["sent", "acknowledged", "partially_received"].includes(po?.status),
+    ["placed", "sent", "acknowledged", "partially_received"].includes(po?.status),
   );
   const cancellationAction = lifecycle?.nextActions?.find((action) => action.id === "cancel");
   const currentCancellation = cancellationReview(po, poId, shipmentCommandUser?.id);
@@ -753,6 +754,9 @@ export default function PurchaseOrderDetail() {
       case "send":
         openExternalSendConfirmation();
         return;
+      case "skip_sending":
+        if (canSkipSending) docAndEmail.openDispatch("skip_sending");
+        return;
       case "send_to_vendor":
         if (po?.status === "approved") {
           docAndEmail.setShowDocDialog(true);
@@ -797,6 +801,7 @@ export default function PurchaseOrderDetail() {
       case "approve":
         return approvalBlocked;
       case "send":
+      case "skip_sending":
         return reviewingDispatch;
       case "send_to_vendor":
         return po?.status === "approved"
@@ -845,6 +850,7 @@ export default function PurchaseOrderDetail() {
     !autoDraftActionPlan ||
     autoDraftPrimaryActionPending ||
     (autoDraftActionPlan.primaryAction.id === "send" && !canRecordExternalSend) ||
+    (autoDraftActionPlan.primaryAction.id === "skip_sending" && !canSkipSending) ||
     (reviewAutoDraftFinances && financialGuidanceLoading) ||
     (!reviewAutoDraftFinances && ["done", "cancelled"].includes(autoDraftActionPlan.primaryAction.id));
 
@@ -1012,6 +1018,8 @@ export default function PurchaseOrderDetail() {
         <div className="flex flex-wrap items-center gap-2">
           {docAndEmail.deliveryReadFailed ? (
             <p role="alert">Supplier dispatch history unavailable. Verify the outcome before trying again.</p>
+          ) : docAndEmail.sendingSkipped && !docAndEmail.latestDispatch ? (
+            <p role="status" className="text-sm">Sending skipped</p>
           ) : docAndEmail.latestDispatch && (
             <p role="status" className="text-sm">
               Latest supplier {docAndEmail.latestDispatch.channel === "email" ? "email" : "dispatch"} ·{" "}
@@ -1042,6 +1050,7 @@ export default function PurchaseOrderDetail() {
         financialEvidence={financialEvidence}
         procurementNavigation={procurementNavigation}
         history={history}
+        sendingSkipped={docAndEmail.sendingSkipped}
         charges={charges}
         canEditHeader={canEditHeader}
         shipmentCosts={shipmentCosts}
@@ -1113,6 +1122,7 @@ export default function PurchaseOrderDetail() {
                     onSendToVendor={() => sendToVendorMutation.mutate()}
                     canSendPo={dispatchAvailable}
                     onOpenEmailDialog={() => docAndEmail.openDispatch("email")}
+                    onSkipSending={canSkipSending ? () => docAndEmail.openDispatch("skip_sending") : undefined}
                     canAcknowledgePo={canAcknowledgePo}
                     onOpenAckDialog={() => setShowAckDialog(true)}
                     canMarkPoShipped={canMarkPoShipped}
@@ -1258,6 +1268,7 @@ export default function PurchaseOrderDetail() {
       <PoLineDialogs po={po} lineEditing={lineEditing} />
 
       <PoLifecycleDialogs
+        canSkipSending={canSkipSending}
         po={po}
         poId={poId}
         docAndEmail={docAndEmail}

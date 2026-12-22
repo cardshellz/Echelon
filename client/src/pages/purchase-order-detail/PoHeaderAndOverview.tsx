@@ -59,7 +59,7 @@ import {
   INCOTERMS_CHARGES,
   INCOTERMS_LIST,
   PHYSICAL_LABELS,
-  PHYSICAL_TRACK_STAGES,
+  physicalTrackStages,
   type RelatedUsersMap,
   type StageTooltipInfo,
   stageState,
@@ -171,10 +171,13 @@ function TrackTimeline({
 export function DualTrackHeader({
   po,
   history = [],
+  sendingSkipped,
 }: {
   po: any;
   history?: Array<{ toStatus?: string; changedAt?: string | null }>;
+  sendingSkipped: boolean;
 }) {
+  const physical = resolveCurrentPhysicalStatus(po);
   const isCancelled = po.physicalStatus === "cancelled";
 
   // physical summary text
@@ -237,6 +240,10 @@ export function DualTrackHeader({
         po.createdBy ? `Created by ${formatActor(po.createdBy, relatedUsers)}` : null,
         ...cancelExtras(po.createdAt),
       ],
+    },
+    placed: {
+      ts: firstHistoryAt(history, ["placed"]),
+      extra: ["Order placed without sending the PO"],
     },
     sent: {
       ts: po.sentToVendorAt,
@@ -323,8 +330,8 @@ export function DualTrackHeader({
           </span>
           <div className="flex-1 overflow-x-auto">
             <TrackTimeline
-              stages={PHYSICAL_TRACK_STAGES}
-              currentStatus={resolveCurrentPhysicalStatus(po)}
+              stages={physicalTrackStages(physical, sendingSkipped, po.sentToVendorAt, po.vendorAckDate)}
+              currentStatus={physical}
               timestamps={physTimestamps}
             />
           </div>
@@ -687,13 +694,13 @@ export function PoDetailHeaderBar(props: {
             {cancellationLabel}
           </Button>
         )}
-        {["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status) && (
+        {["approved", "placed", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status) && (
           <Button variant="outline" onClick={onOpenDocumentPreview} className="flex-1 sm:flex-none min-h-[44px]">
             <Printer className="h-4 w-4 mr-2" />
             View / Print
           </Button>
         )}
-        {canCreatePurchasing && ["approved", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status) && (
+        {canCreatePurchasing && ["approved", "placed", "sent", "acknowledged", "partially_received", "received", "closed"].includes(po.status) && (
           <Button variant="outline" onClick={() => void onOpenCreateInvoiceDialog()} className="flex-1 sm:flex-none min-h-[44px]">
             <FileText className="h-4 w-4 mr-2" />
             Create Invoice
@@ -718,6 +725,7 @@ export function PoStatusBannersAndSummary(props: {
   financialEvidence: ReturnType<typeof usePoFinancialEvidence>;
   procurementNavigation: ReturnType<typeof useProcurementNavigation>;
   history: any[];
+  sendingSkipped: boolean;
   charges: PoHeaderChargesController;
   canEditHeader: boolean;
 
@@ -752,6 +760,7 @@ export function PoStatusBannersAndSummary(props: {
     financialEvidence,
     procurementNavigation,
     history,
+    sendingSkipped,
     charges,
     canEditHeader,
 
@@ -874,7 +883,7 @@ export function PoStatusBannersAndSummary(props: {
         invoiceHref={(invoiceId) => procurementNavigation.childHref(`/ap-invoices/${invoiceId}`)}
       />
 
-      <DualTrackHeader po={po} history={history} />
+      <DualTrackHeader po={po} history={history} sendingSkipped={sendingSkipped} />
 
       {/* Charge summary cards — always visible across Lifecycle and detail tabs */}
       <div className="grid grid-cols-2 md:grid-cols-6 gap-2 md:gap-4">
@@ -1374,7 +1383,7 @@ export function PoQuickActionsRail(props: {
             </Button>
           )}
 
-          {["sent", "acknowledged", "shipped", "in_transit", "arrived", "receiving"].includes(po.physicalStatus ?? "") &&
+          {["placed", "sent", "acknowledged", "shipped", "in_transit", "arrived", "receiving"].includes(po.physicalStatus ?? "") &&
             !["cancelled", "closed"].includes(po.physicalStatus ?? "") && (
             <Button
               className="w-full justify-start"

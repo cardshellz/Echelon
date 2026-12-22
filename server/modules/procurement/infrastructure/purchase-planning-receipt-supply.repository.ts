@@ -1,4 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
+import { OPEN_COMMITTED_PO_STATUSES } from "@shared/procurement/purchase-order-status";
 import { purchaseReceiptEvidenceSchema, PURCHASE_RECEIPT_EVIDENCE_LIMIT } from "../application/purchase-receipt-quantity-evidence";
 import { projectPurchasePlanningSupply, purchasePlanningOpenLinesSchema, PurchasePlanningSupplyError, type PurchasePlanningSupplyPosition } from "../application/purchase-planning-receipt-supply";
 
@@ -22,7 +23,7 @@ export async function readPurchasePlanningSupply(tx: ReadExecutor): Promise<Map<
       pol.promised_date::date::text AS "promisedDate",pol.expected_delivery_date::date::text AS "expectedDate",
       po.confirmed_delivery_date::date::text AS "confirmedDate",po.expected_delivery_date::date::text AS "purchaseExpectedDate"
     FROM procurement.purchase_order_lines pol JOIN procurement.purchase_orders po ON po.id=pol.purchase_order_id
-    WHERE po.status IN ('approved','sent','acknowledged','partially_received')
+    WHERE po.status = ANY(${sql.param(OPEN_COMMITTED_PO_STATUSES)}::varchar[])
       AND pol.status IN ('open','partially_received') AND pol.line_type='product' AND pol.product_id IS NOT NULL
     ORDER BY po.id,pol.id LIMIT ${PURCHASE_RECEIPT_EVIDENCE_LIMIT + 1}
   `, "open purchase line"));

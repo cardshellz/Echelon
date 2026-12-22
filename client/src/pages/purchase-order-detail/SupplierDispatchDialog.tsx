@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type SupplierDispatchCommand, type SupplierDispatchEntry, type SupplierDispatchReview, supplierDispatchCommand,
@@ -13,7 +13,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/lib/auth";
 import {
   type DispatchMode, type DispatchRequest, DispatchRejected, dispatchLabels, dispatchUrl,
-  readDispatchReview, readDispatchCopy, executeDispatch,
+  canReviewSkip, readDispatchReview, readDispatchCopy, executeDispatch,
 } from "@/lib/supplier-dispatch-command";
 
 type Props = {
@@ -21,16 +21,19 @@ type Props = {
   poNumber: string;
   defaultEmail: string;
   initialMode: DispatchMode;
+  canSkipSending: boolean;
   isCurrent: () => boolean;
   close: () => void;
 };
 
 const titles = {
+  skip_sending: "Skip sending this PO?",
   external: "Record an external supplier send",
   email: "Email PO to Vendor",
   history: "Supplier dispatch history",
 };
 const completion = {
+  skip_sending: "Order placed without sending",
   external: "External send recorded", email: "Email queued", approve_copy: "Supplier copy approved",
   delivered: "Delivery confirmed", resolve_sent: "Send confirmed", resolve_failed: "Failed send confirmed",
 };
@@ -142,12 +145,13 @@ function Issue({ mode, review, defaultEmail, confirm }: {
   </div>;
 }
 
-export function SupplierDispatchDialog({ poId, poNumber, defaultEmail, initialMode, isCurrent, close }: Props) {
+export function SupplierDispatchDialog({ poId, poNumber, defaultEmail, initialMode, canSkipSending, isCurrent, close }: Props) {
   const { hasPermission } = useAuth();
   const { toast } = useToast();
   const client = useQueryClient();
   const [mode, setMode] = useState(initialMode);
   const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
   const [retry, setRetry] = useState<DispatchRequest>();
   const [problem, setProblem] = useState("");
   const review = useQuery({
@@ -160,7 +164,8 @@ export function SupplierDispatchDialog({ poId, poNumber, defaultEmail, initialMo
     if (updated.isSuccess) setRetry(undefined);
   };
   const record = async (request: DispatchRequest) => {
-    if (busy || !isCurrent()) return;
+    if (submitting.current || !isCurrent()) return;
+    submitting.current = true;
     setBusy(true);
     setProblem("");
     try {
@@ -179,9 +184,11 @@ export function SupplierDispatchDialog({ poId, poNumber, defaultEmail, initialMo
         : "Dispatch result could not be verified. Check history or retry the same request.");
     } finally {
       const order = `/api/purchase-orders/${poId}`;
-      for (const url of [order, order + "/history", dispatchUrl(poId) + "/history", "/api/purchase-orders"]) {
+      for (const url of [order, order + "/history", order + "/workspace", dispatchUrl(poId) + "/history", "/api/purchase-orders"]) {
         void client.invalidateQueries({ queryKey: [url] });
       }
+      void client.invalidateQueries({ queryKey: ["/api/v1/procurement/orders", poId] });
+      submitting.current = false;
       setBusy(false);
     }
   };
@@ -197,11 +204,19 @@ export function SupplierDispatchDialog({ poId, poNumber, defaultEmail, initialMo
   const email = hasPermission("purchasing", "edit");
   const external = hasPermission("purchasing", "create");
   const approve = hasPermission("purchasing", "approve");
+  const skipping = mode === "skip_sending";
+  const reviewed = data && !review.isError && !review.isFetching && !busy && !retry;
+  // Intent describes the next email. Even a definitively failed attempt
+  // makes the next email a resend. Only the server can verify that failure.
+  const skipAllowed = canSkipSending && external && data?.canSkipSending === true && !data.blocked &&
+    canReviewSkip(data);
   return <Dialog open onOpenChange={open => { if (!open && !busy) close(); }}>
-    <DialogContent className="max-w-2xl overflow-y-auto">
+    <DialogContent className={skipping ? "max-w-md" : "max-w-2xl overflow-y-auto"}>
       <DialogHeader>
         <DialogTitle>{titles[mode]}</DialogTitle>
-        <DialogDescription>{poNumber} · {mode === "external"
+        <DialogDescription>{poNumber} · {skipping
+          ? "Mark the order as placed without emailing the supplier or recording an external send."
+          : mode === "external"
           ? "Confirm only after sending this exact copy outside Echelon. This does not send an email."
           : mode === "email" ? "Check this copy and its destination before queuing email."
             : "Review previous sends and delivery evidence."}</DialogDescription>
@@ -210,7 +225,15 @@ export function SupplierDispatchDialog({ poId, poNumber, defaultEmail, initialMo
       {review.isError && <p role="alert">Dispatch information could not be verified. Refresh to check the order.</p>}
       {review.isFetching && <p role="status">Checking supplier dispatch…</p>}
       {busy && <p role="status">Saving confirmation…</p>}
-      {data && !review.isError && !review.isFetching && !busy && !retry && <div className="grid min-w-0 gap-4" key={data.reviewVersion}>
+      {reviewed && data && skipping && !skipAllowed && <p role="status">
+        {data.sendingSkipped ? "Sending was already skipped." : data.blocked || "Skipping is unavailable. Check the order and supplier dispatch history."}
+      </p>}
+      {reviewed && data && !skipping && <div className="grid min-w-0 gap-4" key={data.reviewVersion}>
+        {mode === "external" && skipAllowed && <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-sm">Order already in progress?</span>
+          <Button size="sm" variant="outline" onClick={() => setMode("skip_sending")}>Skip sending</Button>
+        </div>}
+        {mode === "history" && data.sendingSkipped && <p>Sending was skipped when the order was placed.</p>}
         {data.blocked && <p role="status">{data.blocked}</p>}
         {data.entries.length > 0 ? <ul className="grid min-w-0 gap-4">
           {data.entries.map(item => <HistoryItem key={item.channel + item.id} item={item} review={data}
@@ -234,7 +257,13 @@ export function SupplierDispatchDialog({ poId, poNumber, defaultEmail, initialMo
       </div>}
       <div className="flex flex-wrap justify-end gap-2">
         <Button variant="outline" disabled={busy} onClick={close}>Cancel</Button>
-        <Button variant="outline" disabled={busy || review.isFetching} onClick={() => void refresh()}>Refresh history</Button>
+        {(!skipping || review.isError || problem || (reviewed && !skipAllowed)) &&
+          <Button variant="outline" disabled={busy || review.isFetching} onClick={() => void refresh()}>Refresh history</Button>}
+        {skipping && reviewed && data && skipAllowed && !problem && (
+          <Button onClick={() => confirm({ kind: "skip_sending", reviewVersion: data.reviewVersion, confirmed: true })}>
+            Skip sending
+          </Button>
+        )}
         {retry && <Button disabled={busy || review.isFetching} onClick={() => void record(retry)}>Retry same request</Button>}
       </div>
     </DialogContent>

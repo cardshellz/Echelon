@@ -3,8 +3,8 @@
  *
  * Public facade and composition root for the PO lifecycle:
  * - PO number generation, CRUD, line management, totals
- * - State machine: draft → pending_approval → approved → sent → acknowledged
- *   → partially_received → received → closed (+ cancelled/void)
+ * - State machine: draft → pending_approval → approved → sent or already placed
+ *   → partially_received → received → closed (+ optional acknowledgment, cancellation or void)
  * - Multi-level approval tier checking
  * - Revision tracking for post-send amendments
  * - Receipt-from-PO and receipt-from-shipment creation

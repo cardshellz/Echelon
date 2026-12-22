@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "migration": "900000093000022470001_po_skip_sending.sql",
+  "generation": 93,
+  "pr": 2247,
+  "ordinal": 1,
+  "after": [
+    "900000083000022200001_supplier_dispatch_evidence.sql",
+    "900000092000022380001_dropship_store_withdrawal.sql"
+  ]
+}

@@ -1,5 +1,65 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { canReviewSkip, executeDispatch } from "../../supplier-dispatch-command";
+import { physicalTrackStages } from "../../../pages/purchase-order-detail/po-detail-types-and-helpers";
+import { orderListFilters } from "../../procurement-order-list";
+import { searchDeliveries } from "../../delivery-source";
 import { parseSupplierSaveResult, parseSupplierDispatchResult, parseSupplierPreparationResult, supplierDispatchReviewedVersion } from "../../supplier-dispatch";
+
+describe("placing an approved order without sending", () => {
+  it("preserves placement after receiving without inventing a send or acknowledgment", () => {
+    const received = physicalTrackStages("received", true);
+    expect(received).toContain("placed");
+    expect(received).not.toContain("sent");
+    expect(received).not.toContain("acknowledged");
+    expect(physicalTrackStages("received", true, null, "2026-11-01")).toContain("acknowledged");
+    expect(physicalTrackStages("sent", false)).not.toContain("placed");
+    expect(physicalTrackStages("sent", false)).toContain("sent");
+    expect(orderListFilters("physical=placed").physical).toBe("placed");
+  });
+
+  it("offers review only with no earlier placement or unresolved delivery", () => {
+    const history = { purchaseOrderId: 17, entries: [] };
+    expect(canReviewSkip(history)).toBe(true);
+    expect(canReviewSkip({ ...history, sendingSkipped: true })).toBe(false);
+    const attempt = { id: 2, state: "failed", intent: "initial", channel: "email", documentId: 1, sourceRevision: null,
+      actorId: "test", destination: "supplier@example.invalid", requestedAt: "2026-10-01T00:00:00.000Z",
+      reference: null, reason: "Failed", sentAt: null, deliveredAt: null } as const;
+    expect(canReviewSkip({ ...history, entries: [attempt] })).toBe(true);
+    for (const state of ["sent", "delivered", "queued", "unknown"] as const) {
+      expect(canReviewSkip({ ...history, entries: [{ ...attempt, state }] })).toBe(false);
+    }
+    expect(canReviewSkip({ ...history, entries: [{ ...attempt, sentAt: attempt.requestedAt }] })).toBe(false);
+  });
+
+  it("includes placed orders in the dock search", async () => {
+    const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+      total: 1, purchaseOrders: [{ id: 17, poNumber: "PO-17", status: "placed" }],
+    }));
+    try {
+      const result = await searchDeliveries("po", "PO-17", 0, new AbortController().signal);
+      const url = new URL(String(request.mock.calls[0][0]), "https://example.invalid");
+      expect(url.searchParams.get("status")?.split(",")).toContain("placed");
+      expect(result.items[0].id).toBe(17);
+    } finally {
+      request.mockRestore();
+    }
+  });
+
+  it("rejects a skip receipt that asserts an email, another order or another command", async () => {
+    const receipt = { id: 1, purchaseOrderId: 17, kind: "skip_sending", commandKey: "skip-order-17",
+      documentId: null, emailId: null, recordedAt: "2026-12-01T00:00:00Z" };
+    const request = vi.spyOn(globalThis, "fetch");
+    try {
+      for (const invalid of [{ emailId: 1 }, { purchaseOrderId: 8 }, { commandKey: "other-key" }, { kind: "external" }]) {
+        request.mockResolvedValueOnce(Response.json({ receipt: { ...receipt, ...invalid }, replayed: false }));
+        await expect(executeDispatch({ poId: 17, key: receipt.commandKey,
+          command: { kind: "skip_sending", confirmed: true, reviewVersion: "a".repeat(64) } })).rejects.toThrow(/could not be verified/);
+      }
+    } finally {
+      request.mockRestore();
+    }
+  });
+});
 
 describe("supplier dispatch response evidence", () => {
   const sent = { id: 17, status: "sent", physicalStatus: "sent", sentToVendorAt: "2026-10-18T12:00:00.000Z" };

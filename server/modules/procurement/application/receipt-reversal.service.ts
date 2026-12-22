@@ -124,7 +124,7 @@ export function reevaluatePoLineStatusAfterReversal(params: {
  *     'received' → 'partially_received' when warranted);
  *   - none received → partially_received/receiving when the PO is currently
  *     in a received-ish state. We never guess the pre-receiving track
- *     (draft/sent/acknowledged is unknowable from here), and never touch
+ *     (draft/placed/sent/acknowledged is unknowable from here), and never touch
  *     closed/cancelled POs.
  */
 export function reevaluatePoStatusAfterReversal(params: {

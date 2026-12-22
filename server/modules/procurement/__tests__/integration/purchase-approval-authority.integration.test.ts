@@ -248,6 +248,7 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
     await pool.query("UPDATE procurement.purchase_orders SET revision_number=0");
     await pool.query(retentionMigration);
     await installSupplierDispatchFixture(pool);
+    await pool.query(await readFile(resolve(process.cwd(), "migrations/900000093000022470001_po_skip_sending.sql"), "utf8"));
   });
 
   afterAll(async () => {
@@ -703,12 +704,15 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
     expect(await evidence()).toEqual(before);
   });
 
-  const queueApproved = async () => {
-    await pool.query(`UPDATE procurement.purchase_orders SET revision_number = 1 WHERE id = 1;
-      INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(11,'purchasing','view','purchasing');
+  const reviewApproved = async () => {
+    await pool.query(`INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(11,'purchasing','view','purchasing');
       INSERT INTO identity.auth_role_permissions(id,role_id,permission_id) VALUES(20,1,11)`);
     await approveCurrent("admin-user");
-    const review = await service.supplierDispatch.review(1, "admin-user");
+    return service.supplierDispatch.review(1, "admin-user");
+  };
+  const queueApproved = async () => {
+    await pool.query("UPDATE procurement.purchase_orders SET revision_number = 1 WHERE id = 1");
+    const review = await reviewApproved();
     const command = { kind: "email", intent: review.intent, documentId: review.document!.id, reviewVersion: review.reviewVersion,
       confirmed: true, toEmail: "supplier@example.invalid" };
     const result = await service.supplierDispatch.execute(1, "admin-user", "email-reviewed-1", command);
@@ -717,6 +721,179 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
   const accepted = { messageId: "accepted-test-1", response: "250 OK", accepted: ["supplier@example.invalid"], rejected: [] };
   const processMail = (deliver: () => Promise<typeof accepted>, batchSize = 10) =>
     processPoEmailOutboxBatch({ dbPool: pool, purchasing: service, batchSize, deliver, now: new Date("2099-01-01T00:00:00Z") });
+
+  describe("Skip sending for an already placed purchase order", () => {
+    const command = (reviewVersion: string) => ({ kind: "skip_sending", confirmed: true, reviewVersion });
+    const submit = async (body: unknown, key = "skip-placement-1") => {
+      const response = await requestLocalHttp(`${url}/api/purchase-orders/1/dispatches`, {
+        method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json(), replayed: response.headers.get("Idempotency-Replayed") };
+    };
+    const actions = async () => (await pool.query("SELECT * FROM procurement.po_dispatch_actions WHERE kind='skip_sending'")).rows;
+    const mail = async () => (await pool.query("SELECT id FROM procurement.po_email_outbox")).rows;
+
+    it("places revision zero once, preserves payment and dates, records the buyer, and allows shipping without a send", async () => {
+      await pool.query("UPDATE procurement.purchase_orders SET paid_total_cents=2500,financial_status='partially_paid'");
+      const review = await reviewApproved();
+      expect(review).toMatchObject({ canSkipSending: true, entries: [], intent: "initial" });
+      const before = await evidence();
+      const body = command(review.reviewVersion);
+      const first = await submit(body);
+      expect(first).toMatchObject({ status: 200, replayed: "false", body: {
+        receipt: { kind: "skip_sending", purchaseOrderId: 1, emailId: null },
+      } });
+      const after = await evidence();
+      const records = await actions();
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ actor_id: "admin-user", evidence_reference: null, email_id: null, external_id: null, intent: null });
+      expect(after.header[0]).toMatchObject({
+        status: "placed", physical_status: "placed", updated_by: "admin-user", sent_to_vendor_at: null, vendor_ack_date: null,
+        order_date: before.header[0].order_date, financial_status: "partially_paid", paid_total_cents: "2500", total_cents: "10000",
+      });
+      expect(after.lines).toEqual(before.lines);
+      expect(after.events.slice(before.events.length)).toMatchObject([{
+        event_type: "supplier_send_skipped", actor_id: "admin-user",
+        payload_json: { from_status: "approved", to_status: "placed", dispatch_action_id: records[0].id },
+      }]);
+      expect(after.history.slice(before.history.length)).toMatchObject([{
+        from_status: "approved", to_status: "placed", changed_by: "admin-user",
+      }]);
+      expect(await mail()).toEqual([]);
+      expect(await service.supplierDispatch.history(1, "admin-user")).toMatchObject({ sendingSkipped: true, entries: [] });
+      expect(await submit(body)).toMatchObject({ status: 200, replayed: "true" });
+      expect(await submit(body, "different-skip")).toMatchObject({ status: 409 });
+      expect(await submit({ ...body, reviewVersion: "0".repeat(64) })).toMatchObject({ status: 409 });
+      expect(await evidence()).toEqual(after);
+      expect(await actions()).toEqual(records);
+      await service.transitionPhysical(1, "shipped", "admin-user");
+      expect((await evidence()).header[0]).toMatchObject({ physical_status: "shipped", status: "placed", sent_to_vendor_at: null, vendor_ack_date: null });
+    });
+
+    it("rejects invented evidence, a generic status change, stale reviews and revoked permission", async () => {
+      const review = await reviewApproved();
+      const body = command(review.reviewVersion);
+      const before = await evidence();
+      expect(await submit({ ...body, evidenceReference: "external" })).toMatchObject({ status: 400 });
+      expect(await submit({ ...body, confirmed: false })).toMatchObject({ status: 400 });
+      await expect(service.transitionPhysical(1, "placed", "admin-user")).rejects.toMatchObject({
+        details: { code: "PO_SKIP_SENDING_REVIEW_REQUIRED" },
+      });
+      expect(await submit(command("0".repeat(64)))).toMatchObject({ status: 409 });
+      await pool.query("DELETE FROM identity.auth_role_permissions WHERE permission_id=4 AND role_id=1");
+      expect(await submit(body)).toMatchObject({ status: 403 });
+      expect(await evidence()).toEqual(before);
+      expect(await actions()).toEqual([]);
+      expect(await mail()).toEqual([]);
+    });
+
+    it("never reprices an existing charge when no tier is configured", async () => {
+      await pool.query(`UPDATE inventory.warehouse_settings SET require_approval=false;
+        INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(11,'purchasing','view','purchasing');
+        INSERT INTO identity.auth_role_permissions(id,role_id,permission_id) VALUES(20,1,11);
+        UPDATE procurement.purchase_orders SET status='approved', approval_tier_id=NULL, subtotal_cents=9999, total_cents=9999;
+        UPDATE procurement.purchase_order_lines SET line_type='fee', description='Supplier fee', product_id=NULL,
+          pricing_basis='not_applicable', quoted_unit_cost_mills=NULL, line_total_cents=9999 WHERE id=11`);
+      const review = await service.supplierDispatch.review(1, "admin-user");
+      expect(review.canSkipSending).toBe(true);
+      const before = await evidence();
+      expect(await submit(command(review.reviewVersion))).toMatchObject({
+        status: 409, body: { details: { code: "PO_PLACEMENT_AMOUNTS_CHANGED" } },
+      });
+      expect(await evidence()).toEqual(before);
+      expect(await actions()).toEqual([]);
+    });
+
+    it("rolls back the skip if the current tier no longer matches the approved terms", async () => {
+      const review = await reviewApproved();
+      const before = await evidence();
+      await pool.query("UPDATE procurement.po_approval_tiers SET threshold_cents=100 WHERE id=1");
+      expect(await submit(command(review.reviewVersion))).toMatchObject({
+        status: 409, body: { details: { code: "PO_SKIP_APPROVAL_REQUIRED" } },
+      });
+      expect(await actions()).toEqual([]);
+      expect(await evidence()).toEqual(before);
+    });
+
+    it("prevents a skip and a concurrent email from both winning the same review", async () => {
+      const review = await reviewApproved();
+      const [skip, email] = await Promise.all([
+        submit(command(review.reviewVersion)),
+        submit({ kind: "email", intent: review.intent, documentId: review.document!.id, reviewVersion: review.reviewVersion,
+          confirmed: true, toEmail: "supplier@example.invalid" }, "competing-email"),
+      ]);
+      expect([[200, 409], [409, 202]]).toContainEqual([skip.status, email.status]);
+      const skipped = skip.status === 200;
+      expect(await actions()).toHaveLength(skipped ? 1 : 0);
+      expect(await mail()).toHaveLength(skipped ? 0 : 1);
+      expect((await evidence()).header[0].status).toBe(skipped ? "placed" : "approved");
+      const latest = await service.supplierDispatch.review(1, "admin-user");
+      expect(latest.canSkipSending).toBe(false);
+      expect(await submit(command(latest.reviewVersion), "try-skip-again")).toMatchObject({ status: 409 });
+    });
+
+    it("keeps the first real email separate from placement and preserves physical progress", async () => {
+      const initial = await reviewApproved();
+      expect(await submit(command(initial.reviewVersion))).toMatchObject({ status: 200 });
+      const deliver = vi.fn().mockResolvedValue(accepted);
+      await processMail(deliver);
+      expect(deliver).not.toHaveBeenCalled();
+      await service.transitionPhysical(1, "shipped", "admin-user");
+      const before = await evidence();
+      const current = await service.supplierDispatch.review(1, "admin-user");
+      expect(current).toMatchObject({ sendingSkipped: true, entries: [], intent: "initial", canSkipSending: false });
+      const email = { kind: "email", intent: "initial", documentId: current.document!.id, confirmed: true,
+        toEmail: "supplier@example.invalid" };
+      expect(await submit({ ...email, reviewVersion: initial.reviewVersion }, "obsolete-email")).toMatchObject({ status: 409 });
+      expect(await submit({ ...email, reviewVersion: current.reviewVersion }, "first-real-email")).toMatchObject({ status: 202 });
+      await processMail(deliver);
+      expect(deliver).toHaveBeenCalledTimes(1);
+      expect(await service.supplierDispatch.history(1, "admin-user")).toMatchObject({
+        sendingSkipped: true, entries: [{ channel: "email", state: "sent", intent: "initial" }],
+      });
+      expect((await evidence()).header).toEqual(before.header);
+    });
+
+    it("rejects a fresh skip review while mail is queued, including an uncertain provider outcome", async () => {
+      await queueApproved();
+      for (const state of ["queued", "unknown"]) {
+        if (state === "unknown") {
+          const lostReply = vi.fn().mockRejectedValue(Object.assign(new Error("Lost reply"), { command: "DATA" }));
+          await processMail(lostReply);
+          expect(lostReply).toHaveBeenCalledTimes(1);
+        }
+        const review = await service.supplierDispatch.review(1, "admin-user");
+        expect(review).toMatchObject({ canSkipSending: false, entries: [{ state }] });
+        expect(await submit(command(review.reviewVersion), "skip-blocked-" + state)).toMatchObject({ status: 409 });
+        expect(await actions()).toEqual([]);
+        expect((await evidence()).header[0].status).toBe("approved");
+      }
+    });
+
+    it("rolls back placement and its command receipt if writing the audit event fails", async () => {
+      const review = await reviewApproved();
+      const before = await evidence();
+      await pool.query(`CREATE FUNCTION procurement.fail_skip_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'injected placement audit failure'; END $$;
+        CREATE TRIGGER fail_skip_audit BEFORE INSERT ON procurement.po_events FOR EACH ROW EXECUTE FUNCTION procurement.fail_skip_audit()`);
+      try {
+        expect(await submit(command(review.reviewVersion))).toMatchObject({ status: 500 });
+        expect(await actions()).toEqual([]);
+        expect(await evidence()).toEqual(before);
+        expect(await mail()).toEqual([]);
+      } finally {
+        await pool.query("DROP TRIGGER fail_skip_audit ON procurement.po_events; DROP FUNCTION procurement.fail_skip_audit()");
+      }
+      expect(await submit(command(review.reviewVersion))).toMatchObject({ status: 200, replayed: "false" });
+    });
+
+    it("rejects skip entries with fake transport evidence in PostgreSQL", async () => {
+      await expect(pool.query(`INSERT INTO procurement.po_dispatch_actions
+        (purchase_order_id,actor_id,command_key,request_hash,kind,evidence_reference)
+        VALUES (1,'admin-user','invalid-proof',repeat('a',64),'skip_sending','external')`))
+        .rejects.toMatchObject({ code: "23514", constraint: "po_dispatch_actions_check" });
+    });
+  });
 
   it("retains pre-deployment mail, stops unbound transport and requires deliberate review before replacement", async () => {
     await dropSupplierDispatchFixture(pool);

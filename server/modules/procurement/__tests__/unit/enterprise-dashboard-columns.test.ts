@@ -32,7 +32,9 @@ const DB_CODE = DB_SRC.split("\n")
 describe("enterprise dashboard column names", () => {
   it("sums purchase orders on total_cents", () => {
     // procurement.purchase_orders has total_cents (plus subtotal/tax/discount).
-    expect(DASHBOARD_SRC).toMatch(/SUM\(total_cents\) FILTER \(WHERE status IN/);
+    expect(DASHBOARD_SRC).toContain(
+      "SUM(total_cents) FILTER (WHERE status = ANY(${sql.param(OPEN_COMMITTED_PO_STATUSES)}::varchar[]))",
+    );
     expect(DASHBOARD_SRC).toMatch(
       /SELECT COALESCE\(SUM\(total_cents\), 0\)::bigint AS value\s*\n\s*FROM procurement\.purchase_orders/,
     );

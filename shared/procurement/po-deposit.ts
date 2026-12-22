@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { paymentApplicationInputSchema, paymentCalendarDateSchema } from "./ap-payment-contract";
 
-const approvedOrderStatuses = ["approved", "sent", "acknowledged", "partially_received", "received"];
+const approvedOrderStatuses = ["approved", "placed", "sent", "acknowledged", "partially_received", "received"];
 
 /** Closing or cancelling physical work leaves AP responsible for outstanding
  * liabilities. AP must independently verify the bill's approval and balance. */

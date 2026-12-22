@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import { RECEIVABLE_PO_STATUSES } from "@shared/procurement/purchase-order-status";
 import type { InFlightPoAgingRow } from "../application/in-flight-po-aging.service";
 
 type DbWithExecute = {
@@ -74,8 +75,8 @@ export async function fetchInFlightPoAgingRows(
     WHERE COALESCE(po.source, 'manual') <> 'auto_draft'
       AND COALESCE(po.status, 'draft') NOT IN ('draft', 'pending_approval', 'received', 'closed', 'cancelled')
       AND (
-        COALESCE(po.physical_status, 'draft') IN ('sent', 'acknowledged', 'shipped', 'in_transit', 'arrived', 'receiving')
-        OR COALESCE(po.status, 'draft') IN ('sent', 'acknowledged', 'partially_received')
+        COALESCE(po.physical_status, 'draft') IN ('placed', 'sent', 'acknowledged', 'shipped', 'in_transit', 'arrived', 'receiving')
+        OR COALESCE(po.status, 'draft') = ANY(${sql.param(RECEIVABLE_PO_STATUSES)}::varchar[])
       )
       AND COALESCE(po.physical_status, 'draft') NOT IN ('received', 'short_closed', 'cancelled')
     ORDER BY COALESCE(po.confirmed_delivery_date, po.expected_delivery_date, po.sent_to_vendor_at, po.order_date, po.updated_at, po.created_at) ASC
