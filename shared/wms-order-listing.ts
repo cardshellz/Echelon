@@ -101,10 +101,18 @@ export function normalizeSearchTerm(value: unknown): string | undefined {
   return normalized.length > 0 ? normalized : undefined;
 }
 
+export type WmsOrderHoldState = "not_held" | "held" | "legacy_status";
+
+export function getWmsOrderHoldState(order: Pick<WmsOrderListOrder, "onHold" | "warehouseStatus">): WmsOrderHoldState {
+  // WMS onHold is the manual order hold authority. A legacy lifecycle status
+  // still blocks dispatch; don't mistake it for a flag that release-hold clears.
+  if (isWmsOrderTerminal(order)) return "not_held";
+  if (normalizeStatus(order.warehouseStatus) === "on_hold") return "legacy_status";
+  return order.onHold === true || Number(order.onHold ?? 0) === 1 ? "held" : "not_held";
+}
+
 export function isWmsOrderOnHold(order: Pick<WmsOrderListOrder, "onHold" | "warehouseStatus">): boolean {
-  // Holds remain in history, but a terminal order is no longer paused work.
-  if (isWmsOrderTerminal(order)) return false;
-  return order.onHold === true || Number(order.onHold ?? 0) === 1 || normalizeStatus(order.warehouseStatus) === "on_hold";
+  return getWmsOrderHoldState(order) !== "not_held";
 }
 
 export function isWmsOrderTerminal(order: Pick<WmsOrderListOrder, "warehouseStatus">): boolean {
