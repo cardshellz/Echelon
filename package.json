@@ -7,6 +7,8 @@
     "dev:client": "vite dev --port 5000",
     "dev": "NODE_ENV=development tsx server/index.ts",
     "build": "tsx script/build.ts",
+    "audit:catalog": "node scripts/observability/generate-audit-catalog.mjs --stdout",
+    "audit:catalog:artifact": "node scripts/observability/generate-audit-catalog.mjs --write",
     "start": "bash scripts/start-web.sh",
     "check": "tsc",
     "design:check": "node scripts/design-system/check.mjs",

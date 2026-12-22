@@ -36,6 +36,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { FinancialCommandOperations } from "@/components/operations/FinancialCommandOperations";
+import TechnicalAuditPanel from "@/components/operations/TechnicalAuditPanel";
 import { ChannelFulfillmentReviewRetryPanel } from "@/components/operations/ChannelFulfillmentReviewRetryPanel";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -1637,6 +1638,8 @@ export default function FlowMonitor() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [compactDetailOpen, setCompactDetailOpen] = useState(false);
   const [showSystemHealth, setShowSystemHealth] = useState(false);
+  const [showTechnicalAudit, setShowTechnicalAudit] = useState(false);
+  const auditVisible = showTechnicalAudit && hasPermission("operations", "view_technical");
   const [technicalEvidenceRequested, setTechnicalEvidenceRequested] = useState(false);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [snoozeUntil, setSnoozeUntil] = useState(() => localDateTimeValue(new Date(Date.now() + 60 * 60_000)));
@@ -1660,7 +1663,8 @@ export default function FlowMonitor() {
     })),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     placeholderData: keepPreviousData,
-    refetchInterval: 30_000,
+    enabled: !auditVisible,
+    refetchInterval: auditVisible ? false : 30_000,
   });
 
   const pages = groupQuery.data?.pages ?? [];
@@ -1685,7 +1689,7 @@ export default function FlowMonitor() {
       cursor: pageParam,
     })),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
-    enabled: selectedGroupKey !== null && selectedId === null && !showSystemHealth,
+    enabled: selectedGroupKey !== null && selectedId === null && !showSystemHealth && !auditVisible,
   });
 
   const groupDetailPages = groupDetailQuery.data?.pages ?? [];
@@ -1706,25 +1710,27 @@ export default function FlowMonitor() {
     queryFn: () => fetchJson<WorkItemDetail>(
       `/api/operations/control-tower/v2/work-items/${selectedId}${technicalEvidenceRequested ? "?includeTechnical=1" : ""}`,
     ),
-    enabled: selectedId !== null && !showSystemHealth,
+    enabled: selectedId !== null && !showSystemHealth && !auditVisible,
   });
 
   const flowQuery = useQuery({
     queryKey: ["operations-control-tower-v2-flow-overview"],
     queryFn: () => fetchJson<FlowOverviewResponse>("/api/operations/control-tower/v2/flow-overview"),
-    refetchInterval: 2 * 60_000,
+    enabled: !auditVisible,
+    refetchInterval: auditVisible ? false : 2 * 60_000,
   });
 
   const sourcesQuery = useQuery({
     queryKey: ["operations-control-tower-v2-sources"],
     queryFn: () => fetchJson<SourceHealthResponse>("/api/operations/control-tower/v2/sources"),
-    refetchInterval: 60_000,
+    enabled: !auditVisible,
+    refetchInterval: auditVisible ? false : 60_000,
   });
 
   const usersQuery = useQuery({
     queryKey: ["operations-control-tower-v2-assignees"],
     queryFn: () => fetchJson<UserOption[]>("/api/operations/control-tower/v2/assignees"),
-    enabled: hasPermission("operations", "assign"),
+    enabled: hasPermission("operations", "assign") && !auditVisible,
   });
 
   const invalidateTower = async () => {
@@ -1917,27 +1923,28 @@ export default function FlowMonitor() {
           </div>
           <div className="flex items-center gap-2">
             <Button
-              variant={showSystemHealth ? "outline" : "default"}
+              variant={showSystemHealth || auditVisible ? "outline" : "default"}
               size="sm"
-              onClick={() => setShowSystemHealth(false)}
+              onClick={() => { setShowSystemHealth(false); setShowTechnicalAudit(false); }}
             >
               <RadioTower className="mr-2 h-4 w-4" /> Order Flow & Issues
             </Button>
             <Button
-              variant={showSystemHealth ? "default" : "outline"}
+              variant={showSystemHealth && !auditVisible ? "default" : "outline"}
               size="sm"
-              onClick={() => setShowSystemHealth(true)}
+              onClick={() => { setShowSystemHealth(true); setShowTechnicalAudit(false); }}
             >
               <ServerCog className="mr-2 h-4 w-4" /> System Health
             </Button>
-            <Button variant="outline" size="icon" onClick={refresh} disabled={groupQuery.isFetching} title="Refresh Control Tower">
+            {hasPermission("operations", "view_technical") && <Button size="sm" variant={auditVisible ? "default" : "outline"} onClick={() => setShowTechnicalAudit(true)}>Technical Audit</Button>}
+            {!auditVisible && <Button variant="outline" size="icon" onClick={refresh} disabled={groupQuery.isFetching} title="Refresh Control Tower">
               <RefreshCw className={cn("h-4 w-4", groupQuery.isFetching && "animate-spin")} />
-            </Button>
+            </Button>}
           </div>
         </div>
       </header>
 
-      {showSystemHealth ? (
+      {auditVisible ? <TechnicalAuditPanel /> : showSystemHealth ? (
         <SystemHealthView
           data={sourcesQuery.data}
           flow={flowQuery.data}

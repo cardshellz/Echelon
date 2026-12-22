@@ -1,0 +1,322 @@
+{
+  "version": 1,
+  "coverageRule": "A workflow is accepted only after runtime evidence, a fault-injection fixture, access-control verification and an independently reviewed deployment receipt. None below is accepted yet.",
+  "workflows": [
+    {
+      "owner": "platform",
+      "domain": "Foundation & Controls",
+      "status": "pilot",
+      "scope": [
+        "request/worker correlation",
+        "typed events",
+        "authorization",
+        "release identity",
+        "diagnostic security"
+      ],
+      "implementationModules": [
+        "identity",
+        "integrations"
+      ],
+      "auditStartingPoints": [
+        "server/modules/identity/infrastructure/command-authority.repository.ts",
+        "server/modules/identity/application/authority-events.ts",
+        "server/infrastructure/job-registry.ts",
+        "server/platform/observability/logger.ts"
+      ]
+    },
+    {
+      "owner": "catalog",
+      "domain": "Product & Catalog",
+      "status": "planned",
+      "scope": [
+        "product/variant creation",
+        "SKU/pack-size changes",
+        "import failures",
+        "package rule coordination"
+      ],
+      "implementationModules": [
+        "catalog",
+        "catalog-export"
+      ],
+      "auditStartingPoints": [
+        "server/modules/catalog/infrastructure/catalog-inventory-command.repository.ts",
+        "server/modules/catalog/infrastructure/shopify-product-mapping-reconciliation.repository.ts"
+      ]
+    },
+    {
+      "owner": "procurement",
+      "domain": "Procurement",
+      "status": "planned",
+      "scope": [
+        "PO placement",
+        "approval",
+        "supplier dispatch",
+        "invoice matching",
+        "payments/recovery"
+      ],
+      "implementationModules": [
+        "procurement"
+      ],
+      "auditStartingPoints": [
+        "server/modules/procurement/infrastructure/po-commitment-history.repository.ts",
+        "server/modules/procurement/infrastructure/po-invoice-history.repository.ts",
+        "server/modules/procurement/infrastructure/receiving-quarantine-command-evidence.repository.ts"
+      ]
+    },
+    {
+      "owner": "inventory",
+      "domain": "Inventory Control & Costing",
+      "status": "pilot",
+      "scope": [
+        "replenishment evidence",
+        "lot/movement commit",
+        "costing",
+        "adjustments",
+        "reconciliation"
+      ],
+      "implementationModules": [
+        "inventory"
+      ],
+      "auditStartingPoints": [
+        "server/modules/inventory/infrastructure/quantity-ledger.repository.ts",
+        "server/modules/inventory/infrastructure/cost-reconciliation-report.repository.ts",
+        "server/modules/inventory/infrastructure/receipt-correction.repository.ts"
+      ]
+    },
+    {
+      "owner": "wms",
+      "domain": "WMS Inbound",
+      "status": "planned",
+      "scope": [
+        "receiving",
+        "inspection",
+        "putaway",
+        "reversal"
+      ],
+      "implementationModules": [
+        "warehouse",
+        "wms"
+      ],
+      "auditStartingPoints": [
+        "server/modules/inventory/infrastructure/putaway-receipt.repository.ts",
+        "server/modules/procurement/infrastructure/shipment-receipt-custody.repository.ts"
+      ]
+    },
+    {
+      "owner": "inventory-planning",
+      "domain": "Availability & Allocation",
+      "status": "pilot",
+      "scope": [
+        "canonical pick movement evidence",
+        "ATP",
+        "allocation",
+        "reservation release",
+        "exact conversions"
+      ],
+      "implementationModules": [
+        "inventory-planning"
+      ],
+      "auditStartingPoints": [
+        "server/modules/inventory-planning/infrastructure/claim-repository/claim-operation-commands.ts",
+        "server/modules/inventory-planning/infrastructure/claim-repository/claim-pick-commands.ts",
+        "server/modules/inventory-planning/infrastructure/inventory-channel-publication-status.repository.ts"
+      ]
+    },
+    {
+      "owner": "channels",
+      "domain": "Sales Channels & Listings",
+      "status": "planned",
+      "scope": [
+        "inbox",
+        "publish",
+        "mapping",
+        "webhook",
+        "retry",
+        "provider acceptance"
+      ],
+      "implementationModules": [
+        "channels",
+        "marketplace-listings",
+        "shopify",
+        "sync"
+      ],
+      "auditStartingPoints": [
+        "server/modules/marketplace-listings/infrastructure/pg-listing-publication.repository.ts",
+        "server/modules/marketplace-listings/infrastructure/pg-channel-sync-batch.repository.ts",
+        "server/modules/oms/application/webhook-retry.worker.ts"
+      ]
+    },
+    {
+      "owner": "dropship",
+      "domain": "Dropship/.ops",
+      "status": "planned",
+      "scope": [
+        "vendor identity",
+        "order intake",
+        "wallet",
+        "settlement",
+        "provider failure"
+      ],
+      "implementationModules": [
+        "dropship"
+      ],
+      "auditStartingPoints": [
+        "server/modules/dropship/infrastructure/dropship-wallet-ledger.writer.ts",
+        "server/modules/dropship/infrastructure/dropship-order-intake-health.repository.ts"
+      ]
+    },
+    {
+      "owner": "oms",
+      "domain": "OMS",
+      "status": "planned",
+      "scope": [
+        "order intake",
+        "edits",
+        "holds",
+        "cancellation",
+        "WMS handoff"
+      ],
+      "implementationModules": [
+        "oms",
+        "order-edits"
+      ],
+      "auditStartingPoints": [
+        "server/modules/oms/application/flow-trace.service.ts",
+        "server/modules/order-edits/infrastructure/order-edit-audit.writer.ts",
+        "server/modules/order-edits/infrastructure/postgres-order-edit.store.ts"
+      ]
+    },
+    {
+      "owner": "wms",
+      "domain": "WMS Fulfillment",
+      "status": "pilot",
+      "scope": [
+        "pick command and follow-up",
+        "replenishment source",
+        "shortage",
+        "replay",
+        "packing handoff"
+      ],
+      "implementationModules": [
+        "wms",
+        "orders",
+        "warehouse"
+      ],
+      "auditStartingPoints": [
+        "server/modules/wms/infrastructure/picking-command.repository.ts",
+        "server/modules/wms/infrastructure/picking-command-log.repository.ts",
+        "server/modules/operations/application/picking-diagnostic.service.ts"
+      ]
+    },
+    {
+      "owner": "shipping",
+      "domain": "Shipping Engine",
+      "status": "planned",
+      "scope": [
+        "cartonization",
+        "rate selection",
+        "label",
+        "shipment",
+        "tracking",
+        "provider push"
+      ],
+      "implementationModules": [
+        "shipping",
+        "shipping-engine",
+        "cartonization"
+      ],
+      "auditStartingPoints": [
+        "server/modules/shipping/infrastructure/package-history.repository.ts",
+        "server/modules/shipping/infrastructure/package-allocation-ledger.repository.ts",
+        "server/modules/oms/shipstation/shipstation-order-controls.ts"
+      ]
+    },
+    {
+      "owner": "returns",
+      "domain": "Returns & Reconciliation",
+      "status": "planned",
+      "scope": [
+        "authorization",
+        "receipt",
+        "disposition",
+        "refund",
+        "reconciliation"
+      ],
+      "implementationModules": [
+        "returns"
+      ],
+      "auditStartingPoints": [
+        "server/modules/returns/infrastructure/return-case-operation.repository.ts",
+        "server/modules/returns/infrastructure/return-case-financial.repository.ts",
+        "server/modules/returns/infrastructure/customer-return-progress.reader.ts"
+      ]
+    },
+    {
+      "owner": "customer-account",
+      "domain": "Customer Accounts & Membership",
+      "status": "planned",
+      "scope": [
+        "access",
+        "membership contract",
+        "account workflows"
+      ],
+      "implementationModules": [
+        "customer-account",
+        "membership",
+        "subscriptions"
+      ],
+      "auditStartingPoints": [
+        "server/modules/customer-account/infrastructure/order-action-projection.repository.ts",
+        "server/modules/membership/infrastructure/member-directory.repository.ts",
+        "server/modules/subscriptions/infrastructure/direct-plan-subscription.repository.ts"
+      ]
+    },
+    {
+      "owner": "notifications",
+      "domain": "Notifications",
+      "status": "planned",
+      "scope": [
+        "enqueue",
+        "delivery",
+        "retry",
+        "suppression"
+      ],
+      "implementationModules": [
+        "notifications"
+      ],
+      "auditStartingPoints": [
+        "server/modules/notifications/application/notifications.service.ts",
+        "server/modules/notifications/infrastructure/email.service.ts"
+      ]
+    },
+    {
+      "owner": "operations",
+      "domain": "Control Tower",
+      "status": "pilot",
+      "scope": [
+        "receipt-first picking diagnostics",
+        "collector freshness",
+        "workflow impact",
+        "owner actions"
+      ],
+      "implementationModules": [
+        "operations"
+      ],
+      "auditStartingPoints": [
+        "server/modules/operations/infrastructure/control-tower-v2.repository.ts",
+        "server/modules/operations/infrastructure/control-tower-v2.sources.ts",
+        "server/modules/operations/application/technical-audit.service.ts"
+      ]
+    },
+    {
+      "owner": "pricing",
+      "domain": "Unified Pricing",
+      "status": "deferred",
+      "scope": [
+        "current authority instrumentation only until pricing project approved"
+      ],
+      "implementationModules": [],
+      "auditStartingPoints": []
+    }
+  ]
+}

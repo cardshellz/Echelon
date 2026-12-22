@@ -45,6 +45,8 @@ async function buildAll() {
   console.log("building client...");
   await viteBuild();
 
+  execFileSync(process.execPath, ["scripts/observability/generate-audit-catalog.mjs", "--write"], { stdio: "inherit", windowsHide: true });
+
   console.log("building server...");
   const pkg = JSON.parse(await readFile("package.json", "utf-8"));
   const allDeps = [

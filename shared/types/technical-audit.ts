@@ -1,0 +1,54 @@
+import { z } from "zod";
+
+const item = z.string().min(1).max(512);
+const file = z.string().regex(/^server\/[a-zA-Z0-9_./-]+$/).max(300);
+const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const outcome = z.enum(["completed", "rejected", "failed", "disconnected"]);
+export const technicalAuditCatalogSchema = z.object({
+  version: z.literal(1), source: z.literal("static_ast_inventory"), sourceCommit: z.string().regex(/^(?:unknown|[a-f0-9]{7,64})$/i), coverageRule: item,
+  workflows: z.array(z.object({ owner: item, domain: item, status: z.enum(["pilot", "planned", "deferred"]),
+    scope: z.array(item).max(100), implementationModules: z.array(item).max(100), auditStartingPoints: z.array(file).max(100) }).strict()).max(100),
+  modules: z.array(z.object({ module: item, domains: z.array(item).max(100), sourceFiles: count,
+    tests: z.object({ unit: count, integration: count, other: count }).strict(),
+    publicInterfaces: z.array(file).max(1000), dependencies: z.array(z.object({
+      module: item, references: count, interfaces: z.array(file).max(1000),
+    }).strict()).max(1000) }).strict()).max(100),
+  routes: z.array(z.object({ owner: item, file, method: item, template: item.nullable(),
+    permissionHints: z.array(item).max(100) }).strict()).max(10000),
+  clientRoutes: z.array(z.object({template: item.nullable(), components: z.array(z.object({name:item,source:item.nullable()}).strict()).max(50), permissionHints: z.array(item).max(100)}).strict()).max(1000),
+  jobs: z.array(z.object({ owner: item, file, name: item.nullable(), writableStateHints: z.array(item).max(100), deadLetterPolicyHint: item.nullable() }).strict()).max(1000),
+  standaloneJobs: z.array(file).max(1000),
+  limitations: z.array(item).max(20),
+}).strict();
+export type TechnicalAuditCatalog = z.infer<typeof technicalAuditCatalogSchema>;
+
+export interface TechnicalAttempt {
+  kind: "http" | "worker";
+  name: string;
+  correlationId: string | null;
+  durationMs: number;
+  outcome: z.infer<typeof outcome>;
+  status: number | null;
+}
+export interface TechnicalAttemptGroup {
+  kind: TechnicalAttempt["kind"];
+  name: string;
+  completed: number;
+  rejected: number;
+  failed: number;
+  disconnected: number;
+  totalDurationMs: number;
+  maxDurationMs: number;
+}
+export interface TechnicalAuditRuntime {
+  scope: "current_web_process_only";
+  since: string;
+  observer: { sourceCommit: string; releaseVersion: string };
+  groups: TechnicalAttemptGroup[];
+  recentNonSuccess: (TechnicalAttempt & { observedAt: string })[];
+  overflowAttempts: number;
+  logBackpressureSkips: number;
+  registeredJobs: { name: string; cadenceMs: number; disabled: boolean; inFlight: boolean;
+    lastOutcome: string; lastStartedAt: string | null; lastCompletedAt: string | null;
+    runCount: number; errorCount: number; skippedLockHeldCount: number }[];
+}

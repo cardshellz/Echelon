@@ -1,0 +1,58 @@
+import { expect, test, type Page } from "@playwright/test";
+import { resolve } from "node:path";
+import { staffAuthorityFixture } from "./fixtures/staff-authority.fixture";
+
+async function mount(page: Page, technical: boolean) {
+  const requests: string[] = [], writes: string[] = [];
+  await page.routeWebSocket("**/ws", socket => socket.close());
+  await page.route("**/__technical-audit**", route => route.fulfill({contentType:"text/html",
+    body:`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+      <script type="module">import RefreshRuntime from '/@react-refresh'; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$=()=>{}; window.$RefreshSig$=()=>type=>type; window.__vite_plugin_react_preamble_installed__=true;</script></head>
+      <body><div id="root"></div><script type="module" src="/@fs/${resolve("test/browser/fixtures/technical-audit-harness.tsx").replaceAll("\\", "/")}"></script></body></html>`}));
+  await page.route("**/api/**", async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    requests.push(path);
+    if (request.method() !== "GET") { writes.push(path); return route.fulfill({status:405}); }
+    const zero = {attention:0,inProgress:0,waiting:0,resolved:0};
+    const domains = {oms:0,wms:0,shipping:0,inventory:0,procurement:0};
+    const payloads: Record<string, unknown> = {
+      "/api/auth/me": staffAuthorityFixture({user:{id:"audit-user",username:"audit",role:"admin"},permissions:["operations:view", ...(technical ? ["operations:view_technical","orders:view","picking:view","inventory:view","shipments:view"] : [])],systemRoles:["admin"]}),
+      "/api/operations/control-tower/v2/groups": {generatedAt:"2026-12-22T00:00:00Z",totalGroups:0,totalAffectedRecords:0,viewCounts:zero,viewAffectedRecords:zero,domainCounts:domains,domainAffectedRecords:domains,groups:[],nextCursor:null},
+      "/api/operations/control-tower/v2/flow-overview": {status:"pending",stale:false,staleAfterMinutes:10,snapshot:null,lastAttempt:null},
+      "/api/operations/control-tower/v2/sources": {generatedAt:"2026-12-22T00:00:00Z",staleAfterMinutes:10,sources:[]},
+      "/api/operations/technical-audit/catalog": {version:1,sourceCommit:"abc1234",workflows:[{owner:"orders",domain:"WMS Fulfillment",status:"pilot",scope:["picking"],implementationModules:["orders"],auditStartingPoints:["server/modules/orders/audit.ts"]}],
+        modules:[{module:"orders",domains:["WMS Fulfillment"],sourceFiles:12,tests:{unit:2,integration:3,other:0},dependencies:[{module:"wms",references:2,interfaces:[]}],publicInterfaces:["server/modules/orders/index.ts"]}],
+        routes:[{owner:"orders",file:"server/modules/orders/route.ts",method:"POST",template:"/api/picking/orders/:id/claim",permissionHints:["orders:claim"]}],clientRoutes:[],jobs:[],standaloneJobs:[],limitations:[],coverageRule:"Not formally verified."},
+      "/api/operations/technical-audit/runtime": {scope:"current_web_process_only",since:"2026-12-22T00:00:00Z",observer:{sourceCommit:"abc1234",releaseVersion:"v1"},registeredJobs:[],groups:[],
+        overflowAttempts:0,logBackpressureSkips:0,recentNonSuccess:[{kind:"http",name:"POST /api/picking/orders/:id/claim",correlationId:"00000000-0000-4000-8000-000000000001",outcome:"rejected",status:409,durationMs:4,observedAt:"2026-12-22T00:00:00Z"}]},
+      "/api/operations/diagnostics/picking/212875": {observedAt:"2026-12-22T00:00:00Z",coverage:{legacy:"not_covered"},commands:[{operationId:"operation-1",commandState:"committed",stockEvidence:"canonical_movements",followupState:"pending"}],replenishment:[],replenTriggers:[]},
+      "/api/oms/ops/wms-orders/212875/shipment-review": {found:true,order:{status:"ready",manualHold:false,editLocked:true},shipments:[{id:300,status:"queued",held:false,requiresReview:true,reviewReason:"shipstation_push_retry_exhausted",shippingEngine:"shipstation",hasTracking:false,hasShipped:false}],truncated:false},
+    };
+    return route.fulfill({json:payloads[path] ?? []});
+  });
+  await page.goto("/__technical-audit");
+  await expect(page.getByRole("heading",{name:"Operations Control Tower"})).toBeVisible();
+  return {requests,writes};
+}
+test("Control Tower exposes read-only source map, request evidence and exact order diagnosis", async ({page}) => {
+  const state = await mount(page, true);
+  expect(state.requests).not.toContain("/api/operations/technical-audit/catalog");
+  await page.getByRole("button",{name:"Technical Audit"}).click();
+  await expect(page.getByText("1 code modules")).toBeVisible();
+  await expect(page.getByText("WMS Fulfillment",{exact:true})).toBeVisible();
+  await expect(page.getByText("Current web process since", {exact:false})).toBeVisible();
+  await expect(page.getByText("00000000-0000-4000-8000-000000000001",{exact:false})).toBeVisible();
+  await page.getByLabel("WMS order ID").fill("212875");
+  await page.getByRole("button",{name:"Inspect order"}).click();
+  await expect(page.getByText("shipstation_push_retry_exhausted",{exact:false})).toBeVisible();
+  await expect(page.getByText("operation-1",{exact:false})).toBeVisible();
+  await expect(page.getByRole("button",{name:"Download AI evidence (JSON)"})).toBeEnabled();
+  expect(state.writes).toEqual([]);
+});
+
+test("technical audit is hidden and never fetched without technical permission", async ({page}) => {
+  const state = await mount(page, false);
+  await expect(page.getByRole("button",{name:"Technical Audit"})).toHaveCount(0);
+  expect(state.requests.some(path => path.includes("/technical-audit/"))).toBe(false);
+});

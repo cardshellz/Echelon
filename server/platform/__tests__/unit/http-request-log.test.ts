@@ -15,14 +15,14 @@ describe("bounded HTTP access logging", () => {
     const write = vi.fn();
     const now = vi.fn().mockReturnValueOnce(10).mockReturnValueOnce(34);
     const next = vi.fn();
-    const req = { path: "/api/wms/orders", method: "GET", body } as Request;
+    const req = { path: "/api/wms/orders/sensitive-id", route: {path: "/api/wms/orders/:id"}, method: "GET", body } as Request;
     createHttpRequestLogger(write, now)(req, res, next);
     expect(res.json).toBe(originalJson);
     res.json(body);
     res.emit("finish");
     res.emit("close");
-    expect(write).toHaveBeenCalledExactlyOnceWith({ method: "GET", path: "/api/wms/orders", status,
-      durationMs: 24, completed: true });
+    expect(write).toHaveBeenCalledExactlyOnceWith({ method: "GET", path: "/api/wms/orders/:id", status,
+      durationMs: 24, completed: true, correlationId: null });
     expect(next).toHaveBeenCalledOnce();
     expect(res.listenerCount("finish")).toBe(0);
     expect(res.listenerCount("close")).toBe(0);
@@ -40,7 +40,7 @@ describe("bounded HTTP access logging", () => {
     expect(res.listenerCount("finish")).toBe(0);
   });
 
-  it("bounds URL metadata and ignores static assets", () => {
+  it("never retains unmatched raw URL metadata and ignores static assets", () => {
     const write = vi.fn();
     const next = vi.fn();
     const res = response();
@@ -49,6 +49,6 @@ describe("bounded HTTP access logging", () => {
     expect(next).toHaveBeenCalledOnce();
     createHttpRequestLogger(write)({ method: "GET", path: "/api/" + "x".repeat(2000) } as Request, res, next);
     res.emit("finish");
-    expect(write.mock.calls[0][0].path).toHaveLength(255);
+    expect(write.mock.calls[0][0].path).toBe("(unmatched or dynamic)");
   });
 });

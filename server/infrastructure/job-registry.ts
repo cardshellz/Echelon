@@ -29,6 +29,7 @@ import {
   listRecordedSchedulerRuns,
   recordRunCompleted,
 } from "./scheduler-run-registry";
+import { randomUUID } from "node:crypto";
 import { observeRuntimeWork } from "../platform/observability/runtime-memory";
 import { logger, runWithContext } from "../platform/observability";
 
@@ -210,7 +211,7 @@ export function registerScheduledJob(spec: RegisteredJobSpec): RegisteredJobHand
     }
 
     let executedInsideLock = false;
-    const jobCorrelationId = `job:${name}:${Date.now()}`;
+    const jobCorrelationId = randomUUID();
     await runWithContext({ correlationId: jobCorrelationId }, async () => {
       await lockRunner(spec.advisoryLockId, async () => {
         executedInsideLock = true;

@@ -1,0 +1,41 @@
+# Echelon visibility and AI audit foundation
+
+## One codebase-wide foundation
+
+The build generates an AST-derived, machine-readable inventory of **every server module**, all supported static HTTP and client route declarations, direct permission hints, local dependency references, public API files, registered scheduler declarations and standalone job entrypoints. The workflow register maps the 16 business systems to the actual module directories and curated owner evidence starting points. Missing module mappings or removed evidence paths fail the build/CI. Dynamic declarations and indirect dependencies remain explicitly unresolved. Test file counts are not test results or coverage percentages.
+
+An AI or SDM can run:
+
+```sh
+npm run audit:catalog --silent > echelon-audit-catalog.json
+```
+
+No database, credentials, provider calls or application startup are required. The normal build packages a bounded catalog in `dist/technical-audit-catalog.json` (not under public assets). In development, `npm run audit:catalog:artifact` generates it for the UI.
+
+In **Operations Control Tower → Technical Audit**, authorized staff can inspect the map, direct import references, route/access hints, observed technical attempts, registered jobs, exact WMS order diagnostics and download the machine-readable JSON evidence. The same read-only endpoints can be called by a properly authenticated diagnostic client:
+
+- `GET /api/operations/technical-audit/catalog` and `GET /api/operations/technical-audit/runtime`: operations:view and operations:view_technical. No DB query, arbitrary file reads, payloads, secrets, raw errors, or mutations. Runtime is a bounded **current web process** snapshot (up to 2048 attempt groups and 64 recent non-success attempts); no claim of cluster-wide or durable retention. The existing scheduler registry contributes projected in-process status only.
+- `GET /api/operations/diagnostics/picking/:orderId`: exact internal WMS ID, operations:view_technical, orders:view, picking:view, inventory:view. WMS supplies command evidence, Inventory Planning supplies canonical claim movement evidence, Inventory supplies linked replenishment tasks/credits. Read-only bounded repeatable-read snapshot; no cost/PII/raw errors. Legacy movement paths and non-transfer-credit replenishment are explicitly not covered.
+- `GET /api/oms/ops/wms-orders/:id/shipment-review`: exact WMS ID, operations:view_technical, orders:view, shipments:view. Review flags, shipment status/engine and physical cutoff indicators; not a provider resend or edit-release operation. Inspect all linked WMS partitions separately.
+
+The UI never polls this audit view automatically. Export contains only authorized, loaded API projections. Master Admin's configured permissions remain authoritative. Static UI permission hints are not proof of effective access; a missing direct guard is a review lead, not necessarily an authorization vulnerability.
+
+## Technical attempts versus authoritative business facts
+
+At the common API/webhook HTTP boundary log one classified technical completion (completed/rejected/failed/disconnected), named route template, status, duration, safe correlation UUID and observer release/commit. No raw URL parameters, query, body, identity or credentials. Unmatched or dynamic templates remain unknown. Context starts before body parsing for ordinary web requests; the separate sandbox ingress and unregistered/non-API paths are not claimed as covered. Worker wrappers propagate a UUID within each attempt and emit the same bounded technical evidence; registered jobs and observed worker invocations are distinct. Source version is the observing build, not a guessed historical revision. Backpressure skips are exposed; the existing structured log drain is the longer-term telemetry handoff, not proof a collector or retention policy is configured. No new production DB writes, external collector, secret access or financial state machine.
+
+Existing owner repositories/receipts remain the source of truth for business commits. The typed workflow event contract uses strict reviewed event schemas (receipt, follow-up and replenishment pilot): a logical operation ID is stable across retries, attempt ID changes, and correlation ID joins technical work but is **not** an idempotency key. A successful HTTP response, worker completion, queue state, or missing evidence cannot establish that stock or money moved. Do not invent a generic business event from transport metadata.
+
+This release makes the shared visibility infrastructure and code inventory available across the codebase in one pass. Picking and shipment review have exact evidence adapters; bespoke durable event coverage and proof of all business invariants do not magically follow from a system map. The workflow register records those gaps rather than marking them passed.
+
+## Formal verification acceptance (next work)
+
+Apply the same gates to every registered workflow, upstream first:
+
+1. Declare owning module, entry point, downstream commands, retries, authoritative records, allowed state transitions, and invariant (including money/stock conservation or exact identity).
+2. Use the catalog and owner evidence sources to trace an execution. Preserve operation identity through retries; distinguish attempted, committed, asynchronous completion, rejected and unknown.
+3. Fault-inject stale input, duplicate/replayed request, rollback, response lost after commit, partial downstream failure and recovery; prove the invariant with unit, property/model and PostgreSQL/HTTP tests appropriate to the boundary.
+4. An independent reviewer receives only an authorized synthetic reference and uses the evidence export to identify the diverged stage, source record and revision. Verify denial paths, redaction, bounded reads, concurrency and no repeated stock/money/external action.
+5. CI enforces the module map and added tests. Deploy only after approval. Validate the exact release, migration/connection where applicable, and ordinary workflow evidence through the real entry point. A green source test is not deployed validation. Record workflow acceptance only with specific evidence and exclusions.
+
+The source-derived map and technical telemetry establish audit discoverability. Retention, cluster-wide collection, historical trace access, and every workflow's durable business-evidence completeness need independently demonstrated deployment and/or configured log collector before claiming them.

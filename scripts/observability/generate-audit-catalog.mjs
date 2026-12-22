@@ -1,0 +1,193 @@
+import { readdirSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import ts from "typescript";
+
+const posix = path.posix;
+const ROOT = process.cwd();
+function walk(dir) {
+  return readdirSync(path.join(ROOT, dir), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    .flatMap(entry => entry.isDirectory() ? walk(posix.join(dir, entry.name)) : [posix.join(dir, entry.name)]);
+}
+const tsFile = file => /\.(?:ts|tsx)$/.test(file) && !file.endsWith(".d.ts");
+const isTest = file => file.includes("/__tests__/") || /\.(?:test|spec)\.[tj]sx?$/.test(file);
+const moduleOf = file => /^server\/modules\/([^/]+)\//.exec(file)?.[1] ?? null;
+const modules = readdirSync("server/modules", {withFileTypes: true}).filter(e => e.isDirectory()).map(e => e.name).sort();
+const coverage = JSON.parse(readFileSync("docs/observability/workflow-coverage.json", "utf8"));
+const covered = [...new Set(coverage.workflows.flatMap(w => w.implementationModules))].sort();
+if (JSON.stringify(modules) !== JSON.stringify(covered)) throw new Error("Workflow catalog must account for every server module");
+const files = walk("server").filter(tsFile);
+const sourceFiles = files.filter(f => !isTest(f));
+for (const workflow of coverage.workflows) {
+  if (workflow.status !== "deferred" && !workflow.auditStartingPoints?.length) throw new Error(`Missing audit starting points for ${workflow.domain}`);
+  for (const file of workflow.auditStartingPoints ?? []) if (!sourceFiles.includes(file)) throw new Error(`Missing audit source: ${file}`);
+}
+const moduleStats = new Map(modules.map(module => [module, {
+  module, domains: coverage.workflows.filter(w => w.implementationModules.includes(module)).map(w => w.domain),
+  sourceFiles: 0, tests: {unit: 0, integration: 0, other: 0}, publicInterfaces: [], dependencies: [],
+}]));
+for (const file of files) {
+  const stats = moduleStats.get(moduleOf(file));
+  if (!stats) continue;
+  if (isTest(file)) {
+    const type = file.includes("/integration/") || file.endsWith(".integration.test.ts") ? "integration"
+      : file.includes("/unit/") || file.endsWith(".unit.test.ts") ? "unit" : "other";
+    stats.tests[type]++;
+  } else {
+    stats.sourceFiles++;
+    if (file.endsWith(".api.ts") || file === `server/modules/${stats.module}/index.ts`) stats.publicInterfaces.push(file);
+  }
+}
+const routes = [];
+const jobs = [];
+const edges = new Map();
+const methods = new Set(["get", "post", "put", "patch", "delete", "head", "options", "all"]);
+const literal = node => node && ts.isStringLiteralLike(node) ? node.text : null;
+const sourceOwner = file => moduleOf(file) ?? (file.startsWith("server/routes/") ? "legacy-routes" : "platform");
+function reference(file, specifier) {
+  if (!specifier || !specifier.startsWith(".")) return;
+  const from = moduleOf(file);
+  const toPath = posix.normalize(posix.join(posix.dirname(file), specifier));
+  const to = /^server\/modules\/([^/]+)(?:\/|$)/.exec(toPath)?.[1];
+  if (!from || !to || from === to || !moduleStats.has(to)) return;
+  const key = `${from}:${to}`;
+  let edge = edges.get(key);
+  if (!edge) { edge = { from, to, references: 0, interfaces: new Set() }; edges.set(key, edge); }
+  edge.references++;
+  edge.interfaces.add(toPath);
+}
+function permissionHints(node) {
+  const found = new Set();
+  function visit(n) {
+    if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "requirePermission") {
+      const a = literal(n.arguments[0]), b = literal(n.arguments[1]);
+      if (a && b) found.add(`${a}:${b}`);
+    } else if (ts.isIdentifier(n) && n.text === "requireAuth") found.add("authenticated");
+    ts.forEachChild(n, visit);
+  }
+  visit(node);
+  return [...found].sort();
+}
+function addJob(file, object) {
+  const property = key => object && ts.isObjectLiteralExpression(object)
+    ? object.properties.find(p => ts.isPropertyAssignment(p) && p.name.getText() === key)?.initializer : undefined;
+  const stateArray = property("writableStates");
+  jobs.push({ owner: sourceOwner(file), file, name: literal(property("name")),
+    writableStateHints: stateArray && ts.isArrayLiteralExpression(stateArray) ? stateArray.elements.map(literal).filter(Boolean) : [],
+    deadLetterPolicyHint: literal(property("deadLetterPolicy")) });
+}
+for (const file of sourceFiles) {
+  const ast = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true, file.endsWith("tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  if (ast.parseDiagnostics.length) throw new Error(`Cannot parse ${file}`);
+  function visit(node) {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) reference(file, literal(node.moduleSpecifier));
+    if (ts.isCallExpression(node)) {
+      if (node.expression.kind === ts.SyntaxKind.ImportKeyword) reference(file, literal(node.arguments[0]));
+      const expr = node.expression;
+      if (ts.isPropertyAccessExpression(expr) && methods.has(expr.name.text) && ts.isIdentifier(expr.expression)
+        && /^(?:app|.*router)$/i.test(expr.expression.text) && node.arguments.length >= 2) {
+        const template = literal(node.arguments[0]);
+        routes.push({ owner: sourceOwner(file), file, method: expr.name.text.toUpperCase(),
+          template, permissionHints: [...new Set(node.arguments.slice(1, -1).flatMap(permissionHints))].sort() });
+      }
+      if (ts.isIdentifier(expr) && expr.text === "registerScheduledJob") addJob(file, node.arguments[0]);
+    }
+    if (file === "server/infrastructure/runtime-job-catalog.ts" && ts.isVariableDeclaration(node)
+      && ts.isIdentifier(node.name) && node.name.text === "EXTERNAL_RUNTIME_JOBS"
+      && node.initializer && ts.isArrayLiteralExpression(node.initializer)) {
+      for (const definition of node.initializer.elements) addJob(file, definition);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(ast);
+}
+for (const edge of [...edges.values()].sort((a,b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to))) {
+  moduleStats.get(edge.from).dependencies.push({ module: edge.to, references: edge.references, interfaces: [...edge.interfaces].sort() });
+}
+// Client routing and direct UI access hints. Source ownership and effective
+// authorization must be checked separately against API and Master Admin policy.
+const clientRouteFile = "client/src/App.tsx";
+const clientAst = ts.createSourceFile(clientRouteFile, readFileSync(clientRouteFile, "utf8"),
+  ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+if (clientAst.parseDiagnostics.length) throw new Error("Cannot parse client router");
+const clientRoutes = [];
+const componentSources = new Map();
+function collectClientImports(node) {
+  if (ts.isImportDeclaration(node) && node.importClause?.name) {
+    componentSources.set(node.importClause.name.text, literal(node.moduleSpecifier));
+  }
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+    function visit(n) {
+      if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword && literal(n.arguments[0]))
+        componentSources.set(node.name.text, literal(n.arguments[0]));
+      ts.forEachChild(n, visit);
+    }
+    visit(node.initializer);
+  }
+  ts.forEachChild(node, collectClientImports);
+}
+collectClientImports(clientAst);
+function attr(attributes, name) { return attributes.properties.find(p => ts.isJsxAttribute(p) && p.name.getText(clientAst) === name)?.initializer; }
+function jsxValue(initializer) { return initializer && ts.isJsxExpression(initializer) ? initializer.expression : initializer; }
+function collectRoutes(node) {
+  const tag = ts.isJsxElement(node) ? node.openingElement : ts.isJsxSelfClosingElement(node) ? node : null;
+  if (tag?.tagName.getText(clientAst) === "Route") {
+    const components = new Set();
+    const hints = new Set();
+    function visit(n) {
+      if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
+        const component = jsxValue(attr(n.attributes, "component"));
+        if (component && ts.isIdentifier(component)) components.add(component.text);
+        for (const kind of ["requiredPermission", "allOfPermissions", "anyOfPermissions"]) {
+          const value = jsxValue(attr(n.attributes, kind));
+          const permissions = value && ts.isArrayLiteralExpression(value) ? value.elements : value ? [value] : [];
+          for (const permission of permissions) {
+            if (!ts.isObjectLiteralExpression(permission)) continue;
+            const get = key => literal(permission.properties.find(p => ts.isPropertyAssignment(p) && p.name.getText(clientAst) === key)?.initializer);
+            const resource = get("resource"), action = get("action");
+            if (resource && action) hints.add(`${kind}:${resource}:${action}`);
+          }
+        }
+      }
+      ts.forEachChild(n, visit);
+    }
+    visit(node);
+    clientRoutes.push({template: literal(jsxValue(attr(tag.attributes, "path"))),
+      components: [...components].sort().map(name => ({name, source: componentSources.get(name) ?? null})), permissionHints: [...hints].sort()});
+  }
+  ts.forEachChild(node, collectRoutes);
+}
+collectRoutes(clientAst);
+function sourceCommit() {
+  const known = [process.env.SOURCE_VERSION, process.env.HEROKU_SLUG_COMMIT].find(value => typeof value === "string" && /^[a-f0-9]{7,64}$/i.test(value));
+  if (known) return known;
+  try {
+    // Do not stamp an uncommitted working tree with a misleading Git SHA.
+    const status = execFileSync("git", ["status", "--porcelain"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    if (status) return "unknown";
+    const revision = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    return /^[a-f0-9]{7,64}$/i.test(revision) ? revision : "unknown";
+  } catch { return "unknown"; }
+}
+const catalog = {
+  version: 1, source: "static_ast_inventory", sourceCommit: sourceCommit(), coverageRule: coverage.coverageRule,
+  workflows: coverage.workflows, modules: [...moduleStats.values()],
+  routes, clientRoutes, jobs, standaloneJobs: sourceFiles.filter(f => f.startsWith("server/jobs/")),
+  limitations: [
+    "Source declarations, not a guarantee that routes or jobs are active in a deployed configuration.",
+    "Null route templates or job names are dynamically registered and require manual review; permission hints are direct syntax only, not effective authorization.",
+    "Dependencies are explicit relative imports/exports and literal dynamic imports; indirect, shared-schema and runtime dependencies require review.",
+    "Test file counts are not pass results, coverage percentages or formal proof. Business facts require owner receipts and connected validation.",
+  ],
+};
+const json = JSON.stringify(catalog);
+if (Buffer.byteLength(json) > 2_000_000) throw new Error("Audit catalog exceeded its build budget");
+if (process.argv[2] === "--write") {
+  mkdirSync("dist", { recursive: true });
+  writeFileSync("dist/technical-audit-catalog.json", json + "\n");
+  console.log(`Audit catalog: ${modules.length} modules, ${routes.length} route declarations, ${jobs.length} scheduled-job declarations, ${Buffer.byteLength(json)} bytes`);
+} else if (process.argv[2] === "--stdout") {
+  process.stdout.write(json + "\n");
+} else {
+  throw new Error("Use --write (build artifact) or --stdout (AI-readable inventory)");
+}
