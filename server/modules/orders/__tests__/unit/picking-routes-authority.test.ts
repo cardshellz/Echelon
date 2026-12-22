@@ -64,6 +64,8 @@ describe("WMS picking route capability wiring (Batch B1)", () => {
     ["POST", "/api/picking/bin-count", ["requireAuth", "requirePermission(picking,perform)"]],
     ["POST", "/api/picking/orders/:id/ready-to-ship", ["requireAuth", "requirePermission(picking,complete)"]],
     ["POST", "/api/orders/:id/priority", ["requireAuth", "requirePermission(orders,priority)"]],
+    ["POST", "/api/orders/:id/hold", ["requireAuth", "requirePermission(orders,hold)"]],
+    ["POST", "/api/orders/:id/release-hold", ["requireAuth", "requirePermission(orders,hold)"]],
     ["GET", "/api/orders/exceptions", ["requireAuth", "requirePermission(orders,resolve_exception)"]],
     ["POST", "/api/orders/:id/resolve-exception", ["requireAuth", "requirePermission(orders,resolve_exception)"]],
     ["GET", "/api/picking/logs", ["requireAuth", "requirePermission(picking,view_logs)"]],

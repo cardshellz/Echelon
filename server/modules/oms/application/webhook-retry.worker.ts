@@ -20,6 +20,7 @@ import {
 // only imports this worker via dynamic import(), so this static import is cycle-safe.
 import { SS_PUSH_INVALID_SHIPMENT } from "./shipstation.service";
 import { pushShipmentThroughEngine } from "../../orders/shipment-rollup-and-context.api";
+import { OrderEditError } from "../../order-edits/oms-coordination.api";
 import {
   handoffOmsOrderShipmentsToChannelFulfillment,
   requireChannelFulfillmentAuthority,
@@ -1357,6 +1358,18 @@ export async function dispatchShipStationShipmentPushRetry(
     logger.info("oms.webhook_retry_worker", { message: `${LOG_PREFIX} Item ${item.id} (shipstation_shipment_push, shipment=${shipmentId}) succeeded` });
     return "success";
   } catch (err: any) {
+    // The edit owns provider publication. An expected ownership fence is not
+    // a delivery failure: consuming retries here eventually sets requires_review,
+    // which prevents the very edit that owns the shipment from completing.
+    if (err instanceof OrderEditError && err.code === "ORDER_EDIT_PROVIDER_HELD") {
+      await dbArg.update(webhookRetryQueue).set({
+        status: "pending",
+        nextRetryAt: new Date(Date.now() + WEBHOOK_RETRY_CLAIM_LEASE_MS),
+        lastError: err.message,
+        updatedAt: new Date(),
+      }).where(buildClaimedRowWhere(item));
+      return "pending";
+    }
     // Permanent, deterministic validation failure (bad address/total/country,
     // not-pushable status, finalized order). Don't retry — flag for review and
     // dead-letter immediately so the reconciler stops re-enqueuing it.

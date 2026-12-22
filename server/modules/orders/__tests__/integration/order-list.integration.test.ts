@@ -155,12 +155,13 @@ describeDatabase("bounded order listing PostgreSQL reads", () => {
   });
 
   it.each([
-    { status: "ready", startedAt: null, pickerId: null },
-    { status: "in_progress", startedAt: new Date("2026-10-05T05:14:15.123-04:00"), pickerId: "fixture-picker" },
-  ])("serves the actual HTTP queue from PostgreSQL for a $status order without changing recorded work", async ({ status, startedAt, pickerId }) => {
+    { status: "ready", startedAt: null, pickerId: null, editId: null },
+    { status: "in_progress", startedAt: new Date("2026-10-05T05:14:15.123-04:00"), pickerId: "fixture-picker", editId: null },
+    { status: "ready", startedAt: null, pickerId: null, editId: "00000000-0000-4000-8000-000000000001" },
+  ])("serves the actual HTTP queue from PostgreSQL for a $status order, edit=$editId, without changing recorded work", async ({ status, startedAt, pickerId, editId }) => {
     const { PickingUseCases } = await import("../../application/picking.use-cases");
     const { registerPickingRoutes } = await import("../../interfaces/http/picking.routes");
-    const order = await seed(status, { startedAt, assignedPickerId: pickerId, channelId: null });
+    const order = await seed(status, { startedAt, assignedPickerId: pickerId, channelId: null, orderEditOperationId: editId });
     await orm.update(schema.wmsOrderItems).set({ catalogProductId: 33, inventoryTracking: false,
       productId: null, barcode: "FIXTURE", imageUrl: "/fixture.png" }).where(eq(schema.wmsOrderItems.orderId, order.id));
     const before = (await database.pool.query("SELECT * FROM wms.orders ORDER BY id")).rows;
@@ -189,11 +190,13 @@ describeDatabase("bounded order listing PostgreSQL reads", () => {
       const response = await fetch(url, { headers: { authorization: "fixture-session" } });
       expect(response.status).toBe(200);
       expect(response.headers.get("cache-control")).toContain("no-store");
-      expect(await response.json()).toMatchObject([{ id: order.id, warehouseStatus: status,
-        startedAt: startedAt?.toISOString() ?? null, assignedPickerId: pickerId,
+      const body = await response.json();
+      expect(body).toMatchObject([{ id: order.id, warehouseStatus: status,
+        startedAt: startedAt?.toISOString() ?? null, assignedPickerId: pickerId, onHold: 0, orderEditLocked: editId !== null,
         items: [{ quantity: 3, pickedQuantity: 2, fulfilledQuantity: 0,
           inventoryTracking: false, sourcePlan: { status: "confirmation_only" } }],
       }]);
+      expect(body[0]).not.toHaveProperty("orderEditOperationId");
       expect(logging).not.toHaveBeenCalled();
       expect((await database.pool.query("SELECT * FROM wms.orders ORDER BY id")).rows).toEqual(before);
       expect((await database.pool.query("SELECT * FROM wms.order_items ORDER BY id")).rows).toEqual(linesBefore);

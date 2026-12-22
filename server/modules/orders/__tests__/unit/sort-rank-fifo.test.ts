@@ -11,6 +11,11 @@ describe("computeSortRank — DESC ordering (higher = higher priority)", () => {
   const SAME_DAY_EVENING = new Date("2025-05-30T17:00:00Z");
   const SLA_DEADLINE = new Date("2025-06-04T17:00:00Z");
 
+  it("negative legacy priority is still unheld; only WMS hold controls the hold bit", () => {
+    expect(computeSortRank({ priority: -1, onHold: 0 }).split("-")[0]).toBe("1");
+    expect(computeSortRank({ priority: 9999, onHold: 1 }).split("-")[0]).toBe("0");
+  });
+
   it("older order ranks above newer order — higher sort_rank (same priority, same SLA)", () => {
     const early = computeSortRank({
       priority: 100,

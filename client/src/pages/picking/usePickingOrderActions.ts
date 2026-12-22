@@ -6,6 +6,8 @@ import {
   claimOrder,
   holdOrder,
   mapPickerOrder,
+  groupMappedPickerOrders,
+  isPickerOrderBlocked,
   releaseHoldOrder,
   releaseOrder,
   reportReplenSourceEmpty,
@@ -326,6 +328,11 @@ export function usePickingOrderActions({
         }
 
         try {
+          if (isPickerOrderBlocked(combinedOrder)) {
+            setClaimError(combinedOrder.orderEditLocked ? "Order edit lock. Resolve the edit before picking." : "Order is on hold.");
+            void refetch();
+            return;
+          }
           if (shouldShowReleasedPickProgress(combinedOrder) && !options.allowPreservedProgress) {
             toast({
               title: "Pick progress preserved",
@@ -383,6 +390,11 @@ export function usePickingOrderActions({
 
       try {
         const orderToPick = ordersFromApi.find((o) => o.id === id);
+        if (orderToPick && isPickerOrderBlocked(orderToPick)) {
+          setClaimError(orderToPick.orderEditLocked ? "Order edit lock. Resolve the edit before picking." : "Order is on hold.");
+          void refetch();
+          return;
+        }
         if (orderToPick && shouldShowReleasedPickProgress(orderToPick) && !options.allowPreservedProgress) {
           toast({
             title: "Pick progress preserved",
@@ -436,23 +448,16 @@ export function usePickingOrderActions({
       // Refresh data first and use the freshly fetched payload to avoid claiming stale orders
       const refreshed = await refetch();
       const sourceOrders = refreshed.data
-        ? refreshed.data
-            .map(mapPickerOrder)
-            .filter((o) => !(o.combinedGroupId && o.combinedRole === "child"))
-            .map((o) =>
-              o.combinedGroupId && o.combinedRole === "parent"
-                ? { ...o, id: `combined-${o.combinedGroupId}`, isCombinedGroup: true }
-                : o,
-            )
+        ? groupMappedPickerOrders(refreshed.data.map(mapPickerOrder))
         : ordersFromApi;
       const freshQueue = sourceOrders.filter(
-        (o) => o.status === "ready" && !o.onHold && !shouldShowReleasedPickProgress(o),
+        (o) => o.status === "ready" && !isPickerOrderBlocked(o) && !shouldShowReleasedPickProgress(o),
       );
       const sortedQueue = sortPickingQueueItems(freshQueue, sortBy, sortDirection);
       const nextOrder = sortedQueue[0];
       if (nextOrder) {
         void handleStartPicking(nextOrder.id, { claimSource: "grab_next" });
-      } else if (sourceOrders.some((o) => o.status === "ready" && !o.onHold && shouldShowReleasedPickProgress(o))) {
+      } else if (sourceOrders.some((o) => o.status === "ready" && !isPickerOrderBlocked(o) && shouldShowReleasedPickProgress(o))) {
         toast({
           title: "Only preserved-progress orders are ready",
           description: "Use Resume on a partially picked order to continue it.",
