@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import type { PoolClient } from "pg";
+import type { OrderEditShipmentItemPlan } from "../domain/order-edit-shipment-plan";
 
 type SqlExecutor = { execute: (...args: any[]) => any };
 
@@ -397,27 +398,96 @@ export async function updateReplacementShipmentItemLocationInWms(
 
 export async function markAppendedShipmentItemsAuthoritativeInWms(
   executor: SqlExecutor,
-  input: { shipmentId: number; normalizedItemIds: readonly number[] },
-): Promise<void> {
-  await executor.execute(sql`
-    UPDATE wms.outbound_shipment_items
+  input: { shipmentId: number; items: readonly {
+    id: number; qty: number; commercialRequestedQty: number | null; sku: string;
+  }[] },
+): Promise<boolean> {
+  if (!input.items.length) return false;
+  const result = await executor.execute(sql`
+    UPDATE wms.outbound_shipment_items osi
     SET provider_membership_state = 'authoritative'
-    WHERE shipment_id = ${input.shipmentId}
-      AND id = ANY(ARRAY[${sql.join(input.normalizedItemIds.map((id) => sql`${id}`), sql`, `)}]::int[])
+    FROM (VALUES ${sql.join(input.items.map(item =>
+      sql`(${item.id}::int,${item.qty}::int,${item.commercialRequestedQty}::int,${item.sku}::text)`
+    ), sql`, `)}) AS expected(id,qty,cap,sku),
+      wms.order_items oi, wms.outbound_shipments os, wms.orders wo
+    WHERE osi.id=expected.id AND osi.shipment_id=${input.shipmentId} AND osi.qty=expected.qty
+      AND osi.commercial_requested_qty IS NOT DISTINCT FROM expected.cap
+      AND osi.provider_membership_state='pending_append' AND osi.shipment_item_purpose='customer_fulfillment'
+      AND oi.id=osi.order_item_id AND oi.sku=expected.sku AND oi.status<>'cancelled'
+      AND oi.quantity>=COALESCE(expected.cap,expected.qty) AND oi.requires_shipping=1 AND NOT oi.on_hold
+      AND os.id=osi.shipment_id AND os.order_id=oi.order_id AND NOT os.held AND NOT os.requires_review
+      AND wo.id=os.order_id AND wo.order_edit_operation_id IS NULL
+    RETURNING osi.id
   `);
+  return result.rows?.length === input.items.length;
 }
 
 export async function commitAmendedShipmentItemQuantityInWms(
   executor: SqlExecutor,
-  input: { shipmentItemId: number; targetQuantity: number; currentQuantity: number },
+  input: { shipmentId: number; shipmentItemId: number; targetQuantity: number; currentQuantity: number },
 ): Promise<any> {
   return executor.execute(sql`
     UPDATE wms.outbound_shipment_items
-    SET qty = ${input.targetQuantity}
+    SET qty = ${input.targetQuantity}, commercial_requested_qty = NULL
     WHERE id = ${input.shipmentItemId}
+      AND shipment_id = ${input.shipmentId}
       AND qty = ${input.currentQuantity}
+      AND (commercial_requested_qty IS NULL OR commercial_requested_qty = qty)
     RETURNING id
   `);
+}
+
+/** The caller holds the pre-label source rows FOR UPDATE. Existing physical,
+ * financial or shipment-request evidence must never be edited or detached.
+ * In particular inventory and shipment requests have ON DELETE SET NULL. */
+export async function hasLinkedShipmentWorkInWms(
+  executor: SqlExecutor,
+  ids: readonly number[],
+): Promise<boolean> {
+  if (!ids.length) return false;
+  const keys = sql`ANY(ARRAY[${sql.join(ids.map(id => sql`${id}`), sql`, `)}]::int[])`;
+  const result = await executor.execute(sql`
+    SELECT (
+      EXISTS(SELECT 1 FROM inventory.inventory_transactions WHERE shipment_item_id = ${keys})
+      OR EXISTS(SELECT 1 FROM inventory.inventory_transactions t JOIN wms.outbound_shipment_items i
+        ON t.shipment_id=i.shipment_id AND t.order_item_id=i.order_item_id
+        WHERE i.id = ${keys} AND t.transaction_type='ship')
+      OR EXISTS(SELECT 1 FROM wms.shipment_request_items WHERE legacy_wms_shipment_item_id = ${keys}
+        OR wms_order_item_id IN (SELECT order_item_id FROM wms.outbound_shipment_items WHERE id = ${keys}))
+      OR EXISTS(SELECT 1 FROM wms.physical_shipment_items WHERE legacy_wms_shipment_item_id = ${keys}
+        OR label_replacement_source_item_id = ${keys})
+      OR EXISTS(SELECT 1 FROM wms.package_allocation_source_lines WHERE source_wms_shipment_item_id = ${keys}
+        OR correction_for_shipment_item_id = ${keys})
+      OR EXISTS(SELECT 1 FROM wms.outbound_shipment_items WHERE split_root_shipment_item_id = ${keys}
+        OR correction_for_shipment_item_id = ${keys})
+      OR EXISTS(SELECT 1 FROM inventory.availability_claim_dispatch_receipts WHERE source_shipment_item_id = ${keys})
+      OR EXISTS(SELECT 1 FROM inventory.operational_shipment_dispatch_receipts WHERE source_shipment_item_id = ${keys})
+      OR EXISTS(SELECT 1 FROM oms.channel_fulfillment_receipt_items WHERE legacy_wms_shipment_item_id = ${keys})
+    ) AS linked_work
+  `);
+  return result.rows?.[0]?.linked_work !== false;
+}
+
+/** Recheck the plan when accepting verified pre-pick membership. A zero
+ * removes only an unused pre-label placement. Keeping its old positive qty
+ * would make the shipping notification treat it as dispatched inventory.
+ * The order line and the immutable before/after audit remain intact. */
+export async function commitVerifiedOrderEditShipmentItemInWms(
+  executor: SqlExecutor,
+  item: OrderEditShipmentItemPlan,
+): Promise<boolean> {
+  const previous = sql`id = ${item.shipmentItemId} AND order_item_id = ${item.orderItemId}
+      AND shipment_id = ${item.shipmentId} AND qty = ${item.physicalQuantity}
+      AND commercial_requested_qty IS NOT DISTINCT FROM ${item.commercialRequestedQuantity}::integer
+      AND provider_membership_state = ${item.providerMembershipState}
+      AND shipment_item_purpose = 'customer_fulfillment' AND tracking_id IS NULL`;
+  const command = item.quantity === 0
+    ? sql`DELETE FROM wms.outbound_shipment_items WHERE ${previous} RETURNING id`
+    : sql`UPDATE wms.outbound_shipment_items
+        SET qty = ${item.quantity}, commercial_requested_qty = NULL, provider_membership_state = 'authoritative'
+        WHERE ${previous} RETURNING id`;
+  const result = await executor.execute(command);
+  return result.rows?.length === 1;
 }
 
 export async function amendPreLabelShipmentItemsForShipPartialInWms(

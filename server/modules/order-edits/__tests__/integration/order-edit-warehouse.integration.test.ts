@@ -70,19 +70,36 @@ CREATE TABLE oms.oms_orders(id bigint PRIMARY KEY,channel_id integer,external_or
 CREATE TABLE oms.oms_order_lines(id bigint PRIMARY KEY,order_id bigint REFERENCES oms.oms_orders(id),external_line_item_id text,
   quantity integer,paid_quantity integer,authority_fulfillable_quantity integer,product_variant_id integer DEFAULT 100,authority_source_topic text);
 CREATE TABLE wms.shipping_engine_orders(provider text,provider_order_id text,provider_status text);
+CREATE TABLE wms.reconciliation_exceptions(id bigint PRIMARY KEY,source text,rule text,status text,details jsonb,
+  wms_order_id int,wms_shipment_id int,external_order_ref text,external_system text,last_seen_at timestamptz,
+  resolved_at timestamptz,resolved_by text,resolution text,updated_at timestamptz);
 CREATE TABLE wms.orders(id integer PRIMARY KEY,order_number text DEFAULT '#1',source text,oms_fulfillment_order_id text,source_table_id text,channel_id integer,
   external_order_id text,warehouse_status text NOT NULL DEFAULT 'ready',on_hold integer NOT NULL DEFAULT 0,
+  amount_paid_cents bigint DEFAULT 0,total_cents bigint DEFAULT 0,shipping_cents bigint DEFAULT 0,
+  tax_cents bigint DEFAULT 0,discount_cents bigint DEFAULT 0,currency text DEFAULT 'USD',
   assigned_picker_id text,started_at timestamptz,picked_count integer NOT NULL DEFAULT 0,combined_group_id integer,cancelled_at timestamptz,updated_at timestamptz);
 CREATE TABLE wms.order_items(id integer PRIMARY KEY,order_id integer REFERENCES wms.orders(id),oms_order_line_id bigint,
   quantity integer,picked_quantity integer DEFAULT 0,fulfilled_quantity integer DEFAULT 0,status text DEFAULT 'pending',on_hold boolean DEFAULT false,
-  product_id integer DEFAULT 100,catalog_product_id integer DEFAULT 200,sku text DEFAULT 'SKU',
+  product_id integer DEFAULT 100,catalog_product_id integer DEFAULT 200,sku text DEFAULT 'SKU',requires_shipping integer DEFAULT 1,
   name text DEFAULT 'Product',paid_price_cents bigint DEFAULT 1000,unit_price_cents bigint DEFAULT 1000);
 CREATE TYPE wms.shipment_status AS ENUM ('planned','queued','labeled','shipped','on_hold','voided','cancelled','returned','lost');
 CREATE TABLE wms.outbound_shipments(id integer PRIMARY KEY,order_id integer REFERENCES wms.orders(id),status wms.shipment_status DEFAULT 'planned',
   held boolean DEFAULT false,requires_review boolean DEFAULT false,review_reason text,shipstation_order_id integer,shipping_engine text,engine_order_ref text,
+  shipstation_order_key text,engine_shipment_ref text,
   tracking_number text,shipped_at timestamptz,source text DEFAULT 'echelon_sync',held_at timestamptz,
   on_hold_reason text,cancelled_at timestamptz,voided_reason text,updated_at timestamptz);
-CREATE TABLE wms.outbound_shipment_items(id integer PRIMARY KEY,shipment_id integer REFERENCES wms.outbound_shipments(id),order_item_id integer,qty integer);
+CREATE TABLE wms.outbound_shipment_items(id integer PRIMARY KEY,shipment_id integer REFERENCES wms.outbound_shipments(id),order_item_id integer,
+  qty integer CHECK (qty>0),commercial_requested_qty integer CHECK (commercial_requested_qty BETWEEN 0 AND qty),
+  provider_membership_state text DEFAULT 'authoritative',shipment_item_purpose text DEFAULT 'customer_fulfillment',
+  split_root_shipment_item_id integer,replacement_for_order_item_id integer,correction_for_shipment_item_id integer,
+  product_variant_id integer DEFAULT 100,tracking_id text);
+CREATE TABLE wms.shipment_request_items(legacy_wms_shipment_item_id integer,wms_order_item_id integer);
+CREATE TABLE wms.physical_shipment_items(legacy_wms_shipment_item_id integer,label_replacement_source_item_id integer);
+CREATE TABLE wms.package_allocation_source_lines(source_wms_shipment_item_id integer,correction_for_shipment_item_id integer);
+CREATE TABLE inventory.inventory_transactions(shipment_item_id integer,shipment_id integer,order_item_id integer,transaction_type text);
+CREATE TABLE inventory.availability_claim_dispatch_receipts(source_shipment_item_id integer);
+CREATE TABLE inventory.operational_shipment_dispatch_receipts(source_shipment_item_id integer);
+CREATE TABLE oms.channel_fulfillment_receipt_items(legacy_wms_shipment_item_id integer);
 CREATE TABLE inventory.availability_runtime_authority(singleton_key boolean PRIMARY KEY,authority text,activation_run_id bigint,revision bigint);
 CREATE TABLE inventory.availability_claims(id bigint PRIMARY KEY,order_id integer REFERENCES wms.orders(id),status text,revision integer,plan_status text,runtime_authority_revision bigint,activation_run_id bigint,plan_hash text);
 CREATE TABLE inventory.availability_claim_lines(id bigint PRIMARY KEY,claim_id bigint REFERENCES inventory.availability_claims(id),order_item_id integer,target_variant_id integer,requested_qty bigint,planned_qty bigint,shortfall_qty bigint,released_target_qty bigint,consumed_target_qty bigint,picked_target_qty bigint);
@@ -331,7 +348,7 @@ function inventoryProjection(): CanonicalAvailabilityReservationStatusProjection
     });
     beforeEach(async context => {
       await database.pool.query(
-        "TRUNCATE oms.order_edit_operations,wms.orders,oms.oms_orders,oms.webhook_retry_queue,wms.shipping_engine_orders CASCADE",
+        "TRUNCATE oms.order_edit_operations,wms.orders,oms.oms_orders,oms.webhook_retry_queue,wms.shipping_engine_orders,wms.shipment_request_items,wms.reconciliation_exceptions CASCADE",
       );
       await database.pool.query(`TRUNCATE catalog.product_variants;
         TRUNCATE channels.channel_listings;
@@ -363,7 +380,7 @@ function inventoryProjection(): CanonicalAvailabilityReservationStatusProjection
         INSERT INTO wms.outbound_shipment_items VALUES(62,51,41,1);`);
       const now = new Date("2026-10-05T00:01:00Z");
       let live = { orderId: 551, orderKey: "echelon-wms-shp-51", orderNumber: "#1", orderStatus: "on_hold",
-        items: [{lineItemKey:"wms-item-61",quantity:1},...(partial ? [{lineItemKey:"wms-item-62",quantity:1}] : [])] };
+        items: [{lineItemKey:"wms-item-61",sku:"SKU",quantity:1},...(partial ? [{lineItemKey:"wms-item-62",sku:"SKU",quantity:1}] : [])] };
       const calls: string[] = [];
       const previous = globalThis.fetch;
       vi.stubEnv("SHIPSTATION_API_KEY", "fixture-key");
@@ -388,6 +405,109 @@ function inventoryProjection(): CanonicalAvailabilityReservationStatusProjection
       return {gateway,shipping,calls,get live(){return live;},restore(){globalThis.fetch=previous;vi.unstubAllEnvs();}};
     }
 
+    it("verifies a mixed multi-line edit and retires only the removed pre-label placement, even after a lost reply", async () => {
+      const f = await heldSplitFixture(false, true);
+      try {
+        await f.gateway.acquire(20, OP);
+        await database.pool.query(`
+          UPDATE wms.order_items SET quantity=7 WHERE id=40;
+          INSERT INTO wms.order_items(id,order_id,quantity,sku,status) VALUES
+            (41,10,6,'B','pending'),(42,10,8,'C','pending'),(43,10,6,'D','pending'),
+            (44,10,0,'E','cancelled'),(45,10,5,'F','pending'),(46,10,2,'G','pending');
+          UPDATE wms.outbound_shipment_items SET qty=5 WHERE id=61;
+          INSERT INTO wms.outbound_shipment_items(id,shipment_id,order_item_id,qty) VALUES
+            (62,51,41,5),(63,51,42,8),(64,51,43,2),(65,51,44,20),(66,51,45,9);
+          UPDATE wms.outbound_shipment_items SET commercial_requested_qty=0 WHERE id=65;
+          UPDATE wms.outbound_shipment_items SET commercial_requested_qty=5 WHERE id=66;
+          INSERT INTO wms.outbound_shipment_items(id,shipment_id,order_item_id,qty,provider_membership_state)
+            VALUES (67,51,46,2,'pending_append');`);
+        f.live.items = ["SKU","B","C","D","E","F"].map((sku,index) => ({
+          lineItemKey: `wms-item-${61 + index}`, sku, quantity: [5,5,8,2,20,9][index],
+        }));
+        const synchronize = () => f.shipping.synchronizeOrderEditShipment({ mode: "synchronize", operationId: OP, shipmentId: 51 });
+        const rows = async () => (await database.pool.query("SELECT id,qty,provider_membership_state FROM wms.outbound_shipment_items ORDER BY id")).rows;
+        const original = await rows();
+        await database.pool.query("INSERT INTO wms.shipment_request_items VALUES(NULL,44)");
+        await expect(synchronize()).rejects.toMatchObject({ code: "ORDER_EDIT_SHIPMENT_IN_USE" });
+        expect(f.calls).not.toContain("/orders/createorder");
+        await database.pool.query("TRUNCATE wms.shipment_request_items");
+        await expect(synchronize()).rejects.toThrow("Synthetic response lost");
+        expect(await rows()).toEqual(original);
+        expect(f.live.orderStatus).toBe("on_hold");
+        await synchronize();
+        await synchronize();
+        expect(f.live.items.map(item => [item.sku, item.quantity])).toEqual([
+          ["SKU",7],["B",6],["C",8],["D",6],["F",5],["G",2],
+        ]);
+        expect((await rows()).map(row => [row.id,row.qty,row.provider_membership_state])).toEqual(
+          [[61,7],[62,6],[63,8],[64,6],[66,5],[67,2]].map(pair => [...pair,"authoritative"]),
+        );
+        expect(f.calls.filter(path => path === "/orders/createorder")).toHaveLength(1);
+        expect(f.calls).not.toContain("/orders/restorefromhold");
+        expect((await database.pool.query("SELECT before_state,after_state FROM oms.order_edit_events WHERE action='shipment_items_reconciled'")).rows)
+          .toMatchObject([{before_state:{items:expect.arrayContaining([expect.objectContaining({shipmentItemId:65,physicalQuantity:20,quantity:0})])},
+            after_state:{shipmentId:51,providerOrderId:551}}]);
+        expect((await database.pool.query("SELECT status FROM wms.order_items WHERE id=44")).rows).toEqual([{status:"cancelled"}]);
+        expect((await database.pool.query("SELECT * FROM inventory.inventory_transactions")).rows).toHaveLength(0);
+        // Simulate delayed generic retries after the edit relinquishes ownership.
+        const verifiedCalls = f.calls.length;
+        await database.pool.query("UPDATE wms.orders SET order_edit_operation_id=NULL WHERE id=10");
+        const stale = { state: "already_applied", providerStatus: "not_checked" };
+        await expect(f.shipping.appendShipmentItems(51, [65, 67])).resolves.toEqual(stale);
+        await expect(f.shipping.setShipmentItemQuantity(51, 65)).resolves.toEqual(stale);
+        await expect(f.shipping.appendShipmentItems(51, [65, 999])).rejects.toMatchObject({
+          context: { field: "shipmentItemIds" },
+        });
+        await database.pool.query("UPDATE wms.outbound_shipments SET shipstation_order_id=552 WHERE id=51");
+        await expect(f.shipping.setShipmentItemQuantity(51, 65)).rejects.toMatchObject({
+          context: { field: "shipmentItemIds" },
+        });
+        expect(f.calls).toHaveLength(verifiedCalls);
+      } finally { f.restore(); }
+    });
+
+    it("accepts only verified pending keys and lifts an old full commercial cap on ordinary quantity growth", async () => {
+      const f = await heldSplitFixture(true);
+      try {
+        f.live.items = [];
+        await database.pool.query(`UPDATE wms.outbound_shipment_items SET commercial_requested_qty=qty,
+          provider_membership_state='pending_append' WHERE id=62`);
+        await expect(f.shipping.appendShipmentItems(51, [62])).resolves.toMatchObject({ state: "applied" });
+        expect(f.live.items).toMatchObject([{ lineItemKey: "wms-item-62", quantity: 1, sku: "SKU" }]);
+        await database.pool.query("UPDATE wms.order_items SET quantity=3 WHERE id=41");
+        await expect(f.shipping.setShipmentItemQuantity(51, 62)).resolves.toMatchObject({ state: "applied" });
+        expect(f.live.items).toMatchObject([{ lineItemKey: "wms-item-62", quantity: 3, sku: "SKU" }]);
+        expect((await database.pool.query(`SELECT qty,commercial_requested_qty,provider_membership_state
+          FROM wms.outbound_shipment_items WHERE id=62`)).rows).toEqual([
+          { qty: 3, commercial_requested_qty: null, provider_membership_state: "authoritative" },
+        ]);
+        await expect(f.shipping.appendShipmentItems(51, [62])).resolves.toMatchObject({ state: "already_applied" });
+        expect(f.calls.filter(path => path === "/orders/createorder")).toHaveLength(2);
+      } finally { f.restore(); }
+    });
+
+    it("resolves only the original routing alert on verified completion", async () => {
+      const f = await heldSplitFixture();
+      try {
+        await f.gateway.acquire(20,OP);
+        await database.pool.query(`INSERT INTO oms.order_edit_events(operation_id,connection_id,action,before_state,after_state,occurred_at)
+          VALUES($1,4,'edit_owned_push_review_cleared','{"reviewedShipments":[{"shipmentId":51,"providerOrderId":551}]}','{}','2026-10-05T00:04:00Z')`,[OP]);
+        await database.pool.query(`INSERT INTO wms.reconciliation_exceptions(id,source,rule,status,details,wms_order_id,external_order_ref,external_system,last_seen_at)
+          SELECT n,'oms_wms_reconciliation','late_edit_shipment_requires_review','open',
+            jsonb_build_object('source','reconcileExistingWmsOrderLines','reviewMessage',
+              CASE WHEN n=2 THEN 'Another package' ELSE 'Shipment 51 must be resolved before late demand is routed' END),
+            10,'20','oms','2026-10-05T00:01:00Z'::timestamptz + n * interval '1 minute' FROM generate_series(1,4) n;
+          UPDATE wms.reconciliation_exceptions SET status='acknowledged' WHERE id=3;`);
+        const proof = await f.gateway.reconcileAndRelease(20,OP,snapshot());
+        const state = async () => (await database.pool.query("SELECT status FROM wms.reconciliation_exceptions ORDER BY id")).rows.map(r => r.status);
+        expect(await state()).toEqual(["open","open","acknowledged","open"]);
+        await new PostgresOrderEditStore(database.pool).save({...record(),status:"completed",version:1,updatedAt:"2026-10-05T00:06:00.000Z"},0,"staff","completed",proof);
+        expect(await state()).toEqual(["resolved","open","acknowledged","open"]);
+        const audit = await database.pool.query("SELECT after_state FROM oms.order_edit_events WHERE action='shipment_routing_reviews_resolved'");
+        expect(audit.rows).toEqual([{after_state:{exceptionIds:["1"],status:"resolved"}}]);
+      } finally { f.restore(); }
+    });
+
     it("keeps the original shipping identity and manual hold through a whole-held edit, payment reconciliation and repeated completion", async () => {
       const f=await heldSplitFixture();
       try {
@@ -402,7 +522,7 @@ function inventoryProjection(): CanonicalAvailabilityReservationStatusProjection
         // Synthetic paid channel update; the normal gateway synchronizes it to
         // the existing provider job and verifies inventory before release.
         await database.pool.query(`UPDATE wms.order_items SET quantity=2 WHERE id=40;
-          UPDATE wms.outbound_shipment_items SET qty=2 WHERE id=61;
+          -- Leave the original package stale. The edit owner must change it after held readback.
           UPDATE oms.oms_order_lines SET quantity=2,paid_quantity=2,authority_fulfillable_quantity=2 WHERE id=30;
           UPDATE inventory.availability_claim_lines SET requested_qty=2,planned_qty=2 WHERE id=1;`);
         const paid=snapshot(); paid.lines[0]={...paid.lines[0],quantity:2,unfulfilledQuantity:2,totalCents:2000};
@@ -421,7 +541,7 @@ function inventoryProjection(): CanonicalAvailabilityReservationStatusProjection
       try {
         await f.gateway.acquire(20,OP);
         await f.gateway.acquire(20,OP);
-        expect(f.live.items).toEqual([{lineItemKey:"wms-item-62",quantity:1}]);
+        expect(f.live.items).toEqual([{lineItemKey:"wms-item-62",quantity:1,sku:"SKU"}]);
         expect((await database.pool.query("SELECT shipment_id FROM wms.outbound_shipment_items WHERE id=61")).rows).toEqual([{shipment_id:52}]);
         const proof=await f.gateway.releaseUnchanged(20,OP);
         await new PostgresOrderEditStore(database.pool).save({...record(),status:"expired",version:1},0,"staff","abandoned",proof);
@@ -439,7 +559,8 @@ function inventoryProjection(): CanonicalAvailabilityReservationStatusProjection
           INSERT INTO oms.oms_order_lines(id,order_id,external_line_item_id,quantity,paid_quantity,authority_fulfillable_quantity,product_variant_id)
             VALUES(31,20,'102',1,1,1,101);
           INSERT INTO wms.order_items(id,order_id,oms_order_line_id,quantity,product_id,sku) VALUES(41,10,31,1,101,'OTHER-PACK');
-          INSERT INTO wms.outbound_shipment_items VALUES(62,51,41,1);
+          INSERT INTO wms.outbound_shipment_items(id,shipment_id,order_item_id,qty,provider_membership_state,product_variant_id)
+            VALUES(62,51,41,1,'pending_append',101);
           INSERT INTO inventory.availability_claim_lines VALUES(2,1,41,101,1,1,0,0,0,0);`);
         const paid=snapshot(); paid.lines.push({...paid.lines[0],id:'gid://shopify/LineItem/102',variantId:'gid://shopify/ProductVariant/101',sku:'OTHER-PACK'});
         paid.totalCents=2000;paid.subtotalCents=2000;paid.netPaidCents=2000;
@@ -456,7 +577,7 @@ function inventoryProjection(): CanonicalAvailabilityReservationStatusProjection
       try {
         await expect(f.gateway.acquire(20,OP)).rejects.toThrow("Synthetic response lost");
         await f.gateway.acquire(20,OP);
-        expect(f.live.items).toEqual([{lineItemKey:"wms-item-62",quantity:1}]);
+        expect(f.live.items).toEqual([{lineItemKey:"wms-item-62",quantity:1,sku:"SKU"}]);
         expect(f.calls.filter(path=>path==="/orders/createorder")).toHaveLength(1);
         const proof=await f.gateway.releaseUnsubmitted(20,OP);
         await new PostgresOrderEditStore(database.pool).save({...record(),status:"review_required",version:1},0,"staff","unsubmitted_hold_released",proof);
@@ -469,7 +590,7 @@ function inventoryProjection(): CanonicalAvailabilityReservationStatusProjection
       try {
         await f.gateway.acquire(20,OP);
         await database.pool.query(`UPDATE wms.order_items SET quantity=0,status='cancelled' WHERE id=40;
-          UPDATE wms.outbound_shipment_items SET qty=0 WHERE id=61;
+          UPDATE wms.outbound_shipment_items SET commercial_requested_qty=0 WHERE id=61;
           UPDATE oms.oms_order_lines SET paid_quantity=0,authority_fulfillable_quantity=0 WHERE id=30;
           UPDATE inventory.availability_claims SET status='released' WHERE id=1;
           INSERT INTO inventory.availability_claims VALUES(2,10,'active',2,'satisfied',1,1,repeat('f',64));
@@ -533,7 +654,7 @@ function inventoryProjection(): CanonicalAvailabilityReservationStatusProjection
         await expect(f.gateway.acquire(20,OP)).rejects.toThrow();
         // Simulate an unsuccessful amend, so the old job still contains the
         // manually held unit. Unsubmitted cleanup must never dispatch it.
-        f.live.items.push({lineItemKey:"wms-item-61",quantity:1});
+        f.live.items.push({lineItemKey:"wms-item-61",sku:"SKU",quantity:1});
         const proof=await f.gateway.releaseUnsubmitted(20,OP);
         await new PostgresOrderEditStore(database.pool).save({...record(),status:"review_required",version:1},0,"staff","unsubmitted_hold_released",proof);
         expect(f.calls).not.toContain("/orders/restorefromhold");
@@ -562,6 +683,107 @@ function inventoryProjection(): CanonicalAvailabilityReservationStatusProjection
       expect(await database.pool.query("SELECT count(*) AS count FROM oms.order_edit_events WHERE operation_id=$1", [OP])).toMatchObject({ rows: before.rows });
       expect(h.provider.commit).not.toHaveBeenCalled();
       expect(h.warehouse.acquire).not.toHaveBeenCalled();
+    });
+
+    async function blockedShipmentReview() {
+      const store = new PostgresOrderEditStore(database.pool);
+      const fixture = settledRefundEditFixture(OP, new Date("2026-10-05T00:00:00Z"));
+      const blocked: OrderEditRecord = {
+        ...fixture, status: "review_required", updatedAt: "2026-10-05T00:06:00.000Z",
+        error: { code: "ORDER_EDIT_SHIPMENT_NOT_EDITABLE", message: "Review required" },
+      };
+      await database.pool.query("UPDATE oms.order_edit_operations SET status=$2,document=$3,updated_at=$4 WHERE id=$1",
+        [OP, blocked.status, blocked, blocked.updatedAt]);
+      await database.pool.query("UPDATE wms.orders SET order_edit_operation_id=$1 WHERE id=10", [OP]);
+      await database.pool.query(`INSERT INTO wms.outbound_shipments
+          (id,order_id,status,shipstation_order_id,shipstation_order_key,shipping_engine,engine_order_ref,engine_shipment_ref,
+           requires_review,review_reason,updated_at)
+          VALUES(51,10,'queued',551,'echelon-wms-shp-51','shipstation','551','echelon-wms-shp-51',
+            true,'shipstation_push_retry_exhausted','2026-10-05T00:05:00.001789Z');
+        INSERT INTO wms.outbound_shipment_items(id,shipment_id,order_item_id,qty) VALUES(61,51,40,1);
+        INSERT INTO oms.webhook_retry_queue(provider,topic,payload,status,attempts,last_error,created_at,updated_at)
+          VALUES ('internal','shipstation_shipment_push','{"shipmentId":51}','dead',5,
+            'This order is held for an edit; ordinary shipment pushes cannot resume it.',
+            '2026-10-05T00:01:00Z','2026-10-05T00:05:00.001Z')`);
+      await database.pool.query(`INSERT INTO oms.order_edit_provider_holds(operation_id,shipment_id,provider_order_id,was_held)
+        VALUES ($1,51,551,false)`, [OP]);
+      await database.pool.query(`INSERT INTO oms.order_edit_events(operation_id,connection_id,action,before_state,after_state,occurred_at)
+        VALUES ($1,4,'provider_hold_baseline_observed','{"providerOrderId":551,"status":"awaiting_shipment"}',
+          '{"shipmentId":51,"editHoldRequested":true}','2026-10-05T00:00:00Z')`, [OP]);
+      const h = serviceHarness();
+      h.setCurrent(fixture.lastSnapshot!);
+      const shipping = vi.fn(async () => {});
+      const sync = vi.fn(async () => { throw new OrderEditError("FIXTURE_OFFLINE", "Sync temporarily unavailable"); });
+      const warehouse = new OrderEditWarehouseGateway(database.pool,
+        { isConfigured: () => true, synchronizeOrderEditShipment: shipping }, sync);
+      const service = new OrderEditService(store, h.provider, warehouse,
+        () => new Date("2026-10-05T00:07:00Z"), () => OP, h.report);
+      const resume = (actor: string | null = "staff") => service.reconcile(OP, actor, { canResolveShipmentReview: true });
+      const flags = async () => (await database.pool.query(`SELECT os.requires_review,os.review_reason,wo.order_edit_operation_id,
+        h.released_at,q.status AS retry_status FROM wms.outbound_shipments os JOIN wms.orders wo ON wo.id=os.order_id
+        LEFT JOIN oms.order_edit_provider_holds h ON h.shipment_id=os.id CROSS JOIN oms.webhook_retry_queue q WHERE os.id=51`)).rows[0];
+      const audit = async () => (await database.pool.query(`SELECT actor_id,before_state,after_state FROM oms.order_edit_events
+        WHERE action='edit_owned_push_review_cleared'`)).rows;
+      return { ...h, store, resume, flags, audit, shipping, sync, service, blocked };
+    }
+
+    it.each(["staff", null])("atomically clears only a proven edit push review and keeps the hold through failed sync, actor %s", async actor => {
+      const f = await blockedShipmentReview();
+      await expect(f.resume(actor)).resolves.toMatchObject({ status: "synchronizing", error: { code: "FIXTURE_OFFLINE" } });
+      expect(f.shipping).toHaveBeenNthCalledWith(1, { operationId: OP, shipmentId: 51, mode: "verify_edit_retry" });
+      expect(f.sync).toHaveBeenCalledOnce();
+      expect(await f.flags()).toEqual({ requires_review: false, review_reason: null, order_edit_operation_id: OP,
+        released_at: null, retry_status: "dead" });
+      expect(await f.audit()).toMatchObject([{ actor_id: actor,
+        before_state: { requiresReview: true, reviewedShipments: [{ shipmentId: 51, providerOrderId: 551 }] },
+        after_state: { requiresReview: false, editHoldRetained: true, source: actor === null ? "system" : "staff",
+          refundId: "gid://shopify/Refund/1" } }]);
+      expect((await f.store.get(OP)).status).toBe("synchronizing");
+      await f.resume(actor);
+      expect(await f.audit()).toHaveLength(1);
+      expect(f.provider.observeRefund).toHaveBeenCalledTimes(2);
+      expect(f.provider.refund).not.toHaveBeenCalled();
+      expect(f.provider.commit).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      "UPDATE oms.webhook_retry_queue SET last_error='provider error'",
+      "UPDATE oms.webhook_retry_queue SET attempts=4",
+      "UPDATE oms.webhook_retry_queue SET payload='{\"shipmentId\":52}'",
+      "UPDATE oms.order_edit_provider_holds SET provider_order_id=552",
+      "UPDATE oms.order_edit_provider_holds SET released_at=NOW()",
+      "UPDATE wms.outbound_shipments SET updated_at=updated_at + interval '1 second'",
+      "UPDATE wms.outbound_shipments SET review_reason='address_changed_after_push'",
+      "UPDATE wms.outbound_shipments SET tracking_number='already-labeled'",
+      "UPDATE wms.order_items SET picked_quantity=1",
+      "INSERT INTO oms.webhook_retry_queue(provider,topic,payload,status) VALUES('internal','shipstation_shipment_push','{\"shipmentId\":51}','pending')",
+    ])("preserves unrelated or unsafe shipment review evidence for %s", async change => {
+      const f = await blockedShipmentReview();
+      await database.pool.query(change);
+      await expect(f.resume()).rejects.toThrow();
+      expect((await f.flags()).requires_review).toBe(true);
+      expect(await f.audit()).toHaveLength(0);
+      expect(f.shipping).not.toHaveBeenCalled();
+      expect(f.provider.observeRefund).not.toHaveBeenCalled();
+      expect(f.provider.refund).not.toHaveBeenCalled();
+      expect((await f.store.get(OP)).status).toBe("review_required");
+    });
+
+    it("revalidates the original locked shipment items after external reads and rolls back an audit failure", async () => {
+      const f = await blockedShipmentReview();
+      f.provider.observeRefund.mockImplementationOnce(async () => {
+        await database.pool.query("UPDATE wms.outbound_shipment_items SET qty=2 WHERE id=61");
+        const refund = f.blocked.lastSnapshot!.refunds[0];
+        return { status: "succeeded", refundId: refund.id, evidence: refund };
+      });
+      await expect(f.resume()).rejects.toMatchObject({ code: "ORDER_EDIT_SHIPMENT_REVIEW_UNPROVEN" });
+      await database.pool.query("UPDATE wms.outbound_shipment_items SET qty=1 WHERE id=61");
+      await expect(f.resume("nonexistent-staff")).rejects.toMatchObject({ code: "23503" });
+      expect(await f.audit()).toHaveLength(0);
+      expect((await f.flags()).requires_review).toBe(true);
+      expect((await f.store.get(OP)).status).toBe("review_required");
+      expect(f.provider.refund).not.toHaveBeenCalled();
+      expect(f.sync).not.toHaveBeenCalled();
     });
 
     it("admits only submitted refund reviews for read-only scheduler recovery", async () => {

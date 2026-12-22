@@ -4,6 +4,7 @@
 export * from "./application/create-shipment";
 export * from "./domain/late-order-shipment-coverage";
 export * from "./domain/late-order-shipment-selection";
+export * from "./domain/order-edit-shipment-plan";
 export * from "./domain/shipment-lock-namespaces";
 export * from "./infrastructure/shipping-progress.query";
 export { projectPhysicalShipmentToWms } from "./infrastructure/channel-fulfillment-projection.repository";

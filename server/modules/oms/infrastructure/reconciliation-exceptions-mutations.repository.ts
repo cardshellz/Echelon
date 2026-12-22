@@ -1,6 +1,45 @@
 import type { PoolClient } from "pg";
 import { sql } from "drizzle-orm";
 
+/** Resolve only the routing alert caused by a proven edit-owned push review.
+ * The retry remains dead as historical evidence. A different package, review
+ * reason, or later occurrence must go through its own review. */
+export async function resolveCompletedEditRoutingReviews(
+  client: Pick<PoolClient, "query">,
+  operationId: string,
+): Promise<string[]> {
+  const result = await client.query<{ id: string }>(
+    `UPDATE wms.reconciliation_exceptions exception
+      SET status='resolved', resolved_at=transaction_timestamp(), updated_at=transaction_timestamp(),
+        resolved_by='order_edit_reconciliation',
+        resolution='Verified edited shipment released under operation ' || op.id::text,
+        details=exception.details || jsonb_build_object('resolvedByEdit',op.id,'shipmentId',os.id,
+          'reviewEventId',receipt.id,'completedEventId',completed.id)
+      FROM oms.order_edit_operations op
+      JOIN oms.order_edit_events receipt ON receipt.operation_id=op.id AND receipt.action='edit_owned_push_review_cleared'
+      JOIN oms.order_edit_events completed ON completed.operation_id=op.id AND completed.action='completed'
+      CROSS JOIN LATERAL jsonb_to_recordset(receipt.before_state->'reviewedShipments')
+        reviewed("shipmentId" integer, "providerOrderId" bigint)
+      JOIN wms.outbound_shipments os ON os.id=reviewed."shipmentId" AND os.shipstation_order_id=reviewed."providerOrderId"
+      JOIN wms.orders wo ON wo.id=os.order_id
+      WHERE op.id=$1::uuid AND op.status='completed' AND op.document->>'status'='completed'
+        AND exception.wms_order_id=wo.id AND exception.external_order_ref=op.oms_order_id::text
+        AND exception.source='oms_wms_reconciliation' AND exception.rule='late_edit_shipment_requires_review'
+        AND exception.status='open' AND exception.external_system='oms'
+        AND exception.details->>'source'='reconcileExistingWmsOrderLines'
+        AND exception.details->>'reviewMessage'='Shipment ' || os.id::text || ' must be resolved before late demand is routed'
+        AND (exception.wms_shipment_id IS NULL OR exception.wms_shipment_id=os.id)
+        AND exception.last_seen_at BETWEEN op.created_at AND receipt.occurred_at
+        AND receipt.occurred_at<=completed.occurred_at
+        AND wo.order_edit_operation_id IS NULL AND os.requires_review=false
+        AND EXISTS (SELECT 1 FROM oms.order_edit_provider_holds h WHERE h.operation_id=op.id
+          AND h.shipment_id=os.id AND h.provider_order_id=os.shipstation_order_id AND h.released_at IS NOT NULL)
+      RETURNING exception.id::text`,
+    [operationId],
+  );
+  return result.rows.map(row => row.id);
+}
+
 export async function touchExactHistoricalContentsReconciliationExceptionInTx(
   client: PoolClient,
   exceptionId: string | number,

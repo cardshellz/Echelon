@@ -238,6 +238,7 @@ export interface EngineOrderState {
 export type OrderEditShipmentSyncMode =
   | "hold"
   | "verify"
+  | "verify_edit_retry"
   | "synchronize"
   | "release"
   | "verify_shipped"

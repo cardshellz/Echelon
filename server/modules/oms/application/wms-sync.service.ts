@@ -367,6 +367,7 @@ type WmsReconciliationAutoRepairRule =
   | "attach_authorized_line_to_planned_shipment"
   | "attach_authorized_line_to_editable_engine_order"
   | "amend_engine_line_quantity"
+  | "defer_shipment_amendment_to_order_edit"
   | "create_late_edit_residual_shipment";
 
 type WmsReconciliationManualReviewRule =
@@ -2940,6 +2941,12 @@ export class WmsSyncService {
       }
 
       const coverage = await db.transaction(async (tx: any) => {
+        // An active edit owns the complete held provider update. Still attach
+        // new stable keys here, but never race it with per-line retries.
+        const owner = await tx.execute(sql`SELECT order_edit_operation_id FROM wms.orders
+          WHERE id=${wmsOrderId} FOR UPDATE`);
+        if (owner.rows?.length !== 1) throw new Error("Missing warehouse order during shipment amendment");
+        const operationId = owner.rows[0].order_edit_operation_id;
         const attached = await appendUncoveredItemsToShipment(
           tx,
           wmsOrderId,
@@ -2950,6 +2957,14 @@ export class WmsSyncService {
             useXactLock: true,
           },
         );
+        if (operationId != null) {
+          await this.recordWmsReconciliationAuditEvent(
+            tx, omsOrderId, "defer_shipment_amendment_to_order_edit",
+            { operationId, wmsOrderId, wmsShipmentId: target.id, orderItemIds,
+              outboundShipmentItemIds: attached.shipmentItemIds, quantityIncreases: attached.quantityIncreases },
+          );
+          return attached;
+        }
         // An order item already in the engine's order grows in place: the
         // engine line's quantity is amended (one row per order item per
         // package). #65696 stranded 2 units here because the old code tried to

@@ -410,7 +410,11 @@ export function registerOrderEditRoutes(
                 operationId.parse(req.get("Idempotency-Key")),
                 actor,
               )
-            : await service[action](id, actor);
+            : action === "reconcile"
+              ? await service.reconcile(id, actor, {
+                  canResolveShipmentReview: await dependencies.hasPermission(actor, "orders", "hold"),
+                })
+              : await service[action](id, actor);
         sendLineDisplayResponse(
           req,
           res,

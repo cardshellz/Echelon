@@ -13,13 +13,16 @@ import type {
   OrderEditStore,
   OrderEditOrderReference,
   OrderEditReleaseProof,
+  OrderEditShipmentReviewProof,
 } from "../application/order-edit-store";
 import { OrderEditError } from "../domain/order-edit-error";
 import { ORDER_EDIT_REFUND_REVIEW_CODES } from "../domain/order-edit-refund-recovery";
 import { sameOrderEditPlan } from "../domain/order-edit-plan-identity";
 import { orderEditHasSubmissionEvidence } from "../application/order-edit-submission";
 import { unchangedFulfilledOrderEdit } from "../application/order-edit-evidence";
-import { finalizeOrderEditWarehouseRelease } from "./order-edit-warehouse.gateway";
+import { finalizeOrderEditWarehouseRelease, OrderEditWarehouseGateway } from "./order-edit-warehouse.gateway";
+import { clearProvenShipmentReview } from "./order-edit-shipment-review";
+import { resolveCompletedEditRoutingReviews } from "../../oms/reconciliation-exceptions.api";
 import { appendOrderEditAudit } from "./order-edit-audit.writer";
 import {
   orderEditAuditActor,
@@ -365,6 +368,7 @@ export class PostgresOrderEditStore implements OrderEditStore {
     actorId: string | null,
     action: string,
     releaseProof?: OrderEditReleaseProof,
+    shipmentReview?: OrderEditShipmentReviewProof,
   ) {
     this.parseRecord(record);
     await this.transaction(async (client) => {
@@ -389,6 +393,13 @@ export class PostgresOrderEditStore implements OrderEditStore {
           "ORDER_EDIT_CONCURRENT_CHANGE",
           "This order edit changed. Reload its status.",
         );
+      if (shipmentReview) {
+        if (releaseProof || action !== "shipment_review_reconciled")
+          throw new OrderEditError("ORDER_EDIT_RELEASE_STATE_INVALID", "Review clearance cannot release a shipment.");
+        const original = this.parseRecord(before.document);
+        const current = await OrderEditWarehouseGateway.shipmentReviewEvidence(client, original);
+        await clearProvenShipmentReview(client, original, record, actorId, shipmentReview, current?.proof);
+      }
       if (releaseProof?.unsubmitted) {
         if (
           orderEditHasSubmissionEvidence(this.parseRecord(before.document)) ||
@@ -472,6 +483,14 @@ export class PostgresOrderEditStore implements OrderEditStore {
         action,
         releaseProof,
       );
+      if (record.status === "completed" && action === "completed" && releaseProof?.allocationRequired) {
+        const resolved = await resolveCompletedEditRoutingReviews(client, record.id);
+        if (resolved.length) await appendOrderEditAudit(client, {
+          operationId: record.id, connectionId: record.connectionId, actorId, action: "shipment_routing_reviews_resolved",
+          before: { status: "open", exceptionIds: resolved }, after: { status: "resolved", exceptionIds: resolved },
+          occurredAt: record.updatedAt,
+        });
+      }
     });
   }
   async pending(limit: number, now: Date) {

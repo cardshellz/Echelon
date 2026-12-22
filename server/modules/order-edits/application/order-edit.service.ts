@@ -41,6 +41,7 @@ import {
 import type {
   OrderEditRecord,
   OrderEditReleaseProof,
+  OrderEditShipmentReviewProof,
   OrderEditStore,
   OrderEditWarehouse,
 } from "./order-edit-store";
@@ -62,6 +63,8 @@ import { presentCustomerOrderLifecycle } from "@shared/customer-account/order-fu
 import { customerAccountOrderDetailsSchema } from "@shared/customer-account/customer-account-orders";
 import { orderAddressEligibility } from "../domain/order-address-eligibility";
 import { canObserveOrderEditRefundReview } from "../domain/order-edit-refund-recovery";
+import { readCustomerOrderEditActor } from "../domain/order-edit-actor";
+import { assertSettledShipmentReview, isSubmittedShipmentReview } from "./order-edit-shipment-review";
 
 const terminal = new Set(["completed", "recovered", "failed", "expired"]);
 // Reported when opening an order cannot read warehouse availability.
@@ -797,10 +800,53 @@ export class OrderEditService {
       return this.present(await this.progress(record, actorId));
     });
   }
-  async reconcile(id: string, actorId: string | null = null) {
-    return this.locked(id, async (record) =>
-      this.present(await this.progress(record, actorId)),
+  async reconcile(
+    id: string,
+    actorId: string | null = null,
+    options?: { canResolveShipmentReview: boolean },
+  ) {
+    return this.locked(id, async (record) => {
+      // This permission is supplied by the authenticated staff route or an
+      // explicit internal operator command. Customers and sweeps never opt in.
+      if (isSubmittedShipmentReview(record)) {
+        if (options?.canResolveShipmentReview !== true ||
+            (actorId !== null && readCustomerOrderEditActor(actorId)) ||
+            !this.warehouse.verifyShipmentReview) return this.present(record);
+        const proof = await this.warehouse.verifyShipmentReview(record);
+        if (proof || record.refundIntent)
+          return this.present(await this.resumeShipmentReview(record, actorId, proof ?? undefined));
+      }
+      return this.present(await this.progress(record, actorId));
+    });
+  }
+  private async resumeShipmentReview(
+    record: OrderEditRecord & { quote: NonNullable<OrderEditRecord["quote"]> },
+    actorId: string | null,
+    proof?: OrderEditShipmentReviewProof,
+  ): Promise<OrderEditRecord> {
+    // Never let a missing refund fall through to the submission path. A
+    // failed check leaves the original review and its flag intact for retry.
+    if (!proof) await this.warehouse.assertHeld(record.omsOrderId, record.id);
+    const refund = record.refundIntent
+      ? await this.provider.observeRefund(record.connectionId, record.refundIntent)
+      : null;
+    if (record.refundIntent && refund?.status !== "succeeded")
+      throw new OrderEditError("ORDER_EDIT_REFUND_UNVERIFIED", "The saved refund has not settled. The shipment remains held.");
+    const current = await this.provider.reconcileCommit(
+      record.connectionId, record.baseline, record.quote, record.id,
     );
+    if (current.status !== "applied")
+      throw new OrderEditError("ORDER_EDIT_COMMIT_UNCERTAIN", "The current Shopify order does not match the approved edit.");
+    assertSettledShipmentReview(record, current.snapshot, refund?.refundId);
+    const ready = await this.update(
+      record,
+      { lastSnapshot: current.snapshot, error: null, status: "synchronizing" },
+      actorId,
+      proof ? "shipment_review_reconciled" : "refund_confirmed",
+      undefined,
+      proof,
+    );
+    return this.finishSettledEdit(ready, actorId, current.snapshot);
   }
   async abandon(id: string, actorId: string) {
     return this.locked(id, (record) => this.abandonLocked(record, actorId));
@@ -1263,13 +1309,20 @@ export class OrderEditService {
       actorId,
       "refund_confirmed",
     );
+    return this.finishSettledEdit(record, actorId, refunded);
+  }
+  private async finishSettledEdit(
+    record: OrderEditRecord,
+    actorId: string | null,
+    snapshot: OrderEditSnapshot,
+  ) {
     try {
-      await this.warehouse.assertHeld(record.omsOrderId, record.id, refunded);
+      await this.warehouse.assertHeld(record.omsOrderId, record.id, record.refundIntent ? snapshot : undefined);
       await this.codes(record, "finalize");
       const proof = await this.warehouse.reconcileAndRelease(
         record.omsOrderId,
         record.id,
-        refunded,
+        snapshot,
       );
       return await this.update(
         record,
@@ -1434,6 +1487,7 @@ export class OrderEditService {
     actorId: string | null,
     action: string,
     releaseProof?: OrderEditReleaseProof,
+    shipmentReview?: OrderEditShipmentReviewProof,
   ) {
     const next = {
       ...record,
@@ -1441,7 +1495,7 @@ export class OrderEditService {
       version: record.version + 1,
       updatedAt: this.clock().toISOString(),
     };
-    await this.store.save(next, record.version, actorId, action, releaseProof);
+    await this.store.save(next, record.version, actorId, action, releaseProof, shipmentReview);
     return next;
   }
   private async review(
