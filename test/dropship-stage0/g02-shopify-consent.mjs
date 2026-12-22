@@ -172,12 +172,16 @@ export async function checkShopifyConsent({ client, port, request, nextVerificat
   await callback(valid);
   await assertClaims(2);
   const connected = await grants(client);
-  assert.equal(connected.length, 2);
+  assert.equal(connected.length, 3); // One seeded token and the new expiring access/refresh pair.
   assert.deepEqual(connected[0], before[0]);
   const stores = await client.query(`
     SELECT c.id, c.vendor_id FROM dropship.dropship_store_connections c
     JOIN dropship.dropship_store_connection_tokens t ON t.store_connection_id = c.id
-    WHERE c.vendor_id = $1 AND c.shop_domain = $2 AND c.external_account_id = '20'
+    JOIN dropship.dropship_store_connection_tokens r ON r.store_connection_id = c.id
+      AND r.token_kind = 'refresh' AND r.token_ref = c.refresh_token_ref
+    WHERE t.expires_at = c.token_expires_at AND r.expires_at > t.expires_at
+      AND c.config #>> '{tokenMetadata,clientId}' = 'g02-client'
+      AND c.vendor_id = $1 AND c.shop_domain = $2 AND c.external_account_id = '20'
       AND c.platform = 'shopify' AND c.status = 'connected' AND c.setup_status = 'ready'
       AND c.provider_environment = 'production' AND c.external_account_identity_scheme = 'provider_user_id'
       AND c.external_account_verified_at IS NOT NULL AND c.config #> '{tokenMetadata,partnerDevelopment}' = 'true'::jsonb

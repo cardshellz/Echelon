@@ -1,3 +1,5 @@
+import { withShopifyGrantTransaction } from "./dropship-shopify-grant-lock";
+import { refreshShopifyOfflineGrant, shopifyRefreshDue, type ShopifyRefreshOptions } from "./dropship-shopify-token-refresh";
 import type { Pool, PoolClient, QueryConfig } from "pg";
 import { pool as defaultPool } from "../../../db";
 import type { DropshipSourcePlatform } from "../../../../shared/schema/dropship.schema";
@@ -140,6 +142,7 @@ interface DropshipMarketplaceCredentialRepositoryOptions {
   notificationSender?: DropshipNotificationSender;
   logger?: DropshipLogger;
   ebayRefreshLockTimeoutMs?: number;
+  shopifyRefresh?: ShopifyRefreshOptions;
 }
 
 // Separate advisory namespace; store IDs are globally unique PostgreSQL integers.
@@ -152,11 +155,13 @@ export class PgDropshipMarketplaceCredentialRepository implements DropshipMarket
   private readonly notificationSender?: DropshipNotificationSender;
   private readonly logger: DropshipLogger;
   private readonly ebayRefreshLockTimeoutMs: number;
+  private readonly shopifyRefresh: ShopifyRefreshOptions;
 
   constructor(
     private readonly dbPool: Pick<Pool, "connect"> = defaultPool,
     options: DropshipMarketplaceCredentialRepositoryOptions = {},
   ) {
+    this.shopifyRefresh = options.shopifyRefresh ?? { now: () => new Date(), env: process.env };
     this.tokenCipher = options.tokenCipher ?? new LazyEnvDropshipMarketplaceTokenCipher();
     this.notificationSender = options.notificationSender;
     this.logger = options.logger ?? makeDropshipStoreConnectionLogger();
@@ -301,6 +306,69 @@ export class PgDropshipMarketplaceCredentialRepository implements DropshipMarket
     storeConnectionId: number;
     platform: DropshipSourcePlatform;
   }): Promise<DropshipMarketplaceStoreCredentials> {
+    const observed = await this.readCredentials(input);
+    if (input.platform !== "shopify" || !shopifyRefreshDue(observed, this.shopifyRefresh.now())) return observed;
+    try {
+      return await withShopifyGrantTransaction(this.dbPool, observed.shopDomain, async client => {
+        // READ COMMITTED sees a winning worker's replacement after the advisory lock.
+        // The row lock also fences disconnects and withdrawal status changes.
+        const row = await loadConnection(client, input, true);
+        if (row.shop_domain !== observed.shopDomain || row.external_account_id !== observed.externalAccountId
+          || row.external_account_verified_at?.getTime() !== observed.externalAccountVerifiedAt?.getTime()) {
+          throw new DropshipError("DROPSHIP_CREDENTIAL_CHANGED", "Shopify authorization changed.", { retryable: true });
+        }
+        const current = mapCredentials({
+          connection: row, tokens: await loadTokenRows(client, row.id), tokenCipher: this.tokenCipher,
+        });
+        if (!shopifyRefreshDue(current, this.shopifyRefresh.now())) return current;
+        assertExpectedCredential(row, observed);
+        const next = await refreshShopifyOfflineGrant(current, this.shopifyRefresh);
+        const now = this.shopifyRefresh.now();
+        if (next.accessTokenExpiresAt <= now || next.refreshTokenExpiresAt <= now) {
+          throw new DropshipError("DROPSHIP_SHOPIFY_REFRESH_UNAVAILABLE", "Shopify returned an expired grant.", { retryable: true });
+        }
+        const { accessRecord, refreshRecord } = await this.writeTokenPair(client, { ...input, ...next });
+        if (!refreshRecord) throw new DropshipError("DROPSHIP_STORE_REFRESH_TOKEN_REQUIRED", "Missing Shopify refresh token.");
+        // A token rotation is not a reconnect. Preserve setup blockers, holds,
+        // withdrawal ownership, and the original identity verification evidence.
+        const update = await client.query(
+          `UPDATE dropship.dropship_store_connections
+           SET access_token_ref = $1, refresh_token_ref = $2, token_expires_at = $3, updated_at = $4,
+               config = jsonb_set(config, '{tokenMetadata,scope}', to_jsonb($5::text))
+           WHERE id = $6 AND vendor_id = $7 AND platform = 'shopify'
+             AND access_token_ref = $8 AND refresh_token_ref = $9`,
+          [accessRecord.tokenRef, refreshRecord.tokenRef, next.accessTokenExpiresAt, now, next.scope,
+            row.id, row.vendor_id, current.accessTokenRef, current.refreshTokenRef],
+        );
+        if (update.rowCount !== 1) throw new DropshipError("DROPSHIP_CREDENTIAL_CHANGED", "Shopify grant changed.", { retryable: true });
+        await client.query(
+          `INSERT INTO dropship.dropship_audit_events
+             (vendor_id, store_connection_id, entity_type, entity_id, event_type, actor_type, actor_id, severity, payload, created_at)
+           VALUES ($1, $2, 'dropship_store_connection', $3, 'shopify_token_rotated',
+             'system', 'dropship_marketplace_credentials', 'info', $4::jsonb, $5)`,
+          [row.vendor_id, row.id, String(row.id), JSON.stringify({
+            previousExpiry: current.accessTokenExpiresAt, nextExpiry: next.accessTokenExpiresAt,
+            previousRefreshExpiry: current.refreshTokenExpiresAt, nextRefreshExpiry: next.refreshTokenExpiresAt,
+          }), now],
+        );
+        return mapCredentials({
+          connection: await loadConnection(client, input), tokens: await loadTokenRows(client, row.id), tokenCipher: this.tokenCipher,
+        });
+      });
+    } catch (error) {
+      this.logger.error({
+        code: error instanceof DropshipError ? error.code : "DROPSHIP_SHOPIFY_REFRESH_FAILED",
+        message: "Shopify authorization could not be refreshed.",
+        context: { vendorId: input.vendorId, storeConnectionId: input.storeConnectionId },
+      });
+      if (error instanceof DropshipError) throw error;
+      throw new DropshipError("DROPSHIP_SHOPIFY_REFRESH_FAILED", "Shopify authorization could not be refreshed.", { retryable: true });
+    }
+  }
+
+  private async readCredentials(
+    input: Parameters<DropshipMarketplaceCredentialRepository["loadForStoreConnection"]>[0],
+  ): Promise<DropshipMarketplaceStoreCredentials> {
     const client = await this.dbPool.connect();
     let destroyConnection = false;
     try {
@@ -323,6 +391,45 @@ export class PgDropshipMarketplaceCredentialRepository implements DropshipMarket
     }
   }
 
+  private async writeTokenPair(
+    client: PoolClient,
+    input: Pick<Parameters<DropshipMarketplaceCredentialRepository["replaceTokens"]>[0],
+      "vendorId" | "storeConnectionId" | "platform" | "accessToken" | "accessTokenExpiresAt" | "refreshToken">
+      & { refreshTokenExpiresAt?: Date },
+  ): Promise<{ accessRecord: DropshipStoreConnectionTokenRecord; refreshRecord: DropshipStoreConnectionTokenRecord | null }> {
+    const accessRecord = this.tokenCipher.seal({
+      tokenKind: "access",
+      token: input.accessToken,
+      vendorId: input.vendorId,
+      platform: assertTokenCipherPlatform(input.platform),
+      expiresAt: input.accessTokenExpiresAt,
+    });
+    const refreshRecord = input.refreshToken
+      ? this.tokenCipher.seal({
+          tokenKind: "refresh",
+          token: input.refreshToken,
+          vendorId: input.vendorId,
+          platform: assertTokenCipherPlatform(input.platform),
+          expiresAt: input.refreshTokenExpiresAt ?? null,
+        })
+      : null;
+
+    await client.query(
+      `DELETE FROM dropship.dropship_store_connection_tokens
+       WHERE store_connection_id = $1
+         AND token_kind = ANY($2::varchar[])`,
+      [
+        input.storeConnectionId,
+        refreshRecord ? ["access", "refresh"] : ["access"],
+      ],
+    );
+    await insertTokenRecord(client, input.storeConnectionId, accessRecord);
+    if (refreshRecord) {
+      await insertTokenRecord(client, input.storeConnectionId, refreshRecord);
+    }
+    return { accessRecord, refreshRecord };
+  }
+
   async replaceTokens(input: {
     vendorId: number;
     storeConnectionId: number;
@@ -340,37 +447,7 @@ export class PgDropshipMarketplaceCredentialRepository implements DropshipMarket
       const connection = await loadConnectionForHealthUpdate(client, input);
       assertExpectedCredential(connection, input.expectedCredential);
       assertCredentialUseAllowed(connection);
-      const accessRecord = this.tokenCipher.seal({
-        tokenKind: "access",
-        token: input.accessToken,
-        vendorId: input.vendorId,
-        platform: assertTokenCipherPlatform(input.platform),
-        expiresAt: input.accessTokenExpiresAt,
-      });
-      const refreshRecord = input.refreshToken
-        ? this.tokenCipher.seal({
-            tokenKind: "refresh",
-            token: input.refreshToken,
-            vendorId: input.vendorId,
-            platform: assertTokenCipherPlatform(input.platform),
-            expiresAt: null,
-          })
-        : null;
-
-      await client.query(
-        `DELETE FROM dropship.dropship_store_connection_tokens
-         WHERE store_connection_id = $1
-           AND token_kind = ANY($2::varchar[])`,
-        [
-          input.storeConnectionId,
-          refreshRecord ? ["access", "refresh"] : ["access"],
-        ],
-      );
-      await insertTokenRecord(client, input.storeConnectionId, accessRecord);
-      if (refreshRecord) {
-        await insertTokenRecord(client, input.storeConnectionId, refreshRecord);
-      }
-
+      const { accessRecord, refreshRecord } = await this.writeTokenPair(client, input);
       const nextStatus = connection.status === "grace_period" ? "grace_period" : "connected";
       if (connection.status === "grace_period") {
         await client.query(

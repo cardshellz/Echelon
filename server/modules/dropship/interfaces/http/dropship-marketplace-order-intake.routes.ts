@@ -17,9 +17,10 @@ import type { DropshipShopifyTestOrderRepository } from "../../application/drops
 import { createDropshipNotificationServiceFromEnv } from "../../infrastructure/dropship-notification.factory";
 import {
   shouldIgnoreShopifyTestOrder,
+  verifyLiveShopifyOrder,
   verifySandboxShopifyOrder,
-  type SandboxOrderReader,
-} from "../../infrastructure/dropship-shopify-sandbox-order";
+  type ShopifyOrderReader,
+} from "../../infrastructure/dropship-shopify-order-verification";
 import {
   PgDropshipOrderIntakeSourceRepository,
   type DropshipOrderIntakeSourceRepository,
@@ -42,7 +43,7 @@ interface ShopifyWebhookConfig {
   env: NodeJS.ProcessEnv;
   liveSecrets?: readonly string[];
   clock: DropshipClock;
-  reader?: SandboxOrderReader;
+  reader?: ShopifyOrderReader;
   testOrders?: ReturnType<typeof createShopifyTestOrders>;
 }
 
@@ -53,7 +54,7 @@ export function registerDropshipMarketplaceOrderIntakeRoutes(
     sourceRepository?: DropshipOrderIntakeSourceRepository;
     notificationSender?: DropshipNotificationSender;
     shopifyWebhookSecrets?: readonly string[];
-    sandboxOrderReader?: SandboxOrderReader;
+    shopifyOrderReader?: ShopifyOrderReader;
     testRepository?: DropshipShopifyTestOrderRepository;
     env?: NodeJS.ProcessEnv;
     clock?: DropshipClock;
@@ -64,7 +65,7 @@ export function registerDropshipMarketplaceOrderIntakeRoutes(
   const notificationSender = deps.notificationSender ?? createDropshipNotificationServiceFromEnv();
   const clock = deps.clock ?? { now: () => new Date() };
   const webhook = {
-    env: deps.env ?? process.env, liveSecrets: deps.shopifyWebhookSecrets, clock, reader: deps.sandboxOrderReader,
+    env: deps.env ?? process.env, liveSecrets: deps.shopifyWebhookSecrets, clock, reader: deps.shopifyOrderReader,
     testOrders: createShopifyTestOrders({ ...deps, sourceRepository, clock }),
   };
 
@@ -187,6 +188,13 @@ async function handleShopifyOrderWebhook(
         store: storeConnection, shopDomain, shopId: sandboxShopId, orderGid: intake.externalOrderId, order,
         clock: input.webhook.clock, env: input.webhook.env, reader: input.webhook.reader,
       });
+    } else {
+      const verification = await verifyLiveShopifyOrder({
+        store: storeConnection, shopDomain, shopId: storeConnection.externalAccountId ?? "",
+        headerShopId: req.get("x-shopify-shop-id"), orderGid: intake.externalOrderId, order,
+        clock: input.webhook.clock, env: input.webhook.env, reader: input.webhook.reader,
+      });
+      if (verification !== "verified") return ignoreShopifyOrderWebhook(res, input.topic, shopDomain, verification);
     }
     const result = await input.orderIntakeService.recordMarketplaceOrder(intake, {
       shopDomain, partnerDevelopment: storeConnection.partnerDevelopment,
@@ -202,6 +210,7 @@ async function handleShopifyOrderWebhook(
   } catch (error) {
     if (error instanceof DropshipError && (
       error.code === "DROPSHIP_SHOPIFY_INTAKE_GRANT_CHANGED" || error.code === "DROPSHIP_SHOPIFY_ORDER_TEST_INVALID"
+      || error.code === "DROPSHIP_SHOPIFY_ORDER_OWNER_INVALID" || error.code === "DROPSHIP_SHOPIFY_ORDER_CHECK_UNAVAILABLE"
     )) {
       platformLogger.warn(error.code, { code: error.code, message: error.message, context: { ...error.context, topic: input.topic } });
     }
@@ -346,6 +355,7 @@ function statusForDropshipMarketplaceOrderIntakeError(code: string): number {
   switch (code) {
     case "DROPSHIP_SANDBOX_MODE_INVALID":
     case "DROPSHIP_SANDBOX_ORDER_CHECK_UNAVAILABLE":
+    case "DROPSHIP_SHOPIFY_ORDER_CHECK_UNAVAILABLE":
     case "DROPSHIP_SHOPIFY_INTAKE_GRANT_CHANGED":
     case "DROPSHIP_SHOPIFY_WEBHOOK_SECRET_REQUIRED":
       return 503;
@@ -354,6 +364,7 @@ function statusForDropshipMarketplaceOrderIntakeError(code: string): number {
     case "DROPSHIP_SANDBOX_SHOP_INVALID":
     case "DROPSHIP_SANDBOX_GRANT_INVALID":
     case "DROPSHIP_SANDBOX_ORDER_INVALID":
+    case "DROPSHIP_SHOPIFY_ORDER_OWNER_INVALID":
       return 403;
     case "DROPSHIP_SHOP_DOMAIN_REQUIRED":
     case "DROPSHIP_INVALID_SHOP_DOMAIN":

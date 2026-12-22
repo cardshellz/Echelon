@@ -134,6 +134,7 @@ export interface DropshipStoreConnectionTokenGrant {
   accessToken: string;
   refreshToken: string | null;
   accessTokenExpiresAt: Date | null;
+  refreshTokenExpiresAt?: Date | null;
   externalAccountId: string | null;
   providerEnvironment: string;
   externalAccountIdentityScheme: string | null;
@@ -220,7 +221,14 @@ export interface CompleteOAuthQuery {
   hmac?: string;
 }
 
+type GrantWriter = Pick<DropshipStoreConnectionRepository, "connectStore" | "isMarketplaceIdentityBound">;
+
 export interface DropshipStoreConnectionRepository {
+  withShopifyGrantLock?<T>(
+    shopDomain: string,
+    work: (locked: GrantWriter) => Promise<T>,
+    expected: { vendorId: number; targetStoreConnectionId: number | null; updatedAt: Date | null },
+  ): Promise<T>;
   consumeOAuthStateNonce?(input: {
     nonce: string;
     vendorId: number;
@@ -613,10 +621,72 @@ export class DropshipStoreConnectionService {
       now,
     });
 
+    // Exchanging a code retires the old offline grant. Serialize it with
+    // refresh until both token records are durable, then release before setup.
+    const code = input.code;
+    const save = (writer: GrantWriter) => this.exchangeAndConnect({
+      writer, input, code, state, platform, intent, vendor, targetConnection, targetState, now, verifySetup, testTarget,
+    });
+    const repository = this.deps.repository;
+    const saved = platform === "shopify" && state.shopDomain && repository.withShopifyGrantLock
+      ? await repository.withShopifyGrantLock(state.shopDomain, save, {
+          vendorId: vendor.vendorId, targetStoreConnectionId: targetState.storeConnectionId, updatedAt: targetState.updatedAt,
+        })
+      : await save(repository);
+    const { grant, persistedIdentity, accessTokenRef } = saved;
+    let { connection } = saved;
+
+    this.deps.logger.info({
+      code: "DROPSHIP_STORE_CONNECTED",
+      message: "Dropship store connection completed.",
+      context: {
+        vendorId: vendor.vendorId,
+        storeConnectionId: connection.storeConnectionId,
+        platform,
+        identityCompatibilityMode: persistedIdentity.compatibilityMode,
+      },
+    });
+
+    connection = await this.ensureDefaultOrderProcessingWarehouse({
+      connection,
+      vendorId: vendor.vendorId,
+      connectedAt: now,
+    });
+
+    connection = await this.runPostConnectSetup({
+      expectedAccessTokenRef: verifySetup ? accessTokenRef : undefined,
+      connection,
+      vendorId: vendor.vendorId,
+      storeConnectionId: connection.storeConnectionId,
+      platform,
+      providerEnvironment: grant.providerEnvironment,
+      shopDomain: state.shopDomain,
+      accessToken: grant.accessToken,
+      connectedAt: now,
+    });
+
+    return { connection, returnTo: state.returnTo };
+  }
+
+  private async exchangeAndConnect(context: {
+    writer: GrantWriter;
+    input: CompleteOAuthQuery;
+    code: string;
+    state: DropshipOAuthStatePayload;
+    platform: DropshipSupportedStorePlatform;
+    intent: DropshipStoreOAuthIntent;
+    vendor: DropshipProvisionedVendorProfile;
+    targetConnection: DropshipStoreConnectionProfile | null;
+    targetState: OAuthTargetState;
+    now: Date;
+    verifySetup: boolean;
+    testTarget: ReturnType<typeof authorizeShopifyTestStore>;
+  }) {
+    const { writer, input, code, state, platform, intent, vendor, targetConnection, targetState, now, verifySetup, testTarget } = context;
     let grant: DropshipStoreConnectionTokenGrant;
     try {
       grant = await this.deps.oauthProviders[platform].exchangeCode({
-        code: input.code,
+        code,
         shopDomain: state.shopDomain,
         query: input,
       });
@@ -690,7 +760,7 @@ export class DropshipStoreConnectionService {
       intent === "change_store"
       && targetConnection
       && hasProviderIdentityDrift({ platform, targetConnection, grant })
-      && await this.deps.repository.isMarketplaceIdentityBound(targetConnection.storeConnectionId)
+      && await writer.isMarketplaceIdentityBound(targetConnection.storeConnectionId)
     ) {
       throw marketplaceIdentityBoundError(targetConnection, grant);
     }
@@ -708,14 +778,14 @@ export class DropshipStoreConnectionService {
             token: grant.refreshToken,
             vendorId: vendor.vendorId,
             platform,
-            expiresAt: null,
+            expiresAt: grant.refreshTokenExpiresAt ?? null,
           })]
         : []),
     ];
 
     const accessTokenRef = tokenRecords[0].tokenRef;
     if (verifySetup && !accessTokenRef?.trim()) throw sandboxSetupError();
-    let connection = await this.deps.repository.connectStore({
+    const connection = await writer.connectStore({
       vendorId: vendor.vendorId,
       platform,
       externalAccountId: persistedIdentity.externalAccountId,
@@ -740,36 +810,7 @@ export class DropshipStoreConnectionService {
       connectedAt: now,
     });
 
-    this.deps.logger.info({
-      code: "DROPSHIP_STORE_CONNECTED",
-      message: "Dropship store connection completed.",
-      context: {
-        vendorId: vendor.vendorId,
-        storeConnectionId: connection.storeConnectionId,
-        platform,
-        identityCompatibilityMode: persistedIdentity.compatibilityMode,
-      },
-    });
-
-    connection = await this.ensureDefaultOrderProcessingWarehouse({
-      connection,
-      vendorId: vendor.vendorId,
-      connectedAt: now,
-    });
-
-    connection = await this.runPostConnectSetup({
-      expectedAccessTokenRef: verifySetup ? accessTokenRef : undefined,
-      connection,
-      vendorId: vendor.vendorId,
-      storeConnectionId: connection.storeConnectionId,
-      platform,
-      providerEnvironment: grant.providerEnvironment,
-      shopDomain: state.shopDomain,
-      accessToken: grant.accessToken,
-      connectedAt: now,
-    });
-
-    return { connection, returnTo: state.returnTo };
+    return { connection, grant, persistedIdentity, accessTokenRef };
   }
 
   resolveOAuthCallbackReturnTo(state: string): string | null {

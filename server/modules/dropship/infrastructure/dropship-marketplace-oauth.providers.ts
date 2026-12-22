@@ -1,8 +1,9 @@
 import { createHmac, timingSafeEqual } from "crypto";
 import { z } from "zod";
 import {
-  requestShopifyAdmin, resolveShopifyAdminVersion, sandboxShopifyId, shopifyAccessToken, shopifyDomain, shopifyShop,
+  requestShopifyAdmin, resolveShopifyAdminVersion, sandboxShopifyId, shopifyDomain, shopifyShop,
 } from "./dropship-shopify-admin";
+import { SHOPIFY_VENDOR_SCOPES, parseShopifyOfflineGrant } from "./dropship-shopify-oauth-grant";
 import { dropshipSandboxOrigin } from "../domain/dropship-sandbox";
 import { DROPSHIP_STORE_CALLBACK_PATH, resolveShopifyVendorOAuthConfig } from "../domain/shopify-oauth-config";
 import { ebaySandboxTarget } from "./dropship-ebay-sandbox";
@@ -40,16 +41,6 @@ const EBAY_SCOPES = [
   "https://api.ebay.com/oauth/api_scope/sell.account",
   "https://api.ebay.com/oauth/api_scope/sell.stores",
   "https://api.ebay.com/oauth/api_scope/commerce.identity.readonly",
-] as const;
-
-const SHOPIFY_SCOPES = [
-  "read_orders",
-  "write_orders",
-  "write_products",
-  "read_publications",
-  "write_inventory",
-  "read_locations",
-  "write_fulfillments",
 ] as const;
 
 export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvider {
@@ -207,12 +198,16 @@ export class EbayDropshipOAuthProvider implements DropshipMarketplaceOAuthProvid
 export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthProvider {
   readonly platform: DropshipSupportedStorePlatform = "shopify";
 
-  constructor(private readonly config: {
-    apiKey: string;
-    apiSecret: string;
-    redirectUri: string;
-    apiVersion?: string;
-  }, private readonly fetchImpl: typeof fetch = fetch) {}
+  constructor(
+    private readonly config: {
+      apiKey: string;
+      apiSecret: string;
+      redirectUri: string;
+      apiVersion?: string;
+    },
+    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly clock: DropshipClock = systemDropshipStoreConnectionClock,
+  ) {}
 
   private sandboxId(shopDomain: string): string | null {
     const origin = dropshipSandboxOrigin();
@@ -238,7 +233,7 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
 
     const params = new URLSearchParams({
       client_id: this.config.apiKey,
-      scope: SHOPIFY_SCOPES.join(","),
+      scope: SHOPIFY_VENDOR_SCOPES.join(","),
       redirect_uri: this.config.redirectUri,
       state: input.state,
     });
@@ -248,7 +243,7 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
       platform: "shopify",
       shopDomain: input.shopDomain,
       expiresAt: stateExpiresAt(input.state),
-      scopes: [...SHOPIFY_SCOPES],
+      scopes: [...SHOPIFY_VENDOR_SCOPES],
       environment: "production",
     };
   }
@@ -267,6 +262,7 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
     const sandboxId = this.sandboxId(shopDomain);
     const apiVersion = resolveShopifyAdminVersion(this.config.apiVersion, {});
 
+    const requestedAt = this.clock.now();
     const response = await this.fetchImpl(`https://${shopDomain}/admin/oauth/access_token`, {
       method: "POST",
       redirect: "error",
@@ -277,20 +273,19 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
       body: JSON.stringify({
         client_id: this.config.apiKey,
         client_secret: this.config.apiSecret,
+        expiring: 1,
         code: input.code,
       }),
       signal: AbortSignal.timeout(15_000),
     }).catch(() => null);
 
-    // Never propagate OAuth response bodies, which may contain access tokens.
-    const token = z.object({ access_token: shopifyAccessToken, scope: z.string().optional() })
-      .safeParse(response?.ok ? await response.json().catch(() => null) : null);
-    if (!token.success) {
+    if (!response?.ok) {
       throw new DropshipError("DROPSHIP_SHOPIFY_TOKEN_EXCHANGE_FAILED", "Shopify token exchange failed.", {
         status: response?.status,
       });
     }
-    const accessToken = token.data.access_token;
+    const grant = parseShopifyOfflineGrant(await response.json().catch(() => null), requestedAt);
+    const { accessToken } = grant;
     // Development shops use the same API hosts as paying merchants. Persist
     // Shopify's verified plan type even if consent began on the normal portal.
     const shopSchema = shopifyShop.extend({ plan: z.object({ partnerDevelopment: z.boolean() }) });
@@ -303,10 +298,16 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
       throw new DropshipError("DROPSHIP_SHOPIFY_SHOP_IDENTITY_INVALID", "Shopify did not verify the authorized shop.");
     }
 
+    const verifiedAt = this.clock.now().getTime();
+    if (!(grant.accessTokenExpiresAt.getTime() > verifiedAt && grant.refreshTokenExpiresAt.getTime() > verifiedAt)) {
+      throw new DropshipError("DROPSHIP_SHOPIFY_TOKEN_EXCHANGE_FAILED",
+        "Shopify credentials expired before shop verification completed.", { retryable: false });
+    }
     return {
       accessToken,
-      refreshToken: null,
-      accessTokenExpiresAt: null,
+      refreshToken: grant.refreshToken,
+      accessTokenExpiresAt: grant.accessTokenExpiresAt,
+      refreshTokenExpiresAt: grant.refreshTokenExpiresAt,
       // Keep the decimal identifier as text, including values above Number.MAX_SAFE_INTEGER.
       externalAccountId: identity.data.shop.id.slice("gid://shopify/Shop/".length),
       providerEnvironment: "production",
@@ -316,7 +317,8 @@ export class ShopifyDropshipOAuthProvider implements DropshipMarketplaceOAuthPro
       tokenMetadata: {
         provider: "shopify",
         partnerDevelopment: identity.data.shop.plan.partnerDevelopment,
-        scope: optionalString(token.data.scope),
+        scope: grant.scope,
+        clientId: this.config.apiKey,
       },
     };
   }

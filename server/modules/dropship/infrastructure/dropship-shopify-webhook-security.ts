@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "crypto";
+import { shopifyVendorCredentials } from "../domain/shopify-oauth-config";
 import { requireDropshipSandbox } from "../domain/dropship-sandbox";
 import { DropshipError } from "../domain/errors";
 import { sandboxShopifyId } from "./dropship-shopify-admin";
@@ -31,17 +32,9 @@ export function resolveShopifyDropshipWebhookSecrets(env: NodeJS.ProcessEnv = pr
     }
     return [secret];
   }
-  const candidates = [
-    env.DROPSHIP_SHOPIFY_WEBHOOK_SECRET,
-    env.SHOPIFY_WEBHOOK_SECRET,
-    env.DROPSHIP_SHOPIFY_API_SECRET,
-    env.SHOPIFY_API_SECRET,
-  ];
-  return Array.from(new Set(
-    candidates
-      .map((value) => value?.trim())
-      .filter((value): value is string => Boolean(value)),
-  ));
+  // Pausing new connections must not interrupt deliveries from installed shops.
+  const credentials = shopifyVendorCredentials(env);
+  return credentials ? [credentials.apiSecret] : [];
 }
 
 /** The HMAC covers the body only. The returned shop ID must also be proved

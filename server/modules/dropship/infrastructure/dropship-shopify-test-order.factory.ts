@@ -11,7 +11,7 @@ import type { DropshipClock } from "../application/dropship-ports";
 import { PgDropshipOrderIntakeSourceRepository, type DropshipOrderIntakeSourceRepository } from "./dropship-order-intake-source.repository";
 import { PostgresDropshipShopifyTestOrderRepository } from "./dropship-shopify-test-order.repository";
 import { verifyShopifyTestOrder } from "./dropship-shopify-test-order-verifier";
-import type { SandboxOrderReader } from "./dropship-shopify-sandbox-order";
+import type { ShopifyOrderReader } from "./dropship-shopify-order-verification";
 import { verifyShopifyDropshipWebhookHmac } from "./dropship-shopify-webhook-security";
 
 export interface ShopifyTestOptions {
@@ -19,7 +19,7 @@ export interface ShopifyTestOptions {
   clock?: DropshipClock;
   sourceRepository?: DropshipOrderIntakeSourceRepository;
   testRepository?: DropshipShopifyTestOrderRepository;
-  sandboxOrderReader?: SandboxOrderReader;
+  shopifyOrderReader?: ShopifyOrderReader;
 }
 
 export function createShopifyTestOrders(options: ShopifyTestOptions = {}) {
@@ -33,7 +33,7 @@ export function createShopifyTestOrders(options: ShopifyTestOptions = {}) {
     repository: options.testRepository ?? new PostgresDropshipShopifyTestOrderRepository(pool),
     findStore: domain => source.findShopifyStoreConnectionByShopDomain(domain),
     verify: input => verifyShopifyTestOrder({
-      ...input, shopId: target.shopId, shopDomain: target.shopDomain, env, clock, reader: options.sandboxOrderReader,
+      ...input, shopId: target.shopId, shopDomain: target.shopDomain, env, clock, reader: options.shopifyOrderReader,
     }),
   });
   return {

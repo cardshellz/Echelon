@@ -6,7 +6,7 @@ import express, { type Express } from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerDropshipMarketplaceOrderIntakeRoutes } from "../../interfaces/http/dropship-marketplace-order-intake.routes";
 import type { DropshipNotificationSenderInput } from "../../application/dropship-ports";
-import type { SandboxOrderReader } from "../../infrastructure/dropship-shopify-sandbox-order";
+import type { ShopifyOrderReader } from "../../infrastructure/dropship-shopify-order-verification";
 import type { DropshipMarketplaceStoreCredentials } from "../../infrastructure/dropship-marketplace-credentials";
 import { PgDropshipOrderIntakeSourceRepository } from "../../infrastructure/dropship-order-intake-source.repository";
 import type {
@@ -192,7 +192,7 @@ describe("sandbox Shopify inbound isolation", () => {
   };
   const adminShop = { id: "gid://shopify/Shop/10", myshopifyDomain: shop, plan: { partnerDevelopment: true } };
   const adminOrder = { id: "gid://shopify/Order/555" };
-  const loadForStoreConnection = vi.fn<SandboxOrderReader["credentials"]["loadForStoreConnection"]>();
+  const loadForStoreConnection = vi.fn<ShopifyOrderReader["credentials"]["loadForStoreConnection"]>();
   const fetchImpl = vi.fn<typeof fetch>();
   const recordMarketplaceOrder = vi.fn();
   const lookup = vi.fn<DropshipOrderIntakeSourceRepository["findShopifyStoreConnectionByShopDomain"]>();
@@ -535,7 +535,7 @@ function buildApp(
   notificationSender: FakeNotificationSender,
   env: NodeJS.ProcessEnv = {},
   recordMarketplaceOrder = vi.fn(),
-  sandboxOrderReader?: SandboxOrderReader,
+  shopifyOrderReader?: ShopifyOrderReader,
 ): Express {
   const app = express();
   app.use(express.json({
@@ -545,7 +545,7 @@ function buildApp(
   }));
   registerDropshipMarketplaceOrderIntakeRoutes(app, {
     orderIntakeService: { recordMarketplaceOrder },
-    sandboxOrderReader,
+    shopifyOrderReader,
     env,
     sourceRepository,
     notificationSender,

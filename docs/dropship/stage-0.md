@@ -1,58 +1,43 @@
 # Dropship launch record · Stage 0
 
-## G02 · Test on the existing vendor portal · 22 December 2026
+## G02 · Paid onboarding on cardshellz.io · 22 December 2026
 
 **In progress on [#2249](https://github.com/cardshellz/Echelon/pull/2249).**
-Use [cardshellz.io](https://cardshellz.io) with the owner's existing QA profile,
-one development shop and a separate owner-operated live eBay order. The
-private-host experiments further down are historical evidence. No second
-portal or new provider account is required for the selected pilot.
+The owner will purchase a normal .ops membership and test after the backend
+is ready. There is no manual membership grant, automatic account activation
+or live payment in this change. Earlier hosting experiments below are archived.
 
-* **Account access.** A read-only check of the existing profile found an
-  active storefront membership, a downgraded .ops add-on and one store slot.
-  Sign-in returned ineligible. The [optional operator grant](../../server/modules/dropship/domain/qa-site-access.ts)
-  requires matching account IDs, QA status, a current lifetime membership
-  and the active .ops channel. No subscription is created or changed.
-  The [cost reader](../../server/modules/dropship/infrastructure/shellz-club-product-cost.adapter.ts)
-  rechecks permission on the pricing snapshot. A separate audited allowance
-  change is needed to connect both stores. The default remains one.
-* **Store selection.** The portal displays each connected store separately.
-  Product selection is shared. Preview and publishing target the chosen
-  store. Losing that selection requires another explicit choice. The new
-  [capacity constraint](../../migrations/900000095000022490002_dropship_store_capacity.sql)
-  enforces the total allowance and one active account per platform.
-* **Shopify.** The [receipt service](../../server/modules/dropship/application/dropship-shopify-test-order-service.ts)
-  rechecks a signed, paid test order against the authorized development shop.
-  Both delivery topics share one receipt key. The Orders page displays
-  receipts separately. This verifies delivery through the portal without
-  exercising live debits, shipping or the fulfillment queue.
-* **Still open.** Verify the registered Shopify client and vendor callback,
-  release the approved changes, confirm the account and each grant and
-  verify one genuine development-store order, redelivery and zero live
-  effects. Leave production Stripe settings unchanged. Record the owner's
-  eBay sale as a live transaction outside the G02 isolation count.
+* **Checkout.** The existing storefront membership is active. Its previous
+  .ops add-on was downgraded. The portal's ineligible screen offers purchase.
+  [Subscription processing](../../server/modules/dropship/application/dropship-direct-subscription-service.ts)
+  must resolve prior checkouts, a concurrent return and a webhook to the same
+  entitlement. Keep the existing storefront subscription and pricing intact.
+* **Stores.** The [published design](../../DROPSHIP-V2-CONSOLIDATED-DESIGN.md#L158)
+  allows one active store per standard membership. The [capacity constraint](../../migrations/900000095000022490002_dropship_store_capacity.sql)
+  serializes connections against the existing allowance. It grants no extra
+  slots. When an account has more than one allowed store, the catalog sends
+  the preview and publish requests to the explicitly selected destination.
+* **Shopify registration.** The shared client matched Shellz Membership Portal
+  in the partner organization. Its active version lists the Club admin callback
+  and its custom distribution is restricted to one Plus organization. Leave
+  that app alone. The vendor app needs separate credentials, permission to
+  install on external shops and the [vendor callback](../../server/modules/dropship/domain/shopify-oauth-config.ts).
+* **Order verification.** The [webhook handler](../../server/modules/dropship/interfaces/http/dropship-marketplace-order-intake.routes.ts)
+  checks the signed payload and confirms ownership using the current shop grant.
+  A delayed payment or unavailable provider defers intake. A cancelled or
+  refunded order cannot enter the live queue. A verified development order
+  creates only a [separate receipt](../../server/modules/dropship/application/dropship-shopify-test-order-service.ts).
+  Live eBay sales use ordinary billing and fulfillment.
+* **Activation.** [Preview](../../shared/dropship/listing-access.ts) is available
+  during onboarding. [Live publishing](../../server/modules/dropship/application/dropship-vendor-provisioning-service.ts)
+  requires a ready store, selected products, a backup card and auto-reload.
+  The owner controls these steps and the live order.
 
-**Local proof for the combined batch.** The guarded run passed 1,957
-cases across 67 files with 25 blocked probes and zero unexpected attempts.
-The dispatch audit matched 47 captures, 28 refusals and 12 stops before
-dispatch. The compiled portal passed 44 probes. The 25 startup, replay
-and ingress checks passed with zero migrations reapplied. All 30 release
-checks passed. The first full run had three callback fixture failures.
-The corrected suite supplies the post-connect provider and asserts that
-the callback uses the exact saved grant.
+**Verification boundary.** Automated checks use disposable databases, local
+mailboxes and simulated providers. They cannot verify an external installation,
+real checkout or shipment. Record those after deployment and owner testing.
+Keep pricing, membership and automatic funding checks in force.
 
-**Readiness follow-up.** The configured channel and membership binding
-matched. The catalog is available. The QA vendor had zero ready stores,
-no selection, no active backup card and no ready auto-reload.
-[Preview is available during onboarding](../../shared/dropship/listing-access.ts).
-[Live activation](../../server/modules/dropship/application/dropship-vendor-provisioning-service.ts)
-requires these steps. Do not publish to eBay as a dry run.
-
-GitHub identified new hard-coded UI colors and three eBay-only source
-expectations. The corrected revision passed the design guard, all 2,991
-catalog contract tests and 571 preflight checks locally. Both new database
-suites are in the isolation manifest. Only the Dropship module owns the new
-receipt table. Desktop and mobile checks passed 30 onboarding and order cases.
 
 ## Previous G02 rehearsal · Vendor login and Shopify setup · 22 December 2026
 

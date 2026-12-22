@@ -3,8 +3,8 @@ import {
   denyDevelopmentOrder,
   readShopifyDevelopmentOrder,
   SHOPIFY_TEST_ORDER_LINE_LIMIT,
-  type DevelopmentOrderInput,
-} from "./dropship-shopify-sandbox-order";
+  type ShopifyOrderProofInput,
+} from "./dropship-shopify-order-verification";
 
 const quantity = z.number().int().positive().safe();
 const decimalId = z.union([z.string().regex(/^[1-9][0-9]*$/), z.number().int().positive().safe()]).transform(String);
@@ -45,7 +45,7 @@ export interface VerifiedShopifyTestOrder {
 
 /** Caller authenticates the raw webhook body and selects the approved store.
  * Neither the topic nor the shop header proves ownership or payment. */
-export async function verifyShopifyTestOrder(input: DevelopmentOrderInput): Promise<VerifiedShopifyTestOrder> {
+export async function verifyShopifyTestOrder(input: ShopifyOrderProofInput): Promise<VerifiedShopifyTestOrder> {
   const signed = signedOrder.safeParse(input.order);
   if (!signed.success || (input.order.id === undefined && input.order.admin_graphql_api_id === undefined)) {
     denyDevelopmentOrder();

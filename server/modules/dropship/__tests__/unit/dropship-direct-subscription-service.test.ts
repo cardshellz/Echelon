@@ -99,6 +99,7 @@ describe("DropshipDirectSubscriptionService", () => {
       currentStatus?: string;
       hasMember?: boolean;
       hasClubMembership?: boolean;
+      storefrontPlan?: string;
       hasExistingOps?: boolean;
       existingActiveDropshipSubOnUpsert?: {
         id: string;
@@ -215,8 +216,8 @@ describe("DropshipDirectSubscriptionService", () => {
             rows: [
               {
                 plan_id: "plan_club",
-                plan_name: ".club",
-                storefront_name: ".club",
+                plan_name: options.storefrontPlan ?? ".club",
+                storefront_name: options.storefrontPlan ?? ".club",
                 flat_discount_bp: 0,
                 is_free_tier: false,
                 cycle_ends_at: new Date("2027-06-01T00:00:00.000Z"),
@@ -330,7 +331,10 @@ describe("DropshipDirectSubscriptionService", () => {
       const { pool } = createFakePool({ checkoutLocks });
       return new DropshipDirectSubscriptionService({
         repository: new PgDirectPlanSubscriptionRepository(pool), clock: { now: () => fixedNow },
-        stripeClient: { checkout: { sessions: { create } } } as any,
+        stripeClient: {
+          subscriptions: { list: async () => ({ data: [], has_more: false }) },
+          checkout: { sessions: { list: async () => ({ data: [], has_more: false }), create } },
+        } as any,
       }).createSubscriptionCheckoutSession({ ...checkoutInput, verifiedEmail: email, billingOptionId });
     };
     const create = vi.fn(async () => {
@@ -411,7 +415,7 @@ describe("DropshipDirectSubscriptionService", () => {
       webhooks: { constructEvent: () => ({
         type: "invoice.payment_succeeded", data: { object: { id: "in_paid", subscription: paid.id } },
       }) },
-      subscriptions: { list: async () => ({ data: [paid] }), retrieve, cancel },
+      subscriptions: { list: async () => ({ data: [paid], has_more: false }), retrieve, cancel },
       checkout: { sessions: { create } }, refunds: { create: refund },
     };
     const service = new DropshipDirectSubscriptionService({
@@ -502,6 +506,80 @@ describe("DropshipDirectSubscriptionService", () => {
     ]);
   });
 
+  it("repurchases a cancelled .ops term on the same .dealer account and activates the new webhook subscription", async () => {
+    const { pool, queries } = createFakePool({ hasClubMembership: true, storefrontPlan: ".dealer" });
+    const metadata = {
+      type: DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE, member_id: "member_1", card_shellz_email: "vendor@example.com",
+      plan_id: "plan_ops", billing_option_id: "opt_ops_annual", effective_price_cents: "6000", billing_interval: "yearly",
+    };
+    const prior = { id: "sub_prior", customer: "cus_existing", metadata, status: "canceled" };
+    const purchased = { ...prior, id: "sub_new", status: "active" };
+    const completed = {
+      id: "cs_new", customer: "cus_existing", status: "complete", mode: "subscription",
+      subscription: purchased.id, metadata,
+    };
+    const create = vi.fn(async () => ({ id: completed.id, url: "https://checkout.invalid" }));
+    const expire = vi.fn();
+    const list = vi.fn()
+      .mockResolvedValueOnce({ data: [{ id: "cs_unrelated", mode: "payment" }], has_more: true })
+      .mockResolvedValueOnce({
+        data: [
+          { ...completed, id: "cs_prior", subscription: prior.id },
+          { ...completed, id: "cs_other", status: "open", metadata: { ...metadata, billing_option_id: "opt_ops_monthly" } },
+        ], has_more: false,
+      });
+    const onEntitlementChanged = vi.fn(async () => undefined);
+    const stripe = {
+      checkout: { sessions: { list, create, expire } },
+      subscriptions: {
+        list: async () => ({ data: [prior], has_more: false }),
+        retrieve: vi.fn(async () => purchased),
+      },
+      webhooks: { constructEvent: () => ({ type: "checkout.session.completed", data: { object: completed } }) },
+    };
+    const service = new DropshipDirectSubscriptionService({
+      repository: new PgDirectPlanSubscriptionRepository(pool), clock: { now: () => fixedNow },
+      stripeClient: stripe as any, webhookSecret: "stub", onEntitlementChanged,
+    });
+    await expect(service.createSubscriptionCheckoutSession(checkoutInput)).resolves.toMatchObject({ sessionId: completed.id });
+    expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ starting_after: "cs_unrelated", customer: "cus_existing" }));
+    expect(expire).toHaveBeenCalledExactlyOnceWith("cs_other");
+    expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      customer: "cus_existing", metadata: expect.objectContaining({ ...metadata, discount_source_plan: ".dealer" }),
+      line_items: [expect.objectContaining({ price_data: expect.objectContaining({ unit_amount: 6000 }) })],
+    }), { idempotencyKey: "dropship-sub-checkout:member_1:opt_ops_annual:6000:gen-1" });
+    await expect(service.handleVerifiedStripeWebhook({ rawBody: Buffer.from("{}"), signature: "stub" }))
+      .resolves.toMatchObject({ action: "dropship_subscription_activated" });
+    expect(onEntitlementChanged).toHaveBeenCalledExactlyOnceWith("member_1");
+    expect(queries.filter(q => q.sql.includes("INSERT INTO membership.member_subscriptions")).map(q => q.params[1]))
+      .toEqual(["plan_ops"]);
+  });
+
+  it.each(["active", "paused", "unpaid", "incomplete", "repeated_cursor"])(
+    "does not issue a second checkout with %s on a later provider page", async status => {
+      const { pool } = createFakePool({ hasClubMembership: true, storefrontPlan: ".dealer" });
+      const subscription = {
+        id: "sub_live", status, customer: "cus_existing",
+        metadata: { type: DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE, member_id: "member_1", plan_id: "plan_ops" },
+      };
+      const first = { id: "sub_dealer", status: "active" };
+      const list = vi.fn().mockResolvedValueOnce({ data: [first], has_more: true })
+        .mockResolvedValueOnce({ data: [status === "repeated_cursor" ? first : subscription], has_more: false });
+      const create = vi.fn();
+      const service = new DropshipDirectSubscriptionService({
+        repository: new PgDirectPlanSubscriptionRepository(pool), clock: { now: () => fixedNow },
+        stripeClient: {
+          subscriptions: { list, retrieve: async () => subscription },
+          checkout: { sessions: { create } },
+        } as any,
+      });
+      await expect(service.createSubscriptionCheckoutSession(checkoutInput)).rejects.toMatchObject({
+        code: status === "active" ? "DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE" : "DROPSHIP_SUBSCRIPTION_STATE_CONFLICT",
+      });
+      expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ starting_after: first.id }));
+      expect(create).not.toHaveBeenCalled();
+    });
+
   it("creates a single Stripe Customer + Checkout Session and reuses the open session on retry (lost checkout response)", async () => {
     const { pool, queries } = createFakePool({ hasMember: false, hasClubMembership: false });
     const openSessions: Array<Record<string, unknown>> = [];
@@ -525,11 +603,11 @@ describe("DropshipDirectSubscriptionService", () => {
         create: createCustomer,
       },
       subscriptions: {
-        list: vi.fn(async () => ({ data: [] })),
+        list: vi.fn(async () => ({ data: [], has_more: false })),
       },
       checkout: {
         sessions: {
-          list: vi.fn(async () => ({ data: [...openSessions] })),
+          list: vi.fn(async () => ({ data: [...openSessions], has_more: false })),
           create: createSession,
           expire: expireSession,
         },
@@ -583,11 +661,12 @@ describe("DropshipDirectSubscriptionService", () => {
 
     const fakeStripe = {
       subscriptions: {
-        list: vi.fn(async () => ({ data: [] })),
+        list: vi.fn(async () => ({ data: [], has_more: false })),
       },
       checkout: {
         sessions: {
           list: vi.fn(async () => ({
+            has_more: false,
             data: [
               {
                 id: "cs_monthly_open",
@@ -1103,6 +1182,40 @@ describe("DropshipDirectSubscriptionService", () => {
       expect(f.createRefund).not.toHaveBeenCalled();
       expect(f.upsertDirectStripeSubscription).not.toHaveBeenCalled();
     });
+  });
+
+  it.each(["active", "canceled", "stale"])("re-reads Stripe if the webhook commits during checkout confirmation (%s)", async outcome => {
+    const { pool, queries } = createFakePool({ currentVersion: "9", currentStatus: "active" });
+    const repository = new PgDirectPlanSubscriptionRepository(pool);
+    const version = vi.spyOn(repository, "readDirectStripeSubscriptionVersion")
+      .mockResolvedValueOnce(null).mockResolvedValueOnce(outcome === "stale" ? "8" : "9");
+    const metadata = {
+      type: DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE, member_id: "member_1", card_shellz_email: checkoutInput.verifiedEmail,
+      plan_id: "plan_ops", billing_option_id: "opt_ops_annual", effective_price_cents: "6000", billing_interval: "yearly",
+    };
+    const subscription = { id: "sub_new", customer: "cus_existing", metadata, status: "active" };
+    const retrieve = vi.fn().mockResolvedValueOnce(subscription)
+      .mockResolvedValueOnce({ ...subscription, status: outcome === "canceled" ? "canceled" : "active" });
+    const service = new DropshipDirectSubscriptionService({
+      repository, clock: { now: () => fixedNow },
+      stripeClient: {
+        subscriptions: { retrieve },
+        checkout: { sessions: { retrieve: async () => ({
+          id: "cs_new", customer: "cus_existing", mode: "subscription", status: "complete", metadata, subscription: subscription.id,
+        }) } },
+      } as any,
+    });
+    const confirmation = service.confirmCheckoutSession({ sessionId: "cs_new", expectedEmail: checkoutInput.verifiedEmail });
+    if (outcome === "active") {
+      await expect(confirmation).resolves.toMatchObject({ memberId: "member_1", memberSubscriptionId: "local" });
+    } else {
+      await expect(confirmation).rejects.toMatchObject({
+        code: outcome === "stale" ? "DROPSHIP_SUBSCRIPTION_STATE_CONFLICT" : "DROPSHIP_SUBSCRIPTION_NOT_ACTIVE",
+      });
+    }
+    expect(version).toHaveBeenCalledTimes(2);
+    expect(retrieve).toHaveBeenCalledTimes(2);
+    expect(queries.some(q => q.sql.includes("INSERT INTO membership.member_subscriptions"))).toBe(false);
   });
 
   it("confirms completed checkout sessions and rejects email mismatches", async () => {

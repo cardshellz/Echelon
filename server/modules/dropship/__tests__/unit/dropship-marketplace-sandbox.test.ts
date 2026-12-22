@@ -122,7 +122,11 @@ describe("isolated marketplace destinations", () => {
     const { provider, exchange, transport } = authorize();
     const consent = provider.createAuthorizationUrl({ state, intent: "connect", shopDomain: domain });
     expect(new URL(consent.authorizationUrl).hostname).toBe(domain);
-    transport.mockResolvedValueOnce(Response.json({ access_token: "test-token" }))
+    transport.mockResolvedValueOnce(Response.json({
+      access_token: "test-token",
+      refresh_token: "fixture-refresh-token", expires_in: 3600, refresh_token_expires_in: 7776000,
+      scope: "write_orders,write_products,read_publications,write_inventory,read_locations,write_merchant_managed_fulfillment_orders,read_returns",
+    }))
       .mockResolvedValueOnce(Response.json({ data: { shop: {
         id: "gid://shopify/Shop/" + id, myshopifyDomain: domain, plan: { partnerDevelopment: true },
       } } }));
@@ -138,7 +142,11 @@ describe("isolated marketplace destinations", () => {
     [shopId, false], [shopId, undefined], [shopId, "true"], ["20", true],
   ])("refuses missing, conflicting or non-development evidence (%s, %s)", async (id, partnerDevelopment) => {
     const { transport, exchange } = authorize();
-    transport.mockResolvedValueOnce(Response.json({ access_token: "test-token" }))
+    transport.mockResolvedValueOnce(Response.json({
+      access_token: "test-token",
+      refresh_token: "fixture-refresh-token", expires_in: 3600, refresh_token_expires_in: 7776000,
+      scope: "write_orders,write_products,read_publications,write_inventory,read_locations,write_merchant_managed_fulfillment_orders,read_returns",
+    }))
       .mockResolvedValueOnce(Response.json({ data: { shop: {
         id: "gid://shopify/Shop/" + id, myshopifyDomain: shop, plan: { partnerDevelopment },
       } } }));

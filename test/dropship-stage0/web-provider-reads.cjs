@@ -49,9 +49,13 @@ globalThis.fetch = async (input, init) => {
       || request.headers.get("content-type") !== "application/json") return fail();
   if (fixture.vendor === "b" && request.url === "https://" + domain + "/admin/oauth/access_token") {
     if (!isDeepStrictEqual(body, { client_id: "g02-client", client_secret: process.env.DROPSHIP_SHOPIFY_API_SECRET,
-      code: "g02-code" })) return fail();
+      code: "g02-code", expiring: 1 })) return fail();
     guard.receipt("shopify-token", "POST", "captured");
-    return Response.json({ access_token: "fixture-g02-shopify-b" });
+    return Response.json({
+      access_token: "fixture-g02-shopify-b",
+      refresh_token: "fixture-refresh-token", expires_in: 3600, refresh_token_expires_in: 7776000,
+      scope: "write_orders,write_products,read_publications,write_inventory,read_locations,write_merchant_managed_fulfillment_orders,read_returns",
+    });
   }
   if (request.url !== "https://" + domain + "/admin/api/2026-04/graphql.json"
       || request.headers.get("x-shopify-access-token") !== "fixture-g02-shopify-" + fixture.vendor

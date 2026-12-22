@@ -401,14 +401,18 @@ describe("Shopify vendor portal callback", () => {
     vi.stubEnv("DROPSHIP_PORTAL_URL", portal);
     const repository = new FakeStoreConnectionRepository();
     const providerFetch = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json({ access_token: "fixture-token" }))
+      .mockResolvedValueOnce(Response.json({
+      access_token: "fixture-token",
+      refresh_token: "fixture-refresh-token", expires_in: 3600, refresh_token_expires_in: 7776000,
+      scope: "write_orders,write_products,read_publications,write_inventory,read_locations,write_merchant_managed_fulfillment_orders,read_returns",
+    }))
       .mockResolvedValueOnce(Response.json({ data: { shop: {
         id: "gid://shopify/Shop/123", myshopifyDomain: shop, plan: { partnerDevelopment: options.partnerDevelopment ?? false },
       } } }));
     const shopify = new ShopifyDropshipOAuthProvider({
       apiKey: "fixture-key", apiSecret, redirectUri: portal + "/api/dropship/store-connections/oauth/callback",
       apiVersion: "2026-04",
-    }, providerFetch);
+    }, providerFetch, { now: () => now });
     const service = new DropshipStoreConnectionService({
       vendorProvisioning: new FakeVendorProvisioningService() as unknown as DropshipVendorProvisioningService,
       repository,
@@ -446,6 +450,21 @@ describe("Shopify vendor portal callback", () => {
     return { callback, repository, providerFetch };
   }
 
+  it("rejects stale callbacks under the grant lock before retiring a token", async () => {
+    const { callback, repository, providerFetch } = await startConnection({ refresh: true });
+    const stale = vi.fn(async () => {
+      throw new DropshipError("DROPSHIP_STORE_OAUTH_TARGET_CHANGED", "The connection changed.");
+    });
+    const lockedRepository: DropshipStoreConnectionRepository = repository;
+    lockedRepository.withShopifyGrantLock = stale;
+    expect(await callback("member-1")).toBe(portal + "/settings?storeConnection=error&error=DROPSHIP_STORE_OAUTH_TARGET_CHANGED");
+    expect(stale).toHaveBeenCalledWith(shop, expect.any(Function), {
+      vendorId: 10, targetStoreConnectionId: 21, updatedAt: repository.connections[0].updatedAt,
+    });
+    expect(providerFetch).not.toHaveBeenCalled();
+    expect(repository.lastConnectInput).toBeNull();
+  });
+
   it("refreshes the approved development shop using the exact production connection target", async () => {
     vi.stubEnv("DROPSHIP_SHOPIFY_TEST_STORE", `10:${shop}:123`);
     const { callback, repository } = await startConnection({ partnerDevelopment: true, refresh: true });
@@ -458,7 +477,13 @@ describe("Shopify vendor portal callback", () => {
     expect(repository.lastConnectInput).toMatchObject({
       vendorId: 10, platform: "shopify", shopDomain: shop, externalAccountId: "123",
       providerEnvironment: "production", oauthIntent: "refresh_connection", targetStoreConnectionId: 21,
-      config: { tokenMetadata: { partnerDevelopment: true } },
+      config: { tokenMetadata: { partnerDevelopment: true, clientId: "fixture-key" } },
+      accessTokenRef: "shopify-access-ref", refreshTokenRef: "shopify-refresh-ref",
+      tokenExpiresAt: new Date(now.getTime() + 3_600_000),
+      tokenRecords: [
+        { tokenKind: "access", expiresAt: new Date(now.getTime() + 3_600_000) },
+        { tokenKind: "refresh", expiresAt: new Date(now.getTime() + 7_776_000_000) },
+      ],
     });
   });
 

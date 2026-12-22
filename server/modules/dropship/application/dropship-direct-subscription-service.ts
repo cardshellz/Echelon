@@ -3,6 +3,7 @@ import { DropshipStripeClient } from "./dropship-stripe-client";
 import { readIntegerCents } from "../../../../shared/money-read";
 import {
   computeWholesaleSheetPriceCents,
+  DirectSubscriptionSnapshotStaleError,
   type DirectPlanSubscriptionRepository,
   type RawDropshipBillingOptionRow,
 } from "../../subscriptions/direct-plan-subscription.api";
@@ -13,6 +14,8 @@ import type { DropshipClock } from "./dropship-ports";
 
 const MIN_REUSABLE_SESSION_TTL_MS = 5 * 60 * 1000;
 const MAX_DUPLICATE_REFUND_ATTEMPTS = 2;
+const CHECKOUT_HISTORY_PAGE_SIZE = 100;
+const CHECKOUT_CONFIRM_ATTEMPTS = 2;
 export const DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE = "dropship_plan_subscription";
 
 export { computeWholesaleSheetPriceCents };
@@ -92,6 +95,34 @@ function stripeObjectId(value: string | { id: string } | null | undefined): stri
 function stripeInvoiceSubscriptionId(invoice: Stripe.Invoice): string | null {
   const legacyInvoice = invoice as Stripe.Invoice & { subscription?: string | Stripe.Subscription | null };
   return stripeObjectId(invoice.parent?.subscription_details?.subscription ?? legacyInvoice.subscription);
+}
+
+// Stripe's list endpoints can paginate unrelated purchases ahead of an older
+// payable session. A partial history cannot establish that checkout is safe.
+async function readCheckoutHistory<T extends { id: string }>(
+  readPage: (cursor: { starting_after?: string }) => Promise<Pick<Stripe.ApiList<T>, "data" | "has_more">>,
+  include: (item: T) => boolean,
+): Promise<T[]> {
+  const matches: T[] = [];
+  const seen = new Set<string>();
+  let cursor: { starting_after?: string } = {};
+  for (;;) {
+    const page = await readPage(cursor);
+    if (typeof page.has_more !== "boolean" || !Array.isArray(page.data)
+      || (page.has_more && page.data.length === 0)) throw checkoutHistoryConflict();
+    for (const item of page.data) {
+      if (!item.id || seen.has(item.id)) throw checkoutHistoryConflict();
+      seen.add(item.id);
+      if (include(item)) matches.push(item);
+    }
+    if (!page.has_more) return matches;
+    cursor = { starting_after: page.data[page.data.length - 1].id };
+  }
+}
+
+function checkoutHistoryConflict(): DropshipError {
+  return new DropshipError("DROPSHIP_SUBSCRIPTION_STATE_CONFLICT",
+    "We couldn't verify your previous checkout. Check your membership before trying again.", { retryable: true });
 }
 
 export class DropshipDirectSubscriptionService {
@@ -255,104 +286,60 @@ export class DropshipDirectSubscriptionService {
             isDefault: rawMatched.is_default === true,
           };
 
-          // Guard 1: Check Stripe directly for an already-live subscription whose webhook has
-          // not landed yet.
-          if (typeof stripe.subscriptions?.list === "function") {
-            const existingSubs = await stripe.subscriptions.list({
-              customer: stripeCustomerId,
-              status: "all",
-              limit: 10,
-            });
-            const liveSub = existingSubs.data.find(
-              (s) =>
-                s.metadata?.type === DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE &&
-                s.metadata?.plan_id === selectedOption.planId &&
-                ["active", "trialing", "past_due"].includes(s.status),
-            );
-            if (liveSub) {
-              repair.candidate = { subscriptionId: liveSub.id, customerId: stripeCustomerId, memberId, planId: selectedOption.planId };
-              throw new DropshipError(
-                "DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE",
-                "This account already holds an active .ops subscription. Sign in to continue.",
-              );
-            }
+          const subscriptions = await readCheckoutHistory<Stripe.Subscription>(
+            cursor => stripe.subscriptions.list({
+              customer: stripeCustomerId, status: "all", limit: CHECKOUT_HISTORY_PAGE_SIZE, ...cursor,
+            }),
+            sub => sub.metadata?.type === DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE
+              && sub.metadata.plan_id === selectedOption.planId,
+          );
+          const checkSubscription = (sub: Stripe.Subscription): void => {
+            if (sub.status === "canceled" || sub.status === "incomplete_expired") return;
+            // Only an established subscription can repair missing local access.
+            // An unresolved first payment or unpaid grant needs review before retry.
+            if (!["active", "trialing", "past_due"].includes(sub.status)) throw checkoutHistoryConflict();
+            repair.candidate = { subscriptionId: sub.id, customerId: stripeCustomerId, memberId, planId: selectedOption.planId };
+            throw new DropshipError("DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE",
+              "This account already holds an active .ops subscription. Sign in to continue.");
+          };
+          subscriptions.forEach(checkSubscription);
+
+          const opsSessions = await readCheckoutHistory<Stripe.Checkout.Session>(
+            cursor => stripe.checkout.sessions.list({
+              customer: stripeCustomerId, limit: CHECKOUT_HISTORY_PAGE_SIZE, ...cursor,
+            }),
+            session => session.mode === "subscription"
+              && session.metadata?.type === DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE,
+          );
+          // Catch a checkout completed between the subscription and session reads.
+          const knownIds = new Set(subscriptions.map(sub => sub.id));
+          for (const session of opsSessions) {
+            if (!session.status || !["open", "complete", "expired"].includes(session.status)) throw checkoutHistoryConflict();
+            if (session.status !== "complete" || session.metadata?.plan_id !== selectedOption.planId) continue;
+            const id = stripeObjectId(session.subscription);
+            if (!id) throw checkoutHistoryConflict();
+            if (!knownIds.has(id)) checkSubscription(await stripe.subscriptions.retrieve(id));
           }
 
-          // Guard 2: Inspect recent Checkout Sessions on this customer.
-          // - Reuse an existing open session if it matches the exact billingOptionId & price.
-          // - Expire all other open .ops Checkout Sessions so at most ONE session remains payable.
-          // - Count prior expired sessions for this exact (billingOptionId, price) so our Stripe
-          //   idempotencyKey deduplicates rapid retries while rotating cleanly after expiration.
-          let expiredSameOptionCount = 0;
-          if (typeof stripe.checkout?.sessions?.list === "function") {
-            const customerSessions = await stripe.checkout.sessions.list({
-              customer: stripeCustomerId,
-              limit: 20,
-            });
-            const opsSessions = customerSessions.data.filter(
-              (s) =>
-                s.mode === "subscription" &&
-                s.metadata?.type === DROPSHIP_PLAN_SUBSCRIPTION_METADATA_TYPE,
-            );
-
-            const completedSamePlan = opsSessions.find(
-              (s) =>
-                s.status === "complete" &&
-                s.metadata?.plan_id === selectedOption.planId &&
-                Boolean(s.subscription),
-            );
-            if (completedSamePlan && typeof completedSamePlan.subscription === "string" && typeof stripe.subscriptions?.retrieve === "function") {
-              const completedSub = await stripe.subscriptions.retrieve(completedSamePlan.subscription);
-              if (completedSub && ["active", "trialing", "past_due"].includes(completedSub.status)) {
-                repair.candidate = { subscriptionId: completedSub.id, customerId: stripeCustomerId, memberId, planId: selectedOption.planId };
-                throw new DropshipError(
-                  "DROPSHIP_SUBSCRIPTION_ALREADY_ACTIVE",
-                  "This account already holds an active .ops subscription. Sign in to continue.",
-                );
-              }
-            }
-
-            expiredSameOptionCount = opsSessions.filter(
-              (s) =>
-                s.status === "expired" &&
-                s.metadata?.billing_option_id === selectedOption.billingOptionId &&
-                s.metadata?.effective_price_cents === String(selectedOption.effectivePriceCents),
-            ).length;
-
-            const openOpsSessions = opsSessions.filter(
-              (s) => !s.status || s.status === "open",
-            );
-
-            const reusableSession = openOpsSessions.find((s) => {
-              const sameOption = s.metadata?.billing_option_id === selectedOption.billingOptionId;
-              const samePrice =
-                s.metadata?.effective_price_cents === String(selectedOption.effectivePriceCents);
-              const hasValidTtl =
-                !s.expires_at || s.expires_at * 1000 > now.getTime() + MIN_REUSABLE_SESSION_TTL_MS;
-              return sameOption && samePrice && Boolean(s.url) && hasValidTtl;
-            });
-
-            for (const other of openOpsSessions) {
-              if (reusableSession && other.id === reusableSession.id) {
-                continue;
-              }
-              await this.expireOpenCheckoutSessionOrThrowIfPaid(stripe, other.id);
-              if (
-                other.metadata?.billing_option_id === selectedOption.billingOptionId &&
-                other.metadata?.effective_price_cents === String(selectedOption.effectivePriceCents)
-              ) {
-                expiredSameOptionCount += 1;
-              }
-            }
-
-            if (reusableSession?.url) {
-              await requireCurrentOffer();
-              return {
-                checkoutUrl: reusableSession.url,
-                sessionId: reusableSession.id,
-              };
-            }
+          const matchesOffer = (session: Stripe.Checkout.Session): boolean =>
+            session.metadata?.billing_option_id === selectedOption.billingOptionId
+            && session.metadata.effective_price_cents === String(selectedOption.effectivePriceCents);
+          const open = opsSessions.filter(session => session.status === "open");
+          const reusable = open.find(session => matchesOffer(session)
+            && session.metadata?.plan_id === selectedOption.planId && session.metadata.member_id === memberId
+            && session.metadata.card_shellz_email === email && session.url
+            && session.expires_at * 1000 > now.getTime() + MIN_REUSABLE_SESSION_TTL_MS);
+          for (const session of open) {
+            if (session.id !== reusable?.id) await this.expireOpenCheckoutSessionOrThrowIfPaid(stripe, session.id);
           }
+          if (reusable?.url) {
+            await requireCurrentOffer();
+            return { checkoutUrl: reusable.url, sessionId: reusable.id };
+          }
+
+          // Every prior matching checkout is now closed, including completed
+          // purchases later cancelled. A repurchase must not replay their key.
+          const checkoutGeneration = opsSessions.filter(matchesOffer).length;
 
           const stripeInterval: "month" | "year" =
             selectedOption.billingInterval === "monthly" ? "month" : "year";
@@ -401,7 +388,7 @@ export class DropshipDirectSubscriptionService {
               cancel_url: input.cancelUrl,
             },
             {
-              idempotencyKey: `dropship-sub-checkout:${memberId}:${selectedOption.billingOptionId}:${selectedOption.effectivePriceCents}:gen-${expiredSameOptionCount}`,
+              idempotencyKey: `dropship-sub-checkout:${memberId}:${selectedOption.billingOptionId}:${selectedOption.effectivePriceCents}:gen-${checkoutGeneration}`,
             },
           );
 
@@ -505,6 +492,22 @@ export class DropshipDirectSubscriptionService {
     if (!subscriptionId) {
       throw new DropshipError("DROPSHIP_SUBSCRIPTION_NOT_ACTIVE", "Checkout has no subscription.");
     }
+    // The signed webhook can commit while the browser waits for Stripe.
+    // Retry once with fresh provider evidence, never with the losing snapshot.
+    for (let attempt = 0; attempt < CHECKOUT_CONFIRM_ATTEMPTS; attempt += 1) {
+      try {
+        return await this.confirmCurrentSubscription(session, subscriptionId);
+      } catch (error) {
+        if (!(error instanceof DirectSubscriptionSnapshotStaleError)) throw error;
+      }
+    }
+    throw checkoutHistoryConflict();
+  }
+
+  private async confirmCurrentSubscription(
+    session: Stripe.Checkout.Session,
+    subscriptionId: string,
+  ): Promise<ActivatedDropshipDirectSubscription> {
     const { subscription, observedVersion } = await this.readCurrentSubscription(subscriptionId);
 
     // Allow "canceled" into activateOrSyncStripeSubscription so that if a previous callback

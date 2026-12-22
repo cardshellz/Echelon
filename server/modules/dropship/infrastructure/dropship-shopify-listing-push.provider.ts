@@ -58,6 +58,7 @@ export class ShopifyDropshipListingPushProvider implements DropshipMarketplaceLi
           await this.credentials.recordAuthFailure?.({
             vendorId: credential.vendorId,
             storeConnectionId: credential.storeConnectionId,
+            expectedCredential: { accessTokenRef: credential.accessTokenRef, refreshTokenRef: credential.refreshTokenRef },
             platform: "shopify",
             status: "needs_reauth",
             failureCode: "DROPSHIP_SHOPIFY_LISTING_PUSH_HTTP_ERROR",

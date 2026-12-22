@@ -30,11 +30,27 @@ describe("Shopify dropship order webhook routes", () => {
   let server: { url: string; close: () => Promise<void> };
   let orderIntakeService: FakeDropshipOrderIntakeService;
   let sourceRepository: FakeDropshipOrderIntakeSourceRepository;
+  const now = new Date("2026-12-21T11:00:00Z");
+  const liveShop = { id: "gid://shopify/Shop/123", myshopifyDomain: "vendor-shop.myshopify.com", plan: { partnerDevelopment: false } };
+  const liveOrder = { id: "gid://shopify/Order/1234567890", test: false, cancelledAt: null, displayFinancialStatus: "PAID" };
+  const fetchOrder = vi.fn<typeof fetch>();
+  const readGrant = vi.fn(async () => ({
+    vendorId: 10, storeConnectionId: 22, platform: "shopify" as const, status: "connected",
+    shopDomain: liveShop.myshopifyDomain, externalAccountId: "123", externalDisplayName: null,
+    externalAccountIdentityScheme: "provider_user_id" as const, providerEnvironment: "production" as const,
+    externalAccountVerifiedAt: now, config: { tokenMetadata: { partnerDevelopment: false } },
+    accessToken: "fixture", accessTokenRef: "fixture-ref", accessTokenExpiresAt: null,
+    refreshToken: null, refreshTokenRef: null, refreshTokenExpiresAt: null,
+  }));
 
   beforeEach(async () => {
     orderIntakeService = new FakeDropshipOrderIntakeService();
     sourceRepository = new FakeDropshipOrderIntakeSourceRepository();
-    server = await startServer(buildApp(orderIntakeService, sourceRepository));
+    fetchOrder.mockReset().mockImplementation(async () => Response.json({ data: { shop: liveShop, order: liveOrder } }));
+    readGrant.mockClear();
+    server = await startServer(buildApp(orderIntakeService, sourceRepository, {
+      clock: { now: () => now }, shopifyOrderReader: { credentials: { loadForStoreConnection: readGrant }, fetchImpl: fetchOrder },
+    }));
   });
 
   afterEach(async () => {
@@ -95,6 +111,46 @@ describe("Shopify dropship order webhook routes", () => {
     expect(orderIntakeService.recordedInputs).toHaveLength(0);
   });
 
+  it.each([
+    [{ shop: { ...liveShop, id: "gid://shopify/Shop/999" }, order: liveOrder }, 403],
+    [{ shop: { ...liveShop, plan: { partnerDevelopment: true } }, order: liveOrder }, 403],
+    [{ shop: { ...liveShop, myshopifyDomain: "other.myshopify.com" }, order: liveOrder }, 403],
+    [{ shop: liveShop, order: { ...liveOrder, test: true } }, 403],
+    [{ shop: liveShop, order: { ...liveOrder, id: "gid://shopify/Order/999" } }, 403],
+    [{ shop: liveShop, order: { ...liveOrder, displayFinancialStatus: "PENDING" } }, 503],
+    [{ shop: liveShop, order: { ...liveOrder, displayFinancialStatus: "REFUNDED" } }, 202],
+    [{ shop: liveShop, order: { ...liveOrder, cancelledAt: now.toISOString() } }, 202],
+    [{ shop: liveShop, order: null }, 503],
+  ] as const)("stops a misrouted, stale or unverified live delivery (%#)", async (data, status) => {
+    fetchOrder.mockResolvedValueOnce(Response.json({ data }));
+    const response = await signedShopifyWebhookRequest(server.url, paidPath, makeShopifyOrder(), headers);
+    expect(response.status).toBe(status);
+    expect(orderIntakeService.recordedInputs).toHaveLength(0);
+  });
+
+  it("refuses altered shop identity headers without a provider call", async () => {
+    const result = await signedShopifyWebhookRequest(server.url, paidPath, makeShopifyOrder(),
+      { ...headers, "x-shopify-shop-id": "456" });
+    expect(result.status).toBe(403);
+    expect(readGrant).not.toHaveBeenCalled();
+    expect(orderIntakeService.recordedInputs).toHaveLength(0);
+  });
+
+  it("defers grant changes and provider outages without creating rejection or cancellation work", async () => {
+    sourceRepository.storeConnection!.accessTokenRef = "retired-grant";
+    const send = () => signedShopifyWebhookRequest(server.url, paidPath, makeShopifyOrder(), headers);
+    expect((await send()).status).toBe(503);
+    expect(fetchOrder).not.toHaveBeenCalled();
+    sourceRepository.storeConnection!.accessTokenRef = "fixture-ref";
+    fetchOrder.mockRejectedValueOnce(new Error("private upstream error"));
+    const outage = await send();
+    expect(outage.status).toBe(503);
+    expect(JSON.stringify(outage.body)).not.toContain("private upstream error");
+    expect(orderIntakeService.recordedInputs).toHaveLength(0);
+    expect((await send()).status).toBe(200);
+    expect(orderIntakeService.recordedInputs).toHaveLength(1);
+  });
+
   it.each([undefined, false])("records paid orders for a matching live shop with test=%s", async test => {
     sourceRepository.storeConnection = { ...sourceRepository.storeConnection!, partnerDevelopment: test };
     const response = await signedShopifyWebhookRequest(
@@ -116,6 +172,8 @@ describe("Shopify dropship order webhook routes", () => {
       },
     });
     expect(sourceRepository.lastFindShopDomain).toBe("vendor-shop.myshopify.com");
+    expect(readGrant).toHaveBeenCalledWith({ vendorId: 10, storeConnectionId: 22, platform: "shopify" });
+    expect(fetchOrder).toHaveBeenCalledTimes(1);
     expect(orderIntakeService.recordedInputs[0]).toMatchObject({
       vendorId: 10,
       storeConnectionId: 22,
@@ -201,7 +259,7 @@ describe("same-site Shopify development orders", () => {
       },
     } }));
     server = await startServer(buildApp(live, source, {
-      env, clock, testRepository, sandboxOrderReader: { credentials, fetchImpl },
+      env, clock, testRepository, shopifyOrderReader: { credentials, fetchImpl },
       shopifyWebhookSecrets: [secret, "different-app"],
     }));
   });
@@ -244,6 +302,27 @@ describe("same-site Shopify development orders", () => {
     expect([401, 403]).toContain(result.status);
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(record).not.toHaveBeenCalled();
+  });
+
+  it("rejects shared app signatures before any store read with real environment key selection", async () => {
+    const shared = "shared-club-secret";
+    const local = await startServer(buildApp(live, source, {
+      env: { ...env, SHOPIFY_API_SECRET: shared, SHOPIFY_WEBHOOK_SECRET: shared },
+      shopifyWebhookSecrets: undefined, clock, testRepository,
+    }));
+    const lookup = vi.spyOn(source, "findShopifyStoreConnectionByShopDomain");
+    try {
+      for (const test of [true, false]) {
+        const payload = { ...order, test };
+        const hmac = createHmac("sha256", shared).update(JSON.stringify(payload)).digest("base64");
+        const response = await signedShopifyWebhookRequest(local.url, paid, payload, { ...headers, "x-shopify-hmac-sha256": hmac });
+        expect(response.status).toBe(401);
+      }
+      expect(lookup).not.toHaveBeenCalled();
+      expect(record).not.toHaveBeenCalled();
+    } finally {
+      await local.close();
+    }
   });
 
   it("refuses non-QA and wrong-vendor deliveries before a provider read", async () => {
@@ -322,6 +401,7 @@ class FakeDropshipOrderIntakeSourceRepository implements DropshipOrderIntakeSour
     platform: "shopify",
     shopDomain: "vendor-shop.myshopify.com",
     status: "connected",
+    setupStatus: "ready",
     accessTokenRef: "fixture-ref", externalAccountId: "123",
   };
 

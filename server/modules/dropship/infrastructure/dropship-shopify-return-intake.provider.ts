@@ -242,6 +242,7 @@ export class ShopifyDropshipReturnIntakeProvider implements DropshipReturnIntake
           await this.credentials.recordAuthFailure?.({
             vendorId: credential.vendorId,
             storeConnectionId: credential.storeConnectionId,
+            expectedCredential: { accessTokenRef: credential.accessTokenRef, refreshTokenRef: credential.refreshTokenRef },
             platform: "shopify",
             status: "needs_reauth",
             failureCode: "DROPSHIP_SHOPIFY_RETURN_INTAKE_HTTP_ERROR",
