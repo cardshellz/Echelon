@@ -1,8 +1,50 @@
 # Dropship launch record · Stage 0
 
-## G02 · Paid onboarding on cardshellz.io · 22 December 2026
+## G02 · Two-store testing and reconnect protection · 22 December 2026
 
-**In progress on [#2249](https://github.com/cardshellz/Echelon/pull/2249).**
+[Echelon #2249](https://github.com/cardshellz/Echelon/pull/2249) deployed as v3717.
+The merge tree matched the revision with 65 successful GitHub jobs.
+Read-only checks confirmed the receipt primary key, unique platform index,
+both capacity triggers and removal of the prior single-store index.
+
+The owner will purchase the ordinary paid membership and handle live orders
+after engineering is ready. The new testing allowance covers one eBay and
+one Shopify store. A development shop occupies the Shopify position. It
+may receive test listings, but its test receipts cannot authorize a charge,
+shipment or cancellation. Do not use the Club app for vendor installs.
+
+[Draft #2251](https://github.com/cardshellz/Echelon/pull/2251) changes the
+[testing allowance](../../migrations/900000096000022510001_dropship_two_store_testing.sql)
+and audits upgrades from one to two without changing subscription status.
+The existing per-platform index remains in effect. Before release, verify
+the number of one-store accounts. After release, check the saved limits and
+audit count. An earlier binary can still insert its former one-store value
+during deployment, so check for remaining one-store profiles before testing.
+
+* **Reconnect** — Onboarding can target a saved seller. New eBay grants
+  can reuse only a verified account on the same vendor and environment.
+  [Destination tests](../../server/modules/dropship/__tests__/integration/dropship-ebay-store-destination.integration.test.ts)
+  cover the older matching seller and a newer unrelated connection.
+* **Order recovery** — Orders seen during onboarding or with uncertain
+  timing after reconnect or activation go to `store_recovery_review`.
+  [Cancellation checks](../../server/modules/dropship/infrastructure/dropship-order-cancellation.repository.ts)
+  examine the recovery boundary at claim and immediately before dispatch.
+* **Development store** — Verify the [Shopify identity](../../server/modules/dropship/infrastructure/dropship-shopify-write-guard.ts)
+  again before listing or withdrawal. Operational cancellation and
+  fulfillment cannot target the pinned development shop on this site.
+  The vendor app, callback, webhook destination and development shop binding
+  must still be verified with the provider before activation. P07 tracks
+  vendor Shopify stock publication and readback separately from product creation.
+
+**After testing, before launch · B04** — Reduce the included allowance to
+one store per plan and offer a second store for a monthly fee. Confirm the
+price, renewal, cancellation and transition for vendors with two stores.
+Never enroll a vendor automatically, remove a live connection to fit a
+lower limit or change a plan before resolving its pending orders.
+
+## Historical paid onboarding check on cardshellz.io · 22 December 2026
+
+**At the time of [#2249](https://github.com/cardshellz/Echelon/pull/2249).**
 The owner will purchase a normal .ops membership and test after the backend
 is ready. There is no manual membership grant, automatic account activation
 or live payment in this change. Earlier hosting experiments below are archived.
@@ -17,7 +59,7 @@ or live payment in this change. Earlier hosting experiments below are archived.
   [Redelivery coverage](../../server/modules/dropship/__tests__/integration/dropship-direct-subscription.integration.test.ts)
   checks that recovery keeps one paid term and retires the prior term once.
 * **Stores.** The [published design](../../DROPSHIP-V2-CONSOLIDATED-DESIGN.md#L158)
-  allows one active store per standard membership. The [capacity constraint](../../migrations/900000095000022490002_dropship_store_capacity.sql)
+  originally allowed one active store per standard membership. The [capacity constraint](../../migrations/900000095000022490002_dropship_store_capacity.sql)
   serializes connections against the existing allowance. It grants no extra
   slots. When an account has more than one allowed store, the catalog sends
   the preview and publish requests to the explicitly selected destination.

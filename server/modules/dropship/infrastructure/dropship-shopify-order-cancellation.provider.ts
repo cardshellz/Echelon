@@ -1,5 +1,6 @@
 import { DropshipError } from "../domain/errors";
 import { loadShopifyCredential } from "./dropship-shopify-credential";
+import { assertShopifyOperationalStore } from "./dropship-shopify-write-guard";
 import type {
   DropshipMarketplaceOrderCancellationProvider,
   DropshipMarketplaceOrderCancellationRequest,
@@ -72,6 +73,7 @@ export class ShopifyDropshipOrderCancellationProvider implements DropshipMarketp
     assertAuthorized: () => Promise<void>,
   ): Promise<DropshipMarketplaceOrderCancellationResult> {
     const credential = await loadShopifyCredential(this.credentials, input);
+    assertShopifyOperationalStore(credential);
     const config = parseShopifyCancellationConfig(credential.config);
     const orderId = toShopifyOrderGid(input.externalOrderId);
     await assertAuthorized();

@@ -26,11 +26,10 @@ async function seedVendor(client) {
         SELECT id, plan_id, 'monthly', 0 FROM member RETURNING id, member_id, plan_id
       )
       INSERT INTO dropship.dropship_vendors
-        (member_id, current_subscription_id, current_plan_id, email, status, entitlement_status, included_store_connections)
-      SELECT member_id, id, plan_id, $1, 'active', 'active', 2 FROM subscription
-      RETURNING id, member_id, current_plan_id`, [email]);
-    // Keep one spare slot after connection so a duplicate callback reaches
-    // the nonce check instead of being refused by the vendor's store limit.
+        (member_id, current_subscription_id, current_plan_id, email, status, entitlement_status)
+      SELECT member_id, id, plan_id, $1, 'active', 'active' FROM subscription
+      RETURNING id, member_id, current_plan_id, included_store_connections`, [email]);
+    assert.equal(vendor.included_store_connections, 2, "The migrated testing plan must include both stores");
     const access = await client.query(`
       INSERT INTO membership.plan_channel_access (plan_id, channel_id)
       SELECT $1, id FROM channels.channels WHERE name = 'Dropship OMS' AND status = 'active'`, [vendor.current_plan_id]);

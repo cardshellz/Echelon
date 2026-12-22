@@ -288,7 +288,8 @@ export const dropshipVendors = dropshipSchema.table(
     }),
     includedStoreConnections: integer("included_store_connections")
       .notNull()
-      .default(1),
+      // One eBay and one Shopify connection during paid testing (G02).
+      .default(2),
     // Vendor standing (migration 0678): why and when the vendor was paused,
     // and whether inventory planning currently holds their stores at zero.
     standingReason: varchar("standing_reason", { length: 60 }),

@@ -12,7 +12,7 @@ describe("dropship store OAuth callback status", () => {
 
     expect(status).not.toBeNull();
     expect(storeOAuthCallbackMessage(status!, "marz_cards")).toBe(
-      "The authorization was not saved because a different eBay account was used. Sign in to the eBay account that owns marz_cards, or choose Change eBay store if you intended to replace it.",
+      "That account does not match the selected store. Sign in to the original account and try again.",
     );
   });
 

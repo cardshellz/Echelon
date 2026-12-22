@@ -278,5 +278,5 @@ export const PUBLISH_WORDS = Object.freeze({
   // Kept: a size with no SKU.
   sizeFallback: (productVariantId: number) => `Variant ${productVariantId}`,
   // Stage 2 (step 1 plan S2-5): PROPOSED. No ready eBay store; replaces "…before previewing or pushing listings."
-  storeNotReady: "Connect your eBay store and finish its setup before checking or publishing listings.",
+  storeNotReady: "Connect a store and finish its setup before checking or publishing listings.",
 });

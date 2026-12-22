@@ -272,11 +272,11 @@ export function vendorStepStatusLabel(status: string | null | undefined): string
  * `setup_${setupStatus}`, `entitlement_${status}`, `store_platform_${platform}`).
  */
 export const VENDOR_SETTINGS_BLOCKER_LABELS: Labels = Object.freeze({
-  store_connection_required: "Connect your eBay store.",
-  store_access_token_required: "Reconnect your eBay store.",
-  store_refresh_token_required: "Reconnect your eBay store.",
-  store_needs_reauth: "Reconnect your eBay store.",
-  store_refresh_failed: "Reconnect your eBay store.",
+  store_connection_required: "Connect a store.",
+  store_access_token_required: "Reconnect your store.",
+  store_refresh_token_required: "Reconnect your store.",
+  store_needs_reauth: "Reconnect your store.",
+  store_refresh_failed: "Reconnect your store.",
   store_grace_period: "Your store is being disconnected. Reconnect it to keep selling.",
   store_paused: "Your store is paused.",
   store_disconnected: "Your store is disconnected. Connect it again to sell.",

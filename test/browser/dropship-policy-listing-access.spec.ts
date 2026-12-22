@@ -351,7 +351,7 @@ test("an expired verification asks again instead of repeating the refusal", asyn
 test("a vendor with no ready store is sent to the store connection panel", async ({ page }) => {
   const state = await setup(page, { vendorStatus: "active", storeReady: false });
   const notice = listingCard(page).getByTestId("listing-access-notice");
-  await expect(notice).toHaveText(/Connect your eBay store and finish its setup before checking or publishing listings\./);
+  await expect(notice).toHaveText(/Connect a store and finish its setup before checking or publishing listings\./);
   await expect(notice.getByRole("link", { name: "Go to store connection" })).toHaveAttribute("href", "/dropship-portal/onboarding");
   await expect(listingCard(page).getByRole("button", { name: "Check listings" })).toBeDisabled();
   expect(state.unexpected).toEqual([]); expect(state.errors).toEqual([]);
