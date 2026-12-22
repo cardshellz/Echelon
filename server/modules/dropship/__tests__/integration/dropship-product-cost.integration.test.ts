@@ -1,7 +1,8 @@
 import { resolve } from "node:path";
 import { config } from "dotenv";
 import pg, { type PoolClient } from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { PgShellzClubMembershipReader } from "../../infrastructure/shellz-club-membership.reader";
 import { PgShellzClubProductCostAdapter } from "../../infrastructure/shellz-club-product-cost.adapter";
 
 vi.mock("../../../../db", () => ({ pool: {}, db: {} }));
@@ -12,7 +13,7 @@ const describeDatabase = testUrl && disposable ? describe : describe.skip;
 
 // Exact source qualification prevents tests from hiding schema-name mistakes.
 const sourceTables = new Set([
-  "dropship.dropship_vendors", "membership.plans", "membership.member_subscriptions",
+  "dropship.dropship_vendors", "membership.plans", "membership.member_subscriptions", "membership.members",
   "public.app_settings", "channels.channels", "membership.plan_channel_access",
   "catalog.products", "catalog.product_variants", "public.shopify_variants",
   "membership.plan_variant_overrides", "membership.plan_collection_exclusions",
@@ -43,10 +44,13 @@ describeDatabase.sequential("Shellz Club product cost PostgreSQL source guarante
     // No partner_profiles, wallet, or order-acceptance tables are provided.
     await execute(`
       CREATE TABLE dropship.dropship_vendors (id integer PRIMARY KEY, member_id varchar,
-        current_plan_id varchar, current_subscription_id varchar, entitlement_status text);
+        current_plan_id varchar, current_subscription_id varchar, entitlement_status text,
+        status text, standing_reason text, metadata jsonb);
+      CREATE TABLE membership.members (id varchar PRIMARY KEY, email text, status text);
       CREATE TABLE membership.plans (id varchar PRIMARY KEY, is_active boolean, includes_dropship boolean,
-        flat_discount_bp integer, flat_discount_percent numeric(5,2));
-      CREATE TABLE membership.member_subscriptions (id varchar PRIMARY KEY, member_id varchar, plan_id varchar);
+        flat_discount_bp integer, flat_discount_percent numeric(5,2), exclusivity_group text);
+      CREATE TABLE membership.member_subscriptions (id varchar PRIMARY KEY, member_id varchar, plan_id varchar,
+        status text, billing_status text, billing_interval text, cycle_ends_at timestamptz, scheduled_plan_id varchar);
       CREATE TABLE public.app_settings (id varchar PRIMARY KEY, dropship_channel_id integer);
       CREATE TABLE channels.channels (id integer PRIMARY KEY, name text, provider text, status text);
       CREATE TABLE membership.plan_channel_access (plan_id varchar, channel_id integer, enabled boolean,
@@ -116,6 +120,69 @@ describeDatabase.sequential("Shellz Club product cost PostgreSQL source guarante
   async function cost(vendorId = 10) {
     return (await instrument().adapter.loadProductCosts({ vendorId, productVariantIds: [66] })).get(66);
   }
+
+  describe("operator-authorized existing QA account", () => {
+    const grant = { vendorId: 10, memberId: "member-1", membershipSubscriptionId: "sub-club", dropshipPlanId: "ops" };
+    const lookup = () => new PgShellzClubMembershipReader().getEntitlementByMemberIdWithClient(
+      { query: execute } as Pick<PoolClient, "query">, "member-1", new Date("2026-12-21T00:00:00Z"),
+    );
+    beforeEach(async () => {
+      vi.stubEnv("DROPSHIP_QA_ACCESS", JSON.stringify(grant));
+      vi.stubEnv("DROPSHIP_SHOPIFY_TEST_STORE", "10:qa.myshopify.com:123");
+      await execute(`
+        INSERT INTO membership.members VALUES ('member-1','fixture@example.org','active');
+        UPDATE membership.plans SET exclusivity_group = CASE WHEN id='ops' THEN 'dropship' ELSE 'storefront_membership' END;
+        UPDATE membership.member_subscriptions SET status = CASE WHEN id='sub-ops' THEN 'downgraded' ELSE 'active' END,
+          billing_status='current', billing_interval = CASE WHEN id='sub-ops' THEN 'yearly' ELSE 'lifetime' END;
+        INSERT INTO membership.plan_channel_access VALUES ('ops',67,true);
+        UPDATE dropship.dropship_vendors SET metadata='{"isQaTestAccount": true}', status='lapsed',
+          entitlement_status='lapsed';
+      `);
+    });
+    afterEach(() => { vi.unstubAllEnvs(); });
+    it("uses normal .ops prices, writes no subscription and immediately denies prices after revocation", async () => {
+      const before = (await execute("SELECT * FROM membership.member_subscriptions ORDER BY id")).rows;
+      expect(await lookup()).toMatchObject({ status: "active", reasonCode: "INTERNAL_QA_ACCESS", planId: "ops", subscriptionId: null });
+      expect(await cost()).toMatchObject({ issue: "entitlement_inactive" });
+      await execute("UPDATE dropship.dropship_vendors SET status='onboarding', entitlement_status='active', current_subscription_id=NULL");
+      expect(await cost()).toMatchObject({ status: "available", unitCostCents: 809, planId: "ops" });
+      expect((await execute("SELECT * FROM membership.member_subscriptions ORDER BY id")).rows).toEqual(before);
+      vi.stubEnv("DROPSHIP_QA_ACCESS", undefined);
+      expect((await lookup())?.status).toBe("lapsed");
+      expect(await cost()).toMatchObject({ status: "unavailable", issue: "plan_unavailable" });
+    });
+    it("prefers a normal entitled subscription", async () => {
+      await execute("UPDATE membership.member_subscriptions SET status='active' WHERE id='sub-ops'");
+      expect(await lookup()).toMatchObject({ status: "active", subscriptionId: "sub-ops", reasonCode: "ENTITLED" });
+    });
+    it.each([
+      undefined, "{", "{}", JSON.stringify({ ...grant, extra: true }), JSON.stringify({ ...grant, vendorId: 11 }),
+      JSON.stringify({ ...grant, memberId: "other" }), JSON.stringify({ ...grant, membershipSubscriptionId: "other" }),
+      JSON.stringify({ ...grant, dropshipPlanId: "club" }),
+    ])("denies an absent, malformed or mismatched operator approval (%#)", async value => {
+      vi.stubEnv("DROPSHIP_QA_ACCESS", value);
+      expect((await lookup())?.status).not.toBe("active");
+    });
+    it.each([
+      "UPDATE dropship.dropship_vendors SET metadata='{\"isQaTestAccount\":\"true\"}'",
+      "UPDATE dropship.dropship_vendors SET status='closed'",
+      "UPDATE dropship.dropship_vendors SET standing_reason='operator',status='paused'",
+      "UPDATE membership.members SET status='suspended'",
+      "UPDATE membership.plans SET is_active=false WHERE id='club'",
+      "UPDATE membership.plans SET is_active=false WHERE id='ops'",
+      "UPDATE membership.plan_channel_access SET enabled=false",
+      "UPDATE membership.member_subscriptions SET billing_status='unpaid' WHERE id='sub-club'",
+      "UPDATE membership.member_subscriptions SET status='paused' WHERE id='sub-club'",
+      "UPDATE membership.member_subscriptions SET scheduled_plan_id='other' WHERE id='sub-club'",
+      "UPDATE membership.member_subscriptions SET cycle_ends_at='2020-01-01' WHERE id='sub-club'",
+      "UPDATE membership.member_subscriptions SET billing_status='past_due' WHERE id='sub-ops'",
+      "UPDATE membership.member_subscriptions SET status='cancelled' WHERE id='sub-ops'",
+      "INSERT INTO membership.member_subscriptions VALUES ('other','member-1','ops','active','unpaid')",
+    ])("denies a changed account, hold, membership or billing state (%#)", async mutation => {
+      await execute(mutation);
+      expect((await lookup())?.status).not.toBe("active");
+    });
+  });
 
   it("contains source failures inside a caller-owned transaction without committing or aborting it", async () => {
     const client = await pool.connect();

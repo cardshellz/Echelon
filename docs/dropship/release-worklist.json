@@ -76,6 +76,11 @@
       "work": "Use disposable databases, two synthetic vendors, scoped test stores, provider test keys and sinks for shipping, mail and paging. Deny production endpoints. Gate scheduled and staff-initiated commands independently.",
       "passCondition": "Verified targets and an egress audit prove zero live charges, notices, shipments and listing mutations. Deliberately misroute each adapter and require refusal before dispatch.",
       "source": [
+        "server/modules/dropship/domain/qa-site-access.ts#L19-L63",
+        "server/modules/dropship/domain/shopify-test-store.ts#L11-L34",
+        "server/modules/dropship/application/dropship-shopify-test-order-service.ts#L71-L134",
+        "server/modules/dropship/infrastructure/dropship-shopify-test-order.repository.ts#L10-L91",
+        "migrations/900000095000022490002_dropship_store_capacity.sql#L1-L51",
         "server/modules/dropship/domain/shopify-oauth-config.ts#L15-L38",
         "server/modules/dropship/application/dropship-store-connection-service.ts#L543-L570",
         "server/modules/dropship/interfaces/http/dropship-marketplace-order-intake.routes.ts#L135-L180",
@@ -104,11 +109,11 @@
         "server/modules/dropship/infrastructure/dropship-admin-vendor-lifecycle.repository.ts#L1336-L1410"
       ],
       "updated": "2026-12-22",
-      "progress": "Echelon #2248 merged and deployed as v3716. Its final PR revision passed 65 jobs. The follow-up passed 1,785 guarded cases and 44 compiled web probes locally. Vendor registration and password login used two locally captured codes. Shopify consent checked the grant's webhook destinations. Pending setup deferred intake. Concurrent reconnects invalidated stale success and failure. Two fixture orders recorded once each. Eight invalid Stripe deliveries were refused and the accepted test credit settled once. The dispatch audit recorded 47 captures, 28 refusals, 12 stops before dispatch and zero unexpected attempts. Both Shopify development stores were visible.",
-      "remaining": "Confirm the isolated HTTPS address and restricted outbound access. The Shopify app version inspected listed only its staff redirect. Verify the vendor callback for the existing .ops client and receive signed orders from both development stores. The Stripe sandbox showed no event destination. Verify a signed test event there. Match staff and scheduled actions to capture-only receipts and confirm zero live side effects. Keep eBay synthetic.",
+      "progress": "The owner selected cardshellz.io, one existing Shopify development shop and a separate live eBay pilot. #2248 deployed as v3716. The first #2249 revision passed 65 hosted jobs. The combined update covers an opt-in QA permission, two store slots, explicit publish destinations and separate verified Shopify receipts. Local checks passed 1,957 guarded cases, 44 compiled web probes and 25 startup and isolation checks. The audit found zero unexpected requests. A read-only account check found one lapsed QA profile with one slot and no current .ops subscription.",
+      "remaining": "Verify eligibility and two slots on the existing QA profile without changing membership billing. Match the registered Shopify client and vendor callback before enabling connections. Confirm owner consent, a signed development-store order and replay with one receipt and no live operational side effects. Keep Stripe checks isolated. The owner handles the live eBay order separately. A real sale cannot prove isolation.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-stage0/README.md · test/dropship-stage0/host-web.test.mjs · test/dropship-stage0/host-databases.test.mjs · test/dropship-stage0/host-ingress.test.mjs · scripts/dropship-stage0/dispatch-audit.mjs · Stage-0-hosting-results.json · https://github.com/cardshellz/Echelon/actions/runs/50956161944/job/157307264378",
-      "revision": "codex/dropship-g02-connected-verification on Echelon #2248 at 2672858c8 · Club #309 at 627de6e9 · Archon 0a4d951",
+      "revision": "Echelon #2249 · codex/dropship-g02-connected-verification · base #2248 at 2672858c8 · Club #309 at 627de6e9 · Archon 0a4d951",
       "reviewer": "Owner",
       "guides": [
         "Echelon #2242 · merged",
@@ -1576,7 +1581,7 @@
   ],
   "updated": "2026-12-22",
   "releaseDecision": "Connected testing remains on hold. Isolated checks must show no live dispatch. Use the owner’s existing seller for the controlled eBay pilot after the gates and owner review. No sandbox password is required to proceed.",
-  "summary": "Stage 0 · G01 verified · G02 open · #2248 deployed · 44 local web checks passed · Connected evidence pending",
+  "summary": "Stage 0 · G01 verified · G02 open · #2249 on cardshellz.io pending activation and connected verification",
   "guides": {
     "Shopify approvals": "https://shopify.dev/docs/apps/launch/distribution",
     "Customer data access": "https://shopify.dev/docs/apps/launch/protected-customer-data",

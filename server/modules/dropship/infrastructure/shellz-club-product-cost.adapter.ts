@@ -7,10 +7,13 @@ import {
   type ShellzClubCostOverride, type ShellzClubWholesaleAssignment,
 } from "../domain/dropship-product-cost";
 import { logger } from "../../../platform/observability/logger";
+import { configuredQaAccess, QA_ACCESS_REASON } from "../domain/qa-site-access";
+import { PgShellzClubMembershipReader } from "./shellz-club-membership.reader";
 
 type CostClient = Pick<PoolClient, "query" | "release">;
 type CostPool = { connect(): Promise<CostClient> };
 interface VendorPlanRow {
+  member_id: string; current_subscription_id: string | null;
   plan_id: string | null; entitlement_status: string; plan_is_active: boolean | null;
   includes_dropship: boolean | null; subscription_is_coherent: boolean;
   flat_discount_bp: number | null; flat_discount_percent: string | null;
@@ -75,7 +78,7 @@ export class PgShellzClubProductCostAdapter implements DropshipProductCostReader
       else await client.query("SAVEPOINT dropship_product_cost_read");
       stage = "vendor_plan";
       const result = await client.query<VendorPlanRow>(
-        `SELECT v.current_plan_id::text AS plan_id, v.entitlement_status,
+        `SELECT v.current_plan_id::text AS plan_id, v.entitlement_status, v.member_id, v.current_subscription_id,
            p.is_active AS plan_is_active, p.includes_dropship, p.flat_discount_bp,
            p.flat_discount_percent::text,
            EXISTS (SELECT 1 FROM membership.member_subscriptions ms
@@ -91,10 +94,21 @@ export class PgShellzClubProductCostAdapter implements DropshipProductCostReader
       );
       const vendor = result.rows[0];
       planId = vendor?.plan_id ?? null;
+      let authorized = vendor?.subscription_is_coherent === true;
+      if (!authorized && vendor?.current_subscription_id === null && vendor.entitlement_status === "active") {
+        const grant = configuredQaAccess(process.env);
+        if (grant?.vendorId === input.vendorId && grant.memberId === vendor.member_id && grant.dropshipPlanId === planId) {
+          // Re-evaluate on the caller's snapshot. A cached QA status cannot authorize a price.
+          const snapshot = await new PgShellzClubMembershipReader()
+            .getEntitlementByMemberIdWithClient(client, grant.memberId, evaluatedAt);
+          authorized = snapshot?.status === "active" && snapshot.reasonCode === QA_ACCESS_REASON
+            && snapshot.planId === planId && snapshot.subscriptionId === null;
+        }
+      }
       let planIssue: DropshipProductCostIssue | null = null;
       if (!vendor) planIssue = "vendor_unavailable";
       else if (vendor.entitlement_status !== "active") planIssue = "entitlement_inactive";
-      else if (!planId || vendor.plan_is_active !== true || vendor.subscription_is_coherent !== true) planIssue = "plan_unavailable";
+      else if (!planId || vendor.plan_is_active !== true || !authorized) planIssue = "plan_unavailable";
       if (planIssue) {
         if (this.ownsTransaction) await client.query("COMMIT");
         else await client.query("RELEASE SAVEPOINT dropship_product_cost_read");

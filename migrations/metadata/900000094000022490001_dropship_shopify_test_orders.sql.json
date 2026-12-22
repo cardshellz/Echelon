@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "migration": "900000094000022490001_dropship_shopify_test_orders.sql",
+  "generation": 94,
+  "pr": 2249,
+  "ordinal": 1,
+  "after": [
+    "900000093000022470001_po_skip_sending.sql"
+  ]
+}

@@ -11,6 +11,7 @@ import type {
   DropshipStoreConnectionTokenRecord,
 } from "../application/dropship-store-connection-service";
 import {
+  assertVendorCanConnectStore,
   dropshipActiveStoreConnectionStatuses,
   isDropshipStoreConnectionLaunchReady,
   type DropshipStoreConnectionLifecycleStatus,
@@ -237,16 +238,29 @@ export class PgDropshipStoreConnectionRepository implements DropshipStoreConnect
       await client.query("BEGIN");
       await lockVendorConnections(client, input.vendorId);
 
+      const vendor = await lockVendorCapacity(client, input.vendorId);
       const existing = input.targetStoreConnectionId === null
         ? await findReusableConnection(client, input.vendorId, input.platform, input.shopDomain)
         : await findConnectionByIdForUpdate(client, input.vendorId, input.targetStoreConnectionId);
       assertOAuthMutationTarget(input, existing);
-      const activeCount = await countActiveByVendorIdWithClient(client, input.vendorId);
-      if (activeCount > 0 && (activeCount > 1 || !isReconnectableActiveConnection(existing))) {
+      const occupied = await client.query<{ id: number; platform: DropshipSupportedStorePlatform }>(
+        `SELECT id, platform FROM dropship.dropship_store_connections
+         WHERE vendor_id = $1 AND status = ANY($2::text[])`,
+        [input.vendorId, ACTIVE_STORE_CONNECTION_STATUSES],
+      );
+      // A targeted refresh retains its slot. A fresh authorization must never
+      // replace another live grant, even when a callback races a new connect.
+      const otherStores = occupied.rows.filter((row) => row.id !== input.targetStoreConnectionId);
+      assertVendorCanConnectStore({
+        vendorStatus: vendor.status,
+        activeConnectionCount: otherStores.length,
+        includedConnectionLimit: vendor.included_store_connections,
+      });
+      if (otherStores.some((row) => row.platform === input.platform)) {
         throw new DropshipError(
           "DROPSHIP_STORE_CONNECTION_LIMIT_REACHED",
-          "Dropship store connection limit has been reached.",
-          { vendorId: input.vendorId, activeConnectionCount: activeCount },
+          "This platform already has an active store connection.",
+          { vendorId: input.vendorId, platform: input.platform },
         );
       }
 
@@ -964,11 +978,25 @@ async function findReusableConnection(
   return result.rows[0] ?? null;
 }
 
-function isReconnectableActiveConnection(connection: StoreConnectionRow | null): boolean {
-  return connection?.status === "connected"
-    || connection?.status === "needs_reauth"
-    || connection?.status === "refresh_failed"
-    || connection?.status === "grace_period";
+interface LockedVendorCapacity {
+  status: string;
+  included_store_connections: number;
+}
+
+async function lockVendorCapacity(client: PoolClient, vendorId: number): Promise<LockedVendorCapacity> {
+  const result = await client.query<LockedVendorCapacity>(
+    `SELECT status, included_store_connections FROM dropship.dropship_vendors
+     WHERE id = $1 FOR NO KEY UPDATE`,
+    [vendorId],
+  );
+  const vendor = result.rows[0];
+  if (!vendor) {
+    throw new DropshipError("DROPSHIP_VENDOR_NOT_FOUND", "Store connection vendor not found.", { vendorId });
+  }
+  if (!Number.isSafeInteger(vendor.included_store_connections) || vendor.included_store_connections < 1) {
+    throw new DropshipError("DROPSHIP_STORE_CONNECTION_LIMIT_INVALID", "Invalid store allowance.", { vendorId });
+  }
+  return vendor;
 }
 
 function assertOAuthMutationTarget(

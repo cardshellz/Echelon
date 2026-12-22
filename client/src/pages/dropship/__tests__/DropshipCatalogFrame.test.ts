@@ -10,7 +10,7 @@ import { CatalogActionBar } from "../catalog/CatalogActionBar";
 
 const noop = () => undefined;
 const EBAY: CatalogStoreOption = { storeConnectionId: 5, name: "Marz Cards", platform: "ebay", selectable: true };
-const SHOPIFY: CatalogStoreOption = { storeConnectionId: 3, name: "Test Shop", platform: "shopify", selectable: false };
+const SHOPIFY: CatalogStoreOption = { storeConnectionId: 3, name: "Test Shop", platform: "shopify", selectable: true };
 
 afterEach(() => { vi.unstubAllGlobals(); });
 
@@ -94,13 +94,13 @@ describe("catalog step rail", () => {
     expect(rail({ current: "choose", leaveScopes: { setup: ["pricing-rules:5"] } })).not.toContain("scope");
   });
 
-  it("says no eBay store is ready, and names the stores that are not supported, instead of offering a choice", () => {
-    const markup = rail({ storeOptions: [SHOPIFY], selectedStoreConnectionId: null });
+  it("says no store is ready, and names the stores that are not supported, instead of offering a choice", () => {
+    const markup = rail({ storeOptions: [{ ...SHOPIFY, platform: "other", selectable: false }], selectedStoreConnectionId: null });
     expect(markup).not.toContain('data-testid="catalog-store-select"');
-    expect(markup).toContain("No eBay store ready.");
-    expect(markup).toContain("Test Shop (Shopify): not supported yet.");
+    expect(markup).toContain("No store ready.");
+    expect(markup).toContain("Test Shop (Other): not supported yet.");
     const none = rail({ storeOptions: [], selectedStoreConnectionId: null });
-    expect(none).toContain("No eBay store ready.");
+    expect(none).toContain("No store ready.");
     expect(none).not.toContain("not supported yet");
   });
 });
@@ -180,7 +180,7 @@ describe("catalog page steps", () => {
     expect(source).toContain("onStoreChange={(storeConnectionId) => leaveGuard(() => chooseStore(storeConnectionId), toStoreScope)}");
     expect(source).toContain("const toStoreScope = scopeWithoutPrefix(guardDrafts, CHOOSE_GUARD_ID);");
     expect(source).toContain("const toChooseScope = scopeWithoutPrefix(guardDrafts, CHOOSE_GUARD_ID);");
-    expect(source).toContain("storeDisabled={pendingPriceSaves > 0}");
+    expect(source).toContain("storeDisabled={pendingPriceSaves > 0 || publishBusy}");
   });
 
   it("asks before the portal menu or Sign out drops unsaved changes, and asks the vendor to wait while step 1 saves (review DUX2, MC6)", () => {

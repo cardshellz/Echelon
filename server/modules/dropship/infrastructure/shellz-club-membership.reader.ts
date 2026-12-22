@@ -5,6 +5,7 @@ import type {
   DropshipMemberIdentity,
 } from "../application";
 import type { DropshipClock } from "../application/dropship-ports";
+import { configuredQaAccess, resolveQaAccess } from "../domain/qa-site-access";
 import {
   evaluateDropshipMembershipEntitlement,
   normalizeCardShellzEmail,
@@ -201,7 +202,24 @@ export class PgShellzClubMembershipReader {
       return left.index - right.index;
     });
 
-    return toSnapshot(candidates[0].evaluated);
+    const normal = candidates[0].evaluated;
+    const grant = configuredQaAccess(process.env);
+    if (grant?.memberId === resolvedMemberId && normal.status === "lapsed"
+      && subscriptionsResult.rows.length < MAX_MEMBER_SUBSCRIPTIONS) {
+      const vendor = await client.query<Parameters<typeof resolveQaAccess>[0]["vendor"]>(
+        `SELECT id, member_id, status, standing_reason, metadata -> 'isQaTestAccount' AS qa
+         FROM dropship.dropship_vendors WHERE id = $1 AND member_id = $2`,
+        [grant.vendorId, resolvedMemberId],
+      );
+      if (vendor.rows.length === 1) {
+        const qa = resolveQaAccess({
+          grant, normal, memberStatus, vendor: vendor.rows[0], subscriptions: subscriptionsResult.rows,
+          channelEnabled: channelGate.canonicalByPlanId.get(grant.dropshipPlanId)?.enabled === true,
+        });
+        if (qa) return toSnapshot(qa);
+      }
+    }
+    return toSnapshot(normal);
   }
 }
 

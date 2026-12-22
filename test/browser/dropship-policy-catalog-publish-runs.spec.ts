@@ -3,6 +3,7 @@ import {
   CATALOG_PATH,
   LIVE_PROOF,
   MARZ,
+  SHOP,
   OUTLET,
   ROW_FACT,
   STEP_UP_CODE,
@@ -58,6 +59,30 @@ function processingFrames(reads: number, targets: number): StubRunFrame[] {
   return Array.from({ length: reads }, (_, index) => ({ counts: { pending: Math.max(0, targets - 500 * (index + 1)), queued: Math.min(500, targets),
     completed: Math.min(targets, 500 * index) } }));
 }
+
+test("routes a mixed-platform check and publish only to the explicitly chosen Shopify store", async ({ page }) => {
+  const state = await openCatalog(page, PUBLISH_PATH, {
+    ...selected(3), stores: [MARZ, SHOP], proofs: { bulk_listing_push: LIVE_PROOF },
+  });
+  const selector = page.getByTestId("catalog-store-select");
+  await expect(selector).toHaveText("Choose a store");
+  await expect(card(page)).toHaveCount(0);
+  await selector.click();
+  await page.getByRole("option", { name: "Test Shop (Shopify)" }).click();
+  await expect(card(page).getByTestId("publish-counts")).toContainText("Not on Shopify yet");
+  await card(page).getByRole("button", { name: "Check listings" }).click();
+  await expect(card(page).getByTestId("publish-check-summary")).toContainText("Checked 3: 3 ready");
+  await expect.poll(() => state.previewBodies.map(body => body.storeConnectionId)).toEqual([SHOP.storeConnectionId]);
+  await card(page).getByRole("button", { name: "Publish all 3" }).click();
+  await expect.poll(() => state.runCreates.map(request => request.body.storeConnectionId)).toEqual([SHOP.storeConnectionId]);
+  expect(state.setupReads).toEqual([]);
+  expect(state.summaryReads).toEqual([]);
+  state.stores = [MARZ];
+  await page.reload();
+  await expect(selector).toHaveText("Choose a store");
+  await expect(card(page)).toHaveCount(0);
+  expectClean(state);
+});
 
 test("P1 1,234 selected: Check runs 7 sequential previews of at most 200 with progress and the summary; the list pages server-side", async ({ page }) => {
   const state = await openCatalog(page, PUBLISH_PATH, selected(1_234));

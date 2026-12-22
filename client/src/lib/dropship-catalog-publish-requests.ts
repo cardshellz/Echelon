@@ -248,6 +248,12 @@ export async function createPublishRun(deps: CreatePublishRunDeps, body: CreateL
     if (tryIndex > 0) await deps.sleep(RUN_CREATE_BACKOFF_MS[tryIndex - 1] ?? RUN_CREATE_BACKOFF_MS[RUN_CREATE_BACKOFF_MS.length - 1]);
     try {
       const answer = await deps.post(checked);
+      if (answer.run.storeConnectionId !== checked.storeConnectionId) {
+        // The requested run may exist. Retain its key and reload only the requested store.
+        return { kind: "notSent", error: new DropshipApiError({
+          status: 500, code: "DROPSHIP_LISTING_RUN_STORE_MISMATCH", message: "The publish response named another store.",
+        }) };
+      }
       return { kind: "created", run: answer.run, replay: answer.idempotentReplay };
     } catch (error) {
       const refusal = classifyRunCreateError(error, checked.scope);
@@ -283,6 +289,7 @@ export interface ListingCheckDeps {
 
 export interface ListingCheckInput {
   storeConnectionId: number;
+  platform: "ebay" | "shopify";
   ids: readonly number[];
   /** The store and revision it is for (`checkContextKey`). */
   contextKey: string;
@@ -328,7 +335,7 @@ export async function runListingCheck(deps: ListingCheckDeps, input: ListingChec
   const rows: CheckRow[] = [];
   // Sizes sent and answered so far: the progress counts ids, as the vendor's selection does.
   let processed = 0;
-  let meta: { vendorId: number; platform: string; generatedAt: string } | null = null;
+  let meta: { vendorId: number; generatedAt: string } | null = null;
   input.onProgress(0, total);
   for (const chunk of chunks) {
     if (input.signal.aborted || !deps.stillCurrent()) return { kind: "aborted" };
@@ -348,11 +355,14 @@ export async function runListingCheck(deps: ListingCheckDeps, input: ListingChec
     }
     if (answer === null) return { kind: "failed", done: processed, total, error: null };
     if (input.signal.aborted || !deps.stillCurrent()) return { kind: "aborted" };
-    if (answer.preview.storeConnectionId !== input.storeConnectionId) {
+    if (answer.preview.storeConnectionId !== input.storeConnectionId
+      || answer.preview.platform !== input.platform
+      || answer.preview.rows.some(row => row.platform !== input.platform)
+      || (meta && answer.preview.vendorId !== meta.vendorId)) {
       return { kind: "failed", done: processed, total,
         error: new DropshipApiError({ message: "Reload the page and try again.", status: 500, code: "DROPSHIP_LISTING_CHECK_STORE_MISMATCH" }) };
     }
-    meta ??= { vendorId: answer.preview.vendorId, platform: answer.preview.platform, generatedAt: answer.preview.generatedAt };
+    meta ??= { vendorId: answer.preview.vendorId, generatedAt: answer.preview.generatedAt };
     for (const row of answer.preview.rows) rows.push(toCheckRow(row));
     processed += chunk.length;
     input.onProgress(processed, total);
@@ -363,7 +373,7 @@ export async function runListingCheck(deps: ListingCheckDeps, input: ListingChec
       contextKey: input.contextKey,
       vendorId: meta?.vendorId ?? 0,
       storeConnectionId: input.storeConnectionId,
-      platform: meta?.platform ?? "ebay",
+      platform: input.platform,
       generatedAt: meta?.generatedAt ?? new Date(0).toISOString(),
       rows,
     }),

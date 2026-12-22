@@ -1,6 +1,47 @@
 # Dropship launch record · Stage 0
 
-## G02 · Vendor login and Shopify setup · 22 December 2026
+## G02 · Test on the existing vendor portal · 22 December 2026
+
+**In progress on [#2249](https://github.com/cardshellz/Echelon/pull/2249).**
+Use [cardshellz.io](https://cardshellz.io) with the owner's existing QA profile,
+one development shop and a separate owner-operated live eBay order. The
+private-host experiments further down are historical evidence. No second
+portal or new provider account is required for the selected pilot.
+
+* **Account access.** A read-only check of the existing profile found an
+  active storefront membership, a downgraded .ops add-on and one store slot.
+  Sign-in returned ineligible. The [optional operator grant](../../server/modules/dropship/domain/qa-site-access.ts)
+  requires matching account IDs, QA status, a current lifetime membership
+  and the active .ops channel. No subscription is created or changed.
+  The [cost reader](../../server/modules/dropship/infrastructure/shellz-club-product-cost.adapter.ts)
+  rechecks permission on the pricing snapshot. A separate audited allowance
+  change is needed to connect both stores. The default remains one.
+* **Store selection.** The portal displays each connected store separately.
+  Product selection is shared. Preview and publishing target the chosen
+  store. Losing that selection requires another explicit choice. The new
+  [capacity constraint](../../migrations/900000095000022490002_dropship_store_capacity.sql)
+  enforces the total allowance and one active account per platform.
+* **Shopify.** The [receipt service](../../server/modules/dropship/application/dropship-shopify-test-order-service.ts)
+  rechecks a signed, paid test order against the authorized development shop.
+  Both delivery topics share one receipt key. The Orders page displays
+  receipts separately. This verifies delivery through the portal without
+  exercising live debits, shipping or the fulfillment queue.
+* **Still open.** Verify the registered Shopify client and vendor callback,
+  release the approved changes, confirm the account and each grant and
+  verify one genuine development-store order, redelivery and zero live
+  effects. Leave production Stripe settings unchanged. Record the owner's
+  eBay sale as a live transaction outside the G02 isolation count.
+
+**Local proof for the combined batch.** The guarded run passed 1,957
+cases across 67 files with 25 blocked probes and zero unexpected attempts.
+The dispatch audit matched 47 captures, 28 refusals and 12 stops before
+dispatch. The compiled portal passed 44 probes. The 25 startup, replay
+and ingress checks passed with zero migrations reapplied. All 30 release
+checks passed. The first full run had three callback fixture failures.
+The corrected suite supplies the post-connect provider and asserts that
+the callback uses the exact saved grant.
+
+## Previous G02 rehearsal · Vendor login and Shopify setup · 22 December 2026
 
 **Open.** [Echelon #2248](https://github.com/cardshellz/Echelon/pull/2248)
 merged at `2672858c8` and deployed as v3716. The final PR revision

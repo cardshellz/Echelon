@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "crypto";
 import { DropshipError } from "../domain/errors";
 import { requireDropshipSandbox } from "../domain/dropship-sandbox";
+import { authorizeShopifyTestStore } from "../domain/shopify-test-store";
 import {
   DROPSHIP_OAUTH_STATE_TTL_MINUTES,
   DROPSHIP_STORE_DISCONNECT_GRACE_HOURS,
@@ -502,6 +503,7 @@ export class DropshipStoreConnectionService {
     const shopDomain = platform === "shopify"
       ? normalizeShopifyShopDomain(input.shopDomain ?? "")
       : null;
+    if (platform === "shopify") authorizeShopifyTestStore(vendor.vendorId, shopDomain);
     await this.assertCanStartOAuth({
       vendor,
       platform,
@@ -581,8 +583,9 @@ export class DropshipStoreConnectionService {
       });
     }
 
-    const sandboxShopify = platform === "shopify" && requireDropshipSandbox();
-    if (sandboxShopify && !this.deps.postConnectProvider) throw sandboxSetupError();
+    const testTarget = platform === "shopify" ? authorizeShopifyTestStore(state.vendorId, state.shopDomain) : null;
+    const verifySetup = platform === "shopify" && (requireDropshipSandbox() || testTarget !== null);
+    if (verifySetup && !this.deps.postConnectProvider) throw sandboxSetupError();
     const vendor = (await this.deps.vendorProvisioning.provisionForMember(state.memberId)).vendor;
     if (vendor.vendorId !== state.vendorId) {
       throw new DropshipError("DROPSHIP_STORE_OAUTH_VENDOR_MISMATCH", "Store authorization state does not match vendor.");
@@ -632,6 +635,10 @@ export class DropshipStoreConnectionService {
         },
       });
       throw error;
+    }
+    if (testTarget && (grant.externalAccountId !== testTarget.shopId || grant.tokenMetadata?.partnerDevelopment !== true)) {
+      throw new DropshipError("DROPSHIP_SHOPIFY_SHOP_IDENTITY_INVALID",
+        "The approved development shop identity could not be verified.", { retryable: false });
     }
     this.deps.logger.info({
       code: "DROPSHIP_STORE_OAUTH_IDENTITY_OBSERVED",
@@ -707,7 +714,7 @@ export class DropshipStoreConnectionService {
     ];
 
     const accessTokenRef = tokenRecords[0].tokenRef;
-    if (sandboxShopify && !accessTokenRef?.trim()) throw sandboxSetupError();
+    if (verifySetup && !accessTokenRef?.trim()) throw sandboxSetupError();
     let connection = await this.deps.repository.connectStore({
       vendorId: vendor.vendorId,
       platform,
@@ -751,7 +758,7 @@ export class DropshipStoreConnectionService {
     });
 
     connection = await this.runPostConnectSetup({
-      expectedAccessTokenRef: sandboxShopify ? accessTokenRef : undefined,
+      expectedAccessTokenRef: verifySetup ? accessTokenRef : undefined,
       connection,
       vendorId: vendor.vendorId,
       storeConnectionId: connection.storeConnectionId,

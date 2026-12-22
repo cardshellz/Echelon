@@ -134,6 +134,14 @@ describe("a run create (§4.10)", () => {
     };
   }
 
+  it("does not attach another store's run to the requested store", async () => {
+    const script = deps([async () => ({ run: { ...RUN, storeConnectionId: 9 }, idempotentReplay: false })]);
+    await expect(createPublishRun(script.deps, BODY)).resolves.toMatchObject({
+      kind: "notSent", error: { code: "DROPSHIP_LISTING_RUN_STORE_MISMATCH" },
+    });
+    expect(script.sent).toEqual([BODY]);
+  });
+
   it("sends once and returns the run made", async () => {
     const script = deps([async () => ({ run: RUN, idempotentReplay: false })]);
     await expect(createPublishRun(script.deps, BODY)).resolves.toEqual({ kind: "created", run: RUN, replay: false });
@@ -254,8 +262,14 @@ describe("the chunked Check (D15)", () => {
     return { deps, calls, progress, pauses, maxInFlight: () => maxInFlight };
   }
 
+  it("rejects an eBay answer for a Shopify check even if the store ID matches", async () => {
+    const script = setup();
+    await expect(runListingCheck(script.deps, { ...input(), platform: "shopify", onProgress: () => undefined }))
+      .resolves.toMatchObject({ kind: "failed", done: 0, error: { code: "DROPSHIP_LISTING_CHECK_STORE_MISMATCH" } });
+  });
+
   const ids = Array.from({ length: 1_234 }, (_, index) => index + 1);
-  const input = (signal = new AbortController().signal) => ({ storeConnectionId: 5, ids, contextKey: checkContextKey(5, 3), signal });
+  const input = (signal = new AbortController().signal) => ({ storeConnectionId: 5, platform: "ebay" as const, ids, contextKey: checkContextKey(5, 3), signal });
 
   it("P1 runs 7 sequential previews of at most 200, with progress, and sums them", async () => {
     const script = setup();

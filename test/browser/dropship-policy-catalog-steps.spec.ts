@@ -425,16 +425,21 @@ test("a paused store's settings are read-only on Listing settings, and the rail 
   expect(state.errors).toEqual([]);
 });
 
-test("remembers the chosen eBay store for this member, and never offers a store on another platform", async ({ page }, testInfo) => {
+test("requires an explicit platform choice and remembers the chosen eBay store for this member", async ({ page }, testInfo) => {
   const state = await openCatalog(page, `${CATALOG_PATH}/setup`, { stores: [SHOP, MARZ, OUTLET] });
   const storeSelect = page.getByTestId("catalog-store-select");
   const title = page.getByTestId("listing-settings-header").getByRole("heading", { level: 2 });
 
-  // The first eBay store is used until the vendor chooses; the Shopify store listed first is skipped.
+  await expect(storeSelect).toHaveText("Choose a store");
+  await storeSelect.click();
+  await page.getByRole("option", { name: "Test Shop (Shopify)" }).click();
+  await expect(page.getByTestId("catalog-shopify-setup")).toContainText(SHOP.name);
+  expect(state.setupReads).toEqual([]);
+  await storeSelect.click();
+  await page.getByRole("option", { name: "Marz Cards (eBay)", exact: true }).click();
   await expect(storeSelect).toHaveText("Marz Cards (eBay)");
   await expect(title).toHaveText(stepTitle(testInfo, MARZ.name));
   await storeSelect.click();
-  await expect(page.getByRole("option", { name: "Test Shop (Shopify) · Not supported yet" })).toHaveAttribute("aria-disabled", "true");
   await page.getByRole("option", { name: "Marz Cards Outlet (eBay)" }).click();
   await expect(storeSelect).toHaveText("Marz Cards Outlet (eBay)");
   // The step is the outlet's: its title (from 640 px) and "When is that?" (every screen) name it.
@@ -509,15 +514,14 @@ test("switching eBay stores on Listing settings and back shows one step, the cho
   expect(state.errors).toEqual([]);
 });
 
-test("a vendor whose only store is on another platform is told so, and nothing asks eBay", async ({ page }) => {
+test("a vendor with only Shopify never loads eBay policies", async ({ page }) => {
   const state = await openCatalog(page, `${CATALOG_PATH}/setup`, { stores: [SHOP] });
 
-  await expect(page.getByTestId("catalog-store-none")).toHaveText("No eBay store ready. Test Shop (Shopify): not supported yet.");
-  await expect(step(page, "setup")).toContainText("No eBay store");
-  await expect(page.getByTestId("listing-access-notice"))
-    .toContainText("Connect your eBay store and finish its setup to set how your listings look.");
+  await expect(page.getByTestId("catalog-store-select")).toHaveText("Test Shop (Shopify)");
+  await expect(page.getByTestId("catalog-shopify-setup")).toContainText("Shopify");
+  expect(state.summaryReads).toEqual([]);
   await expect(page.getByRole("heading", { name: "eBay listing setup" })).toHaveCount(0);
-  await expect(page.getByTestId("catalog-action-summary")).toHaveText("No eBay store ready");
+  await expect(page.getByTestId("catalog-action-summary")).toHaveText("Settings for Test Shop");
   expect(state.setupReads).toEqual([]);
   expect(state.unexpected).toEqual([]);
   expect(state.errors).toEqual([]);

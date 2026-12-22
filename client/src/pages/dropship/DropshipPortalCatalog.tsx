@@ -48,6 +48,7 @@ import {
   catalogStepFromLocation,
   catalogStepPath,
   catalogStoreOptions,
+  catalogStoreName,
   catalogStoreOwnName,
   chooseCatalogStore,
   chooseStepTick,
@@ -85,7 +86,7 @@ function DropshipPortalCatalogPage() {
   const leaveGuard = useLeaveGuard();
   const { principal, refetch: refetchAuth } = useDropshipAuth();
   // The store the vendor chose on this visit. Until they choose, the remembered
-  // store (or the first eBay store) applies; see chooseCatalogStore.
+  // store is checked against the current connections.
   const [chosenStoreConnectionId, setChosenStoreConnectionId] = useState<number | null>(null);
   const [location, navigate] = useLocation();
   // A bare /catalog (or an unknown step) shows Choose while the effect below corrects the address.
@@ -150,7 +151,7 @@ function DropshipPortalCatalogPage() {
     () => readRememberedCatalogStore(catalogBrowserStorage(), memberId),
     [memberId],
   );
-  // Only an eBay store can be chosen (launch is eBay-only); 0 means none is ready.
+  // Zero disables store-scoped reads until the vendor has a valid target.
   const selectedStoreConnectionIdNumber = chooseCatalogStore(storeOptions, chosenStoreConnectionId ?? rememberedStoreConnectionId) ?? 0;
   // The selection summary (step 1 plan S2-5 §4.8, §4.10): step 1's count, the rail and Next (stage 1's "N selected"),
   // and step 3's two publish buttons, split for the chosen store. Read again after each save (afterSelectionSaved).
@@ -162,9 +163,10 @@ function DropshipPortalCatalogPage() {
   const selectedStoreConnection = launchReadyStoreConnections.find(
     (connection) => connection.storeConnectionId === selectedStoreConnectionIdNumber,
   ) ?? null;
-  const selectedStoreName = selectedStoreConnection?.externalDisplayName
-    || selectedStoreConnection?.shopDomain
-    || "connected eBay store";
+  const selectedStoreName = selectedStoreConnection ? catalogStoreName(selectedStoreConnection) : "your store";
+  const shopify = selectedStoreConnection?.platform === "shopify";
+  const ebayStoreId = selectedStoreConnection?.platform === "ebay" ? selectedStoreConnectionIdNumber : 0;
+  const needsChoice = !selectedStoreConnection && storeOptions.some(option => option.selectable);
   // The push outcome words (the intent-changes job notice and step 3's run card) name a Settings button; without the
   // store's own name they name the button, not a placeholder (PR 1b).
   const selectedStoreOwnName = catalogStoreOwnName(selectedStoreConnection);
@@ -182,11 +184,11 @@ function DropshipPortalCatalogPage() {
     staleTime: 60_000,
   });
   // The rail's line under Listing settings comes from saved settings, read on every step without asking eBay.
-  const listingSettingsSummaryQuery = useQuery(listingSettingsSummaryQueryOptions(selectedStoreConnectionIdNumber));
+  const listingSettingsSummaryQuery = useQuery(listingSettingsSummaryQueryOptions(ebayStoreId));
   // The live eBay setup check runs on Listing settings only, in the step's own setup read
   // (ListingSettingsStep). This never fetches: it reads the step's newest answer from the shared
   // cache, for what only eBay can tell.
-  const liveListingSetupQuery = useQuery({ ...ebayListingSetupQueryOptions(selectedStoreConnectionIdNumber), enabled: false });
+  const liveListingSetupQuery = useQuery({ ...ebayListingSetupQueryOptions(ebayStoreId), enabled: false });
 
   useEffect(() => {
     if (step !== null || !isCatalogLocation(location)) return;
@@ -256,6 +258,7 @@ function DropshipPortalCatalogPage() {
   const onProofRefused = useCallback(() => { void refetchAuth(); }, [refetchAuth]);
 
   function chooseStore(storeConnectionId: number) {
+    if (publishBusyRef.current || !storeOptions.some(option => option.selectable && option.storeConnectionId === storeConnectionId)) return;
     setChosenStoreConnectionId(storeConnectionId);
     rememberCatalogStore(catalogBrowserStorage(), memberId, storeConnectionId);
     // A Check is one store's; the run shown is matched by store, so another store shows its own.
@@ -265,7 +268,11 @@ function DropshipPortalCatalogPage() {
   const storeReady = selectedStoreConnection !== null;
   // Counted from every store the vendor has, so a second store that needs a sign-in still counts (C28).
   const ebayStoreCount = countEbayStores(settingsQuery.data?.settings.storeConnections ?? []);
-  const setupRail = describeListingSettingsRail({
+  const setupRail = shopify
+    ? { tick: "unknown" as const, line: "Shopify", retry: false }
+    : needsChoice
+    ? { tick: "todo" as const, line: "Choose a store", retry: false }
+    : describeListingSettingsRail({
     storesLoaded: settingsQuery.data !== undefined,
     storeChosen: storeReady,
     // A failed read wins over older data, so the rail never vouches for a view it could not refresh.
@@ -314,7 +321,7 @@ function DropshipPortalCatalogPage() {
             Catalog
           </h1>
           <p className="mt-1 text-sm text-zinc-500">
-            Choose what to sell, review your listing settings, then publish it to your eBay store.
+            Choose what to sell, review your listing settings, then publish it to the store you choose.
           </p>
         </div>
 
@@ -338,11 +345,11 @@ function DropshipPortalCatalogPage() {
           selectedStoreConnectionId={storeReady ? selectedStoreConnectionIdNumber : null}
           onStoreChange={(storeConnectionId) => leaveGuard(() => chooseStore(storeConnectionId), toStoreScope)}
           // Another store drops the Listing settings draft, so a save in flight would never show its answer: the store waits for it.
-          storeDisabled={pendingPriceSaves > 0}
+          storeDisabled={pendingPriceSaves > 0 || publishBusy}
         />
 
         {storeReady && <div className="mt-4">
-          <ListingIntentChanges scope={{ kind: "dropship", storeConnectionId: selectedStoreConnectionIdNumber }}
+          <ListingIntentChanges key={selectedStoreConnectionIdNumber} scope={{ kind: "dropship", storeConnectionId: selectedStoreConnectionIdNumber }}
             canEdit={pushAccessNotice === null}
             onReview={row => {
               const link = row.last_error_resolution ? listingAccessLink(row.last_error_resolution) : null;
@@ -421,7 +428,13 @@ function DropshipPortalCatalogPage() {
 
         {activeStep === "setup" && (
           <>
-            {storeReady && (
+            {shopify && (
+              <section className="mt-5 rounded-md border bg-white p-4" data-testid="catalog-shopify-setup">
+                <h2 className="text-lg font-semibold">Shopify · {selectedStoreName}</h2>
+                <p className="mt-2 text-sm">New Shopify connections send drafts by default. Use Check listings on the Publish step to review this store before publishing.</p>
+              </section>
+            )}
+            {ebayStoreId > 0 && (
               <ListingSettingsStep
                 key={`listing-settings-${selectedStoreConnectionIdNumber}`}
                 storeConnectionId={selectedStoreConnectionIdNumber}
@@ -435,14 +448,15 @@ function DropshipPortalCatalogPage() {
                 goToStep={(target) => leaveGuard(() => navigate(stepHref(target)))}
               />
             )}
-            {/* With no launch-ready eBay store the step can't mount: step 2 says what to do instead (PR 12 D4).
+            {/* With no chosen store the step can't mount: step 2 says what to do instead (PR 12 D4).
                 Only once the stores have loaded, so a slow load never tells the vendor to connect a store they have. */}
-            {!storeReady && (
+            {needsChoice && <p role="status" className="mt-4">Choose a store above to review its listing settings.</p>}
+            {!storeReady && !needsChoice && (
               <>
                 <CatalogStepIntro step="setup" detail={null} />
                 {settingsQuery.data && (
                   <ListingAccessNoticeView tone="notice" notice={{
-                    message: "Connect your eBay store and finish its setup to set how your listings look.",
+                    message: "Connect a store and finish its setup to set how your listings look.",
                     resolution: "finish_store_setup",
                     link: listingAccessLink("finish_store_setup"),
                   }} />
@@ -455,7 +469,9 @@ function DropshipPortalCatalogPage() {
         {activeStep === "publish" && (
           <>
             <CatalogStepIntro step="publish" detail={storeReady ? PUBLISH_WORDS.stepIntro(selectedStoreName) : null} />
-            <PublishStep
+            {needsChoice ? <p role="status" className="mt-4">Choose a store above before checking or publishing listings.</p> : <PublishStep
+              key={selectedStoreConnectionIdNumber}
+              shopify={shopify}
               storeReady={storeReady}
               storeConnectionId={selectedStoreConnectionIdNumber}
               storeName={selectedStoreName}
@@ -473,14 +489,14 @@ function DropshipPortalCatalogPage() {
               onAccountChanged={onAccountChanged}
               onSelectionStale={selectionStale}
               onProofRefused={onProofRefused}
-            />
+            />}
           </>
         )}
 
         {/* Step 1 draws its own bar, with its unsaved changes and Save (ChooseStep). */}
-        {activeStep === "setup" && storeReady
+        {activeStep === "setup" && ebayStoreId > 0
           ? <ListingSettingsActionBar next={nextAction} saving={pendingPriceSaves > 0} />
-          : activeStep === "choose" ? null : <CatalogActionBar summary={actionBar.summary} next={nextAction} />}
+          : activeStep === "choose" ? null : <CatalogActionBar summary={needsChoice ? "Choose a store" : actionBar.summary} next={nextAction} />}
       </div>
     </DropshipPortalShell>
   );

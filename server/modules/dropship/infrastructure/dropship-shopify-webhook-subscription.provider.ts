@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { DropshipError } from "../domain/errors";
 import { dropshipSandboxOrigin } from "../domain/dropship-sandbox";
+import { authorizeShopifyTestStore } from "../domain/shopify-test-store";
+import { resolveShopifyVendorOAuthConfig } from "../domain/shopify-oauth-config";
 import { sandboxShopifyId } from "./dropship-shopify-admin";
 import { normalizeShopifyShopDomain } from "../domain/store-connection";
 import type { DropshipStoreConnectionPostConnectProvider } from "../application/dropship-store-connection-service";
@@ -164,7 +166,10 @@ export class ShopifyDropshipWebhookSubscriptionProvider implements DropshipStore
       throw new DropshipError("DROPSHIP_SHOPIFY_SANDBOX_WEBHOOK_INVALID",
         "The Shopify webhook must target the isolated application.", { retryable: false });
     }
-    const publicBaseUrl = assertPublicWebhookBaseUrl(this.config.publicBaseUrl);
+    const testTarget = authorizeShopifyTestStore(input.vendorId, shopDomain);
+    const publicBaseUrl = testTarget
+      ? new URL(resolveShopifyVendorOAuthConfig(process.env).redirectUri).origin
+      : assertPublicWebhookBaseUrl(this.config.publicBaseUrl);
     const expectedSubscriptions = SHOPIFY_DROPSHIP_WEBHOOK_SUBSCRIPTIONS.map((subscription) => ({
       topic: subscription.topic,
       uri: buildWebhookUri(publicBaseUrl, subscription.path),
@@ -173,7 +178,7 @@ export class ShopifyDropshipWebhookSubscriptionProvider implements DropshipStore
       shopDomain,
       accessToken: input.accessToken,
       expected: expectedSubscriptions,
-      sandbox: sandbox !== null,
+      sandbox: sandbox !== null || testTarget !== null,
     };
     const existingSubscriptions = await this.listExistingSubscriptions(lookup);
     const confirmed = [...existingSubscriptions];

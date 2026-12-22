@@ -9,6 +9,7 @@ import type { DropshipVendorProvisioningService } from "../../application/dropsh
 import { DropshipError } from "../../domain/errors";
 import { createDropshipOrderAcceptanceWorkflowServiceFromEnv } from "../../infrastructure/dropship-order-acceptance-workflow.factory";
 import { createDropshipOrderOpsServiceFromEnv } from "../../infrastructure/dropship-order-ops.factory";
+import { createShopifyTestOrders } from "../../infrastructure/dropship-shopify-test-order.factory";
 import { createDropshipOrderRejectionServiceFromEnv } from "../../infrastructure/dropship-order-rejection.factory";
 import { createDropshipVendorProvisioningServiceFromEnv } from "../../infrastructure/dropship-vendor-provisioning.factory";
 import {
@@ -32,6 +33,7 @@ export function registerDropshipOrderRoutes(
   } = {},
 ): void {
   const orderOpsService = deps.orderOpsService ?? createDropshipOrderOpsServiceFromEnv();
+  const testOrders = createShopifyTestOrders();
   const orderAcceptanceWorkflowService = deps.orderAcceptanceWorkflowService
     ?? createDropshipOrderAcceptanceWorkflowServiceFromEnv();
   const orderRejectionService = deps.orderRejectionService ?? createDropshipOrderRejectionServiceFromEnv();
@@ -63,6 +65,11 @@ export function registerDropshipOrderRoutes(
             message: "Dropship order request failed.",
           },
         });
+      }
+      const shopifyTests = await testOrders?.service.panel(provisioned.vendor.vendorId);
+      if (shopifyTests) {
+        res.setHeader("Cache-Control", "private, no-store");
+        return res.json({ ...response.data, shopifyTests });
       }
       return res.json(response.data);
     } catch (error) {

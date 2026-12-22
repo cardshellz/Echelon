@@ -2,12 +2,15 @@ import type { Pool, PoolClient } from "pg";
 import { parseShopifyIntakePlan } from "../application/dropship-order-intake-service";
 import { pool as defaultPool } from "../../../db";
 import type { DropshipSourcePlatform } from "../../../../shared/schema/dropship.schema";
+import { configuredShopifyTestStore } from "../domain/shopify-test-store";
 import { DropshipError } from "../domain/errors";
 import { assertSandboxShopifyGrant, sandboxShopifyId } from "./dropship-shopify-admin";
 
 interface ShopifyUninstallInput {
   shopDomain: string;
   sandboxShopId?: string;
+  signedShopId: string;
+  signedShopDomain: string | null;
   occurredAt: Date;
   webhookId: string | null;
 }
@@ -176,6 +179,20 @@ export class PgDropshipOrderIntakeSourceRepository implements DropshipOrderIntak
             "The locked Shopify grant does not match the signed uninstall.", { retryable: false });
         }
         assertSandboxShopifyGrant(existing.shop_domain, existing.external_account_id, existing.config ?? {}, this.env);
+      }
+
+      const target = configuredShopifyTestStore(this.env);
+      const pinned = target && (existing.shop_domain === target.shopDomain || existing.external_account_id === target.shopId);
+      if (!/^[1-9][0-9]{0,19}$/.test(input.signedShopId)
+        || (input.signedShopDomain !== null && input.signedShopDomain !== existing.shop_domain)
+        || (existing.external_account_id === null
+          ? input.signedShopDomain !== input.shopDomain
+          : existing.external_account_id !== input.signedShopId)
+        || (pinned && (existing.vendor_id !== target.vendorId || input.signedShopDomain !== target.shopDomain
+          || existing.external_account_id !== target.shopId
+          || parseShopifyIntakePlan(existing.config?.tokenMetadata ?? null, existing.id) !== true))) {
+        throw new DropshipError("DROPSHIP_SHOPIFY_WEBHOOK_UNAUTHORIZED",
+          "Shopify uninstall identity does not match the current connection.", { retryable: false });
       }
 
       await client.query(

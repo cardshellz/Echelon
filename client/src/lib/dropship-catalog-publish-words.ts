@@ -100,8 +100,8 @@ export const PUBLISH_WORDS = Object.freeze({
   runStopped: (done: number, total: number) =>
     `Publishing stopped. ${formatPublishCount(done)} of ${formatPublishCount(total)} ${done === 1 ? "was" : "were"} done before you stopped.`,
   // Stage 2 (step 1 plan S2-5): PROPOSED (runProviderDown); "was" when one was done (verify VC13).
-  runProviderDown: (done: number, total: number) =>
-    `eBay wasn't answering, so publishing stopped. ${formatPublishCount(done)} of ${formatPublishCount(total)} ${done === 1 ? "was" : "were"} done. Publish again later.`,
+  runProviderDown: (done: number, total: number, provider: "Shopify" | "eBay" = "eBay") =>
+    `${provider} wasn't answering, so publishing stopped. ${formatPublishCount(done)} of ${formatPublishCount(total)} ${done === 1 ? "was" : "were"} done. Publish again later.`,
   // Stage 2 (step 1 plan S2-5): PROPOSED (runFinished).
   runFinished: "Publishing finished.",
   // Stage 2 (step 1 plan S2-5): PROPOSED. A run that ended with nothing published (review round 2 DUX6); the counts say why.
@@ -210,8 +210,8 @@ export const PUBLISH_WORDS = Object.freeze({
   runSnapshotDiff: (count: number) =>
     `${formatPublishCount(count)} of your selected items ${count === 1 ? "is" : "are"} no longer offered by Card Shellz and ${count === 1 ? "was" : "were"} left out.`,
   // Stage 2 (step 1 plan S2-5): PROPOSED. "Publish new" left sizes out: they became live meanwhile, or are no longer offered (review round 2 DUX8).
-  runSnapshotDiffNew: (count: number) =>
-    `${formatPublishCount(count)} of your selected items ${count === 1 ? "was" : "were"} left out: already on eBay, or no longer offered by Card Shellz.`,
+  runSnapshotDiffNew: (count: number, provider: "Shopify" | "eBay" = "eBay") =>
+    `${formatPublishCount(count)} of your selected items ${count === 1 ? "was" : "were"} left out: already on ${provider}, or no longer offered by Card Shellz.`,
   // Stage 2 (step 1 plan S2-5): PROPOSED (runActive); the server's words too.
   runActive: "A publish is already running for this store. It's shown below.",
   // Stage 2 (step 1 plan S2-5): PROPOSED (selectionChanged); the server's words too.

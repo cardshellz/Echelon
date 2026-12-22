@@ -1,5 +1,38 @@
 # Stage 0 local rehearsal
 
+## Existing portal pilot
+
+Keep the isolated runner below separate from the deployed application.
+Never set the site-wide sandbox switch on the shared service.
+
+1. Verify the existing OAuth client, staff redirects and the additional
+   vendor callback at `https://cardshellz.io/api/dropship/store-connections/oauth/callback`.
+   Keep `DROPSHIP_SHOPIFY_ENABLED` off until the correct app is confirmed.
+2. Pin one QA vendor using `DROPSHIP_SHOPIFY_TEST_STORE` in the format
+   `vendorId:development-shop.myshopify.com:numericShopId`. Verify both
+   identifiers from Shopify. Test receipts require a real development grant.
+3. Only with operator approval, set `DROPSHIP_QA_ACCESS` to a strict JSON
+   object with a numeric `vendorId` and string `memberId`,
+   `membershipSubscriptionId` and `dropshipPlanId`. Use the matching
+   current lifetime membership and previously downgraded .ops plan.
+   Omit the setting for ordinary access. Removing it revokes the exception
+   at re-evaluation. Verify revocation and reconcile standing before
+   concluding a pilot. Never edit a subscription to establish QA access.
+4. Check the existing allowance. An approved increase to two slots belongs
+   only to that vendor. Record the actor and before/after values in the same
+   transaction. Neither migration edits existing allowances. Never remove a
+   connected store to make an allowance reduction succeed.
+5. Use standard sign-in and consent. Check the shop, selected products and
+   explicit preview destination before publishing. Confirm the three webhook
+   destinations and a paid Shopify test order. Verify exactly one receipt after
+   replay and zero new operational intake, wallet, warehouse or notification
+   entries. A signed test delivery cannot authorize an uninstall.
+6. The owner controls the real eBay listing and order. Real charges and
+   warehouse actions remain possible. Keep the live record separate from
+   simulated Stripe, shipping and messaging receipts.
+
+## Run the offline checks
+
 From a trusted clean checkout with locked dependencies installed, run
 
 ```sh
