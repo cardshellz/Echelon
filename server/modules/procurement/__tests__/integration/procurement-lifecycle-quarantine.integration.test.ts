@@ -163,7 +163,7 @@ suite.sequential("RFQ-origin shipment quarantine lifecycle preserves physical cu
   }
 
   it.each(["direct", "shipment"] as const)("receives an already placed order via %s without a supplier send", async source => {
-    await harness.pool.query(readFileSync(resolve(process.cwd(), "scripts/procurement/pending/po_skip_sending.sql"), "utf8"));
+    await harness.pool.query(readFileSync(resolve(process.cwd(), "migrations/900000093000022470001_po_skip_sending.sql"), "utf8"));
     await harness.pool.query(`INSERT INTO identity.auth_permissions(id,resource,action,category)
       OVERRIDING SYSTEM VALUE VALUES (82,'purchasing','view','purchasing');
       INSERT INTO identity.auth_role_permissions(role_id,permission_id,constraints) VALUES(1,82,NULL)`);

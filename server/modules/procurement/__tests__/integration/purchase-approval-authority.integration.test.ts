@@ -248,7 +248,7 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
     await pool.query("UPDATE procurement.purchase_orders SET revision_number=0");
     await pool.query(retentionMigration);
     await installSupplierDispatchFixture(pool);
-    await pool.query(await readFile(resolve(process.cwd(), "scripts/procurement/pending/po_skip_sending.sql"), "utf8"));
+    await pool.query(await readFile(resolve(process.cwd(), "migrations/900000093000022470001_po_skip_sending.sql"), "utf8"));
   });
 
   afterAll(async () => {
