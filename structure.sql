@@ -36378,6 +36378,7 @@ CREATE TABLE procurement.po_dispatch_actions (
     evidence_reference text,
     CONSTRAINT po_dispatch_actions_check CHECK (
 CASE kind
+    WHEN 'skip_sending'::text THEN ((email_id IS NULL) AND (external_id IS NULL) AND (intent IS NULL) AND (evidence_reference IS NULL))
     WHEN 'approve_copy'::text THEN ((document_id IS NOT NULL) AND (email_id IS NULL) AND (external_id IS NULL) AND (intent IS NULL) AND (evidence_reference IS NULL))
     WHEN 'email'::text THEN ((document_id IS NOT NULL) AND (email_id IS NOT NULL) AND (external_id IS NULL) AND (intent IS NOT NULL) AND (evidence_reference IS NULL))
     WHEN 'external'::text THEN ((document_id IS NOT NULL) AND (email_id IS NULL) AND (external_id IS NULL) AND (intent IS NOT NULL) AND (evidence_reference IS NOT NULL))
@@ -36386,7 +36387,7 @@ END),
     CONSTRAINT po_dispatch_actions_command_key_check CHECK ((length((command_key)::text) >= 8)),
     CONSTRAINT po_dispatch_actions_evidence_reference_check CHECK (((length(btrim(evidence_reference)) >= 1) AND (length(btrim(evidence_reference)) <= 500))),
     CONSTRAINT po_dispatch_actions_intent_check CHECK ((intent = ANY (ARRAY['initial'::text, 'resend'::text, 'amended'::text]))),
-    CONSTRAINT po_dispatch_actions_kind_check CHECK ((kind = ANY (ARRAY['approve_copy'::text, 'email'::text, 'external'::text, 'resolve_sent'::text, 'resolve_failed'::text, 'delivered'::text]))),
+    CONSTRAINT po_dispatch_actions_kind_check CHECK ((kind = ANY (ARRAY['approve_copy'::text, 'skip_sending'::text, 'email'::text, 'external'::text, 'resolve_sent'::text, 'resolve_failed'::text, 'delivered'::text]))),
     CONSTRAINT po_dispatch_actions_request_hash_check CHECK (((request_hash)::text ~ '^[0-9a-f]{64}$'::text))
 );
 
@@ -37287,7 +37288,7 @@ CREATE TABLE procurement.purchase_orders (
     outstanding_cents bigint DEFAULT 0 NOT NULL,
     tax_type_id integer,
     CONSTRAINT po_financial_status_chk CHECK (((financial_status)::text = ANY ((ARRAY['unbilled'::character varying, 'invoiced'::character varying, 'partially_paid'::character varying, 'paid'::character varying, 'disputed'::character varying])::text[]))),
-    CONSTRAINT po_physical_status_chk CHECK (((physical_status)::text = ANY ((ARRAY['draft'::character varying, 'sent'::character varying, 'acknowledged'::character varying, 'shipped'::character varying, 'in_transit'::character varying, 'arrived'::character varying, 'receiving'::character varying, 'received'::character varying, 'cancelled'::character varying, 'short_closed'::character varying])::text[]))),
+    CONSTRAINT po_physical_status_chk CHECK (((physical_status)::text = ANY ((ARRAY['draft'::character varying, 'placed'::character varying, 'sent'::character varying, 'acknowledged'::character varying, 'shipped'::character varying, 'in_transit'::character varying, 'arrived'::character varying, 'receiving'::character varying, 'received'::character varying, 'cancelled'::character varying, 'short_closed'::character varying])::text[]))),
     CONSTRAINT purchase_orders_currency_usd_chk CHECK (((currency)::text = 'USD'::text))
 );
 
@@ -63752,6 +63753,13 @@ CREATE UNIQUE INDEX po_dispatch_external_delivered_once ON procurement.po_dispat
 --
 
 CREATE UNIQUE INDEX po_dispatch_resolution_once ON procurement.po_dispatch_actions USING btree (email_id) WHERE (kind = ANY (ARRAY['resolve_sent'::text, 'resolve_failed'::text]));
+
+
+--
+-- Name: po_dispatch_skip_once; Type: INDEX; Schema: procurement; Owner: -
+--
+
+CREATE UNIQUE INDEX po_dispatch_skip_once ON procurement.po_dispatch_actions USING btree (purchase_order_id) WHERE (kind = 'skip_sending'::text);
 
 
 --
