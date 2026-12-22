@@ -1,8 +1,27 @@
 # Dropship launch record · Stage 0
 
-## G02 · Paid onboarding on cardshellz.io · 22 December 2026
+## G02 · Two-store testing and reconnect protection · 22 December 2026
 
-**In progress on [#2249](https://github.com/cardshellz/Echelon/pull/2249).**
+[Echelon #2249](https://github.com/cardshellz/Echelon/pull/2249) deployed as v3717.
+The merge tree matched the revision with 65 successful GitHub jobs.
+Read-only checks confirmed the receipt primary key, unique platform index,
+both capacity triggers and removal of the prior single-store index.
+
+The owner will purchase the ordinary paid membership and handle live orders
+after engineering is ready. The new testing allowance covers one eBay and
+one Shopify store. A development shop occupies the Shopify position. It
+may receive test listings, but its test receipts cannot authorize a charge,
+shipment or cancellation. Do not use the Club app for vendor installs.
+
+**After testing, before launch · B04** — Reduce the included allowance to
+one store per plan and offer a second store for a monthly fee. Confirm the
+price, renewal, cancellation and transition for vendors with two stores.
+Never enroll a vendor automatically, remove a live connection to fit a
+lower limit or change a plan before resolving its pending orders.
+
+## Historical paid onboarding check on cardshellz.io · 22 December 2026
+
+**At the time of [#2249](https://github.com/cardshellz/Echelon/pull/2249).**
 The owner will purchase a normal .ops membership and test after the backend
 is ready. There is no manual membership grant, automatic account activation
 or live payment in this change. Earlier hosting experiments below are archived.
@@ -17,7 +36,7 @@ or live payment in this change. Earlier hosting experiments below are archived.
   [Redelivery coverage](../../server/modules/dropship/__tests__/integration/dropship-direct-subscription.integration.test.ts)
   checks that recovery keeps one paid term and retires the prior term once.
 * **Stores.** The [published design](../../DROPSHIP-V2-CONSOLIDATED-DESIGN.md#L158)
-  allows one active store per standard membership. The [capacity constraint](../../migrations/900000095000022490002_dropship_store_capacity.sql)
+  originally allowed one active store per standard membership. The [capacity constraint](../../migrations/900000095000022490002_dropship_store_capacity.sql)
   serializes connections against the existing allowance. It grants no extra
   slots. When an account has more than one allowed store, the catalog sends
   the preview and publish requests to the explicitly selected destination.

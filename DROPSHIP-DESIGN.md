@@ -217,7 +217,7 @@ The canonical order ingestion idempotency key remains `(Dropship channel_id, ext
 
 ### 4.0.1 Vendor Store Connection Model
 
-For MVP, each dropship subscription includes **one connected vendor store/account**. That store may be eBay or Shopify at launch. Later, Card Shellz can offer additional connected stores/accounts as a paid add-on.
+During testing each paid subscription includes **one eBay store and one Shopify store**. After testing, include one store of the vendor's choice and offer the second for a monthly fee. See B04 in the release worklist before changing billing or reducing existing allowances.
 
 The data model should still be store-connection aware rather than hardcoding a single eBay account directly on the vendor record. Store connection records should include:
 - `vendor_id`
@@ -226,12 +226,7 @@ The data model should still be store-connection aware rather than hardcoding a s
 - OAuth/token/config fields as needed
 - status
 
-MVP policy: enforce one active store connection per subscription/vendor. Future policy: allow multiple active store connections when a paid add-on is enabled.
-
-Connection limits should be entitlement/config driven, not hardcoded:
-- `included_store_connections = 1` for MVP
-- `extra_store_connections_allowed = false` for MVP
-- future paid add-on can increase the allowed active connection count without schema surgery
+Use the stored allowance for each vendor. The testing default is two. Confirm monthly pricing, consent, cancellation and transition for existing stores before moving to one included connection and one optional add-on.
 
 
 ### 4.0.2 Store Token Security and Health

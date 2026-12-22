@@ -48,7 +48,7 @@ Required capabilities:
 
 - Shellz Club SSO into Card Shellz .ops.
 - `.ops` membership entitlement.
-- One active store connection per `.ops` membership.
+- During testing each paid `.ops` membership includes one eBay and one Shopify connection.
 - eBay and Shopify store connection support.
 - Admin-defined dropship catalog.
 - Vendor product/category/catalog selection within the exposed catalog.
@@ -155,8 +155,12 @@ Launch platforms:
 Store connection rules:
 
 - Vendor stores are modeled as `dropship_store_connections`.
-- One active store connection is allowed per `.ops` membership at launch.
-- Future multi-store support is driven by entitlement/add-on configuration.
+- During testing the standard allowance is two connections, one per platform. Both may be live.
+- After testing, include one store per plan and offer the second for a monthly fee.
+  Track the change under B04 before launch. Set the price and obtain express
+  opt-in before billing. For two connected stores, require a choice of primary
+  store and resolve outstanding orders and listings before reducing capacity.
+  No timer, automatic fee or automatic disconnect is part of the testing policy.
 - Store connections hold platform, external account identity, OAuth/secrets references, token health, setup state, disconnect state, and sync timestamps.
 
 Store disconnect policy:
@@ -920,7 +924,7 @@ Launch does not include:
 
 - Standalone Echelon vendor passwords.
 - Vendor content editing for title/description/images.
-- Multiple active store connections per membership.
+- More than one store on the same platform.
 - Per-vendor allocation limits by default.
 - SMS notifications.
 - Self-service vendor API keys.
