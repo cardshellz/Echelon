@@ -35,7 +35,7 @@ const fixture = `
   beforeAll(async () => {
     database = await createInventoryCutoverTestDatabase(url, disposable, fixture);
     migration = await readFile(new URL(
-      "../../../../../migrations/900000096000022560001_shipment_amendment_retry_scope.sql", import.meta.url,
+      "../../../../../migrations/900000096000022570001_shipment_amendment_retry_scope.sql", import.meta.url,
     ), "utf8");
   });
   afterAll(async () => { await database?.close(); });
