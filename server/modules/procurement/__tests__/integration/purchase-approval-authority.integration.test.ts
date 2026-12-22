@@ -787,6 +787,23 @@ databaseTests.sequential("purchase approval authority PostgreSQL owner and HTTP 
       expect(await mail()).toEqual([]);
     });
 
+    it("never reprices an existing charge when no tier is configured", async () => {
+      await pool.query(`UPDATE inventory.warehouse_settings SET require_approval=false;
+        INSERT INTO identity.auth_permissions(id,resource,action,category) VALUES(11,'purchasing','view','purchasing');
+        INSERT INTO identity.auth_role_permissions(id,role_id,permission_id) VALUES(20,1,11);
+        UPDATE procurement.purchase_orders SET status='approved', approval_tier_id=NULL, subtotal_cents=9999, total_cents=9999;
+        UPDATE procurement.purchase_order_lines SET line_type='fee', description='Supplier fee', product_id=NULL,
+          pricing_basis='not_applicable', quoted_unit_cost_mills=NULL, line_total_cents=9999 WHERE id=11`);
+      const review = await service.supplierDispatch.review(1, "admin-user");
+      expect(review.canSkipSending).toBe(true);
+      const before = await evidence();
+      expect(await submit(command(review.reviewVersion))).toMatchObject({
+        status: 409, body: { details: { code: "PO_PLACEMENT_AMOUNTS_CHANGED" } },
+      });
+      expect(await evidence()).toEqual(before);
+      expect(await actions()).toEqual([]);
+    });
+
     it("rolls back the skip if the current tier no longer matches the approved terms", async () => {
       const review = await reviewApproved();
       const before = await evidence();

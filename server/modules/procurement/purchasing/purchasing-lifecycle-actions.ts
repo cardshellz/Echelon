@@ -305,7 +305,7 @@ export function createPurchasingLifecycleActions(
   ): Promise<void> {
     const economics = await lockLifecycleEconomics(tx, poId, {
       status: "approved", updatedAtMs: updatedAt.getTime(),
-    });
+    }, "require_exact");
     const { po } = economics;
     if (po.status !== "approved" || po.physicalStatus !== "draft" || po.sentToVendorAt != null || po.vendorAckDate != null) {
       throw new PurchasingError("Review the current order before skipping sending.", 409, { code: "PO_LIFECYCLE_CONFLICT" });
@@ -317,7 +317,7 @@ export function createPurchasingLifecycleActions(
       throw new PurchasingError("Review the current approval before skipping sending.", 409, { code: "PO_SKIP_APPROVAL_REQUIRED" });
     }
     await updateLockedLifecycleHeader(tx, economics, {
-      ...lifecycleTotalsPatch(economics), status: "placed", physicalStatus: "placed", updatedBy: actorId,
+      status: "placed", physicalStatus: "placed", updatedBy: actorId,
     });
     await writeLifecycleAuditTx(tx, poId, [
       { fromStatus: "approved", toStatus: "placed", notes: "Order already placed. PO sending skipped." },

@@ -51,6 +51,13 @@ export async function readDispatchHeader(tx: Tx, poId: number, lock: boolean) {
   }).parse(result.rows[0]);
 }
 
+// Catalog synchronization can update a line without touching the PO header.
+// Take locks in the same order as the lifecycle writer before reading terms.
+export async function lockPlacementLines(tx: Tx, poId: number): Promise<void> {
+  await tx.execute(sql`SELECT id FROM procurement.purchase_order_lines
+    WHERE purchase_order_id=${poId} ORDER BY id FOR UPDATE`);
+}
+
 export async function hasPendingDispatch(tx: Tx, poId: number, excludingEmailId?: number): Promise<boolean> {
   // Reading without a tuple lock avoids waiting on provider finalization that
   // already holds the outbox row. The PO lock serializes new requests/resolutions.

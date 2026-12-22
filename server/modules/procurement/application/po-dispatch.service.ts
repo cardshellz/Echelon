@@ -3,7 +3,7 @@ import { supplierDispatchCommand, supplierDispatchKey, supplierDispatchReview, t
 import { z } from "zod";
 import { canPrepareSupplierDispatch, canSkipSupplierDispatch, dispatchFingerprint, hasPriorSupplierDispatch, requiredDispatchIntent,
   sameApprovedTerms } from "../domain/po-dispatch";
-import { appendDispatchAction, hasPendingDispatch, readDispatchAction, readDispatchDocument, readDispatchedHtml,
+import { appendDispatchAction, hasPendingDispatch, lockPlacementLines, readDispatchAction, readDispatchDocument, readDispatchedHtml,
   readDispatchHeader, readDispatchHistory, readEmailDispatchBinding, storeDispatchDocument } from "../infrastructure/po-dispatch.repository";
 import { loadSupplierPoDocumentSource } from "../infrastructure/supplier-po-document.repository";
 import { PurchasingError, type PurchasingBaseContext } from "../purchasing/purchasing.types";
@@ -216,6 +216,7 @@ export function createSupplierDispatch(ctx: PurchasingBaseContext, transition: T
         }
         return { receipt: existing.receipt, replayed: true };
       }
+      if (command.kind === "skip_sending") await lockPlacementLines(tx, poId);
       const { review, current, saved } = await reviewInTransaction(tx, poId, header);
       if (review.reviewVersion !== command.reviewVersion) conflict("The order or dispatch history changed. Review it again.");
       const action = { poId, actorId, key, hash, kind: command.kind };

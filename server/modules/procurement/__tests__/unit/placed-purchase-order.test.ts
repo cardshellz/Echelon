@@ -1,6 +1,7 @@
 import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it } from "vitest";
+import { canOfferWorkspaceReceipt } from "@shared/procurement/workspace";
 import { costFingerprint } from "../../../inventory/cost-evidence-values.api";
 import { reviewSupplierChange } from "../../application/po-supplier-review";
 import { fetchInFlightPoAgingRows } from "../../infrastructure/in-flight-po-aging.repository";
@@ -9,6 +10,18 @@ import { readPurchasePlanningSupply } from "../../infrastructure/purchase-planni
 import { CANCELLABLE_FROM, VOIDABLE_FROM } from "../../purchasing/purchasing.types";
 
 describe("existing orders recorded without dispatch", () => {
+  it.each([
+    ["approved", "draft", 100, false],
+    ["placed", "placed", 100, true],
+    ["placed", "shipped", 100, true],
+    ["placed", "placed", null, false],
+    ["placed", "placed", 0, false],
+    ["placed", "cancelled", 100, false],
+    ["placed", "short_closed", 100, false],
+  ] as const)("checks receipt availability for %s / %s with %s open", (status, physicalStatus, open, allowed) => {
+    expect(canOfferWorkspaceReceipt({ status, physicalStatus }, open)).toBe(allowed);
+  });
+
   it("requires a void instead of ordinary cancellation", () => {
     expect(CANCELLABLE_FROM.has("placed")).toBe(false);
     expect(VOIDABLE_FROM.has("placed")).toBe(true);
