@@ -41,6 +41,19 @@ checks passed. The first full run had three callback fixture failures.
 The corrected suite supplies the post-connect provider and asserts that
 the callback uses the exact saved grant.
 
+**Readiness follow-up.** The configured channel and membership binding
+matched. The catalog is available. The QA vendor had zero ready stores,
+no selection, no active backup card and no ready auto-reload.
+[Preview is available during onboarding](../../shared/dropship/listing-access.ts).
+[Live activation](../../server/modules/dropship/application/dropship-vendor-provisioning-service.ts)
+requires these steps. Do not publish to eBay as a dry run.
+
+GitHub identified new hard-coded UI colors and three eBay-only source
+expectations. The corrected revision passed the design guard, all 2,991
+catalog contract tests and 571 preflight checks locally. Both new database
+suites are in the isolation manifest. Only the Dropship module owns the new
+receipt table. Desktop and mobile checks passed 30 onboarding and order cases.
+
 ## Previous G02 rehearsal · Vendor login and Shopify setup · 22 December 2026
 
 **Open.** [Echelon #2248](https://github.com/cardshellz/Echelon/pull/2248)

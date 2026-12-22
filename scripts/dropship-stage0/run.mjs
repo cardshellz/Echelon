@@ -29,8 +29,6 @@ const required = [
   "server/modules/dropship/__tests__/unit/dropship-shopify-order-webhook.routes.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-shopify-test-order-verifier.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-store-connection-capacity.test.ts",
-  "server/modules/dropship/__tests__/integration/dropship-shopify-test-order.integration.test.ts",
-  "server/modules/dropship/__tests__/integration/dropship-store-capacity.integration.test.ts",
   "server/modules/dropship/__tests__/integration/dropship-product-cost.integration.test.ts",
   "server/__tests__/unit/dropship-sso-and-entitlement-guard.test.ts",
   "server/modules/dropship/__tests__/unit/dropship-sandbox-callbacks.routes.test.ts",

@@ -13,7 +13,7 @@ export function ShopifyTestReceipts({ panel, refreshing, onRefresh }: ShopifyTes
   const parsed = shopifyTestReceiptPanelSchema.safeParse(panel);
   const receipts = parsed.success && parsed.data.status === "available" ? parsed.data.orders : null;
   return (
-    <section aria-labelledby="shopify-test-title" className="mt-5 rounded-md border border-violet-200 bg-violet-50 text-sm text-zinc-900">
+    <section aria-labelledby="shopify-test-title" className="mt-5 rounded-md border border-primary/30 bg-primary/5 text-sm text-foreground">
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-4">
         <h2 id="shopify-test-title" className="text-base font-semibold">Shopify test receipts</h2>
         <Button type="button" size="sm" variant="outline" disabled={refreshing} onClick={onRefresh}>
@@ -21,21 +21,21 @@ export function ShopifyTestReceipts({ panel, refreshing, onRefresh }: ShopifyTes
           {refreshing ? "Refreshing…" : "Refresh receipts"}
         </Button>
       </div>
-      <p className="px-4 pb-4 pt-1 text-zinc-700">
+      <p className="px-4 pb-4 pt-1 text-foreground">
         These tests never charge your wallet or ship products. Filters and totals apply only to live orders.
       </p>
       {receipts === null ? (
-        <p role="alert" className="border-t border-violet-200 p-4">Test receipts are unavailable. Refresh to try again.</p>
+        <p role="alert" className="border-t border-border p-4">Test receipts are unavailable. Refresh to try again.</p>
       ) : receipts.length === 0 ? (
-        <p role="status" className="border-t border-violet-200 p-4">No Shopify test orders received yet.</p>
+        <p role="status" className="border-t border-border p-4">No Shopify test orders received yet.</p>
       ) : (
-        <ul aria-label="Recent test receipts" tabIndex={0} className="max-h-80 divide-y divide-violet-100 overflow-y-auto rounded-b-md border-t border-violet-200 bg-white">
+        <ul aria-label="Recent test receipts" tabIndex={0} className="max-h-80 divide-y divide-border overflow-y-auto rounded-b-md border-t border-border bg-card text-card-foreground">
           {receipts.map(receipt => (
             <li key={`${receipt.storeConnectionId}:${receipt.externalOrderId}`} className="grid gap-2 p-4 [overflow-wrap:anywhere] sm:grid-cols-2">
               <div>
                 <p className="font-medium">Shopify order ID {receipt.externalOrderId.split("/").at(-1)}</p>
                 <p>{receipt.shopDomain}</p>
-                <p className="text-zinc-600">Received <time dateTime={receipt.receivedAt}>{formatDateTime(receipt.receivedAt)}</time></p>
+                <p className="text-muted-foreground">Received <time dateTime={receipt.receivedAt}>{formatDateTime(receipt.receivedAt)}</time></p>
               </div>
               <ul className="space-y-1">
                 {receipt.lines.map((line, index) => (

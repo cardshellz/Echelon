@@ -349,7 +349,7 @@ function DropshipPortalCatalogPage() {
         />
 
         {storeReady && <div className="mt-4">
-          <ListingIntentChanges key={selectedStoreConnectionIdNumber} scope={{ kind: "dropship", storeConnectionId: selectedStoreConnectionIdNumber }}
+          <ListingIntentChanges key={`listing-intent-${selectedStoreConnectionIdNumber}`} scope={{ kind: "dropship", storeConnectionId: selectedStoreConnectionIdNumber }}
             canEdit={pushAccessNotice === null}
             onReview={row => {
               const link = row.last_error_resolution ? listingAccessLink(row.last_error_resolution) : null;
@@ -429,7 +429,7 @@ function DropshipPortalCatalogPage() {
         {activeStep === "setup" && (
           <>
             {shopify && (
-              <section className="mt-5 rounded-md border bg-white p-4" data-testid="catalog-shopify-setup">
+              <section className="mt-5 rounded-md border bg-card p-4 text-card-foreground" data-testid="catalog-shopify-setup">
                 <h2 className="text-lg font-semibold">Shopify · {selectedStoreName}</h2>
                 <p className="mt-2 text-sm">New Shopify connections send drafts by default. Use Check listings on the Publish step to review this store before publishing.</p>
               </section>
@@ -470,7 +470,7 @@ function DropshipPortalCatalogPage() {
           <>
             <CatalogStepIntro step="publish" detail={storeReady ? PUBLISH_WORDS.stepIntro(selectedStoreName) : null} />
             {needsChoice ? <p role="status" className="mt-4">Choose a store above before checking or publishing listings.</p> : <PublishStep
-              key={selectedStoreConnectionIdNumber}
+              key={`publish-${selectedStoreConnectionIdNumber}`}
               shopify={shopify}
               storeReady={storeReady}
               storeConnectionId={selectedStoreConnectionIdNumber}

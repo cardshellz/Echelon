@@ -572,7 +572,8 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
         <Button
           type="button"
           variant={platform === "ebay" ? "default" : "outline"}
-          className={platform === "ebay" ? "h-11 gap-2 bg-[#C060E0] hover:bg-[#a94bc9]" : "h-11 gap-2"}
+          className="h-11 gap-2"
+          aria-pressed={platform === "ebay"}
           disabled={!ebaySelectable || pendingAction !== null}
           onClick={() => selectPlatform("ebay")}
         >
@@ -583,7 +584,8 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
         <Button
           type="button"
           variant={platform === "shopify" ? "default" : "outline"}
-          className={platform === "shopify" ? "h-11 gap-2 bg-[#C060E0] hover:bg-[#a94bc9]" : "h-11 gap-2"}
+          className="h-11 gap-2"
+          aria-pressed={platform === "shopify"}
           disabled={!shopifySelectable || pendingAction !== null}
           onClick={() => selectPlatform("shopify")}
         >
