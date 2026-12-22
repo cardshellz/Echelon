@@ -81,6 +81,40 @@ describe("dropship marketplace listing push providers", () => {
     expect(credentials.authFailures).toHaveLength(0);
   });
 
+  it.each([false, true])("checks the development plan before Shopify productSet (development %s)", async development => {
+    const now = new Date("2026-12-22T00:00:00Z");
+    const credential: DropshipMarketplaceStoreCredentials = {
+      ...shopifyCredential(), externalAccountId: "20", externalAccountIdentityScheme: "provider_user_id",
+      providerEnvironment: "production", externalAccountVerifiedAt: now, config: { tokenMetadata: { partnerDevelopment: true } },
+    };
+    const credentials = new FakeCredentialRepository(credential);
+    const fetcher = new FakeFetch([
+      jsonResponse({ data: { shop: {
+        id: "gid://shopify/Shop/20", myshopifyDomain: credential.shopDomain, plan: { partnerDevelopment: development },
+      } } }),
+      jsonResponse({ data: { productSet: {
+        product: { id: "gid://shopify/Product/900", variants: { nodes: [{ id: "gid://shopify/ProductVariant/901", sku: "SKU-101" }] } },
+        userErrors: [],
+      } } }),
+    ]);
+    const provider = new ShopifyDropshipListingPushProvider(credentials, fetcher.fetch, { now: () => now });
+    vi.stubEnv("DROPSHIP_SHOPIFY_TEST_STORE", `10:${credential.shopDomain}:20`);
+    try {
+      const push = provider.pushListing(makeRequest({ platform: "shopify" }));
+      if (development) {
+        await expect(push).resolves.toMatchObject({ status: "created" });
+        expect(String(fetcher.calls[1].init.body)).toContain("productSet");
+      } else {
+        await expect(push).rejects.toMatchObject({ code: "DROPSHIP_SHOPIFY_WRITE_TARGET_INVALID" });
+      }
+      expect(fetcher.calls).toHaveLength(development ? 2 : 1);
+      expect(String(fetcher.calls[0].init.body)).toContain("partnerDevelopment");
+      expect(credentials.authFailures).toHaveLength(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("pushes Shopify listings through GraphQL productSet using deterministic money strings", async () => {
     const credentials = new FakeCredentialRepository(shopifyCredential());
     const fetcher = new FakeFetch([

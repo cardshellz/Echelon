@@ -1,5 +1,6 @@
 import { DropshipError } from "../domain/errors";
 import { loadShopifyCredential } from "./dropship-shopify-credential";
+import { assertShopifyOperationalStore } from "./dropship-shopify-write-guard";
 import type {
   DropshipMarketplaceTrackingProvider,
   DropshipMarketplaceTrackingRequest,
@@ -96,6 +97,7 @@ export class ShopifyDropshipMarketplaceTrackingProvider implements DropshipMarke
   ): Promise<DropshipMarketplaceTrackingResult> {
     const requestedLineItems = normalizeRequestedLineItems(input);
     const credential = await loadShopifyCredential(this.credentials, input);
+    assertShopifyOperationalStore(credential);
     const config = parseShopifyTrackingConfig(credential.config);
     const orderId = toShopifyOrderGid(input.externalOrderId);
 

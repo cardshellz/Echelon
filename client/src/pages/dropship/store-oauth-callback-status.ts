@@ -29,23 +29,27 @@ export function storeOAuthCallbackMessage(
 
   switch (status.errorCode) {
     case "DROPSHIP_STORE_OAUTH_ACCOUNT_MISMATCH":
+      // The callback has no platform. Another connected store cannot identify the attempted authorization.
+      return "That account does not match the selected store. Sign in to the original account and try again.";
+    case "DROPSHIP_STORE_CONNECTION_LIMIT_REACHED":
+      return "Check your store connections in Settings. Each platform can have one store within your plan limit.";
     case "DROPSHIP_STORE_OAUTH_LEGACY_ACCOUNT_MISMATCH":
       return `The authorization was not saved because a different eBay account was used. Sign in to ${storeTarget}, or choose Change eBay store if you intended to replace it.`;
     case "DROPSHIP_STORE_OAUTH_ENVIRONMENT_MISMATCH":
     case "DROPSHIP_STORE_OAUTH_IDENTITY_SCHEME_MISMATCH":
-      return "The authorization was not saved because eBay returned an incompatible account identity. Retry once, then contact support if the problem continues.";
+      return "The marketplace returned an incompatible account identity. Retry once, then contact support if the problem continues.";
     case "DROPSHIP_STORE_OAUTH_DECLINED":
-      return "eBay authorization was cancelled. No connection changes were saved.";
+      return "Store authorization was cancelled. No connection changes were saved.";
     case "DROPSHIP_EBAY_TOKEN_EXCHANGE_FAILED":
     case "DROPSHIP_EBAY_STABLE_ACCOUNT_ID_REQUIRED":
       return "eBay did not complete account authorization. No connection changes were saved; retry the authorization.";
     case "DROPSHIP_OAUTH_STATE_EXPIRED":
-      return "The eBay authorization request expired. Start the authorization again.";
+      return "The store authorization request expired. Start the authorization again.";
     case "DROPSHIP_INVALID_OAUTH_STATE":
     case "DROPSHIP_STORE_OAUTH_STATE_MISMATCH":
     case "DROPSHIP_STORE_OAUTH_TARGET_REQUIRED":
     case "DROPSHIP_STORE_OAUTH_TARGET_UNEXPECTED":
-      return "The eBay authorization request could not be verified. Start the authorization again.";
+      return "The store authorization request could not be verified. Start the authorization again.";
     case "DROPSHIP_STORE_OAUTH_TARGET_MISMATCH":
     case "DROPSHIP_STORE_OAUTH_TARGET_CHANGED":
       return "The authorization was not saved because the selected store connection changed or is no longer available. Refresh the page and start again from that store's card.";

@@ -112,6 +112,22 @@ describe("Shopify withdrawal", () => {
     expect(authorize).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])("checks current development identity before authorizing withdrawal (development %s)", async development => {
+    const proof = { data: { shop: { ...shop, plan: { partnerDevelopment: development } } } };
+    const { credentials, authorize, fetchImpl, bodies } = harness(view(), proof, success, view(draft));
+    credentials.loadForStoreConnection.mockResolvedValue({
+      ...credential, config: { tokenMetadata: { partnerDevelopment: true } },
+    });
+    const provider = new ShopifyWithdrawalProvider({
+      credentials, fetchImpl, now: () => now,
+      env: { DROPSHIP_SHOPIFY_TEST_STORE: `2:${target.shopDomain}:${target.accountId}` },
+    });
+    expect((await provider.withdraw(target, authorize)).kind).toBe(development ? "confirmed" : "review");
+    expect(bodies()[1].query).toContain("plan { partnerDevelopment }");
+    expect(authorize).toHaveBeenCalledTimes(development ? 1 : 0);
+    expect(bodies().filter(body => body.query.includes("mutation"))).toHaveLength(development ? 1 : 0);
+  });
+
   it("honors a lost send claim and refuses credential rotation between inspection and authorization", async () => {
     const lost = harness(view());
     lost.authorize.mockResolvedValue(false);

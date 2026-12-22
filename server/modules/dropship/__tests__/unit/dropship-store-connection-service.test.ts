@@ -492,6 +492,12 @@ describe("Shopify vendor portal callback", () => {
     await expect(startConnection()).rejects.toMatchObject({ code: "DROPSHIP_SHOPIFY_SHOP_IDENTITY_INVALID" });
   });
 
+  it("never saves an unapproved development shop as a working production connection", async () => {
+    const { callback, repository } = await startConnection({ partnerDevelopment: true });
+    expect(await callback("member-1")).toBe(portal + "/settings?storeConnection=error&error=DROPSHIP_SHOPIFY_SHOP_IDENTITY_INVALID");
+    expect(repository.lastConnectInput).toBeNull();
+  });
+
   it("rechecks the approved vendor before exchanging a signed callback", async () => {
     vi.stubEnv("DROPSHIP_SHOPIFY_TEST_STORE", `10:${shop}:123`);
     const { callback, repository, providerFetch } = await startConnection({ partnerDevelopment: true });
@@ -624,6 +630,19 @@ describe("DropshipStoreConnectionService", () => {
 
     expect(stateSigner.lastPayload).toBeNull();
   });
+
+  it.each(["connected", "needs_reauth", "paused", "refresh_failed", "grace_period"] as const)(
+    "reserves the second slot for the other platform while eBay is %s", async status => {
+      vendorProvisioning.vendor = makeVendor({ includedStoreConnections: 2 });
+      repository.connections = [makeConnection({ platform: "ebay", status })];
+      await expect(service.startOAuth("member-1", { platform: "ebay" })).rejects.toMatchObject({
+        code: "DROPSHIP_STORE_CONNECTION_LIMIT_REACHED",
+      });
+      expect(ebayOAuthProvider.authorizationCalls).toHaveLength(0);
+      await expect(service.startOAuth("member-1", { platform: "shopify", shopDomain: "vendor-test" }))
+        .resolves.toMatchObject({ platform: "shopify" });
+    },
+  );
 
   it("allows OAuth to change an occupied same-platform store slot", async () => {
     repository.connections = [makeConnection({ storeConnectionId: 21, platform: "ebay", status: "connected" })];

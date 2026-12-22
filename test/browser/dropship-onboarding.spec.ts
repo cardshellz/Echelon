@@ -16,7 +16,10 @@ const EBAY_STORE = {
   orderProcessingConfig: { defaultWarehouseId: null }, createdAt: STAMP, updatedAt: STAMP,
 };
 
+const PREVIOUS_SELLER = { storeConnectionId: 12, externalAccountId: "previous-seller-id", externalDisplayName: "previous_seller" };
+
 interface StubState {
+  previousSellers?: Array<{ storeConnectionId: number; externalAccountId: string | null; externalDisplayName: string | null }>;
   includedLimit?: number;
   shopifyEnabled?: boolean;
   shopifyReady?: boolean;
@@ -44,7 +47,7 @@ function onboardingJson(state: StubState) {
       status: state.vendorStatus, entitlementStatus: "active", membershipGraceEndsAt: null, includedStoreConnections: includedLimit, standingReason: null, pausedAt: null },
     entitlement: { memberId: "m-1", cardShellzEmail: "vendor@example.com", status: "active", planId: "ops", planName: "Ops", subscriptionId: "sub-1", includesDropship: true, reasonCode: "active" },
     storeConnections: { activeCount: count, connectedCount: count, launchReadyConnectedCount: count,
-      credentialAttentionCount: 0, needsAttentionCount: 0, totalCount: count, includedLimit, canConnectStore: count < includedLimit,
+      credentialAttentionCount: 0, needsAttentionCount: 0, totalCount: count + (state.previousSellers?.length ?? 0), includedLimit, canConnectStore: count < includedLimit,
       enabledPlatforms: state.shopifyEnabled ? ["ebay", "shopify"] : ["ebay"] },
     catalog: { adminExposureRuleCount: state.catalogOpen ? 1 : 0, vendorSelectionRuleCount: state.selectionSaved ? 2 : 0, vendorSelectedItemCount: state.selectionSaved ? 2 : 0, adminCatalogAvailable: state.catalogOpen, hasVendorSelection: state.selectionSaved },
     wallet: { availableBalanceCents: 0, pendingBalanceCents: 0, activeFundingMethodCount: state.walletReady ? 1 : 0, activeStripeFundingMethodCount: state.walletReady ? 1 : 0,
@@ -92,6 +95,10 @@ async function setup(page: Page, initial: Partial<StubState> = {}) {
       const vendor = onboardingJson(state).vendor;
       const connections = [
         ...(state.storeReady ? [EBAY_STORE] : []),
+        ...(state.previousSellers ?? []).map(seller => ({
+          ...EBAY_STORE, ...seller, status: "disconnected", disconnectedAt: STAMP,
+          hasAccessToken: false, hasRefreshToken: false, launchReady: false,
+        })),
         ...(state.shopifyReady ? [{ ...EBAY_STORE, storeConnectionId: 2, platform: "shopify", externalAccountId: "123",
           externalDisplayName: "QA Shop", shopDomain: "qa.myshopify.com" }] : []),
       ];
@@ -112,6 +119,67 @@ async function setup(page: Page, initial: Partial<StubState> = {}) {
   await page.goto(HARNESS_PATH);
   return state;
 }
+
+test("reconnects only the chosen previous seller alongside Shopify through email verification", async ({ page }) => {
+  const state = await setup(page, {
+    includedLimit: 2, shopifyEnabled: true, shopifyReady: true, storeReady: false,
+    previousSellers: [
+      EBAY_STORE, PREVIOUS_SELLER,
+      { storeConnectionId: 13, externalAccountId: null, externalDisplayName: "unverified" },
+      { storeConnectionId: 14, externalAccountId: "unknown-name", externalDisplayName: null },
+    ],
+  });
+  await page.route("**/api/dropship/store-connections/oauth/start", route =>
+    route.fulfill({ json: { authorizationUrl: HARNESS_PATH + "#mock-ebay" } }));
+  await expect(page.getByText(/one eBay store and one Shopify store/)).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Reconnect / })).toHaveCount(2);
+  await expect(page.getByRole("button", { name: "Verify to connect eBay" })).toBeEnabled();
+  await page.getByRole("button", { name: "Reconnect previous_seller" }).click();
+  const confirmation = page.getByRole("alertdialog");
+  await expect(confirmation).toContainText("eBay account ID previous-seller-id");
+  await expect(confirmation).toContainText("verify that you are authorizing the account that owns previous_seller");
+  await confirmation.getByRole("button", { name: "Continue to eBay for previous_seller" }).click();
+  await expect(page.getByRole("button", { name: "Reconnect marz_cards" })).toHaveCount(0);
+  await page.locator("input[data-input-otp]").fill("123456");
+  const request = page.waitForRequest("**/api/dropship/store-connections/oauth/start");
+  await page.getByRole("button", { name: "Verify and reconnect previous_seller" }).click();
+  const payload = (await request).postDataJSON();
+  expect(payload).toMatchObject({ platform: "ebay", intent: "refresh_connection", storeConnectionId: 12 });
+  expect(payload).not.toHaveProperty("shopDomain");
+  expect(state.codesSent).toEqual(["connect_store"]);
+  expect(state.unexpected).toEqual([]); expect(state.errors).toEqual([]);
+});
+
+test("cancelling a reconnect leaves a new eBay authorization untargeted", async ({ page }) => {
+  const state = await setup(page, { storeReady: false, previousSellers: [PREVIOUS_SELLER], proofs: { connect_store: LIVE_PROOF } });
+  await page.route("**/api/dropship/store-connections/oauth/start", route =>
+    route.fulfill({ json: { authorizationUrl: HARNESS_PATH + "#mock-new" } }));
+  await page.getByRole("button", { name: "Reconnect previous_seller" }).click();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  const request = page.waitForRequest("**/api/dropship/store-connections/oauth/start");
+  await page.getByRole("button", { name: "Connect eBay", exact: true }).click();
+  const payload = (await request).postDataJSON();
+  expect(payload).toMatchObject({ platform: "ebay", intent: "connect" });
+  expect(payload).not.toHaveProperty("storeConnectionId");
+  expect(state.unexpected).toEqual([]); expect(state.errors).toEqual([]);
+});
+
+test("a previous eBay seller cannot use an occupied platform or exceed the included limit", async ({ page }) => {
+  const state = await setup(page, {
+    storeReady: false, includedLimit: 1, shopifyEnabled: true, shopifyReady: true, previousSellers: [PREVIOUS_SELLER],
+  });
+  await expect(page.getByRole("heading", { name: "Shopify connected" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "eBay", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Reconnect previous_seller" })).toHaveCount(0);
+  state.storeReady = true;
+  state.shopifyReady = false;
+  state.includedLimit = 2;
+  await page.reload();
+  await page.getByRole("button", { name: "eBay", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "eBay connected" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Reconnect previous_seller" })).toHaveCount(0);
+  expect(state.unexpected).toEqual([]); expect(state.errors).toEqual([]);
+});
 
 test("opens the other marketplace in a spare slot and clears verification when switching", async ({ page }) => {
   const state = await setup(page, { includedLimit: 2, shopifyEnabled: true });

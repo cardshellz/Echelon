@@ -599,11 +599,6 @@ export class DropshipStoreConnectionService {
       throw new DropshipError("DROPSHIP_STORE_OAUTH_VENDOR_MISMATCH", "Store authorization state does not match vendor.");
     }
 
-    await this.assertCanStartOAuth({
-      vendor,
-      platform,
-      intent,
-    });
     const targetState = requireOAuthTargetState(intent, state);
     const targetConnection = targetState.storeConnectionId !== null
       ? await this.loadOAuthTargetConnection({
@@ -620,6 +615,9 @@ export class DropshipStoreConnectionService {
       platform,
       now,
     });
+    // A successful connection occupies its platform. Check for a replay
+    // before reporting a competing grant, but always before code exchange.
+    await this.assertCanStartOAuth({ vendor, platform, intent });
 
     // Exchanging a code retires the old offline grant. Serialize it with
     // refresh until both token records are durable, then release before setup.
@@ -706,7 +704,10 @@ export class DropshipStoreConnectionService {
       });
       throw error;
     }
-    if (testTarget && (grant.externalAccountId !== testTarget.shopId || grant.tokenMetadata?.partnerDevelopment !== true)) {
+    // A development shop without a matching site pin would appear connected
+    // while its listings and order receipts are refused.
+    if ((testTarget && (grant.externalAccountId !== testTarget.shopId || grant.tokenMetadata?.partnerDevelopment !== true))
+      || (platform === "shopify" && grant.tokenMetadata?.partnerDevelopment === true && !verifySetup)) {
       throw new DropshipError("DROPSHIP_SHOPIFY_SHOP_IDENTITY_INVALID",
         "The approved development shop identity could not be verified.", { retryable: false });
     }
@@ -998,6 +999,15 @@ export class DropshipStoreConnectionService {
       return;
     }
 
+    if (input.intent === "connect" && activeConnectionCount > 0) {
+      // Avoid sending the vendor through consent for an occupied platform.
+      // The locked repository check still arbitrates simultaneous callbacks.
+      const connections = await this.deps.repository.listByVendorId(input.vendor.vendorId);
+      if (connections.some(store => store.platform === input.platform && store.status !== "disconnected")) {
+        throw new DropshipError("DROPSHIP_STORE_CONNECTION_LIMIT_REACHED",
+          "This platform already has a store. Reconnect it from Settings.", { platform: input.platform });
+      }
+    }
     if (input.intent !== "connect") {
       const canReconnectExistingConnection = await this.deps.repository.hasReconnectableConnection({
         vendorId: input.vendor.vendorId,

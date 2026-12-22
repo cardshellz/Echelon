@@ -389,6 +389,15 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
   const platform = chosenPlatform ?? available[0] ?? reconnectableConnections[0]?.platform ?? "ebay";
   const canConnectStore = available.includes(platform);
   const selectedPlatformConnection = reconnectableConnections.find(connection => connection.platform === platform) ?? null;
+  // Historical sellers are explicit refresh targets only. Never select one for a new connection.
+  const disconnectedSellers = platform === "ebay" && canConnectStore
+    ? connections.filter(connection => connection.platform === "ebay"
+      && connection.vendorId === onboarding.vendor.vendorId
+      && connection.status === "disconnected"
+      && connection.externalAccountId?.trim()
+      && connection.externalDisplayName?.trim())
+    : [];
+  const oauthTargets = [...reconnectableConnections, ...disconnectedSellers];
   const canReconnectSelectedPlatform = selectedPlatformConnection !== null;
   const canStartStoreOAuth = canConnectStore || canReconnectSelectedPlatform;
   const platformName = storePlatformName(platform);
@@ -397,10 +406,12 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
   const activeOAuthTargetStoreConnectionId = emailCodeSent
     ? oauthTargetStoreConnectionId
     : selectedPlatformConnection?.storeConnectionId ?? null;
+  const activeTarget = oauthTargets.find(connection => connection.storeConnectionId === activeOAuthTargetStoreConnectionId
+    && connection.platform === platform);
   const confirmationConnection = oauthConfirmation === null
     ? null
-    : reconnectableConnections.find((connection) => (
-        connection.storeConnectionId === oauthConfirmation.storeConnectionId
+    : oauthTargets.find((connection) => (
+        connection.storeConnectionId === oauthConfirmation.storeConnectionId && connection.platform === platform
       )) ?? null;
   const selectedShopifyDomain = platform === "shopify"
     ? shopDomain.trim() || selectedPlatformConnection?.shopDomain || ""
@@ -470,7 +481,7 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
     setOauthIntent(requestedIntent);
     setOauthTargetStoreConnectionId(requestedStoreConnectionId);
     if (requestedIntent !== "connect") {
-      const target = reconnectableConnections.find((connection) => (
+      const target = oauthTargets.find((connection) => (
         connection.storeConnectionId === requestedStoreConnectionId
         && connection.platform === platform
       ));
@@ -600,6 +611,12 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
         </Button>
       </div>
 
+      {shopifySelectable && ebaySelectable && onboarding.storeConnections.includedLimit >= 2 && (
+        <p className="mt-3 text-sm text-zinc-600">
+          You can connect one eBay store and one Shopify store. Choose a marketplace to manage it.
+        </p>
+      )}
+
       {!canConnectStore && occupiedConnection && !canReconnectSelectedPlatform && (
         <p className="mt-3 text-sm text-zinc-500">
           Check the connection status in Settings before authorizing a store.
@@ -617,6 +634,27 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
             placeholder={selectedPlatformConnection?.shopDomain || "store-name.myshopify.com"}
             className="h-11"
           />
+        </div>
+      )}
+
+      {disconnectedSellers.length > 0 && !emailCodeSent && (
+        <div className="mt-4 space-y-3 rounded-md border border-zinc-200 p-4 text-sm">
+          <p>To reconnect a previous store, sign in to eBay with the same seller account.</p>
+          {disconnectedSellers.map(seller => (
+            <div key={seller.storeConnectionId} className="space-y-1">
+              <Button
+                type="button"
+                variant="outline"
+                className="h-auto w-full whitespace-normal break-all"
+                disabled={pendingAction !== null}
+                onClick={() => requestOAuth("refresh_connection", seller.storeConnectionId)}
+              >
+                Reconnect {connectionDisplayName(seller)}
+              </Button>
+              <p className="break-all text-xs text-zinc-500">eBay account ID {seller.externalAccountId}</p>
+            </div>
+          ))}
+          <p>For a new seller account, use Connect eBay below.</p>
         </div>
       )}
 
@@ -677,9 +715,7 @@ function StoreConnectPanel({ onboarding }: { onboarding: DropshipOnboardingState
           intent: activeOAuthIntent,
           pendingAction,
           platform,
-          targetStoreName: selectedPlatformConnection === null
-            ? null
-            : connectionDisplayName(selectedPlatformConnection),
+          targetStoreName: activeTarget ? connectionDisplayName(activeTarget) : null,
         })}
       </Button>
       {selectedPlatformConnection && !emailCodeSent && (

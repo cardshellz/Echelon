@@ -140,7 +140,7 @@ describe("vendor labels: store connection", () => {
     expect(vendorStoreReadinessDetail({ ...connection, hasAccessToken: false })).toBe("Reconnect your eBay store.");
     expect(vendorStoreReadinessDetail({ ...connection, setupStatus: "pending" })).toBe("eBay setup: setting up");
     expect(vendorStoreReadinessDetail({ ...connection, status: "grace_period" })).toBe("Disconnecting soon");
-    // Shopify has no refresh token, and needs none.
+    // Legacy Shopify connections may have a non-expiring access token.
     expect(vendorStoreConnectionLine({ ...connection, platform: "shopify", hasRefreshToken: false, launchReady: false }))
       .toBe("Shopify connection: Still setting up");
   });
@@ -158,7 +158,7 @@ describe("vendor labels: store connection", () => {
       expect(words, blocker).toMatch(/\.$/);
       expect(words, blocker).not.toMatch(/_|Token|Stripe|Entitlement|Setup Pending/);
     }
-    expect(vendorSettingsBlockerLabel("store_refresh_token_required")).toBe("Reconnect your eBay store.");
+    expect(vendorSettingsBlockerLabel("store_refresh_token_required")).toBe("Reconnect your store.");
   });
 
   it("shows no raw message for a setup check it does not know", () => {

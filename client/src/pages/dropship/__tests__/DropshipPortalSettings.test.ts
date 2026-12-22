@@ -102,6 +102,34 @@ describe("DropshipPortalSettings store lifecycle actions", () => {
     expect(markup.includes("Connect another store")).toBe(show);
   });
 
+  it.each([
+    ["ebay", 2, true, "Shopify"],
+    ["shopify", 2, true, "eBay"],
+    ["ebay", 1, true, null],
+    ["shopify", 2, false, null],
+  ] as const)("names only the available second platform for %s, limit %i, can connect %s", async (platform, includedLimit, canConnectStore, other) => {
+    vi.stubGlobal("React", React);
+    const { StoreConnectionsPanel } = await import("../DropshipPortalSettings");
+    const panel = React.createElement(StoreConnectionsPanel, {
+      enabledPlatforms: ["ebay", "shopify"], includedLimit, canConnectStore,
+      result: {
+        vendor: {
+          vendorId: 10, memberId: "ten", status: "active", entitlementStatus: "active",
+          businessName: null, email: null, phone: null, contactName: null,
+          includedStoreConnections: 2, membershipGraceEndsAt: null,
+        },
+        connections: [{ ...makeConnection("connected"), platform }], setupChecksByConnectionId: {},
+      },
+      disconnectTargetId: null, emailChallengeAction: null, isLoading: false,
+      pendingStoreAction: null, onDisconnect: vi.fn(), onReauthorize: vi.fn(),
+      reauthorizeIntent: "refresh_connection", reauthorizeTargetId: null,
+    });
+    const markup = renderToStaticMarkup(React.createElement(Router, { ssrPath: "/settings", children: panel }));
+    expect(markup.includes("Connect another store")).toBe(other !== null);
+    if (other) expect(markup).toContain(`Your plan also includes one ${other} store.`);
+    else expect(markup).not.toContain("Your plan also includes");
+  });
+
   it("allows both launch-ready platforms to refresh newly requested OAuth permissions", async () => {
     vi.stubGlobal("React", React);
     const { canRefreshStoreConnection } = await import("../DropshipPortalSettings");

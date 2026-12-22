@@ -7,6 +7,7 @@ import {
 import type { DropshipSourcePlatform } from "../../../../shared/schema/dropship.schema";
 import { DropshipError } from "../domain/errors";
 import { vendorOrderAdmissionFor } from "../domain/vendor-standing";
+import { requiresOrderRecoveryReview } from "../domain/order-recovery";
 import { sendDropshipNotificationSafely } from "./dropship-notification-dispatch";
 import type { DropshipClock, DropshipLogger, DropshipNotificationSender } from "./dropship-ports";
 import { createDropshipPlatformLogger } from "./dropship-platform-logger";
@@ -149,7 +150,7 @@ export interface DropshipOrderIntakeStoreContext {
   shopifyGrant?: ShopifyIntakeGrant;
 }
 
-type IntakeRejectionBasis = "vendor_status" | "entitlement" | "store_unavailable" | "eligibility_changed";
+type IntakeRejectionBasis = "vendor_status" | "entitlement" | "store_unavailable" | "eligibility_changed" | "order_recovery";
 
 export interface DropshipOrderIntakeRepositoryInput extends RecordDropshipOrderIntakeInput {
   shopifyGrant?: ShopifyIntakeGrant;
@@ -312,6 +313,13 @@ export function evaluateDropshipOrderIntakeEligibility(
       rejectionReason: "Store connection is not launch-ready for dropship order intake.",
     };
   }
+  if (context.vendorStatus === "onboarding") {
+    return {
+      status: "rejected",
+      rejectionBasis: "order_recovery",
+      rejectionReason: "The vendor is still onboarding. Review the marketplace order before taking action.",
+    };
+  }
   // A vendor paused for a funding reason still receives the order: it is a
   // race against the zero-quantity hold and waits under the payment hold
   // rather than being refused (see vendorOrderAdmissionFor).
@@ -379,6 +387,25 @@ export function revalidateOrderIntakeEligibility(
     rejectionBasis: "eligibility_changed",
     rejectionReason: "Store or vendor eligibility changed while receiving this order. Review it before taking action.",
     cancellationStatus: cancellationStatusForOrderIntakeEligibility("rejected", "eligibility_changed"),
+  };
+}
+
+/** Apply only after checking the locked store identity and Shopify grant. */
+export function protectRecoveredOrder(
+  input: DropshipOrderIntakeRepositoryInput,
+  vendorStatus: string,
+  lastRecoveryAt: Date | null,
+): DropshipOrderIntakeRepositoryInput {
+  if (input.cancellationStatus === "store_recovery_review" || !requiresOrderRecoveryReview({
+    vendorStatus, lastRecoveryAt, orderedAt: input.normalizedPayload.orderedAt, receivedAt: input.receivedAt,
+    shopifyCreatedAt: input.platform === "shopify" ? input.rawPayload.created_at : undefined,
+  })) return input;
+  return {
+    ...input,
+    status: "rejected",
+    rejectionBasis: "order_recovery",
+    cancellationStatus: "store_recovery_review",
+    rejectionReason: "The sale could not be verified as occurring after store reconnection and vendor activation. Review the order before taking action.",
   };
 }
 

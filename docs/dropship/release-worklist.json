@@ -76,6 +76,10 @@
       "work": "Use disposable databases, two synthetic vendors, scoped test stores, provider test keys and sinks for shipping, mail and paging. Deny production endpoints. Gate scheduled and staff-initiated commands independently.",
       "passCondition": "Verified targets and an egress audit prove zero live charges, notices, shipments and listing mutations. Deliberately misroute each adapter and require refusal before dispatch.",
       "source": [
+        "migrations/900000096000022510001_dropship_two_store_testing.sql#L1-L24",
+        "server/modules/dropship/infrastructure/dropship-shopify-write-guard.ts#L21-L68",
+        "server/modules/dropship/domain/order-recovery.ts#L1-L28",
+        "server/modules/dropship/__tests__/integration/dropship-ebay-store-destination.integration.test.ts#L111-L141",
         "server/modules/dropship/application/dropship-direct-subscription-service.ts#L244-L355",
         "server/modules/dropship/application/dropship-vendor-provisioning-service.ts#L307-L414",
         "server/modules/dropship/infrastructure/dropship-shopify-order-verification.ts#L92-L167",
@@ -115,7 +119,7 @@
       "remaining": "Verify the combined changes and deployment, vendor Shopify distribution, permissions, credentials, development store binding and callback. Preserve the membership requirement. Owner live purchases and orders follow engineering readiness. B04 tracks the second-store fee after testing.",
       "finding": "The QA workflows can reach account, listing, wallet and warehouse operations. A test account alone cannot establish isolation.",
       "evidence": "docs/dropship/stage-0.md · scripts/dropship-stage0/README.md · https://github.com/cardshellz/Echelon/actions/runs/51077470013/job/157713544779",
-      "revision": "Echelon · codex/dropship-g02-provider-readiness · #2249 deployed as v3717 · 51fc9abff",
+      "revision": "Echelon #2251 · codex/dropship-g02-provider-readiness · #2249 deployed as v3717 · 51fc9abff",
       "reviewer": "Owner",
       "guides": [
         "Echelon #2242 · merged",

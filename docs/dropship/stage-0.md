@@ -13,6 +13,29 @@ one Shopify store. A development shop occupies the Shopify position. It
 may receive test listings, but its test receipts cannot authorize a charge,
 shipment or cancellation. Do not use the Club app for vendor installs.
 
+[Draft #2251](https://github.com/cardshellz/Echelon/pull/2251) changes the
+[testing allowance](../../migrations/900000096000022510001_dropship_two_store_testing.sql)
+and audits upgrades from one to two without changing subscription status.
+The existing per-platform index remains in effect. Before release, verify
+the number of one-store accounts. After release, check the saved limits and
+audit count. An earlier binary can still insert its former one-store value
+during deployment, so check for remaining one-store profiles before testing.
+
+* **Reconnect** — Onboarding can target a saved seller. New eBay grants
+  can reuse only a verified account on the same vendor and environment.
+  [Destination tests](../../server/modules/dropship/__tests__/integration/dropship-ebay-store-destination.integration.test.ts)
+  cover the older matching seller and a newer unrelated connection.
+* **Order recovery** — Orders seen during onboarding or with uncertain
+  timing after reconnect or activation go to `store_recovery_review`.
+  [Cancellation checks](../../server/modules/dropship/infrastructure/dropship-order-cancellation.repository.ts)
+  examine the recovery boundary at claim and immediately before dispatch.
+* **Development store** — Verify the [Shopify identity](../../server/modules/dropship/infrastructure/dropship-shopify-write-guard.ts)
+  again before listing or withdrawal. Operational cancellation and
+  fulfillment cannot target the pinned development shop on this site.
+  The vendor app, callback, webhook destination and development shop binding
+  must still be verified with the provider before activation. P07 tracks
+  vendor Shopify stock publication and readback separately from product creation.
+
 **After testing, before launch · B04** — Reduce the included allowance to
 one store per plan and offer a second store for a monthly fee. Confirm the
 price, renewal, cancellation and transition for vendors with two stores.

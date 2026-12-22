@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "migration": "900000096000022510001_dropship_two_store_testing.sql",
+  "generation": 96,
+  "pr": 2251,
+  "ordinal": 1,
+  "after": [
+    "900000095000022490002_dropship_store_capacity.sql"
+  ]
+}
