@@ -786,7 +786,7 @@ export function registerPickingRoutes(app: Express) {
   );
 
   // Set order priority (admin/lead only)
-  // Accepts a numeric priority value: 9999 = Bump to Top, -1 = Hold, 100 = Normal (SLA reset)
+  // Priority is ordering only: 9999 = Bump to Top, 100 = Normal (SLA reset). Holds have their own endpoints.
   app.post("/api/orders/:id/priority", requireAuth, requirePermission("orders", "priority"), async (req, res) => {
     try {
       if (!req.session.user) {
@@ -796,8 +796,8 @@ export function registerPickingRoutes(app: Express) {
       const id = parseInt(req.params.id);
       const { priority } = req.body;
 
-      if (priority === undefined || priority === null || (priority !== "reset" && (typeof priority !== "number" || !Number.isInteger(priority)))) {
-        return res.status(400).json({ error: "Invalid priority. Must be an integer or 'reset'" });
+      if (priority === undefined || priority === null || (priority !== "reset" && (typeof priority !== "number" || !Number.isInteger(priority) || priority < 0))) {
+        return res.status(400).json({ error: "Invalid priority. Use a nonnegative integer or 'reset'; use hold/release for order holds." });
       }
 
       const orderBefore = await storage.getOrderById(id);
@@ -807,7 +807,7 @@ export function registerPickingRoutes(app: Express) {
         return res.status(404).json({ error: "Order not found" });
       }
 
-      const label = priority === "reset" ? "reset to SLA priority" : (priority >= 9999 ? "bumped to top" : priority < 0 ? "held" : `set to ${priority}`);
+      const label = priority === "reset" ? "reset to SLA priority" : (priority >= 9999 ? "bumped to top" : `set to ${priority}`);
 
       // Local WMS sort_rank is authoritative; ShipStation customField1 sync is retried durably.
       await queueShipStationSortRankSync(id, "PrioritySortRank");
