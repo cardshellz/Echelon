@@ -243,14 +243,14 @@ suite(
       expect(await context.state()).toEqual(before);
       expect(await transfers()).toHaveLength(0);
     });
-    async function preparedReplenishment() {
+    async function preparedReplenishment(sourceLocationId=100) {
       await context.pool.query(readFileSync("migrations/900000091000022290001_online_picker_assignment_fence.sql","utf8"));
       await context.pool.query("UPDATE wms.orders SET assigned_picker_id='picker',started_at=now(),warehouse_status='in_progress' WHERE id=1");
       await context.pool.query("UPDATE wms.order_items SET name='Fixture pack',unit_price_cents=100,paid_price_cents=100,total_price_cents=600,zone='P' WHERE id=11");
       const key=pickingCommandKey("pick",randomUUID());
-      const prepared=await preparePickingCommand(orm as any,key,{action:"pick",itemId:11,actor:"picker",params:{status:"in_progress",pickedQuantity:3,warehouseLocationId:200,replenSourceLocationId:100}},clock,"picker");
+      const prepared=await preparePickingCommand(orm as any,key,{action:"pick",itemId:11,actor:"picker",params:{status:"in_progress",pickedQuantity:3,warehouseLocationId:200,replenSourceLocationId:sourceLocationId}},clock,"picker");
       expect(prepared.assignment_revision).toBeDefined();
-      return {operationKey:key+":pre-replen",orderId:1,orderItemId:11,triggeredBy:"pick_shortage_full_case",preferredSourceLocationId:100,forceWhenAtOrBelowZero:true,minDestinationQty:1};
+      return {operationKey:key+":pre-replen",orderId:1,orderItemId:11,triggeredBy:"pick_shortage_full_case",preferredSourceLocationId:sourceLocationId,forceWhenAtOrBelowZero:true,minDestinationQty:1};
     }
     it.each([
       ["reassignment", "UPDATE wms.orders SET assigned_picker_id='other',started_at=now() WHERE id=1", "picking_assignment_changed"],
@@ -263,6 +263,59 @@ suite(
       await expect(owner().createAndExecuteReplen(101,200,"picker",input)).rejects.toMatchObject({context:{reason}});
       expect(await context.state()).toEqual(before);
       expect(await transfers()).toHaveLength(0);
+    });
+    it.each([100,300])("stale picker cannot mutate a shared pending task, requested source %s", async (source) => {
+      const taskId=await seedTask({sourceQuantity:1,targetQuantity:5});
+      if (source===300) {
+        await inventory.transfer({commandKey:"fixture-fill-alt-reserve",productVariantId:101,fromLocationId:100,toLocationId:300,qty:1,userId:"fixture"});
+      }
+      const input=await preparedReplenishment(source);
+      await context.pool.query("UPDATE wms.orders SET assigned_picker_id='other',started_at=now() WHERE id=1");
+      const taskBefore=await readTask(taskId), before=await context.state(), count=(await transfers()).length;
+      const triggerBefore=(await context.pool.query("SELECT * FROM inventory.replen_trigger_receipts")).rows;
+      await expect(owner().createAndExecuteReplen(101,200,"picker",input)).rejects.toMatchObject({context:{reason:"picking_assignment_changed"}});
+      expect(await readTask(taskId)).toEqual(taskBefore);
+      expect((await context.pool.query("SELECT * FROM inventory.replen_trigger_receipts")).rows).toEqual(triggerBefore);
+      expect(await context.state()).toEqual(before);
+      expect(await transfers()).toHaveLength(count);
+      await expect(owner().executeTask(taskId,"inventory-owner")).resolves.toEqual({moved:5});
+      expect(await transfers()).toHaveLength(count+1);
+      await expect(owner().executeTask(taskId,"inventory-owner")).resolves.toEqual({moved:5});
+      expect(await transfers()).toHaveLength(count+1);
+    });
+    it.each([100,300])("current picker may reuse a shared pending task for admitted source %s once", async (source) => {
+      const taskId=await seedTask({sourceQuantity:1,targetQuantity:5});
+      if (source===300) await inventory.transfer({commandKey:"fixture-fill-current-alt",productVariantId:101,fromLocationId:100,toLocationId:300,qty:1,userId:"fixture"});
+      const input=await preparedReplenishment(source), count=(await transfers()).length;
+      const result=await owner().createAndExecuteReplen(101,200,"picker",input);
+      expect(result).toMatchObject({task:{id:taskId,fromLocationId:source,status:"completed"},moved:5});
+      expect(await transfers()).toHaveLength(count+1);
+      expect(await owner().createAndExecuteReplen(101,200,"picker",input)).toMatchObject({task:{id:taskId},moved:5});
+      expect(await transfers()).toHaveLength(count+1);
+    });
+    it("does not fail a shared task if assignment changes after the authorized trigger decision", async () => {
+      const taskId=await seedTask({sourceQuantity:1,targetQuantity:5});
+      const input=await preparedReplenishment();
+      const authority=new PostgresTransformationExecutionAuthorityRepository(orm);
+      const pin=authority.pinRuntime.bind(authority);
+      let atPin!:()=>void, resume!:()=>void;
+      const reached=new Promise<void>(resolve=>{atPin=resolve;});
+      const allow=new Promise<void>(resolve=>{resume=resolve;});
+      vi.spyOn(authority,"pinRuntime").mockImplementation(async (...args)=>{const pinned=await pin(...args);atPin();await allow;return pinned;});
+      const replen=new ReplenishmentUseCases(orm as any,inventory,clock,authority);
+      const before=await context.state(), taskBefore=await readTask(taskId);
+      const pending=replen.createAndExecuteReplen(101,200,"picker",input);
+      const rejected=expect(pending).rejects.toMatchObject({context:{reason:"picking_assignment_changed"}});
+      try {
+        await Promise.race([reached,pending.then(()=>{throw new Error("Replenishment finished before pin barrier");})]);
+        await context.pool.query("UPDATE wms.orders SET assigned_picker_id='other',started_at=now() WHERE id=1");
+        resume(); await rejected;
+        expect(await context.state()).toEqual(before);
+        expect(await readTask(taskId)).toEqual(taskBefore);
+        expect(await transfers()).toHaveLength(0);
+        await expect(owner().executeTask(taskId,"inventory-owner")).resolves.toEqual({moved:5});
+        expect(await transfers()).toHaveLength(1);
+      } finally {resume(); await pending.catch(()=>{});}
     });
     it("commits a current picker replenishment once and replays its receipt after a handoff", async () => {
       const input=await preparedReplenishment();

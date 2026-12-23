@@ -244,3 +244,15 @@ records, not only return status. These are bounded application tests and do not
 certify every WMS workflow or the deployed handheld path. The exact client
 variant/fulfillment task identity and inventory adjustment legs still require
 separate verification.
+
+A later disposable counterexample on PR revision `a4994fb1` found that
+a rejected, stale picker could still change a pending independent task before
+the movement check: same-source reuse blocked it and alternate-source reuse
+also replaced its source and bound a trigger. The task-decision writer now
+holds the WMS admission lock before replan, creation or trigger binding; the
+movement owner checks it again. A borrowed task's execution failure does not
+mark its owner's task failed. Five added integration cases check stale and
+authorized same/alternate sources, and reassignment after an authorized trigger
+decision but before movement. The independent owner remains able to execute
+the unchanged task once; valid picker reuse also moves once. This is disposable
+database evidence, not evidence of a live incident or deployed acceptance.
