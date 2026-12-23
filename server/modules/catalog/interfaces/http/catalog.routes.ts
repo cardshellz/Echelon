@@ -1637,6 +1637,59 @@ const HAS_SHIPPABLE_VARIANT = sql`EXISTS (
     }
   });
 
+  app.post("/api/product-variants/:id/reactivate", requirePermission("inventory", "edit"), async (req, res) => {
+    const input = z.object({
+      productId: z.number().int().positive().max(2147483647),
+      sku: z.string().min(1).max(100),
+    }).strict().safeParse(req.body);
+    const id = Number(req.params.id);
+    if (!input.success || !Number.isInteger(id) || id <= 0 || id > 2147483647) {
+      return res.status(400).json({ error: "Invalid SKU or product." });
+    }
+    const { productId, sku } = input.data;
+    try {
+      const actor = authenticatedActor(req);
+      const result = await db.transaction(async tx => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(${VARIANT_SALES_ELIGIBILITY_LOCK_NAMESPACE}, ${id})`);
+        const [parent] = await tx.select({ active: products.isActive, status: products.status })
+          .from(products).where(eq(products.id, productId)).for("update");
+        const [variant] = await tx.select().from(productVariants).where(eq(productVariants.id, id)).for("update");
+        if (!parent || !variant || variant.productId !== productId || variant.sku !== sku) {
+          return { error: "This SKU has changed. Refresh the product and try again." };
+        }
+        if (!parent.active || parent.status === "archived") {
+          return { error: "Reactivate the product before reactivating this SKU." };
+        }
+        if (variant.isActive) return { id, sku, isActive: true };
+        if (await storage.getActiveVariantBySku(sku, id, tx)) {
+          return { error: "Another active variant already uses this SKU. Resolve the duplicate first." };
+        }
+        // A merge or legacy archive may have left an enabled feed behind.
+        await deactivateVariantChannelFeedsInTx(tx, id);
+        const restored = await storage.updateProductVariant(id, { isActive: true }, tx);
+        if (!restored?.isActive) throw new Error("Variant was not reactivated");
+        await persistAuditEvent(tx, {
+          actor, action: "catalog.variant_reactivated", target: `product_variant:${id}`,
+          changes: { before: { isActive: false }, after: { isActive: true } },
+          context: { productId, sku, channelFeedsDisabled: true },
+        });
+        return { id, sku, isActive: true };
+      });
+      if ("error" in result) return res.status(409).json(result);
+      await syncProductPackagingTransformationModelBestEffort(productId, {
+        actor, reason: `Checked exact-SKU inventory initialization after reactivating variant #${id}.`,
+      });
+      return res.json(result);
+    } catch (error: any) {
+      if (sendSelectionBusy(res, error)) return;
+      if (error?.code === "23505" || error?.cause?.code === "23505") {
+        return res.status(409).json({ error: "Another active variant conflicts with this SKU." });
+      }
+      console.error("Error reactivating variant:", error);
+      return res.status(500).json({ error: "Could not reactivate this SKU. Refresh and try again." });
+    }
+  });
+
   app.put("/api/product-variants/:id", requirePermission("inventory", "edit"), protectEbayPolicyWriteBoundary("update"), async (req, res) => {
     try {
       const id = parseInt(req.params.id);
@@ -1691,6 +1744,9 @@ const HAS_SHIPPABLE_VARIANT = sql`EXISTS (
         `);
         const existing = await storage.getProductVariantById(id, tx);
         if (!existing) return { variant: null, renamed: false };
+        if (existing.isActive === false && req.body.isActive !== undefined && req.body.isActive !== false) {
+          throw Object.assign(new Error("Use Reactivate SKU in Archived variants."), { statusCode: 409 });
+        }
         if (existing.productId !== targetVariant.productId) {
           throw Object.assign(new Error("Variant parent changed during SKU update"), { statusCode: 409 });
         }

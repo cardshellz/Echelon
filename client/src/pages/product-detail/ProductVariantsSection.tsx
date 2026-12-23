@@ -1,4 +1,8 @@
-import type { Dispatch, SetStateAction } from "react";
+import { useState, type Dispatch, type SetStateAction } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useAuth } from "@/lib/auth";
+import { useToast } from "@/hooks/use-toast";
+import { transformationQueryKey } from "@/features/inventory-builds/package-conversion-draft";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,7 +12,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Layers, Plus, Pencil, Archive } from "lucide-react";
+import { Layers, Plus, Pencil, Archive, RotateCcw } from "lucide-react";
 import {
   VARIANT_UOM_DEFINITIONS,
   getVariantUomDefinition,
@@ -25,18 +29,48 @@ import {
 } from "./product-detail-types-and-helpers";
 
 export function ProductVariantsSection({
+  productId,
+  productActive,
   sortedVariants,
   archivedVariants,
   onCreateVariant,
   onEditVariant,
   onArchiveVariant,
 }: {
+  productId: number;
+  productActive: boolean;
   sortedVariants: ProductVariantRow[];
   archivedVariants: ProductVariantRow[];
   onCreateVariant: () => void;
   onEditVariant: (variant: ProductVariantRow) => void;
   onArchiveVariant: (variant: ProductVariantRow) => void;
 }) {
+  const { hasPermission } = useAuth();
+  const canEdit = hasPermission("inventory", "edit");
+  const { toast } = useToast();
+  const client = useQueryClient();
+  const [selected, setSelected] = useState<ProductVariantRow | null>(null);
+  const restore = useMutation({
+    mutationFn: async (variant: ProductVariantRow) => {
+      const response = await fetch(`/api/product-variants/${variant.id}/reactivate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ productId, sku: variant.sku }),
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || result?.id !== variant.id || result?.isActive !== true) {
+        throw new Error(result?.error || "Could not confirm reactivation. Refresh the product and try again.");
+      }
+    },
+    onSuccess: async (_, variant) => {
+      await Promise.all([
+        [`/api/products/${productId}`], ["/api/products"], ["/api/product-variants"],
+        ["/api/inventory"], ["/api/inventory/skus/search"], transformationQueryKey(productId),
+      ].map(queryKey => client.invalidateQueries({ queryKey })));
+      setSelected(null);
+      toast({ title: `${variant.sku} reactivated` });
+    },
+  });
   return (
     <Card>
       <CardHeader className="p-3 md:p-6 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
@@ -195,13 +229,13 @@ export function ProductVariantsSection({
         ) : (
           <div className="text-center py-8 text-muted-foreground">
             <Layers className="h-10 w-10 md:h-12 md:w-12 mx-auto mb-2 opacity-50" />
-            <p className="text-sm">No variants defined for this product.</p>
+            <p className="text-sm">{archivedVariants.length ? "No active variants." : "No variants defined for this product."}</p>
             <Button
               variant="link"
               onClick={onCreateVariant}
               className="text-xs mt-1"
             >
-              Add your first variant
+              {archivedVariants.length ? "Add variant" : "Add your first variant"}
             </Button>
           </div>
         )}
@@ -209,15 +243,42 @@ export function ProductVariantsSection({
         {archivedVariants.length > 0 && (
           <div className="mt-6 pt-4 border-t border-dashed">
             <p className="text-xs font-medium text-muted-foreground mb-2">Archived ({archivedVariants.length})</p>
+            {canEdit && !productActive && <p className="mb-2 text-sm">Reactivate the product first to restore individual SKUs.</p>}
             <div className="space-y-1">
               {archivedVariants.map((variant) => (
-                <div key={variant.id} className="flex items-center gap-3 px-3 py-2 rounded-md bg-muted/30 opacity-50">
-                  <span className="font-mono text-xs">{variant.sku}</span>
-                  <span className="text-xs text-muted-foreground truncate flex-1">{variant.name}</span>
+                <div key={variant.id} className="flex flex-wrap items-center gap-3 px-3 py-2 rounded-md bg-muted/30">
+                  <div className="min-w-0 flex-1 basis-48 break-words">
+                    <div className="font-mono text-xs">{variant.sku}</div>
+                    <div className="text-xs text-muted-foreground">{variant.name}</div>
+                  </div>
                   <Badge variant="outline" className="text-[10px] h-5">Archived</Badge>
+                  {canEdit && <Button variant="outline" size="sm" className="min-h-[44px]"
+                    disabled={!productActive || !variant.sku || restore.isPending}
+                    aria-label={`Reactivate SKU ${variant.sku}`}
+                    onClick={() => { restore.reset(); setSelected(variant); }}>
+                    <RotateCcw className="mr-2 h-4 w-4" />Reactivate SKU
+                  </Button>}
                 </div>
               ))}
             </div>
+            <Dialog open={!!selected} onOpenChange={open => { if (!open && !restore.isPending) setSelected(null); }}>
+              <DialogContent>
+                <DialogHeader>
+                  <DialogTitle className="break-words">Reactivate {selected?.sku}?</DialogTitle>
+                  <DialogDescription className="break-words">{selected?.name}</DialogDescription>
+                </DialogHeader>
+                <p className="text-sm">This returns the SKU to active variants. Inventory and bin assignments stay as they are. Previous transfers won’t be reversed.</p>
+                <p className="text-sm">Channel feeds will be off. Review them in Channels before resuming sync.</p>
+                {restore.error && <p role="alert" className="text-sm text-destructive">{restore.error.message}</p>}
+                <DialogFooter className="gap-2">
+                  <Button variant="outline" disabled={restore.isPending} onClick={() => setSelected(null)}>Cancel</Button>
+                  <Button disabled={!selected || !productActive || !canEdit || restore.isPending}
+                    onClick={() => selected && restore.mutate(selected)}>
+                    {restore.isPending ? "Reactivating..." : "Reactivate SKU"}
+                  </Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
           </div>
         )}
       </CardContent>
