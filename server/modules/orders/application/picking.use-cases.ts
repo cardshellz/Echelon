@@ -3860,10 +3860,10 @@ export class PickingUseCases {
           }
           const adjustment = pickedQty - systemQtyAvailableForPick;
           const resolutionCode = isScanVerified ? "picker_scan_bin_shortage" : "picker_confirmed_bin_shortage";
-          const observation = isScanVerified ? "Picker scan" : "Picker confirmation";
+          const observationLabel = isScanVerified ? "Picker scan" : "Picker confirmation";
           const prefix = opts.confirmFoundOnShelf === true ? "found_at_pick: " : "";
           const message =
-            `${prefix}${observation} found ${pickedQty} ${productVariant.sku} at ${locationCode}; ` +
+            `${prefix}${observationLabel} found ${pickedQty} ${productVariant.sku} at ${locationCode}; ` +
             `system had ${systemQtyAvailableForPick}. Added ${adjustment} before pick and queued review.`;
 
           await adjustOrReconcileStock(inventoryCore, {
