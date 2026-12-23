@@ -655,7 +655,7 @@ suite(
 );
 
 
-suite("found-on-shelf adjustment with actual WMS admission and inventory quantity owners", () => {
+suite("picker stock observations with actual WMS admission and inventory quantity owners", () => {
     let context: QuantityLedgerTestContext;
     let orm: ReturnType<typeof drizzle<typeof schema>>;
     let inventory: InventoryUseCases;
@@ -713,6 +713,117 @@ suite("found-on-shelf adjustment with actual WMS admission and inventory quantit
         reason:"Fixture confirmed count",userId:"picker",pickerFoundStock:{commandKey:key,orderId:1,orderItemId:11,expectedOnHand:20}};
       return {key,run,claimPick,adjustment,observation};
     }
+    function createShortPicker() {
+      const order = {id:1,orderNumber:"fixture",warehouseId:1,warehouseStatus:"in_progress",onHold:0};
+      const storage = {
+        getProductVariantBySku:async(sku:string)=>(await orm.select().from(schema.productVariants).where(eq(schema.productVariants.sku,sku)))[0],
+        getProductVariantById:async(id:number)=>(await orm.select().from(schema.productVariants).where(eq(schema.productVariants.id,id)))[0],
+        getInventoryLevelsByProductVariantId:(id:number)=>inventory.getLevelsByVariant(id),
+        getAllWarehouseLocations:()=>orm.select().from(schema.warehouseLocations),
+        getOrderById:async()=>order,
+        getOrderItemById:async(id:number)=>(await orm.select().from(schema.orderItems).where(eq(schema.orderItems.id,id)))[0],
+      };
+      const replenishment = {ensureQueuedReplenForShortPick:vi.fn(async()=>null)};
+      const reservation={releaseOrderItemReservation:vi.fn(async()=>undefined)};
+      const picker = new PickingUseCases(orm as any,inventory as any,replenishment as any,storage as any,undefined,undefined,false,undefined,undefined,clock,reservation as any);
+      return {picker,order,replenishment,storage,reservation};
+    }
+    async function prepareShortPick(warehouseLocationId?: number) {
+      const key = pickingCommandKey("pick", randomUUID());
+      const params = {status:"short",pickedQuantity:2,warehouseLocationId,shortReason:"out_of_stock",pickMethod:"short",userId:"picker"};
+      const prepared = await preparePickingCommand(orm as any,key,{action:"pick",itemId:11,actor:"picker",params},clock,"picker");
+      const {picker,order,replenishment,storage,reservation}=createShortPicker();
+      // Simulate an already-committed receipt, including ones recorded before
+      // the source guard was installed. The real WMS writer commits the line.
+      const committed=await (picker as any).persistWmsOnlyPickProgress({
+        ...params,commandKey:key,pickingAssignmentRevision:prepared.assignment_revision,itemId:11,
+        beforeItem:prepared.before_item,effectivePickedQuantity:2,
+      });
+      const inventoryCtx={} as any;
+      return {
+        key,order,item:committed.item,inventoryCtx,replenishment,storage,reservation,
+        reconcile:()=> (picker as any).reconcileShortPickPhantomStockAndHold({
+          ...params,commandKey:key,beforeItem:prepared.before_item,item:committed.item,order,inventoryCtx,
+        }),
+        queue:()=> (picker as any).queueShortPickReplen({
+          item:committed.item,order,warehouseLocationId,userId:"picker",operationKey:key+":short-replen",commandKey:key,
+        }),
+      };
+    }
+    it("rejects a new zero-movement short with an explicit bin different from its assigned pick face",async()=>{
+      const {picker}=createShortPicker();
+      const before=await context.state();
+      await expect(picker.pickItem(11,{commandId:randomUUID(),status:"short",pickedQuantity:2,warehouseLocationId:200,
+        shortReason:"out_of_stock",pickMethod:"short",userId:"picker"},"picker"))
+        .rejects.toMatchObject({context:{reason:"short_pick_source_changed"}});
+      expect(await context.state()).toEqual(before);
+      expect((await context.pool.query("SELECT status,picked_quantity FROM wms.order_items WHERE id=11")).rows[0])
+        .toEqual({status:"in_progress",picked_quantity:2});
+    });
+    it("does not zero or queue replenishment at an explicit short-pick bin other than the committed assigned bin",async()=>{
+      await inventory.adjustInventory({commandKey:"fixture-other-bin-stock",productVariantId:101,warehouseLocationId:200,qtyDelta:5,reason:"Independent inventory at OTHER",userId:"counter"});
+      const short=await prepareShortPick(200);
+      expect(short.item).toMatchObject({status:"short",location:"PICK",pickedQuantity:2});
+      const before=await context.state();
+      await short.reconcile();
+      expect(await context.state()).toEqual(before);
+      await short.queue();
+      expect(short.replenishment.ensureQueuedReplenForShortPick).not.toHaveBeenCalled();
+    });
+    it("preserves normal short-pick zeroing and replenishment for its own eligible assigned bin",async()=>{
+      const short=await prepareShortPick(100);
+      await short.reconcile();
+      expect((await context.pool.query("SELECT variant_qty,reserved_qty FROM inventory.inventory_levels WHERE id=10")).rows[0])
+        .toEqual({variant_qty:3,reserved_qty:3});
+      await short.queue();
+      expect(short.replenishment.ensureQueuedReplenForShortPick).toHaveBeenCalledWith(101,100,"picker",
+        expect.objectContaining({orderId:1,orderItemId:11,operationKey:short.key+":short-replen"}));
+    });
+    it.each(["inactive bin", "nonpickable bin", "inactive variant","wrong variant","changed sku","other warehouse","frozen bin"])("does not mutate or queue replenishment when the resolved source reports an %s",async(name)=>{
+      const short=await prepareShortPick(100);
+      // Cutover freezes configuration writes in this disposable ledger. Do
+      // not bypass those guards; vary only the source read presented to the
+      // real application and actual inventory owner.
+      if (name==="inactive variant" || name==="wrong variant" || name==="changed sku") {
+        const original=short.storage.getProductVariantById;
+        vi.spyOn(short.storage,"getProductVariantById").mockImplementation(async(id)=>({...await original(id),...(name==="inactive variant"?{isActive:false}:name==="wrong variant"?{id:102}:{sku:"RENAMED"})}));
+      } else {
+        const original=short.storage.getAllWarehouseLocations;
+        vi.spyOn(short.storage,"getAllWarehouseLocations").mockImplementation(async()=> (await original()).map(row=> row.id===100
+          ? {...row,...(name==="inactive bin"?{isActive:0}:name==="nonpickable bin"?{isPickable:0}:name==="other warehouse"?{warehouseId:2}:{cycleCountFreezeId:999})} : row));
+      }
+      const before=await context.state();
+      await short.reconcile();
+      expect(await context.state()).toEqual(before);
+      await short.queue();
+      expect(short.replenishment.ensureQueuedReplenForShortPick).not.toHaveBeenCalled();
+    });
+    it("does not act on a delayed short receipt after the line has been reopened",async()=>{
+      const short=await prepareShortPick(100);
+      await context.pool.query("UPDATE wms.order_items SET status='in_progress',short_reason=NULL WHERE id=11");
+      const before=await context.state();
+      await short.reconcile(); await short.queue();
+      expect(await context.state()).toEqual(before);
+      expect(short.replenishment.ensureQueuedReplenForShortPick).not.toHaveBeenCalled();
+      expect(short.reservation.releaseOrderItemReservation).not.toHaveBeenCalled();
+    });
+    it("skips a delayed short receipt after the order enters an edit hold",async()=>{
+      const short=await prepareShortPick(100);
+      Object.assign(short.order,{orderEditOperationId:"fixture-edit"});
+      const before=await context.state();
+      await short.reconcile(); await short.queue();
+      expect(await context.state()).toEqual(before);
+      expect(short.replenishment.ensureQueuedReplenForShortPick).not.toHaveBeenCalled();
+      expect(short.reservation.releaseOrderItemReservation).not.toHaveBeenCalled();
+    });
+    it("does not guess a bin for an unassigned zero-movement short when stock exists",async()=>{
+      await context.pool.query("UPDATE wms.order_items SET location='UNASSIGNED' WHERE id=11");
+      const short=await prepareShortPick();
+      const before=await context.state();
+      await short.reconcile(); await short.queue();
+      expect(await context.state()).toEqual(before);
+      expect(short.replenishment.ensureQueuedReplenForShortPick).not.toHaveBeenCalled();
+    });
     const reviews=async()=> (await context.pool.query("SELECT order_item_id,status,metadata FROM wms.allocation_exceptions WHERE metadata->>'pickingCommandKey' IS NOT NULL")).rows;
     const receipts=async()=> (await context.pool.query("SELECT idempotency_key,result FROM inventory.quantity_operation_receipts WHERE idempotency_key LIKE '%:found-on-shelf-adjustment'")).rows;
     it.each([

@@ -194,7 +194,7 @@ describe("WH-3: Picking, 1-Click Case-Break, Found-on-Shelf, Short Pick, Excepti
   });
 
   it("zeroes unreserved phantom stock on Short Pick while respecting other orders' reservations and holds ShipStation (2=A)", async () => {
-    const pickLocation = { id: 1, code: "A-01", warehouseId: 1, isPickable: 1, cycleCountFreezeId: null };
+    const pickLocation = { id: 1, code: "A-01", warehouseId: 1, isPickable: 1, isActive: 1, locationType:"pick", cycleCountFreezeId: null };
     // Bin has 5 phantom units total, 2 of which are reserved by another order -> should zero 3 phantom units!
     const binState = { variantQty: 5, reservedQty: 4 };
     const reservation = {
@@ -236,7 +236,9 @@ describe("WH-3: Picking, 1-Click Case-Break, Found-on-Shelf, Short Pick, Excepti
     const storage = {
       getOrderById: vi.fn(async () => ({ id: 900, orderNumber: "#900", warehouseId: 1, assignedPickerId: "picker-1" })),
       getUser: vi.fn(async () => ({ id: "picker-1", username: "picker" })),
-      getProductVariantBySku: vi.fn(async () => ({ id: 100, sku: "SKU-EA" })),
+      getProductVariantById: vi.fn(async () => ({ id: 100, sku: "SKU-EA", productId: 10, isActive:true })),
+      getInventoryLevelsByProductVariantId: vi.fn(async () => [{warehouseLocationId:1,...binState}]),
+      getAllWarehouseLocations: vi.fn(async () => [pickLocation]),
       createPickingLog: vi.fn(async () => ({})),
       getAllWarehouseSettings: vi.fn(async () => [{ warehouseId: 1, postPickStatus: "ready_to_ship" }]),
       updateOrderProgress: vi.fn(async () => ({ id: 900, warehouseStatus: "exception" })),

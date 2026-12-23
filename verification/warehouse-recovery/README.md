@@ -336,3 +336,40 @@ count, retargeting the bin, or replacing the original picker generation at
 confirmation each violates `ExactDisplayedObservation` (exit 12). Model
 coverage is bounded, and these disposable owner/browser fixtures do not
 establish production or handheld acceptance.
+
+### Short-pick source and delayed receipt admission
+
+On merged `9091a7ed`, a disposable PostgreSQL fixture created five real
+on-hand units in OTHER and recorded a zero-movement short whose committed
+line was assigned to PICK, but whose request named OTHER. The former
+follow-up accepted the raw bin ID and depleted all five units and their lot
+from OTHER. A second counterexample, after correcting source selection,
+committed a short at PICK, reopened the line, then delivered the old short
+receipt. The former follow-up zeroed 17 unreserved units (20 → 3) and could
+enqueue replenishment for that already reopened line.
+
+The status-only new short now checks a supplied explicit source when the
+tracked line is assigned. Both inventory correction and queued replenishment
+use the same picker SKU/variant/bin/warehouse eligibility resolver as ordinary
+picking. No unassigned fallback, inactive/frozen/nonpickable bin, remapped
+variant, or wrong warehouse can authorize a stock follow-up. An older
+committed receipt can remain historically valid while its stock follow-up is
+skipped; both paths compare the current line to its committed short snapshot
+before applying follow-up work. Stale receipt skips happen before reservation
+release. Normal valid shorts still zero only the quantity the existing owner
+allows and queue the correct bin. Existing follow-up behavior for a genuinely
+short order's shipment hold is unchanged.
+
+The bounded `ShortPickSource` model establishes source consistency **at
+resolution**, not transaction-time authority over a count. The valid model
+checked 841 generated / 348 distinct states; trusting a different explicit bin,
+a changed SKU mapping, or a reopened line violated `ExactSourceAtResolution`
+(exit 12 each). Actual disposable stock/lot regression tests prove the two
+counterexamples and their corrections; configuration-ineligibility cases vary
+the source read rather than disabling the disposable database's cutover
+protection. Queued replenishment is observed at its service call boundary and
+shipment-hold behavior is covered separately by existing unit tests.
+Remaining proof: races after source/current-line read and before the negative
+adjustment or spot-count commit, exact durable count basis, and canonical
+claim displacement selection (including another line/order's claims).
+No production or deployed handheld acceptance is established by this test.
