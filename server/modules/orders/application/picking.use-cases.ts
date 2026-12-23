@@ -1960,9 +1960,14 @@ export class PickingUseCases {
       pickLocObj?.isPickable === 1 &&
       pickLocObj?.isActive === 1 &&
       !pickLocObj?.cycleCountFreezeId;
+    const designatedSourceLocationId = recordsConfirmedShipment(input) ? undefined : pickLocObj?.parentLocationId ?? undefined;
+    if (designatedSourceLocationId != null && input.replenSourceLocationId != null && input.replenSourceLocationId !== designatedSourceLocationId) {
+      throw new IntegrityError("The designated replenishment bin has changed. Refresh this order before picking.", {reason:"replen_source_changed", orderItemId:input.itemId});
+    }
     const initialBinLevel = resolved.levels.find((l: any) => l.warehouseLocationId === target.locationId);
     let currentBinQty = Number(initialBinLevel?.variantQty ?? 0);
     let currentBinReservedQty = Number(initialBinLevel?.reservedQty ?? 0);
+    const expectedReplenSourceLocationId = input.replenSourceLocationId ?? (currentBinQty < remainingPickQuantity ? designatedSourceLocationId : undefined);
 
     const actor = canonicalPickerActor(input.userId);
     const loadActiveClaim = async () => {
@@ -2122,7 +2127,8 @@ export class PickingUseCases {
           item: { ...input.beforeItem, status: input.status, pickedQuantity: input.effectivePickedQuantity },
           order: await this.storage.getOrderById(input.beforeItem.orderId),
           userId: input.userId,
-          replenSourceLocationId: input.replenSourceLocationId,
+          replenSourceLocationId: expectedReplenSourceLocationId,
+          commandKey: input.commandKey,
           minDestinationQty: remainingPickQuantity - currentBinQty,
         });
         if (prePickReplen && typeof this.inventoryCore?.getLevel === "function") {
@@ -2195,7 +2201,7 @@ export class PickingUseCases {
       : `Picker advanced order item ${input.itemId} to ${input.effectivePickedQuantity} from ${target.locationCode}`;
     const canRecoverScanClaim = Boolean(input.commandKey && input.pickMethod === "scan"
       && !input.pickCorrectionId && input.confirmFoundOnShelf !== true
-      && input.confirmCaseBreak == null && input.replenSourceLocationId == null && !prePickReplen
+      && input.confirmCaseBreak == null && expectedReplenSourceLocationId == null && !prePickReplen
       && locationIsPickerSafe && (input.status === "in_progress" || input.status === "completed"));
     const wmsProgress = {
       ...(canRecoverScanClaim ? { expectedLineQuantity: input.beforeItem.quantity } : {}),
@@ -2222,8 +2228,8 @@ export class PickingUseCases {
         wmsProgress,
         pickMovementCursor: claim.pickMovementCursor,
         ...(skipCanonicalConversion ? { skipPackageConversions: true } : {}),
-        ...(!skipCanonicalConversion && input.replenSourceLocationId != null
-          ? { preferredConversionSourceLocationId: input.replenSourceLocationId }
+        ...(!skipCanonicalConversion && expectedReplenSourceLocationId != null
+          ? { preferredConversionSourceLocationId: expectedReplenSourceLocationId }
           : {}),
       };
       const request = {
@@ -2233,8 +2239,8 @@ export class PickingUseCases {
         quantity: String(remainingPickQuantity),
         locationStrategy,
         ...(skipCanonicalConversion ? { skipPackageConversions: true as const } : {}),
-        ...(!skipCanonicalConversion && input.replenSourceLocationId != null
-          ? { preferredConversionSourceLocationId: input.replenSourceLocationId }
+        ...(!skipCanonicalConversion && expectedReplenSourceLocationId != null
+          ? { preferredConversionSourceLocationId: expectedReplenSourceLocationId }
           : {}),
         ...(locationStrategy === "reconcile_picker_observation" ? {
           observation: {
@@ -3729,6 +3735,7 @@ export class PickingUseCases {
               order: await this.storage.getOrderById(item.orderId),
               userId: opts.userId,
               replenSourceLocationId: opts.replenSourceLocationId,
+              commandKey: opts.commandKey,
               minDestinationQty: pickedQty - systemQtyAvailableForPick,
               precheckedGuidance: guidance,
             });
@@ -3858,6 +3865,7 @@ export class PickingUseCases {
     replenSourceLocationId?: number;
     minDestinationQty?: number;
     precheckedGuidance?: any;
+    commandKey?: string;
   }): Promise<PrePickReplenResult | undefined> {
     const guidance =
       params.precheckedGuidance ??
@@ -3880,6 +3888,9 @@ export class PickingUseCases {
       guidance.executionMode !== "inline" ||
       !guidance.sourceLocationCode
     ) {
+      if (params.replenSourceLocationId != null && guidance?.executionMode !== "queue") {
+        throw new IntegrityError("The designated replenishment bin cannot supply this pick. Refresh the order and verify the bin.", {reason:"replen_source_unavailable", orderItemId:params.item.id});
+      }
       return undefined;
     }
 
@@ -3894,6 +3905,7 @@ export class PickingUseCases {
         blocksShipment: false,
         forceWhenAtOrBelowZero: true,
         triggeredBy: `pick_shortage_${guidance.replenMethod}`,
+        ...(params.commandKey ? {operationKey:`${params.commandKey}:pre-replen`} : {}),
         ...(params.minDestinationQty != null ? { minDestinationQty: params.minDestinationQty } : {}),
         ...(params.replenSourceLocationId != null
           ? { preferredSourceLocationId: params.replenSourceLocationId }

@@ -124,6 +124,17 @@ suite.sequential("canonical picker case conversions with active quantity authori
       item: (await context.pool.query("SELECT * FROM wms.order_items ORDER BY id")).rows };
   }
 
+  it("rejects a depleted designated conversion source without consuming the case reserved elsewhere", async () => {
+    const before = await evidence();
+    await expect(owner.pickClaimLine(command({preferredConversionSourceLocationId:300}))).rejects.toMatchObject({code:"CLAIM_PICK_REPLEN_SOURCE_CHANGED"});
+    expect(await evidence()).toEqual(before);
+    const exact = command({preferredConversionSourceLocationId:200});
+    await expect(owner.pickClaimLine(exact)).resolves.toMatchObject({outcome:"picked",quantity:"2"});
+    const committed = await evidence();
+    await owner.pickClaimLine(exact);
+    expect(await evidence()).toEqual(committed);
+  });
+
   it("keeps exact case ownership while binding a changed price after the claim", async () => {
     await context.pool.query("UPDATE inventory.inventory_lots SET unit_cost_mills=5000,total_unit_cost_mills=5000,po_unit_cost_mills=5000 WHERE id=5");
     await expect(owner.pickClaimLine(command())).resolves.toMatchObject({ quantity: "2",outcome: "picked" });
