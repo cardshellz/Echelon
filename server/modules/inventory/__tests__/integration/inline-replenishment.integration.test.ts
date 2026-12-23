@@ -697,7 +697,7 @@ suite("picker stock observations with actual WMS admission and inventory quantit
       const storage={
         getProductVariantById:async(id:number)=>(await orm.select().from(schema.productVariants).where(eq(schema.productVariants.id,id)))[0],
         getInventoryLevelsByProductVariantId:(id:number)=>inventory.getLevelsByVariant(id),
-        getAllWarehouseLocations:()=>orm.select().from(schema.warehouseLocations),
+        getAllWarehouseLocations:async()=>orm.select().from(schema.warehouseLocations),
       };
       const picker=new PickingUseCases(orm as any,inventory as any,{} as any,storage as any);
       // The stock adjustment and assignment owner are real. Stub only the
@@ -719,7 +719,7 @@ suite("picker stock observations with actual WMS admission and inventory quantit
         getProductVariantBySku:async(sku:string)=>(await orm.select().from(schema.productVariants).where(eq(schema.productVariants.sku,sku)))[0],
         getProductVariantById:async(id:number)=>(await orm.select().from(schema.productVariants).where(eq(schema.productVariants.id,id)))[0],
         getInventoryLevelsByProductVariantId:(id:number)=>inventory.getLevelsByVariant(id),
-        getAllWarehouseLocations:()=>orm.select().from(schema.warehouseLocations),
+        getAllWarehouseLocations:async()=>orm.select().from(schema.warehouseLocations),
         getOrderById:async()=>order,
         getOrderItemById:async(id:number)=>(await orm.select().from(schema.orderItems).where(eq(schema.orderItems.id,id)))[0],
       };

@@ -1,5 +1,5 @@
 import { postReviewedReceipt, respondToDockRequest } from "./procurement-receiving-helpers";
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import { expect, test, type Frame, type Locator, type Page, type Request } from "@playwright/test";
 import { installFixtures, receipt } from "./procurement-fixtures";
 import { openReceivingLineOptions, openReceivingMoreActions, openReceivingPackSelector, openReceivingSetup } from "./procurement-receiving-helpers";
 import { evaluateReceiveWarnings } from "../../server/modules/procurement/application/receive-validation.service";
@@ -246,6 +246,34 @@ test("counting remains usable on a small phone and a tablet without sideways scr
   expect(failures).toEqual([]);
 });
 
+// A count or variant save can invalidate this query immediately before a
+// reload. Only read the warning response requested by the new document;
+// otherwise Playwright may return a response whose body Chromium discarded.
+async function reloadAndReadValidationWarnings(page: Page): Promise<unknown> {
+  let navigated = false;
+  const requests = new Set<Request>();
+  const onNavigation = (frame: Frame) => {
+    if (frame === page.mainFrame()) navigated = true;
+  };
+  const onRequest = (request: Request) => {
+    if (navigated && request.method() === "GET" &&
+      new URL(request.url()).pathname === "/api/procurement/receiving-orders/31/validation-warnings") {
+      requests.add(request);
+    }
+  };
+  page.on("framenavigated", onNavigation);
+  page.on("request", onRequest);
+  try {
+    const warningRead = page.waitForResponse(response => requests.has(response.request()))
+      .then(response => response.json());
+    const [warnings] = await Promise.all([warningRead, page.reload()]);
+    return warnings;
+  } finally {
+    page.off("framenavigated", onNavigation);
+    page.off("request", onRequest);
+  }
+}
+
 test("a saved multi-pack receipt finalizes without obsolete PO pack warnings", async ({ page }) => {
   const { state, failures } = await setupWorkspace(page, "open");
   await openReceivingPackSelector(page, 7);
@@ -257,9 +285,7 @@ test("a saved multi-pack receipt finalizes without obsolete PO pack warnings", a
     await expect(page.getByRole("status", { name: `Received count confirmed for line ${line.id}`, exact: true })).toBeVisible();
   }
   const saved = state.order.lines.map(line => ({ id: line.id, count: line.receivedQty, factor: line.unitsPerVariantSnapshot }));
-  const warningRead = page.waitForResponse(response => response.url().includes("/validation-warnings") && response.request().method() === "GET");
-  await page.reload();
-  expect(await (await warningRead).json()).toEqual([]);
+  expect(await reloadAndReadValidationWarnings(page)).toEqual([]);
   await expect(page.getByTestId("receive-validation-warnings")).toHaveCount(0);
   await expect(count(page)).toHaveValue("160");
   await expect(row(page)).toContainText("800,000 pieces saved");
@@ -274,9 +300,7 @@ test("a saved multi-pack receipt finalizes without obsolete PO pack warnings", a
 test("retiring pack comparisons does not hide a genuine per-piece cost warning", async ({ page }) => {
   const { state, failures } = await setupWorkspace(page, "open");
   Object.assign(state.order.lines[0], { receivedQty: 80, status: "complete", unitCostMills: 14000 });
-  const warningRead = page.waitForResponse(response => response.url().includes("/validation-warnings") && response.request().method() === "GET");
-  await page.reload();
-  expect(await (await warningRead).json()).toMatchObject([{ kind: "cost_variance_soft", receivingLineId: 7 }]);
+  expect(await reloadAndReadValidationWarnings(page)).toMatchObject([{ kind: "cost_variance_soft", receivingLineId: 7 }]);
   await expect(page.getByTestId("receive-validation-warnings")).toContainText("Receive cost differs from PO cost");
   await expect(page.getByTestId("receive-validation-warnings")).not.toContainText("UOM");
   expect(state.writes).toEqual([]);
