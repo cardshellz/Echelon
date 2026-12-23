@@ -1,3 +1,4 @@
+import type { FoundOnShelfObservation } from "@shared/types/picking-command";
 import { getPendingPickingCommand, reconcileLegacyPickingCommand, sendPickingCommand, PickingCommandRejectedError, type StoredPickingCommand } from "@/lib/picking-command";
 import { pickingSourcePlanSchema, type PickingSourcePlan } from "@shared/picking-source-plan";
 import { sortByWalkPath } from "@shared/warehouse/walk-path";
@@ -365,6 +366,7 @@ export async function updateOrderItem(
     pickerId: string;
     replenSourceLocationId?: number;
     confirmFoundOnShelf?: boolean;
+    foundOnShelfObservation?: FoundOnShelfObservation;
   },
 ): Promise<PickResponse> {
   const pickerId = options?.pickerId;
@@ -385,6 +387,7 @@ export async function updateOrderItem(
       ...(options?.confirmFoundOnShelf !== undefined
         ? { confirmFoundOnShelf: options.confirmFoundOnShelf }
         : {}),
+      ...(options?.foundOnShelfObservation ? { foundOnShelfObservation: options.foundOnShelfObservation } : {}),
     },
     (command) => submitStoredPick(itemId, command, pickerId),
     undefined,

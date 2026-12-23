@@ -7,6 +7,7 @@ import { test, expect } from "@playwright/test";
 // Exercise the page's actual event handlers with real React scheduling. Only
 // transport and surrounding application ports are replaced; no production API runs.
 let script: string;
+let observationScript: string;
 test.beforeAll(async () => {
   const source = readFileSync(resolve("client/src/pages/Picking.tsx"), "utf8");
   const tree = ts.createSourceFile("Picking.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -94,6 +95,49 @@ test.beforeAll(async () => {
   const result = await build({ stdin: { contents: harness, resolveDir: process.cwd(), loader: "tsx" },
     bundle: true, write: false, platform: "browser", format: "iife", define: { "process.env.NODE_ENV": '"production"' } });
   script = result.outputFiles[0].text;
+  // Exercise the real mutation, error handler and dialog-confirm callback
+  // across a React queue refresh, with only the request transport replaced.
+  let confirmCallback: string | undefined;
+  function visitConfirm(node: ts.Node): void {
+    if (ts.isJsxAttribute(node) && node.name.getText(tree)==="onConfirmFoundOnShelf" && node.initializer && ts.isJsxExpression(node.initializer))
+      confirmCallback=node.initializer.expression?.getText(tree);
+    ts.forEachChild(node, visitConfirm);
+  }
+  visitConfirm(tree);
+  if (!confirmCallback) throw new Error("Missing picker confirmation callback");
+  const observationHarness = `
+    import React,{useState,useRef} from 'react';
+    import {createRoot} from 'react-dom/client';
+    import {foundOnShelfObservationSchema} from './shared/types/picking-command.ts';
+    const requests=[],errors=[],toasts=[];
+    const observation={orderId:9,orderItemId:1,sku:"TEST",productVariantId:7,warehouseLocationId:100,
+      locationCode:"PICK",systemQty:20,lineQuantity:25,previousPickedQuantity:2,previousFulfilledQuantity:0,targetPickedQuantity:24,assignmentRevision:"1"};
+    function Harness(){
+      const [foundOnShelfPrompt,setFoundOnShelfPrompt]=useState(null);
+      const [source,setSource]=useState(100);
+      const singleQueue=[{items:[{id:1,sku:"TEST",sourcePlan:{status:"ready",warehouseLocationId:source,productVariantId:7,locationCode:source===100?"PICK":"OTHER"}}]}],queue=[];
+      const user={id:"picker"};
+      const pickScanQueue={failed:()=>{}},binCountPendingRef=useRef(false),orderCompletedPendingRef=useRef(false);
+      const setBinCountOpen=()=>{},setBinCountContext=()=>{},setMultiQtyOpen=()=>{},discardOptimisticLocalOrderForItem=()=>{};
+      const queryClient={invalidateQueries:()=>{}},toast=value=>toasts.push(value),playSound=()=>{};
+      const updateOrderItem=(...args)=>{requests.push(args);};
+      const invoke=${callback("mutationFn")};
+      const onError=${callback("onError")};
+      const updateItemMutation={mutate(input){try{invoke(input);}catch(error){errors.push(error.message);onError(error,input);}}};
+      const accept=${confirmCallback};
+      window.readObservationState=()=>({requests,errors,toasts,source,prompt:foundOnShelfPrompt});
+      return <main>
+        <button onClick={()=>onError(Object.assign(new Error("Confirm"),{code:"found_on_shelf_confirmation_required",details:{foundOnShelfObservation:observation}}),
+          {itemId:1,status:"in_progress",pickedQuantity:24,pickMethod:"manual"})}>Open prompt</button>
+        <button onClick={()=>setSource(200)}>Refresh to OTHER</button>
+        {foundOnShelfPrompt&&<button onClick={accept}>Confirm {foundOnShelfPrompt.locationCode} ({foundOnShelfPrompt.systemQty})</button>}
+      </main>;
+    }
+    window.mountObservation=()=>createRoot(document.getElementById('root')).render(<Harness/>);
+  `;
+  observationScript=(await build({stdin:{contents:observationHarness,resolveDir:process.cwd(),loader:"tsx"},
+    bundle:true,write:false,platform:"browser",format:"iife",define:{"process.env.NODE_ENV":'"production"'}})).outputFiles[0].text;
+
 });
 
 for (const responseKind of ["http_error", "legacy_rejection", "success", "untracked_success"]) {
@@ -146,6 +190,34 @@ for (const [name, first, next] of [["same source",300,300],["changed source",300
       expect(state.requests).toHaveLength(1);
       expect(state.orders[0].items[0].picked).toBe(1);
       expect(state.toasts).toEqual(expect.arrayContaining([expect.objectContaining({title:"Replenishment source changed"})]));
+    }
+  });
+}
+
+for (const changed of [false,true]) {
+  test(`Found on Shelf preserves the displayed observation: ${changed?"queue changed":"unchanged queue"}`,async({page})=>{
+    await page.setContent('<div id="root"></div>');
+    await page.addScriptTag({content:observationScript});
+    await page.evaluate(()=>(window as any).mountObservation());
+    await page.getByRole("button",{name:"Open prompt"}).click();
+    const confirm=page.getByRole("button",{name:"Confirm PICK (20)"});
+    await expect(confirm).toBeVisible();
+    if(changed){
+      await page.getByRole("button",{name:"Refresh to OTHER"}).click();
+      await expect.poll(()=>page.evaluate(()=>(window as any).readObservationState().source)).toBe(200);
+      await expect(confirm).toBeVisible();
+    }
+    await confirm.click();
+    const state=await page.evaluate(()=>(window as any).readObservationState());
+    if(changed){
+      expect(state.requests).toEqual([]);
+      expect(state.errors[0]).toContain("pick bin or SKU changed");
+    } else {
+      expect(state.requests).toHaveLength(1);
+      expect(state.requests[0][5]).toBe(100);
+      expect(state.requests[0][6]).toMatchObject({confirmFoundOnShelf:true,foundOnShelfObservation:{
+        orderItemId:1,productVariantId:7,warehouseLocationId:100,locationCode:"PICK",systemQty:20,targetPickedQuantity:24,assignmentRevision:"1",
+      }});
     }
   });
 }

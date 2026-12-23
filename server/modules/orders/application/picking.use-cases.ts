@@ -10,14 +10,14 @@ import { reconcileWmsPickingProgress, UNMAPPED_LINE_MISSING_VARIANT } from "../.
 import { isUnmappedOrderLine } from "@shared/unmapped-order-line";
 import { validatePickerOrder } from "@shared/types/picker-order";
 import { pickingInventoryContextSchema, type PickingInventoryContext } from "@shared/types/picking-inventory-context";
-import { pickingCommandSchema } from "@shared/types/picking-command";
+import { pickingCommandSchema, foundOnShelfObservationSchema, type FoundOnShelfObservation } from "@shared/types/picking-command";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { canonicalAvailabilityClaimPickCommandSchema, canonicalAvailabilityClaimUnpickCommandSchema, canonicalAvailabilityClaimPickResultSchema } from "@shared/types/inventory-availability-claims";
 import { eq, and, inArray, sql } from "drizzle-orm";
 import { IntegrityError, NotFoundError, ValidationError } from "../../../../shared/errors";
 import { AuditLogger, persistAuditEvent } from "../../../infrastructure/auditLogger";
-import { adjustOrReconcileStock, FreezeViolationError } from "../../inventory/adjust-stock.api";
+import { adjustOrReconcileStock, FreezeViolationError, type AdjustOrReconcileStockParams } from "../../inventory/adjust-stock.api";
 import {
   cancelShipmentBlockingReplenTasksForOrderInInventory,
   createDraftDiscrepancyCycleCountInInventory,
@@ -119,6 +119,8 @@ type InventoryCore = {
     // Required at runtime by the quantity ledger for standalone adjustments
     // (see pickerAdjustmentKey); optional here only to match the real type.
     commandKey?: string;
+    pickerFoundStock?: AdjustOrReconcileStockParams["pickerFoundStock"];
+    pickerCountBasis?: number;
   }) => Promise<unknown>;
   logTransaction: (txn: any) => Promise<unknown>;
   pickItem: (params: {
@@ -368,6 +370,7 @@ export type PickItemResult =
       locationId?: number | null;
       locationCode?: string | null;
       systemQty?: number;
+      foundOnShelfObservation?: FoundOnShelfObservation;
     };
 
 export type UnpickItemResult =
@@ -1553,6 +1556,7 @@ export class PickingUseCases {
       pickMethod?: string;
       replenSourceLocationId?: number;
       confirmFoundOnShelf?: boolean;
+      foundOnShelfObservation?: FoundOnShelfObservation;
       confirmCaseBreak?: boolean;
       inventoryCore: InventoryCore;
       pickCorrectionId?: number;
@@ -1682,6 +1686,8 @@ export class PickingUseCases {
       pickMethod: input.pickMethod,
       replenSourceLocationId: input.replenSourceLocationId,
       confirmFoundOnShelf: input.confirmFoundOnShelf,
+      foundOnShelfObservation: input.foundOnShelfObservation,
+      pickingAssignmentRevision: input.pickingAssignmentRevision,
       confirmCaseBreak: input.confirmCaseBreak,
       commandKey: input.commandKey,
     });
@@ -1898,6 +1904,30 @@ export class PickingUseCases {
     };
   }
 
+  private requireFoundStockObservation(input: {
+    foundOnShelfObservation?: FoundOnShelfObservation; beforeItem: OrderItem;
+    effectivePickedQuantity: number; pickingAssignmentRevision?: string;
+    warehouseLocationId?: number; pickMethod?: string;
+  }, target: CanonicalPickTarget): FoundOnShelfObservation {
+    const parsed = foundOnShelfObservationSchema.safeParse(input.foundOnShelfObservation);
+    const o = parsed.success ? parsed.data : null;
+    if (!o || input.pickMethod === "scan" || o.orderId !== input.beforeItem.orderId
+      || o.orderItemId !== input.beforeItem.id || o.sku !== input.beforeItem.sku
+      || o.productVariantId !== target.productVariantId || o.warehouseLocationId !== target.locationId
+      || input.warehouseLocationId !== target.locationId || o.locationCode !== target.locationCode
+      || o.lineQuantity !== input.beforeItem.quantity
+      || o.previousFulfilledQuantity !== Number(input.beforeItem.fulfilledQuantity ?? 0)
+      || o.previousPickedQuantity !== Number(input.beforeItem.pickedQuantity ?? 0)
+      || o.targetPickedQuantity !== input.effectivePickedQuantity
+      || o.assignmentRevision !== (input.pickingAssignmentRevision ?? null)
+      || o.systemQty >= o.targetPickedQuantity - o.previousPickedQuantity) {
+      throw new IntegrityError("The Found on Shelf confirmation no longer matches this pick. Refresh the order and confirm the current bin and quantity.", {
+        reason: "picker_found_stock_observation_changed",
+      });
+    }
+    return o;
+  }
+
   private async applyCanonicalPickProgress(
     context: InventoryAvailabilityRuntimeClaimContext,
     input: {
@@ -1915,6 +1945,7 @@ export class PickingUseCases {
       pickMethod?: string;
       replenSourceLocationId?: number;
       confirmFoundOnShelf?: boolean;
+      foundOnShelfObservation?: FoundOnShelfObservation;
       confirmCaseBreak?: boolean;
       status: ItemStatus;
       pickCorrectionId?: number;
@@ -1947,9 +1978,11 @@ export class PickingUseCases {
       { warehouseLocationId: input.warehouseLocationId, warehouseId: input.warehouseId },
     );
     if (resolved.nonInventory) {
+      if (input.confirmFoundOnShelf === true) throw new IntegrityError("The confirmed SKU is no longer inventory tracked. Refresh the order.", {reason:"picker_found_stock_observation_changed"});
       return this.persistWmsOnlyPickProgress(input);
     }
     const target = resolved.target!;
+    const confirmedObservation = input.confirmFoundOnShelf === true ? this.requireFoundStockObservation(input, target) : undefined;
     let prePickReplen: PrePickReplenResult | undefined;
     let foundOnShelfResolved: InventoryAutoResolved | undefined;
     // A retained command from the old UI that explicitly declined a break
@@ -1982,7 +2015,7 @@ export class PickingUseCases {
           reason: `Claim order ${input.beforeItem.orderId} to record shipped item ${input.itemId}`,
         });
         if (claimed !== null) latest = await context.getLatestClaim(input.beforeItem.orderId);
-      } else if (!latest) {
+      } else if (!latest && !confirmedObservation) {
         // Never reserved (its claim failed at intake, e.g. on an unmapped line):
         // reserve it now rather than refusing the pick. A released claim is not
         // re-created here; whatever released it decided the order owes nothing.
@@ -2016,7 +2049,56 @@ export class PickingUseCases {
     };
     let claim = await loadActiveClaim();
 
-    if (
+    if (confirmedObservation) {
+      const basis = confirmedObservation.systemQty;
+      const adjustment = remainingPickQuantity - basis;
+      if (resolved.levels.some(l => l.warehouseLocationId !== target.locationId && Number(l.variantQty ?? 0) > 0)) {
+        throw new IntegrityError("Other inventory is now available. Refresh the order before confirming found stock.", {reason:"picker_found_stock_observation_changed"});
+      }
+      const lineKey = `order-item:${input.itemId}`;
+      const ownsConversion = [...(claim.plan?.operations ?? []), ...(claim.plan?.pooledOperations ?? [])]
+        .some(op => op.lineKey === lineKey && ["break_pack","assemble_pack","directed_conversion"].includes(String(op.operationType)));
+      const conversionSource = typeof this.replenishment?.loadActiveClaimConversionSource === "function"
+        ? await this.replenishment.loadActiveClaimConversionSource(input.beforeItem.orderId, input.itemId, target.productVariantId)
+        : null;
+      if (ownsConversion || conversionSource) throw new IntegrityError(
+        "A replenishment conversion is now available. Refresh the order before confirming found stock.",
+        {reason:"picker_found_stock_observation_changed"});
+      const resolutionCode = "picker_confirmed_bin_shortage" as const;
+      const message =
+        `found_at_pick: Picker confirmed ${remainingPickQuantity} ${resolved.variant.sku} physically found at ${target.locationCode}; ` +
+        `system had ${basis}. Added ${adjustment} before pick and queued discrepancy review.`;
+      if (!input.commandKey) {
+        throw new IntegrityError("This stock confirmation has no original picker command. Refresh the order before adjusting inventory.",{reason:"picker_found_stock_admission_invalid"});
+      }
+      await adjustOrReconcileStock(this.inventoryCore, {
+        productVariantId: target.productVariantId,
+        warehouseLocationId: target.locationId,
+        qtyDelta: adjustment,
+        pickerFoundStock: {
+          commandKey:input.commandKey,orderId:input.beforeItem.orderId,orderItemId:input.itemId,
+          expectedOnHand:basis,
+        },
+        reason: message,
+        userId: input.userId,
+        commandKey: pickerAdjustmentKey("found-on-shelf-adjustment", input.commandKey, {
+          orderItemId: input.itemId,
+          productVariantId: target.productVariantId,
+          warehouseLocationId: target.locationId,
+          qtyDelta: adjustment,
+          systemQtyBefore: basis,
+          pickedQuantity: input.effectivePickedQuantity,
+        }),
+      });
+      foundOnShelfResolved = {
+        code: resolutionCode,
+        adjustment,
+        systemQtyBefore: basis,
+        pickedQty: remainingPickQuantity,
+        message,
+      };
+      skipCanonicalConversion = true;
+    } else if (
       currentBinQty >= remainingPickQuantity &&
       !recordsConfirmedShipment(input) &&
       locationIsPickerSafe &&
@@ -2157,39 +2239,6 @@ export class PickingUseCases {
               shipmentBlocking: false,
             },
           };
-        }
-        if (input.confirmFoundOnShelf === true) {
-          const adjustment = remainingPickQuantity - currentBinQty;
-          const isScanVerified = input.pickMethod === "scan";
-          const resolutionCode = isScanVerified
-            ? ("picker_scan_bin_shortage" as const)
-            : ("picker_confirmed_bin_shortage" as const);
-          const message =
-            `found_at_pick: Picker confirmed ${remainingPickQuantity} ${resolved.variant.sku} physically found at ${target.locationCode}; ` +
-            `system had ${currentBinQty}. Added ${adjustment} before pick and queued discrepancy review.`;
-          await adjustOrReconcileStock(this.inventoryCore, {
-            productVariantId: target.productVariantId,
-            warehouseLocationId: target.locationId,
-            qtyDelta: adjustment,
-            reason: message,
-            userId: input.userId,
-            commandKey: pickerAdjustmentKey("found-on-shelf-adjustment", input.commandKey, {
-              orderItemId: input.itemId,
-              productVariantId: target.productVariantId,
-              warehouseLocationId: target.locationId,
-              qtyDelta: adjustment,
-              systemQtyBefore: currentBinQty,
-              pickedQuantity: input.effectivePickedQuantity,
-            }),
-          });
-          foundOnShelfResolved = {
-            code: resolutionCode,
-            adjustment,
-            systemQtyBefore: currentBinQty,
-            pickedQty: remainingPickQuantity,
-            message,
-          };
-          currentBinQty += adjustment;
         }
       }
     }
@@ -2339,7 +2388,7 @@ export class PickingUseCases {
     };
 
     let canonicalResult;
-    if (skipCanonicalConversion) {
+    if (skipCanonicalConversion && !confirmedObservation) {
       canonicalResult = await run("reconcile_recorded_stock");
     } else {
       try {
@@ -2388,7 +2437,7 @@ export class PickingUseCases {
             // reserve bin such as K-09 while the card shows the pick face) are moved
             // into the directed bin by a costed transfer plus a warehouse review. No
             // stock is created. Refusing here left such corrections stuck forever.
-            if (!observationEligibleCodes.has(structuredErrorCode(recordedError) ?? "")) throw recordedError;
+            if (confirmedObservation || !observationEligibleCodes.has(structuredErrorCode(recordedError) ?? "")) throw recordedError;
             canonicalResult = await run("reconcile_picker_observation");
           }
         }
@@ -2459,6 +2508,7 @@ export class PickingUseCases {
       pickMethod?: string;
       replenSourceLocationId?: number;
       confirmFoundOnShelf?: boolean;
+      foundOnShelfObservation?: FoundOnShelfObservation;
       confirmCaseBreak?: boolean;
       pickCorrectionId?: number;
       pickCorrectionRevision?: number;
@@ -2521,6 +2571,7 @@ export class PickingUseCases {
     warehouseLocationId?: number;
     replenSourceLocationId?: number;
     confirmFoundOnShelf?: boolean;
+    foundOnShelfObservation?: FoundOnShelfObservation;
     confirmCaseBreak?: boolean;
     userId?: string;
     deviceType?: string;
@@ -2537,6 +2588,7 @@ export class PickingUseCases {
       warehouseLocationId,
       replenSourceLocationId,
       confirmFoundOnShelf,
+      foundOnShelfObservation,
       confirmCaseBreak,
       userId,
       deviceType,
@@ -2658,6 +2710,22 @@ export class PickingUseCases {
     const effectivePickedQuantity = status === "completed"
       ? beforeItem.quantity
       : requestedPickedQuantity ?? currentPickedQuantity;
+
+    if (command && confirmFoundOnShelf === true) {
+      const observation = foundOnShelfObservationSchema.safeParse(foundOnShelfObservation);
+      if (!observation.success || observation.data.orderId !== beforeItem.orderId
+        || observation.data.orderItemId !== beforeItem.id || observation.data.sku !== beforeItem.sku
+        || observation.data.lineQuantity !== beforeItem.quantity
+        || observation.data.previousPickedQuantity !== currentPickedQuantity
+        || observation.data.previousFulfilledQuantity !== Number(beforeItem.fulfilledQuantity ?? 0)
+        || observation.data.targetPickedQuantity !== effectivePickedQuantity
+        || observation.data.assignmentRevision !== (preparedPickingAssignmentRevision(command) ?? null)
+        || effectivePickedQuantity <= currentPickedQuantity || status === "short" || status === "pending") {
+        throw new IntegrityError("The found-stock confirmation is stale. Refresh the order and confirm the current bin and quantity.", {
+          reason:"picker_found_stock_observation_changed",
+        });
+      }
+    }
 
     if (status === "pending" && effectivePickedQuantity !== 0) {
       const message = "Pending picks must have zero picked quantity; use the inventory-aware unpick action to reduce progress";
@@ -2841,6 +2909,7 @@ export class PickingUseCases {
         pickMethod,
         replenSourceLocationId,
         confirmFoundOnShelf,
+        foundOnShelfObservation,
         confirmCaseBreak,
         pickCorrectionId: params.pickCorrectionId,
         pickCorrectionRevision: params.pickCorrectionRevision,
@@ -2863,6 +2932,18 @@ export class PickingUseCases {
           locationId: atomicResult.deductResult.locationId,
           locationCode: atomicResult.deductResult.locationCode,
           systemQty: atomicResult.deductResult.systemQty,
+          foundOnShelfObservation: foundOnShelfObservationSchema.parse({
+            orderId: beforeItem.orderId, orderItemId: itemId,
+            productVariantId: atomicResult.deductResult.productVariantId,
+            warehouseLocationId: atomicResult.deductResult.locationId,
+            sku: beforeItem.sku, locationCode: atomicResult.deductResult.locationCode,
+            systemQty: atomicResult.deductResult.systemQty,
+            lineQuantity: beforeItem.quantity,
+            previousPickedQuantity: Number(beforeItem.pickedQuantity ?? 0),
+            previousFulfilledQuantity: Number(beforeItem.fulfilledQuantity ?? 0),
+            targetPickedQuantity: effectivePickedQuantity,
+            assignmentRevision: preparedPickingAssignmentRevision(command) ?? null,
+          }),
         };
       }
 
@@ -3651,6 +3732,8 @@ export class PickingUseCases {
       pickMethod?: string;
       replenSourceLocationId?: number;
       confirmFoundOnShelf?: boolean;
+      foundOnShelfObservation?: FoundOnShelfObservation;
+      pickingAssignmentRevision?: string;
       confirmCaseBreak?: boolean;
       commandKey?: string;
     },
@@ -3674,7 +3757,11 @@ export class PickingUseCases {
         locationId: evidence.locationId ?? null, locationCode: evidence.locationCode ?? null, systemQty: evidence.systemQty ?? 0,
         pickerBlocking: false, shipmentBlocking: true };
     }
-    if (resolved.nonInventory) return { success: true, noVariant: true, productVariantId: 0, locationId: 0, locationCode: null, systemQtyAfter: 0 };
+    if (resolved.nonInventory) {
+      if (opts.confirmFoundOnShelf === true && opts.commandKey) throw new IntegrityError(
+        "The confirmed SKU is no longer inventory tracked. Refresh the order.", {reason:"picker_found_stock_observation_changed"});
+      return { success: true, noVariant: true, productVariantId: 0, locationId: 0, locationCode: null, systemQtyAfter: 0 };
+    }
     const { variant: productVariant, locations: allLocations, levels } = resolved;
     const pickLocationId = resolved.target.locationId;
     const assignedLocationCode = resolved.target.locationCode;
@@ -3684,6 +3771,14 @@ export class PickingUseCases {
     const pickLocation = allLocations.find(location => location.id === pickLocationId);
     const currentLevel = levels.find((l: any) => l.warehouseLocationId === pickLocationId);
     const systemQtyBeforePick = currentLevel?.variantQty ?? 0;
+    const observation = opts.confirmFoundOnShelf === true && (opts.commandKey || opts.foundOnShelfObservation)
+      ? this.requireFoundStockObservation({
+        ...opts, beforeItem, effectivePickedQuantity: Number(item.pickedQuantity),
+      }, resolved.target) : undefined;
+    if (observation && observation.systemQty !== systemQtyBeforePick) throw new IntegrityError(
+      "The displayed stock count changed. Refresh the order before confirming found stock.",
+      {reason:"picker_found_stock_observation_changed"});
+
     let systemQtyAvailableForPick = systemQtyBeforePick;
     let autoResolvedInventory: InventoryAutoResolved | undefined;
     let prePickReplen: PrePickReplenResult | undefined;
@@ -3727,7 +3822,7 @@ export class PickingUseCases {
         ) {
           // Preserve configured inline replenishment without making the
           // picker answer a question. An old "No" retry cannot open a case.
-          if (opts.confirmCaseBreak !== false) {
+          if (opts.confirmCaseBreak !== false && opts.confirmFoundOnShelf !== true) {
             prePickReplen = await this.tryInlineReplenBeforePick({
               productVariantId: productVariant.id,
               locationId: pickLocationId,
@@ -3765,16 +3860,17 @@ export class PickingUseCases {
           }
           const adjustment = pickedQty - systemQtyAvailableForPick;
           const resolutionCode = isScanVerified ? "picker_scan_bin_shortage" : "picker_confirmed_bin_shortage";
-          const observation = isScanVerified ? "Picker scan" : "Picker confirmation";
+          const observationLabel = isScanVerified ? "Picker scan" : "Picker confirmation";
           const prefix = opts.confirmFoundOnShelf === true ? "found_at_pick: " : "";
           const message =
-            `${prefix}${observation} found ${pickedQty} ${productVariant.sku} at ${locationCode}; ` +
+            `${prefix}${observationLabel} found ${pickedQty} ${productVariant.sku} at ${locationCode}; ` +
             `system had ${systemQtyAvailableForPick}. Added ${adjustment} before pick and queued review.`;
 
           await adjustOrReconcileStock(inventoryCore, {
             productVariantId: productVariant.id,
             warehouseLocationId: pickLocationId,
             qtyDelta: adjustment,
+            ...(observation ? {pickerCountBasis:observation.systemQty} : {}),
             reason: message,
             userId: opts.userId,
             commandKey: pickerAdjustmentKey("found-on-shelf-adjustment", opts.commandKey, {

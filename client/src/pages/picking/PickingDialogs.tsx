@@ -1,3 +1,4 @@
+import type { FoundOnShelfObservation } from "@shared/types/picking-command";
 import React from "react";
 import { AlertTriangle, PackageCheck, Volume2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -34,6 +35,7 @@ export type FoundOnShelfPromptState = {
   sku: string;
   locationCode: string;
   systemQty: number;
+  observation: FoundOnShelfObservation;
   status: "pending" | "in_progress" | "completed" | "short";
   pickedQuantity: number;
   pickMethod: "scan" | "manual" | "pick_all" | "button";
@@ -719,7 +721,7 @@ export function PickingDialogs({
                   <span className="font-mono font-semibold text-foreground">{foundOnShelfPrompt.sku}</span> (and 0 in Reserve).
                 </div>
                 <div className="text-xs text-muted-foreground">
-                  Confirm physical stock was found in {foundOnShelfPrompt.locationCode} to log a positive adjustment for review and complete this pick without freezing the bin.
+                  Confirm that you found {foundOnShelfPrompt.observation.targetPickedQuantity - foundOnShelfPrompt.observation.previousPickedQuantity} units in {foundOnShelfPrompt.locationCode} to record the difference for review and complete this pick.
                 </div>
               </DialogDescription>
             )}

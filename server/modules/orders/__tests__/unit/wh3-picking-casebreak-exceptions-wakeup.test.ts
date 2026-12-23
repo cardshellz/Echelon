@@ -154,12 +154,23 @@ describe("WH-3: Picking, 1-Click Case-Break, Found-on-Shelf, Short Pick, Excepti
     expect(inventoryCore.adjustInventory).not.toHaveBeenCalled();
     expect(inventoryCore.pickItem).not.toHaveBeenCalled();
 
-    const confirmed = await (service as any)._deductInventory(item, before, {
-      quantity: 2,
-      pickMethod: "manual",
-      confirmFoundOnShelf: true,
-      userId: "picker-1",
-    });
+    const observation = {
+      orderId: 900, orderItemId: 500, productVariantId: 100, warehouseLocationId: 1,
+      sku: "SKU-EA", locationCode: "A-01", systemQty: 0, lineQuantity: 2,
+      previousPickedQuantity: 0, previousFulfilledQuantity: 0, targetPickedQuantity: 2,
+      assignmentRevision: null,
+    };
+    const confirmedOptions = {
+      quantity: 2, pickMethod: "manual", confirmFoundOnShelf: true,
+      warehouseLocationId: 1, userId: "picker-1",
+      foundOnShelfObservation: observation,
+    };
+    await expect((service as any)._deductInventory(item, before, {
+      ...confirmedOptions, foundOnShelfObservation: { ...observation, systemQty: 1 },
+    })).rejects.toMatchObject({ context: { reason: "picker_found_stock_observation_changed" } });
+    expect(inventoryCore.adjustInventory).not.toHaveBeenCalled();
+    expect(inventoryCore.pickItem).not.toHaveBeenCalled();
+    const confirmed = await (service as any)._deductInventory(item, before, confirmedOptions);
 
     expect(confirmed).toMatchObject({
       success: true,
@@ -176,6 +187,7 @@ describe("WH-3: Picking, 1-Click Case-Break, Found-on-Shelf, Short Pick, Excepti
         productVariantId: 100,
         warehouseLocationId: 1,
         qtyDelta: 2,
+        pickerCountBasis: 0,
         reason: expect.stringContaining("found_at_pick:"),
       }),
     );

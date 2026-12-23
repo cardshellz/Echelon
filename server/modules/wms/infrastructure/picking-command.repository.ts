@@ -4,6 +4,7 @@ import { createSelectSchema } from "drizzle-zod";
 import { z } from "zod";
 import { orderItems, type OrderItem } from "@shared/schema";
 import { canonicalJson } from "@shared/utils/canonical-json";
+import { foundOnShelfObservationSchema } from "@shared/types/picking-command";
 import { IntegrityError, ValidationError } from "@shared/errors";
 import type { db } from "../../../db";
 import type { CanonicalClaimTransactionClient } from "../../inventory-planning/canonical-claim-inventory.port.api";
@@ -106,48 +107,131 @@ export async function assertCanonicalPickingAssignment(
   assertPickingAssignmentRevision(expected, current.rows[0]?.revision);
 }
 
-/** The pre-pick replenishment leg is separately committed by Inventory. Its
- * physical writer must hold the same WMS assignment and line locks as picking.
- * Derive admission only from the durable server command, never ambient actor/UI. */
-export async function requirePickerReplenishmentCommand(
-  tx: Transaction,
-  input: { commandKey: string; orderId: number; orderItemId: number },
-): Promise<PickingCommandRecord> {
+type PrePickIdentity = { commandKey: string; orderId: number; orderItemId: number };
+type PrePickAction = "replenishment" | "found_stock";
+
+async function requirePrePickCommand(tx: Transaction, input: PrePickIdentity, action: PrePickAction): Promise<PickingCommandRecord> {
   const command = await readPickingCommand(tx, input.commandKey);
   if (!command || command.request_payload.action !== "pick" || command.order_id !== input.orderId
       || command.order_item_id !== input.orderItemId || command.physical_receipt) {
-    throw new IntegrityError("The original pick cannot authorize this replenishment. Refresh the queue and verify the stock.", {reason:"picker_replenishment_admission_invalid"});
+    throw new IntegrityError("The original pick cannot authorize this inventory movement. Refresh the queue and verify the stock.", {reason:`picker_${action}_admission_invalid`});
   }
   await requirePreparedPickingAssignment(tx, command);
   return command;
 }
 
-/** Physical writer must call this again under the actual movement transaction. */
-export async function lockAndAssertPickerReplenishmentAdmission(
-  tx: Transaction,
-  input: { commandKey: string; orderId: number; orderItemId: number; fromLocationId: number; toLocationId: number },
-): Promise<void> {
-  const order = (await tx.execute(sql`SELECT id, warehouse_status, on_hold, order_edit_operation_id
+/** The pre-pick replenishment leg is separately committed by Inventory.
+ * Derive admission only from the durable server command, never ambient actor/UI. */
+export async function requirePickerReplenishmentCommand(tx: Transaction, input: PrePickIdentity): Promise<PickingCommandRecord> {
+  return requirePrePickCommand(tx, input, "replenishment");
+}
+
+/** Both standalone pre-pick inventory writers take the same WMS locks. */
+async function lockAndAssertPrePickAdmission(tx: Transaction, input: PrePickIdentity, action: PrePickAction) {
+  const order = (await tx.execute(sql`SELECT id, warehouse_id, order_number, warehouse_status, on_hold, order_edit_operation_id
     FROM wms.orders WHERE id=${input.orderId} FOR UPDATE`)).rows[0];
-  if (!order) throw new IntegrityError("The order no longer exists", {reason:"picker_replenishment_admission_invalid"});
-  const command = await requirePickerReplenishmentCommand(tx, input);
+  if (!order) throw new IntegrityError("The order no longer exists", {reason:`picker_${action}_admission_invalid`});
+  const command = await requirePrePickCommand(tx,input,action);
   if (order.warehouse_status === "cancelled" || order.warehouse_status === "shipped" || Number(order.on_hold) === 1 || order.order_edit_operation_id != null) {
-    throw new IntegrityError("The order is no longer available for picking. Refresh the queue before replenishing.", {reason:"order_on_hold"});
+    throw new IntegrityError("The order is no longer available for picking. Refresh the queue before moving inventory.", {reason:"order_on_hold"});
   }
-  const line = (await tx.execute(sql`SELECT order_id, status, quantity, picked_quantity, fulfilled_quantity, COALESCE(on_hold,false) AS on_hold
+  const line = (await tx.execute(sql`SELECT order_id, status, quantity, picked_quantity, fulfilled_quantity, sku, product_id,
+    catalog_product_id, location, inventory_tracking, COALESCE(on_hold,false) AS on_hold
     FROM wms.order_items WHERE id=${input.orderItemId} FOR UPDATE`)).rows[0];
   const before = command.before_item;
   if (!line || Number(line.order_id) !== input.orderId || Boolean(line.on_hold)
       || line.status !== before.status || Number(line.quantity) !== before.quantity
       || Number(line.picked_quantity ?? 0) !== Number(before.pickedQuantity ?? 0)
       || Number(line.fulfilled_quantity ?? 0) !== Number(before.fulfilledQuantity ?? 0)) {
-    throw new IntegrityError("The pick line changed before replenishment. Refresh the order and verify the physical count.", {reason:"picker_replenishment_line_changed"});
+    throw new IntegrityError("The pick line changed before inventory movement. Refresh the order and verify the physical count.", {reason:`picker_${action}_line_changed`});
   }
+  return {order,line,command};
+}
+
+/** Physical writer must call this again under the actual movement transaction. */
+export async function lockAndAssertPickerReplenishmentAdmission(
+  tx: Transaction,
+  input: PrePickIdentity & { fromLocationId: number; toLocationId: number },
+): Promise<void> {
+  const {command}=await lockAndAssertPrePickAdmission(tx,input,"replenishment");
   const requested = command.request_payload.params;
   if ((requested.replenSourceLocationId != null && requested.replenSourceLocationId !== input.fromLocationId)
       || (requested.warehouseLocationId != null && requested.warehouseLocationId !== input.toLocationId)) {
     throw new IntegrityError("The replenishment bin no longer matches the original pick. Refresh the order.", {reason:"replen_source_changed"});
   }
+}
+
+/** Admit only the explicit manual stock observation preserved in the prepared
+ * picker command. Inventory still owns and locks the actual SKU/bin balance. */
+export async function lockAndAssertPickerFoundStockAdmission(
+  tx: Transaction,
+  input: PrePickIdentity & { productVariantId: number; warehouseLocationId: number; expectedOnHand: number; qtyDelta: number; actor?: string },
+) {
+  const {order,line,command}=await lockAndAssertPrePickAdmission(tx,input,"found_stock");
+  const before=command.before_item, requested=command.request_payload.params;
+  const targetPicked=requested.status==="completed" ? before.quantity : requested.pickedQuantity;
+  const observation=foundOnShelfObservationSchema.safeParse(requested.foundOnShelfObservation);
+  if (!observation.success || observation.data.orderId!==input.orderId || observation.data.orderItemId!==input.orderItemId
+    || observation.data.sku!==before.sku || observation.data.productVariantId!==input.productVariantId
+    || observation.data.warehouseLocationId!==input.warehouseLocationId || observation.data.systemQty!==input.expectedOnHand
+    || observation.data.lineQuantity!==before.quantity || observation.data.previousFulfilledQuantity!==Number(before.fulfilledQuantity??0)
+    || observation.data.previousPickedQuantity!==Number(before.pickedQuantity??0) || observation.data.targetPickedQuantity!==targetPicked
+    || observation.data.assignmentRevision!==(preparedPickingAssignmentRevision(command)??null)) {
+    throw new IntegrityError("The saved found-stock observation does not match this inventory adjustment. Refresh the order.",
+      {reason:"picker_found_stock_admission_invalid"});
+  }
+  if (requested.confirmFoundOnShelf !== true || requested.pickMethod==="scan"
+    || !["in_progress","short","completed"].includes(String(requested.status))
+    || typeof targetPicked!=="number" || !Number.isSafeInteger(targetPicked)
+    || targetPicked>before.quantity || !Number.isSafeInteger(input.expectedOnHand) || input.expectedOnHand<0
+    || !Number.isSafeInteger(input.qtyDelta) || input.qtyDelta<=0
+    || targetPicked-Number(before.pickedQuantity??0)-input.expectedOnHand!==input.qtyDelta
+    || command.request_payload.actor!==input.actor
+    || (requested.warehouseLocationId!=null && requested.warehouseLocationId!==input.warehouseLocationId)) {
+    throw new IntegrityError("The found-stock adjustment does not match the saved picker confirmation. Refresh the order and verify the count.",{reason:"picker_found_stock_admission_invalid"});
+  }
+  if (line.sku!==before.sku || (line.product_id??null)!==(before.productId??null)
+    || (line.catalog_product_id??null)!==(before.catalogProductId??null)
+    || (line.location??null)!==(before.location??null)
+    || (line.inventory_tracking??null)!==(before.inventoryTracking??null)
+    || before.inventoryTracking===false
+    || (before.catalogProductId!=null && before.productId!==input.productVariantId)) {
+    throw new IntegrityError("The pick line inventory identity changed. Refresh the order before adjusting stock.",{reason:"picker_found_stock_line_changed"});
+  }
+  return {
+    sku:before.sku,
+    orderNumber:typeof order.order_number==="string" ? order.order_number : null,
+    catalogProductId:before.catalogProductId??null,
+    warehouseId:order.warehouse_id==null ? null : Number(order.warehouse_id),
+    assignedLocationCode:requested.warehouseLocationId==null ? String(before.location??"") : null,
+    observedLocationCode:observation.data.locationCode,
+    deviceType:typeof requested.deviceType==="string" ? requested.deviceType : null,
+    sessionId:typeof requested.sessionId==="string" ? requested.sessionId : null,
+  };
+}
+
+/** The admitted physical observation is reviewable even if the later pick
+ * fails. Called by Inventory under the same WMS/ledger transaction. */
+export async function recordPickerFoundStockReview(tx: Transaction, input: PrePickIdentity & {
+  admission: Awaited<ReturnType<typeof lockAndAssertPickerFoundStockAdmission>>;
+  productVariantId:number; warehouseLocationId:number; locationCode:string; expectedOnHand:number;
+  qtyDelta:number; adjustmentTransactionId:number; actor:string; reason:string; occurredAt:Date;
+}): Promise<void> {
+  const {insertWmsAllocationExceptionReturningInWms}=await import("./allocation-exceptions-mutations.repository");
+  const [review]=await insertWmsAllocationExceptionReturningInWms(tx,{
+    orderId:input.orderId,orderItemId:input.orderItemId,orderNumber:input.admission.orderNumber,
+    sku:input.admission.sku,productVariantId:input.productVariantId,
+    exceptionType:"inventory_auto_resolved",status:"needs_review",
+    requestedQty:input.expectedOnHand+input.qtyDelta,selectedLocationId:input.warehouseLocationId,
+    selectedLocationCode:input.locationCode,resolution:"picker_confirmed_count_correction",
+    autoFixedSetup:false,reviewReason:input.reason,resolvedBy:input.actor,resolvedAt:input.occurredAt,
+    metadata:{pickingCommandKey:input.commandKey,pickerNonBlocking:true,shipmentBlocking:false,
+      observation:"picker_confirmed_physical_stock",adjustment:input.qtyDelta,
+      systemQtyBefore:input.expectedOnHand,pickedQty:input.expectedOnHand+input.qtyDelta,
+      adjustmentTransactionId:input.adjustmentTransactionId,
+      deviceType:input.admission.deviceType,sessionId:input.admission.sessionId},
+  },{onConflictDoNothing:true});
+  if (!review) throw new IntegrityError("The found-stock review could not be recorded with its inventory adjustment.",{reason:"picker_found_stock_review_conflict"});
 }
 
 export const MAX_PICKING_FOLLOWUP_ATTEMPTS = 10;
