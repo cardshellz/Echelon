@@ -1,5 +1,6 @@
 import React, { useState, useRef, useMemo, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { foundOnShelfObservationSchema, type FoundOnShelfObservation } from "@shared/types/picking-command";
 import type { OrderItem, ItemStatus } from "@shared/schema";
 import { useSettings } from "@/lib/settings";
 import { useAuth } from "@/lib/auth";
@@ -417,6 +418,7 @@ function PickingWorkspace() {
       pickMethod,
       replenSourceLocationId,
       confirmFoundOnShelf,
+      foundOnShelfObservation,
     }: {
       itemId: number;
       status: ItemStatus;
@@ -425,11 +427,21 @@ function PickingWorkspace() {
       pickMethod?: "scan" | "manual" | "pick_all" | "button" | "short";
       replenSourceLocationId?: number;
       confirmFoundOnShelf?: boolean;
+      foundOnShelfObservation?: FoundOnShelfObservation;
     }) => {
       const item = singleQueue.flatMap(order => order.items).find(item => item.id === itemId)
         ?? queue.flatMap(batch => batch.items).find(item => item.id === itemId);
       if (item?.sourcePlan?.status === "blocked") throw new Error(item.sourcePlan.message);
-      const source = item?.sourcePlan?.status === "ready" ? item.sourcePlan.warehouseLocationId : undefined;
+      const currentSource = item?.sourcePlan?.status === "ready" ? item.sourcePlan.warehouseLocationId : undefined;
+      if (confirmFoundOnShelf === true && (!foundOnShelfObservation || !item
+        || item.sourcePlan?.status !== "ready"
+        || currentSource !== foundOnShelfObservation.warehouseLocationId
+        || item.sourcePlan.productVariantId !== foundOnShelfObservation.productVariantId
+        || item.sourcePlan.locationCode !== foundOnShelfObservation.locationCode
+        || item.sku !== foundOnShelfObservation.sku)) {
+        throw new Error("The pick bin or SKU changed. Refresh the order and confirm the current bin.");
+      }
+      const source = foundOnShelfObservation?.warehouseLocationId ?? currentSource;
       // Freeze at the scanner/button event, not after optimistic queue progress.
       const effectiveReplenSourceId = status !== "short" ? replenSourceLocationId : undefined;
       const effectiveConfirmFoundOnShelf =
@@ -443,6 +455,7 @@ function PickingWorkspace() {
         pickerId: user.id,
         replenSourceLocationId: effectiveReplenSourceId,
         confirmFoundOnShelf: effectiveConfirmFoundOnShelf,
+        foundOnShelfObservation,
       });
     },
     onSuccess: (data: PickResponse) => {
@@ -550,16 +563,21 @@ function PickingWorkspace() {
         variables.status !== "short" &&
         typeof setFoundOnShelfPrompt === "function"
       ) {
-        const matchedItem =
-          singleQueue.flatMap((o) => o.items).find((it) => it.id === variables.itemId) ??
-          queue.flatMap((b) => b.items).find((it) => it.id === variables.itemId);
+        const parsed = foundOnShelfObservationSchema.safeParse(errDetails.foundOnShelfObservation);
+        if (!parsed.success || parsed.data.orderItemId !== variables.itemId) {
+          toast({ title: "Confirmation unavailable", description: "Refresh the order to verify the current bin and quantity.", variant: "destructive" });
+          void queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
+          return;
+        }
+        const observation = parsed.data;
         setFoundOnShelfPrompt({
-          itemId: variables.itemId,
-          sku: matchedItem?.sku || "SKU",
-          locationCode: String(errDetails.locationCode || matchedItem?.location || "Bin"),
-          systemQty: Number(errDetails.systemQty ?? 0),
+          itemId: observation.orderItemId,
+          sku: observation.sku,
+          locationCode: observation.locationCode,
+          systemQty: observation.systemQty,
+          observation,
           status: variables.status === "in_progress" ? "in_progress" : "completed",
-          pickedQuantity: Number(variables.pickedQuantity ?? matchedItem?.qty ?? 1),
+          pickedQuantity: observation.targetPickedQuantity,
           pickMethod:
             variables.pickMethod && variables.pickMethod !== "short"
               ? variables.pickMethod
@@ -1653,6 +1671,7 @@ function PickingWorkspace() {
             pickMethod: prompt.pickMethod,
             replenSourceLocationId: prompt.replenSourceLocationId,
             confirmFoundOnShelf: true,
+            foundOnShelfObservation: prompt.observation,
           });
         }}
         onShortFromFoundOnShelf={() => {

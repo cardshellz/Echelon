@@ -684,9 +684,15 @@ suite("found-on-shelf adjustment with actual WMS admission and inventory quantit
       inventory=new InventoryUseCases(orm as any,inventoryStorage,createInventoryLotService(orm),undefined,clock);
     },30000);
     afterEach(async()=>{await context?.close();});
-    async function prepareFoundStock() {
+    async function prepareFoundStock(confirmFoundOnShelf = true, warehouseLocationId = 100, originalObservation?: any) {
+      const assignmentRevision = (await context.pool.query("SELECT wms.current_order_picking_assignment_revision(1) AS revision")).rows[0].revision;
+      const observation = {
+        orderId:1,orderItemId:11,productVariantId:101,warehouseLocationId:100,sku:"P5",locationCode:"PICK",
+        systemQty:20,lineQuantity:25,previousFulfilledQuantity:0,previousPickedQuantity:2,targetPickedQuantity:24,assignmentRevision,
+      };
       const key=pickingCommandKey("pick",randomUUID());
-      const params={status:"in_progress",pickedQuantity:24,warehouseLocationId:100,confirmFoundOnShelf:true,pickMethod:"manual",userId:"picker"};
+      const params={status:"in_progress",pickedQuantity:24,warehouseLocationId,confirmFoundOnShelf,pickMethod:"manual",userId:"picker",
+        ...(confirmFoundOnShelf && originalObservation !== null ? {foundOnShelfObservation:originalObservation??observation} : {})};
       const prepared=await preparePickingCommand(orm as any,key,{action:"pick",itemId:11,actor:"picker",params},clock,"picker");
       const storage={
         getProductVariantById:async(id:number)=>(await orm.select().from(schema.productVariants).where(eq(schema.productVariants.id,id)))[0],
@@ -705,7 +711,7 @@ suite("found-on-shelf adjustment with actual WMS admission and inventory quantit
       });
       const adjustment={commandKey:key+":found-on-shelf-adjustment",productVariantId:101,warehouseLocationId:100,qtyDelta:2,
         reason:"Fixture confirmed count",userId:"picker",pickerFoundStock:{commandKey:key,orderId:1,orderItemId:11,expectedOnHand:20}};
-      return {key,run,claimPick,adjustment};
+      return {key,run,claimPick,adjustment,observation};
     }
     const reviews=async()=> (await context.pool.query("SELECT order_item_id,status,metadata FROM wms.allocation_exceptions WHERE metadata->>'pickingCommandKey' IS NOT NULL")).rows;
     const receipts=async()=> (await context.pool.query("SELECT idempotency_key,result FROM inventory.quantity_operation_receipts WHERE idempotency_key LIKE '%:found-on-shelf-adjustment'")).rows;
@@ -740,6 +746,70 @@ suite("found-on-shelf adjustment with actual WMS admission and inventory quantit
       expect(await context.state()).toEqual(after);
       expect(await receipts()).toHaveLength(1);
       expect(await reviews()).toHaveLength(1);
+    });
+    it("rejects a Found on Shelf confirmation after the displayed stock basis changed before Confirm",async()=>{
+      const prompt=await prepareFoundStock(false);
+      expect((await prompt.run()).deductResult).toMatchObject({error:"found_on_shelf_confirmation_required",locationId:100,systemQty:20});
+      await inventory.adjustInventory({commandKey:"fixture-independent-before-confirm",productVariantId:101,warehouseLocationId:100,qtyDelta:1,reason:"Independent count",userId:"counter"});
+      const before=await context.state();
+      const confirm=await prepareFoundStock(true,100,prompt.observation);
+      await expect(confirm.run()).rejects.toMatchObject({context:{reason:"picker_found_stock_count_changed"}});
+      expect(await context.state()).toEqual(before);
+      expect(await receipts()).toHaveLength(0);
+      expect(await reviews()).toHaveLength(0);
+      expect(confirm.claimPick).not.toHaveBeenCalled();
+
+    });
+    it("fails closed on a retained legacy boolean-only confirmation",async()=>{
+      const before=await context.state();
+      const confirm=await prepareFoundStock(true,100,null);
+      await expect(confirm.run()).rejects.toMatchObject({context:{reason:"picker_found_stock_observation_changed"}});
+      expect(await context.state()).toEqual(before);
+      expect(await receipts()).toHaveLength(0);
+      expect(confirm.claimPick).not.toHaveBeenCalled();
+    });
+    it("does not silently pick when a competing stock change now covers the requested quantity",async()=>{
+      const prompt=await prepareFoundStock(false);
+      await prompt.run();
+      await inventory.adjustInventory({commandKey:"fixture-new-sufficient-stock",productVariantId:101,warehouseLocationId:100,qtyDelta:5,reason:"Independent stock count",userId:"counter"});
+      const before=await context.state(), confirm=await prepareFoundStock(true,100,prompt.observation);
+      await expect(confirm.run()).rejects.toMatchObject({context:{reason:"picker_found_stock_count_changed"}});
+      expect(await context.state()).toEqual(before);
+      expect(await receipts()).toHaveLength(0);
+      expect(confirm.claimPick).not.toHaveBeenCalled();
+    });
+    it("the transaction-scoped legacy count basis is compared under the quantity owner lock",async()=>{
+      const before=await context.state(), params={commandKey:"legacy-found-count-fixture",productVariantId:101,
+        warehouseLocationId:100,qtyDelta:2,reason:"Legacy count",userId:"picker"};
+      await expect(inventory.adjustInventory({...params,pickerCountBasis:19})).rejects.toMatchObject({context:{reason:"picker_found_stock_count_changed"}});
+      expect(await context.state()).toEqual(before);
+      await expect(inventory.adjustInventory({...params,pickerCountBasis:20})).resolves.toMatchObject({adjustmentTransactionId:expect.any(Number)});
+      expect((await context.pool.query("SELECT variant_qty FROM inventory.inventory_levels WHERE id=10")).rows[0].variant_qty).toBe(22);
+    });
+    it("does not retarget an open Found on Shelf confirmation after a new bin assignment",async()=>{
+      const prompt=await prepareFoundStock(false);
+      expect((await prompt.run()).deductResult).toMatchObject({error:"found_on_shelf_confirmation_required",locationId:100,systemQty:20});
+      // A fresh plan now identifies a different bin; the original stock and
+      // the original PICK/20 confirmation are still associated with PICK.
+      await context.pool.query("UPDATE wms.order_items SET location='OTHER' WHERE id=11");
+      const before=await context.state();
+      const confirm=await prepareFoundStock(true,200,prompt.observation);
+      await expect(confirm.run()).rejects.toMatchObject({context:{reason:"picker_found_stock_observation_changed"}});
+      expect(await context.state()).toEqual(before);
+      expect(await receipts()).toHaveLength(0);
+      expect(await reviews()).toHaveLength(0);
+      expect(confirm.claimPick).not.toHaveBeenCalled();
+    });
+    it("rejects an old prompt after the same picker is reassigned back to the order",async()=>{
+      const prompt=await prepareFoundStock(false);
+      await prompt.run();
+      await context.pool.query(`UPDATE wms.orders SET assigned_picker_id='other',started_at=now() WHERE id=1;
+        UPDATE wms.orders SET assigned_picker_id='picker',started_at=now() WHERE id=1;`);
+      const before=await context.state(), confirm=await prepareFoundStock(true,100,prompt.observation);
+      await expect(confirm.run()).rejects.toMatchObject({context:{reason:"picker_found_stock_observation_changed"}});
+      expect(await context.state()).toEqual(before);
+      expect(await receipts()).toHaveLength(0);
+      expect(confirm.claimPick).not.toHaveBeenCalled();
     });
     it("rejects stale observed quantity if stock changes between the picker's read and adjustment",async()=>{
       const {run}=await prepareFoundStock();

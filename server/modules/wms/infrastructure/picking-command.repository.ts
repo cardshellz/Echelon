@@ -4,6 +4,7 @@ import { createSelectSchema } from "drizzle-zod";
 import { z } from "zod";
 import { orderItems, type OrderItem } from "@shared/schema";
 import { canonicalJson } from "@shared/utils/canonical-json";
+import { foundOnShelfObservationSchema } from "@shared/types/picking-command";
 import { IntegrityError, ValidationError } from "@shared/errors";
 import type { db } from "../../../db";
 import type { CanonicalClaimTransactionClient } from "../../inventory-planning/canonical-claim-inventory.port.api";
@@ -169,6 +170,16 @@ export async function lockAndAssertPickerFoundStockAdmission(
   const {order,line,command}=await lockAndAssertPrePickAdmission(tx,input,"found_stock");
   const before=command.before_item, requested=command.request_payload.params;
   const targetPicked=requested.status==="completed" ? before.quantity : requested.pickedQuantity;
+  const observation=foundOnShelfObservationSchema.safeParse(requested.foundOnShelfObservation);
+  if (!observation.success || observation.data.orderId!==input.orderId || observation.data.orderItemId!==input.orderItemId
+    || observation.data.sku!==before.sku || observation.data.productVariantId!==input.productVariantId
+    || observation.data.warehouseLocationId!==input.warehouseLocationId || observation.data.systemQty!==input.expectedOnHand
+    || observation.data.lineQuantity!==before.quantity || observation.data.previousFulfilledQuantity!==Number(before.fulfilledQuantity??0)
+    || observation.data.previousPickedQuantity!==Number(before.pickedQuantity??0) || observation.data.targetPickedQuantity!==targetPicked
+    || observation.data.assignmentRevision!==(preparedPickingAssignmentRevision(command)??null)) {
+    throw new IntegrityError("The saved found-stock observation does not match this inventory adjustment. Refresh the order.",
+      {reason:"picker_found_stock_admission_invalid"});
+  }
   if (requested.confirmFoundOnShelf !== true || requested.pickMethod==="scan"
     || !["in_progress","short","completed"].includes(String(requested.status))
     || typeof targetPicked!=="number" || !Number.isSafeInteger(targetPicked)
@@ -193,6 +204,7 @@ export async function lockAndAssertPickerFoundStockAdmission(
     catalogProductId:before.catalogProductId??null,
     warehouseId:order.warehouse_id==null ? null : Number(order.warehouse_id),
     assignedLocationCode:requested.warehouseLocationId==null ? String(before.location??"") : null,
+    observedLocationCode:observation.data.locationCode,
     deviceType:typeof requested.deviceType==="string" ? requested.deviceType : null,
     sessionId:typeof requested.sessionId==="string" ? requested.sessionId : null,
   };

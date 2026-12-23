@@ -1300,6 +1300,8 @@ export class InventoryUseCases {
     /** Server-owned admission for an explicit canonical picker count.
      * Generic/supervisor and legacy transaction-scoped adjustments are unchanged. */
     pickerFoundStock?: { commandKey: string; orderId: number; orderItemId: number; expectedOnHand: number };
+    /** Transaction-scoped legacy picker observation must still compare its displayed balance under the level lock. */
+    pickerCountBasis?: number;
     /** Internal conversion owner requests exact evidence in JSON-safe decimal strings. */
     includeConsumedCostEvidence?: boolean;
     /** Internal conversion output only; supplied from the consumed FIFO owner result. */
@@ -1318,6 +1320,10 @@ export class InventoryUseCases {
     consumedCostProvisional?: boolean;
   }> {
     if (!Number.isSafeInteger(params.qtyDelta) || params.qtyDelta === 0) throw new Error("qtyDelta must be a non-zero safe integer");
+    if (params.pickerCountBasis !== undefined && (!Number.isSafeInteger(params.pickerCountBasis)
+      || params.pickerCountBasis < 0 || params.qtyDelta <= 0 || params.pickerFoundStock)) {
+      throw new IntegrityError("Invalid picker stock observation basis", {reason:"picker_found_stock_admission_invalid"});
+    }
 
     let orphanedQty = 0;
     let consumedCostCents: number | undefined;
@@ -1362,6 +1368,7 @@ export class InventoryUseCases {
           WHERE l.id=${params.warehouseLocationId} AND v.id=${params.productVariantId} FOR SHARE OF l,v`)).rows[0];
         const code=String(admitted.assignedLocationCode??"").trim().toUpperCase();
         if (!identity || Number(identity.warehouse_id)!==admitted.warehouseId || Number(identity.is_active)!==1 || Number(identity.is_pickable)!==1
+          || String(identity.code)!==admitted.observedLocationCode
           || identity.cycle_count_freeze_id!=null || identity.variant_active!==true || identity.track_inventory===false || identity.requires_shipping===false
           || (admitted.catalogProductId==null && String(identity.sku)!==admitted.sku)
           || (admitted.catalogProductId!=null && Number(identity.product_id)!==admitted.catalogProductId)
@@ -1384,9 +1391,10 @@ export class InventoryUseCases {
         warehouseLocationId: params.warehouseLocationId,
       }, tx);
 
-      if (observation && level.variantQty!==observation.expectedOnHand) {
+      const expectedPickerCount = observation?.expectedOnHand ?? params.pickerCountBasis;
+      if (expectedPickerCount !== undefined && level.variantQty!==expectedPickerCount) {
         throw new IntegrityError("Stock changed before the found-stock count committed. Refresh the bin and verify the quantity.",{
-          reason:"picker_found_stock_count_changed",expectedOnHand:observation.expectedOnHand,actualOnHand:level.variantQty,
+          reason:"picker_found_stock_count_changed",expectedOnHand:expectedPickerCount,actualOnHand:level.variantQty,
         });
       }
 

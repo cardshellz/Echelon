@@ -310,3 +310,29 @@ It also recognizes the distinct `:pre-replen` trigger receipt (including
 borrowed tasks) instead of treating it as absent. The disposable projection
 fixture proves separate committed adjustment versus uncommitted pick and
 excludes another order's adjustment.
+
+### Found-on-shelf displayed observation
+
+The assignment fence alone did not cover time spent in the confirmation
+dialog. On `910f5852` a disposable PostgreSQL fixture displayed PICK / 20,
+then an independent count added one unit before a new confirmation request.
+The old boolean-only confirmation posted another unit and new lot (21 → 22);
+the displayed basis was never included in its request.
+
+The confirmation now carries the server-returned order, line, SKU/variant,
+bin ID/code, displayed count, line and pick quantities, and assignment
+revision. It cannot inherit a refreshed queue bin; both the client event and
+server validate the identity. The inventory owner compares the original
+displayed balance under its physical lock and the original quantity receipt
+still provides replay safety. A superseded observation requires a new prompt;
+an older boolean-only confirmation fails closed. Ordinary scanner and
+replenishment paths remain separate. This is a concurrency consistency
+contract, not a cryptographic proof that a picker physically observed stock.
+
+The separate bounded `FoundStockConfirmation` model covers Show → Confirm →
+Commit with intervening bin replan, reassignment, and count changes. The valid
+model completes with 252 generated / 135 distinct states; recomputing the
+count, retargeting the bin, or replacing the original picker generation at
+confirmation each violates `ExactDisplayedObservation` (exit 12). Model
+coverage is bounded, and these disposable owner/browser fixtures do not
+establish production or handheld acceptance.
