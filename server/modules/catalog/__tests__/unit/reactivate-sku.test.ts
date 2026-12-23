@@ -10,7 +10,7 @@ afterEach(() => vi.restoreAllMocks());
 
 async function run({ active = false, parent = true, sku = "PACK", conflict = false } = {}) {
   const app = express();
-  app.locals.services = {};
+  app.locals.services = {} as typeof app.locals.services;
   const post = vi.spyOn(app, "post");
   await registerProductRoutes(app);
   const handler = post.mock.calls.find(args => String(args[0]) === "/api/product-variants/:id/reactivate")?.at(-1) as any;
