@@ -1685,7 +1685,7 @@ const HAS_SHIPPABLE_VARIANT = sql`EXISTS (
       if (error?.code === "23505" || error?.cause?.code === "23505") {
         return res.status(409).json({ error: "Another active variant conflicts with this SKU." });
       }
-      console.error("Error reactivating variant:", error);
+      logger.error("catalog.routes", { message: "Error reactivating variant", variantId: id, error });
       return res.status(500).json({ error: "Could not reactivate this SKU. Refresh and try again." });
     }
   });
