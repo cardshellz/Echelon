@@ -736,12 +736,19 @@ export class ReplenishmentUseCases {
     }).where(and(eq(replenTasks.id, task.id), eq(replenTasks.status, task.status), eq(replenTasks.revision, task.revision), inArray(replenTasks.status, ["pending", "assigned", "in_progress", "blocked"])));
   }
 
-  private async reResolveTaskSourceBeforeExecute(task: ReplenTask, userId?: string): Promise<ReplenTask> {
+  private assertExpectedReplenSource(task: {fromLocationId: number}, expectedLocationId?: number | null): void {
+    if (expectedLocationId != null && task.fromLocationId !== expectedLocationId) {
+      throw new IntegrityError("The designated replenishment bin changed or has insufficient stock. Refresh the pick before moving inventory.", {reason:"replen_source_changed", expectedLocationId});
+    }
+  }
+
+  private async reResolveTaskSourceBeforeExecute(task: ReplenTask, userId?: string, expectedSourceLocationId?: number | null): Promise<ReplenTask> {
+    this.assertExpectedReplenSource(task, expectedSourceLocationId);
     const sourceVariantId = task.sourceProductVariantId ?? task.pickProductVariantId;
     const requiredSourceUnits = this.requiredSourceUnits(task);
     const currentSourceQty = await this.getAvailableInventoryQty(sourceVariantId, task.fromLocationId);
     if (currentSourceQty >= requiredSourceUnits) return task;
-    if (task.triggeredBy === "manual" || task.qtyCompleted > 0) {
+    if (expectedSourceLocationId != null || task.triggeredBy === "manual" || task.triggeredBy?.startsWith("pick_shortage_") || task.qtyCompleted > 0) {
       await this.blockTaskNoCurrentSource(task, "The frozen source cannot supply the remaining physical work");
       throw new Error("source_stock_unavailable: the frozen task plan requires review before changing its source");
     }
@@ -816,8 +823,12 @@ export class ReplenishmentUseCases {
     task: ReplenTask,
     userId: string | undefined,
     tag: string,
+    expectedSourceLocationId?: number | null,
   ): Promise<{ task: ReplenTask; moved: number }> {
-    const result = await this.executeTask(task.id, userId ?? "system:auto-replen");
+    this.assertExpectedReplenSource(task, expectedSourceLocationId);
+    const result = expectedSourceLocationId == null
+      ? await this.executeTask(task.id, userId ?? "system:auto-replen")
+      : await this.executeTask(task.id, userId ?? "system:auto-replen", expectedSourceLocationId);
     const finalTask = await this.getTaskById(task.id);
     logger.info("inventory.replenishment_use_cases", { message: `${tag} task ${task.id} executed, moved ${result.moved} units` });
     return { task: finalTask ?? task, moved: result.moved };
@@ -1114,7 +1125,7 @@ export class ReplenishmentUseCases {
           resolvedSourceVariantId,
           args.warehouseId,
           args.sourceLocationType,
-          args.parentLocationId,
+          args.replenMethod === "pallet_drop" ? undefined : args.parentLocationId,
           args.sourcePriority,
           (await this.demandForSource(args.pickVariant, configuredSource, args.qtyNeeded, runtime)).qtySourceUnits,
         );
@@ -1134,7 +1145,7 @@ export class ReplenishmentUseCases {
         resolvedSourceVariantId,
         args.warehouseId,
         args.sourceLocationType,
-        args.parentLocationId,
+        args.replenMethod === "pallet_drop" ? undefined : args.parentLocationId,
         args.sourcePriority,
         (await this.demandForSource(args.pickVariant, configuredSource, args.qtyNeeded, runtime)).qtySourceUnits,
       );
@@ -1158,7 +1169,7 @@ export class ReplenishmentUseCases {
         pickVariantId: args.pickVariantId,
         warehouseId: args.warehouseId,
         sourceLocationType: args.sourceLocationType,
-        parentLocationId: args.parentLocationId,
+        parentLocationId: args.replenMethod === "pallet_drop" ? undefined : args.parentLocationId,
         sourcePriority: args.sourcePriority,
         sourceHierarchyLevel: args.sourceHierarchyLevel,
         qtyNeeded: args.qtyNeeded,
@@ -1733,6 +1744,7 @@ export class ReplenishmentUseCases {
   async executeTask(
     taskId: number,
     userId?: string,
+    expectedSourceLocationId?: number | null,
   ): Promise<{ moved: number }> {
     // Get task details
     const [task] = await this.db
@@ -1745,6 +1757,7 @@ export class ReplenishmentUseCases {
       throw new Error(`Replen task ${taskId} not found`);
     }
 
+    this.assertExpectedReplenSource(task as ReplenTask, expectedSourceLocationId);
     if (task.status === "completed") {
       await this.recoverReplenishmentFollowup(taskId);
       return { moved: Number(task.executionMovedBaseUnits ?? 0) };
@@ -1765,7 +1778,7 @@ export class ReplenishmentUseCases {
         }
       }
 
-      const resolvedTask = await this.reResolveTaskSourceBeforeExecute(executionSnapshot, userId);
+      const resolvedTask = await this.reResolveTaskSourceBeforeExecute(executionSnapshot, userId, expectedSourceLocationId);
       executionSnapshot = resolvedTask;
       const canonicalPlan = plannedRuntime.authority === "canonical"
         ? await this.planCanonicalTaskExecution(resolvedTask, plannedRuntime)
@@ -1798,6 +1811,7 @@ export class ReplenishmentUseCases {
           throw new Error(`Replen task ${taskId} not found`);
         }
 
+        this.assertExpectedReplenSource({fromLocationId: Number(lockedTask.from_location_id)}, expectedSourceLocationId);
         if (lockedTask.status === "completed") return Number(lockedTask.execution_moved_base_units ?? 0);
         if (!["pending", "assigned", "in_progress"].includes(lockedTask.status)) {
           throw new Error(
@@ -1813,6 +1827,10 @@ export class ReplenishmentUseCases {
         if (!currentTask) throw new Error(`Replen task ${taskId} not found after lock acquisition`);
 
         const replenMethod = await this.resolveTaskExecutionMethod(tx, currentTask as ReplenTask);
+        if (currentTask.executionMode === "inline" && currentTask.toLocationId != null) {
+          const feeder = await tx.execute(sql`SELECT parent_location_id FROM warehouse.warehouse_locations WHERE id=${currentTask.toLocationId} FOR SHARE`);
+          this.assertExpectedReplenSource(currentTask as ReplenTask, feeder.rows?.[0]?.parent_location_id);
+        }
         this.assertCanonicalTaskSnapshotUnchanged(resolvedTask, currentTask as ReplenTask,
           canonicalPlan?.replenMethod ?? resolvedTask.replenMethod, replenMethod);
 
@@ -2102,7 +2120,7 @@ export class ReplenishmentUseCases {
     if (!task.pickProductVariantId || !task.toLocationId) return null;
     // A manual plan or partially recorded physical work must keep its original
     // source and unit basis. Health cleanup cannot replace that evidence.
-    if (task.operationRequestHash || task.qtyCompleted > 0) return null;
+    if (task.operationRequestHash || task.qtyCompleted > 0 || task.triggeredBy?.startsWith("pick_shortage_")) return null;
 
     const activeDemandLines = await this.countActivePendingDemandLines(task);
     const eval_ = await this.evaluateReplenNeed(task.pickProductVariantId, task.toLocationId, {
@@ -3504,6 +3522,10 @@ export class ReplenishmentUseCases {
     const taskId = task.id;
     const actor = userId ?? "system:auto-replen";
     const preferredSourceLocationId = task.fromLocationId ?? match.sourceLocationId;
+    if (task.executionMode === "inline" && task.toLocationId != null) {
+      const [destination] = await this.db.select().from(warehouseLocations).where(eq(warehouseLocations.id,task.toLocationId)).limit(1);
+      this.assertExpectedReplenSource(task, destination?.parentLocationId);
+    }
 
     await this.claimPackageExecutor!.executePackageOperation({
       claimId: match.claimId,
@@ -3658,7 +3680,7 @@ export class ReplenishmentUseCases {
       });
 
       for (const row of rows) {
-        if (row.location.id === warehouseLocationId) continue;
+        if (row.location.id === warehouseLocationId || (location.parentLocationId != null && row.location.id !== location.parentLocationId)) continue;
         const key = `${row.location.id}:${srcVar.id}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -3687,7 +3709,8 @@ export class ReplenishmentUseCases {
       orderContext?.orderItemId,
       productVariantId,
     );
-    if (claimOwnedSource && claimOwnedSource.locationId !== warehouseLocationId) {
+    if (claimOwnedSource && claimOwnedSource.locationId !== warehouseLocationId
+      && (location.parentLocationId == null || claimOwnedSource.locationId === location.parentLocationId)) {
       const existingIdx = results.findIndex(
         (r) => r.locationId === claimOwnedSource.locationId && r.variantId === claimOwnedSource.variantId,
       );
@@ -3772,7 +3795,8 @@ export class ReplenishmentUseCases {
           orderContext?.orderItemId,
           productVariantId,
         ));
-      if (claimOwnedSource) {
+      const [pickLocation] = await this.db.select().from(warehouseLocations).where(eq(warehouseLocations.id,warehouseLocationId)).limit(1);
+      if (claimOwnedSource && (pickLocation?.parentLocationId == null || claimOwnedSource.locationId === pickLocation.parentLocationId)) {
         const mode: "inline" | "queue" = claimOwnedSource.executionMode ?? "inline";
         let existingTaskId = guidance.existingTaskId ?? null;
         let existingTaskStatus = guidance.existingTaskStatus ?? null;
@@ -3896,19 +3920,19 @@ export class ReplenishmentUseCases {
         targetVariantId: pickVariantId, targetLocationId: toLocationId, sourceLocationId, sourceVariantId });
     };
 
+    const preferredSourceLocationId = context?.preferredSourceLocationId ?? null;
     const prior = await this.priorTriggeredTask(pickVariantId, toLocationId, context);
     if (prior) {
       if (!prior.task) { logDecision("RECORDED_NO_TASK"); return null; }
+      this.assertExpectedReplenSource(prior.task, preferredSourceLocationId);
       logDecision("RECORDED_TASK_REUSED", prior.task.fromLocationId, prior.task.sourceProductVariantId ?? undefined);
       if (prior.task.status === "completed") return { task: prior.task, moved: Number(prior.task.executionMovedBaseUnits ?? 0) };
-      if (!queueOnly && prior.task.executionMode === "inline" && supportsInlineReplenishment(prior.task.replenMethod) && EXECUTABLE_REPLEN_TASK_STATUSES.includes(prior.task.status)) return this.executeInlineTaskAutomatically(prior.task, userId, _tag);
+      if (!queueOnly && prior.task.executionMode === "inline" && supportsInlineReplenishment(prior.task.replenMethod) && EXECUTABLE_REPLEN_TASK_STATUSES.includes(prior.task.status)) return this.executeInlineTaskAutomatically(prior.task, userId, _tag, preferredSourceLocationId);
       return { task: prior.task, moved: 0 };
     }
     const existingTask = await this.findActiveTaskForPickBin(pickVariantId, toLocationId);
-    const preferredSourceLocationId = context?.preferredSourceLocationId ?? null;
     if (existingTask) {
-      await this.rememberTriggeredTask(pickVariantId, toLocationId, existingTask, context);
-      let currentTask = EXECUTABLE_REPLEN_TASK_STATUSES.includes(existingTask.status)
+      let currentTask = preferredSourceLocationId == null && EXECUTABLE_REPLEN_TASK_STATUSES.includes(existingTask.status)
         ? await this.reResolveTaskSourceBeforeExecute(existingTask, userId)
         : existingTask;
       if (
@@ -3941,6 +3965,8 @@ export class ReplenishmentUseCases {
           if (replanned) currentTask = replanned as ReplenTask;
         }
       }
+      this.assertExpectedReplenSource(currentTask, preferredSourceLocationId);
+      await this.rememberTriggeredTask(pickVariantId, toLocationId, currentTask, context);
       logger.info("inventory.replenishment_use_cases", { message: `${_tag} reusing active task ${currentTask.id} status=${currentTask.status}` });
       logDecision("ACTIVE_TASK_REUSED", currentTask.fromLocationId, currentTask.sourceProductVariantId ?? undefined);
       if (
@@ -3949,7 +3975,7 @@ export class ReplenishmentUseCases {
         supportsInlineReplenishment(currentTask.replenMethod) &&
         EXECUTABLE_REPLEN_TASK_STATUSES.includes(currentTask.status)
       ) {
-        return this.executeInlineTaskAutomatically(currentTask, userId, _tag);
+        return this.executeInlineTaskAutomatically(currentTask, userId, _tag, preferredSourceLocationId);
       }
       return { task: currentTask, moved: 0 };
     }
@@ -3959,6 +3985,9 @@ export class ReplenishmentUseCases {
       forceWhenAtOrBelowZero: context?.forceWhenAtOrBelowZero === true,
       minDestinationQty: context?.minDestinationQty ?? undefined,
     });
+    if (guidance.needed && guidance.stockout && preferredSourceLocationId != null) {
+      throw new IntegrityError("The designated replenishment bin has insufficient stock; refresh the pick before moving inventory.", {reason:"replen_source_unavailable", expectedLocationId:preferredSourceLocationId});
+    }
     if (guidance.needed && guidance.stockout && context?.blocksShipment) {
       logDecision("SOURCE_UNAVAILABLE");
       const blockedTask = await this.checkAndTriggerAfterPick(
@@ -4002,6 +4031,7 @@ export class ReplenishmentUseCases {
       }
     }
 
+    this.assertExpectedReplenSource({fromLocationId:selectedSourceLocationId}, preferredSourceLocationId);
     logDecision("SOURCE_SELECTED", selectedSourceLocationId, selectedSourceVariantId);
     const executionMode = guidance.executionMode;
 
@@ -4044,10 +4074,11 @@ export class ReplenishmentUseCases {
       ),
     } satisfies InsertReplenTask, guidance.observedVariantQty!, context);
 
+    this.assertExpectedReplenSource(task, preferredSourceLocationId);
     let moved = 0;
     if (task.executionMode === "inline") {
       logger.info("inventory.replenishment_use_cases", { message: `${_tag} created task ${task.id}, executing immediately...` });
-      return this.executeInlineTaskAutomatically(task as ReplenTask, userId, _tag);
+      return this.executeInlineTaskAutomatically(task as ReplenTask, userId, _tag, preferredSourceLocationId);
     } else {
       logger.info("inventory.replenishment_use_cases", { message: `${_tag} created task ${task.id}, executionMode is queue. Leaving as pending.` });
     }
@@ -5230,10 +5261,9 @@ export class ReplenishmentUseCases {
    * Find a source (bulk) location that has on-hand stock for the given variant.
    *
    * Resolution order (hybrid approach):
-   * 1. Dedicated parent -- if the pick location has `parentLocationId` set and
-   *    the parent has stock for the source variant, use it immediately.
-   * 2. General search -- scan all locations of `sourceLocationType` in the
-   *    same warehouse, ordered by sourcePriority (FIFO or smallest_first).
+   * 1. A configured parent is the designated feeder; never substitute a reserve
+   *    bin when that feeder is empty, inactive, frozen or not authorized.
+   * 2. Only locations without an assigned feeder use general source search.
    */
   private async findSourceLocation(
     productVariantId: number,
@@ -5309,9 +5339,10 @@ export class ReplenishmentUseCases {
           return parentLoc;
         }
       }
+      return null;
     }
 
-    // --- 2. Fallback: general search (FIFO) ---
+    // --- 2. General search only when no feeder is configured ---
     // Source lookup: if inventory_levels shows stock at a location of the right type, it's valid.
     // product_locations assignment is for slotting (where SKU lives permanently), not for
     // sourcing (where stock physically IS right now). Stock can end up at unassigned locations

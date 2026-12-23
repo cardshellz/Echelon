@@ -184,8 +184,8 @@ const canonicalAvailabilityClaimPickCommandBaseSchema = z.object({
    */
   skipPackageConversions: z.literal(true).optional(),
   /**
-   * Optional reserve location selected by the picker (`R-11` instead of `R-10`)
-   * when confirming an inline case break (`[ YES ]`).
+   * Exact designated reserve location shown to the picker. When supplied,
+   * conversion must not consume resources from a different location.
    */
   preferredConversionSourceLocationId: positiveInteger.optional(),
 });

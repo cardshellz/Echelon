@@ -28,6 +28,8 @@ function identity(
     blocksShipment: context.blocksShipment === true,
     forceWhenAtOrBelowZero: context.forceWhenAtOrBelowZero === true,
     triggeredBy: context.triggeredBy ?? null,
+    // Preserve hashes for historical commands with no directed source.
+    ...(context.preferredSourceLocationId != null ? {preferredSourceLocationId:id.parse(context.preferredSourceLocationId)} : {}),
   };
   return {
     operationKey,

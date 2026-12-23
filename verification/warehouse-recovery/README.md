@@ -161,3 +161,54 @@ stock, cost and receipt changes. The first picker resolves their own confirmed
 receipt or retains the still-unresolved intent. This does not test a physical
 handheld, fence a request already executing during assignment release, or
 partition replenishment slots.
+
+## Designated replenishment source (December 23, 2026)
+
+`ReplenSourceFence` models two reserve bins and a second variant in the same bin,
+with two physical units per source, one displayed intent, one task revision,
+one assignment handoff and a possibly lost committed response. The commit is
+atomic in the model; it must use the exact displayed source, not consume a
+second unit on replay, and preserve stock conservation. Competing drains and
+replans can occur before commit. The model is a contract, not a proof that all
+application owners already share an atomic lock.
+
+Run TLC 1.8.0 from this directory using the same command and a fresh metadir for
+each config. Results on TLC revision `7c00e6c`:
+
+| Configuration | Observed result |
+| --- | --- |
+| ReplenSourceFence.cfg | PASS: 4,678 generated / 1,404 distinct / 0 remaining |
+| replen-source-substitution.cfg | FAIL: ExactSource (exit 12) |
+| replen-source-stale-task.cfg | FAIL: AssignmentAndTaskCurrentAtCommit (exit 12) |
+| replen-source-stale-owner.cfg | FAIL: AssignmentAndTaskCurrentAtCommit (exit 12) |
+| replen-source-duplicate.cfg | FAIL: NoDuplicateMovement (exit 12) |
+
+**Implementation finding:** on merged `4613b2fe`, a disposable PostgreSQL
+fixture placed stock in reserve 300, demonstrated it as an eligible source,
+then transferred the stock out of 300. Requesting 300 returned a completed
+physical replenishment from reserve 100 instead of rejecting. This is a real
+source/application counterexample in a synthetic database, not a production
+incident. The regression now asserts no stock/ledger changes when the requested
+bin cannot supply the move. A second fixture establishes an assigned feeder
+and proves no substitution when it is empty, followed by successful exact
+feeder execution and idempotent replay. Canonical claim tests compare stock,
+claim resources, costs, pick receipts and WMS line progress across a wrong-bin
+rejection and exact-bin execution. Browser tests check that the displayed
+source ID is included in the pick request without an extra confirmation screen.
+
+The configured feeder is a constraint, not a ranking preference. A pick-bin
+without an assigned feeder may still use rule-authorized reserve discovery;
+once the picker-facing plan specifies a location, the physical conversion must
+use that location or reject. No new migration or new warehouse action is required.
+The canonical claim retains exact source SKU authority; the complete presented
+variant/task-revision/assignment freeze across separate pre-replenishment and
+pick transactions remains a follow-up verification requirement. Live deployed
+warehouse/handheld evidence is not claimed by these model or fixture results.
+
+Overlapping scan acceptance: the list scanner now freezes the displayed source
+on *each* scan. Count coalescing requires the same source as the in-flight
+save; an incompatible or newly present/missing source is explicitly rejected
+without optimistic progress and requires refresh/rescan. A delayed-response
+browser fixture exercises unchanged, changed and absent-to-present source
+contexts on desktop/mobile, while preserving normal same-bin bursts. This is
+synthetic UI and payload evidence, not a live gun measurement.

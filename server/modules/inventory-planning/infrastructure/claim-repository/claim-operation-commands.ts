@@ -654,6 +654,12 @@ export async function executeLockedPackageOperation(
   relocatedTarget?: { warehouseId: number; outputLocationId: number },
 ): Promise<CanonicalAvailabilityClaimOperationExecutionResult> {
   const operation = await lockPackageOperation(client, claim.id, command.operationKey, relocatedTarget);
+  if (preferredSourceLocationId != null && operation.outputLocationId != null) {
+    const destination = rows(await client.query(`SELECT parent_location_id FROM warehouse.warehouse_locations WHERE id=$1 FOR SHARE`, [operation.outputLocationId]))[0];
+    if (destination?.parent_location_id != null && Number(destination.parent_location_id) !== preferredSourceLocationId) {
+      throw new InventoryAvailabilityClaimRepositoryError("CLAIM_PICK_REPLEN_SOURCE_CHANGED", "The designated replenishment bin changed. Refresh the order before picking.", {claimId:claim.id.toString(), operationKey:operation.operationKey, expectedLocationId:preferredSourceLocationId});
+    }
+  }
   const plannedOperation = assertOperationMatchesPlan(claim, operation, relocatedTarget != null);
   let resources = await loadOperationExecutionResources(client, claim.id, operation, plannedOperation);
   if (await rebindPackageOperationInputSourceIfRequested(
@@ -669,6 +675,11 @@ export async function executeLockedPackageOperation(
     occurredAt,
   )) {
     resources = await loadOperationExecutionResources(client, claim.id, operation, plannedOperation);
+  }
+  if (preferredSourceLocationId != null && resources.some(resource => resource.warehouseLocationId !== preferredSourceLocationId)) {
+    throw new InventoryAvailabilityClaimRepositoryError("CLAIM_PICK_REPLEN_SOURCE_CHANGED",
+      "The designated replenishment bin cannot supply this conversion. Refresh the pick before moving inventory.",
+      {claimId:claim.id.toString(), operationKey:operation.operationKey, expectedLocationId:preferredSourceLocationId});
   }
   const execution = await deps.inventoryWriter.executePackageOperation({
     client, claimId: claim.id, claimOperationId: operation.id,

@@ -210,7 +210,7 @@ function PickingWorkspace() {
   const pickScanQueueRef = useRef<PickScanQueue | null>(null);
   if (!pickScanQueueRef.current) pickScanQueueRef.current = createPickScanQueue(scanPickInFlightRef.current);
   const pickScanQueue = pickScanQueueRef.current;
-  const resendPickRef = useRef<(variables: { itemId: number; status: ItemStatus; pickedQuantity: number; pickMethod: "scan" }) => void>(() => {});
+  const resendPickRef = useRef<(variables: { itemId: number; status: ItemStatus; pickedQuantity: number; pickMethod: "scan"; replenSourceLocationId?: number }) => void>(() => {});
 
   const [view, setView] = useState<PickingViewState>(() => {
     const value = new URLSearchParams(window.location.search).get("view");
@@ -240,6 +240,11 @@ function PickingWorkspace() {
   const [multiQtyMethod, setMultiQtyMethod] = useState<"scan" | "manual">("scan");
   const [pickQty, setPickQty] = useState(1);
   const [selectedReplenSourceByItem, setSelectedReplenSourceByItem] = useState<Record<number, number>>({});
+  const displayedReplenSource = (item: PickItem | undefined | null) => {
+    const prediction = item?.replenPrediction;
+    if (!item || !prediction?.replenNeeded || !prediction.sourceLocationCode) return undefined;
+    return selectedReplenSourceByItem[item.id] ?? prediction.sourceLocationId ?? prediction.availableSources?.[0]?.locationId ?? undefined;
+  };
   const [foundOnShelfPrompt, setFoundOnShelfPrompt] = useState<FoundOnShelfPromptState | null>(null);
   const [allocationDialogOpen, setAllocationDialogOpen] = useState(false);
   const [allocationTargetIndex, setAllocationTargetIndex] = useState<number | null>(null);
@@ -425,7 +430,8 @@ function PickingWorkspace() {
         ?? queue.flatMap(batch => batch.items).find(item => item.id === itemId);
       if (item?.sourcePlan?.status === "blocked") throw new Error(item.sourcePlan.message);
       const source = item?.sourcePlan?.status === "ready" ? item.sourcePlan.warehouseLocationId : undefined;
-      const effectiveReplenSourceId = replenSourceLocationId ?? selectedReplenSourceByItem[itemId];
+      // Freeze at the scanner/button event, not after optimistic queue progress.
+      const effectiveReplenSourceId = status !== "short" ? replenSourceLocationId : undefined;
       const effectiveConfirmFoundOnShelf =
         confirmFoundOnShelf !== undefined
           ? confirmFoundOnShelf
@@ -596,6 +602,7 @@ function PickingWorkspace() {
           status: followUp.complete ? "completed" : "in_progress",
           pickedQuantity: followUp.pickedQuantity,
           pickMethod: "scan",
+          replenSourceLocationId: followUp.replenSourceLocationId,
         });
       }
     },
@@ -876,7 +883,7 @@ function PickingWorkspace() {
       status: newStatus,
       pickedQuantity: newPicked,
       pickMethod: method,
-      replenSourceLocationId: selectedReplenSourceByItem[currentItem.id],
+      replenSourceLocationId: displayedReplenSource(currentItem),
       confirmFoundOnShelf: false,
     });
 
@@ -1075,9 +1082,14 @@ function PickingWorkspace() {
     }
     // Repeat scans of a line are counted even while its previous save is in
     // flight; they go out together in one follow-up save (pick-scan-queue).
-    const decision = pickScanQueue.scan({ id: item.id, picked: item.picked, qty: item.qty }, Date.now());
+    const decision = pickScanQueue.scan({ id: item.id, picked: item.picked, qty: item.qty }, Date.now(), displayedReplenSource(item));
     if (decision.kind === "rejected") {
       if (decision.reason === "line_complete") rejectScan(500);
+      if (decision.reason === "replen_source_changed") {
+        toast({title:"Replenishment source changed",description:"Wait for the previous scan to save, refresh the bin and rescan. This scan was not counted.",variant:"destructive"});
+        rejectScan(500);
+        void queryClient.invalidateQueries({queryKey:["picking-queue"]});
+      }
       return false;
     }
     const newPicked = decision.save.pickedQuantity;
@@ -1095,6 +1107,7 @@ function PickingWorkspace() {
         status: isItemComplete ? "completed" as ItemStatus : "in_progress" as ItemStatus,
         pickedQuantity: newPicked,
         pickMethod: "scan",
+        replenSourceLocationId: decision.save.replenSourceLocationId,
       });
     }
     
@@ -1167,6 +1180,7 @@ function PickingWorkspace() {
       status: "completed" as ItemStatus,
       pickedQuantity: qty,
       pickMethod: "pick_all",
+      replenSourceLocationId: displayedReplenSource(item),
     });
     
     let orderCompleted = false;
@@ -1269,6 +1283,7 @@ function PickingWorkspace() {
       status: isItemComplete ? "completed" as ItemStatus : "in_progress" as ItemStatus, 
       pickedQuantity: newPicked,
       pickMethod: "manual",
+      replenSourceLocationId: displayedReplenSource(item),
     });
     
     let orderCompleted = false;
@@ -1362,7 +1377,7 @@ function PickingWorkspace() {
       status: newStatus,
       pickedQuantity: newPicked,
       pickMethod: "manual",
-      replenSourceLocationId: selectedReplenSourceByItem[item.id],
+      replenSourceLocationId: displayedReplenSource(item),
       confirmFoundOnShelf: false,
     });
 

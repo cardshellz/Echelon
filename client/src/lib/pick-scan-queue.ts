@@ -19,16 +19,16 @@
 export const DOUBLE_READ_WINDOW_MS = 300;
 
 export type PickScanLine = { id: number; picked: number; qty: number };
-export type PickSave = { pickedQuantity: number; complete: boolean };
+export type PickSave = { pickedQuantity: number; complete: boolean; replenSourceLocationId?: number };
 export type PickScanDecision =
-  | { kind: "rejected"; reason: "line_complete" | "double_read" }
+  | { kind: "rejected"; reason: "line_complete" | "double_read" | "replen_source_changed" }
   /** Start this save now. */
   | { kind: "save"; save: PickSave }
   /** Counted now; saved when the line's in-flight save finishes. */
   | { kind: "queued"; save: PickSave };
 
 export type PickScanQueue = {
-  scan(line: PickScanLine, now: number): PickScanDecision;
+  scan(line: PickScanLine, now: number, replenSourceLocationId?: number): PickScanDecision;
   /**
    * The line's in-flight save succeeded. Returns the follow-up save to send
    * now (the lock stays held for it), or null when nothing is waiting (the
@@ -50,19 +50,26 @@ export function createPickScanQueue(
   const counted = new Map<number, number>();
   const queued = new Map<number, PickSave>();
   const lastScanAt = new Map<number, number>();
+  const inFlightSource = new Map<number, number | undefined>();
 
   return {
-    scan(line, now) {
+    scan(line, now, replenSourceLocationId) {
       const last = lastScanAt.get(line.id);
       if (last !== undefined && now - last < doubleReadWindowMs) {
         return { kind: "rejected", reason: "double_read" };
       }
       const current = Math.max(line.picked, counted.get(line.id) ?? 0);
       if (current >= line.qty) return { kind: "rejected", reason: "line_complete" };
+      // A count-only burst can share an absolute-quantity command only if its
+      // physical source context matches. Do not count an incompatible scan.
+      if (inFlight.has(line.id) && inFlightSource.get(line.id) !== replenSourceLocationId) {
+        return { kind: "rejected", reason: "replen_source_changed" };
+      }
 
       lastScanAt.set(line.id, now);
       const pickedQuantity = current + 1;
-      const save = { pickedQuantity, complete: pickedQuantity >= line.qty };
+      const save: PickSave = { pickedQuantity, complete: pickedQuantity >= line.qty,
+        ...(replenSourceLocationId != null ? {replenSourceLocationId} : {}) };
       counted.set(line.id, pickedQuantity);
       if (inFlight.has(line.id)) {
         // Later scans replace earlier queued ones: the save carries the total.
@@ -70,6 +77,7 @@ export function createPickScanQueue(
         return { kind: "queued", save };
       }
       inFlight.add(line.id);
+      inFlightSource.set(line.id, replenSourceLocationId);
       return { kind: "save", save };
     },
 
@@ -77,9 +85,11 @@ export function createPickScanQueue(
       const next = queued.get(lineId);
       if (next) {
         queued.delete(lineId);
+        inFlightSource.set(lineId,next.replenSourceLocationId);
         return next;
       }
       inFlight.delete(lineId);
+      inFlightSource.delete(lineId);
       counted.delete(lineId);
       return null;
     },
@@ -88,6 +98,7 @@ export function createPickScanQueue(
       queued.delete(lineId);
       counted.delete(lineId);
       inFlight.delete(lineId);
+      inFlightSource.delete(lineId);
     },
 
     hasQueued(lineId) {

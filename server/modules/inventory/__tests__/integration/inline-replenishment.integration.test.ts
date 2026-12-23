@@ -82,7 +82,9 @@ suite(
       UPDATE oms.order_item_costs SET unit_cost_mills=5000,total_cost_mills=10000 WHERE id=9;
       UPDATE warehouse.warehouse_locations SET is_pickable=0,location_type='reserve',code='RESERVE' WHERE id=100;
       INSERT INTO warehouse.warehouse_locations(id,warehouse_id,code,is_active,is_pickable,location_type) VALUES(200,1,'CASE-PICK',1,1,'pick');
-      INSERT INTO warehouse.product_locations(id,product_variant_id,warehouse_location_id,name,location) VALUES(8,101,200,'Case slot','CASE-PICK');
+      INSERT INTO warehouse.warehouse_locations(id,warehouse_id,code,is_active,is_pickable,location_type) VALUES(300,1,'DISPLAYED-A',1,0,'reserve');
+      INSERT INTO warehouse.warehouse_locations(id,warehouse_id,code,is_active,is_pickable,location_type,parent_location_id) VALUES(201,1,'DESIGNATED-PICK',1,1,'pick',300);
+      INSERT INTO warehouse.product_locations(id,product_variant_id,warehouse_location_id,name,location) VALUES(8,101,200,'Case slot','CASE-PICK'),(9,101,201,'Designated case slot','DESIGNATED-PICK');
       INSERT INTO inventory.warehouse_settings(warehouse_id,warehouse_code,replen_mode) VALUES(1,'MAIN','inline');
       INSERT INTO inventory.replen_rules(product_id,pick_product_variant_id,source_product_variant_id,trigger_value,max_qty,replen_method,source_location_type,auto_replen)
         VALUES(20,101,101,0,2,'full_case','reserve',0);
@@ -198,6 +200,46 @@ suite(
           )
         ).rows,
       ).toEqual([{ source_lot_id: 4 }]);
+    });
+    it("rejects a previously eligible reserve source that became empty instead of moving another bin", async () => {
+      await inventory.transfer({ commandKey: "fixture-source-fill", productVariantId: 101, fromLocationId: 100, toLocationId: 300, qty: 1, userId: "fixture" });
+      const replen = owner();
+      const candidates = await replen.listEligibleReplenSources(101, 200, 1);
+      expect(candidates).toEqual(expect.arrayContaining([expect.objectContaining({locationId:300,variantId:101}),expect.objectContaining({locationId:100,variantId:101})]));
+      await inventory.transfer({ commandKey: "fixture-source-drain", productVariantId: 101, fromLocationId: 300, toLocationId: 100, qty: 1, userId: "fixture" });
+      const before = await context.state();
+      const movementCount = (await transfers()).length;
+      await expect(replen.createAndExecuteReplen(101, 200, "picker", { ...operation(), preferredSourceLocationId: 300, minDestinationQty: 1 })).rejects.toThrow();
+      expect(await context.state()).toEqual(before);
+      expect(await transfers()).toHaveLength(movementCount);
+    });
+    it("uses only the configured feeder even when another reserve has stock", async () => {
+      const replen = owner();
+      expect(await replen.listEligibleReplenSources(101, 201, 1)).toEqual([]);
+      expect(await replen.checkReplenNeeded(101, 201, {forceWhenAtOrBelowZero:true,minDestinationQty:1})).toMatchObject({needed:true,stockout:true});
+      const before = await context.state();
+      await expect(replen.createAndExecuteReplen(101, 201, "picker", {...operation(), forceWhenAtOrBelowZero:true, preferredSourceLocationId:100, minDestinationQty:1})).rejects.toThrow("designated replenishment bin");
+      expect(await context.state()).toEqual(before);
+      expect(await transfers()).toHaveLength(0);
+      await inventory.transfer({commandKey:"fixture-fill-designated",productVariantId:101,fromLocationId:100,toLocationId:300,qty:1,userId:"fixture"});
+      expect(await replen.listEligibleReplenSources(101,201,1)).toEqual([expect.objectContaining({locationId:300,variantId:101})]);
+      const input={...operation(),preferredSourceLocationId:300,minDestinationQty:1,forceWhenAtOrBelowZero:true};
+      const result=await replen.createAndExecuteReplen(101,201,"picker",input);
+      expect(result).toMatchObject({task:{fromLocationId:300,toLocationId:201,status:"completed"},moved:5});
+      const posted=await context.state();
+      expect(await replen.createAndExecuteReplen(101,201,"picker",input)).toMatchObject({task:{id:result!.task.id}});
+      expect(await context.state()).toEqual(posted);
+      await expect(replen.createAndExecuteReplen(101,201,"picker",{...input,preferredSourceLocationId:100})).rejects.toThrow("different input");
+      expect(await context.state()).toEqual(posted);
+    });
+    it("retains the existing task when the displayed alternative is empty", async () => {
+      const taskId=await seedTask({sourceQuantity:1,targetQuantity:5});
+      const before=await context.state();
+      const taskBefore=await readTask(taskId);
+      await expect(owner().createAndExecuteReplen(101,200,"picker",{...operation(),preferredSourceLocationId:300,minDestinationQty:1})).rejects.toThrow("designated replenishment bin");
+      expect(await readTask(taskId)).toEqual(taskBefore);
+      expect(await context.state()).toEqual(before);
+      expect(await transfers()).toHaveLength(0);
     });
     it("serializes simultaneous executions and command replay without a second movement", async () => {
       const id = await seedTask();

@@ -115,6 +115,7 @@ async function mount(page: Page, warehouseStatus: "ready" | "in_progress", optio
           order.warehouseStatus="in_progress"; order.assignedPickerId="picker"; order.startedAt="2026-10-04T12:00:00.000Z";
           order.items[1].location="B-09";
           order.items[1].sourcePlan={status:"ready",productVariantId:102,warehouseLocationId:902,warehouseId:1,locationCode:"B-09"};
+          if (options.operationCase === "inline_case") Object.assign(order.items[1], {replenPrediction:{systemQty:0,postPickQty:0,triggerValue:0,replenNeeded:true,replenMethod:"case_break",autoReplen:1,stockout:false,executionMode:"inline",sourceLocationId:903,sourceLocationCode:"R-09",sourceQty:1,sourceVariantName:"Case",qtySourceUnits:1,qtyTargetUnits:2}});
         }
         return route.fulfill({ json: order });
       }
@@ -349,13 +350,14 @@ test("reuses the unpick command after response loss, refreshed progress and page
 test("completed inline case replenishment lets the picker continue without a replen task screen",async({page})=>{
   const state=await mount(page,"ready",{operationCase:"inline_case"});
   await page.getByRole("button",{name:"Resume",exact:true}).click();
+  await expect(page.getByText("Replen after pick from R-09", {exact:true})).toBeVisible();
   await page.getByTestId("button-pick-202").click();
   await expect(page.getByText("Replen completed",{exact:true})).toBeVisible();
   await expect(page.getByText("Replen queued",{exact:true})).toHaveCount(0);
   await expect(page.getByText("Replen needs review",{exact:true})).toHaveCount(0);
   await expect(page.getByRole("dialog")).toHaveCount(0);
   expect(state.writes.filter(write=>write.path.includes("replen"))).toEqual([]);
-  expect(state.writes.find(write=>write.path==="/api/picking/items/202")?.body).toMatchObject({pickedQuantity:2,status:"completed",warehouseLocationId:902});
+  expect(state.writes.find(write=>write.path==="/api/picking/items/202")?.body).toMatchObject({pickedQuantity:2,status:"completed",warehouseLocationId:902,replenSourceLocationId:903});
   await page.screenshot({path:test.info().outputPath("inline-case-replenishment-completed.png"),animations:"disabled"});
   expect(state.unexpected).toEqual([]);
 });

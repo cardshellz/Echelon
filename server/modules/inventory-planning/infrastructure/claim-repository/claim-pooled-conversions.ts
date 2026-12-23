@@ -807,9 +807,13 @@ async function selectAndLockPromotionSourceLevels(
        AND (level.variant_qty - level.reserved_qty) > 0`,
     [input.sourceVariantId, input.warehouseId],
   ));
-  if (candidates.length === 0) return null;
+  const unavailable = () => {
+    if (input.preferredSourceLocationId != null) throw new InventoryAvailabilityClaimRepositoryError("CLAIM_PICK_REPLEN_SOURCE_CHANGED", "The designated replenishment bin cannot supply the conversion. Refresh the order before picking.", {expectedLocationId:input.preferredSourceLocationId});
+    return null;
+  };
+  if (candidates.length === 0) return unavailable();
 
-  const sorted = [...candidates].sort((left, right) => {
+  const sorted = candidates.filter(row => input.preferredSourceLocationId == null || Number(row.warehouse_location_id) === input.preferredSourceLocationId).sort((left, right) => {
     const leftPreferred = input.preferredSourceLocationId != null
       && Number(left.warehouse_location_id) === input.preferredSourceLocationId ? 0 : 1;
     const rightPreferred = input.preferredSourceLocationId != null
@@ -838,7 +842,7 @@ async function selectAndLockPromotionSourceLevels(
     });
     remaining -= take;
   }
-  if (remaining > BigInt(0)) return null;
+  if (remaining > BigInt(0)) return unavailable();
 
   const lockedRows = rows(await client.query(
     `SELECT id, warehouse_location_id, variant_qty, reserved_qty
@@ -851,9 +855,9 @@ async function selectAndLockPromotionSourceLevels(
   const lockedById = new Map(lockedRows.map((row) => [Number(row.id), row]));
   for (const item of selected) {
     const locked = lockedById.get(item.inventoryLevelId);
-    if (!locked) return null;
+    if (!locked) return unavailable();
     const freeUnderLock = BigInt(Number(locked.variant_qty)) - BigInt(Number(locked.reserved_qty));
-    if (freeUnderLock < item.takeQty) return null;
+    if (freeUnderLock < item.takeQty) return unavailable();
   }
   return [...selected].sort(
     (a, b) => a.warehouseLocationId - b.warehouseLocationId || a.inventoryLevelId - b.inventoryLevelId,

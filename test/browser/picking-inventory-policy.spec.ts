@@ -29,7 +29,7 @@ test.beforeAll(async () => {
     if (!property || !ts.isPropertyAssignment(property)) throw new Error(`Picker callback missing: ${name}`);
     return property.initializer.getText(tree);
   };
-  const functions = ["applyServerItemToLocalQueues", "discardOptimisticLocalOrderForItem", "handleListItemPickOne",
+  const functions = ["displayedReplenSource", "applyServerItemToLocalQueues", "discardOptimisticLocalOrderForItem", "handleListItemPickOne",
     "handleListItemPickDirect", "handleListItemManualPickOne"].map(extract).join("\n");
   const harness = `
     import React, {useState,useRef} from 'react';
@@ -37,7 +37,7 @@ test.beforeAll(async () => {
     ${readFileSync(resolve("client/src/lib/picking-progress.ts"), "utf8")}
     ${readFileSync(resolve("client/src/lib/pick-scan-queue.ts"), "utf8")}
     const diagnostics = {sounds:[],toasts:[],requests:[],settled:false};
-    function Harness({items,responseKind,pickingMode}) {
+    function Harness({items,responseKind,pickingMode,delayMs=30}) {
       const [localSingleQueue,setLocalSingleQueue]=useState([{id:'order',status:'in_progress',items}]);
       const singleQueue=localSingleQueue;
       const [queue,setQueue]=useState([{id:'order',status:'in_progress',items}]);
@@ -47,6 +47,7 @@ test.beforeAll(async () => {
       const [currentItemIndex,setCurrentItemIndex]=useState(0);
       const [,setLastScannedItemId]=useState(null);
       const activeWork=(pickingMode==='batch'?queue:singleQueue)[0];
+      const selectedReplenSourceByItem={};
       const binCountPendingRef=useRef(false),orderCompletedPendingRef=useRef(false),scanPickInFlightRef=useRef(new Set()),pickScanQueueRef=useRef(null),resendPickRef=useRef(()=>{});
       if(!pickScanQueueRef.current) pickScanQueueRef.current=createPickScanQueue(scanPickInFlightRef.current);
       const pickScanQueue=pickScanQueueRef.current;
@@ -73,7 +74,7 @@ test.beforeAll(async () => {
           }
           handleSettled(data,error,request);
           diagnostics.settled=true;
-        },30);
+        },delayMs);
       }};
       resendPickRef.current=variables=>updateItemMutation.mutate(variables);
       ${functions}
@@ -81,6 +82,7 @@ test.beforeAll(async () => {
       const handleError=${callback("onError")};
       const handleSettled=${callback("onSettled")};
       window.readState=()=>({view,orders:pickingMode==='batch'?queue:localSingleQueue,...diagnostics});
+      window.changeDisplayedSource=(sourceLocationId)=>setLocalSingleQueue(prev=>prev.map(order=>({...order,items:order.items.map(item=>({...item,replenPrediction:sourceLocationId==null?null:{systemQty:0,replenNeeded:true,sourceLocationCode:'SOURCE-'+sourceLocationId,sourceLocationId}}))})));
       return <main>
         <button onClick={()=>handleListItemManualPickOne(0)}>manual</button>
         <button onClick={()=>handleListItemPickOne(0)}>scan</button>
@@ -122,4 +124,28 @@ for (const responseKind of ["http_error", "legacy_rejection", "success", "untrac
       });
     }
   }
+}
+
+for (const [name, first, next] of [["same source",300,300],["changed source",300,400],["absent to present",null,400]] as const) {
+  test(`overlapping list scans preserve designated-bin source: ${name}`, async ({page})=>{
+    await page.setContent('<div id="root"></div>'); await page.addScriptTag({content:script});
+    await page.evaluate((first)=>(window as any).mount({responseKind:"success",pickingMode:"single",delayMs:900,items:[{id:1,sku:"TEST-P1",name:"Fixture",location:"PICK",qty:5,picked:0,status:"pending",image:"",replenPrediction:first==null?null:{systemQty:0,replenNeeded:true,sourceLocationCode:"SOURCE-"+first,sourceLocationId:first}}]}),first);
+    await page.getByRole("button",{name:"scan",exact:true}).click();
+    await page.waitForTimeout(350);
+    await page.evaluate(next=>(window as any).changeDisplayedSource(next),next);
+    await page.getByRole("button",{name:"scan",exact:true}).click();
+    if(first===next){
+      await expect.poll(()=>page.evaluate(()=>(window as any).readState().requests.length)).toBe(2);
+      const state=await page.evaluate(()=>(window as any).readState());
+      expect(state.requests[0]).toMatchObject({pickedQuantity:1,replenSourceLocationId:300});
+      expect(state.requests[1]).toMatchObject({pickedQuantity:2,replenSourceLocationId:300});
+      await expect.poll(()=>page.evaluate(()=>(window as any).readState().orders[0].items[0].picked)).toBe(2);
+    }else{
+      await expect.poll(()=>page.evaluate(()=>(window as any).readState().settled)).toBe(true);
+      const state=await page.evaluate(()=>(window as any).readState());
+      expect(state.requests).toHaveLength(1);
+      expect(state.orders[0].items[0].picked).toBe(1);
+      expect(state.toasts).toEqual(expect.arrayContaining([expect.objectContaining({title:"Replenishment source changed"})]));
+    }
+  });
 }
