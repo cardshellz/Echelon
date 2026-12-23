@@ -117,10 +117,12 @@ jobs:
         # This program needs ~6.4 GB (tsc --extendedDiagnostics --incremental
         # false, 24 Oct 2026: main 6,288,443K, main + the dropship picks PR
         # 6,422,960K), past a 6 GB heap, so tsc dies out of memory at 6144.
-        # 8 GB leaves headroom on the 16 GB runner; tsc is its only process.
+        # December 23: the complete server test program exhausted an 8 GiB
+        # heap. Preserve all included tests and use 10 GiB on the 16 GiB
+        # isolated runner; retain diagnostics for subsequent sizing.
         env:
-          NODE_OPTIONS: --max-old-space-size=8192
-        run: npx tsc -p tsconfig.tests.server.json
+          NODE_OPTIONS: --max-old-space-size=10240
+        run: npx tsc -p tsconfig.tests.server.json --extendedDiagnostics
       - name: Client test types
         if: matrix.project == 'client-tests'
         # Hosted Node exhausted its default ~2 GB heap at 2,017 MB (Nov 2026).

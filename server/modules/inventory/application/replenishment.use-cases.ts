@@ -1,7 +1,6 @@
 import { emitWorkflowEvent, newWorkflowAttemptId } from "../../../platform/observability/workflow-events";
 import { pickingOperationKey, type WorkflowEvent } from "@shared/types/workflow-observability";
 import { IntegrityError } from "@shared/errors";
-import { lockAndAssertPickerReplenishmentAdmission, requirePickerReplenishmentCommand } from "../../wms/picking-execution.api";
 import { lockInventoryCostGraph } from "../infrastructure/cost-evidence.repository";
 import { classifyReplenishmentExecutionFailure } from "../infrastructure/replenishment-execution-failure";
 import { reportReplenishmentException } from "./report-replenishment-exception";
@@ -1795,7 +1794,14 @@ export class ReplenishmentUseCases {
     try {
       const pickerAdmission = ownedAdmission ?? callerAdmission;
       const plannedRuntime = await this.transformationAuthority.readRuntime();
-      if (pickerAdmission && plannedRuntime.authority === "canonical") await requirePickerReplenishmentCommand(this.db, pickerAdmission);
+      // Load WMS command admission only for a canonical picker-origin movement.
+      // Generic Inventory callers must not initialize the WMS command schema.
+      const pickerAdmissionApi = pickerAdmission && plannedRuntime.authority === "canonical"
+        ? await import("../../wms/picker-replenishment-admission.api")
+        : null;
+      if (pickerAdmission && pickerAdmissionApi) {
+        await pickerAdmissionApi.requirePickerReplenishmentCommand(this.db, pickerAdmission);
+      }
       if (plannedRuntime.authority === "legacy" && ownedAdmission && !callerAdmission) {
         // The legacy synchronous picker already holds its order lock. A worker
         // does not, so it cannot continue this legacy picker-origin movement.
@@ -1831,8 +1837,8 @@ export class ReplenishmentUseCases {
           await this.transformationAuthority.pinRuntime(tx, plannedRuntime);
         }
 
-        if (pickerAdmission && plannedRuntime.authority === "canonical") {
-          await lockAndAssertPickerReplenishmentAdmission(tx, {...pickerAdmission,fromLocationId:resolvedTask.fromLocationId,toLocationId:resolvedTask.toLocationId});
+        if (pickerAdmission && pickerAdmissionApi) {
+          await pickerAdmissionApi.lockAndAssertPickerReplenishmentAdmission(tx, {...pickerAdmission,fromLocationId:resolvedTask.fromLocationId,toLocationId:resolvedTask.toLocationId});
         }
         const lockedTaskResult = await tx.execute(sql`
           SELECT *

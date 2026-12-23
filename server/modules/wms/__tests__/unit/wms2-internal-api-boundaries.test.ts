@@ -134,6 +134,7 @@ describe("WMS-2: Orders, WMS, and Cartonization internal API boundaries (CI-03) 
       "wms-order-mutations.api.ts",
       "outbound-shipment-mutations.api.ts",
       "picking-execution.api.ts",
+      "picker-replenishment-admission.api.ts",
       "picking-logs.api.ts",
       "pick-corrections-and-holds.api.ts",
       "shipment-execution-and-projection.api.ts",
@@ -170,6 +171,25 @@ describe("WMS-2: Orders, WMS, and Cartonization internal API boundaries (CI-03) 
     for (const apiFile of expectedCartonizationApis) {
       expect(fs.existsSync(path.join(CARTONIZATION_ROOT, apiFile))).toBe(true);
     }
+  });
+
+  it("keeps standalone Inventory replenishment on the narrow WMS admission facade", () => {
+    const replenishment = fs.readFileSync(
+      path.join(SERVER_ROOT, "modules/inventory/application/replenishment.use-cases.ts"),
+      "utf8",
+    );
+    expect(replenishment).toContain('await import("../../wms/picker-replenishment-admission.api")');
+    expect(replenishment).not.toContain('from "../../wms/picker-replenishment-admission.api"');
+    expect(replenishment).not.toContain('from "../../wms/picking-execution.api"');
+    const admissionFacade = fs.readFileSync(
+      path.join(WMS_ROOT, "picker-replenishment-admission.api.ts"),
+      "utf8",
+    );
+    const imports = ts.createSourceFile("admission.ts", admissionFacade, ts.ScriptTarget.Latest, true)
+      .statements.filter((statement) => ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement));
+    expect(imports).toHaveLength(1);
+    expect(admissionFacade).toContain('from "./infrastructure/picking-command.repository"');
+    expect(admissionFacade).not.toContain("export *");
   });
 
   it("encapsulates raw method objects inside orders/index.ts while preserving ordersStorage", () => {
