@@ -2,6 +2,9 @@ import { readFileSync } from "node:fs";
 import { getHeapStatistics } from "node:v8";
 import type { RequestHandler } from "express";
 import { logger } from "./logger";
+import { randomUUID } from "node:crypto";
+import { getContext, runWithContext } from "./log-context";
+import { recordTechnicalAttempt, technicalCorrelationId, technicalWorkerName } from "./technical-attempts";
 import { createRuntimeMemoryObserver, type RuntimeMemoryObserver } from "./runtime-memory-observer";
 
 const DEFAULT_INTERVAL_MS = 60_000;
@@ -105,7 +108,23 @@ export function startRuntimeMemoryTelemetry(options: {
 }
 
 export function observeRuntimeWork<T>(name: string, work: () => Promise<T>): Promise<T> {
-  return observer ? observer.run(name, work) : work();
+  const inherited = technicalCorrelationId(getContext()?.correlationId);
+  const correlationId = inherited ?? randomUUID();
+  const start = performance.now();
+  const record = (outcome: "completed" | "failed") => recordTechnicalAttempt({
+    kind: "worker", name: technicalWorkerName(name), correlationId, status: null, outcome,
+    durationMs: Math.max(0, Math.round(performance.now() - start)),
+  });
+  // Propagate one correlation through nested work, but preserve the original
+  // promise, value or error; telemetry does not control scheduling.
+  try {
+    const result = runWithContext({ correlationId }, () => observer ? observer.run(name, work) : work());
+    void result.then(() => record("completed"), () => record("failed"));
+    return result;
+  } catch (error) {
+    record("failed");
+    throw error;
+  }
 }
 
 export function runtimeRequestCategory(method: string, path: string): string {

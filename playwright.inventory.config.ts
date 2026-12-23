@@ -20,6 +20,7 @@ export default defineConfig({
     "return-receiving.spec.ts",
     "inventory-authority-gates.spec.ts",
     "staff-access-journey.spec.ts",
+    "technical-audit.spec.ts",
     "inventory-publication-target-resume.spec.ts",
     "channel-inventory-workspace.spec.ts",
     "product-stock-rules.spec.ts",

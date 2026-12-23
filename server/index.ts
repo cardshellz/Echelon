@@ -164,6 +164,7 @@ import {
   runWithContext,
 } from "./platform/observability";
 import { createHttpRequestLogger } from "./platform/observability/http-request-log";
+import { technicalCorrelationId } from "./platform/observability/technical-attempts";
 import { observeRuntimeRequests, startRuntimeMemoryTelemetry } from "./platform/observability/runtime-memory";
 import { getPostgresPoolSnapshot } from "./infrastructure/postgres-pool-observability";
 import { getSchedulerLockPoolSnapshot } from "./infrastructure/scheduler-lock";
@@ -184,26 +185,17 @@ const stopMemoryTelemetry = startRuntimeMemoryTelemetry({
 httpServer.once("close", stopMemoryTelemetry);
 app.use(observeRuntimeRequests);
 
-// setupWebSocket is deferred until sessionMiddleware is created
-
-installShipStationTrackingRawBodyCapture(app);
-
-installGlobalJsonBodyParser(app);
-
-app.use(express.urlencoded({ extended: false }));
-app.use(cookieParser());
-
 // Per-request correlation context via AsyncLocalStorage.
 // Reads x-correlation-id / x-request-id from upstream (load balancer) or generates one,
 // and captures inbound webhook event identifiers (`channel_event_id`).
 app.use((req: Request, res: Response, next: NextFunction) => {
   const correlationId =
-    (req.headers["x-correlation-id"] as string | undefined)?.trim() ||
-    (req.headers["x-request-id"] as string | undefined)?.trim() ||
+    technicalCorrelationId(req.headers["x-correlation-id"]) ??
+    technicalCorrelationId(req.headers["x-request-id"]) ??
     randomUUID();
   const channelEventId =
-    (req.headers["x-shopify-webhook-id"] as string | undefined)?.trim() ||
-    (req.headers["x-ebay-notification-id"] as string | undefined)?.trim() ||
+    technicalCorrelationId(req.headers["x-shopify-webhook-id"]) ??
+    technicalCorrelationId(req.headers["x-ebay-notification-id"]) ??
     undefined;
   res.setHeader("x-correlation-id", correlationId);
   runWithContext(
@@ -214,6 +206,17 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     () => next(),
   );
 });
+
+app.use(createHttpRequestLogger());
+
+// setupWebSocket is deferred until sessionMiddleware is created
+
+installShipStationTrackingRawBodyCapture(app);
+
+installGlobalJsonBodyParser(app);
+
+app.use(express.urlencoded({ extended: false }));
+app.use(cookieParser());
 
 // Trust proxy for Heroku (needed for secure cookies behind load balancer)
 if (process.env.NODE_ENV === "production" || process.env.TRUST_PROXY === "true") {
@@ -376,8 +379,6 @@ function buildShipStationWebhookTargetUrl(targetUrl: string): string {
   }
   return parsed.toString();
 }
-
-app.use(createHttpRequestLogger());
 
 (async () => {
   // The web process never changes table structure. Schema is applied in the

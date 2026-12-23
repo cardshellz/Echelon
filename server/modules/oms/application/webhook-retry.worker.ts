@@ -2561,7 +2561,7 @@ export async function claimDueWebhookRetryBatch(
 async function processPendingWebhooks(
   dependencies: WebhookRetryWorkerDependencies,
 ) {
-  return runWithContext({ correlationId: `webhook_retry:${Date.now()}` }, async () => processPendingWebhooksBatch(dependencies));
+  return runWithContext({}, async () => processPendingWebhooksBatch(dependencies));
 }
 
 async function processPendingWebhooksBatch(

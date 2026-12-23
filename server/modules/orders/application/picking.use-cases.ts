@@ -1,3 +1,4 @@
+import { emitWorkflowEvent, newWorkflowAttemptId } from "../../../platform/observability/workflow-events";
 import { preparePickingCommand, pickingCommandKey, pickingCommandBeforeItem, readPickingCommand,
   freezeCanonicalPickingRequest, commitPickingReceipt, deliverPickingFollowup, pendingPickingCommandKeys,
   type PickingCommandReconciliationResult,
@@ -2918,7 +2919,28 @@ export class PickingUseCases {
   private resumePickingCommand(command: PickingCommandRecord): Promise<PickItemResult> {
     const running = this.deliveringPickingFollowups.get(command.command_key);
     if (running) return running;
+    const attemptId = newWorkflowAttemptId();
+    const started = performance.now();
+    const eventContext = { version: 1 as const, workflow: "wms.order" as const, owner: "wms" as const,
+      orderId: command.order_id, orderItemId: command.order_item_id, operationId: command.command_key, attemptId };
+    if (command.physical_receipt && command.committed_at) {
+      emitWorkflowEvent({ ...eventContext, event: "wms.pick.receipt_observed", outcome: "committed" });
+      if (!command.completed_at) emitWorkflowEvent({ ...eventContext, event: "wms.pick.followup_started", outcome: "started" });
+    }
+    const elapsed = () => Math.min(86_400_000, Math.max(0, Math.round(performance.now() - started)));
     const pending = this.deliverCommittedPickingCommand(command)
+      .then(result => {
+        if (result.success && result.followupPending) {
+          emitWorkflowEvent({ ...eventContext, event: "wms.pick.followup_pending", outcome: "pending", reason: "FOLLOWUP_UNCONFIRMED", durationMs: elapsed() });
+        } else if (result.success) {
+          // This is an observation after the durable follow-up transaction returns.
+          emitWorkflowEvent({ ...eventContext, event: "wms.pick.followup_completed", outcome: "completed", durationMs: elapsed() });
+        }
+        return result;
+      }, error => {
+        emitWorkflowEvent({ ...eventContext, event: "wms.pick.followup_pending", outcome: "pending", reason: "FOLLOWUP_WAIT_FAILED", durationMs: elapsed() });
+        throw error;
+      })
       .finally(() => this.deliveringPickingFollowups.delete(command.command_key));
     this.deliveringPickingFollowups.set(command.command_key, pending);
     return pending;

@@ -1,3 +1,5 @@
+import { emitWorkflowEvent, newWorkflowAttemptId } from "../../../platform/observability/workflow-events";
+import { pickingOperationKey, type WorkflowEvent } from "@shared/types/workflow-observability";
 import { IntegrityError } from "@shared/errors";
 import { classifyReplenishmentExecutionFailure } from "../infrastructure/replenishment-execution-failure";
 import { reportReplenishmentException } from "./report-replenishment-exception";
@@ -3882,10 +3884,22 @@ export class ReplenishmentUseCases {
     validateReplenishmentTrigger(triggeredBy);
     const queueOnly = this.isBackgroundQueueOnlyTrigger(triggeredBy, context);
     const _tag = `[Replen createAndExecute] variant=${pickVariantId} loc=${toLocationId}`;
+    // Correlate only known pick commands, not opaque arbitrary operation keys.
+    const key = context?.operationKey?.endsWith(":replen") ? context.operationKey.slice(0, -7) : null;
+    const operation = pickingOperationKey.safeParse(key);
+    const attemptId = newWorkflowAttemptId();
+    const logDecision = (reason: Extract<WorkflowEvent, { event: "inventory.replenishment.decision" }>["reason"], sourceLocationId?: number, sourceVariantId?: number) => {
+      if (!operation.success || !context?.orderId || !context.orderItemId) return;
+      emitWorkflowEvent({ version: 1, workflow: "wms.order", owner: "inventory",
+        operationId: operation.data, orderId: context.orderId, orderItemId: context.orderItemId,
+        attemptId, event: "inventory.replenishment.decision", outcome: "observed", reason,
+        targetVariantId: pickVariantId, targetLocationId: toLocationId, sourceLocationId, sourceVariantId });
+    };
 
     const prior = await this.priorTriggeredTask(pickVariantId, toLocationId, context);
     if (prior) {
-      if (!prior.task) return null;
+      if (!prior.task) { logDecision("RECORDED_NO_TASK"); return null; }
+      logDecision("RECORDED_TASK_REUSED", prior.task.fromLocationId, prior.task.sourceProductVariantId ?? undefined);
       if (prior.task.status === "completed") return { task: prior.task, moved: Number(prior.task.executionMovedBaseUnits ?? 0) };
       if (!queueOnly && prior.task.executionMode === "inline" && supportsInlineReplenishment(prior.task.replenMethod) && EXECUTABLE_REPLEN_TASK_STATUSES.includes(prior.task.status)) return this.executeInlineTaskAutomatically(prior.task, userId, _tag);
       return { task: prior.task, moved: 0 };
@@ -3928,6 +3942,7 @@ export class ReplenishmentUseCases {
         }
       }
       logger.info("inventory.replenishment_use_cases", { message: `${_tag} reusing active task ${currentTask.id} status=${currentTask.status}` });
+      logDecision("ACTIVE_TASK_REUSED", currentTask.fromLocationId, currentTask.sourceProductVariantId ?? undefined);
       if (
         !queueOnly &&
         currentTask.executionMode === "inline" &&
@@ -3945,6 +3960,7 @@ export class ReplenishmentUseCases {
       minDestinationQty: context?.minDestinationQty ?? undefined,
     });
     if (guidance.needed && guidance.stockout && context?.blocksShipment) {
+      logDecision("SOURCE_UNAVAILABLE");
       const blockedTask = await this.checkAndTriggerAfterPick(
         pickVariantId,
         toLocationId,
@@ -3954,11 +3970,13 @@ export class ReplenishmentUseCases {
       return blockedTask ? { task: blockedTask, moved: 0 } : null;
     }
     if (!guidance.needed || guidance.stockout || !guidance.sourceLocationId) {
+      logDecision(!guidance.needed ? "NO_REPLEN_REQUIRED" : guidance.stockout ? "SOURCE_UNAVAILABLE" : "SOURCE_UNRESOLVED");
       logger.info("inventory.replenishment_use_cases", { message: `${_tag} guidance says no replen needed or stockout — skipping` });
       await this.rememberTriggeredTask(pickVariantId, toLocationId, null, context);
       return null;
     }
     if (queueOnly && guidance.executionMode === "inline") {
+      logDecision("QUEUE_ONLY");
       logger.info("inventory.replenishment_use_cases", {
         message: `${_tag} skipping post-pick/background inline replen (${triggeredBy}); inline breaks only run at active pick confirmation`,
       });
@@ -3984,6 +4002,7 @@ export class ReplenishmentUseCases {
       }
     }
 
+    logDecision("SOURCE_SELECTED", selectedSourceLocationId, selectedSourceVariantId);
     const executionMode = guidance.executionMode;
 
     // Load required data for movement
