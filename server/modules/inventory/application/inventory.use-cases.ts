@@ -1297,6 +1297,9 @@ export class InventoryUseCases {
     /** Explicit workflow opt-in when an adjustment is coupled with orphaned reservation reallocation (e.g. cycle count, short-pick zeroing). */
     allowConsumeReserved?: boolean;
     unitCostCents?: number;
+    /** Server-owned admission for an explicit canonical picker count.
+     * Generic/supervisor and legacy transaction-scoped adjustments are unchanged. */
+    pickerFoundStock?: { commandKey: string; orderId: number; orderItemId: number; expectedOnHand: number };
     /** Internal conversion owner requests exact evidence in JSON-safe decimal strings. */
     includeConsumedCostEvidence?: boolean;
     /** Internal conversion output only; supplied from the consumed FIFO owner result. */
@@ -1325,6 +1328,12 @@ export class InventoryUseCases {
 
     await this.db.transaction(async (tx) => {
       const quantityPosting = sharedPosting ?? await openOperationalQuantityPosting(tx);
+      const observation=params.pickerFoundStock;
+      let recordFoundStockReview: ((transactionId:number)=>Promise<void>) | undefined;
+      if (observation && (!quantityPosting || sharedPosting || params.conversion || params.cycleCountId || params.cycleCountItemId
+        || params.commandKey!==`${observation.commandKey}:found-on-shelf-adjustment`)) {
+        throw new IntegrityError("A picker found-stock adjustment requires its own canonical quantity receipt and original command.",{reason:"picker_found_stock_admission_invalid"});
+      }
       if (quantityPosting && !this.lotService) throw new IntegrityError("Ledger adjustments require exact FIFO lot ownership");
       const quantityKey = params.commandKey ?? (params.cycleCountItemId ? `cycle_count_item:${params.cycleCountItemId}`
         : params.conversion ? `${params.conversion.operationKey}:output:${params.productVariantId}:${params.warehouseLocationId}` : undefined);
@@ -1340,6 +1349,31 @@ export class InventoryUseCases {
         });
       }
       await lockInventoryCostGraph(tx);
+      if (observation) {
+        // The cost graph precedes the WMS order/line locks; the assignment
+        // remains locked through the quantity journal, lot and receipt commit.
+        const {lockAndAssertPickerFoundStockAdmission,recordPickerFoundStockReview}=await import("../../wms/picker-found-stock-admission.api");
+        const admitted=await lockAndAssertPickerFoundStockAdmission(tx,{
+          ...observation, productVariantId:params.productVariantId,warehouseLocationId:params.warehouseLocationId,
+          qtyDelta:params.qtyDelta,actor:params.userId,
+        });
+        const identity=(await tx.execute(sql`SELECT l.warehouse_id,l.code,l.is_active,l.is_pickable,l.cycle_count_freeze_id,
+          v.sku,v.product_id,v.is_active AS variant_active,v.track_inventory,v.requires_shipping FROM warehouse.warehouse_locations l CROSS JOIN catalog.product_variants v
+          WHERE l.id=${params.warehouseLocationId} AND v.id=${params.productVariantId} FOR SHARE OF l,v`)).rows[0];
+        const code=String(admitted.assignedLocationCode??"").trim().toUpperCase();
+        if (!identity || Number(identity.warehouse_id)!==admitted.warehouseId || Number(identity.is_active)!==1 || Number(identity.is_pickable)!==1
+          || identity.cycle_count_freeze_id!=null || identity.variant_active!==true || identity.track_inventory===false || identity.requires_shipping===false
+          || (admitted.catalogProductId==null && String(identity.sku)!==admitted.sku)
+          || (admitted.catalogProductId!=null && Number(identity.product_id)!==admitted.catalogProductId)
+          || (admitted.assignedLocationCode!=null && (!code || code==="U" || code==="UNASSIGNED" || String(identity.code).trim().toUpperCase()!==code))) {
+          throw new IntegrityError("The confirmed picker SKU or bin is no longer eligible for counting. Refresh the order.",{reason:"picker_found_stock_identity_changed"});
+        }
+        recordFoundStockReview=adjustmentTransactionId=>recordPickerFoundStockReview(tx,{
+          ...observation,admission:admitted,productVariantId:params.productVariantId,
+          warehouseLocationId:params.warehouseLocationId,locationCode:String(identity.code),
+          qtyDelta:params.qtyDelta,actor:params.userId!,reason:params.reason,occurredAt:this.clock(),adjustmentTransactionId,
+        });
+      }
       // Cycle-count adjustments are the ONE mutation allowed on frozen bins
       if (!params.cycleCountId) {
         await this.assertNotFrozen(params.warehouseLocationId, tx);
@@ -1349,6 +1383,12 @@ export class InventoryUseCases {
         productVariantId: params.productVariantId,
         warehouseLocationId: params.warehouseLocationId,
       }, tx);
+
+      if (observation && level.variantQty!==observation.expectedOnHand) {
+        throw new IntegrityError("Stock changed before the found-stock count committed. Refresh the bin and verify the quantity.",{
+          reason:"picker_found_stock_count_changed",expectedOnHand:observation.expectedOnHand,actualOnHand:level.variantQty,
+        });
+      }
 
       if (!params.allowNegative && params.qtyDelta < 0) {
         if (level.variantQty + params.qtyDelta < 0) {
@@ -1451,10 +1491,11 @@ export class InventoryUseCases {
         sourceState: "on_hand",
         targetState: "on_hand",
         cycleCountId: params.cycleCountId ?? null,
-        referenceType: params.cycleCountItemId
+        ...(observation ? {orderId:observation.orderId,orderItemId:observation.orderItemId} : {}),
+        referenceType: observation ? "wms_picking_command" : params.cycleCountItemId
           ? "cycle_count_item"
           : params.cycleCountId ? "cycle_count" : "manual",
-        referenceId: params.cycleCountItemId
+        referenceId: observation ? observation.commandKey : params.cycleCountItemId
           ? String(params.cycleCountItemId)
           : params.cycleCountId ? String(params.cycleCountId) : null,
         notes: params.reason,
@@ -1463,6 +1504,7 @@ export class InventoryUseCases {
         inventoryLotId: primaryConversionLotId ?? (consumedDetail?.consumedLots?.length === 1 ? consumedDetail.consumedLots[0].lotId : null),
       }, tx);
       adjustmentTransactionId = transaction.id;
+      if (recordFoundStockReview) await recordFoundStockReview(transaction.id);
       if (quantityPosting && !sharedPosting) {
         await quantityPosting.post({
           idempotencyKey: quantityKey!, kind: params.conversion ? "transform" : "adjust",

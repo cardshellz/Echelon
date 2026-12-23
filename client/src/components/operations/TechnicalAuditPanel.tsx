@@ -26,6 +26,8 @@ type PickingEvidence = {
     operationId: string; commandState: string; stockEvidence: string; followupState: string;
   }[];
   replenishment: unknown[]; replenTriggers: unknown[];
+  foundStockAdjustments?: {operationId:string;transactionId:number;orderItemId:number;variantId:number;locationId:number;
+    quantityDelta:number;quantityBefore:number;quantityAfter:number;quantityReceiptLinked:boolean;voided:boolean}[];
 };
 type ShipmentEvidence = { found: boolean; order: {status: string; manualHold: boolean; editLocked: boolean} | null;
   shipments: {id: number; status: string; requiresReview: boolean; reviewReason: string | null;
@@ -145,6 +147,7 @@ export default function TechnicalAuditPanel() {
           <p className="text-xs text-muted-foreground">Snapshot {picking.data.observedAt} · {picking.data.replenishment.length} task records · {picking.data.replenTriggers.length} trigger records</p>
           <p className="text-xs text-muted-foreground">{Object.entries(picking.data.coverage).map(([k,v]) => `${k}: ${v}`).join(" · ")}</p>
           {picking.data.commands.map(command => <div key={command.operationId} className="rounded-md border p-2 text-sm break-all">{command.operationId} · {command.commandState} · {command.stockEvidence} · {command.followupState}</div>)}
+          {picking.data.foundStockAdjustments?.map(adjustment=><div key={adjustment.transactionId} className="rounded-md border p-2 text-sm break-all">Found-stock adjustment {adjustment.transactionId} · {adjustment.operationId} · variant {adjustment.variantId} · bin {adjustment.locationId} · {adjustment.quantityBefore} → {adjustment.quantityAfter} (+{adjustment.quantityDelta}) · {adjustment.voided ? "Voided" : adjustment.quantityReceiptLinked ? "Quantity receipt linked" : "Receipt link unverified"}</div>)}
           {picking.data.commands.length === 0 && <p className="text-sm text-muted-foreground">No retained command evidence; not proof of no stock activity.</p>}</div>)}
         {canShip && (shipping.isFetching ? <p>Loading shipment review evidence…</p> : shipping.isError ? <p role="alert">Shipment evidence unavailable.</p> : shipping.data && <div className="space-y-1"><h3 className="font-medium">Shipment review</h3>
           <p className="text-sm">{shipping.data.order ? `${shipping.data.order.status} · manual hold ${shipping.data.order.manualHold ? "yes" : "no"} · edit lock ${shipping.data.order.editLocked ? "yes" : "no"}` : "Order not found"}</p>

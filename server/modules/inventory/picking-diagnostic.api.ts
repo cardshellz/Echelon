@@ -1,1 +1,1 @@
-export { readReplenishmentPickingEvidence, type ReplenishmentTaskEvidence, type ReplenishmentCreditEvidence } from "./infrastructure/picking-diagnostic.repository";
+export { readReplenishmentPickingEvidence, readFoundStockPickingEvidence, type FoundStockPickingEvidence, type ReplenishmentTaskEvidence, type ReplenishmentCreditEvidence } from "./infrastructure/picking-diagnostic.repository";

@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { preparePickingCommand, pickingCommandKey } from "../../../wms/picking-execution.api";
+import { preparePickingCommand, pickingCommandKey, assertCurrentPickingAssignment } from "../../../wms/picking-execution.api";
 import { drizzle } from "drizzle-orm/node-postgres";
+import { eq } from "drizzle-orm";
+import { PickingUseCases } from "../../../orders/application/picking.use-cases";
+import { readFoundStockPickingEvidence } from "../../picking-diagnostic.api";
 import {
   afterEach,
   beforeEach,
@@ -650,3 +653,155 @@ suite(
     });
   },
 );
+
+
+suite("found-on-shelf adjustment with actual WMS admission and inventory quantity owners", () => {
+    let context: QuantityLedgerTestContext;
+    let orm: ReturnType<typeof drizzle<typeof schema>>;
+    let inventory: InventoryUseCases;
+    let inventoryStorage:ReturnType<typeof createInventoryMethods>;
+    beforeEach(async () => {
+      context=await createQuantityLedgerTestContext(url,disposable);
+      await prepareQuantityLotCreationMetadata(context.pool);
+      await installWarehouseOperationMigration(context.pool,[schema.productVariants,schema.warehouseLocations,schema.productLocations,schema.locationReplenConfig,schema.replenRules,schema.replenTierDefaults,schema.warehouseSettings]);
+      await context.pool.query(readFileSync("migrations/900000091000022290001_online_picker_assignment_fence.sql","utf8"));
+      await context.pool.query(`UPDATE inventory.inventory_lots SET unit_cost_mills=5000,po_unit_cost_mills=5000,total_unit_cost_mills=5000 WHERE id=4;
+        UPDATE oms.order_item_costs SET unit_cost_mills=5000,total_cost_mills=10000 WHERE id=9;
+        UPDATE warehouse.warehouse_locations SET is_pickable=1,is_active=1,location_type='pick',code='PICK' WHERE id=100;
+        UPDATE catalog.product_variants SET is_active=true,requires_shipping=true,track_inventory=true WHERE id=101;
+        INSERT INTO warehouse.warehouse_locations(id,warehouse_id,code,is_active,is_pickable,location_type) VALUES(200,1,'OTHER',1,1,'pick');
+        ALTER TABLE inventory.inventory_levels ALTER COLUMN variant_qty SET DEFAULT 0;
+        ALTER TABLE inventory.inventory_levels ALTER COLUMN reserved_qty SET DEFAULT 0;
+        ALTER TABLE inventory.inventory_levels ALTER COLUMN picked_qty SET DEFAULT 0;
+        ALTER TABLE inventory.inventory_levels ALTER COLUMN packed_qty SET DEFAULT 0;
+        ALTER TABLE inventory.inventory_levels ALTER COLUMN backorder_qty SET DEFAULT 0;`);
+      await context.open();
+      await context.pool.query(`UPDATE wms.orders SET assigned_picker_id='picker',started_at=now(),warehouse_status='in_progress' WHERE id=1;
+        UPDATE wms.order_items SET name='Fixture pack',unit_price_cents=100,paid_price_cents=100,total_price_cents=2500,zone='P',
+        quantity=25,status='in_progress',location='PICK',catalog_product_id=20,inventory_tracking=true WHERE id=11`);
+      orm=drizzle(context.pool,{schema});
+      inventoryStorage=createInventoryMethods(orm);
+      inventory=new InventoryUseCases(orm as any,inventoryStorage,createInventoryLotService(orm),undefined,clock);
+    },30000);
+    afterEach(async()=>{await context?.close();});
+    async function prepareFoundStock() {
+      const key=pickingCommandKey("pick",randomUUID());
+      const params={status:"in_progress",pickedQuantity:24,warehouseLocationId:100,confirmFoundOnShelf:true,pickMethod:"manual",userId:"picker"};
+      const prepared=await preparePickingCommand(orm as any,key,{action:"pick",itemId:11,actor:"picker",params},clock,"picker");
+      const storage={
+        getProductVariantById:async(id:number)=>(await orm.select().from(schema.productVariants).where(eq(schema.productVariants.id,id)))[0],
+        getInventoryLevelsByProductVariantId:(id:number)=>inventory.getLevelsByVariant(id),
+        getAllWarehouseLocations:()=>orm.select().from(schema.warehouseLocations),
+      };
+      const picker=new PickingUseCases(orm as any,inventory as any,{} as any,storage as any);
+      // The stock adjustment and assignment owner are real. Stub only the
+      // subsequent canonical claim writer at its real assignment admission.
+      const claimPick=vi.fn(async()=>{await assertCurrentPickingAssignment(orm as any,1,prepared.assignment_revision!);throw new Error("fixture stops after admission");});
+      const runtime={getLatestClaim:async()=>({claimId:"1",revision:1,status:"active",plan:{lines:[],operations:[],resourceClaims:[]}}),
+        getClaimLinePickMovementCursor:async()=>0,canonical:{pickClaimLine:claimPick}};
+      const run=()=> (picker as any).applyCanonicalPickProgress(runtime,{
+        ...params, commandKey:key,pickingAssignmentRevision:prepared.assignment_revision,
+        itemId:11,beforeItem:prepared.before_item,effectivePickedQuantity:24,warehouseId:1,
+      });
+      const adjustment={commandKey:key+":found-on-shelf-adjustment",productVariantId:101,warehouseLocationId:100,qtyDelta:2,
+        reason:"Fixture confirmed count",userId:"picker",pickerFoundStock:{commandKey:key,orderId:1,orderItemId:11,expectedOnHand:20}};
+      return {key,run,claimPick,adjustment};
+    }
+    const reviews=async()=> (await context.pool.query("SELECT order_item_id,status,metadata FROM wms.allocation_exceptions WHERE metadata->>'pickingCommandKey' IS NOT NULL")).rows;
+    const receipts=async()=> (await context.pool.query("SELECT idempotency_key,result FROM inventory.quantity_operation_receipts WHERE idempotency_key LIKE '%:found-on-shelf-adjustment'")).rows;
+    it.each([
+      ["assignment expired","UPDATE wms.orders SET assigned_picker_id='other',started_at=now() WHERE id=1","picking_assignment_changed"],
+      ["order hold","UPDATE wms.orders SET on_hold=1 WHERE id=1","order_on_hold"],
+      ["edited quantity","UPDATE wms.order_items SET quantity=26 WHERE id=11","picker_found_stock_line_changed"],
+      ["edited SKU","UPDATE wms.order_items SET sku='CHANGED' WHERE id=11","picker_found_stock_line_changed"],
+    ])("does not post found-on-shelf quantity after %s", async (_case,change,reason) => {
+      const {run,claimPick}=await prepareFoundStock();
+      await context.pool.query(change);
+      const before=await context.state();
+      await expect(run()).rejects.toMatchObject({context:{reason}});
+      expect(await context.state()).toEqual(before);
+      expect(await receipts()).toHaveLength(0);
+      expect(await reviews()).toHaveLength(0);
+      expect(claimPick).not.toHaveBeenCalled();
+    });
+    it("admits a current manual observation once even if the subsequent claim pick fails or is retried",async()=>{
+      const {key,run}=await prepareFoundStock();
+      await expect(run()).rejects.toThrow("fixture stops after admission");
+      const after=await context.state();
+      expect((await context.pool.query("SELECT variant_qty FROM inventory.inventory_levels WHERE id=10")).rows[0].variant_qty).toBe(22);
+      expect(await receipts()).toEqual([{idempotency_key:key+":found-on-shelf-adjustment",result:expect.objectContaining({adjustmentTransactionId:expect.any(Number)})}]);
+      expect((await context.pool.query("SELECT order_id,order_item_id,reference_type,reference_id,variant_qty_delta FROM inventory.inventory_transactions WHERE transaction_type='adjustment'")).rows)
+        .toEqual([{order_id:1,order_item_id:11,reference_type:"wms_picking_command",reference_id:key,variant_qty_delta:2}]);
+      expect(await reviews()).toEqual([{order_item_id:11,status:"needs_review",metadata:expect.objectContaining({pickingCommandKey:key,adjustment:2,adjustmentTransactionId:expect.any(Number),shipmentBlocking:false})}]);
+      expect(await readFoundStockPickingEvidence(context.pool,1,[key])).toEqual({truncated:false,adjustments:[expect.objectContaining({
+        operationId:key,quantityBefore:20,quantityAfter:22,quantityDelta:2,quantityReceiptLinked:true,voided:false,
+      })]});
+      await expect(run()).rejects.toThrow("fixture stops after admission");
+      expect(await context.state()).toEqual(after);
+      expect(await receipts()).toHaveLength(1);
+      expect(await reviews()).toHaveLength(1);
+    });
+    it("rejects stale observed quantity if stock changes between the picker's read and adjustment",async()=>{
+      const {run}=await prepareFoundStock();
+      const adjust=inventory.adjustInventory.bind(inventory);
+      let afterIndependent:Awaited<ReturnType<QuantityLedgerTestContext["state"]>>|undefined;
+      vi.spyOn(inventory,"adjustInventory").mockImplementationOnce(async params=>{
+        await adjust({commandKey:"fixture-independent-count",productVariantId:101,warehouseLocationId:100,qtyDelta:1,reason:"Independent count",userId:"counter"});
+        afterIndependent=await context.state();
+        return adjust(params);
+      });
+      await expect(run()).rejects.toMatchObject({context:{reason:"picker_found_stock_count_changed",expectedOnHand:20,actualOnHand:21}});
+      expect(await context.state()).toEqual(afterIndependent);
+      expect(await receipts()).toHaveLength(0);
+    });
+    it("the quantity owner rejects mismatched target or fabricated count and replays a valid receipt",async()=>{
+      const {adjustment}=await prepareFoundStock();
+      const before=await context.state();
+      await expect(inventory.adjustInventory({...adjustment,qtyDelta:3})).rejects.toMatchObject({context:{reason:"picker_found_stock_admission_invalid"}});
+      await expect(inventory.adjustInventory({...adjustment,warehouseLocationId:200})).rejects.toMatchObject({context:{reason:"picker_found_stock_admission_invalid"}});
+      expect(await context.state()).toEqual(before);
+      const result=await inventory.adjustInventory(adjustment);
+      const after=await context.state();
+      await context.pool.query("UPDATE wms.orders SET assigned_picker_id='other',started_at=now() WHERE id=1");
+      expect(await inventory.adjustInventory(adjustment)).toEqual(result);
+      expect(await context.state()).toEqual(after);
+      expect(await receipts()).toHaveLength(1);
+    });
+
+    it("rolls the adjustment and receipt back if the durable review cannot be written",async()=>{
+      const {adjustment}=await prepareFoundStock();
+      await context.pool.query(`CREATE FUNCTION public.reject_found_review() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'review unavailable'; END $$;
+        CREATE TRIGGER reject_found_review BEFORE INSERT ON wms.allocation_exceptions FOR EACH ROW EXECUTE FUNCTION public.reject_found_review()`);
+      const before=await context.state();
+      await expect(inventory.adjustInventory(adjustment)).rejects.toThrow("review unavailable");
+      expect(await context.state()).toEqual(before);
+      expect(await receipts()).toHaveLength(0);
+      expect(await reviews()).toHaveLength(0);
+      await context.pool.query("DROP TRIGGER reject_found_review ON wms.allocation_exceptions");
+      await expect(inventory.adjustInventory(adjustment)).resolves.toMatchObject({adjustmentTransactionId:expect.any(Number)});
+      expect(await receipts()).toHaveLength(1);
+      expect(await reviews()).toHaveLength(1);
+    });
+    it("holds the WMS assignment through the adjustment and review commit",async()=>{
+      const {adjustment}=await prepareFoundStock();
+      let atLevel!:()=>void, resume!:()=>void;
+      const reached=new Promise<void>(resolve=>{atLevel=resolve;});
+      const allow=new Promise<void>(resolve=>{resume=resolve;});
+      const upsert=inventoryStorage.upsertInventoryLevel.bind(inventoryStorage);
+      const spy=vi.spyOn(inventoryStorage,"upsertInventoryLevel").mockImplementation(async (...args)=>{atLevel();await allow;return upsert(...args);});
+      const posting=inventory.adjustInventory(adjustment);
+      let contender:PoolClient|undefined, reassign:Promise<unknown>|undefined;
+      try {
+        await Promise.race([reached,posting.then(()=>{throw new Error("adjustment missed lock barrier");})]);
+        contender=await context.pool.connect();
+        await contender.query("SET application_name='found-stock-assignment-contender'");
+        reassign=contender.query("UPDATE wms.orders SET assigned_picker_id='other',started_at=now() WHERE id=1");
+        await expect.poll(async()=>Number((await context.pool.query("SELECT count(*) AS n FROM pg_stat_activity WHERE application_name='found-stock-assignment-contender' AND wait_event_type='Lock'")).rows[0].n)).toBe(1);
+        resume();
+        await posting;
+        await reassign;
+        expect(await receipts()).toHaveLength(1);
+        expect(await reviews()).toHaveLength(1);
+      } finally {resume();await posting.catch(()=>{});await reassign?.catch(()=>{});contender?.release();spy.mockRestore();}
+    });
+});

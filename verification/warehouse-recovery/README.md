@@ -256,3 +256,57 @@ authorized same/alternate sources, and reassignment after an authorized trigger
 decision but before movement. The independent owner remains able to execute
 the unchanged task once; valid picker reuse also moves once. This is disposable
 database evidence, not evidence of a live incident or deployed acceptance.
+
+### Found-on-shelf stock adjustment admission
+
+On merged `3342f1c5`, the canonical pick path posted a separate positive
+inventory adjustment from an expired picker confirmation. The disposable
+PostgreSQL application fixture prepared a real WMS command that observed
+20 units and confirmed 22, transferred the assignment, and called the canonical
+pick-progress path. The eventual claim writer's real assignment check rejected
+the pick, yet two on-hand units and a new lot had already committed. The fixture
+stubs the later claim execution only at the actual WMS admission function; stock,
+FIFO/lot, journal and receipt writers are real. This is not a live incident.
+
+The adjustment owner now requires the original prepared manual confirmation,
+locks the WMS order and line after the cost graph lock, validates the mapped
+SKU/bin, and compares the exact observed on-hand quantity under the inventory
+level row lock before adjusting. The quantity receipt, inventory transaction
+(with original picker command and order/item links), and nonblocking WMS
+discrepancy review commit together; a failed later pick cannot hide that count.
+The same immutable adjustment key replays an already recorded result without
+moving stock or creating a second review. A valid observation may independently
+commit before a subsequent pick; this is not a claim that the two legs are one
+transaction.
+
+The disposable suite proves assignment change, hold, edited quantity and SKU,
+changed stock between read and write, wrong target/quantity rejection, valid
+confirmed stock and retry, review insertion failure rollback, and an actual
+reassignment contender waiting through the adjustment/review commit. All 34
+inline replenishment and stock-observation integration cases passed.
+
+The bounded `FoundStockAdmission` model separates the observed count from
+other count changes and picker admission from assignment/line/hold changes,
+and makes adjustment, receipt and review atomic. It also models a lost response
+and replay. Run with the same TLC invocation described above:
+
+| Configuration | Observed result |
+| --- | --- |
+| `FoundStockAdmission.cfg` | Pass; 521 generated, 224 distinct states, 0 remaining |
+| `found-stock-stale-owner.cfg` | `CurrentAtCommit` fails (exit 12) |
+| `found-stock-stale-count.cfg` | `ExactCountBasis` fails (exit 12) |
+| `found-stock-missing-review.cfg` | `ReceiptReviewAtomic` fails (exit 12) |
+| `found-stock-duplicate.cfg` | `NoDuplicateAdjustment` fails (exit 12) |
+
+The model's finite state proof and PostgreSQL counterexample/regressions do not
+establish deployed handheld behavior, the full claim execution after a valid
+new count, short-pick discrepancy zeroing, or the complete picker workflow.
+
+The Technical Audit order snapshot now separately reports explicitly linked
+found-stock adjustments, their before/after balances and quantity-receipt link.
+The projection never changes a pick command's uncommitted state into a
+committed pick; historical free-text adjustments are explicitly not covered.
+It also recognizes the distinct `:pre-replen` trigger receipt (including
+borrowed tasks) instead of treating it as absent. The disposable projection
+fixture proves separate committed adjustment versus uncommitted pick and
+excludes another order's adjustment.

@@ -21,7 +21,10 @@ CREATE TABLE inventory.availability_claim_pick_movements(id bigint PRIMARY KEY, 
 CREATE TABLE inventory.replen_trigger_receipts(operation_key text PRIMARY KEY, task_id int, created_at timestamptz DEFAULT now());
 CREATE TABLE inventory.replen_tasks(id int PRIMARY KEY, order_id int, order_item_id int, operation_key text, from_location_id int, to_location_id int,
  source_product_variant_id int, pick_product_variant_id int, qty_target_units int, qty_completed int, status text, created_at timestamp DEFAULT now());
-CREATE TABLE inventory.inventory_transactions(id int PRIMARY KEY, from_location_id int, to_location_id int, product_variant_id int, voided_at timestamptz);
+CREATE TABLE inventory.inventory_transactions(id int PRIMARY KEY, from_location_id int, to_location_id int, product_variant_id int, voided_at timestamptz,
+ order_id int,order_item_id int,reference_type text,reference_id text,transaction_type text,variant_qty_delta int,
+ variant_qty_before int,variant_qty_after int,created_at timestamptz DEFAULT now());
+CREATE TABLE inventory.quantity_operation_receipts(idempotency_key text PRIMARY KEY,quantity_command_id text,result jsonb);
 CREATE TABLE inventory.replen_transfer_credits(transfer_id int, task_id int, variant_quantity int, base_quantity int, occurred_at timestamptz DEFAULT now());
 INSERT INTO wms.orders VALUES (1),(2);
 INSERT INTO inventory.availability_claim_resources VALUES (100,1,10,20,30),(200,2,99,99,99);
@@ -42,6 +45,14 @@ suite("picking diagnostic projection on disposable PostgreSQL", () => {
       await client.query("ROLLBACK");
       const rolled = await readPickingDiagnostic(db.pool, 1);
       expect(rolled?.commands[0].movements).toEqual([]);
+      // Independently posted found-stock adjustment before the pick receipt.
+      await client.query(`INSERT INTO inventory.inventory_transactions(id,to_location_id,product_variant_id,order_id,order_item_id,reference_type,reference_id,transaction_type,variant_qty_delta,variant_qty_before,variant_qty_after)
+        VALUES(10,11,20,1,11,'wms_picking_command',$1,'adjustment',2,3,5),(20,99,99,2,22,'wms_picking_command',$2,'adjustment',99,1,100)`,[key,other]);
+      await client.query(`INSERT INTO inventory.quantity_operation_receipts VALUES($1,'qty-10','{"adjustmentTransactionId":10}'),($2,'qty-20','{"adjustmentTransactionId":20}')`,[key+":found-on-shelf-adjustment",other+":found-on-shelf-adjustment"]);
+      const separatelyCommitted=await readPickingDiagnostic(db.pool,1);
+      expect(separatelyCommitted?.commands[0].commandState).toBe("not_committed_as_of_snapshot");
+      expect(separatelyCommitted?.foundStockAdjustments).toEqual([expect.objectContaining({operationId:key,transactionId:10,quantityDelta:2,quantityBefore:3,quantityAfter:5,quantityReceiptLinked:true})]);
+      expect(separatelyCommitted?.coverage.historicalUnlinkedStockAdjustments).toBe("not_covered");
       // Commit a receipt and one movement; assume the HTTP result is lost.
       await client.query("BEGIN");
       await client.query("UPDATE wms.picking_commands SET committed_at=now(),physical_receipt='{\"canonicalRequest\":{},\"secret\":\"synthetic-sentinel\"}' WHERE command_key=$1", [key]);
@@ -51,12 +62,12 @@ suite("picking diagnostic projection on disposable PostgreSQL", () => {
       // Link a reused task originally associated with another order; the task
       // receipt binds it to this operation without exposing the other line ID.
       await client.query("INSERT INTO inventory.replen_tasks(id,order_id,order_item_id,operation_key,from_location_id,to_location_id,source_product_variant_id,pick_product_variant_id,qty_target_units,qty_completed,status) VALUES(5,2,22,$1,10,11,20,20,6,6,'completed')", [other + ":replen"]);
-      await client.query("INSERT INTO inventory.replen_trigger_receipts(operation_key,task_id) VALUES($1,5),($2,NULL)", [key + ":replen",key + ":short-replen"]);
-      await client.query("INSERT INTO inventory.inventory_transactions VALUES(9,12,11,20,NULL); INSERT INTO inventory.replen_transfer_credits(transfer_id,task_id,variant_quantity,base_quantity) VALUES(9,5,6,30)");
+      await client.query("INSERT INTO inventory.replen_trigger_receipts(operation_key,task_id) VALUES($1,5),($2,NULL)", [key + ":pre-replen",key + ":short-replen"]);
+      await client.query("INSERT INTO inventory.inventory_transactions(id,from_location_id,to_location_id,product_variant_id,voided_at) VALUES(9,12,11,20,NULL); INSERT INTO inventory.replen_transfer_credits(transfer_id,task_id,variant_quantity,base_quantity) VALUES(9,5,6,30)");
       const pending = await readPickingDiagnostic(db.pool, 1);
       expect(pending?.commands[0]).toMatchObject({ commandState: "committed", followupState: "pending", movements: [{ quantity: "3", locationId: 10 }] });
       expect(pending?.replenishment[0]).toMatchObject({ taskId: 5, orderItemId: null, operationId: null, plannedSourceLocationId: 10, transferCredits: [{ actualSourceLocationId: 12, creditedVariantQuantity: 6, voided: false }] });
-      expect(pending?.replenTriggers).toEqual(expect.arrayContaining([expect.objectContaining({ taskId: null }),expect.objectContaining({ taskId: 5 })]));
+      expect(pending?.replenTriggers).toEqual(expect.arrayContaining([expect.objectContaining({ taskId: null }),expect.objectContaining({ taskId: 5,kind:"pre-replen" })]));
       expect(JSON.stringify(pending)).not.toContain("synthetic-sentinel");
       expect(JSON.stringify(pending)).not.toContain(other);
       expect(JSON.stringify(pending)).not.toContain("12345");

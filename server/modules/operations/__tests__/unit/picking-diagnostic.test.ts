@@ -41,7 +41,8 @@ describe("receipt-first picking diagnostics", () => {
         if (error) throw error;
         return { rows: [movement] };
       }
-      if (sql.includes("FROM inventory.replen_trigger_receipts")) return { rows: [{ operationId, kind: "replen", taskId: null, recordedAt: at }] };
+      if (sql.includes("FROM inventory.replen_trigger_receipts")) return { rows: [{ operationId, kind: "pre-replen", taskId: null, recordedAt: at }] };
+      if (sql.includes("FROM inventory.inventory_transactions t")) return { rows:[{operationId,transactionId:21,orderItemId:11,variantId:5,locationId:4,quantityDelta:2,quantityBefore:1,quantityAfter:3,quantityReceiptLinked:true,voided:false,occurredAt:at}] };
       return { rows: [] };
     });
     const release = vi.fn();
@@ -52,7 +53,9 @@ describe("receipt-first picking diagnostics", () => {
     const { pool, query, release } = fixturePool();
     const value = await readPickingDiagnostic(pool, 7);
     expect(value?.commands[0]).toMatchObject({ stockEvidence: "canonical_movements", followupState: "pending" });
-    expect(value?.replenTriggers[0]).toMatchObject({ taskId: null, operationId });
+    expect(value?.replenTriggers[0]).toMatchObject({ taskId: null, operationId,kind:"pre-replen" });
+    expect(value?.foundStockAdjustments).toEqual([expect.objectContaining({transactionId:21,quantityReceiptLinked:true})]);
+    expect(value?.coverage.historicalUnlinkedStockAdjustments).toBe("not_covered");
     expect(query.mock.calls[0][0]).toBe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     expect(query.mock.calls.at(-1)?.[0]).toBe("COMMIT");
     expect(query.mock.calls.map(c => c[0]).join("\n")).not.toMatch(/request_payload|unit_cost_mills|total_cost_mills|SELECT \*/);

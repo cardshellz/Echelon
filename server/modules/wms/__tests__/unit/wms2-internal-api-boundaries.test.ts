@@ -135,6 +135,7 @@ describe("WMS-2: Orders, WMS, and Cartonization internal API boundaries (CI-03) 
       "outbound-shipment-mutations.api.ts",
       "picking-execution.api.ts",
       "picker-replenishment-admission.api.ts",
+      "picker-found-stock-admission.api.ts",
       "picking-logs.api.ts",
       "pick-corrections-and-holds.api.ts",
       "shipment-execution-and-projection.api.ts",
@@ -190,6 +191,15 @@ describe("WMS-2: Orders, WMS, and Cartonization internal API boundaries (CI-03) 
     expect(imports).toHaveLength(1);
     expect(admissionFacade).toContain('from "./infrastructure/picking-command.repository"');
     expect(admissionFacade).not.toContain("export *");
+  });
+
+  it("loads the narrow WMS found-stock admission only from the Inventory adjustment owner", () => {
+    const inventory=fs.readFileSync(path.join(SERVER_ROOT,"modules/inventory/application/inventory.use-cases.ts"),"utf8");
+    expect(inventory).toContain('await import("../../wms/picker-found-stock-admission.api")');
+    expect(inventory).not.toContain('from "../../wms/picker-found-stock-admission.api"');
+    const admission=fs.readFileSync(path.join(WMS_ROOT,"picker-found-stock-admission.api.ts"),"utf8");
+    expect(admission).toContain('export { lockAndAssertPickerFoundStockAdmission, recordPickerFoundStockReview } from "./infrastructure/picking-command.repository"');
+    expect(admission).not.toContain("export *");
   });
 
   it("encapsulates raw method objects inside orders/index.ts while preserving ordersStorage", () => {

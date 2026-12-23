@@ -17,7 +17,7 @@ import { canonicalAvailabilityClaimPickCommandSchema, canonicalAvailabilityClaim
 import { eq, and, inArray, sql } from "drizzle-orm";
 import { IntegrityError, NotFoundError, ValidationError } from "../../../../shared/errors";
 import { AuditLogger, persistAuditEvent } from "../../../infrastructure/auditLogger";
-import { adjustOrReconcileStock, FreezeViolationError } from "../../inventory/adjust-stock.api";
+import { adjustOrReconcileStock, FreezeViolationError, type AdjustOrReconcileStockParams } from "../../inventory/adjust-stock.api";
 import {
   cancelShipmentBlockingReplenTasksForOrderInInventory,
   createDraftDiscrepancyCycleCountInInventory,
@@ -119,6 +119,7 @@ type InventoryCore = {
     // Required at runtime by the quantity ledger for standalone adjustments
     // (see pickerAdjustmentKey); optional here only to match the real type.
     commandKey?: string;
+    pickerFoundStock?: AdjustOrReconcileStockParams["pickerFoundStock"];
   }) => Promise<unknown>;
   logTransaction: (txn: any) => Promise<unknown>;
   pickItem: (params: {
@@ -2167,10 +2168,17 @@ export class PickingUseCases {
           const message =
             `found_at_pick: Picker confirmed ${remainingPickQuantity} ${resolved.variant.sku} physically found at ${target.locationCode}; ` +
             `system had ${currentBinQty}. Added ${adjustment} before pick and queued discrepancy review.`;
+          if (!input.commandKey) {
+            throw new IntegrityError("This stock confirmation has no original picker command. Refresh the order before adjusting inventory.",{reason:"picker_found_stock_admission_invalid"});
+          }
           await adjustOrReconcileStock(this.inventoryCore, {
             productVariantId: target.productVariantId,
             warehouseLocationId: target.locationId,
             qtyDelta: adjustment,
+            pickerFoundStock: {
+              commandKey:input.commandKey,orderId:input.beforeItem.orderId,orderItemId:input.itemId,
+              expectedOnHand:currentBinQty,
+            },
             reason: message,
             userId: input.userId,
             commandKey: pickerAdjustmentKey("found-on-shelf-adjustment", input.commandKey, {

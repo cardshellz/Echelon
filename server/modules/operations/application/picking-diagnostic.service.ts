@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from "pg";
 import { positiveWorkflowId } from "@shared/types/workflow-observability";
 import { readPickingCommandEvidence, type PickingCommandEvidence } from "../../wms/picking-diagnostic.api";
 import { readCanonicalPickingMovementEvidence, type CanonicalPickMovementEvidence } from "../../inventory-planning/picking-diagnostic.api";
-import { readReplenishmentPickingEvidence } from "../../inventory/picking-diagnostic.api";
+import { readReplenishmentPickingEvidence, readFoundStockPickingEvidence } from "../../inventory/picking-diagnostic.api";
 
 export function describePickingCommand(
   command: PickingCommandEvidence, movements: readonly CanonicalPickMovementEvidence[], truncated: boolean,
@@ -40,6 +40,7 @@ export async function readPickingDiagnostic(pool: Pick<Pool, "connect">, orderId
     }
     const canonical = await readCanonicalPickingMovementEvidence(client, orderId, commands.commands.map(c => c.operationId));
     const replen = await readReplenishmentPickingEvidence(client, orderId, commands.commands.map(c => c.operationId));
+    const foundStock=await readFoundStockPickingEvidence(client,orderId,commands.commands.map(c=>c.operationId));
     const result = {
       schemaVersion: 1,
       observerBuild: workflowObserverBuild(),
@@ -50,12 +51,15 @@ export async function readPickingDiagnostic(pool: Pick<Pool, "connect">, orderId
         commandHistory: commands.truncated ? "partial" : "bounded_snapshot",
         canonicalMovements: canonical.truncated ? "partial" : "bounded_snapshot",
         replenishmentTransferCredits: replen.truncated ? "partial" : "bounded_snapshot",
+        foundStockAdjustments: foundStock.truncated || commands.truncated ? "partial" : "bounded_snapshot",
+        historicalUnlinkedStockAdjustments: "not_covered",
         // Explicit coverage exclusions. No movement rows or task credits do
         // not prove zero stock movement on other or historical writer paths.
         legacyPickMovements: "not_covered",
         replenishmentWithoutTransferCredits: "not_covered",
       },
       commands: commands.commands.map(c => describePickingCommand(c, canonical.movements, canonical.truncated)),
+      foundStockAdjustments: foundStock.adjustments,
       replenTriggers: replen.triggers, // null task ID is a persisted no-task decision, not necessarily no demand.
       replenishment: replen.tasks.map(task => ({
         ...task,
