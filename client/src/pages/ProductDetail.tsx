@@ -1006,6 +1006,9 @@ export default function ProductDetail() {
             {/* ===== VARIANTS TAB ===== */}
             <TabsContent value="variants" className="mt-4 space-y-4">
               <ProductVariantsSection
+                key={product.productId}
+                productId={product.productId}
+                productActive={product.isActive && product.status !== "archived"}
                 sortedVariants={sortedVariants}
                 archivedVariants={archivedVariants}
                 onCreateVariant={openCreateVariant}
