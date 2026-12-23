@@ -1,6 +1,7 @@
 import { emitWorkflowEvent, newWorkflowAttemptId } from "../../../platform/observability/workflow-events";
 import { pickingOperationKey, type WorkflowEvent } from "@shared/types/workflow-observability";
 import { IntegrityError } from "@shared/errors";
+import { lockInventoryCostGraph } from "../infrastructure/cost-evidence.repository";
 import { classifyReplenishmentExecutionFailure } from "../infrastructure/replenishment-execution-failure";
 import { reportReplenishmentException } from "./report-replenishment-exception";
 import { changeReplenishmentTask } from "./replenishment-task-command";
@@ -171,6 +172,14 @@ export type ReplenOrderContext = {
   minDestinationQty?: number | null;
   queueOnly?: boolean;
 };
+
+type PickerReplenishmentAdmission = { commandKey: string; orderId: number; orderItemId: number };
+function pickerReplenishmentAdmission(operationKey: string | null | undefined, orderId: number | null | undefined, orderItemId: number | null | undefined): PickerReplenishmentAdmission | undefined {
+  const match = operationKey?.match(/^(wms-pick:[a-f0-9-]{36}):pre-replen$/);
+  if (!match) return undefined;
+  if (!orderId || !orderItemId) throw new IntegrityError("Picker-directed replenishment is missing its owning order and item", {reason:"picker_replenishment_admission_invalid"});
+  return {commandKey:match[1],orderId,orderItemId};
+}
 
 export type ReplenSourceEmptyReport = {
   pickVariantId: number;
@@ -495,7 +504,16 @@ export class ReplenishmentUseCases {
   }
 
   private async insertTriggeredTask(values: InsertReplenTask, observedVariantQty: number, context?: ReplenOrderContext): Promise<ReplenTask> {
+    const pickerAdmission = pickerReplenishmentAdmission(context?.operationKey,context?.orderId,context?.orderItemId);
+    const pickerApi = pickerAdmission && (await this.transformationAuthority.readRuntime()).authority === "canonical"
+      ? await import("../../wms/picker-replenishment-admission.api")
+      : null;
     const insert = async (tx: DrizzleDb) => {
+      // Claim the WMS admission before writing a task or binding a trigger, not
+      // merely before transferring stock. The legacy caller holds its own lock.
+      if (pickerAdmission && pickerApi) await pickerApi.lockAndAssertPickerReplenishmentAdmission(tx, {
+        ...pickerAdmission, fromLocationId: values.fromLocationId!, toLocationId: values.toLocationId!,
+      });
       await this.lockPickBinTaskCreation(tx, values.pickProductVariantId!, values.toLocationId!);
       const prior = await this.priorTriggeredTask(values.pickProductVariantId!, values.toLocationId!, context, tx);
       if (prior) {
@@ -504,6 +522,18 @@ export class ReplenishmentUseCases {
       }
       const existing = await this.findActiveTaskForPickBin(values.pickProductVariantId!, values.toLocationId!, tx);
       if (existing) {
+        if (pickerAdmission && pickerApi) {
+          await tx.execute(sql`SELECT id FROM inventory.replen_tasks WHERE id=${existing.id} FOR UPDATE`);
+          const [current] = await tx.select().from(replenTasks).where(eq(replenTasks.id, existing.id)).limit(1);
+          if (!current || current.revision !== existing.revision || current.status !== existing.status) {
+            throw new IntegrityError("The replenishment task changed before reuse; refresh the pick.", {reason:"replenishment_plan_changed"});
+          }
+          this.assertPickerTaskOwner(current, pickerAdmission);
+          this.assertExpectedReplenSource(current, context?.preferredSourceLocationId);
+          await pickerApi.lockAndAssertPickerReplenishmentAdmission(tx, {
+            ...pickerAdmission, fromLocationId: current.fromLocationId, toLocationId: current.toLocationId,
+          });
+        }
         await this.rememberTriggeredTask(existing.pickProductVariantId!, existing.toLocationId, existing, context, tx);
         return existing;
       }
@@ -679,12 +709,16 @@ export class ReplenishmentUseCases {
   private async recordTaskExecutionFailure(task: ReplenTask, error: unknown, actor: string): Promise<void> {
     const failure = classifyReplenishmentExecutionFailure(error);
     const message = (error instanceof Error ? error.message : String(error)).slice(0, 2000);
+    const stalePickerTask = !!pickerReplenishmentAdmission(task.operationKey,task.orderId,task.orderItemId)
+      && Number(task.qtyCompleted ?? 0) === 0 && error instanceof IntegrityError
+      && ["picking_assignment_changed","picking_assignment_refresh_required","picker_replenishment_line_changed","order_on_hold","picker_replenishment_claim_changed","picker_replenishment_admission_invalid"].includes(String(error.context?.reason));
     await this.db.transaction(async tx => {
       const [updated] = await tx.update(replenTasks).set({
         // Temporary failures leave the frozen plan executable. Permanent and
         // unclassified failures require review; no cost/identity guard is waived.
-        status: failure.retryable ? task.status : "blocked",
-        exceptionReason: failure.retryable ? "execution_retry_pending" : "execute_failed",
+        status: stalePickerTask ? "cancelled" : failure.retryable ? task.status : "blocked",
+        exceptionReason: stalePickerTask ? "stale_picker_admission" : failure.retryable ? "execution_retry_pending" : "execute_failed",
+        ...(stalePickerTask ? {completedAt:this.clock()} : {}),
       }).where(and(eq(replenTasks.id, task.id), eq(replenTasks.status, task.status),
         eq(replenTasks.revision, task.revision), inArray(replenTasks.status, EXECUTABLE_REPLEN_TASK_STATUSES))).returning();
       // A concurrent completion, source replan or operator transition wins.
@@ -819,14 +853,24 @@ export class ReplenishmentUseCases {
     return replanned;
   }
 
+  private assertPickerTaskOwner(task: ReplenTask, admission: PickerReplenishmentAdmission): void {
+    const owner = pickerReplenishmentAdmission(task.operationKey, task.orderId, task.orderItemId);
+    if (owner && owner.commandKey !== admission.commandKey) {
+      throw new IntegrityError("This replenishment task belongs to another submitted pick. Refresh the order before moving inventory.", {reason:"picker_replenishment_admission_invalid"});
+    }
+  }
+
   private async executeInlineTaskAutomatically(
     task: ReplenTask,
     userId: string | undefined,
     tag: string,
     expectedSourceLocationId?: number | null,
+    pickerAdmission?: PickerReplenishmentAdmission,
   ): Promise<{ task: ReplenTask; moved: number }> {
     this.assertExpectedReplenSource(task, expectedSourceLocationId);
-    const result = expectedSourceLocationId == null
+    const result = pickerAdmission
+      ? await this.executeTask(task.id, userId ?? "system:auto-replen", expectedSourceLocationId, pickerAdmission)
+      : expectedSourceLocationId == null
       ? await this.executeTask(task.id, userId ?? "system:auto-replen")
       : await this.executeTask(task.id, userId ?? "system:auto-replen", expectedSourceLocationId);
     const finalTask = await this.getTaskById(task.id);
@@ -1745,6 +1789,7 @@ export class ReplenishmentUseCases {
     taskId: number,
     userId?: string,
     expectedSourceLocationId?: number | null,
+    callerAdmission?: PickerReplenishmentAdmission,
   ): Promise<{ moved: number }> {
     // Get task details
     const [task] = await this.db
@@ -1769,16 +1814,39 @@ export class ReplenishmentUseCases {
     }
 
     let executionSnapshot = task as ReplenTask;
+    const ownedAdmission = pickerReplenishmentAdmission(task.operationKey,task.orderId,task.orderItemId);
+    if (ownedAdmission && callerAdmission && ownedAdmission.commandKey !== callerAdmission.commandKey) {
+      // Do not turn a different command's valid pending task into a failed task.
+      throw new IntegrityError("This replenishment task belongs to another submitted pick. Refresh the order before moving inventory.", {reason:"picker_replenishment_admission_invalid"});
+    }
     try {
+      const pickerAdmission = ownedAdmission ?? callerAdmission;
       const plannedRuntime = await this.transformationAuthority.readRuntime();
+      // Load WMS command admission only for a canonical picker-origin movement.
+      // Generic Inventory callers must not initialize the WMS command schema.
+      const pickerAdmissionApi = pickerAdmission && plannedRuntime.authority === "canonical"
+        ? await import("../../wms/picker-replenishment-admission.api")
+        : null;
+      if (pickerAdmission && pickerAdmissionApi) {
+        await pickerAdmissionApi.requirePickerReplenishmentCommand(this.db, pickerAdmission);
+      }
+      if (plannedRuntime.authority === "legacy" && ownedAdmission && !callerAdmission) {
+        // The legacy synchronous picker already holds its order lock. A worker
+        // does not, so it cannot continue this legacy picker-origin movement.
+        throw new IntegrityError("The legacy picker-directed task requires its original pick to resume.", {reason:"picker_replenishment_admission_invalid"});
+      }
       if (plannedRuntime.authority === "canonical" && this.claimPackageExecutor) {
         const matchedClaimOp = await this.findOpenClaimOperationForReplenTask(executionSnapshot);
         if (matchedClaimOp) {
+          if (pickerAdmission) throw new IntegrityError("The reservation changed to an owned conversion. Refresh the order so the canonical pick can execute it atomically.", {reason:"picker_replenishment_claim_changed"});
           return await this.executeClaimBackedReplenTask(executionSnapshot, matchedClaimOp, userId);
         }
       }
 
-      const resolvedTask = await this.reResolveTaskSourceBeforeExecute(executionSnapshot, userId, expectedSourceLocationId);
+      // Do not replan/block a picker-origin task outside the WMS lock.
+      // Its exact frozen plan is revalidated by the physical owner below.
+      const resolvedTask = pickerAdmissionApi ? executionSnapshot
+        : await this.reResolveTaskSourceBeforeExecute(executionSnapshot, userId, expectedSourceLocationId);
       executionSnapshot = resolvedTask;
       const canonicalPlan = plannedRuntime.authority === "canonical"
         ? await this.planCanonicalTaskExecution(resolvedTask, plannedRuntime)
@@ -1789,6 +1857,7 @@ export class ReplenishmentUseCases {
         // variant snapshots -> operational task -> inventory/cost/lot rows.
         // Legacy pins only the runtime singleton and otherwise keeps its existing
         // task/rule execution behavior.
+        if (pickerAdmission && plannedRuntime.authority === "canonical") await lockInventoryCostGraph(tx);
         if (canonicalPlan?.request && canonicalPlan.authorization) {
           await this.transformationAuthority.pinPackageConversion(
             tx,
@@ -1799,6 +1868,9 @@ export class ReplenishmentUseCases {
           await this.transformationAuthority.pinRuntime(tx, plannedRuntime);
         }
 
+        if (pickerAdmission && pickerAdmissionApi) {
+          await pickerAdmissionApi.lockAndAssertPickerReplenishmentAdmission(tx, {...pickerAdmission,fromLocationId:resolvedTask.fromLocationId,toLocationId:resolvedTask.toLocationId});
+        }
         const lockedTaskResult = await tx.execute(sql`
           SELECT *
           FROM inventory.replen_tasks
@@ -1906,7 +1978,9 @@ export class ReplenishmentUseCases {
 
       return { moved: movedBaseUnits };
     } catch (error) {
-      if (executionSnapshot.executionMode === "inline") {
+      // A picker borrowing an independent task may be denied without changing
+      // its owner's intent. Only the owner can classify and persist failures.
+      if (executionSnapshot.executionMode === "inline" && !(callerAdmission && !ownedAdmission)) {
         try {
           await this.recordTaskExecutionFailure(executionSnapshot, error, userId ?? "system:auto-replen");
         } catch (persistenceError) {
@@ -3921,52 +3995,71 @@ export class ReplenishmentUseCases {
     };
 
     const preferredSourceLocationId = context?.preferredSourceLocationId ?? null;
+    const pickerAdmission = pickerReplenishmentAdmission(context?.operationKey,context?.orderId,context?.orderItemId);
     const prior = await this.priorTriggeredTask(pickVariantId, toLocationId, context);
     if (prior) {
       if (!prior.task) { logDecision("RECORDED_NO_TASK"); return null; }
       this.assertExpectedReplenSource(prior.task, preferredSourceLocationId);
       logDecision("RECORDED_TASK_REUSED", prior.task.fromLocationId, prior.task.sourceProductVariantId ?? undefined);
       if (prior.task.status === "completed") return { task: prior.task, moved: Number(prior.task.executionMovedBaseUnits ?? 0) };
-      if (!queueOnly && prior.task.executionMode === "inline" && supportsInlineReplenishment(prior.task.replenMethod) && EXECUTABLE_REPLEN_TASK_STATUSES.includes(prior.task.status)) return this.executeInlineTaskAutomatically(prior.task, userId, _tag, preferredSourceLocationId);
+      if (!queueOnly && prior.task.executionMode === "inline" && supportsInlineReplenishment(prior.task.replenMethod) && EXECUTABLE_REPLEN_TASK_STATUSES.includes(prior.task.status)) return this.executeInlineTaskAutomatically(prior.task, userId, _tag, preferredSourceLocationId, pickerAdmission);
       return { task: prior.task, moved: 0 };
     }
     const existingTask = await this.findActiveTaskForPickBin(pickVariantId, toLocationId);
     if (existingTask) {
-      let currentTask = preferredSourceLocationId == null && EXECUTABLE_REPLEN_TASK_STATUSES.includes(existingTask.status)
-        ? await this.reResolveTaskSourceBeforeExecute(existingTask, userId)
-        : existingTask;
-      if (
-        preferredSourceLocationId != null &&
-        preferredSourceLocationId !== currentTask.fromLocationId &&
-        Number(currentTask.qtyCompleted ?? 0) === 0 &&
-        EXECUTABLE_REPLEN_TASK_STATUSES.includes(currentTask.status)
-      ) {
-        const candidates = await this.listEligibleReplenSources(pickVariantId, toLocationId, context?.minDestinationQty ?? undefined);
-        const preferred = candidates.find((c) => c.locationId === preferredSourceLocationId);
-        if (preferred) {
-          const [replanned] = await this.db
-            .update(replenTasks)
-            .set({
-              fromLocationId: preferred.locationId,
-              sourceProductVariantId: preferred.variantId,
-              qtySourceUnits: preferred.qtySourceUnits,
-              qtyTargetUnits: preferred.qtyTargetUnits,
-              replenMethod: preferred.replenMethod,
-              notes: `${currentTask.notes || ""}\nPicker selected reserve source ${preferred.locationCode}.`.trim(),
-            })
-            .where(
-              and(
-                eq(replenTasks.id, currentTask.id),
-                eq(replenTasks.status, currentTask.status),
-                eq(replenTasks.revision, currentTask.revision),
-              ),
-            )
-            .returning();
-          if (replanned) currentTask = replanned as ReplenTask;
+      const pickerApi = pickerAdmission && (await this.transformationAuthority.readRuntime()).authority === "canonical"
+        ? await import("../../wms/picker-replenishment-admission.api")
+        : null;
+      const reuseTask = async (tx: DrizzleDb) => {
+        if (pickerAdmission && pickerApi) {
+          await pickerApi.lockAndAssertPickerReplenishmentAdmission(tx, {
+            ...pickerAdmission, fromLocationId: preferredSourceLocationId ?? existingTask.fromLocationId, toLocationId,
+          });
+          await tx.execute(sql`SELECT id FROM inventory.replen_tasks WHERE id=${existingTask.id} FOR UPDATE`);
+          const [current] = await tx.select().from(replenTasks).where(eq(replenTasks.id, existingTask.id)).limit(1);
+          if (!current || current.revision !== existingTask.revision || current.status !== existingTask.status) {
+            throw new IntegrityError("The replenishment task changed before reuse; refresh the pick.", {reason:"replenishment_plan_changed"});
+          }
+          this.assertPickerTaskOwner(current, pickerAdmission);
         }
-      }
-      this.assertExpectedReplenSource(currentTask, preferredSourceLocationId);
-      await this.rememberTriggeredTask(pickVariantId, toLocationId, currentTask, context);
+        let currentTask = !pickerApi && preferredSourceLocationId == null && EXECUTABLE_REPLEN_TASK_STATUSES.includes(existingTask.status)
+          ? await this.reResolveTaskSourceBeforeExecute(existingTask, userId)
+          : existingTask;
+        if (
+          preferredSourceLocationId != null &&
+          preferredSourceLocationId !== currentTask.fromLocationId &&
+          Number(currentTask.qtyCompleted ?? 0) === 0 &&
+          EXECUTABLE_REPLEN_TASK_STATUSES.includes(currentTask.status)
+        ) {
+          const candidates = await this.listEligibleReplenSources(pickVariantId, toLocationId, context?.minDestinationQty ?? undefined);
+          const preferred = candidates.find((c) => c.locationId === preferredSourceLocationId);
+          if (preferred) {
+            const [replanned] = await tx
+              .update(replenTasks)
+              .set({
+                fromLocationId: preferred.locationId,
+                sourceProductVariantId: preferred.variantId,
+                qtySourceUnits: preferred.qtySourceUnits,
+                qtyTargetUnits: preferred.qtyTargetUnits,
+                replenMethod: preferred.replenMethod,
+                notes: `${currentTask.notes || ""}\nPicker selected reserve source ${preferred.locationCode}.`.trim(),
+              })
+              .where(
+                and(
+                  eq(replenTasks.id, currentTask.id),
+                  eq(replenTasks.status, currentTask.status),
+                  eq(replenTasks.revision, currentTask.revision),
+                ),
+              )
+              .returning();
+            if (replanned) currentTask = replanned as ReplenTask;
+          }
+        }
+        this.assertExpectedReplenSource(currentTask, preferredSourceLocationId);
+        await this.rememberTriggeredTask(pickVariantId, toLocationId, currentTask, context, tx);
+        return currentTask;
+      };
+      const currentTask = pickerApi ? await this.db.transaction(reuseTask) : await reuseTask(this.db);
       logger.info("inventory.replenishment_use_cases", { message: `${_tag} reusing active task ${currentTask.id} status=${currentTask.status}` });
       logDecision("ACTIVE_TASK_REUSED", currentTask.fromLocationId, currentTask.sourceProductVariantId ?? undefined);
       if (
@@ -3975,7 +4068,7 @@ export class ReplenishmentUseCases {
         supportsInlineReplenishment(currentTask.replenMethod) &&
         EXECUTABLE_REPLEN_TASK_STATUSES.includes(currentTask.status)
       ) {
-        return this.executeInlineTaskAutomatically(currentTask, userId, _tag, preferredSourceLocationId);
+        return this.executeInlineTaskAutomatically(currentTask, userId, _tag, preferredSourceLocationId, pickerAdmission);
       }
       return { task: currentTask, moved: 0 };
     }
@@ -4078,7 +4171,7 @@ export class ReplenishmentUseCases {
     let moved = 0;
     if (task.executionMode === "inline") {
       logger.info("inventory.replenishment_use_cases", { message: `${_tag} created task ${task.id}, executing immediately...` });
-      return this.executeInlineTaskAutomatically(task as ReplenTask, userId, _tag, preferredSourceLocationId);
+      return this.executeInlineTaskAutomatically(task as ReplenTask, userId, _tag, preferredSourceLocationId, pickerAdmission);
     } else {
       logger.info("inventory.replenishment_use_cases", { message: `${_tag} created task ${task.id}, executionMode is queue. Leaving as pending.` });
     }

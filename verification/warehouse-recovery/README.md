@@ -212,3 +212,47 @@ without optimistic progress and requires refresh/rescan. A delayed-response
 browser fixture exercises unchanged, changed and absent-to-present source
 contexts on desktop/mobile, while preserving normal same-bin bursts. This is
 synthetic UI and payload evidence, not a live gun measurement.
+
+### Pre-pick replenishment assignment admission
+
+At merged revision `205dcd0c`, a disposable PostgreSQL counterexample prepared a
+real picker command, replaced its order assignment, then submitted the
+pre-replenishment leg under the original key. Inventory completed the transfer
+of five base units despite the old assignment. The eventual canonical pick
+would reject, but that rejection could not undo the earlier stock commit.
+
+The Inventory owner now resolves a picker pre-replenishment key against the
+original WMS command. Canonical-mode execution checks that admission before
+planning and again inside the physical transaction (global cost-graph lock
+first, authority pin, WMS order and line lock, then task and physical movement).
+It checks assignment generation, exact line state and requested bin, rather
+than trusting the current picker identity. Replaying an already completed task
+returns its receipt without moving inventory. A pending *picker-owned* task
+whose admission is terminally stale and has zero completed units is cancelled
+with explicit audit evidence, allowing a new authorized command to create a
+fresh task; a different caller cannot cancel an unrelated active task by
+claiming it. Recovery cannot continue the stale movement. A newly claim-owned
+conversion requires a fresh canonical pick rather than a second standalone
+package execution. Legacy synchronous picking already holds the WMS lock;
+legacy recovery without the owning caller is deliberately not authorized.
+
+The disposable integration suite checks reassignment, order hold, changed line,
+current assignment and exact replay after handoff, release/reclaim between a
+rolled-back attempt and recovery, a replacement command, and a real lock
+contender waiting during the stock movement. It asserts stock and transfer
+records, not only return status. These are bounded application tests and do not
+certify every WMS workflow or the deployed handheld path. The exact client
+variant/fulfillment task identity and inventory adjustment legs still require
+separate verification.
+
+A later disposable counterexample on PR revision `a4994fb1` found that
+a rejected, stale picker could still change a pending independent task before
+the movement check: same-source reuse blocked it and alternate-source reuse
+also replaced its source and bound a trigger. The task-decision writer now
+holds the WMS admission lock before replan, creation or trigger binding; the
+movement owner checks it again. A borrowed task's execution failure does not
+mark its owner's task failed. Five added integration cases check stale and
+authorized same/alternate sources, and reassignment after an authorized trigger
+decision but before movement. The independent owner remains able to execute
+the unchanged task once; valid picker reuse also moves once. This is disposable
+database evidence, not evidence of a live incident or deployed acceptance.

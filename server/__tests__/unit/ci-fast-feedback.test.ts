@@ -337,11 +337,11 @@ describe("fast CI preserves coverage and required checks", () => {
     expect(typecheck).not.toContain("needs: unit-tests");
   });
 
-  it("gives the server test typecheck a heap above Node's ~4 GB default", () => {
+  it("gives the complete server test typecheck its measured heap headroom and reports memory use", () => {
     const typecheck = job(workflow, "typecheck");
     const step = typecheck.slice(typecheck.indexOf("- name: Server test types"), typecheck.indexOf("- name: Client test types"));
-    expect(step).toContain("NODE_OPTIONS: --max-old-space-size=8192");
-    expect(step).toContain("run: npx tsc -p tsconfig.tests.server.json");
+    expect(step).toContain("NODE_OPTIONS: --max-old-space-size=10240");
+    expect(step).toContain("run: npx tsc -p tsconfig.tests.server.json --extendedDiagnostics");
   });
 
   it("gives the full browser typecheck its own heap and reports actual memory use", () => {

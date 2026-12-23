@@ -106,6 +106,50 @@ export async function assertCanonicalPickingAssignment(
   assertPickingAssignmentRevision(expected, current.rows[0]?.revision);
 }
 
+/** The pre-pick replenishment leg is separately committed by Inventory. Its
+ * physical writer must hold the same WMS assignment and line locks as picking.
+ * Derive admission only from the durable server command, never ambient actor/UI. */
+export async function requirePickerReplenishmentCommand(
+  tx: Transaction,
+  input: { commandKey: string; orderId: number; orderItemId: number },
+): Promise<PickingCommandRecord> {
+  const command = await readPickingCommand(tx, input.commandKey);
+  if (!command || command.request_payload.action !== "pick" || command.order_id !== input.orderId
+      || command.order_item_id !== input.orderItemId || command.physical_receipt) {
+    throw new IntegrityError("The original pick cannot authorize this replenishment. Refresh the queue and verify the stock.", {reason:"picker_replenishment_admission_invalid"});
+  }
+  await requirePreparedPickingAssignment(tx, command);
+  return command;
+}
+
+/** Physical writer must call this again under the actual movement transaction. */
+export async function lockAndAssertPickerReplenishmentAdmission(
+  tx: Transaction,
+  input: { commandKey: string; orderId: number; orderItemId: number; fromLocationId: number; toLocationId: number },
+): Promise<void> {
+  const order = (await tx.execute(sql`SELECT id, warehouse_status, on_hold, order_edit_operation_id
+    FROM wms.orders WHERE id=${input.orderId} FOR UPDATE`)).rows[0];
+  if (!order) throw new IntegrityError("The order no longer exists", {reason:"picker_replenishment_admission_invalid"});
+  const command = await requirePickerReplenishmentCommand(tx, input);
+  if (order.warehouse_status === "cancelled" || order.warehouse_status === "shipped" || Number(order.on_hold) === 1 || order.order_edit_operation_id != null) {
+    throw new IntegrityError("The order is no longer available for picking. Refresh the queue before replenishing.", {reason:"order_on_hold"});
+  }
+  const line = (await tx.execute(sql`SELECT order_id, status, quantity, picked_quantity, fulfilled_quantity, COALESCE(on_hold,false) AS on_hold
+    FROM wms.order_items WHERE id=${input.orderItemId} FOR UPDATE`)).rows[0];
+  const before = command.before_item;
+  if (!line || Number(line.order_id) !== input.orderId || Boolean(line.on_hold)
+      || line.status !== before.status || Number(line.quantity) !== before.quantity
+      || Number(line.picked_quantity ?? 0) !== Number(before.pickedQuantity ?? 0)
+      || Number(line.fulfilled_quantity ?? 0) !== Number(before.fulfilledQuantity ?? 0)) {
+    throw new IntegrityError("The pick line changed before replenishment. Refresh the order and verify the physical count.", {reason:"picker_replenishment_line_changed"});
+  }
+  const requested = command.request_payload.params;
+  if ((requested.replenSourceLocationId != null && requested.replenSourceLocationId !== input.fromLocationId)
+      || (requested.warehouseLocationId != null && requested.warehouseLocationId !== input.toLocationId)) {
+    throw new IntegrityError("The replenishment bin no longer matches the original pick. Refresh the order.", {reason:"replen_source_changed"});
+  }
+}
+
 export const MAX_PICKING_FOLLOWUP_ATTEMPTS = 10;
 const PICKING_RETRY_NEXT_RE = /^\[retry next=([^\]]+)\]\s*/;
 
