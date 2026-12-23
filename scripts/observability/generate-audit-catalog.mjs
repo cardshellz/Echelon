@@ -159,8 +159,8 @@ function collectRoutes(node) {
 }
 collectRoutes(clientAst);
 function sourceCommit() {
-  const known = [process.env.SOURCE_VERSION, process.env.HEROKU_SLUG_COMMIT].find(value => typeof value === "string" && /^[a-f0-9]{7,64}$/i.test(value));
-  if (known) return known;
+  const known = [process.env.SOURCE_VERSION, process.env.HEROKU_BUILD_COMMIT, process.env.HEROKU_SLUG_COMMIT].find(value => typeof value === "string" && /^[a-f0-9]{7,64}$/i.test(value));
+  if (known) return known.toLowerCase();
   try {
     // Do not stamp an uncommitted working tree with a misleading Git SHA.
     const status = execFileSync("git", ["status", "--porcelain"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();

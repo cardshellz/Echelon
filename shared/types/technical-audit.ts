@@ -43,7 +43,10 @@ export interface TechnicalAttemptGroup {
 export interface TechnicalAuditRuntime {
   scope: "current_web_process_only";
   since: string;
-  observer: { sourceCommit: string; releaseVersion: string };
+  observer: { sourceCommit: string; releaseVersion: string;
+    sourceCommitProvenance?: "packaged_build" | "heroku_build_commit" | "heroku_slug_commit" | "source_version" | "unknown" | "conflict";
+    packagedSourceCommit?: string; runtimeReportedCommit?: string; runtimeCommitSource?: string;
+    packagedRuntimeComparison?: "matched" | "abbreviated_match" | "mismatch" | "unknown" };
   groups: TechnicalAttemptGroup[];
   recentNonSuccess: (TechnicalAttempt & { observedAt: string })[];
   overflowAttempts: number;
@@ -51,4 +54,15 @@ export interface TechnicalAuditRuntime {
   registeredJobs: { name: string; cadenceMs: number; disabled: boolean; inFlight: boolean;
     lastOutcome: string; lastStartedAt: string | null; lastCompletedAt: string | null;
     runCount: number; errorCount: number; skippedLockHeldCount: number }[];
+}
+
+export type RevisionComparison = "matched" | "abbreviated_match" | "mismatch" | "unknown";
+export function normalizeAuditCommit(value: string | undefined): string | undefined {
+  return value && /^[0-9a-f]{7,64}$/i.test(value) ? value.toLowerCase() : undefined;
+}
+export function compareObserverRevisions(left: string | undefined, right: string | undefined): RevisionComparison {
+  const a = normalizeAuditCommit(left), b = normalizeAuditCommit(right);
+  if (!a || !b) return "unknown";
+  if (a !== b && !a.startsWith(b) && !b.startsWith(a)) return "mismatch";
+  return a === b && (a.length === 40 || a.length === 64) ? "matched" : "abbreviated_match";
 }

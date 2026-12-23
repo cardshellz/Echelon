@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { resolve } from "node:path";
+import { readFile } from "node:fs/promises";
 import { staffAuthorityFixture } from "./fixtures/staff-authority.fixture";
 
 async function mount(page: Page, technical: boolean) {
@@ -55,4 +56,50 @@ test("technical audit is hidden and never fetched without technical permission",
   const state = await mount(page, false);
   await expect(page.getByRole("button",{name:"Technical Audit"})).toHaveCount(0);
   expect(state.requests.some(path => path.includes("/technical-audit/"))).toBe(false);
+});
+
+async function downloadedEvidence(page: Page) {
+  const pending = page.waitForEvent("download");
+  await page.getByRole("button",{name:"Download AI evidence (JSON)"}).click();
+  const download = await pending;
+  return JSON.parse(await readFile((await download.path())!, "utf8"));
+}
+
+test("AI evidence distinguishes missing, loading, denied, empty and failed refresh without stale payload", async ({page}) => {
+  await mount(page, true);
+  await page.getByRole("button",{name:"Technical Audit"}).click();
+  await expect(page.getByText("1 code modules")).toBeVisible();
+  expect((await downloadedEvidence(page)).orderEvidence.picking.status).toBe("not_requested");
+  let pending = true;
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => {release = resolve;});
+  await page.route("**/api/operations/diagnostics/picking/212875", async route => {
+    if (pending) await gate;
+    await route.fulfill({json:{observedAt:"2026-12-22T00:00:00Z",coverage:{legacy:"not_covered"},commands:[],replenishment:[],replenTriggers:[]}});
+  });
+  await page.route("**/api/oms/ops/wms-orders/212875/shipment-review", route => route.fulfill({status:403,body:"synthetic-private-denial"}));
+  await page.getByLabel("WMS order ID").fill("212875");
+  await page.getByRole("button",{name:"Inspect order"}).click();
+  await expect(page.getByText("Loading picking receipts…")).toBeVisible();
+  await expect(page.getByText("Shipment evidence unavailable.")).toBeVisible();
+  const loading = await downloadedEvidence(page);
+  expect(loading.orderEvidence.picking).toMatchObject({status:"loading",data:null});
+  expect(loading.orderEvidence.shipment).toMatchObject({status:"not_authorized",data:null,lastSuccessfulReadAt:null});
+  expect(JSON.stringify(loading)).not.toContain("synthetic-private-denial");
+  pending = false; release();
+  await expect(page.getByText("No retained command evidence",{exact:false})).toBeVisible();
+  const empty = await downloadedEvidence(page);
+  expect(empty.orderEvidence.picking).toMatchObject({status:"observed",data:{commands:[]}});
+  expect(empty.orderEvidence.picking.lastSuccessfulReadAt).toBeTruthy();
+  await page.route("**/api/operations/diagnostics/picking/212875", route => route.fulfill({status:503,body:"synthetic-private-timeout"}));
+  await page.getByRole("button",{name:"Inspect order"}).click();
+  await expect(page.getByText("Picking evidence unavailable.")).toBeVisible();
+  const failed = await downloadedEvidence(page);
+  expect(failed.orderEvidence.picking).toMatchObject({status:"unavailable",data:null,lastSuccessfulReadAt:empty.orderEvidence.picking.lastSuccessfulReadAt});
+  expect(JSON.stringify(failed)).not.toContain("synthetic-private-timeout");
+  await page.route("**/api/operations/diagnostics/picking/212875", route => route.fulfill({status:403,body:"synthetic-private-denial"}));
+  await page.getByRole("button",{name:"Inspect order"}).click();
+  await expect.poll(async () => (await downloadedEvidence(page)).orderEvidence.picking.status).toBe("not_authorized");
+  const denied = await downloadedEvidence(page);
+  expect(denied.orderEvidence.picking).toMatchObject({status:"not_authorized",data:null,lastSuccessfulReadAt:null});
 });

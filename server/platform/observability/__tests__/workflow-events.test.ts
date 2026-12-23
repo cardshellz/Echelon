@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emitWorkflowEvent } from "../workflow-events";
+import { resolveObserverBuild, compareObserverRevisions } from "../observer-build";
 import { logger } from "../logger";
 import { runWithContext } from "../log-context";
 import { workflowEventSchema, type WorkflowEvent } from "@shared/types/workflow-observability";
@@ -36,5 +37,24 @@ describe("versioned workflow event contract", () => {
     const retry = { ...event, attemptId: "00000000-0000-4000-8000-000000000003" };
     expect(workflowEventSchema.parse(retry).operationId).toBe(event.operationId);
     expect(retry.attemptId).not.toBe(event.attemptId);
+  });
+});
+
+describe("observer source provenance", () => {
+  const sha = "abcdef1234567890abcdef1234567890abcdef12";
+  it("recognizes current Heroku metadata independently from release identity", () => {
+    expect(resolveObserverBuild({HEROKU_BUILD_COMMIT: sha, HEROKU_RELEASE_VERSION: "v3710"})).toMatchObject({sourceCommit:sha, sourceCommitProvenance:"heroku_build_commit", releaseVersion:"v3710", packagedRuntimeComparison:"unknown"});
+    expect(resolveObserverBuild({HEROKU_SLUG_COMMIT: sha})).toMatchObject({sourceCommit:sha,sourceCommitProvenance:"heroku_slug_commit",releaseVersion:"unknown"});
+  });
+  it("records packaged provenance even without optional Heroku metadata", () => {
+    expect(resolveObserverBuild({}, sha)).toMatchObject({sourceCommit:sha, sourceCommitProvenance:"packaged_build", runtimeReportedCommit:"unknown", packagedRuntimeComparison:"unknown"});
+    expect(resolveObserverBuild({HEROKU_BUILD_COMMIT:sha.toUpperCase()}, sha).packagedRuntimeComparison).toBe("matched");
+    expect(resolveObserverBuild({HEROKU_BUILD_COMMIT:sha.slice(0,7)},sha).packagedRuntimeComparison).toBe("abbreviated_match");
+  });
+  it("does not select a misleading revision when metadata conflicts or is untrusted", () => {
+    expect(resolveObserverBuild({HEROKU_BUILD_COMMIT:sha, SOURCE_VERSION:"1111111"}, sha)).toMatchObject({sourceCommit:"unknown",sourceCommitProvenance:"conflict",packagedRuntimeComparison:"mismatch"});
+    expect(resolveObserverBuild({HEROKU_BUILD_COMMIT:"private value", HEROKU_RELEASE_VERSION:"secret"})).toMatchObject({sourceCommit:"unknown",sourceCommitProvenance:"unknown",releaseVersion:"unknown"});
+    expect(compareObserverRevisions(sha,"0000000")).toBe("mismatch");
+    expect(compareObserverRevisions(sha,"unknown")).toBe("unknown");
   });
 });

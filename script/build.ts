@@ -47,6 +47,11 @@ async function buildAll() {
 
   execFileSync(process.execPath, ["scripts/observability/generate-audit-catalog.mjs", "--write"], { stdio: "inherit", windowsHide: true });
 
+  const catalog = JSON.parse(await readFile("dist/technical-audit-catalog.json", "utf-8")) as {sourceCommit: string};
+  const buildDefinitions = {
+    "process.env.NODE_ENV": '"production"',
+    __ECHELON_PACKAGED_SOURCE_COMMIT__: JSON.stringify(catalog.sourceCommit),
+  };
   console.log("building server...");
   const pkg = JSON.parse(await readFile("package.json", "utf-8"));
   const allDeps = [
@@ -61,9 +66,7 @@ async function buildAll() {
     bundle: true,
     format: "cjs",
     outfile: "dist/index.cjs",
-    define: {
-      "process.env.NODE_ENV": '"production"',
-    },
+    define: buildDefinitions,
     minify: true,
     external: externals,
     logLevel: "info",
@@ -72,7 +75,7 @@ async function buildAll() {
     entryPoints: ["server/jobs/run-inventory-opening-capture.ts"],
     platform: "node", bundle: true, format: "cjs",
     outfile: "dist/inventory-opening-capture.cjs",
-    define: { "process.env.NODE_ENV": '"production"' },
+    define: buildDefinitions,
     minify: true, external: externals, logLevel: "info",
   });
 }
