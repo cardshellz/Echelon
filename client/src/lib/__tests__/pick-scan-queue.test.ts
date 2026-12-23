@@ -29,6 +29,23 @@ describe("pick scan queue", () => {
     expect(inFlight.has(7)).toBe(false);
   });
 
+  it("coalesces the same designated source and refuses a changed source without increasing the count", () => {
+    const queue=createPickScanQueue(new Set());
+    expect(queue.scan(line(0,5),0,300)).toMatchObject({kind:"save",save:{pickedQuantity:1,replenSourceLocationId:300}});
+    expect(queue.scan(line(1,5),GAP,300)).toMatchObject({kind:"queued",save:{pickedQuantity:2,replenSourceLocationId:300}});
+    expect(queue.scan(line(2,5),2*GAP,400)).toEqual({kind:"rejected",reason:"replen_source_changed"});
+    expect(queue.saved(7)).toEqual({pickedQuantity:2,complete:false,replenSourceLocationId:300});
+    expect(queue.scan(line(2,5),3*GAP,undefined)).toEqual({kind:"rejected",reason:"replen_source_changed"});
+    expect(queue.saved(7)).toBeNull();
+    expect(queue.scan(line(2,5),4*GAP,400)).toMatchObject({kind:"save",save:{pickedQuantity:3,replenSourceLocationId:400}});
+  });
+  it("refuses absent-to-present source changes and keeps the original count/replay identity", () => {
+    const queue=createPickScanQueue(new Set());
+    queue.scan(line(0,4),0);
+    expect(queue.scan(line(1,4),GAP,300)).toEqual({kind:"rejected",reason:"replen_source_changed"});
+    expect(queue.saved(7)).toBeNull();
+    expect(queue.scan(line(1,4),2*GAP,300)).toMatchObject({kind:"save",save:{pickedQuantity:2,replenSourceLocationId:300}});
+  });
   it("never sends a second save for a line while one is in flight", () => {
     const inFlight = new Set<number>();
     const queue = createPickScanQueue(inFlight);

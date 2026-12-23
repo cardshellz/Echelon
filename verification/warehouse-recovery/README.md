@@ -204,3 +204,11 @@ The canonical claim retains exact source SKU authority; the complete presented
 variant/task-revision/assignment freeze across separate pre-replenishment and
 pick transactions remains a follow-up verification requirement. Live deployed
 warehouse/handheld evidence is not claimed by these model or fixture results.
+
+Overlapping scan acceptance: the list scanner now freezes the displayed source
+on *each* scan. Count coalescing requires the same source as the in-flight
+save; an incompatible or newly present/missing source is explicitly rejected
+without optimistic progress and requires refresh/rescan. A delayed-response
+browser fixture exercises unchanged, changed and absent-to-present source
+contexts on desktop/mobile, while preserving normal same-bin bursts. This is
+synthetic UI and payload evidence, not a live gun measurement.
