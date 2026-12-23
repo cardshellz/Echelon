@@ -1,6 +1,6 @@
 import { openSync, fstatSync, readFileSync, closeSync } from "node:fs";
 import { technicalAuditCatalogSchema, type TechnicalAuditCatalog } from "@shared/types/technical-audit";
-import { workflowObserverBuild } from "../../../platform/observability/workflow-events";
+import { workflowObserverBuild, compareObserverRevisions } from "../../../platform/observability/observer-build";
 
 const MAX_CATALOG_BYTES = 2_000_000;
 let cached: TechnicalAuditCatalog | undefined;
@@ -16,9 +16,8 @@ export function readTechnicalAuditCatalog(): TechnicalAuditCatalog {
     const input = readFileSync(fd, "utf8");
     if (Buffer.byteLength(input) > MAX_CATALOG_BYTES) throw new Error("Audit catalog unavailable");
     const parsed = technicalAuditCatalogSchema.parse(JSON.parse(input));
-    const runtimeCommit = workflowObserverBuild().sourceCommit;
-    if (parsed.sourceCommit !== "unknown" && runtimeCommit !== "unknown"
-      && !(parsed.sourceCommit.startsWith(runtimeCommit) || runtimeCommit.startsWith(parsed.sourceCommit)))
+    const observer = workflowObserverBuild();
+    if (observer.sourceCommitProvenance === "conflict" || compareObserverRevisions(parsed.sourceCommit, observer.sourceCommit) === "mismatch")
       throw new Error("Audit catalog revision mismatch");
     cached = parsed;
     return cached;

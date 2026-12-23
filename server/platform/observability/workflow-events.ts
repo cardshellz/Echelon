@@ -3,15 +3,8 @@ import { getContext } from "./log-context";
 import { logger } from "./logger";
 import { workflowEventSchema, type WorkflowEvent } from "@shared/types/workflow-observability";
 
-/** Allowlisted build metadata of the current observer, never inferred historical version. */
-export function workflowObserverBuild() {
-  const commit = (value: string | undefined) => value && /^[0-9a-f]{7,64}$/i.test(value) ? value : undefined;
-  const release = process.env.HEROKU_RELEASE_VERSION;
-  return {
-    sourceCommit: commit(process.env.SOURCE_VERSION) ?? commit(process.env.HEROKU_SLUG_COMMIT) ?? "unknown",
-    releaseVersion: release && /^v[0-9]{1,12}$/.test(release) ? release : "unknown",
-  };
-}
+import { workflowObserverBuild } from "./observer-build";
+export { workflowObserverBuild } from "./observer-build";
 
 // A diagnostic must never determine whether a business operation succeeds.
 // Do not serialize validation errors, contexts or unknown input: they may carry secrets.

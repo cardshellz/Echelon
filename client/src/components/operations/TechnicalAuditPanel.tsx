@@ -7,11 +7,12 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useAuth } from "@/lib/auth";
-import type { TechnicalAuditCatalog, TechnicalAuditRuntime } from "@shared/types/technical-audit";
+import { compareObserverRevisions, type TechnicalAuditCatalog, type TechnicalAuditRuntime } from "@shared/types/technical-audit";
+import { AuditReadError, auditLane } from "./technicalAuditExport";
 
 async function read<T>(url: string): Promise<T> {
   const response = await fetch(url, { credentials: "same-origin" });
-  if (!response.ok) throw new Error(response.status === 403 ? "Access denied" : "Evidence unavailable");
+  if (!response.ok) throw new AuditReadError(response.status);
   return response.json();
 }
 function downloadAudit(filename: string, evidence: unknown) {
@@ -49,6 +50,10 @@ export default function TechnicalAuditPanel() {
     `${row.method} ${row.template ?? "dynamic"} ${row.file}`.toLowerCase().includes(routeFilter.toLowerCase())) ?? [];
   const unknownRoutes = catalog.data?.routes.filter(row => row.template === null).length ?? 0;
   const groups = [...(runtime.data?.groups ?? [])].sort((a,b) => b.failed + b.rejected + b.disconnected - a.failed - a.rejected - a.disconnected || b.maxDurationMs - a.maxDurationMs).slice(0, 25);
+  const catalogLane = auditLane(catalog, true, canView);
+  const runtimeLane = auditLane(runtime, true, canView);
+  const catalogObserverComparison = runtimeLane.data?.observer.sourceCommitProvenance === "conflict" ? "mismatch" :
+    compareObserverRevisions(catalogLane.data?.sourceCommit, runtimeLane.data?.observer.sourceCommit);
   const orderInputValid = /^[1-9][0-9]{0,9}$/.test(input) && Number(input) <= 2147483647;
   function loadOrder() {
     if (!orderInputValid) return;
@@ -61,9 +66,11 @@ export default function TechnicalAuditPanel() {
         <p className="text-sm text-muted-foreground">Source inventory, dependency evidence, runtime attempts and owner diagnostics. Technical completion is not proof of business commit.</p></div>
       <div className="flex flex-wrap gap-2">
         <Button variant="outline" onClick={() => { void catalog.refetch(); void runtime.refetch(); }}>Refresh snapshot</Button>
-        <Button disabled={!catalog.data || !runtime.data} onClick={() => downloadAudit("echelon-technical-audit.json", {
-          catalog: catalog.data, runtime: runtime.data,
-          orderEvidence: orderId ? { wmsOrderId: orderId, picking: canPick ? picking.data ?? null : null, shipment: canShip ? shipping.data ?? null : null } : null,
+        <Button onClick={() => downloadAudit("echelon-technical-audit.json", {
+          version: 2, exportedAt: new Date().toISOString(),
+          catalog: catalogLane, runtime: runtimeLane, catalogObserverComparison,
+          orderEvidence: { wmsOrderId: orderId, picking: auditLane(picking, !!orderId, canView && canPick),
+            shipment: auditLane(shipping, !!orderId, canView && canShip) },
         })}>Download AI evidence (JSON)</Button>
       </div>
     </div>
@@ -113,6 +120,7 @@ export default function TechnicalAuditPanel() {
     <Card><CardHeader><CardTitle>Runtime evidence</CardTitle></CardHeader><CardContent className="space-y-3">
       {runtime.isLoading ? <p>Loading runtime snapshot…</p> : runtime.isError ? <p role="alert">Runtime evidence unavailable.</p> : runtime.data && <>
         <p className="text-sm text-muted-foreground">Current web process since {new Date(runtime.data.since).toLocaleString()}. Not a cluster-wide or durable history. Release {runtime.data.observer.releaseVersion} · commit {runtime.data.observer.sourceCommit}.</p>
+        <p className="text-xs text-muted-foreground">Catalog/observer revision: {catalogObserverComparison} · Observer source: {runtime.data.observer.sourceCommitProvenance ?? "unknown"} · Packaged/runtime metadata: {runtime.data.observer.packagedRuntimeComparison ?? "unknown"}.</p>
         <div className="flex flex-wrap gap-2"><Badge variant="outline">{runtime.data.groups.length} observed groups</Badge><Badge variant="outline">{runtime.data.registeredJobs.length} registered jobs in process</Badge><Badge variant="outline">{runtime.data.overflowAttempts} overflow attempts</Badge><Badge variant="outline">{runtime.data.logBackpressureSkips} log backpressure skips</Badge></div>
         <div className="divide-y rounded-md border max-h-72 overflow-auto">{groups.map(group => <div className="p-2 text-sm" key={`${group.kind}:${group.name}`}><p className="font-medium break-all">{group.name}</p><p className="text-xs text-muted-foreground">Completed {group.completed} · Rejected {group.rejected} · Failed {group.failed} · Disconnected {group.disconnected} · Max {group.maxDurationMs} ms</p></div>)}
           {groups.length === 0 && <p className="text-sm text-muted-foreground p-2">No attempts observed in this process.</p>}</div>
