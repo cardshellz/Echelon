@@ -1699,6 +1699,45 @@ $$;
 
 
 --
+-- Name: check_store_capacity(); Type: FUNCTION; Schema: dropship; Owner: -
+--
+
+CREATE FUNCTION dropship.check_store_capacity() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+DECLARE
+  owner_id integer;
+  capacity integer;
+BEGIN
+  IF TG_TABLE_NAME = 'dropship_vendors' THEN
+    owner_id := NEW.id;
+    capacity := NEW.included_store_connections;
+  ELSE
+    -- A transition between occupied statuses does not acquire another slot.
+    IF TG_OP = 'UPDATE' AND OLD.vendor_id = NEW.vendor_id AND OLD.status <> 'disconnected' THEN
+      RETURN NEW;
+    END IF;
+    owner_id := NEW.vendor_id;
+    -- Serialize acquisitions against each other and against allowance changes.
+    -- A new row version also forces stale REPEATABLE READ writers to retry.
+    UPDATE dropship.dropship_vendors
+    SET included_store_connections = included_store_connections
+    WHERE id = owner_id
+    RETURNING included_store_connections INTO STRICT capacity;
+  END IF;
+
+  IF (SELECT count(*) FROM dropship.dropship_store_connections
+      WHERE vendor_id = owner_id AND status <> 'disconnected') > capacity THEN
+    RAISE EXCEPTION 'Dropship vendor % exceeds its store allowance', owner_id
+      USING ERRCODE = '23514', CONSTRAINT = 'dropship_store_capacity_chk';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: dropship_audit_events_immutability_guard(); Type: FUNCTION; Schema: dropship; Owner: -
 --
 
@@ -22544,6 +22583,25 @@ ALTER TABLE dropship.dropship_shipping_quote_snapshots ALTER COLUMN id ADD GENER
 
 
 --
+-- Name: dropship_shopify_test_orders; Type: TABLE; Schema: dropship; Owner: -
+--
+
+CREATE TABLE dropship.dropship_shopify_test_orders (
+    vendor_id integer NOT NULL,
+    store_connection_id integer NOT NULL,
+    shop_id text NOT NULL,
+    shop_domain text NOT NULL,
+    external_order_id text NOT NULL,
+    lines jsonb NOT NULL,
+    received_at timestamp with time zone NOT NULL,
+    CONSTRAINT dropship_shopify_test_orders_external_order_id_check CHECK ((external_order_id ~ '^gid://shopify/Order/[1-9][0-9]{0,19}$'::text)),
+    CONSTRAINT dropship_shopify_test_orders_lines_check CHECK (((jsonb_typeof(lines) = 'array'::text) AND ((jsonb_array_length(lines) >= 1) AND (jsonb_array_length(lines) <= 100)))),
+    CONSTRAINT dropship_shopify_test_orders_shop_domain_check CHECK ((shop_domain ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$'::text)),
+    CONSTRAINT dropship_shopify_test_orders_shop_id_check CHECK ((shop_id ~ '^[1-9][0-9]{0,19}$'::text))
+);
+
+
+--
 -- Name: dropship_sso_handoff_nonces; Type: TABLE; Schema: dropship; Owner: -
 --
 
@@ -23388,7 +23446,7 @@ CREATE TABLE dropship.dropship_vendors (
     entitlement_status character varying(30) DEFAULT 'unknown'::character varying NOT NULL,
     entitlement_checked_at timestamp with time zone,
     membership_grace_ends_at timestamp with time zone,
-    included_store_connections integer DEFAULT 1 NOT NULL,
+    included_store_connections integer DEFAULT 2 NOT NULL,
     metadata jsonb,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
@@ -49422,6 +49480,14 @@ ALTER TABLE ONLY dropship.dropship_shipping_quote_snapshots
 
 
 --
+-- Name: dropship_shopify_test_orders dropship_shopify_test_orders_pkey; Type: CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_shopify_test_orders
+    ADD CONSTRAINT dropship_shopify_test_orders_pkey PRIMARY KEY (shop_id, external_order_id);
+
+
+--
 -- Name: dropship_sso_handoff_nonces dropship_sso_handoff_nonces_pkey; Type: CONSTRAINT; Schema: dropship; Owner: -
 --
 
@@ -59913,6 +59979,13 @@ CREATE INDEX dropship_shipping_quote_vendor_idx ON dropship.dropship_shipping_qu
 
 
 --
+-- Name: dropship_shopify_test_orders_recent_idx; Type: INDEX; Schema: dropship; Owner: -
+--
+
+CREATE INDEX dropship_shopify_test_orders_recent_idx ON dropship.dropship_shopify_test_orders USING btree (vendor_id, received_at DESC, shop_id, external_order_id);
+
+
+--
 -- Name: dropship_sso_handoff_nonces_expires_at_idx; Type: INDEX; Schema: dropship; Owner: -
 --
 
@@ -59920,10 +59993,10 @@ CREATE INDEX dropship_sso_handoff_nonces_expires_at_idx ON dropship.dropship_sso
 
 
 --
--- Name: dropship_store_conn_active_vendor_idx; Type: INDEX; Schema: dropship; Owner: -
+-- Name: dropship_store_conn_active_vendor_platform_idx; Type: INDEX; Schema: dropship; Owner: -
 --
 
-CREATE UNIQUE INDEX dropship_store_conn_active_vendor_idx ON dropship.dropship_store_connections USING btree (vendor_id) WHERE ((status)::text = ANY ((ARRAY['connected'::character varying, 'needs_reauth'::character varying, 'refresh_failed'::character varying, 'grace_period'::character varying, 'paused'::character varying])::text[]));
+CREATE UNIQUE INDEX dropship_store_conn_active_vendor_platform_idx ON dropship.dropship_store_connections USING btree (vendor_id, platform) WHERE ((status)::text = ANY ((ARRAY['connected'::character varying, 'needs_reauth'::character varying, 'refresh_failed'::character varying, 'grace_period'::character varying, 'paused'::character varying])::text[]));
 
 
 --
@@ -67846,6 +67919,20 @@ CREATE TRIGGER dropship_rma_inspections_immutability_trg AFTER DELETE OR UPDATE 
 --
 
 CREATE TRIGGER dropship_shipment_shipping_allocation_update_guard BEFORE DELETE OR UPDATE ON dropship.dropship_shipment_shipping_allocations FOR EACH ROW EXECUTE FUNCTION dropship.guard_shipment_shipping_allocation_snapshot();
+
+
+--
+-- Name: dropship_store_connections dropship_store_capacity_acquire; Type: TRIGGER; Schema: dropship; Owner: -
+--
+
+CREATE TRIGGER dropship_store_capacity_acquire AFTER INSERT OR UPDATE OF vendor_id, status ON dropship.dropship_store_connections FOR EACH ROW WHEN (((new.status)::text <> 'disconnected'::text)) EXECUTE FUNCTION dropship.check_store_capacity();
+
+
+--
+-- Name: dropship_vendors dropship_store_capacity_reduce; Type: TRIGGER; Schema: dropship; Owner: -
+--
+
+CREATE TRIGGER dropship_store_capacity_reduce AFTER UPDATE OF included_store_connections ON dropship.dropship_vendors FOR EACH ROW WHEN ((new.included_store_connections < old.included_store_connections)) EXECUTE FUNCTION dropship.check_store_capacity();
 
 
 --
@@ -76893,6 +76980,22 @@ ALTER TABLE ONLY dropship.dropship_shipping_quote_snapshots
 
 ALTER TABLE ONLY dropship.dropship_shipping_quote_snapshots
     ADD CONSTRAINT dropship_shipping_quote_snapshots_warehouse_id_fkey FOREIGN KEY (warehouse_id) REFERENCES warehouse.warehouses(id);
+
+
+--
+-- Name: dropship_shopify_test_orders dropship_shopify_test_orders_store_connection_id_vendor_id_fkey; Type: FK CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_shopify_test_orders
+    ADD CONSTRAINT dropship_shopify_test_orders_store_connection_id_vendor_id_fkey FOREIGN KEY (store_connection_id, vendor_id) REFERENCES dropship.dropship_store_connections(id, vendor_id);
+
+
+--
+-- Name: dropship_shopify_test_orders dropship_shopify_test_orders_vendor_id_fkey; Type: FK CONSTRAINT; Schema: dropship; Owner: -
+--
+
+ALTER TABLE ONLY dropship.dropship_shopify_test_orders
+    ADD CONSTRAINT dropship_shopify_test_orders_vendor_id_fkey FOREIGN KEY (vendor_id) REFERENCES dropship.dropship_vendors(id);
 
 
 --

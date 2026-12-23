@@ -628,6 +628,9 @@
   "900000091000022290001_online_picker_assignment_fence.sql",
   "900000092000022380001_dropship_store_withdrawal.sql",
   "900000093000022470001_po_skip_sending.sql",
+  "900000094000022490001_dropship_shopify_test_orders.sql",
+  "900000095000022490002_dropship_store_capacity.sql",
+  "900000096000022510001_dropship_two_store_testing.sql",
   "backfill-order-lines.sql",
   "backfill-stub-lines.sql"
 ]
