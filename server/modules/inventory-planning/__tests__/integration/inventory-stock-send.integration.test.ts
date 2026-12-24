@@ -157,4 +157,40 @@ dbDescribe.sequential("selected Shopify stock send with real canonical planning 
     expect(retry.receipt.rows[0].outboxId).toBe(first.receipt.rows[0].outboxId);
     expect(await outbox()).toHaveLength(1);
   });
+  it("backs off repeated mismatched readbacks and caps provider writes with truthful dead-letter evidence", async () => {
+    const first=await service.send(await prepare(),"operator");
+    const id=first.receipt.rows[0].outboxId;
+    let now=new Date();
+    const log={error:vi.fn()};
+    const publish=vi.fn(async(input:{desiredQuantity:number})=>({publishedQuantity:input.desiredQuantity,providerResponse:{accepted:true}}));
+    const read=vi.fn(async()=>({observedQuantity:0,providerResponse:{quantity:0}}));
+    const worker=new InventoryPublicationOutboxService(new PostgresInventoryPublicationOutboxRepository(database.pool,log),{
+      get:()=>({destinationKind:"channel_connection",providerKey:"shopify",supportedScopeTypes:["location"],publishAbsolute:publish,readAbsolute:read}),
+    },{now:()=>now},()=>`mismatch-${now.getTime()}`,new PostgresQuantityPublicationAdmission(database.pool,()=>now));
+    const delayed:boolean[]=[];
+    for(let attempt=1;attempt<=10;attempt++){
+      expect(await worker.processDue()).toMatchObject({claimed:1,verified:0,failed:1});
+      const row=(await database.pool.query("SELECT state,attempt_count,available_at,last_error_class FROM inventory.inventory_publication_outbox WHERE id=$1",[id])).rows[0];
+      expect(row.attempt_count).toBe(attempt);
+      expect(row.last_error_class).toBe("PROVIDER_READBACK_MISMATCH");
+      if(attempt<10){
+        expect(row.state).toBe("queued");
+        const deferred=row.available_at.getTime()>now.getTime();
+        delayed.push(deferred);
+        if(deferred)expect(await worker.processDue()).toMatchObject({claimed:0,verified:0,failed:0});
+        now=new Date(Math.max(now.getTime()+1,row.available_at.getTime()));
+      }else expect(row.state).toBe("dead_letter");
+    }
+    expect(delayed).toEqual(Array(9).fill(true));
+    now=new Date(now.getTime()+86400000);
+    expect(await worker.processDue()).toMatchObject({claimed:0,verified:0,failed:0});
+    expect(publish).toHaveBeenCalledTimes(10);expect(read).toHaveBeenCalledTimes(10);
+    expect((await database.pool.query("SELECT outcome,response_hash FROM inventory.inventory_publication_attempts WHERE outbox_id=$1 ORDER BY attempt_number",[id])).rows)
+      .toEqual(Array.from({length:10},()=>({outcome:"acknowledged",response_hash:expect.any(String)})));
+    expect((await database.pool.query("SELECT matches_desired FROM inventory.inventory_publication_readbacks WHERE outbox_id=$1 ORDER BY id",[id])).rows)
+      .toEqual(Array.from({length:10},()=>({matches_desired:false})));
+    // The provider acknowledged writes, but not one exact matching readback.
+    expect((await service.progress(key)).rows).toMatchObject([{state:"dead_letter",observedQuantity:"0",errorCode:"PROVIDER_READBACK_MISMATCH"}]);
+    expect(log.error).toHaveBeenCalledExactlyOnceWith("inventory_publication.outbox.dead_lettered",expect.objectContaining({outcome:"dead_letter",error_code:"PROVIDER_READBACK_MISMATCH",dead_letter_reason:"attempts_exhausted"}));
+  });
 });

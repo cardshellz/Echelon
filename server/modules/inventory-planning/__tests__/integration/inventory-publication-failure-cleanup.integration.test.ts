@@ -179,4 +179,24 @@ dbDescribe.sequential("publication failure cleanup with real admission and publi
     expect(send).toHaveBeenCalledOnce();
     await expectCleaned();
   });
+  it("fails a conservative activation after bounded mismatched readbacks without switching authority or claiming verification",async()=>{
+    const registry=new InventoryPublicationTransportRegistry();
+    const send=vi.fn(async(input:{desiredQuantity:number})=>({publishedQuantity:input.desiredQuantity,providerResponse:{accepted:true}}));
+    const read=vi.fn(async()=>({observedQuantity:0,providerResponse:{quantity:0}}));
+    registry.register({destinationKind:"channel_connection",providerKey:"shopify",supportedScopeTypes:["location"],publishAbsolute:send,readAbsolute:read});
+    const worker=new InventoryPublicationOutboxService(outbox,registry,{now:()=>now},()=>`drift-cleanup-${now.getTime()}`,new PostgresQuantityPublicationAdmission(database.pool,()=>now));
+    for(let attempt=1;attempt<=10;attempt++){
+      expect(await worker.processDue()).toMatchObject({claimed:1,verified:0,failed:1});
+      if(attempt<10){
+        expect(await state()).toEqual({state:"publishing",authority:"legacy",released:false,gate:runId});
+        const row=(await database.pool.query("SELECT available_at FROM inventory.inventory_publication_outbox WHERE activation_run_id=$1",[runId])).rows[0];
+        now=row.available_at;
+      }
+    }
+    await expectCleaned();
+    expect(send).toHaveBeenCalledTimes(10);expect(read).toHaveBeenCalledTimes(10);
+    expect((await database.pool.query("SELECT state,last_error_class FROM inventory.inventory_publication_outbox WHERE activation_run_id=$1",[runId])).rows)
+      .toEqual([{state:"dead_letter",last_error_class:"PROVIDER_READBACK_MISMATCH"}]);
+    expect((await database.pool.query("SELECT count(*)::int AS count FROM inventory.inventory_publication_readbacks WHERE matches_desired=true")).rows[0].count).toBe(0);
+  });
 });

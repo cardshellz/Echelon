@@ -902,6 +902,8 @@ dbDescribe.sequential.each([
       .rejects.toMatchObject({ code:"CUTOVER_REVIEW_BLOCKED" });
     expect((await database.pool.query("SELECT authority FROM inventory.availability_runtime_authority")).rows).toEqual([{ authority:"legacy" }]);
     returnMismatchedReadback = false;
+    expect(await service.processDue({ batchSize:1,leaseSeconds:60 })).toEqual({ claimed:0,verified:0,failed:0,superseded:0 });
+    now = (await database.pool.query("SELECT available_at FROM inventory.inventory_publication_outbox")).rows[0].available_at;
     expect(await service.processDue({ batchSize:1,leaseSeconds:60 })).toEqual({ claimed:1,verified:1,failed:0,superseded:0 });
     expect(publishAbsolute).toHaveBeenCalledTimes(2);
     expect(publishAbsolute.mock.calls.map(([request]) => request.desiredQuantity)).toEqual([14, 14]);
@@ -995,7 +997,7 @@ dbDescribe.sequential.each([
     const transport=new InventoryPublicationTransportRegistry();
     // The runtime publisher stamps its actual enqueue time. Advance the injected
     // worker clock to the persisted schedule rather than pretending it is due.
-    now = new Date((await database.pool.query<{ due: Date }>("SELECT MAX(available_at) AS due FROM inventory.inventory_publication_outbox WHERE publication_phase='full'")).rows[0].due.getTime()+10);
+    now = new Date(Math.max(now.getTime()+1,(await database.pool.query<{ due: Date }>("SELECT MAX(available_at) AS due FROM inventory.inventory_publication_outbox WHERE publication_phase='full'")).rows[0].due.getTime()+10));
     const publish=vi.fn(async (input:AbsoluteInventoryPublicationRequest) => ({ publishedQuantity:input.desiredQuantity,providerResponse:{ testOnly:true } }));
     let observedQuantity=14;
     let attemptToken=3;
@@ -1033,7 +1035,7 @@ dbDescribe.sequential.each([
       idempotencyKey:"composition-stale-initial-finish",reason:"Old initial publication cannot finish a newer pending quantity" },"operator"))
       .rejects.toMatchObject({ code:"CUTOVER_FULL_PUBLICATION_NOT_VERIFIED" });
     observedQuantity=13;
-    now=new Date((await database.pool.query<{ due:Date }>("SELECT MAX(available_at) AS due FROM inventory.inventory_publication_outbox WHERE publication_phase='full'")).rows[0].due.getTime()+10);
+    now=new Date(Math.max(now.getTime()+1,(await database.pool.query<{ due:Date }>("SELECT MAX(available_at) AS due FROM inventory.inventory_publication_outbox WHERE publication_phase='full'")).rows[0].due.getTime()+10));
     expect(await publisher.processDue({ batchSize:1 })).toEqual({ claimed:1,verified:1,failed:0,superseded:0 });
     verification=await completion.verify({ activationRunId:prepared.activationRunId },"operator");
     expect(verification).toMatchObject({ ready:true,verifiedPublicationRows:1,blockers:[],publicationRows:[{ desiredQuantity:"13",observedQuantity:"13",state:"verified" }] });
