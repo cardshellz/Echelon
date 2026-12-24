@@ -16628,6 +16628,28 @@ $$;
 
 
 --
+-- Name: invalidate_short_pick_receipt(); Type: FUNCTION; Schema: wms; Owner: -
+--
+
+CREATE FUNCTION wms.invalidate_short_pick_receipt() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    DELETE FROM wms.current_short_pick_receipts WHERE order_item_id = OLD.id;
+    RETURN OLD;
+  END IF;
+  -- Ordinary picker progress does not create a marker or touch this table.
+  -- A line leaving short (or changing shorted custody/identity) invalidates
+  -- its previous command even if the line later returns to identical values.
+  DELETE FROM wms.current_short_pick_receipts WHERE order_item_id IN (OLD.id, NEW.id);
+  RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: physical_shipment_update_guard(); Type: FUNCTION; Schema: wms; Owner: -
 --
 
@@ -45456,6 +45478,16 @@ ALTER SEQUENCE wms.combined_order_groups_id_seq OWNED BY wms.combined_order_grou
 
 
 --
+-- Name: current_short_pick_receipts; Type: TABLE; Schema: wms; Owner: -
+--
+
+CREATE TABLE wms.current_short_pick_receipts (
+    order_item_id integer NOT NULL,
+    command_key text NOT NULL
+);
+
+
+--
 -- Name: declared_package_business_shipments; Type: TABLE; Schema: wms; Owner: -
 --
 
@@ -57567,6 +57599,14 @@ ALTER TABLE ONLY wms.combined_order_groups
 
 
 --
+-- Name: current_short_pick_receipts current_short_pick_receipts_pkey; Type: CONSTRAINT; Schema: wms; Owner: -
+--
+
+ALTER TABLE ONLY wms.current_short_pick_receipts
+    ADD CONSTRAINT current_short_pick_receipts_pkey PRIMARY KEY (order_item_id);
+
+
+--
 -- Name: declared_package_business_shipments declared_package_business_shipments_pkey; Type: CONSTRAINT; Schema: wms; Owner: -
 --
 
@@ -63283,6 +63323,13 @@ CREATE UNIQUE INDEX uq_oms_order_events_shipment_dedup ON oms.oms_order_events U
 
 
 --
+-- Name: uq_webhook_retry_pending_append_amend; Type: INDEX; Schema: oms; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_webhook_retry_pending_append_amend ON oms.webhook_retry_queue USING btree (((payload ->> 'shipmentId'::text)), ((payload ->> 'amendmentKey'::text))) WHERE (((status)::text = 'pending'::text) AND ((provider)::text = 'internal'::text) AND ((topic)::text = 'shipping_engine_shipment_amend'::text));
+
+
+--
 -- Name: uq_webhook_retry_pending_delayed_tracking_order; Type: INDEX; Schema: oms; Owner: -
 --
 
@@ -63308,6 +63355,13 @@ CREATE UNIQUE INDEX uq_webhook_retry_pending_ebay_order ON oms.webhook_retry_que
 --
 
 CREATE UNIQUE INDEX uq_webhook_retry_pending_oms_wms_sync_order ON oms.webhook_retry_queue USING btree (((payload ->> 'omsOrderId'::text))) WHERE (((provider)::text = 'internal'::text) AND ((topic)::text = 'oms_wms_sync'::text) AND ((status)::text = 'pending'::text) AND ((payload ->> 'omsOrderId'::text) IS NOT NULL));
+
+
+--
+-- Name: uq_webhook_retry_pending_quantity_amend; Type: INDEX; Schema: oms; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_webhook_retry_pending_quantity_amend ON oms.webhook_retry_queue USING btree (((payload ->> 'shipmentId'::text)), ((payload ->> 'shipmentItemId'::text))) WHERE (((status)::text = 'pending'::text) AND ((provider)::text = 'internal'::text) AND ((topic)::text = 'shipping_engine_shipment_quantity_amend'::text));
 
 
 --
@@ -63342,7 +63396,7 @@ CREATE UNIQUE INDEX uq_webhook_retry_pending_wms_shipment_create_order ON oms.we
 -- Name: uq_webhook_retry_queue_pending_dedup; Type: INDEX; Schema: oms; Owner: -
 --
 
-CREATE UNIQUE INDEX uq_webhook_retry_queue_pending_dedup ON oms.webhook_retry_queue USING btree (topic, ((payload ->> 'shipmentId'::text))) WHERE (((status)::text = 'pending'::text) AND ((payload ->> 'shipmentId'::text) IS NOT NULL));
+CREATE UNIQUE INDEX uq_webhook_retry_queue_pending_dedup ON oms.webhook_retry_queue USING btree (topic, ((payload ->> 'shipmentId'::text))) WHERE (((status)::text = 'pending'::text) AND ((payload ->> 'shipmentId'::text) IS NOT NULL) AND (NOT (((provider)::text = 'internal'::text) AND ((topic)::text = ANY ((ARRAY['shipping_engine_shipment_quantity_amend'::character varying, 'shipping_engine_shipment_amend'::character varying])::text[])))));
 
 
 --
@@ -74135,6 +74189,20 @@ CREATE TRIGGER customer_actions_warehouse_item AFTER INSERT OR DELETE OR UPDATE 
 --
 
 CREATE TRIGGER customer_return_linked_wms_identity BEFORE UPDATE ON wms.return_items FOR EACH ROW EXECUTE FUNCTION returns.guard_customer_return_linked_wms_identity();
+
+
+--
+-- Name: order_items invalidate_short_pick_receipt_on_change; Type: TRIGGER; Schema: wms; Owner: -
+--
+
+CREATE TRIGGER invalidate_short_pick_receipt_on_change AFTER UPDATE OF id, order_id, status, quantity, picked_quantity, fulfilled_quantity, sku, product_id, catalog_product_id, inventory_tracking, location, requires_shipping, on_hold, short_reason ON wms.order_items FOR EACH ROW WHEN (((((old.status)::text = 'short'::text) OR ((new.status)::text = 'short'::text)) AND ((old.id IS DISTINCT FROM new.id) OR (old.order_id IS DISTINCT FROM new.order_id) OR ((old.status)::text IS DISTINCT FROM (new.status)::text) OR (old.quantity IS DISTINCT FROM new.quantity) OR (old.picked_quantity IS DISTINCT FROM new.picked_quantity) OR (old.fulfilled_quantity IS DISTINCT FROM new.fulfilled_quantity) OR ((old.sku)::text IS DISTINCT FROM (new.sku)::text) OR (old.product_id IS DISTINCT FROM new.product_id) OR (old.catalog_product_id IS DISTINCT FROM new.catalog_product_id) OR (old.inventory_tracking IS DISTINCT FROM new.inventory_tracking) OR ((old.location)::text IS DISTINCT FROM (new.location)::text) OR (old.requires_shipping IS DISTINCT FROM new.requires_shipping) OR (old.on_hold IS DISTINCT FROM new.on_hold) OR (old.short_reason IS DISTINCT FROM new.short_reason)))) EXECUTE FUNCTION wms.invalidate_short_pick_receipt();
+
+
+--
+-- Name: order_items invalidate_short_pick_receipt_on_delete; Type: TRIGGER; Schema: wms; Owner: -
+--
+
+CREATE TRIGGER invalidate_short_pick_receipt_on_delete AFTER DELETE ON wms.order_items FOR EACH ROW WHEN (((old.status)::text = 'short'::text)) EXECUTE FUNCTION wms.invalidate_short_pick_receipt();
 
 
 --

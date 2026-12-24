@@ -631,6 +631,8 @@
   "900000094000022490001_dropship_shopify_test_orders.sql",
   "900000095000022490002_dropship_store_capacity.sql",
   "900000096000022510001_dropship_two_store_testing.sql",
+  "900000096000022570001_shipment_amendment_retry_scope.sql",
+  "900000097000022670001_current_short_pick_receipts.sql",
   "backfill-order-lines.sql",
   "backfill-stub-lines.sql"
 ]
