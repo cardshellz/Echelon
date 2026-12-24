@@ -148,6 +148,72 @@ async function lockAndAssertPrePickAdmission(tx: Transaction, input: PrePickIden
   return {order,line,command};
 }
 
+type CurrentShortPickIdentity = { commandKey: string; orderId: number; orderItemId: number };
+
+/** A queued Short Pick belongs to the last committed short of the exact line,
+ * not its picker assignment or a timestamp guess. The sparse WMS marker is
+ * invalidated by the line writer even if a reopened line becomes short again.
+ * Historical receipts/old writers without the marker cannot authorize new
+ * work; already recorded task-trigger receipts remain read-only replayable. */
+export async function lockAndAssertCurrentShortPickReceipt(tx: Transaction, input: CurrentShortPickIdentity) {
+  const stale = () => new IntegrityError(
+    "The short pick is no longer current. Refresh the order before creating replenishment work.",
+    { reason: "short_pick_receipt_stale" },
+  );
+  const order = (await tx.execute(sql`SELECT warehouse_id, warehouse_status, on_hold, order_edit_operation_id
+    FROM wms.orders WHERE id=${input.orderId} FOR UPDATE`)).rows[0];
+  if (!order || order.warehouse_id == null || ["cancelled", "shipped"].includes(String(order.warehouse_status))
+      || Number(order.on_hold) === 1 || order.order_edit_operation_id != null) throw stale();
+  const line = (await tx.execute(sql`SELECT order_id, sku, product_id, catalog_product_id, inventory_tracking,
+    location, status, requires_shipping, on_hold FROM wms.order_items WHERE id=${input.orderItemId} FOR UPDATE`)).rows[0];
+  if (!line || Number(line.order_id) !== input.orderId || line.status !== "short" || Boolean(line.on_hold)
+      || line.inventory_tracking === false || Number(line.requires_shipping) !== 1) throw stale();
+  const schema = (await tx.execute(sql`SELECT to_regclass('wms.current_short_pick_receipts') AS relation`)).rows[0];
+  if (!schema?.relation) throw stale();
+  const marker = (await tx.execute(sql`SELECT command_key FROM wms.current_short_pick_receipts
+    WHERE order_item_id=${input.orderItemId}`)).rows[0];
+  if (marker?.command_key !== input.commandKey) throw stale();
+  const command = await readPickingCommand(tx, input.commandKey);
+  if (!command?.physical_receipt || command.order_id !== input.orderId || command.order_item_id !== input.orderItemId
+      || command.request_payload.action !== "pick" || command.request_payload.params.status !== "short") throw stale();
+
+  const canonical = command.physical_receipt.canonicalRequest;
+  let requestedLocationId: unknown = command.request_payload.params.warehouseLocationId ?? null;
+  if (canonical) {
+    const request = canonicalAvailabilityClaimPickCommandSchema.safeParse(canonical);
+    const result = canonicalAvailabilityClaimPickResultSchema.safeParse(command.physical_receipt.canonicalResult);
+    if (!request.success || request.data.wmsProgress?.targetStatus !== "short" || !result.success
+        || result.data.orderId !== input.orderId || result.data.orderItemId !== input.orderItemId
+        || request.data.idempotencyKey !== input.commandKey) throw stale();
+    requestedLocationId = request.data.warehouseLocationId;
+  } else {
+    const receipt = pickingReceiptItemSchema.safeParse(command.physical_receipt.item);
+    if (!receipt.success || receipt.data.status !== "short" || receipt.data.id !== input.orderItemId
+        || receipt.data.orderId !== input.orderId || receipt.data.location !== line.location
+        || command.before_item.location !== line.location) throw stale();
+  }
+  const sku = String(line.sku ?? ""), locationCode = String(line.location ?? "");
+  if (!sku || !locationCode || ["U", "UNASSIGNED"].includes(locationCode.toUpperCase()) || sku !== command.before_item.sku
+      || (line.product_id ?? null) !== (command.before_item.productId ?? null)
+      || (line.catalog_product_id ?? null) !== (command.before_item.catalogProductId ?? null)) throw stale();
+  return {
+    warehouseId: Number(order.warehouse_id), sku, locationCode,
+    productVariantId: line.product_id == null ? null : Number(line.product_id),
+    catalogProductId: line.catalog_product_id == null ? null : Number(line.catalog_product_id),
+    requestedLocationId,
+  };
+}
+
+/** Set only inside the same WMS transaction as a committed physical receipt.
+ * The relation probe permits older/reduced schemas to record picking progress;
+ * they cannot authorize a fresh keyed short replen task. */
+async function markCurrentShortPickReceipt(tx: Transaction, itemId: number, key: string) {
+  const schema = (await tx.execute(sql`SELECT to_regclass('wms.current_short_pick_receipts') AS relation`)).rows[0];
+  if (!schema?.relation) return;
+  await tx.execute(sql`INSERT INTO wms.current_short_pick_receipts(order_item_id,command_key) VALUES(${itemId},${key})
+    ON CONFLICT(order_item_id) DO UPDATE SET command_key=EXCLUDED.command_key`);
+}
+
 /** Physical writer must call this again under the actual movement transaction. */
 export async function lockAndAssertPickerReplenishmentAdmission(
   tx: Transaction,
@@ -486,6 +552,7 @@ export async function commitPickingReceipt(
       "Picking command receipt already exists or intent is missing",
       { commandKey: key },
     );
+  if(item.status==="short" && key.startsWith("wms-pick:")) await markCurrentShortPickReceipt(tx,item.id,key);
 }
 
 /** Called only by the canonical transaction owner, alongside its movement and command receipt. */
@@ -531,6 +598,11 @@ export async function commitCanonicalPickingReceipt(
       "Canonical picking intent is missing, mismatched or already committed",
       { commandKey: key },
     );
+  if(key.startsWith("wms-pick:") && request.wmsProgress?.targetStatus==="short") {
+    const schema=await client.query("SELECT to_regclass('wms.current_short_pick_receipts') AS relation");
+    if(schema.rows[0]?.relation) await client.query(`INSERT INTO wms.current_short_pick_receipts(order_item_id,command_key) VALUES($1,$2)
+      ON CONFLICT(order_item_id) DO UPDATE SET command_key=EXCLUDED.command_key`,[pickResult.orderItemId,key]);
+  }
 }
 
 /** Replay stable effects outside a transaction, then serialize result and WMS projection together. */

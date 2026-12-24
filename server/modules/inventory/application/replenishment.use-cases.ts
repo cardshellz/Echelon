@@ -181,6 +181,15 @@ function pickerReplenishmentAdmission(operationKey: string | null | undefined, o
   return {commandKey:match[1],orderId,orderItemId};
 }
 
+/** Modern short-pick trigger keys have a committed WMS receipt owner. Other
+ * callers (scheduled, manual, historical generic keys) retain their contract. */
+function shortPickReplenishmentAdmission(context?: ReplenOrderContext): PickerReplenishmentAdmission | undefined {
+  const match=context?.operationKey?.match(/^(wms-pick:[a-f0-9-]{36}):short-replen$/);
+  if(!match) return undefined;
+  if(!context?.orderId || !context.orderItemId) throw new IntegrityError("Short-pick replenishment is missing its owning order line",{reason:"short_pick_receipt_stale"});
+  return {commandKey:match[1],orderId:context.orderId,orderItemId:context.orderItemId};
+}
+
 export type ReplenSourceEmptyReport = {
   pickVariantId: number;
   pickLocationId: number;
@@ -503,8 +512,57 @@ export class ReplenishmentUseCases {
     return keyed;
   }
 
+  /** Queue-only short work must be admitted inside the task/trigger writer's
+   * transaction. WMS locks order and line; Inventory locks exact destination
+   * catalog/bin and the shared replenishment decision before writing. */
+  private async lockAndAssertShortPickReceipt(tx:DrizzleDb,admission:PickerReplenishmentAdmission,variantId:number,locationId:number) {
+    // Match the canonical task writer's catalog/config → WMS order → task
+    // lock order. Queue-only binding does not acquire the global cost graph:
+    // it moves no quantities and must not wait behind unrelated costing.
+    const [variant]=await tx.select().from(productVariants).where(eq(productVariants.id,variantId)).limit(1).for("share");
+    const [bin]=await tx.select().from(warehouseLocations).where(eq(warehouseLocations.id,locationId)).limit(1).for("share");
+    const api=await import("../../wms/picker-replenishment-admission.api");
+    const expected=await api.lockAndAssertCurrentShortPickReceipt(tx,admission);
+    if(!variant || variant.sku!==expected.sku || variant.isActive===false || variant.trackInventory===false || variant.requiresShipping===false
+      || (expected.productVariantId!=null && expected.productVariantId!==variant.id) || (expected.catalogProductId!=null && expected.catalogProductId!==variant.productId)
+      || !bin || bin.warehouseId!==expected.warehouseId || bin.code.toUpperCase()!==expected.locationCode.toUpperCase()
+      || bin.isActive!==1 || bin.isPickable!==1 || bin.cycleCountFreezeId!=null
+      || (expected.requestedLocationId!=null && expected.requestedLocationId!==locationId)) {
+      throw new IntegrityError("The short pick destination changed before replenishment admission",{reason:"short_pick_receipt_stale"});
+    }
+    return {warehouseId:expected.warehouseId,parentLocationId:bin.parentLocationId};
+  }
+
+  /** An existing queued task may serve more than one short. Binding a new
+   * trigger is a write, not a replay, and must be authorized. Do not replan
+   * that shared task here: execution owns source re-resolution. */
+  private async bindShortPickDecision(variantId:number,locationId:number,admission:PickerReplenishmentAdmission,
+    context:ReplenOrderContext,expectedTaskId?:number) {
+    return this.db.transaction(async tx=>{
+      const prior=await this.priorTriggeredTask(variantId,locationId,context,tx);
+      if(prior) return prior;
+      const admitted=await this.lockAndAssertShortPickReceipt(tx,admission,variantId,locationId);
+      await this.lockPickBinTaskCreation(tx,variantId,locationId);
+      const recorded=await this.priorTriggeredTask(variantId,locationId,context,tx);
+      if(recorded) return recorded;
+      const task=await this.findActiveTaskForPickBin(variantId,locationId,tx);
+      if(expectedTaskId!=null && (!task || task.id!==expectedTaskId)) throw new IntegrityError("The replenishment task changed before reuse; refresh the pick.",{reason:"replenishment_plan_changed"});
+      if(task){
+        const [current]=await tx.select().from(replenTasks).where(eq(replenTasks.id,task.id)).limit(1).for("update");
+        if(!current || current.revision!==task.revision || current.status!==task.status || current.pickProductVariantId!==variantId || current.toLocationId!==locationId)
+          throw new IntegrityError("The replenishment task changed before reuse; refresh the pick.",{reason:"replenishment_plan_changed"});
+        if(current.replenMethod!=="pallet_drop") this.assertExpectedReplenSource(current,admitted.parentLocationId);
+        await this.rememberTriggeredTask(variantId,locationId,current,context,tx);
+        return {task:current as ReplenTask};
+      }
+      await this.rememberTriggeredTask(variantId,locationId,null,context,tx);
+      return {task:null};
+    });
+  }
+
   private async insertTriggeredTask(values: InsertReplenTask, observedVariantQty: number, context?: ReplenOrderContext): Promise<ReplenTask> {
     const pickerAdmission = pickerReplenishmentAdmission(context?.operationKey,context?.orderId,context?.orderItemId);
+    const shortAdmission=shortPickReplenishmentAdmission(context);
     const pickerApi = pickerAdmission && (await this.transformationAuthority.readRuntime()).authority === "canonical"
       ? await import("../../wms/picker-replenishment-admission.api")
       : null;
@@ -514,6 +572,12 @@ export class ReplenishmentUseCases {
       if (pickerAdmission && pickerApi) await pickerApi.lockAndAssertPickerReplenishmentAdmission(tx, {
         ...pickerAdmission, fromLocationId: values.fromLocationId!, toLocationId: values.toLocationId!,
       });
+      if(shortAdmission){
+        const replay=await this.priorTriggeredTask(values.pickProductVariantId!,values.toLocationId!,context,tx);
+        if(replay?.task) return replay.task;
+        if(replay) throw new IntegrityError("Replenishment trigger already has a recorded no-work decision");
+      }
+      const admitted=shortAdmission ? await this.lockAndAssertShortPickReceipt(tx,shortAdmission,values.pickProductVariantId!,values.toLocationId!) : null;
       await this.lockPickBinTaskCreation(tx, values.pickProductVariantId!, values.toLocationId!);
       const prior = await this.priorTriggeredTask(values.pickProductVariantId!, values.toLocationId!, context, tx);
       if (prior) {
@@ -522,6 +586,11 @@ export class ReplenishmentUseCases {
       }
       const existing = await this.findActiveTaskForPickBin(values.pickProductVariantId!, values.toLocationId!, tx);
       if (existing) {
+        if(shortAdmission){
+          const [current]=await tx.select().from(replenTasks).where(eq(replenTasks.id,existing.id)).limit(1).for("update");
+          if(!current || current.status!==existing.status || current.revision!==existing.revision || current.pickProductVariantId!==values.pickProductVariantId || current.toLocationId!==values.toLocationId) throw new IntegrityError("The replenishment task changed before reuse; refresh the pick.",{reason:"replenishment_plan_changed"});
+          if(current.replenMethod!=="pallet_drop") this.assertExpectedReplenSource(current,admitted?.parentLocationId);
+        }
         if (pickerAdmission && pickerApi) {
           await tx.execute(sql`SELECT id FROM inventory.replen_tasks WHERE id=${existing.id} FOR UPDATE`);
           const [current] = await tx.select().from(replenTasks).where(eq(replenTasks.id, existing.id)).limit(1);
@@ -536,6 +605,12 @@ export class ReplenishmentUseCases {
         }
         await this.rememberTriggeredTask(existing.pickProductVariantId!, existing.toLocationId, existing, context, tx);
         return existing;
+      }
+      if(admitted){
+        if(values.replenMethod!=="pallet_drop") this.assertExpectedReplenSource({fromLocationId:values.fromLocationId!},admitted.parentLocationId);
+        const [source]=await tx.select().from(warehouseLocations).where(eq(warehouseLocations.id,values.fromLocationId!)).limit(1).for("share");
+        if(!source || source.warehouseId!==admitted.warehouseId || source.isActive!==1 || source.isPickable===1 || source.cycleCountFreezeId!=null)
+          throw new IntegrityError("The queued replenishment source is no longer eligible",{reason:"replen_source_changed"});
       }
       await this.assertObservedPickQuantity(tx,values.pickProductVariantId!,values.toLocationId!,observedVariantQty);
       const task = await this.persistAutomaticTask(tx, values);
@@ -4189,6 +4264,7 @@ export class ReplenishmentUseCases {
     context?: ReplenOrderContext,
   ): Promise<{ task: ReplenTask; moved: number; guidance?: ReplenGuidance } | null> {
     const _tag = `[Replen shortPickQueue] variant=${pickVariantId} loc=${toLocationId}`;
+    const shortAdmission=shortPickReplenishmentAdmission(context);
 
     const prior = await this.priorTriggeredTask(pickVariantId, toLocationId, context);
     if (prior) {
@@ -4197,6 +4273,10 @@ export class ReplenishmentUseCases {
     }
     const existingTask = await this.findActiveTaskForPickBin(pickVariantId, toLocationId);
     if (existingTask) {
+      if(shortAdmission){
+        const bound=await this.bindShortPickDecision(pickVariantId,toLocationId,shortAdmission,context!,existingTask.id);
+        return bound.task ? {task:bound.task,moved:0} : null;
+      }
       await this.rememberTriggeredTask(pickVariantId, toLocationId, existingTask, context);
       const currentTask = EXECUTABLE_REPLEN_TASK_STATUSES.includes(existingTask.status)
         ? await this.reResolveTaskSourceBeforeExecute(existingTask, userId)
@@ -4210,6 +4290,10 @@ export class ReplenishmentUseCases {
     });
     if (!guidance.needed || guidance.stockout || !guidance.sourceLocationId) {
       logger.info("inventory.replenishment_use_cases", { message: `${_tag} no queueable source found` });
+      if(shortAdmission){
+        const bound=await this.bindShortPickDecision(pickVariantId,toLocationId,shortAdmission,context!);
+        return bound.task ? {task:bound.task,moved:0} : null;
+      }
       await this.rememberTriggeredTask(pickVariantId, toLocationId, null, context);
       return null;
     }

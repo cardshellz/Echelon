@@ -421,3 +421,46 @@ Remaining separate verification: latest command identity on equal-state ABA,
 atomic admission of replenishment against a current short, concurrent draft
 count deduplication, and deployed/handheld acceptance. No production stock or
 live provider was touched.
+
+## Current short receipt, not equal-state ABA, owns new Replen work
+
+Previously a Short Pick could pass a read-side eligibility check, reopen while
+its Replen plan was being prepared, and still create a queued task or persist a
+no-work trigger. Active-task reuse could also bind and replan shared work. The
+actual disposable task-owner fixture reproduces both stale new-task and
+no-source cases; the latter could mask a later valid retry. A mere `short`
+status or equality of all quantities does not prove the same report: a newer
+short may have identical values, even with the same application timestamp.
+
+A sparse WMS `current_short_pick_receipts` marker is updated in the *same*
+transaction as an actual short command receipt, including canonical positive
+partial pick custody. The line-owner trigger invalidates the marker on changed
+short progress/identity or deletion, independently of which app writer runs.
+No legacy item rows are rewritten or backfilled; a historical command or
+older writer with no marker cannot authorize a **new** keyed trigger. A prior
+committed trigger receipt is read-only replayable regardless of a subsequent
+reopen. A rollback retains the old marker. The migration uses bounded lock
+acquisition, a separate table and triggers; disposable PostgreSQL reproduces
+read-only compatibility and writer contention rollback/retry. No deployment
+is established.
+
+The short-task owner checks that marker, current order/line, exact variant and
+pick bin and designated parent source under the actual queue decision locks,
+including existing shared task binding and no-work receipt. It does not
+replan a shared task during a short-only binding; the existing task execution
+owner handles source re-resolution. Queue-only admission does not acquire a
+global cost graph lock or perform a physical stock movement. Task execution,
+subsequent source stock contention, legacy generic non-picker keys and
+historical markerless short recovery remain separate evidence boundaries.
+
+`ShortReplenAdmission` bounds two distinct short receipts, reopen/old-writer ABA,
+hold/source changes, queued or no-work decisions, and read-only replay. It does
+not model wall-clock latency, actual worker execution or arbitrary line counts.
+
+| Configuration | Observed with TLC 1.8.0 |
+| --- | --- |
+| `ShortReplenAdmission.cfg` | Pass; 1,046 generated / 298 distinct states |
+| `short-replen-equal-state.cfg` | `AuthorizedAtCommit` fails (exit 12) |
+| `short-replen-reopened.cfg` | `AuthorizedAtCommit` fails (exit 12) |
+| `short-replen-source.cfg` | `AuthorizedAtCommit` fails (exit 12) |
+| `short-replen-no-work.cfg` | `AuthorizedAtCommit` fails (exit 12) |

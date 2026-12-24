@@ -668,11 +668,17 @@ suite("picker stock observations with actual WMS admission and inventory quantit
       await prepareQuantityLotCreationMetadata(context.pool);
       await installWarehouseOperationMigration(context.pool,[schema.productVariants,schema.warehouseLocations,schema.productLocations,schema.locationReplenConfig,schema.replenRules,schema.replenTierDefaults,schema.warehouseSettings,schema.cycleCounts,schema.cycleCountItems]);
       await context.pool.query(readFileSync("migrations/900000091000022290001_online_picker_assignment_fence.sql","utf8"));
+      await context.pool.query(readFileSync("migrations/900000097000022670001_current_short_pick_receipts.sql","utf8"));
       await context.pool.query(`UPDATE inventory.inventory_lots SET unit_cost_mills=5000,po_unit_cost_mills=5000,total_unit_cost_mills=5000 WHERE id=4;
         UPDATE oms.order_item_costs SET unit_cost_mills=5000,total_cost_mills=10000 WHERE id=9;
         UPDATE warehouse.warehouse_locations SET is_pickable=1,is_active=1,location_type='pick',code='PICK' WHERE id=100;
         UPDATE catalog.product_variants SET is_active=true,requires_shipping=true,track_inventory=true WHERE id=101;
-        INSERT INTO warehouse.warehouse_locations(id,warehouse_id,code,is_active,is_pickable,location_type) VALUES(200,1,'OTHER',1,1,'pick');
+        INSERT INTO warehouse.warehouse_locations(id,warehouse_id,code,is_active,is_pickable,location_type) VALUES(200,1,'OTHER',1,1,'pick'),(300,1,'SHORT-RESERVE',1,0,'reserve');
+        UPDATE warehouse.warehouse_locations SET parent_location_id=300 WHERE id=100;
+        INSERT INTO warehouse.product_locations(id,product_variant_id,warehouse_location_id,name,location) VALUES(7,101,100,'Short pick face','PICK');
+        INSERT INTO inventory.warehouse_settings(warehouse_id,warehouse_code,replen_mode) VALUES(1,'MAIN','inline');
+        INSERT INTO inventory.replen_rules(product_id,pick_product_variant_id,source_product_variant_id,trigger_value,max_qty,replen_method,source_location_type,auto_replen)
+          VALUES(20,101,101,0,2,'full_case','reserve',0);
         ALTER TABLE inventory.inventory_levels ALTER COLUMN variant_qty SET DEFAULT 0;
         ALTER TABLE inventory.inventory_levels ALTER COLUMN reserved_qty SET DEFAULT 0;
         ALTER TABLE inventory.inventory_levels ALTER COLUMN picked_qty SET DEFAULT 0;
@@ -753,6 +759,142 @@ suite("picker stock observations with actual WMS admission and inventory quantit
         }),
       };
     }
+    const realShortReplen=()=>new ReplenishmentUseCases(orm as any,inventory,clock,new PostgresTransformationExecutionAuthorityRepository(orm));
+    const shortReplenContext=(key:string)=>({operationKey:key+":short-replen",orderId:1,orderItemId:11,blocksShipment:false});
+    const taskEvidence=async()=> (await context.pool.query(`SELECT
+      (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM inventory.replen_tasks t) AS tasks,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY operation_key) FROM inventory.replen_trigger_receipts r) AS triggers`)).rows[0];
+    async function stockShortReserve(){
+      await inventory.adjustInventory({commandKey:"fixture-short-reserve",productVariantId:101,warehouseLocationId:300,qtyDelta:10,reason:"Designated reserve stock",userId:"counter"});
+    }
+    it("queues actual designated-source work for the current short receipt and replays its existing decision",async()=>{
+      await stockShortReserve();
+      const short=await prepareShortPick(100);
+      const owner=realShortReplen();
+      const result=await owner.ensureQueuedReplenForShortPick(101,100,"picker",shortReplenContext(short.key));
+      expect(result?.task).toMatchObject({fromLocationId:300,toLocationId:100,pickProductVariantId:101,status:"pending",executionMode:"queue"});
+      const after=await taskEvidence();
+      await context.pool.query("UPDATE wms.order_items SET status='in_progress',short_reason=NULL WHERE id=11");
+      const replay=await owner.ensureQueuedReplenForShortPick(101,100,"picker",shortReplenContext(short.key));
+      expect(replay?.task.id).toBe(result?.task.id);
+      expect(await taskEvidence()).toEqual(after);
+    });
+    it("rejects a stale committed short at the task owner even when it already passed an earlier WMS read",async()=>{
+      await stockShortReserve();
+      const short=await prepareShortPick(100);
+      const before=await taskEvidence();
+      await context.pool.query("UPDATE wms.order_items SET status='in_progress',short_reason=NULL WHERE id=11");
+      await expect(realShortReplen().ensureQueuedReplenForShortPick(101,100,"picker",shortReplenContext(short.key)))
+        .rejects.toMatchObject({context:{reason:"short_pick_receipt_stale"}});
+      expect(await taskEvidence()).toEqual(before);
+    });
+    it("invalidates the older receipt across same-state short/reopen/short even with the same clock",async()=>{
+      await stockShortReserve();
+      const first=await prepareShortPick(100);
+      await context.pool.query("UPDATE wms.order_items SET status='in_progress',short_reason=NULL WHERE id=11");
+      const second=await prepareShortPick(100);
+      expect(second.key).not.toBe(first.key);
+      expect(second.item).toMatchObject({status:first.item.status,pickedQuantity:first.item.pickedQuantity,shortReason:first.item.shortReason,location:first.item.location});
+      expect((await context.pool.query("SELECT command_key FROM wms.current_short_pick_receipts WHERE order_item_id=11")).rows[0].command_key).toBe(second.key);
+      const before=await taskEvidence();
+      await expect(realShortReplen().ensureQueuedReplenForShortPick(101,100,"picker",shortReplenContext(first.key)))
+        .rejects.toMatchObject({context:{reason:"short_pick_receipt_stale"}});
+      expect(await taskEvidence()).toEqual(before);
+      expect((await realShortReplen().ensureQueuedReplenForShortPick(101,100,"picker",shortReplenContext(second.key)))?.task.fromLocationId).toBe(300);
+    });
+    it("rejects old-writer same-state ABA without a new receipt marker, but a rolled-back reopen leaves the committed marker intact",async()=>{
+      await stockShortReserve();
+      const short=await prepareShortPick(100);
+      const session=await context.pool.connect();
+      try{
+        await session.query("BEGIN");
+        await session.query("UPDATE wms.order_items SET status='in_progress',short_reason=NULL WHERE id=11");
+        expect((await session.query("SELECT command_key FROM wms.current_short_pick_receipts WHERE order_item_id=11")).rows).toHaveLength(0);
+        await session.query("ROLLBACK");
+      }finally{session.release();}
+      expect((await context.pool.query("SELECT command_key FROM wms.current_short_pick_receipts WHERE order_item_id=11")).rows[0].command_key).toBe(short.key);
+      await context.pool.query("UPDATE wms.order_items SET status='in_progress',short_reason=NULL WHERE id=11; UPDATE wms.order_items SET status='short',short_reason='out_of_stock' WHERE id=11");
+      expect((await context.pool.query("SELECT command_key FROM wms.current_short_pick_receipts WHERE order_item_id=11")).rows).toHaveLength(0);
+      const before=await taskEvidence();
+      await expect(realShortReplen().ensureQueuedReplenForShortPick(101,100,"picker",shortReplenContext(short.key)))
+        .rejects.toMatchObject({context:{reason:"short_pick_receipt_stale"}});
+      expect(await taskEvidence()).toEqual(before);
+    });
+    it("does not bind or replan an existing shared task for a stale short",async()=>{
+      await stockShortReserve();
+      const short=await prepareShortPick(100);
+      const owner=realShortReplen();
+      const existing=await owner.ensureQueuedReplenForShortPick(101,100,"picker",{operationKey:"fixture-existing",orderId:1,orderItemId:11,blocksShipment:false});
+      expect(existing?.task.fromLocationId).toBe(300);
+      const before=await taskEvidence();
+      await context.pool.query("UPDATE wms.order_items SET status='in_progress',short_reason=NULL WHERE id=11");
+      await expect(owner.ensureQueuedReplenForShortPick(101,100,"picker",shortReplenContext(short.key)))
+        .rejects.toMatchObject({context:{reason:"short_pick_receipt_stale"}});
+      expect(await taskEvidence()).toEqual(before);
+    });
+    it("queues current short work without waiting behind an unrelated cost graph lock",async()=>{
+      await stockShortReserve();
+      const short=await prepareShortPick(100);
+      const client=await context.pool.connect();
+      try{
+        await client.query("BEGIN");
+        await client.query("SELECT pg_advisory_xact_lock(hashtext('inventory.cost_graph'),hashtext('version_1'))");
+        const pending=realShortReplen().ensureQueuedReplenForShortPick(101,100,"picker",shortReplenContext(short.key));
+        let timer:ReturnType<typeof setTimeout>|undefined;
+        const first=await Promise.race([pending.then(result=>({result})),new Promise<{timeout:true}>(resolve=>{timer=setTimeout(()=>resolve({timeout:true}),2000);})]);
+        if(timer)clearTimeout(timer);
+        await client.query("ROLLBACK");
+        const result=await pending;
+        expect(first).not.toHaveProperty("timeout");
+        expect(result?.task).toMatchObject({fromLocationId:300,toLocationId:100,status:"pending"});
+      }finally{await client.query("ROLLBACK").catch(()=>{});client.release();}
+    });
+    it("does not bind a current short to a shared task from a non-designated bin",async()=>{
+      await stockShortReserve();
+      const short=await prepareShortPick(100);
+      await context.pool.query(`INSERT INTO inventory.replen_tasks(from_location_id,to_location_id,warehouse_id,source_product_variant_id,pick_product_variant_id,
+        product_id,qty_source_units,qty_target_units,replen_method,status,execution_mode,operation_key)
+        VALUES(200,100,1,101,101,20,1,5,'full_case','pending','queue','other-source-task')`);
+      const before=await taskEvidence();
+      await expect(realShortReplen().ensureQueuedReplenForShortPick(101,100,"picker",shortReplenContext(short.key)))
+        .rejects.toMatchObject({context:{reason:"replen_source_changed"}});
+      expect(await taskEvidence()).toEqual(before);
+    });
+    it("detects a reopened short during task planning before inserting any task or trigger",async()=>{
+      await stockShortReserve();
+      const short=await prepareShortPick(100);
+      const owner=realShortReplen(), original=owner.checkReplenNeeded.bind(owner);
+      vi.spyOn(owner,"checkReplenNeeded").mockImplementationOnce(async(...args)=>{
+        const guidance=await original(...args);
+        expect(guidance.sourceLocationId).toBe(300);
+        await context.pool.query("UPDATE wms.order_items SET status='in_progress',short_reason=NULL WHERE id=11");
+        return guidance;
+      });
+      const before=await taskEvidence();
+      await expect(owner.ensureQueuedReplenForShortPick(101,100,"picker",shortReplenContext(short.key)))
+        .rejects.toMatchObject({context:{reason:"short_pick_receipt_stale"}});
+      expect(await taskEvidence()).toEqual(before);
+    });
+    it("records current no-source decisions but rejects the same short key aimed at another bin",async()=>{
+      const short=await prepareShortPick(100);
+      const owner=realShortReplen(), before=await taskEvidence();
+      await expect(owner.ensureQueuedReplenForShortPick(101,200,"picker",shortReplenContext(short.key)))
+        .rejects.toMatchObject({context:{reason:"short_pick_receipt_stale"}});
+      expect(await taskEvidence()).toEqual(before);
+      expect(await owner.ensureQueuedReplenForShortPick(101,100,"picker",shortReplenContext(short.key))).toBeNull();
+      const after=await taskEvidence();
+      expect(after.triggers).toHaveLength(1);
+      expect(after.triggers[0]).toMatchObject({operation_key:short.key+":short-replen",task_id:null});
+      expect(after.tasks).toBeNull();
+    });
+    it("rejects a stale no-source short without persisting a no-work trigger",async()=>{
+      const short=await prepareShortPick(100);
+      const before=await taskEvidence();
+      await context.pool.query("UPDATE wms.order_items SET status='in_progress',short_reason=NULL WHERE id=11");
+      await expect(realShortReplen().ensureQueuedReplenForShortPick(101,100,"picker",shortReplenContext(short.key)))
+        .rejects.toMatchObject({context:{reason:"short_pick_receipt_stale"}});
+      expect(await taskEvidence()).toEqual(before);
+    });
     it("rejects a new zero-movement short with an explicit bin different from its assigned pick face",async()=>{
       const {picker}=createShortPicker();
       const before=await context.state();
