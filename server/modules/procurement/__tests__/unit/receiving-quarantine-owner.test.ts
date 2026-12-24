@@ -1,6 +1,7 @@
 import { PgDialect } from "drizzle-orm/pg-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ReceivingService } from "../../application/receiving.service";
+import type { ReceiptCostQueueResult } from "../../application/receipt-cost-queue.service";
 import { receivingUnitVersion } from "../../application/receiving-unit-contract";
 import { ReceivingQuarantineError } from "../../domain/receiving-quarantine";
 import type { PrepareReceivingQuarantineAcceptanceInput } from "../../application/receiving-quarantine-receiving.port";
@@ -19,7 +20,7 @@ vi.mock("../../infrastructure/receiving-quarantine.repository", async original =
 vi.mock("../../application/receiving-custody-public", () => ({ lockReceivingCustodyFence: vi.fn(async () => undefined) }));
 vi.mock("../../application/receipt-cost-queue.service", () => ({
   enqueueReceiptCostRequests: vi.fn(async () => undefined),
-  processReceiptCostRequests: vi.fn(async () => ({ status: "complete" })),
+  processReceiptCostRequests: vi.fn(async (): Promise<ReceiptCostQueueResult> => ({ state: "not_applicable", requests: [] })),
 }));
 
 const NOW = new Date("2026-10-14T15:00:00.000Z");
@@ -191,7 +192,8 @@ describe("quarantine intake through receiving owner", () => {
     const test = harness(); test.orders[0].sourceType = "shipment";
     test.lines[0].receivedQty = 0; test.lines[0].damagedQty = 0;
     guards.presence.mockResolvedValue(true);
-    await test.service.close(10, ACTOR);
+    const closed = await test.service.close(10, ACTOR);
+    expect(closed.costReconciliation).toEqual({ state: "not_applicable", requests: [] });
     expect(test.orders[0].status).toBe("closed");
     expect(test.inventory.receiveInventory).not.toHaveBeenCalled();
     expect(test.publication.queueSyncAfterInventoryChange).not.toHaveBeenCalled();

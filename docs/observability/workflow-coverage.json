@@ -46,13 +46,14 @@
     {
       "owner": "procurement",
       "domain": "Procurement",
-      "status": "planned",
+      "status": "pilot",
       "scope": [
         "PO placement",
         "approval",
         "supplier dispatch",
         "invoice matching",
-        "payments/recovery"
+        "payments/recovery",
+        "typed evidence: physical receipt commit/replay and receipt cost queue"
       ],
       "implementationModules": [
         "procurement"
@@ -60,7 +61,9 @@
       "auditStartingPoints": [
         "server/modules/procurement/infrastructure/po-commitment-history.repository.ts",
         "server/modules/procurement/infrastructure/po-invoice-history.repository.ts",
-        "server/modules/procurement/infrastructure/receiving-quarantine-command-evidence.repository.ts"
+        "server/modules/procurement/infrastructure/receiving-quarantine-command-evidence.repository.ts",
+        "server/modules/procurement/application/receiving.service.ts",
+        "server/modules/procurement/application/receipt-cost-queue.service.ts"
       ]
     },
     {
@@ -72,7 +75,8 @@
         "lot/movement commit",
         "costing",
         "adjustments",
-        "reconciliation"
+        "reconciliation",
+        "typed evidence: physical receipt commit/replay and receipt cost queue"
       ],
       "implementationModules": [
         "inventory"
@@ -80,26 +84,39 @@
       "auditStartingPoints": [
         "server/modules/inventory/infrastructure/quantity-ledger.repository.ts",
         "server/modules/inventory/infrastructure/cost-reconciliation-report.repository.ts",
-        "server/modules/inventory/infrastructure/receipt-correction.repository.ts"
+        "server/modules/inventory/infrastructure/receipt-correction.repository.ts",
+        "server/modules/procurement/application/receiving.service.ts",
+        "server/modules/procurement/application/receipt-cost-queue.service.ts"
       ]
     },
     {
       "owner": "wms",
       "domain": "WMS Inbound",
-      "status": "planned",
+      "status": "pilot",
       "scope": [
         "receiving",
         "inspection",
         "putaway",
-        "reversal"
+        "reversal",
+        "typed evidence: physical receipt commit/replay and receipt cost queue",
+        "exact receipt counts and stock movement lineage",
+        "recorded cost attempt versus physical receipt"
       ],
       "implementationModules": [
         "warehouse",
-        "wms"
+        "wms",
+        "procurement",
+        "inventory",
+        "operations"
       ],
       "auditStartingPoints": [
         "server/modules/inventory/infrastructure/putaway-receipt.repository.ts",
-        "server/modules/procurement/infrastructure/shipment-receipt-custody.repository.ts"
+        "server/modules/procurement/infrastructure/shipment-receipt-custody.repository.ts",
+        "server/modules/procurement/application/receiving.service.ts",
+        "server/modules/procurement/application/receipt-cost-queue.service.ts",
+        "server/modules/procurement/receiving-diagnostic.api.ts",
+        "server/modules/inventory/receiving-diagnostic.api.ts",
+        "server/modules/operations/application/receiving-diagnostic.service.ts"
       ]
     },
     {

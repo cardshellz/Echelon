@@ -26,10 +26,23 @@ export function emitWorkflowEvent(event: WorkflowEvent): void {
     logger.warn("workflow_event.rejected", sanitizedContext);
     return;
   }
+  // Structured identity fields must agree; a well-formed but unrelated ID is
+  // not trustworthy correlation evidence. No rejected field is serialized.
+  const data = checked.data;
+  const mismatchedReceipt = data.workflow === "procurement.receiving" &&
+    !data.operationId.endsWith(`:${data.receivingOrderId}`);
+  const mismatchedShipment = data.owner === "oms" && "shipmentId" in data &&
+    data.operationId !== `shipstation-push:${data.shipmentId}`;
+  if (mismatchedReceipt || mismatchedShipment) {
+    logger.warn("workflow_event.rejected", sanitizedContext);
+    return;
+  }
   logger.info(checked.data.event, {
     ...sanitizedContext,
     ...checked.data,
-    workflowId: "wms.order:" + checked.data.orderId,
+    workflowId: checked.data.workflow === "wms.order"
+      ? "wms.order:" + checked.data.orderId
+      : "procurement.receiving:" + checked.data.receivingOrderId,
     ...workflowObserverBuild(),
   });
 }

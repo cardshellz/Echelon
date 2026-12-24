@@ -43,6 +43,22 @@ describe("versioned workflow event contract", () => {
     expect(workflowEventSchema.safeParse({...shipment,event:"oms.shipment.local_linkage_committed",
       outcome:"committed",linkageKind:"queued"}).success).toBe(true);
   });
+  it("identifies physical receipt evidence separately from the observed cost queue without leaking money or actor", () => {
+    const sink=vi.spyOn(logger,"info").mockImplementation(()=>{});
+    const base={version:1,workflow:"procurement.receiving",owner:"procurement",receivingOrderId:51,
+      operationId:"receiving-cost:51",attemptId:event.attemptId,event:"procurement.receiving.cost_queue_observed",
+      outcome:"observed",state:"retry_required",requestCount:1,requestsWithRecordedAttempt:1} as const;
+    emitWorkflowEvent(base);
+    expect(sink).toHaveBeenCalledWith("procurement.receiving.cost_queue_observed",expect.objectContaining({workflowId:"procurement.receiving:51",state:"retry_required"}));
+    expect(workflowEventSchema.safeParse({...base,outcome:"committed"}).success).toBe(false);
+    expect(workflowEventSchema.safeParse({...base,actorId:"private",unitCost:1234}).success).toBe(false);
+    expect(workflowEventSchema.safeParse({...base,operationId:"receiving-close:51"}).success).toBe(false);
+    const rejected=vi.spyOn(logger,"warn").mockImplementation(()=>{});
+    emitWorkflowEvent({...base,operationId:"receiving-cost:52"});
+    expect(sink).toHaveBeenCalledOnce();
+    expect(rejected).toHaveBeenCalledWith("workflow_event.rejected",expect.anything());
+    expect(JSON.stringify(rejected.mock.calls)).not.toContain("receiving-cost:52");
+  });
   it("keeps a stable operation across independently identified attempts", () => {
     const retry = { ...event, attemptId: "00000000-0000-4000-8000-000000000003" };
     expect(workflowEventSchema.parse(retry).operationId).toBe(event.operationId);

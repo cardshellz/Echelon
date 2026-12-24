@@ -8,13 +8,13 @@ import { custodyRequestSchemas, type CustodyAction } from "@shared/procurement/r
 import { settleQuarantineDisposition } from "../purchasing/quarantine-disposition";
 import { readCommandAuthorityActor } from "../../identity/command-authority.api";
 import type { CommandAuthorityActor } from "../../identity/authority-contracts.api";
-import { assertCustodyResolution, assertReviewedCustodyConversion, custodyQuantities, reviewCustodyDeparture, ReceivingQuarantineError } from "../domain/receiving-quarantine";
+import { assertCustodyResolution, assertReviewedCustodyConversion, custodyQuantities, reviewCustodyDeparture, RECEIVING_DAMAGE_FILL_REVIEW_MESSAGE, ReceivingQuarantineError } from "../domain/receiving-quarantine";
 import { validateReceivingLocations } from "../infrastructure/receiving-close-integrity.repository";
 import { lockReceivingCustodyFence } from "./receiving-custody-public";
 import type { ReceivingQuarantineReceivingPort } from "./receiving-quarantine-receiving.port";
 import {
   assertPhysicalHoldingLocation, canResolveCustody, custodyCapability, insertCustodyAcceptance, insertCustodyObservation, listCustodyObservations,
-  projectCustodyObservation, readCustodyAcceptance, readCustodyObservation, readCustodyReceipt, readReceiptCustodyPresence,
+  projectCustodyObservation, readCustodyAcceptance, readCustodyObservation, readCustodyReceipt, readReceiptCustodyPresence, readReceiptDamagePresence,
   recordCustodyDisposition, reserveCustodyDispositionId, type CustodyTransaction,
 } from "../infrastructure/receiving-quarantine.repository";
 
@@ -39,15 +39,17 @@ export async function readReceivingQuarantineView(tx: CustodyTransaction, receiv
   const receipt = await readCustodyReceipt(tx, receivingOrderId);
   const rows = await listCustodyObservations(tx, receivingOrderId);
   const history = rows.length > 0 || await readReceiptCustodyPresence(tx, receivingOrderId);
+  const unresolvedDamage = await readReceiptDamagePresence(tx, receivingOrderId);
   const observations = [];
   for (const row of rows) observations.push(await projectCustodyObservation(tx, row, actor));
   return receivingQuarantineViewSchema.parse({
     receivingOrderId, warehouseId: receipt.warehouseId,
     canRecord: custodyCapability(actor.permissions.includes("inventory:adjust") && receipt.warehouseId !== null && receipt.status !== "cancelled",
       "Select a warehouse on an active receipt. Recording custody requires inventory adjustment permission."),
-    canAcceptAll: custodyCapability(actor.permissions.includes("inventory:adjust") && !history
+    canAcceptAll: custodyCapability(actor.permissions.includes("inventory:adjust") && !history && !unresolvedDamage
       && ["draft","open","receiving","verified"].includes(receipt.status),
-      history ? "This receipt has quarantine history. Review accepted quantities individually." : "The receipt must be editable and you need inventory adjustment permission."),
+      history ? "This receipt has quarantine history. Review accepted quantities individually."
+        : unresolvedDamage ? RECEIVING_DAMAGE_FILL_REVIEW_MESSAGE : "The receipt must be editable and you need inventory adjustment permission."),
     observations,
   });
 }

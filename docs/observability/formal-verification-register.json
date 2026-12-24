@@ -142,6 +142,28 @@
             }
           ],
           "remainingProof": "Prove lot-cost revision and valuation across pick, conversion, return and reversal; validate representative deployed stock evidence."
+        },
+        {
+          "invariant": "Physical receipt and durable cost request commit together; cost retry never receives stock again, and cost queue unavailability cannot masquerade as an empty observation.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/procurement/__tests__/integration/receiving-cost-application.integration.test.ts",
+              "caseName": "commits physical receipt and a durable pending cost request when AP audit fails, then retries without receiving twice"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/procurement/__tests__/integration/receiving-cost-application.integration.test.ts",
+              "caseName": "reports queue read failure as unconfirmed, not an observed empty queue"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/receipt-cost/ReceiptCostRecovery.tla",
+              "configuration": "verification/receipt-cost/ReceiptCostRecovery.cfg",
+              "caseName": "DurableRequestWithReceipt"
+            }
+          ],
+          "remainingProof": "Verify exact actual approved receipt, stock and valuation reconciliation against authorized deployed data, without duplicate receipt or payment."
         }
       ]
     },
@@ -169,6 +191,23 @@
             }
           ],
           "remainingProof": "Fault-inject physical count, receipt creation, close, quarantine, putaway and landed-cost reconciliation through a connected ordinary receiving workflow."
+        },
+        {
+          "invariant": "Fill uncounted cannot invent accepted quantities for a damaged receipt pending custody review; commit validates the current damage evidence and reviewed version.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/procurement/__tests__/integration/receiving-unit-integrity.integration.test.ts",
+              "caseName": "rechecks damage committed while a reviewed Fill uncounted command waits on the graph"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/receiving/FillUncounted.tla",
+              "configuration": "verification/receiving/FillUncounted.cfg",
+              "caseName": "NoFabricatedAcceptedCount"
+            }
+          ],
+          "remainingProof": "Connected receiving count, damage and quarantine review without forcing stock; verify exact ordinary workflow and authorized deployment."
         }
       ]
     },
@@ -402,6 +441,22 @@
             }
           ],
           "remainingProof": "Independent AI/human review of a synthetic reference against the exact deployed revision plus role denial, redaction and source provenance."
+        },
+        {
+          "invariant": "Receipt evidence distinguishes exact linked movements, contradictory and historical linkage, frozen pack quantities and recorded cost attempts; projection never discloses private cost and supplier or operator values.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/receiving-diagnostic.integration.test.ts",
+              "caseName": "reports contradictory receipt and line links without borrowing stock evidence"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/receiving-diagnostic.integration.test.ts",
+              "caseName": "keeps frozen quantities, exact linked movement and last cost attempt distinct without exposing private values"
+            }
+          ],
+          "remainingProof": "Review connected evidence with both access permissions and compare exact release to receipt owner; no inferred current custody or amount."
         }
       ]
     },

@@ -106,3 +106,19 @@ in depth; it cannot prove all arbitrary unlabeled private values have been
 identified. Do not emit raw credentials, provider response bodies, arbitrary
 payloads or unreviewed personally identifying fields. Use the versioned
 workflow event contract and bounded owner evidence in AI-facing exports.
+### Receiving close and cost queue pilot
+
+Physical receipt recognition has its own typed **committed** observation after
+the owner transaction returns. A closed receipt replay is separately labeled
+**replayed** and never claims a second stock movement. Closing and later manual
+or automatic cost attempts share the stable receiving order identity but have
+separate operation identities. The cost queue event reports only the owner's
+observed state, request count and number of requests with recorded attempt evidence; a retry requirement
+does not erase the physical receipt. An exception in post-commit work is
+unconfirmed follow-up, not a rolled-back receipt. No actor, SKU, amounts,
+raw notes, error text or provider results are exposed. This is a pilot of
+receipt close/cost queue, not every procurement or inventory costing path.
+
+### Exact receiving receipt evidence
+
+The Technical Audit receipt lane reads `GET /api/operations/diagnostics/receiving/:receiptId` only with Operations View, Technical View, Purchasing View and Inventory View. Procurement owns recorded physical receipt lines and durable cost requests/last recorded attempts; Inventory owns exact receipt-linked stock movements. Operations reads these projections in a bounded read-only repeatable-read snapshot. Each list is capped at 100 records and partial coverage is explicit. Frozen pack factors produce decimal-string base-piece counts; missing legacy factors remain unknown, and missing line linkage is reported without guessing attribution; conflicting receipt/line links make exact stock evidence partial. This is recorded receipt evidence, not current custody, valuation completion or carrier/provider acceptance. No amounts, SKU text, operator identities, notes, raw cost results or mutation endpoints are exposed. The AI export distinguishes observed, not requested, not found, unavailable and denied; failed or unauthorized refreshes never export cached evidence as current.

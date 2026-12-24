@@ -451,6 +451,14 @@ run.sequential("real receiving custody commands and normal inventory recognition
     const next = await success("prepare-acceptance", id, await acceptanceBody(source.order.id, 2));
     expect(next.acceptance!.receivingOrderId).toBe(source.order.id);
   });
+  it("disables Fill uncounted when raw damaged counts need quarantine review even without custody history", async () => {
+    const source = await receipt();
+    await harness.receiving.updateLine(source.line.id, { receivedQty: 0, damagedQty: 2,
+      expectedUnitVersion: receivingUnitVersion(source.line) }, ACTOR);
+    const view = await harness.database.transaction(tx => readView(tx, source.order.id, ACTOR));
+    expect(view.observations).toHaveLength(0);
+    expect(view.canAcceptAll).toEqual({ allowed:false, reason:"Review accepted and held quantities in quarantine before filling uncounted receipt lines." });
+  });
   it("creates normal acceptance after source close and exposes its origin on the target receipt", async () => {
     const source = await unknown();
     await harness.receiving.close(source.order.id, ACTOR);

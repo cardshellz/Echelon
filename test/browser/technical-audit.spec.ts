@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 import { staffAuthorityFixture } from "./fixtures/staff-authority.fixture";
 
-async function mount(page: Page, technical: boolean, controlTowerView=true) {
+async function mount(page: Page, technical: boolean, controlTowerView = true, receiving = false) {
   const requests: string[] = [], writes: string[] = [];
   await page.routeWebSocket("**/ws", socket => socket.close());
   await page.route("**/__technical-audit**", route => route.fulfill({contentType:"text/html",
@@ -18,7 +18,7 @@ async function mount(page: Page, technical: boolean, controlTowerView=true) {
     const zero = {attention:0,inProgress:0,waiting:0,resolved:0};
     const domains = {oms:0,wms:0,shipping:0,inventory:0,procurement:0};
     const payloads: Record<string, unknown> = {
-      "/api/auth/me": staffAuthorityFixture({user:{id:"audit-user",username:"audit",role:"admin"},permissions:[...(controlTowerView ? ["operations:view"] : []), ...(technical ? ["operations:view_technical","orders:view","picking:view","inventory:view","shipments:view"] : [])],systemRoles:["admin"]}),
+      "/api/auth/me": staffAuthorityFixture({user:{id:"audit-user",username:"audit",role:"admin"},permissions:[...(controlTowerView ? ["operations:view"] : []), ...(technical ? ["operations:view_technical","orders:view","picking:view","inventory:view","shipments:view", ...(receiving ? ["purchasing:view"] : [])] : [])],systemRoles:["admin"]}),
       "/api/operations/control-tower/v2/groups": {generatedAt:"2026-12-22T00:00:00Z",totalGroups:0,totalAffectedRecords:0,viewCounts:zero,viewAffectedRecords:zero,domainCounts:domains,domainAffectedRecords:domains,groups:[],nextCursor:null},
       "/api/operations/control-tower/v2/flow-overview": {status:"pending",stale:false,staleAfterMinutes:10,snapshot:null,lastAttempt:null},
       "/api/operations/control-tower/v2/sources": {generatedAt:"2026-12-22T00:00:00Z",staleAfterMinutes:10,sources:[]},
@@ -130,4 +130,43 @@ test("AI evidence distinguishes missing, loading, denied, empty and failed refre
   await expect.poll(async () => (await downloadedEvidence(page)).orderEvidence.picking.status).toBe("not_authorized");
   const denied = await downloadedEvidence(page);
   expect(denied.orderEvidence.picking).toMatchObject({status:"not_authorized",data:null,lastSuccessfulReadAt:null});
+});
+
+test("receiving evidence is exact, read only, scoped, and does not export stale results", async ({page}) => {
+  const requests = await mount(page, true, true, true);
+  const endpoint = "**/api/operations/diagnostics/receiving/50";
+  await page.route(endpoint, route => route.fulfill({json:{
+    schemaVersion:1,workflow:"procurement.receiving",observedAt:"2026-12-22T00:00:00Z",observerBuild:{sourceCommit:"abc1234",releaseVersion:"v1"},
+    receipt:{id:50,status:"closed",closedAt:"2026-12-22T00:00:00Z"},lines:[{lineId:60,variantId:10,expectedVariantQuantity:525,receivedVariantQuantity:525,damagedVariantQuantity:0,reversedVariantQuantity:0,receivedBasePieces:"525000"}],
+    movements:[{transactionId:90,lineId:60,kind:"receipt",variantQuantityDelta:525,lotId:500,voided:false}],
+    costRequests:[{requestId:"9007199254740993",purchaseOrderLineId:101,latestAttemptId:"9007199254740998",recordedState:"applied"}],
+    unlinkedMovementObserved:true,coverage:{legacyUnlinkedMovements:"not_covered",supplierCostValuation:"not_covered"}
+  }}));
+  await page.getByRole("button",{name:"Technical Audit"}).click();
+  await expect(page.getByText("1 code modules")).toBeVisible();
+  expect((await downloadedEvidence(page)).receivingEvidence.receipt.status).toBe("not_requested");
+  await page.getByLabel("Receiving order ID").fill("50");
+  await page.getByRole("button",{name:"Inspect receipt"}).click();
+  await expect(page.getByText("525000 received base pieces",{exact:false})).toBeVisible();
+  await expect(page.getByText("Unlinked legacy movement exists",{exact:false})).toBeVisible();
+  await expect(page.getByText("Request 9007199254740993",{exact:false})).toContainText("applied");
+  expect((await downloadedEvidence(page)).receivingEvidence.receipt).toMatchObject({status:"observed",data:{receipt:{id:50},costRequests:[{requestId:"9007199254740993",recordedState:"applied"}]}});
+  await page.route(endpoint, route => route.fulfill({status:404,body:"synthetic-private-not-found"}));
+  await page.getByRole("button",{name:"Inspect receipt"}).click();
+  await expect(page.getByText("Receipt not found.")).toBeVisible();
+  expect((await downloadedEvidence(page)).receivingEvidence.receipt).toMatchObject({status:"not_found",data:null});
+  await page.route(endpoint, route => route.fulfill({status:403,body:"synthetic-private-denial"}));
+  await page.getByRole("button",{name:"Inspect receipt"}).click();
+  await expect(page.getByText("Receiving evidence not authorized.")).toBeVisible();
+  const denied = await downloadedEvidence(page);
+  expect(denied.receivingEvidence.receipt).toMatchObject({status:"not_authorized",data:null,lastSuccessfulReadAt:null});
+  expect(JSON.stringify(denied)).not.toContain("synthetic-private");
+  expect(requests.writes).toEqual([]);
+});
+
+test("technical permission alone does not expose receiving data without purchasing", async ({page}) => {
+  const state = await mount(page, true);
+  await page.getByRole("button",{name:"Technical Audit"}).click();
+  await expect(page.getByRole("heading",{name:"Exact receiving receipt evidence"})).toHaveCount(0);
+  expect(state.requests.some(path => path.includes("/diagnostics/receiving/"))).toBe(false);
 });

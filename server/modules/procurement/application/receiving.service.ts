@@ -34,7 +34,7 @@ import { PoDirectCustodySourceError } from "../domain/po-direct-receipt-custody"
 import { ShipmentReceiptCoverageError } from "./receiving-shipment-coverage";
 import { insertAuditEventSql } from "../../../infrastructure/transactional-audit";
 import { receivingQuarantineSourceVersion } from "./receiving-quarantine-receiving.port";
-import { ReceivingQuarantineError } from "../domain/receiving-quarantine";
+import { RECEIVING_DAMAGE_FILL_REVIEW_MESSAGE, ReceivingQuarantineError } from "../domain/receiving-quarantine";
 import type {
   ReviewQuarantineIntakeInput, ReviewedQuarantineIntake, PrepareReceivingQuarantineAcceptanceInput,
   PreparedReceivingQuarantineAcceptance,
@@ -79,6 +79,8 @@ import {
   summarizePurchaseReconciliation,
 } from "./receiving-orchestration.service";
 import { logger } from "../../../platform/observability/logger";
+import { emitWorkflowEvent, newWorkflowAttemptId } from "../../../platform/observability/workflow-events";
+import type { ReceiptCostQueueResult } from "./receipt-cost-queue.service";
 
 interface InventoryCore {
   receiveInventory(params: {
@@ -1805,6 +1807,9 @@ export class ReceivingService {
   private async replayClosedReceipt(order: { id: number }) {
     const lines = await this.storage.getReceivingLines(order.id);
     const costReconciliation = await readReceiptCostOutcome(this.db, order.id);
+    emitWorkflowEvent({ version: 1, workflow: "procurement.receiving", owner: "procurement",
+      event: "procurement.receiving.close_receipt_replayed", outcome: "replayed",
+      receivingOrderId: order.id, operationId: `receiving-close:${order.id}`, attemptId: newWorkflowAttemptId() });
     return { ...this.buildCloseResult(order, lines), replayed: true, costReconciliation };
   }
 
@@ -2287,42 +2292,73 @@ export class ReceivingService {
         expressPutawayProductIds: Array.from(expressPutawayProductIds),
       });
     const afterCommit = async () => {
-      for (const effect of postCommitInventoryEffects) {
-        await effect();
-      }
-
-      // Queue channel publication only after the inventory/receiving transaction
-      // commits. The durable inventory ledger remains authoritative if a channel
-      // enqueue fails and the operator-visible sync monitor can retry it.
-      for (const variantId of Array.from(receivedVariantIds)) {
-        this.channelSync.queueSyncAfterInventoryChange(variantId).catch((err: any) =>
-          logger.warn("procurement.receiving_service", { message: `[ChannelSync] Post-receive sync failed for variant ${variantId}:`, error: err }),
-        );
-      }
-
-      for (const entry of reconciliations) {
-        if (entry.required) await this.purchasing?.afterReceivingOrderClosed?.(entry);
-      }
-      // Spec D, Part 2: receive-time validation warnings. Advisory only —
-      // evaluation or persistence failures must never fail the close.
-      if (this.receiveWarningEvaluator && this.receiveWarningReporter) {
-        try {
-          const warnings = await this.receiveWarningEvaluator.evaluateOrder(orderId);
-          if (warnings.length > 0) {
-            await this.receiveWarningReporter({
-              receivingOrderId: orderId,
-              purchaseOrderId: updated.purchaseOrderId ?? null,
-              warnings,
-              userId,
-            });
-          }
-        } catch (warningError) {
-          logger.warn("procurement.receiving_service", { message: `[Receiving] Validation warning evaluation failed for receiving order ${orderId}:`, detail: warningError });
+      // The physical receipt and inventory/PO evidence have already committed.
+      // Downstream effects and cost reconciliation can still be pending.
+      const eventContext = {version:1 as const,workflow:"procurement.receiving" as const,owner:"procurement" as const,
+        receivingOrderId:orderId,operationId:`receiving-close:${orderId}`,attemptId:newWorkflowAttemptId()};
+      emitWorkflowEvent({...eventContext,event:"procurement.receiving.close_receipt_observed",outcome:"committed"});
+      try {
+        for (const effect of postCommitInventoryEffects) {
+          await effect();
         }
+
+        // Queue channel publication only after the inventory/receiving transaction
+        // commits. The durable inventory ledger remains authoritative if a channel
+        // enqueue fails and the operator-visible sync monitor can retry it.
+        for (const variantId of Array.from(receivedVariantIds)) {
+          this.channelSync.queueSyncAfterInventoryChange(variantId).catch((err: any) =>
+            logger.warn("procurement.receiving_service", { message: `[ChannelSync] Post-receive sync failed for variant ${variantId}:`, error: err }),
+          );
+        }
+
+        for (const entry of reconciliations) {
+          if (entry.required) await this.purchasing?.afterReceivingOrderClosed?.(entry);
+        }
+        // Spec D, Part 2: receive-time validation warnings. Advisory only —
+        // evaluation or persistence failures must never fail the close.
+        if (this.receiveWarningEvaluator && this.receiveWarningReporter) {
+          try {
+            const warnings = await this.receiveWarningEvaluator.evaluateOrder(orderId);
+            if (warnings.length > 0) {
+              await this.receiveWarningReporter({
+                receivingOrderId: orderId,
+                purchaseOrderId: updated.purchaseOrderId ?? null,
+                warnings,
+                userId,
+              });
+            }
+          } catch (warningError) {
+            logger.warn("procurement.receiving_service", { message: `[Receiving] Validation warning evaluation failed for receiving order ${orderId}:`, detail: warningError });
+          }
+        }
+        return { replayed: false, ...result, costReconciliation: await this.retryCosts(orderId, userId) };
+      } catch (error) {
+        emitWorkflowEvent({...eventContext,event:"procurement.receiving.followup_unconfirmed",outcome:"pending"});
+        throw error;
       }
-      return { replayed: false, ...result, costReconciliation: await this.retryCosts(orderId, userId) };
     };
     return { review, result, afterCommit };
+  }
+
+  private async observeReceiptCostQueue(orderId: number, work: () => Promise<ReceiptCostQueueResult>) {
+    const context = {version:1 as const,workflow:"procurement.receiving" as const,owner:"procurement" as const,
+      receivingOrderId:orderId,operationId:`receiving-cost:${orderId}`,attemptId:newWorkflowAttemptId()};
+    try {
+      const result = await work();
+      // The queue owner returns retry_required with no requests on read failure;
+      // this is not an observed empty queue or an observed request outcome.
+      if (result.state==="retry_required" && result.requests.length===0) {
+        emitWorkflowEvent({...context,event:"procurement.receiving.cost_queue_unconfirmed",outcome:"pending"});
+      } else {
+        emitWorkflowEvent({...context,event:"procurement.receiving.cost_queue_observed",outcome:"observed",
+          state:result.state,requestCount:result.requests.length,
+          requestsWithRecordedAttempt:result.requests.filter(request=>request.attemptRecorded).length});
+      }
+      return result;
+    } catch (error) {
+      emitWorkflowEvent({...context,event:"procurement.receiving.cost_queue_unconfirmed",outcome:"pending"});
+      throw error;
+    }
   }
 
   async retryCosts(orderId: number, userId: string | null) {
@@ -2330,7 +2366,7 @@ export class ReceivingService {
     const receipt = await this.storage.getReceivingOrderById(orderId);
     if (!receipt) throw new ReceivingError("Receiving order not found", 404);
     if (receipt.status !== "closed") throw new ReceivingError("Cost retry requires a completed physical receipt", 409);
-    return processReceiptCostRequests(this.db, orderId, this.receiptCostReconciler, userId || "system:receiving", this.clock);
+    return this.observeReceiptCostQueue(orderId, () => processReceiptCostRequests(this.db, orderId, this.receiptCostReconciler, userId || "system:receiving", this.clock));
   }
 
   /** Scheduler-only entry point: one durable request, no stock/source override.
@@ -2339,7 +2375,7 @@ export class ReceivingService {
     if (!Number.isSafeInteger(orderId) || orderId <= 0 || !Number.isSafeInteger(requestId) || requestId <= 0) {
       throw new ReceivingError("Automatic receipt cost identifiers are invalid", 400);
     }
-    return processReceiptCostRequests(this.db, orderId, this.receiptCostReconciler, RECEIPT_COST_RECOVERY_ACTOR, this.clock, requestId);
+    return this.observeReceiptCostQueue(orderId, () => processReceiptCostRequests(this.db, orderId, this.receiptCostReconciler, RECEIPT_COST_RECOVERY_ACTOR, this.clock, requestId));
   }
 
   async completeAllLines(orderId: number, input: unknown, actorId?: string | null) {
@@ -2350,6 +2386,12 @@ export class ReceivingService {
       await assertNoReceivingCustodyHistory(tx, { receivingOrderId: orderId });
       const lines = await this.storage.getReceivingLines(orderId, tx);
       if (!lines.length) throw new ReceivingError("No lines found for this order", 404);
+      // A raw damage count is physical evidence, even before a quarantine
+      // observation exists. Filling accepted counts from expectations would
+      // manufacture good goods for a receipt whose counts require review.
+      if (lines.some(line => line.damagedQty > 0)) {
+        throw new ReceivingQuarantineError("RECEIVING_DAMAGE_CUSTODY_REQUIRED", RECEIVING_DAMAGE_FILL_REVIEW_MESSAGE);
+      }
       const supplied = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : {};
       if (Object.keys(supplied).some((key) => key !== "expectedUnitVersions") || !Array.isArray(supplied.expectedUnitVersions) || supplied.expectedUnitVersions.length !== lines.length) {
         throw new ReceivingError("Refresh and review all current receipt lines before completing their counts.", 409, { code: "RECEIVING_UNIT_VERSION_REQUIRED" });

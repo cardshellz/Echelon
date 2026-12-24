@@ -26,6 +26,8 @@ const ALLOWED_OPERATIONS_ENTRYPOINTS = new Set([
   "projection-runner.api.ts",
   "legacy-overview.api",
   "legacy-overview.api.ts",
+  "receiving-diagnostic.api",
+  "receiving-diagnostic.api.ts",
 ]);
 
 const OPERATIONS_TABLES = [
@@ -205,11 +207,15 @@ describe("CT-2 Priority 15 Control Tower CI-03 internal API boundaries & Priorit
       "./legacy-overview.api",
     ]);
 
-    for (const pureFacade of ["projection-runner.api.ts", "legacy-overview.api.ts"]) {
+    for (const pureFacade of ["projection-runner.api.ts", "legacy-overview.api.ts", "receiving-diagnostic.api.ts"]) {
       const source = readFileSync(resolve(OPERATIONS_DIR, pureFacade), "utf8");
       const specifiers = collectModuleSpecifiers(resolve(OPERATIONS_DIR, pureFacade), source);
       expect(specifiers.some((s) => s.includes("db") || s.includes("routes"))).toBe(false);
     }
+
+    const receivingFacade = readFileSync(resolve(OPERATIONS_DIR, "receiving-diagnostic.api.ts"), "utf8");
+    expect(collectModuleSpecifiers(resolve(OPERATIONS_DIR, "receiving-diagnostic.api.ts"), receivingFacade)).toEqual(["./application/receiving-diagnostic.service"]);
+    expect(receivingFacade).toContain("export { readReceivingDiagnostic }");
 
     expect(CONTROL_TOWER_DOMAINS).toEqual(["oms", "wms", "shipping", "inventory", "procurement"]);
     expect(parseControlTowerFilters({ domain: "wms", limit: "25" })).toEqual({

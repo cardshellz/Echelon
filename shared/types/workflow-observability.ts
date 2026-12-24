@@ -13,6 +13,11 @@ export const workflowEventNames = [
   "oms.shipment.provider_response_observed",
   "oms.shipment.provider_response_unconfirmed",
   "oms.shipment.local_linkage_committed",
+  "procurement.receiving.close_receipt_observed",
+  "procurement.receiving.close_receipt_replayed",
+  "procurement.receiving.followup_unconfirmed",
+  "procurement.receiving.cost_queue_observed",
+  "procurement.receiving.cost_queue_unconfirmed",
 ] as const;
 export const positiveWorkflowId = z.number().int().positive().max(2147483647);
 export const pickingOperationKey = z.string().regex(/^wms-(pick|unpick):[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/);
@@ -101,8 +106,35 @@ const publicationLinked = shipmentPublication.extend({
   providerOrderId: positiveWorkflowId,
   linkageKind: z.enum(["queued", "adopted"]),
 }).strict();
+const receivingPublication = workflowEventEnvelopeSchema.extend({
+  workflow: z.literal("procurement.receiving"),
+  owner: z.literal("procurement"),
+  receivingOrderId: positiveWorkflowId,
+  operationId: z.string().regex(/^receiving-(?:close|cost):[1-9][0-9]{0,9}$/),
+});
+const receiptClose = receivingPublication.extend({operationId:z.string().regex(/^receiving-close:[1-9][0-9]{0,9}$/)});
+const receiptCosts = receivingPublication.extend({operationId:z.string().regex(/^receiving-cost:[1-9][0-9]{0,9}$/)});
+const receiptCloseObserved = receiptClose.extend({
+  event: z.literal("procurement.receiving.close_receipt_observed"), outcome: z.literal("committed"),
+}).strict();
+const receiptCloseReplayed = receiptClose.extend({
+  event: z.literal("procurement.receiving.close_receipt_replayed"), outcome: z.literal("replayed"),
+}).strict();
+const receiptFollowupUnconfirmed = receiptClose.extend({
+  event: z.literal("procurement.receiving.followup_unconfirmed"), outcome: z.literal("pending"),
+}).strict();
+const receiptCostQueueObserved = receiptCosts.extend({
+  event: z.literal("procurement.receiving.cost_queue_observed"), outcome: z.literal("observed"),
+  state:z.enum(["applied","review_required","retry_required","not_applicable"]),
+  requestCount:z.number().int().nonnegative().safe(),
+  requestsWithRecordedAttempt:z.number().int().nonnegative().safe(),
+}).strict();
+const receiptCostQueueUnconfirmed = receiptCosts.extend({
+  event: z.literal("procurement.receiving.cost_queue_unconfirmed"), outcome: z.literal("pending"),
+}).strict();
 export const workflowEventSchema = z.discriminatedUnion("event", [
   receipt, followupStart, followupCompleted, followupPending, replenish,
   publicationSnapshot, publicationRefused, publicationResponse, publicationUnconfirmed, publicationLinked,
+  receiptCloseObserved, receiptCloseReplayed, receiptFollowupUnconfirmed, receiptCostQueueObserved, receiptCostQueueUnconfirmed,
 ]);
 export type WorkflowEvent = z.infer<typeof workflowEventSchema>;

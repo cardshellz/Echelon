@@ -9,6 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useAuth } from "@/lib/auth";
 import { compareObserverRevisions, type TechnicalAuditCatalog, type TechnicalAuditRuntime } from "@shared/types/technical-audit";
 import type { ShortPickReviewEvidence } from "@shared/types/short-pick-review-evidence";
+import type { ReceivingDiagnosticEvidence } from "@shared/types/receiving-diagnostic";
 import { AuditReadError, auditLane } from "./technicalAuditExport";
 
 async function read<T>(url: string): Promise<T> {
@@ -40,14 +41,20 @@ export default function TechnicalAuditPanel() {
   const canView = hasPermission("operations", "view") && hasPermission("operations", "view_technical");
   const canPick = hasPermission("orders", "view") && hasPermission("picking", "view") && hasPermission("inventory", "view");
   const canShip = hasPermission("orders", "view") && hasPermission("shipments", "view");
+  const canReceive = hasPermission("purchasing","view") && hasPermission("inventory","view");
   const [module, setModule] = useState("orders");
   const [routeFilter, setRouteFilter] = useState("");
   const [input, setInput] = useState("");
   const [orderId, setOrderId] = useState<string | null>(null);
+  const [receiptInput,setReceiptInput]=useState("");
+  const [receiptId,setReceiptId]=useState<string|null>(null);
   const catalog = useQuery({ queryKey: ["technical-audit-catalog"], queryFn: () => read<TechnicalAuditCatalog>("/api/operations/technical-audit/catalog"), enabled: canView, staleTime: 60_000, retry: false });
   const runtime = useQuery({ queryKey: ["technical-audit-runtime"], queryFn: () => read<TechnicalAuditRuntime>("/api/operations/technical-audit/runtime"), enabled: canView, retry: false });
   const picking = useQuery({ queryKey: ["technical-audit-picking", orderId], queryFn: () => read<PickingEvidence>(`/api/operations/diagnostics/picking/${orderId}`), enabled: canView && canPick && !!orderId, retry: false });
   const shipping = useQuery({ queryKey: ["technical-audit-shipping", orderId], queryFn: () => read<ShipmentEvidence>(`/api/oms/ops/wms-orders/${orderId}/shipment-review`), enabled: canView && canShip && !!orderId, retry: false });
+  const receiving=useQuery({queryKey:["technical-audit-receiving",receiptId],queryFn:()=>read<ReceivingDiagnosticEvidence>(`/api/operations/diagnostics/receiving/${receiptId}`),
+    enabled:canView&&canReceive&&!!receiptId,retry:false});
+  const receiptLane=auditLane(receiving,!!receiptId,canView&&canReceive);
   if (!canView) return null;
   const currentModule = catalog.data?.modules.find(row => row.module === module);
   const routes = catalog.data?.routes.filter(row => row.owner === module &&
@@ -59,6 +66,11 @@ export default function TechnicalAuditPanel() {
   const catalogObserverComparison = runtimeLane.data?.observer.sourceCommitProvenance === "conflict" ? "mismatch" :
     compareObserverRevisions(catalogLane.data?.sourceCommit, runtimeLane.data?.observer.sourceCommit);
   const orderInputValid = /^[1-9][0-9]{0,9}$/.test(input) && Number(input) <= 2147483647;
+  const receiptInputValid=/^[1-9][0-9]{0,9}$/.test(receiptInput)&&Number(receiptInput)<=2147483647;
+  function loadReceipt(){
+    if(!receiptInputValid||!canReceive)return;
+    if(receiptId===receiptInput)void receiving.refetch();else setReceiptId(receiptInput);
+  }
   function loadOrder() {
     if (!orderInputValid) return;
     if (orderId === input) { if (canPick) void picking.refetch(); if (canShip) void shipping.refetch(); }
@@ -75,6 +87,7 @@ export default function TechnicalAuditPanel() {
           catalog: catalogLane, runtime: runtimeLane, catalogObserverComparison,
           orderEvidence: { wmsOrderId: orderId, picking: auditLane(picking, !!orderId, canView && canPick),
             shipment: auditLane(shipping, !!orderId, canView && canShip) },
+          receivingEvidence: {receivingOrderId:receiptId,receipt:receiptLane},
         })}>Download AI evidence (JSON)</Button>
       </div>
     </div>
@@ -176,6 +189,39 @@ export default function TechnicalAuditPanel() {
           <p className="text-sm">{shipping.data.order ? `${shipping.data.order.status} · manual hold ${shipping.data.order.manualHold ? "yes" : "no"} · edit lock ${shipping.data.order.editLocked ? "yes" : "no"}` : "Order not found"}</p>
           {shipping.data.truncated && <p role="alert">Shipment history truncated.</p>}
           {shipping.data.shipments.map(shipment => <div key={shipment.id} className="rounded-md border p-2 text-sm break-all">Shipment {shipment.id} · {shipment.status} · {shipment.shippingEngine ?? "unassigned"} · {shipment.requiresReview ? shipment.reviewReason ?? "Review required" : "No review flag"} · Held {shipment.held ? "yes" : "no"} · Tracking {shipment.hasTracking ? "yes" : "no"} · Shipped {shipment.hasShipped ? "yes" : "no"}</div>)}</div>)}
+      </div>}
+    </CardContent></Card>}
+    {canReceive && <Card><CardHeader><CardTitle>Exact receiving receipt evidence</CardTitle></CardHeader><CardContent className="space-y-3">
+      <p className="text-sm text-muted-foreground">Use the internal receiving order ID. Physical receipt, stock movement and cost attempts are separate evidence; inspecting the receipt cannot post or retry anything.</p>
+      <form className="flex flex-wrap gap-2 items-end" onSubmit={e=>{e.preventDefault();loadReceipt();}}>
+        <div className="space-y-1"><Label htmlFor="technical-receipt-id">Receiving order ID</Label>
+          <Input id="technical-receipt-id" inputMode="numeric" value={receiptInput} onChange={e=>setReceiptInput(e.target.value)}/></div>
+        <Button type="submit" disabled={!receiptInputValid}>Inspect receipt</Button>
+      </form>
+      {receiptId && <div className="space-y-2">
+        <p className="font-medium">Receiving #{receiptId}</p>
+        {receiptLane.status==="loading" ? <p>Loading receiving evidence…</p> : receiptLane.status==="not_found" ? <p role="alert">Receipt not found.</p> :
+         receiptLane.status==="not_authorized" ? <p role="alert">Receiving evidence not authorized.</p> :
+         receiptLane.status==="unavailable" ? <p role="alert">Receiving evidence unavailable.</p> : receiptLane.data && <>
+          <p className="text-sm">Receipt {receiptLane.data.receipt.status}; closed {receiptLane.data.receipt.closedAt??"not recorded"}.</p>
+          <p className="text-xs text-muted-foreground">Snapshot {receiptLane.data.observedAt} · {Object.entries(receiptLane.data.coverage).map(([key,value])=>`${key}: ${value}`).join(" · ")}</p>
+          <h3 className="font-medium">Recorded receipt lines</h3>
+          {receiptLane.data.lines.map(line=><div key={line.lineId} className="rounded-md border p-2 text-sm break-all">
+            Line {line.lineId} · variant {line.variantId??"unresolved"} · expected {line.expectedVariantQuantity} · received {line.receivedVariantQuantity} · damaged {line.damagedVariantQuantity} · reversed {line.reversedVariantQuantity} · {line.receivedBasePieces??"unknown"} received base pieces
+          </div>)}
+          <h3 className="font-medium">Exact linked stock movements</h3>
+          {receiptLane.data.movements.map(movement=><div key={movement.transactionId} className="rounded-md border p-2 text-sm break-all">
+            Transaction {movement.transactionId} · line {movement.lineId} · {movement.kind} · variant quantity {movement.variantQuantityDelta} · lot {movement.lotId??"unlinked"} · {movement.voided?"Voided":"Not voided"}
+          </div>)}
+          {receiptLane.data.movements.length===0 && <p className="text-sm text-muted-foreground">No linked movements returned; not proof of no inventory change.</p>}
+          {receiptLane.data.unlinkedMovementObserved && <p role="alert">Unlinked legacy movement exists; line attribution is not covered.</p>}
+          {receiptLane.data.inconsistentMovementLinkObserved && <p role="alert">Conflicting receipt and line linkage exists; exact stock evidence is partial.</p>}
+          <h3 className="font-medium">Cost request evidence</h3>
+          {receiptLane.data.costRequests.map(request=><div key={request.requestId} className="rounded-md border p-2 text-sm break-all">
+            Request {request.requestId} · PO line {request.purchaseOrderLineId} · {request.recordedState} · attempt {request.latestAttemptId??"not recorded"}
+          </div>)}
+          {receiptLane.data.costRequests.length===0 && <p className="text-sm text-muted-foreground">No cost requests returned; not proof of valuation completion.</p>}
+        </>}
       </div>}
     </CardContent></Card>}
     {catalog.data && <p className="text-xs text-muted-foreground">{catalog.data.limitations.join(" ")}</p>}
