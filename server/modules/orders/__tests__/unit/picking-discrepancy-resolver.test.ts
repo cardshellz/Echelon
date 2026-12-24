@@ -914,7 +914,7 @@ describe("PickingUseCases replen source-empty reporting", () => {
 
 describe("PickingUseCases post-pick replen context", () => {
   it("queues replen after a confirmed short pick without deducting inventory", async () => {
-    const pickLocation = { id: 1, code: "A-01", warehouseId: 1, isPickable: 1 };
+    const pickLocation = { id: 1, code: "A-01", warehouseId: 1, isPickable: 1, isActive: 1, locationType:"pick", cycleCountFreezeId:null };
     const beforeItem = makeItem({ status: "pending", pickedQuantity: 0, quantity: 2 });
     const updatedItem = {
       ...beforeItem,
@@ -963,6 +963,8 @@ describe("PickingUseCases post-pick replen context", () => {
         productId: 10,
         unitsPerVariant: 1,
       })),
+      getInventoryLevelsByProductVariantId: vi.fn(async () => [{warehouseLocationId:1,variantQty:0}]),
+      getAllWarehouseLocations: vi.fn(async () => [pickLocation]),
       getOrderById: vi.fn(async () => ({
         id: 900,
         orderNumber: "#900",

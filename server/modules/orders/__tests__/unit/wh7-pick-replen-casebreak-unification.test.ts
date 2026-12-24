@@ -463,7 +463,7 @@ describe("WH-7: Unified Pick, Replenishment & Single-Owner Inline Case-Break", (
 
   describe("5. Canonical Short-Pick Spot-Count Zeroing & Reserve Discrepancy Count", () => {
     it("zeroes phantom stock including this shorted order's canonical claim via reconcileCycleCountInventory without touching other orders", async () => {
-      const pickLocation = { id: 1, code: "A-01", warehouseId: 1, isPickable: 1, cycleCountFreezeId: null };
+      const pickLocation = { id: 1, code: "A-01", warehouseId: 1, isPickable: 1, isActive: 1, locationType:"pick", cycleCountFreezeId: null };
       // 5 physical in DB: 2 claimed by THIS shorted order (#901), 2 claimed by ANOTHER order (#902), 1 unreserved phantom
       const binState = { variantQty: 5, reservedQty: 4 };
       const insertedCounts: any[] = [];
@@ -526,7 +526,9 @@ describe("WH-7: Unified Pick, Replenishment & Single-Owner Inline Case-Break", (
       const storage = {
         getOrderById: vi.fn(async () => ({ id: 901, orderNumber: "#901", warehouseId: 1, assignedPickerId: "picker-1" })),
         getUser: vi.fn(async () => ({ id: "picker-1", username: "picker" })),
-        getProductVariantBySku: vi.fn(async () => ({ id: 101, sku: "SLV-P25", productId: 10 })),
+        getProductVariantById: vi.fn(async () => ({ id: 101, sku: "SLV-P25", productId: 10, isActive:true })),
+        getInventoryLevelsByProductVariantId: vi.fn(async () => [{warehouseLocationId:1,...binState}]),
+        getAllWarehouseLocations: vi.fn(async () => [pickLocation]),
         createPickingLog: vi.fn(async () => ({})),
         getAllWarehouseSettings: vi.fn(async () => [{ warehouseId: 1, postPickStatus: "ready_to_ship" }]),
         updateOrderProgress: vi.fn(async () => ({ id: 901, warehouseStatus: "exception" })),

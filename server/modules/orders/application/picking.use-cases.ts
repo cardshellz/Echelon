@@ -2885,6 +2885,19 @@ export class PickingUseCases {
     }
 
     const pickedQuantityDelta = effectivePickedQuantity - currentPickedQuantity;
+    // A zero-movement Short Pick does not run the ordinary stock pick resolver.
+    // Do not commit a new shortage against a stale explicit source assignment.
+    // Unassigned/non-inventory lines can still be shorted without a stock action.
+    const assignedLocation = beforeItem.location?.trim().toUpperCase();
+    if (status === "short" && pickedQuantityDelta === 0 && warehouseLocationId !== undefined
+      && assignedLocation && !["U", "UNASSIGNED"].includes(assignedLocation)
+      && beforeItem.inventoryTracking !== false && !isUnmappedOrderLine(beforeItem)) {
+      if (!await this.resolveShortPickTarget(beforeItem, orderForPick, warehouseLocationId)) {
+        throw new IntegrityError("The short-pick bin or SKU changed. Refresh the order before recording this shortage.", {
+          reason: "short_pick_source_changed", orderItemId: itemId, orderId: beforeItem.orderId,
+        });
+      }
+    }
     let pickDeductResult:
       | Awaited<ReturnType<PickingUseCases["_deductInventory"]>>
       | null = null;
@@ -3197,6 +3210,7 @@ export class PickingUseCases {
           warehouseLocationId,
           userId,
           operationKey: commandKey ? `${commandKey}:short-replen` : undefined,
+          commandKey,
         });
 
         if (queued) {
@@ -3492,49 +3506,70 @@ export class PickingUseCases {
     await backfillPlannedShipmentItemPickLocationInWms(db, params);
   }
 
+  /** A delayed committed short is evidence of prior work, not authority to
+   * release a reopened line's reservations or choose its current stock.
+   * This early check does not replace the physical owner's commit-time locks. */
+  private async isShortPickFollowupCurrent(item: OrderItem, order: Order | undefined, commandKey?: string): Promise<boolean> {
+    if (!commandKey) return true; // legacy synchronous internal path
+    const current = await this.storage.getOrderItemById(item.id);
+    const same = order != null && order.id === item.orderId && order.onHold !== 1
+      && order.orderEditOperationId == null && !["cancelled","shipped"].includes(order.warehouseStatus)
+      && current != null && current.status === "short" && current.orderId === item.orderId
+      && current.sku === item.sku && current.productId === item.productId
+      && current.catalogProductId === item.catalogProductId && current.inventoryTracking === item.inventoryTracking
+      && current.requiresShipping === item.requiresShipping
+      && current.location === item.location && current.quantity === item.quantity
+      && current.pickedQuantity === item.pickedQuantity && current.fulfilledQuantity === item.fulfilledQuantity
+      && current.shortReason === item.shortReason && !current.onHold;
+    if (!same) platformLogger.warn("orders.picking_use_cases", {
+      message: "Short-pick follow-up skipped because its committed line is no longer current.",
+      orderId: item.orderId, orderItemId: item.id, commandKey,
+    });
+    return same;
+  }
+
+  /** A short receipt is not permission to choose a different source. Reuse
+   * the ordinary picker identity/eligibility resolver for both follow-ups.
+   * No assigned bin or a changed/ambiguous source leaves the discrepancy
+   * for review; the already-committed short itself remains valid. */
+  private async resolveShortPickTarget(item: OrderItem, order: Order | undefined, warehouseLocationId?: number) {
+    const skip = (reason: string) => {
+      platformLogger.warn("orders.picking_use_cases", {
+        message: "Short-pick stock follow-up skipped because its assigned source is no longer valid.",
+        orderId: item.orderId, orderItemId: item.id, reason,
+      });
+      return null;
+    };
+    const assigned = item.location?.trim().toUpperCase();
+    if (!assigned || ["U", "UNASSIGNED"].includes(assigned) || !order?.warehouseId || order.id !== item.orderId) return skip("short_pick_no_exact_source");
+    try {
+      const resolved = await this.resolvePickTarget(item, Math.max(1, item.quantity - item.pickedQuantity), {
+        warehouseLocationId, warehouseId: order.warehouseId,
+      });
+      if (resolved.nonInventory) return skip("short_pick_non_inventory");
+      if (resolved.target.warehouseId !== order.warehouseId || resolved.variant.isActive === false
+        || !item.sku || resolved.variant.sku !== item.sku) return skip("short_pick_ineligible_source");
+      const location = resolved.locations.find(candidate => candidate.id === resolved.target.locationId);
+      return location ? { variant: resolved.variant, pickLocation: location } : skip("short_pick_source_missing");
+    } catch (error) {
+      if (!(error instanceof IntegrityError)) throw error;
+      return skip(String(error.context?.reason ?? "short_pick_source_changed"));
+    }
+  }
+
   private async queueShortPickReplen(params: {
     operationKey?: string;
+    commandKey?: string;
     item: OrderItem;
     order: Order | undefined;
     warehouseLocationId?: number;
     userId?: string;
   }): Promise<{ result: { task: any; moved: number; guidance?: any }; location: WarehouseLocation } | null> {
     const { item, order, warehouseLocationId, userId } = params;
-    if (!item.sku) return null;
-
-    const variant = await this.storage.getProductVariantBySku(item.sku);
-    if (!variant) return null;
-
-    let pickLocation: WarehouseLocation | undefined;
-    if (warehouseLocationId) {
-      [pickLocation] = await this.db
-        .select()
-        .from(warehouseLocations)
-        .where(eq(warehouseLocations.id, warehouseLocationId))
-        .limit(1);
-    } else {
-      const locationCode = (item.location || "").trim().toUpperCase();
-      if (!locationCode || locationCode === "U" || locationCode === "UNASSIGNED") {
-        return null;
-      }
-
-      const locationWhere = order?.warehouseId
-        ? and(
-            sql`upper(${warehouseLocations.code}) = ${locationCode}`,
-            eq(warehouseLocations.warehouseId, order.warehouseId),
-          )
-        : sql`upper(${warehouseLocations.code}) = ${locationCode}`;
-
-      [pickLocation] = await this.db
-        .select()
-        .from(warehouseLocations)
-        .where(locationWhere)
-        .limit(1);
-    }
-
-    if (!pickLocation || pickLocation.isPickable !== 1) {
-      return null;
-    }
+    if (!await this.isShortPickFollowupCurrent(item, order, params.commandKey)) return null;
+    const source = await this.resolveShortPickTarget(item, order, warehouseLocationId);
+    if (!source) return null;
+    const { variant, pickLocation } = source;
 
     const result = await this.replenishment.ensureQueuedReplenForShortPick(
       variant.id,
@@ -5045,6 +5080,7 @@ export class PickingUseCases {
     inventoryCtx: PickInventoryContext;
   }): Promise<void> {
     const { item, order, warehouseLocationId, shortReason, userId, deviceType, sessionId, commandKey, inventoryCtx } = params;
+    if (!await this.isShortPickFollowupCurrent(item, order, commandKey)) return;
     const shortfallQty = Math.max(0, Number(item.quantity ?? 0) - Number(item.pickedQuantity ?? 0));
 
     // 1. Release this shorted order item's remaining open reservation first so
@@ -5080,34 +5116,9 @@ export class PickingUseCases {
       typeof this.inventoryCore?.adjustInventory === "function"
     ) {
       try {
-        const variant = await this.storage.getProductVariantBySku(item.sku);
-        let pickLocation: WarehouseLocation | undefined;
-        if (variant && typeof this.db?.select === "function") {
-          if (warehouseLocationId) {
-            [pickLocation] = await this.db
-              .select()
-              .from(warehouseLocations)
-              .where(eq(warehouseLocations.id, warehouseLocationId))
-              .limit(1);
-          } else {
-            const locCode = (item.location || "").trim().toUpperCase();
-            if (locCode && locCode !== "U" && locCode !== "UNASSIGNED") {
-              const locWhere = order?.warehouseId
-                ? and(
-                    sql`upper(${warehouseLocations.code}) = ${locCode}`,
-                    eq(warehouseLocations.warehouseId, order.warehouseId),
-                  )
-                : sql`upper(${warehouseLocations.code}) = ${locCode}`;
-              [pickLocation] = await this.db
-                .select()
-                .from(warehouseLocations)
-                .where(locWhere)
-                .limit(1);
-            }
-          }
-        }
-
-        if (variant && pickLocation && !pickLocation.cycleCountFreezeId) {
+        const source = await this.resolveShortPickTarget(item, order, warehouseLocationId);
+        if (source) {
+          const { variant, pickLocation } = source;
           const level = await this.inventoryCore.getLevel(variant.id, pickLocation.id);
           const systemQtyBefore = Number(level?.variantQty ?? 0);
           const totalReservedQty = Math.max(0, Number(level?.reservedQty ?? 0));
@@ -5163,7 +5174,7 @@ export class PickingUseCases {
                 locationCode: pickLocation.code,
                 productVariantId: variant.id,
                 productId: variant.productId ?? null,
-                sku: variant.sku,
+                sku: item.sku,
                 expectedQty: systemQtyBefore,
                 countedQty: otherOrdersReservedQty,
                 varianceReason: "short_pick_out_of_stock",
