@@ -11,6 +11,7 @@ import { compareObserverRevisions, type TechnicalAuditCatalog, type TechnicalAud
 import type { ShortPickReviewEvidence } from "@shared/types/short-pick-review-evidence";
 import type { ReceivingDiagnosticEvidence } from "@shared/types/receiving-diagnostic";
 import { AuditReadError, auditLane } from "./technicalAuditExport";
+import VariantInventoryEvidenceCard, { useVariantInventoryEvidence } from "./VariantInventoryEvidenceCard";
 
 async function read<T>(url: string): Promise<T> {
   const response = await fetch(url, { credentials: "same-origin" });
@@ -55,6 +56,8 @@ export default function TechnicalAuditPanel() {
   const receiving=useQuery({queryKey:["technical-audit-receiving",receiptId],queryFn:()=>read<ReceivingDiagnosticEvidence>(`/api/operations/diagnostics/receiving/${receiptId}`),
     enabled:canView&&canReceive&&!!receiptId,retry:false});
   const receiptLane=auditLane(receiving,!!receiptId,canView&&canReceive);
+  const canInventory=hasPermission("inventory","view");
+  const inventoryEvidence=useVariantInventoryEvidence(canView&&canInventory);
   if (!canView) return null;
   const currentModule = catalog.data?.modules.find(row => row.module === module);
   const routes = catalog.data?.routes.filter(row => row.owner === module &&
@@ -88,6 +91,7 @@ export default function TechnicalAuditPanel() {
           orderEvidence: { wmsOrderId: orderId, picking: auditLane(picking, !!orderId, canView && canPick),
             shipment: auditLane(shipping, !!orderId, canView && canShip) },
           receivingEvidence: {receivingOrderId:receiptId,receipt:receiptLane},
+          inventoryEvidence: {target:inventoryEvidence.target,variant:inventoryEvidence.lane},
         })}>Download AI evidence (JSON)</Button>
       </div>
     </div>
@@ -224,6 +228,7 @@ export default function TechnicalAuditPanel() {
         </>}
       </div>}
     </CardContent></Card>}
+    {canInventory && <VariantInventoryEvidenceCard state={inventoryEvidence}/>}
     {catalog.data && <p className="text-xs text-muted-foreground">{catalog.data.limitations.join(" ")}</p>}
   </div>;
 }

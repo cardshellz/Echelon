@@ -122,3 +122,21 @@ receipt close/cost queue, not every procurement or inventory costing path.
 ### Exact receiving receipt evidence
 
 The Technical Audit receipt lane reads `GET /api/operations/diagnostics/receiving/:receiptId` only with Operations View, Technical View, Purchasing View and Inventory View. Procurement owns recorded physical receipt lines and durable cost requests/last recorded attempts; Inventory owns exact receipt-linked stock movements. Operations reads these projections in a bounded read-only repeatable-read snapshot. Each list is capped at 100 records and partial coverage is explicit. Frozen pack factors produce decimal-string base-piece counts; missing legacy factors remain unknown, and missing line linkage is reported without guessing attribution; conflicting receipt/line links make exact stock evidence partial. This is recorded receipt evidence, not current custody, valuation completion or carrier/provider acceptance. No amounts, SKU text, operator identities, notes, raw cost results or mutation endpoints are exposed. The AI export distinguishes observed, not requested, not found, unavailable and denied; failed or unauthorized refreshes never export cached evidence as current.
+
+### Exact variant and warehouse evidence
+
+The read-only `GET /api/operations/diagnostics/inventory/:variantId/:warehouseId`
+lane requires Operations View, Technical View and Inventory View. The Inventory
+owner returns recorded location balances, nonzero custody lots and the highest
+50 movement IDs touching the warehouse; Planning returns the observed runtime
+authority/revision, outstanding claim resources and their outstanding lot
+allocations. All lists except recent movements have a 100-record bound, with
+explicit partial coverage. Operations assembles one repeatable-read snapshot;
+the authority labels which allocator is recorded, not which provider accepted
+a quantity. Signed quantities remain in variant units, and BIGINT IDs and
+claim quantities are decimal strings. No guessed base pieces, ATP, valuation
+amounts, private actor, customer, supplier, order or notes are returned. The
+materialized balances and transaction samples are not the immutable quantity
+journal or proof that balances reconcile. An empty result cannot establish
+variant or warehouse identity. The AI export suppresses cached data when a
+fresh read is unavailable or denied.
