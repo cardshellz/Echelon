@@ -422,7 +422,7 @@ export function registerOmsRoutes(app: Express) {
   });
 
   app.get("/api/oms/ops/wms-orders/:id/shipment-review", requireAuth,
-    requirePermission("operations", "view_technical"), requirePermission("orders", "view"),
+    requirePermission("operations", "view"), requirePermission("operations", "view_technical"), requirePermission("orders", "view"),
     requirePermission("shipments", "view"), limitPageRead(async (req: Request, res: Response) => {
       const id = Number(req.params.id);
       if (!/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(id))

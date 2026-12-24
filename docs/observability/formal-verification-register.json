@@ -21,6 +21,23 @@
             }
           ],
           "remainingProof": "Connected custom-role browser/direct-API denial and permission-change evidence for every workflow."
+        },
+        {
+          "invariant": "Technical audit requires both configured Operations View and Technical View across assigned roles, with no auto-grant and independently scoped domain permissions.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/identity/__tests__/integration/staff-access.integration.test.ts",
+              "caseName": "requires explicit Control Tower view alongside technical evidence, even across separate roles"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/staff-access/TechnicalAccess.tla",
+              "caseName": "NoTechnicalWithoutBoth",
+              "configuration": "verification/staff-access/TechnicalAccess.cfg"
+            }
+          ],
+          "remainingProof": "Connected custom-role browser and direct API after grant revocation; verify actual deployment and every remaining route family."
         }
       ]
     },

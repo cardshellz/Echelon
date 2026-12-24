@@ -343,6 +343,29 @@
       "configuration": "verification/package-conversion/package-overwrite-reviewed.cfg",
       "expected": "violation",
       "invariant": "NoForbiddenReachableOutput"
+    },
+    {
+      "model": "verification/staff-access/TechnicalAccess.tla",
+      "configuration": "verification/staff-access/TechnicalAccess.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/staff-access/TechnicalAccess.tla",
+      "configuration": "verification/staff-access/technical-ignore-view.cfg",
+      "expected": "violation",
+      "invariant": "NoTechnicalWithoutBoth"
+    },
+    {
+      "model": "verification/staff-access/TechnicalAccess.tla",
+      "configuration": "verification/staff-access/technical-restricted-as-global.cfg",
+      "expected": "violation",
+      "invariant": "NoTechnicalWithoutBoth"
+    },
+    {
+      "model": "verification/staff-access/TechnicalAccess.tla",
+      "configuration": "verification/staff-access/technical-auto-grant-view.cfg",
+      "expected": "violation",
+      "invariant": "NoAutoGrant"
     }
   ]
 }

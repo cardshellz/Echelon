@@ -163,7 +163,8 @@ describe("WMS shipment review trace access", () => {
     const get = vi.fn();
     registerOmsRoutes({ get, post: vi.fn(), put: vi.fn(), patch: vi.fn(), delete: vi.fn() } as unknown as Express);
     const route = get.mock.calls.find(args => args[0] === "/api/oms/ops/wms-orders/:id/shipment-review");
-    expect(route).toHaveLength(6);
+    expect(route).toHaveLength(7);
+    expect(mocks.permission).toHaveBeenCalledWith("operations", "view");
     expect(mocks.permission).toHaveBeenCalledWith("operations", "view_technical");
     expect(mocks.permission).toHaveBeenCalledWith("orders", "view");
     expect(mocks.permission).toHaveBeenCalledWith("shipments", "view");

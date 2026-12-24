@@ -25,7 +25,7 @@ describe("financial command operations HTTP ownership", () => {
       /\/api\/operations\/financial-commands"[\s\S]{0,120}requirePermission\("operations", "view"\)/,
     );
     expect(routes).toMatch(
-      /\/api\/operations\/financial-commands\/:id"[\s\S]{0,120}requirePermission\("operations", "view_technical"\)/,
+      /\/api\/operations\/financial-commands\/:id"[\s\S]{0,120}requirePermission\("operations", "view"\)[\s\S]{0,120}requirePermission\("operations", "view_technical"\)/,
     );
     expect(routes).toMatch(
       /\/api\/operations\/financial-commands\/:id\/rearm"[\s\S]{0,120}requirePermission\("operations", "triage"\)/,

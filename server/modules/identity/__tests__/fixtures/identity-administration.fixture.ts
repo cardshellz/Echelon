@@ -45,5 +45,6 @@ export const identityAdministrationFixtureSql = `
     ('users','manage_roles','users'), ('users','reset_password','users'), ('users','reset_privileged_password','users'),
     ('warehouse_work','manage_access','users'), ('roles','view','users'), ('roles','create','users'),
     ('roles','edit','users'), ('roles','delete','users'),
-    ('inventory','view','inventory'), ('orders','view','orders');
+    ('inventory','view','inventory'), ('orders','view','orders'),
+    ('operations','view','dashboard'), ('operations','view_technical','dashboard');
 `;
