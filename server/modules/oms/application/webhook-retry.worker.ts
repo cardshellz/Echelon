@@ -12,6 +12,7 @@ import {
 import {
   cancelEmptiedByLineHoldOutboundShipmentInWms,
   flagOutboundShipmentPushRetryFailureReviewInWms,
+  lockShipmentEditOwnershipForPushRetryInWms,
   setOutboundShipmentReviewFlagInWms,
 } from "../../wms/outbound-shipment-mutations.api";
 // Stable error code for a deterministic, non-retryable ShipStation push
@@ -1275,31 +1276,16 @@ async function flagShipStationPushRetryExhausted(
 }
 
 async function recordShipStationPushRetryFailure(
-  dbArg: any,
+  writer: any,
   item: RetryDispatchItem,
   shipmentId: number,
   reason: string,
-): Promise<{ attempts: number; status: "dead" | "pending"; nextRetryAt: Date }> {
-  const record = async (writer: any) => {
-    const result = await recordRetryFailure(
-      writer,
-      item,
-      reason,
-      { topic: "shipstation_shipment_push", shipmentId },
-    );
-    if (result.status === "dead") {
-      await flagShipStationPushRetryExhausted(writer, shipmentId);
-    }
-    return result;
-  };
-
-  if (
-    item.attempts + 1 >= MAX_ATTEMPTS &&
-    typeof dbArg?.transaction === "function"
-  ) {
-    return dbArg.transaction(record);
+): Promise<{ attempts: number; status: "dead" | "pending"; nextRetryAt: Date; applied?: boolean }> {
+  const result = await recordRetryFailure(writer, item, reason, { topic: "shipstation_shipment_push", shipmentId });
+  if (result.status === "dead" && result.applied !== false) {
+    await flagShipStationPushRetryExhausted(writer, shipmentId);
   }
-  return record(dbArg);
+  return result;
 }
 
 /** The active edit owns provider publication. Waiting for ownership to
@@ -1367,27 +1353,38 @@ export async function dispatchShipStationShipmentPushRetry(
     return "success";
   } catch (err: any) {
     if (await deferEditOwnedShipmentRetry(dbArg, item, err)) return "pending";
-    // Permanent, deterministic validation failure (bad address/total/country,
-    // not-pushable status, finalized order). Don't retry — flag for review and
-    // dead-letter immediately so the reconciler stops re-enqueuing it.
-    if (err?.context?.code === SS_PUSH_INVALID_SHIPMENT) {
-      const reason = err?.message || String(err);
-      await markShipmentPushPermanentlyFailed(dbArg, item, shipmentId, reason);
-      logger.warn("oms.webhook_retry_worker", { message: `${LOG_PREFIX} Item ${item.id} (shipstation_shipment_push, shipment=${shipmentId}) PERMANENT — flagged requires_review, not retrying: ${reason}` });
-      return "dead";
-    }
-    const { status, attempts, nextRetryAt } = await recordShipStationPushRetryFailure(
-      dbArg,
-      item,
-      shipmentId,
-      err?.message || String(err),
-    );
-    if (status === "dead") {
-      logger.error("oms.webhook_retry_worker", { message: `${LOG_PREFIX} Item ${item.id} (shipstation_shipment_push, shipment=${shipmentId}) moved to DLQ after ${attempts} attempts` });
-    } else {
-      logger.warn("oms.webhook_retry_worker", { message: `${LOG_PREFIX} Item ${item.id} (shipstation_shipment_push, shipment=${shipmentId}) failed. Next retry at ${nextRetryAt.toISOString()}` });
-    }
-    return status;
+    const classify = async (writer: any): Promise<"dead" | "pending"> => {
+      // The edit may have acquired the WMS order after the push began or
+      // while a provider/guard error was returned. Hold the owner lock through
+      // failure classification so the retry cannot stamp a competing review.
+      const owner = typeof writer?.execute === "function"
+        ? await lockShipmentEditOwnershipForPushRetryInWms(writer, shipmentId) : "ordinary";
+      if (owner !== "ordinary") {
+        await deferEditOwnedShipmentRetry(writer, item, new OrderEditError(
+          "ORDER_EDIT_PROVIDER_HELD", owner === "order_edit"
+            ? "This order is held for an edit; ordinary shipment pushes cannot resume it."
+            : "Shipment ownership changed while recording its push failure; retry the current shipment.",
+        ));
+        return "pending";
+      }
+      // Independent, deterministic invalid shipments still dead-letter.
+      if (err?.context?.code === SS_PUSH_INVALID_SHIPMENT) {
+        const reason = err?.message || String(err);
+        const applied = await markShipmentPushPermanentlyFailed(writer, item, shipmentId, reason);
+        if (!applied) return "pending";
+        logger.warn("oms.webhook_retry_worker", { message: `${LOG_PREFIX} Item ${item.id} (shipstation_shipment_push, shipment=${shipmentId}) PERMANENT — flagged requires_review, not retrying: ${reason}` });
+        return "dead";
+      }
+      const { status, attempts, nextRetryAt, applied } = await recordShipStationPushRetryFailure(writer, item, shipmentId, err?.message || String(err));
+      if (applied === false) return "pending";
+      if (status === "dead") {
+        logger.error("oms.webhook_retry_worker", { message: `${LOG_PREFIX} Item ${item.id} (shipstation_shipment_push, shipment=${shipmentId}) moved to DLQ after ${attempts} attempts` });
+      } else {
+        logger.warn("oms.webhook_retry_worker", { message: `${LOG_PREFIX} Item ${item.id} (shipstation_shipment_push, shipment=${shipmentId}) failed. Next retry at ${nextRetryAt.toISOString()}` });
+      }
+      return status;
+    };
+    return typeof dbArg?.transaction === "function" ? dbArg.transaction(classify) : classify(dbArg);
   }
 }
 
@@ -2300,7 +2297,7 @@ async function markRowDead(
   dbArg: any,
   item: { id: number; attempts?: number; sourceInboxId?: number | null; claimLeaseUntil?: Date | string | null },
   reason: string,
-): Promise<void> {
+): Promise<boolean> {
   const updateResult = await dbArg
     .update(webhookRetryQueue)
     .set({
@@ -2310,8 +2307,9 @@ async function markRowDead(
     })
     .where(buildClaimedRowWhere(item));
 
-  if (!wasRowUpdateApplied(updateResult)) return;
+  if (!wasRowUpdateApplied(updateResult)) return false;
   await mirrorRetryStatusToInbox(dbArg, item, "dead", reason);
+  return true;
 }
 
 /**
@@ -2360,10 +2358,12 @@ async function markShopifyFulfillmentPushPermanentlyFailed(
 
 async function markShipmentPushPermanentlyFailed(
   dbArg: any,
-  item: { id: number; sourceInboxId?: number | null },
+  item: RetryDispatchItem,
   shipmentId: number,
   reason: string,
-): Promise<void> {
+): Promise<boolean> {
+  const applied = await markRowDead(dbArg, item, reason);
+  if (!applied) return false;
   if (typeof dbArg?.execute === "function") {
     // review_reason write is deliberate (see the two reviewed hazards):
     //   - DON'T leave/keep 'inventory_deduction_missing_item_data': the V2
@@ -2380,7 +2380,7 @@ async function markShipmentPushPermanentlyFailed(
       true,
     );
   }
-  await markRowDead(dbArg, item, reason);
+  return true;
 }
 
 /**

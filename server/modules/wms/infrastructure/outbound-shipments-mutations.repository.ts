@@ -381,6 +381,22 @@ export async function clearResolvedShopifyWritebackDebtReviewFlagsInWms(
   `);
 }
 
+/** Serialize failure classification with the exact WMS edit owner. Caller
+ * holds these order-then-shipment locks through the leased retry write and
+ * review flag. If the shipment was reassigned while locking, the failure is
+ * no longer attributable to this snapshot and must be retried. */
+export async function lockShipmentEditOwnershipForPushRetryInWms(
+  executor: SqlExecutor, shipmentId: number,
+): Promise<"order_edit" | "shipment_changed" | "ordinary"> {
+  const identity = await executor.execute(sql`SELECT order_id FROM wms.outbound_shipments WHERE id=${shipmentId}`);
+  const orderId = identity?.rows?.[0]?.order_id;
+  if (orderId == null) return "ordinary";
+  const header = await executor.execute(sql`SELECT order_edit_operation_id FROM wms.orders WHERE id=${orderId} FOR UPDATE`);
+  const current = await executor.execute(sql`SELECT order_id FROM wms.outbound_shipments WHERE id=${shipmentId} FOR UPDATE`);
+  if (current?.rows?.[0]?.order_id !== orderId) return "shipment_changed";
+  return header?.rows?.[0]?.order_edit_operation_id != null ? "order_edit" : "ordinary";
+}
+
 export async function flagOutboundShipmentPushRetryFailureReviewInWms(
   executor: SqlExecutor,
   shipmentId: number,
