@@ -1,3 +1,5 @@
+import { readReceivingDiagnostic } from "../../../operations/application/receiving-diagnostic.service";
+import { logger as workflowLogger } from "../../../../platform/observability/logger";
 import { registerSupplierHeaderCostCases } from "./supplier-header-costs.cases";
 import { registerReceiptInvoiceCostCases } from "./receipt-invoice-costs.cases";
 import { registerFreightInvoiceCostCases } from "./freight-invoice-costs.cases";
@@ -14,7 +16,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import pg from "pg";
 import { registerValuationCases } from "./valuation-approval.cases";
 import { registerChargeControlCases } from "./charge-controls.cases";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as schema from "@shared/schema";
 import { lockInventoryCostGraph } from "../../../inventory/infrastructure/cost-evidence.repository";
 import { isShipmentCostLinePosted } from "@shared/procurement/shipment-cost-workflow";
@@ -1008,25 +1010,85 @@ audit.sequential("receipt/AP/freight cost revisions with real owners", () => {
 
   it("commits physical receipt and a durable pending cost request when AP audit fails, then retries without receiving twice", async () => {
     const ids = await prepareReceipt();
-    await failAudit(async () => {
-      const result = await receiving.close(ids.receiptId, actorId);
-      expect(result.costReconciliation.state).toBe("retry_required");
-    });
-    expect((await storage.getReceivingOrderById(ids.receiptId)).status).toBe("closed");
-    expect((await pool.query("SELECT count(*)::int AS count FROM inventory.inventory_lots")).rows[0].count).toBe(1);
-    expect((await pool.query("SELECT count(*)::int AS count FROM inventory.cost_applications")).rows[0].count).toBe(0);
-    expect((await pool.query("SELECT state FROM procurement.receipt_cost_attempts")).rows).toEqual([{ state: "retry_required" }]);
-    const replay = await receiving.close(ids.receiptId, actorId);
-    expect(replay).toMatchObject({ replayed: true, costReconciliation: { state: "retry_required" } });
-    expect((await pool.query("SELECT state FROM procurement.receipt_cost_attempts")).rows).toEqual([{ state: "retry_required" }]);
-    expect((await pool.query("SELECT count(*)::int AS count FROM inventory.cost_applications")).rows[0].count).toBe(0);
-    const retry = await receiving.retryCosts(ids.receiptId, actorId);
-    expect(retry.state).toBe("applied");
-    expect((await pool.query("SELECT count(*)::int AS count FROM inventory.inventory_lots")).rows[0].count).toBe(1);
-    expect((await pool.query("SELECT count(*)::int AS count FROM procurement.receipt_cost_requests")).rows[0].count).toBe(1);
-    const applicationCount = (await pool.query("SELECT count(*)::int AS count FROM inventory.cost_applications")).rows[0].count;
-    await receiving.retryCosts(ids.receiptId, actorId);
-    expect((await pool.query("SELECT count(*)::int AS count FROM inventory.cost_applications")).rows[0].count).toBe(applicationCount);
+    const events = vi.spyOn(workflowLogger, "info").mockImplementation(()=>{});
+    try {
+      await failAudit(async () => {
+        const result = await receiving.close(ids.receiptId, actorId);
+        expect(result.costReconciliation.state).toBe("retry_required");
+      });
+      expect((await storage.getReceivingOrderById(ids.receiptId)).status).toBe("closed");
+      expect((await pool.query("SELECT count(*)::int AS count FROM inventory.inventory_lots")).rows[0].count).toBe(1);
+      expect((await pool.query("SELECT count(*)::int AS count FROM inventory.cost_applications")).rows[0].count).toBe(0);
+      expect((await pool.query("SELECT state FROM procurement.receipt_cost_attempts")).rows).toEqual([{ state: "retry_required" }]);
+      const diagnosticBefore = await readReceivingDiagnostic(pool, ids.receiptId);
+      expect(diagnosticBefore).toMatchObject({receipt:{id:ids.receiptId,status:"closed"},
+        lines:[{lineId:ids.lineId}],movements:[{lineId:ids.lineId,kind:"receipt",voided:false}],
+        costRequests:[{recordedState:"retry_required"}]});
+      const replay = await receiving.close(ids.receiptId, actorId);
+      expect(replay).toMatchObject({ replayed: true, costReconciliation: { state: "retry_required" } });
+      expect((await pool.query("SELECT state FROM procurement.receipt_cost_attempts")).rows).toEqual([{ state: "retry_required" }]);
+      expect((await pool.query("SELECT count(*)::int AS count FROM inventory.cost_applications")).rows[0].count).toBe(0);
+      const retry = await receiving.retryCosts(ids.receiptId, actorId);
+      expect(retry.state).toBe("applied");
+      const diagnosticAfter=await readReceivingDiagnostic(pool,ids.receiptId);
+      expect(diagnosticAfter).toMatchObject({lines:diagnosticBefore!.lines,movements:diagnosticBefore!.movements,
+        costRequests:[{requestId:diagnosticBefore!.costRequests[0].requestId,recordedState:"applied"}]});
+      expect(diagnosticAfter!.costRequests[0].latestAttemptId).not.toBe(diagnosticBefore!.costRequests[0].latestAttemptId);
+      expect((await pool.query("SELECT count(*)::int AS count FROM inventory.inventory_lots")).rows[0].count).toBe(1);
+      expect((await pool.query("SELECT count(*)::int AS count FROM procurement.receipt_cost_requests")).rows[0].count).toBe(1);
+      const applicationCount = (await pool.query("SELECT count(*)::int AS count FROM inventory.cost_applications")).rows[0].count;
+      await receiving.retryCosts(ids.receiptId, actorId);
+      expect((await pool.query("SELECT count(*)::int AS count FROM inventory.cost_applications")).rows[0].count).toBe(applicationCount);
+      const trace=events.mock.calls.filter(([name])=>name.startsWith("procurement.receiving.") && name!=="procurement.receiving_service");
+      expect(trace).toEqual([
+        ["procurement.receiving.close_receipt_observed",expect.objectContaining({outcome:"committed",receivingOrderId:ids.receiptId})],
+        ["procurement.receiving.cost_queue_observed",expect.objectContaining({outcome:"observed",state:"retry_required",requestCount:1,requestsWithRecordedAttempt:1})],
+        ["procurement.receiving.close_receipt_replayed",expect.objectContaining({outcome:"replayed",receivingOrderId:ids.receiptId})],
+        ["procurement.receiving.cost_queue_observed",expect.objectContaining({outcome:"observed",state:"applied",requestCount:1})],
+        ["procurement.receiving.cost_queue_observed",expect.objectContaining({outcome:"observed",state:"applied",requestCount:1})],
+      ]);
+      expect(trace.every(([,data])=>data?.workflowId===`procurement.receiving:${ids.receiptId}`)).toBe(true);
+      expect(JSON.stringify(trace)).not.toContain("cost audit injected AP audit failure");
+      expect(JSON.stringify(trace)).not.toContain(actorId);
+    } finally { events.mockRestore(); }
+  });
+
+  it("observes a committed receipt with unconfirmed follow-up when the post-commit call throws", async () => {
+    const ids=await prepareReceipt();
+    const events=vi.spyOn(workflowLogger,"info").mockImplementation(()=>{});
+    const cost=vi.spyOn(receiving,"retryCosts").mockRejectedValueOnce(new Error("synthetic-private-follow-up"));
+    try {
+      await expect(receiving.close(ids.receiptId,actorId)).rejects.toThrow("synthetic-private-follow-up");
+      expect((await storage.getReceivingOrderById(ids.receiptId)).status).toBe("closed");
+      expect((await pool.query("SELECT count(*)::int AS count FROM inventory.inventory_lots")).rows[0].count).toBe(1);
+      expect((await pool.query("SELECT count(*)::int AS count FROM procurement.receipt_cost_requests")).rows[0].count).toBe(1);
+      expect((await pool.query("SELECT count(*)::int AS count FROM procurement.receipt_cost_attempts")).rows[0].count).toBe(0);
+      expect(await receiving.close(ids.receiptId,actorId)).toMatchObject({replayed:true,costReconciliation:{state:"retry_required"}});
+      const trace=events.mock.calls.filter(([name])=>name.startsWith("procurement.receiving."));
+      expect(trace).toEqual([
+        ["procurement.receiving.close_receipt_observed",expect.objectContaining({outcome:"committed",receivingOrderId:ids.receiptId})],
+        ["procurement.receiving.followup_unconfirmed",expect.objectContaining({outcome:"pending",receivingOrderId:ids.receiptId})],
+        ["procurement.receiving.close_receipt_replayed",expect.objectContaining({outcome:"replayed",receivingOrderId:ids.receiptId})],
+      ]);
+      expect(trace[0][1]?.attemptId).toBe(trace[1][1]?.attemptId);
+      expect(JSON.stringify(trace)).not.toContain("synthetic-private-follow-up");
+      expect((await pool.query("SELECT count(*)::int AS count FROM inventory.inventory_lots")).rows[0].count).toBe(1);
+    } finally { cost.mockRestore(); events.mockRestore(); }
+  });
+
+  it("reports queue read failure as unconfirmed, not an observed empty queue", async () => {
+    const ids=await prepareReceipt();
+    await receiving.close(ids.receiptId,actorId);
+    const prior=(await pool.query("SELECT * FROM procurement.receipt_cost_attempts ORDER BY id")).rows;
+    const events=vi.spyOn(workflowLogger,"info").mockImplementation(()=>{});
+    const failure=vi.spyOn(database,"execute").mockRejectedValueOnce(new Error("synthetic-private-queue-read"));
+    try {
+      expect(await receiving.retryCosts(ids.receiptId,actorId)).toEqual({state:"retry_required",requests:[]});
+      const trace=events.mock.calls.filter(([name])=>name.startsWith("procurement.receiving."));
+      expect(trace).toEqual([["procurement.receiving.cost_queue_unconfirmed",expect.objectContaining({outcome:"pending",receivingOrderId:ids.receiptId})]]);
+      expect(JSON.stringify(trace)).not.toContain("synthetic-private-queue-read");
+      expect((await pool.query("SELECT * FROM procurement.receipt_cost_attempts ORDER BY id")).rows).toEqual(prior);
+    } finally {failure.mockRestore();events.mockRestore();}
   });
 
   async function failedRecoveryReceipt() {

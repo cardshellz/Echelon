@@ -348,6 +348,8 @@ describe("PostgreSQL CI coverage and isolation", () => {
       "server/modules/catalog/__tests__/integration/product-image-scope-repair.integration.test.ts",
       "server/modules/catalog/__tests__/integration/shopify-ownership-repair.integration.test.ts",
       "server/routes/ebay/__tests__/integration/ebay-channel-config.routes.integration.test.ts",
+      // Bounded exact receipt evidence and no sensitive payloads.
+      "server/modules/operations/__tests__/integration/receiving-diagnostic.integration.test.ts",
     );
     const retiredInvoiceSuite = "server/modules/inventory/__tests__/integration/invoice-variance-cogs.integration.test.ts";
     expect(POSTGRES_TEST_FILES).not.toContain(retiredInvoiceSuite);

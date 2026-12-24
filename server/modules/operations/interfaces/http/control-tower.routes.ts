@@ -1,3 +1,4 @@
+import { registerReceivingDiagnosticRoutes } from "./receiving-diagnostic.routes";
 import { registerPickingDiagnosticRoutes } from "./picking-diagnostic.routes";
 import { registerTechnicalAuditRoutes } from "./technical-audit.routes";
 import type { Express, Request, Response } from "express";
@@ -64,6 +65,7 @@ function dependencies(req: Request) {
 
 export function registerOperationsControlTowerRoutes(app: Express) {
   registerPickingDiagnosticRoutes(app);
+  registerReceivingDiagnosticRoutes(app);
   registerTechnicalAuditRoutes(app);
   app.get(
     "/api/operations/control-tower/v2/flow-overview",

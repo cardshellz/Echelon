@@ -4,11 +4,11 @@ export class AuditReadError extends Error {
 }
 
 type AuditQuery<T> = { data: T | undefined; dataUpdatedAt: number; isFetching: boolean; isError: boolean; error: unknown };
-type AuditLaneState = "not_requested" | "not_authorized" | "loading" | "unavailable" | "observed";
+type AuditLaneState = "not_requested" | "not_authorized" | "loading" | "not_found" | "unavailable" | "observed";
 export function auditLane<T>(query: AuditQuery<T>, requested: boolean, authorized: boolean) {
   const denied = query.error instanceof AuditReadError && [401,403].includes(query.error.status);
   const status: AuditLaneState = !requested ? "not_requested" : !authorized || denied ? "not_authorized" :
-    query.isFetching ? "loading" : query.isError ? "unavailable" : query.data === undefined ? "loading" : "observed";
+    query.isFetching ? "loading" : query.isError ? (query.error instanceof AuditReadError && query.error.status===404 ? "not_found" : "unavailable") : query.data === undefined ? "loading" : "observed";
   return {
     status,
     // This is client response receipt time, not the business event time.

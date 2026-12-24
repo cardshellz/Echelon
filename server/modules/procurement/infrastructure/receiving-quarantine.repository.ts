@@ -173,6 +173,12 @@ export async function recordCustodyDisposition(tx: CustodyTransaction, row: Cust
     ${input.evidenceReference},${row.version},${row.version + 1},${input.commandKey},${canonicalJson(evidence)}::jsonb)`);
 }
 
+/** Raw damaged counts are unresolved custody evidence, not uncounted goods. */
+export async function readReceiptDamagePresence(tx: CustodyTransaction, receiptId: number): Promise<boolean> {
+  return (await tx.execute(sql`SELECT id FROM procurement.receiving_lines
+    WHERE receiving_order_id=${receiptId} AND damaged_qty>0 LIMIT 1`)).rows.length > 0;
+}
+
 export async function readReceiptCustodyPresence(tx: CustodyTransaction, receiptId: number): Promise<boolean> {
   return (await tx.execute(sql`SELECT id FROM procurement.receiving_quarantine_observations WHERE receiving_order_id=${receiptId}
     UNION ALL SELECT id FROM procurement.receiving_quarantine_acceptances WHERE receiving_order_id=${receiptId} LIMIT 1`)).rows.length > 0;

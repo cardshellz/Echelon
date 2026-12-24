@@ -1,5 +1,7 @@
 import { MAX_RECEIVING_CUSTODY_QUANTITY, type QuarantineDispositionRequest } from "@shared/procurement/receiving-quarantine";
 
+export const RECEIVING_DAMAGE_FILL_REVIEW_MESSAGE = "Review accepted and held quantities in quarantine before filling uncounted receipt lines.";
+
 export class ReceivingQuarantineError extends Error {
   readonly details: Readonly<Record<string, unknown>>;
   constructor(public readonly code: string, message: string, public readonly statusCode = 409,

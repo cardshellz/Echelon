@@ -360,6 +360,40 @@ databaseTests.sequential("receiving frozen units PostgreSQL guarantees", () => {
     expect((await line()).receivedQty * (await line()).unitsPerVariantSnapshot!).toBe(525000);
   });
 
+  it("never fills accepted counts for a receipt with recorded damage awaiting quarantine review", async () => {
+    await pool.query("UPDATE procurement.receiving_lines SET expected_qty=10,received_qty=0,damaged_qty=0,status='pending' WHERE id=51");
+    await service.updateLine(51, { damagedQty: 2, expectedUnitVersion: receivingUnitVersion(await line()) }, actorId);
+    expect(await line()).toMatchObject({ receivedQty: 0, damagedQty: 2 });
+    const before = await state();
+    await expect(service.completeAllLines(50, await versions(), actorId))
+      .rejects.toMatchObject({ code: "RECEIVING_DAMAGE_CUSTODY_REQUIRED" });
+    expect(await state()).toEqual(before);
+  });
+
+  it("rechecks damage committed while a reviewed Fill uncounted command waits on the graph", async () => {
+    await pool.query("UPDATE procurement.receiving_lines SET expected_qty=10,received_qty=0,damaged_qty=0,status='pending' WHERE id=51");
+    const reviewed = await versions();
+    const holder = await pool.connect();
+    let fill: Promise<unknown> | undefined;
+    try {
+      await holder.query("BEGIN");
+      const holderPid = (await holder.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      await holder.query("SELECT pg_advisory_xact_lock(hashtext('inventory.cost_graph'),hashtext('version_1'))");
+      await holder.query("UPDATE procurement.receiving_lines SET damaged_qty=2 WHERE id=51");
+      fill = service.completeAllLines(50, reviewed, actorId);
+      const outcome = expect(fill).rejects.toMatchObject({ code:"RECEIVING_DAMAGE_CUSTODY_REQUIRED" });
+      await waitForGraphBlockedBy(holderPid);
+      await holder.query("COMMIT");
+      await outcome;
+      expect(await line()).toMatchObject({ receivedQty:0,damagedQty:2,status:"pending" });
+      expect((await pool.query("SELECT count(*)::int AS count FROM inventory.inventory_transactions")).rows[0].count).toBe(0);
+    } finally {
+      await holder.query("ROLLBACK").catch(()=>{});
+      await fill?.catch(()=>{});
+      holder.release();
+    }
+  });
+
   it.each(["update", "complete-all"])("rolls back %s line/header writes when its audit insert fails", async (operation) => {
     await pool.query("UPDATE procurement.receiving_lines SET received_qty=0 WHERE id=51");
     const before = await state();

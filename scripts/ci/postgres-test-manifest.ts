@@ -328,4 +328,5 @@ export const POSTGRES_TEST_FILES: readonly string[] = Object.freeze([
   "server/modules/catalog/__tests__/integration/product-image-scope-repair.integration.test.ts",
   "server/modules/catalog/__tests__/integration/shopify-ownership-repair.integration.test.ts",
   "server/routes/ebay/__tests__/integration/ebay-channel-config.routes.integration.test.ts",
+  "server/modules/operations/__tests__/integration/receiving-diagnostic.integration.test.ts",
 ]);

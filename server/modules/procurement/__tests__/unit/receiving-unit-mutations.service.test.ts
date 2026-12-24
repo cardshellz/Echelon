@@ -205,9 +205,9 @@ describe("ReceivingService frozen count commands", () => {
   });
 
   it.each([
-    [{ line: { unitsPerVariantSnapshot: null } }, "RECEIVING_UNIT_CONFIRMATION_REQUIRED"],
-    [{ catalogFactor: 500 }, "RECEIVING_UNIT_SOURCE_CHANGED"],
-    [{ line: { receivedQty: null as unknown as number } }, "INVALID_RECEIVING_UNIT_QUANTITY"],
+    [{ line: { unitsPerVariantSnapshot: null, damagedQty: 0 } }, "RECEIVING_UNIT_CONFIRMATION_REQUIRED"],
+    [{ catalogFactor: 500, line: { damagedQty: 0 } }, "RECEIVING_UNIT_SOURCE_CHANGED"],
+    [{ line: { receivedQty: null as unknown as number, damagedQty: 0 } }, "INVALID_RECEIVING_UNIT_QUANTITY"],
   ] as const)("complete-all rejects unresolved or malformed counts %j before any writes", async (options, code) => {
     const test = harness(options);
     await expect(test.service.completeAllLines(10, { expectedUnitVersions: [{ lineId: 11, unitVersion: test.version() }] }, ACTOR))
@@ -220,14 +220,21 @@ describe("ReceivingService frozen count commands", () => {
     [[{ lineId: 11, unitVersion: "a".repeat(64) }], "RECEIVING_UNIT_VERSION_CONFLICT"],
     [[{ lineId: 12, unitVersion: "a".repeat(64) }], "RECEIVING_UNIT_VERSION_CONFLICT"],
   ])("complete-all validates the exact reviewed line set %j", async (expectedUnitVersions, code) => {
-    const test = harness();
+    const test = harness({ line: { damagedQty: 0 } });
     await expect(test.service.completeAllLines(10, { expectedUnitVersions }, ACTOR))
       .rejects.toMatchObject({ statusCode: 409, details: { code } });
     expectNoWrites(test);
   });
 
+  it("complete-all rejects any receipt with recorded damage, including previously entered accepted counts", async () => {
+    const test = harness({ catalogFactor: 250, line: { damagedQty: 1, receivedQty: 2 } });
+    await expect(test.service.completeAllLines(10, { expectedUnitVersions: [{ lineId:11, unitVersion:test.version() }] }, ACTOR))
+      .rejects.toMatchObject({ statusCode:409,details:{code:"RECEIVING_DAMAGE_CUSTODY_REQUIRED"} });
+    expectNoWrites(test);
+  });
+
   it("complete-all preserves entered partial quantities and reports their real status", async () => {
-    const test = harness({ catalogFactor: 250, line: { status: "pending" } });
+    const test = harness({ catalogFactor: 250, line: { status: "pending", damagedQty: 0 } });
     const result = await test.service.completeAllLines(10, { expectedUnitVersions: [{ lineId: 11, unitVersion: test.version() }] }, ACTOR);
     expect(result.updated).toBe(1);
     expect(result.order.lines).toEqual([expect.objectContaining({ receivedQty: 2, expectedQty: 4, status: "partial", unitVersion: test.version() })]);

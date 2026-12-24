@@ -366,6 +366,52 @@
       "configuration": "verification/staff-access/technical-auto-grant-view.cfg",
       "expected": "violation",
       "invariant": "NoAutoGrant"
+    },
+    {
+      "model": "verification/receiving/FillUncounted.tla",
+      "configuration": "verification/receiving/FillUncounted.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/receiving/FillUncounted.tla",
+      "configuration": "verification/receiving/fill-ignore-damage.cfg",
+      "expected": "violation",
+      "invariant": "NoFabricatedAcceptedCount"
+    },
+    {
+      "model": "verification/receiving/FillUncounted.tla",
+      "configuration": "verification/receiving/fill-ignore-version.cfg",
+      "expected": "violation",
+      "invariant": "NoFabricatedAcceptedCount"
+    },
+    {
+      "model": "verification/receipt-cost/ReceiptCostRecovery.tla",
+      "configuration": "verification/receipt-cost/ReceiptCostRecovery.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/receipt-cost/ReceiptCostRecovery.tla",
+      "configuration": "verification/receipt-cost/cost-duplicate-receipt.cfg",
+      "expected": "violation",
+      "invariant": "OnePhysicalReceipt"
+    },
+    {
+      "model": "verification/receipt-cost/ReceiptCostRecovery.tla",
+      "configuration": "verification/receipt-cost/cost-missing-request.cfg",
+      "expected": "violation",
+      "invariant": "DurableRequestWithReceipt"
+    },
+    {
+      "model": "verification/receipt-cost/ReceiptCostRecovery.tla",
+      "configuration": "verification/receipt-cost/cost-duplicate-cost.cfg",
+      "expected": "violation",
+      "invariant": "OneUnchangedApplication"
+    },
+    {
+      "model": "verification/receipt-cost/ReceiptCostRecovery.tla",
+      "configuration": "verification/receipt-cost/cost-stale-failure.cfg",
+      "expected": "violation",
+      "invariant": "NoRegressionAfterApplication"
     }
   ]
 }
