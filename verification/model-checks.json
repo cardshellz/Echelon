@@ -412,6 +412,29 @@
       "configuration": "verification/receipt-cost/cost-stale-failure.cfg",
       "expected": "violation",
       "invariant": "NoRegressionAfterApplication"
+    },
+    {
+      "model": "verification/pack-plan/CurrentPackPlan.tla",
+      "configuration": "verification/pack-plan/CurrentPackPlan.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/pack-plan/CurrentPackPlan.tla",
+      "configuration": "verification/pack-plan/plan-ignore-duplicate.cfg",
+      "expected": "violation",
+      "invariant": "OneEquivalentCreation"
+    },
+    {
+      "model": "verification/pack-plan/CurrentPackPlan.tla",
+      "configuration": "verification/pack-plan/plan-ignore-hold.cfg",
+      "expected": "violation",
+      "invariant": "NoStaleCommit"
+    },
+    {
+      "model": "verification/pack-plan/CurrentPackPlan.tla",
+      "configuration": "verification/pack-plan/plan-ignore-stale.cfg",
+      "expected": "violation",
+      "invariant": "NoStaleCommit"
     }
   ]
 }

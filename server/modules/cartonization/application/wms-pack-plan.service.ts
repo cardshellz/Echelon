@@ -25,6 +25,7 @@
 import { createHash } from "crypto";
 import { resolvePackingFulfillmentChannel } from "../domain/fulfillment-channel";
 import { and, desc, eq, sql } from "drizzle-orm";
+import { isTerminalWmsDemandStatus } from "@shared/enums/order-status";
 import { SharedShippingConfigurationRepository } from "../../shipping-engine/shared-packaging-configuration.api";
 import type { FulfillmentChannel } from "@shared/shipping/configuration";
 import {
@@ -84,27 +85,33 @@ export interface PackPlanOrderLine {
 }
 
 /** Injectable loaders/writers (DB defaults) — mirrors ShadowDeps. */
+interface PackPlanOrder {
+  id: number;
+  warehouseId: number | null;
+  channelId?: number | null;
+  fulfillmentChannel?: FulfillmentChannel;
+  onHold?: number;
+  editOperationId?: string | null;
+  warehouseStatus?: string | null;
+}
+
 export interface PackPlanDeps {
-  loadOrder: (
-    wmsOrderId: number,
-  ) => Promise<{
-    id: number;
-    warehouseId: number | null;
-    channelId?: number | null;
-    fulfillmentChannel?: FulfillmentChannel;
-  } | null>;
+  loadOrder: (wmsOrderId: number) => Promise<PackPlanOrder | null>;
   loadOrderItems: (wmsOrderId: number) => Promise<PackPlanOrderLine[]>;
   resolveVariantIdsBySku: typeof resolveVariantIdsBySku;
   loadPackingInputs: typeof loadPackingInputs;
   loadActiveBoxes: typeof loadActiveBoxes;
   loadPackaging?: SharedShippingConfigurationRepository["loadPackaging"];
-  findActivePlan: (wmsOrderId: number) => Promise<ShippingPackPlan | null>;
-  /** Transactional: supersede prior active plans + insert plan/parcels/items. */
-  persistPlan: (input: PersistPlanInput) => Promise<ShippingPackPlan>;
+  /** Optional injected read for legacy test adapters. Production reuse is atomic with persistence. */
+  findActivePlan?: (wmsOrderId: number) => Promise<ShippingPackPlan | null>;
+  /** Transactional: check current WMS source, reuse or supersede/insert. */
+  persistPlan: (input: PersistPlanInput) => Promise<ShippingPackPlan | null>;
 }
 
 export interface PersistPlanInput {
   packagingSnapshot?: unknown;
+  expectedOrder: PackPlanOrder;
+  expectedLines: readonly PackPlanOrderLine[];
   wmsOrderId: number;
   shipmentRequestId: number | null;
   engineVersion: string;
@@ -209,6 +216,9 @@ export function computePackPlanInputHash(
         lengthMm: box.lengthMm,
         widthMm: box.widthMm,
         heightMm: box.heightMm,
+        outerLengthMm: box.outerLengthMm ?? null,
+        outerWidthMm: box.outerWidthMm ?? null,
+        outerHeightMm: box.outerHeightMm ?? null,
         tareWeightGrams: box.tareWeightGrams,
         maxWeightGrams: box.maxWeightGrams,
         costCents: box.costCents,
@@ -244,7 +254,6 @@ export async function ensurePackPlan(
             warehouseId,
             channelId,
           ),
-    findActivePlan: findActivePlanForOrder,
     persistPlan: persistPlanTransactional,
     ...overrides,
   };
@@ -262,6 +271,7 @@ export async function ensurePackPlan(
       return null;
     }
 
+    if (cannotPlanOrder(order)) return null;
     const lines = await deps.loadOrderItems(wmsOrderId);
     if (lines.length === 0) {
       logger.warn("cartonization.wms_pack_plan_service", { message: `[PackPlan] wms order ${wmsOrderId} has no shippable items; no plan` });
@@ -329,7 +339,10 @@ export async function ensurePackPlan(
       : boxHash;
 
     const requestedShipmentId = request.shipmentRequestId ?? null;
-    const existing = await deps.findActivePlan(wmsOrderId);
+    // Production checks reuse under the same WMS owner lock as persistence.
+    // The injected fake plan reader is retained only with an injected writer.
+    const existing = overrides.persistPlan && deps.findActivePlan
+      ? await deps.findActivePlan(wmsOrderId) : null;
     if (
       existing &&
       existing.inputHash === inputHash &&
@@ -344,6 +357,8 @@ export async function ensurePackPlan(
 
     const plan = await deps.persistPlan({
       packagingSnapshot: packaging,
+      expectedOrder: order,
+      expectedLines: lines,
       wmsOrderId,
       shipmentRequestId: requestedShipmentId,
       engineVersion: ENGINE_VERSION,
@@ -352,7 +367,7 @@ export async function ensurePackPlan(
       parcels,
     });
 
-    return { plan, parcels, instruction, complete };
+    return plan ? { plan, parcels, instruction, complete } : null;
   } catch (error) {
     logger.warn("cartonization.wms_pack_plan_service", { message: `[PackPlan] ensurePackPlan failed for order ${request.wmsOrderId}:`, error: error instanceof Error ? error.message : error });
     return null;
@@ -398,13 +413,9 @@ export async function maybeGetPackInstruction(
 
 async function loadWmsOrder(
   wmsOrderId: number,
-): Promise<{
-  id: number;
-  warehouseId: number | null;
-  channelId: number | null;
-  fulfillmentChannel: FulfillmentChannel;
-} | null> {
-  const rows = await db
+  database: Pick<typeof db,"select"> = db,
+): Promise<PackPlanOrder | null> {
+  const rows = await database
     .select({
       id: orders.id,
       warehouseId: orders.warehouseId,
@@ -414,6 +425,9 @@ async function loadWmsOrder(
       channelType: channels.type,
       channelProvider: channels.provider,
       shippingConfig: channels.shippingConfig,
+      onHold: orders.onHold,
+      editOperationId: orders.orderEditOperationId,
+      warehouseStatus: orders.warehouseStatus,
     })
     .from(orders)
     .leftJoin(channels, eq(channels.id, orders.channelId))
@@ -426,6 +440,9 @@ async function loadWmsOrder(
         warehouseId: row.warehouseId,
         channelId: row.channelId,
         fulfillmentChannel: resolvePackingFulfillmentChannel(row),
+        onHold: row.onHold,
+        editOperationId: row.editOperationId,
+        warehouseStatus: row.warehouseStatus,
       }
     : null;
 }
@@ -433,8 +450,10 @@ async function loadWmsOrder(
 /** Remaining physical lines only; held and already-fulfilled units do not enter this pack plan. */
 async function loadShippableOrderLines(
   wmsOrderId: number,
+  database: Pick<typeof db,"select"> = db,
+  lock = false,
 ): Promise<PackPlanOrderLine[]> {
-  const rows = await db
+  const query = database
     .select({
       sku: orderItems.sku,
       quantity: orderItems.quantity,
@@ -444,6 +463,7 @@ async function loadShippableOrderLines(
     })
     .from(orderItems)
     .where(eq(orderItems.orderId, wmsOrderId));
+  const rows = await (lock ? query.for("share") : query);
 
   return rows
     .map((row) => ({
@@ -457,21 +477,19 @@ async function loadShippableOrderLines(
     .map((row) => ({ sku: row.sku, quantity: row.remainingQuantity }));
 }
 
-async function findActivePlanForOrder(
-  wmsOrderId: number,
-): Promise<ShippingPackPlan | null> {
-  const rows = await db
-    .select()
-    .from(shippingPackPlans)
-    .where(
-      and(
-        eq(shippingPackPlans.wmsOrderId, wmsOrderId),
-        eq(shippingPackPlans.status, "active"),
-      ),
-    )
-    .orderBy(desc(shippingPackPlans.id))
-    .limit(1);
-  return rows[0] ?? null;
+function cannotPlanOrder(order: PackPlanOrder): boolean {
+  return Boolean(order.onHold || order.editOperationId != null ||
+    isTerminalWmsDemandStatus(order.warehouseStatus ?? null));
+}
+
+/** Physical pack planning is over the exact remaining shippable SKU multiset,
+ * not the order's total quantity or a stale hydrated cart. */
+function samePhysicalLines(left: readonly PackPlanOrderLine[], right: readonly PackPlanOrderLine[]): boolean {
+  const normalize = (items: readonly PackPlanOrderLine[]) => JSON.stringify(
+    items.map(({sku,quantity}) => [sku,quantity] as const)
+      .sort((a,b) => a[0].localeCompare(b[0]) || a[1]-b[1]),
+  );
+  return normalize(left) === normalize(right);
 }
 
 /**
@@ -481,8 +499,35 @@ async function findActivePlanForOrder(
  */
 async function persistPlanTransactional(
   input: PersistPlanInput,
-): Promise<ShippingPackPlan> {
+): Promise<ShippingPackPlan | null> {
   return db.transaction(async (tx) => {
+    // Pack instructions are optional; never block an order edit or provider
+    // publication indefinitely waiting for competing warehouse work.
+    await tx.execute(sql`SET LOCAL lock_timeout = '2000ms'`);
+    await tx.execute(sql`SET LOCAL statement_timeout = '5000ms'`);
+    // The WMS order row is the same owner lock used by paid order edits.
+    // Hold it from current source validation through plan reuse/publication;
+    // another prepared plan cannot supersede a newer commercial projection.
+    const locked = await tx.execute(sql`SELECT id FROM wms.orders WHERE id=${input.wmsOrderId} FOR UPDATE`);
+    if (!locked.rows.length) return null;
+    const current = await loadWmsOrder(input.wmsOrderId,tx);
+    if (!current || cannotPlanOrder(current) ||
+        current.warehouseId !== input.expectedOrder.warehouseId ||
+        current.channelId !== input.expectedOrder.channelId ||
+        current.fulfillmentChannel !== input.expectedOrder.fulfillmentChannel) return null;
+    const currentLines = await loadShippableOrderLines(input.wmsOrderId,tx,true);
+    if (!samePhysicalLines(currentLines,input.expectedLines)) return null;
+
+    const active = await tx.select().from(shippingPackPlans).where(and(
+      eq(shippingPackPlans.wmsOrderId,input.wmsOrderId),eq(shippingPackPlans.status,"active")
+    )).orderBy(desc(shippingPackPlans.id)).for("update");
+    const existing = active[0];
+    if (active.length === 1 && existing.inputHash === input.inputHash &&
+        existing.engineVersion === input.engineVersion &&
+        (input.shipmentRequestId === null || existing.shipmentRequestId === input.shipmentRequestId)) return existing;
+    // Do not automatically choose between pre-existing conflicting active
+    // plans. That older-state ambiguity needs explicit operator review.
+    if (active.length > 1) return null;
     await tx
       .update(shippingPackPlans)
       .set({ status: "superseded", updatedAt: new Date() })
