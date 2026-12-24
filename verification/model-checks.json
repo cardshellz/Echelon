@@ -626,6 +626,23 @@
       "configuration": "verification/sibling-labels/split-commit.cfg",
       "expected": "violation",
       "invariant": "AtomicActivationAndPush"
+    },
+    {
+      "model": "verification/notifications/NotificationDedupe.tla",
+      "configuration": "verification/notifications/NotificationDedupe.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/notifications/NotificationDedupe.tla",
+      "configuration": "verification/notifications/notify-no-lock.cfg",
+      "expected": "violation",
+      "invariant": "OneRowPerKeyWindow"
+    },
+    {
+      "model": "verification/notifications/NotificationDedupe.tla",
+      "configuration": "verification/notifications/notify-premature-hint.cfg",
+      "expected": "violation",
+      "invariant": "NoHintBeforeCommit"
     }
   ]
 }

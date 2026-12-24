@@ -13,6 +13,7 @@ import { broadcastToUser } from "../../../websocket";
 import { logger } from "../../../platform/observability/logger";
 
 const NOTIFICATION_PREFS_ADVISORY_LOCK_NAMESPACE = 918_440;
+const NOTIFICATION_DEDUPE_ADVISORY_LOCK_NAMESPACE = 918_441;
 const DEFAULT_DEDUPE_WINDOW_SECONDS = 300;
 const MAX_DEDUPE_WINDOW_SECONDS = 86_400;
 
@@ -235,48 +236,51 @@ export async function notify(
     .from(notificationPreferences)
     .where(eq(notificationPreferences.notificationTypeId, nt.id));
 
-  let recipients = resolveNotificationRecipients(activeUsers, allPrefs);
+  const recipients = resolveNotificationRecipients(activeUsers, allPrefs);
   if (recipients.length === 0) return;
 
   const trimmedDedupeKey = payload.dedupeKey?.trim() || null;
+  const persistedData = trimmedDedupeKey !== null
+    ? { ...(payload.data ?? {}), dedupeKey: trimmedDedupeKey }
+    : payload.data ?? null;
+  const rowsFor = (recipientIds: string[]) => recipientIds.map(userId => ({
+    userId, notificationTypeId: nt.id, title: payload.title,
+    message: payload.message ?? null, data: persistedData,
+  }));
+  let inserted: (typeof notifications.$inferSelect)[];
   if (trimmedDedupeKey) {
     const rawWindow = payload.dedupeWindowSeconds ?? DEFAULT_DEDUPE_WINDOW_SECONDS;
     const windowSeconds =
       typeof rawWindow === "number" && Number.isFinite(rawWindow)
         ? Math.min(Math.max(Math.trunc(rawWindow), 1), MAX_DEDUPE_WINDOW_SECONDS)
         : DEFAULT_DEDUPE_WINDOW_SECONDS;
-    const cutoff = new Date(Date.now() - windowSeconds * 1_000);
-    const recentDuplicates = await db
-      .select({ userId: notifications.userId })
-      .from(notifications)
-      .where(
-        and(
-          eq(notifications.notificationTypeId, nt.id),
-          inArray(notifications.userId, recipients),
-          gte(notifications.createdAt, cutoff),
-          sql`${notifications.data}->>'dedupeKey' = ${trimmedDedupeKey}`,
-        ),
-      );
-    const suppressedUsers = new Set(recentDuplicates.map((row) => row.userId));
-    recipients = recipients.filter((userId) => !suppressedUsers.has(userId));
-    if (recipients.length === 0) return;
+    // Two callers with the same logical event can both observe an empty
+    // dedupe window. Serialize the read and insert under one transaction
+    // scoped to the exact notification type/key, not a global notification lock.
+    inserted = await db.transaction(async tx => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(${NOTIFICATION_DEDUPE_ADVISORY_LOCK_NAMESPACE},
+        hashtext(${`${nt.id}:${trimmedDedupeKey}`}))`);
+      const cutoff = new Date(Date.now() - windowSeconds * 1_000);
+      const recentDuplicates = await tx
+        .select({ userId: notifications.userId })
+        .from(notifications)
+        .where(
+          and(
+            eq(notifications.notificationTypeId, nt.id),
+            inArray(notifications.userId, recipients),
+            gte(notifications.createdAt, cutoff),
+            sql`${notifications.data}->>'dedupeKey' = ${trimmedDedupeKey}`,
+          ),
+        );
+      const suppressedUsers = new Set(recentDuplicates.map(row => row.userId));
+      const remaining = recipients.filter(userId => !suppressedUsers.has(userId));
+      if (remaining.length === 0) return [];
+      return tx.insert(notifications).values(rowsFor(remaining)).returning();
+    }, { isolationLevel: "read committed" });
+  } else {
+    inserted = await db.insert(notifications).values(rowsFor(recipients)).returning();
   }
-
-  const persistedData =
-    trimmedDedupeKey !== null
-      ? { ...(payload.data ?? {}), dedupeKey: trimmedDedupeKey }
-      : payload.data ?? null;
-
-  // Batch insert notifications
-  const rows = recipients.map((userId) => ({
-    userId,
-    notificationTypeId: nt.id,
-    title: payload.title,
-    message: payload.message ?? null,
-    data: persistedData,
-  }));
-
-  const inserted = await db.insert(notifications).values(rows).returning();
+  if (inserted.length === 0) return;
 
   // Push real-time hint via WebSocket — transport errors must never fail durable persistence
   for (const n of inserted) {
@@ -298,7 +302,7 @@ export async function notify(
     }
   }
 
-  logger.info("notifications.service", { message: `[Notifications] Sent "${typeKey}" to ${recipients.length} user(s)` });
+  logger.info("notifications.service", { message: `[Notifications] Sent "${typeKey}" to ${inserted.length} user(s)` });
 }
 
 /**

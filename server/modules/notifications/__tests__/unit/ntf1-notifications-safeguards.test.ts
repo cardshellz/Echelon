@@ -345,6 +345,8 @@ describe("NTF-1 Priority 14 Notifications safeguards", () => {
           ]),
         });
         mocks.db.insert.mockReturnValueOnce({ values: insertValues });
+        const execute = vi.fn().mockResolvedValue({rows:[]});
+        mocks.db.transaction.mockImplementationOnce(async work=>work({select:mocks.db.select,insert:mocks.db.insert,execute}));
 
         mocks.broadcastToUser
           .mockImplementationOnce(() => {
@@ -361,6 +363,9 @@ describe("NTF-1 Priority 14 Notifications safeguards", () => {
           }),
         ).resolves.toBeUndefined();
 
+        expect(execute).toHaveBeenCalledOnce();
+        expect(mocks.db.transaction).toHaveBeenCalledOnce();
+        expect(mocks.db.transaction).toHaveBeenCalledWith(expect.any(Function),{isolationLevel:"read committed"});
         expect(insertValues).toHaveBeenCalledWith([
           expect.objectContaining({
             userId: "ws-throws-user",

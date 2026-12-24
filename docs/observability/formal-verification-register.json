@@ -568,6 +568,28 @@
             }
           ],
           "remainingProof": "Actual durable delivery, retry and outbox reconciliation under isolated recipients; distinguish queued from provider-accepted."
+        },
+        {
+          "invariant": "Concurrent duplicate notifications create one durable occurrence per logical key and time window; a failed insert broadcasts no hint and unrelated keys do not wait.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/notifications/__tests__/integration/notification-dedupe.integration.test.ts",
+              "caseName": "persists and broadcasts exactly once when two callers publish the same notification key concurrently"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/notifications/__tests__/integration/notification-dedupe.integration.test.ts",
+              "caseName": "rolls back a failed durable insert without broadcasting and permits the exact retry"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/notifications/NotificationDedupe.tla",
+              "configuration": "verification/notifications/NotificationDedupe.cfg",
+              "caseName": "NoHintBeforeCommit"
+            }
+          ],
+          "remainingProof": "Connected notification recipient scope and provider delivery/retry evidence, independently verify durable delivery and no duplicate external message."
         }
       ]
     },
