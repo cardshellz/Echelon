@@ -209,7 +209,10 @@
         "server/modules/order-edits/infrastructure/order-edit-audit.writer.ts",
         "server/modules/order-edits/infrastructure/postgres-order-edit.store.ts",
         "server/modules/orders/application/shipment-push-payload.ts",
-        "server/modules/oms/shipstation/shipstation-push-shipment.ts"
+        "server/modules/oms/shipstation/shipstation-push-shipment.ts",
+        "server/modules/order-edits/infrastructure/order-edit-diagnostic.repository.ts",
+        "server/modules/wms/infrastructure/order-edit-lock-diagnostic.repository.ts",
+        "server/modules/operations/application/order-edit-diagnostic.service.ts"
       ]
     },
     {

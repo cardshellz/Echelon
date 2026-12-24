@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 import { staffAuthorityFixture } from "./fixtures/staff-authority.fixture";
 
-async function mount(page: Page, technical: boolean, controlTowerView = true, receiving = false, inventory = true) {
+async function mount(page: Page, technical: boolean, controlTowerView = true, receiving = false, inventory = true, edit = false, shipments = true) {
   const requests: string[] = [], writes: string[] = [];
   await page.routeWebSocket("**/ws", socket => socket.close());
   await page.route("**/__technical-audit**", route => route.fulfill({contentType:"text/html",
@@ -18,7 +18,7 @@ async function mount(page: Page, technical: boolean, controlTowerView = true, re
     const zero = {attention:0,inProgress:0,waiting:0,resolved:0};
     const domains = {oms:0,wms:0,shipping:0,inventory:0,procurement:0};
     const payloads: Record<string, unknown> = {
-      "/api/auth/me": staffAuthorityFixture({user:{id:"audit-user",username:"audit",role:"admin"},permissions:[...(controlTowerView ? ["operations:view"] : []), ...(technical ? ["operations:view_technical","orders:view","picking:view",...(inventory ? ["inventory:view"] : []),"shipments:view", ...(receiving ? ["purchasing:view"] : [])] : [])],systemRoles:["admin"]}),
+      "/api/auth/me": staffAuthorityFixture({user:{id:"audit-user",username:"audit",role:"admin"},permissions:[...(controlTowerView ? ["operations:view"] : []), ...(technical ? ["operations:view_technical","orders:view","picking:view",...(inventory ? ["inventory:view"] : []),...(shipments ? ["shipments:view"] : []),...(edit ? ["orders:edit"] : []), ...(receiving ? ["purchasing:view"] : [])] : [])],systemRoles:["admin"]}),
       "/api/operations/control-tower/v2/groups": {generatedAt:"2026-12-22T00:00:00Z",totalGroups:0,totalAffectedRecords:0,viewCounts:zero,viewAffectedRecords:zero,domainCounts:domains,domainAffectedRecords:domains,groups:[],nextCursor:null},
       "/api/operations/control-tower/v2/flow-overview": {status:"pending",stale:false,staleAfterMinutes:10,snapshot:null,lastAttempt:null},
       "/api/operations/control-tower/v2/sources": {generatedAt:"2026-12-22T00:00:00Z",staleAfterMinutes:10,sources:[]},
@@ -26,8 +26,12 @@ async function mount(page: Page, technical: boolean, controlTowerView = true, re
         verification:{version:1,evidenceScope:"Source references only.",domains:[{domain:"WMS Fulfillment",acceptance:"not_verified",
           requirements:[{invariant:"Old picker cannot commit after assignment release.",remainingProof:"Connected handheld acceptance.",
             evidence:[{kind:"bounded_model",file:"verification/warehouse-recovery/AssignmentFence.tla",caseName:"NoStaleCommit",configuration:"verification/warehouse-recovery/AssignmentFence.cfg"}]}]}]},
+        modelReceiptManifest:{version:1,scope:"expected_results_not_execution",artifactName:"bounded-model-receipt",checks:[
+          {model:"verification/warehouse-recovery/AssignmentFence.tla",configuration:"verification/warehouse-recovery/AssignmentFence.cfg",expected:"pass",modelSha256:"a".repeat(64),configurationSha256:"b".repeat(64)},
+          {model:"verification/warehouse-recovery/AssignmentFence.tla",configuration:"verification/warehouse-recovery/assignment-ignore.cfg",expected:"violation",invariant:"NoStaleCommit",modelSha256:"a".repeat(64),configurationSha256:"c".repeat(64)}]},
         modules:[{module:"orders",domains:["WMS Fulfillment"],sourceFiles:12,tests:{unit:2,integration:3,other:0},dependencies:[{module:"wms",references:2,interfaces:[]}],publicInterfaces:["server/modules/orders/index.ts"]}],
-        routes:[{owner:"orders",file:"server/modules/orders/route.ts",method:"POST",template:"/api/picking/orders/:id/claim",permissionHints:["orders:claim"]}],clientRoutes:[],jobs:[],standaloneJobs:[],limitations:[],coverageRule:"Not formally verified."},
+        routes:[{owner:"orders",file:"server/modules/orders/route.ts",method:"POST",template:"/api/picking/orders/:id/claim",permissionHints:["orders:claim"],middlewareDeclarations:[{shape:"call",name:"requirePermission",capability:{mode:"single",grants:["orders:claim"],unresolved:false,argumentReferences:[]}}]},
+          {owner:"orders",file:"server/modules/orders/settings.ts",method:"GET",template:"/api/settings/order-combining",permissionHints:[],middlewareDeclarations:[{shape:"call",name:"requireAnyPermission",capability:{mode:"any",grants:["picking:view","orders:view"],unresolved:true,argumentReferences:["EXTRA_GRANTS"]}}]}],clientRoutes:[],jobs:[],standaloneJobs:[],limitations:[],coverageRule:"Not formally verified."},
       "/api/operations/technical-audit/runtime": {scope:"current_web_process_only",since:"2026-12-22T00:00:00Z",observer:{sourceCommit:"abc1234",releaseVersion:"v1"},registeredJobs:[],groups:[],
         overflowAttempts:0,logBackpressureSkips:0,recentNonSuccess:[{kind:"http",name:"POST /api/picking/orders/:id/claim",correlationId:"00000000-0000-4000-8000-000000000001",outcome:"rejected",status:409,durationMs:4,observedAt:"2026-12-22T00:00:00Z"}]},
       "/api/operations/diagnostics/picking/212875": {observedAt:"2026-12-22T00:00:00Z",coverage:{legacy:"not_covered"},commands:[{operationId:"operation-1",commandState:"committed",stockEvidence:"canonical_movements",followupState:"pending"},
@@ -51,9 +55,19 @@ test("Control Tower exposes read-only source map, request evidence and exact ord
   await page.getByText("Formal verification · Deployment not verified",{exact:true}).click();
   await expect(page.getByText("Old picker cannot commit after assignment release.")).toBeVisible();
   await expect(page.getByText("Remaining proof: Connected handheld acceptance.")).toBeVisible();
-  const register=(await downloadedEvidence(page)).catalog.data.verification;
+  await expect(page.getByText("Expected checks: 1 positive models · 1 deliberate counterexamples",{exact:false})).toBeVisible();
+  const catalogExport=(await downloadedEvidence(page)).catalog.data;
+  expect(catalogExport.modelReceiptManifest).toMatchObject({scope:"expected_results_not_execution",checks:[{expected:"pass",modelSha256:"a".repeat(64)},{expected:"violation",invariant:"NoStaleCommit"}]});
+  const register=catalogExport.verification;
   expect(register.domains[0]).toMatchObject({acceptance:"not_verified",requirements:[{evidence:[{kind:"bounded_model",caseName:"NoStaleCommit"}]}]});
 
+  await page.getByLabel("Filter routes").fill("EXTRA_GRANTS");
+  await expect(page.getByText("GET /api/settings/order-combining", {exact:true})).toBeVisible();
+  await expect(page.getByText("requireAnyPermission (any: picking:view or orders:view or unresolved arguments: EXTRA_GRANTS)", {exact:false})).toBeVisible();
+  await page.getByLabel("Filter routes").fill("orders:claim");
+  await expect(page.getByText("POST /api/picking/orders/:id/claim", {exact:true}).first()).toBeVisible();
+  await expect(page.getByText("GET /api/settings/order-combining", {exact:true})).toHaveCount(0);
+  await page.getByLabel("Filter routes").clear();
   await expect(page.getByText("Current web process since", {exact:false})).toBeVisible();
   await expect(page.getByText("00000000-0000-4000-8000-000000000001",{exact:false})).toBeVisible();
   await page.getByLabel("WMS order ID").fill("212875");
@@ -213,4 +227,46 @@ test("technical audit without inventory capability does not expose variant evide
   await page.getByRole("button",{name:"Technical Audit"}).click();
   await expect(page.getByRole("heading",{name:"Exact variant inventory evidence"})).toHaveCount(0);
   expect(requests.requests.some(path=>path.includes("/diagnostics/inventory/"))).toBe(false);
+});
+
+const editReference="00000000-0000-4000-8000-000000000101";
+test("exact order edit diagnostic shows recorded hold ownership without inferring provider acceptance",async({page})=>{
+  const state=await mount(page,true,true,false,true,true);
+  const endpoint=`**/api/operations/diagnostics/order-edit/${editReference}`;
+  await page.route(endpoint,route=>route.fulfill({json:{schemaVersion:1,observedAt:"2026-12-22T00:00:00Z",observerBuild:{sourceCommit:"abc1234",releaseVersion:"v1"},
+    operation:{operationId:editReference,omsOrderId:"9007199254740993",status:"review_required",version:7,createdAt:"2026-12-22T00:00:00Z",updatedAt:"2026-12-22T00:00:00Z",documentStatusMatches:false,commitIntentRecorded:true,refundIntentRecorded:true,providerSnapshotRecorded:true,errorCode:"ORDER_EDIT_SHIPMENT_NOT_EDITABLE",paidProjection:"same_operation"},
+    currentWarehouseLocks:[{wmsOrderId:11,warehouseId:1,status:"ready",manualHold:false}],providerHoldReceipts:[{shipmentId:31,wasHeldBeforeEdit:true,releasedAt:null}],
+    coverage:{currentWarehouseLocks:"bounded_snapshot",providerHoldReceipts:"bounded_snapshot",externalProviderAcceptance:"not_covered",currentCommercialContents:"not_covered",financialSettlement:"not_covered"}}}));
+  await page.getByRole("button",{name:"Technical Audit"}).click();
+  await expect(page.getByRole("heading",{name:"Exact order-edit evidence"})).toBeVisible();
+  expect((await downloadedEvidence(page)).orderEditEvidence.edit.status).toBe("not_requested");
+  await expect(page.getByRole("button",{name:"Inspect edit operation"})).toBeDisabled();
+  await page.getByLabel("Order edit operation reference").fill(editReference);
+  await page.getByRole("button",{name:"Inspect edit operation"}).click();
+  await expect(page.getByText("Recorded status: review_required",{exact:false})).toBeVisible();
+  await expect(page.getByText("WMS order 11 · ready · no manual hold")).toBeVisible();
+  await expect(page.getByText("Shipment 31 · already held before edit · no release recorded")).toBeVisible();
+  await expect(page.getByText("Stored document status disagrees",{exact:false})).toBeVisible();
+  expect((await downloadedEvidence(page)).orderEditEvidence.edit).toMatchObject({status:"observed",data:{operation:{omsOrderId:"9007199254740993",errorCode:"ORDER_EDIT_SHIPMENT_NOT_EDITABLE"},coverage:{externalProviderAcceptance:"not_covered"}}});
+  await page.route(endpoint,route=>route.fulfill({status:503,body:"synthetic-private-error"}));
+  await page.getByRole("button",{name:"Inspect edit operation"}).click();await expect(page.getByText("Order-edit evidence unavailable.")).toBeVisible();
+  expect((await downloadedEvidence(page)).orderEditEvidence.edit).toMatchObject({status:"unavailable",data:null});
+  await page.route(endpoint,route=>route.fulfill({status:403,body:"synthetic-private-error"}));
+  await page.getByRole("button",{name:"Inspect edit operation"}).click();await expect(page.getByText("Order-edit evidence not authorized.")).toBeVisible();
+  const denied=await downloadedEvidence(page);expect(denied.orderEditEvidence.edit).toMatchObject({status:"not_authorized",data:null,lastSuccessfulReadAt:null});
+  expect(JSON.stringify(denied)).not.toContain("synthetic-private-error");expect(state.writes).toEqual([]);
+});
+
+test("technical audit without edit authority never fetches order edit evidence",async({page})=>{
+  const state=await mount(page,true,true,false,true,false);
+  await page.getByRole("button",{name:"Technical Audit"}).click();
+  await expect(page.getByRole("heading",{name:"Exact order-edit evidence"})).toHaveCount(0);
+  expect(state.requests.some(path=>path.includes("/diagnostics/order-edit/"))).toBe(false);
+});
+
+test("technical audit without shipment authority never fetches order edit evidence",async({page})=>{
+  const state=await mount(page,true,true,false,true,true,false);
+  await page.getByRole("button",{name:"Technical Audit"}).click();
+  await expect(page.getByRole("heading",{name:"Exact order-edit evidence"})).toHaveCount(0);
+  expect(state.requests.some(path=>path.includes("/diagnostics/order-edit/"))).toBe(false);
 });

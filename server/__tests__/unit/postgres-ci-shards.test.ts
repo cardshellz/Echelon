@@ -351,6 +351,7 @@ describe("PostgreSQL CI coverage and isolation", () => {
       // Bounded exact receipt evidence and no sensitive payloads.
       "server/modules/operations/__tests__/integration/receiving-diagnostic.integration.test.ts",
       "server/modules/operations/__tests__/integration/variant-inventory-diagnostic.integration.test.ts",
+      "server/modules/operations/__tests__/integration/order-edit-diagnostic.integration.test.ts",
       "server/modules/cartonization/__tests__/integration/current-pack-plan.integration.test.ts",
       // Real concurrent dedupe owner and rollback; notifications are not merely transport mocks.
       "server/modules/notifications/__tests__/integration/notification-dedupe.integration.test.ts",
