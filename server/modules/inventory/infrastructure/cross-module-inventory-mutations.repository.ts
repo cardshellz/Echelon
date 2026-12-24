@@ -1,6 +1,5 @@
 import {
   adjustmentReasons,
-  cycleCountItems,
   cycleCounts,
   inventoryLevels,
   inventoryTransactions,
@@ -495,91 +494,4 @@ export async function createDraftDiscrepancyCycleCountInInventory(
 
   const id = Number(inserted?.[0]?.id ?? 0);
   return id > 0 ? { id, deduplicated: false } : null;
-}
-
-/**
- * Creates a transient 1-item `in_progress` spot count WITHOUT setting
- * `warehouse_locations.cycle_count_freeze_id`, allowing `reconcileCycleCountInventory`
- * to atomically displace shorted Canonical Claim reservations and zero phantom stock.
- */
-export async function createInProgressShortPickSpotCountInInventory(
-  executor: {
-    insert: (...args: any[]) => any;
-  },
-  input: {
-    name: string;
-    description: string;
-    warehouseId?: number | null;
-    warehouseLocationId: number;
-    locationCode: string;
-    productVariantId: number;
-    productId?: number | null;
-    sku: string;
-    expectedQty: number;
-    countedQty: number;
-    varianceReason: string;
-    varianceNotes: string;
-    actor?: string | null;
-  },
-): Promise<{ cycleCountId: number; cycleCountItemId: number } | null> {
-  const actor = input.actor ? String(input.actor).slice(0, 100) : "system:short-pick";
-  const countRows = await executor
-    .insert(cycleCounts)
-    .values({
-      name: input.name.slice(0, 100),
-      description: input.description,
-      status: "in_progress",
-      warehouseId: input.warehouseId ?? null,
-      locationCodes: input.locationCode,
-      totalBins: 1,
-      countedBins: 1,
-      varianceCount: input.countedQty !== input.expectedQty ? 1 : 0,
-      approvedVariances: 0,
-      startedAt: new Date(),
-      createdBy: actor,
-    })
-    .returning?.({ id: cycleCounts.id });
-  const cycleCountId = Number(countRows?.[0]?.id ?? 0);
-  if (cycleCountId <= 0) return null;
-
-  const varianceQty = input.countedQty - input.expectedQty;
-  const itemRows = await executor
-    .insert(cycleCountItems)
-    .values({
-      cycleCountId,
-      warehouseLocationId: input.warehouseLocationId,
-      productVariantId: input.productVariantId,
-      productId: input.productId ?? null,
-      expectedSku: input.sku.slice(0, 100),
-      expectedQty: input.expectedQty,
-      countedSku: input.sku.slice(0, 100),
-      countedQty: input.countedQty,
-      varianceQty,
-      varianceType: varianceQty < 0 ? "quantity_under" : varianceQty > 0 ? "quantity_over" : null,
-      varianceReason: input.varianceReason.slice(0, 50),
-      varianceNotes: input.varianceNotes,
-      status: "variance",
-      requiresApproval: 0,
-    })
-    .returning?.({ id: cycleCountItems.id });
-  const cycleCountItemId = Number(itemRows?.[0]?.id ?? 0);
-  if (cycleCountItemId <= 0) return null;
-
-  return { cycleCountId, cycleCountItemId };
-}
-
-export async function finalizeShortPickSpotCountInInventory(
-  executor: {
-    execute: (query: any) => Promise<any>;
-  },
-  cycleCountId: number,
-): Promise<void> {
-  await executor.execute(sql`
-    UPDATE inventory.cycle_counts
-    SET status = 'completed',
-        approved_variances = variance_count,
-        completed_at = NOW(),
-        updated_at = NOW()
-    WHERE id = ${cycleCountId}
-  `);
 }

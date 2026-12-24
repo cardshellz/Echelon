@@ -460,7 +460,9 @@ function PickingWorkspace() {
     },
     onSuccess: (data: PickResponse) => {
       const { item: updatedItem, inventory } = data;
-      const notRecorded = Boolean(inventory?.resolution?.reviewRequired && !inventory.resolution.autoResolved);
+      const shortCountReview = updatedItem.status === "short" &&
+        (inventory?.resolution?.code === "short_pick_bin_count_queued" || inventory?.resolution?.code === "short_pick_bin_count_pending");
+      const notRecorded = Boolean(inventory?.resolution?.reviewRequired && !inventory.resolution.autoResolved && !shortCountReview);
       // A committed pick may still have operational follow-up. It is safe to
       // send later scans; only an unrecorded pick invalidates their base count.
       if (notRecorded) pickScanQueue.failed(updatedItem.id);
@@ -490,14 +492,17 @@ function PickingWorkspace() {
         return;
       }
 
-      if (inventory?.resolution?.reviewRequired && !inventory.resolution.autoResolved) {
+      if (notRecorded) {
         orderCompletedPendingRef.current = false;
         queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
-        toast({ title: "Pick not saved", description: inventory.resolution.message, variant: "destructive" });
+        toast({ title: "Pick not saved", description: inventory?.resolution?.message ?? "The pick could not be recorded.", variant: "destructive" });
         return;
       }
       const replen = inventory?.replen;
       binCountPendingRef.current = false;
+      if (shortCountReview) {
+        toast({ title: "Short Pick recorded; bin count required", description: inventory?.resolution?.message ?? undefined });
+      }
       if (inventory?.resolution?.autoResolved && inventory.resolution.reviewRequired) {
         toast({
           title: "Inventory variance recorded",

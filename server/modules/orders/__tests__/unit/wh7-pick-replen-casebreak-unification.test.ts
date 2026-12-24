@@ -461,11 +461,12 @@ describe("WH-7: Unified Pick, Replenishment & Single-Owner Inline Case-Break", (
     });
   });
 
-  describe("5. Canonical Short-Pick Spot-Count Zeroing & Reserve Discrepancy Count", () => {
-    it("zeroes phantom stock including this shorted order's canonical claim via reconcileCycleCountInventory without touching other orders", async () => {
+  describe("5. Canonical Short-Pick Bin & Reserve Discrepancy Review", () => {
+    it("preserves same-order sibling and unrelated claims, and requests real bin and reserve counts", async () => {
       const pickLocation = { id: 1, code: "A-01", warehouseId: 1, isPickable: 1, isActive: 1, locationType:"pick", cycleCountFreezeId: null };
-      // 5 physical in DB: 2 claimed by THIS shorted order (#901), 2 claimed by ANOTHER order (#902), 1 unreserved phantom
-      const binState = { variantQty: 5, reservedQty: 4 };
+      // 20 recorded; 2 reserved for short line, 4 sibling units, 3 other-order units.
+      // The old aggregation would have manufactured a count of 3.
+      const binState = { variantQty: 20, reservedQty: 9 };
       const insertedCounts: any[] = [];
 
       const reservation = {
@@ -502,7 +503,7 @@ describe("WH-7: Unified Pick, Replenishment & Single-Owner Inline Case-Break", (
             return { rows: [{ reg: "inventory.availability_claims" }] };
           }
           if (text.includes("availability_claim_resources")) {
-            return { rows: [{ open_qty: 2 }] };
+            return { rows: [{ open_qty: 6 }] };
           }
           return { rows: [] };
         }),
@@ -569,18 +570,15 @@ describe("WH-7: Unified Pick, Replenishment & Single-Owner Inline Case-Break", (
         },
       });
 
-      // Zeroed 3 phantom units (1 free + 2 from shorted order #901), leaving 2 intact for order #902!
-      expect(reservation.reconcileCycleCountInventory).toHaveBeenCalledWith(
-        expect.objectContaining({
-          productVariantId: 101,
-          warehouseLocationId: 1,
-          countedQty: 2,
-          reasonCode: "short_pick_out_of_stock",
-        }),
-      );
-      expect(binState.variantQty).toBe(2);
-      // Also queued a non-freezing `draft` Cycle Count on R-10 because Reserve showed stock!
-      expect(insertedCounts.some((c) => c.status === "draft" && c.locationCodes === "R-10")).toBe(true);
+      expect(reservation.reconcileCycleCountInventory).not.toHaveBeenCalled();
+      expect(reservation.releaseOrderItemReservation).not.toHaveBeenCalled();
+      expect(inventoryCore.adjustInventory).not.toHaveBeenCalled();
+      expect(binState).toEqual({variantQty:20,reservedQty:9});
+      expect(insertedCounts).toEqual(expect.arrayContaining([
+        expect.objectContaining({status:"draft",locationCodes:"A-01",countedBins:0}),
+        expect.objectContaining({status:"draft",locationCodes:"R-10",countedBins:0}),
+      ]));
+      expect(insertedCounts.every(c=>c.status==="draft")).toBe(true);
     });
   });
 });
