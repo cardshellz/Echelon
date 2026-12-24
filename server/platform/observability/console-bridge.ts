@@ -165,16 +165,15 @@ export function installStructuredConsoleBridge(): () => void {
   installedOriginals = originals;
 
   const wrap = (method: ConsoleMethodName, level: LogLevel) => (...args: unknown[]) => {
-    if (inBridge) {
-      originals[method](...args);
-      return;
-    }
+    // A reentrant sink must not bypass the only credential redaction boundary.
+    if (inBridge) return;
     inBridge = true;
     try {
       const { action, data } = normalizeConsoleArgs(method, args);
       dispatchToPlatformLogger(level, action, data);
     } catch {
-      originals[method](...args);
+      // Never dump the original arbitrary args on normalization failure.
+      try { originals[method]("[Structured log omitted: normalization failed]"); } catch { /* best effort */ }
     } finally {
       inBridge = false;
     }

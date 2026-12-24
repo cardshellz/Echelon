@@ -38,6 +38,27 @@
             }
           ],
           "remainingProof": "Connected custom-role browser and direct API after grant revocation; verify actual deployment and every remaining route family."
+        },
+        {
+          "invariant": "Recognizable credential representations and known credential keys are redacted before logs or error alerts leave the structured sink; failed console normalization never emits raw arguments.",
+          "evidence": [
+            {
+              "kind": "unit",
+              "file": "server/platform/__tests__/unit/observability.test.ts",
+              "caseName": "redacts credential naming variants, embedded authorization and database authentication in log text"
+            },
+            {
+              "kind": "unit",
+              "file": "server/platform/__tests__/unit/observability.test.ts",
+              "caseName": "does not forward unstructured credentials through the alert body"
+            },
+            {
+              "kind": "unit",
+              "file": "server/platform/__tests__/unit/p4-structured-logging-and-correlation.test.ts",
+              "caseName": "does not fall back to raw credentials when a legacy console object cannot be normalized"
+            }
+          ],
+          "remainingProof": "Review authorized deployed structured event and collector redaction on synthetic credentials only; no claim to detect arbitrary unlabeled credentials or private data."
         }
       ]
     },

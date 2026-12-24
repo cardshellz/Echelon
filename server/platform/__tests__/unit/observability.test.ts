@@ -169,6 +169,48 @@ describe("logger :: structured output & FND-7 safety guarantees", () => {
     expect(line.action).toBe("must.not.be.suppressed");
   });
 
+  it("redacts credential naming variants, embedded authorization and database authentication in log text", () => {
+    logger.error("test.redaction",{
+      context:{accessToken:"syntheticAccessValue",refreshToken:"syntheticRefreshValue",clientSecret:"syntheticClientValue",
+        DATABASE_URL:"postgresql://fixture:syntheticDatabaseValue@host.invalid/db",passwordHash:"syntheticHashValue",
+        providerApiKey:"syntheticApiValue",webhookUrl:"https://fixture.invalid/syntheticWebhookValue",leaseToken:"safe-lease",orderId:17},
+      detail:JSON.stringify({nested:{clientSecret:"syntheticJsonValue"},serialized:JSON.stringify({refreshToken:"syntheticDoubleEncodedValue"}),safeField:"preserved"}),
+      url:"https://host.invalid/path?access_token=syntheticQueryOnly&safe=true",
+      error:new Error("Cannot connect postgresql://fixture:syntheticDsnValue@host.invalid/db; authorization=Bearer syntheticBearerValue; access_token=syntheticQueryValue"),
+    });
+    const line=String(stderrSpy.mock.calls[0][0]);
+    for(const secret of ["syntheticAccessValue","syntheticRefreshValue","syntheticClientValue","syntheticDatabaseValue",
+      "syntheticHashValue","syntheticApiValue","syntheticWebhookValue","syntheticJsonValue","syntheticDsnValue",
+      "syntheticBearerValue","syntheticQueryValue","syntheticQueryOnly","syntheticDoubleEncodedValue"])expect(line).not.toContain(secret);
+    expect(line).toContain("host.invalid");expect(line).toContain("safe-lease");expect(line).toContain("preserved");
+    expect(JSON.parse(line).context.orderId).toBe(17);
+  });
+
+  it("retains useful identifiers while exercising credential spelling and serialization variants",()=>{
+    const bases=["access_token","refresh_token","client_secret","api_key","private_key","database_url","webhook_url"];
+    const keys=bases.flatMap(key=>[key,key.toUpperCase(),key.replaceAll("_","-"),key.replace(/_([a-z])/g,(_,c)=>c.toUpperCase())]);
+    for(const key of keys){
+      const secret="syntheticCredentialMarker";
+      logger.error("test.credential_forms",{payload:{[key]:secret,leaseToken:"safe-lease",sourceCommit:"abc123"},detail:JSON.stringify({[key]:secret}),text:`${key}=${secret}`});
+    }
+    expect(stderrSpy).toHaveBeenCalledTimes(keys.length);
+    for(const [raw] of stderrSpy.mock.calls){
+      expect(String(raw)).not.toContain("syntheticCredentialMarker");
+      expect(String(raw)).toContain("safe-lease");
+      expect(String(raw)).toContain("abc123");
+    }
+  });
+
+  it("never executes a credential getter and omits oversized free text",()=>{
+    const access=vi.fn(()=>{throw new Error("Must not read a credential getter");});
+    const data=Object.defineProperty({safeField:"kept"},"refreshToken",{enumerable:true,get:access});
+    logger.error("test.redaction",{data,oversize:"x".repeat(33000)+"syntheticOversizeValue"});
+    const line=JSON.parse(String(stderrSpy.mock.calls[0][0]));
+    expect(access).not.toHaveBeenCalled();
+    expect(line.data).toEqual({safeField:"kept",refreshToken:"[REDACTED]"});
+    expect(line.oversize).toBe("[Oversize log text omitted]");
+  });
+
   it("never throws on circular references, BigInt values, or sink write errors, and redacts sensitive fields (OBS-02)", () => {
     const cyclic: Record<string, unknown> = {
       orderId: BigInt(9001),
@@ -217,6 +259,16 @@ describe("reportError :: bounded & redacted alert delivery (OBS-06)", () => {
     globalThis.fetch = originalFetch;
     vi.unstubAllEnvs();
     setLogLevel("info");
+  });
+
+  it("does not forward unstructured credentials through the alert body", async()=>{
+    const fakeFetch=vi.fn().mockResolvedValue({ok:true,status:200});
+    globalThis.fetch=fakeFetch as unknown as typeof fetch;
+    await reportError(new AppError({code:"TEST.AUTH",message:"Cannot reach https://fixture:syntheticAlertPassword@host.invalid/path?refresh_token=syntheticAlertToken",errorClass:"permanent"}),
+      {context:{clientSecret:"syntheticAlertClient",channelId:36}});
+    const body=String(fakeFetch.mock.calls[0][1].body);
+    expect(body).not.toMatch(/syntheticAlertPassword|syntheticAlertToken|syntheticAlertClient/);
+    expect(body).toContain("host.invalid");expect(body).toContain("channelId");
   });
 
   it("redacts secrets from alert payload, attaches an abort signal, and logs non-2xx alert outcomes without throwing", async () => {
