@@ -1,0 +1,5 @@
+# Atomic custody changes
+
+Bounded design model: one original two-unit pick, one admitted reversal intent, requests for 1–3 units, commit versus rolled-back application error, and replay. `costUnits` is an exact unit-count proxy for associated lot/cost rows, not dollar valuation or the implementation of cost allocation. `journal` is the committed movement quantity, not a count of events. The four deliberate defects leak partial stock on a shortfall, classify a rolled-back failure as terminal, commit the journal outside the custody transaction, or replay a committed operation twice.
+
+Implementation evidence: `server/modules/inventory/__tests__/integration/manual-transfer-command.integration.test.ts` checks that an impossible unpick (request 3, custody 2) retains all balances, cost rows, and journal; the stable quantity rejection and server-side application failure cases exercise retry classification. Existing picker receipt/replay models and PostgreSQL suites provide separate exact-identity evidence. This model does not prove monetary precision, other inventory movement types, deployed custody, or the code equivalence of every modeled transition.
