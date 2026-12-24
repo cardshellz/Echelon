@@ -120,6 +120,33 @@
             }
           ],
           "remainingProof": "Prove supplier dispatch, split payment, freight and cancellation exactly-once against a real accepted provider receipt."
+        },
+        {
+          "invariant": "Concurrent supplier payments cannot consume the same accepted invoice amount. Disputed payment requires an exact current reviewed amount, explicit grant and source; replay never posts cash twice.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/procurement/__tests__/integration/ap-invoice-settlement.integration.test.ts",
+              "caseName": "serializes simultaneous payments against the matched amount"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/procurement/__tests__/integration/ap-invoice-settlement.integration.test.ts",
+              "caseName": "blocks all cash and overrides on a PO-linked invoice with no source lines"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/procurement/__tests__/integration/ap-invoice-settlement.integration.test.ts",
+              "caseName": "requires an exact current amount, separate grant and reason, then retains one immutable override after a lost reply"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/ap-payment/AcceptedPaymentFence.tla",
+              "configuration": "verification/ap-payment/AcceptedPaymentFence.cfg",
+              "caseName": "CurrentMatchedPaymentAuthority"
+            }
+          ],
+          "remainingProof": "Connected supplier ledger, split payment, exact cash allocations, bank/provider evidence and actual deployed permission scope; no real payment to exercise the test."
         }
       ]
     },
@@ -139,6 +166,12 @@
               "kind": "postgres",
               "file": "server/modules/inventory/__tests__/integration/manual-transfer-command.integration.test.ts",
               "caseName": "records a quantity conflict as a stable rejection and replays it without retrying physical movement"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/custody-transaction/CustodyTransaction.tla",
+              "configuration": "verification/custody-transaction/CustodyTransaction.cfg",
+              "caseName": "AtomicEvidence"
             }
           ],
           "remainingProof": "Prove lot-cost revision and valuation across pick, conversion, return and reversal; validate representative deployed stock evidence."
@@ -227,6 +260,12 @@
               "kind": "postgres",
               "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-claim-lineage.integration.test.ts",
               "caseName": "installs one same-order successor per superseded claim and a distinct replacement receipt"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/claim-lineage/ClaimLineage.tla",
+              "configuration": "verification/claim-lineage/ClaimLineage.cfg",
+              "caseName": "OneSuccessor"
             }
           ],
           "remainingProof": "Verify concurrent ATP/request allocation, donor selection, physical dispatch and replacement claims against live ordinary order evidence."
@@ -285,6 +324,28 @@
             }
           ],
           "remainingProof": "Prove vendor price, ATP cap, reserve deposit, funding, cancellations and provider reconciliation using isolated authorized vendor evidence."
+        },
+        {
+          "invariant": "Definitive auto-reload provider failure blocks spendable and pending credit; an unconfirmed local error is not a provider failure and delayed exact settlement posts only once.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/dropship/__tests__/integration/dropship-batch1-financial-fences.integration.test.ts",
+              "caseName": "fences early auto-reload failures, duplicate events and stale workers without posting funds"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/dropship/__tests__/integration/dropship-batch1-financial-fences.integration.test.ts",
+              "caseName": "posts a delayed webhook once, rolls back a conflicting credit and ignores a late worker error"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/dropship-funding/AutoReloadFundingFence.tla",
+              "configuration": "verification/dropship-funding/AutoReloadFundingFence.cfg",
+              "caseName": "OneCredit"
+            }
+          ],
+          "remainingProof": "Authorized connected provider sandbox, exact intent-to-ledger reconciliation and account scope; no production funding or refunds merely to test."
         }
       ]
     },
@@ -366,6 +427,12 @@
               "kind": "postgres",
               "file": "server/modules/shipping/__tests__/integration/ordinary-split-parcels.integration.test.ts",
               "caseName": "reviews a compatibility child with a different variant instead of admitting borrowed units"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/sibling-labels/SiblingLabels.tla",
+              "configuration": "verification/sibling-labels/SiblingLabels.cfg",
+              "caseName": "NoDuplicateMaterialization"
             }
           ],
           "remainingProof": "Connected cartonization, service selection, actual carrier label cost and provider cancellation reconciliation; no label purchase merely to test."
@@ -413,6 +480,23 @@
             }
           ],
           "remainingProof": "Connected split-fulfillment return in one repacked parcel including lost response, exact later stock/refund ownership and carrier/account constraints."
+        },
+        {
+          "invariant": "A repacked single return parcel retains exact original purchase-line and fulfillment identity even for repeated SKU; an uncertain label response does not buy another label or post a second receipt.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/returns/__tests__/integration/customer-return-complex-flow.test.ts",
+              "caseName": "returns repeated-SKU purchases from multiple original shipments in one repacked parcel with a single recovered label"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/returns/ReturnParcelIdentity.tla",
+              "configuration": "verification/returns/ReturnParcelIdentity.cfg",
+              "caseName": "ExactPurchasedLines"
+            }
+          ],
+          "remainingProof": "Connected customer portal and actual provider/account-specific label recovery and subsequent refund/receipt evidence; never buy another label solely for a test."
         }
       ]
     },
@@ -435,6 +519,33 @@
             }
           ],
           "remainingProof": "Connected portal permissions, subscriptions, pricing benefits and contract renewal/refund cases on authorized test accounts."
+        },
+        {
+          "invariant": "Member lookup treats numeric and GID direct identities as one candidate set, uses alias only without a direct match, and never chooses ambiguous members or cancelled subscriptions.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/membership/__tests__/integration/member-directory.integration.test.ts",
+              "caseName": "refuses to choose when the numeric id and the GID belong to different members"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/membership/__tests__/integration/member-directory.integration.test.ts",
+              "caseName": "finds a merged Shopify customer through the alias table"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/membership/__tests__/integration/member-directory.integration.test.ts",
+              "caseName": "uses the view's rule: newest active or pending subscription wins, cancelled ones never count"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/membership/MemberIdentity.tla",
+              "configuration": "verification/membership/MemberIdentity.cfg",
+              "caseName": "OnlyCurrentEligiblePlan"
+            }
+          ],
+          "remainingProof": "Connected Club app view, customer authentication, provider identity, renewal and benefits in authorized accounts; this source proof does not certify deployed membership pricing."
         }
       ]
     },

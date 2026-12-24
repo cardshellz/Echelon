@@ -435,6 +435,197 @@
       "configuration": "verification/pack-plan/plan-ignore-stale.cfg",
       "expected": "violation",
       "invariant": "NoStaleCommit"
+    },
+    {
+      "model": "verification/returns/ReturnParcelIdentity.tla",
+      "configuration": "verification/returns/ReturnParcelIdentity.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/returns/ReturnParcelIdentity.tla",
+      "configuration": "verification/returns/return-collapse-sku.cfg",
+      "expected": "violation",
+      "invariant": "ExactPurchasedLines"
+    },
+    {
+      "model": "verification/returns/ReturnParcelIdentity.tla",
+      "configuration": "verification/returns/return-repeat-receipt.cfg",
+      "expected": "violation",
+      "invariant": "OneReceipt"
+    },
+    {
+      "model": "verification/returns/ReturnParcelIdentity.tla",
+      "configuration": "verification/returns/return-repurchase-unknown.cfg",
+      "expected": "violation",
+      "invariant": "OneLabel"
+    },
+    {
+      "model": "verification/dropship-funding/AutoReloadFundingFence.tla",
+      "configuration": "verification/dropship-funding/AutoReloadFundingFence.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/dropship-funding/AutoReloadFundingFence.tla",
+      "configuration": "verification/dropship-funding/funding-duplicate-post.cfg",
+      "expected": "violation",
+      "invariant": "OneCredit"
+    },
+    {
+      "model": "verification/dropship-funding/AutoReloadFundingFence.tla",
+      "configuration": "verification/dropship-funding/funding-ignore-identity.cfg",
+      "expected": "violation",
+      "invariant": "ExactProviderIdentity"
+    },
+    {
+      "model": "verification/dropship-funding/AutoReloadFundingFence.tla",
+      "configuration": "verification/dropship-funding/funding-ignore-provider-failure.cfg",
+      "expected": "violation",
+      "invariant": "DefinitiveFailureBlocksCredit"
+    },
+    {
+      "model": "verification/dropship-funding/AutoReloadFundingFence.tla",
+      "configuration": "verification/dropship-funding/funding-late-local-erases.cfg",
+      "expected": "violation",
+      "invariant": "SettledDoesNotRegress"
+    },
+    {
+      "model": "verification/ap-payment/AcceptedPaymentFence.tla",
+      "configuration": "verification/ap-payment/AcceptedPaymentFence.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/ap-payment/AcceptedPaymentFence.tla",
+      "configuration": "verification/ap-payment/payment-duplicate-replay.cfg",
+      "expected": "violation",
+      "invariant": "OnePostingPerCommand"
+    },
+    {
+      "model": "verification/ap-payment/AcceptedPaymentFence.tla",
+      "configuration": "verification/ap-payment/payment-ignore-source.cfg",
+      "expected": "violation",
+      "invariant": "CurrentMatchedPaymentAuthority"
+    },
+    {
+      "model": "verification/ap-payment/AcceptedPaymentFence.tla",
+      "configuration": "verification/ap-payment/payment-stale-match.cfg",
+      "expected": "violation",
+      "invariant": "CurrentMatchedPaymentAuthority"
+    },
+    {
+      "model": "verification/ap-payment/AcceptedPaymentFence.tla",
+      "configuration": "verification/ap-payment/payment-stale-override.cfg",
+      "expected": "violation",
+      "invariant": "CurrentMatchedPaymentAuthority"
+    },
+    {
+      "model": "verification/membership/MemberIdentity.tla",
+      "configuration": "verification/membership/MemberIdentity.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/membership/MemberIdentity.tla",
+      "configuration": "verification/membership/member-ignore-direct-conflict.cfg",
+      "expected": "violation",
+      "invariant": "NoAmbiguousSelection"
+    },
+    {
+      "model": "verification/membership/MemberIdentity.tla",
+      "configuration": "verification/membership/member-prefer-alias.cfg",
+      "expected": "violation",
+      "invariant": "NoAmbiguousSelection"
+    },
+    {
+      "model": "verification/membership/MemberIdentity.tla",
+      "configuration": "verification/membership/member-use-cancelled.cfg",
+      "expected": "violation",
+      "invariant": "OnlyCurrentEligiblePlan"
+    },
+    {
+      "model": "verification/custody-transaction/CustodyTransaction.tla",
+      "configuration": "verification/custody-transaction/CustodyTransaction.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/custody-transaction/CustodyTransaction.tla",
+      "configuration": "verification/custody-transaction/partial-shortfall.cfg",
+      "expected": "violation",
+      "invariant": "RejectedNoMovement"
+    },
+    {
+      "model": "verification/custody-transaction/CustodyTransaction.tla",
+      "configuration": "verification/custody-transaction/crash-terminal.cfg",
+      "expected": "violation",
+      "invariant": "NoFalseTerminal"
+    },
+    {
+      "model": "verification/custody-transaction/CustodyTransaction.tla",
+      "configuration": "verification/custody-transaction/journal-outside-tx.cfg",
+      "expected": "violation",
+      "invariant": "AtomicEvidence"
+    },
+    {
+      "model": "verification/custody-transaction/CustodyTransaction.tla",
+      "configuration": "verification/custody-transaction/retry-terminal.cfg",
+      "expected": "violation",
+      "invariant": "OneRecordedOperation"
+    },
+    {
+      "model": "verification/claim-lineage/ClaimLineage.tla",
+      "configuration": "verification/claim-lineage/ClaimLineage.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/claim-lineage/ClaimLineage.tla",
+      "configuration": "verification/claim-lineage/cross-order.cfg",
+      "expected": "violation",
+      "invariant": "SameOrder"
+    },
+    {
+      "model": "verification/claim-lineage/ClaimLineage.tla",
+      "configuration": "verification/claim-lineage/duplicate-successor.cfg",
+      "expected": "violation",
+      "invariant": "OneSuccessor"
+    },
+    {
+      "model": "verification/claim-lineage/ClaimLineage.tla",
+      "configuration": "verification/claim-lineage/reuse-receipt.cfg",
+      "expected": "violation",
+      "invariant": "DistinctReplacementEvidence"
+    },
+    {
+      "model": "verification/claim-lineage/ClaimLineage.tla",
+      "configuration": "verification/claim-lineage/rewrite-command.cfg",
+      "expected": "violation",
+      "invariant": "DistinctReplacementEvidence"
+    },
+    {
+      "model": "verification/claim-lineage/ClaimLineage.tla",
+      "configuration": "verification/claim-lineage/rewrite-movement.cfg",
+      "expected": "violation",
+      "invariant": "ImmutableMovement"
+    },
+    {
+      "model": "verification/sibling-labels/SiblingLabels.tla",
+      "configuration": "verification/sibling-labels/SiblingLabels.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/sibling-labels/SiblingLabels.tla",
+      "configuration": "verification/sibling-labels/borrow-variant.cfg",
+      "expected": "violation",
+      "invariant": "ExactVariant"
+    },
+    {
+      "model": "verification/sibling-labels/SiblingLabels.tla",
+      "configuration": "verification/sibling-labels/duplicate-activation.cfg",
+      "expected": "violation",
+      "invariant": "NoDuplicateMaterialization"
+    },
+    {
+      "model": "verification/sibling-labels/SiblingLabels.tla",
+      "configuration": "verification/sibling-labels/split-commit.cfg",
+      "expected": "violation",
+      "invariant": "AtomicActivationAndPush"
     }
   ]
 }

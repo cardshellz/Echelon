@@ -1130,6 +1130,55 @@ integration(
       });
     });
 
+    it("returns repeated-SKU purchases from multiple original shipments in one repacked parcel with a single recovered label", async () => {
+      const s = await setup();
+      const before = await sourceFacts();
+      // One purchased sleeve line spans three original Shopify fulfillments;
+      // a separate purchased sleeve line has the same SKU. A new physical
+      // return parcel must not inherit their original packing or merge IDs.
+      const repeated = s.provider.fulfillments.filter(f => f.lines.some(line => line.lineItemId.endsWith("/500")));
+      expect(repeated.map(f => f.id)).toHaveLength(3);
+      const selections = [s.input.selections[0], s.input.selections[3]];
+      const input: CustomerReturnLabelSubmitInput = {
+        ...s.input, selections,
+        parcels: [{ dimensions: { lengthMm: 300, widthMm: 250, heightMm: 200 }, originalBoxId: null,
+          items: selections.map(({lineId,quantity})=>({lineId,quantity})) }],
+      };
+      const submitted = await s.submission.submitForOrder(input,"synthetic-customer",COMPLEX_SCOPE);
+      expect(submitted.parcels).toHaveLength(1);
+      expect(await counts()).toEqual({authorizations:1,cases:1,parcels:1,attempts:0,inventory:0,refunds:0});
+      const rows=(await pool.query(`SELECT al.oms_order_line_id, pi.quantity
+        FROM returns.customer_return_parcel_items pi JOIN returns.customer_return_authorization_lines al ON al.id=pi.authorization_line_id
+        ORDER BY al.oms_order_line_id`)).rows;
+      expect(rows.map(row=>[Number(row.oms_order_line_id),Number(row.quantity)])).toEqual([[101,6],[105,1]]);
+      s.purchase.mockImplementationOnce(async request=>{
+        s.savedProviderLabels.set(request.externalShipmentId,s.makeLabel(request));
+        throw new ReturnLabelProviderError("RETURN_LABEL_TIMEOUT","unknown");
+      });
+      const ambiguous=await s.labels.progress(36,submitted.authorizationId,"customer");
+      expect(ambiguous.parcels.map(parcel=>parcel.status)).toEqual(["needs_review"]);
+      const firstAttempt=s.purchase.mock.calls[0][0].externalShipmentId;
+      expect((await s.submission.submitForOrder(input,"retry",COMPLEX_SCOPE)).authorizationId).toBe(submitted.authorizationId);
+      const recovered=await s.labels.progress(36,submitted.authorizationId,"retry");
+      expect(recovered.parcels.map(parcel=>parcel.status)).toEqual(["ready"]);
+      await s.labels.progress(36,submitted.authorizationId,"retry");
+      expect(s.purchase).toHaveBeenCalledTimes(1);
+      expect(s.recover).toHaveBeenCalledWith(expect.objectContaining({externalShipmentId:firstAttempt}));
+      expect((await s.labels.artifact(36,submitted.authorizationId,submitted.parcels[0].parcelId)).labelFormat).toBe("pdf");
+      expect(await counts()).toEqual({authorizations:1,cases:1,parcels:1,attempts:1,inventory:0,refunds:0});
+      expect(await sourceFacts()).toEqual(before);
+      const receiving=new ReturnParcelReceivingService(new PostgresReturnParcelReceivingStore(),()=>new Date(instant));
+      const box=await receiving.lookup(recovered.parcels[0].trackingNumber!);
+      expect(box.lines.map(line=>line.expectedQuantity)).toEqual([6,1]);
+      const intent={idempotencyKey:"19380000-0000-4000-8000-000000000031",notes:"One repacked parcel",
+        lines:box.lines.map(line=>({authorizationLineId:line.authorizationLineId,expectedCurrentReceivedQuantity:0,quantityReceivedNow:line.expectedQuantity}))};
+      expect((await receiving.receive(box.parcelId,intent,"synthetic-receiver")).caseIds).toHaveLength(1);
+      expect((await receiving.receive(box.parcelId,intent,"retry")).replayed).toBe(true);
+      expect((await pool.query("SELECT sum(received_qty)::int AS units FROM wms.return_items")).rows[0].units).toBe(7);
+      expect(await counts()).toEqual({authorizations:1,cases:1,parcels:1,attempts:1,inventory:0,refunds:0});
+      expect(await sourceFacts()).toEqual(before);
+    });
+
     it("completes repacking, durable submission, two labels, timeout recovery and out-of-order receipts without money or inventory writes", async () => {
       const s = await setup();
       const before = await sourceFacts();
