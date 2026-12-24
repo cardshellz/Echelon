@@ -5,7 +5,7 @@
  * Public entrypoint barrel for `server/modules/operations`.
  * External callers must import from `server/modules/operations` or one of its
  * capability-scoped `.api.ts` contracts (`routes.api`, `projection-scheduler.api`,
- * `projection-runner.api`, `legacy-overview.api`), never internal `.service`,
+ * `projection-runner.api`, `legacy-overview.api`, `receiving-diagnostic.api`), never internal `.service`,
  * `.repository`, `.query`, `.triage`, `.actions`, `.job`, `.sources`, `.scheduler`,
  * or `.routes` files.
  */

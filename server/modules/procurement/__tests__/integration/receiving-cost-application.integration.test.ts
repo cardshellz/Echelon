@@ -1,4 +1,4 @@
-import { readReceivingDiagnostic } from "../../../operations/application/receiving-diagnostic.service";
+import { readReceivingDiagnostic } from "../../../operations/receiving-diagnostic.api";
 import { logger as workflowLogger } from "../../../../platform/observability/logger";
 import { registerSupplierHeaderCostCases } from "./supplier-header-costs.cases";
 import { registerReceiptInvoiceCostCases } from "./receipt-invoice-costs.cases";
