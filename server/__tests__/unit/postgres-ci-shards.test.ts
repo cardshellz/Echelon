@@ -352,6 +352,8 @@ describe("PostgreSQL CI coverage and isolation", () => {
       "server/modules/operations/__tests__/integration/receiving-diagnostic.integration.test.ts",
       "server/modules/operations/__tests__/integration/variant-inventory-diagnostic.integration.test.ts",
       "server/modules/cartonization/__tests__/integration/current-pack-plan.integration.test.ts",
+      // Real concurrent dedupe owner and rollback; notifications are not merely transport mocks.
+      "server/modules/notifications/__tests__/integration/notification-dedupe.integration.test.ts",
     );
     const retiredInvoiceSuite = "server/modules/inventory/__tests__/integration/invoice-variance-cogs.integration.test.ts";
     expect(POSTGRES_TEST_FILES).not.toContain(retiredInvoiceSuite);

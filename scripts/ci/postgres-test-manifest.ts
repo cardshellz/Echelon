@@ -331,4 +331,5 @@ export const POSTGRES_TEST_FILES: readonly string[] = Object.freeze([
   "server/modules/operations/__tests__/integration/receiving-diagnostic.integration.test.ts",
   "server/modules/operations/__tests__/integration/variant-inventory-diagnostic.integration.test.ts",
   "server/modules/cartonization/__tests__/integration/current-pack-plan.integration.test.ts",
+  "server/modules/notifications/__tests__/integration/notification-dedupe.integration.test.ts",
 ]);
