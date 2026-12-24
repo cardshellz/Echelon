@@ -1639,8 +1639,10 @@ export default function FlowMonitor() {
   const [compactDetailOpen, setCompactDetailOpen] = useState(false);
   const [showSystemHealth, setShowSystemHealth] = useState(false);
   const [showTechnicalAudit, setShowTechnicalAudit] = useState(false);
-  const auditVisible = showTechnicalAudit && hasPermission("operations", "view_technical");
+  const canOpenTechnicalAudit = hasPermission("operations", "view") && hasPermission("operations", "view_technical");
+  const auditVisible = showTechnicalAudit && canOpenTechnicalAudit;
   const [technicalEvidenceRequested, setTechnicalEvidenceRequested] = useState(false);
+  const technicalEvidenceAllowed = technicalEvidenceRequested && canOpenTechnicalAudit;
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [snoozeUntil, setSnoozeUntil] = useState(() => localDateTimeValue(new Date(Date.now() + 60 * 60_000)));
   const [snoozeReason, setSnoozeReason] = useState("");
@@ -1703,12 +1705,12 @@ export default function FlowMonitor() {
 
   useEffect(() => {
     setTechnicalEvidenceRequested(false);
-  }, [selectedId]);
+  }, [selectedId, canOpenTechnicalAudit]);
 
   const detailQuery = useQuery({
-    queryKey: ["operations-control-tower-v2-detail", selectedId, technicalEvidenceRequested],
+    queryKey: ["operations-control-tower-v2-detail", selectedId, technicalEvidenceAllowed],
     queryFn: () => fetchJson<WorkItemDetail>(
-      `/api/operations/control-tower/v2/work-items/${selectedId}${technicalEvidenceRequested ? "?includeTechnical=1" : ""}`,
+      `/api/operations/control-tower/v2/work-items/${selectedId}${technicalEvidenceAllowed ? "?includeTechnical=1" : ""}`,
     ),
     enabled: selectedId !== null && !showSystemHealth && !auditVisible,
   });
@@ -1877,9 +1879,9 @@ export default function FlowMonitor() {
         currentUserId={user?.id ?? null}
         canTriage={hasPermission("operations", "triage")}
         canAssign={hasPermission("operations", "assign")}
-        canViewTechnical={hasPermission("operations", "view_technical")}
-        technicalEvidenceRequested={technicalEvidenceRequested}
-        onLoadTechnical={() => setTechnicalEvidenceRequested(true)}
+        canViewTechnical={canOpenTechnicalAudit}
+        technicalEvidenceRequested={technicalEvidenceAllowed}
+        onLoadTechnical={() => { if (canOpenTechnicalAudit) setTechnicalEvidenceRequested(true); }}
         onAcknowledge={() => acknowledgeMutation.mutate(detailQuery.data!.item)}
         onAssign={(assignedUserId) => assignMutation.mutate({ item: detailQuery.data!.item, assignedUserId })}
         onSnooze={() => setSnoozeOpen(true)}
@@ -1936,7 +1938,7 @@ export default function FlowMonitor() {
             >
               <ServerCog className="mr-2 h-4 w-4" /> System Health
             </Button>
-            {hasPermission("operations", "view_technical") && <Button size="sm" variant={auditVisible ? "default" : "outline"} onClick={() => setShowTechnicalAudit(true)}>Technical Audit</Button>}
+            {canOpenTechnicalAudit && <Button size="sm" variant={auditVisible ? "default" : "outline"} onClick={() => setShowTechnicalAudit(true)}>Technical Audit</Button>}
             {!auditVisible && <Button variant="outline" size="icon" onClick={refresh} disabled={groupQuery.isFetching} title="Refresh Control Tower">
               <RefreshCw className={cn("h-4 w-4", groupQuery.isFetching && "animate-spin")} />
             </Button>}
@@ -3208,7 +3210,7 @@ function WorkItemDetailPanel(props: {
             <ChevronDown className={cn("h-4 w-4", props.technicalEvidenceRequested && "rotate-180")} />
           </button>
           {!props.canViewTechnical && <p className="mt-2 text-xs text-muted-foreground">Technical evidence requires additional permission.</p>}
-          {props.technicalEvidenceRequested && item.technicalEvidence && (
+          {props.canViewTechnical && props.technicalEvidenceRequested && item.technicalEvidence && (
             <pre className="mt-3 max-h-80 overflow-auto whitespace-pre-wrap break-words border bg-muted/40 p-3 text-xs">
               {JSON.stringify(item.technicalEvidence, null, 2)}
             </pre>

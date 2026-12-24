@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 import { staffAuthorityFixture } from "./fixtures/staff-authority.fixture";
 
-async function mount(page: Page, technical: boolean) {
+async function mount(page: Page, technical: boolean, controlTowerView=true) {
   const requests: string[] = [], writes: string[] = [];
   await page.routeWebSocket("**/ws", socket => socket.close());
   await page.route("**/__technical-audit**", route => route.fulfill({contentType:"text/html",
@@ -18,7 +18,7 @@ async function mount(page: Page, technical: boolean) {
     const zero = {attention:0,inProgress:0,waiting:0,resolved:0};
     const domains = {oms:0,wms:0,shipping:0,inventory:0,procurement:0};
     const payloads: Record<string, unknown> = {
-      "/api/auth/me": staffAuthorityFixture({user:{id:"audit-user",username:"audit",role:"admin"},permissions:["operations:view", ...(technical ? ["operations:view_technical","orders:view","picking:view","inventory:view","shipments:view"] : [])],systemRoles:["admin"]}),
+      "/api/auth/me": staffAuthorityFixture({user:{id:"audit-user",username:"audit",role:"admin"},permissions:[...(controlTowerView ? ["operations:view"] : []), ...(technical ? ["operations:view_technical","orders:view","picking:view","inventory:view","shipments:view"] : [])],systemRoles:["admin"]}),
       "/api/operations/control-tower/v2/groups": {generatedAt:"2026-12-22T00:00:00Z",totalGroups:0,totalAffectedRecords:0,viewCounts:zero,viewAffectedRecords:zero,domainCounts:domains,domainAffectedRecords:domains,groups:[],nextCursor:null},
       "/api/operations/control-tower/v2/flow-overview": {status:"pending",stale:false,staleAfterMinutes:10,snapshot:null,lastAttempt:null},
       "/api/operations/control-tower/v2/sources": {generatedAt:"2026-12-22T00:00:00Z",staleAfterMinutes:10,sources:[]},
@@ -78,6 +78,12 @@ test("technical audit is hidden and never fetched without technical permission",
   const state = await mount(page, false);
   await expect(page.getByRole("button",{name:"Technical Audit"})).toHaveCount(0);
   expect(state.requests.some(path => path.includes("/technical-audit/"))).toBe(false);
+});
+
+test("an incomplete technical grant does not expose a dead-end Audit button or fetch evidence", async ({page}) => {
+  const state = await mount(page, true, false);
+  await expect(page.getByRole("button",{name:"Technical Audit"})).toHaveCount(0);
+  expect(state.requests.some(path => path.includes("/technical-audit/") || path.includes("/diagnostics/picking/"))).toBe(false);
 });
 
 async function downloadedEvidence(page: Page) {

@@ -12,6 +12,15 @@ const fixture = (): AccessConfiguration => ({
   grants: [{ roleId: 1,permissionId: 1,restriction: null }, { roleId: 2,permissionId: 2,restriction: null }],
 });
 describe("configured staff workflow contracts", () => {
+  it("previews a missing Control Tower prerequisite without granting it and denies direct technical access", () => {
+    expect(hasStaffCapability(["operations:view_technical"],"operations:view_technical")).toBe(false);
+    const config=fixture();
+    config.permissions.push({id:4,key:"operations:view"},{id:5,key:"operations:view_technical"});
+    const review=buildAccessReview(config,{kind:"role",id:2,permissionIds:[2,5]},true);
+    expect(review.blockingDependencies).toContainEqual({userId:"operator",capability:"operations:view_technical",required:"operations:view"});
+    expect(review.users[0].after.permissions).not.toContain("operations:view_technical");
+    expect(review.users[0].after.permissions).not.toContain("operations:view");
+  });
   it("does not imply adjacent module access or cost access from shipment view", () => {
     expect(hasStaffCapability(["shipments:view"],"shipments:view")).toBe(true);
     expect(hasStaffCapability(["shipments:view"],"shipments:view_costs")).toBe(false);

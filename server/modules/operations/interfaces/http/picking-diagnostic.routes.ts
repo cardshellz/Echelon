@@ -7,6 +7,7 @@ import { readPickingDiagnostic } from "../../application/picking-diagnostic.serv
 
 export function registerPickingDiagnosticRoutes(app: Express, read = (orderId: number) => readPickingDiagnostic(pool, orderId)) {
   app.get("/api/operations/diagnostics/picking/:orderId",
+    requirePermission("operations", "view"),
     requirePermission("operations", "view_technical"),
     requirePermission("orders", "view"),
     requirePermission("picking", "view"),

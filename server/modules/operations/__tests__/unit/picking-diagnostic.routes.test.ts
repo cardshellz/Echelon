@@ -13,7 +13,7 @@ vi.mock("../../../../routes/middleware", () => ({
   },
 }));
 import { registerPickingDiagnosticRoutes } from "../../interfaces/http/picking-diagnostic.routes";
-const grants = ["operations:view_technical", "orders:view", "picking:view", "inventory:view"];
+const grants = ["operations:view", "operations:view_technical", "orders:view", "picking:view", "inventory:view"];
 describe("picking diagnostic HTTP route", () => {
   let server: Server, url: string;
   const read = vi.fn<(id: number) => ReturnType<typeof readPickingDiagnostic>>();

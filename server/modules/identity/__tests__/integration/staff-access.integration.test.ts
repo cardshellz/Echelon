@@ -74,6 +74,21 @@ integration("current staff snapshots and transaction-held explicit roles", () =>
       ], permissions: ["inventory:view", "orders:view"],
     });
   });
+  it("requires explicit Control Tower view alongside technical evidence, even across separate roles", async () => {
+    const custom=roles["Custom stock analyst"];
+    await assign([custom]);
+    await grant(custom,"operations:view_technical");
+    expect((await read())?.permissions).toEqual([]);
+    await assign([roles.Administrator]);
+    await grant(roles.Administrator,"operations:view", "null");
+    expect((await read())?.permissions).toEqual([]);
+    await database.pool.query("UPDATE identity.auth_role_permissions SET constraints=NULL WHERE role_id=$1 AND permission_id=$2",
+      [roles.Administrator,permissions["operations:view"]]);
+    expect((await read())?.permissions).toEqual(["operations:view","operations:view_technical"]);
+    await database.pool.query("DELETE FROM identity.auth_user_roles WHERE user_id=$1 AND role_id=$2",[actorId,roles.Administrator]);
+    expect((await read())?.permissions).toEqual([]);
+  });
+
   it.each(["null", "{}", "false", "0", '"scope"', "[]", '{"warehouseId":1}'])(
     "does not broaden stored %s constraints into global authority", async constraint => {
       await assign([roles["Custom stock analyst"]]);

@@ -7,6 +7,8 @@ import { z } from "zod";
 export const STAFF_CAPABILITIES = [
   { key: "users:reset_password", label: "Reset ordinary staff passwords", description: "Credential control for ordinary accounts. Requires fresh actor credentials; does not include access-control accounts.", category: "users", kind: "action", requires: [] },
   { key: "users:reset_privileged_password", label: "Reset privileged staff passwords", description: "Sensitive authority that can impersonate access-control holders and assigned system administrators/leads. Requires ordinary reset authority too.", category: "users", kind: "action", requires: ["users:reset_password"] },
+  { key: "operations:view", label: "View Operations Control Tower", description: "View operational work and workflow status.", category: "dashboard", kind: "view", requires: [] },
+  { key: "operations:view_technical", label: "View technical operational evidence", description: "Inspect technical source maps and diagnostic evidence. Requires Control Tower view, plus each diagnostic's domain view permissions.", category: "dashboard", kind: "sensitive_data", requires: ["operations:view"] },
   { key: "shipments:view", label: "View shipments", description: "Search shipment status and tracking. Does not grant order management or costs.", category: "shipping", kind: "view", requires: [] },
   { key: "shipments:view_costs", label: "View shipment carrier costs", description: "Sensitive carrier cost data on shipment reads.", category: "shipping", kind: "sensitive_data", requires: ["shipments:view"] },
   { key: "shipments:view_order_context", label: "View shipment order context", description: "Read a shipment's linked order summary, without order editing, prices or unrelated orders.", category: "shipping", kind: "view", requires: ["shipments:view"] },
@@ -27,6 +29,7 @@ export const PICKING_CAPABILITIES = {
 } as const;
 export const STAFF_WORKFLOWS = [
   { id: "reset-staff-password", label: "Reset staff passwords", path: "/users", required: ["users:view", "users:reset_password"], optional: ["users:reset_privileged_password"] },
+  { id: "operations-technical-audit", label: "Operations Technical Audit", path: "/oms/flow-monitor", required: ["operations:view", "operations:view_technical"], optional: ["orders:view", "picking:view", "inventory:view", "shipments:view"] },
   { id: "shipment-tracking", label: "Shipment tracking", path: "/outbound-shipments", required: ["shipments:view"], optional: ["shipments:view_costs", "shipments:view_order_context"] },
   { id: "shipment-order-context", label: "Shipment to order summary", path: "/outbound-shipments/:id/order", required: ["shipments:view", "shipments:view_order_context"], optional: [] },
   { id: "picking-queue", label: "Picking queue", path: "/picking", required: ["picking:view"], optional: ["orders:claim", "picking:perform", "picking:complete", "picking:release_any", "orders:hold", "orders:priority", "orders:resolve_exception", "picking:view_logs", "picking:view_metrics", "picking:manage_settings"] },

@@ -46,6 +46,7 @@ export function registerFinancialCommandOperationsRoutes(app: Express): void {
 
   app.get(
     "/api/operations/financial-commands/:id",
+    requirePermission("operations", "view"),
     requirePermission("operations", "view_technical"),
     async (req, res) => {
       try {
