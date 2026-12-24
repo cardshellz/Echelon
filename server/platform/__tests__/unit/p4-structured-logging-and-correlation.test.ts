@@ -126,6 +126,16 @@ describe("P4.2 Structured Logger, Correlation Propagation & Logger Unification",
     });
   });
 
+  it("does not fall back to raw credentials when a legacy console object cannot be normalized",()=>{
+    const original=vi.spyOn(console,"warn").mockImplementation(()=>{});
+    try{
+      installStructuredConsoleBridge();
+      console.warn({get action(){throw new Error("synthetic normalization failure");},accessToken:"syntheticFallbackSecret"});
+      expect(original.mock.calls).not.toContainEqual([expect.objectContaining({accessToken:"syntheticFallbackSecret"})]);
+      expect(JSON.stringify(original.mock.calls)).not.toContain("syntheticFallbackSecret");
+    }finally{uninstallStructuredConsoleBridge();original.mockRestore();}
+  });
+
   it("folds AuditLogger onto platform structured logger and logs persistence failures as structured errors", async () => {
     auditMocks.persistAuditEvent.mockRejectedValueOnce(new Error("audit db unavailable"));
 

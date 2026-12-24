@@ -1,6 +1,6 @@
 import { classify, type ErrorClass, AppError } from "./errors";
 import { getContext } from "./log-context";
-import { logger, redactLogData } from "./logger";
+import { logger, redactLogData, redactLogText } from "./logger";
 
 export const ALERT_WEBHOOK_TIMEOUT_MS = 10_000;
 
@@ -13,16 +13,16 @@ export async function reportError(err: unknown, opts?: ReportOptions): Promise<v
   const errClass = classify(err);
   const action = opts?.action ?? "unhandled_error";
   const ctx = getContext();
-  const safeContext = redactLogData({
-    ...(opts?.context ?? {}),
-    ...(ctx ?? {}),
-  });
+  const safeContext = {
+    ...redactLogData(opts?.context ?? {}),
+    ...redactLogData(ctx ?? {}),
+  };
 
   const errorCode = err instanceof AppError
     ? err.code
     : (err as any)?.code ?? "UNKNOWN";
 
-  const message = err instanceof Error ? err.message : String(err);
+  const message = redactLogText(err instanceof Error ? err.message : String(err));
 
   logger.error(action, {
     outcome: "error",
@@ -53,7 +53,7 @@ async function sendAlert(
   const safeContext = redactLogData(context);
   const body = {
     content: [
-      `**[${severity}]** \`${code}\``,
+      `**[${severity}]** \`${redactLogText(String(code))}\``,
       message,
       Object.keys(safeContext).length > 0
         ? "```json\n" + JSON.stringify(safeContext, null, 2) + "\n```"

@@ -87,3 +87,22 @@ SHA-256 digest pinned and independently checked before execution; the receipt
 records the actual embedded TLC version (not an assumption from the tag).
 Any digest change or unexpected model result fails the workflow. The report
 is bounded model evidence, not application or deployment acceptance.
+
+### Credential redaction boundary
+
+The structured logger normalizes credential field spellings (snake_case,
+camelCase, header names), redacts recognized bearer/basic authorization,
+URL/DSN userinfo, credential assignments and nested serialized JSON within
+bounded depth/size. Legacy console normalization errors omit raw arguments
+rather than bypassing the logger. Error alert text uses the same filter.
+Credential getter values are never evaluated by the redactor. This deliberately
+preserves ordinary source/operation/lease identifiers for diagnostics.
+
+Synthetic tests exercise the actual logger and stubbed alert dispatch
+(no external communication), including redaction before sink delivery,
+case variants, embedded JSON, plain URL query credentials, circular/invalid
+data, normalization failure and oversize omissions. This filter is defense
+in depth; it cannot prove all arbitrary unlabeled private values have been
+identified. Do not emit raw credentials, provider response bodies, arbitrary
+payloads or unreviewed personally identifying fields. Use the versioned
+workflow event contract and bounded owner evidence in AI-facing exports.
