@@ -1,3 +1,4 @@
+import { withWritebackObserver } from "../fixtures/writeback-observer-db";
 import { describe, expect, it, vi } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import {
@@ -46,7 +47,7 @@ describe("ops-health :: stock links", () => {
     else delete process.env.STOCK_LINK_AUTO_DISABLED;
     const db = dbWith(countsByCode);
     try {
-      return { health: await getOmsOpsHealth(db), execute: db.execute };
+      return { health: await getOmsOpsHealth(withWritebackObserver(db)), execute: db.execute };
     } finally {
       if (previous.schedulers === undefined) delete process.env.DISABLE_SCHEDULERS;
       else process.env.DISABLE_SCHEDULERS = previous.schedulers;

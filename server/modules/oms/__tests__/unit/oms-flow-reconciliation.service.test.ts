@@ -1,3 +1,4 @@
+import { withWritebackObserver } from "../fixtures/writeback-observer-db";
 import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -112,10 +113,10 @@ describe("oms-flow-reconciliation.service", () => {
       execute: vi.fn(async () => countRows(0)),
     };
 
-    const issues = await collectOmsFlowReconciliationIssues(db);
+    const issues = await collectOmsFlowReconciliationIssues(withWritebackObserver(db));
 
     expect(issues).toEqual([]);
-    expect(db.execute).toHaveBeenCalledTimes(22);
+    expect(db.execute).toHaveBeenCalledTimes(20);
   });
 
   it("returns critical OMS/WMS and shipment drift issues with samples", async () => {
@@ -125,7 +126,7 @@ describe("oms-flow-reconciliation.service", () => {
       SHIPMENT_SHIPPED_OMS_OPEN: { count: 1, sample: [{ shipment_id: 20 }] },
     });
 
-    const issues = await collectOmsFlowReconciliationIssues({ execute });
+    const issues = await collectOmsFlowReconciliationIssues(withWritebackObserver({ execute }));
 
     expect(issues.map((issue) => issue.code)).toEqual([
       "OMS_FINAL_WMS_ACTIVE",
@@ -144,7 +145,7 @@ describe("oms-flow-reconciliation.service", () => {
       WMS_READY_WITHOUT_SHIPMENT: { count: 1, sample: [{ wms_order_id: 20 }] },
     });
 
-    const issues = await collectOmsFlowReconciliationIssues({ execute });
+    const issues = await collectOmsFlowReconciliationIssues(withWritebackObserver({ execute }));
 
     expect(issues.map((issue) => issue.code)).toEqual([
       "OMS_PAID_WITHOUT_WMS",
@@ -163,7 +164,7 @@ describe("oms-flow-reconciliation.service", () => {
     ]));
     const { execute, hits } = checkDb(fixtures);
 
-    const issues = await collectOmsFlowReconciliationIssues({ execute });
+    const issues = await collectOmsFlowReconciliationIssues(withWritebackObserver({ execute }));
 
     for (const code of Object.keys(CHECK_SQL)) {
       // Exactly one count and one sample query per check: fingerprints are unique.
@@ -180,7 +181,7 @@ describe("oms-flow-reconciliation.service", () => {
       WMS_READY_WITHOUT_SHIPMENT: { count: 1, sample: [{ wms_order_id: 20 }] },
     });
 
-    const issues = await collectOmsFlowReconciliationIssues({ execute });
+    const issues = await collectOmsFlowReconciliationIssues(withWritebackObserver({ execute }));
 
     expect(issues.map((issue) => issue.code)).toEqual(["WMS_READY_WITHOUT_SHIPMENT", FLOW_CHECK_FAILED_CODE]);
     expect(issues[1]).toMatchObject({
@@ -199,8 +200,8 @@ describe("oms-flow-reconciliation.service", () => {
   });
 
   it("uses canonical package evidence rather than the legacy Shopify id as repair authority", () => {
-    expect(OMS_FLOW_RECONCILIATION_SRC).toContain("getChannelWritebackHealth");
-    expect(OMS_FLOW_RECONCILIATION_SRC).toContain("findChannelWritebackCandidates");
+    expect(OMS_FLOW_RECONCILIATION_SRC).toContain("getBoundedChannelWritebackHealth");
+    expect(OMS_FLOW_RECONCILIATION_SRC).toContain("findBoundedChannelWritebackCandidates");
     expect(OMS_FLOW_RECONCILIATION_SRC).not.toContain("NULLIF(os.shopify_fulfillment_id, '') IS NULL");
     expect(OMS_FLOW_RECONCILIATION_SRC).not.toContain(
       "COALESCE(oo.fulfillment_status, 'unfulfilled') <> 'fulfilled'",
@@ -271,7 +272,7 @@ describe("oms-flow-reconciliation.service", () => {
       }),
     };
 
-    const issues = await runOmsFlowReconciliation(db, flowDependencies());
+    const issues = await runOmsFlowReconciliation(withWritebackObserver(db, () => { throw new Error('column "oms_order_id" does not exist'); }), flowDependencies());
 
     expect(issues).toHaveLength(1);
     expect(issues[0]).toMatchObject({ code: FLOW_CHECK_FAILED_CODE, count: 11 });
@@ -281,6 +282,31 @@ describe("oms-flow-reconciliation.service", () => {
       .toContain("collect: OMS_FINAL_WMS_ACTIVE: column \"oms_order_id\" does not exist");
     consoleError.mockRestore();
     warn.mockRestore();
+  });
+
+  it("keeps reservation, short-claim and pick-correction repair progressing after writeback timeout", async () => {
+    const { execute } = checkDb({}, (_query, text) => {
+      if (text.includes("SELECT w.id, w.oms_fulfillment_order_id")) return sampleRows([{ id: 71 }]);
+      if (text.includes("FROM inventory.availability_claims c")) return sampleRows([{ order_id: 72 }]);
+      return sampleRows([]);
+    });
+    const reserveOrder = vi.fn(async () => ({ reserved: 1, failed: [] }));
+    const refreshShortClaimSupply = vi.fn(async () => ({ outcome: "refreshed" as const, claimId: "73", idempotentReplay: false }));
+    const retryConfirmedPicks = vi.fn(async () => ({ resolved: 1, waiting: 0 }));
+    const fulfillmentAuthority = canonicalAuthority(vi.fn());
+    const issues = await runOmsFlowReconciliation(withWritebackObserver({ execute }, () => {
+      throw Object.assign(new Error("writeback statement timeout"), { code: "57014" });
+    }), {
+      ...flowDependencies(fulfillmentAuthority, { reserveOrder, refreshShortClaimSupply }),
+      pickCorrections: { retryConfirmedPicks },
+    });
+    expect(issues).toContainEqual(expect.objectContaining({ code: FLOW_CHECK_FAILED_CODE,
+      sample: [{ check: "SHOPIFY_SHIPMENT_FULFILLMENT_NOT_PUSHED", error: "writeback statement timeout" }] }));
+    expect(reserveOrder).toHaveBeenCalledWith(71);
+    expect(refreshShortClaimSupply).toHaveBeenCalledWith(72);
+    expect(retryConfirmedPicks).toHaveBeenCalledOnce();
+    expect(fulfillmentAuthority.ensureLegacyShipment).not.toHaveBeenCalled();
+    expect(getOmsFlowReconciliationSchedulerHeartbeat().lastError).toContain("partial:");
   });
 
   it("uses the scoped commercial cancellation owner for financial-finality reconciliation", () => {
@@ -297,7 +323,7 @@ describe("oms-flow-reconciliation.service", () => {
       WMS_SHIPPED_TRACKING_NOT_CONFIRMED_PUSHED: { count: 3, sample: [{ shipment_id: 30 }] },
     });
 
-    const issues = await runOmsFlowReconciliation({ execute }, flowDependencies());
+    const issues = await runOmsFlowReconciliation(withWritebackObserver({ execute }), flowDependencies());
 
     expect(issues).toHaveLength(1);
     expect(issues[0]).toMatchObject({
@@ -370,7 +396,7 @@ describe("oms-flow-reconciliation.service", () => {
     };
 
     const issues = await runOmsFlowReconciliation(
-      db,
+      withWritebackObserver(db),
       flowDependencies(canonicalAuthority(ensureLegacyShipment)),
     );
 
@@ -406,7 +432,7 @@ describe("oms-flow-reconciliation.service", () => {
         }),
       })),
     };
-    const issues = await runOmsFlowReconciliation(db, flowDependencies());
+    const issues = await runOmsFlowReconciliation(withWritebackObserver(db), flowDependencies());
 
     expect(issues).toHaveLength(1);
     expect(issues[0]).toMatchObject({
@@ -465,7 +491,7 @@ describe("oms-flow-reconciliation.service", () => {
     };
 
     const issues = await runOmsFlowReconciliation(
-      db,
+      withWritebackObserver(db, () => ({ rows: [{ summary: [{ provider: "shopify", shipped: 1, complete: 0, missing: 1, masked: 0, partial_orders: 0, retrying: 0, dead: 0 }], exceptions: [{ oms_order_id: 10, shipment_id: 1441, provider: "shopify", pending_retry: false, dead_retry: false }] }] })),
       flowDependencies(canonicalAuthority(ensureLegacyShipment)),
     );
 
@@ -505,7 +531,7 @@ describe("oms-flow-reconciliation.service", () => {
       })),
     };
 
-    const issues = await runOmsFlowReconciliation(db, flowDependencies());
+    const issues = await runOmsFlowReconciliation(withWritebackObserver(db), flowDependencies());
 
     expect(issues.map((issue) => issue.code)).toEqual([
       "OMS_PAID_WITHOUT_WMS",
@@ -534,7 +560,7 @@ describe("oms-flow-reconciliation.service", () => {
       SHIPMENT_SHIPPED_OMS_OPEN: { count: 1, sample: [{ oms_order_id: 11, shipment_id: 30 }] },
     });
 
-    const issues = await runOmsFlowReconciliation({ execute }, flowDependencies(authority));
+    const issues = await runOmsFlowReconciliation(withWritebackObserver({ execute }), flowDependencies(authority));
 
     expect(issues.map((issue) => issue.code)).toEqual(["WMS_FINAL_OMS_OPEN", "SHIPMENT_SHIPPED_OMS_OPEN"]);
     expect(ensureLegacyShipment).not.toHaveBeenCalled();

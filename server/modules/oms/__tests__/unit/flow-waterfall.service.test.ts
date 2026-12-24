@@ -1,3 +1,4 @@
+import { withWritebackObserver } from "../fixtures/writeback-observer-db";
 import { describe, it, expect, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -20,7 +21,7 @@ const FLOW_WATERFALL_SRC = readFileSync(
 // read-only db.transaction, so the fake must provide .transaction, not .execute.
 function fakeDb() {
   const execute = async () => ({ rows: [{ count: 0 }] });
-  return { transaction: async (fn: (tx: any) => any) => fn({ execute }) };
+  return { transaction: async (fn: (tx: any) => any) => fn(withWritebackObserver({ execute })) };
 }
 
 describe("getFlowWaterfall", () => {
@@ -33,7 +34,7 @@ describe("getFlowWaterfall", () => {
     expect(typeof result.funnel.shipped).toBe("number");
     expect(typeof result.funnel.trackingConfirmed).toBe("number");
     expect(result.channelWriteback).toBeDefined();
-    expect(typeof result.channelWriteback.missing).toBe("number");
+    expect(typeof result.channelWriteback?.missing).toBe("number");
     expect(Array.isArray(result.issues)).toBe(true);
     expect(result.health).toBeDefined();
     expect(typeof result.health.status).toBe("string");
@@ -74,6 +75,18 @@ describe("getFlowWaterfall", () => {
     expect(FLOW_WATERFALL_SRC).not.toContain("wo.source_table_id = oo.id::text");
   });
 
+  it("retains the other funnel results and labels timed-out writeback evidence unknown", async () => {
+    const execute = vi.fn(async () => ({ rows: [{ count: 0 }] }));
+    const db = { transaction: async (fn: (tx: any) => any) => fn(withWritebackObserver({ execute }, () => {
+      throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+    })) };
+    const result = await getFlowWaterfall(db);
+    expect(result.channelWriteback).toBeNull();
+    expect(result.health.status).toBe("critical");
+    expect(result.issues).toContainEqual(expect.objectContaining({ code: "CHANNEL_WRITEBACK_HEALTH_UNAVAILABLE", count: 1 }));
+    expect(result.funnel.entered).toBe(0);
+  });
+
   it("identifies the monitor query when a snapshot statement times out", async () => {
     const execute = vi.fn(async (query: any) => {
       const text = JSON.stringify(query);
@@ -87,7 +100,7 @@ describe("getFlowWaterfall", () => {
       }
       return { rows: [{ count: 0 }] };
     });
-    const db = { transaction: async (fn: (tx: any) => any) => fn({ execute }) };
+    const db = { transaction: async (fn: (tx: any) => any) => fn(withWritebackObserver({ execute })) };
 
     await expect(getFlowWaterfall(db)).rejects.toMatchObject({
       code: "57014",
@@ -237,7 +250,7 @@ describe("getFlowWaterfall", () => {
       .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [{ oms_order_id: "255999" }] })
       .mockResolvedValueOnce({ rows: [replay] });
-    const db = { transaction: async (fn: (tx: any) => any) => fn({ execute }) };
+    const db = { transaction: async (fn: (tx: any) => any) => fn(withWritebackObserver({ execute })) };
 
     const result = await getFlowBucketSamples(db, "OMS_PAID_WITHOUT_WMS");
 
@@ -374,7 +387,7 @@ describe("dropship tracking on the Flow Monitor", () => {
       }
       return { rows: [{ count: 0 }] };
     });
-    const db = { transaction: async (fn: (tx: any) => any) => fn({ execute }) };
+    const db = { transaction: async (fn: (tx: any) => any) => fn(withWritebackObserver({ execute })) };
 
     const result = await getFlowWaterfall(db, { windowDays: 14 });
 
@@ -412,7 +425,7 @@ describe("dropship tracking on the Flow Monitor", () => {
     const execute = vi.fn(async (query: any) => (
       render(query) === sampleQuery ? { rows: [row] } : { rows: [] }
     ));
-    const db = { transaction: async (fn: (tx: any) => any) => fn({ execute }) };
+    const db = { transaction: async (fn: (tx: any) => any) => fn(withWritebackObserver({ execute })) };
 
     const result = await getFlowBucketSamples(db, "DROPSHIP_TRACKING_NOT_SENT");
 

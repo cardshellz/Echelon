@@ -1,3 +1,4 @@
+import { withWritebackObserver } from "../fixtures/writeback-observer-db";
 import { describe, expect, it, vi } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { QUANTITY_CATCHUP_HEALTH_CHECKS, quantityCatchupHealthChecks } from "../../../inventory-planning/quantity-catchup-health.api";
@@ -32,7 +33,7 @@ describe("ops-health :: quantity catch-up parking", () => {
     const previous = process.env.DISABLE_SCHEDULERS;
     process.env.DISABLE_SCHEDULERS = "true";
     try {
-      const health = await getOmsOpsHealth(db);
+      const health = await getOmsOpsHealth(withWritebackObserver(db));
       expect(health.issues.find(entry => entry.code === "QUANTITY_CATCHUP_PARKED")).toMatchObject({ severity: "warning", count: 3 });
       expect(health.issues.find(entry => entry.code === "QUANTITY_CATCHUP_REVIEW_REQUIRED")).toMatchObject({ severity: "critical", count: 1 });
       const alerted = evaluateOmsOpsAlert(health, Date.now()).criticalIssues.map(entry => entry.code);

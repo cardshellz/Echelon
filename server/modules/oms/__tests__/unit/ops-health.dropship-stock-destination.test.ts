@@ -1,3 +1,4 @@
+import { withWritebackObserver } from "../fixtures/writeback-observer-db";
 import { describe, expect, it, vi } from "vitest";
 import { sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
@@ -44,7 +45,7 @@ describe("ops-health :: DROPSHIP_STOCK_DESTINATION_MISSING", () => {
       return { rows: [{ count: 0 }] };
     });
     try {
-      return { health: await getOmsOpsHealth({ execute }), execute };
+      return { health: await getOmsOpsHealth(withWritebackObserver({ execute })), execute };
     } finally {
       if (previous === undefined) delete process.env.DISABLE_SCHEDULERS;
       else process.env.DISABLE_SCHEDULERS = previous;
@@ -115,12 +116,12 @@ describe("ops-health :: DROPSHIP_EBAY_STOCK_OFFER_UNVERIFIED", () => {
     const previous = process.env.DISABLE_SCHEDULERS;
     process.env.DISABLE_SCHEDULERS = "true";
     try {
-      const health = await getOmsOpsHealth({ execute: vi.fn(async (query: any) => {
+      const health = await getOmsOpsHealth(withWritebackObserver({ execute: vi.fn(async (query: any) => {
         const rendered = render(query);
         if (rendered === countQuery) return { rows: [{ count: 1 }] };
         if (rendered === sampleQuery) return { rows: [row] };
         return { rows: [{ count: 0 }] };
-      }) });
+      }) }));
       expect(health.issues.find((entry) => entry.code === "DROPSHIP_EBAY_STOCK_OFFER_UNVERIFIED")).toEqual({
         code: "DROPSHIP_EBAY_STOCK_OFFER_UNVERIFIED", severity: "critical", count: 1, message: DROPSHIP_EBAY_STOCK_OFFER_UNVERIFIED_MESSAGE, sample: [row] });
       expect(evaluateOmsOpsAlert(health, Date.now()).criticalIssues.map((entry) => entry.code)).toContain("DROPSHIP_EBAY_STOCK_OFFER_UNVERIFIED");

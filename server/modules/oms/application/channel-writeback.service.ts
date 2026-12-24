@@ -1,9 +1,8 @@
 import { sql, type SQL } from "drizzle-orm";
+import { logger } from "../../../platform/observability/logger";
 import { wmsOmsOrderLinkSql } from "../infrastructure/oms-wms-order-link.sql";
 import {
   currentChannelPackageEvidenceSql,
-  currentPushedShipmentItemQuantitySql,
-  shipmentHasRetiredPackageSql,
 } from "../infrastructure/channel-fulfillment-package-coverage.sql";
 import {
   DROPSHIP_LINE_FULFILLMENT_PROVIDER,
@@ -26,7 +25,7 @@ export type ChannelWritebackState =
 export interface ChannelWritebackException {
   shipment_id: number;
   wms_order_id: number;
-  oms_order_id: number;
+  oms_order_id: number | string;
   order_number: string | null;
   provider: string;
   oms_status: string | null;
@@ -110,154 +109,16 @@ function shippedChannelShipmentsCte(
     ? sql`AND c.provider = ${provider}`
     : sql`AND c.provider IN ('shopify', 'ebay')`;
 
+  // Classify the scoped shipment/line identities once. In particular, the
+  // legacy/replacement/allocation lineage must not be re-scanned from the
+  // entire physical item ledger for each eligible line or success event.
   return sql`
-    WITH shipped_channel_shipments AS (
-      SELECT
-        os.id AS shipment_id,
-        os.order_id AS wms_order_id,
-        oo.id AS oms_order_id,
-        wo.order_number,
-        c.provider,
-        oo.status AS oms_status,
-        os.shipped_at,
+    WITH scoped_shipments AS MATERIALIZED (
+      SELECT os.id AS shipment_id, os.order_id AS wms_order_id, oo.id AS oms_order_id,
+        wo.order_number, c.provider, oo.status AS oms_status, os.shipped_at,
         NULLIF(os.tracking_number, '') AS tracking_number,
         NULLIF(os.carrier, '') AS carrier,
-        NULLIF(os.shopify_fulfillment_id, '') AS shopify_fulfillment_id,
-        package_signature.shopify_package_signature,
-        (
-          EXISTS (
-            SELECT 1
-            FROM oms.oms_order_events e
-            WHERE e.order_id = oo.id
-              AND e.details->>'wmsShipmentId' = os.id::text
-              AND (
-                (
-                  c.provider = 'shopify'
-                  AND e.event_type IN (
-                    'shopify_fulfillment_pushed',
-                    'shopify_fulfillment_reconciled'
-                  )
-                  AND e.details->>'coverageVersion' = '2'
-                  AND e.details->>'writebackComplete' = 'true'
-                  AND e.details->>'packageSignature' = package_signature.shopify_package_signature
-                  AND NOT ${shipmentHasRetiredPackageSql({ shipmentId: sql`os.id`, omsOrderId: sql`oo.id` })}
-                )
-                OR (c.provider = 'ebay' AND e.event_type = 'tracking_pushed')
-              )
-          )
-          OR (
-            EXISTS (
-              SELECT 1
-              FROM wms.outbound_shipment_items eligible_item
-              JOIN wms.order_items eligible_order_item
-                ON eligible_order_item.id = eligible_item.order_item_id
-              LEFT JOIN oms.oms_order_lines eligible_oms_line
-                ON eligible_oms_line.id = eligible_order_item.oms_order_line_id
-              WHERE eligible_item.shipment_id = os.id
-                AND eligible_item.shipment_item_purpose = 'customer_fulfillment'
-                AND eligible_item.qty > 0
-                AND COALESCE(eligible_order_item.status, 'pending') <> 'cancelled'
-                AND COALESCE(
-                  LOWER(NULLIF(BTRIM(eligible_oms_line.fulfillment_provider), '')),
-                  c.provider
-                ) = c.provider
-            )
-            AND NOT EXISTS (
-              SELECT 1
-              FROM wms.outbound_shipment_items eligible_item
-              JOIN wms.order_items eligible_order_item
-                ON eligible_order_item.id = eligible_item.order_item_id
-              LEFT JOIN oms.oms_order_lines eligible_oms_line
-                ON eligible_oms_line.id = eligible_order_item.oms_order_line_id
-              WHERE eligible_item.shipment_id = os.id
-                AND eligible_item.shipment_item_purpose = 'customer_fulfillment'
-                AND eligible_item.qty > 0
-                AND COALESCE(eligible_order_item.status, 'pending') <> 'cancelled'
-                AND COALESCE(
-                  LOWER(NULLIF(BTRIM(eligible_oms_line.fulfillment_provider), '')),
-                  c.provider
-                ) = c.provider
-                AND NOT (
-                  ${currentPushedShipmentItemQuantitySql({
-                    shipmentItemId: sql`eligible_item.id`, omsOrderId: sql`oo.id`, provider: sql`c.provider`,
-                  })} = eligible_item.qty
-                  OR EXISTS (
-                    SELECT 1
-                    FROM oms.channel_fulfillment_receipt_items receipt_item
-                    JOIN oms.channel_fulfillment_receipts receipt
-                      ON receipt.id = receipt_item.receipt_id
-                    WHERE receipt_item.legacy_wms_shipment_item_id = eligible_item.id
-                      AND receipt.oms_order_id = oo.id
-                      AND receipt.source_provider = c.provider
-                      AND receipt.processing_status IN ('processed', 'ignored')
-                      AND ${currentChannelPackageEvidenceSql({
-                        physicalShipmentId: sql`receipt.physical_shipment_id`, omsOrderId: sql`oo.id`,
-                      })}
-                      -- Unmapped legacy receipts cannot prove which relabelled
-                      -- package is current. Preserve their normal legacy use.
-                      AND (receipt.physical_shipment_id IS NOT NULL OR NOT ${shipmentHasRetiredPackageSql({
-                        shipmentId: sql`os.id`, omsOrderId: sql`oo.id`,
-                      })})
-                      AND LOWER(COALESCE(receipt.raw_payload->>'status', '')) NOT IN ('cancelled', 'canceled', 'failure', 'error')
-                      AND receipt_item.quantity = eligible_item.qty
-                  )
-                )
-            )
-          )
-        ) AND NOT EXISTS (
-          -- Historical tracking events cannot settle a newer replacement.
-          SELECT 1
-          FROM wms.effective_physical_shipment_items replacement_item
-          JOIN wms.ebay_label_replacement_work replacement
-            ON replacement.physical_shipment_id = replacement_item.physical_shipment_id
-            AND replacement.state = 'applied'
-          JOIN wms.outbound_shipment_items source_item
-            ON source_item.id = replacement_item.label_replacement_source_item_id
-          WHERE c.provider = 'ebay' AND source_item.shipment_id = os.id
-            AND NOT EXISTS (
-              SELECT 1 FROM oms.channel_fulfillment_push_items current_push_item
-              JOIN oms.channel_fulfillment_pushes current_push
-                ON current_push.id = current_push_item.channel_fulfillment_push_id
-              WHERE current_push_item.physical_shipment_item_id = replacement_item.id
-                AND current_push.oms_order_id = oo.id AND current_push.channel_provider = 'ebay'
-                AND current_push.push_status = 'success'
-                AND current_push_item.quantity_pushed = replacement_item.quantity_shipped
-            )
-        ) AS has_per_shipment_success,
-        EXISTS (
-          SELECT 1
-          FROM oms.oms_order_events e
-          WHERE e.order_id = oo.id
-            AND e.event_type IN (
-              'tracking_pushed',
-              'shopify_fulfillment_pushed',
-              'shopify_fulfillment_reconciled'
-            )
-        ) AS has_order_level_success,
-        EXISTS (
-          SELECT 1
-          FROM oms.webhook_retry_queue q
-          WHERE q.provider = 'internal'
-            AND q.status = 'pending'
-            AND q.topic = CASE
-              WHEN c.provider = 'shopify' THEN 'shopify_fulfillment_push'
-              WHEN c.provider = 'ebay' THEN 'delayed_tracking_push'
-              ELSE ''
-            END
-            AND q.payload->>'shipmentId' = os.id::text
-        ) AS pending_retry,
-        EXISTS (
-          SELECT 1
-          FROM oms.webhook_retry_queue q
-          WHERE q.provider = 'internal'
-            AND q.status = 'dead'
-            AND q.topic = CASE
-              WHEN c.provider = 'shopify' THEN 'shopify_fulfillment_push'
-              WHEN c.provider = 'ebay' THEN 'delayed_tracking_push'
-              ELSE ''
-            END
-            AND q.payload->>'shipmentId' = os.id::text
-        ) AS dead_retry
+        NULLIF(os.shopify_fulfillment_id, '') AS shopify_fulfillment_id
       FROM wms.outbound_shipments os
       JOIN wms.orders wo ON wo.id = os.order_id
       JOIN oms.oms_orders oo ON ${wmsOmsOrderLinkSql(sql`oo.id`, {
@@ -266,38 +127,165 @@ function shippedChannelShipmentsCte(
         legacySourceTableId: sql`wo.source_table_id`,
       })}
       JOIN channels.channels c ON c.id = oo.channel_id
-      LEFT JOIN LATERAL (
-        SELECT 'v2|' || COALESCE(
-          string_agg(
-            osi.id::text || ':' || COALESCE(osi.order_item_id::text, '0') || ':' || osi.qty::int::text,
-            ',' ORDER BY osi.id
-          ),
-          ''
-        ) AS shopify_package_signature
-        FROM wms.outbound_shipment_items osi
-        LEFT JOIN wms.order_items package_oi ON package_oi.id = osi.order_item_id
-        LEFT JOIN oms.oms_order_lines package_ol ON package_ol.id = package_oi.oms_order_line_id
-        WHERE osi.shipment_id = os.id
-          AND COALESCE(package_oi.status, 'pending') <> 'cancelled'
-          AND COALESCE(osi.qty, 0) > 0
-          AND COALESCE(
-            LOWER(NULLIF(BTRIM(package_ol.fulfillment_provider), '')),
-            'shopify'
-          ) = 'shopify'
-      ) package_signature ON TRUE
       WHERE os.status = 'shipped'
         AND os.shipped_at IS NOT NULL
         AND os.shipped_at < NOW() - ${minAge}
         ${windowPredicate}
         ${providerPredicate}
         AND EXISTS (
-          SELECT 1
-          FROM wms.outbound_shipment_items osi
+          SELECT 1 FROM wms.outbound_shipment_items osi
           JOIN wms.order_items oi ON oi.id = osi.order_item_id
-          WHERE osi.shipment_id = os.id
-            AND COALESCE(oi.requires_shipping, 1) <> 0
+          WHERE osi.shipment_id = os.id AND COALESCE(oi.requires_shipping, 1) <> 0
             AND COALESCE(osi.qty, 0) > 0
         )
+    ),
+    scoped_items AS MATERIALIZED (
+      SELECT si.id, si.shipment_id, si.order_item_id, si.qty, si.shipment_item_purpose,
+        s.oms_order_id, s.provider, oi.id AS actual_order_item_id,
+        COALESCE(oi.status, 'pending') AS line_status,
+        LOWER(NULLIF(BTRIM(ol.fulfillment_provider), '')) AS line_provider
+      FROM scoped_shipments s
+      JOIN wms.outbound_shipment_items si ON si.shipment_id = s.shipment_id
+      LEFT JOIN wms.order_items oi ON oi.id = si.order_item_id
+      LEFT JOIN oms.oms_order_lines ol ON ol.id = oi.oms_order_line_id
+    ),
+    eligible_items AS MATERIALIZED (
+      SELECT * FROM scoped_items
+      WHERE actual_order_item_id IS NOT NULL AND shipment_item_purpose = 'customer_fulfillment'
+        AND qty > 0 AND line_status <> 'cancelled'
+        AND COALESCE(line_provider, provider) = provider
+    ),
+    package_signatures AS (
+      SELECT shipment_id, 'v2|' || string_agg(
+        id::text || ':' || COALESCE(order_item_id::text, '0') || ':' || qty::int::text,
+        ',' ORDER BY id
+      ) AS signature
+      FROM scoped_items
+      WHERE line_status <> 'cancelled' AND qty > 0 AND COALESCE(line_provider, 'shopify') = 'shopify'
+      GROUP BY shipment_id
+    ),
+    -- Preserve precedence exactly: legacy, then replacement, then allocation.
+    -- Raw items (including retired ones) establish retired-package history.
+    physical_lineage AS MATERIALIZED (
+      SELECT physical_item.id AS physical_item_id, physical_item.physical_shipment_id,
+        source_item.id AS source_item_id, source_item.shipment_id, source_item.oms_order_id,
+        source_item.provider
+      FROM wms.physical_shipment_items physical_item
+      LEFT JOIN wms.package_allocation_entries allocation_entry
+        ON allocation_entry.id = physical_item.package_allocation_entry_id
+      LEFT JOIN wms.package_allocation_source_lines allocation_source
+        ON allocation_source.id = allocation_entry.package_allocation_source_line_id
+      JOIN scoped_items source_item ON source_item.id = COALESCE(physical_item.legacy_wms_shipment_item_id,
+        physical_item.label_replacement_source_item_id, allocation_source.source_wms_shipment_item_id)
+    ),
+    retired_shipments AS MATERIALIZED (
+      SELECT DISTINCT lineage.shipment_id
+      FROM physical_lineage lineage
+      WHERE NOT ${currentChannelPackageEvidenceSql({
+        physicalShipmentId: sql`lineage.physical_shipment_id`, omsOrderId: sql`lineage.oms_order_id`,
+      })}
+    ),
+    -- Count the same current physical item once even after duplicate pushes.
+    covered_physical_items AS (
+      SELECT lineage.source_item_id, physical_item.id, MAX(push_item.quantity_pushed)::int AS quantity
+      FROM physical_lineage lineage
+      JOIN eligible_items eligible ON eligible.id = lineage.source_item_id
+      JOIN wms.effective_physical_shipment_items physical_item ON physical_item.id = lineage.physical_item_id
+      JOIN oms.channel_fulfillment_push_items push_item ON push_item.physical_shipment_item_id = physical_item.id
+      JOIN oms.channel_fulfillment_pushes push ON push.id = push_item.channel_fulfillment_push_id
+      WHERE push.oms_order_id = lineage.oms_order_id AND push.channel_provider = lineage.provider
+        AND push.push_status IN ('success', 'ignored')
+        AND ${currentChannelPackageEvidenceSql({ physicalShipmentId: sql`push.physical_shipment_id`, omsOrderId: sql`lineage.oms_order_id` })}
+        AND push_item.quantity_pushed = physical_item.quantity_shipped
+      GROUP BY lineage.source_item_id, physical_item.id
+    ),
+    covered_quantities AS (
+      SELECT source_item_id, SUM(quantity)::int AS quantity
+      FROM covered_physical_items GROUP BY source_item_id
+    ),
+    eligible_coverage AS (
+      SELECT eligible.shipment_id, BOOL_AND(
+        COALESCE(covered.quantity, 0) = eligible.qty OR EXISTS (
+          SELECT 1
+          FROM oms.channel_fulfillment_receipt_items receipt_item
+          JOIN oms.channel_fulfillment_receipts receipt ON receipt.id = receipt_item.receipt_id
+          WHERE receipt_item.legacy_wms_shipment_item_id = eligible.id
+            AND receipt.oms_order_id = eligible.oms_order_id
+            AND receipt.source_provider = eligible.provider
+            AND receipt.processing_status IN ('processed', 'ignored')
+            AND ${currentChannelPackageEvidenceSql({
+              physicalShipmentId: sql`receipt.physical_shipment_id`, omsOrderId: sql`eligible.oms_order_id`,
+            })}
+            AND (receipt.physical_shipment_id IS NOT NULL OR retired.shipment_id IS NULL)
+            AND LOWER(COALESCE(receipt.raw_payload->>'status', '')) NOT IN ('cancelled', 'canceled', 'failure', 'error')
+            AND receipt_item.quantity = eligible.qty
+        )
+      ) AS complete
+      FROM eligible_items eligible
+      LEFT JOIN covered_quantities covered ON covered.source_item_id = eligible.id
+      LEFT JOIN retired_shipments retired ON retired.shipment_id = eligible.shipment_id
+      GROUP BY eligible.shipment_id
+    ),
+    -- The label-replacement gate uses its direct source pointer, not the
+    -- coalesced legacy lineage. A historical tracking event cannot settle it.
+    blocked_replacements AS (
+      SELECT DISTINCT source_item.shipment_id
+      FROM wms.effective_physical_shipment_items replacement_item
+      JOIN wms.ebay_label_replacement_work replacement
+        ON replacement.physical_shipment_id = replacement_item.physical_shipment_id
+        AND replacement.state = 'applied'
+      JOIN scoped_items source_item ON source_item.id = replacement_item.label_replacement_source_item_id
+      WHERE source_item.provider = 'ebay'
+        AND NOT EXISTS (
+          SELECT 1 FROM oms.channel_fulfillment_push_items current_push_item
+          JOIN oms.channel_fulfillment_pushes current_push ON current_push.id = current_push_item.channel_fulfillment_push_id
+          WHERE current_push_item.physical_shipment_item_id = replacement_item.id
+            AND current_push.oms_order_id = source_item.oms_order_id AND current_push.channel_provider = 'ebay'
+            AND current_push.push_status = 'success'
+            AND current_push_item.quantity_pushed = replacement_item.quantity_shipped
+        )
+    ),
+    shipped_channel_shipments AS MATERIALIZED (
+      SELECT s.*,
+        (
+          EXISTS (
+            SELECT 1 FROM oms.oms_order_events e
+            WHERE e.order_id = s.oms_order_id AND e.details->>'wmsShipmentId' = s.shipment_id::text
+              AND (
+                (s.provider = 'shopify' AND e.event_type IN ('shopify_fulfillment_pushed', 'shopify_fulfillment_reconciled')
+                  AND e.details->>'coverageVersion' = '2'
+                  AND e.details->>'writebackComplete' = 'true'
+                  AND e.details->>'packageSignature' = COALESCE(package_signature.signature, 'v2|')
+                  AND retired.shipment_id IS NULL)
+                OR (s.provider = 'ebay' AND e.event_type = 'tracking_pushed')
+              )
+          ) OR COALESCE(coverage.complete, false)
+        ) AND blocked.shipment_id IS NULL AS has_per_shipment_success,
+        EXISTS (
+          SELECT 1 FROM oms.oms_order_events e
+          WHERE e.order_id = s.oms_order_id AND e.event_type IN (
+            'tracking_pushed', 'shopify_fulfillment_pushed', 'shopify_fulfillment_reconciled'
+          )
+        ) AS has_order_level_success,
+        EXISTS (
+          SELECT 1 FROM oms.webhook_retry_queue q
+          WHERE q.provider = 'internal' AND q.status = 'pending'
+            AND q.topic = CASE WHEN s.provider = 'shopify' THEN 'shopify_fulfillment_push'
+              WHEN s.provider = 'ebay' THEN 'delayed_tracking_push' ELSE '' END
+            AND q.payload->>'shipmentId' = s.shipment_id::text
+        ) AS pending_retry,
+        EXISTS (
+          SELECT 1 FROM oms.webhook_retry_queue q
+          WHERE q.provider = 'internal' AND q.status = 'dead'
+            AND q.topic = CASE WHEN s.provider = 'shopify' THEN 'shopify_fulfillment_push'
+              WHEN s.provider = 'ebay' THEN 'delayed_tracking_push' ELSE '' END
+            AND q.payload->>'shipmentId' = s.shipment_id::text
+        ) AS dead_retry
+      FROM scoped_shipments s
+      LEFT JOIN package_signatures package_signature ON package_signature.shipment_id = s.shipment_id
+      LEFT JOIN retired_shipments retired ON retired.shipment_id = s.shipment_id
+      LEFT JOIN eligible_coverage coverage ON coverage.shipment_id = s.shipment_id
+      LEFT JOIN blocked_replacements blocked ON blocked.shipment_id = s.shipment_id
     )
   `;
 }
@@ -313,14 +301,14 @@ function countValue(value: unknown): number {
 
 export async function getChannelWritebackHealth(
   db: any,
-  options: { windowDays?: number; sampleLimit?: number } = {},
+  options: { windowDays?: number; sampleLimit?: number; provider?: "shopify" | "ebay" } = {},
 ): Promise<ChannelWritebackHealth> {
   const windowDays = normalizedWindowDays(options.windowDays);
   const sampleLimit = normalizedLimit(options.sampleLimit);
-  const cte = shippedChannelShipmentsCte(windowDays, 10);
+  const cte = shippedChannelShipmentsCte(windowDays, 10, options.provider);
 
-  const summaryResult = await db.execute(sql`
-      ${cte}
+  const result = await db.execute(sql`
+      ${cte}, summary AS (
       SELECT
         provider,
         COUNT(*)::int AS shipped,
@@ -335,13 +323,11 @@ export async function getChannelWritebackHealth(
       FROM shipped_channel_shipments
       GROUP BY provider
       ORDER BY provider
-    `);
-  const sampleResult = await db.execute(sql`
-      ${cte}
+      ), sample AS (
       SELECT
         shipment_id,
         wms_order_id,
-        oms_order_id,
+        oms_order_id::text AS oms_order_id,
         order_number,
         provider,
         oms_status,
@@ -364,9 +350,16 @@ export async function getChannelWritebackHealth(
       WHERE ${missingPredicate()}
       ORDER BY shipped_at ASC, shipment_id ASC
       LIMIT ${sampleLimit}
+      )
+      SELECT COALESCE((SELECT jsonb_agg(summary ORDER BY provider) FROM summary), '[]'::jsonb) AS summary,
+             COALESCE((SELECT jsonb_agg(sample ORDER BY shipped_at, shipment_id) FROM sample), '[]'::jsonb) AS exceptions
     `);
 
-  const byProvider = rows(summaryResult)
+  const payload = rows(result)[0];
+  if (!payload || !Array.isArray(payload.summary) || !Array.isArray(payload.exceptions)) {
+    throw new Error("Channel writeback health returned incomplete evidence");
+  }
+  const byProvider = (payload.summary as any[])
     .filter((row) => row.provider != null && String(row.provider).trim().length > 0)
     .map((row) => ({
       provider: String(row.provider),
@@ -379,9 +372,18 @@ export async function getChannelWritebackHealth(
       dead: countValue(row.dead),
     }));
 
-  const exceptions = rows(sampleResult).filter((row) => {
+  const exceptions = (payload.exceptions as any[]).filter((row) => {
     const shipmentId = Number(row.shipment_id);
     return Number.isInteger(shipmentId) && shipmentId > 0;
+  }).map(row => {
+    // JSON aggregation returns a string rather than the pg timestamp parser's
+    // Date. Preserve the old UTC interpretation of a naive WMS timestamp.
+    const raw = row.shipped_at;
+    const date = typeof raw === "string"
+      ? new Date(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw) ? raw : raw + "Z")
+      : raw;
+    if (date instanceof Date && !Number.isFinite(date.getTime())) throw new Error("Invalid writeback shipment timestamp");
+    return { ...row, shipped_at: date };
   }) as ChannelWritebackException[];
 
   return {
@@ -397,6 +399,42 @@ export async function getChannelWritebackHealth(
     byProvider,
     exceptions,
   };
+}
+
+/** Database-side cancellation, not an HTTP timeout. In an existing read-only
+ * transaction the nested savepoint prevents a cancelled observer poisoning it.
+ * Emit only bounded scope, outcome and latency, no SQL or provider payload.
+ */
+async function withWritebackDeadline<T>(
+  db: any, timeout: "5s" | "15s", operation: "health" | "candidates",
+  scope: "shopify" | "ebay" | "all", historical: boolean,
+  read: (tx: any) => Promise<T>, alreadyReadOnly = false,
+): Promise<T> {
+  const started = performance.now();
+  try {
+    const result = await db.transaction(async (tx: any) => {
+      if (!alreadyReadOnly) await tx.execute(sql`SET TRANSACTION READ ONLY`);
+      await tx.execute(timeout === "5s" ? sql`SET LOCAL statement_timeout = '5s'` : sql`SET LOCAL statement_timeout = '15s'`);
+      return read(tx);
+    });
+    logger.info("oms.channel_writeback_query", { operation, scope, historical, outcome: "completed", elapsed_ms: Math.round(performance.now() - started) });
+    return result;
+  } catch (error) {
+    const code = (error as { code?: unknown; cause?: { code?: unknown } } | null)?.code ??
+      (error as { cause?: { code?: unknown } } | null)?.cause?.code;
+    logger.warn("oms.channel_writeback_query", { operation, scope, historical, outcome: "unavailable",
+      error_code: code === "57014" ? "statement_timeout" : "read_failed", elapsed_ms: Math.round(performance.now() - started) });
+    throw error;
+  }
+}
+
+export async function getBoundedChannelWritebackHealth(
+  db: any,
+  options: Parameters<typeof getChannelWritebackHealth>[1] = {},
+  alreadyReadOnly = false,
+): Promise<ChannelWritebackHealth> {
+  return withWritebackDeadline(db, "5s", "health", options.provider ?? "all", false,
+    tx => getChannelWritebackHealth(tx, options), alreadyReadOnly);
 }
 
 export async function findChannelWritebackCandidates(
@@ -444,6 +482,16 @@ export async function findChannelWritebackCandidates(
   `);
 
   return rows(result) as ChannelWritebackException[];
+}
+
+/** Read candidates under a database-side deadline as well. Failure rejects;
+ * the scheduler must not treat a timed-out historical scan as convergence. */
+export async function findBoundedChannelWritebackCandidates(
+  db: any,
+  options: ChannelWritebackCandidateOptions = {},
+): Promise<ChannelWritebackException[]> {
+  return withWritebackDeadline(db, "15s", "candidates", options.provider ?? "all", options.maxAgeDays === null,
+    tx => findChannelWritebackCandidates(tx, options));
 }
 
 export interface DropshipWritebackCandidate {

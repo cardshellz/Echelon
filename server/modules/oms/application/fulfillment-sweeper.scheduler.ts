@@ -15,7 +15,7 @@ import type { ChannelFulfillmentIngressService } from "./channel-fulfillment-ing
 import type { ChannelFulfillmentAuthorityService } from "./channel-fulfillment-authority.service";
 import type { ShipStationPhysicalRecoveryService } from "./shipstation-physical-recovery.service";
 import {
-  findChannelWritebackCandidates,
+  findBoundedChannelWritebackCandidates,
   findDropshipWritebackCandidates,
 } from "./channel-writeback.service";
 import { resolveRecoveredShipNotifyNoMatchExceptions } from "./ship-notify-reconciliation.service";
@@ -482,6 +482,12 @@ export async function runDropshipWritebackCatchUp(
   return Object.freeze({ candidates: candidates.length, commandsCreated, noCommand, failed });
 }
 
+class WritebackCandidateScanUnavailable extends Error {
+  constructor(lanes: readonly string[]) {
+    super(`Channel writeback candidate scan unavailable: ${lanes.join(", ")}`);
+  }
+}
+
 export async function runFulfillmentSweep(
   dbArg: any,
   fulfillmentAuthority: ChannelFulfillmentAuthorityService,
@@ -531,18 +537,19 @@ export async function runFulfillmentSweep(
     // independent capacity for recent incidents and historical convergence so
     // neither a large legacy backlog nor a burst of new failures can starve the
     // other lane.
-    const recentCandidates = await findChannelWritebackCandidates(dbArg, {
+    const unavailable: string[] = [];
+    const recentCandidates = await findBoundedChannelWritebackCandidates(dbArg, {
       minAgeMinutes: 60,
       maxAgeDays: OUTBOUND_RECENT_WINDOW_DAYS,
       limit: OUTBOUND_RECENT_SWEEP_LIMIT,
       excludeRetryStates: false,
-    });
-    const historicalCandidates = await findChannelWritebackCandidates(dbArg, {
+    }).catch(() => { unavailable.push("recent"); return []; });
+    const historicalCandidates = await findBoundedChannelWritebackCandidates(dbArg, {
       minAgeMinutes: 60,
       maxAgeDays: null,
       limit: OUTBOUND_SWEEP_LIMIT - recentCandidates.length,
       excludeRetryStates: false,
-    });
+    }).catch(() => { unavailable.push("historical"); return []; });
     const candidates = Array.from(
       new Map(
         [...recentCandidates, ...historicalCandidates].map((candidate) => [
@@ -553,6 +560,7 @@ export async function runFulfillmentSweep(
     );
 
     if (candidates.length === 0) {
+      if (unavailable.length > 0) throw new WritebackCandidateScanUnavailable(unavailable);
       logger.info("oms.fulfillment_sweeper_scheduler", { message: `${LOG_PREFIX} No missing channel writebacks in the sweep window.` });
       return;
     }
@@ -598,9 +606,12 @@ export async function runFulfillmentSweep(
       }
     }
 
-    logger.info("oms.fulfillment_sweeper_scheduler", { message: `${LOG_PREFIX} Complete. Processed: ${processed}/${candidates.length}, Repushed: ${repushed}` });
+    logger.info("oms.fulfillment_sweeper_scheduler", { message: `${LOG_PREFIX} ${unavailable.length ? "Partial" : "Complete"}. Processed: ${processed}/${candidates.length}, Repushed: ${repushed}` });
+    if (unavailable.length > 0) throw new WritebackCandidateScanUnavailable(unavailable);
   } catch (err: any) {
     logger.error("oms.fulfillment_sweeper_scheduler", { message: `${LOG_PREFIX} Critical error during sweep: ${err.message}` });
+    // Do not record a complete historical scan when a bounded lane failed.
+    if (err instanceof WritebackCandidateScanUnavailable) throw err;
   }
 }
 

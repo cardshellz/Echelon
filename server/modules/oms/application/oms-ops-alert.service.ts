@@ -26,8 +26,15 @@ const pendingCodes = new Set<string>();
 function observeRecovery(health: OmsOpsHealthSummary, active: ReadonlySet<string>): void {
   const observed = Date.parse(health.generatedAt);
   if (!Number.isFinite(observed)) return;
+  const failedChecks = new Set(health.issues.filter(issue => issue.code === "OMS_FLOW_CHECK_FAILED")
+    .flatMap(issue => issue.sample.flatMap(row => row && typeof row === "object" && "check" in row ? [String(row.check)] : [])));
   for (const [code, previous] of deliveredIssues) {
+    // Missing evidence is not a recovery observation for a prior alert.
     if (observed <= previous.lastObservation) continue;
+    if ((health.channelWriteback === null && code === "CHANNEL_WRITEBACK_MASKED_SPLIT") || failedChecks.has(code)) {
+      deliveredIssues.set(code, { ...previous, lastObservation: observed, clearOnce: false });
+      continue;
+    }
     const clear = !active.has(code);
     if (clear && previous.clearOnce) deliveredIssues.delete(code);
     else deliveredIssues.set(code, { ...previous, lastObservation: observed, clearOnce: clear });

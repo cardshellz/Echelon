@@ -22,7 +22,7 @@ describe("channel-writeback.service", () => {
     const execute = vi
       .fn()
       .mockResolvedValueOnce({
-        rows: [
+        rows: [{ summary: [
           {
             provider: "shopify",
             shipped: 3,
@@ -43,10 +43,7 @@ describe("channel-writeback.service", () => {
             retrying: 0,
             dead: 0,
           },
-        ],
-      })
-      .mockResolvedValueOnce({
-        rows: [
+        ], exceptions: [
           {
             shipment_id: 42,
             wms_order_id: 100,
@@ -64,7 +61,7 @@ describe("channel-writeback.service", () => {
             dead_retry: false,
             state: "retrying",
           },
-        ],
+        ] }],
       });
 
     const health = await getChannelWritebackHealth({ execute }, { windowDays: 14, sampleLimit: 10 });
@@ -81,7 +78,8 @@ describe("channel-writeback.service", () => {
     ]);
     expect(health.exceptions).toEqual([expect.objectContaining({ shipment_id: 42, state: "retrying" })]);
 
-    expect(execute).toHaveBeenCalledTimes(2);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(dialect.sqlToQuery(execute.mock.calls[0]![0]).sql).toContain("shipped_channel_shipments AS MATERIALIZED");
   });
 
   it("returns only missing physical shipment candidates", async () => {
@@ -113,7 +111,7 @@ describe("channel-writeback.service", () => {
   });
 
   it("joins WMS orders through a typed OMS id so the OMS primary key stays indexable", async () => {
-    const execute = vi.fn(async (_query?: unknown) => ({ rows: [] }));
+    const execute = vi.fn(async (_query?: unknown) => ({ rows: [{ summary: [], exceptions: [] }] }));
 
     await getChannelWritebackHealth({ execute }, { windowDays: 30, sampleLimit: 25 });
 
@@ -139,19 +137,20 @@ describe("channel-writeback.service", () => {
     expect(text).toContain("coverageVersion");
     expect(text).toContain("writebackComplete");
     expect(text).toContain("packageSignature");
-    expect(text).toContain("shopify_package_signature");
+    expect(text).toContain("package_signatures");
     expect(text).toContain("oms.channel_fulfillment_push_items");
     expect(text).toContain("push.push_status IN ('success', 'ignored')");
     expect(text).toContain("oms.channel_fulfillment_receipt_items");
     expect(text).toContain("receipt.processing_status IN ('processed', 'ignored')");
     expect(text).toContain("wms.effective_physical_shipment_items");
     expect(text).toContain("physical_item.label_replacement_source_item_id");
-    expect(text).toContain("allocation_source.source_wms_shipment_item_id) = eligible_item.id");
-    expect(text).toContain("SUM(covered_item.quantity)");
+    expect(text).toContain("physical_lineage AS MATERIALIZED");
+    expect(text).toContain("allocation_source.source_wms_shipment_item_id");
+    expect(text).toContain("SUM(quantity)::int");
     expect(text).toContain("MAX(push_item.quantity_pushed)");
     expect(text).toContain("coverage_label.label_status IN ('voided', 'superseded')");
     expect(text).toContain("oms.shopify_label_void_work coverage_void");
-    expect(text).toContain("LEFT JOIN LATERAL");
+    expect(text).toContain("JOIN eligible_items");
     expect(text).not.toMatch(
       /c\.provider = 'shopify'[^)]*shopify_fulfillment_id[^)]*IS NOT NULL/,
     );
