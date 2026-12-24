@@ -8,6 +8,11 @@ export const workflowEventNames = [
   "wms.pick.followup_completed",
   "wms.pick.followup_pending",
   "inventory.replenishment.decision",
+  "oms.shipment.publication_snapshot_observed",
+  "oms.shipment.publication_admission_refused",
+  "oms.shipment.provider_response_observed",
+  "oms.shipment.provider_response_unconfirmed",
+  "oms.shipment.local_linkage_committed",
 ] as const;
 export const positiveWorkflowId = z.number().int().positive().max(2147483647);
 export const pickingOperationKey = z.string().regex(/^wms-(pick|unpick):[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/);
@@ -61,7 +66,43 @@ const replenish = common.extend({
   sourceVariantId: positiveWorkflowId.optional(),
   sourceLocationId: positiveWorkflowId.optional(),
 }).strict();
+const shipmentPublication = workflowEventEnvelopeSchema.extend({
+  workflow: z.literal("wms.order"),
+  owner: z.literal("oms"),
+  orderId: positiveWorkflowId,
+  shipmentId: positiveWorkflowId,
+  operationId: z.string().regex(/^shipstation-push:[1-9][0-9]{0,9}$/),
+});
+const publicationSnapshot = shipmentPublication.extend({
+  event: z.literal("oms.shipment.publication_snapshot_observed"),
+  outcome: z.literal("observed"),
+  // Counts only; no customer, address, SKU, price or raw provider contents.
+  lineCount: z.number().int().positive().safe(),
+  unitCount: z.number().int().nonnegative().safe(),
+  membershipChangedSinceInput: z.boolean(),
+}).strict();
+const publicationRefused = shipmentPublication.extend({
+  event: z.literal("oms.shipment.publication_admission_refused"),
+  outcome: z.enum(["pending", "rejected", "failed"]),
+  reason: z.enum(["EDIT_OWNED", "SOURCE_REJECTED", "SOURCE_UNAVAILABLE", "ORDER_IDENTITY_CHANGED"]),
+}).strict();
+const publicationResponse = shipmentPublication.extend({
+  event: z.literal("oms.shipment.provider_response_observed"),
+  outcome: z.literal("observed"),
+  providerOrderId: positiveWorkflowId,
+}).strict();
+const publicationUnconfirmed = shipmentPublication.extend({
+  event: z.literal("oms.shipment.provider_response_unconfirmed"),
+  outcome: z.literal("pending"),
+}).strict();
+const publicationLinked = shipmentPublication.extend({
+  event: z.literal("oms.shipment.local_linkage_committed"),
+  outcome: z.literal("committed"),
+  providerOrderId: positiveWorkflowId,
+  linkageKind: z.enum(["queued", "adopted"]),
+}).strict();
 export const workflowEventSchema = z.discriminatedUnion("event", [
   receipt, followupStart, followupCompleted, followupPending, replenish,
+  publicationSnapshot, publicationRefused, publicationResponse, publicationUnconfirmed, publicationLinked,
 ]);
 export type WorkflowEvent = z.infer<typeof workflowEventSchema>;

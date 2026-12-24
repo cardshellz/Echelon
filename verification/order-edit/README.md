@@ -40,3 +40,27 @@ atomic state transition only, not HTTP transport or provider operations.
 | `edit-push-guard-first.cfg` | `ReviewOnlyWithCurrentLeaseAndOwnership` fails (exit 12) |
 | `edit-push-ignore-edit-race.cfg` | `ReviewOnlyWithCurrentLeaseAndOwnership` fails (exit 12) |
 | `edit-push-ignore-lease.cfg` | `ReviewOnlyWithCurrentLeaseAndOwnership` fails (exit 12) |
+
+### Ordinary shipment push must publish current WMS state
+
+`ShipmentPublication` models the pre-hydrated ordinary push waiting on the
+same provider shipment mutex used by the edit. Its admission rejects an active
+edit and reads the current revision only after taking the mutex. It never
+publishes the earlier inbound snapshot. A subsequent edit may acquire
+ownership while a previously admitted push finishes, but its provider mutation
+requires the same mutex; it cannot be overwritten by that earlier ordinary
+push. The invariant applies to committed provider order quantities, not carrier
+acceptance. This finite model checks one ordinary push and up to two edits;
+it is not an unbounded proof. TLC checked 55 distinct states; deliberately
+publishing the stale inbound payload or ignoring active edits violates the
+invariant (negative control configs).
+
+The PostgreSQL integration suite uses the real WMS assembly and ShipStation
+publication handler with a fake provider and actual pinned session advisory
+lock. With the lock held, a fixture commits an edit adding/removing a line and
+changing quantity and total. The old behavior publishes the old quantities even
+when an active edit holds the order. The corrected handler reassembles in one
+read-only repeatable-read transaction before provider serialization; active
+edit admission produces zero provider mutations. A separate fixture commits
+an update between header and item reads to test coherent snapshot semantics.
+These are disposable acceptance tests, not production confirmation.

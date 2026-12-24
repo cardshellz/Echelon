@@ -33,6 +33,16 @@ describe("versioned workflow event contract", () => {
   it("cannot label a replenishment decision as a committed stock move", () => {
     expect(workflowEventSchema.safeParse({ ...event, owner: "inventory", event: "inventory.replenishment.decision", reason: "SOURCE_SELECTED", targetVariantId: 1, targetLocationId: 2 }).success).toBe(false);
   });
+  it("keeps shipment provider responses distinct from committed local evidence and rejects private payload fields", () => {
+    const shipment = {version:1,workflow:"wms.order",owner:"oms",orderId:7,shipmentId:11,
+      operationId:"shipstation-push:11",attemptId:event.attemptId,
+      event:"oms.shipment.provider_response_observed",outcome:"observed",providerOrderId:123} as const;
+    expect(workflowEventSchema.safeParse(shipment).success).toBe(true);
+    expect(workflowEventSchema.safeParse({...shipment,outcome:"committed"}).success).toBe(false);
+    expect(workflowEventSchema.safeParse({...shipment,providerPayload:{shippingAddress:"private"}}).success).toBe(false);
+    expect(workflowEventSchema.safeParse({...shipment,event:"oms.shipment.local_linkage_committed",
+      outcome:"committed",linkageKind:"queued"}).success).toBe(true);
+  });
   it("keeps a stable operation across independently identified attempts", () => {
     const retry = { ...event, attemptId: "00000000-0000-4000-8000-000000000003" };
     expect(workflowEventSchema.parse(retry).operationId).toBe(event.operationId);

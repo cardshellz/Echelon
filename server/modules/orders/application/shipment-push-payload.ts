@@ -410,6 +410,23 @@ export async function assembleShipmentPushPayload(
 }
 
 /**
+ * Publication snapshot, taken by a provider adapter while it owns the
+ * shipment's publication lock. The header, items and split totals must all
+ * come from one committed database snapshot. Never reuse pre-lock contents.
+ * The read-only transaction ends before any network request.
+ */
+export async function assembleShipmentPushPublicationSnapshot(
+  db: any,
+  shipmentId: number,
+  opts?: { overrideReview?: boolean },
+): Promise<ShipmentPushPayload> {
+  return db.transaction(
+    (tx: any) => assembleShipmentPushPayload(tx, shipmentId, opts),
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}
+
+/**
  * Assemble `ShipmentPushPayload` from WMS tables (enforcing pre-push guards)
  * and push through `ShippingEngine.upsertShipment`, eliminating `{ shipmentId } as any`
  * port bypasses across WMS, OMS, retry workers, and recovery sweeps.
