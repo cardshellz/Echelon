@@ -66,6 +66,7 @@ describe("writer-ratchet (P2.1)", () => {
     ["returns.customer_return_workflow_events", "modules/returns"],
     ["returns.customer_return_parcel_receipt_allocations", "modules/returns"],
     ["wms.picking_commands", "modules/wms"],
+    ["wms.current_short_pick_receipts", "modules/wms"],
     ["procurement.receiving_custody_fence", "modules/procurement"],
     ["procurement.purchase_tax_types", "modules/procurement"],
     ["procurement.vendor_invoice_line_taxes", "modules/procurement"],

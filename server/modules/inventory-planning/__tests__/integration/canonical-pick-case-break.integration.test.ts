@@ -18,7 +18,7 @@ import { observeMissingPick } from "../../../wms/infrastructure/pick-correction.
 import { PostgresCanonicalClaimDispatchRepository } from "../../infrastructure/inventory-availability-dispatch.repository";
 import { WmsCanonicalClaimDispatchSourceOwner } from "../../../wms/infrastructure/canonical-claim-dispatch-source";
 import { installWarehouseOperationMigration } from "../../../orders/__tests__/fixtures/install-warehouse-operation-migration";
-import { freezeCanonicalPickingRequest, preparePickingCommand, pickingCommandKey, readPickingCommand } from "../../../wms/infrastructure/picking-command.repository";
+import { freezeCanonicalPickingRequest, preparePickingCommand, pickingCommandKey, readPickingCommand, lockAndAssertCurrentShortPickReceipt } from "../../../wms/infrastructure/picking-command.repository";
 
 vi.mock("../../../../db", () => ({ pool: {}, db: {} }));
 const url = process.env.ECHELON_TEST_DATABASE_URL;
@@ -123,6 +123,26 @@ suite.sequential("canonical picker case conversions with active quantity authori
       costs: (await context.pool.query("SELECT * FROM oms.order_item_costs ORDER BY id")).rows,
       item: (await context.pool.query("SELECT * FROM wms.order_items ORDER BY id")).rows };
   }
+
+  it("commits the current-short marker atomically with actual canonical partial pick custody",async()=>{
+    await installWarehouseOperationMigration(context.pool);
+    await context.pool.query(readFileSync("migrations/900000097000022670001_current_short_pick_receipts.sql","utf8"));
+    await context.pool.query("UPDATE wms.order_items SET unit_price_cents=100,paid_price_cents=100,total_price_cents=200,zone='P' WHERE id=21");
+    const key=pickingCommandKey("pick",randomUUID()), orm=drizzle(context.pool);
+    await preparePickingCommand(orm as any,key,{action:"pick",itemId:21,actor:"picker",params:{status:"short",pickedQuantity:1,shortReason:"partial",warehouseLocationId:100}},()=>now);
+    const input=command({quantity:"1",idempotencyKey:key,wmsProgress:{expectedStatus:"pending",expectedPickedQuantity:0,
+      expectedFulfilledQuantity:0,targetStatus:"short",targetPickedQuantity:1,targetShortReason:"partial"}});
+    await expect(owner.pickClaimLine(input)).resolves.toMatchObject({outcome:"picked",quantity:"1"});
+    expect((await context.pool.query("SELECT command_key FROM wms.current_short_pick_receipts WHERE order_item_id=21")).rows[0].command_key).toBe(key);
+    expect(await orm.transaction(tx=>lockAndAssertCurrentShortPickReceipt(tx as any,{commandKey:key,orderId:2,orderItemId:21})))
+      .toMatchObject({warehouseId:1,sku:"P5",locationCode:"PICK",productVariantId:101,requestedLocationId:100});
+    const committed=await evidence();
+    await expect(owner.pickClaimLine(input)).resolves.toMatchObject({idempotentReplay:true});
+    expect(await evidence()).toEqual(committed);
+    await context.pool.query("UPDATE wms.order_items SET status='in_progress',short_reason=NULL WHERE id=21");
+    await expect(orm.transaction(tx=>lockAndAssertCurrentShortPickReceipt(tx as any,{commandKey:key,orderId:2,orderItemId:21})))
+      .rejects.toMatchObject({context:{reason:"short_pick_receipt_stale"}});
+  });
 
   it("rejects a depleted designated conversion source without consuming the case reserved elsewhere", async () => {
     const before = await evidence();

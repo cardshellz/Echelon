@@ -4,5 +4,6 @@
  */
 export {
   lockAndAssertPickerReplenishmentAdmission,
+  lockAndAssertCurrentShortPickReceipt,
   requirePickerReplenishmentCommand,
 } from "./infrastructure/picking-command.repository";

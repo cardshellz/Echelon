@@ -1913,6 +1913,9 @@
   "wms.combined_order_groups": [
     "modules/orders"
   ],
+  "wms.current_short_pick_receipts": [
+    "modules/wms"
+  ],
   "wms.ebay_label_replacement_work": [
     "modules/oms"
   ],

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "migration": "900000097000022670001_current_short_pick_receipts.sql",
+  "generation": 97,
+  "pr": 2267,
+  "ordinal": 1,
+  "after": [
+    "900000091000022290001_online_picker_assignment_fence.sql",
+    "900000096000022570001_shipment_amendment_retry_scope.sql"
+  ]
+}
