@@ -1,1 +1,1 @@
-export { readPickingCommandEvidence, type PickingCommandEvidence } from "./infrastructure/picking-diagnostic.repository";
+export { readPickingCommandEvidence, readShortPickReviewEvidence, type PickingCommandEvidence } from "./infrastructure/picking-diagnostic.repository";

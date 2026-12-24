@@ -7,6 +7,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { eq } from "drizzle-orm";
 import { PickingUseCases } from "../../../orders/application/picking.use-cases";
 import { readFoundStockPickingEvidence } from "../../picking-diagnostic.api";
+import { readShortPickReviewEvidence } from "../../../wms/picking-diagnostic.api";
 import {
   afterEach,
   beforeEach,
@@ -811,6 +812,16 @@ suite("picker stock observations with actual WMS admission and inventory quantit
       expect(await reviews()).toEqual([
         expect.objectContaining({qty_delta:0,metadata:expect.objectContaining({countStatus:"pending"})}),
         expect.objectContaining({qty_delta:0,metadata:expect.objectContaining({countStatus:"queued",cycleCountId:expect.any(Number)})}),
+      ]);
+      // Read the real WMS command and log through its independent allowlisted
+      // projection, not a reconstructed or test-supplied response.
+      const projected=await readShortPickReviewEvidence(context.pool,1,[short.key]);
+      expect(projected.truncated).toBe(false);
+      expect(projected.reviews).toEqual([
+        expect.objectContaining({operationId:short.key,orderItemId:11,variantId:101,locationId:100,
+          systemQtyAtReview:20,observation:"line_shortage_not_physical_count",stockAdjustmentApplied:false,
+          countRequestStatusAtReview:"queued",cycleCountId:expect.any(Number)}),
+        expect.objectContaining({operationId:short.key,orderItemId:11,countRequestStatusAtReview:"pending",cycleCountId:null,stockAdjustmentApplied:false}),
       ]);
     });
     it("leaves actual same-order sibling and newer unrelated claim resources and lot allocations untouched",async()=>{

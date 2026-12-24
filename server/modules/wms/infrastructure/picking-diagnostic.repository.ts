@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg";
 import { z } from "zod";
+import { shortPickReviewEvidenceSchema } from "@shared/types/short-pick-review-evidence";
 import { pickingOperationKey, positiveWorkflowId } from "@shared/types/workflow-observability";
 
 const dateString = z.coerce.date().transform(value => value.toISOString());
@@ -33,4 +34,29 @@ export async function readPickingCommandEvidence(client: Pick<PoolClient, "query
     ORDER BY created_at DESC, command_key DESC
     LIMIT 101`, [orderId]);
   return { truncated: rows.length > 100, commands: z.array(commandSchema).parse(rows.slice(0, 100)) };
+}
+
+/** Only project WMS-owned review logs linked to an exact committed pick
+ * command and its order line. No free-text reason, actor, or raw metadata. */
+export async function readShortPickReviewEvidence(client: Pick<PoolClient,"query">,orderId:number,operationIds:readonly string[]) {
+  positiveWorkflowId.parse(orderId);
+  const keys=z.array(pickingOperationKey).max(100).parse(operationIds);
+  if (!keys.length) return {truncated:false,reviews:[]};
+  const {rows}=await client.query(`
+    SELECT l.id AS "logId", c.command_key AS "operationId", l.order_item_id AS "orderItemId",
+      l.metadata->'productVariantId' AS "variantId", l.metadata->'warehouseLocationId' AS "locationId",
+      l.metadata->'systemQty' AS "systemQtyAtReview", l.metadata->>'observation' AS observation,
+      l.metadata->'stockAdjustmentApplied' AS "stockAdjustmentApplied",
+      l.metadata->>'countStatus' AS "countRequestStatusAtReview", l.metadata->'cycleCountId' AS "cycleCountId",
+      l.metadata->'countDeduplicated' AS "countDeduplicated", l.timestamp AS "recordedAt"
+    FROM wms.picking_logs l
+    JOIN wms.picking_commands c ON c.order_id=l.order_id AND c.order_item_id=l.order_item_id
+      AND c.command_key=l.metadata->>'pickingCommandKey'
+      AND l.operation_key=c.command_key || ':short-count-review:' || (l.metadata->>'countStatus')
+    WHERE l.order_id=$1 AND c.command_key=ANY($2::text[]) AND c.committed_at IS NOT NULL
+      AND c.physical_receipt IS NOT NULL AND l.action_type='short_pick_bin_count_review'
+    ORDER BY l.timestamp DESC, l.id DESC LIMIT 101`,[orderId,keys]);
+  return {truncated:rows.length>100,reviews:rows.slice(0,100).map(row=>shortPickReviewEvidenceSchema.parse({
+    ...row,recordedAt:dateString.parse(row.recordedAt),
+  }))};
 }

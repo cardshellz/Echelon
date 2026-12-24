@@ -1,7 +1,7 @@
 import { workflowObserverBuild } from "../../../platform/observability/workflow-events";
 import type { Pool, PoolClient } from "pg";
 import { positiveWorkflowId } from "@shared/types/workflow-observability";
-import { readPickingCommandEvidence, type PickingCommandEvidence } from "../../wms/picking-diagnostic.api";
+import { readPickingCommandEvidence, readShortPickReviewEvidence, type PickingCommandEvidence } from "../../wms/picking-diagnostic.api";
 import { readCanonicalPickingMovementEvidence, type CanonicalPickMovementEvidence } from "../../inventory-planning/picking-diagnostic.api";
 import { readReplenishmentPickingEvidence, readFoundStockPickingEvidence } from "../../inventory/picking-diagnostic.api";
 
@@ -41,6 +41,7 @@ export async function readPickingDiagnostic(pool: Pick<Pool, "connect">, orderId
     const canonical = await readCanonicalPickingMovementEvidence(client, orderId, commands.commands.map(c => c.operationId));
     const replen = await readReplenishmentPickingEvidence(client, orderId, commands.commands.map(c => c.operationId));
     const foundStock=await readFoundStockPickingEvidence(client,orderId,commands.commands.map(c=>c.operationId));
+    const shortReviews=await readShortPickReviewEvidence(client,orderId,commands.commands.map(c=>c.operationId));
     const result = {
       schemaVersion: 1,
       observerBuild: workflowObserverBuild(),
@@ -52,6 +53,9 @@ export async function readPickingDiagnostic(pool: Pick<Pool, "connect">, orderId
         canonicalMovements: canonical.truncated ? "partial" : "bounded_snapshot",
         replenishmentTransferCredits: replen.truncated ? "partial" : "bounded_snapshot",
         foundStockAdjustments: foundStock.truncated || commands.truncated ? "partial" : "bounded_snapshot",
+        shortPickCountReviews: shortReviews.truncated || commands.truncated ? "partial" : "bounded_snapshot",
+        historicalUnlinkedShortPickReviews: "not_covered",
+        currentShortPickCycleCountStatus: "not_covered",
         historicalUnlinkedStockAdjustments: "not_covered",
         // Explicit coverage exclusions. No movement rows or task credits do
         // not prove zero stock movement on other or historical writer paths.
@@ -60,6 +64,7 @@ export async function readPickingDiagnostic(pool: Pick<Pool, "connect">, orderId
       },
       commands: commands.commands.map(c => describePickingCommand(c, canonical.movements, canonical.truncated)),
       foundStockAdjustments: foundStock.adjustments,
+      shortPickCountReviews: shortReviews.reviews,
       replenTriggers: replen.triggers, // null task ID is a persisted no-task decision, not necessarily no demand.
       replenishment: replen.tasks.map(task => ({
         ...task,
