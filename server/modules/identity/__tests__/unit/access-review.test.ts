@@ -49,6 +49,15 @@ describe("configured staff workflow contracts", () => {
     });
     expect(permissions).toEqual(["users:manage_roles"]);
   });
+  it("explains exact order-edit diagnostic access independently of the Control Tower page", () => {
+    const grants=["operations:view","operations:view_technical","orders:view","orders:edit","shipments:view"];
+    for(const missing of grants){
+      const permissions=grants.filter(grant=>grant!==missing);
+      expect(describeStaffWorkflows(permissions).find(item=>item.id==="operations-order-edit-evidence")).toMatchObject({available:false,missing:expect.arrayContaining([missing])});
+    }
+    expect(describeStaffWorkflows(grants).find(item=>item.id==="operations-order-edit-evidence")).toMatchObject({available:true,missing:[]});
+    expect(describeStaffWorkflows(["operations:view","operations:view_technical"]).find(item=>item.id==="operations-technical-audit")).toMatchObject({available:true});
+  });
   it("combines capabilities across multiple custom roles", () => {
     const effective = effectiveAccess(fixture(),"operator");
     expect(hasStaffCapability(effective.permissions,"shipments:view_costs")).toBe(true);

@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import ts from "typescript";
 
 const posix = path.posix;
@@ -28,6 +29,30 @@ if (verification.version !== 1 ||
     JSON.stringify(verification.domains.map(row => row.domain)) !== JSON.stringify(coverage.workflows.map(row => row.domain))) {
   throw new Error("Verification register must cover the exact business systems");
 }
+// Every positive configuration must have a real business-domain starting point.
+// Negative controls remain in the model manifest, not claims of satisfied proof.
+const modelManifest = JSON.parse(readFileSync("verification/model-checks.json", "utf8"));
+const positiveModels = new Map(modelManifest.checks.filter(check => check.expected === "pass")
+  .map(check => [check.configuration, check.model]));
+const mappedPositiveModels = new Set();
+const contentHash = file => createHash("sha256").update(readFileSync(file)).digest("hex");
+const modelReceiptManifest = {
+  version: 1, scope: "expected_results_not_execution", artifactName: "bounded-model-receipt",
+  checks: modelManifest.checks.map(check => {
+    if (!/^verification\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\.tla$/.test(check.model) ||
+        !/^verification\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\.cfg$/.test(check.configuration) ||
+        posix.dirname(check.model) !== posix.dirname(check.configuration) ||
+        !["pass","violation"].includes(check.expected) ||
+        (check.expected === "violation" && !/^[A-Za-z][A-Za-z0-9_]*$/.test(check.invariant))) {
+      throw new Error("Invalid expected model configuration");
+    }
+    return {model:check.model,configuration:check.configuration,expected:check.expected,
+      ...(check.expected === "violation" ? {invariant:check.invariant} : {}),
+      modelSha256:contentHash(check.model),configurationSha256:contentHash(check.configuration)};
+  }),
+};
+if (modelManifest.version!==1 || new Set(modelReceiptManifest.checks.map(check=>check.configuration)).size!==modelReceiptManifest.checks.length)
+  throw new Error("Duplicate or unsupported model manifest");
 function hasNamedTest(file, name) {
   const text = readFileSync(file, "utf8");
   const ast = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -54,11 +79,13 @@ for (const [index, row] of verification.domains.entries()) {
       if (evidence.kind === "bounded_model") {
         if (!/^verification\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\.tla$/.test(evidence.file)
           || !/^verification\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\.cfg$/.test(evidence.configuration)
+          || positiveModels.get(evidence.configuration) !== evidence.file
           || !readFileSync(evidence.file, "utf8").includes(evidence.caseName)
           || !readFileSync(evidence.configuration, "utf8").split(/\r?\n/).some(line =>
             /^INVARIANTS?\s/.test(line) && line.trim().split(/\s+/).includes(evidence.caseName))) {
           throw new Error(`Invalid model evidence reference: ${evidence.file}`);
         }
+        mappedPositiveModels.add(evidence.configuration);
       } else if (!["postgres", "unit"].includes(evidence.kind) || !files.includes(evidence.file) || !isTest(evidence.file)
         || (evidence.kind === "postgres" && !evidence.file.includes("/integration/"))
         || !hasNamedTest(evidence.file, evidence.caseName)) {
@@ -67,6 +94,8 @@ for (const [index, row] of verification.domains.entries()) {
     }
   }
 }
+const unmappedPositiveModels = [...positiveModels.keys()].filter(configuration => !mappedPositiveModels.has(configuration));
+if (unmappedPositiveModels.length) throw new Error(`Unmapped positive model configurations: ${unmappedPositiveModels.join(", ")}`);
 const moduleStats = new Map(modules.map(module => [module, {
   module, domains: coverage.workflows.filter(w => w.implementationModules.includes(module)).map(w => w.domain),
   sourceFiles: 0, tests: {unit: 0, integration: 0, other: 0}, publicInterfaces: [], dependencies: [],
@@ -113,6 +142,34 @@ function permissionHints(node) {
   visit(node);
   return [...found].sort();
 }
+// Record only direct pre-handler syntax, never middleware argument text or
+// inline bodies. A named wrapper or spread is a review pointer, not an allow.
+const safeIdentifier = node => node && ts.isIdentifier(node) && /^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/.test(node.text) ? node.text : null;
+function middlewareDeclaration(node) {
+  const direct = safeIdentifier(node);
+  if (direct) return {shape: "reference", name: direct};
+  if (ts.isSpreadElement(node)) return {shape: "spread", name: safeIdentifier(node.expression)};
+  if (ts.isArrayLiteralExpression(node)) return {shape: "array", name: null};
+  if (!ts.isCallExpression(node)) return {shape: "expression", name: null};
+  const name = safeIdentifier(node.expression);
+  if (name !== "requirePermission" && name !== "requireAnyPermission") return {shape: "call", name};
+  const grants = [];
+  const pairs = name === "requirePermission" ? [node.arguments] : node.arguments.map(arg =>
+    ts.isArrayLiteralExpression(arg) ? arg.elements : []);
+  let unresolved = pairs.length === 0;
+  for (const pair of pairs) {
+    const resource = literal(pair[0]), action = literal(pair[1]);
+    if (pair.length === 2 && resource && action) grants.push(`${resource}:${action}`);
+    else unresolved = true;
+  }
+  // Never imply the known subset is a complete access expression.
+  const argumentReferences = [...new Set(node.arguments.flatMap(arg => {
+    const target = ts.isSpreadElement(arg) ? arg.expression : arg;
+    const ref = safeIdentifier(target);
+    return ref ? [ref] : [];
+  }))];
+  return {shape: "call", name, capability: {mode: name === "requireAnyPermission" ? "any" : "single", grants, unresolved, argumentReferences}};
+}
 function addJob(file, object) {
   const property = key => object && ts.isObjectLiteralExpression(object)
     ? object.properties.find(p => ts.isPropertyAssignment(p) && p.name.getText() === key)?.initializer : undefined;
@@ -133,7 +190,9 @@ for (const file of sourceFiles) {
         && /^(?:app|.*router)$/i.test(expr.expression.text) && node.arguments.length >= 2) {
         const template = literal(node.arguments[0]);
         routes.push({ owner: sourceOwner(file), file, method: expr.name.text.toUpperCase(),
-          template, permissionHints: [...new Set(node.arguments.slice(1, -1).flatMap(permissionHints))].sort() });
+          template, templateReference: template === null ? safeIdentifier(node.arguments[0]) : null,
+          permissionHints: [...new Set(node.arguments.slice(1, -1).flatMap(permissionHints))].sort(),
+          middlewareDeclarations: node.arguments.slice(1, -1).map(middlewareDeclaration) });
       }
       if (ts.isIdentifier(expr) && expr.text === "registerScheduledJob") addJob(file, node.arguments[0]);
     }
@@ -216,11 +275,12 @@ function sourceCommit() {
 }
 const catalog = {
   version: 1, source: "static_ast_inventory", sourceCommit: sourceCommit(), coverageRule: coverage.coverageRule,
-  workflows: coverage.workflows, verification, modules: [...moduleStats.values()],
+  workflows: coverage.workflows, verification, modelReceiptManifest, modules: [...moduleStats.values()],
   routes, clientRoutes, jobs, standaloneJobs: sourceFiles.filter(f => f.startsWith("server/jobs/")),
   limitations: [
     "Source declarations, not a guarantee that routes or jobs are active in a deployed configuration.",
     "Null route templates or job names are dynamically registered and require manual review; permission hints are direct syntax only, not effective authorization.",
+    "Middleware declarations record ordered direct arguments before the last handler. Mounted, nested, wrapped, aliased and handler-internal guards remain unresolved; empty lists do not establish public access.",
     "Dependencies are explicit relative imports/exports and literal dynamic imports; indirect, shared-schema and runtime dependencies require review.",
     "Test file counts are not pass results, coverage percentages or formal proof. Business facts require owner receipts and connected validation.",
   ],

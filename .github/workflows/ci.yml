@@ -213,6 +213,7 @@ jobs:
           server/platform/observability/__tests__/workflow-events.test.ts
           server/platform/observability/__tests__/workflow-coverage.test.ts
           server/platform/observability/__tests__/technical-audit.test.ts
+          server/platform/observability/__tests__/bounded-model-receipt.test.ts
           server/platform/observability/__tests__/runtime-memory-observer.test.ts
           server/platform/observability/__tests__/runtime-memory-wiring.test.ts
           server/platform/observability/__tests__/runtime-memory.test.ts

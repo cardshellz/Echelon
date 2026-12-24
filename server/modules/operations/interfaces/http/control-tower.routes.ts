@@ -1,3 +1,4 @@
+import { registerOrderEditDiagnosticRoutes } from "./order-edit-diagnostic.routes";
 import { registerReceivingDiagnosticRoutes } from "./receiving-diagnostic.routes";
 import { registerVariantInventoryDiagnosticRoutes } from "./variant-inventory-diagnostic.routes";
 import { registerPickingDiagnosticRoutes } from "./picking-diagnostic.routes";
@@ -68,6 +69,7 @@ export function registerOperationsControlTowerRoutes(app: Express) {
   registerPickingDiagnosticRoutes(app);
   registerReceivingDiagnosticRoutes(app);
   registerVariantInventoryDiagnosticRoutes(app);
+  registerOrderEditDiagnosticRoutes(app);
   registerTechnicalAuditRoutes(app);
   app.get(
     "/api/operations/control-tower/v2/flow-overview",

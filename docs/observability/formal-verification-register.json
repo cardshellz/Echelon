@@ -390,6 +390,24 @@
             }
           ],
           "remainingProof": "Verify exact confirmed commercial revision across Shopify, Echelon and ShipStation including hold/release/duplicates and cancellation."
+        },
+        {
+          "invariant": "Ordinary shipment publication cannot send stale or edit-owned contents; exhausted retry review must be bound to the current lease and ownership.",
+          "evidence": [
+            {
+              "kind": "bounded_model",
+              "file": "verification/order-edit/ShipmentPublication.tla",
+              "configuration": "verification/order-edit/ShipmentPublication.cfg",
+              "caseName": "NoStaleOrUnauthorizedPublication"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/order-edit/EditPushFailure.tla",
+              "configuration": "verification/order-edit/EditPushFailure.cfg",
+              "caseName": "ReviewOnlyWithCurrentLeaseAndOwnership"
+            }
+          ],
+          "remainingProof": "Verify exact provider request contents, commercial revision and edit/retry receipts using authorized connected provider evidence; no test shipment or repeat edit in production."
         }
       ]
     },
@@ -430,6 +448,96 @@
             }
           ],
           "remainingProof": "Verify the connected short-pick, designated replenishment source, count review and replay on real device without forcing inventory changes."
+        },
+        {
+          "invariant": "A retried or delayed scanner command must retain exact command and assignment identity and never repeat a physical movement or settle from another command\u2019s count.",
+          "evidence": [
+            {
+              "kind": "bounded_model",
+              "file": "verification/warehouse-recovery/WarehouseRecovery.tla",
+              "configuration": "verification/warehouse-recovery/WarehouseRecovery.cfg",
+              "caseName": "NoDuplicateMoves"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/warehouse-recovery/ScannerReservationRetry.tla",
+              "configuration": "verification/warehouse-recovery/ScannerReservationRetry.cfg",
+              "caseName": "UnchangedWork"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/warehouse-recovery/UnpickRetention.tla",
+              "configuration": "verification/warehouse-recovery/UnpickRetention.cfg",
+              "caseName": "NoLateCommitAfterRelease"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/warehouse-recovery/PickerHandoff.tla",
+              "configuration": "verification/warehouse-recovery/PickerHandoff.cfg",
+              "caseName": "NoForeignReplay"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/warehouse-recovery/PickerReceiptEvidence.tla",
+              "configuration": "verification/warehouse-recovery/PickerReceiptEvidence.cfg",
+              "caseName": "ExactConfirmation"
+            }
+          ],
+          "remainingProof": "Verify real ordinary handheld behavior on the exact release, including allowed rebind, replay, unknown receipts and handoff; model bounds do not certify implementation or latency."
+        },
+        {
+          "invariant": "Physical replenishment uses the displayed assigned donor, preserves other reservations and can neither move the wrong bin nor write inventory after the assignment or task changes.",
+          "evidence": [
+            {
+              "kind": "bounded_model",
+              "file": "verification/warehouse-recovery/SharedDonorRecovery.tla",
+              "configuration": "verification/warehouse-recovery/SharedDonorRecovery.cfg",
+              "caseName": "ReservationsProtected"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/warehouse-recovery/ReplenSourceFence.tla",
+              "configuration": "verification/warehouse-recovery/ReplenSourceFence.cfg",
+              "caseName": "ExactSource"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/warehouse-recovery/ShortRefreshFence.tla",
+              "configuration": "verification/warehouse-recovery/ShortRefreshFence.cfg",
+              "caseName": "NoStaleReservation"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/warehouse-recovery/ShortPickSource.tla",
+              "configuration": "verification/warehouse-recovery/ShortPickSource.cfg",
+              "caseName": "NoWrongBin"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/warehouse-recovery/ShortReplenAdmission.tla",
+              "configuration": "verification/warehouse-recovery/ShortReplenAdmission.cfg",
+              "caseName": "AuthorizedAtCommit"
+            }
+          ],
+          "remainingProof": "Verify ordinary designated-bin replenishment, conversion and count follow-up against owner evidence, without inducing live exceptions."
+        },
+        {
+          "invariant": "A found-stock confirmation is bound to the exact displayed observation and current assignment; receipt, adjustment and review are atomic, and duplicate attempts cannot add stock twice.",
+          "evidence": [
+            {
+              "kind": "bounded_model",
+              "file": "verification/warehouse-recovery/FoundStockAdmission.tla",
+              "configuration": "verification/warehouse-recovery/FoundStockAdmission.cfg",
+              "caseName": "ReceiptReviewAtomic"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/warehouse-recovery/FoundStockConfirmation.tla",
+              "configuration": "verification/warehouse-recovery/FoundStockConfirmation.cfg",
+              "caseName": "ExactDisplayedObservation"
+            }
+          ],
+          "remainingProof": "Review connected found-stock evidence, authorization and actual persisted adjustment, receipt and history without forced corrections."
         }
       ]
     },
@@ -650,6 +758,22 @@
             }
           ],
           "remainingProof": "Review connected evidence with both access permissions and compare exact release to receipt owner; no inferred current custody or amount."
+        },
+        {
+          "invariant": "Exact order-edit diagnostic evidence distinguishes persisted order-edit status, current WMS lock ownership, and provider hold receipts in a consistent read-only snapshot without exposing commercial or private payloads.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/order-edit-diagnostic.integration.test.ts",
+              "caseName": "separates stored edit status, current WMS lock ownership and recorded provider hold receipts"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/order-edit-diagnostic.integration.test.ts",
+              "caseName": "keeps edit status and lock ownership in the same read-only snapshot across a concurrent commit"
+            }
+          ],
+          "remainingProof": "Verify exact deployed operation evidence with independent authorized owner readback; persisted intent and receipt flags do not prove current provider acceptance or financial settlement."
         }
       ]
     },

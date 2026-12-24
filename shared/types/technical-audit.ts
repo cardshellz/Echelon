@@ -2,6 +2,7 @@ import { z } from "zod";
 
 const item = z.string().min(1).max(512);
 const file = z.string().regex(/^server\/[a-zA-Z0-9_./-]+$/).max(300);
+const sourceIdentifier = z.string().regex(/^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/);
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const outcome = z.enum(["completed", "rejected", "failed", "disconnected"]);
 const modelFile = z.string().regex(/^verification\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\.tla$/);
@@ -16,19 +17,35 @@ const verificationRegisterSchema = z.object({
     requirements:z.array(z.object({invariant:item,remainingProof:item,
       evidence:z.array(verificationEvidenceSchema).max(25)}).strict()).min(1).max(25)}).strict()).max(100),
 }).strict();
+const sha256=z.string().regex(/^[a-f0-9]{64}$/);
+const modelReceiptCheckBase={model:modelFile,configuration:modelConfiguration,modelSha256:sha256,configurationSha256:sha256};
+const modelReceiptManifestSchema=z.object({version:z.literal(1),scope:z.literal("expected_results_not_execution"),artifactName:z.literal("bounded-model-receipt"),
+  checks:z.array(z.discriminatedUnion("expected",[
+    z.object({...modelReceiptCheckBase,expected:z.literal("pass")}).strict(),
+    z.object({...modelReceiptCheckBase,expected:z.literal("violation"),invariant:z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/)}).strict(),
+  ])).max(1000),
+}).strict();
 export const technicalAuditCatalogSchema = z.object({
   version: z.literal(1), source: z.literal("static_ast_inventory"), sourceCommit: z.string().regex(/^(?:unknown|[a-f0-9]{7,64})$/i), coverageRule: item,
   workflows: z.array(z.object({ owner: item, domain: item, status: z.enum(["pilot", "planned", "deferred"]),
     scope: z.array(item).max(100), implementationModules: z.array(item).max(100), auditStartingPoints: z.array(file).max(100) }).strict()).max(100),
   // Additive: earlier catalog artifacts have no verification register.
   verification: verificationRegisterSchema.optional(),
+  modelReceiptManifest: modelReceiptManifestSchema.optional(),
   modules: z.array(z.object({ module: item, domains: z.array(item).max(100), sourceFiles: count,
     tests: z.object({ unit: count, integration: count, other: count }).strict(),
     publicInterfaces: z.array(file).max(1000), dependencies: z.array(z.object({
       module: item, references: count, interfaces: z.array(file).max(1000),
     }).strict()).max(1000) }).strict()).max(100),
   routes: z.array(z.object({ owner: item, file, method: item, template: item.nullable(),
-    permissionHints: z.array(item).max(100) }).strict()).max(10000),
+    templateReference: sourceIdentifier.nullable().optional(),
+    permissionHints: z.array(item).max(100),
+    // Older packaged catalogs have no direct declaration inventory.
+    middlewareDeclarations: z.array(z.object({
+      shape: z.enum(["reference", "call", "spread", "array", "expression"]),
+      name: sourceIdentifier.nullable(),
+      capability: z.object({mode:z.enum(["single", "any"]), grants:z.array(item).max(100), unresolved:z.boolean(), argumentReferences:z.array(sourceIdentifier).max(100)}).strict().optional(),
+    }).strict()).max(100).optional() }).strict()).max(10000),
   clientRoutes: z.array(z.object({template: item.nullable(), components: z.array(z.object({name:item,source:item.nullable()}).strict()).max(50), permissionHints: z.array(item).max(100)}).strict()).max(1000),
   jobs: z.array(z.object({ owner: item, file, name: item.nullable(), writableStateHints: z.array(item).max(100), deadLetterPolicyHint: item.nullable() }).strict()).max(1000),
   standaloneJobs: z.array(file).max(1000),

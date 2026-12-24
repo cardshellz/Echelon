@@ -12,6 +12,7 @@ import type { ShortPickReviewEvidence } from "@shared/types/short-pick-review-ev
 import type { ReceivingDiagnosticEvidence } from "@shared/types/receiving-diagnostic";
 import { AuditReadError, auditLane } from "./technicalAuditExport";
 import VariantInventoryEvidenceCard, { useVariantInventoryEvidence } from "./VariantInventoryEvidenceCard";
+import OrderEditEvidenceCard, { useOrderEditEvidence } from "./OrderEditEvidenceCard";
 
 async function read<T>(url: string): Promise<T> {
   const response = await fetch(url, { credentials: "same-origin" });
@@ -58,10 +59,12 @@ export default function TechnicalAuditPanel() {
   const receiptLane=auditLane(receiving,!!receiptId,canView&&canReceive);
   const canInventory=hasPermission("inventory","view");
   const inventoryEvidence=useVariantInventoryEvidence(canView&&canInventory);
+  const canEditEvidence=canShip&&hasPermission("orders","edit");
+  const editEvidence=useOrderEditEvidence(canView&&canEditEvidence);
   if (!canView) return null;
   const currentModule = catalog.data?.modules.find(row => row.module === module);
   const routes = catalog.data?.routes.filter(row => row.owner === module &&
-    `${row.method} ${row.template ?? "dynamic"} ${row.file}`.toLowerCase().includes(routeFilter.toLowerCase())) ?? [];
+    `${row.method} ${row.template ?? "dynamic"} ${row.templateReference ?? ""} ${row.file} ${row.permissionHints.join(" ")} ${row.middlewareDeclarations?.flatMap(entry => [entry.shape, entry.name ?? "", ...(entry.capability?.grants ?? []), ...(entry.capability?.argumentReferences ?? []), entry.capability?.unresolved ? "unresolved" : ""]).join(" ") ?? ""}`.toLowerCase().includes(routeFilter.toLowerCase())) ?? [];
   const unknownRoutes = catalog.data?.routes.filter(row => row.template === null).length ?? 0;
   const groups = [...(runtime.data?.groups ?? [])].sort((a,b) => b.failed + b.rejected + b.disconnected - a.failed - a.rejected - a.disconnected || b.maxDurationMs - a.maxDurationMs).slice(0, 25);
   const catalogLane = auditLane(catalog, true, canView);
@@ -92,6 +95,7 @@ export default function TechnicalAuditPanel() {
             shipment: auditLane(shipping, !!orderId, canView && canShip) },
           receivingEvidence: {receivingOrderId:receiptId,receipt:receiptLane},
           inventoryEvidence: {target:inventoryEvidence.target,variant:inventoryEvidence.lane},
+          orderEditEvidence: {operationId:editEvidence.target,edit:editEvidence.lane},
         })}>Download AI evidence (JSON)</Button>
       </div>
     </div>
@@ -104,6 +108,7 @@ export default function TechnicalAuditPanel() {
         {catalog.data.verification
           ? <p className="text-sm text-muted-foreground">Verification obligations mapped to test and model source. This is not an executed test report or deployed acceptance.</p>
           : <p className="text-sm text-muted-foreground">Verification register unavailable in this catalog revision.</p>}
+          {catalog.data.modelReceiptManifest && <p className="text-xs text-muted-foreground">Expected checks: {catalog.data.modelReceiptManifest.checks.filter(check=>check.expected==="pass").length} positive models · {catalog.data.modelReceiptManifest.checks.filter(check=>check.expected==="violation").length} deliberate counterexamples. Source hashes are in the JSON; compare the exact CI artifact {catalog.data.modelReceiptManifest.artifactName}. Not an execution result.</p>}
         <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
           {catalog.data.workflows.map(row => {
             const verification = catalog.data?.verification?.domains.find(entry => entry.domain === row.domain);
@@ -145,11 +150,17 @@ export default function TechnicalAuditPanel() {
           </div>
         </details>
         <h3 className="font-medium">HTTP declaration inventory ({routes.length})</h3>
-        <p className="text-xs text-muted-foreground">Permission hints are static syntax, not a determination of effective access. Full inventory included in the JSON export.</p>
+        <p className="text-xs text-muted-foreground">Search paths, files, middleware names or capabilities. Direct syntax only; mounted, wrapper and handler-internal guards require review. Full inventory included in JSON.</p>
         <div className="max-h-80 overflow-auto divide-y rounded-md border">
           {routes.slice(0, 100).map((route, i) => <div className="p-2 text-sm" key={`${route.file}:${route.method}:${route.template}:${i}`}>
-            <p className="font-medium break-all">{route.method} {route.template ?? "(dynamic declaration)"}</p>
+            <p className="font-medium break-all">{route.method} {route.template ?? (route.templateReference ? `(dynamic: ${route.templateReference})` : "(dynamic declaration)")}</p>
             <p className="text-xs text-muted-foreground break-all">{route.file} · {route.permissionHints.join(", ") || "Review middleware chain"}</p>
+            {route.middlewareDeclarations && <p className="text-xs text-muted-foreground break-all">Direct middleware: {route.middlewareDeclarations.length ? route.middlewareDeclarations.map(entry => {
+              const label = entry.name ?? `(${entry.shape})`;
+              if (!entry.capability) return label;
+              const {mode, grants, unresolved, argumentReferences} = entry.capability;
+              return `${label} (${mode}: ${[...grants, ...(unresolved ? [`unresolved arguments${argumentReferences.length ? `: ${argumentReferences.join(", ")}` : ""}`] : [])].join(mode === "any" ? " or " : ", ")})`;
+            }).join(" → ") : "None listed; review mounted and handler-level guards."}</p>}
           </div>)}
           {routes.length === 0 && <p className="p-2 text-sm text-muted-foreground">No matching declarations.</p>}
         </div>
@@ -195,7 +206,7 @@ export default function TechnicalAuditPanel() {
           {shipping.data.shipments.map(shipment => <div key={shipment.id} className="rounded-md border p-2 text-sm break-all">Shipment {shipment.id} · {shipment.status} · {shipment.shippingEngine ?? "unassigned"} · {shipment.requiresReview ? shipment.reviewReason ?? "Review required" : "No review flag"} · Held {shipment.held ? "yes" : "no"} · Tracking {shipment.hasTracking ? "yes" : "no"} · Shipped {shipment.hasShipped ? "yes" : "no"}</div>)}</div>)}
       </div>}
     </CardContent></Card>}
-    {canReceive && <Card><CardHeader><CardTitle>Exact receiving receipt evidence</CardTitle></CardHeader><CardContent className="space-y-3">
+    {canReceive && <Card><CardHeader><CardTitle role="heading" aria-level={3}>Exact receiving receipt evidence</CardTitle></CardHeader><CardContent className="space-y-3">
       <p className="text-sm text-muted-foreground">Use the internal receiving order ID. Physical receipt, stock movement and cost attempts are separate evidence; inspecting the receipt cannot post or retry anything.</p>
       <form className="flex flex-wrap gap-2 items-end" onSubmit={e=>{e.preventDefault();loadReceipt();}}>
         <div className="space-y-1"><Label htmlFor="technical-receipt-id">Receiving order ID</Label>
@@ -229,6 +240,7 @@ export default function TechnicalAuditPanel() {
       </div>}
     </CardContent></Card>}
     {canInventory && <VariantInventoryEvidenceCard state={inventoryEvidence}/>}
+    {canEditEvidence && <OrderEditEvidenceCard state={editEvidence}/>}
     {catalog.data && <p className="text-xs text-muted-foreground">{catalog.data.limitations.join(" ")}</p>}
   </div>;
 }

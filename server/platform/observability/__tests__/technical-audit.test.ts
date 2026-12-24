@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { technicalAuditCatalogSchema } from "@shared/types/technical-audit";
 import { createTechnicalAttemptObserver, recordTechnicalAttempt, technicalCorrelationId, technicalRouteTemplate } from "../technical-attempts";
@@ -19,11 +21,24 @@ describe("codebase-wide technical audit", () => {
     expect(catalog.verification?.domains.find(row => row.domain === "Unified Pricing")).toMatchObject({acceptance:"deferred"});
     expect(catalog.verification?.domains.find(row => row.domain === "WMS Fulfillment")?.requirements.flatMap(req => req.evidence))
       .toEqual(expect.arrayContaining([expect.objectContaining({kind:"bounded_model",caseName:"NoStaleCommit"})]));
+    const linkedModels = new Set(catalog.verification?.domains.flatMap(row => row.requirements.flatMap(req =>
+      req.evidence.flatMap(evidence => evidence.kind === "bounded_model" ? [evidence.configuration] : []))) ?? []);
+    const manifest = JSON.parse(readFileSync("verification/model-checks.json", "utf8")) as {checks: {expected:string, configuration:string}[]};
+    expect([...linkedModels].sort()).toEqual(manifest.checks.filter(check => check.expected === "pass").map(check => check.configuration).sort());
+    expect(catalog.modelReceiptManifest).toMatchObject({version:1,scope:"expected_results_not_execution",artifactName:"bounded-model-receipt"});
+    expect(catalog.modelReceiptManifest?.checks.map(({modelSha256,configurationSha256,...check})=>check)).toEqual(manifest.checks);
+    for(const check of catalog.modelReceiptManifest?.checks??[]){
+      expect(check.modelSha256).toBe(createHash("sha256").update(readFileSync(check.model)).digest("hex"));
+      expect(check.configurationSha256).toBe(createHash("sha256").update(readFileSync(check.configuration)).digest("hex"));
+    }
+    const badModel=JSON.parse(raw);badModel.modelReceiptManifest.checks[0].expected="passed";
+    expect(technicalAuditCatalogSchema.safeParse(badModel).success).toBe(false);
     const forged = JSON.parse(raw);
     forged.verification.domains[0].acceptance = "passed";
     expect(technicalAuditCatalogSchema.safeParse(forged).success).toBe(false);
     // An old catalog can still be read; it must not imply any formal acceptance.
     delete forged.verification;
+    delete forged.modelReceiptManifest;
     expect(technicalAuditCatalogSchema.safeParse(forged).success).toBe(true);
 
     expect(catalog.routes.length).toBeGreaterThan(1000);
@@ -33,6 +48,25 @@ describe("codebase-wide technical audit", () => {
       expect.objectContaining({template: "/api/operations/technical-audit/catalog", permissionHints: ["operations:view", "operations:view_technical"]}),
       expect.objectContaining({template: "/api/operations/diagnostics/picking/:orderId"}),
     ]));
+    expect(catalog.routes).toEqual(expect.arrayContaining([
+      expect.objectContaining({template: "/api/settings/order-combining", middlewareDeclarations: [
+        {shape:"reference", name:"requireAuth"},
+        {shape:"call", name:"requireAnyPermission", capability:{mode:"any", grants:["picking:view","picking:manage_settings","orders:view"], unresolved:false, argumentReferences:[]}},
+      ]}),
+      expect.objectContaining({template:null, templateReference:"INVENTORY_RUNTIME_AUTHORITY_READOUT_PATH", file:expect.stringContaining("inventory-runtime-authority.routes.ts"), middlewareDeclarations:[
+        {shape:"call",name:"requireAnyPermission",capability:{mode:"any",grants:[],unresolved:true,argumentReferences:["INVENTORY_RUNTIME_AUTHORITY_GRANTS"]}},
+      ]}),
+      expect.objectContaining({template:"/api/receiving",method:"GET",middlewareDeclarations:[{shape:"reference",name:"requireReceivingRead"}]}),
+      expect.objectContaining({template:"/api/shipping/packing/queue",middlewareDeclarations:[{shape:"reference",name:"requireAuth"}]}),
+      expect.objectContaining({template:"/api/operations/technical-audit/catalog",middlewareDeclarations:[
+        {shape:"call",name:"requirePermission",capability:{mode:"single",grants:["operations:view"],unresolved:false,argumentReferences:[]}},
+        {shape:"call",name:"requirePermission",capability:{mode:"single",grants:["operations:view_technical"],unresolved:false,argumentReferences:[]}},
+      ]}),
+    ]));
+    expect(catalog.routes.every(route => Array.isArray(route.middlewareDeclarations))).toBe(true);
+    // Existing artifacts provide no middleware details; do not manufacture access facts.
+    for (const route of forged.routes) { delete route.middlewareDeclarations; delete route.templateReference; }
+    expect(technicalAuditCatalogSchema.safeParse(forged).success).toBe(true);
     expect(catalog.routes.some(route => route.template === null)).toBe(true);
     expect(catalog.modules.some(module => module.dependencies.length > 0)).toBe(true);
     expect(catalog.workflows.filter(w => w.status !== "deferred").every(w => w.auditStartingPoints.length > 0)).toBe(true);

@@ -44,7 +44,7 @@ function EvidenceRows({title,rows,empty}: {title:string;rows:ReactNode[];empty?:
 export default function VariantInventoryEvidenceCard({state}: {state: ReturnType<typeof useVariantInventoryEvidence>}) {
   const {target,lane}=state;
   const data=lane.data;
-  return <Card><CardHeader><CardTitle>Exact variant inventory evidence</CardTitle></CardHeader><CardContent className="space-y-3">
+  return <Card><CardHeader><CardTitle role="heading" aria-level={3}>Exact variant inventory evidence</CardTitle></CardHeader><CardContent className="space-y-3">
     <p className="text-sm text-muted-foreground">Inspect one variant in one warehouse: recorded stock balances, nonzero lots, outstanding claims, their lot allocations and recent movements. All quantities are in variant units. This is not an ATP calculation.</p>
     <form className="flex flex-wrap gap-2 items-end" onSubmit={event=>{event.preventDefault();state.load();}}>
       <div className="space-y-1"><Label htmlFor="audit-variant">Inventory variant ID</Label>
