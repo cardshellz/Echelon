@@ -307,6 +307,28 @@
             }
           ],
           "remainingProof": "Validate channel-side readback, stale SKU/variant/price policies, retry and partner-specific scoping using approved test accounts."
+        },
+        {
+          "invariant": "An acknowledged absolute quantity write with a mismatched readback is not verified; retry follows a finite budget and scheduled backoff, retaining attempt/readback evidence and never switching cutover authority based on mismatch.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-stock-send.integration.test.ts",
+              "caseName": "backs off repeated mismatched readbacks and caps provider writes with truthful dead-letter evidence"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-publication-failure-cleanup.integration.test.ts",
+              "caseName": "fails a conservative activation after bounded mismatched readbacks without switching authority or claiming verification"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/publication-drift/BoundedReadbackRecovery.tla",
+              "configuration": "verification/publication-drift/BoundedReadbackRecovery.cfg",
+              "caseName": "RetryBound"
+            }
+          ],
+          "remainingProof": "Provider-specific connected quantity readback and authorized exact production command evidence; no retry or update merely to test."
         }
       ]
     },

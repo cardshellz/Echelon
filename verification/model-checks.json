@@ -643,6 +643,29 @@
       "configuration": "verification/notifications/notify-premature-hint.cfg",
       "expected": "violation",
       "invariant": "NoHintBeforeCommit"
+    },
+    {
+      "model": "verification/publication-drift/BoundedReadbackRecovery.tla",
+      "configuration": "verification/publication-drift/BoundedReadbackRecovery.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/publication-drift/BoundedReadbackRecovery.tla",
+      "configuration": "verification/publication-drift/drift-no-cap.cfg",
+      "expected": "violation",
+      "invariant": "RetryBound"
+    },
+    {
+      "model": "verification/publication-drift/BoundedReadbackRecovery.tla",
+      "configuration": "verification/publication-drift/drift-no-backoff.cfg",
+      "expected": "violation",
+      "invariant": "NoEarlyRetry"
+    },
+    {
+      "model": "verification/publication-drift/BoundedReadbackRecovery.tla",
+      "configuration": "verification/publication-drift/drift-ack-is-verified.cfg",
+      "expected": "violation",
+      "invariant": "VerifiedHasExactReadback"
     }
   ]
 }

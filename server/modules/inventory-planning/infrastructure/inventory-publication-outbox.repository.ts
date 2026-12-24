@@ -61,6 +61,7 @@ const NEWER_REVISION_SUPERSEDE = Object.freeze({ errorClass: "SUPERSEDED_BEFORE_
   errorMessage: "A newer desired revision exists; no provider request was made." });
 const IDENTITY_RETIRED_SUPERSEDE = Object.freeze({ errorClass: PUBLICATION_IDENTITY_RETIRED,
   errorMessage: "This store item is no longer the size's linked item; no provider request was made." });
+const MAX_PUBLICATION_ATTEMPTS = 10;
 
 export class PostgresInventoryPublicationOutboxRepository {
   constructor(
@@ -293,7 +294,7 @@ export class PostgresInventoryPublicationOutboxRepository {
     claim: ClaimedInventoryPublication,
     input: { observedQuantity: number; quantityConsistent?: boolean; providerResponse: unknown; completedAt: Date },
   ): Promise<"verified" | "drifted" | null> {
-    return inTransaction(this.connectionPool, async (client) => {
+    const result = await inTransaction(this.connectionPool, async (client) => {
       await lockActivationRun(client, claim.activationRunId);
       const current = await lockClaim(client, claim);
       if (!current) return null;
@@ -371,7 +372,28 @@ export class PostgresInventoryPublicationOutboxRepository {
             [claim.outboxId,
               `Observed ${input.observedQuantity}; desired ${claim.desiredQuantity} after activation stopped.`],
           );
-          return "drifted";
+          return { outcome: "drifted" as const, deadLetter: null };
+        }
+        // An accepted absolute write with a mismatched readback is NOT
+        // verified, but is also not a transport failure. Keep the immutable
+        // acknowledgement and failed readback above, while sharing the same
+        // bounded retry budget/backoff as other provider failures.
+        const failure: PublicationAttemptFailure = {
+          errorClass: "PROVIDER_READBACK_MISMATCH",
+          errorMessage: input.quantityConsistent === false
+            ? "The provider inventory surfaces disagree; a canonical correction must be read back consistently."
+            : `Observed ${input.observedQuantity}; desired ${claim.desiredQuantity}`,
+          retryable: true,
+        };
+        if (claim.attemptNumber >= MAX_PUBLICATION_ATTEMPTS) {
+          await client.query(
+            `UPDATE inventory.inventory_publication_outbox
+             SET state = 'dead_letter', last_error_class = 'PROVIDER_READBACK_MISMATCH',
+                 last_error_message = $2
+             WHERE id = $1 AND state = 'drifted'`,
+            [claim.outboxId, failure.errorMessage],
+          );
+          return { outcome: "drifted" as const, deadLetter: failure };
         }
         await client.query(
           `UPDATE inventory.inventory_publication_outbox
@@ -379,18 +401,17 @@ export class PostgresInventoryPublicationOutboxRepository {
                last_error_class = 'PROVIDER_READBACK_MISMATCH',
                last_error_message = $3
            WHERE id = $1 AND state = 'drifted'`,
-          [claim.outboxId, input.completedAt.toISOString(),
-            input.quantityConsistent === false
-              ? "The provider inventory surfaces disagree; a canonical correction must be read back consistently."
-              : `Observed ${input.observedQuantity}; desired ${claim.desiredQuantity}`],
+          [claim.outboxId, retryAt(input.completedAt, claim.attemptNumber).toISOString(), failure.errorMessage],
         );
-        return "drifted";
+        return { outcome: "drifted" as const, deadLetter: null };
       }
       if (claim.publicationPhase === "conservative") {
         await advancePublicationVerified(client, claim.activationRunId, input.completedAt);
       }
-      return "verified";
+      return { outcome: "verified" as const, deadLetter: null };
     });
+    if (result?.deadLetter) this.log.error("inventory_publication.outbox.dead_lettered", deadLetterLogFields(claim,result.deadLetter));
+    return result?.outcome ?? null;
   }
 
   async recordFailure(
@@ -415,7 +436,7 @@ export class PostgresInventoryPublicationOutboxRepository {
         return "requeued" as const;
       }
       const cancelled = !await publicationCanProceed(client, claim);
-      const retryable = !cancelled && input.retryable && claim.attemptNumber < 10;
+      const retryable = !cancelled && input.retryable && claim.attemptNumber < MAX_PUBLICATION_ATTEMPTS;
       const outcome = cancelled ? "cancelled" : retryable ? "retryable" : "dead_letter";
       await client.query(
         `INSERT INTO inventory.inventory_publication_attempts (
