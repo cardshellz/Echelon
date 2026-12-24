@@ -39,3 +39,21 @@ Apply the same gates to every registered workflow, upstream first:
 5. CI enforces the module map and added tests. Deploy only after approval. Validate the exact release, migration/connection where applicable, and ordinary workflow evidence through the real entry point. A green source test is not deployed validation. Record workflow acceptance only with specific evidence and exclusions.
 
 The source-derived map and technical telemetry establish audit discoverability. Retention, cluster-wide collection, historical trace access, and every workflow's durable business-evidence completeness need independently demonstrated deployment and/or configured log collector before claiming them.
+
+### ShipStation publication pilot
+
+The hydrated ordinary ShipStation push emits the versioned
+`oms.shipment.publication_snapshot_observed`,
+`oms.shipment.publication_admission_refused`,
+`oms.shipment.provider_response_observed`,
+`oms.shipment.provider_response_unconfirmed` and
+`oms.shipment.local_linkage_committed` events. They share the exact WMS order
+and shipment IDs, stable `shipstation-push:<shipmentId>` operation and a
+per-attempt UUID. The snapshot event shows line/unit counts and whether
+shipment-item membership or quantity changed since pre-lock assembly; it is not
+a line-by-line provider acceptance record. Provider reply and local linkage are
+separate observations. An unconfirmed reply may have been applied externally;
+it never means safe to resend without owner checks. An adopted linkage is
+distinguished from a queued write. Events omit customer/address/price/SKU,
+provider bodies and errors. This pilot does not cover the legacy direct push
+or all order-edit/label/provider paths, and has no deployed acceptance receipt.

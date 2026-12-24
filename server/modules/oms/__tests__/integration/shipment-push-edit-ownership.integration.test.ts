@@ -2,7 +2,12 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { describe,expect,it,vi } from "vitest";
 import { createInventoryCutoverTestDatabase } from "../../../inventory/__tests__/fixtures/inventory-cutover-database";
 import { dispatchShipStationShipmentPushRetry } from "../../application/webhook-retry.worker";
-import { ShipmentPushGuardError } from "../../../orders/application/shipment-push-payload";
+import { logger } from "../../../../platform/observability/logger";
+import { createSessionAdvisoryLockRunner } from "../../../../infrastructure/session-advisory-lock";
+import { WMS_SHIPMENT_PUSH_LOCK_NAMESPACE } from "../../../wms/shipment-execution-and-projection.api";
+import { createShipStationPushHandlers } from "../../shipstation/shipstation-push-shipment";
+import type { ShipStationRuntimeContext } from "../../shipstation/shipstation-contracts";
+import { assembleShipmentPushPayload, assembleShipmentPushPublicationSnapshot, ShipmentPushGuardError } from "../../../orders/application/shipment-push-payload";
 vi.mock("../../../../db",()=>({db:{},pool:{}}));
 const url=process.env.ECHELON_TEST_DATABASE_URL;
 const disposable=process.env.ECHELON_TEST_DATABASE_DISPOSABLE==="true";
@@ -105,5 +110,149 @@ suite.sequential("ordinary shipment-push retry versus edit ownership",()=>{
       expect(await f.state()).toMatchObject({retry_status:"dead",requires_review:true,order_edit_operation_id:null});
       expect(f.upsertShipment).not.toHaveBeenCalled();
     }finally{await f.database.close();}
+  });
+});
+
+// The ordinary hydrated port must not publish the snapshot it received
+// before waiting on the actual per-shipment provider lock.
+async function providerFixture(){
+  const f=await setup();
+  await f.database.pool.query(`
+    ALTER TABLE wms.orders ADD COLUMN completed_at timestamptz, ADD COLUMN updated_at timestamptz;
+    ALTER TABLE wms.outbound_shipments ADD COLUMN voided_at timestamptz, ADD COLUMN voided_reason text, ADD COLUMN shipped_at timestamptz, ADD COLUMN source text;
+    ALTER TABLE wms.order_items ADD COLUMN picked_quantity int DEFAULT 0, ADD COLUMN status text DEFAULT 'pending', ADD COLUMN oms_order_line_id int;
+    ALTER TABLE wms.outbound_shipment_items ADD COLUMN shipment_item_purpose text DEFAULT 'customer_fulfillment';
+    CREATE TABLE oms.oms_order_lines(id int,authority_fulfillable_quantity int);
+    CREATE TABLE wms.fulfillment_plan_lines(id int,wms_order_item_id int);
+    CREATE TABLE wms.shipment_request_items(id int,shipment_request_id int,legacy_wms_shipment_item_id int);
+    CREATE TABLE wms.shipment_requests(id int,wms_order_id int);
+    CREATE TABLE wms.physical_shipments(id int,status text);
+    CREATE TABLE wms.physical_shipment_items(id int,wms_order_item_id int,fulfillment_plan_line_id int,shipment_request_item_id int,legacy_wms_shipment_item_id int,physical_shipment_id int,shipment_item_purpose text,quantity_shipped int);
+    CREATE VIEW wms.effective_physical_shipment_items AS SELECT * FROM wms.physical_shipment_items;
+    CREATE SCHEMA channels; CREATE TABLE channels.channels(id int,shipping_config jsonb);
+    CREATE SCHEMA warehouse; CREATE TABLE warehouse.warehouses(id int,shipping_config jsonb);
+    UPDATE wms.orders SET shipping_address='1 Fixture Street',shipping_country='US',customer_email='fixture@example.invalid',shipping_name='Fixture' WHERE id=10;
+    UPDATE wms.outbound_shipments SET shipstation_order_id=999,shipstation_order_key='echelon-wms-shp-51' WHERE id=51;
+    INSERT INTO wms.order_items(id,order_id,sku,name,quantity,requires_shipping,paid_price_cents,unit_price_cents,total_price_cents) VALUES(41,10,'REMOVED','Removed',2,1,100,100,200);
+    INSERT INTO wms.outbound_shipment_items(id,shipment_id,order_item_id,qty,commercial_requested_qty) VALUES(62,51,41,2,2);
+    UPDATE wms.orders SET amount_paid_cents=300,total_cents=300 WHERE id=10;
+  `);
+  const apiRequest=vi.fn(async (_method:string,_path:string,_body?:unknown)=>({orderId:999,orderKey:"echelon-wms-shp-51"}));
+  const sessionLock=createSessionAdvisoryLockRunner(f.database.pool,{lockTimeoutMs:10000});
+  const ctx:ShipStationRuntimeContext={
+    db:f.db,baseUrl:"https://fixture.invalid",dependencies:{},isConfigured:()=>true,
+    apiRequest:apiRequest as ShipStationRuntimeContext["apiRequest"],
+    withShipmentPushLock:(shipmentId,fn)=>sessionLock({namespace:WMS_SHIPMENT_PUSH_LOCK_NAMESPACE,key:shipmentId,label:"synthetic provider"},fn),
+    withOrderShipmentLock:async(_id,fn)=>fn(),getShipmentById:async()=>null,
+    getOrderById:async()=>({orderId:999,orderStatus:"awaiting_shipment"}),getOrderByKey:async()=>null,
+  };
+  const handlers=createShipStationPushHandlers(ctx,async()=>({blocked:false,reason:null,status:null,fulfillmentStatus:null,financialStatus:null}));
+  return {...f,handlers,apiRequest};
+}
+suite.sequential("hydrated ordinary provider payload freshness",()=>{
+  it("records ambiguous provider failure without claiming a durable linkage or leaking payload",async()=>{
+    const f=await providerFixture();
+    const events=vi.spyOn(logger,"info").mockImplementation(()=>{});
+    try{
+      const payload=await assembleShipmentPushPayload(f.db,51);
+      f.apiRequest.mockRejectedValueOnce(new Error("synthetic-private-provider-error"));
+      await expect(f.handlers.upsertShipmentFromPayload(payload)).rejects.toThrow("synthetic-private-provider-error");
+      const trace=events.mock.calls.filter(([action])=>action.startsWith("oms.shipment."));
+      expect(trace).toEqual([
+        ["oms.shipment.publication_snapshot_observed",expect.objectContaining({outcome:"observed",membershipChangedSinceInput:false})],
+        ["oms.shipment.provider_response_unconfirmed",expect.objectContaining({outcome:"pending"})],
+      ]);
+      expect(JSON.stringify(trace)).not.toContain("synthetic-private-provider-error");
+      expect(await f.state()).toMatchObject({retry_status:"pending",requires_review:false});
+    }finally{events.mockRestore();await f.database.close();}
+  });
+
+  it("keeps header, quantities and shippable totals in one committed read snapshot",async()=>{
+    const f=await providerFixture();
+    try{
+      const writer=vi.fn(async()=>{
+        await f.database.pool.query(`BEGIN;
+          UPDATE wms.orders SET amount_paid_cents=500,total_cents=500 WHERE id=10;
+          UPDATE wms.order_items SET quantity=3,total_price_cents=300 WHERE id=40;
+          UPDATE wms.outbound_shipment_items SET qty=3,commercial_requested_qty=3 WHERE id=61;
+          COMMIT;`);
+      });
+      const db={transaction:(fn:(tx:unknown)=>Promise<unknown>,options:Parameters<typeof f.db.transaction>[1])=>
+        f.db.transaction(async tx=>{
+          let reads=0;
+          return fn({execute:async(query:Parameters<typeof tx.execute>[0])=>{
+            const rows=await tx.execute(query);
+            if(++reads===1) await writer();
+            return rows;
+          }});
+        },options)};
+      const snapshot=await assembleShipmentPushPublicationSnapshot(db,51);
+      expect(writer).toHaveBeenCalledOnce();
+      expect(snapshot.financials.totalCents).toBe(300);
+      expect(snapshot.items.map(i=>i.quantity)).toEqual([1,2]);
+      const next=await assembleShipmentPushPublicationSnapshot(f.db,51);
+      expect(next.financials.totalCents).toBe(500);
+      expect(next.items.map(i=>i.quantity)).toEqual([3,2]);
+    }finally{await f.database.close();}
+  });
+
+  it.each(["committed", "active"] as const)("revalidates after the same provider lock when an edit is %s", async(mode)=>{
+    const f=await providerFixture(), holder=await f.database.pool.connect();
+    const events=vi.spyOn(logger,"info").mockImplementation(()=>{});
+    let pending:Promise<unknown>|undefined;
+    try{
+      const stale=await assembleShipmentPushPayload(f.db,51);
+      expect(stale.items.map(i=>[i.sku,i.quantity])).toEqual([["SKU",1],["REMOVED",2]]);
+      const pid=(await holder.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      await holder.query("SELECT pg_advisory_lock($1,$2)",[WMS_SHIPMENT_PUSH_LOCK_NAMESPACE,51]);
+      pending=f.handlers.upsertShipmentFromPayload(stale);
+      // Attach the rejection handler immediately, before the fixture releases the lock.
+      const observed=pending.then(value=>({value}),error=>({error}));
+      await vi.waitFor(async()=>{
+        expect((await f.database.pool.query("SELECT 1 FROM pg_stat_activity WHERE $1::int=ANY(pg_blocking_pids(pid))",[pid])).rowCount).toBeGreaterThan(0);
+      },{timeout:5000});
+      expect(f.apiRequest).not.toHaveBeenCalled();
+      await f.database.pool.query(`
+        BEGIN;
+        UPDATE wms.orders SET order_edit_operation_id='${OP}',amount_paid_cents=400,total_cents=400 WHERE id=10;
+        UPDATE wms.order_items SET quantity=3,total_price_cents=300 WHERE id=40;
+        UPDATE wms.outbound_shipment_items SET qty=3,commercial_requested_qty=3 WHERE id=61;
+        UPDATE wms.order_items SET quantity=0,total_price_cents=0 WHERE id=41;
+        DELETE FROM wms.outbound_shipment_items WHERE id=62;
+        INSERT INTO wms.order_items(id,order_id,sku,name,quantity,requires_shipping,paid_price_cents,unit_price_cents,total_price_cents) VALUES(42,10,'ADDED','Added',1,1,100,100,100);
+        INSERT INTO wms.outbound_shipment_items(id,shipment_id,order_item_id,qty,commercial_requested_qty) VALUES(63,51,42,1,1);
+        ${mode==="committed"?"UPDATE wms.orders SET order_edit_operation_id=NULL WHERE id=10;":""}
+        COMMIT;
+      `);
+      await holder.query("SELECT pg_advisory_unlock($1,$2)",[WMS_SHIPMENT_PUSH_LOCK_NAMESPACE,51]);
+      const result=await observed;
+      if(mode==="active"){
+        expect(result).toMatchObject({error:{code:"ORDER_EDIT_PROVIDER_HELD"}});
+        expect(f.apiRequest).not.toHaveBeenCalled();
+        expect(events.mock.calls.filter(([action])=>action.startsWith("oms.shipment."))).toEqual([
+          ["oms.shipment.publication_admission_refused",expect.objectContaining({outcome:"pending",reason:"EDIT_OWNED",shipmentId:51})],
+        ]);
+      }else{
+        expect(result).toMatchObject({value:{shipstationOrderId:999,alreadyExisted:true}});
+        expect(f.apiRequest).toHaveBeenCalledExactlyOnceWith("POST","/orders/createorder",expect.objectContaining({
+          orderId:999,amountPaid:4,items:[expect.objectContaining({lineItemKey:"wms-item-61",sku:"SKU",quantity:3}),expect.objectContaining({lineItemKey:"wms-item-63",sku:"ADDED",quantity:1})],
+        }),{replaySafe:true});
+        expect(await f.state()).toMatchObject({retry_status:"success",order_edit_operation_id:null,requires_review:false});
+        const trace=events.mock.calls.filter(([action])=>action.startsWith("oms.shipment."));
+        expect(trace).toEqual([
+          ["oms.shipment.publication_snapshot_observed",expect.objectContaining({outcome:"observed",lineCount:2,unitCount:4,membershipChangedSinceInput:true})],
+          ["oms.shipment.provider_response_observed",expect.objectContaining({outcome:"observed",providerOrderId:999})],
+          ["oms.shipment.local_linkage_committed",expect.objectContaining({outcome:"committed",providerOrderId:999,linkageKind:"queued"})],
+        ]);
+        const attemptIds=trace.map(([,data])=>data?.attemptId);
+        expect(new Set(attemptIds).size).toBe(1);
+        expect(JSON.stringify(trace)).not.toContain("fixture@example.invalid");
+        expect(JSON.stringify(trace)).not.toContain("1 Fixture Street");
+      }
+    }finally{
+      events.mockRestore();
+      await holder.query("SELECT pg_advisory_unlock($1,$2)",[WMS_SHIPMENT_PUSH_LOCK_NAMESPACE,51]).catch(()=>{});
+      await pending?.catch(()=>{});holder.release();await f.database.close();
+    }
   });
 });

@@ -150,7 +150,7 @@ describe("Batch R-3: Real Shipping Engine Port Completion (P3.3)", () => {
     });
   });
 
-  it("executes upsertShipmentFromPayload against ShipStation HTTP API without re-selecting wms.orders or wms.outbound_shipment_items", async () => {
+  it("publishes a fresh owner-assembled snapshot through the ShipStation HTTP API without adapter-owned selects", async () => {
     const prevKey = process.env.SHIPSTATION_API_KEY;
     const prevSecret = process.env.SHIPSTATION_API_SECRET;
     const prevFetch = globalThis.fetch;
@@ -171,7 +171,34 @@ describe("Batch R-3: Real Shipping Engine Port Completion (P3.3)", () => {
         }
         return { rows: [] };
       }),
-      transaction: vi.fn(async (fn: any) => {
+      transaction: vi.fn(async (fn: any, options?: { isolationLevel?: string; accessMode?: string }) => {
+        if (options?.accessMode === "read only") {
+          expect(options.isolationLevel).toBe("repeatable read");
+          return fn({
+            execute: vi.fn(async (q: any) => {
+              const txt = JSON.stringify(q);
+              if (txt.includes("os.id AS shipment_id")) return { rows: [{
+                shipment_id: 42, order_id: 500, wms_order_id: 500, shipment_status: "planned",
+                order_number: "61234", channel_id: 67, warehouse_id: 1, oms_fulfillment_order_id: "777",
+                on_hold: 1, customer_name: "Ada Lovelace", customer_email: "ada@example.com",
+                shipping_name: "Ada Lovelace", shipping_company: "Analytical Engines",
+                shipping_address: "123 Analytical Way", shipping_address2: "Suite 2", shipping_city: "Nashville",
+                shipping_state: "TN", shipping_postal_code: "37201", shipping_country: "US",
+                amount_paid_cents: 2599, tax_cents: 200, shipping_cents: 399, discount_cents: 0, total_cents: 2599,
+                currency: "USD", order_placed_at: "2026-07-15T12:00:00.000Z",
+                external_order_id: "22-11111-22222", sort_rank: "0100",
+              }] };
+              if (txt.includes("AS shipment_item_id")) return { rows: [{
+                shipment_item_id: 11, order_item_id: 101, sku: "TL-100", name: "35pt Toploader",
+                qty: 2, unit_price_cents: 1000,
+              }] };
+              if (txt.includes("AS order_shippable_qty")) return { rows: [{
+                cnt: 1, non_shipping_total_cents: 2200, order_shippable_qty: 2,
+              }] };
+              throw new Error("Unexpected publication snapshot query");
+            }),
+          });
+        }
         const tx = {
           execute: vi.fn(async (q: any) => {
             const txt = JSON.stringify(q);
@@ -208,7 +235,8 @@ describe("Batch R-3: Real Shipping Engine Port Completion (P3.3)", () => {
       const ss = createShipStationService(mockDb, undefined, {
         sessionLock: async (_spec, fn) => fn(),
       });
-      const res = await ss.upsertShipmentFromPayload(makeHydratedPayload());
+      const stale = makeHydratedPayload({ items: [{...makeHydratedPayload().items[0], quantity: 99}] });
+      const res = await ss.upsertShipmentFromPayload(stale);
 
       expect(res).toEqual({
         shipstationOrderId: 98765,

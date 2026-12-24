@@ -168,13 +168,14 @@
     {
       "owner": "oms",
       "domain": "OMS",
-      "status": "planned",
+      "status": "pilot",
       "scope": [
         "order intake",
         "edits",
         "holds",
         "cancellation",
-        "WMS handoff"
+        "WMS handoff",
+        "typed evidence: hydrated ordinary ShipStation publication only"
       ],
       "implementationModules": [
         "oms",
@@ -183,7 +184,9 @@
       "auditStartingPoints": [
         "server/modules/oms/application/flow-trace.service.ts",
         "server/modules/order-edits/infrastructure/order-edit-audit.writer.ts",
-        "server/modules/order-edits/infrastructure/postgres-order-edit.store.ts"
+        "server/modules/order-edits/infrastructure/postgres-order-edit.store.ts",
+        "server/modules/orders/application/shipment-push-payload.ts",
+        "server/modules/oms/shipstation/shipstation-push-shipment.ts"
       ]
     },
     {
@@ -212,14 +215,15 @@
     {
       "owner": "shipping",
       "domain": "Shipping Engine",
-      "status": "planned",
+      "status": "pilot",
       "scope": [
         "cartonization",
         "rate selection",
         "label",
         "shipment",
         "tracking",
-        "provider push"
+        "provider push",
+        "typed evidence: hydrated ordinary ShipStation publication only"
       ],
       "implementationModules": [
         "shipping",
@@ -229,7 +233,9 @@
       "auditStartingPoints": [
         "server/modules/shipping/infrastructure/package-history.repository.ts",
         "server/modules/shipping/infrastructure/package-allocation-ledger.repository.ts",
-        "server/modules/oms/shipstation/shipstation-order-controls.ts"
+        "server/modules/oms/shipstation/shipstation-order-controls.ts",
+        "server/modules/orders/application/shipment-push-payload.ts",
+        "server/modules/oms/shipstation/shipstation-push-shipment.ts"
       ]
     },
     {

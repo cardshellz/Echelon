@@ -6,7 +6,7 @@ import { wmsOmsOrderIdSql } from "../infrastructure/oms-wms-order-link.sql";
 import { OrderEditError } from "../../order-edits/oms-coordination.api";
 import { verifyRefundedChannelMerchandise } from "../application/channel-merchandise-dispatch.service";
 import { outboundShipmentItems, outboundShipments, wmsOrderItems, wmsOrders } from "@shared/schema";
-import { recomputeOrderStatusFromShipments } from "../../orders/shipment-rollup-and-context.api";
+import { assembleShipmentPushPublicationSnapshot, recomputeOrderStatusFromShipments, ShipmentPushGuardError } from "../../orders/shipment-rollup-and-context.api";
 import {
   serializeShipmentPushPayloadToShipStationOrder,
   type EngineShipmentItemAppendResult,
@@ -23,6 +23,7 @@ import {
   setOutboundShipmentReviewFlagInWms,
 } from "../../wms/outbound-shipment-mutations.api";
 import { logger as platformLogger } from "../../../platform/observability/logger";
+import { emitWorkflowEvent, newWorkflowAttemptId } from "../../../platform/observability/workflow-events";
 import {
   adoptProvenShipStationOrder,
   proveShipStationOrderAdoption,
@@ -1220,16 +1221,17 @@ export function createShipStationPushHandlers(
   /**
    * Payload-driven ShipStation upsert (`P3.3`).
    *
-   * Consumes the WMS-assembled `ShipmentPushPayload` directly instead of
-   * re-querying `wms.orders` and `wms.outbound_shipment_items`, while still
-   * acquiring the per-shipment session advisory lock, verifying OMS final-order
+   * The inbound payload identifies the shipment and requested policy, not
+   * publication authority: an order edit or another push can complete while
+   * this call waits for the lock. Refresh using the WMS owner's read API
+   * inside the per-shipment session advisory lock, verifying OMS final-order
    * blockers and concurrent/sibling adoption, enforcing cancelled-order
    * resurrection guards, and writing back canonical + legacy engine linkage.
    */
   async function upsertShipmentFromPayload(
-    pushPayload: ShipmentPushPayload,
+    requestedPayload: ShipmentPushPayload,
   ): Promise<{ shipstationOrderId: number; orderKey: string; alreadyExisted: boolean }> {
-    const shipmentId = pushPayload.shipmentId;
+    const shipmentId = requestedPayload.shipmentId;
     if (!Number.isInteger(shipmentId) || shipmentId <= 0) {
       throw new ShipStationPushError("shipmentId must be a positive integer", {
         code: SS_PUSH_INVALID_SHIPMENT,
@@ -1239,9 +1241,43 @@ export function createShipStationPushHandlers(
       });
     }
 
+    const attemptId = newWorkflowAttemptId();
+    const started = performance.now();
+    const eventContext = {
+      version: 1 as const, workflow: "wms.order" as const, owner: "oms" as const,
+      orderId: requestedPayload.orderId, shipmentId, operationId: `shipstation-push:${shipmentId}`, attemptId,
+    };
+    const elapsed = () => Math.min(86_400_000, Math.max(0, Math.round(performance.now() - started)));
     return withShipmentPushLock(shipmentId, async () => {
-      const overrideReview = pushPayload.overrideReview === true;
+      const overrideReview = requestedPayload.overrideReview === true;
+      let pushPayload: ShipmentPushPayload;
+      try {
+        pushPayload = await assembleShipmentPushPublicationSnapshot(db, shipmentId, { overrideReview });
+      } catch (error) {
+        const editOwns = error instanceof OrderEditError && error.code === "ORDER_EDIT_PROVIDER_HELD";
+        const guardRejected = error instanceof ShipmentPushGuardError;
+        emitWorkflowEvent({ ...eventContext, event: "oms.shipment.publication_admission_refused",
+          outcome: editOwns ? "pending" : guardRejected ? "rejected" : "failed",
+          reason: editOwns ? "EDIT_OWNED" : guardRejected ? "SOURCE_REJECTED" : "SOURCE_UNAVAILABLE", durationMs: elapsed() });
+        throw error;
+      }
+      if (pushPayload.orderId !== requestedPayload.orderId) {
+        emitWorkflowEvent({ ...eventContext, event: "oms.shipment.publication_admission_refused",
+          outcome: "rejected", reason: "ORDER_IDENTITY_CHANGED", durationMs: elapsed() });
+        throw new ShipStationPushError("Shipment ownership changed before publication", {
+          code: SS_PUSH_INVALID_SHIPMENT, shipmentId, field: "shipment.order_id", value: pushPayload.orderId,
+        });
+      }
       const isReplacementShipment = pushPayload.isReplacementShipment === true;
+
+      const membership = (payload: ShipmentPushPayload) =>
+        Array.isArray(payload.items)
+          ? payload.items.map(item => `${item?.shipmentItemId ?? item?.itemId}:${item?.quantity}`).sort().join("|")
+          : "";
+      emitWorkflowEvent({ ...eventContext, event: "oms.shipment.publication_snapshot_observed",
+        outcome: "observed", lineCount: pushPayload.items.length,
+        unitCount: pushPayload.items.reduce((sum, item) => sum + item.quantity, 0),
+        membershipChangedSinceInput: membership(pushPayload) !== membership(requestedPayload), durationMs: elapsed() });
 
       validateShipmentForPush(
         { id: shipmentId },
@@ -1399,6 +1435,8 @@ export function createShipStationPushHandlers(
             );
           }
 
+          emitWorkflowEvent({ ...eventContext, event: "oms.shipment.local_linkage_committed",
+            outcome: "committed", linkageKind: "adopted", providerOrderId: proof.providerOrderId, durationMs: elapsed() });
           await recomputeOrderStatusFromShipments(db, adoption.wmsOrderId);
           return {
             shipstationOrderId: proof.providerOrderId,
@@ -1408,12 +1446,19 @@ export function createShipStationPushHandlers(
         }
       }
 
-      const result = await apiRequest<ShipStationCreateOrderResponse>(
-        "POST",
-        "/orders/createorder",
-        body,
-        { replaySafe: Boolean(body.orderId) },
-      );
+      let result: ShipStationCreateOrderResponse;
+      try {
+        result = await apiRequest<ShipStationCreateOrderResponse>(
+          "POST", "/orders/createorder", body, { replaySafe: Boolean(body.orderId) },
+        );
+      } catch (error) {
+        // A missing response is NOT proof that the external write did not land.
+        emitWorkflowEvent({ ...eventContext, event: "oms.shipment.provider_response_unconfirmed",
+          outcome: "pending", durationMs: elapsed() });
+        throw error;
+      }
+      emitWorkflowEvent({ ...eventContext, event: "oms.shipment.provider_response_observed",
+        outcome: "observed", providerOrderId: result.orderId, durationMs: elapsed() });
 
       const now = new Date();
       let queued = false;
@@ -1473,6 +1518,8 @@ export function createShipStationPushHandlers(
         };
       }
 
+      emitWorkflowEvent({ ...eventContext, event: "oms.shipment.local_linkage_committed",
+        outcome: "committed", linkageKind: "queued", providerOrderId: result.orderId, durationMs: elapsed() });
       await recomputeOrderStatusFromShipments(db, pushPayload.orderId);
       return {
         shipstationOrderId: result.orderId,
