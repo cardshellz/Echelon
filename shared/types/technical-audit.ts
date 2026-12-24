@@ -4,10 +4,24 @@ const item = z.string().min(1).max(512);
 const file = z.string().regex(/^server\/[a-zA-Z0-9_./-]+$/).max(300);
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const outcome = z.enum(["completed", "rejected", "failed", "disconnected"]);
+const modelFile = z.string().regex(/^verification\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\.tla$/);
+const modelConfiguration = z.string().regex(/^verification\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\.cfg$/);
+const verificationEvidenceSchema = z.union([
+  z.object({kind:z.enum(["postgres","unit"]),file,caseName:item}).strict(),
+  z.object({kind:z.literal("bounded_model"),file:modelFile,caseName:item,configuration:modelConfiguration}).strict(),
+]);
+const verificationRegisterSchema = z.object({
+  version:z.literal(1), evidenceScope:item,
+  domains:z.array(z.object({domain:item,acceptance:z.enum(["not_verified","deferred"]),
+    requirements:z.array(z.object({invariant:item,remainingProof:item,
+      evidence:z.array(verificationEvidenceSchema).max(25)}).strict()).min(1).max(25)}).strict()).max(100),
+}).strict();
 export const technicalAuditCatalogSchema = z.object({
   version: z.literal(1), source: z.literal("static_ast_inventory"), sourceCommit: z.string().regex(/^(?:unknown|[a-f0-9]{7,64})$/i), coverageRule: item,
   workflows: z.array(z.object({ owner: item, domain: item, status: z.enum(["pilot", "planned", "deferred"]),
     scope: z.array(item).max(100), implementationModules: z.array(item).max(100), auditStartingPoints: z.array(file).max(100) }).strict()).max(100),
+  // Additive: earlier catalog artifacts have no verification register.
+  verification: verificationRegisterSchema.optional(),
   modules: z.array(z.object({ module: item, domains: z.array(item).max(100), sourceFiles: count,
     tests: z.object({ unit: count, integration: count, other: count }).strict(),
     publicInterfaces: z.array(file).max(1000), dependencies: z.array(z.object({

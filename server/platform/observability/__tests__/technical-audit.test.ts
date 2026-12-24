@@ -14,6 +14,18 @@ describe("codebase-wide technical audit", () => {
     const catalog = technicalAuditCatalogSchema.parse(JSON.parse(raw));
     expect(catalog.modules.length).toBe(26);
     expect(catalog.workflows.length).toBe(16);
+    expect(catalog.verification?.domains.map(row => row.domain)).toEqual(catalog.workflows.map(row => row.domain));
+    expect(catalog.verification?.domains.filter(row => row.acceptance === "not_verified")).toHaveLength(15);
+    expect(catalog.verification?.domains.find(row => row.domain === "Unified Pricing")).toMatchObject({acceptance:"deferred"});
+    expect(catalog.verification?.domains.find(row => row.domain === "WMS Fulfillment")?.requirements.flatMap(req => req.evidence))
+      .toEqual(expect.arrayContaining([expect.objectContaining({kind:"bounded_model",caseName:"NoStaleCommit"})]));
+    const forged = JSON.parse(raw);
+    forged.verification.domains[0].acceptance = "passed";
+    expect(technicalAuditCatalogSchema.safeParse(forged).success).toBe(false);
+    // An old catalog can still be read; it must not imply any formal acceptance.
+    delete forged.verification;
+    expect(technicalAuditCatalogSchema.safeParse(forged).success).toBe(true);
+
     expect(catalog.routes.length).toBeGreaterThan(1000);
     expect(catalog.jobs).toEqual(expect.arrayContaining([expect.objectContaining({name: "oms.fulfillment_sweeper_outbound", writableStateHints: ["oms.channel_fulfillment_commands", "oms.oms_orders.status"]})]));
     expect(catalog.clientRoutes).toEqual(expect.arrayContaining([expect.objectContaining({template: "/oms/flow-monitor", components: [expect.objectContaining({name:"FlowMonitor"})], permissionHints: ["requiredPermission:operations:view"]})]));
@@ -25,6 +37,12 @@ describe("codebase-wide technical audit", () => {
     expect(catalog.modules.some(module => module.dependencies.length > 0)).toBe(true);
     expect(catalog.workflows.filter(w => w.status !== "deferred").every(w => w.auditStartingPoints.length > 0)).toBe(true);
   }, 30_000);
+
+  it("requires every model configuration to declare a positive or a specific negative-control result", () => {
+    const raw = execFileSync(process.execPath, ["scripts/verification/run-bounded-models.mjs", "--check-manifest"], { encoding:"utf8" });
+    expect(JSON.parse(raw)).toMatchObject({scope:"manifest_validation_not_model_execution"});
+    expect(JSON.parse(raw).configurations).toBeGreaterThan(40);
+  });
 
   it("bounds technical groups and retains only classified non-success without caller payloads", () => {
     const observer = createTechnicalAttemptObserver({groups: 1, recent: 1});

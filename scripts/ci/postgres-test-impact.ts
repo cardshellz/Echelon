@@ -20,7 +20,7 @@ const globalFiles = ["package.json", "package-lock.json", ".npmrc", ".nvmrc", "t
   "vitest.config.ts", "server/db.ts", "server/storage.ts", "shared/schema.ts", "shared/schema/index.ts"];
 const globalPrefixes = ["migrations/", "test/fixtures/", "test/helpers/", "test/support/",
   "server/platform/", "server/__tests__/integration/", "scripts/ci/", "scripts/migrations/", ".github/", "server/db/"];
-const ownerFor = (file: string): string | null => /^server\/(modules\/[^/]+|platform)\//.exec(file)?.[1] ?? null;
+const ownerFor = (file: string): string | null => /^server\/(modules\/[^/]+|routes\/[^/]+|platform)\//.exec(file)?.[1] ?? null;
 
 export function postgresSelectionShardCount(files: readonly string[]): number {
   if (!files.length || files.length > POSTGRES_TEST_FILES.length || new Set(files).size !== files.length

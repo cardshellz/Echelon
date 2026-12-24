@@ -57,3 +57,33 @@ it never means safe to resend without owner checks. An adopted linkage is
 distinguished from a queued write. Events omit customer/address/price/SKU,
 provider bodies and errors. This pilot does not cover the legacy direct push
 or all order-edit/label/provider paths, and has no deployed acceptance receipt.
+### Formal verification register
+
+The Technical Audit adds a source-mapped proof plan for each of the 16
+business systems, including the deferred pricing authority. Each obligation
+identifies a concrete invariant, named PostgreSQL/unit test cases or bounded
+model configuration, and the remaining proof required for connected
+acceptance. The catalog generator fails on a missing, renamed or unmapped
+test/model reference. The UI and AI JSON show **Deployment not verified** for
+every active system; this is intentionally not a test run report, exhaustive
+coverage percentage or a statement that a green GitHub check is live.
+A source reference must be validated independently against the exact run and
+deployed release before any workflow can be marked accepted.
+
+To execute all registered bounded model configurations (not just list their
+source), provide a locally acquired TLC jar:
+```sh
+node scripts/verification/run-bounded-models.mjs --jar /path/to/tla2tools.jar --expected-sha256 <trusted-jar-sha256> > /tmp/echelon-model-results.json
+```
+The runner checks the exact expected invariant for each deliberately broken
+negative control, requires every positive model to complete with an empty state
+queue, and returns nonzero on unexpected outcomes. Its JSON records per-model
+and configuration digests plus the actual TLC version and jar digest. Git
+provenance is null for uncommitted source. No database, provider or network
+access is needed by the runner. The **Bounded formal models** CI workflow
+runs on changes to verification source and uploads an exact-head JSON receipt.
+It uses the TLC asset at the public v1.8.0 tag with the release API's
+SHA-256 digest pinned and independently checked before execution; the receipt
+records the actual embedded TLC version (not an assumption from the tag).
+Any digest change or unexpected model result fails the workflow. The report
+is bounded model evidence, not application or deployment acceptance.

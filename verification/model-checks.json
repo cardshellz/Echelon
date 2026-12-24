@@ -1,0 +1,348 @@
+{
+  "version": 1,
+  "checks": [
+    {
+      "model": "verification/warehouse-recovery/WarehouseRecovery.tla",
+      "configuration": "verification/warehouse-recovery/WarehouseRecovery.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/warehouse-recovery/WarehouseRecovery.tla",
+      "configuration": "verification/warehouse-recovery/duplicate-replay.cfg",
+      "expected": "violation",
+      "invariant": "NoDuplicateMoves"
+    },
+    {
+      "model": "verification/warehouse-recovery/WarehouseRecovery.tla",
+      "configuration": "verification/warehouse-recovery/discard-short-progress.cfg",
+      "expected": "violation",
+      "invariant": "NoLostProgress"
+    },
+    {
+      "model": "verification/warehouse-recovery/WarehouseRecovery.tla",
+      "configuration": "verification/warehouse-recovery/borrow-reserved.cfg",
+      "expected": "violation",
+      "invariant": "ReservationsProtected"
+    },
+    {
+      "model": "verification/warehouse-recovery/SharedDonorRecovery.tla",
+      "configuration": "verification/warehouse-recovery/SharedDonorRecovery.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/warehouse-recovery/SharedDonorRecovery.tla",
+      "configuration": "verification/warehouse-recovery/shared-donor-replay-splits.cfg",
+      "expected": "violation",
+      "invariant": "OneBreak"
+    },
+    {
+      "model": "verification/warehouse-recovery/SharedDonorRecovery.tla",
+      "configuration": "verification/warehouse-recovery/shared-donor-borrow-protected.cfg",
+      "expected": "violation",
+      "invariant": "ReservationsProtected"
+    },
+    {
+      "model": "verification/warehouse-recovery/ScannerReservationRetry.tla",
+      "configuration": "verification/warehouse-recovery/ScannerReservationRetry.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/warehouse-recovery/ScannerReservationRetry.tla",
+      "configuration": "verification/warehouse-recovery/scan-retry-ignore-lineage.cfg",
+      "expected": "violation",
+      "invariant": "UnchangedWork"
+    },
+    {
+      "model": "verification/warehouse-recovery/ScannerReservationRetry.tla",
+      "configuration": "verification/warehouse-recovery/scan-retry-ignore-commit-quantity.cfg",
+      "expected": "violation",
+      "invariant": "UnchangedWork"
+    },
+    {
+      "model": "verification/warehouse-recovery/PickerReceiptEvidence.tla",
+      "configuration": "verification/warehouse-recovery/PickerReceiptEvidence.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/warehouse-recovery/PickerReceiptEvidence.tla",
+      "configuration": "verification/warehouse-recovery/picker-receipt-trust-count.cfg",
+      "expected": "violation",
+      "invariant": "ExactConfirmation"
+    },
+    {
+      "model": "verification/warehouse-recovery/UnpickRetention.tla",
+      "configuration": "verification/warehouse-recovery/UnpickRetention.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/warehouse-recovery/UnpickRetention.tla",
+      "configuration": "verification/warehouse-recovery/unpick-release-missing.cfg",
+      "expected": "violation",
+      "invariant": "NoLateCommitAfterRelease"
+    },
+    {
+      "model": "verification/warehouse-recovery/UnpickRetention.tla",
+      "configuration": "verification/warehouse-recovery/unpick-release-prepared.cfg",
+      "expected": "violation",
+      "invariant": "NoLateCommitAfterRelease"
+    },
+    {
+      "model": "verification/warehouse-recovery/PickerHandoff.tla",
+      "configuration": "verification/warehouse-recovery/PickerHandoff.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/warehouse-recovery/PickerHandoff.tla",
+      "configuration": "verification/warehouse-recovery/picker-handoff-shared-slot.cfg",
+      "expected": "violation",
+      "invariant": "NoForeignReplay"
+    },
+    {
+      "model": "verification/warehouse-recovery/AssignmentFence.tla",
+      "configuration": "verification/warehouse-recovery/AssignmentFence.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/warehouse-recovery/AssignmentFence.tla",
+      "configuration": "verification/warehouse-recovery/assignment-fence-actor-only.cfg",
+      "expected": "violation",
+      "invariant": "NoStaleCommit"
+    },
+    {
+      "model": "verification/warehouse-recovery/AssignmentFence.tla",
+      "configuration": "verification/warehouse-recovery/assignment-fence-disabled.cfg",
+      "expected": "violation",
+      "invariant": "NoStaleCommit"
+    },
+    {
+      "model": "verification/warehouse-recovery/ReplenSourceFence.tla",
+      "configuration": "verification/warehouse-recovery/ReplenSourceFence.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/warehouse-recovery/ReplenSourceFence.tla",
+      "configuration": "verification/warehouse-recovery/replen-source-substitution.cfg",
+      "expected": "violation",
+      "invariant": "ExactSource"
+    },
+    {
+      "model": "verification/warehouse-recovery/ReplenSourceFence.tla",
+      "configuration": "verification/warehouse-recovery/replen-source-stale-task.cfg",
+      "expected": "violation",
+      "invariant": "AssignmentAndTaskCurrentAtCommit"
+    },
+    {
+      "model": "verification/warehouse-recovery/ReplenSourceFence.tla",
+      "configuration": "verification/warehouse-recovery/replen-source-stale-owner.cfg",
+      "expected": "violation",
+      "invariant": "AssignmentAndTaskCurrentAtCommit"
+    },
+    {
+      "model": "verification/warehouse-recovery/ReplenSourceFence.tla",
+      "configuration": "verification/warehouse-recovery/replen-source-duplicate.cfg",
+      "expected": "violation",
+      "invariant": "NoDuplicateMovement"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortRefreshFence.tla",
+      "configuration": "verification/warehouse-recovery/ShortRefreshFence.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortRefreshFence.tla",
+      "configuration": "verification/warehouse-recovery/short-refresh-fence-disabled.cfg",
+      "expected": "violation",
+      "invariant": "NoStaleReservation"
+    },
+    {
+      "model": "verification/warehouse-recovery/FoundStockAdmission.tla",
+      "configuration": "verification/warehouse-recovery/FoundStockAdmission.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/warehouse-recovery/FoundStockAdmission.tla",
+      "configuration": "verification/warehouse-recovery/found-stock-stale-owner.cfg",
+      "expected": "violation",
+      "invariant": "CurrentAtCommit"
+    },
+    {
+      "model": "verification/warehouse-recovery/FoundStockAdmission.tla",
+      "configuration": "verification/warehouse-recovery/found-stock-stale-count.cfg",
+      "expected": "violation",
+      "invariant": "ExactCountBasis"
+    },
+    {
+      "model": "verification/warehouse-recovery/FoundStockAdmission.tla",
+      "configuration": "verification/warehouse-recovery/found-stock-missing-review.cfg",
+      "expected": "violation",
+      "invariant": "ReceiptReviewAtomic"
+    },
+    {
+      "model": "verification/warehouse-recovery/FoundStockAdmission.tla",
+      "configuration": "verification/warehouse-recovery/found-stock-duplicate.cfg",
+      "expected": "violation",
+      "invariant": "NoDuplicateAdjustment"
+    },
+    {
+      "model": "verification/warehouse-recovery/FoundStockConfirmation.tla",
+      "configuration": "verification/warehouse-recovery/FoundStockConfirmation.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/warehouse-recovery/FoundStockConfirmation.tla",
+      "configuration": "verification/warehouse-recovery/found-stock-confirm-new-owner.cfg",
+      "expected": "violation",
+      "invariant": "ExactDisplayedObservation"
+    },
+    {
+      "model": "verification/warehouse-recovery/FoundStockConfirmation.tla",
+      "configuration": "verification/warehouse-recovery/found-stock-confirm-recompute-count.cfg",
+      "expected": "violation",
+      "invariant": "ExactDisplayedObservation"
+    },
+    {
+      "model": "verification/warehouse-recovery/FoundStockConfirmation.tla",
+      "configuration": "verification/warehouse-recovery/found-stock-confirm-retarget-bin.cfg",
+      "expected": "violation",
+      "invariant": "ExactDisplayedObservation"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortPickSource.tla",
+      "configuration": "verification/warehouse-recovery/ShortPickSource.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortPickSource.tla",
+      "configuration": "verification/warehouse-recovery/short-source-explicit.cfg",
+      "expected": "violation",
+      "invariant": "ExactSourceAtResolution"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortPickSource.tla",
+      "configuration": "verification/warehouse-recovery/short-source-reopened.cfg",
+      "expected": "violation",
+      "invariant": "ExactSourceAtResolution"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortPickSource.tla",
+      "configuration": "verification/warehouse-recovery/short-source-sku.cfg",
+      "expected": "violation",
+      "invariant": "ExactSourceAtResolution"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortPickCountAuthority.tla",
+      "configuration": "verification/warehouse-recovery/ShortPickCountAuthority.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortPickCountAuthority.tla",
+      "configuration": "verification/warehouse-recovery/short-count-inferred.cfg",
+      "expected": "violation",
+      "invariant": "NoInventedCount"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortPickCountAuthority.tla",
+      "configuration": "verification/warehouse-recovery/short-count-fallback.cfg",
+      "expected": "violation",
+      "invariant": "NoInventedCount"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortPickCountAuthority.tla",
+      "configuration": "verification/warehouse-recovery/short-count-false-review.cfg",
+      "expected": "violation",
+      "invariant": "TruthfulReview"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortReplenAdmission.tla",
+      "configuration": "verification/warehouse-recovery/ShortReplenAdmission.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortReplenAdmission.tla",
+      "configuration": "verification/warehouse-recovery/short-replen-equal-state.cfg",
+      "expected": "violation",
+      "invariant": "AuthorizedAtCommit"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortReplenAdmission.tla",
+      "configuration": "verification/warehouse-recovery/short-replen-reopened.cfg",
+      "expected": "violation",
+      "invariant": "AuthorizedAtCommit"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortReplenAdmission.tla",
+      "configuration": "verification/warehouse-recovery/short-replen-source.cfg",
+      "expected": "violation",
+      "invariant": "AuthorizedAtCommit"
+    },
+    {
+      "model": "verification/warehouse-recovery/ShortReplenAdmission.tla",
+      "configuration": "verification/warehouse-recovery/short-replen-no-work.cfg",
+      "expected": "violation",
+      "invariant": "AuthorizedAtCommit"
+    },
+    {
+      "model": "verification/order-edit/EditPushFailure.tla",
+      "configuration": "verification/order-edit/EditPushFailure.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/order-edit/EditPushFailure.tla",
+      "configuration": "verification/order-edit/edit-push-guard-first.cfg",
+      "expected": "violation",
+      "invariant": "ReviewOnlyWithCurrentLeaseAndOwnership"
+    },
+    {
+      "model": "verification/order-edit/EditPushFailure.tla",
+      "configuration": "verification/order-edit/edit-push-ignore-edit-race.cfg",
+      "expected": "violation",
+      "invariant": "ReviewOnlyWithCurrentLeaseAndOwnership"
+    },
+    {
+      "model": "verification/order-edit/EditPushFailure.tla",
+      "configuration": "verification/order-edit/edit-push-ignore-lease.cfg",
+      "expected": "violation",
+      "invariant": "ReviewOnlyWithCurrentLeaseAndOwnership"
+    },
+    {
+      "model": "verification/order-edit/ShipmentPublication.tla",
+      "configuration": "verification/order-edit/ShipmentPublication.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/order-edit/ShipmentPublication.tla",
+      "configuration": "verification/order-edit/publication-ignore-edit.cfg",
+      "expected": "violation",
+      "invariant": "NoStaleOrUnauthorizedPublication"
+    },
+    {
+      "model": "verification/order-edit/ShipmentPublication.tla",
+      "configuration": "verification/order-edit/publication-stale-inbound.cfg",
+      "expected": "violation",
+      "invariant": "NoStaleOrUnauthorizedPublication"
+    },
+    {
+      "model": "verification/package-conversion/ExclusiveConversion.tla",
+      "configuration": "verification/package-conversion/ExclusiveConversion.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/package-conversion/ExclusiveConversion.tla",
+      "configuration": "verification/package-conversion/package-ignore-exclusive.cfg",
+      "expected": "violation",
+      "invariant": "NoForbiddenReachableOutput"
+    },
+    {
+      "model": "verification/package-conversion/ExclusiveConversion.tla",
+      "configuration": "verification/package-conversion/package-ignore-open-work.cfg",
+      "expected": "violation",
+      "invariant": "OpenWorkProtected"
+    },
+    {
+      "model": "verification/package-conversion/ExclusiveConversion.tla",
+      "configuration": "verification/package-conversion/package-overwrite-reviewed.cfg",
+      "expected": "violation",
+      "invariant": "NoForbiddenReachableOutput"
+    }
+  ]
+}

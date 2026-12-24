@@ -1,0 +1,382 @@
+{
+  "version": 1,
+  "evidenceScope": "Source-mapped obligations and test/model references only. A reference does not establish test execution, passing CI, deployed acceptance, or exhaustive proof.",
+  "domains": [
+    {
+      "domain": "Foundation & Controls",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "An actor's effective access is established by current configured scope; unrestricted and explicit null grants must not be conflated.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/identity/__tests__/integration/scoped-grants.integration.test.ts",
+              "caseName": "command authority distinguishes JSON null from a SQL NULL grant"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/identity/__tests__/integration/role-permissions.integration.test.ts",
+              "caseName": "rechecks a grant restriction committed while the editor is waiting"
+            }
+          ],
+          "remainingProof": "Connected custom-role browser/direct-API denial and permission-change evidence for every workflow."
+        }
+      ]
+    },
+    {
+      "domain": "Product & Catalog",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "Catalog tracking changes retain immutable quantities, cost precision and identity; failure rolls all related state back.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/catalog/__tests__/integration/inventory-tracking-policy.integration.test.ts",
+              "caseName": "stops managed balances while retaining exact immutable quantities, cost precision, identity and replay evidence"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/catalog/__tests__/integration/inventory-tracking-policy.integration.test.ts",
+              "caseName": "rolls back history, balances, feed and policies together when a later product fails"
+            }
+          ],
+          "remainingProof": "Check all package-conversion routes, product/variant publication changes and connected channel handoff."
+        },
+        {
+          "invariant": "Only explicitly reviewed package conversion routes grant eligibility; exclusive case outputs remain exclusive across catalog synchronization, and allocated work cannot lose its rule.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-cutover-composition.integration.test.ts",
+              "caseName": "keeps the two exact case outputs through draft, review, apply, stock planning and variant sync"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/package-conversion/ExclusiveConversion.tla",
+              "configuration": "verification/package-conversion/ExclusiveConversion.cfg",
+              "caseName": "NoForbiddenReachableOutput"
+            }
+          ],
+          "remainingProof": "Verify current configured exclusive output limits and connected catalog, allocation and conversion execution on the exact release."
+        }
+      ]
+    },
+    {
+      "domain": "Procurement",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "Invoice settlement uses accepted physical pieces and refuses payment against a missing PO source.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/procurement/__tests__/integration/ap-invoice-settlement.integration.test.ts",
+              "caseName": "records the full invoice, uses accepted pieces despite stale cache, and releases only newly accepted pieces"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/procurement/__tests__/integration/ap-invoice-settlement.integration.test.ts",
+              "caseName": "blocks all cash and overrides on a PO-linked invoice with no source lines"
+            }
+          ],
+          "remainingProof": "Prove supplier dispatch, split payment, freight and cancellation exactly-once against a real accepted provider receipt."
+        }
+      ]
+    },
+    {
+      "domain": "Inventory Control & Costing",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "Physical custody, lot costs and movement journal change atomically; a conflicting movement cannot consume stock partially or twice.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory/__tests__/integration/manual-transfer-command.integration.test.ts",
+              "caseName": "rejects an unpick shortfall without partially changing physical custody, costs or the journal"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory/__tests__/integration/manual-transfer-command.integration.test.ts",
+              "caseName": "records a quantity conflict as a stable rejection and replays it without retrying physical movement"
+            }
+          ],
+          "remainingProof": "Prove lot-cost revision and valuation across pick, conversion, return and reversal; validate representative deployed stock evidence."
+        }
+      ]
+    },
+    {
+      "domain": "WMS Inbound",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "Frozen receipt units convert to exact pieces once, and only explicitly accepted inventory is posted; withheld custody is excluded.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/procurement/__tests__/integration/receiving-unit-integrity.integration.test.ts",
+              "caseName": "opens a 525-case receipt with usable frozen versions and posts 525,000 pieces exactly once"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/procurement/__tests__/integration/receiving-close-integrity.integration.test.ts",
+              "caseName": "posts only explicitly accepted packs while keeping held custody outside the activated quantity ledger"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/procurement/__tests__/integration/receiving-close-integrity.integration.test.ts",
+              "caseName": "serializes two closes prepared before either posts, creating one canonical receipt"
+            }
+          ],
+          "remainingProof": "Fault-inject physical count, receipt creation, close, quarantine, putaway and landed-cost reconciliation through a connected ordinary receiving workflow."
+        }
+      ]
+    },
+    {
+      "domain": "Availability & Allocation",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "A replacement claim has exact same-order lineage and one successor; command evidence and movements cannot be overwritten.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-claim-lineage.integration.test.ts",
+              "caseName": "rejects mutation of command evidence"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-claim-lineage.integration.test.ts",
+              "caseName": "installs one same-order successor per superseded claim and a distinct replacement receipt"
+            }
+          ],
+          "remainingProof": "Verify concurrent ATP/request allocation, donor selection, physical dispatch and replacement claims against live ordinary order evidence."
+        }
+      ]
+    },
+    {
+      "domain": "Sales Channels & Listings",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "Channel stock publication is limited to exact eligible mapped identities; an unrelated request cannot manufacture fulfillment of a listing intent.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/channels/__tests__/integration/shopify-stock-link-source.integration.test.ts",
+              "caseName": "carries every size the Channels selection would publish or zero, and nothing archived or without identity"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/marketplace-listings/__tests__/integration/listing-intent-lifecycle.integration.test.ts",
+              "caseName": "does not manufacture completion when an unrelated request was the only pending blocker"
+            }
+          ],
+          "remainingProof": "Validate channel-side readback, stale SKU/variant/price policies, retry and partner-specific scoping using approved test accounts."
+        }
+      ]
+    },
+    {
+      "domain": "Dropship/.ops",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "Wallet postings are unique and scoped to owned orders; balance is preserved through partial returns.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/dropship/__tests__/integration/dropship-wallet-orders.integration.test.ts",
+              "caseName": "keeps postings unique, links only owned orders and preserves the balance through a partial return"
+            }
+          ],
+          "remainingProof": "Prove vendor price, ATP cap, reserve deposit, funding, cancellations and provider reconciliation using isolated authorized vendor evidence."
+        }
+      ]
+    },
+    {
+      "domain": "OMS",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "A multi-line edit retires only the removed pre-label shipment placement and can recover a lost response without rewriting unrelated lines.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/order-edits/__tests__/integration/order-edit-warehouse.integration.test.ts",
+              "caseName": "verifies a mixed multi-line edit and retires only the removed pre-label placement, even after a lost reply"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/oms/__tests__/integration/channel-receipt-immutable-replay.integration.test.ts",
+              "caseName": "serializes competing identical preparations with no duplicate or changed evidence"
+            }
+          ],
+          "remainingProof": "Verify exact confirmed commercial revision across Shopify, Echelon and ShipStation including hold/release/duplicates and cancellation."
+        }
+      ]
+    },
+    {
+      "domain": "WMS Fulfillment",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "Assignment release rotates the fence; an old picker cannot commit stock after a new assignment.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/orders/__tests__/integration/picking-assignment-release.integration.test.ts",
+              "caseName": "rotates the fence on release and same-timestamp reclaim, but not normal progress writes"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/warehouse-recovery/AssignmentFence.tla",
+              "caseName": "NoStaleCommit",
+              "configuration": "verification/warehouse-recovery/AssignmentFence.cfg"
+            }
+          ],
+          "remainingProof": "Connected ordinary handheld claim, scan, retry and handoff with exact receipt and inventory evidence."
+        },
+        {
+          "invariant": "Shortage evidence is not a physical count; reserved inventory is preserved and review truthfully represents its recorded source.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/picking-diagnostic.integration.test.ts",
+              "caseName": "bounds linked short review observations independently of command count and refuses malformed evidence"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/warehouse-recovery/ShortPickCountAuthority.tla",
+              "caseName": "NoInventedCount",
+              "configuration": "verification/warehouse-recovery/ShortPickCountAuthority.cfg"
+            }
+          ],
+          "remainingProof": "Verify the connected short-pick, designated replenishment source, count review and replay on real device without forcing inventory changes."
+        }
+      ]
+    },
+    {
+      "domain": "Shipping Engine",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "Sibling labels and duplicate arrivals cannot fulfill the same allocated units twice; incompatible variant coverage is rejected.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/shipping/__tests__/integration/ordinary-split-parcels.integration.test.ts",
+              "caseName": "serializes simultaneous sibling labels and duplicate arrivals without double fulfillment"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/shipping/__tests__/integration/ordinary-split-parcels.integration.test.ts",
+              "caseName": "reviews a compatibility child with a different variant instead of admitting borrowed units"
+            }
+          ],
+          "remainingProof": "Connected cartonization, service selection, actual carrier label cost and provider cancellation reconciliation; no label purchase merely to test."
+        }
+      ]
+    },
+    {
+      "domain": "Returns & Reconciliation",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "Return labels use the exact authorized channel order and preserve parcel recovery keys; substituted or expired cost evidence cannot commit purchase intent.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/returns/__tests__/integration/customer-return-labels.repository.test.ts",
+              "caseName": "uses the authorization's exact channel order for both boxes while keeping separate recovery keys"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/returns/__tests__/integration/customer-return-labels.repository.test.ts",
+              "caseName": "rejects missing or substituted cost evidence and expired decisions before committing purchase intent"
+            }
+          ],
+          "remainingProof": "Connected split-fulfillment return in one repacked parcel including lost response, exact later stock/refund ownership and carrier/account constraints."
+        }
+      ]
+    },
+    {
+      "domain": "Customer Accounts & Membership",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "Order access never treats a foreign customer identifier as an OMS link; conflicting membership identities must not select either member.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/customer-account/__tests__/integration/customer-account-order-context.integration.test.ts",
+              "caseName": "does not treat a foreign customer's identity or native Shopify identifier as an OMS link"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/membership/__tests__/integration/member-directory.integration.test.ts",
+              "caseName": "refuses to choose when the numeric id and the GID belong to different members"
+            }
+          ],
+          "remainingProof": "Connected portal permissions, subscriptions, pricing benefits and contract renewal/refund cases on authorized test accounts."
+        }
+      ]
+    },
+    {
+      "domain": "Notifications",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "Explicit customer/user preferences control notification delivery and duplicate keys cannot send multiple notifications.",
+          "evidence": [
+            {
+              "kind": "unit",
+              "file": "server/modules/notifications/__tests__/unit/ntf1-notifications-safeguards.test.ts",
+              "caseName": "honors explicit user false/true overrides over role defaults and defaults to off"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/notifications/__tests__/unit/ntf1-notifications-safeguards.test.ts",
+              "caseName": "isolates WebSocket broadcast exceptions after durable notification insert and suppresses dedupeKey duplicates"
+            }
+          ],
+          "remainingProof": "Actual durable delivery, retry and outbox reconciliation under isolated recipients; distinguish queued from provider-accepted."
+        }
+      ]
+    },
+    {
+      "domain": "Control Tower",
+      "acceptance": "not_verified",
+      "requirements": [
+        {
+          "invariant": "Diagnostic evidence differentiates rolled-back commits, lost responses and asynchronous follow-up; private or missing evidence must not become false success.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/picking-diagnostic.integration.test.ts",
+              "caseName": "distinguishes rolled-back commit from lost response, and retains one logical command across follow-up"
+            },
+            {
+              "kind": "unit",
+              "file": "server/platform/observability/__tests__/technical-audit.test.ts",
+              "caseName": "never echoes arbitrary correlation values or raw route metadata"
+            }
+          ],
+          "remainingProof": "Independent AI/human review of a synthetic reference against the exact deployed revision plus role denial, redaction and source provenance."
+        }
+      ]
+    },
+    {
+      "domain": "Unified Pricing",
+      "acceptance": "deferred",
+      "requirements": [
+        {
+          "invariant": "A dedicated pricing authority must separate source prices, channel overrides, member benefit precedence and historical order prices.",
+          "evidence": [],
+          "remainingProof": "Dedicated pricing ownership and formal contract are deferred; existing pricing paths are not certified by this register."
+        }
+      ]
+    }
+  ]
+}

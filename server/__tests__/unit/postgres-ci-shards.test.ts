@@ -336,6 +336,18 @@ describe("PostgreSQL CI coverage and isolation", () => {
       // Exact disposable owner-fence migrations and order-edit push classification must run in CI.
       "server/modules/wms/__tests__/integration/current-short-pick-receipt-migration.integration.test.ts",
       "server/modules/oms/__tests__/integration/shipment-push-edit-ownership.integration.test.ts",
+      // Previously orphaned, reviewed disposable integration owners; each has a real named CI lane.
+      "server/modules/wms/__tests__/integration/late-order-quantity-growth.integration.test.ts",
+      "server/modules/procurement/__tests__/integration/shipment-history-correction.integration.test.ts",
+      "server/modules/orders/__tests__/integration/online-picking-assignment-migration.integration.test.ts",
+      "server/modules/inventory-planning/__tests__/integration/ebay-size-removal-admission.integration.test.ts",
+      "server/modules/inventory-planning/__tests__/integration/ebay-publication-recovery.integration.test.ts",
+      "server/modules/inventory-planning/__tests__/integration/pick-movement-exact-cost-total.integration.test.ts",
+      "server/modules/inventory-planning/__tests__/integration/publication-worker-wake.integration.test.ts",
+      "server/modules/oms/__tests__/integration/channel-authority-gap.integration.test.ts",
+      "server/modules/catalog/__tests__/integration/product-image-scope-repair.integration.test.ts",
+      "server/modules/catalog/__tests__/integration/shopify-ownership-repair.integration.test.ts",
+      "server/routes/ebay/__tests__/integration/ebay-channel-config.routes.integration.test.ts",
     );
     const retiredInvoiceSuite = "server/modules/inventory/__tests__/integration/invoice-variance-cogs.integration.test.ts";
     expect(POSTGRES_TEST_FILES).not.toContain(retiredInvoiceSuite);
