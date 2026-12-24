@@ -1,4 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
+import { claimPlanSchema } from "@shared/types/inventory-availability-planner";
+import { PostgresCanonicalClaimInventoryRepository } from "../../infrastructure/canonical-claim-inventory.repository";
 import { readFileSync } from "node:fs";
 import { preparePickingCommand, pickingCommandKey, assertCurrentPickingAssignment } from "../../../wms/picking-execution.api";
 import { drizzle } from "drizzle-orm/node-postgres";
@@ -663,7 +665,7 @@ suite("picker stock observations with actual WMS admission and inventory quantit
     beforeEach(async () => {
       context=await createQuantityLedgerTestContext(url,disposable);
       await prepareQuantityLotCreationMetadata(context.pool);
-      await installWarehouseOperationMigration(context.pool,[schema.productVariants,schema.warehouseLocations,schema.productLocations,schema.locationReplenConfig,schema.replenRules,schema.replenTierDefaults,schema.warehouseSettings]);
+      await installWarehouseOperationMigration(context.pool,[schema.productVariants,schema.warehouseLocations,schema.productLocations,schema.locationReplenConfig,schema.replenRules,schema.replenTierDefaults,schema.warehouseSettings,schema.cycleCounts,schema.cycleCountItems]);
       await context.pool.query(readFileSync("migrations/900000091000022290001_online_picker_assignment_fence.sql","utf8"));
       await context.pool.query(`UPDATE inventory.inventory_lots SET unit_cost_mills=5000,po_unit_cost_mills=5000,total_unit_cost_mills=5000 WHERE id=4;
         UPDATE oms.order_item_costs SET unit_cost_mills=5000,total_cost_mills=10000 WHERE id=9;
@@ -742,7 +744,7 @@ suite("picker stock observations with actual WMS admission and inventory quantit
       const inventoryCtx={} as any;
       return {
         key,order,item:committed.item,inventoryCtx,replenishment,storage,reservation,
-        reconcile:()=> (picker as any).reconcileShortPickPhantomStockAndHold({
+        reconcile:()=> (picker as any).recordShortPickDiscrepancyAndHold({
           ...params,commandKey:key,beforeItem:prepared.before_item,item:committed.item,order,inventoryCtx,
         }),
         queue:()=> (picker as any).queueShortPickReplen({
@@ -770,14 +772,111 @@ suite("picker stock observations with actual WMS admission and inventory quantit
       await short.queue();
       expect(short.replenishment.ensureQueuedReplenForShortPick).not.toHaveBeenCalled();
     });
-    it("preserves normal short-pick zeroing and replenishment for its own eligible assigned bin",async()=>{
+    it("preserves reserved and unreserved physical stock for a line-only short and still queues replenishment",async()=>{
       const short=await prepareShortPick(100);
+      const before=await context.state();
       await short.reconcile();
+      expect(await context.state()).toEqual(before);
       expect((await context.pool.query("SELECT variant_qty,reserved_qty FROM inventory.inventory_levels WHERE id=10")).rows[0])
-        .toEqual({variant_qty:3,reserved_qty:3});
+        .toEqual({variant_qty:20,reserved_qty:3});
+      expect(short.reservation.releaseOrderItemReservation).not.toHaveBeenCalled();
+      expect((await context.pool.query("SELECT status,location_codes,counted_bins FROM inventory.cycle_counts")).rows)
+        .toEqual([{status:"draft",location_codes:"PICK",counted_bins:0}]);
+      expect((await context.pool.query("SELECT COUNT(*)::int AS n FROM inventory.cycle_count_items")).rows[0].n).toBe(0);
+      expect(short.inventoryCtx.resolution).toMatchObject({autoResolved:false,reviewRequired:true,code:"short_pick_bin_count_queued"});
+      const review=(await context.pool.query("SELECT metadata,qty_delta FROM wms.picking_logs WHERE action_type='short_pick_bin_count_review'")).rows[0];
+      expect(review).toMatchObject({qty_delta:0,metadata:{observation:"line_shortage_not_physical_count",stockAdjustmentApplied:false,countStatus:"queued",systemQty:20}});
+      await short.reconcile();
+      expect((await context.pool.query("SELECT COUNT(*)::int AS n FROM inventory.cycle_counts")).rows[0].n).toBe(1);
+      expect((await context.pool.query("SELECT COUNT(*)::int AS n FROM wms.picking_logs WHERE action_type='short_pick_bin_count_review'")).rows[0].n).toBe(1);
       await short.queue();
       expect(short.replenishment.ensureQueuedReplenForShortPick).toHaveBeenCalledWith(101,100,"picker",
         expect.objectContaining({orderId:1,orderItemId:11,operationKey:short.key+":short-replen"}));
+    });
+    it("reports a failed draft insert as pending, preserves stock, and records the later queued result on retry",async()=>{
+      const short=await prepareShortPick(100);
+      const before=await context.state();
+      await context.pool.query(`CREATE FUNCTION inventory.fail_short_count() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture draft failed'; END $$;
+        CREATE TRIGGER fail_short_count BEFORE INSERT ON inventory.cycle_counts FOR EACH ROW EXECUTE FUNCTION inventory.fail_short_count()`);
+      await short.reconcile();
+      expect(short.inventoryCtx.resolution).toMatchObject({autoResolved:false,reviewRequired:true,code:"short_pick_bin_count_pending"});
+      expect(await context.state()).toEqual(before);
+      expect((await context.pool.query("SELECT COUNT(*)::int AS n FROM inventory.cycle_counts")).rows[0].n).toBe(0);
+      const reviews=async()=> (await context.pool.query("SELECT metadata,qty_delta FROM wms.picking_logs WHERE action_type='short_pick_bin_count_review' ORDER BY id")).rows;
+      expect(await reviews()).toEqual([expect.objectContaining({qty_delta:0,metadata:expect.objectContaining({stockAdjustmentApplied:false,countStatus:"pending",cycleCountId:null})})]);
+      await context.pool.query("DROP TRIGGER fail_short_count ON inventory.cycle_counts");
+      await short.reconcile();
+      expect(short.inventoryCtx.resolution.code).toBe("short_pick_bin_count_queued");
+      expect(await context.state()).toEqual(before);
+      expect(await reviews()).toEqual([
+        expect.objectContaining({qty_delta:0,metadata:expect.objectContaining({countStatus:"pending"})}),
+        expect.objectContaining({qty_delta:0,metadata:expect.objectContaining({countStatus:"queued",cycleCountId:expect.any(Number)})}),
+      ]);
+    });
+    it("leaves actual same-order sibling and newer unrelated claim resources and lot allocations untouched",async()=>{
+      await context.pool.query(`INSERT INTO wms.orders(id,order_number,warehouse_id,warehouse_status,on_hold) VALUES(2,'#OTHER',1,'ready',0);
+        INSERT INTO wms.order_items(id,order_id,sku,name,location,product_id,catalog_product_id,inventory_tracking,
+          quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping,unit_price_cents,paid_price_cents,total_price_cents,zone)
+        VALUES(12,1,'P5','Sibling','PICK',101,20,true,4,0,0,'pending',false,1,100,100,400,'P'),
+              (21,2,'P5','Other order','PICK',101,20,true,2,0,0,'pending',false,1,100,100,200,'P')`);
+      const claimOwner = new PostgresCanonicalClaimInventoryRepository();
+      await context.transaction(async client=>{
+        for (const [orderId, lines] of [[1,[[11,3],[12,4]]],[2,[[21,2]]]] as const) {
+          const key=`short-count-claim-${orderId}`;
+          const lineAllocations=lines.map(([id,qty])=>({lineKey:`order-item:${id}`,targetVariantId:101,plannedQty:String(qty)}));
+          const plan=claimPlanSchema.parse({requestKey:key,scope:{kind:"warehouse",warehouseId:1},status:"satisfied",
+            lines:lineAllocations.map(line=>({...line,requestedQty:line.plannedQty,shortfallQty:"0"})),
+            resourceClaims:lines.map(([id,qty])=>({lineKey:`order-item:${id}`,consumerOperationKey:null,warehouseId:1,
+              warehouseLocationId:100,inventoryLevelId:10,sourceVariantId:101,claimedQty:String(qty)})),
+            operations:[],fulfillmentGroups:[{groupKey:`${key}:1`,warehouseId:1,lineAllocations}],modelEvidence:[],blockers:[],snapshotFingerprint:"a".repeat(64)});
+          const hash=createHash("sha256").update(JSON.stringify(plan)).digest("hex");
+          const claimId=(await client.query(`INSERT INTO inventory.availability_claims(claim_key,order_id,revision,status,plan_status,scope_kind,scope_warehouse_id,
+            activation_run_id,runtime_authority_revision,request_hash,plan_hash,snapshot_fingerprint,request_payload,plan_payload,model_evidence,requested_by,reason,reserved_at)
+            SELECT $1,$2,1,'active','satisfied','warehouse',1,activation_run_id,revision,$3,$3,$4,$5,$5,'[]','picker','Fixture claim',$6
+            FROM inventory.availability_runtime_authority RETURNING id`,[key,orderId,hash,plan.snapshotFingerprint,JSON.stringify(plan),new Date(clock().getTime()+orderId*1000)])).rows[0].id;
+          for(const [itemId,qty] of lines){
+            const lineId=(await client.query(`INSERT INTO inventory.availability_claim_lines(claim_id,line_key,order_item_id,target_variant_id,requested_qty,planned_qty,shortfall_qty)
+              VALUES($1,$2,$3,101,$4,$4,0) RETURNING id`,[claimId,`order-item:${itemId}`,itemId,qty])).rows[0].id;
+            const resourceId=(await client.query(`INSERT INTO inventory.availability_claim_resources(claim_id,claim_line_id,warehouse_id,warehouse_location_id,inventory_level_id,source_variant_id,claimed_qty)
+              VALUES($1,$2,1,100,10,101,$3) RETURNING id`,[claimId,lineId,qty])).rows[0].id;
+            // The original line already owns three reserved units in verified opening.
+            // All extra reservations are posted by the actual canonical inventory owner.
+            if(itemId===11){
+              await client.query(`INSERT INTO inventory.availability_claim_lot_allocations(claim_id,claim_resource_id,inventory_lot_id,claimed_qty,unit_cost_mills,po_unit_cost_mills,packaging_unit_cost_mills,landed_unit_cost_mills)
+                VALUES($1,$2,4,3,5000,5000,0,0)`,[claimId,resourceId]);
+            }else{
+              const allocations=await claimOwner.reserveResource({client,commandKey:`${key}:${itemId}`,claimId:BigInt(claimId),claimResourceId:BigInt(resourceId),
+                inventoryLevelId:10,warehouseLocationId:100,sourceVariantId:101,claimedQty:qty,orderId,orderItemId:itemId,consumerOperationKey:null,actor:"fixture",occurredAt:clock()});
+              for(const lot of allocations) await client.query(`INSERT INTO inventory.availability_claim_lot_allocations(claim_id,claim_resource_id,inventory_lot_id,claimed_qty,unit_cost_mills,po_unit_cost_mills,packaging_unit_cost_mills,landed_unit_cost_mills)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,[claimId,resourceId,lot.inventoryLotId,lot.qty,lot.unitCostMills.toString(),lot.poUnitCostMills.toString(),lot.packagingUnitCostMills.toString(),lot.landedUnitCostMills.toString()]);
+            }
+          }
+        }
+      });
+      const short=await prepareShortPick(100);
+      const claims=async()=> (await context.pool.query(`SELECT
+        (SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM inventory.availability_claims c) AS claims,
+        (SELECT jsonb_agg(to_jsonb(l) ORDER BY id) FROM inventory.availability_claim_lines l) AS lines,
+        (SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM inventory.availability_claim_resources r) AS resources,
+        (SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM inventory.availability_claim_lot_allocations a) AS allocations`)).rows[0];
+      const before=await context.state(), beforeClaims=await claims();
+      expect(beforeClaims.resources).toHaveLength(3);
+      expect((await context.pool.query("SELECT variant_qty,reserved_qty FROM inventory.inventory_levels WHERE id=10")).rows[0]).toEqual({variant_qty:20,reserved_qty:9});
+      await short.reconcile(); await short.queue();
+      expect(await context.state()).toEqual(before);
+      expect(await claims()).toEqual(beforeClaims);
+      expect(short.reservation.releaseOrderItemReservation).not.toHaveBeenCalled();
+      expect(short.replenishment.ensureQueuedReplenForShortPick).toHaveBeenCalledOnce();
+      expect((await context.pool.query("SELECT status,location_codes,counted_bins FROM inventory.cycle_counts")).rows).toEqual([{status:"draft",location_codes:"PICK",counted_bins:0}]);
+    });
+    it("does not zero stock received after a short receipt but before its inventory follow-up",async()=>{
+      const short=await prepareShortPick(100);
+      await inventory.adjustInventory({commandKey:"fixture-late-stock",productVariantId:101,warehouseLocationId:100,qtyDelta:5,reason:"Independent receipt after short",userId:"counter"});
+      const before=await context.state();
+      await short.reconcile();
+      expect(await context.state()).toEqual(before);
+      expect((await context.pool.query("SELECT variant_qty,reserved_qty FROM inventory.inventory_levels WHERE id=10")).rows[0])
+        .toEqual({variant_qty:25,reserved_qty:3});
     });
     it.each(["inactive bin", "nonpickable bin", "inactive variant","wrong variant","changed sku","other warehouse","frozen bin"])("does not mutate or queue replenishment when the resolved source reports an %s",async(name)=>{
       const short=await prepareShortPick(100);

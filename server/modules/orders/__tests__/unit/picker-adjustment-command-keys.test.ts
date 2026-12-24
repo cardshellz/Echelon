@@ -27,10 +27,20 @@ describe("picker adjustment command keys", () => {
       "bin-count-adjustment",
       "found-on-shelf-adjustment",
       "found-on-shelf-adjustment",
-      "short-pick-phantom-adjustment",
     ]);
     const keyless = calls.filter((call) => !/commandKey\s*:/.test(call.args)).map((call) => call.line);
     expect(keyless).toEqual([]);
+  });
+
+  it("does not allow a line-only Short Pick to reintroduce a quantity or claim writer", () => {
+    const start=PICKING_SRC.indexOf("private async recordShortPickDiscrepancyAndHold(");
+    const end=PICKING_SRC.indexOf("async getReplenGuidance(",start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const shortFollowup=PICKING_SRC.slice(start,end);
+    expect(shortFollowup).toContain("queueDraftDiscrepancyCycleCount(");
+    expect(shortFollowup).not.toMatch(/adjustOrReconcileStock\(|\.adjustInventory\(|reconcileCycleCountInventory\(|releaseOrderItemReservation\(/);
+    expect(PICKING_SRC).not.toContain("short-pick-phantom-adjustment");
   });
 
   it("uses the picker command's own key, suffixed per operation", () => {
@@ -55,7 +65,7 @@ describe("picker adjustment command keys", () => {
     const keys = [
       pickerAdjustmentKey("found-on-shelf-adjustment", "  padded-key  ", {}),
       pickerAdjustmentKey("found-on-shelf-adjustment", "x".repeat(400), { orderItemId: 1 }),
-      pickerAdjustmentKey("short-pick-phantom-adjustment", "   ", { orderItemId: 1 }),
+      pickerAdjustmentKey("bin-count-adjustment", "   ", { orderItemId: 1 }),
       pickerAdjustmentKey("bin-count-adjustment", undefined, {}),
     ];
     for (const key of keys) {

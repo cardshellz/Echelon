@@ -62,7 +62,12 @@ test.beforeAll(async () => {
         setTimeout(()=>{
           let data=undefined,error=null;
           if(responseKind==='http_error') { error=new Error('No pickable location has stock'); handleError(error,request); }
-          else if(responseKind==='success' || responseKind==='untracked_success') {
+          else if(responseKind==='short_count_queued' || responseKind==='short_count_pending') {
+            data={item:{...confirmed.find(item=>item.id===request.itemId),pickedQuantity:request.pickedQuantity,status:'short'},inventory:{deducted:false,
+              resolution:{autoResolved:false,reviewRequired:true,code:responseKind==='short_count_queued'?'short_pick_bin_count_queued':'short_pick_bin_count_pending',
+                message:'Physical bin count required; no stock adjustment.'},replen:{triggered:true,taskStatus:'pending'}}};
+            handleSuccess(data);
+          } else if(responseKind==='success' || responseKind==='untracked_success') {
             data={
               item:{...confirmed.find(item=>item.id===request.itemId),pickedQuantity:request.pickedQuantity,status:request.status},
               inventory:{deducted:responseKind==='success',resolution:{autoResolved:false,reviewRequired:false},replen:{triggered:false}}
@@ -88,6 +93,7 @@ test.beforeAll(async () => {
         <button onClick={()=>handleListItemManualPickOne(0)}>manual</button>
         <button onClick={()=>handleListItemPickOne(0)}>scan</button>
         <button onClick={()=>handleListItemPickDirect(0,items[0].qty)}>all</button>
+        <button onClick={()=>updateItemMutation.mutate({itemId:items[0].id,status:'short',pickedQuantity:0,shortReason:'out_of_stock',pickMethod:'short'})}>Report Short Pick</button>
       </main>;
     }
     window.mount=props=>createRoot(document.getElementById('root')).render(<Harness {...props}/>);
@@ -139,6 +145,22 @@ test.beforeAll(async () => {
     bundle:true,write:false,platform:"browser",format:"iife",define:{"process.env.NODE_ENV":'"production"'}})).outputFiles[0].text;
 
 });
+
+for (const responseKind of ["short_count_queued", "short_count_pending"]) {
+  test(`${responseKind}: a committed Short Pick is not a rejected pick or a stock adjustment`, async ({ page }) => {
+    await page.setContent('<div id="root"></div>');
+    await page.addScriptTag({content:script});
+    await page.evaluate(responseKind=>(window as any).mount({responseKind,pickingMode:"single",items:[
+      {id:1,sku:"TEST",name:"Test item",location:"PICK",qty:3,picked:0,status:"pending",image:""},
+    ]}),responseKind);
+    await page.getByRole("button",{name:"Report Short Pick"}).click();
+    await expect.poll(()=>page.evaluate(()=>(window as any).readState().settled)).toBe(true);
+    const state=await page.evaluate(()=>(window as any).readState());
+    expect(state.orders[0].items[0]).toMatchObject({status:"short",picked:0});
+    expect(state.toasts.map((toast:any)=>toast.title)).toEqual(["Short Pick recorded; bin count required","Replen queued"]);
+    expect(state.toasts.every((toast:any)=>toast.variant!=="destructive")).toBe(true);
+  });
+}
 
 for (const responseKind of ["http_error", "legacy_rejection", "success", "untracked_success"]) {
   for (const count of [1, 4]) {

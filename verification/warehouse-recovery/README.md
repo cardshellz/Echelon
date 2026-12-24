@@ -356,8 +356,9 @@ variant, or wrong warehouse can authorize a stock follow-up. An older
 committed receipt can remain historically valid while its stock follow-up is
 skipped; both paths compare the current line to its committed short snapshot
 before applying follow-up work. Stale receipt skips happen before reservation
-release. Normal valid shorts still zero only the quantity the existing owner
-allows and queue the correct bin. Existing follow-up behavior for a genuinely
+release. At that verification step, normal valid shorts still zeroed the quantity the existing owner
+allowed and queued the correct bin; the later line-only count authority section
+supersedes the zeroing behavior. Existing follow-up behavior for a genuinely
 short order's shipment hold is unchanged.
 
 The bounded `ShortPickSource` model establishes source consistency **at
@@ -373,3 +374,50 @@ Remaining proof: races after source/current-line read and before the negative
 adjustment or spot-count commit, exact durable count basis, and canonical
 claim displacement selection (including another line/order's claims).
 No production or deployed handheld acceptance is established by this test.
+
+## Line-only shortage is not a physical count
+
+A new disposable PostgreSQL regression against the #2264 implementation showed
+that a status-only short on the correct current bin still set recorded inventory
+from 20 to 3 without a physical observation. If five independently received units
+arrived after the short receipt, the delayed follow-up set 25 to 3 and removed
+those five units from their new lot as well. The calculation also treated the
+entire open claim of the order as the shorted line, rather than the claim line.
+
+The short follow-up now records a nonfreezing draft bin-count request rather
+than inventing a physical count from reservations. It does not release the
+order's remaining claims or issue any independent stock adjustment. The existing
+short-replenishment queue still checks the designated source and is separate
+from physical count approval, and the existing shipment hold remains. A real
+supervisor count uses the normal cycle-count owner and its actual count and
+claim-displacement policy. A pending draft is not an approved count, a stock
+adjustment, or proof that a bin is empty. The picking log links the exact short
+command/line and the draft ID when available, and records no adjustment.
+The picker UI distinguishes a committed Short Pick needing count review from
+rejected progress and from a successfully corrected inventory variance.
+
+`ShortPickCountAuthority` explores a single status-only short, one possible
+independent receipt and delayed follow-up. It starts with 20 on hand, three
+units reserved by the shorted line, four by a sibling line, and two by another
+order. This bounded model concerns only the short follow-up, not the independent
+supervisor count, task execution, or subsequent reserve/release actions.
+
+| Configuration | Observed with TLC 1.8.0 |
+| --- | --- |
+| `ShortPickCountAuthority.cfg` | Pass; 8 generated / 6 distinct states |
+| `short-count-inferred.cfg` | `NoInventedCount` fails (exit 12) |
+| `short-count-fallback.cfg` | `NoInventedCount` fails (exit 12) |
+| `short-count-false-review.cfg` | `TruthfulReview` fails (exit 12) |
+
+The disposable owner tests create real quantity/lot balances and canonical
+claim resources for the same-SKU sibling and the newer unrelated order, then
+assert the exact claims, allocations, quantity journal and lots remain unchanged.
+The real draft request and picking log are persisted and sequential replay does
+not duplicate either. The fixture observes replenishment at its call boundary;
+actual designated-source execution is independently tested by the preceding
+replenishment suite. The browser callback tests verify that queued or unqueued
+count review is not shown as a failed pick or completed inventory adjustment.
+Remaining separate verification: latest command identity on equal-state ABA,
+atomic admission of replenishment against a current short, concurrent draft
+count deduplication, and deployed/handheld acceptance. No production stock or
+live provider was touched.

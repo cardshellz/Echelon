@@ -21,8 +21,6 @@ import { adjustOrReconcileStock, FreezeViolationError, type AdjustOrReconcileSto
 import {
   cancelShipmentBlockingReplenTasksForOrderInInventory,
   createDraftDiscrepancyCycleCountInInventory,
-  createInProgressShortPickSpotCountInInventory,
-  finalizeShortPickSpotCountInInventory,
 } from "../../inventory/cross-module-inventory-mutations.api";
 import {
   updateAutoFixedPickProductLocationInTx,
@@ -301,30 +299,6 @@ interface PickingReservationPort {
   ) => Promise<{
     released: number;
     failed: Array<{ sku: string; orderItemId: number; reason: string }>;
-  }>;
-  releaseOrderItemReservation?: (params: {
-    orderId: number;
-    orderItemId: number;
-    quantity: number;
-    sourceEventId: string;
-    reason: string;
-    userId?: string;
-    deferChannelSync?: boolean;
-  }) => Promise<unknown>;
-  reconcileCycleCountInventory?: (command: {
-    cycleCountId: number;
-    cycleCountItemId: number;
-    productVariantId: number;
-    warehouseLocationId: number;
-    countedQty: number;
-    reasonCode: string;
-    actor: string;
-    reason: string;
-  }) => Promise<{
-    quantityBefore: number;
-    quantityAfter: number;
-    quantityDelta: number;
-    displacedOrderIds: number[];
   }>;
 }
 
@@ -1520,12 +1494,12 @@ export class PickingUseCases {
     warehouseId?: number | null;
     locationCodes: readonly (string | null | undefined)[];
     createdBy?: string | null;
-  }): Promise<void> {
-    if (typeof (this.db as any)?.insert !== "function") return;
+  }): Promise<{ id: number; deduplicated: boolean } | null> {
+    if (typeof (this.db as any)?.insert !== "function") return null;
     const codes = params.locationCodes.filter((c): c is string => typeof c === "string" && c.trim().length > 0);
-    if (codes.length === 0) return;
+    if (codes.length === 0) return null;
     try {
-      await createDraftDiscrepancyCycleCountInInventory(this.db as any, {
+      return await createDraftDiscrepancyCycleCountInInventory(this.db as any, {
         name: params.name,
         description: params.description,
         warehouseId: params.warehouseId ?? null,
@@ -1537,6 +1511,7 @@ export class PickingUseCases {
         message: "[PickDiscrepancyCount] Failed to queue draft cycle count:",
         error: err?.message || err,
       });
+      return null;
     }
   }
 
@@ -3190,9 +3165,8 @@ export class PickingUseCases {
     const inventoryCtx: PickInventoryContext = emptyPickInventoryContext(item.sku);
 
     if (item.inventoryTracking !== false && item.status === "short" && beforeItem.status !== "short") {
-      await this.reconcileShortPickPhantomStockAndHold({
+      await this.recordShortPickDiscrepancyAndHold({
         item,
-        beforeItem,
         order,
         warehouseLocationId,
         shortReason,
@@ -3507,8 +3481,8 @@ export class PickingUseCases {
   }
 
   /** A delayed committed short is evidence of prior work, not authority to
-   * release a reopened line's reservations or choose its current stock.
-   * This early check does not replace the physical owner's commit-time locks. */
+   * choose a reopened line's bin or initiate replenishment. This early check
+   * does not replace the task owner's commit-time locks. */
   private async isShortPickFollowupCurrent(item: OrderItem, order: Order | undefined, commandKey?: string): Promise<boolean> {
     if (!commandKey) return true; // legacy synchronous internal path
     const current = await this.storage.getOrderItemById(item.id);
@@ -5067,9 +5041,8 @@ export class PickingUseCases {
       .map(item => withScanDisplay(item, scanDisplay)) });
   }
 
-  private async reconcileShortPickPhantomStockAndHold(params: {
+  private async recordShortPickDiscrepancyAndHold(params: {
     item: OrderItem;
-    beforeItem: OrderItem;
     order: Order | undefined;
     warehouseLocationId?: number;
     shortReason?: string;
@@ -5079,180 +5052,80 @@ export class PickingUseCases {
     commandKey?: string;
     inventoryCtx: PickInventoryContext;
   }): Promise<void> {
-    const { item, order, warehouseLocationId, shortReason, userId, deviceType, sessionId, commandKey, inventoryCtx } = params;
+    const { item, order, warehouseLocationId, userId, deviceType, sessionId, commandKey, inventoryCtx } = params;
+    const shortReason = item.shortReason ?? params.shortReason;
     if (!await this.isShortPickFollowupCurrent(item, order, commandKey)) return;
-    const shortfallQty = Math.max(0, Number(item.quantity ?? 0) - Number(item.pickedQuantity ?? 0));
-
-    // 1. Release this shorted order item's remaining open reservation first so
-    //    `reserved_qty` on this order never blocks zeroing phantom pick-bin stock.
-    if (shortfallQty > 0 && this.reservation?.releaseOrderItemReservation) {
-      try {
-        await this.reservation.releaseOrderItemReservation({
-          orderId: item.orderId,
-          orderItemId: item.id,
-          quantity: shortfallQty,
-          sourceEventId: commandKey
-            ? `${commandKey}:short-release`
-            : `short-pick:${item.orderId}:${item.id}:${item.pickedQuantity}`,
-          reason: `short_pick_release:${shortReason || "out_of_stock"}`,
-          userId,
-          deferChannelSync: true,
-        });
-      } catch (releaseErr: any) {
-        platformLogger.warn("orders.picking_use_cases", {
-          message: `[ShortPick] Failed to release shorted reservation for order=${item.orderId} item=${item.id}:`,
-          error: releaseErr?.message || releaseErr,
-        });
-      }
-    }
-
-    // 2. Zero unreserved phantom stock in the pick bin when shortage indicates missing stock (`2=A`).
-    const shouldZeroBin =
-      !shortReason || !["damaged", "wrong_item"].includes(shortReason.toLowerCase());
-    if (
-      shouldZeroBin &&
-      item.sku &&
-      typeof this.inventoryCore?.getLevel === "function" &&
-      typeof this.inventoryCore?.adjustInventory === "function"
-    ) {
+    // A line shortage is not a physical count of the assigned bin. The old
+    // follow-up inferred a count from open reservations (including sibling
+    // lines), potentially deleting legitimate stock received after the short.
+    // Do not change quantities or release claims here. Keep the order's
+    // custody with the actual owner and request a separate physical count.
+    // The short-pick replenishment path independently queues from the
+    // designated source, even if recorded stock is still above zero.
+    const shouldReviewBin = !shortReason || !["damaged", "wrong_item"].includes(shortReason.toLowerCase());
+    if (shouldReviewBin && item.sku && typeof this.inventoryCore?.getLevel === "function") {
       try {
         const source = await this.resolveShortPickTarget(item, order, warehouseLocationId);
         if (source) {
           const { variant, pickLocation } = source;
           const level = await this.inventoryCore.getLevel(variant.id, pickLocation.id);
-          const systemQtyBefore = Number(level?.variantQty ?? 0);
-          const totalReservedQty = Math.max(0, Number(level?.reservedQty ?? 0));
-
-          // Under Canonical Authority, `releaseOrderItemReservation` is unsupported,
-          // so this shorted order's own active claim may still hold part of `totalReservedQty`
-          // on `pickLocation`. Read this shorted order's open claim qty on this bin so
-          // `reconcileCycleCountInventory` can atomically displace it and zero phantom stock!
-          let thisOrderOpenClaimQty = 0;
-          if (totalReservedQty > 0 && typeof this.db?.execute === "function") {
-            try {
-              const claimReg = await this.db.execute(
-                sql`SELECT to_regclass('inventory.availability_claims') AS reg`,
-              );
-              if ((claimReg?.rows?.[0] as any)?.reg) {
-                const openRes = await this.db.execute(sql`
-                  SELECT COALESCE(SUM(
-                    GREATEST(cr.claimed_qty - cr.released_qty - cr.consumed_qty - cr.picked_qty, 0)
-                  ), 0)::int AS open_qty
-                  FROM inventory.availability_claims c
-                  JOIN inventory.availability_claim_resources cr ON cr.claim_id = c.id
-                  WHERE c.order_id = ${item.orderId}
-                    AND c.status = 'active'
-                    AND cr.warehouse_location_id = ${pickLocation.id}
-                    AND cr.source_variant_id = ${variant.id}
-                `);
-                thisOrderOpenClaimQty = Math.max(0, Number((openRes?.rows?.[0] as any)?.open_qty ?? 0));
-              }
-            } catch {
-              thisOrderOpenClaimQty = 0;
-            }
-          }
-
-          const otherOrdersReservedQty = Math.max(0, totalReservedQty - thisOrderOpenClaimQty);
-          const phantomQty = Math.max(0, systemQtyBefore - otherOrdersReservedQty);
-          if (phantomQty > 0) {
-            const reasonMsg =
-              `short_pick_zeroed: Picker reported short pick (${shortReason || "out_of_stock"}) ` +
-              `for order ${order?.orderNumber || item.orderId} at ${pickLocation.code}; zeroed ${phantomQty} phantom unit(s).`;
-
-            let reconciledViaCanonicalSpotCount = false;
-            if (
-              thisOrderOpenClaimQty > 0 &&
-              this.reservation?.reconcileCycleCountInventory &&
-              typeof (this.db as any)?.insert === "function" &&
-              typeof this.db?.execute === "function"
-            ) {
-              const spotCount = await createInProgressShortPickSpotCountInInventory(this.db as any, {
-                name: `Short-pick zero: ${variant.sku} @ ${pickLocation.code}`,
-                description: reasonMsg,
-                warehouseId: pickLocation.warehouseId ?? order?.warehouseId ?? null,
-                warehouseLocationId: pickLocation.id,
-                locationCode: pickLocation.code,
-                productVariantId: variant.id,
-                productId: variant.productId ?? null,
-                sku: item.sku,
-                expectedQty: systemQtyBefore,
-                countedQty: otherOrdersReservedQty,
-                varianceReason: "short_pick_out_of_stock",
-                varianceNotes: reasonMsg,
-                actor: userId,
-              });
-              if (spotCount) {
-                await this.reservation.reconcileCycleCountInventory({
-                  cycleCountId: spotCount.cycleCountId,
-                  cycleCountItemId: spotCount.cycleCountItemId,
-                  productVariantId: variant.id,
-                  warehouseLocationId: pickLocation.id,
-                  countedQty: otherOrdersReservedQty,
-                  reasonCode: "short_pick_out_of_stock",
-                  actor: canonicalPickerActor(userId),
-                  reason: reasonMsg,
-                });
-                await finalizeShortPickSpotCountInInventory(this.db as any, spotCount.cycleCountId).catch(() => {});
-                reconciledViaCanonicalSpotCount = true;
-              }
-            }
-
-            if (!reconciledViaCanonicalSpotCount) {
-              const safeUnreservedPhantom = Math.max(0, systemQtyBefore - totalReservedQty);
-              if (safeUnreservedPhantom > 0) {
-                await adjustOrReconcileStock(this.inventoryCore, {
-                  productVariantId: variant.id,
-                  warehouseLocationId: pickLocation.id,
-                  qtyDelta: -safeUnreservedPhantom,
-                  reason: reasonMsg,
-                  userId,
-                  commandKey: pickerAdjustmentKey("short-pick-phantom-adjustment", commandKey, {
-                    orderItemId: item.id,
-                    productVariantId: variant.id,
-                    warehouseLocationId: pickLocation.id,
-                    qtyDelta: -safeUnreservedPhantom,
-                    systemQtyBefore,
-                  }),
-                });
-              }
-            }
-
-            const afterLevel = await this.inventoryCore.getLevel(variant.id, pickLocation.id);
+          const systemQty = Number(level?.variantQty ?? 0);
+          if (systemQty > 0) {
+            const message = `Short Pick reported for ${item.sku} at ${pickLocation.code}; system shows ${systemQty}. `
+              + "A physical bin count is required before changing stock.";
+            const count = await this.queueDraftDiscrepancyCycleCount({
+              name: `Short-pick bin check: ${variant.sku}`,
+              description: `${message} Order ${order?.orderNumber || item.orderId}, item ${item.id}.`,
+              warehouseId: pickLocation.warehouseId ?? order?.warehouseId ?? null,
+              locationCodes: [pickLocation.code],
+              createdBy: userId,
+            });
+            const code = count ? "short_pick_bin_count_queued" : "short_pick_bin_count_pending";
             inventoryCtx.locationId = pickLocation.id;
             inventoryCtx.locationCode = pickLocation.code;
-            inventoryCtx.systemQtyAfter = Number(afterLevel?.variantQty ?? (systemQtyBefore - phantomQty));
+            inventoryCtx.systemQtyAfter = systemQty;
             inventoryCtx.resolution = {
-              autoResolved: true,
-              code: "picker_confirmed_bin_shortage",
+              autoResolved: false,
+              code,
               reviewRequired: true,
               pickerBlocking: false,
               shipmentBlocking: false,
-              message: reasonMsg,
+              message: count ? `${message} Bin count queued.` : `${message} Bin count has not been queued.`,
             };
-            await this.recordInlineInventoryReview({
-              item,
-              order,
-              commandKey: commandKey ? `${commandKey}:short-zero` : undefined,
-              productVariantId: variant.id,
-              locationId: pickLocation.id,
+            // This is an observation of the system's recorded balance, NOT a
+            // verified count or a committed adjustment. Keep the distinction
+            // machine readable even if the same bin already has a draft.
+            const log = {
+              actionType: "short_pick_bin_count_review",
+              pickerId: userId || undefined,
+              orderId: item.orderId,
+              orderNumber: order?.orderNumber,
+              orderItemId: item.id,
+              productId: item.productId,
+              sku: item.sku,
+              itemName: item.name,
               locationCode: pickLocation.code,
-              resolution: {
-                code: "picker_confirmed_bin_shortage",
-                adjustment: -phantomQty,
-                systemQtyBefore,
-                pickedQty: Math.max(1, Number(item.pickedQuantity ?? 0) || 1),
-                message: reasonMsg,
-              },
-              userId,
-              deviceType,
+              qtyBefore: item.pickedQuantity ?? 0,
+              qtyAfter: item.pickedQuantity ?? 0,
+              qtyDelta: 0,
+              reason: inventoryCtx.resolution.message,
+              deviceType: deviceType || "desktop",
               sessionId,
-            }).catch(() => {});
-
-            if (this.channelSync) {
-              await this.channelSync
-                .queueSyncAfterInventoryChange(variant.id)
-                .catch(() => {});
-            }
+              pickMethod: "short",
+              metadata: {
+                pickingCommandKey: commandKey,
+                observation: "line_shortage_not_physical_count",
+                stockAdjustmentApplied: false,
+                countStatus: count ? "queued" : "pending",
+                cycleCountId: count?.id ?? null,
+                countDeduplicated: count?.deduplicated ?? false,
+                warehouseLocationId: pickLocation.id,
+                productVariantId: variant.id,
+                systemQty,
+              },
+            };
+            if (commandKey) await createPickingCommandLog(this.db as any, `${commandKey}:short-count-review:${count ? "queued" : "pending"}`, log);
+            else await this.storage.createPickingLog(log);
           }
 
           // If Echelon thought a Reserve source bin still had cases when the picker
@@ -5278,15 +5151,15 @@ export class PickingUseCases {
             });
           }
         }
-      } catch (zeroErr: any) {
+      } catch (reviewErr: any) {
         platformLogger.warn("orders.picking_use_cases", {
-          message: `[ShortPick] Failed to zero phantom stock for item=${item.id} sku=${item.sku}:`,
-          error: zeroErr?.message || zeroErr,
+          message: `[ShortPick] Failed to request bin discrepancy review for item=${item.id} sku=${item.sku}:`,
+          error: reviewErr?.message || reviewErr,
         });
       }
     }
 
-    // 3. Place ShipStation Hold on the shorted exception order (`2=A`).
+    // Place ShipStation Hold on the shorted exception order (`2=A`).
     if (typeof this.db?.execute === "function" && typeof this.db?.insert === "function") {
       await enqueueShipStationHoldSyncRetry(
         this.db,

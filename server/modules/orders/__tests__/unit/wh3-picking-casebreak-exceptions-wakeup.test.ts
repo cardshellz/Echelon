@@ -193,9 +193,9 @@ describe("WH-3: Picking, 1-Click Case-Break, Found-on-Shelf, Short Pick, Excepti
     );
   });
 
-  it("zeroes unreserved phantom stock on Short Pick while respecting other orders' reservations and holds ShipStation (2=A)", async () => {
+  it("requests a count without changing stock or reservations on Short Pick and holds ShipStation (2=A)", async () => {
     const pickLocation = { id: 1, code: "A-01", warehouseId: 1, isPickable: 1, isActive: 1, locationType:"pick", cycleCountFreezeId: null };
-    // Bin has 5 phantom units total, 2 of which are reserved by another order -> should zero 3 phantom units!
+    // Recorded stock contains mixed reservations; a line shortage is not a physical count.
     const binState = { variantQty: 5, reservedQty: 4 };
     const reservation = {
       releaseOrderReservation: vi.fn(async () => ({ released: 0, failed: [] })),
@@ -278,23 +278,12 @@ describe("WH-3: Picking, 1-Click Case-Break, Found-on-Shelf, Short Pick, Excepti
     });
 
     expect(res.success).toBe(true);
-    expect(reservation.releaseOrderItemReservation).toHaveBeenCalledWith(
-      expect.objectContaining({
-        orderId: 900,
-        orderItemId: 500,
-        quantity: 2,
-      }),
-    );
-    expect(inventoryCore.adjustInventory).toHaveBeenCalledWith(
-      expect.objectContaining({
-        productVariantId: 100,
-        warehouseLocationId: 1,
-        qtyDelta: -3,
-        reason: expect.stringContaining("short_pick_zeroed:"),
-      }),
-    );
-    expect(binState.variantQty).toBe(2);
-    expect(channelSync.queueSyncAfterInventoryChange).toHaveBeenCalledWith(100);
+    expect(reservation.releaseOrderItemReservation).not.toHaveBeenCalled();
+    expect(inventoryCore.adjustInventory).not.toHaveBeenCalled();
+    expect(binState).toEqual({ variantQty: 5, reservedQty: 4 });
+    expect(channelSync.queueSyncAfterInventoryChange).not.toHaveBeenCalled();
+    expect(insertedRetries).toContainEqual(expect.objectContaining({status:"draft",locationCodes:"A-01"}));
+    expect(res.inventory.resolution).toMatchObject({ autoResolved:false,reviewRequired:true,code:"short_pick_bin_count_pending" });
     expect(insertedRetries).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
