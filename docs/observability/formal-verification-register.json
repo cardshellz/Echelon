@@ -369,6 +369,28 @@
             }
           ],
           "remainingProof": "Connected cartonization, service selection, actual carrier label cost and provider cancellation reconciliation; no label purchase merely to test."
+        },
+        {
+          "invariant": "Prepared carton plans cannot supersede a newer WMS quantity or publish when held, edit-owned or terminal; concurrent equivalent requests reuse one plan, including exact measured outer dimensions.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/cartonization/__tests__/integration/current-pack-plan.integration.test.ts",
+              "caseName": "does not allow an old prepared plan to supersede a newer order quantity"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/cartonization/__tests__/integration/current-pack-plan.integration.test.ts",
+              "caseName": "concurrent identical plans converge on one active owner and one parcel set"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/pack-plan/CurrentPackPlan.tla",
+              "configuration": "verification/pack-plan/CurrentPackPlan.cfg",
+              "caseName": "NoStaleCommit"
+            }
+          ],
+          "remainingProof": "Packing UI remains non-live; complete warehouse-scoped API access, shipment-specific cartons and actual parcel confirmation with current owner evidence before connected packing acceptance."
         }
       ]
     },
