@@ -8,6 +8,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useAuth } from "@/lib/auth";
 import { compareObserverRevisions, type TechnicalAuditCatalog, type TechnicalAuditRuntime } from "@shared/types/technical-audit";
+import type { ShortPickReviewEvidence } from "@shared/types/short-pick-review-evidence";
 import { AuditReadError, auditLane } from "./technicalAuditExport";
 
 async function read<T>(url: string): Promise<T> {
@@ -26,6 +27,7 @@ type PickingEvidence = {
     operationId: string; commandState: string; stockEvidence: string; followupState: string;
   }[];
   replenishment: unknown[]; replenTriggers: unknown[];
+  shortPickCountReviews?: ShortPickReviewEvidence[];
   foundStockAdjustments?: {operationId:string;transactionId:number;orderItemId:number;variantId:number;locationId:number;
     quantityDelta:number;quantityBefore:number;quantityAfter:number;quantityReceiptLinked:boolean;voided:boolean}[];
 };
@@ -148,6 +150,10 @@ export default function TechnicalAuditPanel() {
           <p className="text-xs text-muted-foreground">{Object.entries(picking.data.coverage).map(([k,v]) => `${k}: ${v}`).join(" · ")}</p>
           {picking.data.commands.map(command => <div key={command.operationId} className="rounded-md border p-2 text-sm break-all">{command.operationId} · {command.commandState} · {command.stockEvidence} · {command.followupState}</div>)}
           {picking.data.foundStockAdjustments?.map(adjustment=><div key={adjustment.transactionId} className="rounded-md border p-2 text-sm break-all">Found-stock adjustment {adjustment.transactionId} · {adjustment.operationId} · variant {adjustment.variantId} · bin {adjustment.locationId} · {adjustment.quantityBefore} → {adjustment.quantityAfter} (+{adjustment.quantityDelta}) · {adjustment.voided ? "Voided" : adjustment.quantityReceiptLinked ? "Quantity receipt linked" : "Receipt link unverified"}</div>)}
+          {picking.data.shortPickCountReviews?.map(review=><div key={review.logId} className="rounded-md border p-2 text-sm break-all">
+            Short Pick count review · {review.operationId} · variant {review.variantId} · bin {review.locationId} · recorded system quantity {review.systemQtyAtReview} · {review.countRequestStatusAtReview === "queued" ? `Count ${review.cycleCountId} requested` : "Count not queued at review"} · No physical count or stock adjustment recorded by this review · {review.recordedAt}
+          </div>)}
+          {picking.data.shortPickCountReviews && picking.data.shortPickCountReviews.length > 0 && <p className="text-xs text-muted-foreground">Count request status is historical; this snapshot does not verify the current cycle count status or other stock movements.</p>}
           {picking.data.commands.length === 0 && <p className="text-sm text-muted-foreground">No retained command evidence; not proof of no stock activity.</p>}</div>)}
         {canShip && (shipping.isFetching ? <p>Loading shipment review evidence…</p> : shipping.isError ? <p role="alert">Shipment evidence unavailable.</p> : shipping.data && <div className="space-y-1"><h3 className="font-medium">Shipment review</h3>
           <p className="text-sm">{shipping.data.order ? `${shipping.data.order.status} · manual hold ${shipping.data.order.manualHold ? "yes" : "no"} · edit lock ${shipping.data.order.editLocked ? "yes" : "no"}` : "Order not found"}</p>

@@ -29,7 +29,8 @@ async function mount(page: Page, technical: boolean) {
         overflowAttempts:0,logBackpressureSkips:0,recentNonSuccess:[{kind:"http",name:"POST /api/picking/orders/:id/claim",correlationId:"00000000-0000-4000-8000-000000000001",outcome:"rejected",status:409,durationMs:4,observedAt:"2026-12-22T00:00:00Z"}]},
       "/api/operations/diagnostics/picking/212875": {observedAt:"2026-12-22T00:00:00Z",coverage:{legacy:"not_covered"},commands:[{operationId:"operation-1",commandState:"committed",stockEvidence:"canonical_movements",followupState:"pending"},
         {operationId:"operation-stock",commandState:"not_committed_as_of_snapshot",stockEvidence:"not_covered",followupState:"not_started_or_unconfirmed"}],replenishment:[],replenTriggers:[],
-        foundStockAdjustments:[{operationId:"operation-stock",transactionId:44,orderItemId:1,variantId:2,locationId:3,quantityDelta:2,quantityBefore:20,quantityAfter:22,quantityReceiptLinked:true,voided:false}]},
+        foundStockAdjustments:[{operationId:"operation-stock",transactionId:44,orderItemId:1,variantId:2,locationId:3,quantityDelta:2,quantityBefore:20,quantityAfter:22,quantityReceiptLinked:true,voided:false}],
+        shortPickCountReviews:[{logId:45,operationId:"operation-1",orderItemId:1,variantId:2,locationId:3,systemQtyAtReview:25,observation:"line_shortage_not_physical_count",stockAdjustmentApplied:false,countRequestStatusAtReview:"queued",cycleCountId:17,countDeduplicated:false,recordedAt:"2026-12-22T00:00:00Z"}]},
       "/api/oms/ops/wms-orders/212875/shipment-review": {found:true,order:{status:"ready",manualHold:false,editLocked:true},shipments:[{id:300,status:"queued",held:false,requiresReview:true,reviewReason:"shipstation_push_retry_exhausted",shippingEngine:"shipstation",hasTracking:false,hasShipped:false}],truncated:false},
     };
     return route.fulfill({json:payloads[path] ?? []});
@@ -49,11 +50,18 @@ test("Control Tower exposes read-only source map, request evidence and exact ord
   await page.getByLabel("WMS order ID").fill("212875");
   await page.getByRole("button",{name:"Inspect order"}).click();
   await expect(page.getByText("shipstation_push_retry_exhausted",{exact:false})).toBeVisible();
-  await expect(page.getByText("operation-1",{exact:false})).toBeVisible();
+  await expect(page.getByText("operation-1 · committed · canonical_movements · pending",{exact:true})).toBeVisible();
   await expect(page.getByText("operation-stock · not_committed_as_of_snapshot",{exact:false})).toBeVisible();
   await expect(page.getByText("Found-stock adjustment 44",{exact:false})).toContainText("20 → 22 (+2)");
+  const shortReview=page.getByText("Short Pick count review",{exact:false});
+  await expect(shortReview).toContainText("recorded system quantity 25");
+  await expect(shortReview).toContainText("Count 17 requested");
+  await expect(shortReview).toContainText("No physical count or stock adjustment recorded by this review");
+  await expect(page.getByText("Count request status is historical",{exact:false})).toBeVisible();
   await expect(page.getByRole("button",{name:"Download AI evidence (JSON)"})).toBeEnabled();
-  expect((await downloadedEvidence(page)).orderEvidence.picking.data.foundStockAdjustments[0]).toMatchObject({transactionId:44,quantityReceiptLinked:true});
+  const evidence=(await downloadedEvidence(page)).orderEvidence.picking.data;
+  expect(evidence.foundStockAdjustments[0]).toMatchObject({transactionId:44,quantityReceiptLinked:true});
+  expect(evidence.shortPickCountReviews[0]).toMatchObject({logId:45,systemQtyAtReview:25,countRequestStatusAtReview:"queued",cycleCountId:17,stockAdjustmentApplied:false});
   expect(state.writes).toEqual([]);
 });
 

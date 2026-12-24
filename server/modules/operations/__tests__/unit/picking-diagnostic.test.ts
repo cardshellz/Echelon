@@ -42,6 +42,9 @@ describe("receipt-first picking diagnostics", () => {
         return { rows: [movement] };
       }
       if (sql.includes("FROM inventory.replen_trigger_receipts")) return { rows: [{ operationId, kind: "pre-replen", taskId: null, recordedAt: at }] };
+      if (sql.includes("FROM wms.picking_logs l")) return {rows:[{logId:42,operationId,orderItemId:11,variantId:5,locationId:4,
+        systemQtyAtReview:20,observation:"line_shortage_not_physical_count",stockAdjustmentApplied:false,
+        countRequestStatusAtReview:"queued",cycleCountId:8,countDeduplicated:false,recordedAt:at}]};
       if (sql.includes("FROM inventory.inventory_transactions t")) return { rows:[{operationId,transactionId:21,orderItemId:11,variantId:5,locationId:4,quantityDelta:2,quantityBefore:1,quantityAfter:3,quantityReceiptLinked:true,voided:false,occurredAt:at}] };
       return { rows: [] };
     });
@@ -56,6 +59,9 @@ describe("receipt-first picking diagnostics", () => {
     expect(value?.replenTriggers[0]).toMatchObject({ taskId: null, operationId,kind:"pre-replen" });
     expect(value?.foundStockAdjustments).toEqual([expect.objectContaining({transactionId:21,quantityReceiptLinked:true})]);
     expect(value?.coverage.historicalUnlinkedStockAdjustments).toBe("not_covered");
+    expect(value?.shortPickCountReviews).toEqual([expect.objectContaining({logId:42,operationId,systemQtyAtReview:20,
+      observation:"line_shortage_not_physical_count",stockAdjustmentApplied:false,countRequestStatusAtReview:"queued",cycleCountId:8})]);
+    expect(value?.coverage).toMatchObject({shortPickCountReviews:"bounded_snapshot",currentShortPickCycleCountStatus:"not_covered",historicalUnlinkedShortPickReviews:"not_covered"});
     expect(query.mock.calls[0][0]).toBe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     expect(query.mock.calls.at(-1)?.[0]).toBe("COMMIT");
     expect(query.mock.calls.map(c => c[0]).join("\n")).not.toMatch(/request_payload|unit_cost_mills|total_cost_mills|SELECT \*/);
