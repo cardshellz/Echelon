@@ -1,3 +1,4 @@
+import { withWritebackObserver } from "../fixtures/writeback-observer-db";
 import { describe, expect, it, vi } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { logger } from "../../../../platform/observability/logger";
@@ -218,7 +219,7 @@ describe("fulfillment-sweeper.scheduler", () => {
     };
     const authority = canonicalAuthority(vi.fn());
 
-    await runFulfillmentSweep(db, authority as any, { recover } as any);
+    await runFulfillmentSweep(withWritebackObserver(db), authority as any, { recover } as any);
 
     expect(recover).toHaveBeenCalledWith({
       mode: "execute",
@@ -288,7 +289,7 @@ describe("fulfillment-sweeper.scheduler", () => {
     const db = { execute };
     const authority = canonicalAuthority(ensureLegacyShipment);
 
-    await runFulfillmentSweep(db, authority as any);
+    await runFulfillmentSweep(withWritebackObserver(db), authority as any);
 
     expect(ensureLegacyShipment).toHaveBeenCalledTimes(2);
     expect(ensureLegacyShipment).toHaveBeenNthCalledWith(1, 101, {
@@ -305,6 +306,19 @@ describe("fulfillment-sweeper.scheduler", () => {
     expect(candidateQueries).toHaveLength(2);
     expect(candidateQueries[0]).toContain("make_interval(days");
     expect(candidateQueries[1]).not.toContain("make_interval(days");
+  });
+
+  it("hands off recent candidates even when the bounded historical scan fails, without claiming convergence", async () => {
+    const ensureLegacyShipment = vi.fn(async () => canonicalHandoffResult());
+    let scan = 0;
+    const execute = vi.fn(async (query: any) => {
+      if (!queryText(query).includes("FROM shipped_channel_shipments")) return { rows: [] };
+      if (++scan === 2) throw Object.assign(new Error("statement timeout"), { code: "57014" });
+      return { rows: [{ shipment_id: 101, provider: "ebay", pending_retry: false, dead_retry: false }] };
+    });
+    await expect(runFulfillmentSweep(withWritebackObserver({ execute }), canonicalAuthority(ensureLegacyShipment) as any))
+      .rejects.toThrow("Channel writeback candidate scan unavailable: historical");
+    expect(ensureLegacyShipment).toHaveBeenCalledWith(101, { executeImmediately: true, source: "fulfillment_sweeper" });
   });
 
   it("repushes a missing split shipment directly, including partially shipped orders", async () => {
@@ -330,7 +344,7 @@ describe("fulfillment-sweeper.scheduler", () => {
     };
     const authority = canonicalAuthority(ensureLegacyShipment);
 
-    await runFulfillmentSweep(db, authority as any);
+    await runFulfillmentSweep(withWritebackObserver(db), authority as any);
 
     expect(ensureLegacyShipment).toHaveBeenCalledWith(42, {
       executeImmediately: true,
@@ -357,7 +371,7 @@ describe("fulfillment-sweeper.scheduler", () => {
     };
     const authority = canonicalAuthority(ensureLegacyShipment);
 
-    await runFulfillmentSweep(db, authority as any);
+    await runFulfillmentSweep(withWritebackObserver(db), authority as any);
 
     expect(ensureLegacyShipment).toHaveBeenCalledTimes(1);
     expect(ensureLegacyShipment).toHaveBeenCalledWith(44, {
@@ -455,7 +469,7 @@ describe("fulfillment-sweeper.scheduler", () => {
     const db = { execute, insert };
     const authority = canonicalAuthority(ensureLegacyShipment);
 
-    await runFulfillmentSweep(db, authority as any);
+    await runFulfillmentSweep(withWritebackObserver(db), authority as any);
 
     expect(ensureLegacyShipment).toHaveBeenCalledWith(45, {
       executeImmediately: true,
@@ -551,7 +565,7 @@ describe("dropship writeback catch-up", () => {
         { shipment_id: 5501, wms_order_id: 3301, oms_order_id: 1013417, order_number: "22039" },
       ]);
 
-      await runFulfillmentSweep(db, canonicalAuthority(ensureLegacyShipment) as any);
+      await runFulfillmentSweep(withWritebackObserver(db), canonicalAuthority(ensureLegacyShipment) as any);
 
       expect(ensureLegacyShipment).toHaveBeenCalledTimes(1);
       expect(ensureLegacyShipment).toHaveBeenCalledWith(5501, {
@@ -585,7 +599,7 @@ describe("dropship writeback catch-up", () => {
         return { rows: [] };
       });
 
-      await runFulfillmentSweep({ execute }, canonicalAuthority(ensureLegacyShipment) as any);
+      await runFulfillmentSweep(withWritebackObserver({ execute }), canonicalAuthority(ensureLegacyShipment) as any);
 
       expect(ensureLegacyShipment).toHaveBeenCalledWith(101, {
         executeImmediately: true,

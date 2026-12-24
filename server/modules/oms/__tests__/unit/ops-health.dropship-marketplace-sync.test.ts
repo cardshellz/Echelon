@@ -1,3 +1,4 @@
+import { withWritebackObserver } from "../fixtures/writeback-observer-db";
 import { describe, expect, it, vi } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { DROPSHIP_MARKETPLACE_SYNC_HEALTH_CHECKS } from "../../../dropship/marketplace-sync-health.api";
@@ -25,7 +26,7 @@ describe("ops-health :: Dropship eBay sync-back", () => {
       return { rows: [{ count: 0 }] };
     });
     try {
-      return { health: await getOmsOpsHealth({ execute }), execute };
+      return { health: await getOmsOpsHealth(withWritebackObserver({ execute })), execute };
     } finally {
       if (previous === undefined) delete process.env.DISABLE_SCHEDULERS;
       else process.env.DISABLE_SCHEDULERS = previous;

@@ -11,8 +11,8 @@ import {
   enqueueWmsShipmentCreateRetry,
 } from "./webhook-retry.worker";
 import {
-  findChannelWritebackCandidates,
-  getChannelWritebackHealth,
+  findBoundedChannelWritebackCandidates,
+  getBoundedChannelWritebackHealth,
 } from "./channel-writeback.service";
 import {
   handoffLegacyShipmentToChannelFulfillment,
@@ -647,9 +647,9 @@ export async function collectOmsFlowReconciliationIssues(db: any): Promise<OmsOp
       `,
     )),
     flowCheck("SHOPIFY_SHIPMENT_FULFILLMENT_NOT_PUSHED", (async () => {
-      const health = await getChannelWritebackHealth(
+      const health = await getBoundedChannelWritebackHealth(
         db,
-        { windowDays: 14, sampleLimit: 500 },
+        { windowDays: 14, sampleLimit: 10, provider: "shopify" },
       );
       const shopify = health.byProvider.find((entry) => entry.provider === "shopify");
       return {
@@ -1441,11 +1441,12 @@ async function autoQueueStaleTrackingPushRetries(
   const issue = issues.find((entry) => entry.code === "WMS_SHIPPED_TRACKING_NOT_CONFIRMED_PUSHED");
   if (!issue) return;
 
-  const candidates = await findChannelWritebackCandidates(db, {
+  const candidates = await findBoundedChannelWritebackCandidates(db, {
     minAgeMinutes: 10,
     maxAgeDays: 14,
     limit: AUTO_CHANNEL_WRITEBACK_RETRY_LIMIT,
     excludeRetryStates: true,
+    provider: "ebay",
   });
   let handedOff = 0;
   for (const row of candidates) {
@@ -1508,11 +1509,12 @@ async function autoQueueMissingShopifyFulfillmentRetries(
   const issue = issues.find((entry) => entry.code === "SHOPIFY_SHIPMENT_FULFILLMENT_NOT_PUSHED");
   if (!issue) return;
 
-  const candidates = await findChannelWritebackCandidates(db, {
+  const candidates = await findBoundedChannelWritebackCandidates(db, {
     minAgeMinutes: 10,
     maxAgeDays: 14,
     limit: AUTO_CHANNEL_WRITEBACK_RETRY_LIMIT,
     excludeRetryStates: true,
+    provider: "shopify",
   });
   let handedOff = 0;
   for (const row of candidates) {

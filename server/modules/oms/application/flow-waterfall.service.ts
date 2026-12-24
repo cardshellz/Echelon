@@ -29,7 +29,7 @@ import {
   SHIPPED_DROPSHIP_PACKAGE,
   dropshipTrackingNotSentCountSql,
   dropshipTrackingNotSentSampleSql,
-  getChannelWritebackHealth,
+  getBoundedChannelWritebackHealth,
   type ChannelWritebackHealth,
 } from "./channel-writeback.service";
 import {
@@ -141,7 +141,7 @@ export interface FlowWaterfall {
   sla: { breached: number; sample: any[] };
   issues: FlowIssue[];
   health: { generatedAt: string; status: "healthy" | "degraded" | "critical"; counts: { critical: number; warning: number; info: number } };
-  channelWriteback: ChannelWritebackHealth;
+  channelWriteback: ChannelWritebackHealth | null;
 }
 
 export type FlowReplayOutcome =
@@ -1539,11 +1539,16 @@ export async function getFlowWaterfall(db: any, opts: { windowDays?: number } = 
     }
     const issues = allIssues.filter((i) => i.count > 0);
     const channelWriteback = await withFlowQueryContext("channel_writeback_health", () => (
-      getChannelWritebackHealth(tx, {
+      getBoundedChannelWritebackHealth(tx, {
         windowDays,
         sampleLimit: 50,
-      })
-    ));
+      }, true)
+    )).catch(() => null);
+    if (!channelWriteback) issues.push({
+      code: "CHANNEL_WRITEBACK_HEALTH_UNAVAILABLE", kind: "stuck", severity: "critical", stage: "writeback",
+      count: 1, message: "Channel writeback evidence unavailable; counts are unknown.",
+      why: "The bounded observer failed; no missing/complete claim is made.", remediation: "CODE_FIX", replaySafe: false, sample: [],
+    });
     const counts = issues.reduce((a, i) => { (a as any)[i.severity] += i.count; return a; }, { critical: 0, warning: 0, info: 0 });
 
     // ---- dead-letter reason breakdown for the sidebar (from the same grouped pass) ----

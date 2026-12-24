@@ -7,7 +7,7 @@ import {
 import {
   dropshipTrackingNotSentCountSql,
   dropshipTrackingNotSentSampleSql,
-  getChannelWritebackHealth,
+  getBoundedChannelWritebackHealth,
   type ChannelWritebackHealth,
 } from "./channel-writeback.service";
 import { getOmsOpsAlertSchedulerHeartbeat } from "./oms-ops-alert-heartbeat";
@@ -86,7 +86,7 @@ export interface OmsOpsHealthSummary {
     info: number;
   };
   issues: OmsOpsIssue[];
-  channelWriteback: ChannelWritebackHealth;
+  channelWriteback: ChannelWritebackHealth | null;
 }
 
 function rows(result: any): any[] {
@@ -946,10 +946,10 @@ export async function getOmsOpsHealth(db: any): Promise<OmsOpsHealthSummary> {
     message: check.message,
     ...(await countAndSample(db, check.countSql, check.sampleSql)),
   })));
-  const channelWriteback = await getChannelWritebackHealth(db, {
+  const channelWriteback = await getBoundedChannelWritebackHealth(db, {
     windowDays: 14,
     sampleLimit: 50,
-  });
+  }).catch(() => null);
 
   const issues: OmsOpsIssue[] = [
     ...flowReconciliationIssues,
@@ -1205,13 +1205,16 @@ export async function getOmsOpsHealth(db: any): Promise<OmsOpsHealthSummary> {
     ...marketplaceSyncIssues,
     ...stockLinkIssues,
     ...quantityCatchupIssues,
-    issue({
+    ...(channelWriteback ? [issue({
       code: "CHANNEL_WRITEBACK_MASKED_SPLIT",
       severity: "critical",
       count: channelWriteback.masked,
       message: "A channel writeback is missing but another shipment made the order look complete.",
       sample: channelWriteback.exceptions.filter((row) => row.state === "masked"),
-    }),
+    })] : [issue({
+      code: "CHANNEL_WRITEBACK_HEALTH_UNAVAILABLE", severity: "critical", count: 1,
+      message: "Channel shipment writeback evidence is unavailable; counts are unknown.", sample: [],
+    })]),
   ].filter((entry) => entry.count > 0);
 
   const counts = issues.reduce(

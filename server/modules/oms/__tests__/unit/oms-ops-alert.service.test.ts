@@ -110,6 +110,24 @@ describe("oms-ops-alert.service", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  it("does not clear a prior masked shipment alert during an unavailable observation", async () => {
+    const fetchImpl = vi.fn(async () => new Response(null, { status: 204 }));
+    const masked = { code: "CHANNEL_WRITEBACK_MASKED_SPLIT", severity: "critical" as const, count: 1, message: "masked", sample: [] };
+    const unavailable = { code: "CHANNEL_WRITEBACK_HEALTH_UNAVAILABLE", severity: "critical" as const, count: 1, message: "unknown", sample: [] };
+    const send = (time: number, issues: OmsOpsHealthSummary["issues"], missing = false) =>
+      sendOmsOpsAlert(health({ generatedAt: new Date(time).toISOString(), issues,
+        ...(missing ? { channelWriteback: null } : {}) }), {
+        webhookUrl: "https://example.test/webhook", fetchImpl, nowMs: time, cooldownMs: 60_000,
+      });
+    expect((await send(1000, [masked])).sent).toBe(true);
+    expect((await send(2000, [unavailable], true)).sent).toBe(true);
+    await send(3000, [unavailable], true);
+    expect((await send(4000, [masked])).sent).toBe(false);
+    await send(5000, []);
+    await send(6000, []);
+    expect((await send(7000, [masked])).sent).toBe(true);
+  });
+
   it("sends a Discord-compatible payload for critical health", async () => {
     const fetchImpl = vi.fn(async () => ({ ok: true, status: 204 })) as unknown as typeof fetch;
 

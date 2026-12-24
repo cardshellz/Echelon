@@ -1,3 +1,4 @@
+import { withWritebackObserver } from "../fixtures/writeback-observer-db";
 import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -23,6 +24,18 @@ const OMS_SCHEMA_SRC = readFileSync(
 );
 
 describe("ops-health.service :: fulfillment alert severity", () => {
+  it("preserves unrelated health evidence when the bounded writeback observer fails", async () => {
+    const execute = vi.fn(async (_query: unknown) => ({ rows: [{ count: 0 }] }));
+    const health = await getOmsOpsHealth(withWritebackObserver({ execute }, () => {
+      throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+    }));
+    expect(health.channelWriteback).toBeNull();
+    expect(health.issues).toContainEqual(expect.objectContaining({ code: "CHANNEL_WRITEBACK_HEALTH_UNAVAILABLE", count: 1 }));
+    expect(health.issues).not.toContainEqual(expect.objectContaining({ code: "CHANNEL_WRITEBACK_MASKED_SPLIT" }));
+    expect(health.status).toBe("critical");
+    expect(execute).toHaveBeenCalled();
+  });
+
   it("treats stuck ShipStation push and missing tracking confirmation as critical", () => {
     expect(OPS_HEALTH_SRC).toMatch(
       /code: "SHIPMENT_NOT_PUSHED_TO_SHIPSTATION"[\s\S]*severity: "critical"/,
@@ -162,7 +175,7 @@ describe("ops-health.service :: issue mapping", () => {
     });
 
     try {
-      const health = await getOmsOpsHealth({ execute });
+      const health = await getOmsOpsHealth(withWritebackObserver({ execute }));
 
       const staleProcessing = health.issues.find((issue) => issue.code === "WEBHOOK_INBOX_STALE_PROCESSING");
       const staleDueRetry = health.issues.find((issue) => issue.code === "WEBHOOK_RETRY_STALE_DUE");
@@ -262,7 +275,7 @@ describe("ops-health.service :: issue mapping", () => {
     });
 
     try {
-      const health = await getOmsOpsHealth({ execute });
+      const health = await getOmsOpsHealth(withWritebackObserver({ execute }));
 
       expect(
         health.issues.find((issue) => issue.code === "WMS_ITEM_WITHOUT_OMS_AUTHORITY")?.sample,
@@ -313,7 +326,7 @@ describe("ops-health.service :: issue mapping", () => {
     });
 
     try {
-      const health = await getOmsOpsHealth({ execute });
+      const health = await getOmsOpsHealth(withWritebackObserver({ execute }));
 
       expect(
         health.issues.find((issue) => issue.code === "SHIPSTATION_ORDER_KEY_DUPLICATE")?.sample,
@@ -361,7 +374,7 @@ describe("ops-health.service :: dropship tracking not sent", () => {
       return { rows: [{ count: 0 }] };
     });
     try {
-      return { health: await getOmsOpsHealth({ execute }), execute };
+      return { health: await getOmsOpsHealth(withWritebackObserver({ execute })), execute };
     } finally {
       if (previousDisableSchedulers === undefined) {
         delete process.env.DISABLE_SCHEDULERS;

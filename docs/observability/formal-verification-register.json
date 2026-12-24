@@ -408,6 +408,27 @@
             }
           ],
           "remainingProof": "Verify exact provider request contents, commercial revision and edit/retry receipts using authorized connected provider evidence; no test shipment or repeat edit in production."
+        },
+        {
+          "invariant": "Channel fulfillment coverage is classified once per scoped shipment with exact current package and label lineage; provider repair selectors apply the provider before limiting candidates.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/shipping/__tests__/integration/package-allocation-ledger.repository.integration.test.ts",
+              "caseName": "classifies a scaled mixed evidence workload once with exact summaries and oldest samples"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/shipping/__tests__/integration/package-allocation-ledger.repository.integration.test.ts",
+              "caseName": "selects the younger eBay shipment behind 100 older Shopify shipments"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/shipping/__tests__/integration/package-allocation-ledger.repository.integration.test.ts",
+              "caseName": "selects the younger Shopify shipment behind 100 older eBay shipments"
+            }
+          ],
+          "remainingProof": "Confirm bounded performance and equivalent counts/samples on the exact deployed release and existing provider events; no forced shipment or replay."
         }
       ]
     },
@@ -774,6 +795,42 @@
             }
           ],
           "remainingProof": "Verify exact deployed operation evidence with independent authorized owner readback; persisted intent and receipt flags do not prove current provider acceptance or financial settlement."
+        },
+        {
+          "invariant": "A failed or timed-out writeback observer is unavailable rather than zero missing shipments. The database deadline preserves other health evidence and cannot clear a prior alert.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/shipping/__tests__/integration/package-allocation-ledger.repository.integration.test.ts",
+              "caseName": "rolls back the observer savepoint on a real PostgreSQL statement timeout"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/flow-waterfall.service.test.ts",
+              "caseName": "retains the other funnel results and labels timed-out writeback evidence unknown"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/ops-health.service.test.ts",
+              "caseName": "preserves unrelated health evidence when the bounded writeback observer fails"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/oms-ops-alert.service.test.ts",
+              "caseName": "does not clear a prior masked shipment alert during an unavailable observation"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/oms-flow-reconciliation.service.test.ts",
+              "caseName": "keeps reservation, short-claim and pick-correction repair progressing after writeback timeout"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/fulfillment-sweeper.scheduler.test.ts",
+              "caseName": "hands off recent candidates even when the bounded historical scan fails, without claiming convergence"
+            }
+          ],
+          "remainingProof": "Verify the exact deployed scheduler and dashboard observe a bounded partial lane during natural timeout, with unrelated recovery still progressing."
         }
       ]
     },

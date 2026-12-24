@@ -36,7 +36,7 @@ import {
 import { createFulfillmentPushService } from "../../../oms/application/fulfillment-push.service";
 import { createShopifyLabelLifecycleRepository } from "../../../oms/infrastructure/shopify-label-lifecycle.repository";
 import { createShopifyLabelLifecycleService } from "../../../oms/application/shopify-label-lifecycle.service";
-import { findChannelWritebackCandidates } from "../../../oms/application/channel-writeback.service";
+import { findChannelWritebackCandidates, findBoundedChannelWritebackCandidates, getBoundedChannelWritebackHealth } from "../../../oms/application/channel-writeback.service";
 import { sql } from "drizzle-orm";
 import { currentPushedShipmentItemQuantitySql } from "../../../oms/infrastructure/channel-fulfillment-package-coverage.sql";
 import { createChannelFulfillmentProjector } from "../../../oms/infrastructure/channel-fulfillment-projection.repository";
@@ -850,6 +850,58 @@ async function channelCommandWorkerTime(pool: Pool, currentTime: Date): Promise<
     "SELECT MAX(next_attempt_at) + INTERVAL '1 millisecond' AS due_at FROM oms.channel_fulfillment_pushes",
   );
   return new Date(Math.max(currentTime.getTime(), rows[0].due_at?.getTime() ?? currentTime.getTime()));
+}
+
+/** Deterministic synthetic scale, no provider or production documents. */
+async function seedWritebackWorkload(pool: Pool, count: number, olderProvider: "shopify" | "ebay", successful: boolean) {
+  const other = olderProvider === "shopify" ? "ebay" : "shopify";
+  await pool.query(`
+    INSERT INTO channels.channels(id,name,provider,status) OVERRIDING SYSTEM VALUE
+    VALUES (9001, 'writeback-majority', $1, 'active'), (9002, 'writeback-minority', $2, 'active')`, [olderProvider, other]);
+  await pool.query(`
+    INSERT INTO oms.oms_orders(id,external_order_id,channel_id,status,financial_status,ordered_at) OVERRIDING SYSTEM VALUE
+    SELECT 10000+n, 'synthetic-'||n, CASE WHEN n=$1 THEN 9002 ELSE 9001 END,
+      CASE WHEN n%5=0 THEN 'partially_shipped' ELSE 'shipped' END, 'paid', now()-interval '2 days'
+    FROM generate_series(1,$1::int) n`, [count]);
+  await pool.query(`
+    INSERT INTO oms.oms_order_lines(id,order_id,external_line_item_id,fulfillment_provider,paid_quantity,authority_fulfillable_quantity) OVERRIDING SYSTEM VALUE
+    SELECT id,id,'line-'||id,CASE WHEN channel_id=9001 THEN $1 ELSE $2 END,1,1 FROM oms.oms_orders WHERE id>10000`, [olderProvider, other]);
+  await pool.query(`
+    INSERT INTO wms.orders(id,order_number,source,oms_fulfillment_order_id) OVERRIDING SYSTEM VALUE
+    SELECT id::int,'synthetic-'||id,'oms',id::text FROM oms.oms_orders WHERE id>10000;
+    INSERT INTO wms.order_items(id,order_id,oms_order_line_id,sku,quantity,status) OVERRIDING SYSTEM VALUE
+    SELECT id,id,id,'SYNTHETIC',1,'completed' FROM wms.orders WHERE id>10000;
+    INSERT INTO wms.outbound_shipments(id,order_id,status,shipped_at,tracking_number,carrier) OVERRIDING SYSTEM VALUE
+    SELECT id,id,'shipped',now()-interval '2 days'+(id-10000)*interval '1 second','synthetic-'||id,'test' FROM wms.orders WHERE id>10000;
+    INSERT INTO wms.outbound_shipment_items(id,shipment_id,order_item_id,qty) OVERRIDING SYSTEM VALUE
+    SELECT id,id,id,1 FROM wms.orders WHERE id>10000;
+    INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id) OVERRIDING SYSTEM VALUE
+    SELECT id,'shipstation','synthetic-'||id FROM wms.orders WHERE id>10000;
+    INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,wms_order_item_id,legacy_wms_shipment_item_id,sku,quantity_shipped) OVERRIDING SYSTEM VALUE
+    SELECT id,id,id,id,'SYNTHETIC',1 FROM wms.orders WHERE id>10000;
+  `);
+  if (successful) {
+    await pool.query(`
+      INSERT INTO oms.oms_order_events(order_id,event_type,details)
+      SELECT o.id, CASE WHEN c.provider='ebay' THEN 'tracking_pushed' ELSE 'shopify_fulfillment_pushed' END,
+        jsonb_build_object('wmsShipmentId', CASE WHEN (o.id-10000)%3=0 THEN o.id ELSE -1 END,
+          'coverageVersion','2','writebackComplete','true','packageSignature','v2|'||o.id||':'||o.id||':1')
+      FROM oms.oms_orders o JOIN channels.channels c ON c.id=o.channel_id
+      WHERE o.id>10000 AND (o.id-10000)%3 IN (0,1);
+      INSERT INTO oms.channel_fulfillment_pushes(id,oms_order_id,physical_shipment_id,channel_provider,channel_fulfillment_scope_key,command_key,request_hash,tracking_number,carrier,push_status) OVERRIDING SYSTEM VALUE
+      SELECT o.id,o.id,o.id,c.provider,'synthetic','synthetic-'||o.id,repeat('a',64),'synthetic-'||o.id,'test','success'
+      FROM oms.oms_orders o JOIN channels.channels c ON c.id=o.channel_id
+      WHERE o.id>10000 AND (o.id-10000)%7=0;
+      INSERT INTO oms.channel_fulfillment_push_items(channel_fulfillment_push_id,physical_shipment_item_id,oms_order_line_id,quantity_pushed)
+      SELECT id,id,id,1 FROM oms.channel_fulfillment_pushes WHERE id>10000;
+      INSERT INTO oms.webhook_retry_queue(provider,topic,payload,status)
+      SELECT 'internal',CASE WHEN c.provider='ebay' THEN 'delayed_tracking_push' ELSE 'shopify_fulfillment_push' END,
+        jsonb_build_object('shipmentId',o.id),CASE WHEN (o.id-10000)%17=0 THEN 'dead' ELSE 'pending' END
+      FROM oms.oms_orders o JOIN channels.channels c ON c.id=o.channel_id
+      WHERE o.id>10000 AND (o.id-10000)%17 IN (0,1);
+    `);
+  }
+  await pool.query("ANALYZE");
 }
 
 describeWithDisposableDb("Package allocation ledger PostgreSQL guarantees", () => {
@@ -7247,4 +7299,63 @@ describeWithDisposableDb("Package allocation ledger PostgreSQL guarantees", () =
       commandIds: [commandId], limit: 1, now: due, leaseDurationMs: 60_000, leaseToken: "active-dropship",
     })).resolves.toEqual([expect.objectContaining({ id: commandId, channelProvider: "dropship" })]);
   });
+
+  // The scale fixture deliberately ANALYZEs bulk populations. Keep it after
+  // the existing exact index-plan cases, whose pristine fixture statistics
+  // must not be replaced by unrelated workload statistics.
+  async function verifyMinorityProvider(olderProvider: "shopify" | "ebay") {
+    await seedWritebackWorkload(pool, 101, olderProvider, false);
+    const minority = olderProvider === "shopify" ? "ebay" : "shopify";
+    const options = { minAgeMinutes: 10, maxAgeDays: 14, limit: 100, excludeRetryStates: true };
+    expect((await findChannelWritebackCandidates(getTestDb(), options)).every(row => row.provider === olderProvider)).toBe(true);
+    expect(await findBoundedChannelWritebackCandidates(getTestDb(), { ...options, provider: minority }))
+      .toEqual([expect.objectContaining({ shipment_id: 10101, provider: minority })]);
+  }
+  it("selects the younger eBay shipment behind 100 older Shopify shipments", () => verifyMinorityProvider("shopify"));
+  it("selects the younger Shopify shipment behind 100 older eBay shipments", () => verifyMinorityProvider("ebay"));
+
+  it("classifies a scaled mixed evidence workload once with exact summaries and oldest samples", async () => {
+    const count = 2400;
+    await seedWritebackWorkload(pool, count, "shopify", true);
+    const started = performance.now();
+    const observation = await getBoundedChannelWritebackHealth(getTestDb(), { windowDays: 14, sampleLimit: 50 });
+    const elapsed = performance.now() - started;
+    const expected = Array.from({ length: count }, (_, i) => i + 1);
+    const missing = expected.filter(n => n%3 !== 0 && n%7 !== 0);
+    const masked = missing.filter(n => n%3 === 1);
+    expect(observation).toMatchObject({
+      shipped: count, missing: missing.length, complete: count - missing.length,
+      masked: masked.length, partialOrders: missing.filter(n => n%5===0).length,
+      retrying: missing.filter(n => n%17===1).length, dead: missing.filter(n => n%17===0).length,
+    });
+    expect(observation.exceptions.map(row => row.shipment_id)).toEqual(missing.slice(0,50).map(n=>10000+n));
+    expect(observation.exceptions.every(row => typeof row.oms_order_id === "string" && row.shipped_at instanceof Date)).toBe(true);
+    expect(observation.exceptions.map(row=>row.state)).toEqual(missing.slice(0,50).map(n=>
+      n%17===0 ? "dead" : n%17===1 ? "retrying" : n%3===1 ? "masked" : n%5===0 ? "partial_order" : "missing"));
+    const scoped = await getBoundedChannelWritebackHealth(getTestDb(), { windowDays: 14, sampleLimit: 10, provider: "shopify" });
+    expect(scoped).toMatchObject({ shipped: count-1, missing: missing.filter(n=>n!==count).length });
+    expect(scoped.exceptions.map(row=>row.shipment_id)).toEqual(missing.slice(0,10).map(n=>10000+n));
+    console.info("writeback synthetic 2400 shipments elapsed_ms", Math.round(elapsed));
+  }, 30_000);
+
+  it("rolls back the observer savepoint on a real PostgreSQL statement timeout", async () => {
+    await getTestDb().transaction(async (tx) => {
+      await tx.execute(sql`SET TRANSACTION READ ONLY`);
+      // Force the observer to use a costly query without modifying production
+      // SQL or allowing an unbounded wait. The actual driver savepoint matters.
+      const original = tx.transaction.bind(tx);
+      const bounded = { transaction: (fn: (nested: any) => any) =>
+        original(async nested => fn({
+          execute: (query: any) => {
+            const text = JSON.stringify(query);
+            return text.includes("jsonb_agg(summary ORDER BY provider)")
+              ? nested.execute(sql`SELECT pg_sleep(6)`)
+              : nested.execute(query);
+          },
+        }))
+      };
+      await expect(getBoundedChannelWritebackHealth(bounded, {}, true)).rejects.toMatchObject({ code: "57014" });
+      expect((await tx.execute(sql`SELECT 1 AS alive`)).rows).toEqual([{ alive: 1 }]);
+    });
+  }, 10_000);
 });
