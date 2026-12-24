@@ -11,8 +11,8 @@ import "./shipping-labels.mjs";
 
 // Keep WMS assembly, OMS push, routing, serialization and the HTTP requester.
 // Substitute DB rows and mutations, the advisory lock and provider lookups.
-const { db, queued, resolved, rollup, completed } = vi.hoisted(() => ({
-  db: { execute: vi.fn(), transaction: vi.fn() },
+const { db, readSnapshot, queued, resolved, rollup, completed } = vi.hoisted(() => ({
+  db: { execute: vi.fn(), transaction: vi.fn() }, readSnapshot: { execute: vi.fn() },
   queued: vi.fn(), resolved: vi.fn(), rollup: vi.fn(), completed: vi.fn(),
 }));
 vi.mock("../../../server/db", () => ({ db }));
@@ -27,10 +27,11 @@ vi.mock("../../../server/modules/oms/application/shipstation-order-adoption", as
 }));
 vi.mock("../../../server/modules/cartonization/pack-plan.api", () => ({ maybeGetPackInstruction: async () => null }));
 vi.mock("../../../server/modules/orders/shipment-rollup-and-context.api", async () => ({
-  pushShipmentThroughEngine: (await import("../../../server/modules/orders/application/shipment-push-payload")).pushShipmentThroughEngine,
+  ...await import("../../../server/modules/orders/application/shipment-push-payload"),
   recomputeOrderStatusFromShipments: rollup,
 }));
-vi.mock("../../../server/modules/order-edits/oms-coordination.api", () => ({}));
+vi.mock("../../../server/modules/order-edits/oms-coordination.api", () =>
+  import("../../../server/modules/order-edits/domain/order-edit-error"));
 vi.mock("../../../server/modules/oms/application/channel-merchandise-dispatch.service", () => ({}));
 vi.mock("../../../server/modules/shipping/engine-and-reconcile.api", async () => ({
   ...await import("../../../server/modules/shipping/adapters/shipstation.adapter"),
@@ -87,10 +88,19 @@ function fixture(sink, {
   resolved.mockReset();
   rollup.mockReset();
   completed.mockReset();
-  db.transaction.mockReset().mockImplementation(async work => work({}));
+  db.transaction.mockReset().mockImplementation(async (work, config) => {
+    if (config !== undefined) {
+      // Current publication must read within one read-only transaction. The
+      // actual assembler runs against distinct fixture reads, not a mocked payload.
+      expect(config).toEqual({ isolationLevel: "repeatable read", accessMode: "read only" });
+      return work(readSnapshot);
+    }
+    return work({});
+  });
   db.execute.mockReset().mockRejectedValue(new Error("STAGE0_UNEXPECTED_WMS_QUERY"));
+  readSnapshot.execute.mockReset().mockRejectedValue(new Error("STAGE0_UNEXPECTED_SNAPSHOT_QUERY"));
   if (scheduled) db.execute.mockResolvedValueOnce({ rows: [{ id: 42 }] });
-  db.execute
+  const installSource = executor => executor
     .mockResolvedValueOnce({ rows: [{
       shipment_id: 42, shipment_status: "planned", held, requires_review: requiresReview,
       wms_order_id: 1, order_number: "STAGE0-1", order_placed_at: "2026-10-01T00:00:00Z",
@@ -103,8 +113,10 @@ function fixture(sink, {
     .mockResolvedValueOnce({ rows: [{
       order_item_id: 2, shipment_item_id: 3, sku: "STAGE0", name: "Fixture", qty: 1, unit_price_cents: 100,
     }] })
-    .mockResolvedValueOnce({ rows: [{ cnt: 1, order_shippable_qty: 1, non_shipping_total_cents: 0 }] })
-    .mockResolvedValueOnce({ rows: [] }) // No existing shipment link.
+    .mockResolvedValueOnce({ rows: [{ cnt: 1, order_shippable_qty: 1, non_shipping_total_cents: 0 }] });
+  installSource(db.execute);
+  installSource(readSnapshot.execute);
+  db.execute.mockResolvedValueOnce({ rows: [] }) // No existing shipment link.
     .mockResolvedValueOnce({ rows: [{ shipping_config: { shipstation: { storeId } } }] })
     .mockResolvedValueOnce({ rows: [{ shipping_config: { shipstation: { warehouseId } } }] });
   const apiRequest = createShipStationApiRequester({
@@ -118,14 +130,16 @@ function fixture(sink, {
 }
 
 function expectNoHandoff() {
-  expect(db.transaction).not.toHaveBeenCalled();
+  expect(db.transaction.mock.calls.filter(([,config]) => config === undefined)).toHaveLength(0);
   expect(queued).not.toHaveBeenCalled();
   expect(resolved).not.toHaveBeenCalled();
   expect(rollup).not.toHaveBeenCalled();
 }
 
 function expectOneHandoff() {
-  expect(db.transaction).toHaveBeenCalledTimes(1);
+  expect(db.transaction.mock.calls.filter(([,config]) => config === undefined)).toHaveLength(1);
+  expect(db.transaction.mock.calls.filter(([,config]) => config?.accessMode === "read only")).toHaveLength(1);
+  expect(readSnapshot.execute).toHaveBeenCalledTimes(3);
   expect(queued).toHaveBeenCalledExactlyOnceWith({}, expect.objectContaining({
     shipmentId: 42, shipstationOrderId: 901, orderKey,
   }));
