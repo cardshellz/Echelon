@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { readTestChangeEvidence, selectTestImpact } from "../../../scripts/ci/test-impact.mjs";
 import { selectPostgresTests, readPostgresImpactPlan, validatePostgresSelection, selectedPostgresShards } from "../../../scripts/ci/postgres-test-impact";
 import { POSTGRES_TEST_FILES } from "../../../scripts/ci/postgres-test-manifest";
+import { STAGE0_INTEGRATION_FILES } from "../../../scripts/dropship-stage0/integration-manifest";
 import { BROWSER_CONFIGS, BROWSER_FEATURES, validateBrowserFeatures } from "../../../scripts/ci/browser-feature-manifest.mjs";
 import { selectBrowserFeatures } from "../../../scripts/ci/browser-feature-impact.mjs";
 import { CI_GUARD_TEST_FILES } from "../../../scripts/ci/guard-test-manifest.mjs";
@@ -129,6 +130,20 @@ describe("PostgreSQL coverage selection", () => {
     }
     return sharedRepoSnapshot;
   }
+  it("registers each discovered disposable-database integration suite in an explicit CI lane", () => {
+    const {files,readSource}=repositorySnapshot();
+    const registered=new Set<string>([...POSTGRES_TEST_FILES,...STAGE0_INTEGRATION_FILES]);
+    const candidates=[...files].filter(file=>/^server\/.*\/__tests__\/integration\/.*\.test\.ts$/.test(file) &&
+      /ECHELON_TEST_DATABASE_URL|resolveReturnsTestDatabase\s*\(|resolveDropshipTestDatabase\s*\(/.test(readSource(file)));
+    expect(candidates.filter(file=>!registered.has(file))).toEqual([]);
+  });
+
+  it("selects registered legacy eBay route database tests for their actual source owner", () => {
+    const {files,readSource,dependencyCache}=repositorySnapshot();
+    const result=selectPostgresTests({files,readSource,dependencyCache,changes:[change("server/routes/ebay/ebay-config.routes.ts")]});
+    expect(result.files).toContain("server/routes/ebay/__tests__/integration/ebay-channel-config.routes.integration.test.ts");
+  });
+
   it.each([
     { source: "infrastructure/access-administration.repository.ts", required: [
       "server/modules/identity/__tests__/integration/identity-administration.integration.test.ts",

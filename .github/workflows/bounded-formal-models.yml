@@ -1,0 +1,66 @@
+name: Bounded formal models
+
+on:
+  pull_request:
+    paths:
+      - 'verification/**'
+      - 'scripts/verification/**'
+      - '.github/workflows/bounded-formal-models.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'verification/**'
+      - 'scripts/verification/**'
+      - '.github/workflows/bounded-formal-models.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-models-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  model-checks:
+    name: Positive models and expected counterexamples
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify complete source manifest
+        run: node scripts/verification/run-bounded-models.mjs --check-manifest
+      - name: Fetch the verified TLC release asset
+        env:
+          TLC_SHA256: 146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89
+        run: |
+          mkdir -p "$RUNNER_TEMP/echelon-tlc"
+          curl --fail --location --silent --show-error --max-time 90 \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar \
+            -o "$RUNNER_TEMP/echelon-tlc/tla2tools.jar"
+          printf '%s  %s\n' "$TLC_SHA256" "$RUNNER_TEMP/echelon-tlc/tla2tools.jar" | sha256sum --check
+      - name: Execute the declared bounded verification suite
+        env:
+          TLC_SHA256: 146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89
+        run: |
+          node scripts/verification/run-bounded-models.mjs \
+            --jar "$RUNNER_TEMP/echelon-tlc/tla2tools.jar" --expected-sha256 "$TLC_SHA256" \
+            > "$RUNNER_TEMP/echelon-tlc/model-results.json"
+      - name: Retain machine-readable run receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bounded-model-receipt
+          path: ${{ runner.temp }}/echelon-tlc/model-results.json
+          if-no-files-found: warn
+          retention-days: 30

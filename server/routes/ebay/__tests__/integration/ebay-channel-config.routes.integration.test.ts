@@ -7,11 +7,13 @@ import { createInventoryCutoverTestDatabase, type InventoryCutoverTestDatabase }
 import { router } from "../../ebay-config.routes";
 
 const mocks = vi.hoisted(() => ({
-  select: vi.fn(), connect: vi.fn(), hasPermission: vi.fn(), getAuthService: vi.fn(),
+  select: vi.fn(), connect: vi.fn(), query: vi.fn(), hasPermission: vi.fn(), readCurrentStaffAccess: vi.fn(), getAuthService: vi.fn(),
   getChannelConnection: vi.fn(), readEbayConnectionHealth: vi.fn(),
 }));
-vi.mock("../../../../db", () => ({ db: { select: mocks.select }, pool: { connect: mocks.connect } }));
-vi.mock("../../../../modules/identity", () => ({ hasPermission: mocks.hasPermission }));
+vi.mock("../../../../db", () => ({ db: { select: mocks.select }, pool: { connect: mocks.connect, query: mocks.query } }));
+vi.mock("../../../../modules/identity", () => ({
+  hasPermission: mocks.hasPermission, readCurrentStaffAccess: mocks.readCurrentStaffAccess,
+}));
 vi.mock("../../../../modules/channels/application/ebay-connection-health", () => ({ readEbayConnectionHealth: mocks.readEbayConnectionHealth }));
 vi.mock("../../../../modules/channels/ebay-listing-sync.api", () => ({ syncActiveListings: vi.fn(), triggerPricingRuleSync: vi.fn() }));
 vi.mock("../../ebay-utils", () => ({ EBAY_CHANNEL_ID: 67, getAuthService: mocks.getAuthService, getChannelConnection: mocks.getChannelConnection }));
@@ -45,10 +47,16 @@ const configured = process.env.ECHELON_TEST_DATABASE_URL && process.env.ECHELON_
     session = { user: { id: "operator" } };
     tokenReads = 0;
     mocks.hasPermission.mockResolvedValue(true);
+    // The real middleware now rechecks the current active staff identity and
+    // assignment before evaluating the explicit mocked capability decision.
+    mocks.readCurrentStaffAccess.mockResolvedValue({
+      user:{id:"operator",active:1},roles:[{id:1,name:"Fixture channel reader",isSystem:false}],permissions:["channels:view"],
+    });
     mocks.getAuthService.mockReturnValue({ getEnvironment: () => "production" });
     mocks.getChannelConnection.mockResolvedValue(null);
     mocks.readEbayConnectionHealth.mockResolvedValue({ connectionHealth: "verified", connectionIssue: null, ebayUsername: "fixture-seller" });
     mocks.connect.mockResolvedValue({ query: vi.fn(async () => ({ rows: [] })), release: vi.fn() });
+    mocks.query.mockResolvedValue({rows:[]});
     const tokenDb = drizzle(database.pool);
     mocks.select.mockImplementation(() => ({ from(table: unknown) {
       if (table === ebayOauthTokens) { tokenReads++; return tokenDb.select().from(ebayOauthTokens); }

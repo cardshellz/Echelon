@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { drizzle } from "drizzle-orm/node-postgres";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as schema from "@shared/schema";
 import {
@@ -98,6 +98,10 @@ const fixtureSql = `
     updated_at timestamp NOT NULL DEFAULT now(),
     UNIQUE(channel_id, product_variant_id)
   );
+  CREATE TABLE channels.channel_variant_overrides (
+    channel_id integer NOT NULL, product_variant_id integer NOT NULL, is_listed integer,
+    PRIMARY KEY(channel_id, product_variant_id)
+  );
   CREATE TABLE public.audit_events (
     id bigserial PRIMARY KEY,
     timestamp timestamptz NOT NULL DEFAULT now(),
@@ -128,7 +132,9 @@ describeDatabase.sequential("Shopify ownership repair PostgreSQL contract", () =
     },
   ]]);
 
-  beforeAll(async () => {
+  beforeEach(async () => {
+    // Each immutable-receipt scenario owns a fresh disposable database.
+    // Resetting a real command receipt with TRUNCATE is itself prohibited.
     database = await createInventoryCutoverTestDatabase(
       databaseUrl,
       disposable,
@@ -137,21 +143,7 @@ describeDatabase.sequential("Shopify ownership repair PostgreSQL contract", () =
     repository = createShopifyProductMappingReconciliationRepository(
       drizzle(database.pool, { schema }),
     );
-  });
-
-  beforeEach(async () => {
     await database.pool.query(`
-      TRUNCATE
-        public.audit_events,
-        channels.shopify_ownership_repair_commands,
-        channels.channel_listings,
-        channels.channel_feeds,
-        channels.channel_connections,
-        channels.channels,
-        catalog.product_variants,
-        catalog.products,
-        catalog.shipping_groups
-      RESTART IDENTITY;
       INSERT INTO catalog.shipping_groups(id, code)
       VALUES (1, 'protection');
       INSERT INTO catalog.products(
@@ -185,7 +177,7 @@ describeDatabase.sequential("Shopify ownership repair PostgreSQL contract", () =
     `);
   });
 
-  afterAll(async () => {
+  afterEach(async () => {
     await database?.close();
   });
 

@@ -22,6 +22,51 @@ for (const workflow of coverage.workflows) {
   if (workflow.status !== "deferred" && !workflow.auditStartingPoints?.length) throw new Error(`Missing audit starting points for ${workflow.domain}`);
   for (const file of workflow.auditStartingPoints ?? []) if (!sourceFiles.includes(file)) throw new Error(`Missing audit source: ${file}`);
 }
+// The verification register is a source map, not a report of executed tests.
+const verification = JSON.parse(readFileSync("docs/observability/formal-verification-register.json", "utf8"));
+if (verification.version !== 1 ||
+    JSON.stringify(verification.domains.map(row => row.domain)) !== JSON.stringify(coverage.workflows.map(row => row.domain))) {
+  throw new Error("Verification register must cover the exact business systems");
+}
+function hasNamedTest(file, name) {
+  const text = readFileSync(file, "utf8");
+  const ast = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  let found = false;
+  function visit(node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) &&
+        ["it", "test"].includes(node.expression.text) && ts.isStringLiteralLike(node.arguments[0]) &&
+        node.arguments[0].text === name) found = true;
+    if (!found) ts.forEachChild(node, visit);
+  }
+  visit(ast);
+  return found;
+}
+for (const [index, row] of verification.domains.entries()) {
+  const deferred = coverage.workflows[index].status === "deferred";
+  if (row.acceptance !== (deferred ? "deferred" : "not_verified") || !row.requirements.length) {
+    throw new Error(`Invalid verification obligation: ${row.domain}`);
+  }
+  for (const requirement of row.requirements) {
+    if (!requirement.invariant || !requirement.remainingProof || (!deferred && !requirement.evidence.length)) {
+      throw new Error(`Missing verification evidence or acceptance gap: ${row.domain}`);
+    }
+    for (const evidence of requirement.evidence) {
+      if (evidence.kind === "bounded_model") {
+        if (!/^verification\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\.tla$/.test(evidence.file)
+          || !/^verification\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\.cfg$/.test(evidence.configuration)
+          || !readFileSync(evidence.file, "utf8").includes(evidence.caseName)
+          || !readFileSync(evidence.configuration, "utf8").split(/\r?\n/).some(line =>
+            /^INVARIANTS?\s/.test(line) && line.trim().split(/\s+/).includes(evidence.caseName))) {
+          throw new Error(`Invalid model evidence reference: ${evidence.file}`);
+        }
+      } else if (!["postgres", "unit"].includes(evidence.kind) || !files.includes(evidence.file) || !isTest(evidence.file)
+        || (evidence.kind === "postgres" && !evidence.file.includes("/integration/"))
+        || !hasNamedTest(evidence.file, evidence.caseName)) {
+        throw new Error(`Invalid test evidence reference: ${evidence.file}`);
+      }
+    }
+  }
+}
 const moduleStats = new Map(modules.map(module => [module, {
   module, domains: coverage.workflows.filter(w => w.implementationModules.includes(module)).map(w => w.domain),
   sourceFiles: 0, tests: {unit: 0, integration: 0, other: 0}, publicInterfaces: [], dependencies: [],
@@ -171,7 +216,7 @@ function sourceCommit() {
 }
 const catalog = {
   version: 1, source: "static_ast_inventory", sourceCommit: sourceCommit(), coverageRule: coverage.coverageRule,
-  workflows: coverage.workflows, modules: [...moduleStats.values()],
+  workflows: coverage.workflows, verification, modules: [...moduleStats.values()],
   routes, clientRoutes, jobs, standaloneJobs: sourceFiles.filter(f => f.startsWith("server/jobs/")),
   limitations: [
     "Source declarations, not a guarantee that routes or jobs are active in a deployed configuration.",

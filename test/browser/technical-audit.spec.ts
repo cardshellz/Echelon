@@ -23,6 +23,9 @@ async function mount(page: Page, technical: boolean) {
       "/api/operations/control-tower/v2/flow-overview": {status:"pending",stale:false,staleAfterMinutes:10,snapshot:null,lastAttempt:null},
       "/api/operations/control-tower/v2/sources": {generatedAt:"2026-12-22T00:00:00Z",staleAfterMinutes:10,sources:[]},
       "/api/operations/technical-audit/catalog": {version:1,sourceCommit:"abc1234",workflows:[{owner:"orders",domain:"WMS Fulfillment",status:"pilot",scope:["picking"],implementationModules:["orders"],auditStartingPoints:["server/modules/orders/audit.ts"]}],
+        verification:{version:1,evidenceScope:"Source references only.",domains:[{domain:"WMS Fulfillment",acceptance:"not_verified",
+          requirements:[{invariant:"Old picker cannot commit after assignment release.",remainingProof:"Connected handheld acceptance.",
+            evidence:[{kind:"bounded_model",file:"verification/warehouse-recovery/AssignmentFence.tla",caseName:"NoStaleCommit",configuration:"verification/warehouse-recovery/AssignmentFence.cfg"}]}]}]},
         modules:[{module:"orders",domains:["WMS Fulfillment"],sourceFiles:12,tests:{unit:2,integration:3,other:0},dependencies:[{module:"wms",references:2,interfaces:[]}],publicInterfaces:["server/modules/orders/index.ts"]}],
         routes:[{owner:"orders",file:"server/modules/orders/route.ts",method:"POST",template:"/api/picking/orders/:id/claim",permissionHints:["orders:claim"]}],clientRoutes:[],jobs:[],standaloneJobs:[],limitations:[],coverageRule:"Not formally verified."},
       "/api/operations/technical-audit/runtime": {scope:"current_web_process_only",since:"2026-12-22T00:00:00Z",observer:{sourceCommit:"abc1234",releaseVersion:"v1"},registeredJobs:[],groups:[],
@@ -45,6 +48,12 @@ test("Control Tower exposes read-only source map, request evidence and exact ord
   await page.getByRole("button",{name:"Technical Audit"}).click();
   await expect(page.getByText("1 code modules")).toBeVisible();
   await expect(page.getByText("WMS Fulfillment",{exact:true})).toBeVisible();
+  await page.getByText("Formal verification · Deployment not verified",{exact:true}).click();
+  await expect(page.getByText("Old picker cannot commit after assignment release.")).toBeVisible();
+  await expect(page.getByText("Remaining proof: Connected handheld acceptance.")).toBeVisible();
+  const register=(await downloadedEvidence(page)).catalog.data.verification;
+  expect(register.domains[0]).toMatchObject({acceptance:"not_verified",requirements:[{evidence:[{kind:"bounded_model",caseName:"NoStaleCommit"}]}]});
+
   await expect(page.getByText("Current web process since", {exact:false})).toBeVisible();
   await expect(page.getByText("00000000-0000-4000-8000-000000000001",{exact:false})).toBeVisible();
   await page.getByLabel("WMS order ID").fill("212875");

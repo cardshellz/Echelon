@@ -84,13 +84,30 @@ export default function TechnicalAuditPanel() {
           <Badge variant="outline">{catalog.data.modules.length} code modules</Badge><Badge variant="outline">{catalog.data.routes.length} route declarations</Badge>
           <Badge variant="outline">{unknownRoutes} dynamic route declarations</Badge><Badge variant="outline">{catalog.data.clientRoutes.length} client routes</Badge></div>
         <p className="text-sm text-muted-foreground">The map covers every module, but no workflow has completed formal verification. Dynamic or indirect evidence is not inferred. Catalog source: {catalog.data.sourceCommit}.</p>
+        {catalog.data.verification
+          ? <p className="text-sm text-muted-foreground">Verification obligations mapped to test and model source. This is not an executed test report or deployed acceptance.</p>
+          : <p className="text-sm text-muted-foreground">Verification register unavailable in this catalog revision.</p>}
         <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-          {catalog.data.workflows.map(row => <div className="rounded-md border p-3" key={row.domain}>
+          {catalog.data.workflows.map(row => {
+            const verification = catalog.data?.verification?.domains.find(entry => entry.domain === row.domain);
+            return <div className="rounded-md border p-3" key={row.domain}>
             <div className="flex flex-wrap justify-between gap-2"><span className="font-medium">{row.domain}</span><Badge variant="outline">Business evidence: {row.status}</Badge></div>
             <p className="text-xs text-muted-foreground">{row.implementationModules.join(", ") || "No dedicated module"}</p>
             <p className="mt-1 text-sm">{row.scope.join(" · ")}</p>
             {row.auditStartingPoints.length > 0 && <details className="mt-2 text-xs"><summary className="cursor-pointer text-muted-foreground">Audit starting points</summary><ul className="mt-1 space-y-1 break-all">{row.auditStartingPoints.map(file => <li key={file}>{file}</li>)}</ul></details>}
-          </div>)}
+            {verification && <details className="mt-2 text-xs space-y-2">
+              <summary className="cursor-pointer font-medium">Formal verification · {verification.acceptance === "deferred" ? "Deferred" : "Deployment not verified"}</summary>
+              {verification.requirements.map(requirement => <div key={requirement.invariant} className="space-y-1 border-t pt-2">
+                <p className="font-medium">{requirement.invariant}</p>
+                {requirement.evidence.map(evidence => <div key={evidence.file + evidence.caseName} className="break-all pl-2">
+                  <p>{evidence.kind === "bounded_model" ? "Bounded model source" : evidence.kind === "postgres" ? "PostgreSQL test source" : "Unit test source"}: {evidence.caseName}</p>
+                  <p className="text-muted-foreground">{evidence.file}</p>
+                  {"configuration" in evidence && <p className="text-muted-foreground">{evidence.configuration}</p>}
+                </div>)}
+                <p className="text-muted-foreground">Remaining proof: {requirement.remainingProof}</p>
+              </div>)}
+            </details>}
+          </div>})}
         </div>
         <div className="flex flex-wrap items-end gap-3">
           <div className="space-y-1"><Label>Inspect module</Label>
