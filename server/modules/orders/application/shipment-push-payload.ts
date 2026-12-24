@@ -173,6 +173,24 @@ async function hydrateFromHeaderRow(
     );
   }
 
+  const orderId = Number(row.wms_order_id ?? row.order_id);
+  if (!row.wms_order_id || !Number.isInteger(orderId) || orderId <= 0) {
+    throw new ShipmentPushGuardError(
+      "SHIPMENT_ORDER_NOT_FOUND",
+      `WMS order not found for shipment ${shipmentId}`,
+      { shipmentId, field: "order", value: row.order_id ?? null },
+    );
+  }
+
+  if (row.order_edit_operation_id != null) {
+    throw new OrderEditError(
+      "ORDER_EDIT_PROVIDER_HELD",
+      "This order is held for an edit; ordinary shipment pushes cannot resume it.",
+    );
+  }
+
+  // The edit owns the entire shipment publication. Independent shipment
+  // flags remain guards, but cannot convert an active edit into a permanent push error.
   if (row.held === true) {
     throw new ShipmentPushGuardError(
       "SHIPMENT_HELD",
@@ -199,22 +217,6 @@ async function hydrateFromHeaderRow(
       "SHIPMENT_TERMINAL",
       `Shipment ${shipmentId} has non-pushable status '${status}'`,
       { shipmentId, field: "shipment.status", value: status },
-    );
-  }
-
-  const orderId = Number(row.wms_order_id ?? row.order_id);
-  if (!row.wms_order_id || !Number.isInteger(orderId) || orderId <= 0) {
-    throw new ShipmentPushGuardError(
-      "SHIPMENT_ORDER_NOT_FOUND",
-      `WMS order not found for shipment ${shipmentId}`,
-      { shipmentId, field: "order", value: row.order_id ?? null },
-    );
-  }
-
-  if (row.order_edit_operation_id != null) {
-    throw new OrderEditError(
-      "ORDER_EDIT_PROVIDER_HELD",
-      "This order is held for an edit; ordinary shipment pushes cannot resume it.",
     );
   }
 

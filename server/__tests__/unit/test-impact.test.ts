@@ -364,3 +364,10 @@ describe("coverage partition contracts", () => {
     expect(full.cases.some(value => value.endsWith(":mobile"))).toBe(true);
   }, 120_000);
 });
+
+it("registers the actual short-replenishment receipt migration and edit-owned push failure PostgreSQL suites", () => {
+  expect(POSTGRES_TEST_FILES).toEqual(expect.arrayContaining([
+    "server/modules/wms/__tests__/integration/current-short-pick-receipt-migration.integration.test.ts",
+    "server/modules/oms/__tests__/integration/shipment-push-edit-ownership.integration.test.ts",
+  ]));
+});

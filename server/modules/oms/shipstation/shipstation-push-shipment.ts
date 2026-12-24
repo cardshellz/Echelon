@@ -630,52 +630,6 @@ export function createShipStationPushHandlers(
         value: null,
       });
     }
-    if (!PUSHABLE_SHIPMENT_STATUSES.has(shipmentRow.status)) {
-      throw new ShipStationPushError(
-        `shipment status '${shipmentRow.status}' is not pushable`,
-        {
-          code: SS_PUSH_INVALID_SHIPMENT,
-          shipmentId,
-          field: "shipment.status",
-          value: shipmentRow.status,
-        },
-      );
-    }
-
-    // Idempotency: if this shipment already has a ShipStation order ID,
-    // pass it in the payload so SS updates the existing order instead of
-    // creating a duplicate.
-    const existingSsOrderId = shipmentRow.shipstation_order_id;
-    const isReplacementShipment = shipmentRow.shipment_purpose === "replacement";
-    const isUpdate =
-      existingSsOrderId != null &&
-      Number.isInteger(existingSsOrderId) &&
-      existingSsOrderId > 0;
-    if (shipmentRow.requires_review === true && !opts.overrideReview) {
-      throw new ShipStationPushError(
-        `shipment requires review and cannot be pushed to ShipStation (${shipmentRow.review_reason ?? "review_required"})`,
-        {
-          code: SS_PUSH_INVALID_SHIPMENT,
-          shipmentId,
-          field: "shipment.requires_review",
-          value: shipmentRow.review_reason ?? true,
-        },
-      );
-    }
-    if (shipmentRow.held === true) {
-      // A held shipment (line-item hold — LINE-ITEM-HOLD-DESIGN.md P2) must
-      // never reach ShipStation until it is released. Single chokepoint: every
-      // push path funnels through pushShipment, so this one guard covers them all.
-      throw new ShipStationPushError(
-        "shipment is held and cannot be pushed to ShipStation",
-        {
-          code: SS_PUSH_INVALID_SHIPMENT,
-          shipmentId,
-          field: "shipment.held",
-          value: true,
-        },
-      );
-    }
     // ─── 2. Load order (WMS only, with financial snapshot) ──────────
     const orderRows = await db.select({
       id: wmsOrders.id,
@@ -724,6 +678,54 @@ export function createShipStationPushHandlers(
     const finalFinancialStatus = String(orderRow.financial_status ?? "").toLowerCase();
     if (orderRow.order_edit_operation_id != null) {
       throw new OrderEditError("ORDER_EDIT_PROVIDER_HELD", "This order is held for an edit; ordinary shipment pushes cannot resume it.");
+    }
+    // Classify edit ownership before the independent permanent shipment guards.
+    // While held by an edit, only that operation can update the remote order.
+    if (!PUSHABLE_SHIPMENT_STATUSES.has(shipmentRow.status)) {
+      throw new ShipStationPushError(
+        `shipment status '${shipmentRow.status}' is not pushable`,
+        {
+          code: SS_PUSH_INVALID_SHIPMENT,
+          shipmentId,
+          field: "shipment.status",
+          value: shipmentRow.status,
+        },
+      );
+    }
+
+    // Idempotency: if this shipment already has a ShipStation order ID,
+    // pass it in the payload so SS updates the existing order instead of
+    // creating a duplicate.
+    const existingSsOrderId = shipmentRow.shipstation_order_id;
+    const isReplacementShipment = shipmentRow.shipment_purpose === "replacement";
+    const isUpdate =
+      existingSsOrderId != null &&
+      Number.isInteger(existingSsOrderId) &&
+      existingSsOrderId > 0;
+    if (shipmentRow.requires_review === true && !opts.overrideReview) {
+      throw new ShipStationPushError(
+        `shipment requires review and cannot be pushed to ShipStation (${shipmentRow.review_reason ?? "review_required"})`,
+        {
+          code: SS_PUSH_INVALID_SHIPMENT,
+          shipmentId,
+          field: "shipment.requires_review",
+          value: shipmentRow.review_reason ?? true,
+        },
+      );
+    }
+    if (shipmentRow.held === true) {
+      // A held shipment (line-item hold — LINE-ITEM-HOLD-DESIGN.md P2) must
+      // never reach ShipStation until it is released. Single chokepoint: every
+      // push path funnels through pushShipment, so this one guard covers them all.
+      throw new ShipStationPushError(
+        "shipment is held and cannot be pushed to ShipStation",
+        {
+          code: SS_PUSH_INVALID_SHIPMENT,
+          shipmentId,
+          field: "shipment.held",
+          value: true,
+        },
+      );
     }
     const verifiedRefundMerchandise = finalFinancialStatus === "refunded"
       && orderRow.channel_id !== null

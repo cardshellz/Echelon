@@ -1839,9 +1839,23 @@ describe("pushShipment :: error cases", () => {
     );
   });
 
+  it.each([
+    okShipment({status:"queued",held:true}),
+    okShipment({status:"queued",requires_review:true,review_reason:"existing_review"}),
+    okShipment({status:"labeled"}),
+  ])("defers the legacy provider push when the actual order edit also has an independent shipment guard",async shipment=>{
+    const mock=makeDb([{rows:[shipment]},{rows:[okOrder({order_edit_operation_id:"00000000-0000-4000-8000-000000000001"})]}]);
+    const fetchMock=vi.fn(); globalThis.fetch=fetchMock as any;
+    const svc=createShipStationService(mock.db,undefined,{sessionLock:fakeSessionLock});
+    await expect(svc.pushShipment(shipment.id)).rejects.toMatchObject({code:"ORDER_EDIT_PROVIDER_HELD"});
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mock.getCallCount()).toBe(2);
+  });
+
   it("throws when shipment status is 'shipped' (cannot re-push)", async () => {
     const mock = makeDb([
       { rows: [okShipment({ status: "shipped" })] },
+      { rows: [okOrder()] },
     ]);
     const svc = createShipStationService(mock.db, undefined, { sessionLock: fakeSessionLock });
     let err: ShipStationPushError | undefined;
@@ -1858,6 +1872,7 @@ describe("pushShipment :: error cases", () => {
   it("throws when shipment status is 'cancelled'", async () => {
     const mock = makeDb([
       { rows: [okShipment({ status: "cancelled" })] },
+      { rows: [okOrder()] },
     ]);
     const svc = createShipStationService(mock.db, undefined, { sessionLock: fakeSessionLock });
     await expect(svc.pushShipment(okShipment().id)).rejects.toBeInstanceOf(
@@ -1876,6 +1891,7 @@ describe("pushShipment :: error cases", () => {
           }),
         ],
       },
+      { rows: [okOrder()] },
     ]);
     const svc = createShipStationService(mock.db, undefined, { sessionLock: fakeSessionLock });
     let err: ShipStationPushError | undefined;
@@ -1892,6 +1908,7 @@ describe("pushShipment :: error cases", () => {
   it("throws when shipment is held (line-item hold — a held shipment is never pushed)", async () => {
     const mock = makeDb([
       { rows: [okShipment({ status: "queued", held: true })] },
+      { rows: [okOrder()] },
     ]);
     const svc = createShipStationService(mock.db, undefined, { sessionLock: fakeSessionLock });
     let err: ShipStationPushError | undefined;
