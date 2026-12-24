@@ -76,17 +76,21 @@
         "costing",
         "adjustments",
         "reconciliation",
-        "typed evidence: physical receipt commit/replay and receipt cost queue"
+        "typed evidence: physical receipt commit/replay and receipt cost queue",
+        "exact variant and warehouse balances, nonzero lots and recent movements"
       ],
       "implementationModules": [
-        "inventory"
+        "inventory",
+        "operations"
       ],
       "auditStartingPoints": [
         "server/modules/inventory/infrastructure/quantity-ledger.repository.ts",
         "server/modules/inventory/infrastructure/cost-reconciliation-report.repository.ts",
         "server/modules/inventory/infrastructure/receipt-correction.repository.ts",
         "server/modules/procurement/application/receiving.service.ts",
-        "server/modules/procurement/application/receipt-cost-queue.service.ts"
+        "server/modules/procurement/application/receipt-cost-queue.service.ts",
+        "server/modules/inventory/variant-inventory-diagnostic.api.ts",
+        "server/modules/operations/application/variant-inventory-diagnostic.service.ts"
       ]
     },
     {
@@ -128,7 +132,8 @@
         "ATP",
         "allocation",
         "reservation release",
-        "exact conversions"
+        "exact conversions",
+        "recorded runtime authority and outstanding claim resources/lot allocations"
       ],
       "implementationModules": [
         "inventory-planning"
@@ -136,7 +141,8 @@
       "auditStartingPoints": [
         "server/modules/inventory-planning/infrastructure/claim-repository/claim-operation-commands.ts",
         "server/modules/inventory-planning/infrastructure/claim-repository/claim-pick-commands.ts",
-        "server/modules/inventory-planning/infrastructure/inventory-channel-publication-status.repository.ts"
+        "server/modules/inventory-planning/infrastructure/inventory-channel-publication-status.repository.ts",
+        "server/modules/inventory-planning/variant-claim-diagnostic.api.ts"
       ]
     },
     {

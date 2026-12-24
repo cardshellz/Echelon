@@ -230,6 +230,22 @@
             }
           ],
           "remainingProof": "Verify concurrent ATP/request allocation, donor selection, physical dispatch and replacement claims against live ordinary order evidence."
+        },
+        {
+          "invariant": "Exact variant and warehouse evidence preserves current recorded runtime authority, location, lot and claim identities in one database snapshot; no projection masquerades as ATP or provider acceptance.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/variant-inventory-diagnostic.integration.test.ts",
+              "caseName": "keeps custody, lot, claim, authority and movement evidence separate with exact durable IDs"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/variant-inventory-diagnostic.integration.test.ts",
+              "caseName": "preserves the same authority revision and quantities when a concurrent owner commits mid-read"
+            }
+          ],
+          "remainingProof": "Inspect authorized connected warehouse and variant evidence against the exact deployed revision; independently verify allocation and external quantity readback."
         }
       ]
     },

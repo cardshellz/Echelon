@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 import { staffAuthorityFixture } from "./fixtures/staff-authority.fixture";
 
-async function mount(page: Page, technical: boolean, controlTowerView = true, receiving = false) {
+async function mount(page: Page, technical: boolean, controlTowerView = true, receiving = false, inventory = true) {
   const requests: string[] = [], writes: string[] = [];
   await page.routeWebSocket("**/ws", socket => socket.close());
   await page.route("**/__technical-audit**", route => route.fulfill({contentType:"text/html",
@@ -18,7 +18,7 @@ async function mount(page: Page, technical: boolean, controlTowerView = true, re
     const zero = {attention:0,inProgress:0,waiting:0,resolved:0};
     const domains = {oms:0,wms:0,shipping:0,inventory:0,procurement:0};
     const payloads: Record<string, unknown> = {
-      "/api/auth/me": staffAuthorityFixture({user:{id:"audit-user",username:"audit",role:"admin"},permissions:[...(controlTowerView ? ["operations:view"] : []), ...(technical ? ["operations:view_technical","orders:view","picking:view","inventory:view","shipments:view", ...(receiving ? ["purchasing:view"] : [])] : [])],systemRoles:["admin"]}),
+      "/api/auth/me": staffAuthorityFixture({user:{id:"audit-user",username:"audit",role:"admin"},permissions:[...(controlTowerView ? ["operations:view"] : []), ...(technical ? ["operations:view_technical","orders:view","picking:view",...(inventory ? ["inventory:view"] : []),"shipments:view", ...(receiving ? ["purchasing:view"] : [])] : [])],systemRoles:["admin"]}),
       "/api/operations/control-tower/v2/groups": {generatedAt:"2026-12-22T00:00:00Z",totalGroups:0,totalAffectedRecords:0,viewCounts:zero,viewAffectedRecords:zero,domainCounts:domains,domainAffectedRecords:domains,groups:[],nextCursor:null},
       "/api/operations/control-tower/v2/flow-overview": {status:"pending",stale:false,staleAfterMinutes:10,snapshot:null,lastAttempt:null},
       "/api/operations/control-tower/v2/sources": {generatedAt:"2026-12-22T00:00:00Z",staleAfterMinutes:10,sources:[]},
@@ -169,4 +169,48 @@ test("technical permission alone does not expose receiving data without purchasi
   await page.getByRole("button",{name:"Technical Audit"}).click();
   await expect(page.getByRole("heading",{name:"Exact receiving receipt evidence"})).toHaveCount(0);
   expect(state.requests.some(path => path.includes("/diagnostics/receiving/"))).toBe(false);
+});
+
+test("variant inventory evidence distinguishes materialized balances, mode, claims and unavailable refresh", async ({page}) => {
+  const requests=await mount(page,true);
+  const endpoint="**/api/operations/diagnostics/inventory/50/10";
+  await page.route(endpoint,route=>route.fulfill({json:{
+    schemaVersion:1,variantId:50,warehouseId:10,observedAt:"2026-12-22T00:00:00Z",observerBuild:{sourceCommit:"abc1234",releaseVersion:"v1"},
+    authority:{authority:"canonical",liveAllocator:"inventory_exposure",revision:"9007199254740993",activationRunId:"9007199254740994"},
+    levels:[{levelId:100,locationId:1,locationType:"pick",onHand:20,reserved:3,picked:2,packed:1,backorder:0,pickable:true,countFrozen:true}],
+    lots:[{lotId:200,locationId:1,status:"active",onHand:20,reserved:3,picked:2,packed:1,costProvisional:true,costPrecisionVersion:1}],
+    outstandingClaimResources:[{resourceId:"9007199254741010",claimId:"9007199254741001",claimStatus:"active",levelId:100,locationId:1,claimed:"8",released:"2",consumed:"3",remaining:"3"}],
+    lotAllocations:[{allocationId:"9007199254741020",resourceId:"9007199254741010",lotId:200,remaining:"3"}],
+    recentMovements:[{transactionId:300,kind:"pick",variantDelta:-2,reservedDelta:-2,voided:false}],
+    coverage:{levels:"bounded_snapshot",lots:"bounded_snapshot",currentATP:"not_covered",valuationAmounts:"not_covered"}
+  }}));
+  await page.getByRole("button",{name:"Technical Audit"}).click();
+  await expect(page.getByText("1 code modules")).toBeVisible();
+  expect((await downloadedEvidence(page)).inventoryEvidence.variant.status).toBe("not_requested");
+  await page.getByLabel("Inventory variant ID").fill("50");
+  await page.getByLabel("Inventory warehouse ID").fill("10");
+  await page.getByRole("button",{name:"Inspect inventory"}).click();
+  await expect(page.getByText("Runtime authority canonical",{exact:false})).toBeVisible();
+  await expect(page.getByText("Level 100",{exact:false}).first()).toContainText("on hand 20");
+  await expect(page.getByText("Lot 200",{exact:false}).first()).toContainText("provisional cost");
+  await expect(page.getByText("Resource 9007199254741010",{exact:false}).first()).toContainText("remaining 3");
+  expect((await downloadedEvidence(page)).inventoryEvidence.variant).toMatchObject({status:"observed",data:{variantId:50,warehouseId:10,authority:{revision:"9007199254740993"},coverage:{currentATP:"not_covered"}}});
+  await page.route(endpoint,route=>route.fulfill({status:503,body:"synthetic-private-unavailable"}));
+  await page.getByRole("button",{name:"Inspect inventory"}).click();
+  await expect(page.getByText("Inventory evidence unavailable.")).toBeVisible();
+  expect((await downloadedEvidence(page)).inventoryEvidence.variant).toMatchObject({status:"unavailable",data:null});
+  await page.route(endpoint,route=>route.fulfill({status:403,body:"synthetic-private-denied"}));
+  await page.getByRole("button",{name:"Inspect inventory"}).click();
+  await expect(page.getByText("Inventory evidence not authorized.")).toBeVisible();
+  const denied=await downloadedEvidence(page);
+  expect(denied.inventoryEvidence.variant).toMatchObject({status:"not_authorized",data:null,lastSuccessfulReadAt:null});
+  expect(JSON.stringify(denied)).not.toContain("synthetic-private");
+  expect(requests.writes).toEqual([]);
+});
+
+test("technical audit without inventory capability does not expose variant evidence",async({page})=>{
+  const requests=await mount(page,true,true,false,false);
+  await page.getByRole("button",{name:"Technical Audit"}).click();
+  await expect(page.getByRole("heading",{name:"Exact variant inventory evidence"})).toHaveCount(0);
+  expect(requests.requests.some(path=>path.includes("/diagnostics/inventory/"))).toBe(false);
 });
