@@ -1,3 +1,4 @@
+import { DEFAULT_PERMISSIONS } from "../../domain/identity.domain";
 import { describe, expect, it } from "vitest";
 import { hasStaffCapability, missingCapabilityDependencies, describeStaffWorkflows } from "@shared/staff-capabilities";
 import { buildAccessReview, effectiveAccess, assertNoNewDependencyGaps, type AccessProposal } from "../../domain/access-review";
@@ -12,6 +13,11 @@ const fixture = (): AccessConfiguration => ({
   grants: [{ roleId: 1,permissionId: 1,restriction: null }, { roleId: 2,permissionId: 2,restriction: null }],
 });
 describe("configured staff workflow contracts", () => {
+  it("registers each configured permission definition exactly once",()=>{
+    const keys=DEFAULT_PERMISSIONS.map(p=>`${p.resource}:${p.action}`);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
   it("previews a missing Control Tower prerequisite without granting it and denies direct technical access", () => {
     expect(hasStaffCapability(["operations:view_technical"],"operations:view_technical")).toBe(false);
     const config=fixture();
