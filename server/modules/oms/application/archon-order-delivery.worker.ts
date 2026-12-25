@@ -2,7 +2,12 @@ import { missionControlConnection } from "./mc-push";
 import { randomUUID } from "node:crypto";
 import { pool } from "../../../db";
 import { logger } from "../../../platform/observability/logger";
-import { createArchonOrderDelivery } from "./archon-order-delivery";
+import {
+  archonDeliveryFailureLogFields,
+  archonHttpRejection,
+  createArchonOrderDelivery,
+  describeArchonDeliveryCause,
+} from "./archon-order-delivery";
 /** Existing Echelon-to-Archon configuration; no new provider setup. */
 export function startArchonOrderDelivery() {
   const { url, secret } = missionControlConnection();
@@ -21,12 +26,13 @@ export function startArchonOrderDelivery() {
     pool,
     clock: () => new Date(),
     leaseId: randomUUID,
-    log: (code, orderId) =>
-      logger.error("oms.archon_delivery", {
-        error_code: code,
-        oms_order_id: orderId,
-        outcome: "retry_scheduled",
-      }),
+    // outcome is "retry_scheduled" (with next_attempt_at) or "requires_review"
+    // (the row is parked until the order changes or is replayed).
+    log: (code, orderId, failure) =>
+      logger.error(
+        "oms.archon_delivery",
+        archonDeliveryFailureLogFields(code, orderId, failure),
+      ),
     send: async (payload) => {
       const response = await fetch(target, {
         method: "POST",
@@ -38,16 +44,17 @@ export function startArchonOrderDelivery() {
         signal: AbortSignal.timeout(15000),
       });
       const body = await response.json().catch(() => null);
+      const rejected = (code: string) => archonHttpRejection(code, response.status);
       if (response.status === 400)
-        throw new Error(
+        throw rejected(
           body?.code === "INVALID_COMMERCE_SNAPSHOT"
             ? "ARCHON_SNAPSHOT_INVALID"
             : "ARCHON_RECEIVER_UPGRADE_REQUIRED",
         );
-      if (response.status === 409) throw new Error("ARCHON_IDENTITY_CONFLICT");
-      if (!response.ok) throw new Error("ARCHON_HTTP_REJECTED");
+      if (response.status === 409) throw rejected("ARCHON_IDENTITY_CONFLICT");
+      if (!response.ok) throw rejected("ARCHON_HTTP_REJECTED");
       if (body?.status !== "ok" || body?.snapshotAccepted !== true)
-        throw new Error("ARCHON_SNAPSHOT_NOT_ACKNOWLEDGED");
+        throw rejected("ARCHON_SNAPSHOT_NOT_ACKNOWLEDGED");
     },
   });
   const run = async () => {
@@ -55,10 +62,14 @@ export function startArchonOrderDelivery() {
     busy = true;
     try {
       await tick();
-    } catch {
+    } catch (error) {
+      const cause = describeArchonDeliveryCause(error);
       logger.error("oms.archon_delivery.tick", {
         error_code: "ARCHON_OUTBOX_UNAVAILABLE",
         outcome: "retry_next_tick",
+        cause_name: cause.name,
+        ...(cause.code ? { cause_code: cause.code } : {}),
+        cause_message: cause.message,
       });
     } finally {
       busy = false;
