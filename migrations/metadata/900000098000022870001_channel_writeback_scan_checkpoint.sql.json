@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "migration": "900000098000022870001_channel_writeback_scan_checkpoint.sql",
+  "generation": 98,
+  "pr": 2287,
+  "ordinal": 1,
+  "after": ["900000097000022670001_current_short_pick_receipts.sql"]
+}

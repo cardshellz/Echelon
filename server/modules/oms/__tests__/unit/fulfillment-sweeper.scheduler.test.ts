@@ -23,6 +23,25 @@ function renderedText(query: any): string {
   return dialect.sqlToQuery(query).sql;
 }
 
+/** Simulate the page envelope while retaining existing candidate SQL mocks.
+ * Cursor advancement is asserted against actual PostgreSQL in integration. */
+function withSweeperObserver<T extends { execute: (...args:any[])=>any }>(db:T) {
+  return withWritebackObserver({
+    ...db,
+    execute: async (query:any) => {
+      const text=renderedText(query);
+      if (text.includes("INSERT INTO oms.channel_writeback_scan_checkpoint") || text.includes("UPDATE oms.channel_writeback_scan_checkpoint")) {
+        return {rows:[{provider:"shopify"}]};
+      }
+      const result = await db.execute(query);
+      if (text.includes("page_candidates AS")) {
+        return {rows:[{scanned:result.rows.length,last_id:null,candidates:result.rows}]};
+      }
+      return result;
+    },
+  });
+}
+
 function canonicalHandoffResult(options: { retryScheduled?: number } = {}) {
   const retryScheduled = options.retryScheduled ?? 0;
   return {
@@ -219,7 +238,7 @@ describe("fulfillment-sweeper.scheduler", () => {
     };
     const authority = canonicalAuthority(vi.fn());
 
-    await runFulfillmentSweep(withWritebackObserver(db), authority as any, { recover } as any);
+    await runFulfillmentSweep(withSweeperObserver(db), authority as any, { recover } as any);
 
     expect(recover).toHaveBeenCalledWith({
       mode: "execute",
@@ -263,6 +282,7 @@ describe("fulfillment-sweeper.scheduler", () => {
         return { rows: [] };
       }
       candidateQueryCount += 1;
+      if (candidateQueryCount === 2) expect(ensureLegacyShipment).toHaveBeenCalledTimes(1);
       if (candidateQueryCount === 1) {
         return {
           rows: [{
@@ -290,7 +310,7 @@ describe("fulfillment-sweeper.scheduler", () => {
     const db = { execute };
     const authority = canonicalAuthority(ensureLegacyShipment);
 
-    await runFulfillmentSweep(withWritebackObserver(db), authority as any);
+    await runFulfillmentSweep(withSweeperObserver(db), authority as any);
 
     expect(ensureLegacyShipment).toHaveBeenCalledTimes(2);
     expect(ensureLegacyShipment).toHaveBeenNthCalledWith(1, 101, {
@@ -318,7 +338,7 @@ describe("fulfillment-sweeper.scheduler", () => {
       if (++scan === 3) throw Object.assign(new Error("statement timeout"), { code: "57014" });
       return { rows: [{ shipment_id: 101, provider: "ebay", pending_retry: false, dead_retry: false }] };
     });
-    await expect(runFulfillmentSweep(withWritebackObserver({ execute }), canonicalAuthority(ensureLegacyShipment) as any))
+    await expect(runFulfillmentSweep(withSweeperObserver({ execute }), canonicalAuthority(ensureLegacyShipment) as any))
       .rejects.toThrow("Channel writeback candidate scan unavailable: historical:shopify");
     expect(ensureLegacyShipment).toHaveBeenCalledWith(101, { executeImmediately: true, source: "fulfillment_sweeper" });
   });
@@ -327,7 +347,7 @@ describe("fulfillment-sweeper.scheduler", () => {
     const ensureLegacyShipment = vi.fn();
     const execute = vi.fn(async (query: any) =>
       queryText(query).includes("FROM shipped_channel_shipments") ? { rows: [null] } : { rows: [] });
-    await expect(runFulfillmentSweep(withWritebackObserver({ execute }), canonicalAuthority(ensureLegacyShipment) as any))
+    await expect(runFulfillmentSweep(withSweeperObserver({ execute }), canonicalAuthority(ensureLegacyShipment) as any))
       .rejects.toBeInstanceOf(TypeError);
     expect(ensureLegacyShipment).not.toHaveBeenCalled();
   });
@@ -355,7 +375,7 @@ describe("fulfillment-sweeper.scheduler", () => {
     };
     const authority = canonicalAuthority(ensureLegacyShipment);
 
-    await runFulfillmentSweep(withWritebackObserver(db), authority as any);
+    await runFulfillmentSweep(withSweeperObserver(db), authority as any);
 
     expect(ensureLegacyShipment).toHaveBeenCalledWith(42, {
       executeImmediately: true,
@@ -382,7 +402,7 @@ describe("fulfillment-sweeper.scheduler", () => {
     };
     const authority = canonicalAuthority(ensureLegacyShipment);
 
-    await runFulfillmentSweep(withWritebackObserver(db), authority as any);
+    await runFulfillmentSweep(withSweeperObserver(db), authority as any);
 
     expect(ensureLegacyShipment).toHaveBeenCalledTimes(1);
     expect(ensureLegacyShipment).toHaveBeenCalledWith(44, {
@@ -480,7 +500,7 @@ describe("fulfillment-sweeper.scheduler", () => {
     const db = { execute, insert };
     const authority = canonicalAuthority(ensureLegacyShipment);
 
-    await runFulfillmentSweep(withWritebackObserver(db), authority as any);
+    await runFulfillmentSweep(withSweeperObserver(db), authority as any);
 
     expect(ensureLegacyShipment).toHaveBeenCalledWith(45, {
       executeImmediately: true,
@@ -576,7 +596,7 @@ describe("dropship writeback catch-up", () => {
         { shipment_id: 5501, wms_order_id: 3301, oms_order_id: 1013417, order_number: "22039" },
       ]);
 
-      await runFulfillmentSweep(withWritebackObserver(db), canonicalAuthority(ensureLegacyShipment) as any);
+      await runFulfillmentSweep(withSweeperObserver(db), canonicalAuthority(ensureLegacyShipment) as any);
 
       expect(ensureLegacyShipment).toHaveBeenCalledTimes(1);
       expect(ensureLegacyShipment).toHaveBeenCalledWith(5501, {
@@ -610,7 +630,7 @@ describe("dropship writeback catch-up", () => {
         return { rows: [] };
       });
 
-      await runFulfillmentSweep(withWritebackObserver({ execute }), canonicalAuthority(ensureLegacyShipment) as any);
+      await runFulfillmentSweep(withSweeperObserver({ execute }), canonicalAuthority(ensureLegacyShipment) as any);
 
       expect(ensureLegacyShipment).toHaveBeenCalledWith(101, {
         executeImmediately: true,

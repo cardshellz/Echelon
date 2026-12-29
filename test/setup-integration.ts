@@ -111,6 +111,7 @@ export async function runMigrations(): Promise<void> {
     "migrations/0698_shipping_repack_recovery.sql",
     "migrations/0703_corrective_picking.sql",
     "migrations/900000036000019310001_package_reconciliation_receipts.sql",
+    "migrations/900000098000022870001_channel_writeback_scan_checkpoint.sql",
   ].map((relativePath) => readFileSync(resolve(process.cwd(), relativePath), "utf8"));
   const client = await getTestPool().connect();
   let discardError: Error | undefined;
@@ -140,6 +141,7 @@ export async function runMigrations(): Promise<void> {
 }
 
 const TRUNCATE_TABLES = [
+  "oms.channel_writeback_scan_checkpoint",
   "oms.package_reconciliation_commands",
   "oms.shipstation_label_reconciliation_checkpoint",
   "oms.shipstation_label_recovery_attempts",
