@@ -425,7 +425,7 @@ export async function getChannelWritebackHealth(
  * Emit only bounded scope, outcome and latency, no SQL or provider payload.
  */
 async function withWritebackDeadline<T>(
-  db: any, timeout: "5s" | "15s", operation: "health" | "candidates",
+  db: any, timeout: "5s" | "15s", operation: "health" | "candidates" | "canonical_health",
   scope: "shopify" | "ebay" | "all", historical: boolean,
   read: (tx: any) => Promise<T>, alreadyReadOnly = false,
 ): Promise<T> {
@@ -454,6 +454,156 @@ export async function getBoundedChannelWritebackHealth(
 ): Promise<ChannelWritebackHealth> {
   return withWritebackDeadline(db, "5s", "health", options.provider ?? "all", false,
     tx => getChannelWritebackHealth(tx, options), alreadyReadOnly);
+}
+
+/** Exact canonical package/order/channel scopes omitted by the legacy
+ * shipped-header observer. A combined parcel may contain several orders, so
+ * these are scopes, not a second count of physical parcels. Read-only; existing
+ * canonical command workers own retries. Never hand these IDs to legacy repair.
+ */
+export interface CanonicalWritebackException {
+  physical_shipment_id: string;
+  oms_order_id: string;
+  provider: string;
+  observed_at: string;
+  expected_items: number;
+  unconfirmed_items: number;
+  state: "retrying" | "dead" | "review" | "missing";
+}
+export interface CanonicalWritebackHealth {
+  windowDays: number;
+  scopes: number;
+  complete: number;
+  unconfirmed: number;
+  retrying: number;
+  dead: number;
+  review: number;
+  missing: number;
+  exceptions: CanonicalWritebackException[];
+}
+
+async function getCanonicalWritebackHealth(
+  db: any,
+  options: { windowDays?: number; sampleLimit?: number; provider?: "shopify" | "ebay" },
+): Promise<CanonicalWritebackHealth> {
+  const windowDays = normalizedWindowDays(options.windowDays);
+  const sampleLimit = normalizedLimit(options.sampleLimit);
+  const providerPredicate = options.provider
+    ? sql`AND channel.provider = ${options.provider}`
+    : sql`AND channel.provider IN ('shopify', 'ebay')`;
+  const result = await db.execute(sql`
+    WITH canonical_only_items AS MATERIALIZED (
+      SELECT item.id AS item_id, item.physical_shipment_id, oo.id AS oms_order_id,
+        ol.id AS oms_order_line_id, channel.provider, item.quantity_shipped,
+        COALESCE(package.ship_date, package.created_at) AS observed_at
+      FROM wms.effective_physical_shipment_items item
+      JOIN wms.physical_shipments package ON package.id = item.physical_shipment_id
+      JOIN wms.order_items oi ON oi.id = item.wms_order_item_id
+      JOIN oms.oms_order_lines ol ON ol.id = oi.oms_order_line_id
+      JOIN oms.oms_orders oo ON oo.id = ol.order_id
+      JOIN channels.channels channel ON channel.id = oo.channel_id
+      LEFT JOIN wms.package_allocation_entries entry ON entry.id = item.package_allocation_entry_id
+      LEFT JOIN wms.package_allocation_source_lines source ON source.id = entry.package_allocation_source_line_id
+      LEFT JOIN wms.outbound_shipment_items legacy_item ON legacy_item.id =
+        COALESCE(item.legacy_wms_shipment_item_id, item.label_replacement_source_item_id, source.source_wms_shipment_item_id)
+      LEFT JOIN wms.outbound_shipments legacy ON legacy.id = legacy_item.shipment_id
+      WHERE package.status = 'shipped'
+        AND COALESCE(package.ship_date, package.created_at) > NOW() - make_interval(days => ${windowDays})
+        AND COALESCE(package.ship_date, package.created_at) < NOW() - interval '10 minutes'
+        AND item.shipment_item_purpose = 'customer_fulfillment'
+        AND item.quantity_shipped > 0 AND COALESCE(oi.requires_shipping, 1) <> 0
+        AND COALESCE(oi.status, 'pending') <> 'cancelled'
+        AND COALESCE(LOWER(NULLIF(BTRIM(ol.fulfillment_provider), '')), channel.provider) = channel.provider
+        ${providerPredicate}
+        AND NOT COALESCE(legacy.status = 'shipped'
+          AND legacy.shipped_at > NOW() - make_interval(days => ${windowDays})
+          AND legacy.shipped_at < NOW() - interval '10 minutes'
+          AND legacy_item.order_item_id = oi.id AND legacy_item.qty > 0, false)
+        AND ${currentChannelPackageEvidenceSql({
+          physicalShipmentId: sql`item.physical_shipment_id`, omsOrderId: sql`oo.id`,
+        })}
+    ),
+    command_evidence AS MATERIALIZED (
+      SELECT target.item_id,
+        BOOL_OR(push.push_status IN ('success', 'ignored')) AS complete,
+        BOOL_OR(push.push_status IN ('pending', 'retry', 'processing')) AS retrying,
+        BOOL_OR(push.push_status = 'dead') AS dead,
+        BOOL_OR(push.push_status = 'review') AS review
+      FROM canonical_only_items target
+      JOIN oms.channel_fulfillment_push_items pushed ON pushed.physical_shipment_item_id = target.item_id
+        AND pushed.oms_order_line_id = target.oms_order_line_id
+        AND pushed.quantity_pushed = target.quantity_shipped
+      JOIN oms.channel_fulfillment_pushes push ON push.id = pushed.channel_fulfillment_push_id
+        AND push.physical_shipment_id = target.physical_shipment_id
+        AND push.oms_order_id = target.oms_order_id AND push.channel_provider = target.provider
+      GROUP BY target.item_id
+    ),
+    receipt_evidence AS MATERIALIZED (
+      SELECT DISTINCT target.item_id
+      FROM canonical_only_items target
+      JOIN oms.channel_fulfillment_receipt_items received ON received.physical_shipment_item_id = target.item_id
+        AND received.oms_order_line_id = target.oms_order_line_id AND received.quantity = target.quantity_shipped
+      JOIN oms.channel_fulfillment_receipts receipt ON receipt.id = received.receipt_id
+        AND receipt.physical_shipment_id = target.physical_shipment_id
+        AND receipt.oms_order_id = target.oms_order_id AND receipt.source_provider = target.provider
+      WHERE receipt.processing_status IN ('processed', 'ignored')
+        AND LOWER(COALESCE(receipt.raw_payload->>'status', '')) NOT IN ('cancelled', 'canceled', 'failure', 'error')
+    ),
+    item_evidence AS (
+      SELECT target.*,
+        COALESCE(command.complete, false) OR receipt.item_id IS NOT NULL AS complete,
+        COALESCE(command.retrying, false) AS retrying, COALESCE(command.dead, false) AS dead,
+        COALESCE(command.review, false) AS review
+      FROM canonical_only_items target
+      LEFT JOIN command_evidence command USING (item_id)
+      LEFT JOIN receipt_evidence receipt USING (item_id)
+    ),
+    canonical_scopes AS MATERIALIZED (
+      SELECT physical_shipment_id::text, oms_order_id::text, provider, MAX(observed_at) AS observed_at,
+        COUNT(*)::int AS expected_items, COUNT(*) FILTER (WHERE NOT complete)::int AS unconfirmed_items,
+        CASE WHEN BOOL_AND(complete) THEN 'complete'
+          WHEN BOOL_OR(NOT complete AND NOT (retrying OR dead OR review)) THEN 'missing'
+          WHEN BOOL_OR(NOT complete AND dead) THEN 'dead'
+          WHEN BOOL_OR(NOT complete AND review) THEN 'review'
+          ELSE 'retrying' END AS state
+      FROM item_evidence GROUP BY physical_shipment_id, oms_order_id, provider
+    ),
+    canonical_summary AS (
+      SELECT COUNT(*)::int AS scopes, COUNT(*) FILTER(WHERE state = 'complete')::int AS complete,
+        COUNT(*) FILTER(WHERE state <> 'complete')::int AS unconfirmed,
+        COUNT(*) FILTER(WHERE state = 'retrying')::int AS retrying,
+        COUNT(*) FILTER(WHERE state = 'dead')::int AS dead,
+        COUNT(*) FILTER(WHERE state = 'review')::int AS review,
+        COUNT(*) FILTER(WHERE state = 'missing')::int AS missing
+      FROM canonical_scopes
+    ),
+    canonical_sample AS (
+      SELECT * FROM canonical_scopes WHERE state <> 'complete'
+      ORDER BY observed_at, physical_shipment_id, oms_order_id, provider LIMIT ${sampleLimit}
+    )
+    SELECT to_jsonb(canonical_summary) AS canonical_summary,
+      COALESCE((SELECT jsonb_agg(canonical_sample ORDER BY observed_at, physical_shipment_id, oms_order_id, provider)
+        FROM canonical_sample), '[]'::jsonb) AS canonical_exceptions
+    FROM canonical_summary
+  `);
+  const payload = rows(result)[0];
+  if (!payload?.canonical_summary || !Array.isArray(payload.canonical_exceptions)) {
+    throw new Error("Canonical package writeback health returned incomplete evidence");
+  }
+  const summary = payload.canonical_summary;
+  return {windowDays, scopes: countValue(summary.scopes), complete: countValue(summary.complete),
+    unconfirmed: countValue(summary.unconfirmed), retrying: countValue(summary.retrying),
+    dead: countValue(summary.dead), review: countValue(summary.review), missing: countValue(summary.missing),
+    exceptions: payload.canonical_exceptions as CanonicalWritebackException[]};
+}
+
+export async function getBoundedCanonicalWritebackHealth(
+  db: any,
+  options: Parameters<typeof getCanonicalWritebackHealth>[1] = {},
+  alreadyReadOnly = false,
+): Promise<CanonicalWritebackHealth> {
+  return withWritebackDeadline(db, "5s", "canonical_health", options.provider ?? "all", false,
+    tx => getCanonicalWritebackHealth(tx, options), alreadyReadOnly);
 }
 
 export async function findChannelWritebackCandidates(

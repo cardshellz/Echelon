@@ -30,7 +30,9 @@ import {
   dropshipTrackingNotSentCountSql,
   dropshipTrackingNotSentSampleSql,
   getBoundedChannelWritebackHealth,
+  getBoundedCanonicalWritebackHealth,
   type ChannelWritebackHealth,
+  type CanonicalWritebackHealth,
 } from "./channel-writeback.service";
 import {
   HELD_LINE_AGING_DAYS,
@@ -142,6 +144,7 @@ export interface FlowWaterfall {
   issues: FlowIssue[];
   health: { generatedAt: string; status: "healthy" | "degraded" | "critical"; counts: { critical: number; warning: number; info: number } };
   channelWriteback: ChannelWritebackHealth | null;
+  canonicalWriteback?: CanonicalWritebackHealth | null;
 }
 
 export type FlowReplayOutcome =
@@ -1549,6 +1552,29 @@ export async function getFlowWaterfall(db: any, opts: { windowDays?: number } = 
       count: 1, message: "Channel writeback evidence unavailable; counts are unknown.",
       why: "The bounded observer failed; no missing/complete claim is made.", remediation: "CODE_FIX", replaySafe: false, sample: [],
     });
+    const canonicalWriteback = await withFlowQueryContext("canonical_writeback_health", () =>
+      getBoundedCanonicalWritebackHealth(tx, {windowDays, sampleLimit:50}, true)).catch(() => null);
+    if (!canonicalWriteback) issues.push({
+      code: "CANONICAL_WRITEBACK_HEALTH_UNAVAILABLE", kind: "stuck", severity: "critical", stage: "writeback",
+      count: 1, message: "Canonical dispatched package evidence unavailable; counts are unknown.",
+      why: "The bounded canonical observer failed; a legacy header cannot prove physical package coverage.",
+      remediation: "CODE_FIX", replaySafe: false, sample: [],
+    });
+    else {
+      const attention = canonicalWriteback.dead + canonicalWriteback.review + canonicalWriteback.missing;
+      if (attention > 0) issues.push({
+        code: "CANONICAL_WRITEBACK_NEEDS_REVIEW", kind: "stuck", severity: "critical", stage: "writeback",
+        count: attention, message: "Dispatched canonical package scopes lack exact terminal channel evidence and need review.",
+        why: "Only matching physical item, order, provider and quantity evidence can prove a dispatched scope; do not replay a queued legacy parent.",
+        remediation: "MANUAL_REVIEW", replaySafe: false, sample: canonicalWriteback.exceptions.filter(row => row.state !== "retrying"),
+      });
+      if (canonicalWriteback.retrying > 0) issues.push({
+        code: "CANONICAL_WRITEBACK_RETRYING", kind: "stuck", severity: "warning", stage: "writeback",
+        count: canonicalWriteback.retrying, message: "Canonical package writeback is still owned by pending channel commands.",
+        why: "The existing canonical worker owns retry and lease recovery.", remediation: "INVESTIGATE",
+        replaySafe: false, sample: canonicalWriteback.exceptions.filter(row => row.state === "retrying"),
+      });
+    }
     const counts = issues.reduce((a, i) => { (a as any)[i.severity] += i.count; return a; }, { critical: 0, warning: 0, info: 0 });
 
     // ---- dead-letter reason breakdown for the sidebar (from the same grouped pass) ----
@@ -1590,6 +1616,7 @@ export async function getFlowWaterfall(db: any, opts: { windowDays?: number } = 
       issues,
       health: { generatedAt: new Date().toISOString(), status: counts.critical > 0 ? "critical" : counts.warning > 0 ? "degraded" : "healthy", counts },
       channelWriteback,
+      canonicalWriteback,
     };
   });
 }
@@ -1611,6 +1638,11 @@ export async function getFlowBucketSamples(
     await tx.execute(sql`SET TRANSACTION READ ONLY`);
     await tx.execute(sql.raw(`SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT}'`));
     const win = sql`NOW() - make_interval(days => ${windowDays})`;
+    if (code === "CANONICAL_WRITEBACK_NEEDS_REVIEW" || code === "CANONICAL_WRITEBACK_RETRYING") {
+      const observation = await getBoundedCanonicalWritebackHealth(tx, {windowDays, sampleLimit:50}, true);
+      return {code, rows: observation.exceptions.filter(row => code === "CANONICAL_WRITEBACK_RETRYING"
+        ? row.state === "retrying" : row.state !== "retrying"), replayActivity: []};
+    }
     const def = FLOW_ISSUES.find((i) => i.code === code);
     if (!def) return { code, rows: [], replayActivity: [] };
     const currentRows = rows(await tx.execute(def.sample(win)));

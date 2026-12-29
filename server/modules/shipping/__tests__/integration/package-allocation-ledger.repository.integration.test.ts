@@ -36,7 +36,7 @@ import {
 import { createFulfillmentPushService } from "../../../oms/application/fulfillment-push.service";
 import { createShopifyLabelLifecycleRepository } from "../../../oms/infrastructure/shopify-label-lifecycle.repository";
 import { createShopifyLabelLifecycleService } from "../../../oms/application/shopify-label-lifecycle.service";
-import { findChannelWritebackCandidates, findBoundedChannelWritebackCandidates, getBoundedChannelWritebackHealth } from "../../../oms/application/channel-writeback.service";
+import { findChannelWritebackCandidates, findBoundedChannelWritebackCandidates, getBoundedChannelWritebackHealth, getBoundedCanonicalWritebackHealth } from "../../../oms/application/channel-writeback.service";
 import { sql } from "drizzle-orm";
 import { currentPushedShipmentItemQuantitySql } from "../../../oms/infrastructure/channel-fulfillment-package-coverage.sql";
 import { createChannelFulfillmentProjector } from "../../../oms/infrastructure/channel-fulfillment-projection.repository";
@@ -7389,7 +7389,58 @@ describeWithDisposableDb("Package allocation ledger PostgreSQL guarantees", () =
     const historical = await findBoundedChannelWritebackCandidates(getTestDb(), {maxAgeDays:null,minAgeDays:30,limit:100,excludePendingRetries:true});
     expect(historical).toHaveLength(100);
     expect(historical.every(row=>!row.pending_retry && new Date(row.shipped_at!).getTime() < Date.now()-30*86400_000)).toBe(true);
+    // Half the physical receipts are not represented in the legacy window.
+    // Event-level success alone cannot settle a canonical physical item.
+    await pool.query("UPDATE wms.physical_shipments SET ship_date=now()-interval '2 hours' WHERE id>10000; ANALYZE wms.physical_shipments");
+    const canonical = await getBoundedCanonicalWritebackHealth(getTestDb(), {windowDays:14});
+    const canonicalIds = Array.from({length:count},(_,i)=>i+1).filter(n=>n%2===0);
+    expect(canonical).toMatchObject({scopes:canonicalIds.length,
+      complete:canonicalIds.filter(n=>n%7===0).length,
+      unconfirmed:canonicalIds.filter(n=>n%7!==0).length});
+
   }, 120_000);
+
+  it("observes twelve dispatched canonical packages behind a queued legacy parent without legacy replay", async () => {
+    await seedWritebackWorkload(pool, 2, "shopify", false);
+    await pool.query(`
+      UPDATE wms.outbound_shipments SET status='queued',shipped_at=NULL WHERE id=10001;
+      UPDATE wms.outbound_shipment_items SET qty=12 WHERE id=10001;
+      UPDATE wms.order_items SET quantity=12 WHERE id=10001;
+      UPDATE wms.physical_shipments SET ship_date=now()-interval '2 hours' WHERE id=10001;
+      INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id,ship_date) OVERRIDING SYSTEM VALUE
+      SELECT 20000+n,'shipstation','split-'||n,now()-interval '2 hours' FROM generate_series(2,12) n;
+      INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,wms_order_item_id,legacy_wms_shipment_item_id,sku,quantity_shipped) OVERRIDING SYSTEM VALUE
+      SELECT 20000+n,20000+n,10001,10001,'SYNTHETIC',1 FROM generate_series(2,12) n;
+      INSERT INTO oms.channel_fulfillment_pushes(id,oms_order_id,physical_shipment_id,channel_provider,channel_fulfillment_scope_key,command_key,request_hash,tracking_number,carrier,push_status) OVERRIDING SYSTEM VALUE
+      SELECT id,10001,id,'shopify','synthetic','split-'||id,repeat('a',64),'test-'||id,'test',
+        'success' FROM wms.physical_shipments
+      WHERE id=10001 OR id BETWEEN 20002 AND 20011;
+      INSERT INTO oms.channel_fulfillment_push_items(channel_fulfillment_push_id,physical_shipment_item_id,oms_order_line_id,quantity_pushed)
+      SELECT id,id,10001,1 FROM oms.channel_fulfillment_pushes WHERE oms_order_id=10001;
+    `);
+    const health = await getBoundedCanonicalWritebackHealth(getTestDb(), {windowDays:14,provider:"shopify"});
+    expect(health).toMatchObject({scopes:12,complete:11,unconfirmed:1,retrying:0,missing:1,dead:0,review:0});
+    expect(health.exceptions).toEqual([expect.objectContaining({physical_shipment_id:"20012",oms_order_id:"10001",state:"missing",unconfirmed_items:1})]);
+    expect(await findBoundedChannelWritebackCandidates(getTestDb(),{maxAgeDays:14,provider:"shopify"})).toEqual([]);
+    // A terminal command claiming the wrong quantity must not count as coverage,
+    // and a successful sibling cannot repair this package's evidence.
+    async function seedCommand(id:number, qty:number, state:"retry"|"success") {
+      await pool.query(`
+        INSERT INTO oms.channel_fulfillment_pushes(id,oms_order_id,physical_shipment_id,channel_provider,channel_fulfillment_scope_key,command_key,request_hash,tracking_number,carrier,push_status) OVERRIDING SYSTEM VALUE
+        VALUES($1::bigint,10001,20012,'shopify','scope-'||$1::bigint::text,'split-'||$1::bigint::text,repeat('a',64),'test','test',$2)
+      `, [id,state]);
+      await pool.query("INSERT INTO oms.channel_fulfillment_push_items(channel_fulfillment_push_id,physical_shipment_item_id,oms_order_line_id,quantity_pushed) VALUES($1,20012,10001,$2)",[id,qty]);
+    }
+    await seedCommand(30012,2,"success");
+    expect(await getBoundedCanonicalWritebackHealth(getTestDb(), {windowDays:14,provider:"shopify"}))
+      .toMatchObject({scopes:12,complete:11,unconfirmed:1,missing:1,retrying:0});
+    await seedCommand(40012,1,"retry");
+    expect(await getBoundedCanonicalWritebackHealth(getTestDb(), {windowDays:14,provider:"shopify"}))
+      .toMatchObject({scopes:12,complete:11,unconfirmed:1,missing:0,retrying:1});
+    await seedCommand(50012,1,"success");
+    expect(await getBoundedCanonicalWritebackHealth(getTestDb(), {windowDays:14,provider:"shopify"}))
+      .toMatchObject({scopes:12,complete:12,unconfirmed:0,exceptions:[]});
+  });
 
   it("rolls back the observer savepoint on a real PostgreSQL statement timeout", async () => {
     await getTestDb().transaction(async (tx) => {

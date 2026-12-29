@@ -8,7 +8,9 @@ import {
   dropshipTrackingNotSentCountSql,
   dropshipTrackingNotSentSampleSql,
   getBoundedChannelWritebackHealth,
+  getBoundedCanonicalWritebackHealth,
   type ChannelWritebackHealth,
+  type CanonicalWritebackHealth,
 } from "./channel-writeback.service";
 import { getOmsOpsAlertSchedulerHeartbeat } from "./oms-ops-alert-heartbeat";
 import { getEbayOrderPollHeartbeat } from "./ebay-order-poll-heartbeat";
@@ -87,6 +89,7 @@ export interface OmsOpsHealthSummary {
   };
   issues: OmsOpsIssue[];
   channelWriteback: ChannelWritebackHealth | null;
+  canonicalWriteback?: CanonicalWritebackHealth | null;
 }
 
 function rows(result: any): any[] {
@@ -951,6 +954,8 @@ export async function getOmsOpsHealth(db: any): Promise<OmsOpsHealthSummary> {
     sampleLimit: 50,
   }).catch(() => null);
 
+  const canonicalWriteback = await getBoundedCanonicalWritebackHealth(db, { windowDays: 14, sampleLimit: 50 }).catch(() => null);
+
   const issues: OmsOpsIssue[] = [
     ...flowReconciliationIssues,
     ...(process.env.DISABLE_SCHEDULERS === "true"
@@ -1215,6 +1220,19 @@ export async function getOmsOpsHealth(db: any): Promise<OmsOpsHealthSummary> {
       code: "CHANNEL_WRITEBACK_HEALTH_UNAVAILABLE", severity: "critical", count: 1,
       message: "Channel shipment writeback evidence is unavailable; counts are unknown.", sample: [],
     })]),
+    ...(canonicalWriteback ? [
+      issue({ code: "CANONICAL_WRITEBACK_NEEDS_REVIEW", severity: "critical",
+        count: canonicalWriteback.dead + canonicalWriteback.review + canonicalWriteback.missing,
+        message: "Dispatched canonical package scopes lack exact terminal channel writeback evidence and need review; they are not legacy shipment retries.",
+        sample: canonicalWriteback.exceptions.filter(row => row.state !== "retrying"),
+      }),
+      issue({ code: "CANONICAL_WRITEBACK_RETRYING", severity: "warning",
+        count: canonicalWriteback.retrying, message: "Canonical package writeback remains owned by pending channel commands.",
+        sample: canonicalWriteback.exceptions.filter(row => row.state === "retrying"),
+      }),
+    ] : [issue({ code: "CANONICAL_WRITEBACK_HEALTH_UNAVAILABLE", severity: "critical", count: 1,
+      message: "Canonical dispatched package evidence is unavailable; counts are unknown.", sample: [],
+    })]),
   ].filter((entry) => entry.count > 0);
 
   const counts = issues.reduce(
@@ -1237,5 +1255,6 @@ export async function getOmsOpsHealth(db: any): Promise<OmsOpsHealthSummary> {
     counts,
     issues,
     channelWriteback,
+    canonicalWriteback,
   };
 }

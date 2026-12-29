@@ -31,7 +31,8 @@ function observeRecovery(health: OmsOpsHealthSummary, active: ReadonlySet<string
   for (const [code, previous] of deliveredIssues) {
     // Missing evidence is not a recovery observation for a prior alert.
     if (observed <= previous.lastObservation) continue;
-    if ((health.channelWriteback === null && code === "CHANNEL_WRITEBACK_MASKED_SPLIT") || failedChecks.has(code)) {
+    if ((health.channelWriteback === null && code === "CHANNEL_WRITEBACK_MASKED_SPLIT") ||
+        (health.canonicalWriteback == null && code === "CANONICAL_WRITEBACK_NEEDS_REVIEW") || failedChecks.has(code)) {
       deliveredIssues.set(code, { ...previous, lastObservation: observed, clearOnce: false });
       continue;
     }
