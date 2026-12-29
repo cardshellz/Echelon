@@ -508,13 +508,14 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
   type WmsShipmentShipStationRow = {
     id: number;
     shipstation_order_id: number | null;
+    protected: boolean;
   };
 
   async function getActiveWmsShipmentShipStationRows(
     wmsOrderId: number,
   ): Promise<WmsShipmentShipStationRow[]> {
     const shipmentRows: any = await db.execute(sql`
-      SELECT id, shipstation_order_id
+      SELECT id, shipstation_order_id, held, requires_review
       FROM wms.outbound_shipments
       WHERE order_id = ${wmsOrderId}
         AND shipstation_order_id IS NOT NULL
@@ -524,6 +525,7 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
 
     return (shipmentRows?.rows ?? []).map((row: any) => ({
       id: Number(row.id),
+      protected: row.held === true || row.requires_review === true,
       shipstation_order_id:
         row.shipstation_order_id === null || row.shipstation_order_id === undefined
           ? null
@@ -604,7 +606,8 @@ export function createShipStationOrderControls(ctx: ShipStationRuntimeContext) {
   ): Promise<{ touched: number }> {
     if (!isConfigured()) return { touched: 0 };
 
-    const shipmentRows = await getActiveWmsShipmentShipStationRows(wmsOrderId);
+    const active = await getActiveWmsShipmentShipStationRows(wmsOrderId);
+    const shipmentRows = mode === "release" ? active.filter(row => !row.protected) : active;
     let touched = 0;
 
     if (mode === "release") {

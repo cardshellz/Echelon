@@ -5234,6 +5234,9 @@ export class PickingUseCases {
       };
     }
 
+    if (orderBefore.onHold === 1 || orderBefore.orderEditOperationId != null) {
+      throw new IntegrityError("Review the separate order hold or edit before resolving this exception.", { orderId });
+    }
     const items = await this.storage.getOrderItems(orderId);
     const activeShippable = items.filter(
       (it) => it.requiresShipping === 1 && !it.onHold && it.status !== "cancelled",
