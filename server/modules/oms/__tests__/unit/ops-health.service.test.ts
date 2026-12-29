@@ -45,11 +45,12 @@ describe("ops-health.service :: fulfillment alert severity", () => {
     expect(failed.canonicalWriteback).toBeNull();
     expect(failed.issues).toContainEqual(expect.objectContaining({code:"CANONICAL_WRITEBACK_HEALTH_UNAVAILABLE",count:1}));
     const observed = await getOmsOpsHealth(withWritebackObserver({execute}, undefined, () => ({rows:[{
-      canonical_summary:{scopes:12,complete:10,unconfirmed:2,retrying:1,dead:0,review:0,missing:1},
+      canonical_summary:{scopes:12,complete:10,unconfirmed:2,retrying:1,dead:0,review:0,missing:1}, unresolved_identity_items: 3,
       canonical_exceptions:[{physical_shipment_id:"12",state:"missing"},{physical_shipment_id:"11",state:"retrying"}],
     }]})));
     expect(observed.issues).toContainEqual(expect.objectContaining({code:"CANONICAL_WRITEBACK_NEEDS_REVIEW",count:1,severity:"critical"}));
     expect(observed.issues).toContainEqual(expect.objectContaining({code:"CANONICAL_WRITEBACK_RETRYING",count:1,severity:"warning"}));
+    expect(observed.issues).toContainEqual(expect.objectContaining({code:"CANONICAL_WRITEBACK_IDENTITY_UNRESOLVED",count:3,severity:"warning"}));
   });
 
   it("treats stuck ShipStation push and missing tracking confirmation as critical", () => {

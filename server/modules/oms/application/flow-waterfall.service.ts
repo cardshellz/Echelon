@@ -1561,10 +1561,16 @@ export async function getFlowWaterfall(db: any, opts: { windowDays?: number } = 
       remediation: "CODE_FIX", replaySafe: false, sample: [],
     });
     else {
+      if (canonicalWriteback.unresolvedIdentityItems) issues.push({
+        code: "CANONICAL_WRITEBACK_IDENTITY_UNRESOLVED", kind: "stuck", severity: "warning", stage: "writeback",
+        count: canonicalWriteback.unresolvedIdentityItems,
+        message: "Dispatched physical items lack direct OMS/order/channel identity; channel eligibility and writeback coverage are unknown.",
+        why: "These physical items cannot be assigned to a provider or counted in directly identified canonical package scopes.", remediation: "MANUAL_REVIEW", replaySafe: false, sample: [],
+      });
       const attention = canonicalWriteback.dead + canonicalWriteback.review + canonicalWriteback.missing;
       if (attention > 0) issues.push({
         code: "CANONICAL_WRITEBACK_NEEDS_REVIEW", kind: "stuck", severity: "critical", stage: "writeback",
-        count: attention, message: "Dispatched canonical package scopes lack exact terminal channel evidence and need review.",
+        count: attention, message: "Directly identified dispatched canonical package scopes lack exact terminal channel evidence and need review.",
         why: "Only matching physical item, order, provider and quantity evidence can prove a dispatched scope; do not replay a queued legacy parent.",
         remediation: "MANUAL_REVIEW", replaySafe: false, sample: canonicalWriteback.exceptions.filter(row => row.state !== "retrying"),
       });

@@ -7439,7 +7439,16 @@ describeWithDisposableDb("Package allocation ledger PostgreSQL guarantees", () =
       .toMatchObject({scopes:12,complete:11,unconfirmed:1,missing:0,retrying:1});
     await seedCommand(50012,1,"success");
     expect(await getBoundedCanonicalWritebackHealth(getTestDb(), {windowDays:14,provider:"shopify"}))
-      .toMatchObject({scopes:12,complete:12,unconfirmed:0,exceptions:[]});
+      .toMatchObject({scope:"directly_identified_canonical_only", unresolvedIdentityItems:null, scopes:12,complete:12,unconfirmed:0,exceptions:[]});
+    // Unknown provider lineage is a separate item count, never implicit green.
+    await pool.query(`
+      INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id,ship_date) OVERRIDING SYSTEM VALUE
+      VALUES(60012,'shipstation','unresolved',now()-interval '2 hours');
+      INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,sku,quantity_shipped) OVERRIDING SYSTEM VALUE
+      VALUES(60012,60012,'UNRESOLVED',1);
+    `);
+    expect(await getBoundedCanonicalWritebackHealth(getTestDb(), {windowDays:14}))
+      .toMatchObject({scope:"directly_identified_canonical_only", unresolvedIdentityItems:1, scopes:12,complete:12,unconfirmed:0,exceptions:[]});
   });
 
   it("rolls back the observer savepoint on a real PostgreSQL statement timeout", async () => {

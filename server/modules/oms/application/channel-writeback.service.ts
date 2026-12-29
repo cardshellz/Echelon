@@ -472,6 +472,8 @@ export interface CanonicalWritebackException {
 }
 export interface CanonicalWritebackHealth {
   windowDays: number;
+  scope: "directly_identified_canonical_only";
+  unresolvedIdentityItems: number | null;
   scopes: number;
   complete: number;
   unconfirmed: number;
@@ -492,16 +494,18 @@ async function getCanonicalWritebackHealth(
     ? sql`AND channel.provider = ${options.provider}`
     : sql`AND channel.provider IN ('shopify', 'ebay')`;
   const result = await db.execute(sql`
-    WITH canonical_only_items AS MATERIALIZED (
+    WITH observed_items AS MATERIALIZED (
       SELECT item.id AS item_id, item.physical_shipment_id, oo.id AS oms_order_id,
         ol.id AS oms_order_line_id, channel.provider, item.quantity_shipped,
+        oi.id AS order_item_id, channel.id AS channel_id, ol.fulfillment_provider,
+        legacy.status AS legacy_status, legacy.shipped_at, legacy_item.order_item_id AS legacy_order_item_id, legacy_item.qty AS legacy_qty,
         COALESCE(package.ship_date, package.created_at) AS observed_at
       FROM wms.effective_physical_shipment_items item
       JOIN wms.physical_shipments package ON package.id = item.physical_shipment_id
-      JOIN wms.order_items oi ON oi.id = item.wms_order_item_id
-      JOIN oms.oms_order_lines ol ON ol.id = oi.oms_order_line_id
-      JOIN oms.oms_orders oo ON oo.id = ol.order_id
-      JOIN channels.channels channel ON channel.id = oo.channel_id
+      LEFT JOIN wms.order_items oi ON oi.id = item.wms_order_item_id
+      LEFT JOIN oms.oms_order_lines ol ON ol.id = oi.oms_order_line_id
+      LEFT JOIN oms.oms_orders oo ON oo.id = ol.order_id
+      LEFT JOIN channels.channels channel ON channel.id = oo.channel_id
       LEFT JOIN wms.package_allocation_entries entry ON entry.id = item.package_allocation_entry_id
       LEFT JOIN wms.package_allocation_source_lines source ON source.id = entry.package_allocation_source_line_id
       LEFT JOIN wms.outbound_shipment_items legacy_item ON legacy_item.id =
@@ -513,15 +517,24 @@ async function getCanonicalWritebackHealth(
         AND item.shipment_item_purpose = 'customer_fulfillment'
         AND item.quantity_shipped > 0 AND COALESCE(oi.requires_shipping, 1) <> 0
         AND COALESCE(oi.status, 'pending') <> 'cancelled'
-        AND COALESCE(LOWER(NULLIF(BTRIM(ol.fulfillment_provider), '')), channel.provider) = channel.provider
-        ${providerPredicate}
-        AND NOT COALESCE(legacy.status = 'shipped'
-          AND legacy.shipped_at > NOW() - make_interval(days => ${windowDays})
-          AND legacy.shipped_at < NOW() - interval '10 minutes'
-          AND legacy_item.order_item_id = oi.id AND legacy_item.qty > 0, false)
         AND ${currentChannelPackageEvidenceSql({
           physicalShipmentId: sql`item.physical_shipment_id`, omsOrderId: sql`oo.id`,
         })}
+    ),
+    canonical_only_items AS MATERIALIZED (
+      SELECT item_id, physical_shipment_id, oms_order_id, oms_order_line_id, provider, quantity_shipped, observed_at
+      FROM observed_items channel
+      WHERE order_item_id IS NOT NULL AND oms_order_line_id IS NOT NULL AND oms_order_id IS NOT NULL AND channel_id IS NOT NULL
+        AND COALESCE(LOWER(NULLIF(BTRIM(fulfillment_provider), '')), provider) = provider
+        ${providerPredicate}
+        AND NOT COALESCE(legacy_status = 'shipped'
+          AND shipped_at > NOW() - make_interval(days => ${windowDays})
+          AND shipped_at < NOW() - interval '10 minutes'
+          AND legacy_order_item_id = order_item_id AND legacy_qty > 0, false)
+    ),
+    unresolved AS (
+      SELECT COUNT(*)::int AS items FROM observed_items
+      WHERE order_item_id IS NULL OR oms_order_line_id IS NULL OR oms_order_id IS NULL OR channel_id IS NULL
     ),
     command_evidence AS MATERIALIZED (
       SELECT target.item_id,
@@ -578,20 +591,27 @@ async function getCanonicalWritebackHealth(
       FROM canonical_scopes
     ),
     canonical_sample AS (
-      SELECT * FROM canonical_scopes WHERE state <> 'complete'
-      ORDER BY observed_at, physical_shipment_id, oms_order_id, provider LIMIT ${sampleLimit}
+      SELECT physical_shipment_id, oms_order_id, provider, observed_at, expected_items, unconfirmed_items, state
+      FROM (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY state = 'retrying' ORDER BY observed_at, physical_shipment_id, oms_order_id, provider) AS sample_rank
+        FROM canonical_scopes WHERE state <> 'complete'
+      ) ranked WHERE sample_rank <= ${sampleLimit}
     )
     SELECT to_jsonb(canonical_summary) AS canonical_summary,
+      ${options.provider ? sql`NULL::int` : sql`(SELECT items FROM unresolved)`} AS unresolved_identity_items,
       COALESCE((SELECT jsonb_agg(canonical_sample ORDER BY observed_at, physical_shipment_id, oms_order_id, provider)
         FROM canonical_sample), '[]'::jsonb) AS canonical_exceptions
     FROM canonical_summary
   `);
   const payload = rows(result)[0];
-  if (!payload?.canonical_summary || !Array.isArray(payload.canonical_exceptions)) {
+  if (!payload?.canonical_summary || !Array.isArray(payload.canonical_exceptions) ||
+      (!options.provider && (payload.unresolved_identity_items == null || !Number.isSafeInteger(Number(payload.unresolved_identity_items))))) {
     throw new Error("Canonical package writeback health returned incomplete evidence");
   }
   const summary = payload.canonical_summary;
-  return {windowDays, scopes: countValue(summary.scopes), complete: countValue(summary.complete),
+  return {windowDays, scope: "directly_identified_canonical_only",
+    unresolvedIdentityItems: options.provider ? null : countValue(payload.unresolved_identity_items),
+    scopes: countValue(summary.scopes), complete: countValue(summary.complete),
     unconfirmed: countValue(summary.unconfirmed), retrying: countValue(summary.retrying),
     dead: countValue(summary.dead), review: countValue(summary.review), missing: countValue(summary.missing),
     exceptions: payload.canonical_exceptions as CanonicalWritebackException[]};

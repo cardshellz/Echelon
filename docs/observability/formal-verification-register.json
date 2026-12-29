@@ -860,7 +860,7 @@
               "caseName": "does not clear a prior canonical package alert during an unavailable observation"
             }
           ],
-          "remainingProof": "Verify exact deployed scheduler and dashboard under ordinary production load and natural timeouts, including canonical-only package/order/provider scope results on existing dispatched parcels. Durable historical cursor progression remains separate; no full production acceptance from bounded synthetic output or CI."
+          "remainingProof": "Verify exact deployed scheduler and dashboard under ordinary production load and natural timeouts, including directly identified canonical-only package/order/provider scope results on existing dispatched parcels. Unresolved physical item identity is separately counted when provider eligibility cannot be established. Durable historical cursor progression remains separate; no full production acceptance from bounded synthetic output or CI."
         }
       ]
     },

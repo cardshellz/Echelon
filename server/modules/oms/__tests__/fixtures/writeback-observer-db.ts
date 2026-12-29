@@ -8,7 +8,7 @@ const dialect = new PgDialect();
 export function withWritebackObserver<T extends { execute: (...args: any[]) => any; transaction?: (...args: any[]) => any }>(
   db: T,
   observe: (text: string, params: unknown[]) => unknown = () => ({ rows: [{ summary: [], exceptions: [] }] }),
-  observeCanonical: (text: string, params: unknown[]) => unknown = () => ({ rows: [{canonical_summary: {scopes:0,complete:0,unconfirmed:0,retrying:0,dead:0,review:0,missing:0},canonical_exceptions:[]}] }),
+  observeCanonical: (text: string, params: unknown[]) => unknown = () => ({ rows: [{canonical_summary: {scopes:0,complete:0,unconfirmed:0,retrying:0,dead:0,review:0,missing:0},unresolved_identity_items:0,canonical_exceptions:[]}] }),
 ): T & { transaction: (...args: any[]) => any } {
   function scoped(tx: any) {
     return {
