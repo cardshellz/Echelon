@@ -1,4 +1,5 @@
 import type { VendorInvoiceLine } from "@shared/schema/procurement.schema";
+import type { InvoiceSettlement } from "@shared/procurement/ap-invoice-settlement";
 import { invoiceLinePoComparisonSchema, type InvoiceLinePoComparison } from "@shared/procurement/invoice-line-po-comparison";
 import { invoicePoQuantitiesSchema, type InvoicePoQuantities } from "@shared/procurement/invoice-po-quantities";
 import { formatLandedCostPerPiece } from "@shared/procurement/po-line-landed-cost";
@@ -11,6 +12,7 @@ export type InvoiceTableLine = Pick<VendorInvoiceLine,
 > & {
   costReviewVersion?: string;
   currentMatchStatus?: string;
+  awaitingReceipt?: boolean;
   poQuantities?: InvoicePoQuantities;
   poComparison?: InvoiceLinePoComparison | null;
 };
@@ -50,6 +52,30 @@ function recordedRate(line: InvoiceTableLine, currency: string): string {
   return formatWorkspaceMoney(line.unitCostCents, currency).replace(/\.\d{2}(?= |$)/, fraction => fraction + "00");
 }
 
+// A historical match flag alone cannot explain today's hold. Only use AP's
+// live receipt assessment when it belongs to the current linked PO line.
+function waitsForReceipt(line: InvoiceTableLine, quantities: InvoicePoQuantities | undefined) {
+  return line.awaitingReceipt === true && line.currentMatchStatus === "over_billed" && quantities?.status === "current";
+}
+
+export function invoiceMatchSummary(match: InvoiceSettlement, lines: readonly InvoiceTableLine[]) {
+  const byId = new Map(lines.map(line => [line.id, line]));
+  let waiting = false;
+  const issues = match.lines.filter(row => {
+    if (row.differenceMills || row.basis === "missing_link") return true;
+    if (!row.heldQty && !row.heldCents) return false;
+    const line = byId.get(row.invoiceLineId);
+    const quantities = line && quantityComparison(line);
+    if (match.sourceIssue || !line || !waitsForReceipt(line, quantities) || quantities?.status !== "current"
+      || row.basis !== "accepted" || !row.heldQty || line.qtyInvoiced !== row.invoicedQty
+      || quantities.purchaseOrderId !== row.purchaseOrderId || quantities.purchaseOrderLineId !== row.purchaseOrderLineId
+      || quantities.receivedQty !== row.acceptedQty) return true;
+    waiting = true;
+    return false;
+  });
+  return { issues, waiting };
+}
+
 export function invoiceLineDisplay(line: InvoiceTableLine, currency: string) {
   const match = line.currentMatchStatus ?? line.matchStatus;
   const quantities = quantityComparison(line);
@@ -57,6 +83,7 @@ export function invoiceLineDisplay(line: InvoiceTableLine, currency: string) {
   const order = quantities?.status === "current" && comparison.success ? comparison.data : null;
   const variance = amountDifference(line, order, quantities?.status === "current" ? quantities.orderedQty : null, currency);
   const linked = line.purchaseOrderLineId != null;
+  const waiting = waitsForReceipt(line, quantities) && !variance;
   // Billed / unit is the gross average. If the totals agree, show which
   // recorded product prices the settlement actually compared.
   const rateIssue = order?.unitCostMills != null && order.lineTotalCents === line.lineTotalCents
@@ -64,7 +91,7 @@ export function invoiceLineDisplay(line: InvoiceTableLine, currency: string) {
     ? `Product price ${recordedRate(line, currency)} vs PO ${formatWorkspaceMills(order.unitCostMills, currency)}`
     : "Price Mismatch";
   const issue = match === "qty_discrepancy" ? "Qty Mismatch"
-    : match === "over_billed" ? "Over-billed"
+    : match === "over_billed" && !waiting ? "Over-billed"
     : match === "po_line_missing" ? "PO Line Missing"
     : match === "price_discrepancy" && !variance ? rateIssue : null;
   return {
@@ -74,7 +101,7 @@ export function invoiceLineDisplay(line: InvoiceTableLine, currency: string) {
     amount: formatWorkspaceMoney(purchaseTotalCents([line.lineTotalCents]), currency),
     quantity: Number.isSafeInteger(line.qtyInvoiced) ? line.qtyInvoiced.toLocaleString("en-US") : "Unavailable",
     issue, variance,
-    needsCorrection: ["qty_discrepancy", "over_billed", "price_discrepancy"].includes(match),
+    needsCorrection: !waiting && ["qty_discrepancy", "over_billed", "price_discrepancy"].includes(match),
   };
 }
 

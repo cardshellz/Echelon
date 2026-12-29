@@ -141,6 +141,51 @@ databaseTests.sequential("invoice current PO comparison PostgreSQL guarantees", 
     expect(await financialRecords()).toEqual(before);
   });
 
+  it("distinguishes normal delivery waits from excess billing across sibling bills without releasing payment holds", async () => {
+    await pool!.query(`
+      UPDATE procurement.purchase_orders SET status='approved', physical_status='draft' WHERE id=10;
+      UPDATE procurement.purchase_order_lines SET received_qty=0,status='open' WHERE id=21;
+      UPDATE procurement.vendor_invoices SET status='approved', paid_amount_cents=0,balance_cents=669375 WHERE id=71;
+      DELETE FROM procurement.ap_payment_allocations WHERE id=82;
+      INSERT INTO procurement.vendor_invoices(id,invoice_number,vendor_id,status,invoiced_amount_cents,balance_cents)
+        VALUES(90,'OTHER-BILL',5,'received',669375,669375);
+      INSERT INTO procurement.vendor_invoice_po_links(id,vendor_invoice_id,purchase_order_id) VALUES(91,90,10);
+      INSERT INTO procurement.vendor_invoice_lines(id,vendor_invoice_id,purchase_order_line_id,line_number,qty_invoiced,unit_cost_cents,unit_cost_mills,line_total_cents)
+        VALUES(92,90,21,1,12500,50,5023,669375);
+    `);
+    const before = await financialRecords();
+    const first = await getInvoiceById(71);
+    expect(first?.lines[0]).toMatchObject({ currentMatchStatus: "over_billed", awaitingReceipt: true });
+    expect(first?.lines[0]).not.toHaveProperty("receiptEvidence");
+    expect(first?.match).toMatchObject({ payableCents: 0, heldCents: 669375 });
+    expect(await financialRecords()).toEqual(before);
+    await pool!.query("UPDATE procurement.purchase_order_lines SET status='partially_received',received_qty=10000 WHERE id=21");
+    const partial = await getInvoiceById(71);
+    expect(partial?.lines[0].awaitingReceipt).toBe(true);
+    expect(partial?.match).toMatchObject({ payableCents: 535500, heldCents: 133875 });
+    await pool!.query("UPDATE procurement.vendor_invoice_lines SET qty_invoiced=12501 WHERE id=92");
+    expect((await getInvoiceById(71))?.lines[0].awaitingReceipt).toBeUndefined();
+    await pool!.query("UPDATE procurement.vendor_invoices SET status='voided' WHERE id=90");
+    expect((await getInvoiceById(71))?.lines[0].awaitingReceipt).toBe(true);
+    await pool!.query("UPDATE procurement.purchase_order_lines SET status='closed' WHERE id=21");
+    expect((await getInvoiceById(71))?.lines[0].awaitingReceipt).toBeUndefined();
+  });
+
+  it("requires matching currencies and the complete PO amount before treating a full bill as waiting", async () => {
+    await pool!.query(`
+      UPDATE procurement.purchase_orders SET status='approved',physical_status='draft',currency='CAD',total_cents=669375 WHERE id=10;
+      UPDATE procurement.purchase_order_lines SET order_qty=12500,received_qty=0,status='open',line_total_cents=669375 WHERE id=21;
+      UPDATE procurement.vendor_invoices SET status='approved',paid_amount_cents=0,balance_cents=669375 WHERE id=71;
+      DELETE FROM procurement.ap_payment_allocations WHERE id=82;
+    `);
+    const read = async () => (await getInvoiceById(71))?.lines[0];
+    expect((await read())?.awaitingReceipt).toBeUndefined();
+    await pool!.query("UPDATE procurement.vendor_invoices SET currency='CAD' WHERE id=71");
+    expect((await read())?.awaitingReceipt).toBe(true);
+    await pool!.query("UPDATE procurement.purchase_order_lines SET line_total_cents=669374 WHERE id=21");
+    expect((await read())?.awaitingReceipt).toBeUndefined();
+  });
+
   it("preserves the maximum quantity supported by PostgreSQL integer storage", async () => {
     const before = await financialRecords();
     await pool!.query("UPDATE procurement.purchase_order_lines SET order_qty=$1,received_qty=$1 WHERE id=21", [POSTGRES_INTEGER_MAX]);

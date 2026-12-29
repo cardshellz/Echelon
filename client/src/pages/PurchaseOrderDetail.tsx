@@ -28,6 +28,8 @@ import { reviewedApproval } from "@/features/procurement/approval-review";
 import type { ProcurementWorkspace } from "@shared/procurement/workspace";
 import { resolveCurrentPhysicalStatus } from "@shared/procurement/purchase-order-status";
 import { OrderProgress, UnifiedOrder } from "@/features/procurement/UnifiedOrder";
+import { DeliverySummary, InvoicedProducts, OrderStatement } from "@/features/procurement/OrderStatus";
+import { waitingMatchIds } from "@/features/procurement/order-progress";
 import { OrderCostLines } from "@/features/procurement/OrderCostLines";
 import { OrderUnitCosts } from "@/features/procurement/OrderUnitCosts";
 import { SupplierCreditLink } from "@/features/purchasing/SupplierCreditLink";
@@ -68,7 +70,7 @@ import {
   usePoLineEditing,
 } from "./purchase-order-detail/PoLinesSection";
 import {
-  PoReceiptsTab,
+  PoReceiptHistory,
   PoReceiveAndShipmentDialogs,
   PoShipmentsTab,
   usePoShipmentsAndReceipts,
@@ -121,7 +123,11 @@ export default function PurchaseOrderDetail({ workspace }: { workspace?: Procure
     };
   };
 
-  const activeTab = unified && procurementNavigation.tab === "overview" ? "lines" : procurementNavigation.tab;
+  const selectedTab = procurementNavigation.tab;
+  // Retain bookmarked receipts and child-document return paths after combining
+  // both inbound sections. Owner-only pages still have separate tabs.
+  const activeTab = unified && selectedTab === "overview" ? "lines"
+    : unified && selectedTab === "receipts" ? "shipments" : selectedTab;
   const setActiveTab = (tab: string) => procurementNavigation.setTab(unified && tab === "payments" ? "invoices" : tab);
   const requestedTabs = new URLSearchParams(searchStr).getAll("tab");
   const requestedReview = new URLSearchParams(searchStr).getAll("review");
@@ -159,7 +165,7 @@ export default function PurchaseOrderDetail({ workspace }: { workspace?: Procure
   const lineEditing = usePoLineEditing({ poId, po, canEditLine, canEditLines });
   const shipmentsController = usePoShipmentsAndReceipts({
     poId,
-    activeTab,
+    loadReceipts: activeTab === "receipts" || (unified && activeTab === "shipments"),
     searchStr,
     navigate,
     captureNavigation,
@@ -278,15 +284,19 @@ export default function PurchaseOrderDetail({ workspace }: { workspace?: Procure
   const [showResolvedExceptions, setShowResolvedExceptions] = useState(() =>
     hasPendingPoVarianceApproval(poId, shipmentCommandUser?.id),
   );
-  const { data: exceptionsData, refetch: refetchExceptions } = useQuery<{ exceptions: any[] }>({
+  const { data: exceptionsData, refetch: refetchExceptions, isError: exceptionsError, isPending: exceptionsLoading } = useQuery<{ exceptions: any[] }>({
     queryKey: [`/api/purchase-orders/${poId}/exceptions`, showResolvedExceptions],
     queryFn: async () => {
       const url = showResolvedExceptions
-        ? `/api/purchase-orders/${poId}/exceptions?includeResolved=true`
+        ? `/api/purchase-orders/${poId}/exceptions?include_resolved=true`
         : `/api/purchase-orders/${poId}/exceptions`;
       const res = await fetch(url);
       if (!res.ok) throw new Error("Failed to load exceptions");
-      return res.json();
+      const data = await res.json();
+      if (!Array.isArray(data?.exceptions) || data.exceptions.some((row: unknown) => !row || typeof row !== "object")) {
+        throw new Error("Invalid exceptions response");
+      }
+      return data;
     },
     enabled: !!poId,
   });
@@ -297,7 +307,10 @@ export default function PurchaseOrderDetail({ workspace }: { workspace?: Procure
   const allExceptions = exceptionsData?.exceptions ?? [];
   const openExceptions = allExceptions.filter((e: any) => ["open", "acknowledged"].includes(e.status));
   const closedExceptions = allExceptions.filter((e: any) => ["resolved", "dismissed"].includes(e.status));
-  const openExceptionCount = openExceptions.length;
+  const waitingIds = waitingMatchIds(workspace, openExceptions);
+  const openExceptionCount = openExceptions.length - waitingIds.size;
+  const onlyWaiting = !!workspace?.lineCosts?.awaitingExceptions?.length
+    && workspace.lineCosts.awaitingExceptions.length === workspace.exceptions.length;
   const maxOpenSeverity = openExceptions.reduce<"info" | "warn" | "error" | null>((acc, e) => {
     const order: Record<string, number> = { info: 1, warn: 2, error: 3 };
     if (!acc) return e.severity;
@@ -457,7 +470,9 @@ export default function PurchaseOrderDetail({ workspace }: { workspace?: Procure
 
   const { data: settingsData } = useQuery<Record<string, string | null>>({
     queryKey: ["/api/settings"],
-    select: (data: any) => data,
+    // Only the legacy lifecycle header consults the display preference.
+    // The unified header already follows the PO owner's allowed actions.
+    enabled: !unified && activeTab === "lifecycle" && canAcknowledgePo && hasPermission("settings", "view"),
   });
   const requireAcknowledgment = settingsData?.requireVendorAcknowledgment === "true";
 
@@ -1117,11 +1132,11 @@ export default function PurchaseOrderDetail({ workspace }: { workspace?: Procure
             {unified ? <TabsList aria-label="Purchase order" className="ec-order-tabs flex h-auto w-full flex-wrap justify-start rounded-none border-b bg-transparent p-0">
               <OrderTab value="lines">Order lines ({workspace.order.lines.length})</OrderTab>
               <OrderTab value="invoices">Bills &amp; payments</OrderTab>
-              <OrderTab value="shipments">Shipments</OrderTab>
-              <OrderTab value="receipts">Receipts</OrderTab>
+              <OrderTab value="shipments">Shipments &amp; receipts</OrderTab>
               <OrderTab value="costs">Unit costs</OrderTab>
-              {(openExceptionCount > 0 || activeTab === "exceptions" || workspace.actions.some(a => a.id === "exceptions")) &&
-                <OrderTab value="exceptions" data-testid="tab-exceptions">Exceptions{openExceptionCount ? " (" + openExceptionCount + ")" : ""}</OrderTab>}
+              {(openExceptionCount > 0 || exceptionsError || activeTab === "exceptions" || (!onlyWaiting && workspace.actions.some(a => a.id === "exceptions"))) &&
+                <OrderTab value="exceptions" data-testid="tab-exceptions">{onlyWaiting && !openExceptionCount ? "Invoice matching" : "Exceptions"}
+                  {openExceptionCount ? " (" + openExceptionCount + ")" : ""}</OrderTab>}
               <OrderTab value="history">History</OrderTab>
             </TabsList> : <TabsList className="flex h-auto max-w-full flex-wrap justify-start">
               <TabsTrigger value="lifecycle">Lifecycle</TabsTrigger>
@@ -1146,12 +1161,11 @@ export default function PurchaseOrderDetail({ workspace }: { workspace?: Procure
             {(!unified || showFinancial || showShipping) && <TabsContent value={unified ? activeTab : "lifecycle"} className="space-y-4">
               {poId && (unified || activeTab === "lifecycle") && (
                 <>
-                  {unified && showFinancial && <div className="flex flex-wrap gap-4">
-                    <SupplierCreditLink purchaseOrderId={poId} />
-                    <SupplierReturnLink vendorId={po.vendorId} purchaseOrderId={poId} />
-                  </div>}
-                  {unified && showFinancial && (invoicesError || invoicesLoading || invoicesRefreshing) ? (
-                    invoicesError ? <div role="alert">Bills could not be loaded. <Button variant="outline" onClick={() => void refetchInvoices()}>Retry bills</Button></div> : <p role="status">Checking bills…</p>
+                  {workspace && showFinancial && <OrderStatement view={workspace} />}
+                  {workspace && showShipping && <DeliverySummary view={workspace} headerHasReceive={canCreateReceiptForPo} />}
+                  {unified && showFinancial && (invoicesError || invoicesLoading || invoicesRefreshing || !Array.isArray(invoicesData?.invoices)) ? (
+                    invoicesLoading || invoicesRefreshing ? <p role="status">Checking bills…</p>
+                      : <div role="alert">Bills could not be loaded. <Button variant="outline" onClick={() => void refetchInvoices()}>Retry bills</Button></div>
                   ) : unified && showShipping && !relationshipsQuery.isSuccess ? (
                     relationshipsQuery.isError ? <div role="alert">Shipments could not be verified. <Button variant="outline" onClick={() => void relationshipsQuery.refetch()}>Retry shipments</Button></div> : <p role="status">Checking shipments…</p>
                   ) : <PoLinearLifecycleStages
@@ -1212,7 +1226,24 @@ export default function PurchaseOrderDetail({ workspace }: { workspace?: Procure
                     onOpenReceivePicker={() => shipmentsController.setShowReceivePicker(true)}
                     onOpenCreateInvoiceDialog={docAndEmail.openCreateInvoiceDialogFromPo}
                   />}
-                  {unified && showFinancial && paymentsPanel}
+                  {workspace && showFinancial && <>
+                    <InvoicedProducts view={workspace} />
+                    {paymentsPanel}
+                    <div className="flex flex-wrap items-center gap-4">
+                      {waitingIds.size > 0 && <Button variant="link" className="px-0" onClick={() => setActiveTab("exceptions")}>Invoice matching records</Button>}
+                      <details className="text-sm" open={!!workspace.balances.creditedCents}>
+                        <summary className="cursor-pointer py-2 font-medium text-primary">Credits &amp; returns</summary>
+                        <div className="flex flex-wrap gap-4">
+                          <SupplierCreditLink purchaseOrderId={poId} />
+                          <SupplierReturnLink vendorId={po.vendorId} purchaseOrderId={poId} />
+                        </div>
+                      </details>
+                    </div>
+                  </>}
+                  {unified && showShipping && <section aria-label="Receipts" className="space-y-2">
+                    <h2 className="font-semibold">Receipts</h2>
+                    <PoReceiptHistory query={shipmentsController.receiptsQuery} order={workspace?.order} childHref={procurementNavigation.childHref} />
+                  </section>}
                   {!unified && <PurchaseLifecycleWorkspace purchaseOrderId={poId} navigation={procurementNavigation} />}
                 </>
               )}
@@ -1233,10 +1264,9 @@ export default function PurchaseOrderDetail({ workspace }: { workspace?: Procure
               procurementNavigation={procurementNavigation}
             />}
 
-            <PoReceiptsTab
-              receipts={shipmentsController.receipts}
-              childHref={procurementNavigation.childHref}
-            />
+            {!unified && <TabsContent value="receipts" className="space-y-4">
+              <PoReceiptHistory query={shipmentsController.receiptsQuery} childHref={procurementNavigation.childHref} />
+            </TabsContent>}
 
             {!unified && <PoShipmentsTab
               po={po}
@@ -1262,6 +1292,9 @@ export default function PurchaseOrderDetail({ workspace }: { workspace?: Procure
 
             <PoExceptionsTab
               poId={poId}
+              waitingIds={waitingIds}
+              loading={exceptionsLoading}
+              loadFailed={exceptionsError}
               openExceptions={openExceptions}
               closedExceptions={closedExceptions}
               showResolvedExceptions={showResolvedExceptions}

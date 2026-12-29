@@ -36,7 +36,19 @@ export function OwnerLink({ href, focus, primary, children }: {
   const [path, navigate] = useLocation();
   const search = useProcurementSearch();
   const local = orderSectionHref(useContext(IntegratedOrder), path, search, href);
-  if (local) return <Link href={local} data-order-focus={focus} className={linkStyle}>
+  if (local) return <Link href={local} data-order-focus={focus} className={linkStyle} onClick={event => {
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const region = event.currentTarget.closest(".ec-order-overview");
+    // Local review links can be well above the selected panel when several
+    // issues are expanded. The costing review manages its own arrival focus.
+    if (local.includes("review=costing")) return;
+    requestAnimationFrame(() => {
+      const tab = region?.querySelector<HTMLElement>('.ec-order-tabs [aria-selected="true"]');
+      if (!tab?.isConnected) return;
+      tab.focus({ preventScroll: true });
+      tab.scrollIntoView({ block: "start" });
+    });
+  }}>
     {children}<ChevronRight aria-hidden="true" className="size-4 shrink-0" />
   </Link>;
   const { origin, destination } = workspaceLink(path, search, href, focus);

@@ -54,6 +54,7 @@ import {
 } from "@shared/procurement/po-line-landed-cost";
 import type { PurchaseLineShipping } from "@shared/procurement/purchase-line-shipping";
 import { formatIntegerCents } from "@shared/utils/format-integer-cents";
+import { formatWorkspaceMoney, purchaseTotalCents } from "@/features/purchasing/purchase-workspace-format";
 import { formatCents, formatLineUnitCost } from "./po-detail-types-and-helpers";
 
 interface RelatedShipmentItem {
@@ -499,10 +500,10 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 flex-wrap">
                 {!props.section && <StageStateIcon state={stageMap.get("bills")!.state} />}
-                <span className="font-semibold text-sm">{props.section ? "Bills and advances" : "2. Payments & Vendor Bills"}</span>
-                <Badge variant="outline" className={`text-xs ${stageBadgeStyles(stageMap.get("bills")!.state)}`}>
+                <span className="font-semibold text-sm">{props.section ? "Supplier invoices" : "2. Payments & Vendor Bills"}</span>
+                {!props.section && <Badge variant="outline" className={`text-xs ${stageBadgeStyles(stageMap.get("bills")!.state)}`}>
                   {stageMap.get("bills")!.badgeLabel}
-                </Badge>
+                </Badge>}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {advanceAllowed && (
@@ -523,15 +524,15 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                       {props.section ? "Record bill" : "Record Vendor Bill"}
                     </Button>
                   )}
-                <Button size="sm" variant="ghost" className="text-xs" asChild>
+                {!props.section && <Button size="sm" variant="ghost" className="text-xs" asChild>
                   <Link href="/purchasing/bills">Bills Hub →</Link>
-                </Button>
+                </Button>}
               </div>
             </div>
 
             {!showDepositDialog && !paymentCommands.pending && <ApPaymentRecovery commands={paymentCommands} />}
             {applyAllowed && (poDepositsQuery.isFetching || financialEvidence.isFetching) && (
-              <p role="status">Checking advance and bill balances…</p>
+              <p role="status">Checking balances…</p>
             )}
             {applyAllowed && (poDepositsQuery.isError || financialEvidence.isError) && (
               <p role="alert">
@@ -543,7 +544,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
               </p>
             )}
             {applyAllowed && poDepositsQuery.isSuccess && financialEvidence.isSuccess && coveredCents === null && (
-              <p role="alert">Review payment history and supplier details before using an advance.</p>
+              <p role="alert">Review payment history and supplier details before recording or applying a deposit.</p>
             )}
             {!props.section && financialEvidence.isSuccess && financialEvidence.data.state === "complete" && (() => {
               const currency = financialEvidence.data.currency;
@@ -609,7 +610,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
             {poDeposits.length > 0 && (
               <div className="space-y-1.5">
                 <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                  Supplier advances ({poDeposits.length})
+                  {props.section ? "Deposits" : "Supplier advances"} ({poDeposits.length})
                 </div>
                 {poDeposits.map((dep) => {
                   return (
@@ -660,7 +661,8 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
 
             {activeInvoices.length === 0 && poDepositsQuery.isSuccess && poDeposits.length === 0 && (
               <p className="text-xs text-muted-foreground">
-                {advanceAllowed ? "Record an advance for money already paid. You can apply it after approving a vendor bill."
+                {props.section ? "No supplier invoices recorded."
+                  : advanceAllowed ? "Record an advance for money already paid. You can apply it after approving a vendor bill."
                   : po.status === "draft" || po.status === "pending_approval"
                     ? "Approve this order before recording an advance."
                     : "No advances recorded."}
@@ -669,9 +671,10 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
             {activeInvoices.length > 0 && (
               <div className="space-y-1.5">
                 {activeInvoices.map((inv: any) => {
-                  const invBalance = Number(inv.balanceCents || 0);
+                  const invBalance = purchaseTotalCents([inv.balanceCents]);
+                  const invoiceCurrency = inv.currency ?? po.currency;
                   const canApplyDeposit =
-                    applyAllowed && advancesVerified && Number.isSafeInteger(invBalance) &&
+                    applyAllowed && advancesVerified && invoiceCurrency === "USD" && invBalance !== null &&
                     firstAvailableDeposit != null &&
                     firstAvailableDeposit.unappliedAmountCents != null &&
                     firstAvailableDeposit.unappliedAmountCents > 0 &&
@@ -694,10 +697,10 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                       </div>
                       <div className="flex flex-wrap items-center gap-2.5">
                         <span className="font-mono">
-                          {formatCents(inv.invoicedAmountCents)}
-                          {invBalance > 0 && (
+                          {formatWorkspaceMoney(purchaseTotalCents([inv.invoicedAmountCents]), invoiceCurrency)}
+                          {invBalance !== 0 && (
                             <span className="text-muted-foreground ml-1">
-                              (due {formatCents(invBalance)})
+                              {invBalance === null ? "Balance unavailable" : "(balance " + formatWorkspaceMoney(invBalance, invoiceCurrency) + ")"}
                             </span>
                           )}
                         </span>
@@ -722,7 +725,7 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                           href={procurementNavigation.childHref(`/ap-invoices/${inv.id}`)}
                           className="font-medium text-primary hover:underline"
                         >
-                          {invBalance > 0 && ["approved", "partially_paid"].includes(inv.status) && applyAllowed ? "Open / Pay Bill →" : "Open Bill →"}
+                          {props.section ? "Open invoice" : invBalance !== null && invBalance > 0 && ["approved", "partially_paid"].includes(inv.status) && applyAllowed ? "Open / Pay Bill →" : "Open Bill →"}
                         </Link>
                         {canApprovePurchasing &&
                           Number(inv.creditedAmountCents ?? 0) === 0 &&
@@ -756,9 +759,9 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
               <div className="flex items-center gap-2 flex-wrap">
                 {!props.section && <StageStateIcon state={stageMap.get("shipping")!.state} />}
                 <span className="font-semibold text-sm">{props.section ? "Inbound shipments and charges" : "3. Shipping & Freight / Duty"}</span>
-                <Badge variant="outline" className={`text-xs ${stageBadgeStyles(stageMap.get("shipping")!.state)}`}>
+                {!props.section && <Badge variant="outline" className={`text-xs ${stageBadgeStyles(stageMap.get("shipping")!.state)}`}>
                   {stageMap.get("shipping")!.badgeLabel}
-                </Badge>
+                </Badge>}
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 {canMarkPoShipped && (
@@ -786,13 +789,13 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                     onClick={() => setShowSeamlessFreightDialog(true)}
                   >
                     <DollarSign className="h-3.5 w-3.5 mr-1" />
-                    + Add Freight / Duty / Tariff
+                    {props.section ? "Add freight or duty" : "+ Add Freight / Duty / Tariff"}
                   </Button>
                 )}
                 {hasPurchasingEdit && lines.length > 0 && !["closed", "cancelled"].includes(po.status) && (
                   <Button size="sm" variant="outline" onClick={onOpenCreateShipmentDialog}>
                     <Plus className="h-3.5 w-3.5 mr-1" />
-                    Create Inbound Shipment
+                    {props.section ? "Create shipment" : "Create Inbound Shipment"}
                   </Button>
                 )}
               </div>
@@ -811,7 +814,8 @@ export function PoLinearLifecycleStages(props: PoLinearLifecycleStagesProps) {
                   && !poDirectLanded.isFetching && !poDirectLanded.isError} />
             )}
             {activeShipments.length === 0 ? (
-              <p className="text-sm text-muted-foreground">Receive directly on this order or create a shipment to track delivery.</p>
+              <p className="text-sm text-muted-foreground">{props.section ? "No inbound shipments linked."
+                : "Receive directly on this order or create a shipment to track delivery."}</p>
             ) : (
               <div className="space-y-1.5">
                 {activeShipments.map((shipment) => {

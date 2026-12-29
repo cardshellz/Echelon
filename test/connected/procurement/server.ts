@@ -199,6 +199,15 @@ async function main(): Promise<void> {
       try { await workflow.seedApTransitionWorkflow(context.pool); res.json({ ready: true }); }
       catch (error) { next(error); }
     });
+    app.post("/__test/jin-ou-order", async (req, res, next) => {
+      if (!z.object({}).strict().optional().safeParse(req.body).success) {
+        return res.status(400).json({ error: "JIN OU order setup takes no parameters" });
+      }
+      try {
+        const { seedJinOuOrder } = await import("../../../server/modules/procurement/__tests__/integration/jin-ou-order-fixture");
+        res.json(await seedJinOuOrder(context.pool));
+      } catch (error) { next(error); }
+    });
     app.post("/__test/seed-invoice-line-comparison", async (req, res, next) => {
       const parsed = z.object({ scenario: z.enum(["original", "stale_product_rate"]).optional() }).strict().safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: "Unknown invoice comparison scenario" });

@@ -25,7 +25,7 @@ const productLine = z.object({
 });
 type ProductLine = z.infer<typeof productLine>;
 
-export async function readPurchasing(reader: WorkspaceReader, orderId: number) {
+export async function readPurchasing(reader: WorkspaceReader, orderId: number, includeProgress = false) {
   databaseId.parse(orderId);
   const [record] = await reader.select({
     id: purchaseOrders.id, vendorId: purchaseOrders.vendorId, vendorName: vendors.name,
@@ -53,11 +53,18 @@ export async function readPurchasing(reader: WorkspaceReader, orderId: number) {
   const fingerprint = purchaseApprovalLinesFingerprint(persisted);
   const products = persisted.filter(line => line.lineType === "product").map(line => productLine.parse(line));
   const scope: OrderScope = { orderId, vendorId: po.vendorId, currency: po.currency, lineIds: products.map(line => line.id) };
-  const active = await reader.select({
+  const alerts = await reader.select({
     id: sql<string>`${poExceptions.id}::text`, kind: poExceptions.kind, status: poExceptions.status, title: poExceptions.title,
     updatedAt: poExceptions.updatedAt, payloadHash: poExceptions.payloadHash,
+    ...(includeProgress ? { payload: poExceptions.payload, severity: poExceptions.severity, detectedBy: poExceptions.detectedBy } : {}),
   }).from(poExceptions).where(and(eq(poExceptions.poId, orderId), inArray(poExceptions.status, ["open", "acknowledged"])))
     .orderBy(poExceptions.id).limit(PURCHASE_WORKSPACE_RECORD_LIMIT + 1);
+  // Keep the existing version input and public exceptions intact. Extra
+  // system alert evidence stays internal to the staff progress projection.
+  const active = alerts.map(({ payload, severity, detectedBy, ...row }) => row);
+  const matchExceptions = alerts.flatMap((row, index) =>
+    row.kind === "match_mismatch" && row.detectedBy === "system" && row.severity === "warn"
+      ? [{ id: row.id, index, payload: row.payload }] : []);
   const exceptions = z.array(z.object({ title: label, kind: label, status: label })).max(PURCHASE_WORKSPACE_RECORD_LIMIT)
     .parse(active).map(row => issue("purchasing", `PO_${row.status}_${row.kind}`.toUpperCase(), row.title, orderId));
   if (!po.vendorName || po.totalCents === null) {
@@ -82,7 +89,7 @@ export async function readPurchasing(reader: WorkspaceReader, orderId: number) {
     totalProductCostCents, packagingCostCents, discountCents, taxCents }) =>
     ({ id, orderQty, lineTotalCents, unitCostMills, unitCostCents, lineType, status,
       totalProductCostCents, packagingCostCents, discountCents, taxCents }));
-  return { scope, products, order, costHeader, costLines, approvalReview, exceptions, evidence: { po, fingerprint, active } };
+  return { scope, products, order, costHeader, costLines, approvalReview, exceptions, matchExceptions, evidence: { po, fingerprint, active } };
 }
 
 type QuantityLine = WorkspaceSnapshot["order"]["lines"][number] & { unassignedPieces: number | null };

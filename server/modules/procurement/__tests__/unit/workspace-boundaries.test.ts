@@ -79,7 +79,7 @@ function allowed(file: string, source: string, symbol: string, typeOnly: boolean
     return symbol === "centsToMills";
   }
   if (file === "application/workspace/snapshot.ts" && source === "application/ap-completion") {
-    return ["readWorkspaceApEvidence", "projectWorkspaceBilling"].includes(symbol);
+    return ["readWorkspaceApEvidence", "projectWorkspaceBilling", "readWorkspaceProgress"].includes(symbol);
   }
   if (file === "application/workspace/snapshot.ts" && source === "application/workspace-landed-costs") {
     return symbol === "readWorkspaceLandedCosts";
