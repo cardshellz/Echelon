@@ -95,6 +95,8 @@ export interface RegisteredJobStatusSnapshot {
   lastStartedAt: string | null;
   lastCompletedAt: string | null;
   persistedLastCompletedAt: string | null;
+  /** Registry completion observed by this process only; never merged with a durable timestamp. */
+  localLastCompletedAt: string | null;
   lastSkippedLockAt: string | null;
   lastError: string | null;
   runCount: number;
@@ -329,6 +331,7 @@ export async function getRegisteredJobsStatusSnapshot(
         lastStartedAt: rec.lastStartedAt?.toISOString() ?? null,
         lastCompletedAt,
         persistedLastCompletedAt: persistedCompleted,
+        localLastCompletedAt: inMemoryCompleted,
         lastSkippedLockAt: rec.lastSkippedLockAt?.toISOString() ?? null,
         lastError: rec.lastError,
         runCount: rec.runCount,
