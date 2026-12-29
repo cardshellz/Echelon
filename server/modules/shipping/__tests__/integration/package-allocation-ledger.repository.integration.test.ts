@@ -855,6 +855,13 @@ async function channelCommandWorkerTime(pool: Pool, currentTime: Date): Promise<
 /** Deterministic synthetic scale, no provider or production documents. */
 async function seedWritebackWorkload(pool: Pool, count: number, olderProvider: "shopify" | "ebay", successful: boolean) {
   const other = olderProvider === "shopify" ? "ebay" : "shopify";
+  // The shared fixture truncates order tables but the independent retry ledger
+  // retains rows across tests. Clear only synthetic keys this fixture owns.
+  await pool.query(`
+    DELETE FROM oms.webhook_retry_queue
+    WHERE provider='internal' AND topic IN ('shopify_fulfillment_push','delayed_tracking_push')
+      AND payload->>'shipmentId' IN (SELECT (10000+n)::text FROM generate_series(1,$1::int) n)
+  `, [count]);
   await pool.query(`
     INSERT INTO channels.channels(id,name,provider,status) OVERRIDING SYSTEM VALUE
     VALUES (9001, 'writeback-majority', $1, 'active'), (9002, 'writeback-minority', $2, 'active')`, [olderProvider, other]);
@@ -7337,6 +7344,52 @@ describeWithDisposableDb("Package allocation ledger PostgreSQL guarantees", () =
     expect(scoped.exceptions.map(row=>row.shipment_id)).toEqual(missing.slice(0,10).map(n=>10000+n));
     console.info("writeback synthetic 2400 shipments elapsed_ms", Math.round(elapsed));
   }, 30_000);
+
+  it("excludes pending retry owners before the historical candidate cap without hiding dead retries", async () => {
+    await seedWritebackWorkload(pool, 102, "shopify", false);
+    await pool.query(`
+      UPDATE wms.outbound_shipments SET shipped_at=now()-interval '40 days'+(id-10000)*interval '1 second';
+      INSERT INTO oms.webhook_retry_queue(provider,topic,payload,status)
+        SELECT 'internal','shopify_fulfillment_push',jsonb_build_object('shipmentId',id),'pending'
+        FROM wms.outbound_shipments WHERE id BETWEEN 10001 AND 10100;
+      INSERT INTO oms.webhook_retry_queue(provider,topic,payload,status)
+        VALUES('internal','shopify_fulfillment_push','{"shipmentId":10101}','dead');
+    `);
+    const options = {maxAgeDays:null,minAgeDays:30,limit:1,excludePendingRetries:true} as const;
+    expect(await findBoundedChannelWritebackCandidates(getTestDb(),{...options,provider:"shopify"}))
+      .toEqual([expect.objectContaining({shipment_id:10101,dead_retry:true,pending_retry:false})]);
+    expect(await findBoundedChannelWritebackCandidates(getTestDb(),{...options,provider:"ebay"}))
+      .toEqual([expect.objectContaining({shipment_id:10102,provider:"ebay"})]);
+  });
+
+  it("bounds mixed writeback health with production-scale unrelated retry and event history", async () => {
+    const count = 14600;
+    await seedWritebackWorkload(pool, count, "shopify", true);
+    await pool.query(`
+      INSERT INTO oms.oms_order_events(order_id,event_type,details)
+      SELECT 10001 + n%14600,'order_note',jsonb_build_object('sequence',n)
+      FROM generate_series(1,339000) n;
+      INSERT INTO oms.webhook_retry_queue(provider,topic,payload,status)
+      SELECT 'shopify','orders/updated',jsonb_build_object('id',n),'dead'
+      FROM generate_series(1,389000) n;
+      INSERT INTO oms.channel_fulfillment_receipts(receipt_key,request_hash,source_provider,source_order_id,source_fulfillment_id,event_kind,source,processing_status)
+      SELECT 'noise-'||n,repeat('b',64),'shopify','noise-'||n,'noise-'||n,'updated','test_noise','ignored'
+      FROM generate_series(1,144000) n;
+      UPDATE wms.outbound_shipments SET shipped_at=now()-interval '40 days'
+      WHERE id%2=0;
+      ANALYZE;
+    `);
+    const expected = Array.from({ length: count }, (_, i) => i + 1).filter(n=>n%2!==0);
+    const missing = expected.filter(n=>n%3!==0 && n%7!==0);
+    const started = performance.now();
+    const result = await getBoundedChannelWritebackHealth(getTestDb(), { windowDays: 14 });
+    expect(result).toMatchObject({shipped:expected.length,missing:missing.length,complete:expected.length-missing.length,
+      masked:missing.filter(n=>n%3===1).length,retrying:missing.filter(n=>n%17===1).length,dead:missing.filter(n=>n%17===0).length});
+    console.info("writeback production-scale health elapsed_ms",Math.round(performance.now()-started));
+    const historical = await findBoundedChannelWritebackCandidates(getTestDb(), {maxAgeDays:null,minAgeDays:30,limit:100,excludePendingRetries:true});
+    expect(historical).toHaveLength(100);
+    expect(historical.every(row=>!row.pending_retry && new Date(row.shipped_at!).getTime() < Date.now()-30*86400_000)).toBe(true);
+  }, 120_000);
 
   it("rolls back the observer savepoint on a real PostgreSQL statement timeout", async () => {
     await getTestDb().transaction(async (tx) => {

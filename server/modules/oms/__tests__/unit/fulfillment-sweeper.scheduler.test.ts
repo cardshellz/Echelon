@@ -275,6 +275,7 @@ describe("fulfillment-sweeper.scheduler", () => {
           }],
         };
       }
+      if (candidateQueryCount !== 3) return { rows: [] };
       return {
         rows: [{
           shipment_id: 202,
@@ -303,9 +304,10 @@ describe("fulfillment-sweeper.scheduler", () => {
     const candidateQueries = execute.mock.calls
       .filter(([query]) => queryText(query).includes("FROM shipped_channel_shipments"))
       .map(([query]) => JSON.stringify(query));
-    expect(candidateQueries).toHaveLength(2);
+    expect(candidateQueries).toHaveLength(4);
     expect(candidateQueries[0]).toContain("make_interval(days");
-    expect(candidateQueries[1]).not.toContain("make_interval(days");
+    expect(candidateQueries[2]).toContain("make_interval(days");
+    expect(candidateQueries[2]).toContain("AND os.shipped_at <=");
   });
 
   it("hands off recent candidates even when the bounded historical scan fails, without claiming convergence", async () => {
@@ -313,12 +315,21 @@ describe("fulfillment-sweeper.scheduler", () => {
     let scan = 0;
     const execute = vi.fn(async (query: any) => {
       if (!queryText(query).includes("FROM shipped_channel_shipments")) return { rows: [] };
-      if (++scan === 2) throw Object.assign(new Error("statement timeout"), { code: "57014" });
+      if (++scan === 3) throw Object.assign(new Error("statement timeout"), { code: "57014" });
       return { rows: [{ shipment_id: 101, provider: "ebay", pending_retry: false, dead_retry: false }] };
     });
     await expect(runFulfillmentSweep(withWritebackObserver({ execute }), canonicalAuthority(ensureLegacyShipment) as any))
-      .rejects.toThrow("Channel writeback candidate scan unavailable: historical");
+      .rejects.toThrow("Channel writeback candidate scan unavailable: historical:shopify");
     expect(ensureLegacyShipment).toHaveBeenCalledWith(101, { executeImmediately: true, source: "fulfillment_sweeper" });
+  });
+
+  it("propagates an unexpected outer sweep failure instead of stamping completion", async () => {
+    const ensureLegacyShipment = vi.fn();
+    const execute = vi.fn(async (query: any) =>
+      queryText(query).includes("FROM shipped_channel_shipments") ? { rows: [null] } : { rows: [] });
+    await expect(runFulfillmentSweep(withWritebackObserver({ execute }), canonicalAuthority(ensureLegacyShipment) as any))
+      .rejects.toBeInstanceOf(TypeError);
+    expect(ensureLegacyShipment).not.toHaveBeenCalled();
   });
 
   it("repushes a missing split shipment directly, including partially shipped orders", async () => {
