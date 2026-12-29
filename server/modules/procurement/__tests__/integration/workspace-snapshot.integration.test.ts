@@ -2,12 +2,15 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { eq } from "drizzle-orm";
 import * as schema from "@shared/schema";
+import { makeLines } from "../../../../../test/fixtures/jin-ou-order-status";
 import { createInventoryCutoverTestDatabase, type InventoryCutoverTestDatabase } from "../../../inventory/__tests__/fixtures/inventory-cutover-database";
 import { purchaseApprovalLinesFingerprint } from "../../application/purchase-approval-review";
 import { readWorkspaceSettlement, readWorkspaceSnapshot } from "../../application/workspace/snapshot";
+import { inspectPurchaseOrderInvoiceMatches } from "../../infrastructure/purchase-order-invoice-match.repository";
 import { orderActions } from "../../application/workspace/actions";
 import type { WorkspaceAuthority } from "../../application/workspace/authority";
 import { installWorkspaceTables } from "./workspace-snapshot.fixture";
+import { seedJinOuOrder } from "./jin-ou-order-fixture";
 import { fixtureTable } from "./shipment-line-fixture";
 
 const run = process.env.ECHELON_TEST_DATABASE_URL && process.env.ECHELON_TEST_DATABASE_DISPOSABLE === "true" ? describe : describe.skip;
@@ -22,6 +25,7 @@ run.sequential("Procurement owner reads in a single PostgreSQL snapshot", () => 
     context = await createInventoryCutoverTestDatabase(process.env.ECHELON_TEST_DATABASE_URL, true, "SELECT 1");
     await installWorkspaceTables(context.pool);
     await context.pool.query("CREATE SCHEMA IF NOT EXISTS catalog");
+    await context.pool.query(fixtureTable(schema.products));
     await context.pool.query(fixtureTable(schema.productVariants));
     db = drizzle(context.pool, { schema, logger: { logQuery(query) { statements.push(query); } } });
     await context.pool.query(`
@@ -56,6 +60,68 @@ run.sequential("Procurement owner reads in a single PostgreSQL snapshot", () => 
         { lineId: "20", orderCents: 10000, unitMills: 10000, billing: null },
       ]);
     }, snapshotRead);
+    expect(statements.some(text => /\b(?:update|insert|delete|truncate|for share|pg_advisory)\b/i.test(text))).toBe(false);
+  });
+
+  it("shows JIN OU billed before delivery as waiting while preserving all AP holds and the existing cost split", async () => {
+    const lines = makeLines("before");
+    expect(await seedJinOuOrder(context.pool)).toEqual({ orderId: 1108, invoiceId: 1108 });
+    statements.length = 0;
+    await db.transaction(async tx => {
+      const before = await readWorkspaceSettlement(tx, 1108, "components");
+      const view = await readWorkspaceSettlement(tx, 1108, "progress");
+      expect(view?.snapshot).toEqual(before?.snapshot);
+      expect(view?.ap).toEqual(before?.ap);
+      expect(view?.ap?.issues.map(issue => issue.code)).toContain("AP_UNMATCHED_INVOICE");
+      expect(view?.snapshot.balances).toMatchObject({
+        orderedPieces: 632900, openPieces: 632900, receivedPieces: 0,
+        billedCents: 3567580, paidCents: 1070274, outstandingCents: 2497306,
+      });
+      expect(view?.lineCosts).toMatchObject({ awaitingReceipts: true, billingReview: null });
+      expect(view?.lineCosts?.lines).toHaveLength(12);
+      for (const [i, line] of lines.entries()) {
+        expect(view?.lineCosts?.lines[i].components).toEqual(before?.lineCosts?.lines[i].components);
+        expect(view?.lineCosts?.lines[i].components).toMatchObject({
+          productCents: line.totalProductCostCents, packagingCents: line.packagingCostCents,
+          status: "shipping_pending", inboundCents: null, landedCents: null,
+        });
+        expect(view?.lineCosts?.lines[i].billing).toMatchObject({
+          receiptState: "waiting", billedPieces: line.orderQty, unmatchedPieces: line.orderQty, priceVariance: false,
+        });
+      }
+    }, snapshotRead);
+    // Mirror the single typed warning Run Match would persist for this bill.
+    const match = await db.transaction(tx => inspectPurchaseOrderInvoiceMatches(1108, tx), snapshotRead);
+    expect(match.results).toHaveLength(12);
+    expect(match.results.every(row => row.matchStatus === "over_billed")).toBe(true);
+    const payload = {
+      invoiceId: 1108, invoiceNumber: "INV-20261108-001", mismatchedLineCount: match.results.length,
+      mismatchedLineIds: match.results.map(row => row.id), matchStatuses: ["over_billed"],
+      sourceVersion: 1, sourceFingerprint: match.sourceFingerprint,
+    };
+    await context.pool.query(`
+      INSERT INTO procurement.po_exceptions(id,po_id,kind,severity,status,payload,payload_hash,title,detected_by)
+      VALUES (1108,1108,'match_mismatch','warn','open',$1,repeat('a',64),'3-way match discrepancy','system')
+    `, [payload]);
+    await db.transaction(async tx => {
+      const view = await readWorkspaceSettlement(tx, 1108, "progress");
+      const original = await readWorkspaceSettlement(tx, 1108, "components");
+      expect(view?.snapshot).toEqual(original?.snapshot);
+      expect(view?.snapshot.exceptions).toMatchObject([{ code: "PO_OPEN_MATCH_MISMATCH" }]);
+      expect(view?.lineCosts).toMatchObject({
+        awaitingReceipts: true, billingReview: null,
+        awaitingExceptions: [{ id: "1108", index: 0, sourceFingerprint: match.sourceFingerprint }],
+      });
+      // A separate concurrent change must only affect a fresh snapshot.
+      await context.pool.query(`UPDATE procurement.purchase_order_lines
+        SET status='closed', close_short_reason='Supplier confirmed no further delivery' WHERE id=110812`);
+      expect(await readWorkspaceSettlement(tx, 1108, "progress")).toEqual(view);
+    }, snapshotRead);
+    const after = await db.transaction(tx => readWorkspaceSettlement(tx, 1108, "progress"), snapshotRead);
+    expect(after?.lineCosts).toMatchObject({ awaitingReceipts: false, billingReview: { code: "PO_OPEN_MATCH_MISMATCH" } });
+    expect(after?.lineCosts).not.toHaveProperty("awaitingExceptions");
+    expect(after?.lineCosts?.lines.filter(line => line.billing?.receiptState === "review").map(line => line.lineId))
+      .toEqual(["110812"]);
     expect(statements.some(text => /\b(?:update|insert|delete|truncate|for share|pg_advisory)\b/i.test(text))).toBe(false);
   });
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assessApCompletion, unresolvedApCompletion } from "../../domain/ap-completion";
+import { assessApCompletion, assessApCompletionWithProgress, unresolvedApCompletion } from "../../domain/ap-completion";
 import type { ApCompletionEvidence } from "../../domain/ap-completion-evidence";
 import { matchInvoiceSettlements } from "../../domain/ap-invoice-settlement";
 import { projectPaymentBalance } from "../../domain/ap-payment-balance";
@@ -111,10 +111,14 @@ describe("AP completion requires complete retained settlement evidence", () => {
             productId: 100, productVariantId: 200, unitsPerVariant: 2, observationQuantity: 1, evidenceReference: "RETURN-14" },
         } } }] });
     expect(assessApCompletion(input).state).toBe("complete");
+    const settled = assessApCompletionWithProgress(input);
+    expect(settled.progress.holds.get(21)).toEqual({ heldPieces: BigInt(2), creditedPieces: BigInt(2) });
+    expect(settled.progress.review).toBeNull();
     for (const field of ["unitsPerVariant", "observationId", "receivingLineId", "productId", "orderedProductId", "productVariantId"] as const) {
       const changed = structuredClone(input);
       changed.departures[0][field] += 1;
       expect(codes(changed)).toContain("AP_RETURN_CREDIT_UNVERIFIED");
+      expect(assessApCompletionWithProgress(changed).progress.review?.code).toBe("AP_RETURN_CREDIT_UNVERIFIED");
     }
   });
   it("distinguishes unbilled goods, a documented short close without goods and malformed legacy history", () => {

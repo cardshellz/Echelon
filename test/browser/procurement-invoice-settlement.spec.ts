@@ -47,6 +47,35 @@ for (const [issue, instruction] of [
   });
 }
 
+test("billed goods awaiting delivery preserve the payment hold and invoice line editor without a mismatch alert", async ({ page }) => {
+  const failures = await installFixtures(page, { permissions: ["purchasing:view", "purchasing:approve", "purchasing:edit"] });
+  const deliveryMatch: InvoiceSettlement = {
+    approvedCents: 0, payableCents: 0, heldCents: 147000, version, hasPriceVariance: false,
+    lines: [{ ...match.lines[0], acceptedQty: 0, matchedQty: 0, heldQty: 1000, approvedCents: 0, heldCents: 210000,
+      orderUnitMills: 21000, differenceMills: 0 }],
+  };
+  await page.route("**/api/vendor-invoices/71", route => route.fulfill({ json: {
+    id: 71, invoiceNumber: "MATCH-71", vendorId: 2, vendorName: "Test supplier", status: "partially_paid", currency: "USD",
+    invoicedAmountCents: 210000, paidAmountCents: 63000, creditedAmountCents: 0, balanceCents: 147000,
+    match: deliveryMatch, sourceCapabilities: invoiceSourceFixture("ordinary"), payments: [], attachments: [],
+    poLinks: [{ id: 15, purchaseOrderId: 11, poNumber: "TEST-PO-11" }],
+    lines: [{ id: 72, lineNumber: 1, purchaseOrderLineId: 51, sku: "WAIT-01", productName: "Pending delivery",
+      qtyInvoiced: 1000, qtyOrdered: 1000, qtyReceived: 0, unitCostCents: 210, unitCostMills: 21000,
+      lineTotalCents: 210000, matchStatus: "over_billed", currentMatchStatus: "over_billed", awaitingReceipt: true,
+      poQuantities: { status: "current", purchaseOrderId: 11, purchaseOrderLineId: 51, orderedQty: 1000, receivedQty: 0 } }],
+  } }));
+  await page.goto("/ap-invoices/71?tab=lines");
+  const summary = page.getByRole("region", { name: "Invoice matching" });
+  await expect(summary).toContainText("Awaiting delivery");
+  await expect(summary).toContainText("Payable $0.00 · Held $1,470.00");
+  await expect(summary.getByRole("listitem")).toHaveCount(0);
+  const row = page.getByRole("row").filter({ hasText: "WAIT-01" });
+  await expect(row.getByRole("button", { name: "Edit invoice line for line 1" })).toBeVisible();
+  await expect(row).not.toContainText("Over-billed");
+  await expect(page.getByRole("button", { name: "Record Payment" })).toHaveCount(0);
+  expect(failures).toEqual([]);
+});
+
 test("invoice approval requires an explicit supplier price decision", async ({ page }) => {
   const failures = await setup(page, "received");
   const requests: unknown[] = [];

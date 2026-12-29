@@ -3,7 +3,7 @@ import { workspaceSnapshotSchema, type WorkspaceCostRead, type WorkspaceLineCost
 import { canonicalJson } from "@shared/utils/canonical-json";
 import { centsToMills } from "@shared/utils/money";
 import type { Transaction } from "../purchase-workspace-read";
-import { projectWorkspaceBilling, readWorkspaceApEvidence } from "../ap-completion";
+import { projectWorkspaceBilling, readWorkspaceProgress, readWorkspaceApEvidence } from "../ap-completion";
 import { readWorkspaceLandedCosts } from "../workspace-landed-costs";
 import { readAp } from "../../infrastructure/workspace/ap";
 import { readCosting } from "../../infrastructure/workspace/costing";
@@ -19,7 +19,7 @@ export async function readWorkspaceSnapshot(reader: Transaction, orderId: number
 }
 
 export async function readWorkspaceSettlement(reader: Transaction, orderId: number, includeLineCosts: WorkspaceCostRead = false) {
-  const purchase = await readPurchasing(reader, orderId);
+  const purchase = await readPurchasing(reader, orderId, includeLineCosts === "progress");
   if (!purchase) return null;
   const { scope, products, approvalReview } = purchase;
   const shipping = await readShipping(reader, scope);
@@ -56,9 +56,14 @@ export async function readWorkspaceSettlement(reader: Transaction, orderId: numb
     const lines = purchase.costLines.filter(line => line.lineType === "product").map(line => ({
       ...line, unitCostMills: line.unitCostMills ?? centsToMills(line.unitCostCents),
     }));
-    const billing = projectWorkspaceBilling(orderId, settlement, lines);
-    const landed = await readWorkspaceLandedCosts(reader, orderId, purchase.costHeader, purchase.costLines, includeLineCosts === "components");
+    const progress = includeLineCosts === "progress"
+      ? await readWorkspaceProgress(reader, snapshot, settlement, lines, purchase.matchExceptions) : undefined;
+    const billing = progress?.lines ?? projectWorkspaceBilling(orderId, settlement, lines);
+    const landed = await readWorkspaceLandedCosts(reader, orderId, purchase.costHeader, purchase.costLines,
+      includeLineCosts === "components" || includeLineCosts === "progress");
     lineCosts = {
+      ...(progress && { awaitingReceipts: progress.awaitingReceipts, billingReview: progress.billingReview }),
+      ...(progress?.awaitingExceptions.length ? { awaitingExceptions: progress.awaitingExceptions } : {}),
       lines: lines.map(line => ({
         lineId: String(line.id), orderCents: line.lineTotalCents, unitMills: line.unitCostMills,
         billing: billing.get(line.id) ?? null, landed: landed.lines.get(line.id) ?? null,

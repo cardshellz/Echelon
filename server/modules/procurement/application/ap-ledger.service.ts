@@ -29,7 +29,8 @@ import { costFingerprint, costInteger, lockInventoryCostGraph } from "../../inve
 import { reconcilePurchaseCostEvidence } from "./purchase-cost-application.service";
 import { getInvoiceLinesWithPoQuantities } from "../infrastructure/invoice-po-quantities.repository";
 import { readInvoiceLineTaxSummary } from "../infrastructure/purchase-tax-evidence.repository";
-import { readInvoiceSettlements } from "../infrastructure/ap-invoice-settlement.repository";
+import { readInvoiceSettlementEvidence, readInvoiceSettlements } from "../infrastructure/ap-invoice-settlement.repository";
+import { awaitingReceiptLines } from "../domain/invoice-detail-receipt";
 import { confirmedVariance } from "../domain/procurement-variance-policy";
 import { currentInvoiceLineStatus } from "../domain/ap-invoice-settlement";
 import { readDisputeOverrideHistory, readInvoiceSettlementInTransaction, validateDisputedPayment, type DisputeOverrideEvidence } from "./ap-invoice-settlement";
@@ -1244,12 +1245,15 @@ export async function getInvoiceById(id: number, actorId?: string) {
     const sourceCapabilities = await readInvoiceSourceCapabilities(tx, id);
     const hasSupplierCreditHistory = await hasInvoiceCreditHistory(tx, id);
     const lines = await getInvoiceLinesWithPoQuantities(invoice.id, tx, sourceCapabilities.purchaseOrderLinks.allowed && !hasSupplierCreditHistory);
-    const match = (await readInvoiceSettlements(tx, [invoice])).get(id)!;
+    const { settlements, sources } = await readInvoiceSettlementEvidence(tx, [invoice]);
+    const match = settlements.get(id)!;
+    const waiting = awaitingReceiptLines(invoice.status, match, sources, lines);
     const currentLines = new Map(match.lines.map(row => [row.invoiceLineId, row]));
     return { ...invoice, ...settlement, ...replacementDetail, match, sourceCapabilities, hasSupplierCreditHistory, capabilities: { edit: invoiceEditCapability({ ...invoice, hasPaymentHistory: payments.length > 0 }) },
       paymentReviewRequired: payments.some((payment) => classifyApPaymentState(payment.paymentStatus) === "review_required"),
       poLinks, payments, ...(overrideHistory?.length ? { overrideHistory } : {}),
-      lines: lines.map((line) => ({ ...line, costReviewVersion: invoiceCostReviewVersion(line),
+      lines: lines.map(({ receiptEvidence: _internal, ...line }) => ({ ...line, costReviewVersion: invoiceCostReviewVersion(line),
+        ...(waiting.has(line.id) ? { awaitingReceipt: true as const } : {}),
         currentMatchStatus: invoice.status === "voided" ? line.matchStatus : currentInvoiceLineStatus(currentLines.get(line.id)) })), attachments };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }

@@ -5,7 +5,7 @@ import { WorkspacePanel } from "@/components/ui/workspace";
 import { formatWorkspaceMills } from "@/features/purchasing/purchase-workspace-format";
 import type { ProcurementWorkspace } from "@shared/procurement/workspace";
 import { actionsFor, OrderDetail, OwnerLink } from "./OrderWorkspaceLinks";
-import { money, perPiece, priceDifference, quantity, type LineCost } from "./order-progress";
+import { money, perPiece, priceDifference, quantity, receiptReview, type LineCost } from "./order-progress";
 
 type ProductLine = ProcurementWorkspace["order"]["lines"][number];
 type Invoice = ProcurementWorkspace["sources"]["invoices"][number];
@@ -22,8 +22,8 @@ function UnitValue({ label, value, attention }: { label: string; value: string; 
   );
 }
 
-export function LineEvidence({ line, cost, currency, invoices }: {
-  line: ProductLine; cost?: LineCost; currency: string; invoices: Map<string, Invoice>;
+export function LineEvidence({ line, cost, currency, invoices, showRates = true }: {
+  line: ProductLine; cost?: LineCost; currency: string; invoices: Map<string, Invoice>; showRates?: boolean;
 }) {
   const bill = cost?.billing;
   return (
@@ -38,6 +38,10 @@ export function LineEvidence({ line, cost, currency, invoices }: {
           <div><dt>Pieces invoiced</dt><dd>{bill ? quantity(bill.billedPieces) : "—"}</dd></div>
           <div><dt>PO base rate</dt><dd>{formatWorkspaceMills(cost.unitMills, currency, 5)}</dd></div>
           <div><dt>Invoice base rate</dt><dd>{bill ? bill.unitMills === null ? "Multiple rates" : formatWorkspaceMills(bill.unitMills, currency, 5) : "—"}</dd></div>
+          {showRates && <>
+            <div><dt>PO / piece</dt><dd>{perPiece(cost.orderCents, line.orderedPieces, currency)}</dd></div>
+            <div><dt>Billed / piece</dt><dd>{bill ? perPiece(bill.billedCents, bill.billedPieces, currency) : "—"}</dd></div>
+          </>}
           {cost.components?.status === "estimate" && cost.components.landedCents !== null && <div><dt>Estimated landed total</dt>
             <dd>{money(cost.components.landedCents, currency)} for {quantity(cost.components.pieces)} pieces</dd></div>}
         </>}
@@ -63,31 +67,34 @@ function CostLine({ line, cost, currency, invoices, orderOnly }: {
   const difference = cost && priceDifference(cost, currency);
   const quantityDiffers = bill && line.orderedPieces !== null && bill.billedPieces !== line.orderedPieces;
   return (
-    <li data-variance={difference || bill?.unmatchedPieces ? "true" : undefined}>
+    <li data-variance={difference || receiptReview(bill) ? "true" : undefined}>
       <OrderDetail id={line.id}>
         <summary id={summaryId(line.id)} className="ec-unit-row cursor-pointer rounded-sm focus-visible:outline-offset-2">
           <span className="ec-product">
             <span className="block font-medium">{lineName(line)}</span>
             {line.productName && line.sku && <span className="ec-product-sku">{line.sku}</span>}
             {difference && <span className="block text-sm font-medium text-[var(--ec-attention)]">{difference}</span>}
-            {!!bill?.unmatchedPieces && <span className="block text-sm font-medium text-[var(--ec-attention)]">
+            {bill && receiptReview(bill) && <span className="block text-sm font-medium text-[var(--ec-attention)]">
               {quantity(bill.unmatchedPieces)} pieces billed without a matching receipt
             </span>}
-            {quantityDiffers && <span className="block text-sm text-muted-foreground">{quantity(bill.billedPieces)} pieces invoiced</span>}
+            {!orderOnly && quantityDiffers && <span className="block text-sm text-muted-foreground">{quantity(bill.billedPieces)} pieces invoiced</span>}
           </span>
-          <span className="ec-product-count">
+          {orderOnly ? <>
+            <UnitValue label="Ordered" value={quantity(line.orderedPieces)} />
+            <UnitValue label="Invoiced" value={bill ? quantity(bill.billedPieces) : "—"} />
+            <UnitValue label="Received" value={quantity(line.receivedPieces)} />
+          </> : <span className="ec-product-count">
             <span className="ec-unit-label">Received / ordered</span>
             <span>{quantity(line.receivedPieces)} / {quantity(line.orderedPieces)}</span>
-          </span>
-          {cost && <>
+          </span>}
+          {!orderOnly && cost && <>
             <UnitValue label="PO / piece" value={perPiece(cost.orderCents, line.orderedPieces, currency)} />
             <UnitValue label="Billed / piece" value={bill ? perPiece(bill.billedCents, bill.billedPieces, currency) : "—"} attention={!!difference} />
-            {orderOnly ? <UnitValue label="Line total" value={money(cost.orderCents, currency)} /> :
-              <UnitValue label="Est. landed / piece" value={cost.components?.status === "estimate" ? perPiece(cost.components.landedCents, cost.components.pieces, currency) : "—"} />}
+            <UnitValue label="Est. landed / piece" value={cost.components?.status === "estimate" ? perPiece(cost.components.landedCents, cost.components.pieces, currency) : "—"} />
           </>}
           <ChevronDown aria-hidden="true" className="size-4 text-muted-foreground group-open:rotate-180" />
         </summary>
-        <LineEvidence line={line} cost={cost} currency={currency} invoices={invoices} />
+        <LineEvidence line={line} cost={cost} currency={currency} invoices={invoices} showRates={orderOnly} />
       </OrderDetail>
     </li>
   );
@@ -115,24 +122,29 @@ export function OrderCostLines({ view, costs, orderOnly = false }: { view: Procu
   const { lines, currency } = view.order;
   const invoices = new Map(view.sources.invoices.map(invoice => [invoice.id, invoice]));
   const adjustment = view.lineCosts?.adjustmentCents;
-  return (
-    <WorkspacePanel title={!orderOnly && view.lineCosts ? "Unit costs" : "Order lines"} className="ec-order-lines" action={<>
-      {view.lineCosts && lines.length > 0 && <CostGuide />}
-      {!orderOnly && actionsFor(view, "review", "edit", "approve", "dispatch")}
-    </>}>
+  const content = (
+    <>
       {!lines.length && <p className="text-sm text-muted-foreground">No lines on this order.</p>}
-      {!!lines.length && <div className="ec-unit-comparison" data-costs={!!view.lineCosts}>
+      {!!lines.length && <div className="ec-unit-comparison" data-costs={!orderOnly && !!view.lineCosts}>
         {adjustment != null && adjustment !== 0 && <p className="mb-2 text-sm">
           Order adjustments outside these estimates · {money(adjustment, currency)}
         </p>}
         <div aria-hidden="true" className="ec-unit-row ec-unit-head">
-          <span>Product</span><span>Received / ordered</span>
-          {view.lineCosts && <><span>PO / piece</span><span>Billed / piece</span><span>{orderOnly ? "Line total" : "Est. landed / piece"}</span></>}
+          <span>Product</span>
+          {orderOnly ? <><span>Ordered</span><span>Invoiced</span><span>Received</span></> : <span>Received / ordered</span>}
+          {!orderOnly && view.lineCosts && <><span>PO / piece</span><span>Billed / piece</span><span>Est. landed / piece</span></>}
         </div>
         <ul className="divide-y">
           {lines.map(line => <CostLine orderOnly={orderOnly} key={line.id} line={line} cost={costs.get(line.id)} currency={currency} invoices={invoices} />)}
         </ul>
       </div>}
-    </WorkspacePanel>
+    </>
+  );
+  if (orderOnly) return <section className="ec-order-quantities" aria-label="Order lines">{content}</section>;
+  return (
+    <WorkspacePanel title={view.lineCosts ? "Unit costs" : "Order lines"} className="ec-order-lines" action={<>
+      {view.lineCosts && lines.length > 0 && <CostGuide />}
+      {actionsFor(view, "review", "edit", "approve", "dispatch")}
+    </>}>{content}</WorkspacePanel>
   );
 }

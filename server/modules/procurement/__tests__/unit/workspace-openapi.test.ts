@@ -8,7 +8,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { z } from "zod";
 import { purchaseApprovalInputSchema } from "@shared/procurement/purchase-approval-command";
 import {
-  lineComponentPreference, lineCostPreference, procurementWorkspaceSchema, workspaceApprovalReceipt, workspaceCommandError, workspaceCommandKey,
+  lineComponentPreference, lineCostPreference, orderProgressPreference, procurementWorkspaceSchema, workspaceApprovalReceipt, workspaceCommandError, workspaceCommandKey,
   workspaceId, workspaceSnapshotSchema, type WorkspaceLineCosts,
 } from "@shared/procurement/workspace";
 import { requestLocalHttp } from "../../../../__tests__/helpers/local-http";
@@ -281,6 +281,52 @@ describe("procurement v1 OpenAPI", () => {
     expect((await exchange(read, 200)).payload).toEqual(plain);
   });
 
+  it("serves receipt timing alongside costs only on the staff order-progress preference", async () => {
+    const request = { Prefer: orderProgressPreference };
+    expect(validator("LineCostPreference")(orderProgressPreference)).toBe(true);
+    const components = {
+      source: "invoice", status: "estimate", pieces: 5, productCents: 5000, packagingCents: 50,
+      adjustmentCents: 0, inboundCents: 300, landedCents: 5350,
+    } as const;
+    const line = {
+      ...costLine, orderCents: 5050, unitMills: 101000, components,
+      billing: { ...billing, priceVariance: false, differenceCents: 0, unmatchedPieces: 5 },
+    };
+    offerOrder(active, { ...comparison, lines: [line] });
+    const previous = await exchange(read, 200, undefined, { Prefer: lineComponentPreference });
+    const timing = { ...line, billing: { ...line.billing, receiptState: "waiting" as const } };
+    const enriched = { ...comparison, lines: [timing], awaitingReceipts: true, billingReview: null };
+    offerOrder(active, enriched);
+    const result = await exchange(read, 200, undefined, { ...request, "If-None-Match": previous.headers.get("ETag")! });
+    const view = procurementWorkspaceSchema.parse(result.payload);
+    expect(vi.mocked(readWorkspaceWithCompletion).mock.lastCall?.[3]).toBe("progress");
+    expect(result.headers.get("Preference-Applied")).toBe(orderProgressPreference);
+    expect(view.lineCosts).toEqual(enriched);
+    expect(validator("OrderWorkspace")(view)).toBe(true);
+    const alert = { index: 0, id: "3000000001", sourceFingerprint: digest };
+    const withAlert = { ...view, lineCosts: { ...enriched, awaitingExceptions: [alert] },
+      exceptions: [{ owner: "purchasing", code: "PO_OPEN_MATCH_MISMATCH", sourceId: view.order.id, message: "Review match" }] };
+    expect(validator("OrderWorkspace")(withAlert)).toBe(true);
+    expect(procurementWorkspaceSchema.safeParse(withAlert).success).toBe(true);
+    expect(procurementWorkspaceSchema.safeParse({ ...withAlert, exceptions: [] }).success).toBe(false);
+    expect(procurementWorkspaceSchema.safeParse({
+      ...withAlert, exceptions: [{ ...withAlert.exceptions[0], code: "PO_OPEN_PAYMENT_FAILED" }],
+    }).success).toBe(false);
+    for (const invalid of [
+      { ...enriched, lines: [line] }, { ...enriched, awaitingReceipts: undefined, billingReview: undefined },
+      { ...enriched, billingReview: { code: "AP_DISPUTED", message: "Disputed" } },
+      { ...enriched, lines: [{ ...line, billing: { ...timing.billing, unmatchedPieces: 0 } }] },
+      { ...enriched, lines: [{ ...line, billing: { ...timing.billing, receiptState: "review" } }] },
+    ]) {
+      expect(procurementWorkspaceSchema.safeParse({ ...view, lineCosts: invalid }).success).toBe(false);
+    }
+    actor = delegation.actorId;
+    const scoped = await exchange(read, 200, undefined, request);
+    expect(vi.mocked(readWorkspaceWithCompletion).mock.lastCall?.[3]).toBe(false);
+    expect(scoped.headers.get("Preference-Applied")).toBeNull();
+    expect(scoped.payload).not.toHaveProperty("lineCosts");
+  });
+
   it("negotiates components separately and validates both the split and the cost owner's total", async () => {
     const components = {
       source: "invoice", status: "estimate", pieces: 5, productCents: 5000, packagingCents: 50,
@@ -321,9 +367,10 @@ describe("procurement v1 OpenAPI", () => {
     expect(scoped.payload).not.toHaveProperty("lineCosts");
   });
 
-  it("preserves the pending approval precondition and suppresses cost reads for agents", async () => {
+  it.each([lineCostPreference, lineComponentPreference, orderProgressPreference])(
+    "preserves the pending approval precondition and hides %s from agents", async preference => {
     const standard = await exchange(read, 200);
-    const result = await exchange(read, 200, undefined, preferCosts);
+    const result = await exchange(read, 200, undefined, { Prefer: preference });
     const pending = procurementWorkspaceSchema.parse(result.payload);
     expect(pending).toEqual(standard.payload);
     expect(pending.approvalReview).toEqual(review);
@@ -335,7 +382,7 @@ describe("procurement v1 OpenAPI", () => {
     offerOrder(active, comparison);
     actor = delegation.actorId;
     const machine = await exchange(read, 200);
-    const requested = await exchange(read, 200, undefined, preferCosts);
+    const requested = await exchange(read, 200, undefined, { Prefer: preference });
     expect(vi.mocked(readWorkspaceWithCompletion).mock.lastCall?.[3]).toBe(false);
     expect(requested.headers.get("Preference-Applied")).toBeNull();
     expect(requested.payload).toEqual(machine.payload);

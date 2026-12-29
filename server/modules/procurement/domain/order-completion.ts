@@ -51,8 +51,12 @@ function physicalStage({ order, balances, sources, exceptions }: WorkspaceSnapsh
     detail: "All pieces are accounted for.", actionId: null };
 }
 
+export function isFinancialException(row: WorkspaceSnapshot["exceptions"][number]): boolean {
+  return exceptionStage(row) === "financial";
+}
+
 function financialStage({ snapshot, ap, mismatch }: CompletionEvidence): Stage {
-  const issue = snapshot.exceptions.find(row => exceptionStage(row) === "financial");
+  const issue = snapshot.exceptions.find(isFinancialException);
   if (!ap || issue || mismatch || ap.state === "review_required" || (ap.state === "complete" && ap.issues.length > 0)) {
     return { state: "review_required", label: "Check bills",
       detail: issue?.message ?? ap?.issues[0]?.message ?? "Reconcile the supplier balance.", actionId: "invoices" };

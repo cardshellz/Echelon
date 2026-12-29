@@ -1,20 +1,20 @@
 import type { InvoiceSettlement } from "@shared/procurement/ap-invoice-settlement";
 import { formatIntegerCents } from "@shared/utils/format-integer-cents";
-import { exactMoneyAsInput } from "@/lib/exact-money-input";
 import { StatusPill } from "@/components/ui/workspace";
+import { invoiceMatchSummary, type InvoiceTableLine } from "./invoice-line-display";
+import { formatWorkspaceMills } from "./purchase-workspace-format";
 
-function price(amount: number) {
-  return `$${exactMoneyAsInput(amount, 4).replace(/(\.\d{2})00$/, "$1")}`;
-}
-
-export function InvoiceSettlementReview({ match, approved, accepted = false, currency }: {
+export function InvoiceSettlementReview({ match, approved, accepted = false, currency, lines = [] }: {
   match: InvoiceSettlement; approved: boolean; accepted?: boolean; currency: string;
+  lines?: readonly InvoiceTableLine[];
 }) {
-  const issues = match.lines.filter(row => row.heldQty > 0 || row.heldCents > 0 || row.differenceMills || row.basis === "missing_link");
+  const { issues, waiting } = invoiceMatchSummary(match, lines);
+  const awaitingOnly = waiting && !issues.length && !match.sourceIssue;
+  const price = (amount: number) => formatWorkspaceMills(amount, currency).replace(/(\.\d{2})00(?= |$)/, "$1");
   return <section aria-label="Invoice matching" className="space-y-2 rounded-lg border p-3 text-sm">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <h3 className="font-medium">Invoice matching</h3>
-      <StatusPill tone={match.heldCents ? "attention" : "neutral"}>{`${approved ? "Payable" : "Matched"} ${formatIntegerCents(approved ? match.payableCents : match.approvedCents, currency)}${match.heldCents > 0 ? ` · Held ${formatIntegerCents(match.heldCents, currency)}` : ""}`}</StatusPill>
+      <h3 className="font-medium">{awaitingOnly ? "Awaiting delivery" : "Invoice matching"}</h3>
+      <StatusPill tone={match.heldCents && !awaitingOnly ? "attention" : "neutral"}>{`${approved ? "Payable" : "Matched"} ${formatIntegerCents(approved ? match.payableCents : match.approvedCents, currency)}${match.heldCents > 0 ? ` · Held ${formatIntegerCents(match.heldCents, currency)}` : ""}`}</StatusPill>
     </div>
     {match.sourceIssue && <p role="alert">{match.sourceIssue === "missing_order_lines"
       ? "Payment is on hold. Link the invoice lines to the purchase order before paying."

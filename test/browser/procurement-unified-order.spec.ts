@@ -58,7 +58,7 @@ async function prepare(page: Page, freight: number | null = null) {
     lines: lines.map((line, i) => ({ ...line, id: i + 1, lineNumber: i + 1, status: "open", lineType: "product",
       orderQty: line.orderedPieces, receivedQty: 0, lineTotalCents: view.lineCosts!.lines[i].orderCents })) };
   await page.route("**/api/v1/procurement/orders/17", route => route.fulfill({
-    json: view, headers: { ETag: '"' + version + '"', "Preference-Applied": 'include="line-cost-components"' },
+    json: view, headers: { ETag: '"' + version + '"', "Preference-Applied": 'include="order-progress"' },
   }));
   await page.route("**/api/purchase-orders/17", route => route.request().method() === "GET"
     ? route.fulfill({ json: purchase }) : route.fallback());
@@ -76,7 +76,7 @@ test("JIN OU order has a single workspace and never treats missing inbound as fr
   await expect(area.getByRole("button", { name: "Skip sending" })).toBeVisible();
   await expect(area.getByRole("tab", { name: "Order lines (7)" })).toHaveAttribute("aria-selected", "true");
   await page.screenshot({ path: info.outputPath("order.png"), fullPage: true });
-  for (const name of ["Bills & payments", "Shipments", "Receipts", "History", "Unit costs"]) {
+  for (const name of ["Bills & payments", "Shipments & receipts", "History", "Unit costs"]) {
     await area.getByRole("tab", { name, exact: true }).click();
     await expect(area.getByRole("tabpanel")).toHaveCount(1);
     await expect(area.getByRole("tab", { name, exact: true })).toHaveAttribute("aria-selected", "true");

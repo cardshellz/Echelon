@@ -27,7 +27,14 @@ function unitMills(mills: unknown, cents: unknown): number {
  * receipt facts so acceptance and reversals cannot race a settlement. */
 export async function readInvoiceSettlements(tx: Pick<ApLedgerDbClient, "execute">,
   invoices: readonly SettlementInvoice[], lock = false) {
-  if (!invoices.length) return matchInvoiceSettlements([], []);
+  return (await readInvoiceSettlementEvidence(tx, invoices, lock)).settlements;
+}
+
+/** Invoice detail needs the same sibling quantities as the matcher. Keep these
+ * sources internal to AP and out of settlement versions and payment commands. */
+export async function readInvoiceSettlementEvidence(tx: Pick<ApLedgerDbClient, "execute">,
+  invoices: readonly SettlementInvoice[], lock = false) {
+  if (!invoices.length) return { settlements: matchInvoiceSettlements([], []), sources: [] as MatchSource[] };
   const ids = sql.join(invoices.map(invoice => sql`${costInteger(invoice.id, "invoice id", 1)}`), sql`,`);
   const relevant = sql`SELECT DISTINCT purchase_order_line_id FROM procurement.vendor_invoice_lines
     WHERE vendor_invoice_id IN (${ids}) AND purchase_order_line_id IS NOT NULL`;
@@ -73,8 +80,9 @@ export async function readInvoiceSettlements(tx: Pick<ApLedgerDbClient, "execute
     SELECT DISTINCT vendor_invoice_id FROM procurement.vendor_invoice_po_links
     WHERE vendor_invoice_id = ANY(${sql.param(missing)}::int[])`)).rows : [];
   const headers = await readSupplierHeaderSources(tx, invoiceHeaderReviewTargets(invoices, sources));
-  return matchInvoiceSettlements(invoices, sources, {
+  const settlements = matchInvoiceSettlements(invoices, sources, {
     linkedWithoutLines: new Set(remainingLinks.map(row => costInteger(row.vendor_invoice_id, "linked invoice", 1))),
     reviewedShares: [...headers.values()].flatMap(header => header.current && !header.issue ? header.shares : []),
   });
+  return { settlements, sources };
 }

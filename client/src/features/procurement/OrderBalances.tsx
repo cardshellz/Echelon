@@ -1,10 +1,10 @@
-import { useContext, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 import { Progress } from "@/components/ui/progress";
 import { StatusPill, WorkspacePanel } from "@/components/ui/workspace";
 import { formatWorkspaceStatus } from "@/features/purchasing/purchase-workspace-format";
 import type { OrderCompletion, ProcurementWorkspace } from "@shared/procurement/workspace";
-import { actionsFor, IntegratedOrder, OrderDetail, OwnerLink } from "./OrderWorkspaceLinks";
+import { actionsFor, OrderDetail, OwnerLink } from "./OrderWorkspaceLinks";
 import { money, paymentProgress, progressTone, quantity, receiptProgress } from "./order-progress";
 
 type BalanceStage = OrderCompletion["financial"] | OrderCompletion["physical"];
@@ -43,8 +43,6 @@ function Figure({ label, value }: { label: string; value: string }) {
 }
 
 function SupplierBalance({ view }: { view: ProcurementWorkspace }) {
-  const integrated = useContext(IntegratedOrder);
-  const bills = view.actions.find(action => action.id === "invoices" || action.id === "payments");
   const { balances, order, completion } = view;
   const amount = (cents: number | null) => money(cents, order.currency);
   return (
@@ -56,9 +54,7 @@ function SupplierBalance({ view }: { view: ProcurementWorkspace }) {
         stage={balanceStage(view, completion?.financial)}
         fallback={order.financialStatus}
         actions={<>
-          {integrated && bills
-            ? <OwnerLink href={bills.href} focus="action-invoices">Bills &amp; payments</OwnerLink>
-            : actionsFor(view, "invoices", "payments")}
+          {actionsFor(view, "invoices", "payments")}
           <OrderDetail id="balances">
             <summary className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-sm text-sm font-medium text-primary hover:underline">
               Balance details <ChevronDown aria-hidden="true" className="size-4 group-open:rotate-180" />

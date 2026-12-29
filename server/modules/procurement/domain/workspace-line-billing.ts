@@ -1,6 +1,10 @@
 import type { InvoiceSettlement, InvoiceSettlementLine } from "@shared/procurement/ap-invoice-settlement";
-import type { WorkspaceLineBilling } from "@shared/procurement/workspace";
+import type { WorkspaceLineBilling, WorkspaceSnapshot } from "@shared/procurement/workspace";
+import type { ApProgressEvidence, ApReceiptHold } from "./ap-completion";
 import { sortedIds, type ApCompletion } from "./ap-completion-evidence";
+import { hasOpenReceiptCommitment, invoiceReceiptState, type InvoiceReceiptState } from "./invoice-receipt-state";
+import { isFinancialException } from "./order-completion";
+import { waitingReceiptAlerts, type InspectedAlerts } from "./workspace-receipt-alerts";
 import type { PoFinancialEvidenceInput } from "./po-financial-evidence";
 
 export type BillingOrderLine = {
@@ -88,4 +92,58 @@ export function buildWorkspaceLineBilling(
     if (billing) result.set(order.id, billing);
   }
   return result;
+}
+
+function receiptState(
+  bill: WorkspaceLineBilling, line: WorkspaceSnapshot["order"]["lines"][number], open: boolean,
+  hold: ApReceiptHold | null | undefined,
+): InvoiceReceiptState {
+  if (hold === null || (hold?.heldPieces ?? BigInt(0)) !== BigInt(bill.unmatchedPieces)) return "review";
+  const covered = exact(hold?.creditedPieces ?? BigInt(0));
+  if (covered === null || covered < 0 || covered > bill.unmatchedPieces) return "review";
+  // Preserve AP's gross quantities in the response. Only AP's exact
+  // line-specific credit coverage reduces the unexplained quantity.
+  return invoiceReceiptState({
+    orderedPieces: line.orderedPieces, cancelledPieces: line.cancelledPieces,
+    billedPieces: bill.billedPieces - covered, unmatchedPieces: bill.unmatchedPieces - covered,
+    receivedPieces: line.receivedPieces, openPieces: open ? line.openPieces : 0,
+  });
+}
+
+/** A hold is routine only when every affected line has a verified, open
+ * commitment and no other AP review reason. Never infer this from a PO total. */
+export function classifyWorkspaceBilling(
+  snapshot: WorkspaceSnapshot, completion: ApCompletion, progress: ApProgressEvidence,
+  billing: ReadonlyMap<number, WorkspaceLineBilling>,
+  inspection?: InspectedAlerts,
+) {
+  const { order } = snapshot;
+  const open = hasOpenReceiptCommitment(order.status, order.physicalStatus);
+  const lines = new Map<number, WorkspaceLineBilling>();
+  let waiting = false;
+  let review = false;
+  for (const line of order.lines) {
+    const id = Number(line.id);
+    const bill = billing.get(id);
+    if (!bill) continue;
+    const state = receiptState(bill, line, open, progress.holds.get(id));
+    if (state === "waiting") waiting = true;
+    if (state === "review") review = true;
+    lines.set(id, { ...bill, receiptState: state });
+  }
+  const held = completion.issues.find(issue => issue.code === "AP_UNMATCHED_INVOICE");
+  // A pending credit can explain the shortage instead of a future delivery.
+  // Until AP verifies the specific credit, retain the reconciliation reason.
+  const pendingReturn = held && completion.issues.find(issue =>
+    issue.code === "AP_RETURN_CREDIT_PENDING" || issue.code === "AP_QUARANTINE_CREDIT_PENDING");
+  const covered = !!held && waiting && !review && !progress.review && !pendingReturn
+    && [...progress.holds.keys()].every(id => lines.has(id));
+  const awaitingExceptions = covered && inspection ? waitingReceiptAlerts(snapshot, lines, inspection) : [];
+  const routine = new Set(awaitingExceptions.map(row => row.index));
+  const issue = progress.review ?? snapshot.exceptions.find((row, index) => !routine.has(index) && isFinancialException(row))
+    ?? pendingReturn;
+  const awaitingReceipts = covered && !issue;
+  const reason = issue ?? (awaitingReceipts ? null : held);
+  const billingReview = reason ? { code: reason.code, message: reason.message } : null;
+  return { lines, awaitingReceipts, billingReview, awaitingExceptions };
 }

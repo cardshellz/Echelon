@@ -65,7 +65,7 @@ async function setup(page: Page, status: "draft" | "approved" | "sent", scenario
             unitMills: null, billing: null, landed: null, components: { source: "order", status: "review_required",
               pieces: 1000, productCents: 200000, packagingCents: 123, adjustmentCents: -111, inboundCents: null, landedCents: null } }] },
         };
-        return route.fulfill({ json: view, headers: { ETag: '"' + version + '"', "Preference-Applied": 'include="line-cost-components"' } });
+        return route.fulfill({ json: view, headers: { ETag: '"' + version + '"', "Preference-Applied": 'include="order-progress"' } });
       }
       if (path === "/api/auth/me") return route.fulfill({ json: {
         ...purchasingAuthFixture, permissions: [...purchasingAuthFixture.permissions, ...(scenario === "noGrant" ? [] : ["purchasing:approve"])],
