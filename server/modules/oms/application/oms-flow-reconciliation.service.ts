@@ -317,8 +317,8 @@ function flowCheck(
   );
 }
 
-export async function collectOmsFlowReconciliationIssues(db: any): Promise<OmsOpsIssue[]> {
-  const outcomes = await Promise.all([
+async function collectIndependentFlowChecks(db: any): Promise<FlowCheckOutcome[]> {
+  return Promise.all([
     flowCheck("OMS_FINAL_WMS_ACTIVE", countAndSample(
       db,
       sql`
@@ -646,19 +646,6 @@ export async function collectOmsFlowReconciliationIssues(db: any): Promise<OmsOp
         LIMIT 10
       `,
     )),
-    flowCheck("SHOPIFY_SHIPMENT_FULFILLMENT_NOT_PUSHED", (async () => {
-      const health = await getBoundedChannelWritebackHealth(
-        db,
-        { windowDays: 14, sampleLimit: 10, provider: "shopify" },
-      );
-      const shopify = health.byProvider.find((entry) => entry.provider === "shopify");
-      return {
-        count: shopify?.missing ?? 0,
-        sample: health.exceptions
-          .filter((entry) => entry.provider === "shopify")
-          .slice(0, 10),
-      };
-    })()),
     flowCheck("WMS_PARTITION_DUPLICATE_LINE_COVERAGE", countAndSample(
       db,
       sql`
@@ -862,7 +849,36 @@ export async function collectOmsFlowReconciliationIssues(db: any): Promise<OmsOp
       `,
     )),
   ]);
+}
 
+/** The Ops Health caller shares its later all-channel read rather than
+ * starting a second overlapping Shopify-only query in this fan-out.
+ * Completion requires the Shopify detector outcome, including failed reads. */
+export async function prepareOmsFlowReconciliationIssues(db: any): Promise<
+  (shopifyRead: Promise<{ count: number; sample: unknown[] }>) => Promise<OmsOpsIssue[]>
+> {
+  const outcomes = await collectIndependentFlowChecks(db);
+  return async (shopifyRead) => formatOmsFlowReconciliationIssues([
+    ...outcomes, await flowCheck("SHOPIFY_SHIPMENT_FULFILLMENT_NOT_PUSHED", shopifyRead),
+  ]);
+}
+
+export async function collectOmsFlowReconciliationIssues(db: any): Promise<OmsOpsIssue[]> {
+  // The standalone scheduler needs only Shopify and retains the original
+  // concurrent detectors. Only the Ops Health aggregate defers its shared read.
+  const [outcomes, shopify] = await Promise.all([
+    collectIndependentFlowChecks(db),
+    flowCheck("SHOPIFY_SHIPMENT_FULFILLMENT_NOT_PUSHED", getBoundedChannelWritebackHealth(db, {
+      windowDays: 14, sampleLimit: 10, provider: "shopify", caller: "flow_reconciliation",
+    }).then(health => ({
+      count: health.byProvider.find(row => row.provider === "shopify")?.missing ?? 0,
+      sample: health.exceptions.filter(row => row.provider === "shopify").slice(0, 10),
+    }))),
+  ]);
+  return formatOmsFlowReconciliationIssues([...outcomes, shopify]);
+}
+
+function formatOmsFlowReconciliationIssues(outcomes: FlowCheckOutcome[]): OmsOpsIssue[] {
   const byCode = new Map(outcomes.map((outcome) => [outcome.code, outcome]));
   const result = (code: FlowCheckCode): { count: number; sample: unknown[] } => {
     const outcome = byCode.get(code);

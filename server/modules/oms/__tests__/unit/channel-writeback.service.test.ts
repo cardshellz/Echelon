@@ -7,7 +7,10 @@ import {
   findChannelWritebackCandidates,
   findDropshipWritebackCandidates,
   getChannelWritebackHealth,
+  getBoundedChannelWritebackHealth,
 } from "../../application/channel-writeback.service";
+
+import { spyLoggerJson } from "../../../../__tests__/helpers/logger-spy";
 
 const dialect = new PgDialect();
 
@@ -80,6 +83,35 @@ describe("channel-writeback.service", () => {
 
     expect(execute).toHaveBeenCalledTimes(1);
     expect(dialect.sqlToQuery(execute.mock.calls[0]![0]).sql).toContain("shipped_channel_shipments AS MATERIALIZED");
+  });
+
+  it("logs safe caller and separate transaction and observer wall clocks on timeout", async () => {
+    const warn = spyLoggerJson("warn");
+    try {
+      const timeout = Object.assign(new Error("synthetic SQL details must not appear"), { code: "57014" });
+      const execute = vi.fn(async (query: unknown) => {
+        if (dialect.sqlToQuery(query as any).sql.includes("jsonb_agg(summary ORDER BY provider)")) throw timeout;
+        return { rows: [] };
+      });
+      const scoped = { transaction: async (fn: (tx: {execute: typeof execute}) => Promise<unknown>) => fn({ execute }) };
+      await expect(getBoundedChannelWritebackHealth(scoped, {
+        windowDays: 14, sampleLimit: 10, provider: "shopify", caller: "flow_reconciliation",
+      })).rejects.toBe(timeout);
+      const observed = warn.mock.calls.map(([line]) => JSON.parse(String(line))).find(row => row.action === "oms.channel_writeback_query");
+      expect(observed).toMatchObject({
+        operation: "health", scope: "shopify", caller: "flow_reconciliation", window_days: 14, sample_limit: 10,
+        outcome: "unavailable", error_code: "statement_timeout", transaction_ready_ms: expect.any(Number),
+        observer_read_ms: expect.any(Number), elapsed_ms: expect.any(Number),
+      });
+      expect(JSON.stringify(observed)).not.toContain(timeout.message);
+      warn.mockClear();
+      await expect(getBoundedChannelWritebackHealth({ transaction: async () => { throw new Error("synthetic connection error"); } }))
+        .rejects.toThrow("synthetic connection error");
+      const beforeReady = warn.mock.calls.map(([line]) => JSON.parse(String(line))).find(row => row.action === "oms.channel_writeback_query");
+      expect(beforeReady).toMatchObject({ error_code: "read_failed", transaction_ready_ms: null, observer_read_ms: null });
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("returns only missing physical shipment candidates", async () => {

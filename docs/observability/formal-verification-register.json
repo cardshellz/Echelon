@@ -835,6 +835,31 @@
               "caseName": "bounds mixed writeback health with production-scale unrelated retry and event history"
             },
             {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/ops-health.service.test.ts",
+              "caseName": "shares one post-fan-out observation but retains the independent Shopify oldest-ten sample"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/ops-health.service.test.ts",
+              "caseName": "treats an incomplete Shopify-specific shared sample as unavailable in both views"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/oms-flow-reconciliation.service.test.ts",
+              "caseName": "runs the standalone Shopify detector once alongside independent flow reads"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/channel-writeback.service.test.ts",
+              "caseName": "logs safe caller and separate transaction and observer wall clocks on timeout"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/shipping/__tests__/integration/package-allocation-ledger.repository.integration.test.ts",
+              "caseName": "preserves exact provider counts and Shopify's oldest ten when eBay fills the global oldest fifty"
+            },
+            {
               "kind": "postgres",
               "file": "server/modules/shipping/__tests__/integration/package-allocation-ledger.repository.integration.test.ts",
               "caseName": "excludes pending retry owners before the historical candidate cap without hiding dead retries"

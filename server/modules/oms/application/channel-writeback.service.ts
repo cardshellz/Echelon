@@ -322,10 +322,11 @@ function countValue(value: unknown): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
 }
 
-export async function getChannelWritebackHealth(
+async function readChannelWritebackHealth(
   db: any,
   options: { windowDays?: number; sampleLimit?: number; provider?: "shopify" | "ebay" } = {},
-): Promise<ChannelWritebackHealth> {
+  includeShopifySample = false,
+): Promise<{ health: ChannelWritebackHealth; shopifyExceptions: ChannelWritebackException[] }> {
   const windowDays = normalizedWindowDays(options.windowDays);
   const sampleLimit = normalizedLimit(options.sampleLimit);
   const cte = shippedChannelShipmentsCte(windowDays, 10, options.provider);
@@ -346,7 +347,7 @@ export async function getChannelWritebackHealth(
       FROM shipped_channel_shipments
       GROUP BY provider
       ORDER BY provider
-      ), sample AS (
+      ), missing_projection AS NOT MATERIALIZED (
       SELECT
         shipment_id,
         wms_order_id,
@@ -371,15 +372,20 @@ export async function getChannelWritebackHealth(
         END AS state
       FROM shipped_channel_shipments
       WHERE ${missingPredicate()}
-      ORDER BY shipped_at ASC, shipment_id ASC
-      LIMIT ${sampleLimit}
+      ), sample AS (
+        SELECT * FROM missing_projection ORDER BY shipped_at ASC, shipment_id ASC LIMIT ${sampleLimit}
       )
+      ${includeShopifySample ? sql`, shopify_sample AS (
+        SELECT * FROM missing_projection WHERE provider = 'shopify' ORDER BY shipped_at ASC, shipment_id ASC LIMIT 10
+      )` : sql``}
       SELECT COALESCE((SELECT jsonb_agg(summary ORDER BY provider) FROM summary), '[]'::jsonb) AS summary,
              COALESCE((SELECT jsonb_agg(sample ORDER BY shipped_at, shipment_id) FROM sample), '[]'::jsonb) AS exceptions
+             ${includeShopifySample ? sql`, COALESCE((SELECT jsonb_agg(shopify_sample ORDER BY shipped_at, shipment_id) FROM shopify_sample), '[]'::jsonb) AS shopify_exceptions` : sql``}
     `);
 
   const payload = rows(result)[0];
-  if (!payload || !Array.isArray(payload.summary) || !Array.isArray(payload.exceptions)) {
+  if (!payload || !Array.isArray(payload.summary) || !Array.isArray(payload.exceptions)
+      || (includeShopifySample && !Array.isArray(payload.shopify_exceptions))) {
     throw new Error("Channel writeback health returned incomplete evidence");
   }
   const byProvider = (payload.summary as any[])
@@ -395,7 +401,7 @@ export async function getChannelWritebackHealth(
       dead: countValue(row.dead),
     }));
 
-  const exceptions = (payload.exceptions as any[]).filter((row) => {
+  const parseExceptions = (entries: any[]): ChannelWritebackException[] => entries.filter((row) => {
     const shipmentId = Number(row.shipment_id);
     return Number.isInteger(shipmentId) && shipmentId > 0;
   }).map(row => {
@@ -409,7 +415,13 @@ export async function getChannelWritebackHealth(
     return { ...row, shipped_at: date };
   }) as ChannelWritebackException[];
 
-  return {
+  const exceptions = parseExceptions(payload.exceptions);
+  const shopifyExceptions = includeShopifySample ? parseExceptions(payload.shopify_exceptions) : [];
+  if (includeShopifySample && (shopifyExceptions.some(row => row.provider !== "shopify") ||
+    shopifyExceptions.length !== Math.min(10, byProvider.find(row => row.provider === "shopify")?.missing ?? 0))) {
+    throw new Error("Channel writeback health returned incomplete Shopify sample");
+  }
+  return { shopifyExceptions, health: {
     generatedAt: new Date().toISOString(),
     windowDays,
     shipped: byProvider.reduce((sum, row) => sum + row.shipped, 0),
@@ -421,7 +433,14 @@ export async function getChannelWritebackHealth(
     dead: byProvider.reduce((sum, row) => sum + row.dead, 0),
     byProvider,
     exceptions,
-  };
+  } };
+}
+
+export async function getChannelWritebackHealth(
+  db: any,
+  options: Parameters<typeof readChannelWritebackHealth>[1] = {},
+): Promise<ChannelWritebackHealth> {
+  return (await readChannelWritebackHealth(db, options)).health;
 }
 
 /** Database-side cancellation, not an HTTP timeout. In an existing read-only
@@ -432,32 +451,66 @@ async function withWritebackDeadline<T>(
   db: any, timeout: "5s" | "15s", operation: "health" | "candidates" | "canonical_health",
   scope: "shopify" | "ebay" | "all", historical: boolean,
   read: (tx: any) => Promise<T>, alreadyReadOnly = false,
+  context?: { caller: "ops_health_shared" | "flow_reconciliation" | "standalone_health"; window_days: number; sample_limit: number; shopify_sample_limit?: number },
 ): Promise<T> {
   const started = performance.now();
+  // These are distinct wall clocks, not PostgreSQL execution/wait statistics.
+  // Transaction-ready includes connection acquisition and BEGIN; observer-read
+  // includes the evidence SQL and decoding/validation, not just server CPU.
+  let transactionReadyMs: number | null = null;
+  let observerReadMs: number | null = null;
+  const timing = () => ({
+    elapsed_ms: Math.round(performance.now() - started),
+    transaction_ready_ms: transactionReadyMs,
+    observer_read_ms: observerReadMs,
+  });
   try {
     const result = await db.transaction(async (tx: any) => {
+      transactionReadyMs = Math.round(performance.now() - started);
       if (!alreadyReadOnly) await tx.execute(sql`SET TRANSACTION READ ONLY`);
       await tx.execute(timeout === "5s" ? sql`SET LOCAL statement_timeout = '5s'` : sql`SET LOCAL statement_timeout = '15s'`);
-      return read(tx);
+      const readStarted = performance.now();
+      try {
+        return await read(tx);
+      } finally {
+        observerReadMs = Math.round(performance.now() - readStarted);
+      }
     });
-    logger.info("oms.channel_writeback_query", { operation, scope, historical, outcome: "completed", elapsed_ms: Math.round(performance.now() - started) });
+    logger.info("oms.channel_writeback_query", { operation, scope, historical, ...context, outcome: "completed", ...timing() });
     return result;
   } catch (error) {
     const code = (error as { code?: unknown; cause?: { code?: unknown } } | null)?.code ??
       (error as { cause?: { code?: unknown } } | null)?.cause?.code;
-    logger.warn("oms.channel_writeback_query", { operation, scope, historical, outcome: "unavailable",
-      error_code: code === "57014" ? "statement_timeout" : "read_failed", elapsed_ms: Math.round(performance.now() - started) });
+    logger.warn("oms.channel_writeback_query", { operation, scope, historical, ...context, outcome: "unavailable",
+      error_code: code === "57014" ? "statement_timeout" : "read_failed", ...timing() });
     throw error;
   }
 }
 
 export async function getBoundedChannelWritebackHealth(
   db: any,
-  options: Parameters<typeof getChannelWritebackHealth>[1] = {},
+  options: Parameters<typeof getChannelWritebackHealth>[1] & { caller?: "flow_reconciliation" } = {},
   alreadyReadOnly = false,
 ): Promise<ChannelWritebackHealth> {
   return withWritebackDeadline(db, "5s", "health", options.provider ?? "all", false,
-    tx => getChannelWritebackHealth(tx, options), alreadyReadOnly);
+    tx => getChannelWritebackHealth(tx, options), alreadyReadOnly,
+    { caller: options.caller ?? "standalone_health", window_days: normalizedWindowDays(options.windowDays), sample_limit: normalizedLimit(options.sampleLimit) });
+}
+
+/** Ops Health needs two independently limited views of the same 14-day
+ * classification. Keep the global oldest 50 and Shopify oldest 10; filtering
+ * the global sample could hide Shopify behind older eBay exceptions. */
+export async function getBoundedOpsChannelWritebackHealth(db: any): Promise<{
+  health: ChannelWritebackHealth;
+  shopifyFlow: { count: number; sample: ChannelWritebackException[] };
+}> {
+  const view = await withWritebackDeadline(db, "5s", "health", "all", false,
+    tx => readChannelWritebackHealth(tx, { windowDays: 14, sampleLimit: 50 }, true), false,
+    { caller: "ops_health_shared", window_days: 14, sample_limit: 50, shopify_sample_limit: 10 });
+  return { health: view.health, shopifyFlow: {
+    count: view.health.byProvider.find(row => row.provider === "shopify")?.missing ?? 0,
+    sample: view.shopifyExceptions,
+  } };
 }
 
 /** Exact canonical package/order/channel scopes omitted by the legacy

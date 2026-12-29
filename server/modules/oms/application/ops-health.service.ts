@@ -1,13 +1,13 @@
 import { sql } from "drizzle-orm";
 import { omsWarehouseCancellationSql } from "../infrastructure/order-merchandise-state.sql";
 import {
-  collectOmsFlowReconciliationIssues,
+  prepareOmsFlowReconciliationIssues,
   getOmsFlowReconciliationSchedulerHeartbeat,
 } from "./oms-flow-reconciliation.service";
 import {
   dropshipTrackingNotSentCountSql,
   dropshipTrackingNotSentSampleSql,
-  getBoundedChannelWritebackHealth,
+  getBoundedOpsChannelWritebackHealth,
   getBoundedCanonicalWritebackHealth,
   type ChannelWritebackHealth,
   type CanonicalWritebackHealth,
@@ -161,7 +161,7 @@ export async function getOmsOpsHealth(db: any): Promise<OmsOpsHealthSummary> {
     15 * 60_000,
   );
   const [
-    flowReconciliationIssues,
+    completeFlowReconciliationIssues,
     failedInbox,
     duplicateShipStationOrderIds,
     duplicateShipStationOrderKeys,
@@ -189,7 +189,7 @@ export async function getOmsOpsHealth(db: any): Promise<OmsOpsHealthSummary> {
     dropshipEbayStockOfferUnverified,
     channelStockUpdateDeadLetter,
   ] = await Promise.all([
-    collectOmsFlowReconciliationIssues(db),
+    prepareOmsFlowReconciliationIssues(db),
     countAndSample(
       db,
       sql`
@@ -949,10 +949,13 @@ export async function getOmsOpsHealth(db: any): Promise<OmsOpsHealthSummary> {
     message: check.message,
     ...(await countAndSample(db, check.countSql, check.sampleSql)),
   })));
-  const channelWriteback = await getBoundedChannelWritebackHealth(db, {
-    windowDays: 14,
-    sampleLimit: 50,
-  }).catch(() => null);
+  // One read, after this request's independent DB fan-out. The shared
+  // observation preserves each view's sample budget and failure semantics.
+  const writebackObservation = getBoundedOpsChannelWritebackHealth(db);
+  const [channelWriteback, flowReconciliationIssues] = await Promise.all([
+    writebackObservation.then(view => view.health, () => null),
+    completeFlowReconciliationIssues(writebackObservation.then(view => view.shopifyFlow)),
+  ]);
 
   const canonicalWriteback = await getBoundedCanonicalWritebackHealth(db, { windowDays: 14, sampleLimit: 50 }).catch(() => null);
 
