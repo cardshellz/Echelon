@@ -635,7 +635,7 @@ export default function APInvoiceDetail() {
       <InvoiceRevisionPanel key={invoiceId} actions={revisions} onReload={invalidate} />
 
       {settlement && status !== "voided" && (settlement.sourceIssue || settlement.hasPriceVariance || settlement.heldCents > 0) &&
-        <InvoiceSettlementReview match={settlement} approved={status !== "received"} currency={invoice.currency} />}
+        <InvoiceSettlementReview match={settlement} lines={lines} approved={status !== "received"} currency={invoice.currency} />}
       {invoice.match !== undefined && !settlement && <p role="alert">Reload this invoice to verify its payable amount.</p>}
 
       {/* ── Tabs ── */}

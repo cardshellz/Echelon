@@ -3,10 +3,9 @@ import { shipmentSource } from "@/lib/delivery-source";
 import React, { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "wouter";
-import { format } from "date-fns";
+import { z } from "zod";
 import { AlertTriangle, Check, ChevronsUpDown, FileText, Package, Plus, Ship, Truck } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -14,7 +13,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { TabsContent } from "@/components/ui/tabs";
 import { ShipmentQuantityControl } from "@/components/purchasing/ShipmentQuantityControl";
 import { ShipmentCustodyReceiptLinks } from "@/components/purchasing/ShipmentCustodyReceiptLinks";
@@ -46,9 +44,10 @@ import {
 import { shipmentCreateSchema, type ShipmentCreateInput } from "@shared/procurement/shipment-create-command";
 import { parseShipmentCreateSources } from "@shared/procurement/shipment-create-source";
 import type { ShipmentReceiptUnitSelection } from "@shared/procurement/shipment-receipt-plan";
-import { centsToMills, formatMills } from "@shared/utils/money";
+import type { ProcurementWorkspace } from "@shared/procurement/workspace";
+import { receiptRateDifference } from "@/features/procurement/order-progress";
+import { formatWorkspaceDate, formatWorkspaceMills, formatWorkspaceMoney } from "@/features/purchasing/purchase-workspace-format";
 import {
-  formatCents,
   type NavigationSnapshot,
   parsePositiveInt,
   type VendorOption,
@@ -56,12 +55,12 @@ import {
 
 export function usePoShipmentsAndReceipts(params: {
   poId: number | null;
-  activeTab: string;
+  loadReceipts: boolean;
   searchStr: string;
   navigate: (to: string, options?: { replace?: boolean }) => void;
   captureNavigation: () => NavigationSnapshot;
 }) {
-  const { poId, activeTab, searchStr, navigate, captureNavigation } = params;
+  const { poId, loadReceipts, searchStr, navigate, captureNavigation } = params;
   const delivery = useDeliverySource();
   const shipmentCreation = useShipmentCreation();
   const { toast } = useToast();
@@ -121,11 +120,11 @@ export function usePoShipmentsAndReceipts(params: {
     queryKey: ["/api/vendors"],
   });
 
-  const { data: receiptsData } = useQuery<{ receipts: any[] }>({
+  const receiptsQuery = useQuery<{ receipts: unknown[] }>({
     queryKey: [`/api/purchase-orders/${poId}/receipts`],
-    enabled: !!poId && activeTab === "receipts",
+    enabled: !!poId && loadReceipts,
   });
-  const receipts = receiptsData?.receipts ?? [];
+  const receipts = Array.isArray(receiptsQuery.data?.receipts) ? receiptsQuery.data.receipts : [];
 
   const { data: receiveOptions, isLoading: receiveOptionsLoading } = useQuery<any>({
     queryKey: [`/api/purchase-orders/${poId}/receive-options`],
@@ -482,6 +481,7 @@ export function usePoShipmentsAndReceipts(params: {
     vendorsError,
     refetchVendors,
     receipts,
+    receiptsQuery,
     receiveOptions,
     receiveOptionsLoading,
     createReceiptMutation,
@@ -500,71 +500,77 @@ export function usePoShipmentsAndReceipts(params: {
 
 export type PoShipmentsAndReceiptsController = ReturnType<typeof usePoShipmentsAndReceipts>;
 
-export function PoReceiptsTab(props: {
-  receipts: any[];
-  childHref: (destination: string) => string;
-}) {
-  const { receipts, childHref } = props;
+const receiptId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const receiptMoney = z.number().int().min(Number.MIN_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER).nullish();
+const receiptHistory = z.object({
+  receipts: z.array(z.object({
+    id: receiptId, purchaseOrderLineId: receiptId, receivingOrderId: receiptId,
+    qtyReceived: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+    poUnitCostMills: receiptMoney, poUnitCostCents: receiptMoney,
+    actualUnitCostMills: receiptMoney, actualUnitCostCents: receiptMoney,
+    varianceCents: receiptMoney, createdAt: z.string().nullish(),
+  })),
+});
 
+// A receipt records posted quantities. Reversals and the current received
+// balance come from Receiving. The recorded rate may default to the PO rate.
+export function PoReceiptHistory(props: {
+  query: PoShipmentsAndReceiptsController["receiptsQuery"];
+  childHref: (destination: string) => string;
+  order?: ProcurementWorkspace["order"];
+}) {
+  const { query, childHref, order } = props;
+  if (query.isPending || query.isFetching) return <p role="status">Checking receipts…</p>;
+  const result = receiptHistory.safeParse(query.data);
+  if (query.isError || !result.success) return (
+    <div role="alert">Receipts could not be verified. <Button variant="outline" onClick={() => void query.refetch()}>Retry receipts</Button></div>
+  );
+  const { receipts } = result.data;
+  if (!receipts.length) return <p className="text-sm text-muted-foreground">No receipts linked to this PO yet.</p>;
+  const names = new Map(order?.lines.map(line => [line.id, line.productName || line.sku]));
+  const currency = order?.currency ?? "USD";
+  const rate = (mills?: number | null, cents?: number | null) =>
+    mills == null ? formatWorkspaceMoney(cents ?? null, currency) : formatWorkspaceMills(mills, currency, 5);
+  const orders = new Map<number, typeof receipts>();
+  for (const row of receipts) {
+    const group = orders.get(row.receivingOrderId);
+    if (group) group.push(row);
+    else orders.set(row.receivingOrderId, [row]);
+  }
   return (
-    <TabsContent value="receipts" className="space-y-4">
-      {receipts.length === 0 ? (
-        <Card>
-          <CardContent className="p-4 text-center text-muted-foreground">
-            No receipts linked to this PO yet.
-          </CardContent>
-        </Card>
-      ) : (
-        <Card>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>PO Line</TableHead>
-                <TableHead>Receiving Order</TableHead>
-                <TableHead className="text-right">Qty Received</TableHead>
-                <TableHead className="text-right">PO Cost</TableHead>
-                <TableHead className="text-right">Actual Cost</TableHead>
-                <TableHead className="text-right">Variance</TableHead>
-                <TableHead>Date</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {receipts.map((r: any) => (
-                <TableRow key={r.id}>
-                  <TableCell>Line #{r.purchaseOrderLineId}</TableCell>
-                  <TableCell>
-                    <Link href={childHref(`/receiving?open=${r.receivingOrderId}`)} className="text-primary hover:underline">
-                      RO #{r.receivingOrderId}
-                    </Link>
-                  </TableCell>
-                  <TableCell className="text-right">{r.qtyReceived}</TableCell>
-                  <TableCell className="text-right font-mono">
-                    {r.poUnitCostMills != null
-                      ? formatMills(Number(r.poUnitCostMills))
-                      : r.poUnitCostCents != null
-                        ? formatMills(centsToMills(Number(r.poUnitCostCents)))
-                        : "$0.0000"}
-                  </TableCell>
-                  <TableCell className="text-right font-mono">
-                    {r.actualUnitCostMills != null
-                      ? formatMills(Number(r.actualUnitCostMills))
-                      : r.actualUnitCostCents != null
-                        ? formatMills(centsToMills(Number(r.actualUnitCostCents)))
-                        : "$0.0000"}
-                  </TableCell>
-                  <TableCell className={`text-right font-mono ${(r.varianceCents || 0) > 0 ? "text-red-500" : (r.varianceCents || 0) < 0 ? "text-green-500" : ""}`}>
-                    {formatCents(r.varianceCents)}
-                  </TableCell>
-                  <TableCell className="text-sm">
-                    {r.createdAt ? format(new Date(r.createdAt), "MMM d, yyyy") : "—"}
-                  </TableCell>
-                </TableRow>
+    <ul className="divide-y border-y text-sm">
+      {Array.from(orders, ([id, rows]) => {
+        const posted = rows.reduce((sum, row) => sum + BigInt(row.qtyReceived), BigInt(0));
+        const items = new Set(rows.map(row => row.purchaseOrderLineId)).size;
+        return (
+          <li key={id} className="flex flex-wrap items-baseline gap-x-4 gap-y-1 py-2">
+            <Link href={childHref(`/receiving?open=${id}`)} className="font-medium text-primary hover:underline">
+              RO #{id}
+            </Link>
+            <details className="min-w-0 flex-1 basis-56">
+              <summary className="cursor-pointer py-1">
+                <span className="text-primary">{items} {items === 1 ? "PO line" : "PO lines"}</span>
+                <span className="tabular-nums"> · {posted.toLocaleString("en-US")} pieces posted</span>
+              </summary>
+              {rows.map(row => (
+                <div key={row.id} className="border-t py-2">
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+                    <span>{names.get(String(row.purchaseOrderLineId)) || "Line #" + row.purchaseOrderLineId}</span>
+                    <span className="tabular-nums">{row.qtyReceived.toLocaleString("en-US")} pieces posted</span>
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 text-xs tabular-nums text-muted-foreground">
+                    {row.createdAt && <span>{formatWorkspaceDate(row.createdAt)}</span>}
+                    <span>PO / piece · {rate(row.poUnitCostMills, row.poUnitCostCents)}</span>
+                    <span>Recorded / piece · {rate(row.actualUnitCostMills, row.actualUnitCostCents)}</span>
+                    <span>Variance / piece · {receiptRateDifference(row, currency)}</span>
+                  </div>
+                </div>
               ))}
-            </TableBody>
-          </Table>
-        </Card>
-      )}
-    </TabsContent>
+            </details>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 

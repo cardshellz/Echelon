@@ -1,6 +1,7 @@
 import { Link } from "wouter";
 import { format } from "date-fns";
-import { Clock, DollarSign, ExternalLink } from "lucide-react";
+import { Clock, ExternalLink } from "lucide-react";
+import { formatPurchaseCents } from "@/features/purchasing/purchase-workspace-format";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -299,9 +300,6 @@ export function PoPaymentsTab(props: {
   const content = (
     <>
       {props.panel === "invoices" && <h2 className="font-semibold">Payment history</h2>}
-      <p className="text-sm text-muted-foreground">
-        Payments applied to entire linked invoices. These amounts are not payment allocations to this purchase order.
-      </p>
       {paymentsLoading || paymentsRefreshing ? (
         <p role="status" className="text-sm text-muted-foreground">{paymentsData ? "Refreshing invoice payments…" : "Loading invoice payments…"}</p>
       ) : paymentsError || !paymentsData || !Array.isArray(paymentsData.payments) ? (
@@ -310,18 +308,13 @@ export function PoPaymentsTab(props: {
           <Button variant="outline" size="sm" onClick={onRefetchPayments}>Reload invoice payments</Button>
         </div>
       ) : paymentsData.payments.length === 0 ? (
-        <Card>
-          <CardContent className="p-8 text-center text-muted-foreground">
-            <DollarSign className="h-8 w-8 mx-auto mb-2 opacity-30" />
-            <p className="text-sm">No completed payments recorded against linked invoices.</p>
-            <p className="text-xs mt-1">
-              Payments appear here once invoices are linked and payment is applied in the AP ledger.
-            </p>
-          </CardContent>
-        </Card>
+        <p className="text-sm text-muted-foreground">No completed payments recorded against linked invoices.</p>
       ) : (
         <Card>
           <CardContent className="p-0">
+            <p className="px-3 pt-3 text-sm text-muted-foreground">
+              Each amount applies to an invoice that may cover several purchase orders.
+            </p>
             <Table>
               <TableHeader>
                 <TableRow>
@@ -342,7 +335,7 @@ export function PoPaymentsTab(props: {
                       {(p.paymentMethod ?? "").replace(/_/g, " ") || "—"}
                     </TableCell>
                     <TableCell className="text-right font-mono font-medium">
-                      {formatCents(p.appliedAmountCents)}
+                      {formatPurchaseCents(p.appliedAmountCents)}
                     </TableCell>
                     <TableCell className="font-mono text-sm">
                       {p.invoiceNumber ?? "—"}
@@ -366,6 +359,9 @@ export function PoPaymentsTab(props: {
 
 export function PoExceptionsTab(props: {
   poId: number | null;
+  waitingIds: ReadonlySet<number>;
+  loading: boolean;
+  loadFailed: boolean;
   openExceptions: any[];
   closedExceptions: any[];
   showResolvedExceptions: boolean;
@@ -395,6 +391,13 @@ export function PoExceptionsTab(props: {
     onRefetchExceptions,
   } = props;
 
+  if (props.loading) return <TabsContent value="exceptions"><p role="status">Checking exceptions…</p></TabsContent>;
+  if (props.loadFailed) return (
+    <TabsContent value="exceptions">
+      <div role="alert">Exceptions could not be verified. <Button variant="outline" onClick={onRefetchExceptions}>Retry exceptions</Button></div>
+    </TabsContent>
+  );
+
   return (
     <TabsContent value="exceptions" className="space-y-3">
       {openExceptions.length === 0 && closedExceptions.length === 0 && (
@@ -407,20 +410,28 @@ export function PoExceptionsTab(props: {
 
       {openExceptions.length > 0 && (
         <div className="space-y-2">
-          {openExceptions.map((ex: any) => (
-            <ExceptionCard
-              key={ex.id}
-              ex={ex}
-              purchaseOrderId={poId}
-              childHref={childHref}
-              onAcknowledge={() => onAcknowledgeException(ex.id)}
-              onResolve={(note) => onResolveException(ex.id, note)}
-              onDismiss={(note) => onDismissException(ex.id, note)}
-              busy={exceptionBusy}
-              relatedUsers={relatedUsers}
-              onVarianceApproved={onVarianceApproved}
-            />
-          ))}
+          {openExceptions.map((ex: any) => {
+            const card = (
+              <ExceptionCard
+                key={ex.id}
+                ex={ex}
+                purchaseOrderId={poId}
+                childHref={childHref}
+                onAcknowledge={() => onAcknowledgeException(ex.id)}
+                onResolve={(note) => onResolveException(ex.id, note)}
+                onDismiss={(note) => onDismissException(ex.id, note)}
+                busy={exceptionBusy}
+                relatedUsers={relatedUsers}
+                onVarianceApproved={onVarianceApproved}
+              />
+            );
+            return props.waitingIds.has(ex.id) ? (
+              <details key={ex.id} className="text-sm">
+                <summary className="cursor-pointer py-2">Awaiting delivery · View original match record</summary>
+                {card}
+              </details>
+            ) : card;
+          })}
         </div>
       )}
 

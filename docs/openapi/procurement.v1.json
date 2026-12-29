@@ -122,7 +122,7 @@
         "name": "Prefer",
         "in": "header",
         "required": false,
-        "description": "Staff may request line comparisons or comparisons with unit cost components. Other values are ignored. Check Preference-Applied to determine which representation was served.",
+        "description": "Staff may request line comparisons, comparisons with unit cost components, or order progress including both and AP receipt timing. Other values are ignored. Check Preference-Applied to determine which representation was served.",
         "schema": {"$ref": "#/components/schemas/LineCostPreference"}
       },
       "RecoveryKey": {
@@ -272,7 +272,7 @@
       "Digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
       "ETag": {"type": "string", "pattern": "^\"[a-f0-9]{64}\"$"},
       "Count": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
-      "LineCostPreference": {"type": "string", "enum": ["include=\"line-costs\"", "include=\"line-cost-components\""]},
+      "LineCostPreference": {"type": "string", "enum": ["include=\"line-costs\"", "include=\"line-cost-components\"", "include=\"order-progress\""]},
       "SignedAmount": {"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991},
       "OptionalAmount": {
         "anyOf": [{"$ref": "#/components/schemas/SignedAmount"}, {"type": "null"}],
@@ -672,6 +672,10 @@
             "$ref": "#/components/schemas/Count",
             "description": "Invoiced pieces not matched to accepted goods by AP. Cannot exceed the billed pieces. This is not a cash balance."
           },
+          "receiptState": {
+            "type": "string", "enum": ["matched", "waiting", "review"],
+            "description": "Staff progress only. Matched includes verified return credits. Waiting means the unmatched quantity is covered by a still-open purchase commitment. Other holds require review. No payment or close authorization is conveyed."
+          },
           "billedCents": {
             "$ref": "#/components/schemas/SignedAmount",
             "description": "Full invoiced amount attributed to this line, including held amounts and reviewed header shares. It does not indicate payment authorization."
@@ -760,6 +764,29 @@
         "additionalProperties": false,
         "required": ["lines", "landedIssue", "adjustmentCents"],
         "properties": {
+          "awaitingReceipts": {
+            "type": "boolean", "description": "Only the progress representation includes this field. True when every AP review hold is explained by goods still expected."
+          },
+          "awaitingExceptions": {
+            "type": "array", "minItems": 1, "uniqueItems": true,
+            "description": "Verified system match alerts for expected goods. The zero-based index addresses the unchanged exceptions list. Separate Purchasing records must match both id and sourceFingerprint.",
+            "items": {
+              "type": "object", "additionalProperties": false, "required": ["index", "id", "sourceFingerprint"],
+              "properties": {
+                "index": {"$ref": "#/components/schemas/Count"},
+                "id": {"type": "string", "pattern": "^[1-9]\\d{0,18}$"},
+                "sourceFingerprint": {"$ref": "#/components/schemas/Digest"}
+              }
+            }
+          },
+          "billingReview": {
+            "description": "An actionable AP review reason, independent of ordinary receipt timing.",
+            "anyOf": [
+              {"type": "null"},
+              {"type": "object", "additionalProperties": false, "required": ["code", "message"],
+                "properties": {"code": {"$ref": "#/components/schemas/Label"}, "message": {"$ref": "#/components/schemas/Label"}}}
+            ]
+          },
           "lines": {
             "type": "array", "uniqueItems": true, "items": {"$ref": "#/components/schemas/WorkspaceLineCost"},
             "description": "One entry per product line, matched by lineId. Null billing or landed data means the corresponding evidence is unavailable."
@@ -770,6 +797,7 @@
             "description": "Order adjustments and unallocated non-product lines in USD cents excluded from the product estimates. Null if unavailable."
           }
         },
+        "dependentRequired": {"awaitingReceipts": ["billingReview"], "billingReview": ["awaitingReceipts"], "awaitingExceptions": ["awaitingReceipts"]},
         "if": {"properties": {"landedIssue": {"type": "string"}}},
         "then": {"properties": {"lines": {"type": "array", "items": {"type": "object", "properties": {"landed": {"type": "null"}}}}}}
       },

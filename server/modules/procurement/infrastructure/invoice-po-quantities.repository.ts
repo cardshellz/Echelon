@@ -6,12 +6,14 @@ import type { InvoiceLinePoComparison } from "@shared/procurement/invoice-line-p
 import { purchaseOrders, purchaseOrderLines, vendorInvoices, vendorInvoiceLines, vendorInvoiceLineTaxes, vendorInvoicePoLinks } from "@shared/schema";
 import type { VendorInvoiceLine } from "@shared/schema/procurement.schema";
 import { buildInvoiceLinePoComparison } from "../domain/invoice-line-po-comparison";
+import type { InvoiceReceiptEvidence } from "../domain/invoice-detail-receipt";
 import type { db } from "../../../db";
 import { logger } from "../../../platform/observability/logger";
 
 type InvoiceLineWithPoQuantities = VendorInvoiceLine & {
   poQuantities: InvoicePoQuantities;
   poComparison: InvoiceLinePoComparison | null;
+  receiptEvidence: InvoiceReceiptEvidence | null;
 };
 
 /** Read each invoice line once. A PO link is required even when the historical
@@ -73,14 +75,22 @@ export async function getInvoiceLinesWithPoQuantities(
       .where(eq(vendorInvoiceLines.vendorInvoiceId, invoiceId))
       .orderBy(asc(vendorInvoiceLines.lineNumber));
 
-    return rows.map(({ invoiceLine, purchaseOrderLine, invoice, order, hasLineTaxes, hasOtherBilling }) => ({
-      ...invoiceLine,
-      poQuantities: buildInvoicePoQuantities(invoiceLine.purchaseOrderLineId, purchaseOrderLine),
-      poComparison: order && purchaseOrderLine ? buildInvoiceLinePoComparison({
+    return rows.map(({ invoiceLine, purchaseOrderLine, invoice, order, hasLineTaxes, hasOtherBilling }) => {
+      const poComparison = order && purchaseOrderLine ? buildInvoiceLinePoComparison({
         invoice, invoiceLine, order, orderLine: purchaseOrderLine, allowPoSuggestions,
         hasLineTaxes: z.boolean().parse(hasLineTaxes), hasOtherBilling: z.boolean().parse(hasOtherBilling),
-      }) : null,
-    }));
+      }) : null;
+      return {
+        ...invoiceLine, poComparison,
+        poQuantities: buildInvoicePoQuantities(invoiceLine.purchaseOrderLineId, purchaseOrderLine),
+        receiptEvidence: poComparison && order && purchaseOrderLine ? {
+          orderStatus: order.status, physicalStatus: order.physicalStatus, lineStatus: purchaseOrderLine.status,
+          ordered: purchaseOrderLine.orderQty, received: purchaseOrderLine.receivedQty,
+          cancelled: purchaseOrderLine.cancelledQty, returned: purchaseOrderLine.returnedQty,
+          invoiceLineTotalCents: invoiceLine.lineTotalCents, poLineTotalCents: poComparison.lineTotalCents,
+        } : null,
+      };
+    });
   } catch (error) {
     logger.error("procurement.invoice_po_quantities_read", {
       outcome: "failed", invoice_id: invoiceId,

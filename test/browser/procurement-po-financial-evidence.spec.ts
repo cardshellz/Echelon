@@ -106,7 +106,7 @@ test("shared partial settlement stays unknown and directs review even when cache
   await expect(page.getByRole("cell", { name: "$300.00", exact: true })).toBeVisible();
   await page.getByRole("tab", { name: "Payments", exact: true }).click();
   await expect(page.getByRole("columnheader", { name: "Applied to entire invoice", exact: true })).toBeVisible();
-  await expect(page.getByText("These amounts are not payment allocations to this purchase order.", { exact: false })).toBeVisible();
+  await expect(page.getByText("Each amount applies to an invoice that may cover several purchase orders.", { exact: true })).toBeVisible();
   expect(failures).toEqual([]);
 });
 

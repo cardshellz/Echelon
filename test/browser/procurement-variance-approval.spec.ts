@@ -16,7 +16,7 @@ async function setup(page: Page, options: { admin?: boolean; lost?: boolean; sta
     const req = route.request(), url = new URL(req.url()), path = url.pathname;
     if (path === "/api/auth/me") return route.fulfill({ json: staffAuthorityFixture({ user: { id: "test-user", username: "test", role: "admin" }, systemRoles: ["admin"], permissions: ["purchasing:view", "purchasing:approve"] }) });
     if (path === "/api/purchase-orders/17") return route.fulfill({ json: { ...po(17), status: "received", physicalStatus: "received", financialStatus: "paid" } });
-    if (path === "/api/purchase-orders/17/exceptions") return route.fulfill({ json: { exceptions: resolved && !url.searchParams.has("includeResolved") ? [] : [
+    if (path === "/api/purchase-orders/17/exceptions") return route.fulfill({ json: { exceptions: resolved && !url.searchParams.has("include_resolved") ? [] : [
       { id: 81, poId: 17, kind: "match_mismatch", severity: "warn", status: resolved ? "resolved" : "open", title: "Current invoice quantity mismatch", payload: { invoiceId: 71 }, resolutionNote: resolved ? "Supplier variance reviewed by admin" : null }
     ] } });
     if (path !== "/api/po-exceptions/81/variance-approval") return route.fallback();

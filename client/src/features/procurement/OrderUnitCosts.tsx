@@ -25,7 +25,7 @@ export function OrderUnitCosts({ view, costs }: { view: ProcurementWorkspace; co
   return (
     <WorkspacePanel title="Unit costs" className="ec-order-lines" action={<>
       <CostGuide />
-      {summary.hasLiveLines && <StatusPill tone={review || pending ? "attention" : "info"}>{status}</StatusPill>}
+      {summary.hasLiveLines && <StatusPill tone={review ? "attention" : "info"}>{status}</StatusPill>}
     </>}>
       {adjustment != null && adjustment !== 0 && (
         <p className="mb-2 text-sm">Order adjustments awaiting allocation · {money(adjustment, currency)}</p>

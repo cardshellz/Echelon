@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { invoiceLineDisplay, invoiceLineSummary, type InvoiceTableLine } from "../../invoice-line-display";
+import type { InvoiceSettlement } from "@shared/procurement/ap-invoice-settlement";
+import { invoiceLineDisplay, invoiceLineSummary, invoiceMatchSummary, type InvoiceTableLine } from "../../invoice-line-display";
 
 const line: InvoiceTableLine = {
   id: 1, lineNumber: 2, sku: null, productName: "Clear holder", description: null,
@@ -11,6 +12,41 @@ const line: InvoiceTableLine = {
 };
 
 describe("invoice line comparison", () => {
+  const waiting: InvoiceTableLine = {
+    ...line, currentMatchStatus: "over_billed", awaitingReceipt: true,
+    poQuantities: { status: "current", purchaseOrderId: 7, purchaseOrderLineId: 15, orderedQty: 100000, receivedQty: 0 },
+  };
+  const delivery: InvoiceSettlement = {
+    approvedCents: 0, payableCents: 0, heldCents: 638500, hasPriceVariance: false, version: "a".repeat(64),
+    lines: [{ invoiceLineId: 1, lineNumber: 2, purchaseOrderId: 7, purchaseOrderLineId: 15, basis: "accepted",
+      invoicedQty: 100000, acceptedQty: 0, matchedQty: 0, heldQty: 100000, approvedCents: 0, heldCents: 638500,
+      invoiceUnitMills: 580, orderUnitMills: 580, differenceMills: 0 }],
+  };
+
+  it("condenses only current AP-confirmed waits and keeps unrelated discrepancies visible", () => {
+    expect(invoiceLineDisplay(waiting, "USD")).toMatchObject({ issue: null, needsCorrection: false });
+    expect(invoiceMatchSummary(delivery, [waiting])).toEqual({ waiting: true, issues: [] });
+    const changed = { ...delivery.lines[0], invoiceLineId: 2, differenceMills: 1 };
+    expect(invoiceMatchSummary({ ...delivery, lines: [...delivery.lines, changed] }, [waiting]))
+      .toEqual({ waiting: true, issues: [changed] });
+    expect(invoiceLineDisplay({ ...waiting, currentMatchStatus: "price_discrepancy" }, "USD")).toMatchObject({
+      issue: "Price Mismatch", needsCorrection: true,
+    });
+    expect(invoiceMatchSummary({ ...delivery, sourceIssue: "unverified_header" }, [waiting]).issues).toEqual(delivery.lines);
+  });
+
+  it("does not suppress a hold based on old, missing or contradictory receipt evidence", () => {
+    for (const stale of [
+      { ...waiting, awaitingReceipt: undefined }, { ...waiting, awaitingReceipt: false },
+      { ...waiting, poQuantities: { status: "unavailable" as const } }, { ...waiting, purchaseOrderLineId: 100 },
+    ]) {
+      expect(invoiceLineDisplay(stale, "USD")).toMatchObject({ issue: "Over-billed", needsCorrection: true });
+      expect(invoiceMatchSummary(delivery, [stale])).toEqual({ waiting: false, issues: delivery.lines });
+    }
+    expect(invoiceMatchSummary(delivery, [{ ...waiting, qtyInvoiced: 1 }]).issues).toEqual(delivery.lines);
+    expect(invoiceMatchSummary(delivery, []).issues).toEqual(delivery.lines);
+  });
+
   it("shows the full per-piece amount and fallback PO identifier without a matched warning", () => {
     expect(invoiceLineDisplay(line, "USD")).toMatchObject({
       sku: "ORDER-SKU", unit: "$0.063850", amount: "$6,385.00", quantity: "100,000", issue: null, variance: null,

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { procurementWorkspaceSchema, type ProcurementWorkspace } from "@shared/procurement/workspace";
 import { reviewedApproval } from "@/features/procurement/approval-review";
 import { loadOrderWorkspace, workspaceLink } from "@/features/procurement/order-workspace";
-import { paymentProgress, perPiece, receiptProgress } from "@/features/procurement/order-progress";
+import { fullyInvoiced, paymentProgress, perPiece, receiptProgress, receiptRateDifference, receiptReview, receivingLabel } from "@/features/procurement/order-progress";
 import { orderDetails, orderDetailSearch, orderListFilters, orderListReturnHref, orderOverviewHref } from "../../procurement-order-list";
 import { parseProcurementRecord, procurementBackHref, procurementChildHref } from "../../procurement-navigation";
 
@@ -32,6 +32,42 @@ function parts(href: string): [string, string] {
 
 describe("order progress displays", () => {
   const cash = { ...response.balances, billedCents: 10000, paidCents: 7000, creditedCents: 1000, outstandingCents: 2000 };
+
+  it("preserves fractional-cent receipt differences and distinguishes missing evidence from zero", () => {
+    const row = { poUnitCostMills: 5000, actualUnitCostMills: 5023, varianceCents: 0 };
+    expect(receiptRateDifference(row, "USD")).toBe("$0.00230");
+    expect(receiptRateDifference({ poUnitCostMills: 5023, actualUnitCostCents: 50 }, "USD")).toBe("-$0.00230");
+    expect(receiptRateDifference({ varianceCents: 0 }, "USD")).toBe("$0.00");
+    expect(receiptRateDifference({}, "USD")).toBe("Not recorded");
+    expect(receiptRateDifference({ poUnitCostCents: 0, actualUnitCostCents: Number.MAX_SAFE_INTEGER }, "USD")).toBe("Unavailable");
+  });
+
+  it("requires verified receipt coverage before dismissing an apparent unmatched quantity", () => {
+    const held = { invoiceIds: ["3"], billedPieces: 20, unmatchedPieces: 12, billedCents: 10000,
+      unitMills: 50000, differenceCents: 0, priceVariance: false };
+    expect(receiptReview(held)).toBe(true);
+    expect(receiptReview({ ...held, receiptState: "waiting" })).toBe(false);
+    expect(receiptReview({ ...held, receiptState: "matched" })).toBe(false);
+    expect(receiptReview({ ...held, receiptState: "review" })).toBe(true);
+    expect(receiptReview(undefined)).toBe(false);
+  });
+
+  it("does not declare an order fully invoiced from equal dollar totals alone", () => {
+    const line = { ...cash, id: "1", productName: "Box", sku: null, orderedPieces: 20 };
+    const order = { ...response.order, totalCents: 10000, lines: [line] };
+    const billing = { invoiceIds: ["3"], billedPieces: 20, unmatchedPieces: 12, billedCents: 10000,
+      unitMills: 50000, differenceCents: 0, priceVariance: false };
+    const row = { lineId: "1", billing, landed: null, orderCents: 10000, unitMills: 50000 };
+    const view = { ...response, order, balances: cash };
+    const lineCosts = { lines: [row], adjustmentCents: 0, landedIssue: null };
+    expect(fullyInvoiced(view)).toBe(false);
+    expect(fullyInvoiced({ ...view, lineCosts })).toBe(true);
+    for (const changes of [{ billedPieces: 19 }, { priceVariance: true }]) {
+      expect(fullyInvoiced({ ...view, lineCosts: { ...lineCosts,
+        lines: [{ ...row, billing: { ...billing, ...changes } }] } })).toBe(false);
+    }
+    expect(receivingLabel(view)).toBeNull();
+  });
 
   it("keeps credits distinct from paid cash and ignores unapplied advances in the ratio", () => {
     expect(paymentProgress({ ...cash, advanceCents: 7500, unappliedAdvanceCents: 500 })).toEqual({
@@ -87,7 +123,7 @@ describe("order workspace read", () => {
     await expect(loadOrderWorkspace("17", signal)).resolves.toEqual(response);
     expect(request).toHaveBeenCalledOnce();
     expect(request).toHaveBeenCalledWith("/api/v1/procurement/orders/17", {
-      headers: { Accept: "application/json", Prefer: 'include="line-cost-components"' }, redirect: "error", cache: "no-store", signal,
+      headers: { Accept: "application/json", Prefer: 'include="order-progress"' }, redirect: "error", cache: "no-store", signal,
     });
   });
 

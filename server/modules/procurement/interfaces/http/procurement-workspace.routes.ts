@@ -2,7 +2,7 @@ import type { Express, Request, Response } from "express";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { purchaseApprovalInputSchema } from "@shared/procurement/purchase-approval-command";
-import { lineComponentPreference, lineCostPreference, workspaceId, workspaceCommandError, workspaceCommandKey } from "@shared/procurement/workspace";
+import { lineComponentPreference, lineCostPreference, orderProgressPreference, workspaceId, workspaceCommandError, workspaceCommandKey } from "@shared/procurement/workspace";
 import { FinancialCommandError } from "../../../../platform/commands/transactional-command.service";
 import { logger } from "../../../../platform/observability/logger";
 import type { PurchasingService } from "../../application/purchasing.service";
@@ -64,10 +64,11 @@ export function registerProcurementWorkspace(app: Express, services: WorkspaceSe
       const identity = parseRequest(req);
       res.vary("Prefer");
       const preference = req.get("Prefer");
-      const costs = preference === lineComponentPreference ? "components" : preference === lineCostPreference;
+      const costs = preference === orderProgressPreference ? "progress"
+        : preference === lineComponentPreference ? "components" : preference === lineCostPreference;
       const view = await services.readWorkspaceOrder(identity, readId(req), costs);
       if (!view) fail(404, "WORKSPACE_ORDER_NOT_FOUND", "Purchase order unavailable.");
-      if (view.lineCosts) res.setHeader("Preference-Applied", costs === "components" ? lineComponentPreference : lineCostPreference);
+      if (view.lineCosts && costs && preference) res.setHeader("Preference-Applied", preference);
       res.setHeader("ETag", '"' + view.version + '"');
       return res.json(view);
     } catch (error) {

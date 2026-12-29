@@ -3,7 +3,7 @@ import { useLocation } from "wouter";
 import type { ProcurementWorkspace } from "@shared/procurement/workspace";
 import { useProcurementSearch } from "@/hooks/use-procurement-navigation";
 import { orderDetailSearch } from "@/lib/procurement-order-list";
-import { OrderBalances } from "./OrderBalances";
+import { OrderStatus } from "./OrderStatus";
 import { summaryId } from "./OrderCostLines";
 import { OrderReview, useOrderFocus } from "./OrderWorkspace";
 import { IntegratedOrder } from "./OrderWorkspaceLinks";
@@ -47,7 +47,7 @@ export function OrderProgress({ view }: { view: ProcurementWorkspace }) {
   const local = { ...view, primaryActionId: null };
   return (
     <div className="ec-order-progress" role="region" aria-label="Order progress">
-      <OrderBalances view={local} />
+      <OrderStatus view={local} />
       <OrderReview view={local} costs={costs} compact compare={compare} />
     </div>
   );

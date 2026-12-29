@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { projectWorkspaceBilling, readWorkspaceApEvidence } from "../../application/ap-completion";
+import { workspaceSnapshotSchema } from "@shared/procurement/workspace";
+import { projectWorkspaceBilling, projectWorkspaceProgress, readWorkspaceApEvidence } from "../../application/ap-completion";
 import type { ApLedgerDbClient } from "../../application/ap-ledger.service";
 import type { ApCompletionEvidence } from "../../domain/ap-completion-evidence";
 import { matchInvoiceSettlements, type MatchSource } from "../../domain/ap-invoice-settlement";
@@ -55,6 +56,140 @@ async function read(input: ApCompletionEvidence) {
   vi.mocked(readCompletionEvidence).mockResolvedValueOnce([input]);
   return readWorkspaceApEvidence({} as ApLedgerDbClient, 10);
 }
+
+const quantities = { orderedPieces: 100, cancelledPieces: 0, receivedPieces: 60, openPieces: 40, assignedPieces: 0 };
+const snapshot = workspaceSnapshotSchema.parse({
+  version: "a".repeat(64), approvalReview: null,
+  order: {
+    id: "10", poNumber: "PO-10", vendorId: "5", vendorName: "Supplier", currency: "USD", createdBy: "creator",
+    status: "partially_received", physicalStatus: "receiving", financialStatus: "payment_due",
+    recommendationOwned: false, totalCents: 5000, lines: [{ id: "21", sku: "PART", productName: null, ...quantities }],
+  },
+  balances: { ...quantities, unassignedPieces: 40, pendingPutawayPieces: 0, billedCents: 5000, paidCents: 0,
+    outstandingCents: 5000, creditedCents: 0, advanceCents: 0, unappliedAdvanceCents: 0 },
+  sources: { receipts: [], shipments: [], invoices: [], payments: [] },
+  costing: { status: "no_requests", pendingCount: 0 }, exceptions: [],
+});
+
+describe("Routine receipt timing in the order workspace", () => {
+  it("classifies split active invoices together and excludes voids without relaxing AP's hold", async () => {
+    const evidence = await read(fixture([
+      { id: 2, lines: [{ id: 81, qty: 20, cents: 1000 }] },
+      { id: 3, lines: [{ id: 82, qty: 80, cents: 4000 }] },
+      { id: 4, status: "voided", lines: [{ ...item, id: 83 }] },
+    ]));
+    const before = structuredClone(evidence.completion);
+    const view = projectWorkspaceProgress(snapshot, evidence, [order]);
+    expect(view.awaitingReceipts).toBe(true);
+    expect(view.billingReview).toBeNull();
+    expect(view.lines.get(21)).toMatchObject({
+      receiptState: "waiting", invoiceIds: ["2", "3"], billedPieces: 100, unmatchedPieces: 40, billedCents: 5000,
+    });
+    expect(evidence.completion).toEqual(before);
+    expect(evidence.completion.state).toBe("review_required");
+    expect(evidence.completion.issues.map(issue => issue.code)).toContain("AP_UNMATCHED_INVOICE");
+  });
+  it("retains excess billing even if each separate invoice fits the order", async () => {
+    const evidence = await read(fixture([{ id: 2, lines: [item] }, { id: 3, lines: [{ ...item, id: 82 }] }]));
+    const view = projectWorkspaceProgress(snapshot, evidence, [order]);
+    expect(view.lines.get(21)).toMatchObject({ receiptState: "review", billedPieces: 200, unmatchedPieces: 140 });
+    expect(view.awaitingReceipts).toBe(false);
+    expect(view.billingReview?.code).toBe("AP_UNMATCHED_INVOICE");
+  });
+  it("keeps unverified amounts, missing lines and terminal orders actionable", async () => {
+    const evidence = await read(fixture([{ id: 2, lines: [item] }]));
+    for (const hold of [null, { heldPieces: BigInt(41), creditedPieces: BigInt(0) },
+      { heldPieces: BigInt(39), creditedPieces: BigInt(0) }, { heldPieces: BigInt(40), creditedPieces: BigInt(41) }]) {
+      const view = projectWorkspaceProgress(snapshot, {
+        ...evidence, progress: { ...evidence.progress, holds: new Map([[21, hold]]) },
+      }, [order]);
+      expect(view.lines.get(21)?.receiptState).toBe("review");
+      expect(view.awaitingReceipts).toBe(false);
+    }
+    const missing = projectWorkspaceProgress(snapshot, { ...evidence, invoiceMatches: new Map() }, [order]);
+    expect(missing.lines.size).toBe(0);
+    expect(missing.billingReview?.code).toBe("AP_UNMATCHED_INVOICE");
+    const closed = { ...snapshot, order: { ...snapshot.order, status: "closed", physicalStatus: "short_closed" } };
+    expect(projectWorkspaceProgress(closed, evidence, [order]).lines.get(21)?.receiptState).toBe("review");
+  });
+  it("prefers the actual review reason to an earlier open invoice or normal receipt hold", async () => {
+    const price = fixture([{ id: 2, lines: [{ ...item, rate: 5100, cents: 5100 }] }]);
+    const disputed = fixture([{ id: 2, status: "disputed", lines: [item] }]);
+    const broken = fixture([{ id: 2, lines: [item] }]);
+    broken.invoices[0] = { ...broken.invoices[0], paidAmountCents: 1, balanceCents: 4999 };
+    for (const [input, code] of [
+      [price, "AP_PRICE_REVIEW_REQUIRED"], [disputed, "AP_DISPUTED"], [broken, "AP_SETTLEMENT_MISMATCH"],
+    ] as const) {
+      const progress = projectWorkspaceProgress(snapshot, await read(input), [order]);
+      expect(progress.awaitingReceipts).toBe(false);
+      expect(progress.billingReview?.code).toBe(code);
+    }
+  });
+  it("retains gross quantities when AP confirms the hold is fully covered by an approved return credit", async () => {
+    const evidence = await read(fixture([{ id: 2, lines: [item] }]));
+    const holds = new Map([[21, { heldPieces: BigInt(40), creditedPieces: BigInt(40) }]]);
+    const completion = { ...evidence.completion, state: "open" as const,
+      issues: evidence.completion.issues.filter(issue => issue.code !== "AP_UNMATCHED_INVOICE") };
+    const view = projectWorkspaceProgress(snapshot, { ...evidence, completion, progress: { holds, review: null } }, [order]);
+    expect(view.lines.get(21)).toMatchObject({ receiptState: "matched", billedPieces: 100, unmatchedPieces: 40 });
+    expect(view.awaitingReceipts).toBe(false);
+    expect(view.billingReview).toBeNull();
+  });
+  it("does not attribute a pending return credit to a future shipment", async () => {
+    const input = fixture([{ id: 2, lines: [item] }]);
+    input.returns.push({ id: 9, resolution: "credit", creditState: "partially_matched", creditIds: [] });
+    const view = projectWorkspaceProgress(snapshot, await read(input), [order]);
+    expect(view.awaitingReceipts).toBe(false);
+    expect(view.billingReview?.code).toBe("AP_RETURN_CREDIT_PENDING");
+  });
+  it("keeps financial exceptions visible and separates unrelated physical reviews", async () => {
+    const evidence = await read(fixture([{ id: 2, lines: [item] }]));
+    for (const [owner, code, financial] of [
+      ["ap", "PAYMENT_EVIDENCE_REVIEW", true], ["purchasing", "PO_OPEN_PAYMENT_FAILED", true],
+      ["purchasing", "PO_ACKNOWLEDGED_MATCH_MISMATCH", true], ["purchasing", "COMMITMENT_REVIEW", false],
+    ] as const) {
+      const issue = { owner, code, sourceId: "10", message: "Review source" };
+      const view = projectWorkspaceProgress({ ...snapshot, exceptions: [issue] }, evidence, [order]);
+      expect(view.awaitingReceipts).toBe(!financial);
+      expect(view.billingReview).toEqual(financial ? { code, message: issue.message } : null);
+    }
+  });
+  it("accepts only a current system alert covering exactly the inspected quantity-only lines", async () => {
+    const evidence = await read(fixture([{ id: 2, lines: [item] }]));
+    const statement = { ...snapshot, exceptions: [
+      { owner: "purchasing" as const, code: "PO_OPEN_MATCH_MISMATCH", sourceId: "10", message: "Match" },
+    ] };
+    const sourceFingerprint = "a".repeat(64);
+    const payload = { sourceVersion: 1, sourceFingerprint, invoiceId: 2, invoiceNumber: "INV-2",
+      mismatchedLineCount: 1, mismatchedLineIds: [81], matchStatuses: ["over_billed"] };
+    const result = { id: 81, purchaseOrderLineId: 21, vendorInvoiceId: 2, matchStatus: "over_billed" };
+    const current = { purchaseOrderId: 10, sourceFingerprint, invoiceNumbersById: new Map([[2, "INV-2"]]),
+      invoicesWithoutMappedLines: [] as number[], results: [result] };
+    const evaluate = (data: unknown, match = current) => projectWorkspaceProgress(statement, evidence, [order], {
+      alerts: [{ id: "72", index: 0, payload: data }], match,
+    });
+    expect(evaluate(payload)).toMatchObject({
+      awaitingReceipts: true, billingReview: null, awaitingExceptions: [{ id: "72", index: 0, sourceFingerprint }],
+    });
+    for (const invalid of [
+      null, {}, { ...payload, sourceVersion: 2 }, { ...payload, sourceFingerprint: "b".repeat(64) },
+      { ...payload, invoiceId: 3 }, { ...payload, invoiceNumber: "INV-9" },
+      { ...payload, mismatchedLineCount: 2 }, { ...payload, unmappedInvoice: true },
+      { ...payload, mismatchedLineIds: [82] }, { ...payload, matchStatuses: ["over_billed", "price_discrepancy"] },
+    ]) {
+      expect(evaluate(invalid)).toMatchObject({
+        awaitingReceipts: false, billingReview: { code: "PO_OPEN_MATCH_MISMATCH" }, awaitingExceptions: [],
+      });
+    }
+    for (const match of [
+      { ...current, invoicesWithoutMappedLines: [2] }, { ...current, purchaseOrderId: 11 },
+      { ...current, results: [{ ...result, matchStatus: "price_discrepancy" }] },
+      { ...current, results: [{ ...result, purchaseOrderLineId: 22 }] },
+    ]) {
+      expect(evaluate(payload, match).awaitingExceptions).toEqual([]);
+    }
+  });
+});
 
 describe("AP evidence in the order workspace", () => {
   it("retains both held and approved amounts, disputed bills and the recorded rate distinct from the extension", async () => {

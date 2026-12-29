@@ -112,12 +112,16 @@ export const lineCostPreference = 'include="line-costs"';
 // Older clients reject unknown response fields. Negotiate the richer projection
 // independently, without changing their preference or the default v1 response.
 export const lineComponentPreference = 'include="line-cost-components"';
-export type WorkspaceCostRead = boolean | "components";
+// Progress explains AP holds to staff without changing what payment or close
+// commands can do. Older strict clients must not receive the additional fields.
+export const orderProgressPreference = 'include="order-progress"';
+export type WorkspaceCostRead = boolean | "components" | "progress";
 const signedAmount = z.number().int().safe();
 const lineBilling = z.object({
   invoiceIds: z.array(workspaceId).min(1),
   billedPieces: z.number().int().safe().nonnegative(),
   unmatchedPieces: z.number().int().safe().nonnegative(),
+  receiptState: z.enum(["matched", "waiting", "review"]).optional(),
   billedCents: signedAmount,
   unitMills: signedAmount.nullable(),
   differenceCents: signedAmount.nullable(),
@@ -158,6 +162,11 @@ export const workspaceCostComponentsSchema = z.object({
 export type WorkspaceCostComponents = z.infer<typeof workspaceCostComponentsSchema>;
 
 const workspaceLineCosts = z.object({
+  awaitingReceipts: z.boolean().optional(),
+  awaitingExceptions: z.array(z.object({
+    index: z.number().int().safe().nonnegative(), id: z.string().regex(/^[1-9]\d{0,18}$/), sourceFingerprint: workspaceVersion,
+  }).strict()).min(1).optional(),
+  billingReview: z.object({ code: label, message: label }).strict().nullable().optional(),
   lines: z.array(z.object({
     lineId: workspaceId, orderCents: signedAmount.nullable(), unitMills: signedAmount.nullable(),
     billing: lineBilling.nullable(),
@@ -192,6 +201,25 @@ export const procurementWorkspaceSchema = workspaceSnapshotSchema.extend({
     const lines = new Map(view.order.lines.map(line => [line.id, line]));
     const invoices = new Set(view.sources.invoices.filter(invoice => invoice.status !== "voided").map(invoice => invoice.id));
     const costs = view.lineCosts.lines;
+    const progress = view.lineCosts.awaitingReceipts !== undefined;
+    const alerts = view.lineCosts.awaitingExceptions ?? [];
+    if (alerts.length && (!progress || !costs.some(row => row.billing?.receiptState === "waiting")
+      || new Set(alerts.map(row => row.index)).size !== alerts.length
+      || new Set(alerts.map(row => row.id)).size !== alerts.length
+      || alerts.some(({ index }) => {
+        const issue = view.exceptions[index];
+        return issue?.owner !== "purchasing" || issue.sourceId !== view.order.id
+          || !["PO_OPEN_MATCH_MISMATCH", "PO_ACKNOWLEDGED_MATCH_MISMATCH"].includes(issue.code);
+      }))) {
+      ctx.addIssue({ code: "custom", message: "Invalid receipt timing exception references" });
+    }
+    if ((progress !== (view.lineCosts.billingReview !== undefined))
+        || costs.some(row => row.billing && (row.billing.receiptState !== undefined) !== progress)
+        || (view.lineCosts.awaitingReceipts && (view.lineCosts.billingReview ||
+          !costs.some(row => row.billing?.receiptState === "waiting") ||
+          costs.some(row => row.billing?.receiptState === "review")))) {
+      ctx.addIssue({ code: "custom", message: "Inconsistent invoice receipt progress" });
+    }
     if (costs.some(row => row.components) && costs.some(row => !row.components)) {
       ctx.addIssue({ code: "custom", message: "Component coverage must include every order line" });
     }
@@ -215,6 +243,9 @@ export const procurementWorkspaceSchema = workspaceSnapshotSchema.extend({
       if (!bill) continue;
       if (bill.unmatchedPieces > bill.billedPieces) {
         ctx.addIssue({ code: "custom", message: "Unmatched quantity exceeds invoiced quantity" });
+      }
+      if (bill.receiptState === "waiting" && (!bill.unmatchedPieces || !line.openPieces)) {
+        ctx.addIssue({ code: "custom", message: "Awaiting receipt requires held pieces and an open commitment" });
       }
       if (new Set(bill.invoiceIds).size !== bill.invoiceIds.length || bill.invoiceIds.some(id => !invoices.has(id))) {
         ctx.addIssue({ code: "custom", message: "Line costs must use unique active invoice sources" });

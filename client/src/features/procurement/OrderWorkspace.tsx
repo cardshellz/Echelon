@@ -8,7 +8,7 @@ import type { ProcurementWorkspace, WorkspaceActionId, WorkspaceOwner } from "@s
 import { balanceDetail, OrderBalances } from "./OrderBalances";
 import { lineName, OrderCostLines, summaryId } from "./OrderCostLines";
 import { ActionLink, actionsFor, OwnerLink } from "./OrderWorkspaceLinks";
-import { perPiece, priceDifference, progressTone, quantity, type LineCost } from "./order-progress";
+import { perPiece, priceDifference, progressTone, quantity, receiptReview, type LineCost } from "./order-progress";
 
 const ownerNames: Record<WorkspaceOwner, string> = {
   purchasing: "Purchasing", shipping: "Shipping", receiving: "Receiving",
@@ -95,10 +95,10 @@ export function OrderReview({ view, costs, compare, compact = false }: {
   const differences = order.lines.flatMap(line => {
     const cost = costs.get(line.id);
     const bill = cost?.billing;
-    if (!cost || !bill || !(bill.priceVariance || bill.unmatchedPieces)) return [];
+    if (!cost || !bill || !(bill.priceVariance || receiptReview(bill))) return [];
     const reasons = [
       priceDifference(cost, order.currency),
-      bill.unmatchedPieces ? quantity(bill.unmatchedPieces) + " billed pieces unmatched to receipts" : null,
+      receiptReview(bill) ? quantity(bill.unmatchedPieces) + " billed pieces unmatched to receipts" : null,
     ].filter(Boolean);
     const invoice = bill.invoiceIds.length === 1 ? invoices.get(bill.invoiceIds[0]) : undefined;
     return [{ line, cost, bill, invoice, reason: reasons.join(" · ") }];
@@ -106,12 +106,37 @@ export function OrderReview({ view, costs, compare, compact = false }: {
   // Only suppress an exception if its detail is already visible in the summary.
   const visibleDetails = completion ? [
     !compact || completion.costing.state === "review_required" || view.lineCosts?.landedIssue ? completion.costing.detail : undefined,
-    balanceDetail(completion.physical),
-    balanceDetail(completion.financial),
+    !compact || completion.physical.state === "review_required" ? balanceDetail(completion.physical) : undefined,
+    compact ? view.lineCosts?.billingReview?.message : balanceDetail(completion.financial),
   ] : [];
-  const issues = view.exceptions.filter(issue => !visibleDetails.includes(issue.message));
-  const issueActions = actionsFor(view, "exceptions");
-  const showIssues = !!(issues.length || differences.length || issueActions);
+  const waiting = new Set(view.lineCosts?.awaitingExceptions?.map(row => row.index));
+  const issues = view.exceptions.filter((issue, index) => !waiting.has(index) && !visibleDetails.includes(issue.message));
+  const issueActions = waiting.size && waiting.size === view.exceptions.length ? undefined : actionsFor(view, "exceptions");
+  const issueCount = issues.length + differences.length;
+  const showIssues = !!(issueCount || issueActions);
+  const entries = (
+    <ul className="min-w-0 divide-y">
+      {differences.map(({ line, cost, bill, invoice, reason }) => (
+        <li key={line.id} className="flex flex-wrap items-center justify-between gap-x-3">
+          <div className="min-w-0">
+            <strong className="font-semibold text-[var(--ec-attention)]">{reason}</strong>
+            {" · "}{lineName(line)}
+            <p className="tabular-nums text-muted-foreground">
+              {bill.priceVariance && bill.differenceCents
+                ? <>PO {perPiece(cost.orderCents, line.orderedPieces, order.currency)} · Billed {perPiece(bill.billedCents, bill.billedPieces, order.currency)} per piece</>
+                : <>{quantity(bill.billedPieces)} invoiced · {quantity(line.receivedPieces)} received · {quantity(line.openPieces)} still expected</>}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-4">
+            <Button type="button" variant="link" className="min-h-11 px-0" onClick={() => (compare ?? revealProduct)(line.id)}
+              aria-label={"Compare " + lineName(line)}>Compare line</Button>
+            {invoice?.href && <OwnerLink href={invoice.href} focus={"compare-" + line.id}>Open {invoice.number}</OwnerLink>}
+          </div>
+        </li>
+      ))}
+      <ExceptionList view={view} issues={issues} />
+    </ul>
+  );
   return (
     <div className="ec-order-review">
       {showIssues && (
@@ -123,27 +148,12 @@ export function OrderReview({ view, costs, compare, compact = false }: {
             </h2>
             {issueActions}
           </div>
-          <ul className="min-w-0 divide-y">
-            {differences.map(({ line, cost, bill, invoice, reason }) => (
-              <li key={line.id} className="flex flex-wrap items-center justify-between gap-x-3">
-                <div className="min-w-0">
-                  <strong className="font-semibold text-[var(--ec-attention)]">{reason}</strong>
-                  {" · "}{lineName(line)}
-                  <p className="tabular-nums text-muted-foreground">
-                    {bill.priceVariance && bill.differenceCents
-                      ? <>PO {perPiece(cost.orderCents, line.orderedPieces, order.currency)} · Billed {perPiece(bill.billedCents, bill.billedPieces, order.currency)} per piece</>
-                      : <>{quantity(bill.billedPieces)} invoiced · {quantity(line.receivedPieces)} received</>}
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-x-4">
-                  <Button type="button" variant="link" className="min-h-11 px-0" onClick={() => (compare ?? revealProduct)(line.id)}
-                    aria-label={"Compare " + lineName(line)}>Compare line</Button>
-                  {invoice?.href && <OwnerLink href={invoice.href} focus={"compare-" + line.id}>Open {invoice.number}</OwnerLink>}
-                </div>
-              </li>
-            ))}
-            <ExceptionList view={view} issues={issues} />
-          </ul>
+          {compact && issueCount > 1 ? (
+            <details className="min-w-0">
+              <summary className="cursor-pointer py-2 font-medium text-primary">Review {issueCount} issues</summary>
+              {entries}
+            </details>
+          ) : entries}
         </section>
       )}
       {(!compact || stage?.state === "review_required" || view.lineCosts?.landedIssue) && <section aria-label="Costing">

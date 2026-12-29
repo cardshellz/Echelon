@@ -1,6 +1,6 @@
 import { formatLandedCostPerPiece } from "@shared/procurement/po-line-landed-cost";
 import type { ProcurementWorkspace, WorkspaceLineCosts } from "@shared/procurement/workspace";
-import { formatWorkspaceMoney } from "@/features/purchasing/purchase-workspace-format";
+import { formatWorkspaceMills, formatWorkspaceMoney } from "@/features/purchasing/purchase-workspace-format";
 
 export const progressTone = {
   open: "info", complete: "positive", closed: "positive", review_required: "attention",
@@ -44,6 +44,80 @@ export function receiptProgress({ balances, order }: ProcurementWorkspace) {
 }
 
 export type LineCost = WorkspaceLineCosts["lines"][number];
+
+type ReceiptPrices = {
+  poUnitCostMills?: number | null;
+  poUnitCostCents?: number | null;
+  actualUnitCostMills?: number | null;
+  actualUnitCostCents?: number | null;
+  varianceCents?: number | null;
+};
+
+/** Receipt variance is stored after rounding each rate to cents. For a
+ * per-piece comparison subtract the original rates at their recorded scale. */
+export function receiptRateDifference(row: ReceiptPrices, currency: string): string {
+  const millsPerCent = BigInt(100);
+  const asMills = (mills?: number | null, cents?: number | null) => {
+    if (mills != null) return BigInt(mills);
+    return cents == null ? null : BigInt(cents) * millsPerCent;
+  };
+  const po = asMills(row.poUnitCostMills, row.poUnitCostCents);
+  const actual = asMills(row.actualUnitCostMills, row.actualUnitCostCents);
+  if (actual === null || po === null) return formatWorkspaceMoney(row.varianceCents ?? null, currency);
+  const delta = Number(actual - po);
+  return Number.isSafeInteger(delta) ? formatWorkspaceMills(delta, currency, 5) : "Unavailable";
+}
+
+type MatchRecord = {
+  id: number;
+  poId: number;
+  kind: string;
+  severity: string;
+  detectedBy: string;
+  payload?: { sourceVersion?: unknown; sourceFingerprint?: unknown } | null;
+};
+
+/** The Exceptions tab has a separate refresh cycle. A newer alert for the
+ * same invoice must remain visible until the order is verified again. */
+export function waitingMatchIds(view: ProcurementWorkspace | undefined, records: readonly MatchRecord[]): Set<number> {
+  const references = new Map(view?.lineCosts?.awaitingExceptions?.map(row => [row.id, row.sourceFingerprint]));
+  const waiting = new Set<number>();
+  if (!view || !references.size) return waiting;
+  for (const record of records) {
+    if (record.kind !== "match_mismatch" || record.severity !== "warn" || record.detectedBy !== "system"
+      || !Number.isSafeInteger(record.id)
+      || String(record.poId) !== view.order.id || record.payload?.sourceVersion !== 1) continue;
+    const fingerprint = references.get(String(record.id));
+    if (fingerprint && record.payload.sourceFingerprint === fingerprint) waiting.add(record.id);
+  }
+  return waiting;
+}
+
+// Equal totals alone can hide an overbilled line and an unbilled line.
+export function fullyInvoiced({ order, balances, lineCosts }: ProcurementWorkspace): boolean {
+  if (!lineCosts || !order.totalCents || balances.billedCents !== order.totalCents || !order.lines.length) return false;
+  const byId = new Map(lineCosts.lines.map(row => [row.lineId, row.billing]));
+  return order.lines.every(line => {
+    const bill = byId.get(line.id);
+    return line.cancelledPieces === 0 && line.orderedPieces !== null && !!bill
+      && bill.billedPieces === line.orderedPieces && !bill.priceVariance;
+  });
+}
+
+/** A payment hold still applies while goods are en route. Only AP can
+ * distinguish that case from missing evidence or a quantity discrepancy. */
+export function receiptReview(bill: LineCost["billing"] | undefined) {
+  return !!bill?.unmatchedPieces && bill.receiptState !== "waiting" && bill.receiptState !== "matched";
+}
+
+export function receivingLabel({ balances, completion, order }: ProcurementWorkspace) {
+  const stage = completion?.physical;
+  if (!stage) return null;
+  if (stage.state !== "open" || (stage.actionId && stage.actionId !== "receive")) return stage.label;
+  if (balances.receivedPieces && balances.openPieces) return quantity(balances.openPieces) + " still expected";
+  if (balances.openPieces && balances.receivedPieces === 0 && order.status !== "draft") return "Awaiting delivery";
+  return stage.label;
+}
 
 export function priceDifference(cost: LineCost, currency: string) {
   if (!cost.billing?.priceVariance) return null;
