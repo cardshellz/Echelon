@@ -6,6 +6,7 @@ import { SettingsProvider } from "../../../client/src/lib/settings";
 import { getQueryFn } from "../../../client/src/lib/queryClient";
 import { TooltipProvider } from "../../../client/src/components/ui/tooltip";
 import { Toaster } from "../../../client/src/components/ui/toaster";
+import { HoldQueue } from "../../../client/src/features/holds/HoldQueue";
 import PickingPage from "../../../client/src/pages/Picking";
 import "../../../client/src/index.css";
 
@@ -21,7 +22,7 @@ createRoot(document.getElementById("root")!).render(
     <AuthProvider>
       <SettingsProvider>
         <TooltipProvider>
-          <PickingPage />
+          {window.location.search === "?queue" ? <HoldQueue /> : <PickingPage />}
           <Toaster />
         </TooltipProvider>
       </SettingsProvider>

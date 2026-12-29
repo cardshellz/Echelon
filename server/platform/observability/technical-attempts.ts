@@ -37,6 +37,7 @@ export function createTechnicalAttemptObserver(limits = {groups: TECHNICAL_GROUP
     record(input: TechnicalAttempt): void {
       const event = safeAttempt(input);
       const key = `${event.kind}:${event.name}`;
+      const observedAt = clock().toISOString();
       let group = groups.get(key);
       if (!group && groups.size < limits.groups) {
         group = { kind: event.kind, name: event.name, completed: 0, rejected: 0, failed: 0, disconnected: 0,
@@ -48,9 +49,13 @@ export function createTechnicalAttemptObserver(limits = {groups: TECHNICAL_GROUP
         group[event.outcome]++;
         group.totalDurationMs += event.durationMs;
         group.maxDurationMs = Math.max(group.maxDurationMs, event.durationMs);
+        group.latestOutcome = event.outcome;
+        group.latestObservedAt = observedAt;
+        if (event.outcome === "completed") group.lastCompletedObservedAt = observedAt;
+        else group.lastNonSuccessObservedAt = observedAt;
       }
       if (event.outcome !== "completed") {
-        recent.push({ ...event, observedAt: clock().toISOString() });
+        recent.push({ ...event, observedAt });
         if (recent.length > limits.recent) recent.shift();
       }
     },
