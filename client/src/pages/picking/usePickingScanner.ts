@@ -3,6 +3,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { playSound as playSoundLib, type SoundTheme, type SoundType } from "@/lib/sounds";
 import {
   findMatchingScannableItemIndex,
+  isScannablePickItem,
   normalizeScanCode,
   scanCouldStillMatchItem,
   scanMatchesItem,
@@ -196,7 +197,7 @@ export function usePickingFocusAndRefs({
     if (view !== "picking" || !activeWork) return;
 
     const firstPendingIndex = activeWork.items.findIndex(
-      (item) => item.status === "pending" || item.status === "in_progress",
+      isScannablePickItem,
     );
 
     if (firstPendingIndex !== -1) {
@@ -206,7 +207,7 @@ export function usePickingFocusAndRefs({
         element.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
     }
-  }, [view, activeWork?.items.map((i) => `${i.id}:${i.status}`).join(",")]);
+  }, [view, activeWork?.items.map((i) => `${i.id}:${i.status}:${i.onHold}`).join(",")]);
 
   return {
     manualInputRef,
@@ -349,7 +350,7 @@ export function usePickingScanHandlers({
 
   const acceptFocusedScan = () => {
     if (!currentItem) return;
-    if (scanPickInFlightRef.current.has(currentItem.id)) {
+    if (!isScannablePickItem(currentItem) || scanPickInFlightRef.current.has(currentItem.id)) {
       rejectScan(500);
       return;
     }

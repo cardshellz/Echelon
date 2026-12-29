@@ -1,5 +1,6 @@
 export type ScannablePickItem = {
   sku: string;
+  onHold?: boolean;
   barcode?: string | null;
   status?: string | null;
   picked?: number | null;
@@ -29,7 +30,7 @@ export function scanCouldStillMatchItem(value: string, item: ScannablePickItem):
 }
 
 export function isScannablePickItem(item: ScannablePickItem): boolean {
-  if (item.status === "completed" || item.status === "short") return false;
+  if (item.onHold || item.status === "completed" || item.status === "short") return false;
   if (typeof item.qty === "number" && typeof item.picked === "number" && item.picked >= item.qty) {
     return false;
   }

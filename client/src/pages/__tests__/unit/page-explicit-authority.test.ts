@@ -184,8 +184,8 @@ describe("page authority comes from verified assignments and grants", () => {
   });
   it.each([
     { grants: ["orders:priority"], priority: -1, onHold: 0, warehouseStatus: "ready", action: null, badge: false },
-    { grants: ["orders:hold"], priority: -1, onHold: 0, warehouseStatus: "ready", action: "Hold Order", badge: false },
-    { grants: ["orders:hold"], priority: 100, onHold: 1, warehouseStatus: "ready", action: "Release Hold", badge: true },
+    { grants: ["orders:hold"], priority: -1, onHold: 0, warehouseStatus: "ready", action: "Report a problem", badge: false },
+    { grants: ["orders:hold"], priority: 100, onHold: 1, warehouseStatus: "ready", action: "Review holds", badge: true },
     { grants: ["orders:priority"], priority: 100, onHold: 1, warehouseStatus: "ready", action: null, badge: true },
     { grants: ["orders:hold"], priority: 100, onHold: 0, warehouseStatus: "on_hold", action: null, badge: true },
     { grants: ["orders:hold"], priority: -1, onHold: 1, warehouseStatus: "shipped", action: null, badge: false },
@@ -200,8 +200,8 @@ describe("page authority comes from verified assignments and grants", () => {
     const html = render(Orders);
     expect(html.includes(">ON HOLD<")).toBe(scenario.badge);
     expect(html).not.toContain("⏸ HELD");
-    expect(html.includes("Hold Order")).toBe(scenario.action === "Hold Order");
-    expect(html.includes("Release Hold")).toBe(scenario.action === "Release Hold");
+    expect(html.includes("Report a problem")).toBe(scenario.action === "Report a problem");
+    expect(html.includes("Review holds")).toBe(scenario.action === "Review holds");
     expect(html.includes("Legacy warehouse hold status requires review")).toBe(scenario.warehouseStatus === "on_hold");
   });
 

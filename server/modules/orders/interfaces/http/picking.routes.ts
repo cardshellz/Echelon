@@ -6,17 +6,15 @@ import { channelsStorage } from "../../../channels";
 import { identityStorage } from "../../../identity";
 const storage = { ...ordersStorage, ...channelsStorage, ...identityStorage };
 import { requirePermission, requireAnyPermission, requireAuth } from "../../../../routes/middleware";
-import { orders, orderItems, pickingLogs, outboundShipments } from "@shared/schema";
+import { orders } from "@shared/schema";
 import { broadcastOrdersUpdated } from "../../../../websocket";
 import { db } from "../../../../db";
 import {
-  enqueueShipStationHoldSyncRetry,
   enqueueShipStationSortRankSyncRetry,
-  enqueueShipStationShipmentPushRetry,
-  enqueueShipStationShipmentCancelRetry,
 } from "../../../oms/webhook-retry.api";
 import { engineRefFromRow } from "../../../shipping/engine-and-reconcile.api";
-import { reserveAndPushAfterHoldRelease } from "../../application/release-hold-push";
+import { warehouseHolds } from "../../application/warehouse-holds.service";
+import { holdHandlers } from "./warehouse-holds.handlers";
 import { sql } from "drizzle-orm";
 import Papa from "papaparse";
 import { registerPickingHistoryRoutes } from "./picking-history.routes";
@@ -94,43 +92,6 @@ export function registerPickingRoutes(app: Express) {
     error: "Picker replen confirmation has been removed",
     message: "Replenishment is system-owned. Use replenishment/admin workflows for task execution or cancellation; picker input is limited to pick exceptions and QA review signals.",
   });
-  const queueShipStationHoldSync = async (
-    orderId: number,
-    mode: "hold" | "release",
-    context: string,
-  ) => {
-    await enqueueShipStationHoldSyncRetry(db, orderId, mode, context);
-
-    const { shippingEngine } = app.locals.services || {} as any;
-    if (!shippingEngine?.isConfigured?.()) return;
-
-    void (async () => {
-      const rows = await db.execute(sql`
-        SELECT shipping_engine, engine_order_ref, engine_shipment_ref,
-               shipstation_order_id, shipstation_order_key
-        FROM wms.outbound_shipments
-        WHERE order_id = ${orderId}
-          AND COALESCE(engine_order_ref, shipstation_order_id::text) IS NOT NULL
-          AND status NOT IN ('cancelled', 'voided', 'shipped', 'returned', 'lost')
-        ORDER BY id
-      `);
-      for (const row of rows.rows ?? []) {
-        const ref = engineRefFromRow(row as any);
-        if (!ref) continue;
-        try {
-          if (mode === "hold") {
-            await shippingEngine.hold(ref);
-          } else {
-            await shippingEngine.releaseHold(ref);
-          }
-        } catch (err: any) {
-          logger.warn("orders.picking_routes", { message: `[${context}] engine ${mode} failed for ref ${ref.engineOrderRef}: ${err?.message}` });
-        }
-      }
-    })().catch((err: any) => {
-      logger.warn("orders.picking_routes", { message: `[${context}] immediate engine ${mode} sync failed for order ${orderId}; retry queued:`, error: err?.message ?? err });
-    });
-  };
   const queueShipStationSortRankSync = async (
     orderId: number,
     context: string,
@@ -520,272 +481,18 @@ export function registerPickingRoutes(app: Express) {
     }
   }));
 
-  // Hold an order (any authenticated user)
-  app.post("/api/orders/:id/hold", requireAuth, requirePermission("orders", "hold"), async (req, res) => {
-    try {
-      if (!req.session.user) {
-        return res.status(401).json({ error: "Authentication required" });
-      }
+  const holds = holdHandlers(warehouseHolds(db, () => new Date()), async orderId =>
+    app.locals.services.reservation?.reserveOrder(orderId));
+  app.get("/api/warehouse-holds", requireAuth, requirePermission("operations", "view"),
+    requirePermission("orders", "view"), limitPageRead(holds.list));
+  app.get("/api/orders/:id/holds", requireAuth, requirePermission("orders", "hold"), limitPageRead(holds.detail));
+  app.post("/api/orders/:id/hold", requireAuth, requirePermission("orders", "hold"), holds.change("place", false));
+  app.post("/api/orders/:id/items/:itemId/hold", requireAuth, requirePermission("orders", "hold"), holds.change("place", true));
+  app.post("/api/orders/:id/release-hold", requireAuth, requirePermission("orders", "hold"), holds.change("release", false));
+  app.post("/api/orders/:id/items/:itemId/release-hold", requireAuth, requirePermission("orders", "hold"), holds.change("release", true));
+  app.post("/api/orders/:id/review-hold", requireAuth, requirePermission("orders", "hold"), holds.change("review", false));
+  app.post("/api/orders/:id/items/:itemId/review-hold", requireAuth, requirePermission("orders", "hold"), holds.change("review", true));
 
-      const id = parseInt(req.params.id);
-      const orderBefore = await storage.getOrderById(id);
-      const order = await storage.holdOrder(id);
-
-      if (!order) {
-        return res.status(404).json({ error: "Order not found" });
-      }
-
-      // Local WMS state is authoritative; ShipStation sync is retried durably.
-      await queueShipStationHoldSync(id, "hold", "Hold");
-      await queueShipStationSortRankSync(id, "HoldSortRank");
-
-      // Log the hold action (non-blocking)
-      storage.createPickingLog({
-        actionType: "order_held",
-        pickerId: req.session.user.id,
-        pickerName: req.session.user.displayName || req.session.user.username,
-        pickerRole: req.session.user.role,
-        orderId: id,
-        orderNumber: order.orderNumber,
-        orderStatusBefore: orderBefore?.warehouseStatus,
-        orderStatusAfter: order.warehouseStatus,
-        reason: req.body?.reason,
-        deviceType: req.headers["x-device-type"] as string || "desktop",
-        sessionId: req.sessionID,
-      }).catch(err => logger.warn("orders.picking_routes", { message: "[PickingLog] Failed to log order_held:", error: err.message }));
-
-      res.json(order);
-    } catch (error: any) {
-      logger.error("orders.picking_routes", { message: "Error holding order:", error: error });
-      res.status(500).json({ error: "Failed to hold order" });
-    }
-  });
-
-  // Release hold on an order (any authenticated user)
-  app.post("/api/orders/:id/release-hold", requireAuth, requirePermission("orders", "hold"), async (req, res) => {
-    try {
-      if (!req.session.user) {
-        return res.status(401).json({ error: "Authentication required" });
-      }
-
-      const id = parseInt(req.params.id);
-      const orderBefore = await storage.getOrderById(id);
-      const order = await storage.releaseHoldOrder(id);
-
-      if (!order) {
-        return res.status(404).json({ error: "Order not found" });
-      }
-
-      // Local WMS state is authoritative; ShipStation sync is retried durably.
-      await queueShipStationHoldSync(id, "release", "ReleaseHold");
-      await queueShipStationSortRankSync(id, "ReleaseHoldSortRank");
-
-      // An order held before its shipment ever reached the engine has nothing
-      // for the hold-release sync above to release — re-reserve and push its
-      // never-pushed shipments now so the release actually makes it shippable.
-      await reserveAndPushAfterHoldRelease(db, app.locals.services, id, "ReleaseHold");
-
-      // Log the unhold action (non-blocking)
-      storage.createPickingLog({
-        actionType: "order_unhold",
-        pickerId: req.session.user.id,
-        pickerName: req.session.user.displayName || req.session.user.username,
-        pickerRole: req.session.user.role,
-        orderId: id,
-        orderNumber: order.orderNumber,
-        orderStatusBefore: orderBefore?.warehouseStatus,
-        orderStatusAfter: order.warehouseStatus,
-        deviceType: req.headers["x-device-type"] as string || "desktop",
-        sessionId: req.sessionID,
-      }).catch(err => logger.warn("orders.picking_routes", { message: "[PickingLog] Failed to log order_unhold:", error: err.message }));
-
-      res.json(order);
-    } catch (error: any) {
-      logger.error("orders.picking_routes", { message: "Error releasing hold:", error: error });
-      res.status(500).json({ error: "Failed to release hold" });
-    }
-  });
-
-  // Hold a single LINE ITEM — gated by orders:hold (picker role lacks it).
-  // P1 of line-item hold (LINE-ITEM-HOLD-DESIGN.md): records the hold + reason so
-  // the line can be withheld while the rest of the order ships. The held line is
-  // not yet pulled from the ShipStation push — that behaviour is P2.
-  app.post(
-    "/api/orders/:id/items/:itemId/hold",
-    requireAuth,
-    requirePermission("orders", "hold"),
-    async (req, res) => {
-      try {
-        if (!req.session.user) {
-          return res.status(401).json({ error: "Authentication required" });
-        }
-        const orderId = parseInt(req.params.id);
-        const itemId = parseInt(req.params.itemId);
-        const reason =
-          typeof req.body?.reason === "string" && req.body.reason.trim()
-            ? req.body.reason.trim()
-            : "manual_hold";
-
-        const item = await storage.getOrderItemById(itemId);
-        if (!item || item.orderId !== orderId) {
-          return res.status(404).json({ error: "Line item not found on this order" });
-        }
-        // Only a line that has not started picking/fulfillment can be held; once
-        // it is in motion, holding it would strand a picked/shipped unit.
-        if (
-          item.status !== "pending" ||
-          (item.pickedQuantity ?? 0) > 0 ||
-          (item.fulfilledQuantity ?? 0) > 0
-        ) {
-          return res.status(409).json({
-            error: "Line has already started picking or fulfillment and cannot be held",
-            status: item.status,
-          });
-        }
-
-        // P2a (LINE-ITEM-HOLD-DESIGN.md): mark held + split the line into its own
-        // held shipment in one transaction, then re-push or cancel the main shipment
-        // in ShipStation via durable retry rows committed atomically with the split.
-        const {
-          holdLineItemWithSplit,
-          LineItemHoldEligibilityError,
-          LineItemHoldNotFoundError,
-        } = await import("../../../wms/pick-corrections-and-holds.api");
-        let split;
-        try {
-          split = await holdLineItemWithSplit(db, {
-            wmsOrderId: orderId,
-            orderItemId: itemId,
-            reason,
-            now: new Date(),
-            afterSplitInTransaction: async (tx, splitResult) => {
-              if (!splitResult.mainShipmentId) return;
-              if (splitResult.providerSyncStatus === "queued_repush") {
-                await enqueueShipStationShipmentPushRetry(
-                  tx,
-                  splitResult.mainShipmentId,
-                  "LineItemHeldRepushMain",
-                );
-              } else if (splitResult.providerSyncStatus === "queued_cancel") {
-                await enqueueShipStationShipmentCancelRetry(
-                  tx,
-                  splitResult.mainShipmentId,
-                  "LineItemHeldCancelEmptyMain",
-                );
-              }
-            },
-          });
-        } catch (holdErr) {
-          if (holdErr instanceof LineItemHoldNotFoundError) {
-            return res.status(404).json({ error: "Line item not found on this order" });
-          }
-          if (holdErr instanceof LineItemHoldEligibilityError) {
-            return res.status(409).json({
-              error: "Line has already started picking or fulfillment and cannot be held",
-              status: holdErr.status,
-            });
-          }
-          throw holdErr;
-        }
-        if (split.mainShipmentPushed && split.mainStillHasItems && split.mainShipmentId) {
-          await enqueueShipStationShipmentPushRetry(db, split.mainShipmentId, "LineItemHeldRepushMain")
-            .catch((e: any) => logger.warn("orders.picking_routes", { message: "[line-item-hold] main re-push enqueue failed:", error: e?.message }));
-        } else if (split.providerSyncStatus === "queued_cancel" && split.mainShipmentId) {
-          await enqueueShipStationShipmentCancelRetry(db, split.mainShipmentId, "LineItemHeldCancelEmptyMain")
-            .catch((e: any) => logger.warn("orders.picking_routes", { message: "[line-item-hold] main cancel enqueue failed:", error: e?.message }));
-        }
-
-        const order = await storage.getOrderById(orderId);
-        storage
-          .createPickingLog({
-            actionType: "line_item_held",
-            pickerId: req.session.user.id,
-            pickerName: req.session.user.displayName || req.session.user.username,
-            pickerRole: req.session.user.role,
-            orderId,
-            orderNumber: order?.orderNumber,
-            reason,
-            notes: `SKU ${item.sku} -> held shipment ${split.heldShipmentId ?? "?"} (sync=${split.providerSyncStatus})`,
-            deviceType: (req.headers["x-device-type"] as string) || "desktop",
-            sessionId: req.sessionID,
-          })
-          .catch((err) => logger.warn("orders.picking_routes", { message: "[PickingLog] Failed to log line_item_held:", error: err.message }));
-
-        broadcastOrdersUpdated();
-        res.json({
-          ok: true,
-          heldShipmentId: split.heldShipmentId,
-          providerSyncStatus: split.providerSyncStatus,
-          providerStopPending:
-            split.providerSyncStatus === "queued_repush" ||
-            split.providerSyncStatus === "queued_cancel",
-          requiresReview: split.providerSyncStatus === "review_required_labeled",
-        });
-      } catch (error: any) {
-        logger.error("orders.picking_routes", { message: "Error holding line item:", error: error });
-        res.status(500).json({ error: "Failed to hold line item" });
-      }
-    },
-  );
-
-  // Release a single LINE ITEM hold — gated by orders:hold.
-  app.post(
-    "/api/orders/:id/items/:itemId/release-hold",
-    requireAuth,
-    requirePermission("orders", "hold"),
-    async (req, res) => {
-      try {
-        if (!req.session.user) {
-          return res.status(401).json({ error: "Authentication required" });
-        }
-        const orderId = parseInt(req.params.id);
-        const itemId = parseInt(req.params.itemId);
-
-        const item = await storage.getOrderItemById(itemId);
-        if (!item || item.orderId !== orderId) {
-          return res.status(404).json({ error: "Line item not found on this order" });
-        }
-
-        // P2a: clear the line hold + un-hold its shipment in one transaction, then
-        // push that shipment so the released line ships on its own. A line that
-        // already shipped gets heldShipmentId = null: its held shipment is closed
-        // (or sent to review) so ShipStation never receives a second order for it.
-        const { releaseLineItemFromHold } = await import("../../../wms/pick-corrections-and-holds.api");
-        const released = await releaseLineItemFromHold(db, {
-          wmsOrderId: orderId,
-          orderItemId: itemId,
-          now: new Date(),
-        });
-        if (released.heldShipmentId) {
-          await enqueueShipStationShipmentPushRetry(db, released.heldShipmentId, "LineItemReleasedPush")
-            .catch((e: any) => logger.warn("orders.picking_routes", { message: "[line-item-hold] released push enqueue failed:", error: e?.message }));
-        }
-
-        const order = await storage.getOrderById(orderId);
-        storage
-          .createPickingLog({
-            actionType: "line_item_released",
-            pickerId: req.session.user.id,
-            pickerName: req.session.user.displayName || req.session.user.username,
-            pickerRole: req.session.user.role,
-            orderId,
-            orderNumber: order?.orderNumber,
-            notes: `SKU ${item.sku} -> ${released.action} (push ${released.heldShipmentId ?? "none"}, retired ${released.retiredShipmentId ?? "none"})`,
-            deviceType: (req.headers["x-device-type"] as string) || "desktop",
-            sessionId: req.sessionID,
-          })
-          .catch((err) => logger.warn("orders.picking_routes", { message: "[PickingLog] Failed to log line_item_released:", error: err.message }));
-
-        broadcastOrdersUpdated();
-        res.json({ ok: true, heldShipmentId: released.heldShipmentId, action: released.action });
-      } catch (error: any) {
-        logger.error("orders.picking_routes", { message: "Error releasing line item hold:", error: error });
-        res.status(500).json({ error: "Failed to release line item hold" });
-      }
-    },
-  );
-
-  // Set order priority (admin/lead only)
   // Priority is ordering only: 9999 = Bump to Top, 100 = Normal (SLA reset). Holds have their own endpoints.
   app.post("/api/orders/:id/priority", requireAuth, requirePermission("orders", "priority"), async (req, res) => {
     try {
@@ -995,8 +702,11 @@ export function registerPickingRoutes(app: Express) {
       const id = parseInt(req.params.id);
       const { resolution, notes } = req.body;
 
-      if (!resolution || !["ship_partial", "hold", "resolved", "cancelled"].includes(resolution)) {
-        return res.status(400).json({ error: "Invalid resolution. Must be: ship_partial, hold, resolved, or cancelled" });
+      if (resolution === "hold") {
+        return res.status(409).json({ code: "HOLD_REVIEW_REQUIRED", error: "Use Report a problem to place a hold." });
+      }
+      if (!["ship_partial", "resolved", "cancelled"].includes(resolution)) {
+        return res.status(400).json({ error: "Choose ship_partial, resolved, or cancelled." });
       }
 
       const orderBefore = await storage.getOrderById(id);
@@ -1152,7 +862,11 @@ export function registerPickingRoutes(app: Express) {
       { value: "item_shorted", label: "Item Shorted" },
       { value: "item_quantity_adjusted", label: "Picked (+1)" },
       { value: "order_held", label: "Order Held" },
-      { value: "order_unhold", label: "Order Unhold" },
+      { value: "order_unhold", label: "Order hold released" },
+      { value: "line_item_held", label: "Line held" },
+      { value: "line_item_released", label: "Line hold released" },
+      { value: "hold_extended", label: "Hold review extended" },
+      { value: "hold_assigned", label: "Hold reassigned" },
       { value: "order_exception", label: "Order Exception" },
       { value: "exception_resolved", label: "Exception Resolved" },
     ]);

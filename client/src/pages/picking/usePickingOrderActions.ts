@@ -1,14 +1,13 @@
+import { isScannablePickItem } from "@/lib/picking-scan";
 import React from "react";
 import { useMutation, type QueryClient } from "@tanstack/react-query";
 import { canReleasePickingAssignment } from "@shared/types/picking-assignment-release";
 import type { SoundType } from "@/lib/sounds";
 import {
   claimOrder,
-  holdOrder,
   mapPickerOrder,
   groupMappedPickerOrders,
   isPickerOrderBlocked,
-  releaseHoldOrder,
   releaseOrder,
   reportReplenSourceEmpty,
   resolveException,
@@ -153,52 +152,6 @@ export function usePickingOrderActions({
       console.error("Failed to release order:", error);
       queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
       playSound("error");
-    },
-  });
-
-  const holdMutation = useMutation({
-    mutationFn: (orderId: number) => {
-      console.log("[HOLD] Attempting to hold order:", orderId);
-      return holdOrder(orderId);
-    },
-    onSuccess: (data) => {
-      console.log("[HOLD] Success:", data);
-      queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
-      playSound("success");
-      toast({
-        title: "Order on hold",
-        description: `Order ${data.orderNumber} has been placed on hold`,
-      });
-    },
-    onError: (error) => {
-      console.error("[HOLD] Failed to hold order:", error);
-      playSound("error");
-      toast({
-        title: "Failed to hold order",
-        description: "Please try again",
-        variant: "destructive",
-      });
-    },
-  });
-
-  const releaseHoldMutation = useMutation({
-    mutationFn: (orderId: number) => releaseHoldOrder(orderId),
-    onSuccess: (data) => {
-      queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
-      playSound("success");
-      toast({
-        title: "Hold removed",
-        description: `The order hold on ${data.orderNumber} has been removed.`,
-      });
-    },
-    onError: (error) => {
-      console.error("Failed to release hold:", error);
-      playSound("error");
-      toast({
-        title: "Couldn't remove hold",
-        description: "Please try again",
-        variant: "destructive",
-      });
     },
   });
 
@@ -369,7 +322,7 @@ export function usePickingOrderActions({
           });
 
           setActiveOrderId(id);
-          setCurrentItemIndex(0);
+          setCurrentItemIndex(Math.max(0, claimedCombinedOrder.items.findIndex(isScannablePickItem)));
           setView("picking");
           triggerHaptic("medium");
         } catch (error: any) {
@@ -421,7 +374,7 @@ export function usePickingOrderActions({
           });
         }
         setActiveOrderId(id);
-        setCurrentItemIndex(0);
+        setCurrentItemIndex(Math.max(0, claimedOrder.items.findIndex(isScannablePickItem)));
         setView("picking");
         triggerHaptic("medium");
       } catch (error: any) {
@@ -581,8 +534,6 @@ export function usePickingOrderActions({
     toggleFifoMutation,
     resolveExceptionMutation,
     releaseMutation,
-    holdMutation,
-    releaseHoldMutation,
     priorityMutation,
     reportReplenSourceEmptyMutation,
     binCountMutation,
