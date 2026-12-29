@@ -376,6 +376,32 @@
       "acceptance": "not_verified",
       "requirements": [
         {
+          "invariant": "An existing OMS line whose locked channel observation is stale is not re-resolved or written; a fresh conflicting catalog identity still fails closed. Shopify update ingestion errors retain a finite operation and classification through retry persistence.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/oms/__tests__/integration/order-line-catalog-identity.integration.test.ts",
+              "caseName": "ignores stale line observations before catalog resolution but rejects fresh identity conflicts"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/oms/__tests__/integration/order-line-catalog-identity.integration.test.ts",
+              "caseName": "rolls back a customer backfill if the audit insert fails"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/order-country-writers.test.ts",
+              "caseName": "reports the exact customer conflict stage through the real ingest service without changing identity"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/shopify-webhook-retry.test.ts",
+              "caseName": "persists the specific catalog review diagnostic when a retry exhausts attempts"
+            }
+          ],
+          "remainingProof": "Observe natural Shopify update processing on the exact deployed release and verify any recurrence from its retained diagnostic and source identity; no forced webhook or historical replay. A synthetic stale-order regression does not establish the cause of an earlier unclassified production failure."
+        },
+        {
           "invariant": "A multi-line edit retires only the removed pre-label shipment placement and can recover a lost response without rewriting unrelated lines.",
           "evidence": [
             {

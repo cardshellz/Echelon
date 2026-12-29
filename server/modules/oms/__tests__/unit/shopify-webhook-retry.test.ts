@@ -605,9 +605,52 @@ describe("orders/updated retry diagnostic provenance", () => {
     expect(updates[0].set.lastError).toBe(failure);
   });
 
+  it.each([
+    ["OMS_CUSTOMER_ID_CONFLICT", "customer_identity_conflict"],
+    ["OMS_CUSTOMER_ID_INVALID", "customer_identity_invalid"],
+    ["OMS_CUSTOMER_ID_MISSING", "customer_identity_missing"],
+    ["OMS_ORDER_IDENTITY_UNAVAILABLE", "order_identity_unavailable"],
+    ["ORDER_LINE_IDENTITY_CHANGE_REQUIRES_REVIEW", "catalog_identity_change_review"],
+    ["ORDER_LINE_IDENTITY_CONFLICT", "catalog_identity_conflict"],
+    ["ORDER_LINE_CATALOG_EVIDENCE_INVALID", "catalog_evidence_invalid"],
+    ["ORDER_LINE_IDENTITY_AMBIGUOUS", "catalog_identity_ambiguous"],
+    ["ORDER_LINE_PRODUCT_IDENTITY_CONFLICT", "catalog_product_conflict"],
+    ["ORDER_LINE_VARIANT_IDENTITY_CONFLICT", "catalog_variant_conflict"],
+    ["ORDER_LINE_VARIANT_INACTIVE", "catalog_variant_inactive"],
+    ["SHOPIFY_LINE_VARIANT_ID_INVALID", "source_variant_invalid"],
+    ["CHANNEL_QUANTITY_EVIDENCE_INVALID", "quantity_evidence_invalid"],
+    ["MONEY_INPUT_INVALID", "money_input_invalid"],
+    ["MONEY_INPUT_OVERFLOW", "money_input_overflow"],
+    ["55P03", "db_lock_unavailable"],
+    ["22003", "db_invalid_data"],
+  ])("preserves known ingestion classification %s through the internal retry boundary", (code, classification) => {
+    const wrapped = { code: "UNRECOGNIZED_WRAPPER", cause: { code, message: "private source detail" } };
+    const diagnostic = shopifyUpdateFailure("ingest_line_identity", wrapped);
+    expect(diagnostic).toBe(`shopify_update:ingest_line_identity:${classification}`);
+    const response = new Response("private response", {
+      status: 500, headers: { [SHOPIFY_UPDATE_FAILURE_HEADER]: diagnostic },
+    });
+    expect(shopifyRetryHttpFailure("orders/updated", response)).toBe(`Local API returned 500; ${diagnostic}`);
+  });
+
+  it("persists the specific catalog review diagnostic when a retry exhausts attempts", async () => {
+    const diagnostic = shopifyUpdateFailure("ingest_line_identity", new Error("private message", {
+      cause: { code: "ORDER_LINE_IDENTITY_CHANGE_REQUIRES_REVIEW" },
+    }));
+    const retryFailure = shopifyRetryHttpFailure("orders/updated", new Response("private body", {
+      status: 500, headers: { [SHOPIFY_UPDATE_FAILURE_HEADER]: diagnostic },
+    }));
+    const { db, updates } = makeDb();
+    await recordRetryFailure(db, { id: 5, attempts: 4, topic: "orders/updated" }, retryFailure);
+    expect(updates[0].set.lastError)
+      .toBe("Local API returned 500; shopify_update:ingest_line_identity:catalog_identity_change_review");
+  });
+
   it("rejects arbitrary header values and never reads provider bodies", () => {
     for (const value of ["shopify_update:bad:unknown", "shopify_update:ingest:secret",
-      "shopify_update:ingest:unknown:extra", "shopify_update::unknown"]) {
+      "shopify_update:ingest:unknown:extra", "shopify_update::unknown",
+      "shopify_update:ingest_line_identity:ORDER_LINE_IDENTITY_CONFLICT",
+      "shopify_update:ingest_line_123:catalog_identity_conflict"]) {
       const response = new Response("sensitive body", {
         status: 500, headers: { [SHOPIFY_UPDATE_FAILURE_HEADER]: value },
       });
@@ -617,6 +660,7 @@ describe("orders/updated retry diagnostic provenance", () => {
       status: 500, headers: { [SHOPIFY_UPDATE_FAILURE_HEADER]: "shopify_update:ingest:unknown" },
     });
     expect(shopifyRetryHttpFailure("orders/paid", known)).toBe("Local API returned 500");
+    expect(shopifyRetryHttpFailure("orders/updated", known)).toBe("Local API returned 500; shopify_update:ingest:unknown");
     expect(shopifyUpdateFailure("line_observation", { code: "sensitive value" }))
       .toBe("shopify_update:line_observation:unknown");
   });

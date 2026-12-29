@@ -1010,14 +1010,15 @@ export function registerOmsWebhooks(
       if (!channelId) throw new Error("Unknown Shopify channel domain");
 
       // Find or create existing OMS order via ingestOrder (UPSERT behavior)
-      stage = "ingest";
+      stage = "ingest_map";
       const orderData = {
         ...mapShopifyOrderToOrderData(shopifyOrder),
         sourceTopic: "orders/updated",
         sourceEventId: `webhook_inbox:${inbox.receipt.id}`,
         sourceInboxId: inbox.receipt.id,
       };
-      const existing = await omsService.ingestOrder(channelId, externalOrderId, orderData);
+      stage = "ingest";
+      const existing = await omsService.ingestOrder(channelId, externalOrderId, orderData, (operation) => { stage = operation; });
       stage = "edit_guard";
       if ((await db.transaction((tx: any) => guardOrderEditShopifyIngress(tx,existing.id,shopifyOrder,new Date()))).skipOrder) {
         stage = "inbox_success";
@@ -1249,14 +1250,6 @@ export function registerOmsWebhooks(
                 .for("update")
                 .limit(1);
               const previousAuthority = lockedLine ?? existingLine;
-              const identity = await resolveOrderLineCatalogIdentity(tx, {
-                channelId: existing.channelId, sku: item.sku,
-                previousVariantId: previousAuthority.productVariantId, previousProductId: previousAuthority.catalogProductId,
-                externalVariantId: normalizedLine?.externalVariantId,
-                externalProductId: normalizedLine?.externalProductId,
-              });
-              const productVariantId = identity?.id ?? null;
-
               const authority = deriveOmsLineAuthority({
                 sourceTopic: "orders/updated",
                 sourceEventId: `webhook_inbox:${inbox.receipt.id}`,
@@ -1272,6 +1265,15 @@ export function registerOmsWebhooks(
                 previous: previousAuthority,
               });
               if (authority.staleChannelObservation) return;
+              // Match ingestion: only a line that will be written requires
+              // current catalog identity resolution. Fresh conflicts still fail closed.
+              const identity = await resolveOrderLineCatalogIdentity(tx, {
+                channelId: existing.channelId, sku: item.sku,
+                previousVariantId: previousAuthority.productVariantId, previousProductId: previousAuthority.catalogProductId,
+                externalVariantId: normalizedLine?.externalVariantId,
+                externalProductId: normalizedLine?.externalProductId,
+              });
+              const productVariantId = identity?.id ?? null;
 
               await tx
                 .update(omsOrderLines)

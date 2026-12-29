@@ -6,6 +6,8 @@ import * as schema from "@shared/schema";
 import { createInventoryCutoverTestDatabase, type InventoryCutoverTestDatabase } from "../../../inventory/__tests__/fixtures/inventory-cutover-database";
 import { resolveOrderLineCatalogIdentity } from "../../application/order-line-catalog-identity.service";
 import { createOmsService } from "../../application/oms.service";
+import type { OmsIngestStage } from "../../application/oms-ingest-stage";
+import { shopifyUpdateFailure } from "../../application/shopify-update-failure";
 import { normalizeShopifyLineItems } from "../../application/shopify-line-item-normalizer";
 import { buildWmsLineItemFromOmsLine } from "../../application/wms-sync.service";
 import { createHistoricalOrderLineIdentityRepairService } from "../../application/historical-order-line-identity-repair.service";
@@ -173,7 +175,11 @@ describeDatabase.sequential("order line identity PostgreSQL and WMS handoff", ()
     await database.pool.query(`ALTER TABLE oms.oms_order_events ADD CONSTRAINT fixture_customer_audit_failure
       CHECK(event_type <> 'external_customer_identity_backfilled')`);
     try {
-      await expect(service.ingestOrder(2, "customer-audit-failure", customerData("111"))).rejects.toThrow();
+      let stage: OmsIngestStage = "ingest_country";
+      const failure = await service.ingestOrder(2, "customer-audit-failure", customerData("111"),
+        operation => { stage = operation; }).then(() => null, error => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect(shopifyUpdateFailure(stage, failure)).toBe("shopify_update:ingest_customer_audit:db_constraint");
       expect((await database.pool.query("SELECT external_customer_id FROM oms.oms_orders")).rows)
         .toEqual([{ external_customer_id: null }]);
     } finally {
@@ -311,6 +317,37 @@ describeDatabase.sequential("order line identity PostgreSQL and WMS handoff", ()
     expect((await orm.select().from(schema.omsOrderLines))[0]).toMatchObject({ productVariantId: 11, sku: null, quantity: 2 });
     expect((await database.pool.query(`SELECT id FROM oms.oms_order_events WHERE event_type='line_catalog_identity_resolved'`)).rows).toHaveLength(1);
   });
+  it("ignores stale line observations before catalog resolution but rejects fresh identity conflicts", async () => {
+    const service = createOmsService(orm);
+    const initial = { ...orderData(), status: "shipped", fulfillmentStatus: "fulfilled",
+      channelUpdatedAt: "2026-09-02T12:00:00Z", lineItems: Array.from({ length: 4 }, (_, index) => (
+        { ...orderData().lineItems[0], externalLineItemId: String(21 + index), currentQuantity: 2, fulfillableQuantity: 2 }
+      )) };
+    await service.ingestOrder(2, "fixture-stale-identity", initial);
+    const previousLines = await orm.select().from(schema.omsOrderLines);
+    const previousEvents = await orm.select().from(schema.omsOrderLineAuthorityEvents);
+    await database.pool.query("UPDATE channels.channel_listings SET product_variant_id=12 WHERE channel_id=2");
+
+    const stale = { ...initial, sourceTopic: "orders/updated", sourceEventId: "fixture-stale-update",
+      channelUpdatedAt: "2026-09-01T12:00:00Z" };
+    const staleStages: OmsIngestStage[] = [];
+    await expect(service.ingestOrder(2, "fixture-stale-identity", stale, stage => staleStages.push(stage)))
+      .resolves.toMatchObject({ status: "shipped" });
+    expect(staleStages).not.toContain("ingest_line_identity");
+    expect(staleStages).not.toContain("ingest_line_write");
+    expect(await orm.select().from(schema.omsOrderLines)).toEqual(previousLines);
+    expect(await orm.select().from(schema.omsOrderLineAuthorityEvents)).toEqual(previousEvents);
+
+    const fresh = { ...stale, sourceEventId: "fixture-fresh-update", channelUpdatedAt: "2026-09-03T12:00:00Z" };
+    let freshStage: OmsIngestStage = "ingest_country";
+    const failure = await service.ingestOrder(2, "fixture-stale-identity", fresh, stage => { freshStage = stage; })
+      .then(() => null, error => error);
+    expect(failure).toMatchObject({ code: "ORDER_LINE_IDENTITY_CHANGE_REQUIRES_REVIEW" });
+    expect(shopifyUpdateFailure(freshStage, failure)).toBe("shopify_update:ingest_line_identity:catalog_identity_change_review");
+    expect(await orm.select().from(schema.omsOrderLines)).toEqual(previousLines);
+    expect(await orm.select().from(schema.omsOrderLineAuthorityEvents)).toEqual(previousEvents);
+  });
+
   it("rolls back identity assignment and order creation if the audit write fails", async () => {
     await database.pool.query(`ALTER TABLE oms.oms_order_events ADD CONSTRAINT fixture_audit_failure
       CHECK (event_type <> 'line_catalog_identity_resolved')`);
