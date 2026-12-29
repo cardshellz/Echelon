@@ -27,6 +27,7 @@ import { guardOrderEditShopifyIngress } from "../../order-edits/oms-coordination
 import { resolveOrderLineCatalogIdentity, recordOrderLineCatalogIdentity, orderLineInventoryIdentitySnapshot } from "./order-line-catalog-identity.service";
 import { isShopifyOrderSource, normalizeShopifyCustomerId, ShopifyCustomerIdentityError, validateShopifyCustomerIdentityCopy } from "./shopify-customer-identity";
 import { logger } from "../../../platform/observability/logger";
+import type { OmsIngestStage } from "./oms-ingest-stage";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -235,9 +236,11 @@ export function createOmsService(db: any, reservationService?: any, options: { c
     channelId: number,
     externalOrderIdRaw: string,
     data: OrderData,
+    observeStage?: (stage: OmsIngestStage) => void,
   ): Promise<OmsOrder> {
     // Reject malformed destinations before order, line, or audit writes. A
     // missing country is stored as unknown and must be supplied before shipping.
+    observeStage?.("ingest_country");
     let shipToCountry: string | null;
     try {
       shipToCountry = parseCountryCode(data.shipToCountry);
@@ -250,6 +253,7 @@ export function createOmsService(db: any, reservationService?: any, options: { c
     // Canonicalize the external id so the bridge (GID) and webhook (numeric)
     // paths converge on a single dedup key. See normalizeExternalOrderId.
     const externalOrderId = normalizeExternalOrderId(externalOrderIdRaw);
+    observeStage?.("ingest_customer_validate");
     let shopifyCustomerId: string | null;
     try {
       validateShopifyCustomerIdentityCopy(data);
@@ -265,7 +269,9 @@ export function createOmsService(db: any, reservationService?: any, options: { c
     // Atomic ingestion: order row + line items + created event in one transaction.
     // Without this, a concurrent webhook can see the order row before lines exist
     // and trigger a WMS sync against an incomplete order (zero line items).
+    observeStage?.("ingest_order_transaction");
     const order = await db.transaction(async (tx: any) => {
+      observeStage?.("ingest_order_insert");
       const [inserted] = await tx
         .insert(omsOrders)
         .values({
@@ -319,6 +325,7 @@ export function createOmsService(db: any, reservationService?: any, options: { c
         if (shopifyCustomerId !== null) {
           // Lock the deduplicated order before filling a missing identity. A
           // concurrent replay must never replace an already assigned customer.
+          observeStage?.("ingest_customer_lock");
           const [existing] = await tx.select().from(omsOrders)
             .where(and(eq(omsOrders.channelId, channelId), eq(omsOrders.externalOrderId, externalOrderId)))
             .for("update").limit(1);
@@ -332,8 +339,10 @@ export function createOmsService(db: any, reservationService?: any, options: { c
           }
           if (existingCustomerId === null) {
             const observedAt = clock();
+            observeStage?.("ingest_customer_backfill");
             await tx.update(omsOrders).set({ externalCustomerId: shopifyCustomerId, updatedAt: observedAt })
               .where(eq(omsOrders.id, existing.id));
+            observeStage?.("ingest_customer_audit");
             await tx.insert(omsOrderEvents).values({
               orderId: existing.id,
               eventType: "external_customer_identity_backfilled",
@@ -346,15 +355,19 @@ export function createOmsService(db: any, reservationService?: any, options: { c
             });
           }
         }
+        observeStage?.("ingest_order_transaction");
         return null;
       }
 
       for (const item of data.lineItems) {
+        observeStage?.("ingest_line_identity");
         const identity = await resolveOrderLineCatalogIdentity(tx, { ...item, channelId });
         const productVariantId = identity?.id ?? null;
         const variantCompareAtPrice = identity?.compareAtPriceCents ?? null;
 
+        observeStage?.("ingest_line_authority");
         const authority = buildLineAuthorityState(data, item);
+        observeStage?.("ingest_line_write");
         const [insertedLine] = await tx.insert(omsOrderLines).values({
           orderId: inserted.id,
           productVariantId,
@@ -388,8 +401,10 @@ export function createOmsService(db: any, reservationService?: any, options: { c
         } satisfies InsertOmsOrderLine).onConflictDoNothing().returning({ id: omsOrderLines.id });
 
         if (insertedLine) {
+          observeStage?.("ingest_line_identity_audit");
           await recordOrderLineCatalogIdentity(tx, { orderId: inserted.id, orderLineId: insertedLine.id,
             channelId, previousVariantId: null, identity, source: { ...item, channelId }, sourceEventId: data.sourceEventId });
+          observeStage?.("ingest_line_authority_audit");
           await recordOmsLineAuthorityEvent({
             db: tx,
             orderId: inserted.id,
@@ -401,6 +416,7 @@ export function createOmsService(db: any, reservationService?: any, options: { c
         }
       }
 
+      observeStage?.("ingest_created_audit");
       await tx.insert(omsOrderEvents).values({
         orderId: inserted.id,
         eventType: "created",
@@ -408,12 +424,14 @@ export function createOmsService(db: any, reservationService?: any, options: { c
       });
 
       logger.info("oms.service", { message: `[OMS] Ingested order ${data.externalOrderNumber || externalOrderId} from channel ${channelId}` });
+      observeStage?.("ingest_order_transaction");
       return inserted;
     });
 
     if (!order) {
       logger.info("oms.service", { message: `[METRIC] oms.duplicate_ingest_avoided_total=1 (channel_id=${channelId}, external_order_id=${externalOrderId})` });
 
+      observeStage?.("ingest_order_lookup");
       const existing = await db
         .select()
         .from(omsOrders)
@@ -430,12 +448,14 @@ export function createOmsService(db: any, reservationService?: any, options: { c
       }
 
       let existingOrder = existing[0];
+      observeStage?.("ingest_edit_guard");
       if ((await db.transaction((tx: any) => guardOrderEditShopifyIngress(tx,existingOrder.id,data.rawPayload,new Date()))).skipLines) return existingOrder;
       const incomingChannelShipByDate = coerceValidDate(data.channelShipByDate);
       if (
         incomingChannelShipByDate &&
         !sameDateTime(existingOrder.channelShipByDate as Date | string | null, incomingChannelShipByDate)
       ) {
+        observeStage?.("ingest_ship_by");
         const [updatedExistingOrder] = await db
           .update(omsOrders)
           .set({
@@ -447,6 +467,7 @@ export function createOmsService(db: any, reservationService?: any, options: { c
 
         existingOrder = updatedExistingOrder ?? existingOrder;
 
+        observeStage?.("ingest_ship_by_audit");
         await db.insert(omsOrderEvents).values({
           orderId: existingOrder.id,
           eventType: "channel_ship_by_date_updated",
@@ -467,8 +488,14 @@ export function createOmsService(db: any, reservationService?: any, options: { c
       // orders/updated sync pushed a 1-item ShipStation order in between.
       // Lines are locked in id order up front so concurrent ingests of the
       // same order queue behind each other instead of interleaving.
+      observeStage?.("ingest_lines_transaction");
       await db.transaction(async (tx: any) => {
-        if ((await guardOrderEditShopifyIngress(tx,existingOrder.id,data.rawPayload,new Date())).skipLines) return;
+        observeStage?.("ingest_edit_guard");
+        if ((await guardOrderEditShopifyIngress(tx,existingOrder.id,data.rawPayload,new Date())).skipLines) {
+          observeStage?.("ingest_lines_transaction");
+          return;
+        }
+        observeStage?.("ingest_lines_lock");
         const existingLines: OmsOrderLine[] = await tx
           .select()
           .from(omsOrderLines)
@@ -486,6 +513,7 @@ export function createOmsService(db: any, reservationService?: any, options: { c
             : undefined;
 
           if (existingLine) {
+            observeStage?.("ingest_lines_lock");
             const [lockedLine] = await tx
               .select()
               .from(omsOrderLines)
@@ -493,14 +521,19 @@ export function createOmsService(db: any, reservationService?: any, options: { c
               .for("update")
               .limit(1);
             const previousAuthority = lockedLine ?? existingLine;
+            // The locked authority already makes a stale observation a no-op.
+            // Do not re-resolve historical catalog identity for a line we will not write.
+            observeStage?.("ingest_line_authority");
+            const authority = buildLineAuthorityState(data, item, previousAuthority);
+            if (authority.staleChannelObservation) continue;
+            observeStage?.("ingest_line_identity");
             const identity = await resolveOrderLineCatalogIdentity(tx, {
               ...item, channelId, previousVariantId: previousAuthority.productVariantId, previousProductId: previousAuthority.catalogProductId,
             });
             const productVariantId = identity?.id ?? null;
             const variantCompareAtPrice = identity?.compareAtPriceCents ?? null;
-            const authority = buildLineAuthorityState(data, item, previousAuthority);
-            if (authority.staleChannelObservation) continue;
 
+            observeStage?.("ingest_line_write");
             await tx
               .update(omsOrderLines)
               .set({
@@ -535,9 +568,11 @@ export function createOmsService(db: any, reservationService?: any, options: { c
               })
               .where(eq(omsOrderLines.id, existingLine.id));
 
+            observeStage?.("ingest_line_identity_audit");
             await recordOrderLineCatalogIdentity(tx, { orderId: existingOrder.id, orderLineId: existingLine.id,
               channelId, previousVariantId: previousAuthority.productVariantId, previousProductId: previousAuthority.catalogProductId, identity,
               source: { ...item, channelId }, sourceEventId: data.sourceEventId });
+            observeStage?.("ingest_line_authority_audit");
             await recordOmsLineAuthorityEvent({
               db: tx,
               orderId: existingOrder.id,
@@ -551,10 +586,13 @@ export function createOmsService(db: any, reservationService?: any, options: { c
             continue;
           }
 
+          observeStage?.("ingest_line_authority");
           const authority = buildLineAuthorityState(data, item);
+          observeStage?.("ingest_line_identity");
           const identity = await resolveOrderLineCatalogIdentity(tx, { ...item, channelId });
           const productVariantId = identity?.id ?? null;
           const variantCompareAtPrice = identity?.compareAtPriceCents ?? null;
+          observeStage?.("ingest_line_write");
           const [insertedLine] = await tx.insert(omsOrderLines).values({
             orderId: existingOrder.id,
             productVariantId,
@@ -588,8 +626,10 @@ export function createOmsService(db: any, reservationService?: any, options: { c
           } satisfies InsertOmsOrderLine).onConflictDoNothing().returning({ id: omsOrderLines.id });
 
           if (insertedLine) {
+            observeStage?.("ingest_line_identity_audit");
             await recordOrderLineCatalogIdentity(tx, { orderId: existingOrder.id, orderLineId: insertedLine.id,
               channelId, previousVariantId: null, identity, source: { ...item, channelId }, sourceEventId: data.sourceEventId });
+            observeStage?.("ingest_line_authority_audit");
             await recordOmsLineAuthorityEvent({
               db: tx,
               orderId: existingOrder.id,
@@ -601,6 +641,7 @@ export function createOmsService(db: any, reservationService?: any, options: { c
           }
           insertedLines += 1;
         }
+        observeStage?.("ingest_lines_transaction");
       });
 
       if (insertedLines > 0 || updatedLines > 0) {

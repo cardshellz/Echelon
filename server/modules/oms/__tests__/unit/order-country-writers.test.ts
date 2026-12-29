@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Express, Request, Response } from "express";
+import { createHmac } from "node:crypto";
 import { SHOPIFY_UPDATE_FAILURE_HEADER, shopifyRetryHttpFailure } from "../../application/shopify-update-failure";
 import type { OrderData } from "../../application/oms.service";
+import { omsOrderLines } from "@shared/schema";
+import * as lineIdentity from "../../application/order-line-catalog-identity.service";
 
 const harness = vi.hoisted(() => ({
   database: {
@@ -13,6 +16,8 @@ const harness = vi.hoisted(() => ({
   },
   createOrderWithItems: vi.fn(),
   markWebhookFailed: vi.fn(),
+  markWebhookSucceeded: vi.fn(),
+  enqueueWebhookInboxRetry: vi.fn(),
 }));
 vi.mock("../../../../db", () => ({ db: harness.database }));
 vi.mock("../../../orders", () => ({
@@ -25,6 +30,7 @@ vi.mock("../../../orders/domain/sort-rank", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../orders/domain/sort-rank")>()),
   resolveSlaDueAt: async () => null,
 }));
+vi.mock("../../application/mc-push", () => ({ pushToMissionControl: vi.fn() }));
 vi.mock("../../application/webhook-inbox.service", () => ({
   buildShopifyWebhookInboxInput: () => ({}),
   recordWebhookReceived: async () => ({
@@ -33,9 +39,9 @@ vi.mock("../../application/webhook-inbox.service", () => ({
     status: "received",
   }),
   markWebhookProcessing: async () => undefined,
-  markWebhookSucceeded: vi.fn(),
+  markWebhookSucceeded: harness.markWebhookSucceeded,
   markWebhookFailed: harness.markWebhookFailed,
-  enqueueWebhookInboxRetry: vi.fn(),
+  enqueueWebhookInboxRetry: harness.enqueueWebhookInboxRetry,
 }));
 
 import { createOmsService } from "../../application/oms.service";
@@ -178,10 +184,10 @@ describe("Shopify country mapping and partial address updates", () => {
       );
       expect(response.status).toHaveBeenCalledWith(500);
       if (topic === "orders/updated") {
-        expect(response.setHeader).toHaveBeenCalledWith(SHOPIFY_UPDATE_FAILURE_HEADER, "shopify_update:ingest:country_validation");
+        expect(response.setHeader).toHaveBeenCalledWith(SHOPIFY_UPDATE_FAILURE_HEADER, "shopify_update:ingest_map:country_validation");
         expect(shopifyRetryHttpFailure(topic, new Response("ignored", {
           status: 500, headers: { [SHOPIFY_UPDATE_FAILURE_HEADER]: response.setHeader.mock.calls[0][1] },
-        }))).toBe("Local API returned 500; shopify_update:ingest:country_validation");
+        }))).toBe("Local API returned 500; shopify_update:ingest_map:country_validation");
       }
       expect(JSON.stringify(response.send.mock.calls)).not.toContain(
         "private-invalid-country",
@@ -256,6 +262,7 @@ function scriptedSelect(rows: unknown[][]) {
       from: () => query,
       where: () => query,
       orderBy: () => query,
+      for: () => query,
       limit: () => query,
       then: (resolve: (value: unknown[]) => unknown) =>
         Promise.resolve(result).then(resolve),
@@ -263,6 +270,118 @@ function scriptedSelect(rows: unknown[][]) {
     return query;
   });
 }
+
+describe("orders/updated ingestion diagnostic and stale observation boundaries", () => {
+  function registerUpdatedRoute(service: ReturnType<typeof createOmsService>) {
+    vi.stubEnv("SESSION_SECRET", "synthetic-route-retry-secret");
+    const routes = new Map<string, (request: Request, response: Response) => Promise<void>>();
+    const app = { post: (path: string, ...handlers: unknown[]) => routes.set(
+      path, handlers.at(-1) as (request: Request, response: Response) => Promise<void>,
+    ) };
+    registerOmsWebhooks(app as unknown as Express, service, null, null);
+    return async (body: Record<string, unknown>, internal = true) => {
+      const rawBody = Buffer.from(JSON.stringify(body));
+      const hmacSecret = "synthetic-shopify-hmac-secret";
+      vi.stubEnv("SHOPIFY_API_SECRET", hmacSecret);
+      const req = { headers: { ...(internal ? { "x-internal-retry": "synthetic-route-retry-secret" } : {
+        "x-shopify-hmac-sha256": createHmac("sha256", hmacSecret).update(rawBody).digest("base64"),
+      }), "x-shopify-shop-domain": "test.myshopify.com" }, body, rawBody };
+      const res = { headersSent: false, status: vi.fn(), send: vi.fn(), setHeader: vi.fn() };
+      res.status.mockReturnValue(res);
+      res.send.mockImplementation(() => { res.headersSent = true; return res; });
+      await routes.get("/api/oms/webhooks/orders/updated")!(req as unknown as Request, res as unknown as Response);
+      return res;
+    };
+  }
+
+  it("reports invalid money at the mapper without exposing the provider amount", async () => {
+    scriptedSelect([[{ channelId: 36 }]]);
+    const transaction = vi.fn();
+    const invoke = registerUpdatedRoute(createOmsService({ transaction }));
+    const privateAmount = "synthetic-private-amount";
+    const res = await invoke({ id: 1111, subtotal_price: privateAmount, line_items: [] });
+    const diagnostic = "shopify_update:ingest_map:money_input_invalid";
+    expect(transaction).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(res.setHeader).toHaveBeenCalledWith(SHOPIFY_UPDATE_FAILURE_HEADER, diagnostic);
+    expect(harness.markWebhookFailed).toHaveBeenCalledWith(harness.database, 15, expect.objectContaining({ message: diagnostic }));
+    expect(JSON.stringify([res.send.mock.calls, getLoggerJsonSpy("error").mock.calls])).not.toContain(privateAmount);
+  });
+
+  it("preserves the external webhook acknowledgement and queues only the bounded mapper diagnostic", async () => {
+    scriptedSelect([[{ channelId: 36 }]]);
+    const transaction = vi.fn();
+    const invoke = registerUpdatedRoute(createOmsService({ transaction }));
+    const body = { id: 1111, subtotal_price: "synthetic-private-amount", line_items: [] };
+    const res = await invoke(body, false);
+    expect(transaction).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledExactlyOnceWith(200);
+    expect(res.send).toHaveBeenCalledExactlyOnceWith("ok");
+    expect(res.setHeader).not.toHaveBeenCalled();
+    expect(harness.enqueueWebhookInboxRetry).toHaveBeenCalledWith(harness.database, expect.objectContaining({
+      provider: "shopify", topic: "orders/updated", sourceInboxId: 15,
+      lastError: "shopify_update:ingest_map:money_input_invalid",
+    }));
+  });
+
+  it("reports the exact customer conflict stage through the real ingest service without changing identity", async () => {
+    scriptedSelect([[{ channelId: 36 }], [{ id: 10, externalCustomerId: "111" }]]);
+    harness.database.insert.mockReturnValue({ values: () => ({ onConflictDoNothing: () => ({ returning: async () => [] }) }) });
+    harness.database.transaction.mockImplementation(async (work) => work(harness.database));
+    const invoke = registerUpdatedRoute(createOmsService(harness.database));
+    const res = await invoke({ id: 1111, customer: { id: "222" }, line_items: [] });
+    const diagnostic = "shopify_update:ingest_customer_lock:customer_identity_conflict";
+    expect(harness.database.update).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(res.send).toHaveBeenCalledWith("webhook retry failed");
+    expect(res.setHeader).toHaveBeenCalledWith(SHOPIFY_UPDATE_FAILURE_HEADER, diagnostic);
+    expect(harness.markWebhookFailed).toHaveBeenCalledWith(harness.database, 15, expect.objectContaining({ message: diagnostic }));
+    expect(shopifyRetryHttpFailure("orders/updated", new Response("ignored", {
+      status: 500, headers: { [SHOPIFY_UPDATE_FAILURE_HEADER]: diagnostic },
+    }))).toBe(`Local API returned 500; ${diagnostic}`);
+  });
+
+  it.each([true, false])("orders/updated only resolves catalog for a writable line (stale=%s)", async (stale) => {
+    const order = { id: 10, channelId: 36, status: "shipped", financialStatus: "paid", fulfillmentStatus: "fulfilled" };
+    const line = { id: 20, orderId: 10, externalLineItemId: "901", productVariantId: 11,
+      quantity: 2, paidQuantity: 2, channelObservedQuantity: 2, channelCurrentQuantity: 2,
+      authorityFulfillableQuantity: 2, authorizationStatus: "authorized", fulfillableQuantity: 0,
+      channelQuantityUpdatedAt: new Date("2026-09-02T12:00:00Z") };
+    scriptedSelect([[{ channelId: 36 }], [line], [line]]);
+    harness.database.transaction.mockImplementation(async (work) => work(harness.database));
+    harness.database.execute.mockResolvedValue({ rows: [] });
+    harness.database.update.mockReturnValue({ set: () => ({ where: async () => undefined }) });
+    harness.database.insert.mockReturnValue({ values: async () => undefined });
+    const resolveIdentity = vi.spyOn(lineIdentity, "resolveOrderLineCatalogIdentity")
+      .mockRejectedValue(Object.assign(new Error("synthetic catalog conflict detail"), {
+        code: "ORDER_LINE_IDENTITY_CHANGE_REQUIRES_REVIEW",
+      }));
+    // Exercise the route's matched-line write path independently of the first
+    // ingest (which the PostgreSQL regression covers with the real service).
+    const invoke = registerUpdatedRoute({ ingestOrder: vi.fn().mockResolvedValue(order) } as unknown as ReturnType<typeof createOmsService>);
+    const res = await invoke({
+      id: 1111, financial_status: "paid", fulfillment_status: "fulfilled", total_outstanding: "0.00",
+      updated_at: stale ? "2026-09-01T12:00:00Z" : "2026-09-03T12:00:00Z",
+      line_items: [{ id: 901, quantity: 2, current_quantity: 2, fulfillable_quantity: 0,
+        variant_id: 1001, product_id: 1000, price: "10.00" }],
+    });
+    expect(harness.database.update).not.toHaveBeenCalledWith(omsOrderLines);
+    if (stale) {
+      expect(resolveIdentity).not.toHaveBeenCalled();
+      expect(harness.markWebhookSucceeded).toHaveBeenCalledWith(harness.database, 15);
+      expect(harness.markWebhookFailed).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(200);
+    } else {
+      expect(resolveIdentity).toHaveBeenCalledOnce();
+      expect(res.status).toHaveBeenCalledWith(500);
+      expect(res.send).toHaveBeenCalledWith("webhook retry failed");
+      expect(res.setHeader).toHaveBeenCalledWith(SHOPIFY_UPDATE_FAILURE_HEADER,
+        "shopify_update:line_observation:catalog_identity_change_review");
+      expect(harness.markWebhookSucceeded).not.toHaveBeenCalled();
+    }
+    expect(JSON.stringify(res.send.mock.calls)).not.toContain("synthetic catalog conflict detail");
+  });
+});
 
 describe("OMS to WMS country boundary", () => {
   it.each(["XX", "not-a-country", {}, 10])(
