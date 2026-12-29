@@ -132,7 +132,7 @@ describe("oms-ops-alert.service", () => {
     const fetchImpl = vi.fn(async () => new Response(null, {status:204}));
     const debt = {code:"CANONICAL_WRITEBACK_NEEDS_REVIEW",severity:"critical" as const,count:1,message:"unconfirmed",sample:[]};
     const unavailable = {code:"CANONICAL_WRITEBACK_HEALTH_UNAVAILABLE",severity:"critical" as const,count:1,message:"unknown",sample:[]};
-    const complete = {windowDays:14,scopes:0,complete:0,unconfirmed:0,retrying:0,dead:0,review:0,missing:0,exceptions:[]};
+    const complete: NonNullable<OmsOpsHealthSummary["canonicalWriteback"]> = {windowDays:14,scope:"directly_identified_canonical_only",unresolvedIdentityItems:0,scopes:0,complete:0,unconfirmed:0,retrying:0,dead:0,review:0,missing:0,exceptions:[]};
     const send = (time:number, issues:OmsOpsHealthSummary["issues"], missing=false) => sendOmsOpsAlert(health({
       generatedAt:new Date(time).toISOString(),issues,canonicalWriteback:missing?null:complete,
     }), {webhookUrl:"https://example.test/webhook",fetchImpl,nowMs:time,cooldownMs:60_000});
